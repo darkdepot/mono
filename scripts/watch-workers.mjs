@@ -4,7 +4,7 @@
 // "## Heartbeat"). Watches one orchestrator mailbox root and prints one
 // stable line per worker liveness event to stdout:
 //
-//   <ISO time> EVENT:<stall|dead|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|parked|green|gate-ack|halt|idle> <ISSUE-KEY|-> <detail>
+//   <ISO time> EVENT:<stall|dead|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>
 //
 // Checks per scan (log checks apply only to Issues present in workers.json,
 // the active registry; logs of retired Issues are history and are skipped
@@ -48,7 +48,9 @@
 // Reads worker state without changing it; writes only its own watcher.json pulse.
 // In persistent mode, while workers.json names a worker, it also keeps the Claude
 // CLI login fresh on the host every five minutes (scripts/claude-login.mjs), so a
-// Claude role launched inside a worker sandbox finds a valid login.
+// Claude role launched inside a worker sandbox finds a valid login. Hourly it also checks the CLI logins
+// of the registered attempts' pinned roles (scripts/login-preflight.mjs) and prints one
+// login-expiring|login-expired line per engine and profile when that state changes.
 // Events go to stdout and diagnostics to stderr.
 
 import fs from "node:fs";
@@ -60,6 +62,7 @@ import { atomicJson, deliveryConfig, processStart, IDENTITY_FIELDS, identity, pa
 
 import { workerTransport } from "./worker-transport.mjs";
 import { loginKeepalive } from "./claude-login.mjs";
+import { loginTargets, loginWatch, loginAdvice } from "./login-preflight.mjs";
 
 const DEFAULT_STALL_SEC = 120;
 const MIN_STALL_SEC = 90;
@@ -100,7 +103,7 @@ function usage(exitCode = 2) {
   console.error("");
   console.error("Watch an orchestrator mailbox root (logs/, reports/, workers.json) and");
   console.error("print one line per worker liveness event to stdout:");
-  console.error("  <ISO time> EVENT:<stall|dead|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|parked|green|gate-ack|halt|idle> <ISSUE-KEY|-> <detail>");
+  console.error("  <ISO time> EVENT:<stall|dead|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>");
   console.error("");
   console.error("Options:");
   console.error("  --root <dir>        Orchestrator root, e.g. ~/.mono-agent-workflow/orchestrator/<product> (required)");
@@ -1252,6 +1255,22 @@ const claudeLogin = loginKeepalive({ report: result => {
   else if (result.status === "unknown" && result.reason !== "check disabled") warnOnce(`Claude login freshness unknown: ${result.reason ?? "unknown reason"}`);
 } });
 
+// MONO-516: hourly, the logins the registered attempts' pinned roles need; one event per engine/profile and change.
+const LOGIN_WATCH_MS = 60 * 60 * 1000;
+const watchLogins = loginWatch({ report: (event, target) => emitEvent(event, "-",
+  `engine=${target.engine} profile=${target.profile}: ${loginAdvice(target)}`, `${event}:${target.key}:${Date.now()}`, Date.now()) });
+let loginTargetsNow = [];
+const loginCheck = loginKeepalive({ intervalMs: LOGIN_WATCH_MS, ensure: () => watchLogins(loginTargetsNow) });
+function registeredLoginTargets(registry) {
+  const targets = new Map();
+  for (const entry of Object.values(registry))
+    for (const target of loginTargets(entry?.modelRoutes, entry?.model_policy?.role)) {
+      const known = targets.get(target.key);
+      if (known) known.uses = [...new Set([...known.uses, ...target.uses])]; else targets.set(target.key, target);
+    }
+  return [...targets.values()];
+}
+
 function scan() {
   oneShotNeedsRescan = false;
   const nowMs = Date.now();
@@ -1260,6 +1279,10 @@ function scan() {
   const registrySnapshot = loadRegistry(path.join(args.root, "workers.json"));
   const registry = registrySnapshot.entries;
   if (!args.once) claudeLogin.tick(registrySnapshot.valid && Object.keys(registry).length > 0);
+  if (!args.once && registrySnapshot.valid) {
+    try { loginTargetsNow = registeredLoginTargets(registry); } catch { loginTargetsNow = []; }
+    loginCheck.tick(loginTargetsNow.length > 0);
+  }
   const controlState = loadControlState(path.join(args.root, "control.json"));
   try {
     if (JSON.parse(fs.readFileSync(path.join(args.root, "control.json"), "utf8")).halt === true)

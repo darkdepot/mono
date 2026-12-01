@@ -5,6 +5,7 @@
 // returned, printed, logged or stored), and when the login expires within ten
 // minutes it starts one short `claude -p` on the host and reads the expiry again.
 import os from 'node:os';
+import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 
 export const LOGIN_MARGIN_MS = 10 * 60 * 1000;
@@ -30,15 +31,19 @@ export function expiryFromCredential(raw) {
   } catch { return null; }
 }
 
+// MONO-516: a second profile (CLAUDE_CONFIG_DIR) keeps its login under the entry suffixed with the first eight hex
+// characters of the SHA-256 of the directory exactly as given; before, such a profile was never read nor refreshed.
+export function keychainService(env = process.env) {
+  return env.CLAUDE_CONFIG_DIR ? `${KEYCHAIN_SERVICE}-${crypto.createHash('sha256').update(env.CLAUDE_CONFIG_DIR).digest('hex').slice(0, 8)}` : KEYCHAIN_SERVICE;
+}
+
 // Default reader: macOS keychain entry of the subscription login, expiry only.
 export function readClaudeLoginExpiry({ env = process.env, platform = process.platform } = {}) {
   if (loginCheckDisabled(env)) return Promise.resolve({ unknown: 'check disabled' });
   if (platform !== 'darwin') return Promise.resolve({ unknown: 'no macOS keychain' });
-  // A custom config directory keeps its login under another keychain entry.
-  if (env.CLAUDE_CONFIG_DIR) return Promise.resolve({ unknown: 'custom Claude config directory' });
   return new Promise(resolve => {
     let child;
-    try { child = spawn('/usr/bin/security', ['find-generic-password', '-s', KEYCHAIN_SERVICE, '-w'], { stdio: ['ignore', 'pipe', 'ignore'] }); }
+    try { child = spawn('/usr/bin/security', ['find-generic-password', '-s', keychainService(env), '-w'], { stdio: ['ignore', 'pipe', 'ignore'] }); }
     catch { resolve({ unknown: 'keychain unreadable' }); return; }
     const chunks = [];
     let size = 0, done = false;
@@ -56,9 +61,9 @@ export function readClaudeLoginExpiry({ env = process.env, platform = process.pl
 }
 
 // The refresh run sees only what the CLI needs to find the login: never a provider key,
-// which would switch it away from the subscription. Claude CLI looks the login up by USER.
+// which would switch it away from the subscription. Claude CLI looks the login up by USER, and in the profile of CLAUDE_CONFIG_DIR.
 export function refreshEnvironment(source = process.env) {
-  const env = Object.fromEntries(['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'USER', 'LOGNAME']
+  const env = Object.fromEntries(['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'USER', 'LOGNAME', 'CLAUDE_CONFIG_DIR']
     .filter(name => source[name] !== undefined).map(name => [name, source[name]]));
   if (!env.USER) { try { env.USER = os.userInfo().username; } catch {} }
   if (!env.LOGNAME && env.USER) env.LOGNAME = env.USER;

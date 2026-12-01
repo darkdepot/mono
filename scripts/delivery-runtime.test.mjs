@@ -807,7 +807,23 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
       assert.deepEqual(json(path.join(state, "workers.json")), {});
       assert.equal(fs.existsSync(path.join(state, "logs", `${request.issue}-mono-deliver-a1.jsonl`)), false);
     }
+    // MONO-516: a logged-out CLI of a pinned review role refuses before the attempt exists, naming engine and the
+    // profile the role runs with; once logged in again the same launch passes. The probe is a fixture binary.
+    const loginProfile = path.join(root, "profiles/second"), seenFile = path.join(root, "login-seen.jsonl");
+    process.env.CLAUDE_CONFIG_DIR = loginProfile;
+    process.env.MONO_LOGIN_PROBE_BIN = new URL("./test-fixtures/fake-login-probe.mjs", import.meta.url).pathname;
     process.env.MONO_FAKE_CODEX_LINEAR = JSON.stringify({ mcp: "absent" });
+    for (const [spec, message] of [[{ claude: false }, /login-expired: войди в Claude в профиле \S*profiles\/second: CLAUDE_CONFIG_DIR=\S*profiles\/second claude \/login \(нужен для code-review-checker, remark-check\)/],
+      [{ codex: false }, /login-expired: войди в Codex в профиле \S*codex-home: CODEX_HOME=\S*codex-home codex login \(нужен для code-review\)/]]) {
+      process.env.MONO_FAKE_LOGIN = JSON.stringify({ ...spec, seenFile });
+      await assert.rejects(spawnWorker({ ...request, worktree: alias }), message);
+      assert.equal(starts().length, 0); assert.equal(fs.existsSync(path.join(state, "attempts.json")), false, "a login refusal spends no attempt");
+      assert.deepEqual(json(path.join(state, "workers.json")), {});
+      assert.equal(json(path.join(state, "launch-refusals", `${request.issue}-a1.json`)).attempt_registered, false);
+    }
+    const seen = fs.readFileSync(seenFile, "utf8").trim().split("\n").map(JSON.parse);
+    assert.ok(seen.some(probe => probe.engine === "claude" && probe.profile === loginProfile), "the Claude login is probed in the review roles' profile");
+    process.env.MONO_FAKE_LOGIN = JSON.stringify({});
     const appGrant = `apps.${appId}.tools={"linear.save_comment"={approval_mode="approve"},"linear.save_issue"={approval_mode="approve"}}`;
     const appPath = args => { assert.ok(!args.includes("--disable"), "apps stay on for the Linear app");
       assert.ok(!args.some(arg => arg.startsWith("mcp_servers.")), "no linear server keys without the server");
@@ -854,7 +870,13 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
     write(path.join(state, "workers.json"), legacy);
     await assert.rejects(resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile }), /this attempt writes Linear through the linear MCP server, which is no longer usable/);
     write(path.join(state, "workers.json"), pinned); assert.equal(starts().length, 1);
+    // MONO-516: a resume checks the same logins and leaves the registry untouched when one is gone.
+    process.env.MONO_FAKE_LOGIN = JSON.stringify({ claude: false });
+    await assert.rejects(resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile }), /login-expired: войди в Claude/);
+    assert.deepEqual(json(path.join(state, "workers.json")), pinned); assert.equal(starts().length, 1);
+    process.env.MONO_FAKE_LOGIN = JSON.stringify({});
     await resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile });
+    for (const name of ["MONO_LOGIN_PROBE_BIN", "MONO_FAKE_LOGIN", "CLAUDE_CONFIG_DIR"]) delete process.env[name];
     for (let i = 0; i < 100 && starts().length < 2; i++) await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(starts().length, 2); appPath(starts().at(-1).args);
     assert.deepEqual(argsRoots(starts().at(-1).args), canonicalExpected);

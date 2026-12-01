@@ -9,6 +9,7 @@ import { workerTransport } from "../worker-transport.mjs";
 import { effectivePins, attemptState, recordTaskChange, dropTaskChange, recordReviewRetry, dropReviewRetry, voidReviewRetry, attemptCapState, ATTEMPT_LIMIT, uncountedReason, uncountedAttempts, uncountedFile } from "./command-state.mjs";
 import { ensureCollector } from "./collector.mjs";
 import { hostRunsInProgress, settleRetiredHostRunsSync, inFlight, readLedger } from "../review-rounds.mjs";
+import { requireLogins } from "../login-preflight.mjs";
 
 function releasePin(request) {
   if (!request.pins) return false;
@@ -317,8 +318,9 @@ export async function spawnWorker(request, preparation = {}) {
       fs.mkdirSync(path.join(request.root, "reports"), { recursive: true });
       const roots = effectiveGrants(request, request.root);
       // MONO-509: the Linear write path is settled before anything of the attempt exists; a refusal spends nothing.
+      // MONO-516: so are the CLI logins of the pinned roles, each in the profile it will run with.
       let linearPath;
-      try { linearPath = transport.resolveLinearPath?.({ cwd: request.worktree }); }
+      try { await requireLogins(modelRoutes, request.role); linearPath = transport.resolveLinearPath?.({ cwd: request.worktree }); }
       catch (error) {
         atomicJson(path.join(request.root, "launch-refusals", request.issue + "-a" + (used + 1) + ".json"),
           { issue: request.issue, status: "refused", action: error.message, attempt_registered: false });
@@ -422,6 +424,8 @@ export async function resumeWorker(request) {
       const open = inFlight(readLedger(request.root, entry.issue, entry.attempt));
       if (open.length) throw new Error(`review round ${open[0].admission.collectionId} has no result yet; resume with a review retry after it ends`);
     }
+    // MONO-516: a resume runs the same pinned roles; a logged-out CLI refuses before the registry changes.
+    await requireLogins(entry.modelRoutes, entry.model_policy?.role);
     const roots = effectiveGrants(entry, request.root);
     const transport = workerTransport(entry.transport) ?? workerTransport("codex-cli");
     transport.assertStopped?.(entry);

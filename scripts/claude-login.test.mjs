@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ensureClaudeLogin, expiryFromCredential, claudeLoginFailure, loginKeepalive, loginCheckDisabled, readClaudeLoginExpiry,
-  runClaudeRefresh, refreshEnvironment, REFRESH_ARGS, LOGIN_MARGIN_MS } from './claude-login.mjs';
+  keychainService, runClaudeRefresh, refreshEnvironment, REFRESH_ARGS, LOGIN_MARGIN_MS } from './claude-login.mjs';
 
 // No test touches the real keychain or the real CLI: the reader and the refresh run are injected.
 const NOW = 1_800_000_000_000;
@@ -77,7 +77,10 @@ test('defaults stay off under tests and the off switch; the refresh run carries 
   assert.deepEqual(await readClaudeLoginExpiry({ env: process.env, platform: 'darwin' }), { unknown: 'check disabled' });
   assert.deepEqual(await runClaudeRefresh({ env: process.env }), { skipped: true });
   assert.deepEqual(await readClaudeLoginExpiry({ env: {}, platform: 'linux' }), { unknown: 'no macOS keychain' });
-  assert.deepEqual(await readClaudeLoginExpiry({ env: { CLAUDE_CONFIG_DIR: '/x' }, platform: 'darwin' }), { unknown: 'custom Claude config directory' });
+  // MONO-516: a second profile is read from its own keychain entry and refreshed in that profile.
+  assert.equal(keychainService({}), 'Claude Code-credentials');
+  assert.equal(keychainService({ CLAUDE_CONFIG_DIR: '/x' }), 'Claude Code-credentials-' + 'b3d1db318671a024a7e4b433389f8820d6ca466e2cf700afc29f37ed64f2fa0d'.slice(0, 8));
+  assert.equal(refreshEnvironment({ USER: 'owner', CLAUDE_CONFIG_DIR: '/profiles/second' }).CLAUDE_CONFIG_DIR, '/profiles/second');
   const env = refreshEnvironment({ PATH: '/bin', HOME: '/h', ANTHROPIC_API_KEY: 'k', CLAUDE_CODE_OAUTH_TOKEN: 't' });
   assert.ok(env.USER && env.LOGNAME, 'USER is always set'); assert.equal(env.ANTHROPIC_API_KEY, undefined); assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
   assert.deepEqual(refreshEnvironment({ USER: 'owner' }), { USER: 'owner', LOGNAME: 'owner' });

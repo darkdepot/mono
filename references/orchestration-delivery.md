@@ -258,6 +258,7 @@ runs only for P0/P1 findings of a `risky` task; elsewhere findings stand as the
 reviewer reported them and unchecked P2/P3 leave as successors). The Claude login refreshes itself
 on the host (before each Claude role and from the watcher); a role failed on it
 reads «вход Claude истёк или не найден» and gets one refresh and one relaunch.
+Spawn and resume first check each pinned role's CLI login in the profile it runs with (one refresh); a logged-out one refuses with `login-expired` naming engine and profile and registers nothing; the watcher re-checks hourly, one `login-expiring|login-expired` event per change.
 Every failed role attempt names its cause in the receipt: `timeout` (the role
 timer), `host-slept` (the wall clock ran more than 60 s ahead of the monotonic
 one), `network` (an unresolved host, a reset or dropped connection in the CLI's
@@ -561,7 +562,7 @@ state and, in persistent mode, atomically writes its own `watcher.json` each tic
 procStart, packVersion, startedAt, beatAt, intervalSec; while `workers.json` names a
 worker it also keeps the Claude login fresh every five minutes (stderr only). It emits one stable
 line per watcher event to stdout —
-`<ISO time> EVENT:<stall|dead|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|parked|green|gate-ack|halt|idle> <ISSUE-KEY|-> <detail>`.
+`<ISO time> EVENT:<stall|dead|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>`.
 `phase-rejected` names the task and mismatched identity fields when a phase
 report fails strict report-to-task correlation. It never accepts the report or
 suppresses liveness on its strength.
