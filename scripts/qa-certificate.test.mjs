@@ -604,9 +604,9 @@ test('MONO-520 AE2: a named chart height holds as a task item, label padding goe
   const lists = qaLists(f.check());
   assert.deepEqual(lists.holding.map(row => [row.item, row.bug, row.artboard]), [['T-CHART', 'B1', 'artboard-07']]);
   assert.deepEqual(lists.polish.map(row => [row.item, row.bug, row.artboard]), [['L07', 'R1', 'artboard-07']]);
-  // The named height is not a look: it cannot be moved to polish.
+  // The named height is a task criterion, not a look: it cannot be moved to polish.
   const moved = structuredClone(f.cert); moved.bugs[0] = { id: 'B1', class: 'successor', why: 'visual', item: 'T-CHART', summary: 'height' };
-  assert.throws(() => f.check(moved), /why visual must be a successor on a look item/);
+  assert.throws(() => f.check(moved), /failed acceptance item T-CHART is a blocking bug/);
 });
 
 test('MONO-520 kinded expectations: look outside taskCriteria, action, value and state inside, artboard and mode named', t => {
@@ -630,8 +630,10 @@ test('MONO-520 a look fails only as a visual successor; it never holds as accept
   const bugs = (...list) => ({ ...f.cert, bugs: list });
   assert.throws(() => f.check(bugs({ id: 'R1', class: 'successor', item: 'L04', summary: 'glyph' })), /requires why visual/);
   assert.throws(() => f.check(bugs({ id: 'R1', class: 'blocking', why: 'acceptance', item: 'L04', summary: 'glyph' })), /cannot hold as acceptance/);
-  assert.throws(() => f.check(bugs({ id: 'R1', class: 'successor', why: 'visual', item: 'X-AXXL', summary: 'x' })), /why visual must be a successor on a look item/);
-  assert.throws(() => f.check(bugs({ id: 'R1', class: 'successor', why: 'visual', summary: 'x' })), /why visual must be a successor on a look item/);
+  assert.throws(() => f.check(bugs({ id: 'R1', class: 'successor', why: 'visual', item: 'V04', summary: 'x' })), /why visual must be a successor on a look item/);
+  // An unmarked item keeps the old rules next to marked ones.
+  const heuristic = bugs(f.cert.bugs[0], { id: 'R2', class: 'successor', why: 'visual', item: 'X-AXXL', summary: 'x' });
+  assert.equal(f.check(heuristic).verdict, 'failed');
   // A failed look always comes with its visual remark, whatever its source.
   assert.throws(() => f.check(bugs()), /failed look item L04 requires a visual remark/);
   const acceptance = structuredClone(f.expected); acceptance.expectedItems.find(item => item.id === 'L04').source = 'acceptance';
@@ -687,6 +689,12 @@ test('MONO-520 every open remark handed to the pass gets an outcome', t => {
   assert.deepEqual(lists.polish.map(row => [row.item, row.remark ?? row.bug, row.head]), [['L04', 'R1', f.head], ['L05', 'RM-1', 'c'.repeat(40)]]);
   lists = qaLists(f.check(withOutcome({ outcome: 'repeated', evidence: [f.abs('pass5/rm-1.png')] }), expected));
   assert.equal(lists.polish.at(-1).head, f.head);
+  // Repeated without fresh evidence keeps the build of the old proof.
+  lists = qaLists(f.check(withOutcome({ outcome: 'repeated' }), expected));
+  assert.deepEqual([lists.polish.at(-1).head, lists.polish.at(-1).seenOn], ['c'.repeat(40), f.head]);
+  // A remark repeated under the same id as this pass's visual bug is one row.
+  const same = { ...f.expected, remarks: [{ ...remark, id: 'R1', item: 'L04' }] };
+  assert.deepEqual(qaLists(f.check({ ...f.cert, remarks: [{ id: 'R1', outcome: 'repeated' }] }, same)).polish.map(row => row.item), ['L04']);
   assert.throws(() => f.check(withOutcome({ outcome: 'closed' }), expected), /closed remark RM-1 requires evidence/);
   lists = qaLists(f.check(withOutcome({ outcome: 'closed', evidence: [f.abs('pass5/rm-1-ok.png')] }), expected));
   assert.deepEqual(ids(lists.polish), ['L04']);

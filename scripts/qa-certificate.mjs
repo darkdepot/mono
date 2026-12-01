@@ -134,7 +134,7 @@ function triage(cert, expected, prior, before) {
   need(Array.isArray(bugs), 'bugs must be an array');
   const items = new Map(cert.items.map(item => [item.id, item])), ids = new Set();
   const kinds = new Map(expected.expectedItems.map(item => [item.id, item.kind]));
-  // The visual rules apply only to expectations the host marked with kind; old certificates keep any successor why.
+  // Unmarked items keep any successor why, visual included, as in old certificates.
   const kinded = expected.expectedItems.some(item => item.kind !== undefined);
   for (const bug of bugs) {
     need(object(bug) && text(bug.id) && !ids.has(bug.id) && text(bug.summary), 'bug requires a unique id and summary');
@@ -144,7 +144,7 @@ function triage(cert, expected, prior, before) {
     need(bug.class === 'blocking' || !BLOCKING.includes(bug.why), `bug ${bug.id} with why ${bug.why} is a blocking bug, not a successor`);
     // MONO-520 (U3): a look item fails as a successor remark with why visual, never as acceptance or regression.
     const look = bug.item !== undefined && kinds.get(bug.item) === 'look';
-    need(!kinded || bug.why !== 'visual' || (bug.class === 'successor' && look), `bug ${bug.id} with why visual must be a successor on a look item`);
+    need(bug.why !== 'visual' || (bug.class === 'successor' && (look || kinds.get(bug.item) === undefined)), `bug ${bug.id} with why visual must be a successor on a look item`);
     need(!look || bug.class === 'blocking' || bug.why === 'visual', `successor ${bug.id} on look item ${bug.item} requires why visual`);
     need(!look || !['acceptance', 'regression'].includes(bug.why), `look item ${bug.item} cannot hold as ${bug.why}; it is a visual remark`);
     if (bug.class === 'blocking') {
@@ -357,11 +357,13 @@ export function qaLists(cert, remarks = cert?.openRemarks ?? []) {
   const outcomes = new Map((Array.isArray(cert.remarks) ? cert.remarks : []).map(entry => [entry.id, entry]));
   for (const remark of Array.isArray(remarks) ? remarks : []) {
     const outcome = outcomes.get(remark.id);
-    if (outcome?.outcome === 'closed') continue;
-    const repeated = outcome?.outcome === 'repeated';
+    if (outcome?.outcome === 'closed' || lists.polish.some(entry => entry.bug === remark.id)) continue;
+    // Fresh evidence moves the row to this build; otherwise it keeps the build where the remark was found.
+    const repeated = outcome?.outcome === 'repeated' && outcome.evidence?.length > 0;
     lists.polish.push({ item: remark.item ?? remark.id, ...marksOf(remark), remark: remark.id, outcome: outcome?.outcome ?? null,
       expected: remark.expected ?? null, actual: remark.actual ?? null,
-      evidence: repeated && outcome.evidence?.length ? outcome.evidence : remark.evidence ?? [], head: repeated ? cert.head : remark.head ?? null });
+      evidence: repeated ? outcome.evidence : remark.evidence ?? [], head: repeated ? cert.head : remark.head ?? null,
+      ...(outcome?.outcome === 'repeated' ? { seenOn: cert.head } : {}) });
   }
   return lists;
 }
