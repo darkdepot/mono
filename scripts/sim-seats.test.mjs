@@ -294,8 +294,9 @@ test('cli: a clean machine gets its one seat with one warning; a race for the la
 });
 
 test('cli: parallel holds of one key give one ticket and one "already granted"; a second starting is "already started"', async t => {
-  const dir = seatsDir(t, 2), owner = session(t);
-  const runs = await Promise.all([cli(t, dir, standArgs('ZENI-5'), { session: owner }), cli(t, dir, standArgs('ZENI-5'), { session: owner })]);
+  // Two orchestrator sessions deliver the same event; the same session asking again is covered by the next test.
+  const dir = seatsDir(t, 2), owner = session(t), twin = session(t);
+  const runs = await Promise.all([cli(t, dir, standArgs('ZENI-5'), { session: owner }), cli(t, dir, standArgs('ZENI-5'), { session: twin })]);
   assert.deepEqual(runs.map(run => run.code).sort(), [EXIT.ok, EXIT.alreadyGranted]);
   assert.equal(new Set(runs.map(run => ticketOf(run.stdout))).size, 1);
   assert.equal(readJournal(dir).filter(event => event.event === 'requested').length, 1);
@@ -422,6 +423,38 @@ test('crash: a process killed inside a transaction leaves the queue and journal 
   const exported = await cli(t, dir, ['journal', '--jsonl']);
   assert.deepEqual(exported.stdout.trim().split('\n').map(line => JSON.parse(line)), readJournal(dir));
   assert.ok(fs.existsSync(databaseFile(dir)));
+});
+
+test('round 3: a lost grant line is recovered by the same session; verdicts are idempotent; zombie and dead sessions; an unwritable directory', async t => {
+  const dir = seatsDir(t, 2), owner = session(t), other = session(t);
+  const asOwner = { pid: owner.pid, procStart: owner.procStart }, asOther = { pid: other.pid, procStart: other.procStart };
+  // The first hold announced the grant and died before printing it: the same session gets it again, another does not.
+  const first = await hold(stand('ZENI-1'), { dir, keeper: false, session: asOwner });
+  assert.equal(first.code, EXIT.ok);
+  assert.equal((await hold(stand('ZENI-1'), { dir, keeper: false, session: asOwner })).code, EXIT.ok);
+  assert.equal((await hold(stand('ZENI-1'), { dir, keeper: false, session: asOther })).code, EXIT.alreadyGranted);
+  mark({ ticket: first.ticket.id, stand: 'starting', attempt: 'a1' }, { dir });
+  assert.equal((await hold(stand('ZENI-1'), { dir, keeper: false, session: asOwner })).code, EXIT.alreadyGranted, 'after starting nobody gets the launch again');
+  // A repeated verdict is one event; a verdict with its own id is another.
+  verdict({ ticket: first.ticket.id, outcome: 'failed' }, { dir });
+  verdict({ ticket: first.ticket.id, outcome: 'failed' }, { dir });
+  verdict({ ticket: first.ticket.id, outcome: 'failed', id: 'v2' }, { dir });
+  verdict({ ticket: first.ticket.id, outcome: 'failed', id: 'v2' }, { dir });
+  assert.equal(readJournal(dir).filter(event => event.event === 'verdict').length, 2);
+  // An exited but unreaped session (a zombie) is dead: its waiting ticket is cancelled.
+  const parent = spawn('/bin/sh', ['-c', 'sleep 0.1 & echo $!; exec sleep 30'], { stdio: ['ignore', 'pipe', 'ignore'] });
+  t.after(() => { try { parent.kill('SIGKILL'); } catch {} });
+  const zombie = Number(await new Promise(resolve => parent.stdout.once('data', data => resolve(String(data).trim()))));
+  await until(() => { try { return execFileSync('ps', ['-o', 'stat=', '-p', String(zombie)], { encoding: 'utf8' }).trim().startsWith('Z'); } catch { return false; } });
+  assert.equal(ask(dir, stand('ZENI-2'), { pid: zombie, procStart: processStartEpoch(zombie) }).status, 'cancelled');
+  // A request whose session is already gone is never granted.
+  const dead = spawnSync(process.execPath, ['-e', '']).pid;
+  assert.equal(request(stand('ZENI-3'), { dir, session: { pid: dead, procStart: null } }).status, 'cancelled');
+  // A directory that cannot be written refuses every transition.
+  fs.chmodSync(dir, 0o500);
+  t.after(() => { try { fs.chmodSync(dir, 0o700); } catch {} });
+  assert.throws(() => verdict({ ticket: first.ticket.id, outcome: 'passed' }, { dir }), /cannot be written/);
+  fs.chmodSync(dir, 0o700);
 });
 
 test('cli: an unwritable state root fails hold with an error and grants nothing', async t => {

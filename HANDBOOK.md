@@ -1130,7 +1130,7 @@ node '<pack-root>/scripts/sim-seats.mjs' mark --ticket <id> --stand ready --udid
 node '<pack-root>/scripts/sim-seats.mjs' mark --ticket <id> --check started|ended --udid <udid> --evidence <record>
 node '<pack-root>/scripts/sim-seats.mjs' stopped --ticket <id> --evidence <file>
 node '<pack-root>/scripts/sim-seats.mjs' end --ticket <id>
-node '<pack-root>/scripts/sim-seats.mjs' verdict --ticket <id> --outcome passed|failed|paused|stand-failure
+node '<pack-root>/scripts/sim-seats.mjs' verdict --ticket <id> --outcome passed|failed|paused|stand-failure [--id <id>]
 node '<pack-root>/scripts/sim-seats.mjs' journal --jsonl
 ```
 
@@ -1151,9 +1151,15 @@ before the grant, so it neither takes a seat nor lowers its product limit.
 watches the orchestrator session (the nearest `claude` or `codex` ancestor, or
 `--session`; the hold that announces the grant records its own session) and,
 while the seat is held, records load and free memory every 30 s. Exit codes: 0 granted
-or done, 3 already granted (another `hold` of the key announced it; do not
-start a stand), 4 already started (a later `stand starting` of the ticket), 5
-abandoned, 6 closed, 7 the stop is not confirmed.
+or done, 3 already granted (another session's `hold` of the key announced it,
+or the stand already started; do not start a stand), 4 already started (a later
+`stand starting` of the ticket), 5 abandoned, 6 closed, 7 the stop is not
+confirmed. The session that got the grant gets it again (exit 0) until `stand
+starting`, so a `hold` that died before printing the grant loses nothing;
+`stand starting` stays the one launch gate. A repeated `verdict` (the same
+`--id`, or the same outcome without one) adds nothing. A session that exited
+but is not reaped yet (state Z) counts as ended, and a ticket is granted only
+while its session lives.
 
 How a seat returns:
 

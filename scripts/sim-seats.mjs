@@ -177,6 +177,8 @@ export function sessionAlive(session) {
   if (session.pid === process.pid) return true;
   try { process.kill(session.pid, 0); } catch (error) { if (error.code === 'ESRCH') return false; }
   if (Number.isFinite(session.procStart)) { const now = processStartEpoch(session.pid); if (now !== null && now !== session.procStart) return false; }
+  // An exited process its parent has not reaped yet (state Z) is not a session.
+  try { if (/^Z/u.test(execFileSync('ps', ['-o', 'stat=', '-p', String(session.pid)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim())) return false; } catch {}
   return true;
 }
 
@@ -196,7 +198,11 @@ function openDatabase(dir) {
     db.exec(`PRAGMA busy_timeout = ${BUSY_MS}`);
     // Switching to WAL does not wait on the busy handler: a first open racing another one retries. WAL then persists.
     for (const deadline = Date.now() + BUSY_MS; ;) {
-      try { if (db.prepare('PRAGMA journal_mode').get().journal_mode !== 'wal') db.exec('PRAGMA journal_mode = WAL'); break; }
+      try {
+        const mode = db.prepare('PRAGMA journal_mode').get().journal_mode === 'wal' ? 'wal' : db.prepare('PRAGMA journal_mode = WAL').get().journal_mode;
+        if (mode !== 'wal') throw new Error(`journal mode ${mode}, WAL required`);
+        break;
+      }
       catch (error) { if (!/locked|busy/iu.test(error.message) || Date.now() > deadline) throw error; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10); }
     }
     db.exec('PRAGMA synchronous = FULL');
@@ -231,6 +237,7 @@ function requireDir(dir) {
   let stat;
   try { stat = fs.statSync(dir); } catch (error) { throw new SeatError(`sim seats directory ${dir} unavailable (${error.code}); hold creates it`); }
   need(stat.isDirectory(), `sim seats directory ${dir} is not a directory`, EXIT.error);
+  try { fs.accessSync(dir, fs.constants.W_OK); } catch (error) { throw new SeatError(`sim seats directory ${dir} cannot be written (${error.code}); no seat is granted`); }
 }
 function ensureDir(dir) {
   try { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); fs.accessSync(dir, fs.constants.W_OK); }
@@ -258,12 +265,15 @@ function step(db, dir, change, now) {
     const at = now().toISOString();
     const emit = (event, ticket, extra = {}) => events.push({ at, event, ticket: ticket.id, product: ticket.product, issue: ticket.issue ?? null, kind: ticket.kind, continuation: ticket.key.continuation, ...extra });
     const tickets = () => Object.values(state.tickets);
-    for (const ticket of tickets()) {
-      if (!LIVE.has(ticket.status) || sessionAlive(ticket.session)) continue;
+    const sweep = statuses => { for (const ticket of tickets()) {
+      if (!statuses.has(ticket.status) || sessionAlive(ticket.session)) continue;
       if (['waiting', 'granted'].includes(ticket.status)) close(ticket, 'cancelled', at, emit, { reason: 'session ended before stand starting' });
       else if (ticket.status !== 'awaiting-stop') awaitStop(ticket, at, 'session ended after stand starting');
-    }
+    } };
+    sweep(LIVE);
     const result = change(state, { at, emit });
+    // Tickets this change filed or reopened are checked too: a waiter is granted only with a live session.
+    sweep(new Set(['waiting']));
     const seats = machineSeats(dir);
     const { granted, abandoned } = grant(tickets(), seats, ticket => { const reason = staleReason(ticket); if (reason) ticket.staleReason = reason; return !reason; });
     for (const id of abandoned) { const ticket = state.tickets[id]; close(ticket, 'abandoned', at, emit, { reason: ticket.staleReason }); delete ticket.staleReason; }
@@ -333,6 +343,7 @@ export function request(input, { dir = simSeatsDir(), now, session } = {}) {
 // Claims the announcement of a granted ticket: exactly one caller gets announced=true for a grant.
 // The announcing hold's session becomes the ticket's session. A hold bound to an earlier request of the key (seq) sees
 // the ticket as closed instead of claiming the new request.
+const sameSession = (a, b) => a?.pid === b?.pid && (a?.procStart ?? null) === (b?.procStart ?? null);
 function announce(dir, id, seq, session, now) {
   return transact(dir, state => {
     const ticket = ticketOf(state, id);
@@ -341,6 +352,9 @@ function announce(dir, id, seq, session, now) {
       if (!sessionAlive(session)) return { code: EXIT.closed, ticket: view(ticket), problem: 'the announcing session ended' };
       Object.assign(ticket, { announced: true, session }); return { code: EXIT.ok, ticket: view(ticket) };
     }
+    // The same session asking again before the stand starts gets the grant again (its first hold may have died before
+    // printing it); `mark --stand starting` stays the one launch gate. Any other caller is told it is already granted.
+    if (ticket.status === 'granted' && sameSession(ticket.session, session)) return { code: EXIT.ok, ticket: view(ticket) };
     if (HOLDING.has(ticket.status) || ticket.status === 'stopped') return { code: HOLDING.has(ticket.status) ? EXIT.alreadyGranted : EXIT.closed, ticket: view(ticket) };
     if (ticket.status === 'abandoned') return { code: EXIT.abandoned, ticket: view(ticket) };
     if (ticket.status === 'cancelled') return { code: EXIT.closed, ticket: view(ticket) };
@@ -495,8 +509,11 @@ export function verdict(input, { dir = simSeatsDir(), now } = {}) {
   return transact(dir, (state, { at, emit }) => {
     const ticket = ticketOf(state, input.ticket);
     need(ticket.grantedAt, `ticket ${ticket.id} was never granted`, EXIT.error);
-    ticket.verdicts.push({ outcome: input.outcome, at });
-    emit('verdict', ticket, { outcome: input.outcome });
+    // A repeated verdict (same --id, or the same outcome without one) changes nothing.
+    const key = input.id ? `id:${input.id}` : `outcome:${input.outcome}`;
+    if (ticket.verdicts.some(entry => (entry.key ?? `outcome:${entry.outcome}`) === key)) return { code: EXIT.ok, ticket: view(ticket) };
+    ticket.verdicts.push({ outcome: input.outcome, key, at });
+    emit('verdict', ticket, { outcome: input.outcome, ...(input.id ? { id: input.id } : {}) });
     return { code: EXIT.ok, ticket: view(ticket) };
   }, { now });
 }
@@ -527,7 +544,7 @@ const USAGE = `Usage:
   sim-seats.mjs mark --ticket <id> --check started|ended --udid <udid> --evidence <record>
   sim-seats.mjs stopped --ticket <id> --evidence <file>
   sim-seats.mjs end --ticket <id>
-  sim-seats.mjs verdict --ticket <id> --outcome passed|failed|paused|stand-failure
+  sim-seats.mjs verdict --ticket <id> --outcome passed|failed|paused|stand-failure [--id <verdict id>]
   sim-seats.mjs show --ticket <id>
   sim-seats.mjs journal --jsonl`;
 const NUMBERS = new Set(['seats', 'continuation', 'session']);
