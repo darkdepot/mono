@@ -702,6 +702,31 @@ test('QA wave installation keeps the later final certificate after a held chain 
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
+test('MONO-522 QA wave installation counts a polish task closed without changes as merged at its main SHA', t => {
+  const f = qaFixture(t), polish = 'MONO-903', main = 'e'.repeat(40); f.save();
+  f.current.tasks[f.issue].project = 'example-project';
+  f.current.tasks[polish] = { head: main, project: 'example-project', closedWithoutChanges: true };
+  const project = f.current.projects['example-project'] = { issues: [
+    { issue: f.issue, head: f.head, statusType: 'started', mergedAt: f.record.mergedAt, labels: [] },
+    { issue: polish, head: main, statusType: 'completed', mergedAt: '2026-10-05T00:00:00Z', labels: ['Доводка'], closedWithoutChanges: true }
+  ] };
+  f.saveState();
+  const gate = path.join(f.root, 'qa', polish, main, 'gate.json');
+  fs.mkdirSync(path.dirname(gate), { recursive: true });
+  atomicJson(gate, { issue: polish, head: main, state: 'passed', mode: 'main-final',
+    closedWithoutChanges: true, polish: 'project', lists: { passed: [], holding: [], polish: [], standGap: [], separate: [] } });
+  atomicJson(f.pending, []);
+  const recorded = f.run('record', ['--issue', f.issue, '--attempt', '1', '--pr', '901']);
+  assert.equal(recorded.status, 0, recorded.stdout + recorded.stderr);
+  atomicJson(path.join(f.root, 'control.json'), { halt: true });
+  const result = f.run('verify', ['--install-sha', f.tip, '--worktree', f.repo]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  // Without its gate.json the closed row is not trusted: no PR, no merge.
+  fs.unlinkSync(gate);
+  assert.notEqual(f.run('verify', ['--install-sha', f.tip, '--worktree', f.repo]).status, 0);
+  assert.equal(project.issues.length, 2);
+});
+
 test('QA no recipe preserves deploy and landing and reports tester not connected', t => {
   const f = qaFixture(t);
   atomicJson(f.config, { landing: { install: 'wave-drain' } });

@@ -8,6 +8,10 @@ import { digest, isMain, resolveRole } from './runtime.mjs';
 
 export const IDEA_GATE_DEFAULT_SINCE = '2026-10-18';
 export const RESEARCH_GATE_DEFAULT_SINCE = '2026-10-19';
+// MONO-522 (U13): the release moment of the polish task rules, an exact UTC instant (YYYY-MM-DDTHH:MM:SSZ).
+// null until the release task sets it: every package stays on the old rules unless a repair adds the polish task.
+// A product overrides it with `polishGate.since` (scripts/polish-gate.mjs).
+export const POLISH_RULES_DEFAULT_SINCE = null;
 // Entry and all record writers activate together; no product override (U14).
 const DESIGN_ROUTE_ENABLED = true;
 const DESIGN_HOME = path.join(os.homedir(), '.mono-agent-workflow', 'design');
@@ -456,7 +460,7 @@ function readDump(root, raw, config, { elidedBodies = false } = {}) {
   return { project, records: { complete: true, comments: readCommentDump(root, { elidedBodies }) }, headings };
 }
 
-function readCommentDump(root, { elidedBodies = false } = {}) {
+export function readCommentDump(root, { elidedBodies = false } = {}) {
   const files = fs.readdirSync(root).filter(name => /^comments-.*\.json$/.test(name));
   const pages = files.filter(name => /^comments-[1-9]\d*\.json$/.test(name));
   if (!pages.length || files.length !== pages.length * 2 ||

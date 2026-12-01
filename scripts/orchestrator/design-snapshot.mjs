@@ -26,7 +26,10 @@ export function copyDesignSnapshot(source, target, issue, body, config, projectI
   const checked = JSON.parse(output.trim().split('\n').at(-1));
   if (!checked.ok || checked.code !== 'pass' || checked.recordId !== input.recordId)
     throw new Error('UI task design record is not the current approved record');
-  if (!projectId || checked.projectId !== projectId)
+  // MONO-522 (U8): the polish task without a project takes the screens of its source task's design record; the
+  // host names that source (`polishOf`) and the record and images are checked the same way, only the Project is not.
+  const polishOf = projectId == null && /^[A-Z][A-Z0-9]*-\d+$/.test(input.polishOf ?? '') && input.polishOf !== issue;
+  if (!polishOf && (!projectId || checked.projectId !== projectId))
     throw new Error('UI task and design record belong to different Projects');
   const names = fs.readdirSync(checked.directory).filter(name => name.endsWith('.png'))
     .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
@@ -35,7 +38,7 @@ export function copyDesignSnapshot(source, target, issue, body, config, projectI
     for (const name of names) fs.copyFileSync(path.join(checked.directory, name), path.join(prepared, name));
     const images = hash(names.map(name => `${hash(fs.readFileSync(path.join(prepared, name)))}  ${name}\n`).join(''));
     if (images !== input.images) throw new Error('UI task approved images changed or do not match its version');
-    const result = { issue, recordId: checked.recordId, projectId: checked.projectId, images,
+    const result = { issue, recordId: checked.recordId, projectId: checked.projectId, images, ...(polishOf ? { polishOf: input.polishOf } : {}),
       dump: 'design-input', directory: 'design', files: names };
     const savedDump = path.join(target, result.dump);
     fs.mkdirSync(savedDump);

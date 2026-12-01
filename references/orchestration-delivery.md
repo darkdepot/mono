@@ -169,6 +169,51 @@ all remain bound to the same final composition during landing and installation.
 Keep its QA expected ship certificate bound to that successor's issue/head.
 Do not repair product code in the tester session or silently waive a disputed item.
 
+### Polish task
+
+New tester rules switch on per task (MONO-522). Before saving expectations decide
+`kind` with `node scripts/polish-gate.mjs kind --config <config> --dump <dump>`:
+the dump is the comment pages of the project named by the **fresh Linear read of
+the task** (never `qa/state.json` `project`); `kind: true` only when the effective
+`mono-package: start` names a record version with a `доводка` task and no class 3
+repair was recorded after it. A task without
+a project passes `--started <ISO of its start approval>` instead of `--dump`: true
+at or after `polishGate.since` (config) or `POLISH_RULES_DEFAULT_SINCE`
+(`scripts/idea-gate.mjs`, an exact UTC instant the release sets; null keeps every
+task on the old rules). Otherwise save expectations without `kind`: old verdicts.
+
+The polish task carries label `Доводка` in its project row; a task without a
+project gets `tasks[KEY].polish: true` from that label. Save `polish: true` in its
+expectations too (settle and the CLI read them); the gate sets `expected.polish`
+from the state, only for expectations with `kind`; with it the pass is final: every artboard,
+`look` in `taskCriteria` and holding, each open remark repeated or closed (a stand
+gap may stay with its reason). Its `remarks` input is `qa.mjs polish-remarks --root
+<root> --sources <file: [{issue, head}] of every merged source build>` (open
+`remarks.json` entries and the `polish`/`standGap` rows of their `gate.json`, ids
+prefixed by the source task, once each). Changes go through its own PR, ship, QA
+and `mono:deploy`; the project pass runs on its build, a defect there is a held-chain
+task and touched looks are rechecked on the chain's last build.
+
+Without changes: set the polish head (task and project row) to the fresh main SHA,
+run the task pass and, in a project, the project pass in mode `main-final` on that
+SHA, then `qa.mjs close-polish --root <root> --config <config> --issue <KEY> --head
+<SHA>`: exit 0 closed, 2 waiting, 1 blocked; a retry after closure answers closed,
+and `qa.beforeMerge: false` does not skip it. A project polish waits until every
+other task merged. It writes `gate.json` of the SHA with
+the four lists and, on success, marks the row `closedWithoutChanges` with
+`mergedAt`; the gates count it merged there with no PR and trust only that passed
+`main-final` gate.json. A refresh keeps these fields from gate.json. A project-pass
+defect on `main-final` is a fix task from current main with an ordinary PR; after it
+merges, the polish closes on the new main SHA and touched looks are rechecked
+there. Log the closure time in the ledger (measurement). Close the task and the
+project with all four lists; the project closes without a proven mobile release by
+the result's `closing` line verbatim: «мобильный выпуск решает владелец». Without a
+project the polish task comes from `mono:issue` (`skills/issue/references/polish.md`);
+a stand gap still out of reach closes with it in the final comment, no new polish.
+After a rollback to 0.58 `main-final` is refused: a started polish without PR waits
+for a new release, a closed one stays closed by its gate.json (0.58 cannot read it, so
+its project's wave installation also waits for a new release).
+
 ## Deploy and closeout
 
 After green Ship and Independent QA above, invoke `mono:deploy` in this product's

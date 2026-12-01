@@ -73,6 +73,17 @@ for (const fault of ['foreign-task', 'wrong-record', 'wrong-images', 'stale-prd'
     assert.deepEqual(fs.readdirSync(f.target), []);
   }));
 
+test('MONO-522 the polish task without a project takes the design record of its source task', () => fixture(f => {
+  fs.writeFileSync(path.join(f.source, 'design.json'), JSON.stringify({ ...f.manifest, polishOf: 'MONO-998' }));
+  assert.equal(f.copy(f.source, f.target, null).recordId, recordId);
+  // A project task still needs its own Project; a polish naming itself is refused.
+  const other = path.join(f.target, '..', 'other'); fs.mkdirSync(other);
+  assert.throws(() => f.copy(f.source, other, '66666666-6666-6666-6666-666666666666'), /Project/);
+  fs.writeFileSync(path.join(f.source, 'design.json'), JSON.stringify({ ...f.manifest, polishOf: 'MONO-999' }));
+  const self = path.join(f.target, '..', 'self'); fs.mkdirSync(self);
+  assert.throws(() => f.copy(f.source, self, null), /Project/);
+}));
+
 for (const expectedProject of ['66666666-6666-6666-6666-666666666666', null])
   test(`a valid design from another Project cannot supply task screens: ${expectedProject}`, () => fixture(f => {
     assert.throws(() => f.copy(f.source, f.target, expectedProject), /Project/);

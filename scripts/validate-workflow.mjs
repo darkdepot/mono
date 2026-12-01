@@ -810,7 +810,7 @@ function validateArtifactContractParity() {
       contractPath: "references/contracts/issue.md",
       ledgerSourcePath: "references/contracts/issue.md",
       templatePath: "templates/issue.md",
-      contractFingerprint: "66e8a472d3ee44c4d378d9f415ce06407257d61f495704b6410d84d28a85108b",
+      contractFingerprint: "d049e07601a9fac141a36d3512ec427047f33e5e096595e28d232a9c9f2ba691",
       contractConsumers: ["skills/issue/SKILL.md", "skills/handoff/SKILL.md"],
     },
   };
@@ -5932,6 +5932,13 @@ const STRING_PINS = [
   ["skills/handoff/SKILL.md", "too-big"],
   ["skills/handoff/SKILL.md", "shared-base"],
   ["skills/handoff/SKILL.md", "probe"],
+  // MONO-522: polish task reason, label, gate command and closure mode; behavior lives in polish-gate/qa-gate fixtures.
+  ["skills/handoff/SKILL.md", "доводка"],
+  ["skills/handoff/references/record.md", "Доводка"],
+  ["skills/check/references/before-work.md", "scripts/polish-gate.mjs"],
+  ["references/orchestration-delivery.md", "main-final"],
+  ["references/orchestration-delivery.md", "close-polish"],
+  ["references/orchestration-delivery.md", "мобильный выпуск решает владелец"],
   ["skills/implement/references/start.md", "node <pack-root>/scripts/idea-gate.mjs check --mode approved --snapshot <dir> --config <path>"],
   // MONO-95: render placeholders replace angle-substitution prose.
   ["templates/orchestrator-dispatch.md","{{approval}}"],
@@ -6611,6 +6618,7 @@ const MACHINE_TOKENS = new Set([
   "mono-tech-page",
   "mono-prd: approved", "by=owner", "by=orchestrator", "prd-before-package-approval",
   "mono-package: recorded", "mono-package: start", "too-big", "shared-base", "probe",
+  "доводка", "Доводка", "scripts/polish-gate.mjs", "main-final", "close-polish", "мобильный выпуск решает владелец",
   "Этап", // MONO-183: Linear stage-task label, not editorial wording.
   "mono-research", "ready", "hold", "not-required", "web-scout", "mono:research",
   "reader", "subagent", "definitions",
