@@ -2,7 +2,8 @@
 import { readJson, isMain } from '../runtime.mjs';
 import path from 'node:path';
 import { commandFlags, allowedFlags, sha256File } from './command-state.mjs';
-import { qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed } from '../qa-gate.mjs';
+import { qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, closePolish } from '../qa-gate.mjs';
+import { polishRemarks } from '../qa-remarks.mjs';
 import { validateShipCertificate } from '../ship-certificate.mjs';
 import { writeScreenCheck, writeScreenItems, writeScreenFindings } from '../review-rounds.mjs';
 import { startPass, recordStep, pausePass, settlePass } from '../qa-progress.mjs';
@@ -54,7 +55,9 @@ if (isMain(import.meta.url)) {
       ' | screen-items --pins <dispatch/KEY-aN/pins.json> --head <SHA> --items <file>' +
       ' | progress start|step|pause|settle --root <root> --issue <KEY> --head <SHA> [--scope task|project]' +
       ' [--config <file>] [--ship-report <file>] [--item <id> --result <outcome>] [--stand ok|failed] [--reason limit|stand|refused|sleep|time-limit]' +
-      ' | sleep-check --from <ISO> [--to <ISO>]';
+      ' | sleep-check --from <ISO> [--to <ISO>]' +
+      ' | polish-remarks --root <root> --sources <file: [{issue, head}] merged source builds>' +
+      ' | close-polish --root <root> --config <file> --issue <KEY> --head <current main SHA>';
     if (command === 'digest') {
       allowedFlags(args, ['config']);
       if (!args.config) throw new Error(`${usage}\nmissing --config`);
@@ -74,6 +77,18 @@ if (isMain(import.meta.url)) {
       for (const key of ['root', 'issue', 'head']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       if (['start', 'settle'].includes(argv[0]) && !args.config) throw new Error(`${usage}\nmissing --config`);
       console.log(JSON.stringify(progress(argv[0], args)));
+    } else if (command === 'polish-remarks') {
+      // MONO-522 (U13): open remarks and gate rows of the source tasks, the `remarks` input of the polish pass.
+      allowedFlags(args, ['root', 'sources']);
+      for (const key of ['root', 'sources']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
+      console.log(JSON.stringify({ remarks: polishRemarks(path.resolve(args.root), readJson(args.sources)) }));
+    } else if (command === 'close-polish') {
+      // MONO-522 (U8): closes the polish task without changes on one main SHA; exit 1 when it stays open.
+      allowedFlags(args, ['root', 'config', 'issue', 'head']);
+      for (const key of ['root', 'config', 'issue', 'head']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
+      const closed = closePolish({ root: path.resolve(args.root), config: readJson(args.config), issue: args.issue, head: args.head });
+      console.log(JSON.stringify(closed));
+      if (closed.state !== 'closed') process.exitCode = closed.state === 'waiting' ? 2 : 1;
     } else if (command === 'sleep-check') {
       allowedFlags(args, ['from', 'to']);
       if (!args.from) throw new Error(`${usage}\nmissing --from`);

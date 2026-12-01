@@ -147,7 +147,10 @@ layer. An Issue is one screen or one flow, about 400 changed lines or 25 files.
 Each extra Issue needs one recorded reason: `too-big` (past that size or one
 review), `shared-base` (several parts wait for it), or `probe` (an external
 service needs a live sample first). The count is not capped. A request for
-slicing is ineligible for `mono:issue`.
+slicing is ineligible for `mono:issue`. A package with a mockup on the polish
+rules adds one more Issue with reason `доводка` and label `Доводка`: last,
+blocked by every implementation Issue, outside the limit of three; its final
+pass checks every artboard 1 to 1 (`scripts/polish-gate.mjs`).
 
 ## IS-024 — Ready before coding
 

@@ -4,10 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { qaDeliveryState, qaRecipeDigest, qaRecipeSource, requireQaPassed } from './qa-gate.mjs';
+import { qaDeliveryState, qaRecipeDigest, qaRecipeSource, requireQaPassed, closePolish } from './qa-gate.mjs';
 import { startPass, recordStep, pausePass, settlePass, progressFile, locked, readLock, LOCK_GRACE_MS } from './qa-progress.mjs';
 import { parsePmsetLog, detectSleep, readPmsetLog, sleepByGap } from './qa-sleep.mjs';
-import { readRemarks, transferCertificateRemarks } from './qa-remarks.mjs';
+import { readRemarks, transferCertificateRemarks, polishRemarks } from './qa-remarks.mjs';
 
 // The gate result without the four lists (MONO-520), for shape assertions written before them.
 const core = ({ lists, ...rest }) => rest;
@@ -820,4 +820,230 @@ test('MONO-521 settle refuses an invalid certificate before moving remarks or cl
   f.cert.gateEligible = true; f.save();
   assert.match(settlePass({ ...noShip, config: f.config, now: at(6) }).reason, /not a valid certificate: .*ship/i, 'a ship pass needs its ship certificate');
   assert.equal(settlePass({ ...f.base, config: f.config, now: at(7) }).action, 'closed');
+});
+
+// MONO-522 (U8): the polish task. A main-final certificate pair on one main SHA closes it without changes.
+function mainFinal(saved) {
+  Object.assign(saved.cert, { mode: 'main-final' }); delete saved.cert.shipCertificate;
+  if (saved.expected.scope === 'task') {
+    // The polish pass sees every artboard: a look item, a task criterion there.
+    const look = { id: 'L1', source: 'design', expectation: 'Artboard 01 1 to 1', kind: 'look', artboard: 'artboard-01', mode: 'light' };
+    saved.expected.expectedItems.push(look); saved.expected.taskCriteria.push('L1');
+    saved.cert.items.push({ id: 'L1', source: 'design', expectation: look.expectation, outcome: 'passed', evidence: saved.cert.items[0].evidence });
+  }
+  saved.flush(); return saved;
+}
+test('MONO-522 polish without a project closes on main with its task pass; nothing else opens main-final', t => {
+  const f = fixture(t), main = 'd'.repeat(40);
+  f.state.tasks[f.issue] = { head: main, project: null }; f.saveState();
+  const saved = mainFinal(f.save('task', f.issue, main));
+  const input = { root: f.root, config: f.config, issue: f.issue, head: main };
+  // Without the host's polish flag main-final opens nothing.
+  assert.match(qaDeliveryState({ ...input, mode: 'main-final' }).reason, /main-final checks only the polish task/);
+  assert.equal(closePolish(input).state, 'blocked');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, 'qa/state.json'))).tasks[f.issue].closedWithoutChanges, undefined);
+  f.state.tasks[f.issue].polish = true; f.saveState();
+  // A failed check: no closure, gate.json keeps the refusal and its lists.
+  Object.assign(saved.cert, { verdict: 'failed' }); saved.cert.items[0] = { ...saved.cert.items[0], outcome: 'failed', reason: 'broken' }; saved.flush();
+  assert.equal(closePolish(input).state, 'blocked');
+  const refused = JSON.parse(fs.readFileSync(path.join(saved.dir, 'gate.json')));
+  assert.deepEqual([refused.state, refused.closedWithoutChanges, refused.lists.holding.map(row => row.item)], ['failed', false, ['C1']]);
+  Object.assign(saved.cert, { verdict: 'passed' }); saved.cert.items[0] = { ...saved.cert.items[0], outcome: 'passed' }; delete saved.cert.items[0].reason; saved.flush();
+  const closed = closePolish({ ...input, at: '2026-12-05T00:00:00.000Z' });
+  assert.deepEqual([closed.state, closed.closing], ['closed', undefined]);
+  const gate = JSON.parse(fs.readFileSync(path.join(saved.dir, 'gate.json')));
+  assert.deepEqual([gate.state, gate.mode, gate.closedWithoutChanges, gate.polish], ['passed', 'main-final', true, 'issue']);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, 'qa/state.json'))).tasks[f.issue].closedWithoutChanges, true);
+  // The same main-final report never opens the ordinary merge gate.
+  assert.equal(qaDeliveryState({ ...input, shipCertificate: 'x' }).state, 'failed');
+});
+
+function polishProject(f) {
+  const main = 'd'.repeat(40), polish = 'EXAMPLE-3';
+  f.state.tasks[polish] = { head: main, project: 'project' };
+  f.state.tasks[f.issue] = { head: f.head, project: 'project' };
+  f.state.projects.project = { heldIssues: [], issues: [
+    { issue: 'EXAMPLE-0', statusType: 'completed', mergedAt: null, labels: ['Этап'] },
+    { issue: f.issue, head: f.head, statusType: 'completed', mergedAt: '2026-12-01T00:00:00Z', labels: [] },
+    { issue: 'EXAMPLE-2', head: 'c'.repeat(40), statusType: 'completed', mergedAt: '2026-12-02T00:00:00Z', labels: [] },
+    { issue: polish, head: main, statusType: 'started', mergedAt: null, labels: ['Доводка'] }] };
+  f.saveState();
+  const build = [{ issue: f.issue, head: f.head }, { issue: 'EXAMPLE-2', head: 'c'.repeat(40) }, { issue: polish, head: main }];
+  return { main, polish, build, input: { root: f.root, config: f.config, issue: polish, head: main } };
+}
+test('MONO-522 project polish closes without changes only when the task and project passes on one main SHA passed', t => {
+  const f = fixture(t), p = polishProject(f);
+  mainFinal(f.save('task', p.polish, p.main));
+  // The project pass is required in a project: without it there is no closure.
+  assert.equal(closePolish(p.input).state, 'waiting');
+  const project = mainFinal(f.save('project', p.polish, p.main, p.build));
+  Object.assign(project.cert, { verdict: 'failed' }); project.cert.items[0] = { ...project.cert.items[0], outcome: 'failed', reason: 'R2 broken' }; project.flush();
+  assert.equal(closePolish(p.input).state, 'blocked');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, 'qa/state.json'))).projects.project.issues[3].mergedAt, null);
+  Object.assign(project.cert, { verdict: 'passed' }); project.cert.items[0] = { ...project.cert.items[0], outcome: 'passed' }; delete project.cert.items[0].reason; project.flush();
+  const closed = closePolish({ ...p.input, at: '2026-12-05T00:00:00.000Z' });
+  assert.deepEqual([closed.state, closed.closing], ['closed', 'мобильный выпуск решает владелец']);
+  const row = JSON.parse(fs.readFileSync(path.join(f.root, 'qa/state.json'))).projects.project.issues[3];
+  assert.deepEqual([row.mergedAt, row.closedWithoutChanges], ['2026-12-05T00:00:00.000Z', true]);
+  // The gates count it merged at that SHA: the latest landing is the closed polish task, read from its gate.json.
+  const later = qaDeliveryState({ root: f.root, config: f.config, issue: p.polish, head: p.main, shipCertificate: 'unused' });
+  assert.equal(later.state, 'passed'); assert.ok(later.lists.passed.length > 0);
+  // A rolled-back pack keeps a closed polish task closed by its own gate.json, and a tampered gate.json fails.
+  const gateJson = path.join(f.root, 'qa', p.polish, p.main, 'gate.json'), gate = JSON.parse(fs.readFileSync(gateJson));
+  fs.writeFileSync(gateJson, JSON.stringify({ ...gate, closedWithoutChanges: false }));
+  assert.match(qaDeliveryState({ root: f.root, config: f.config, issue: p.polish, head: p.main }).reason, /closed without changes needs its passed main-final gate.json/);
+});
+
+test('MONO-522 a closed row must be a polish task with head and mergedAt; a polish PR holds on look', t => {
+  const f = fixture(t), p = polishProject(f);
+  f.state.projects.project.issues[2].closedWithoutChanges = true; f.saveState();
+  assert.match(qaDeliveryState({ ...p.input, shipCertificate: 'x' }).reason, /EXAMPLE-2: only a polish task/);
+  delete f.state.projects.project.issues[2].closedWithoutChanges;
+  // The polish task with changes goes through its PR: the label makes look a task criterion.
+  const pr = 'e'.repeat(40);
+  f.state.tasks[p.polish].head = pr; f.state.projects.project.issues[3].head = pr; f.saveState();
+  const look = { id: 'C1', source: 'design', expectation: 'Observable behavior', kind: 'look', artboard: 'artboard-01', mode: 'light' };
+  const saved = f.save('task', p.polish, pr);
+  Object.assign(saved.expected, { expectedItems: [look], taskCriteria: [] });
+  Object.assign(saved.cert.items[0], { source: 'design' }); saved.flush();
+  const shipped = { ...p.input, head: pr, shipCertificate: saved.expected.shipCertificate };
+  assert.match(qaDeliveryState(shipped).reason, /look item C1 must be in taskCriteria/);
+  saved.expected.taskCriteria = ['C1']; saved.flush();
+  assert.match(qaDeliveryState(shipped).reason, /project-expected.json|ENOENT|waiting/);
+  // The same expectations on a task without the label refuse look in taskCriteria.
+  f.state.projects.project.issues[3].labels = []; f.saveState();
+  assert.match(qaDeliveryState(shipped).reason, /look item C1 cannot be in taskCriteria/);
+});
+
+test('MONO-522 polish input: open remarks of every source task and its gate rows, once each, with stand gaps marked', t => {
+  const f = fixture(t), a = 'EXAMPLE-1', b = 'EXAMPLE-2', ha = 'a'.repeat(40), hb = 'c'.repeat(40);
+  const write = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value)); };
+  const evidence = path.join(f.root, 'proof.png'); fs.writeFileSync(evidence, 'png');
+  write(path.join(f.root, 'qa', a, 'remarks.json'), { issue: a, remarks: [
+    { id: 'S-1', item: 'L01', artboard: 'artboard-01', mode: 'light', kind: 'look', head: ha, evidence: [evidence], outcome: 'open' },
+    { id: 'S-2', item: 'L02', head: ha, evidence: [], outcome: 'closed' }] });
+  write(path.join(f.root, 'qa', a, ha, 'gate.json'), { issue: a, head: ha, state: 'passed', lists: { polish: [
+    { item: 'L01', remark: 'S-1', head: ha }, { item: 'L03', bug: 'R1', head: ha, artboard: 'artboard-03' }],
+    standGap: [{ item: 'L09', head: ha, artboard: 'artboard-09' }] } });
+  // The same bug id in another task is another finding.
+  write(path.join(f.root, 'qa', b, hb, 'gate.json'), { issue: b, head: hb, state: 'passed', lists: { polish: [{ item: 'L03', bug: 'R1', head: hb }] } });
+  const input = polishRemarks(f.root, [{ issue: a, head: ha }, { issue: b, head: hb }]);
+  assert.deepEqual(input.map(remark => [remark.id, remark.standGap === true]),
+    [['EXAMPLE-1:S-1', false], ['EXAMPLE-1:R1', false], ['EXAMPLE-1:stand:task:L09', true], ['EXAMPLE-2:R1', false]]);
+  write(path.join(f.root, 'qa', b, ha, 'gate.json'), { issue: a, head: ha });
+  assert.throws(() => polishRemarks(f.root, [{ issue: b, head: ha }]), /gate.json of another task or build/);
+});
+
+test('MONO-522 a fix of the project pass merges first; the polish then closes on the new main SHA', t => {
+  const f = fixture(t), p = polishProject(f);
+  // The project pass on main-final found a defect: a fix task from main with an ordinary PR, still open.
+  f.state.projects.project.issues.push({ issue: 'EXAMPLE-4', head: 'f'.repeat(40), statusType: 'started', mergedAt: null, labels: [] });
+  f.state.tasks['EXAMPLE-4'] = { head: 'f'.repeat(40), project: 'project' }; f.saveState();
+  mainFinal(f.save('task', p.polish, p.main));
+  mainFinal(f.save('project', p.polish, p.main, [...p.build, { issue: 'EXAMPLE-4', head: 'f'.repeat(40) }]));
+  const waiting = closePolish(p.input);
+  assert.equal(waiting.state, 'waiting'); assert.match(waiting.reason, /main-final waits for EXAMPLE-4 to merge/);
+  // After the fix merges, main moves: the polish closes only with both passes on the new SHA.
+  const next = '9'.repeat(40);
+  f.state.projects.project.issues[4].mergedAt = '2026-12-04T00:00:00Z';
+  f.state.projects.project.issues[3].head = next; f.state.tasks[p.polish].head = next; f.saveState();
+  const input = { ...p.input, head: next };
+  assert.equal(closePolish(input).state, 'waiting');
+  const build = [...p.build.slice(0, 2), { issue: p.polish, head: next }, { issue: 'EXAMPLE-4', head: 'f'.repeat(40) }];
+  mainFinal(f.save('task', p.polish, next)); mainFinal(f.save('project', p.polish, next, build));
+  assert.equal(closePolish(input).state, 'closed');
+});
+
+test('MONO-522 AE3 task without a project: the stand gap merges with a mark, the polish on main still cannot reach it and closes with it', t => {
+  const f = fixture(t), source = 'EXAMPLE-5', sourceHead = 'c'.repeat(40), main = 'd'.repeat(40);
+  const write = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value)); };
+  write(path.join(f.root, 'qa', source, sourceHead, 'gate.json'), { issue: source, head: sourceHead, state: 'passed',
+    lists: { passed: [], holding: [], polish: [], separate: [], standGap: [{ item: 'L-EMPTY', artboard: 'artboard-02', head: sourceHead }] } });
+  const remarks = polishRemarks(f.root, [{ issue: source, head: sourceHead }]);
+  assert.deepEqual(remarks.map(remark => [remark.id, remark.standGap]), [['EXAMPLE-5:stand:task:L-EMPTY', true]]);
+  f.state.tasks[f.issue] = { head: main, project: null, polish: true }; f.saveState();
+  const saved = mainFinal(f.save('task', f.issue, main));
+  saved.expected.remarks = remarks;
+  saved.cert.remarks = [{ id: remarks[0].id, outcome: 'not-rechecked', reason: 'the recipe still has no way to an empty feed' }];
+  saved.flush();
+  const closed = closePolish({ root: f.root, config: f.config, issue: f.issue, head: main });
+  assert.equal(closed.state, 'closed');
+  assert.deepEqual(closed.lists.standGap.map(row => [row.remark, row.reason]), [[remarks[0].id, 'the recipe still has no way to an empty feed']]);
+});
+
+test('MONO-522 review: closure retries answer from the closure, a symlinked build folder is refused, beforeMerge:false still closes', t => {
+  const f = fixture(t), main = 'd'.repeat(40);
+  const config = { ...f.config, qa: { ...f.config.qa, beforeMerge: false } };
+  f.state.tasks[f.issue] = { head: main, project: null, polish: true }; f.saveState();
+  const saved = mainFinal(f.save('task', f.issue, main));
+  const input = { root: f.root, config, issue: f.issue, head: main };
+  assert.equal(closePolish({ ...input, at: '2026-12-05T00:00:00.000Z' }).state, 'closed');
+  const gate = path.join(saved.dir, 'gate.json'), closed = fs.readFileSync(gate);
+  // The report disappears later: a retry still answers closed and keeps the passed gate.json.
+  fs.rmSync(path.join(saved.dir, 'task-report.json'));
+  assert.deepEqual([closePolish(input).state, closePolish(input).at], ['closed', '2026-12-05T00:00:00.000Z']);
+  assert.deepEqual(fs.readFileSync(gate), closed);
+  // A build folder that is a symlink never receives gate.json and never closes.
+  const g = fixture(t), other = 'e'.repeat(40);
+  g.state.tasks[g.issue] = { head: other, project: null, polish: true }; g.saveState();
+  const real = mainFinal(g.save('task', g.issue, other)).dir, moved = path.join(g.root, 'elsewhere');
+  fs.renameSync(real, moved); fs.symlinkSync(moved, real);
+  assert.equal(closePolish({ root: g.root, config: g.config, issue: g.issue, head: other }).state, 'blocked');
+  assert.equal(fs.existsSync(path.join(moved, 'gate.json')), false);
+});
+
+test('MONO-522 review: a held fix after a polish PR is checked as an ordinary task, the polish PR as polish', t => {
+  const f = fixture(t), p = polishProject(f), pr = 'e'.repeat(40), fix = 'EXAMPLE-6', fixHead = '7'.repeat(40);
+  f.state.projects.project.issues[3].head = pr; f.state.tasks[p.polish].head = pr;
+  f.state.projects.project.heldIssues = [p.polish, fix];
+  f.state.projects.project.issues.push({ issue: fix, head: fixHead, statusType: 'started', mergedAt: null, labels: [] });
+  f.state.tasks[fix] = { head: fixHead, project: 'project' }; f.saveState();
+  const build = [...p.build.slice(0, 2), { issue: p.polish, head: pr }, { issue: fix, head: fixHead }];
+  const look = { id: 'L1', source: 'design', expectation: 'Observable behavior', kind: 'look', artboard: 'artboard-01', mode: 'light' };
+  const polishTask = f.save('task', p.polish, pr);
+  polishTask.expected.expectedItems = [look]; polishTask.expected.taskCriteria = ['L1']; Object.assign(polishTask.cert.items[0], { id: 'L1', source: 'design' }); polishTask.flush();
+  f.save('task', fix, fixHead); f.save('project', fix, fixHead, build);
+  // The project report of the unlabelled fix is not a polish report, whichever held task is being merged.
+  const held = qaDeliveryState({ ...p.input, head: pr, shipCertificate: polishTask.expected.shipCertificate });
+  assert.equal(held.state, 'passed', held.reason);
+  assert.equal(qaDeliveryState({ root: f.root, config: f.config, issue: fix, head: fixHead,
+    shipCertificate: `mono-ship green certificate\nShip: green\nIssue(s): ${fix}\nHead SHA: ${fixHead}\nPR: #1` }).state, 'passed');
+});
+
+test('MONO-522 review: two ledger remarks on one item stay two inputs of the polish pass', t => {
+  const f = fixture(t), a = 'EXAMPLE-1', ha = 'a'.repeat(40);
+  fs.mkdirSync(path.join(f.root, 'qa', a), { recursive: true });
+  fs.writeFileSync(path.join(f.root, 'qa', a, 'remarks.json'), JSON.stringify({ issue: a, remarks: [
+    { id: 'S-1', item: 'L01', head: ha, evidence: [], outcome: 'open' }, { id: 'S-2', item: 'L01', head: ha, evidence: [], outcome: 'open' }] }));
+  assert.deepEqual(polishRemarks(f.root, [{ issue: a, head: ha }]).map(remark => remark.id), ['EXAMPLE-1:S-1', 'EXAMPLE-1:S-2']);
+});
+
+test('MONO-522 review 2: a Доводка label on expectations without kind keeps the old rules; main-final needs kind', t => {
+  const f = fixture(t), p = polishProject(f), pr = 'e'.repeat(40);
+  f.state.projects.project.issues[3].head = pr; f.state.tasks[p.polish].head = pr; f.saveState();
+  const saved = f.save('task', p.polish, pr);
+  f.save('project', p.polish, pr, [...p.build.slice(0, 2), { issue: p.polish, head: pr }]);
+  const state = qaDeliveryState({ ...p.input, head: pr, shipCertificate: saved.expected.shipCertificate });
+  assert.equal(state.state, 'passed', state.reason);
+  assert.equal(state.polish, undefined);
+  assert.equal(state.closesProject, undefined);
+  // The same old expectations on main never close it without changes.
+  f.state.projects.project.issues[3].head = p.main; f.state.tasks[p.polish].head = p.main; f.saveState();
+  const old = f.save('task', p.polish, p.main); Object.assign(old.cert, { mode: 'main-final' }); old.flush();
+  assert.match(closePolish(p.input).reason, /main-final needs the polish pass with kind items|gateEligible mismatch/);
+  assert.notEqual(closePolish(p.input).state, 'closed');
+});
+
+test('MONO-522 advisor: a held fix merged last closes the project only after a polish pass on the new rules', t => {
+  const f = fixture(t), p = polishProject(f), fix = 'EXAMPLE-6', fixHead = '7'.repeat(40), pr = 'e'.repeat(40);
+  Object.assign(f.state.projects.project.issues[3], { head: pr, mergedAt: '2026-12-04T00:00:00Z' }); f.state.tasks[p.polish].head = pr;
+  f.state.projects.project.issues.push({ issue: fix, head: fixHead, statusType: 'started', mergedAt: null, labels: [] });
+  f.state.tasks[fix] = { head: fixHead, project: 'project' }; f.saveState();
+  f.save('task', fix, fixHead); f.save('project', fix, fixHead, [...p.build.slice(0, 2), { issue: p.polish, head: pr }, { issue: fix, head: fixHead }]);
+  const input = { root: f.root, config: f.config, issue: fix, head: fixHead, shipCertificate: `mono-ship green certificate\nShip: green\nIssue(s): ${fix}\nHead SHA: ${fixHead}\nPR: #1` };
+  // The label alone (no polish pass recorded at its merge) closes nothing.
+  assert.equal(qaDeliveryState(input).closesProject, undefined);
+  fs.mkdirSync(path.join(f.root, 'qa', p.polish, pr), { recursive: true });
+  fs.writeFileSync(path.join(f.root, 'qa', p.polish, pr, 'gate.json'), JSON.stringify({ issue: p.polish, head: pr, state: 'passed', polish: 'project', lists: {} }));
+  assert.equal(qaDeliveryState(input).closesProject, true);
 });

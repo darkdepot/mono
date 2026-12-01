@@ -128,3 +128,33 @@ export function transferCertificateRemarks(root, issue, cert, expected = {}) {
   applyRemarkOutcomes(root, issue, cert.head, cert.remarks ?? []);
   return added;
 }
+
+// MONO-522 (U13): the input of the polish task's final pass. Every source task (in a project each implementation
+// task, without a project the one source task) gives its open remarks from qa/<KEY>/remarks.json and the rows «в доводку»
+// and «не проверено стендом» of gate.json of its merged build. Ids carry the source task (bug and remark ids are unique
+// only within one task), and one finding is listed once: a gate row naming a ledger remark, or the same item on the same
+// build, is the ledger entry. Stand gaps are marked so the pass may leave them out of reach again, with a reason.
+export function polishRemarks(root, sources) {
+  need(Array.isArray(sources) && sources.every(source => KEY.test(source?.issue ?? "") && SHA.test(source?.head ?? "")), "sources need issue and merged head");
+  const result = [], seen = new Set(), ledger = new Set();
+  // Ledger entries are distinct by id, even several on one item; a gate row is dropped only when it names a ledger id
+  // or shows a ledger finding (same item and build) without one.
+  const add = (issue, id, row, extra = {}, fromLedger = false) => {
+    const key = `${issue}:${id}`, finding = row.item ? `${issue}|${row.item}|${row.head ?? ""}|${extra.standGap === true}` : null;
+    if (seen.has(key) || (!fromLedger && !row.remark && finding && ledger.has(finding))) return;
+    seen.add(key); if (fromLedger && finding) ledger.add(finding);
+    result.push({ id: key, source: issue, item: row.item ?? null, artboard: row.artboard ?? null, mode: row.mode ?? null, kind: row.kind ?? null,
+      expected: row.expected ?? null, actual: row.actual ?? null, head: row.head ?? null, evidence: row.evidence ?? [], ...extra });
+  };
+  for (const { issue, head } of sources) {
+    for (const remark of readRemarks(root, issue)) if (remark.outcome === "open") add(issue, remark.id, remark, {}, true);
+    const file = path.join(root, "qa", issue, head, "gate.json");
+    if (!fs.existsSync(file)) continue;
+    const gate = JSON.parse(fs.readFileSync(file, "utf8"));
+    need(gate?.issue === issue && gate.head === head, `gate.json of another task or build: ${file}`);
+    for (const row of gate.lists?.polish ?? []) add(issue, row.remark ?? row.bug ?? row.item, row);
+    // A row names its scope (task or project pass); the same item id in both scopes is two findings.
+    for (const row of gate.lists?.standGap ?? []) add(issue, `stand:${row.scope ?? "task"}:${row.remark ?? row.item}`, { ...row, item: row.item ? `${row.scope ?? "task"}/${row.item}` : row.item }, { standGap: true });
+  }
+  return result;
+}

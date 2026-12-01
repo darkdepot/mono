@@ -434,6 +434,19 @@ Ready — готовность, не старт: обычный проект и 
 Реализация из Ready, старый проект или нет Ready — из Discovery после проверок.
 Крупная правка снимает старт; класс 3 старого пакета возвращает Delivery/Ready в Discovery.
 
+Задача доводки (MONO-522): у пакета с макетом на новых правилах последней идёт одна
+задача с меткой `Доводка` и причиной нарезки `доводка` (договор задачи IS-023),
+заблокированная всеми задачами реализации; в предел трёх задач она не входит.
+`mono:check handoff` проверяет её командой `scripts/polish-gate.mjs check`. Новые
+правила: первая версия записи пакета создана не раньше момента выпуска или ремонт
+добавил доводку. Момент выпуска — точное время UTC `POLISH_RULES_DEFAULT_SINCE` в
+`scripts/idea-gate.mjs` (его ставит задача выпуска; до этого `null`, и все пакеты
+идут по прежним правилам), конфиг продукта переопределяет его `polishGate.since`
+(`YYYY-MM-DDTHH:MM:SSZ`; равенство уже новые правила). Пакет, записанный раньше, в
+том числе в тот же день или после мелкого ремонта без доводки, и старый пакет без
+записи идут по прежним правилам: начатые проекты продуктов остаются на них до
+ремонта пакета с доводкой.
+
 ## QA перед вливанием
 
 После зелёного ship оркестратор подключённого продукта зовёт `mono:qa` на хосте;
@@ -468,7 +481,28 @@ Ready — готовность, не старт: обычный проект и 
 значение, состояние, пункты задачи, падение и регрессия; провал вида уходит в
 доводку и не держит; вид или состояние, которых рецепт не умеет показать, идут в
 «не проверено стендом» и вливание не держат. Ожидания без `kind` проверяются
-по-прежнему; хост начнёт писать `kind` вместе с задачей доводки.
+по-прежнему. Хост пишет `kind` (`scripts/polish-gate.mjs kind`) только задачам
+проекта, чей действующий старт называет версию пакета с задачей доводки (проект по
+свежему чтению задачи в Linear, не по состоянию тестировщика), и задачам без
+проекта, запущенным не раньше момента выпуска; задача доводки, заведённая до старта
+своей версии, новых правил не включает.
+
+Доводка: её проход финальный — все артборды проекта 1 в 1, `look` в `taskCriteria`
+и держит, снова «не проверено стендом» и исход каждого открытого замечания
+(`qa.mjs polish-remarks` собирает их из `remarks.json` и `gate.json` исходных задач
+без дублей); пункт без исхода не даёт закрыть проект. Правки идут обычным PR.
+Без правок проверка задачи и, в проекте, проектный проход идут на одном SHA
+текущего main в режиме `main-final` (без ship-сертификата и PR; ворота открывает
+только у доводки, `given-version` по-прежнему никогда); `qa.mjs close-polish`
+закрывает её, только когда обе проверки прошли, пишет четыре списка в `gate.json`
+этого SHA и строку задачи как закрытую без изменений, ворота считают её влитой там.
+Дефект проектного прохода даёт задачу исправления от main с обычным PR, доводка
+закрывается на SHA main после её вливания. Проект закрывается со списками строкой
+«мобильный выпуск решает владелец», без подтверждённого мобильного выпуска. Без
+проекта доводку после вливания заводит `mono:issue` одну на исходную задачу; снова
+«не проверено стендом» — закрыта с пометкой, новой нет. После отката на 0.58
+валидатор отклоняет `main-final`: начатая доводка без PR ждёт нового выпуска,
+закрытая остаётся закрытой по своему `gate.json`.
 
 Сверка экранов до ревью: при рецепте QA задача с макетом в снимке получает пин
 `screenCheck` (по умолчанию включено, `qa.screenCheck: false` выключает; при проверке
@@ -759,7 +793,7 @@ Known limitation: inline code spanning multiple source lines refuses `unsupporte
 | GitHub | Branch, PR, code review, CI, deploy and merge history |
 | Worker report | Phase, exact head, decisions, collection request and verification result; Linear comments/statuses are written by the worker through Linear MCP |
 
-Keep whole PRD and Tech Spec bodies out of Issues. Link them through Project resources and Issue references/snapshots, following [references/linear-links.md](references/linear-links.md) for each entity's format. Use stable requirement and acceptance IDs when required by risk. Prefer one Issue; each extra one needs a named reason (`too-big`, `shared-base`, `probe`), with no cap on the count; Issues touching the same surfaces are chained. Mark **AFK** when an agent can execute alone, or **HITL** when a named human action remains. For a bug or performance issue, carry reproduction/baseline and fix-proof expectations, or an explicit reason that the symptom cannot yet be reproduced.
+Keep whole PRD and Tech Spec bodies out of Issues. Link them through Project resources and Issue references/snapshots, following [references/linear-links.md](references/linear-links.md) for each entity's format. Use stable requirement and acceptance IDs when required by risk. Prefer one Issue; each extra one needs a named reason (`too-big`, `shared-base`, `probe`; a mockup package on the polish rules adds the last `доводка` Issue), with no cap on the count; Issues touching the same surfaces are chained. Mark **AFK** when an agent can execute alone, or **HITL** when a named human action remains. For a bug or performance issue, carry reproduction/baseline and fix-proof expectations, or an explicit reason that the symptom cannot yet be reproduced.
 
 Handoff keeps an Issue to one screen or one flow, about 400 changed lines or 25 files; a larger change is `too-big` and splits into one-PR Issues with verifiable contracts and dependencies.
 
@@ -1524,8 +1558,8 @@ this pack uses `/mono:ship` and `/mono:review`. Independent QA is `/mono:qa`, ne
 | [mono:discovery](skills/discovery/SKILL.md) | Solution found with the owner in conversation, explicit choice and version-approved PRD; same stage for owner or delegated orchestrator |
 | [mono:design](skills/design/SKILL.md) | Designer stage after PRD routing, consented taste memory and immutable Paper/Wonder PNG approval; orchestrator chooses with reasons |
 | [mono:tech-evaluation](skills/tech-evaluation/SKILL.md) | One checked technical solution, one version-approved plain-language page, then a short Tech Spec; same stage for owner or delegated orchestrator |
-| [mono:issue](skills/issue/SKILL.md) | Одна задача без проекта: короткий итог, согласие со стартом или на потом, отзыв и восстановление |
-| [mono:handoff](skills/handoff/SKILL.md) | Team lead: reconciles approved inputs, slices (one Issue by default), one reviewed package record, Ready; work starts by owner or delegated orchestrator; repair by the record |
+| [mono:issue](skills/issue/SKILL.md) | Одна задача без проекта: короткий итог, согласие со стартом или на потом, отзыв и восстановление; доводка вида после вливания такой задачи |
+| [mono:handoff](skills/handoff/SKILL.md) | Team lead: reconciles approved inputs, slices (one Issue by default, plus the last polish Issue of a mockup package on the polish rules), one reviewed package record, Ready; work starts by owner or delegated orchestrator; repair by the record |
 | [mono:code-review](skills/code-review/SKILL.md) | Manual code report; the checker joins only for P0/P1 at risk=risky; delivery still uses Preflight |
 | [mono:review](skills/review/SKILL.md) | Report-only quality/risk review |
 | [mono:check](skills/check/SKILL.md) | Readiness-only transition assessment |
