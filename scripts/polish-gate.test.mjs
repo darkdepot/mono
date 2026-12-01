@@ -23,15 +23,31 @@ const issues = (blocked = ['P-1', 'P-2']) => [
   { identifier: 'P-3', labels: ['Доводка'], statusType: 'unstarted', blockedBy: blocked },
   { identifier: 'P-0', labels: ['Этап'], statusType: 'completed', blockedBy: [] }];
 
+// MONO-529 (finding 13): the release writes an exact UTC instant into POLISH_RULES_DEFAULT_SINCE. These tests cover
+// both states (null before the release, a set instant after) through the fallback, never the constant's value.
 test('polish placeholder keeps every package on the old rules until the release sets the moment', () => {
-  assert.equal(POLISH_RULES_DEFAULT_SINCE, null);
-  assert.equal(polishSince({}), null);
+  assert.ok(POLISH_RULES_DEFAULT_SINCE === null || Number.isFinite(instant(POLISH_RULES_DEFAULT_SINCE)), 'null or an exact UTC instant');
+  assert.equal(polishSince({}), POLISH_RULES_DEFAULT_SINCE);
+  assert.equal(polishSince({}, null), null);
   const comments = [record({ id: 'r1', createdAt: '2027-01-01T00:00:00.000Z', tasks: [T1, T2] })];
-  assert.deepEqual(checkPolishPackage({ comments, since: polishSince({}) }).code, 'not-released');
+  assert.deepEqual(checkPolishPackage({ comments, since: polishSince({}, null) }).code, 'not-released');
   // Even a package with a polish task and its start stays on the old rules until the release sets the moment.
   const polished = [record({ id: 'r1', createdAt: '2027-01-01T00:00:00.000Z', tasks: [T1, T2, POLISH] }), start('r1', '2027-01-01T01:00:00.000Z')];
   assert.deepEqual([packageRules({ comments: polished, since: null }).rules, kindEnabled({ projectId: PROJECT, comments: polished, since: null }).kind], ['old', false]);
   assert.equal(polishSince({ polishGate: { since: RELEASE } }), RELEASE);
+  assert.equal(polishSince({ polishGate: { since: RELEASE } }, null), RELEASE);
+});
+
+test('MONO-529 finding 13: with the moment set by the release a package recorded after it is on the new rules', () => {
+  // The pack's moment is passed as the fallback, exactly as a release that set the constant would supply it.
+  const since = polishSince({}, RELEASE);
+  assert.equal(since, RELEASE);
+  const after = [record({ id: 'r1', createdAt: '2026-12-03T10:00:00.000Z', tasks: [T1, T2] })];
+  assert.deepEqual([packageRules({ comments: after, since }).rules, checkPolishPackage({ comments: after, since, issues: issues() }).code], ['new', 'polish-missing']);
+  const before = [record({ id: 'r1', createdAt: '2026-12-03T09:59:59.999Z', tasks: [T1, T2] })];
+  assert.equal(checkPolishPackage({ comments: before, since }).code, 'recorded-before-release');
+  // A product override still wins over the pack's moment.
+  assert.equal(polishSince({ polishGate: { since: '2027-01-01T00:00:00Z' } }, RELEASE), '2027-01-01T00:00:00Z');
 });
 
 test('polish gate config accepts only an exact UTC instant', () => {
@@ -132,8 +148,10 @@ test('polish-gate CLI checks a project dump with its issues', t => {
   };
   const missing = run(RELEASE);
   assert.equal(missing.status, 1); assert.equal(JSON.parse(missing.stdout).code, 'polish-missing');
-  const old = run(null);
-  assert.equal(old.status, 0); assert.equal(JSON.parse(old.stdout).code, 'not-released');
+  // Without an override the CLI applies the pack's moment, whatever the release set it to.
+  const old = run(null), packCode = checkPolishPackage({ comments, since: POLISH_RULES_DEFAULT_SINCE, issues: issues() });
+  assert.equal(old.status, packCode.ok ? 0 : 1); assert.equal(JSON.parse(old.stdout).code, packCode.code);
+  if (POLISH_RULES_DEFAULT_SINCE === null) assert.equal(packCode.code, 'not-released');
   const noDump = spawnSync(process.execPath, [path.resolve('scripts/polish-gate.mjs'), 'check', '--config', config], { encoding: 'utf8' });
   assert.equal(noDump.status, 1);
   assert.equal(JSON.parse(run(RELEASE, 'kind').stdout).code, 'no-start');

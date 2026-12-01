@@ -29,10 +29,11 @@ export function validatePolishGate(config) {
     throw Object.assign(new Error('polishGate.since must be an exact UTC instant (YYYY-MM-DDTHH:MM:SSZ)'), { code: 'bad-since' });
 }
 
-// The product may override the release moment; without one (the placeholder before release) nothing switches on.
-export function polishSince(config = {}) {
+// The product may override the release moment; without one the pack's moment applies (null before the release sets
+// it: nothing switches on). `fallback` lets tests cover both states whatever the release wrote into the constant.
+export function polishSince(config = {}, fallback = POLISH_RULES_DEFAULT_SINCE) {
   validatePolishGate(config.polishGate);
-  return config.polishGate?.since ?? POLISH_RULES_DEFAULT_SINCE;
+  return config.polishGate?.since ?? fallback;
 }
 
 function header(body, marker) {
