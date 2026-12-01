@@ -1105,6 +1105,95 @@ Incarnation/group checks refuse live or unverified locks; a live gate keeps its
 round in flight. This removes the orchestrator turn before each round; measured
 time savings still require comparable completed waves under the cost protocol.
 
+### Simulator seats
+
+`scripts/sim-seats.mjs` keeps one queue of simulator seats per machine in
+`~/.mono-agent-workflow/sim-seats/` (`MONO_SIM_SEATS_DIR` overrides it), apart
+from the host slots of review work. A check on a simulator gets a seat when its
+product holds fewer seats than the product limit (the smallest `--seats` among
+the product's live tickets, 1 by default) and the machine fewer than
+`machine.json` `{seats, measured}` allows; a missing or invalid `machine.json`
+is one seat with one warning. Waiters are served by request time; a waiter whose
+product is full does not block another product. The queue and its journal are
+one SQLite database, `sim-seats/seats.db` (built-in `node:sqlite`, WAL): every
+transition is one `BEGIN IMMEDIATE` transaction that updates the tickets and
+inserts its journal rows together, so an event is never lost, duplicated or
+half written, and the database lock goes with a process that dies. There is no "no directory, no limit" mode: the first `hold` creates the
+directory, and a directory that cannot be created or written is an error with
+no seat. Nothing calls the queue yet; the QA rule adopts it later.
+
+```bash
+node '<pack-root>/scripts/sim-seats.mjs' hold --product <slug> [--product-name <name>] [--seats <n>] \
+  --kind screen-check|qa-pass|pinned|stand [--issue <KEY>] [--continuation <n>] [--session <pid>] ...
+node '<pack-root>/scripts/sim-seats.mjs' mark --ticket <id> --stand starting --attempt <id>
+node '<pack-root>/scripts/sim-seats.mjs' mark --ticket <id> --stand ready --udid <udid> [--run <id>]
+node '<pack-root>/scripts/sim-seats.mjs' mark --ticket <id> --check started|ended --udid <udid> --evidence <record>
+node '<pack-root>/scripts/sim-seats.mjs' stopped --ticket <id> --evidence <file>
+node '<pack-root>/scripts/sim-seats.mjs' end --ticket <id>
+node '<pack-root>/scripts/sim-seats.mjs' verdict --ticket <id> --outcome passed|failed|paused|stand-failure [--id <id>]
+node '<pack-root>/scripts/sim-seats.mjs' journal --jsonl
+```
+
+The ticket key tells a repeated delivery from a new pass: a screen check is
+issue, attempt, head and `--collection`; a QA pass issue, head, `--scope
+task|project` and `--expectations`; a pinned version head, `--expectations`
+and `--trial` (its issue is only a label); a `stand` launch `--issue` or `--label` and a
+stable `--launch` id; each with `--continuation` (a continuation after a pause
+is a new ticket with its own request time). The same key returns the same
+ticket; a hold that filed an earlier request of a key reopened after
+cancellation sees it closed. Before a grant a screen check must still match `collectionId` and head
+of `consumed/<KEY>-a<N>/screen-check-request.json` under `--root`, a QA pass
+`tasks[<KEY>].head` of `<root>/qa/state.json`, a pinned head must exist in
+`--repo`; otherwise the ticket is `abandoned`. A stale waiter is abandoned
+before the grant, so it neither takes a seat nor lowers its product limit.
+
+`hold` waits, prints `granted ticket=<id> ...` and exits; a keeper process
+watches the orchestrator session (the nearest `claude` or `codex` ancestor, or
+`--session`; the hold that announces the grant records its own session) and,
+while the seat is held, records load and free memory every 30 s. Exit codes: 0 granted
+or done, 3 already granted (another session's `hold` of the key announced it,
+or the stand already started; do not start a stand), 4 already started (a later
+`stand starting` of the ticket), 5 abandoned, 6 closed, 7 the stop is not
+confirmed. The session that got the grant gets it again (exit 0) until `stand
+starting`, so a `hold` that died before printing the grant loses nothing;
+`stand starting` stays the one launch gate. A repeated `verdict` (the same
+`--id`, or the same outcome without one) adds nothing. A session that exited
+but is not reaped yet (state Z) counts as ended, and a ticket is granted only
+while its session lives.
+
+How a seat returns:
+
+- before `stand starting`: `end`, or the death of the recorded session, cancels
+  the ticket;
+- after it: only `stopped` with evidence of this run's stop. Session death, the
+  exit of `hold`, the keeper or the `qa.start` group, and `end` keep the seat;
+  session death, `end` and refused evidence turn the ticket `awaiting-stop`
+  with the reason until the stop is confirmed.
+
+The evidence file is JSON `{ticket, run, udid, attempt, checks}` with each check
+`true`:
+
+- ready with a run id: `run` equal to `--run`, `udid`, `runFinished`, `resourcesGone`;
+- ready without a run id: the run found afterwards and stopped by the recipe
+  (`run`, `udid`, `runFinished`, `resourcesGone`), or `run: null`, `udid`,
+  `groupStopped`, `portSilent`, `simulatorGone`, accepted only for a ticket with
+  one product seat, never with several;
+- broken between `starting` and `ready`: `attempt` equal to the start attempt,
+  then either `run: null` with `noRunForAttempt` and `portFree` (the launch will
+  not happen and left nothing) or this `run` with `runFinished` and
+  `resourcesGone`.
+
+The journal is append-only with UTC times; each event carries the revision of
+its transaction and its place in it (`rev`, `n`), and `sim-seats.mjs journal
+--jsonl` prints it as JSON lines in that order. Events: `requested`,
+`granted` (with `waitMs` = granted − requested), `stand-starting`,
+`stand-ready`, `check-started`/`check-ended`, `stand-stopped` (evidence, peak
+load, least free memory), `verdict`, `cancelled`, `abandoned`. A check interval
+is one `--evidence` record: `ended` needs its `started`, repeats add nothing.
+Only the `check-*` intervals prove that checks ran at the same time. Closed
+tickets older than 30 days shrink to key and outcome but stay, so an old key
+never starts a stand again.
+
 ## Plugin Installation
 
 For Design, connect the selected Paper or Wonder tools in the stage session;
