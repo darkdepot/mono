@@ -13,7 +13,7 @@ import { ideaDispatchFixture } from './fixtures/idea-dispatch.mjs';
 import { guardScratch, ownerWatchdog, reapScratch } from './test-fixtures/fixture-processes.mjs';
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
 
-const scenarios = ["clean-branch", "file-edit", "prefix-edit", "rename", "release", "forged-release", "branch-removes-policy", "inherited-after-rebase", "no-pins", "no-policy", "branch-introduces-policy"];
+const scenarios = ["clean-branch", "file-edit", "prefix-edit", "rename", "release", "forged-release", "branch-removes-policy", "inherited-after-rebase", "no-pins", "no-policy", "branch-introduces-policy", "own-fragment", "other-fragment"];
 test("landing U2 named gate fixtures", async t => {
   for (const scenario of scenarios) await t.test(scenario, async () => {
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-landing-gate-"));
@@ -22,12 +22,16 @@ test("landing U2 named gate fixtures", async t => {
       for (const dir of [repo, root, evidence, skills]) fs.mkdirSync(dir);
       const git = (...args) => { const r = spawnSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", ...args], { cwd: repo, encoding: "utf8" }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
       const write = (file, body) => { const target = path.join(repo, file); fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, body); };
-      const policy = { serialPaths: ["CHANGELOG.md", "shared/"], changelog: { fragmentDir: "changelog.d", target: "CHANGELOG.md", heading: "## [Unreleased]" } };
+      // MONO-518: own-fragment/other-fragment put the fragment dir under serialPaths: only the task's own fragment passes.
+      const fragments = ["own-fragment", "other-fragment"].includes(scenario);
+      const policy = { serialPaths: ["CHANGELOG.md", "shared/", ...(fragments ? ["changelog.d/"] : [])], changelog: { fragmentDir: "changelog.d", target: "CHANGELOG.md", heading: "## [Unreleased]" } };
       const config = ["no-policy", "branch-introduces-policy"].includes(scenario) ? {} : { landing: policy };
       write(".agents/mono-workflow.config.json", JSON.stringify(config)); write("CHANGELOG.md", "original\n"); write("shared/file.md", "original\n");
       git("init", "-b", "main"); git("add", "."); git("commit", "-m", "base"); const launchBase = git("rev-parse", "HEAD"); git("checkout", "-b", "task");
       if (["file-edit", "release", "forged-release", "branch-removes-policy", "no-pins", "no-policy", "branch-introduces-policy"].includes(scenario)) write("CHANGELOG.md", "task change\n");
       if (scenario === "prefix-edit") write("shared/new.md", "task change\n");
+      if (scenario === "own-fragment") write("changelog.d/MONO-999.md", "- own note\n");
+      if (scenario === "other-fragment") write("changelog.d/MONO-1.md", "- other note\n");
       if (scenario === "rename") git("mv", "CHANGELOG.md", "renamed.md");
       if (scenario === "branch-removes-policy") write(".agents/mono-workflow.config.json", "{}");
       if (scenario === "branch-introduces-policy") write(".agents/mono-workflow.config.json", JSON.stringify({ landing: policy }));
@@ -47,7 +51,7 @@ test("landing U2 named gate fixtures", async t => {
       if (scenario === "forged-release") request.release = true;
       if (scenario === "no-pins") delete request.pins;
       const file = path.join(scratch, "request.json");
-      const refused = ["file-edit", "prefix-edit", "rename", "forged-release", "branch-removes-policy", "no-pins"].includes(scenario);
+      const refused = ["file-edit", "prefix-edit", "rename", "forged-release", "branch-removes-policy", "no-pins", "other-fragment"].includes(scenario);
       if (refused && scenario !== "no-pins") {
         await admitCollection(root, { issue: "MONO-999", attempt: 1, request: { ...request, collect: false } });
       }
@@ -57,7 +61,7 @@ test("landing U2 named gate fixtures", async t => {
         assert.equal(r.status, refused ? 1 : 2, r.stdout + r.stderr);
         if (scenario === "no-pins") assert.match(r.stdout, /collection request mismatch: pins;/);
         else if (refused) {
-          const touched = scenario === "prefix-edit" ? "shared/new.md" : "CHANGELOG.md";
+          const touched = scenario === "prefix-edit" ? "shared/new.md" : scenario === "other-fragment" ? "changelog.d/MONO-1.md" : "CHANGELOG.md";
           assert.ok(r.stdout.includes(`serial path touched: ${touched}`), r.stdout);
           assert.ok(r.stdout.includes(`landing.serialPaths on ${launchBase}`), r.stdout);
           assert.ok(r.stdout.includes("write changelog.d/<KEY>.md or dispatch a release task"), r.stdout);
@@ -152,7 +156,7 @@ test("landing U2 installed dispatch validates release and reserves a single rele
     await t.test("release-dispatch-and-direct-second-release", () => {
       const launched = JSON.parse(pass(run(process.execPath, [...args, "--release", "true"]))); pid = launched.pid;
       const pins = JSON.parse(fs.readFileSync(launched.pins.file)); assert.equal(pins.release, true);
-      const text = fs.readFileSync(launched.dispatchFile, "utf8"); assert.match(text, /## Посадка/); assert.match(text, /Каталог записей: changelog.d/); assert.match(text, /Задача-релиз: true/);
+      const text = fs.readFileSync(launched.dispatchFile, "utf8"); assert.match(text, /## Посадка/); assert.match(text, /Каталог записей: `changelog.d`; своя запись `changelog.d\/MONO-999.md` всегда в границах задачи/); assert.match(text, /Задача-релиз: true/);
       const request = JSON.parse(fs.readFileSync(launched.spawnFile)); request.issue = "MONO-998";
       const direct = path.join(scratch, "direct.json"); atomicJson(direct, request);
       const r = run(process.execPath, [path.join(runtime, "orchestrator/spawn.mjs"), "--request", direct]);

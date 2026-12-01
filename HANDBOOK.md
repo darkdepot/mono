@@ -1380,7 +1380,9 @@ conflicting identities and unrelated text are refused.
 
 Mono enables this policy: ordinary tasks leave a non-empty Markdown record in
 `changelog.d/<ISSUE-KEY>.md`; `CHANGELOG.md` and `VERSION` belong to a separately
-approved release task dispatched by the orchestrator. The release task assembles
+approved release task dispatched by the orchestrator. A task's own record is
+always inside its scope (serial paths, review and drift); other keys' records are not.
+The release task assembles
 the records with `changelog-assemble.mjs`, then prepares the version section.
 See [assembly and recovery](references/landing.md#changelog-assembly) for the
 command, preview and retry behavior. Mono also enables `landing.validation` with

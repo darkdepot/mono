@@ -28,6 +28,12 @@ export function packLayout(root = runtimePackRoot()) {
     script: name => path.join(root, 'scripts', name),
   };
 }
+// MONO-518: the task's own release fragment (<fragmentDir>/<KEY>.md) is always inside the task's scope;
+// other fragments and the rest of the directory are not. Null without a landing fragment dir or an issue key.
+export function ownFragment(landing, issue) {
+  const dir = landing?.changelog?.fragmentDir;
+  return dir && /^[A-Z][A-Z0-9]*-[1-9][0-9]*$/.test(issue ?? "") ? `${dir.replace(/\/$/, "")}/${issue}.md` : null;
+}
 export function validateLanding(config) {
   if (config.landing === undefined) return null;
   const require = (condition, message) => { if (!condition) throw new Error(`landing: ${message}`); };

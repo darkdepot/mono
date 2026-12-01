@@ -864,7 +864,9 @@ const inHostSlot = async (role, secondMs, launch) => {
 };
 // The only round boundary. Callers persist/sign the returned record; manual mode only prints it.
 export async function runReviewRound(input, { runRole = executeRole, ensureLogin: baseLogin = ensureClaudeLogin, promptLimits = {}, clock = systemClock, load = hostLoad, secondMs = 1000, groupStore = null, pause = pauseFor } = {}) {
-  const { worktree, head, base, contract, risk = 'standard', config = {}, packRoot = runtimePackRoot() } = input;
+  const { worktree, head, base, contract, risk = 'standard', config = {}, packRoot = runtimePackRoot(), ownFragment = null } = input;
+  // MONO-518: the task's own release fragment is always inside its scope: a finding there is never out of contract.
+  const ownScope = finding => !!ownFragment && finding?.file === ownFragment;
   const record = structuredClone(input.stageRecord ?? { schemaVersion: 1, rounds: [], findings: [], failures: [] });
   requireValue(object(record) && ['rounds', 'findings', 'failures'].every(key => Array.isArray(record[key] ?? [])), 'stage record unreadable');
   record.rounds ??= []; record.findings ??= []; record.failures ??= [];
@@ -965,7 +967,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     exported = exportReviewTree(worktree, head, binary);
     const rulesFile = path.join(exported.root, 'AGENTS.md');
     const rules = fs.existsSync(rulesFile) ? fs.readFileSync(rulesFile, 'utf8') : '';
-    const context = { worktree: exported.root, symlinks: exported.symlinks, head, base, contract, rules, round: number, scope: narrow ? 'fixes-and-open-findings' : 'full', files, diff: view(scoped), ...(taskChange ? { taskChange } : {}) };
+    const context = { worktree: exported.root, symlinks: exported.symlinks, head, base, contract, rules, round: number, scope: narrow ? 'fixes-and-open-findings' : 'full', files, diff: view(scoped), ...(taskChange ? { taskChange } : {}), ...(ownFragment ? { ownFragment } : {}) };
     // MONO-494: every group carries the map of the whole change; reused lists the groups answered by an earlier collection.
     const map = changeMap(full.parts.filter(part => !binary.has(part.file)), [...binary]), reused = [];
     const limitFor = role => {
@@ -1181,7 +1183,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
         !reported.has(verdict.key) && !unreviewedFiles.has(finding.file);
       // A PR remark sent as fixed closes only with a verified fix; settling it without code is the read-only pass's job.
       const retained = (danger || unreviewedFiles.has(finding.file) || finding.class === 'pr-remark') && verdict.outcome === 'rejected' && !agreedFix;
-      return { ...verdict, outOfContract: !!saved?.outOfContract || verdict.outOfContract, riskRaised: !!saved?.riskRaised || verdict.riskRaised,
+      return { ...verdict, outOfContract: !ownScope(finding) && (!!saved?.outOfContract || verdict.outOfContract), riskRaised: !!saved?.riskRaised || verdict.riskRaised,
         ...(deletionEvidence ? { deletionEvidence } : {}), checkerDanger: verdict.danger, dangerMaximum, danger,
         origin: !verdict.unchecked && saved && savedDanger(saved) !== false ? saved.origin : verdict.origin,
         // The checker may relabel the weight, never lower the one that gates.
@@ -1203,7 +1205,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
       merged.set(verdict.key, { ...finding, ...verdict, unchecked: verdict.unchecked === true, status: verdict.closed ? 'closed' : verdict.outcome,
         danger: verdict.danger !== false, afterFirstRound, firstSeenHead: old?.firstSeenHead ?? head, lastCheckedHead: head });
     }
-    const current = [...merged.values()];
+    const current = [...merged.values()].map(finding => ownScope(finding) && finding.outOfContract ? { ...finding, outOfContract: false } : finding);
     const active = current.filter(finding => !['closed', 'rejected'].includes(finding.status));
     // An owner's instruction on the PR stays blocking until it is done, whatever its origin.
     const ownerRemark = finding => finding.class === 'pr-remark' && finding.source === 'owner';

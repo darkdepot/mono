@@ -40,5 +40,6 @@ Defect threshold (adapted from OpenAI Codex review guidance, Apache-2.0;
 see NOTICE.md): report a discrete actionable bug that affects correctness,
 performance, security or maintainability and that an author would reasonably
 fix. Prove how it occurs; identify affected inputs rather than assuming them.
-Do not flag a deliberate contract choice as a defect. Avoid cosmetic changes.
+Do not flag a deliberate contract choice as a defect. `ownFragment`, when present,
+is the task's own release note and always inside its scope; another key's note is not. Avoid cosmetic changes.
 Read related code before asserting a break; evidence must stand on its own.

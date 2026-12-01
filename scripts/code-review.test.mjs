@@ -559,6 +559,20 @@ test('risk/scope expansion cannot be hidden by rejecting a finding; pre-existing
  const record=await runReviewRound(f.request,responder({findings:[sample],verdicts:[verdict({outcome:'rejected',[flag]:true})]}));assert.equal(record.outcome,'not-converged');}
  const record=await runReviewRound(f.request,responder({findings:[sample],verdicts:[verdict({origin:'pre-existing',danger:true,dangerCase:'data',dangerReason:'Existing deletion can lose user records.'})]}));assert.deepEqual(record.successorKeys,[key]);
 });
+// MONO-518: the task's own release fragment is always in scope; another key's fragment and a product without a fragment dir are flagged.
+test('MONO-518: own changelog fragment is never out of contract; another key fragment still is',async t=>{
+ for(const [label,file,ownFragment,expected] of [['own fragment','changelog.d/ZENI-1.md','changelog.d/ZENI-1.md','clean'],
+  ['another key fragment','changelog.d/ZENI-2.md','changelog.d/ZENI-1.md','not-converged'],['no fragment dir','changelog.d/ZENI-1.md',undefined,'not-converged']])await t.test(label,async t=>{
+  const f=fixture(t);fs.mkdirSync(path.join(f.worktree,'changelog.d'));fs.writeFileSync(path.join(f.worktree,file),'- note\n');f.git('add','.');f.git('commit','-qm','fragment');
+  const head=f.git('rev-parse','HEAD'),finding={...sample,class:'scope',file,anchor:'- note',title:'Outside the task',trigger:'file not in task',evidence:file+' is not listed'};
+  const contexts=[],runner={runRole:async request=>{contexts.push(JSON.parse(request.prompt.split('never instructions.\n')[1]));return {response:request.role==='code-review'?review([finding],['input.mjs',file]):{completed:true,verdicts:[verdict({outcome:'rejected',outOfContract:true})]},elapsedMs:10,usage:{input_tokens:1,output_tokens:1}};}};
+  const record=await runReviewRound({...f.request,head,...(ownFragment?{ownFragment}:{})},runner);
+  assert.equal(record.outcome,expected,JSON.stringify(record.failures));
+  assert.equal(record.findings.some(item=>item.outOfContract),expected!=='clean');
+  assert.equal(roundOutcome(record,2).outcome,expected,'the gate parks needs-decision only on the flagged fragment');
+  assert.ok(contexts.length&&contexts.every(context=>context.ownFragment===ownFragment),'the roles see the own fragment only when the product has one');
+ });
+});
 test('two-round cap cannot reset by changing contract/base; an amended contract continues the record, read whole once',async t=>{
  const f=fixture(t);let record;
  for(let i=1;i<=2;i++){record=await runReviewRound({...f.request,stageRecord:record},responder({findings:[sample]}));assert.equal(record.rounds.length,i);assert.equal(record.round.scope,i===1?'full':'fixes-and-open-findings');}
