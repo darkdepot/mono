@@ -1208,7 +1208,8 @@ full it lists the product's holders, otherwise the machine is full and it lists
 the machine's holders: «`APP-882` ждёт места для проверки на симуляторе: места
 App 2 из 2 (`APP-884`, `APP-880`), машина 2 из 2; первая в очереди», «… места
 App 0 из 2, машина 2 из 2 (`X-1`, `Y-1`); первая в очереди». Declared seats
-that differ among the product's live tickets are added with the limit in force.
+that differ among the product's live tickets are added with the limit in force,
+on its own line when nobody of the product waits.
 A ticket whose stop is not confirmed has its own line with the run (or the start
 attempt), the task and the time since when. A live trial adds a first line with
 its seats and deadline. Without a database `status` prints nothing and creates
@@ -1218,7 +1219,9 @@ nothing. A pinned version without an issue is named by `--label`, else its head.
 `trial=<id> seats=<n> until=<time> machine=<machine.json seats>` and holds the
 limit while its own process lives and the deadline has not passed. The limit is
 computed in every transaction from the trial record in `seats.db` (its process
-with its start time, and the deadline), so a kill, a crash or the deadline
+with its start time, and the deadline), after the freshness checks and on a
+fresh clock; a pid reused by any later process, the caller included, is not the
+owner. So a kill, a crash or the deadline
 returns the machine to `machine.json` at the next transition without any
 cleanup; a signal or the deadline also ends it tidily (`trial ended trial=<id>
 reason=interrupted|deadline`). `machine.json` is never written. One trial at a
@@ -1235,9 +1238,14 @@ request of the trial) to the last verdict that is not `paused`; the closed
 once (no `check-*` intervals: the overlap is `null` and not claimed); each
 wait; the peak load and least free memory of the stops; the number of runs
 (tickets that reached `stand-starting`) and the stand failures among them:
-`stand-failure`, or a stop without any verdict. `failed` and `paused` are not
+`stand-failure`, or a stop without any verdict, counting only verdicts after the
+run's `stand-starting`. `failed` and `paused` are not
 stand failures; `abandoned` and `cancelled` before a grant are not runs. `--json`
 prints the whole summary with its `line`; without it only the line for the owner.
+A ticket of the trial granted outside it (it waited past the trial's end) stays
+in the counts, is left out of the mode's measurements and is named in
+`outsideTrial` and the line. One check, or checks that only touch, is reported
+as no overlap.
 Review role times and 600 s timeouts come from the product side's results, not
 from this summary.
 

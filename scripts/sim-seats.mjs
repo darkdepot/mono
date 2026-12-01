@@ -278,16 +278,21 @@ function step(db, dir, change, now) {
     } };
     sweep(LIVE);
     // A trial whose process died or whose deadline passed ends here, in the same transaction as the next grant.
-    for (const trial of Object.values(state.trials)) if (trial.status === 'active' && !trialLive(trial, at)) finishTrial(trial, Date.parse(at) >= Date.parse(trial.until) ? 'deadline' : 'process-ended', at, note);
+    const endTrials = when => { for (const trial of Object.values(state.trials)) if (trial.status === 'active' && !trialLive(trial, when)) finishTrial(trial, Date.parse(when) >= Date.parse(trial.until) ? 'deadline' : 'process-ended', at, note); };
+    endTrials(at);
     const result = change(state, { at, emit, note });
     // Tickets this change filed or reopened are checked too: a waiter is granted only with a live session.
     sweep(new Set(['waiting']));
-    // The machine's limit: a live trial's seats, else machine.json. Computed in every transaction, never stored.
+    // Freshness first (it may run git), then the machine's limit on a fresh clock: a live trial's seats, else
+    // machine.json. Computed in every transaction, never stored, so a trial past its deadline never grants.
+    const stale = new Map();
+    for (const ticket of tickets()) if (ticket.status === 'waiting') { const reason = staleReason(ticket); if (reason) stale.set(ticket.id, reason); }
+    endTrials(new Date(Math.max(Date.parse(at), now().getTime())).toISOString());
     const machine = machineSeats(dir);
-    const trial = Object.values(state.trials).find(record => trialLive(record, at)) ?? null;
+    const trial = Object.values(state.trials).find(record => record.status === 'active') ?? null;
     const seats = trial ? trial.seats : machine;
-    const { granted, abandoned } = grant(tickets(), seats, ticket => { const reason = staleReason(ticket); if (reason) ticket.staleReason = reason; return !reason; });
-    for (const id of abandoned) { const ticket = state.tickets[id]; close(ticket, 'abandoned', at, emit, { reason: ticket.staleReason }); delete ticket.staleReason; }
+    const { granted, abandoned } = grant(tickets(), seats, ticket => !stale.has(ticket.id));
+    for (const id of abandoned) close(state.tickets[id], 'abandoned', at, emit, { reason: stale.get(id) });
     for (const id of granted) {
       const ticket = state.tickets[id];
       Object.assign(ticket, { status: 'granted', grantedAt: at });
@@ -315,7 +320,10 @@ function awaitStop(ticket, at, reason) {
   Object.assign(ticket, { status: 'awaiting-stop', awaitingStop: { since: ticket.awaitingStop?.since ?? at, reason } });
 }
 // A trial holds its seats while its process lives and its deadline has not passed (U8); nothing has to undo it.
-const trialLive = (trial, at) => trial.status === 'active' && Date.parse(at) < Date.parse(trial.until) && sessionAlive(trial.owner);
+// The owner is checked strictly: a pid reused by this very process (a later hold, keeper or trial) is not the owner.
+const ownStart = processStartEpoch(process.pid);
+const ownerAlive = owner => owner?.pid === process.pid ? owner.procStart === ownStart : sessionAlive(owner);
+const trialLive = (trial, at) => trial.status === 'active' && Date.parse(at) < Date.parse(trial.until) && ownerAlive(trial.owner);
 function finishTrial(trial, reason, at, note) {
   Object.assign(trial, { status: 'ended', endedAt: at, reason });
   note('trial-ended', { trial: trial.id, seats: trial.seats, reason });
@@ -569,6 +577,7 @@ export function startTrial(input, { dir = simSeatsDir(), now, owner } = {}) {
     // Ended trials were swept before this change: an active one is live.
     const running = Object.values(state.trials).find(trial => trial.status === 'active');
     if (running) throw new SeatError(`trial ${running.id} is running until ${running.until}; one trial at a time`);
+    need(Date.parse(until) > Date.parse(at), '--until passed before the trial could start');
     const id = `tr-${at.replace(/[-:]/gu, '').replace(/\.\d+Z$/u, 'Z')}-${crypto.randomBytes(3).toString('hex')}`;
     const machine = machineSeats(dir);
     state.trials[id] = { id, seats: input.seats, until, owner: me, status: 'active', startedAt: at, endedAt: null, reason: null, machineSeats: machine };
@@ -587,13 +596,17 @@ export function endTrial(input, { dir = simSeatsDir(), now } = {}) {
 }
 const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 async function runTrial(input, dir) {
+  // Signals are taken before the id is printed, so a caller may interrupt as soon as it reads the id.
+  let interrupted = false, wake = null;
+  const onSignal = () => { interrupted = true; wake?.('interrupted'); };
+  for (const signal of SIGNALS) process.on(signal, onSignal);
   const trial = startTrial(input, { dir });
   process.stdout.write(`trial=${trial.id} seats=${trial.seats} until=${trial.until} machine=${trial.machineSeats}\n`);
   const reason = await new Promise(resolve => {
     let timer;
-    const onSignal = () => finish('interrupted');
     const finish = why => { clearTimeout(timer); for (const signal of SIGNALS) process.removeListener(signal, onSignal); resolve(why); };
-    for (const signal of SIGNALS) process.on(signal, onSignal);
+    wake = finish;
+    if (interrupted) return finish('interrupted');
     const tick = () => { const left = Date.parse(trial.until) - Date.now(); if (left <= 0) finish('deadline'); else timer = setTimeout(tick, Math.min(left, 60000)); };
     tick();
   });
@@ -622,15 +635,22 @@ export function renderStatus(tickets, { seats, machine = seats, trial = null } =
   if (trial) lines.push(`Идёт испытание мест ${quote(trial.id)}: машина ${trial.seats} ${seatWord(trial.seats)} до ${utc(trial.until)}, по machine.json ${machine}`);
   // The position is in the machine's one queue; a waiter is held back by a full product (named holders of the product)
   // or a full machine (named holders of the machine).
+  // Declared seats that differ among a product's live tickets (U1) ride on its waiting lines, or stand alone.
+  const mismatch = ticket => {
+    const declared = [...new Set(live.filter(other => other.product === ticket.product).map(other => other.seats))].sort((a, b) => a - b);
+    return declared.length > 1 ? `места ${productName(ticket)} объявлены по-разному (${declared.join(', ')}), действует ${productLimit(live, ticket.product)}` : null;
+  };
   waiting.forEach((ticket, index) => {
     if (!shown(ticket)) return;
     const mine = holders.filter(other => other.product === ticket.product), limit = productLimit(live, ticket.product), full = mine.length >= limit;
-    let text = `${quote(nameOf(ticket))} ждёт места для проверки на симуляторе: места ${productName(ticket)} ${mine.length} из ${limit}${full ? names(mine) : ''}, `
+    const text = `${quote(nameOf(ticket))} ждёт места для проверки на симуляторе: места ${productName(ticket)} ${mine.length} из ${limit}${full ? names(mine) : ''}, `
       + `машина ${holders.length} из ${seats}${full ? '' : names(holders)}; ${ordinal(index + 1)} в очереди`;
-    const declared = [...new Set(live.filter(other => other.product === ticket.product).map(other => other.seats))].sort((a, b) => a - b);
-    if (declared.length > 1) text += `; места ${productName(ticket)} объявлены по-разному (${declared.join(', ')}), действует ${limit}`;
-    lines.push(text);
+    lines.push(mismatch(ticket) ? `${text}; ${mismatch(ticket)}` : text);
   });
+  for (const product of new Set(holders.filter(shown).map(ticket => ticket.product))) {
+    const first = holders.find(ticket => ticket.product === product);
+    if (!waiting.some(ticket => ticket.product === product) && mismatch(first)) { const text = mismatch(first); lines.push(text[0].toUpperCase() + text.slice(1)); }
+  }
   for (const ticket of holders) if (ticket.status === 'awaiting-stop' && shown(ticket)) {
     const run = ticket.run ? `прогон ${quote(ticket.run)}` : `прогон не назван${ticket.attempt ? ` (попытка ${quote(ticket.attempt)})` : ''}`;
     lines.push(`${quote(nameOf(ticket))} ждёт подтверждения остановки: ${run}, место ${productName(ticket)} занято с ${utc(ticket.awaitingStop?.since ?? ticket.startingAt)}`);
@@ -652,17 +672,21 @@ export function summarize(events, trialId) {
   const own = events.filter(event => event.trial === trialId && event.event.startsWith('trial-'));
   if (!ids.length && !own.length) throw new SeatError(`no journal events for trial ${trialId}`);
   const started = own.find(event => event.event === 'trial-started') ?? null, ended = own.find(event => event.event === 'trial-ended') ?? null;
-  const set = new Set(ids), mine = events.filter(event => set.has(event.ticket)), of = name => mine.filter(event => event.event === name);
+  // A ticket granted outside this trial (it waited past the trial's end) is kept in the counts but left out of the
+  // mode's measurements, and the summary says so.
+  const outside = ids.filter(id => events.some(event => event.event === 'granted' && event.ticket === id && 'trial' in event && event.trial !== trialId));
+  const measured = new Set(ids.filter(id => !outside.includes(id)));
+  const mine = events.filter(event => measured.has(event.ticket)), of = name => mine.filter(event => event.event === name);
   const span = (from, to) => Date.parse(to) - Date.parse(from);
   const start = of('requested').map(event => event.at).sort()[0] ?? started?.at ?? null;
-  const verdicts = of('verdict'), last = verdicts.filter(event => event.outcome !== 'paused').map(event => event.at).sort().at(-1) ?? null;
+  const verdicts = events.filter(event => event.event === 'verdict' && ids.includes(event.ticket)), last = of('verdict').filter(event => event.outcome !== 'paused').map(event => event.at).sort().at(-1) ?? null;
   const checks = [];
   for (const begin of of('check-started')) {
     const close = of('check-ended').find(event => event.ticket === begin.ticket && event.evidence === begin.evidence);
     if (close) checks.push({ ticket: begin.ticket, issue: begin.issue ?? null, udid: begin.udid ?? null, evidence: begin.evidence, startedAt: begin.at, endedAt: close.at, ms: span(begin.at, close.at) });
   }
   // Each ticket's intervals are merged first, so only different tickets overlap.
-  const merged = ids.flatMap(id => checks.filter(check => check.ticket === id).map(check => [Date.parse(check.startedAt), Date.parse(check.endedAt)]).sort((a, b) => a[0] - b[0])
+  const merged = [...measured].flatMap(id => checks.filter(check => check.ticket === id).map(check => [Date.parse(check.startedAt), Date.parse(check.endedAt)]).sort((a, b) => a[0] - b[0])
     .reduce((out, [from, to]) => { const prev = out.at(-1); if (prev && from <= prev[1]) prev[1] = Math.max(prev[1], to); else out.push([from, to]); return out; }, []));
   let overlapMs = null, maxConcurrent = null;
   if (checks.length) {
@@ -676,9 +700,11 @@ export function summarize(events, trialId) {
   const waits = of('granted').map(event => ({ ticket: event.ticket, issue: event.issue ?? null, waitMs: event.waitMs }));
   const stops = of('stand-stopped'), finite = values => values.filter(Number.isFinite);
   const loads = finite(stops.map(event => event.peakLoad)), mems = finite(stops.map(event => event.minFreeMem));
-  const runs = ids.filter(id => of('stand-starting').some(event => event.ticket === id));
-  const has = (list, id) => list.some(event => event.ticket === id);
-  const failedTickets = runs.filter(id => verdicts.some(event => event.ticket === id && event.outcome === 'stand-failure') || (has(stops, id) && !has(verdicts, id)));
+  // Only verdicts after the run's stand-starting count for the run (a verdict before it does not hide a stand failure).
+  const runs = [...measured].filter(id => of('stand-starting').some(event => event.ticket === id));
+  const after = id => { const begin = mine.findIndex(event => event.event === 'stand-starting' && event.ticket === id); return mine.slice(begin + 1).filter(event => event.ticket === id); };
+  const has = (list, name) => list.some(event => event.event === name);
+  const failedTickets = runs.filter(id => { const rest = after(id); return rest.some(event => event.event === 'verdict' && event.outcome === 'stand-failure') || (has(rest, 'stand-stopped') && !has(rest, 'verdict')); });
   const summary = {
     trial: trialId, seats: started?.seats ?? null, machineSeats: started?.machineSeats ?? null, until: started?.until ?? null,
     startedAt: started?.at ?? null, endedAt: ended?.at ?? null, endReason: ended?.reason ?? null,
@@ -687,16 +713,20 @@ export function summarize(events, trialId) {
     waits, maxWaitMs: waits.length ? Math.max(...waits.map(wait => wait.waitMs)) : null, totalWaitMs: waits.length ? waits.reduce((sum, wait) => sum + wait.waitMs, 0) : null,
     peakLoad: loads.length ? Math.max(...loads) : null, minFreeMem: mems.length ? Math.min(...mems) : null,
     runs: runs.length, standFailures: failedTickets.length, standFailureShare: runs.length ? failedTickets.length / runs.length : null, failedTickets,
-    unfinished: runs.filter(id => !has(stops, id) && !has(verdicts, id)).length,
+    unfinished: runs.filter(id => { const rest = after(id); return !has(rest, 'stand-stopped') && !has(rest, 'verdict'); }).length,
+    outsideTrial: outside,
   };
   const minutes = ms => `${Number((ms / 60000).toFixed(1))} мин`;
   summary.line = [
     `Испытание ${quote(trialId)}${summary.seats ? ` на ${summary.seats} ${seatWord(summary.seats)}` : ''}: заявок ${summary.tickets}, вердиктов ${summary.verdicts}`,
     summary.lastVerdictMs === null ? 'последнего вердикта нет' : `последний вердикт через ${minutes(summary.lastVerdictMs)} от общего начала`,
-    checks.length ? `проверки на симуляторе пересекались ${minutes(overlapMs)}, до ${maxConcurrent} одновременно` : 'пересечение проверок не заявляется: нет интервалов check-*',
+    !checks.length ? 'пересечение проверок не заявляется: нет интервалов check-*'
+      : maxConcurrent >= 2 && overlapMs > 0 ? `проверки на симуляторе пересекались ${minutes(overlapMs)}, до ${maxConcurrent} одновременно`
+        : `проверки на симуляторе не пересекались (интервалов ${checks.length})`,
     waits.length ? `ожидание до ${minutes(summary.maxWaitMs)}, всего ${minutes(summary.totalWaitMs)}` : 'выдач не было',
     `пик загрузки ${summary.peakLoad === null ? 'не записан' : summary.peakLoad.toFixed(2)}, минимум свободной памяти ${summary.minFreeMem === null ? 'не записан' : `${(summary.minFreeMem / 2 ** 30).toFixed(1)} ГБ`}`,
     `прогонов ${summary.runs}, без вердикта из-за стенда ${summary.standFailures}${summary.runs ? ` (${Math.round(summary.standFailureShare * 100)}%)` : ''}`,
+    ...(outside.length ? [`вне испытания получили место и не учтены в замере: ${outside.map(id => quote(events.find(event => event.ticket === id)?.issue ?? id)).join(', ')}`] : []),
   ].join('; ') + '.';
   return summary;
 }

@@ -524,6 +524,10 @@ test('status: declared seats that differ are shown; a stop not confirmed has its
   const none = path.join(scratch(t), 'sim-seats');
   assert.deepEqual(statusLines({}, { dir: none }), []);
   assert.equal(fs.existsSync(none), false, 'status never creates the directory');
+  // Differing declarations are shown even when nobody waits.
+  const held = seatsDir(t, 3);
+  ask(held, app('APP-7', { seats: 3 }), owner); ask(held, app('APP-8', { seats: 2 }), owner);
+  assert.deepEqual(statusLines({ product: 'app' }, { dir: held }), ['Места App объявлены по-разному (2, 3), действует 2']);
 });
 
 // A scratch repository with n commits, for pinned versions.
@@ -546,7 +550,7 @@ test('trial --seats 2: two pinned checks run, the third waits with a line and st
   const id = await trialIdOf(run.child);
   const [b1, b2, b3] = heads.slice(0, 3).map((head, i) => ask(dir, pinned(repo, head, id, i + 1), owner));
   assert.deepEqual([b1.status, b2.status, b3.status], ['granted', 'granted', 'waiting']);
-  const r1 = raise(dir, b1.id); raise(dir, b2.id);
+  const r1 = raise(dir, b1.id), r2 = raise(dir, b2.id);
   const lines = statusLines({}, { dir });
   assert.match(lines[0], new RegExp(`^Идёт испытание мест \`${id}\`: машина 2 места до \\d\\d\\.\\d\\d\\.\\d{4} \\d\\d:\\d\\d UTC, по machine.json 1$`));
   assert.equal(lines[1], `\`build-3\` ${LINE}: места App 2 из 3, машина 2 из 2 (\`build-1\`, \`build-2\`); первая в очереди`);
@@ -557,6 +561,18 @@ test('trial --seats 2: two pinned checks run, the third waits with a line and st
   await run;
   const b4 = ask(dir, pinned(repo, heads[3], id, 4), owner);
   assert.equal(b4.status, 'waiting', 'one machine seat again');
+  // With one holder left the waiter still waits (two seats would grant it); after the last stop it gets machine.json's seat.
+  const r3 = raise(dir, b3.id);
+  stopRun(dir, b2.id, r2);
+  assert.equal(status(dir, b4.id).status, 'waiting', 'one seat, one holder');
+  stopRun(dir, b3.id, r3);
+  assert.equal(status(dir, b4.id).status, 'granted');
+  const grantedB4 = readJournal(dir).find(event => event.event === 'granted' && event.ticket === b4.id);
+  assert.deepEqual([grantedB4.seats.machine, grantedB4.trial], [1, null]);
+  // The summary keeps b4 counted but out of the mode's measurements: it got its seat outside the trial.
+  const summary = trialSummary({ trial: id }, { dir });
+  assert.deepEqual([summary.tickets, summary.outsideTrial, summary.runs], [4, [b4.id], 3]);
+  assert.match(summary.line, /вне испытания получили место и не учтены в замере: `s-/);
   const ended = readJournal(dir).filter(event => event.event === 'trial-ended');
   assert.deepEqual(ended.map(event => [event.trial, event.reason]), [[id, 'process-ended']]);
   assert.deepEqual(fs.readFileSync(path.join(dir, 'machine.json')), machine);
@@ -597,6 +613,33 @@ test('trial: the deadline and an interrupt end it; a second live trial is refuse
   assert.equal(readJournal(dir).filter(event => event.event === 'trial-ended').length, 3);
   assert.equal(fs.existsSync(path.join(dir, 'machine.json')), false);
   assert.throws(() => startTrial({ seats: 0, until: '+1m' }, { dir, owner: as }), /--seats/);
+  // The limit is taken on a fresh clock after the freshness checks: a deadline passed during the transaction grants nothing.
+  const late = seatsDir(t, 1);
+  request(app('APP-1'), { dir: late, session: as, now: clock(0) });
+  startTrial({ seats: 2, until: '+1m' }, { dir: late, owner: as, now: clock(1000) });
+  let calls = 0;
+  const crossing = () => new Date(t0 + (calls++ ? 120000 : 30000));
+  assert.equal(request(app('APP-2'), { dir: late, session: as, now: crossing }).status, 'waiting');
+  assert.equal(readJournal(late).find(event => event.event === 'trial-ended').reason, 'deadline');
+  // Neither another process's pid nor this process's own pid with another start time owns a trial.
+  const mine = seatsDir(t, 1);
+  startTrial({ seats: 2, until: '+10m' }, { dir: mine, owner: { pid: process.pid, procStart: (processStartEpoch(process.pid) ?? 0) - 100 } });
+  assert.equal(request(app('APP-1'), { dir: mine, session: as }).status, 'granted');
+  assert.equal(request(app('APP-2'), { dir: mine, session: as }).status, 'waiting', 'a reused own pid is not the trial owner');
+  assert.equal(readJournal(mine).find(event => event.event === 'trial-ended').reason, 'process-ended');
+});
+
+test('trial: two starts racing on a fresh machine give one trial', async t => {
+  const dir = seatsDir(t);
+  const runs = [cli(t, dir, ['trial', '--seats', '2', '--until', '+10m']), cli(t, dir, ['trial', '--seats', '3', '--until', '+10m'])];
+  const loser = await Promise.race(runs);
+  assert.equal(loser.code, EXIT.error, `${loser.stdout}${loser.stderr}`);
+  assert.match(loser.stderr, /is running/);
+  const winner = runs.find(run => run.child.exitCode === null);
+  assert.ok(winner, 'the other trial runs');
+  assert.equal(readJournal(dir).filter(event => event.event === 'trial-started').length, 1);
+  winner.child.kill('SIGINT');
+  assert.equal((await winner).code, EXIT.ok);
 });
 
 test('trial: a repeated delivery changes nothing; three builds x modes 1/2/3 give nine tickets and nine verdicts', t => {
@@ -679,6 +722,14 @@ test('summary: last verdict from the common start, check overlap, waits, load, m
   assert.equal(paused.seats, null);
   assert.match(paused.line, /пересечение проверок не заявляется: нет интервалов check-\*/);
   assert.throws(() => summarize([], 'tr-9'), /no journal events for trial tr-9/);
+  // A verdict before stand-starting does not hide a stop without a verdict; one check, or two that only touch, do not overlap.
+  const early = summarize([
+    req(0, 'v'), gr(0, 'v', 0), ev(1, 'verdict', 'v', { outcome: 'passed' }), ev(2, 'stand-starting', 'v'), ev(9, 'stand-stopped', 'v', { peakLoad: 1, minFreeMem: 1e9 }),
+    req(0, 'w'), gr(0, 'w', 0), ev(2, 'stand-starting', 'w'), ev(3, 'check-started', 'w', { evidence: 'r1' }), ev(5, 'check-ended', 'w', { evidence: 'r1' }),
+    ev(5, 'check-started', 'v', { evidence: 'r2' }), ev(8, 'check-ended', 'v', { evidence: 'r2' }), ev(8, 'verdict', 'w', { outcome: 'passed' }), ev(9, 'stand-stopped', 'w', {}),
+  ], 'tr-1');
+  assert.deepEqual([early.runs, early.failedTickets, early.overlapMs, early.maxConcurrent], [2, ['v'], 0, 1]);
+  assert.match(early.line, /проверки на симуляторе не пересекались \(интервалов 2\)/);
 });
 
 test('cli: status lines and the summary as JSON or one line', async t => {
