@@ -213,7 +213,8 @@ function secondPass(expected, ctx, prior, enforce) {
     // Host-written reports of this task; an unreadable one is checked where it is carried, not here.
     try {
       const old = reportCertificate(JSON.parse(fs.readFileSync(path.join(taskDir, name, 'task-report.json'), 'utf8')));
-      let saved = []; try { saved = JSON.parse(fs.readFileSync(path.join(taskDir, name, 'task-expected.json'), 'utf8')).expectedItems ?? []; } catch { /* marks unknown */ }
+      // Marks are optional (MONO-529): a missing or malformed expectations file never drops this report's history.
+      let saved = []; try { const items = JSON.parse(fs.readFileSync(path.join(taskDir, name, 'task-expected.json'), 'utf8')).expectedItems; if (Array.isArray(items)) saved = items; } catch { /* marks unknown */ }
       const oldItems = new Map((old.items ?? []).map(item => [item?.id, item])), oldMarks = new Map(saved.map(item => [item?.id, item]));
       for (const item of old.items ?? []) if (item?.outcome === 'passed') passed.push(item);
       for (const bug of old.bugs ?? []) if (bug?.class === 'successor')

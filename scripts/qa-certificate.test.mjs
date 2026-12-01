@@ -864,6 +864,19 @@ test('MONO-529 finding 2: a kind-less item keeps 0.58 matching; the report may n
   assert.equal(f.check().verdict, 'passed');
 });
 
+test('MONO-529 review: malformed expectations beside an earlier report keep its history; a regression still holds as in 0.58', t => {
+  const f = recheckFixture(t);
+  const file = path.join(f.dir(f.heads.A), 'task-expected.json');
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), expectedItems: {} }));
+  const expected = f.expectedFor(f.heads.B, { purpose: 'change', fullPass: { reason: 'Fix rewrote the list' } });
+  const cert = structuredClone(f.certB);
+  cert.items = f.items.map(item => ({ ...item, outcome: 'passed', evidence: [f.proof(f.heads.B, `${item.id}.cast`)] }));
+  cert.items[1] = { ...f.items[1], outcome: 'failed', reason: 'Hint disappeared', evidence: [f.proof(f.heads.B, 'c2-bad.cast')] };
+  cert.bugs = [{ id: 'B1', class: 'successor', item: 'C2', summary: 'Hint disappeared' }];
+  // v0.58.0 rejects this successor: C2 passed on head A.
+  assert.throws(() => f.check(cert, expected), /C2 passed on the previous head: regression/);
+});
+
 test('MONO-529 finding 3: a kind-less visual successor stays a separate task as in 0.58; with kind it goes to polish', t => {
   const { cert, expected, check, root } = fixture(t);
   const hint = { id: 'C2', source: 'heuristic', expectation: 'Empty list shows a hint' };

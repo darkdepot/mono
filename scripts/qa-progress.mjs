@@ -53,10 +53,12 @@ const expectedOf = (root, issue, head, scope) => {
 // MONO-529: a build is on the new rules when its expectations carry `kind`; a project pass also when the task
 // expectations of its build do. Without kind there is no progress file and the gate never reads one (0.58 rules).
 const kinded = items => Array.isArray(items) && items.some(item => item?.kind !== undefined);
+// Returns undefined when a project pass cannot tell (task expectations of its build missing or unreadable): the gate
+// then still honours a progress file there, and no pass starts.
 export function newRulesBuild(dir, scope, expected) {
   if (kinded(expected?.expectedItems)) return true;
   if (scope !== "project") return false;
-  try { return kinded(JSON.parse(fs.readFileSync(path.join(dir, "task-expected.json"), "utf8")).expectedItems); } catch { return false; }
+  try { return kinded(JSON.parse(fs.readFileSync(path.join(dir, "task-expected.json"), "utf8")).expectedItems); } catch { return undefined; }
 }
 
 // The key a continuation must match: kind of pass, build, project composition, recipe and expectations fingerprints.
@@ -91,7 +93,7 @@ export function startPass({ root, config, issue, head, scope, now = new Date().t
   const file = progressFile(root, issue, head, scope), expected = expectedOf(root, issue, head, scope);
   // A pass without behavior has no items to continue; its short certificate never needs a progress file.
   need(expected.kind !== "no-behavior", "a no-behavior pass has no items to continue; run it without a progress file");
-  need(newRulesBuild(path.dirname(file), scope, expected), "expectations without kind keep the old rules: no progress file, run the pass whole");
+  need(newRulesBuild(path.dirname(file), scope, expected) === true, "expectations without kind keep the old rules: no progress file, run the pass whole");
   const key = progressKey({ config, issue, head, scope, expected });
   fs.mkdirSync(path.dirname(file), { recursive: true });
   return locked(root, issue, () => startLocked({ file, expected, key, issue, head, scope, now }));

@@ -6,7 +6,8 @@ import { qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, close
 import { polishRemarks } from '../qa-remarks.mjs';
 import { validateShipCertificate } from '../ship-certificate.mjs';
 import { writeScreenCheck, writeScreenItems, writeScreenFindings } from '../review-rounds.mjs';
-import { startPass, recordStep, pausePass, settlePass } from '../qa-progress.mjs';
+import { startPass, recordStep, pausePass, settlePass, openPassReason } from '../qa-progress.mjs';
+import fs from 'node:fs';
 import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
 
 // Read-only deploy preparation; the caller supplies the freshly read PR head.
@@ -35,6 +36,21 @@ export const recordScreenItems = ({ pins, head, items }) => {
   return writeScreenItems(head, Array.isArray(list) ? list : list?.items, launchPins(pins), { recheck: list?.recheck ?? [] });
 };
 
+// MONO-529 (finding 12): before a rollback to 0.58, which reads no progress file, every pass that would hold the 0.59
+// gate over a report on its build: an open pass, or a closed one whose report is not the certificate it closed with.
+export function rollbackCheck(root) {
+  const qa = path.join(root, 'qa'), held = [];
+  const dirs = dir => { try { return fs.readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name); } catch { return []; } };
+  for (const issue of dirs(qa).filter(name => /^[A-Z][A-Z0-9]*-\d+$/.test(name))) for (const head of dirs(path.join(qa, issue)).filter(name => /^[a-f0-9]{40}$/.test(name)))
+    for (const scope of ['task', 'project']) {
+      const report = path.join(qa, issue, head, `${scope}-report.json`);
+      if (!fs.existsSync(path.join(qa, issue, head, `${scope}-progress.json`)) || !fs.existsSync(report)) continue;
+      const reason = openPassReason(root, issue, head, scope, fs.readFileSync(report));
+      if (reason) held.push({ issue, head, scope, reason });
+    }
+  return { held };
+}
+
 // MONO-521 (U6): the pass progress file of qa/<KEY>/<head>/<scope>-progress.json, written by the host only.
 function progress(action, args) {
   const scope = args.scope ?? 'task', base = { root: path.resolve(args.root), issue: args.issue, head: args.head, scope };
@@ -55,7 +71,7 @@ if (isMain(import.meta.url)) {
       ' | screen-items --pins <dispatch/KEY-aN/pins.json> --head <SHA> --items <file>' +
       ' | progress start|step|pause|settle --root <root> --issue <KEY> --head <SHA> [--scope task|project]' +
       ' [--config <file>] [--ship-report <file>] [--item <id> --result <outcome>] [--stand ok|failed] [--reason limit|stand|refused|sleep|time-limit]' +
-      ' | sleep-check --from <ISO> [--to <ISO>]' +
+      ' | sleep-check --from <ISO> [--to <ISO>] | rollback-check --root <root>' +
       ' | polish-remarks --root <root> --sources <file: [{issue, head}] merged source builds>' +
       ' | close-polish --root <root> --config <file> --issue <KEY> --head <current main SHA>';
     if (command === 'digest') {
@@ -89,6 +105,12 @@ if (isMain(import.meta.url)) {
       const closed = closePolish({ root: path.resolve(args.root), config: readJson(args.config), issue: args.issue, head: args.head });
       console.log(JSON.stringify(closed));
       if (closed.state !== 'closed') process.exitCode = closed.state === 'waiting' ? 2 : 1;
+    } else if (command === 'rollback-check') {
+      allowedFlags(args, ['root']);
+      if (!args.root) throw new Error(`${usage}\nmissing --root`);
+      const result = rollbackCheck(path.resolve(args.root));
+      console.log(JSON.stringify(result));
+      if (result.held.length) process.exitCode = 1;
     } else if (command === 'sleep-check') {
       allowedFlags(args, ['from', 'to']);
       if (!args.from) throw new Error(`${usage}\nmissing --from`);

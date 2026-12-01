@@ -35,7 +35,9 @@ const send=v=>{write(); console.log(JSON.stringify(v)); process.exit(0);};
 const fail=m=>{write(); console.error(m); process.exit(1);};
 const conn=nodes=>({nodes,pageInfo:{hasNextPage:false,endCursor:null}});
 if(name==='gh') {
- if(a[0]==='pr' && a[1]==='merge') { if(a.includes('--auto') || !a.includes('--squash') || a.at(-1)!==s.head) fail('unsafe merge'); s.merged=true; send({}); }
+ if(a[0]==='pr' && a[1]==='merge') { if(a.includes('--auto') || !a.includes('--squash') || a.at(-1)!==s.head) fail('unsafe merge');
+  if(s.probeMutex){ try{ require('node:child_process').execFileSync(process.execPath,['--input-type=module','-e',s.probeMutex],{stdio:'ignore'}); s.probe='free'; }catch{ s.probe='held'; } }
+  if(s.mergeFail){ s.mergeFail=false; fail('merge refused'); } s.merged=true; send({}); }
  const endpoint=a.find(x=>x.startsWith('repos/'));
  if(a[1]==='graphql') {
   if(s.advanceOnSnapshot&&!s.advanced){s.clock+=600001;s.advanced=true;}
@@ -842,6 +844,31 @@ test('MONO-520 a refused repair build never binds the repair; the next build of 
   assert.equal((await f.call('merge', { fix: 'MONO-424' })).state, 'merged');
   assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix.head, G);
 });
+test('MONO-529 review: gh refusing the merge of a repair head leaves its run; the next head of the PR supersedes it', async t => {
+  const f = fixture(t);
+  await f.badNew(); await f.call('rollback', { repairIssue: 'MONO-424' }); await f.call('outcome');
+  const toHead = head => {
+    f.request.head = head; f.request.issue = 'MONO-424'; f.request.certificate = cert(head, 'MONO-424');
+    f.mutate(s => { s.head = head; s.merge = FM; s.main = FM; s.merged = false; s.checks[0].checkSuite.commit.oid = head;
+      s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${head}`, created_at: new Date(s.clock).toISOString() }]; });
+  };
+  toHead(F); qaGate(f, 'MONO-424', F, { green: true });
+  f.mutate(s => { s.mergeFail = true; });
+  await assert.rejects(f.call('merge', { fix: 'MONO-424' }), /merge refused/);
+  assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix.head, F, 'bound right before the refused merge');
+  const G = '9'.repeat(40); toHead(G); qaGate(f, 'MONO-424', G, { green: true, fullPass: 'Fix rewrote the empty account' });
+  assert.equal((await f.call('merge', { fix: 'MONO-424' })).state, 'merged');
+  assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix.head, G);
+  const stale = JSON.parse(fs.readFileSync(path.join(f.root, 'landing/deploy', `${F}.json`)));
+  assert.deepEqual([typeof stale.closedAt, stale.supersededBy, stale.merge ?? null], ['number', G, null]);
+});
+test('MONO-529 review: the task mutex is held from the last QA check through gh pr merge', async t => {
+  const f = fixture(t); qaGate(f, 'MONO-423', H, { green: true });
+  f.mutate(s => { s.probeMutex = `import { withTaskMutex } from ${JSON.stringify(path.resolve('scripts/qa-mutex.mjs'))};
+    withTaskMutex(${JSON.stringify(f.root)}, 'MONO-423', () => 0, { busyMs: 0 });`; });
+  assert.equal((await f.call('merge')).state, 'merged');
+  assert.equal(f.read().probe, 'held');
+});
 
 // MONO-529 (finding 6): QA is read again right before `gh pr merge`; a pass opened on this SHA after the first check
 // holds the merge, and a repair head refused after green QA never binds the repair.
@@ -872,4 +899,29 @@ test('MONO-529 finding 6: a repair head refused after green QA never binds; the 
   const G = '9'.repeat(40); toHead(G); qaGate(f, 'MONO-424', G, { green: true, fullPass: 'Fix rewrote the empty account' });
   assert.equal((await f.call('merge', { fix: 'MONO-424' })).state, 'merged');
   assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix.head, G);
+});
+test('MONO-529 review: gh refusing the merge of a repair head leaves its run; the next head of the PR supersedes it', async t => {
+  const f = fixture(t);
+  await f.badNew(); await f.call('rollback', { repairIssue: 'MONO-424' }); await f.call('outcome');
+  const toHead = head => {
+    f.request.head = head; f.request.issue = 'MONO-424'; f.request.certificate = cert(head, 'MONO-424');
+    f.mutate(s => { s.head = head; s.merge = FM; s.main = FM; s.merged = false; s.checks[0].checkSuite.commit.oid = head;
+      s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${head}`, created_at: new Date(s.clock).toISOString() }]; });
+  };
+  toHead(F); qaGate(f, 'MONO-424', F, { green: true });
+  f.mutate(s => { s.mergeFail = true; });
+  await assert.rejects(f.call('merge', { fix: 'MONO-424' }), /merge refused/);
+  assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix.head, F, 'bound right before the refused merge');
+  const G = '9'.repeat(40); toHead(G); qaGate(f, 'MONO-424', G, { green: true, fullPass: 'Fix rewrote the empty account' });
+  assert.equal((await f.call('merge', { fix: 'MONO-424' })).state, 'merged');
+  assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix.head, G);
+  const stale = JSON.parse(fs.readFileSync(path.join(f.root, 'landing/deploy', `${F}.json`)));
+  assert.deepEqual([typeof stale.closedAt, stale.supersededBy, stale.merge ?? null], ['number', G, null]);
+});
+test('MONO-529 review: the task mutex is held from the last QA check through gh pr merge', async t => {
+  const f = fixture(t); qaGate(f, 'MONO-423', H, { green: true });
+  f.mutate(s => { s.probeMutex = `import { withTaskMutex } from ${JSON.stringify(path.resolve('scripts/qa-mutex.mjs'))};
+    withTaskMutex(${JSON.stringify(f.root)}, 'MONO-423', () => 0, { busyMs: 0 });`; });
+  assert.equal((await f.call('merge')).state, 'merged');
+  assert.equal(f.read().probe, 'held');
 });

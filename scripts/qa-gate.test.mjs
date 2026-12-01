@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { qaDeliveryState, qaRecipeDigest, qaRecipeSource, requireQaPassed, closePolish } from './qa-gate.mjs';
-import { startPass, recordStep, pausePass, settlePass, progressFile } from './qa-progress.mjs';
+import { startPass, recordStep, pausePass, settlePass, progressFile, newRulesBuild } from './qa-progress.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
 import { parsePmsetLog, detectSleep, readPmsetLog, sleepByGap } from './qa-sleep.mjs';
 import { readRemarks, transferCertificateRemarks, polishRemarks } from './qa-remarks.mjs';
@@ -785,6 +785,24 @@ test('MONO-521 a project pass records its visual remarks apart from the task pas
   assert.ok(first.evidence.every(file => file.startsWith(path.join(fs.realpathSync(f.root), 'qa', f.issue, f.head) + path.sep)));
 });
 
+// MONO-529 finding 12: before a rollback to 0.58 the host lists every pass that would hold the 0.59 gate.
+test('MONO-529 finding 12: rollback-check lists an open pass and a closed one whose report was replaced, nothing else', t => {
+  const f = passGate(t);
+  const run = () => spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'rollback-check', '--root', f.root], { encoding: 'utf8' });
+  assert.deepEqual([run().status, JSON.parse(run().stdout)], [0, { held: [] }], 'a report without a progress file is read alike by both');
+  const older = fs.readFileSync(path.join(f.root, 'qa', f.issue, f.head, 'task-report.json'));
+  startPass({ ...f.base, config: f.config, now: at(0) });
+  let out = run();
+  assert.equal(out.status, 1); assert.deepEqual(JSON.parse(out.stdout).held.map(row => [row.issue, row.scope]), [[f.issue, 'task']]);
+  for (const [id, minute] of [['A1', 1], ['L1', 2], ['V2', 3]]) recordStep({ ...f.base, item: id, result: id === 'L1' ? 'failed' : 'passed', now: at(minute) });
+  f.publish(1);
+  assert.equal(settlePass({ ...f.base, config: f.config, now: at(4) }).action, 'closed');
+  assert.equal(run().status, 0);
+  fs.writeFileSync(path.join(f.root, 'qa', f.issue, f.head, 'task-report.json'), older);
+  out = run();
+  assert.equal(out.status, 1); assert.match(JSON.parse(out.stdout).held[0].reason, /not the certificate pass 1 was closed with/);
+});
+
 // MONO-529 finding 8: progress files and the remark ledger of a task share one SQLite mutex (BEGIN IMMEDIATE). A live
 // holder keeps it, a killed one releases it with its process, and concurrent ledger writers lose nothing.
 const mutexScript = path.resolve('scripts/qa-mutex.mjs'), remarksScript = path.resolve('scripts/qa-remarks.mjs');
@@ -1083,6 +1101,15 @@ test('MONO-529 finding 1: a kind-less build has no progress file; an open one be
   // A closed file bound to other bytes holds only on the new rules, too.
   fs.writeFileSync(progressFile(f.root, f.issue, f.head, 'task'), JSON.stringify({ pass: 1, closedAt: '2026-12-01T00:02:00.000Z', closedBy: 'certificate', certificate: '0'.repeat(64) }));
   assert.equal(qaDeliveryState(f.input).state, 'passed');
+  // A project pass reads the rules from the task expectations of its build; unreadable ones fail closed (undefined:
+  // the gate honours a progress file there and no pass starts).
+  const dir = path.join(f.root, 'qa', f.issue, f.head), project = { expectedItems: [{ id: 'R1' }] };
+  assert.equal(newRulesBuild(dir, 'project', project), false);
+  fs.writeFileSync(path.join(dir, 'task-expected.json'), '{');
+  assert.equal(newRulesBuild(dir, 'project', project), undefined);
+  fs.rmSync(path.join(dir, 'task-expected.json'));
+  assert.equal(newRulesBuild(dir, 'project', project), undefined);
+  assert.equal(newRulesBuild(dir, 'task', project), false);
   // A project pass is on the new rules when the task expectations of its build carry kind.
   const k = passGate(t);
   startPass({ ...k.base, config: k.config, now: at(0) });

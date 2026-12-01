@@ -93,9 +93,10 @@ refusal too. `deploy.mjs merge` checks QA first, before the repair binding and a
 run record: it writes the lists to `qa/<KEY>/<head>/gate.json` on pass and refusal,
 and a refusal returns `blocked` with no run file, so the next head of the same PR
 merges normally. It reads QA again right before `gh pr merge`, after the GitHub
-checks and the landing guard, rewriting `gate.json`; the repair is bound only then,
-so a head refused at any check binds nothing, and a binding on a head of the same PR
-that never merged gives way to its next head. `outcome` adds `qa.lists` from the passed `gate.json` of the merged head.
+checks and the landing guard, rewriting `gate.json`, and holds the task mutexes of
+this task and its project's tasks from that check through `gh pr merge`; the repair
+is bound only then, so a head refused at any check binds nothing, and a binding or
+open run of a head of the same PR that never merged gives way to its next head. `outcome` adds `qa.lists` from the passed `gate.json` of the merged head.
 Expectations with `kind` (mockup items) follow `templates/qa-output.md`: only
 `action`, `value`, `state` and `task` items hold; a failed `look` is a visual remark;
 `standGap` marks a look or state the recipe cannot reach. Without `kind` nothing changes.
@@ -126,7 +127,9 @@ item first moves its visual remarks into `qa/<KEY>/remarks.json` (by id, no
 duplicates, evidence beside the build), then closes the file with `closedAt` and the
 certificate digest; a crash in between is settled by the next run, a report of
 another pass never closes it. The closed file stays: pauses, resumes and the
-artboards checked, for the measurement.
+artboards checked, for the measurement. Before a rollback to 0.58 `qa.mjs
+rollback-check --root <root>` lists every pass that would still hold this gate
+(UPGRADING has the procedure).
 Ship green remains a code/review milestone **before QA**, not permission to merge.
 Do not require QA in the worker's ship publication: the host launches it afterwards.
 Save the green certificate read back from Issue comments/resources as host JSON
