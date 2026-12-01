@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateQaCertificate, qaLists } from './qa-certificate.mjs';
 import { validateQaConfig } from './qa-recipe.mjs';
+import { openPassReason } from './qa-progress.mjs';
 
 const registry = fileURLToPath(new URL('../references/qa-recipes.md', import.meta.url));
 const sha = value => /^[a-f0-9]{40}$/.test(value ?? '');
@@ -96,6 +97,9 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate }) 
     }
     const check = (scope, target, overrides) => {
       const dir = path.join(root, 'qa', target.issue, target.head);
+      // MONO-521 (U6): an open progress file holds the gate, even over an older report on this build.
+      const open = openPassReason(root, target.issue, target.head, scope);
+      if (open) throw Object.assign(new Error(`QA: ${open}`), { code: 'QA_PASS_OPEN' });
       const expected = { ...read(path.join(dir, `${scope}-expected.json`)), ...overrides,
         issue: target.issue, head: target.head, scope, mode: 'ship', recipeSource };
       // The saved fingerprint is verified against the live recipe, never replaced by it;
@@ -103,7 +107,11 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate }) 
       if (expected.recheck !== undefined || expected.recipeDigest !== undefined)
         need(expected.recipeDigest === qaRecipeDigest(config), 'recipe changed since the expectations were saved');
       // A scoped recheck (MONO-484) reads its prior pass only from this task's qa/<KEY>/ folder.
-      const cert = validateQaCertificate(read(path.join(dir, `${scope}-report.json`)), expected,
+      // One read of the report: the bytes a closed pass is bound to are the bytes validated.
+      const reportBytes = fs.readFileSync(path.join(dir, `${scope}-report.json`));
+      const closed = openPassReason(root, target.issue, target.head, scope, reportBytes);
+      if (closed) throw Object.assign(new Error(`QA: ${closed}`), { code: 'QA_PASS_OPEN' });
+      const cert = validateQaCertificate(JSON.parse(reportBytes), expected,
         { taskDir: path.join(root, 'qa', target.issue) });
       for (const [name, rows] of Object.entries(qaLists(cert))) lists[name].push(...rows.map(row => ({ ...row, scope })));
       need(cert.gateEligible, `${scope} certificate cannot open gates`);
@@ -120,7 +128,7 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate }) 
     return { state: 'passed', reason: final ? 'task and project QA passed' : 'task QA passed',
       ...(successors.length ? { successors } : {}), lists };
   } catch (error) {
-    return { state: error.code === 'ENOENT' ? 'waiting' : 'failed',
+    return { state: ['ENOENT', 'QA_PASS_OPEN'].includes(error.code) ? 'waiting' : 'failed',
       reason: error.message.startsWith('QA: ') ? error.message : `QA: ${error.message}`, connected, ...(connected ? { lists } : {}) };
   }
 }

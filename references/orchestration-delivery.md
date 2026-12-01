@@ -95,6 +95,30 @@ merges normally. `outcome` adds `qa.lists` from the passed `gate.json` of the me
 Expectations with `kind` (mockup items) follow `templates/qa-output.md`: only
 `action`, `value`, `state` and `task` items hold; a failed `look` is a visual remark;
 `standGap` marks a look or state the recipe cannot reach. Without `kind` nothing changes.
+
+Interrupted passes (host only; a pass the host started this way). Before the first
+action run `qa.mjs progress start --root <root> --issue <KEY> --head <SHA> [--scope
+task|project] --config <config>`: it opens `qa/<KEY>/<head>/<scope>-progress.json` with
+the key (kind of pass, build, project composition, recipe digest, expectations digest)
+and gives the pass number the certificate carries as `pass`. Record each item with
+`progress step --item <id> --result <outcome>` and a step that found the stand not
+answering with `--stand failed`. A request limit, a stand crash, a refusal although
+the recipe has a way, or the host's sleep is a transient failure: `progress pause
+--reason limit|stand|refused|sleep`, no certificate, restart the stand; the 60 and
+120 minute limits are `--reason time-limit`, a pause too. Sleep is read from the
+power journal of `pmset -g log` (a Sleep line inside the pass); without a journal a
+gap over 10 minutes between adjacent steps after which the stand does not answer; a
+long step that succeeded is not sleep; `qa.mjs sleep-check --from <ISO>` shows it.
+`progress start` again with the same key resumes from the first item without a
+result; another key (build, recipe, expectations) closes the old file as superseded
+and starts a full pass with the next number. While the file is open the gate answers
+`waiting`, even over an older report on this build. After publishing the certificate
+run `progress settle`: a report with the same pass number and a result for every
+item first moves its visual remarks into `qa/<KEY>/remarks.json` (by id, no
+duplicates, evidence beside the build), then closes the file with `closedAt` and the
+certificate digest; a crash in between is settled by the next run, a report of
+another pass never closes it. The closed file stays: pauses, resumes and the
+artboards checked, for the measurement.
 Ship green remains a code/review milestone **before QA**, not permission to merge.
 Do not require QA in the worker's ship publication: the host launches it afterwards.
 Save the green certificate read back from Issue comments/resources as host JSON
@@ -412,6 +436,28 @@ default stays off without an error, and an explicit `screenCheck: true` is refus
   with the report link; neither spends a round or runs the reviewer or host
   verification. `passed` lets the first round run. From the first spent round
   on, task changes included, the collection no longer waits.
+- By items (only for an attempt whose expectations carry `kind`; until the host
+  writes `kind`, every check uses `--outcome` as above). Before the first check
+  of a head save the list with `qa.mjs screen-items --pins <pins> --head <SHA>
+  --items <file>`: the task's artboards × drawn modes × `look`, `action`, `value`,
+  `state` items, plus look fixes «Готово, когда» names outright as `task` items
+  without `kind`; other task lines stay in QA after Ship. The list sits beside
+  the result (`screen-check/<head>.items.json`), bound to head, attempt and
+  mockup digest, and is fixed once the head has a result. Then `qa.mjs
+  screen-check --pins <pins> --head <SHA> --findings <file> --report <link>`:
+  each item `passed`, `holds`, `blocked` (behind a broken transition), `remark`
+  (a `look` only; never holds), `transient` (the stand failed) or `stand-gap`
+  (a `look` or `state` the recipe cannot reach). Any `holds` or `blocked`:
+  `mismatches` to the worker. Otherwise an item or a whole drawn mode without an
+  outcome, or `transient`: `continue`, the round keeps waiting and the watcher
+  asks for the continuation; a check of the same head gives outcomes only to the
+  items without one. `passed` only with every item finished. The next head carries
+  `passed`, `remark` and `stand-gap` items not checked again; held, blocked and
+  unfinished items keep their identity in its list and need an outcome there; name
+  the items the fix touched in `recheck` of the items file, they never carry.
+  With a list, `--outcome` is refused. The result keeps the request time and
+  collection of the collector's note; remarks go to `qa/<KEY>/remarks.json` with
+  their evidence copied beside the build.
 - Result: write the mismatches (artboard, expected/actual, snapshot) as one
   «Изменение задачи» comment on the Issue and pass its link as `--report`: the
   live worker gets it in the gate line and fixes without a resume (a stopped

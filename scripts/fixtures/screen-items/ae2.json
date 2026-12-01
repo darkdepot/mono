@@ -1,0 +1,19 @@
+{
+  "note": "Synthetic AE2: the chart height named in «Готово, когда» is lower than the artboard and holds in the first check; the label padding next to it is a remark.",
+  "items": [
+    { "id": "T-CHART", "source": "task", "artboard": "03-chart", "mode": "light", "expectation": "The chart is 240 pt high as on artboard 03." },
+    { "id": "L-03", "source": "design", "kind": "look", "artboard": "03-chart", "mode": "light", "expectation": "The chart screen matches artboard 03 in light mode." },
+    { "id": "V-03", "source": "design", "kind": "value", "artboard": "03-chart", "mode": "light", "expectation": "The chart shows the month's sum." }
+  ],
+  "checks": [
+    {
+      "head": "a",
+      "findings": [
+        { "id": "T-CHART", "outcome": "holds", "actual": "The chart is 180 pt high.", "evidence": ["03-pair.png"] },
+        { "id": "L-03", "outcome": "remark", "actual": "The axis label padding is 4 pt instead of 8 pt.", "evidence": ["03-pair.png"] },
+        { "id": "V-03", "outcome": "passed", "evidence": ["03-sum.png"] }
+      ],
+      "expect": { "outcome": "mismatches", "holding": ["T-CHART"], "unfinished": [], "remarks": ["SC-L-03"] }
+    }
+  ]
+}

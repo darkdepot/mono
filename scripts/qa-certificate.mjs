@@ -233,6 +233,8 @@ function validate(report, expected, ctx) {
   need(text(cert[target]) && text(expected[target]) && cert[target] === expected[target], `${target} mismatch`);
   need(sha(cert.head) && sha(cert.base) && cert.head === expected.head && cert.base === expected.base, 'head/base mismatch');
   need(['passed', 'failed', 'unverified'].includes(cert.verdict), 'verdict required');
+  // MONO-521 (U6): the pass number the host gave at the start of the pass; it closes that pass's progress file.
+  need(cert.pass === undefined || (Number.isInteger(cert.pass) && cert.pass > 0), 'pass must be a positive integer');
   need(['ship', 'given-version'].includes(cert.mode), 'mode required');
   need(['config', 'registry', 'file'].includes(cert.recipeSource), 'recipeSource required');
   need(cert.mode === expected.mode && cert.recipeSource === expected.recipeSource, 'mode/recipe source mismatch');

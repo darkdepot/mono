@@ -1,0 +1,53 @@
+{
+  "note": "Anonymized shape of a real task with seven forms: check 1 holds the menu transition and the six forms behind it are blocked; check 2 on the fixed head gives them outcomes: the sum, the keyboard over the buttons and the missing add action hold, seven looks are remarks.",
+  "items": [
+    { "id": "L-01", "source": "design", "kind": "look", "artboard": "01-menu", "mode": "light", "expectation": "The menu matches artboard 01." },
+    { "id": "A-MENU", "source": "design", "kind": "action", "artboard": "01-menu", "mode": "light", "expectation": "Each menu entry opens its form." },
+    { "id": "L-02", "source": "design", "kind": "look", "artboard": "02-form", "mode": "light", "expectation": "Form 02 matches its artboard." },
+    { "id": "L-03", "source": "design", "kind": "look", "artboard": "03-form", "mode": "light", "expectation": "Form 03 matches its artboard." },
+    { "id": "L-04", "source": "design", "kind": "look", "artboard": "04-form", "mode": "light", "expectation": "Form 04 matches its artboard." },
+    { "id": "L-05", "source": "design", "kind": "look", "artboard": "05-form", "mode": "light", "expectation": "Form 05 matches its artboard." },
+    { "id": "L-06", "source": "design", "kind": "look", "artboard": "06-form", "mode": "light", "expectation": "Form 06 matches its artboard." },
+    { "id": "L-07", "source": "design", "kind": "look", "artboard": "07-form", "mode": "light", "expectation": "Form 07 matches its artboard." },
+    { "id": "V-SUM", "source": "design", "kind": "value", "artboard": "03-form", "mode": "light", "expectation": "The form shows the entered sum." },
+    { "id": "S-KEYBOARD", "source": "design", "kind": "state", "artboard": "04-form", "mode": "light", "expectation": "With the keyboard open the buttons stay visible." },
+    { "id": "A-ADD", "source": "design", "kind": "action", "artboard": "05-form", "mode": "light", "expectation": "The add outgoing action is there and opens its form." }
+  ],
+  "checks": [
+    {
+      "head": "a",
+      "findings": [
+        { "id": "L-01", "outcome": "passed", "evidence": ["c1-01.png"] },
+        { "id": "A-MENU", "outcome": "holds", "actual": "The menu entries do not open their forms.", "evidence": ["c1-menu.mp4"] },
+        { "id": "L-02", "outcome": "blocked", "reason": "Behind the broken menu transition." },
+        { "id": "L-03", "outcome": "blocked", "reason": "Behind the broken menu transition." },
+        { "id": "L-04", "outcome": "blocked", "reason": "Behind the broken menu transition." },
+        { "id": "L-05", "outcome": "blocked", "reason": "Behind the broken menu transition." },
+        { "id": "L-06", "outcome": "blocked", "reason": "Behind the broken menu transition." },
+        { "id": "L-07", "outcome": "blocked", "reason": "Behind the broken menu transition." },
+        { "id": "V-SUM", "outcome": "blocked", "reason": "Behind the broken menu transition." },
+        { "id": "S-KEYBOARD", "outcome": "blocked", "reason": "Behind the broken menu transition." },
+        { "id": "A-ADD", "outcome": "blocked", "reason": "Behind the broken menu transition." }
+      ],
+      "expect": { "outcome": "mismatches", "holding": ["A-MENU", "L-02", "L-03", "L-04", "L-05", "L-06", "L-07", "V-SUM", "S-KEYBOARD", "A-ADD"], "unfinished": [], "remarks": [] }
+    },
+    {
+      "head": "b",
+      "findings": [
+        { "id": "A-MENU", "outcome": "passed", "evidence": ["c2-menu.mp4"] },
+        { "id": "L-01", "outcome": "remark", "actual": "The menu spacing changed with the fix.", "evidence": ["c2-01.png"] },
+        { "id": "L-02", "outcome": "remark", "actual": "The header weight differs.", "evidence": ["c2-02.png"] },
+        { "id": "L-03", "outcome": "remark", "actual": "The field corner radius differs.", "evidence": ["c2-03.png"] },
+        { "id": "L-04", "outcome": "remark", "actual": "The hint color differs.", "evidence": ["c2-04.png"] },
+        { "id": "L-05", "outcome": "remark", "actual": "The icon size differs.", "evidence": ["c2-05.png"] },
+        { "id": "L-06", "outcome": "remark", "actual": "The divider is missing.", "evidence": ["c2-06.png"] },
+        { "id": "L-07", "outcome": "remark", "actual": "The title wraps on two lines.", "evidence": ["c2-07.png"] },
+        { "id": "V-SUM", "outcome": "holds", "actual": "The form shows a different sum than entered.", "evidence": ["c2-sum.png"] },
+        { "id": "S-KEYBOARD", "outcome": "holds", "actual": "The keyboard covers the save buttons.", "evidence": ["c2-keyboard.png"] },
+        { "id": "A-ADD", "outcome": "holds", "actual": "The add outgoing action is missing.", "evidence": ["c2-05.png"] }
+      ],
+      "expect": { "outcome": "mismatches", "holding": ["V-SUM", "S-KEYBOARD", "A-ADD"], "unfinished": [],
+        "remarks": ["SC-L-01", "SC-L-02", "SC-L-03", "SC-L-04", "SC-L-05", "SC-L-06", "SC-L-07"] }
+    }
+  ]
+}

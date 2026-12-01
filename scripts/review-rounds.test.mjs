@@ -6,7 +6,8 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { admitRound, recordResult, readLedger, inFlight, waitForRound, requestDigest, roundRequestName, collectorLock, hostRunMarker, hostRunCheckout, evidenceSnapshot, evidenceTouched, recoverHostRun, writeScreenCheck, readScreenCheck } from "./review-rounds.mjs";
+import { admitRound, recordResult, readLedger, inFlight, waitForRound, requestDigest, roundRequestName, collectorLock, hostRunMarker, hostRunCheckout, evidenceSnapshot, evidenceTouched, recoverHostRun, writeScreenCheck, readScreenCheck, writeScreenItems, writeScreenFindings, readScreenItems, screenCheckHold } from "./review-rounds.mjs";
+import { readRemarks } from "./qa-remarks.mjs";
 import { processStart } from "./runtime.mjs";
 
 const scripts = path.dirname(fileURLToPath(import.meta.url));
@@ -441,4 +442,200 @@ test("MONO-481 screen check result path: a symlink in the chain is refused", () 
     assert.equal(readScreenCheck(head, pins), null, "a symlinked result file");
     assert.throws(() => writeScreenCheck(head, "passed", "report", pins), /symlink/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+// MONO-521 (U5): the screen check by items. A fixture names the saved list and checks on heads "a", "b", ...;
+// evidence names become files of a scratch folder.
+function screenAttempt(prefix) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix)), dir = path.join(root, "dispatch", "MONO-999-a1"), file = path.join(dir, "pins.json");
+  fs.mkdirSync(path.join(dir, "snapshot/design"), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ screenCheck: true }));
+  fs.writeFileSync(path.join(dir, "snapshot/design.json"), JSON.stringify({ images: "v1" }));
+  fs.writeFileSync(path.join(dir, "snapshot/design/01-screen.png"), "png v1");
+  const shots = path.join(root, "shots"); fs.mkdirSync(shots);
+  const evidence = name => { const shot = path.join(shots, name); if (!fs.existsSync(shot)) fs.writeFileSync(shot, `shot ${name}`); return shot; };
+  const findings = list => list.map(entry => ({ ...entry, ...(entry.evidence ? { evidence: entry.evidence.map(evidence) } : {}) }));
+  return { root, pins: { file, digest: crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex") }, findings, evidence };
+}
+const sha = letter => letter.repeat(40);
+const screenFixture = name => JSON.parse(fs.readFileSync(path.join(scripts, "fixtures/screen-items", `${name}.json`), "utf8"));
+const holdOf = (f, letter) => screenCheckHold({ pins: { screenCheck: true }, binding: f.pins, spent: 0, head: sha(letter) });
+
+for (const name of ["ae1", "ae2", "forms-881"]) test(`MONO-521 screen check by items: fixture ${name}`, () => {
+  const fixture = screenFixture(name), f = screenAttempt(`mono-screen-${name}-`);
+  try {
+    for (const check of fixture.checks) {
+      writeScreenItems(sha(check.head), fixture.items, f.pins);
+      const result = writeScreenFindings(sha(check.head), f.findings(check.findings), `https://linear.app/x#comment-${check.head}`, f.pins);
+      assert.deepEqual({ outcome: result.outcome, holding: result.holding, unfinished: result.unfinished, remarks: result.remarks }, check.expect, `${name} head ${check.head}`);
+      const hold = holdOf(f, check.head);
+      if (check.expect.outcome === "passed") assert.equal(hold, null, "a passed check releases the first round; remarks never hold");
+      else assert.equal(hold.state, "mismatches");
+    }
+    const remarks = readRemarks(f.root, "MONO-999");
+    assert.deepEqual(remarks.map(remark => remark.id).sort(), [...new Set(fixture.checks.flatMap(check => check.expect.remarks))].sort());
+    for (const remark of remarks) {
+      assert.equal(remark.outcome, "open");
+      assert.ok(remark.item && remark.artboard && remark.mode && remark.expected && remark.actual && remark.head, "id, item, artboard, mode, expected, actual and build");
+      assert.ok(remark.evidence.length > 0);
+      for (const file of remark.evidence) assert.ok(file.startsWith(path.join(fs.realpathSync(f.root), "qa/MONO-999", remark.head) + path.sep), "evidence copied beside the build");
+    }
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("MONO-521 screen check by items: 881 shape: the next head must give the blocked forms an outcome", () => {
+  const fixture = screenFixture("forms-881"), f = screenAttempt("mono-screen-carry-");
+  try {
+    writeScreenItems(sha("a"), fixture.items, f.pins);
+    writeScreenFindings(sha("a"), f.findings(fixture.checks[0].findings), "r1", f.pins);
+    writeScreenItems(sha("b"), fixture.items, f.pins);
+    // Only the menu is checked on the fixed head: L-01 passed on head a and carries, the blocked forms stay unfinished.
+    const partial = writeScreenFindings(sha("b"), f.findings(fixture.checks[1].findings.filter(entry => entry.id === "A-MENU")), "r2", f.pins);
+    assert.equal(partial.outcome, "continue");
+    assert.deepEqual(partial.unfinished, ["L-02", "L-03", "L-04", "L-05", "L-06", "L-07", "V-SUM", "S-KEYBOARD", "A-ADD"]);
+    const result = JSON.parse(fs.readFileSync(partial.file, "utf8"));
+    assert.equal(result.results.find(entry => entry.id === "L-01").carriedFrom, sha("a"), "a passed look not touched carries from its head");
+    const hold = holdOf(f, "b");
+    assert.deepEqual([hold.state, hold.continuation], ["waiting", true], "a continuation keeps the first round waiting, never released");
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("MONO-521 screen check by items: transient and missing modes need a continuation; the same head checks only items without a result", () => {
+  const f = screenAttempt("mono-screen-transient-");
+  const items = [
+    { id: "L-01-light", source: "design", kind: "look", artboard: "01", mode: "light", expectation: "Artboard 01 light." },
+    { id: "L-01-dark", source: "design", kind: "look", artboard: "01", mode: "dark", expectation: "Artboard 01 dark." },
+    { id: "A-01", source: "design", kind: "action", artboard: "01", mode: "light", expectation: "Save stores the entry." },
+    { id: "S-01", source: "design", kind: "state", artboard: "01", mode: "light", expectation: "The error state appears on a failed save." },
+  ];
+  try {
+    assert.throws(() => writeScreenFindings(sha("a"), [], "r", f.pins), /no saved list of screen items/, "--findings needs the saved list");
+    writeScreenItems(sha("a"), items, f.pins);
+    assert.throws(() => writeScreenCheck(sha("a"), "passed", "r", f.pins), /saved list of screen items; record the check with --findings/, "--outcome cannot go around the items");
+    // No dark mode at all and a transient stand failure: no holding items, still not passed.
+    const first = writeScreenFindings(sha("a"), f.findings([
+      { id: "L-01-light", outcome: "passed", evidence: ["light.png"] },
+      { id: "A-01", outcome: "transient", reason: "The stand answered 500." },
+      { id: "S-01", outcome: "passed", evidence: ["error.png"] },
+    ]), "r1", f.pins);
+    assert.deepEqual([first.outcome, first.unfinished, first.missingModes], ["continue", ["L-01-dark", "A-01"], ["01 dark"]]);
+    assert.equal(holdOf(f, "a").state, "waiting");
+    assert.throws(() => writeScreenFindings(sha("a"), f.findings([{ id: "L-01-light", outcome: "remark", actual: "x", evidence: ["light.png"] }]), "r2", f.pins),
+      /already has a result on this head/, "the continuation covers only items without a result");
+    assert.throws(() => writeScreenItems(sha("a"), items.slice(1), f.pins), /already has a result; its list is fixed/);
+    const second = writeScreenFindings(sha("a"), f.findings([
+      { id: "L-01-dark", outcome: "stand-gap", reason: "The recipe has no dark mode switch.", evidence: ["recipe.md"] },
+      { id: "A-01", outcome: "passed", evidence: ["save.mp4"] },
+    ]), "r2", f.pins);
+    assert.deepEqual([second.outcome, second.unfinished, second.missingModes], ["passed", [], []]);
+    assert.equal(JSON.parse(fs.readFileSync(second.file, "utf8")).checks.length, 2, "both checks of the head are kept");
+    assert.equal(holdOf(f, "a"), null);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("MONO-521 screen check by items: the saved kind decides what may not hold; a forged result does not count", () => {
+  const f = screenAttempt("mono-screen-kinds-");
+  const items = [
+    { id: "L", source: "design", kind: "look", artboard: "01", mode: "light", expectation: "Look." },
+    { id: "V", source: "design", kind: "value", artboard: "01", mode: "light", expectation: "Value." },
+    { id: "T", source: "task", artboard: "01", mode: "light", expectation: "Named fix." },
+  ];
+  try {
+    assert.throws(() => writeScreenItems(sha("a"), [{ ...items[0], kind: undefined }], f.pins), /needs kind/);
+    assert.throws(() => writeScreenItems(sha("a"), [{ ...items[2], kind: "look" }], f.pins), /task item without kind/);
+    writeScreenItems(sha("a"), items, f.pins);
+    assert.equal(readScreenItems(sha("a"), f.pins).items.length, 3);
+    const one = (entry, pattern) => assert.throws(() => writeScreenFindings(sha("a"), f.findings([entry]), "r", f.pins), pattern);
+    one({ id: "V", outcome: "remark", actual: "x", evidence: ["v.png"] }, /not a look item; a difference there holds/);
+    one({ id: "T", outcome: "remark", actual: "x", evidence: ["t.png"] }, /not a look item/);
+    one({ id: "L", outcome: "holds", actual: "x", evidence: ["l.png"] }, /never holds; it is a remark/);
+    one({ id: "V", outcome: "stand-gap", reason: "x", evidence: ["v.png"] }, /stand-gap only on a look or state/);
+    one({ id: "V", outcome: "passed" }, /passed V needs evidence/);
+    one({ id: "X", outcome: "passed", evidence: ["x.png"] }, /not on the saved list/);
+    // A result by outcome written beside a saved list (an old command or a hand edit) is no result.
+    const file = path.join(fs.realpathSync(f.root), "consumed/MONO-999-a1/screen-check", `${sha("a")}.json`);
+    fs.writeFileSync(file, JSON.stringify({ head: sha("a"), outcome: "passed", report: "r", pins: f.pins, attempt: 1,
+      design: JSON.parse(fs.readFileSync(path.join(path.dirname(file), `${sha("a")}.items.json`), "utf8")).design }));
+    assert.equal(readScreenCheck(sha("a"), f.pins), null);
+    assert.equal(holdOf(f, "a").state, "waiting");
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("MONO-521 screen check by items: the result keeps the request time and collection of the collector's note", () => {
+  const f = screenAttempt("mono-screen-request-");
+  try {
+    const note = path.join(f.root, "consumed/MONO-999-a1/screen-check-request.json");
+    fs.mkdirSync(path.dirname(note), { recursive: true });
+    fs.writeFileSync(note, JSON.stringify({ issue: "MONO-999", attempt: 1, head: sha("a"), collectionId: `preflight-collect:${sha("a")}:1`, requestedAt: "2026-12-01T10:00:00.000Z" }));
+    writeScreenItems(sha("a"), [{ id: "A", source: "design", kind: "action", artboard: "01", mode: "light", expectation: "Action." }], f.pins);
+    const written = writeScreenFindings(sha("a"), f.findings([{ id: "A", outcome: "passed", evidence: ["a.png"] }]), "r", f.pins);
+    assert.deepEqual(JSON.parse(fs.readFileSync(written.file, "utf8")).request, { collectionId: `preflight-collect:${sha("a")}:1`, requestedAt: "2026-12-01T10:00:00.000Z" });
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+// Review round 1 on MONO-521: once an attempt is checked by items no head goes around the list, a shorter list cannot
+// drop what is still open, and the stored outcome must follow from the item results.
+test("MONO-521 screen check by items: no way around the list on a later head, no dropped open items, no forged verdict", () => {
+  const fixture = screenFixture("forms-881"), f = screenAttempt("mono-screen-guard-");
+  try {
+    writeScreenItems(sha("a"), fixture.items, f.pins);
+    writeScreenFindings(sha("a"), f.findings(fixture.checks[0].findings), "r1", f.pins);
+    assert.throws(() => writeScreenCheck(sha("b"), "passed", "r", f.pins), /this attempt has a saved list/, "a later head cannot use --outcome");
+    const file = path.join(fs.realpathSync(f.root), "consumed/MONO-999-a1/screen-check", `${sha("b")}.json`);
+    const design = JSON.parse(fs.readFileSync(path.join(path.dirname(file), `${sha("a")}.items.json`), "utf8")).design;
+    fs.writeFileSync(file, JSON.stringify({ head: sha("b"), outcome: "passed", report: "r", pins: f.pins, attempt: 1, design }));
+    assert.equal(readScreenCheck(sha("b"), f.pins), null, "an outcome-only result on a head without a list does not count");
+    fs.rmSync(file);
+    assert.throws(() => writeScreenItems(sha("b"), fixture.items.filter(item => item.id !== "V-SUM"), f.pins), /drops or rewrites items left open on head a{40}: V-SUM/);
+    const modes = screenAttempt("mono-screen-modes-");
+    try {
+      const both = [{ id: "L-light", source: "design", kind: "look", artboard: "01", mode: "light", expectation: "Light." },
+        { id: "L-dark", source: "design", kind: "look", artboard: "01", mode: "dark", expectation: "Dark." }];
+      writeScreenItems(sha("a"), both, modes.pins);
+      writeScreenFindings(sha("a"), modes.findings(both.map(item => ({ id: item.id, outcome: "passed", evidence: [`${item.id}.png`] }))), "r", modes.pins);
+      assert.throws(() => writeScreenItems(sha("b"), both.slice(0, 1), modes.pins), /drops drawn modes of head a{40}: 01 dark/);
+    } finally { fs.rmSync(modes.root, { recursive: true, force: true }); }
+    writeScreenItems(sha("b"), fixture.items, f.pins);
+    // A stored verdict that does not follow from the item results is no result.
+    const forged = path.join(path.dirname(file), `${sha("a")}.json`), stored = JSON.parse(fs.readFileSync(forged, "utf8"));
+    fs.writeFileSync(forged, JSON.stringify({ ...stored, outcome: "passed" }));
+    assert.equal(readScreenCheck(sha("a"), f.pins), null);
+    fs.writeFileSync(forged, JSON.stringify({ ...stored, outcome: "passed", results: [] }));
+    assert.equal(readScreenCheck(sha("a"), f.pins), null);
+    assert.equal(holdOf(f, "a").state, "waiting");
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+// Review round 2 on MONO-521: an open item keeps its identity; an unchecked head passes all its items on; items the fix
+// touched never carry.
+test("MONO-521 screen check by items: open items keep their identity, an unchecked list stays open, touched items are checked again", () => {
+  const fixture = screenFixture("forms-881"), f = screenAttempt("mono-screen-identity-");
+  try {
+    writeScreenItems(sha("a"), fixture.items, f.pins);
+    writeScreenFindings(sha("a"), f.findings(fixture.checks[0].findings), "r1", f.pins);
+    // The held action cannot come back as a look that a remark would pass.
+    assert.throws(() => writeScreenItems(sha("b"), fixture.items.map(item => item.id === "A-MENU" ? { ...item, kind: "look" } : item), f.pins),
+      /drops or rewrites items left open on head a{40}: A-MENU/);
+    // Head b gets a list but the host stops before checking it; head c must still keep every item of b.
+    writeScreenItems(sha("b"), fixture.items, f.pins);
+    assert.throws(() => writeScreenItems(sha("c"), fixture.items.filter(item => item.id !== "L-01"), f.pins), /left open on head b{40}: L-01/);
+    writeScreenItems(sha("c"), fixture.items, f.pins, { recheck: ["L-01"] });
+    // Head b was never checked: nothing carries to c, L-01 included.
+    const partial = writeScreenFindings(sha("c"), f.findings([{ id: "A-MENU", outcome: "passed", evidence: ["menu.mp4"] }]), "r3", f.pins);
+    assert.ok(partial.unfinished.includes("L-01"));
+    assert.throws(() => writeScreenItems(sha("d"), fixture.items, f.pins, { recheck: ["NOPE"] }), /recheck must name items of the list/);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("MONO-521 screen check by items: an item the fix touched does not carry its old pass", () => {
+  const f = screenAttempt("mono-screen-recheck-");
+  const items = [{ id: "A", source: "design", kind: "action", artboard: "01", mode: "light", expectation: "Action." },
+    { id: "V", source: "design", kind: "value", artboard: "01", mode: "light", expectation: "Value." }];
+  try {
+    writeScreenItems(sha("a"), items, f.pins);
+    writeScreenFindings(sha("a"), f.findings([{ id: "A", outcome: "passed", evidence: ["a.png"] }, { id: "V", outcome: "holds", actual: "x", evidence: ["v.png"] }]), "r1", f.pins);
+    writeScreenItems(sha("b"), items, f.pins, { recheck: ["A"] });
+    const fixed = writeScreenFindings(sha("b"), f.findings([{ id: "V", outcome: "passed", evidence: ["v2.png"] }]), "r2", f.pins);
+    assert.deepEqual([fixed.outcome, fixed.unfinished], ["continue", ["A"]], "the touched action needs its outcome on the fix head");
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });

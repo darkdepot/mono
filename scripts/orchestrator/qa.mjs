@@ -4,7 +4,9 @@ import path from 'node:path';
 import { commandFlags, allowedFlags, sha256File } from './command-state.mjs';
 import { qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed } from '../qa-gate.mjs';
 import { validateShipCertificate } from '../ship-certificate.mjs';
-import { writeScreenCheck } from '../review-rounds.mjs';
+import { writeScreenCheck, writeScreenItems, writeScreenFindings } from '../review-rounds.mjs';
+import { startPass, recordStep, pausePass, settlePass } from '../qa-progress.mjs';
+import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
 
 // Read-only deploy preparation; the caller supplies the freshly read PR head.
 export function prepareQa({ root, config, issue, head, shipReport }) {
@@ -15,26 +17,65 @@ export function prepareQa({ root, config, issue, head, shipReport }) {
   return requireQaPassed({ root, config, issue, head, shipCertificate: report.certificate });
 }
 
-// MONO-481: the host records its screen check of one committed head for an attempt pinned with screenCheck.
-export function recordScreenCheck({ pins, head, outcome, report }) {
+function launchPins(pins) {
   const file = path.resolve(pins), launch = readJson(file);
   if (launch.screenCheck !== true) throw new Error('screen check: the attempt is not pinned with screenCheck');
-  return writeScreenCheck(head, outcome, report, { file, digest: sha256File(file) });
+  return { file, digest: sha256File(file) };
+}
+// MONO-481: the host records its screen check of one committed head for an attempt pinned with screenCheck.
+// MONO-521: with a saved list of screen items (screen-items) the check is recorded by items with --findings.
+export function recordScreenCheck({ pins, head, outcome, findings, report }) {
+  const binding = launchPins(pins);
+  if (findings !== undefined) return writeScreenFindings(head, readJson(findings), report, binding);
+  return writeScreenCheck(head, outcome, report, binding);
+}
+export const recordScreenItems = ({ pins, head, items }) => {
+  const list = readJson(items);
+  return writeScreenItems(head, Array.isArray(list) ? list : list?.items, launchPins(pins), { recheck: list?.recheck ?? [] });
+};
+
+// MONO-521 (U6): the pass progress file of qa/<KEY>/<head>/<scope>-progress.json, written by the host only.
+function progress(action, args) {
+  const scope = args.scope ?? 'task', base = { root: path.resolve(args.root), issue: args.issue, head: args.head, scope };
+  if (action === 'start') return startPass({ ...base, config: readJson(args.config) });
+  if (action === 'step') return recordStep({ ...base, item: args.item, result: args.result, stand: args.stand ?? 'ok' });
+  if (action === 'pause') return pausePass({ ...base, reason: args.reason });
+  if (action === 'settle') return settlePass({ ...base, config: readJson(args.config) });
+  throw new Error('progress: action must be start, step, pause or settle');
 }
 
 if (isMain(import.meta.url)) {
   try {
-    const [command, ...argv] = process.argv.slice(2), args = commandFlags(argv);
+    const [command, ...argv] = process.argv.slice(2), args = commandFlags(command === 'progress' ? argv.slice(1) : argv);
     const usage = 'Usage: qa.mjs prepare --config <file> [--root <root> --issue <KEY> --head <SHA> --ship-report <file>] | digest --config <file>' +
-      ' | screen-check --pins <dispatch/KEY-aN/pins.json> --head <SHA> --outcome passed|mismatches --report <link>';
+      ' | screen-check --pins <dispatch/KEY-aN/pins.json> --head <SHA> (--outcome passed|mismatches | --findings <file>) --report <link>' +
+      ' | screen-items --pins <dispatch/KEY-aN/pins.json> --head <SHA> --items <file>' +
+      ' | progress start|step|pause|settle --root <root> --issue <KEY> --head <SHA> [--scope task|project]' +
+      ' [--config <file>] [--item <id> --result <outcome>] [--stand ok|failed] [--reason limit|stand|refused|sleep|time-limit]' +
+      ' | sleep-check --from <ISO> [--to <ISO>]';
     if (command === 'digest') {
       allowedFlags(args, ['config']);
       if (!args.config) throw new Error(`${usage}\nmissing --config`);
       console.log(JSON.stringify({ recipeDigest: qaRecipeDigest(readJson(args.config)) }));
     } else if (command === 'screen-check') {
-      allowedFlags(args, ['pins', 'head', 'outcome', 'report']);
-      for (const key of ['pins', 'head', 'outcome', 'report']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
-      console.log(JSON.stringify({ file: recordScreenCheck(args) }));
+      allowedFlags(args, ['pins', 'head', 'outcome', 'findings', 'report']);
+      for (const key of ['pins', 'head', 'report']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
+      if ((args.outcome === undefined) === (args.findings === undefined)) throw new Error(`${usage}\nexactly one of --outcome and --findings`);
+      const recorded = recordScreenCheck(args);
+      console.log(JSON.stringify(typeof recorded === 'string' ? { file: recorded } : recorded));
+    } else if (command === 'screen-items') {
+      allowedFlags(args, ['pins', 'head', 'items']);
+      for (const key of ['pins', 'head', 'items']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
+      console.log(JSON.stringify({ file: recordScreenItems(args) }));
+    } else if (command === 'progress') {
+      allowedFlags(args, ['root', 'issue', 'head', 'scope', 'config', 'item', 'result', 'stand', 'reason']);
+      for (const key of ['root', 'issue', 'head']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
+      if (['start', 'settle'].includes(argv[0]) && !args.config) throw new Error(`${usage}\nmissing --config`);
+      console.log(JSON.stringify(progress(argv[0], args)));
+    } else if (command === 'sleep-check') {
+      allowedFlags(args, ['from', 'to']);
+      if (!args.from) throw new Error(`${usage}\nmissing --from`);
+      console.log(JSON.stringify(detectSleep({ journal: readPmsetLog(), from: args.from, to: args.to ?? new Date().toISOString() })));
     } else {
       if (command !== 'prepare') throw new Error(usage);
       allowedFlags(args, ['root', 'config', 'issue', 'head', 'ship-report']);
