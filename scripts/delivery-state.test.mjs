@@ -12,6 +12,7 @@ import { publishPhase, validatePhase } from "./delivery-state.mjs";
 import { admitRound, recordResult } from "./review-rounds.mjs";
 import { canonical, digest, REVIEW_PRODUCER } from "./runtime.mjs";
 import { consumeAck } from "./orchestrator/consume-gate-ack.mjs";
+process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
 test('no-write-queue: queued writes and confirmation-request reports are refused; reports never wait', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-not-queued-'));

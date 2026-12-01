@@ -12,6 +12,7 @@ import { installReviewClis, setReview, reviewCalls, reviewFinding, reviewVerdict
 import { ideaDispatchFixture } from './fixtures/idea-dispatch.mjs';
 import { ideaBinding } from './orchestrator/command-state.mjs';
 import { checkIdea } from './idea-gate.mjs';
+process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
 const head = "a".repeat(40);
 const sample = () => ({ head, state: "OPEN", mergeStateStatus: "CLEAN", mergeable: "MERGEABLE", viewer: "worker",

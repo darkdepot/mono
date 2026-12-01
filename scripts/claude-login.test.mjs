@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ensureClaudeLogin, expiryFromCredential, claudeLoginFailure, loginKeepalive, loginCheckDisabled, readClaudeLoginExpiry,
-  runClaudeRefresh, refreshEnvironment, REFRESH_ARGS, LOGIN_MARGIN_MS } from './claude-login.mjs';
+  keychainService, runClaudeRefresh, refreshEnvironment, REFRESH_ARGS, LOGIN_MARGIN_MS } from './claude-login.mjs';
 
 // No test touches the real keychain or the real CLI: the reader and the refresh run are injected.
 const NOW = 1_800_000_000_000;
@@ -16,13 +16,14 @@ test('a fresh login is left alone: no refresh run', async () => {
   const login = fakeLogin([NOW + 60 * 60 * 1000]);
   const result = await ensureClaudeLogin({ ...login, now: clock, env: {} });
   assert.equal(result.status, 'fresh'); assert.equal(login.calls.refreshes, 0); assert.equal(login.calls.reads, 1);
+  assert.equal(result.refreshRan, undefined, 'MONO-516: refreshRan only when a refresh ran');
 });
 
 test('an expired or soon-expiring login is refreshed on the host and read again', async () => {
   for (const before of [NOW - 1000, NOW + LOGIN_MARGIN_MS - 1000]) {
     const login = fakeLogin([before, NOW + 8 * 60 * 60 * 1000]);
     const result = await ensureClaudeLogin({ ...login, now: clock, env: {} });
-    assert.equal(result.status, 'refreshed'); assert.equal(login.calls.refreshes, 1); assert.equal(login.calls.reads, 2);
+    assert.equal(result.status, 'refreshed'); assert.equal(login.calls.refreshes, 1); assert.equal(login.calls.reads, 2); assert.equal(result.refreshRan, true);
   }
 });
 
@@ -47,6 +48,15 @@ test('unknown when the expiry cannot be read: nothing is started', async () => {
   assert.deepEqual([result.status, result.reason, login.calls.refreshes], ['unknown', 'no macOS keychain', 0]);
   const broken = await ensureClaudeLogin({ readExpiry: async () => { throw new Error('boom'); }, runRefresh: async () => ({}), now: clock, env: {} });
   assert.equal(broken.status, 'failed', 'the check never throws');
+  // MONO-516: a forced refresh still runs when the expiry is unreadable (another OS, no entry), never in the worker sandbox.
+  const blind = fakeLogin([{ unknown: 'no macOS keychain' }]);
+  const forced = await ensureClaudeLogin({ ...blind, force: true, now: clock, env: {} });
+  assert.deepEqual([forced.status, blind.calls.refreshes], ['unknown', 1]); assert.match(forced.reason, /no macOS keychain; forced refresh run exit 0/);
+  const appears = fakeLogin([{ unknown: 'no Claude login entry' }, NOW + 60 * 60 * 1000]);
+  assert.equal((await ensureClaudeLogin({ ...appears, force: true, now: clock, env: {} })).status, 'refreshed');
+  const boxed = fakeLogin([{ unknown: 'no macOS keychain' }]);
+  assert.equal((await ensureClaudeLogin({ ...boxed, force: true, now: clock, env: { CODEX_SANDBOX: 'seatbelt' } })).status, 'unknown');
+  assert.equal(boxed.calls.refreshes, 0);
 });
 
 test('inside the worker sandbox the login is only read, never refreshed', async () => {
@@ -77,7 +87,13 @@ test('defaults stay off under tests and the off switch; the refresh run carries 
   assert.deepEqual(await readClaudeLoginExpiry({ env: process.env, platform: 'darwin' }), { unknown: 'check disabled' });
   assert.deepEqual(await runClaudeRefresh({ env: process.env }), { skipped: true });
   assert.deepEqual(await readClaudeLoginExpiry({ env: {}, platform: 'linux' }), { unknown: 'no macOS keychain' });
-  assert.deepEqual(await readClaudeLoginExpiry({ env: { CLAUDE_CONFIG_DIR: '/x' }, platform: 'darwin' }), { unknown: 'custom Claude config directory' });
+  // MONO-516: a second profile is read from its own keychain entry and refreshed in that profile.
+  assert.equal(keychainService({}), 'Claude Code-credentials');
+  assert.equal(keychainService({ CLAUDE_CONFIG_DIR: '/x' }), 'Claude Code-credentials-' + 'b3d1db318671a024a7e4b433389f8820d6ca466e2cf700afc29f37ed64f2fa0d'.slice(0, 8));
+  assert.equal(refreshEnvironment({ USER: 'owner', CLAUDE_CONFIG_DIR: '/profiles/second' }).CLAUDE_CONFIG_DIR, '/profiles/second');
+  // The directory is NFC-normalized before hashing, as Claude Code does: a decomposed é names the same entry.
+  assert.equal(keychainService({ CLAUDE_CONFIG_DIR: '/profiles/café' }), keychainService({ CLAUDE_CONFIG_DIR: '/profiles/café' }));
+  assert.notEqual(keychainService({ CLAUDE_CONFIG_DIR: '/profiles/x/' }), keychainService({ CLAUDE_CONFIG_DIR: '/profiles/x' }), 'no other normalization');
   const env = refreshEnvironment({ PATH: '/bin', HOME: '/h', ANTHROPIC_API_KEY: 'k', CLAUDE_CODE_OAUTH_TOKEN: 't' });
   assert.ok(env.USER && env.LOGNAME, 'USER is always set'); assert.equal(env.ANTHROPIC_API_KEY, undefined); assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
   assert.deepEqual(refreshEnvironment({ USER: 'owner' }), { USER: 'owner', LOGNAME: 'owner' });

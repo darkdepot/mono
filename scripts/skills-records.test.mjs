@@ -9,6 +9,7 @@ const verifyScenarioRecords=(input,...rest)=>input.runRequest.scenario?.expected
 const verifyRecords=request=>request.expectedReplies?verifyTextRecords(request):verifyWindowRecords(request);
 import { nativeRecords } from './skills-record-data.mjs';
 import { ideaFingerprint } from './idea-gate.mjs';
+process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
 const projectId='00000000-0000-4000-8000-000000000001',date='2026-10-31T00:00:00Z';
 // These constructed sessions have their own deterministic clock. Native live

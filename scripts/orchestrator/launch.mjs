@@ -9,6 +9,7 @@ import { workerTransport } from "../worker-transport.mjs";
 import { effectivePins, attemptState, recordTaskChange, dropTaskChange, recordReviewRetry, dropReviewRetry, voidReviewRetry, attemptCapState, ATTEMPT_LIMIT, uncountedReason, uncountedAttempts, uncountedFile } from "./command-state.mjs";
 import { ensureCollector } from "./collector.mjs";
 import { hostRunsInProgress, settleRetiredHostRunsSync, inFlight, readLedger } from "../review-rounds.mjs";
+import { checkLogins } from "../login-preflight.mjs";
 
 function releasePin(request) {
   if (!request.pins) return false;
@@ -302,6 +303,9 @@ export async function spawnWorker(request, preparation = {}) {
   const launch = deliveryLaunch(request, transport);
   const modelRoutes = resolveWorkerPins(request);
   guard(request.root);
+  // MONO-516: the CLI login probes and refreshes (up to a minute) run before the shared launch lock; the result
+  // is applied under it, with no second refresh.
+  const logins = await checkLogins(modelRoutes, request.role);
   const launched = await withLock(path.join(request.root, "launch.lock"), async () => {
     guard(request.root);
     requireWatcher(request.root);
@@ -317,8 +321,9 @@ export async function spawnWorker(request, preparation = {}) {
       fs.mkdirSync(path.join(request.root, "reports"), { recursive: true });
       const roots = effectiveGrants(request, request.root);
       // MONO-509: the Linear write path is settled before anything of the attempt exists; a refusal spends nothing.
+      // MONO-516: so are the CLI logins of the pinned roles, each in the profile it will run with.
       let linearPath;
-      try { linearPath = transport.resolveLinearPath?.({ cwd: request.worktree }); }
+      try { if (logins.refusal) throw new Error(logins.refusal); linearPath = transport.resolveLinearPath?.({ cwd: request.worktree }); }
       catch (error) {
         atomicJson(path.join(request.root, "launch-refusals", request.issue + "-a" + (used + 1) + ".json"),
           { issue: request.issue, status: "refused", action: error.message, attempt_registered: false });
@@ -357,6 +362,7 @@ export async function spawnWorker(request, preparation = {}) {
         capsule: { phase: "code", head: worktreeGit(request.worktree, ["HEAD"]),
           open_queue: [], decisions: [], writable_roots: roots } };
       if (linearPath) entry.linearPath = linearPath;
+      entry.loginTargets = logins.records;
       if (gates.length) entry.gates = gates;
       if (prepared?.credentialPaths) entry.githubCredentialPaths = prepared.credentialPaths;
       if (prepared?.githubConfigDir) entry.githubConfigDir = prepared.githubConfigDir;
@@ -388,6 +394,9 @@ async function startCollector(root, entry) {
 // Risk, critical and grants come from the immutable launch pins; changing them is a new attempt on the same branch.
 export async function resumeWorker(request) {
   checkRequest(request); guard(request.root, true);
+  // MONO-516: logins are checked before the shared launch lock against the registered pins; under it the pins must be unchanged.
+  const pinned = readJson(path.join(request.root, "workers.json"))[request.issue];
+  const logins = await checkLogins(pinned?.modelRoutes, pinned?.model_policy?.role);
   const extra = Object.keys(request).filter(key => !["root", "issue", "resumeFile", "taskChange", "reviewRetry"].includes(key));
   if (extra.length) throw new Error(`resume takes only root, issue, resumeFile, taskChange and reviewRetry; ${extra.join(", ")}: a risk or grant change is a new attempt on the same branch${extra.includes("extraRound") ? "; there is no extra review round (at most two rounds per attempt)" : ""}`);
   if (request.reviewRetry !== undefined && request.reviewRetry !== true) throw new Error("reviewRetry must be true when given");
@@ -422,6 +431,10 @@ export async function resumeWorker(request) {
       const open = inFlight(readLedger(request.root, entry.issue, entry.attempt));
       if (open.length) throw new Error(`review round ${open[0].admission.collectionId} has no result yet; resume with a review retry after it ends`);
     }
+    // MONO-516: a resume runs the same pinned roles; a logged-out CLI refuses before the registry changes.
+    if (canonical(entry.modelRoutes ?? null) !== canonical(pinned?.modelRoutes ?? null) || entry.model_policy?.role !== pinned?.model_policy?.role)
+      throw new Error("registered pins changed during the login check; retry the resume");
+    if (logins.refusal) throw new Error(logins.refusal);
     const roots = effectiveGrants(entry, request.root);
     const transport = workerTransport(entry.transport) ?? workerTransport("codex-cli");
     transport.assertStopped?.(entry);
@@ -435,7 +448,7 @@ export async function resumeWorker(request) {
     // MONO-509: a resume keeps the Linear path its attempt launched with and refuses when it is gone; an older entry
     // without one launched on the MCP path (with apps disabled) and stays there.
     const linearPath = transport.resolveLinearPath?.({ recorded: entry.linearPath ?? { kind: "mcp" }, cwd: entry.worktree });
-    const updated = { ...entry, ...(linearPath ? { linearPath } : {}), capsule: { ...entry.capsule, writable_roots: roots }, writable_roots: roots, workerWritableRoots: roots };
+    const updated = { ...entry, ...(linearPath ? { linearPath } : {}), loginTargets: logins.records, capsule: { ...entry.capsule, writable_roots: roots }, writable_roots: roots, workerWritableRoots: roots };
     if (prepared?.credentialPaths) updated.githubCredentialPaths = [...new Set([...(entry.githubCredentialPaths ?? []), ...prepared.credentialPaths])];
     const registry = readJson(path.join(request.root, "workers.json")); registry[request.issue] = updated;
     atomicJson(path.join(request.root, "workers.json"), registry);

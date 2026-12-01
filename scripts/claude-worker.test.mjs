@@ -10,6 +10,7 @@ import { test } from "node:test";
 import { copyPluginFixture, writeWatcherFixture } from "./plugin-fixture.mjs";
 import { workerTransport } from "./worker-transport.mjs";
 import { requiredPairings } from "./runtime.mjs";
+process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
 const write = (file, value) => {
   fs.mkdirSync(path.dirname(file), { recursive: true });

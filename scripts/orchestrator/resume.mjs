@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import { resumeWorker } from "./launch.mjs";
+import { enableLoginProbe } from "../login-preflight.mjs";
+enableLoginProbe(); // MONO-516: the real CLI login probe runs only from the entry points
 import { flags, readJson } from "../runtime.mjs";
 try {
   const args = flags(process.argv.slice(2));
