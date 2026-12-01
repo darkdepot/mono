@@ -152,7 +152,8 @@ export function polishRemarks(root, sources) {
     if (!fs.existsSync(file)) continue;
     const gate = JSON.parse(fs.readFileSync(file, "utf8"));
     need(gate?.issue === issue && gate.head === head, `gate.json of another task or build: ${file}`);
-    for (const row of gate.lists?.polish ?? []) add(issue, row.remark ?? row.bug ?? row.item, row);
+    // A row linked to a ledger remark keeps that id; other rows are unique per scope and build (bug ids repeat across reports).
+    for (const row of gate.lists?.polish ?? []) add(issue, row.remark ?? `${row.scope ?? "task"}:${row.head ?? head}:${row.bug ?? row.item}`, row);
     // A row names its scope (task or project pass); the same item id in both scopes is two findings.
     for (const row of gate.lists?.standGap ?? []) add(issue, `stand:${row.scope ?? "task"}:${row.remark ?? row.item}`, { ...row, item: row.item ? `${row.scope ?? "task"}/${row.item}` : row.item }, { standGap: true });
   }

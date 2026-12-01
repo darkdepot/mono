@@ -929,7 +929,7 @@ test('MONO-522 polish input: open remarks of every source task and its gate rows
   write(path.join(f.root, 'qa', b, hb, 'gate.json'), { issue: b, head: hb, state: 'passed', lists: { polish: [{ item: 'L03', bug: 'R1', head: hb }] } });
   const input = polishRemarks(f.root, [{ issue: a, head: ha }, { issue: b, head: hb }]);
   assert.deepEqual(input.map(remark => [remark.id, remark.standGap === true]),
-    [['EXAMPLE-1:S-1', false], ['EXAMPLE-1:R1', false], ['EXAMPLE-1:stand:task:L09', true], ['EXAMPLE-2:R1', false]]);
+    [['EXAMPLE-1:S-1', false], [`EXAMPLE-1:task:${ha}:R1`, false], ['EXAMPLE-1:stand:task:L09', true], [`EXAMPLE-2:task:${hb}:R1`, false]]);
   write(path.join(f.root, 'qa', b, ha, 'gate.json'), { issue: a, head: ha });
   assert.throws(() => polishRemarks(f.root, [{ issue: b, head: ha }]), /gate.json of another task or build/);
 });
@@ -1046,4 +1046,19 @@ test('MONO-522 advisor: a held fix merged last closes the project only after a p
   fs.mkdirSync(path.join(f.root, 'qa', p.polish, pr), { recursive: true });
   fs.writeFileSync(path.join(f.root, 'qa', p.polish, pr, 'gate.json'), JSON.stringify({ issue: p.polish, head: pr, state: 'passed', polish: 'project', lists: {} }));
   assert.equal(qaDeliveryState(input).closesProject, true);
+});
+
+test('MONO-522 Greptile: bug ids repeated in task and project reports stay two inputs; a label without kind keeps old project rules', t => {
+  const f = fixture(t), a = 'EXAMPLE-1', ha = 'a'.repeat(40);
+  fs.mkdirSync(path.join(f.root, 'qa', a, ha), { recursive: true });
+  fs.writeFileSync(path.join(f.root, 'qa', a, ha, 'gate.json'), JSON.stringify({ issue: a, head: ha, lists: { polish: [
+    { item: 'L03', bug: 'R1', head: ha, scope: 'task' }, { bug: 'R1', head: ha, scope: 'project' }] } }));
+  assert.equal(polishRemarks(f.root, [{ issue: a, head: ha }]).length, 2);
+  const g = fixture(t), p = polishProject(g), pr = 'e'.repeat(40);
+  g.state.projects.project.issues[3].head = pr; g.state.tasks[p.polish].head = pr; g.saveState();
+  const task = g.save('task', p.polish, pr);
+  const project = g.save('project', p.polish, pr, [...p.build.slice(0, 2), { issue: p.polish, head: pr }]);
+  project.expected.remarks = [{ id: 'OLD-1' }]; project.cert.remarks = [{ id: 'OLD-1', outcome: 'not-rechecked' }]; project.flush();
+  const state = qaDeliveryState({ ...p.input, head: pr, shipCertificate: task.expected.shipCertificate });
+  assert.equal(state.state, 'passed', state.reason);
 });

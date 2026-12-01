@@ -150,7 +150,11 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       if (open) throw Object.assign(new Error(`QA: ${open}`), { code: 'QA_PASS_OPEN' });
       const expected = { ...read(path.join(dir, `${scope}-expected.json`)), ...overrides,
         issue: target.issue, head: target.head, scope, mode, recipeSource };
-      expected.polish = targetPolish && (scope === 'project' || (Array.isArray(expected.expectedItems) && expected.expectedItems.some(item => item?.kind !== undefined)));
+      // New rules only: the task expectations of that build carry `kind` (the project pass reads its task's).
+      const kinded = items => Array.isArray(items) && items.some(item => item?.kind !== undefined);
+      const taskItems = scope === 'task' ? expected.expectedItems : target.issue === issue ? (taskPolish ? [{ kind: 'look' }] : [])
+        : (() => { try { return read(path.join(dir, 'task-expected.json')).expectedItems; } catch { return []; } })();
+      expected.polish = targetPolish && kinded(taskItems);
       if (scope === 'task' && target.issue === issue) taskPolish = expected.polish;
       // The saved fingerprint is verified against the live recipe, never replaced by it;
       // the certificate check then compares it with the prior pass.
