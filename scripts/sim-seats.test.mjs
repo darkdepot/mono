@@ -529,10 +529,11 @@ test('status: declared seats that differ are shown; a stop not confirmed has its
   ask(held, app('APP-7', { seats: 3 }), owner); ask(held, app('APP-8', { seats: 2 }), owner);
   assert.deepEqual(statusLines({ product: 'app' }, { dir: held }), ['Места App объявлены по-разному (2, 3), действует 2']);
   // A display value stays on one line and cannot close its quote.
-  ask(held, { product: 'app', productName: 'App', seats: 1, kind: 'stand', label: 'two\nlines `x`', launch: 'lx' }, owner);
+  ask(held, { product: 'app', productName: 'App\nTwo', seats: 1, kind: 'stand', label: 'two\nlines `x`', launch: 'lx' }, owner);
   const quoted = statusLines({}, { dir: held });
   assert.equal(quoted.length, 1);
   assert.ok(quoted[0].startsWith("`two lines 'x'` ждёт места"), quoted[0]);
+  assert.match(quoted[0], /места App Two \d из 1/);
 });
 
 // A scratch repository with n commits, for pinned versions.

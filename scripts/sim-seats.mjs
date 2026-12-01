@@ -647,7 +647,7 @@ export function renderStatus(tickets, { seats, machine = seats, trial = null } =
   const holders = live.filter(ticket => HOLDING.has(ticket.status)).sort((a, b) => a.seq - b.seq);
   const waiting = live.filter(ticket => ticket.status === 'waiting').sort((a, b) => a.requestedAt.localeCompare(b.requestedAt) || a.seq - b.seq);
   const shown = ticket => !product || ticket.product === product;
-  const productName = ticket => ticket.productName || ticket.product;
+  const productName = ticket => String(ticket.productName || ticket.product).replace(/\s+/gu, ' ');
   const lines = [];
   if (trial) lines.push(`Идёт испытание мест ${quote(trial.id)}: машина ${trial.seats} ${seatWord(trial.seats)} до ${utc(trial.until)}, по machine.json ${machine}`);
   // The position is in the machine's one queue; a waiter is held back by a full product (named holders of the product)
