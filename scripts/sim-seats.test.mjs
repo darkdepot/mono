@@ -528,6 +528,11 @@ test('status: declared seats that differ are shown; a stop not confirmed has its
   const held = seatsDir(t, 3);
   ask(held, app('APP-7', { seats: 3 }), owner); ask(held, app('APP-8', { seats: 2 }), owner);
   assert.deepEqual(statusLines({ product: 'app' }, { dir: held }), ['Места App объявлены по-разному (2, 3), действует 2']);
+  // A display value stays on one line and cannot close its quote.
+  ask(held, { product: 'app', productName: 'App', seats: 1, kind: 'stand', label: 'two\nlines `x`', launch: 'lx' }, owner);
+  const quoted = statusLines({}, { dir: held });
+  assert.equal(quoted.length, 1);
+  assert.ok(quoted[0].startsWith("`two lines 'x'` ждёт места"), quoted[0]);
 });
 
 // A scratch repository with n commits, for pinned versions.
@@ -623,10 +628,16 @@ test('trial: the deadline and an interrupt end it; a second live trial is refuse
   assert.equal(readJournal(late).find(event => event.event === 'trial-ended').reason, 'deadline');
   // Neither another process's pid nor this process's own pid with another start time owns a trial.
   const mine = seatsDir(t, 1);
-  startTrial({ seats: 2, until: '+10m' }, { dir: mine, owner: { pid: process.pid, procStart: (processStartEpoch(process.pid) ?? 0) - 100 } });
+  assert.throws(() => startTrial({ seats: 2, until: '+10m' }, { dir: mine, owner: { pid: process.pid, procStart: (processStartEpoch(process.pid) ?? 0) - 100 } }), /not running/);
   assert.equal(request(app('APP-1'), { dir: mine, session: as }).status, 'granted');
   assert.equal(request(app('APP-2'), { dir: mine, session: as }).status, 'waiting', 'a reused own pid is not the trial owner');
-  assert.equal(readJournal(mine).find(event => event.event === 'trial-ended').reason, 'process-ended');
+  assert.equal(readJournal(mine).some(event => event.event.startsWith('trial-')), false, 'the refused start left nothing');
+  // An unreadable start time fails closed; a start already over at its grant decision is no start and leaves nothing.
+  assert.throws(() => startTrial({ seats: 2, until: '+10m' }, { dir: seatsDir(t, 1), owner: { pid: owner.pid, procStart: null } }), /start time/);
+  const gone = seatsDir(t, 1);
+  let reads = 0;
+  assert.throws(() => startTrial({ seats: 2, until: '+1m' }, { dir: gone, owner: as, now: () => new Date(t0 + [0, 0, 120000][Math.min(reads++, 2)]) }), /passed before the trial could start/);
+  assert.deepEqual(readJournal(gone), []);
 });
 
 test('trial: two starts racing on a fresh machine give one trial', async t => {
@@ -678,7 +689,7 @@ test('trial: a repeated delivery changes nothing; three builds x modes 1/2/3 giv
 // Synthetic journal rows for the summary.
 const ev = (m, event, ticket, extra = {}) => ({ at: at(10, m), event, ...(ticket ? { ticket, issue: ticket.toUpperCase() } : {}), ...extra });
 const req = (m, ticket, trial = 'tr-1', continuation = 0) => ev(m, 'requested', ticket, { requestedAt: at(10, m), key: { kind: 'pinned', head: ticket, trial, continuation } });
-const gr = (m, ticket, requested = 1) => ev(m, 'granted', ticket, { waitMs: (m - requested) * 60000 });
+const gr = (m, ticket, requested = 1, trial = 'tr-1') => ev(m, 'granted', ticket, { waitMs: (m - requested) * 60000, trial });
 
 test('summary: last verdict from the common start, check overlap, waits, load, memory and stand failures by S13', () => {
   const events = [
@@ -694,7 +705,7 @@ test('summary: last verdict from the common start, check overlap, waits, load, m
     ev(32, 'stand-stopped', 'b', { peakLoad: 7, minFreeMem: 1e9 }), gr(32, 'd'), req(32, 'b2', 'tr-1', 1), ev(33, 'stand-starting', 'd'),
     ev(40, 'stand-stopped', 'd', { peakLoad: 4, minFreeMem: null }), gr(40, 'b2', 32), ev(41, 'stand-starting', 'b2'),
     ev(50, 'verdict', 'b2', { outcome: 'passed' }), ev(51, 'stand-stopped', 'b2', { peakLoad: 3, minFreeMem: 4e9 }),
-    gr(52, 'z'), ev(53, 'stand-starting', 'z'), ev(59, 'verdict', 'z', { outcome: 'passed' }),
+    gr(52, 'z', 1, 'tr-2'), ev(53, 'stand-starting', 'z'), ev(59, 'verdict', 'z', { outcome: 'passed' }),
     ev(55, 'trial-ended', null, { trial: 'tr-1', reason: 'interrupted' }),
   ];
   const summary = summarize(events, 'tr-1');
@@ -728,8 +739,12 @@ test('summary: last verdict from the common start, check overlap, waits, load, m
     req(0, 'w'), gr(0, 'w', 0), ev(2, 'stand-starting', 'w'), ev(3, 'check-started', 'w', { evidence: 'r1' }), ev(5, 'check-ended', 'w', { evidence: 'r1' }),
     ev(5, 'check-started', 'v', { evidence: 'r2' }), ev(8, 'check-ended', 'v', { evidence: 'r2' }), ev(8, 'verdict', 'w', { outcome: 'passed' }), ev(9, 'stand-stopped', 'w', {}),
   ], 'tr-1');
-  assert.deepEqual([early.runs, early.failedTickets, early.overlapMs, early.maxConcurrent], [2, ['v'], 0, 1]);
+  assert.deepEqual([early.runs, early.failedTickets, early.overlapMs, early.maxConcurrent, early.verdicts, early.lastVerdictMs], [2, ['v'], 0, 1, 1, 8 * 60000]);
   assert.match(early.line, /проверки на симуляторе не пересекались \(интервалов 2\)/);
+  const brief = summarize([req(0, 'q'), req(0, 'r'), ev(1, 'check-started', 'q', { evidence: 'a' }), ev(1, 'check-started', 'r', { evidence: 'b' }),
+    { ...ev(1, 'check-ended', 'q', { evidence: 'a' }), at: new Date(Date.parse(at(10, 1)) + 2000).toISOString() }, ev(2, 'check-ended', 'r', { evidence: 'b' })], 'tr-1');
+  assert.deepEqual([brief.overlapMs, brief.maxConcurrent], [2000, 2]);
+  assert.match(brief.line, /пересекались <0\.1 мин, до 2 одновременно/);
 });
 
 test('cli: status lines and the summary as JSON or one line', async t => {

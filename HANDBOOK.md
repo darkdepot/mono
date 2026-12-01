@@ -1253,9 +1253,11 @@ nothing. A pinned version without an issue is named by `--label`, else its head.
 `trial=<id> seats=<n> until=<time> machine=<machine.json seats>` and holds the
 limit while its own process lives and the deadline has not passed. The limit is
 computed in every transaction from the trial record in `seats.db` (its process
-with its start time, and the deadline), after the freshness checks and on a
-fresh clock; a pid reused by any later process, the caller included, is not the
-owner. So a kill, a crash or the deadline
+with its start time, and the deadline): after the freshness checks and the
+owner probe, on a clock read right at the grant decision. The owner's start
+time must be readable and match, so a pid reused by any later process, the
+caller included, is not the owner; a start already over at its first decision
+is refused and leaves nothing. So a kill, a crash or the deadline
 returns the machine to `machine.json` at the next transition without any
 cleanup; a signal or the deadline also ends it tidily (`trial ended trial=<id>
 reason=interrupted|deadline`). `machine.json` is never written. One trial at a
@@ -1272,11 +1274,12 @@ request of the trial) to the last verdict that is not `paused`; the closed
 once (no `check-*` intervals: the overlap is `null` and not claimed); each
 wait; the peak load and least free memory of the stops; the number of runs
 (tickets that reached `stand-starting`) and the stand failures among them:
-`stand-failure`, or a stop without any verdict, counting only verdicts after the
-run's `stand-starting`. `failed` and `paused` are not
+`stand-failure`, or a stop without any verdict. Only verdicts after the run's
+`stand-starting` count, also for the number of verdicts and the last verdict. `failed` and `paused` are not
 stand failures; `abandoned` and `cancelled` before a grant are not runs. `--json`
 prints the whole summary with its `line`; without it only the line for the owner.
-A ticket of the trial granted outside it (it waited past the trial's end) stays
+A ticket of the trial whose `granted` does not name the trial (it waited past
+the trial's end) stays
 in the counts, is left out of the mode's measurements and is named in
 `outsideTrial` and the line. One check, or checks that only touch, is reported
 as no overlap.

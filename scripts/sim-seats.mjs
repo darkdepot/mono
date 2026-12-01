@@ -278,7 +278,11 @@ function step(db, dir, change, now) {
     } };
     sweep(LIVE);
     // A trial whose process died or whose deadline passed ends here, in the same transaction as the next grant.
-    const endTrials = when => { for (const trial of Object.values(state.trials)) if (trial.status === 'active' && !trialLive(trial, when)) finishTrial(trial, Date.parse(when) >= Date.parse(trial.until) ? 'deadline' : 'process-ended', at, note); };
+    // A trial ends at the first decision that finds its process gone or its deadline passed; the end carries that time.
+    const endTrials = (when, alive = trial => ownerAlive(trial.owner)) => {
+      for (const trial of Object.values(state.trials)) if (trial.status === 'active' && !(Date.parse(when) < Date.parse(trial.until) && alive(trial)))
+        finishTrial(trial, Date.parse(when) >= Date.parse(trial.until) ? 'deadline' : 'process-ended', when, note);
+    };
     endTrials(at);
     const result = change(state, { at, emit, note });
     // Tickets this change filed or reopened are checked too: a waiter is granted only with a live session.
@@ -287,8 +291,10 @@ function step(db, dir, change, now) {
     // machine.json. Computed in every transaction, never stored, so a trial past its deadline never grants.
     const stale = new Map();
     for (const ticket of tickets()) if (ticket.status === 'waiting') { const reason = staleReason(ticket); if (reason) stale.set(ticket.id, reason); }
-    endTrials(new Date(Math.max(Date.parse(at), now().getTime())).toISOString());
+    // The slow probes (machine.json, the owner's process) come first; the clock is read last, right at the decision.
     const machine = machineSeats(dir);
+    const owners = new Map(Object.values(state.trials).filter(trial => trial.status === 'active').map(trial => [trial.id, ownerAlive(trial.owner)]));
+    endTrials(new Date(Math.max(Date.parse(at), now().getTime())).toISOString(), trial => owners.get(trial.id));
     const trial = Object.values(state.trials).find(record => record.status === 'active') ?? null;
     const seats = trial ? trial.seats : machine;
     const { granted, abandoned } = grant(tickets(), seats, ticket => !stale.has(ticket.id));
@@ -322,11 +328,15 @@ function awaitStop(ticket, at, reason) {
 // A trial holds its seats while its process lives and its deadline has not passed (U8); nothing has to undo it.
 // The owner is checked strictly: a pid reused by this very process (a later hold, keeper or trial) is not the owner.
 const ownStart = processStartEpoch(process.pid);
-const ownerAlive = owner => owner?.pid === process.pid ? owner.procStart === ownStart : sessionAlive(owner);
-const trialLive = (trial, at) => trial.status === 'active' && Date.parse(at) < Date.parse(trial.until) && ownerAlive(trial.owner);
+// The start time must be known and match: an unreadable one fails closed (machine.json applies).
+const ownerAlive = owner => {
+  if (!Number.isFinite(owner?.procStart)) return false;
+  if (owner.pid === process.pid) return owner.procStart === ownStart;
+  return sessionAlive(owner) && processStartEpoch(owner.pid) === owner.procStart;
+};
 function finishTrial(trial, reason, at, note) {
   Object.assign(trial, { status: 'ended', endedAt: at, reason });
-  note('trial-ended', { trial: trial.id, seats: trial.seats, reason });
+  note('trial-ended', { at, trial: trial.id, seats: trial.seats, reason });
 }
 function sample(ticket) {
   const load = os.loadavg()[0], free = os.freemem();
@@ -573,6 +583,7 @@ export function startTrial(input, { dir = simSeatsDir(), now, owner } = {}) {
   const until = parseUntil(input.until, (now ?? (() => new Date()))());
   ensureDir(dir);
   const me = owner ?? { pid: process.pid, procStart: processStartEpoch(process.pid) };
+  need(Number.isFinite(me.procStart), 'the trial process start time cannot be read; no trial', EXIT.error);
   return transact(dir, (state, { at, note }) => {
     // Ended trials were swept before this change: an active one is live.
     const running = Object.values(state.trials).find(trial => trial.status === 'active');
@@ -582,7 +593,12 @@ export function startTrial(input, { dir = simSeatsDir(), now, owner } = {}) {
     const machine = machineSeats(dir);
     state.trials[id] = { id, seats: input.seats, until, owner: me, status: 'active', startedAt: at, endedAt: null, reason: null, machineSeats: machine };
     note('trial-started', { trial: id, seats: input.seats, until, machineSeats: machine });
-    return current => ({ ...current.trials[id] });
+    // Checked again at the grant decision of this transaction: a start that is already over is no start.
+    return current => {
+      const trial = current.trials[id];
+      if (trial.status !== 'active') throw new SeatError(trial.reason === 'deadline' ? '--until passed before the trial could start' : 'the trial process is not running (pid or start time do not match); no trial');
+      return { ...current.trials[id] };
+    };
   }, { now });
 }
 export function endTrial(input, { dir = simSeatsDir(), now } = {}) {
@@ -618,7 +634,8 @@ async function runTrial(input, dir) {
 const ORDINALS = ['первая', 'вторая', 'третья', 'четвёртая', 'пятая', 'шестая', 'седьмая', 'восьмая', 'девятая', 'десятая'];
 const ordinal = n => ORDINALS[n - 1] ?? `${n}-я`;
 const seatWord = n => n % 10 === 1 && n % 100 !== 11 ? 'место' : [2, 3, 4].includes(n % 10) && ![12, 13, 14].includes(n % 100) ? 'места' : 'мест';
-const quote = text => `\`${text}\``;
+// Display values stay on one line and cannot close the quote.
+const quote = text => `\`${String(text).replace(/\s+/gu, ' ').replace(/`/gu, "'")}\``;
 const nameOf = ticket => ticket.issue ?? ticket.label ?? (ticket.key?.head ? ticket.key.head.slice(0, 12) : ticket.id);
 const names = tickets => tickets.length ? ` (${tickets.map(ticket => quote(nameOf(ticket))).join(', ')})` : '';
 const utc = iso => {
@@ -674,12 +691,17 @@ export function summarize(events, trialId) {
   const started = own.find(event => event.event === 'trial-started') ?? null, ended = own.find(event => event.event === 'trial-ended') ?? null;
   // A ticket granted outside this trial (it waited past the trial's end) is kept in the counts but left out of the
   // mode's measurements, and the summary says so.
-  const outside = ids.filter(id => events.some(event => event.event === 'granted' && event.ticket === id && 'trial' in event && event.trial !== trialId));
+  const outside = ids.filter(id => events.some(event => event.event === 'granted' && event.ticket === id && event.trial !== trialId));
   const measured = new Set(ids.filter(id => !outside.includes(id)));
+  const set = new Set(ids);
   const mine = events.filter(event => measured.has(event.ticket)), of = name => mine.filter(event => event.event === name);
   const span = (from, to) => Date.parse(to) - Date.parse(from);
-  const start = of('requested').map(event => event.at).sort()[0] ?? started?.at ?? null;
-  const verdicts = events.filter(event => event.event === 'verdict' && ids.includes(event.ticket)), last = of('verdict').filter(event => event.outcome !== 'paused').map(event => event.at).sort().at(-1) ?? null;
+  const start = events.filter(event => event.event === 'requested' && set.has(event.ticket)).map(event => event.at).sort()[0] ?? started?.at ?? null;
+  // A run's verdicts are those after its stand-starting, in journal order.
+  const after = (list, id) => { const begin = list.findIndex(event => event.event === 'stand-starting' && event.ticket === id); return begin < 0 ? [] : list.slice(begin + 1).filter(event => event.ticket === id); };
+  const all = events.filter(event => set.has(event.ticket));
+  const verdicts = ids.flatMap(id => after(all, id).filter(event => event.event === 'verdict'));
+  const last = verdicts.filter(event => measured.has(event.ticket) && event.outcome !== 'paused').map(event => event.at).sort().at(-1) ?? null;
   const checks = [];
   for (const begin of of('check-started')) {
     const close = of('check-ended').find(event => event.ticket === begin.ticket && event.evidence === begin.evidence);
@@ -702,9 +724,8 @@ export function summarize(events, trialId) {
   const loads = finite(stops.map(event => event.peakLoad)), mems = finite(stops.map(event => event.minFreeMem));
   // Only verdicts after the run's stand-starting count for the run (a verdict before it does not hide a stand failure).
   const runs = [...measured].filter(id => of('stand-starting').some(event => event.ticket === id));
-  const after = id => { const begin = mine.findIndex(event => event.event === 'stand-starting' && event.ticket === id); return mine.slice(begin + 1).filter(event => event.ticket === id); };
   const has = (list, name) => list.some(event => event.event === name);
-  const failedTickets = runs.filter(id => { const rest = after(id); return rest.some(event => event.event === 'verdict' && event.outcome === 'stand-failure') || (has(rest, 'stand-stopped') && !has(rest, 'verdict')); });
+  const failedTickets = runs.filter(id => { const rest = after(mine, id); return rest.some(event => event.event === 'verdict' && event.outcome === 'stand-failure') || (has(rest, 'stand-stopped') && !has(rest, 'verdict')); });
   const summary = {
     trial: trialId, seats: started?.seats ?? null, machineSeats: started?.machineSeats ?? null, until: started?.until ?? null,
     startedAt: started?.at ?? null, endedAt: ended?.at ?? null, endReason: ended?.reason ?? null,
@@ -713,10 +734,10 @@ export function summarize(events, trialId) {
     waits, maxWaitMs: waits.length ? Math.max(...waits.map(wait => wait.waitMs)) : null, totalWaitMs: waits.length ? waits.reduce((sum, wait) => sum + wait.waitMs, 0) : null,
     peakLoad: loads.length ? Math.max(...loads) : null, minFreeMem: mems.length ? Math.min(...mems) : null,
     runs: runs.length, standFailures: failedTickets.length, standFailureShare: runs.length ? failedTickets.length / runs.length : null, failedTickets,
-    unfinished: runs.filter(id => { const rest = after(id); return !has(rest, 'stand-stopped') && !has(rest, 'verdict'); }).length,
+    unfinished: runs.filter(id => { const rest = after(mine, id); return !has(rest, 'stand-stopped') && !has(rest, 'verdict'); }).length,
     outsideTrial: outside,
   };
-  const minutes = ms => `${Number((ms / 60000).toFixed(1))} мин`;
+  const minutes = ms => ms > 0 && ms < 6000 ? '<0.1 мин' : `${Number((ms / 60000).toFixed(1))} мин`;
   summary.line = [
     `Испытание ${quote(trialId)}${summary.seats ? ` на ${summary.seats} ${seatWord(summary.seats)}` : ''}: заявок ${summary.tickets}, вердиктов ${summary.verdicts}`,
     summary.lastVerdictMs === null ? 'последнего вердикта нет' : `последний вердикт через ${minutes(summary.lastVerdictMs)} от общего начала`,
