@@ -3,18 +3,29 @@
 // another stand launch) holds a seat while its stand lives. A seat is granted when both the product's seats and the
 // machine's seats have room; waiters are served by request time. Before `stand starting` a ticket is cancelled by
 // `end` or by the death of its orchestrator session; after it only a confirmed stop of this run (`stopped` with
-// evidence) returns the seat. Every transition runs under one directory lock (exclusive create and tombstone from
-// host-slots.mjs) and is appended to journal.jsonl. Unlike host slots there is no "no directory, no limit" mode: a
-// directory that cannot be created or written is an error and no seat is granted.
+// evidence) returns the seat. The queue and its journal live in one SQLite database (sim-seats/seats.db, WAL): every
+// transition is one BEGIN IMMEDIATE transaction that updates the tickets and inserts its journal rows together, and
+// the database lock is released by the system when its process dies. Unlike host slots there is no "no directory, no
+// limit" mode: a directory that cannot be created or written is an error and no seat is granted.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { claimOne, readOwner, ownerAlive } from './host-slots.mjs';
-import { canonical, processStartEpoch, syncDir } from './runtime.mjs';
+import { canonical, processStartEpoch } from './runtime.mjs';
 import { screenCheckRequestFile } from './review-rounds.mjs';
+
+// node:sqlite is experimental on older Node releases: only its ExperimentalWarning is silenced, while it loads.
+const { DatabaseSync } = await (async () => {
+  const emit = process.emitWarning;
+  process.emitWarning = function (warning, ...rest) {
+    const type = typeof rest[0] === 'string' ? rest[0] : rest[0]?.type;
+    if (type === 'ExperimentalWarning' && /SQLite/iu.test(String(warning?.message ?? warning))) return;
+    return emit.call(process, warning, ...rest);
+  };
+  try { return await import('node:sqlite'); } finally { process.emitWarning = emit; }
+})();
 
 export const KINDS = ['screen-check', 'qa-pass', 'pinned', 'stand'];
 export const OUTCOMES = ['passed', 'failed', 'paused', 'stand-failure'];
@@ -22,7 +33,7 @@ export const OUTCOMES = ['passed', 'failed', 'paused', 'stand-failure'];
 export const EXIT = { ok: 0, error: 1, usage: 2, alreadyGranted: 3, alreadyStarted: 4, abandoned: 5, closed: 6, notConfirmed: 7 };
 export const SAMPLE_MS = 30000;
 export const POLL_MS = 2000;
-const LOCK_WAIT_MS = 60000;
+const BUSY_MS = 60000;
 const KEEP_CLOSED_MS = 30 * 24 * 3600 * 1000;
 const HOLDING = new Set(['granted', 'starting', 'ready', 'awaiting-stop']);
 const LIVE = new Set(['waiting', ...HOLDING]);
@@ -38,10 +49,8 @@ export function simSeatsDir(env = process.env) {
   if (env.MONO_SIM_SEATS_DIR) return env.MONO_SIM_SEATS_DIR;
   return path.join(env.MONO_WORKFLOW_STATE_ROOT || path.join(os.homedir(), '.mono-agent-workflow'), 'sim-seats');
 }
-const stateFile = dir => path.join(dir, 'queue.json');
-const journalFile = dir => path.join(dir, 'journal.jsonl');
+export const databaseFile = dir => path.join(dir, 'seats.db');
 const envMs = (name, fallback) => { const value = Number(process.env[name]); return Number.isSafeInteger(value) && value > 0 ? value : fallback; };
-const sleepSync = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const isTerminal = ticket => !LIVE.has(ticket.status);
 
 // The machine's seats: sim-seats/machine.json {seats, measured}; missing or invalid is one seat with one warning per process.
@@ -173,81 +182,46 @@ export function sessionAlive(session) {
 
 // The directory lock: exclusive create; a lock whose holder died is moved to a tombstone. The critical section is
 // synchronous and never nested, so this process never sees its own lock.
-// The directory lock is a chain of numbered files lock.<n> (exclusive create from host-slots). The holder is the owner
-// of the highest number until it writes lock.<n>.released. The next holder, after a release or the death of the owner
-// (pid and start time), creates lock.<n+1>: exactly one process can create it, and no lock file is ever removed or
-// moved while it may be the newest, so a stale reading can never displace a live holder. A creator that finds a higher
-// number afterwards (its reading was older than a pruning) withdraws. Old numbers are pruned by the holder.
-const LOCK_KEEP = 64;
-const lockFile = (dir, n) => path.join(dir, `lock.${n}`);
-function lockNumbers(dir) {
-  return fs.readdirSync(dir).map(name => /^lock\.([1-9][0-9]*)$/u.exec(name)).filter(Boolean).map(match => Number(match[1])).sort((a, b) => a - b);
-}
-export const lockHooks = { beforeClaim: null };
-export function acquireLock(dir, { waitMs = LOCK_WAIT_MS } = {}) {
-  const deadline = Date.now() + waitMs;
-  for (;;) {
-    const top = lockNumbers(dir).at(-1) ?? 0;
-    let free = top === 0 || fs.existsSync(`${lockFile(dir, top)}.released`);
-    if (!free) { const owner = readOwner(lockFile(dir, top)); free = owner !== null && !ownerAlive(owner); }
-    if (free) {
-      lockHooks.beforeClaim?.(top);
-      const token = claimOne(lockFile(dir, top + 1), 'sim-seats');
-      if (token) {
-        if (lockNumbers(dir).at(-1) === top + 1) return { n: top + 1, token };
-        fs.writeFileSync(`${lockFile(dir, top + 1)}.released`, token);
-      }
-      continue;
-    }
-    if (Date.now() > deadline) throw new SeatError(`sim seats lock busy: ${lockFile(dir, top)}`);
-    sleepSync(5);
+// The database: tickets (one JSON body per ticket), keys (a key's current ticket), meta (seq, rev) and journal (rev, n,
+// one event per row). Opened per call; never creates the directory.
+const SCHEMA = `
+  CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS keys (base TEXT PRIMARY KEY, id TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS journal (rev INTEGER NOT NULL, n INTEGER NOT NULL, at TEXT NOT NULL, event TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (rev, n));`;
+function openDatabase(dir) {
+  let db;
+  try {
+    db = new DatabaseSync(databaseFile(dir));
+    db.exec(`PRAGMA busy_timeout = ${BUSY_MS}`);
+    db.exec('PRAGMA journal_mode = WAL');
+    db.exec('PRAGMA synchronous = FULL');
+    db.exec(SCHEMA);
+    return db;
+  } catch (error) {
+    try { db?.close(); } catch {}
+    throw new SeatError(`sim seats database ${databaseFile(dir)} cannot be opened or written (${error.code ?? error.message}); no seat is granted`);
   }
 }
-export function releaseLock(dir, { n, token }) {
-  try { fs.writeFileSync(`${lockFile(dir, n)}.released`, token); } catch (error) { if (error.code === 'ENOENT') return; throw error; }
-  for (const old of lockNumbers(dir)) if (old < n - LOCK_KEEP) for (const file of [lockFile(dir, old), `${lockFile(dir, old)}.released`]) try { fs.unlinkSync(file); } catch {}
+function readState(db) {
+  const meta = Object.fromEntries(db.prepare('SELECT k, v FROM meta').all().map(row => [row.k, row.v]));
+  const tickets = Object.fromEntries(db.prepare('SELECT id, body FROM tickets').all().map(row => [row.id, JSON.parse(row.body)]));
+  const keys = Object.fromEntries(db.prepare('SELECT base, id FROM keys').all().map(row => [row.base, row.id]));
+  return { seq: meta.seq ?? 0, rev: meta.rev ?? 0, keys, tickets };
 }
-function withLock(dir, work) {
-  const held = acquireLock(dir);
-  try { return work(); } finally { releaseLock(dir, held); }
-}
-
-// Never creates the directory: a queue whose directory was removed stays removed.
-function writeState(dir, state) {
-  const file = stateFile(dir), temp = `${file}.${crypto.randomUUID()}.tmp`;
-  const fd = fs.openSync(temp, 'wx', 0o600);
-  try {
-    try { fs.writeFileSync(fd, JSON.stringify(state, null, 2) + '\n'); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    fs.renameSync(temp, file);
-  } catch (error) { try { fs.unlinkSync(temp); } catch {} throw error; }
-  syncDir(dir);
-}
-export const journalHooks = { afterState: null };
-function appendJournal(dir, events) {
-  if (!events.length) return;
-  const fd = fs.openSync(journalFile(dir), 'a', 0o600);
-  try { fs.writeSync(fd, events.map(event => JSON.stringify(event) + '\n').join('')); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-}
-// Appends the events of the saved revision that the journal lacks (a failure after the queue was written).
-function recoverJournal(dir, state) {
-  const pending = state.lastEvents ?? [];
-  if (!pending.length) return;
-  const have = new Set(journalTail(dir).filter(event => event.rev === state.rev).map(event => event.n));
-  appendJournal(dir, pending.filter(event => !have.has(event.n)));
-}
-function journalTail(dir, bytes = 1 << 16) {
-  let fd;
-  try { fd = fs.openSync(journalFile(dir), 'r'); } catch (error) { if (error.code === 'ENOENT') return []; throw error; }
-  try {
-    const size = fs.fstatSync(fd).size, length = Math.min(size, bytes), buffer = Buffer.alloc(length);
-    fs.readSync(fd, buffer, 0, length, size - length);
-    return parseLines(buffer.toString('utf8'));
-  } finally { fs.closeSync(fd); }
-}
-const parseLines = text => text.split('\n').flatMap(line => { try { return line ? [JSON.parse(line)] : []; } catch { return []; } });
-function readState(dir) {
-  try { return JSON.parse(fs.readFileSync(stateFile(dir), 'utf8')); }
-  catch (error) { if (error.code === 'ENOENT') return { version: 1, seq: 0, tickets: {} }; throw new SeatError(`sim seats state unreadable: ${error.message}`); }
+// Test hook: runs inside the transaction, after its writes and before COMMIT.
+export const txHooks = { beforeCommit: null };
+function writeState(db, state, before, events) {
+  const rev = state.rev + 1;
+  const putTicket = db.prepare('INSERT INTO tickets (id, body) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET body = excluded.body');
+  for (const [id, ticket] of Object.entries(state.tickets)) { const body = JSON.stringify(ticket); if (before.tickets[id] !== body) putTicket.run(id, body); }
+  const putKey = db.prepare('INSERT INTO keys (base, id) VALUES (?, ?) ON CONFLICT (base) DO UPDATE SET id = excluded.id');
+  for (const [base, id] of Object.entries(state.keys)) if (before.keys[base] !== id) putKey.run(base, id);
+  const putMeta = db.prepare('INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v');
+  putMeta.run('seq', state.seq); putMeta.run('rev', rev);
+  const putEvent = db.prepare('INSERT INTO journal (rev, n, at, event, body) VALUES (?, ?, ?, ?, ?)');
+  events.forEach((event, n) => putEvent.run(rev, n, event.at, event.event, JSON.stringify({ rev, n, ...event })));
+  state.rev = rev;
 }
 function requireDir(dir) {
   let stat;
@@ -259,12 +233,24 @@ function ensureDir(dir) {
   catch (error) { throw new SeatError(`sim seats directory ${dir} cannot be created or written (${error.code ?? error.message}); no seat is granted`); }
 }
 
-// One transaction: lock, read, sweep dead sessions, the change, grant, write, journal. Returns the change's result.
+// One transaction: BEGIN IMMEDIATE, read, sweep dead sessions, the change, grant, write tickets and journal rows,
+// COMMIT. Returns the change's result.
 function transact(dir, change, { now = () => new Date() } = {}) {
-  return withLock(dir, () => {
-    const state = readState(dir);
-    recoverJournal(dir, state);
-    const before = JSON.stringify(state), events = [];
+  requireDir(dir);
+  const db = openDatabase(dir);
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    let result;
+    try { result = step(db, dir, change, now); txHooks.beforeCommit?.(); db.exec('COMMIT'); }
+    catch (error) { try { db.exec('ROLLBACK'); } catch {} throw error; }
+    return result;
+  } finally { db.close(); }
+}
+function step(db, dir, change, now) {
+  {
+    const state = readState(db);
+    const before = { tickets: Object.fromEntries(Object.entries(state.tickets).map(([id, ticket]) => [id, JSON.stringify(ticket)])), keys: { ...state.keys } };
+    const snapshot = JSON.stringify(state), events = [];
     const at = now().toISOString();
     const emit = (event, ticket, extra = {}) => events.push({ at, event, ticket: ticket.id, product: ticket.product, issue: ticket.issue ?? null, kind: ticket.kind, continuation: ticket.key.continuation, ...extra });
     const tickets = () => Object.values(state.tickets);
@@ -287,20 +273,13 @@ function transact(dir, change, { now = () => new Date() } = {}) {
       const { generation, key, seq, product, productName, seats, kind, issue, label, status, requestedAt, grantedAt, closedAt, verdicts } = ticket;
       state.tickets[id] = { id, generation, key, seq, product, productName, seats, kind, issue, label, status, requestedAt, grantedAt, closedAt, verdicts, compacted: true, session: null, checks: [] };
     }
-    // The queue first, with a new revision and its events; then the journal lines carrying that revision. A failure
-    // between the two is repaired by the next transaction (recoverJournal), never written twice.
-    if (JSON.stringify(state) !== before) {
-      state.rev = (state.rev ?? 0) + 1;
-      state.lastEvents = events.map((event, n) => ({ rev: state.rev, n, ...event }));
-      writeState(dir, state);
-      journalHooks.afterState?.();
-      appendJournal(dir, state.lastEvents);
-    }
+    // Tickets, keys and journal rows of this transition commit together or not at all.
+    if (JSON.stringify(state) !== snapshot || events.length) writeState(db, state, before, events);
     if (typeof result === 'function') return result(state);
     // A returned ticket shows its state after this transaction's grant.
     if (result?.ticket?.id && state.tickets[result.ticket.id]) result.ticket = view(state.tickets[result.ticket.id]);
     return result;
-  });
+  }
 }
 function close(ticket, status, at, emit, extra) {
   Object.assign(ticket, { status, closedAt: at, awaitingStop: null });
@@ -521,13 +500,18 @@ export function show(input, { dir = simSeatsDir() } = {}) {
   requireDir(dir);
   return transact(dir, state => ({ code: EXIT.ok, ticket: view(ticketOf(state, input.ticket)) }));
 }
-// The journal's events, each once (a line cut short by a crash is skipped; a revision's event is kept once).
-export const readJournal = (dir = simSeatsDir()) => {
-  let text;
-  try { text = fs.readFileSync(journalFile(dir), 'utf8'); } catch (error) { if (error.code === 'ENOENT') return []; throw error; }
-  const seen = new Set();
-  return parseLines(text).filter(event => { const id = `${event.rev}:${event.n}`; if (seen.has(id)) return false; seen.add(id); return true; });
-};
+// The journal's events in (rev, n) order; an absent database has none.
+export function readJournal(dir = simSeatsDir()) {
+  if (!fs.existsSync(databaseFile(dir))) return [];
+  const db = openDatabase(dir);
+  try { return db.prepare('SELECT body FROM journal ORDER BY rev, n').all().map(row => JSON.parse(row.body)); } finally { db.close(); }
+}
+// All tickets as stored (read only).
+export function listTickets(dir = simSeatsDir()) {
+  if (!fs.existsSync(databaseFile(dir))) return [];
+  const db = openDatabase(dir);
+  try { return db.prepare('SELECT body FROM tickets').all().map(row => JSON.parse(row.body)); } finally { db.close(); }
+}
 
 const USAGE = `Usage:
   sim-seats.mjs hold --product <slug> [--product-name <name>] [--seats <n>] --kind screen-check|qa-pass|pinned|stand
@@ -540,7 +524,8 @@ const USAGE = `Usage:
   sim-seats.mjs stopped --ticket <id> --evidence <file>
   sim-seats.mjs end --ticket <id>
   sim-seats.mjs verdict --ticket <id> --outcome passed|failed|paused|stand-failure
-  sim-seats.mjs show --ticket <id>`;
+  sim-seats.mjs show --ticket <id>
+  sim-seats.mjs journal --jsonl`;
 const NUMBERS = new Set(['seats', 'continuation', 'session']);
 function parse(argv) {
   const args = {};
@@ -562,8 +547,14 @@ function line(command, { code, ticket, problem }) {
 }
 async function main(argv) {
   const [command, ...rest] = argv;
-  const args = parse(rest);
   const dir = simSeatsDir();
+  if (command === 'journal') {
+    need(rest.length === 1 && rest[0] === '--jsonl', USAGE);
+    requireDir(dir);
+    for (const event of readJournal(dir)) process.stdout.write(JSON.stringify(event) + '\n');
+    return;
+  }
+  const args = parse(rest);
   if (command === 'keep') return keep({ id: args.ticket, dir });
   let result;
   if (command === 'hold') result = await hold({ ...args, seats: args.seats ?? 1, attempt: args.attempt === undefined ? undefined : Number(args.attempt) }, { dir });

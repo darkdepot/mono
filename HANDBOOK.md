@@ -1114,12 +1114,11 @@ product holds fewer seats than the product limit (the smallest `--seats` among
 the product's live tickets, 1 by default) and the machine fewer than
 `machine.json` `{seats, measured}` allows; a missing or invalid `machine.json`
 is one seat with one warning. Waiters are served by request time; a waiter whose
-product is full does not block another product. Every transition runs under one
-directory lock: a chain of numbered files `lock.<n>`; after a release or the
-death of the holder the next one creates `lock.<n+1>` exclusively, and a lock
-file that may be the newest is never removed, so a stale reading cannot let a
-second holder in.
-There is no "no directory, no limit" mode: the first `hold` creates the
+product is full does not block another product. The queue and its journal are
+one SQLite database, `sim-seats/seats.db` (built-in `node:sqlite`, WAL): every
+transition is one `BEGIN IMMEDIATE` transaction that updates the tickets and
+inserts its journal rows together, so an event is never lost, duplicated or
+half written, and the database lock goes with a process that dies. There is no "no directory, no limit" mode: the first `hold` creates the
 directory, and a directory that cannot be created or written is an error with
 no seat. Nothing calls the queue yet; the QA rule adopts it later.
 
@@ -1132,6 +1131,7 @@ node '<pack-root>/scripts/sim-seats.mjs' mark --ticket <id> --check started|ende
 node '<pack-root>/scripts/sim-seats.mjs' stopped --ticket <id> --evidence <file>
 node '<pack-root>/scripts/sim-seats.mjs' end --ticket <id>
 node '<pack-root>/scripts/sim-seats.mjs' verdict --ticket <id> --outcome passed|failed|paused|stand-failure
+node '<pack-root>/scripts/sim-seats.mjs' journal --jsonl
 ```
 
 The ticket key tells a repeated delivery from a new pass: a screen check is
@@ -1177,10 +1177,9 @@ The evidence file is JSON `{ticket, run, udid, attempt, checks}` with each check
   not happen and left nothing) or this `run` with `runFinished` and
   `resourcesGone`.
 
-`journal.jsonl` beside the queue is append-only with UTC times; every line
-carries the queue revision it belongs to (`rev`, `n`). The queue is saved
-first, then its events; events lost to a failure in between are appended by the
-next transaction, and a reader keeps each `rev`/`n` once. Events: `requested`,
+The journal is append-only with UTC times; each event carries the revision of
+its transaction and its place in it (`rev`, `n`), and `sim-seats.mjs journal
+--jsonl` prints it as JSON lines in that order. Events: `requested`,
 `granted` (with `waitMs` = granted − requested), `stand-starting`,
 `stand-ready`, `check-started`/`check-ended`, `stand-stopped` (evidence, peak
 load, least free memory), `verdict`, `cancelled`, `abandoned`. A check interval

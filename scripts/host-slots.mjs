@@ -89,8 +89,7 @@ function waitFile() {
   if (file) try { fs.writeFileSync(file, JSON.stringify({ waitMs: slotWaitMs() })); } catch {}
 }
 
-// claimOne and reclaim are also the directory lock of scripts/sim-seats.mjs (MONO-526).
-export function claimOne(file, label) {
+function claimOne(file, label) {
   const token = crypto.randomUUID(), temp = `${file}.${token}.new`;
   fs.writeFileSync(temp, JSON.stringify({ pid: process.pid, procStart: myStart(), token, label, at: new Date().toISOString() }), { mode: 0o600 });
   try { fs.linkSync(temp, file); return token; }
@@ -99,7 +98,7 @@ export function claimOne(file, label) {
 }
 // Moves a dead claim aside. Only one renamer gets a given file; one that got a live claim (it changed since it was
 // read) puts it back with an exclusive link and leaves the slot to its owner.
-export function reclaim(file, seen) {
+function reclaim(file, seen) {
   const tomb = `${file}.dead-${crypto.randomUUID()}`;
   try { fs.renameSync(file, tomb); } catch (error) { if (error.code === 'ENOENT') return; throw error; }
   const moved = readOwner(tomb);
