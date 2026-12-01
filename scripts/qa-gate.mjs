@@ -170,7 +170,7 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       if (closed) throw Object.assign(new Error(`QA: ${closed}`), { code: 'QA_PASS_OPEN' });
       const cert = validateQaCertificate(JSON.parse(reportBytes), expected,
         { taskDir: path.join(root, 'qa', target.issue) });
-      for (const [name, rows] of Object.entries(qaLists(cert, undefined, { kinded: newRules === true || undefined }))) lists[name].push(...rows.map(row => ({ ...row, scope })));
+      for (const [name, rows] of Object.entries(qaLists(cert, undefined, { kinded: newRules }))) lists[name].push(...rows.map(row => ({ ...row, scope })));
       need(cert.gateEligible, `${scope} certificate cannot open gates`);
       need(cert.verdict === 'passed', `${scope} QA ${cert.verdict}`);
       successors.push(...cert.successors.map(bug => ({ ...bug, scope })));

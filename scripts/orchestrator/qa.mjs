@@ -6,7 +6,7 @@ import { qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, close
 import { polishRemarks } from '../qa-remarks.mjs';
 import { validateShipCertificate } from '../ship-certificate.mjs';
 import { writeScreenCheck, writeScreenItems, writeScreenFindings } from '../review-rounds.mjs';
-import { startPass, recordStep, pausePass, settlePass, openPassReason } from '../qa-progress.mjs';
+import { startPass, recordStep, pausePass, settlePass, openPassReason, newRulesBuild } from '../qa-progress.mjs';
 import fs from 'node:fs';
 import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
 
@@ -40,12 +40,19 @@ export const recordScreenItems = ({ pins, head, items }) => {
 // gate over a report on its build: an open pass, or a closed one whose report is not the certificate it closed with.
 export function rollbackCheck(root) {
   const qa = path.join(root, 'qa'), held = [];
-  const dirs = dir => { try { return fs.readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name); } catch { return []; } };
+  // Unreadable folders fail the check; only a missing qa/ is empty.
+  const dirs = dir => { try { return fs.readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name); }
+    catch (error) { if (error.code === 'ENOENT' && dir === qa) return []; throw error; } };
+  const present = file => fs.lstatSync(file, { throwIfNoEntry: false }) !== undefined;
   for (const issue of dirs(qa).filter(name => /^[A-Z][A-Z0-9]*-\d+$/.test(name))) for (const head of dirs(path.join(qa, issue)).filter(name => /^[a-f0-9]{40}$/.test(name)))
     for (const scope of ['task', 'project']) {
-      const report = path.join(qa, issue, head, `${scope}-report.json`);
-      if (!fs.existsSync(path.join(qa, issue, head, `${scope}-progress.json`)) || !fs.existsSync(report)) continue;
-      const reason = openPassReason(root, issue, head, scope, fs.readFileSync(report));
+      const dir = path.join(qa, issue, head), report = path.join(dir, `${scope}-report.json`);
+      if (!present(path.join(dir, `${scope}-progress.json`)) || !present(report)) continue;
+      // The gate reads a progress file only on the new rules (kind); a kind-less build reads alike in 0.58 and 0.59.
+      let expected = null; try { expected = JSON.parse(fs.readFileSync(path.join(dir, `${scope}-expected.json`), 'utf8')); } catch {}
+      if (expected && newRulesBuild(dir, scope, expected) === false) continue;
+      let bytes = null; try { bytes = fs.readFileSync(report); } catch {}
+      const reason = bytes ? openPassReason(root, issue, head, scope, bytes) : `${scope}-report.json on ${head} is unreadable`;
       if (reason) held.push({ issue, head, scope, reason });
     }
   return { held };

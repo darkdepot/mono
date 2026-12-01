@@ -801,6 +801,15 @@ test('MONO-529 finding 12: rollback-check lists an open pass and a closed one wh
   fs.writeFileSync(path.join(f.root, 'qa', f.issue, f.head, 'task-report.json'), older);
   out = run();
   assert.equal(out.status, 1); assert.match(JSON.parse(out.stdout).held[0].reason, /not the certificate pass 1 was closed with/);
+  // A dangling symlink in place of the progress file holds the gate and is listed too.
+  const progress = progressFile(f.root, f.issue, f.head, 'task'); fs.rmSync(progress); fs.symlinkSync(path.join(f.root, 'gone.json'), progress);
+  assert.equal(qaDeliveryState(f.input).state, 'waiting');
+  assert.equal(run().status, 1);
+  // A kind-less build with an open progress file reads alike in 0.58 and 0.59: not listed.
+  const g = fixture(t); g.save(); g.saveState();
+  fs.writeFileSync(progressFile(g.root, g.issue, g.head, 'task'), JSON.stringify({ pass: 2, closedAt: null }));
+  const legacy = spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'rollback-check', '--root', g.root], { encoding: 'utf8' });
+  assert.deepEqual([legacy.status, JSON.parse(legacy.stdout).held], [0, []]);
 });
 
 // MONO-529 finding 8: progress files and the remark ledger of a task share one SQLite mutex (BEGIN IMMEDIATE). A live
@@ -1107,6 +1116,10 @@ test('MONO-529 finding 1: a kind-less build has no progress file; an open one be
   assert.equal(newRulesBuild(dir, 'project', project), false);
   fs.writeFileSync(path.join(dir, 'task-expected.json'), '{');
   assert.equal(newRulesBuild(dir, 'project', project), undefined);
+  for (const shape of [{}, { expectedItems: {} }, { expectedItems: [] }]) {
+    fs.writeFileSync(path.join(dir, 'task-expected.json'), JSON.stringify(shape));
+    assert.equal(newRulesBuild(dir, 'project', project), undefined, JSON.stringify(shape));
+  }
   fs.rmSync(path.join(dir, 'task-expected.json'));
   assert.equal(newRulesBuild(dir, 'project', project), undefined);
   assert.equal(newRulesBuild(dir, 'task', project), false);

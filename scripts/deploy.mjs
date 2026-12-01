@@ -140,6 +140,8 @@ export async function runDeploy(command, request, clock = {}) {
       const pr = gh(`repos/${request.repo}/pulls/${binding.pr}`);
       need(pr.head?.sha === request.head, 'head changed; back to Ship');
       need(pr.state === 'open' || pr.merged === true, 'PR is not open');
+      // A head superseded before it merged (MONO-529) that comes back as the PR head starts a fresh run.
+      if (run?.supersededBy && !run.merge) run = null;
       if (run) need(run.pr === binding.pr, 'run belongs to another PR');
       let files, fileError;
       try { files = pages(`repos/${request.repo}/pulls/${binding.pr}/files`); }
@@ -173,11 +175,17 @@ export async function runDeploy(command, request, clock = {}) {
         const project = state?.tasks?.[request.issue]?.project, rows = project ? state.projects?.[project]?.issues ?? [] : [];
         return [...new Set([request.issue, ...rows.map(row => row?.issue)])].filter(key => /^[A-Z][A-Z0-9]*-\d+$/.test(key ?? '')).sort();
       };
-      const underQaMutex = (keys, action) => keys.length ? withTaskMutex(request.root, keys[0], () => underQaMutex(keys.slice(1), action)) : action();
+      // The set of tasks is read again under the held mutexes; a task the host state added meanwhile is taken too, so the
+      // late gate never reads a task whose mutex is not held (host steps take one task mutex at a time: no cycle).
+      const underQaMutex = (keys, action, held = []) => {
+        if (keys.length) return withTaskMutex(request.root, keys[0], () => underQaMutex(keys.slice(1), action, [...held, keys[0]]));
+        const missing = qaTasks().filter(key => !held.includes(key));
+        return missing.length ? underQaMutex(missing, action, held) : action();
+      };
       // MONO-529 (finding 6): a run of an earlier head of this PR that never merged (gh refused it, or the host stopped
       // before) is superseded by the current head of the same PR instead of blocking it.
       const runs = filesIn(path.dirname(runFile)).map(file => ({ file, row: readJson(file) }));
-      for (const { file, row } of runs) if (row.head !== request.head && !row.closedAt && !row.merge && !pr.merged
+      for (const { file, row } of runs) if (row.head !== request.head && !row.closedAt && !row.merge
         && row.pr === binding.pr && row.issue === request.issue && row.repo === request.repo) {
         row.closedAt = now(); row.supersededBy = request.head; save(file, row);
       }
@@ -241,6 +249,8 @@ export async function runDeploy(command, request, clock = {}) {
         // may consult (this task and its project's tasks) are held from that check through `gh pr merge`, so no host
         // step starts or settles a pass in between.
         const late = underQaMutex(qaTasks(), () => {
+          // Waiting for a busy task must not outlive the browser approval of an AFK merge.
+          if (request.afk && run.targets.some(target => target.recipe.kind === 'vercel' && !browserReady(target))) return { state: 'waiting-morning', outcome: null, reason: 'browser with Vercel login not ready' };
           const refusal = qaRefusal(); if (refusal) return refusal;
           bindRepairs();
           persist(); // Immutable pre-merge rollback target is read back before gh writes.

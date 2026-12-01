@@ -53,12 +53,13 @@ const expectedOf = (root, issue, head, scope) => {
 // MONO-529: a build is on the new rules when its expectations carry `kind`; a project pass also when the task
 // expectations of its build do. Without kind there is no progress file and the gate never reads one (0.58 rules).
 const kinded = items => Array.isArray(items) && items.some(item => item?.kind !== undefined);
-// Returns undefined when a project pass cannot tell (task expectations of its build missing or unreadable): the gate
+// Returns undefined when a project pass cannot tell (task expectations of its build missing, unreadable or without items): the gate
 // then still honours a progress file there, and no pass starts.
 export function newRulesBuild(dir, scope, expected) {
   if (kinded(expected?.expectedItems)) return true;
   if (scope !== "project") return false;
-  try { return kinded(JSON.parse(fs.readFileSync(path.join(dir, "task-expected.json"), "utf8")).expectedItems); } catch { return undefined; }
+  let items; try { items = JSON.parse(fs.readFileSync(path.join(dir, "task-expected.json"), "utf8"))?.expectedItems; } catch { return undefined; }
+  return Array.isArray(items) && items.length ? kinded(items) : undefined;
 }
 
 // The key a continuation must match: kind of pass, build, project composition, recipe and expectations fingerprints.
