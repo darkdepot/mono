@@ -1,0 +1,85 @@
+{
+ "note": "Synthetic AE4: empty account look the recipe cannot reach; balance and top-up hold.",
+ "expected": {
+  "purpose": "change",
+  "expectedItems": [
+   {
+    "id": "L-EMPTY",
+    "source": "design",
+    "kind": "look",
+    "artboard": "empty-account",
+    "mode": "light",
+    "expectation": "The empty account matches its artboard."
+   },
+   {
+    "id": "V-BALANCE",
+    "source": "design",
+    "kind": "value",
+    "artboard": "empty-account",
+    "mode": "light",
+    "expectation": "The balance shows 0."
+   },
+   {
+    "id": "A-TOPUP",
+    "source": "design",
+    "kind": "action",
+    "artboard": "empty-account",
+    "mode": "light",
+    "expectation": "Top-up opens the top-up form."
+   },
+   {
+    "id": "T1",
+    "source": "task",
+    "expectation": "A new account starts empty."
+   }
+  ],
+  "taskCriteria": [
+   "A-TOPUP",
+   "T1",
+   "V-BALANCE"
+  ]
+ },
+ "certificate": {
+  "verdict": "unverified",
+  "items": [
+   {
+    "id": "L-EMPTY",
+    "source": "design",
+    "expectation": "The empty account matches its artboard.",
+    "outcome": "unverified",
+    "standGap": true,
+    "reason": "The stand recipe has no permitted way to create an empty account; the reseed log and the recipe are attached.",
+    "evidence": [
+     "ae4/recipe.md",
+     "ae4/reseed.log"
+    ]
+   },
+   {
+    "id": "V-BALANCE",
+    "source": "design",
+    "expectation": "The balance shows 0.",
+    "outcome": "unverified",
+    "reason": "The empty account was not reached on the stand.",
+    "evidence": []
+   },
+   {
+    "id": "A-TOPUP",
+    "source": "design",
+    "expectation": "Top-up opens the top-up form.",
+    "outcome": "unverified",
+    "reason": "The empty account was not reached on the stand.",
+    "evidence": []
+   },
+   {
+    "id": "T1",
+    "source": "task",
+    "expectation": "A new account starts empty.",
+    "outcome": "passed",
+    "evidence": [
+     "ae4/t1.cast"
+    ]
+   }
+  ],
+  "bugs": []
+ }
+}

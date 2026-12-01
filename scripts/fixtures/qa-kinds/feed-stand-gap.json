@@ -1,0 +1,86 @@
+{
+ "note": "Anonymized shape of an empty feed the stand launcher cannot produce; filters are out of the task.",
+ "expected": {
+  "purpose": "change",
+  "expectedItems": [
+   {
+    "id": "L-FEED",
+    "source": "design",
+    "kind": "look",
+    "artboard": "artboard-03",
+    "mode": "light",
+    "expectation": "The empty feed matches artboard 03."
+   },
+   {
+    "id": "A-SEARCH",
+    "source": "design",
+    "kind": "action",
+    "artboard": "artboard-05",
+    "mode": "light",
+    "expectation": "Search narrows the feed as on artboard 05."
+   },
+   {
+    "id": "L05",
+    "source": "design",
+    "kind": "look",
+    "artboard": "artboard-05",
+    "mode": "light",
+    "expectation": "The search screen matches artboard 05."
+   },
+   {
+    "id": "T-LATE",
+    "source": "task",
+    "expectation": "A late response after Undo does not bring back the old values."
+   }
+  ],
+  "taskCriteria": [
+   "A-SEARCH",
+   "T-LATE"
+  ]
+ },
+ "certificate": {
+  "verdict": "passed",
+  "items": [
+   {
+    "id": "L-FEED",
+    "source": "design",
+    "expectation": "The empty feed matches artboard 03.",
+    "outcome": "unverified",
+    "standGap": true,
+    "evidence": [
+     "feed/recipe.md",
+     "feed/reseed.log"
+    ],
+    "reason": "The stand launcher knows only up, run, reset and down; no permitted way to empty the feed."
+   },
+   {
+    "id": "A-SEARCH",
+    "source": "design",
+    "expectation": "Search narrows the feed as on artboard 05.",
+    "outcome": "passed",
+    "evidence": [
+     "feed/search.png"
+    ]
+   },
+   {
+    "id": "L05",
+    "source": "design",
+    "expectation": "The search screen matches artboard 05.",
+    "outcome": "passed",
+    "evidence": [
+     "feed/05.png"
+    ]
+   },
+   {
+    "id": "T-LATE",
+    "source": "task",
+    "expectation": "A late response after Undo does not bring back the old values.",
+    "outcome": "passed",
+    "evidence": [
+     "feed/late.cast"
+    ]
+   }
+  ],
+  "bugs": []
+ }
+}

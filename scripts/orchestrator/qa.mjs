@@ -50,5 +50,9 @@ if (isMain(import.meta.url)) {
       const qa = prepareQa({ ...args, config, shipReport: args['ship-report'] });
       console.log(JSON.stringify(qa));
     }
-  } catch (error) { console.error(error.message); process.exitCode = 1; }
+  } catch (error) {
+    // MONO-520 (U7): a refusal prints the gate state with its four lists before the reason.
+    if (error.qa) console.log(JSON.stringify(error.qa));
+    console.error(error.message); process.exitCode = 1;
+  }
 }

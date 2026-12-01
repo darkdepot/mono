@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { validateQaCertificate } from './qa-certificate.mjs';
+import { validateQaCertificate, qaLists } from './qa-certificate.mjs';
 import { validateQaConfig } from './qa-recipe.mjs';
 
 const registry = fileURLToPath(new URL('../references/qa-recipes.md', import.meta.url));
@@ -43,6 +43,8 @@ export function qaRecipeDigest(config) {
 // Expectations are saved before QA; certificates cannot choose their own inputs.
 export function qaDeliveryState({ root, config, issue, head, shipCertificate }) {
   let connected = false;
+  // MONO-520 (U7): the four lists are read before the verdict and returned in every connected state.
+  const lists = { passed: [], holding: [], polish: [], standGap: [], separate: [] };
   try {
     const recipeSource = qaRecipeSource(config);
     if (!recipeSource) return { state: 'not-connected', reason: 'тестировщик не подключён' };
@@ -85,7 +87,7 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate }) 
         need(typeof final === 'string', 'final issue required');
         need(eligible.every(row => sha(row.head) || (row.mergedAt === null && row.head == null)), 'project build head missing');
         const missingPr = eligible.find(row => row.head == null);
-        if (missingPr) return { state: 'waiting', reason: `QA: waiting for PR of ${missingPr.issue}`, connected };
+        if (missingPr) return { state: 'waiting', reason: `QA: waiting for PR of ${missingPr.issue}`, connected, lists };
         const target = implementation.find(row => row.issue === final);
         need(target && sha(target.head), 'final issue/head missing');
         need(state.tasks?.[final]?.head === target.head && state.tasks[final].project === task.project, 'final task state mismatch');
@@ -103,6 +105,7 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate }) 
       // A scoped recheck (MONO-484) reads its prior pass only from this task's qa/<KEY>/ folder.
       const cert = validateQaCertificate(read(path.join(dir, `${scope}-report.json`)), expected,
         { taskDir: path.join(root, 'qa', target.issue) });
+      for (const [name, rows] of Object.entries(qaLists(cert))) lists[name].push(...rows.map(row => ({ ...row, scope })));
       need(cert.gateEligible, `${scope} certificate cannot open gates`);
       need(cert.verdict === 'passed', `${scope} QA ${cert.verdict}`);
       successors.push(...cert.successors.map(bug => ({ ...bug, scope })));
@@ -115,16 +118,16 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate }) 
         ...(final.issue === issue ? { shipCertificate } : {}) });
     }
     return { state: 'passed', reason: final ? 'task and project QA passed' : 'task QA passed',
-      ...(successors.length ? { successors } : {}) };
+      ...(successors.length ? { successors } : {}), lists };
   } catch (error) {
     return { state: error.code === 'ENOENT' ? 'waiting' : 'failed',
-      reason: error.message.startsWith('QA: ') ? error.message : `QA: ${error.message}`, connected };
+      reason: error.message.startsWith('QA: ') ? error.message : `QA: ${error.message}`, connected, ...(connected ? { lists } : {}) };
   }
 }
 
 export function requireQaPassed(input) {
   const qa = qaDeliveryState(input);
   if (!['passed', 'not-connected'].includes(qa.state))
-    throw new Error(`QA: ${qa.state}: ${qa.reason.replace(/^QA: /, '')}`);
+    throw Object.assign(new Error(`QA: ${qa.state}: ${qa.reason.replace(/^QA: /, '')}`), { qa, lists: qa.lists });
   return qa;
 }

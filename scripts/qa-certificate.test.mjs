@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { QA_MARKER, validateQaCertificate } from './qa-certificate.mjs';
+import { QA_MARKER, qaLists, validateQaCertificate } from './qa-certificate.mjs';
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-certificate-'));
@@ -493,4 +493,208 @@ test('MONO-503 review 2: a changed expectation under the same id is not a regres
   cert.items[1] = { ...expected.expectedItems[1], outcome: 'failed', reason: 'No link', evidence: [f.proof(f.heads.B, 'c2.cast')] };
   cert.bugs = [{ id: 'B1', class: 'successor', item: 'C2', summary: 'Hint has no link' }];
   assert.equal(f.check(cert, expected).verdict, 'passed');
+});
+
+// MONO-520: mockup items carry artboard, mode and kind; look never holds, the four lists reach the gate.
+function kindFixture(t, name) {
+  const data = JSON.parse(fs.readFileSync(new URL(`./fixtures/qa-kinds/${name}.json`, import.meta.url)));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-kinds-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const issue = 'EXAMPLE-7', head = 'a'.repeat(40), base = 'b'.repeat(40), dir = path.join(root, 'qa', issue, head);
+  const abs = name => { const file = path.join(dir, name); fs.mkdirSync(path.dirname(file), { recursive: true });
+    if (!fs.existsSync(file)) fs.writeFileSync(file, `evidence ${name}`); return file; };
+  const expected = { scope: 'task', issue, head, base, kind: 'behavior', mode: 'ship', recipeSource: 'config', evidenceRoot: dir,
+    shipCertificate: `mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${head}\nPR: #1`, ...structuredClone(data.expected) };
+  const cert = { scope: 'task', issue, head, base, mode: 'ship', recipeSource: 'config', gateEligible: true, kind: 'behavior',
+    ...structuredClone(data.certificate) };
+  for (const item of cert.items) item.evidence = item.evidence.map(abs);
+  const report = c => ({ certificate: QA_MARKER + '\n' + JSON.stringify(c) });
+  const check = (c = cert, e = expected) => validateQaCertificate(report(c), e);
+  const item = (c, id) => c.items.find(entry => entry.id === id);
+  return { data, expected, cert, check, abs, dir, root, issue, head, base, report, item };
+}
+const ids = rows => rows.map(row => row.item);
+
+test('MONO-520 pass 5 with kind: the glyph goes to polish, active count 0 passed, the clean variant holds', t => {
+  const f = kindFixture(t, 'pass5-kind');
+  const result = f.check();
+  assert.equal(result.verdict, 'failed');
+  const lists = qaLists(result);
+  assert.deepEqual(ids(lists.polish), ['L04']);
+  assert.equal(lists.polish[0].artboard, 'artboard-04'); assert.match(lists.polish[0].actual, /glyph/);
+  assert.ok(ids(lists.passed).includes('V04'));
+  assert.deepEqual(ids(lists.holding), ['S04']);
+  assert.deepEqual(lists.separate.map(row => row.bug), ['S1']);
+  assert.deepEqual(lists.standGap, []);
+  // Without the unreached clean variant the same pass is green: the glyph alone never holds.
+  const green = structuredClone(f.cert); green.verdict = 'passed';
+  Object.assign(f.item(green, 'S04'), { outcome: 'passed', evidence: [f.abs('pass5/s04-ok.png')] }); delete f.item(green, 'S04').reason;
+  assert.equal(f.check(green).verdict, 'passed');
+  assert.throws(() => f.check({ ...f.cert, verdict: 'passed' }), /green verdict/);
+});
+
+test('MONO-520 U9: the same pass without kind keeps the old failed verdict', t => {
+  const f = kindFixture(t, 'pass5-legacy');
+  const result = f.check();
+  assert.equal(result.verdict, 'failed');
+  const lists = qaLists(result);
+  assert.deepEqual(lists.holding.map(row => [row.item, row.bug]), [['D04', 'B1']]);
+  assert.deepEqual(lists.polish, []);
+  assert.equal(lists.passed.length, f.cert.items.length - 1);
+  assert.throws(() => f.check({ ...f.cert, verdict: 'passed' }), /green verdict/);
+  // Old rules: a successor cannot cover a failed design item that is a task criterion.
+  const relabelled = structuredClone(f.cert); relabelled.verdict = 'passed';
+  relabelled.bugs = [{ id: 'B1', class: 'successor', item: 'D04', summary: 'glyph' }];
+  assert.throws(() => f.check(relabelled), /failed acceptance item D04 is a blocking bug/);
+});
+
+test('MONO-520 AE4: a stand gap on the empty look is listed, balance and top-up hold', t => {
+  const f = kindFixture(t, 'ae4');
+  const result = f.check();
+  assert.equal(result.verdict, 'unverified');
+  const lists = qaLists(result);
+  assert.deepEqual(ids(lists.standGap), ['L-EMPTY']);
+  assert.match(lists.standGap[0].actual, /no permitted way/);
+  assert.deepEqual(ids(lists.holding).sort(), ['A-TOPUP', 'V-BALANCE']);
+  assert.throws(() => f.check({ ...f.cert, verdict: 'passed' }), /green verdict/);
+  // Only the look stand gap left: green, merged with a mark.
+  const green = structuredClone(f.cert); green.verdict = 'passed';
+  for (const id of ['V-BALANCE', 'A-TOPUP']) {
+    Object.assign(f.item(green, id), { outcome: 'passed', evidence: [f.abs(`ae4/${id}.cast`)] }); delete f.item(green, id).reason;
+  }
+  assert.equal(f.check(green).verdict, 'passed');
+  assert.deepEqual(ids(qaLists(f.check(green)).standGap), ['L-EMPTY']);
+});
+
+test('MONO-520 standGap only on an unverified look or state with evidence', t => {
+  const f = kindFixture(t, 'ae4');
+  for (const id of ['V-BALANCE', 'A-TOPUP', 'T1']) {
+    const bad = structuredClone(f.cert);
+    Object.assign(f.item(bad, id), { outcome: 'unverified', standGap: true, reason: 'no way', evidence: [f.abs('ae4/recipe.md')] });
+    assert.throws(() => f.check(bad), /standGap only/, id);
+  }
+  let bad = structuredClone(f.cert); f.item(bad, 'L-EMPTY').evidence = [];
+  assert.throws(() => f.check(bad), /standGap only/);
+  bad = structuredClone(f.cert); Object.assign(f.item(bad, 'L-EMPTY'), { outcome: 'passed' });
+  assert.throws(() => f.check(bad), /standGap only/);
+  bad = structuredClone(f.cert); f.item(bad, 'L-EMPTY').standGap = 'yes';
+  assert.throws(() => f.check(bad), /standGap only/);
+  // A state the recipe cannot reach is a stand gap too.
+  const state = structuredClone(f.expected); state.expectedItems[0].kind = 'state'; state.taskCriteria.push('L-EMPTY');
+  assert.equal(f.check(f.cert, state).verdict, 'unverified');
+});
+
+test('MONO-520 empty feed stand gap merges with a mark; search is checked on its artboard', t => {
+  const f = kindFixture(t, 'feed-stand-gap');
+  const result = f.check();
+  assert.equal(result.verdict, 'passed');
+  const lists = qaLists(result);
+  assert.deepEqual(ids(lists.standGap), ['L-FEED']);
+  assert.match(lists.standGap[0].actual, /up, run, reset and down/);
+  const search = lists.passed.find(row => row.item === 'A-SEARCH');
+  assert.equal(search.artboard, 'artboard-05'); assert.equal(search.kind, 'action');
+  assert.equal(f.expected.expectedItems.some(item => /filter/i.test(item.expectation)), false);
+  assert.deepEqual([lists.holding, lists.polish], [[], []]);
+});
+
+test('MONO-520 AE2: a named chart height holds as a task item, label padding goes to polish', t => {
+  const f = kindFixture(t, 'ae2-chart');
+  const lists = qaLists(f.check());
+  assert.deepEqual(lists.holding.map(row => [row.item, row.bug, row.artboard]), [['T-CHART', 'B1', 'artboard-07']]);
+  assert.deepEqual(lists.polish.map(row => [row.item, row.bug, row.artboard]), [['L07', 'R1', 'artboard-07']]);
+  // The named height is not a look: it cannot be moved to polish.
+  const moved = structuredClone(f.cert); moved.bugs[0] = { id: 'B1', class: 'successor', why: 'visual', item: 'T-CHART', summary: 'height' };
+  assert.throws(() => f.check(moved), /why visual must be a successor on a look item/);
+});
+
+test('MONO-520 kinded expectations: look outside taskCriteria, action, value and state inside, artboard and mode named', t => {
+  const f = kindFixture(t, 'pass5-kind');
+  assert.throws(() => f.check(f.cert, { ...f.expected, taskCriteria: [...f.expected.taskCriteria, 'L01'] }), /look item L01 cannot be in taskCriteria/);
+  for (const id of ['V04', 'S04'])
+    assert.throws(() => f.check(f.cert, { ...f.expected, taskCriteria: f.expected.taskCriteria.filter(key => key !== id) }), new RegExp(`${id} must be in taskCriteria`));
+  for (const change of [{ kind: 'shape' }, { artboard: '' }, { mode: undefined }]) {
+    const bad = structuredClone(f.expected); Object.assign(bad.expectedItems[0], change);
+    assert.throws(() => f.check(f.cert, bad), /requires kind look, action, value or state with artboard and mode/);
+  }
+  // A certificate may echo the marks but never change them.
+  const echoed = structuredClone(f.cert); Object.assign(f.item(echoed, 'L01'), { kind: 'look', artboard: 'artboard-01' });
+  assert.equal(f.check(echoed).verdict, 'failed');
+  f.item(echoed, 'L01').artboard = 'artboard-02';
+  assert.throws(() => f.check(echoed), /changed\/mismatch/);
+});
+
+test('MONO-520 a look fails only as a visual successor; it never holds as acceptance or regression', t => {
+  const f = kindFixture(t, 'pass5-kind');
+  const bugs = (...list) => ({ ...f.cert, bugs: list });
+  assert.throws(() => f.check(bugs({ id: 'R1', class: 'successor', item: 'L04', summary: 'glyph' })), /requires why visual/);
+  assert.throws(() => f.check(bugs({ id: 'R1', class: 'blocking', why: 'acceptance', item: 'L04', summary: 'glyph' })), /cannot hold as acceptance/);
+  assert.throws(() => f.check(bugs({ id: 'R1', class: 'successor', why: 'visual', item: 'X-AXXL', summary: 'x' })), /why visual must be a successor on a look item/);
+  assert.throws(() => f.check(bugs({ id: 'R1', class: 'successor', why: 'visual', summary: 'x' })), /why visual must be a successor on a look item/);
+  // A failed look without its visual remark still holds the verdict.
+  assert.deepEqual(ids(qaLists(f.check(bugs())).holding).sort(), ['L04', 'S04']);
+});
+
+test('MONO-520 a look that matched on the previous head and now fails is a remark, an action is still a regression', t => {
+  const f = kindFixture(t, 'pass5-kind');
+  // Previous head: everything green, the glyph included.
+  const prev = 'c'.repeat(40), prevDir = path.join(f.root, 'qa', f.issue, prev);
+  fs.mkdirSync(prevDir, { recursive: true });
+  const old = structuredClone(f.cert); Object.assign(old, { head: prev, verdict: 'passed', bugs: [] });
+  for (const item of old.items) { item.outcome = 'passed'; delete item.reason; }
+  fs.writeFileSync(path.join(prevDir, 'task-report.json'), JSON.stringify(f.report(old)));
+  fs.writeFileSync(path.join(prevDir, 'task-expected.json'), JSON.stringify({ ...f.expected, head: prev }));
+  const expected = { ...f.expected, fullPass: { reason: 'Fix touched the shared empty state' } };
+  const green = structuredClone(f.cert); green.verdict = 'passed';
+  Object.assign(f.item(green, 'S04'), { outcome: 'passed', evidence: [f.abs('pass5/s04-ok.png')] }); delete f.item(green, 'S04').reason;
+  assert.equal(f.check(green, expected).verdict, 'passed');
+  // A heuristic item that passed before cannot fail as a successor: that is still a regression.
+  const heuristic = structuredClone(green);
+  Object.assign(f.item(heuristic, 'H-NAV'), { outcome: 'failed', reason: 'deck does not close' });
+  heuristic.bugs.push({ id: 'R2', class: 'successor', item: 'H-NAV', summary: 'deck does not close' });
+  assert.throws(() => f.check(heuristic, expected), /H-NAV passed on the previous head: regression/);
+});
+
+test('MONO-520 carry-over compares artboard, mode and kind of the item', t => {
+  const f = recheckFixture(t);
+  const marked = structuredClone(f.expectedB);
+  Object.assign(marked.expectedItems[1], { kind: 'look', artboard: 'artboard-02', mode: 'light' });
+  assert.throws(() => f.check(f.certB, marked), /C2 must be checked live/);
+  // Marked the same on both heads, C2 carries.
+  const expectedA = structuredClone(f.expectedA); Object.assign(expectedA.expectedItems[1], marked.expectedItems[1]);
+  f.save(f.heads.A, f.certA, expectedA);
+  assert.equal(f.check(f.certB, marked).verdict, 'passed');
+  marked.expectedItems[1].mode = 'dark';
+  assert.throws(() => f.check(f.certB, marked), /C2 must be checked live/);
+});
+
+test('MONO-520 every open remark handed to the pass gets an outcome', t => {
+  const f = kindFixture(t, 'pass5-kind');
+  const remark = { id: 'RM-1', item: 'L05', artboard: 'artboard-05', mode: 'light', expected: 'No error line',
+    actual: 'An extra error line', head: 'c'.repeat(40), evidence: [] };
+  const expected = { ...f.expected, remarks: [remark] };
+  assert.throws(() => f.check(f.cert, expected), /open remark RM-1 has no outcome/);
+  const withOutcome = outcome => ({ ...f.cert, remarks: [{ id: 'RM-1', ...outcome }] });
+  let lists = qaLists(f.check(withOutcome({ outcome: 'not-rechecked' }), expected));
+  assert.deepEqual(lists.polish.map(row => [row.item, row.remark ?? row.bug, row.head]), [['L04', 'R1', f.head], ['L05', 'RM-1', 'c'.repeat(40)]]);
+  lists = qaLists(f.check(withOutcome({ outcome: 'repeated', evidence: [f.abs('pass5/rm-1.png')] }), expected));
+  assert.equal(lists.polish.at(-1).head, f.head);
+  assert.throws(() => f.check(withOutcome({ outcome: 'closed' }), expected), /closed remark RM-1 requires evidence/);
+  lists = qaLists(f.check(withOutcome({ outcome: 'closed', evidence: [f.abs('pass5/rm-1-ok.png')] }), expected));
+  assert.deepEqual(ids(lists.polish), ['L04']);
+  assert.throws(() => f.check(withOutcome({ outcome: 'gone' }), expected), /remark outcomes need/);
+  assert.throws(() => f.check({ ...f.cert, remarks: [{ id: 'RM-9', outcome: 'not-rechecked' }] }, f.expected), /RM-9 was not handed/);
+  assert.throws(() => f.check(f.cert, { ...f.expected, remarks: [remark, remark] }), /unique ids/);
+  // A short certificate cannot drop open remarks.
+  const short = { ...f.cert, kind: 'no-behavior', reason: 'Only text' }; delete short.items; delete short.bugs;
+  assert.throws(() => f.check(short, { ...expected, kind: 'no-behavior' }), /open remarks need a behavior pass/);
+});
+
+test('MONO-520 lists of an old certificate are read as they are; carried rows name the source build', t => {
+  const f = recheckFixture(t);
+  const lists = qaLists(f.check());
+  assert.deepEqual(ids(lists.passed), ['C1', 'C2', 'C3']);
+  assert.deepEqual(lists.passed.slice(0, 2).map(row => [row.carriedFrom, row.basis, row.head]),
+    [[f.heads.A, 'не задет правкой', f.heads.B], [f.heads.A, 'не задет правкой', f.heads.B]]);
+  assert.deepEqual([lists.holding, lists.polish, lists.standGap, lists.separate], [[], [], [], []]);
+  assert.deepEqual(qaLists(null), { passed: [], holding: [], polish: [], standGap: [], separate: [] });
 });

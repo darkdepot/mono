@@ -28,6 +28,7 @@ const save = (file, value) => {
   const data = JSON.parse(JSON.stringify(value));
   atomicJson(file, data); need(canonical(readJson(file)) === canonical(data), 'state read-back failed');
 };
+const gateFile = (root, issue, head) => path.join(root, 'qa', issue, head, 'gate.json');
 const filesIn = directory => fs.existsSync(directory) ? fs.readdirSync(directory).filter(name => name.endsWith('.json')).map(name => path.join(directory, name)) : [];
 
 // Only the latest Ship publication on this head is the boundary. Resolved replies
@@ -150,6 +151,16 @@ export async function runDeploy(command, request, clock = {}) {
       }
       if (request.afk && !pr.merged && files.some(file => /(^|\/)migrations\//.test(file.filename) &&
         (typeof file.patch !== 'string' || !file.patch.trim() || file.patch.split('\n').some(line => /^\+[^+]/.test(line) && /\b(drop|rename|truncate)\b/i.test(line))))) return { state: 'waiting-morning', outcome: null, reason: 'destructive migration' };
+      // MONO-520 (U7): QA runs before the repair binding and before any run record, so a refusal leaves
+      // neither an open run nor a bound repair; its four lists go to qa/<KEY>/<head>/gate.json either way.
+      if (!pr.merged) {
+        let qa;
+        try { qa = requireQaPassed({ root: request.root, config, issue: request.issue, head: request.head, shipCertificate: request.certificate }); }
+        catch (error) { if (!error.qa) throw error; qa = error.qa; }
+        if (qa.lists) save(gateFile(request.root, request.issue, request.head), { issue: request.issue, head: request.head, state: qa.state, reason: qa.reason, lists: qa.lists, at: now() });
+        if (!['passed', 'not-connected'].includes(qa.state)) return { state: 'blocked', outcome: null, qa: qa.state, reason: qa.reason, lists: qa.lists,
+          lines: [`Не вливаю: ${qa.state === 'waiting' ? 'нет итога тестировщика на этой сборке' : 'тестировщик держит задачу'}.`] };
+      }
       const other = filesIn(path.dirname(runFile)).map(readJson).find(row => row.head !== request.head && !row.closedAt);
       need(!other, 'another deploy run is open');
       const browserReady = target => {
@@ -189,7 +200,6 @@ export async function runDeploy(command, request, clock = {}) {
           (excludedBot && snapshot.mergeable === 'MERGEABLE' && snapshot.mergeStateStatus === 'UNSTABLE' && pr.mergeable_state === 'unstable'), 'merge state is not clean');
         need(snapshot.checks.filter(check => !waived(check)).every(check => check.head === request.head && (check.__typename === 'StatusContext' ? check.state === 'SUCCESS' : check.status === 'COMPLETED' && ['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(check.conclusion))), 'checks unfinished or red');
         need(!afterShip({ snapshot, ...readPrPublications(request.repo, binding.pr, { includeReviews: true }) }, request.head, !!binding.bot, bots).length, 'new remarks after Ship');
-        requireQaPassed({ root: request.root, config, issue: request.issue, head: request.head, shipCertificate: request.certificate });
         if (config.landing?.validation) {
           const tip = gh(`repos/${request.repo}/commits/main`).sha;
           const guard = await landingCheck({ root: request.root, config: request.config, repo: request.repo, sha: tip });
@@ -534,7 +544,10 @@ export async function runDeploy(command, request, clock = {}) {
       }
       rows.sort((a, b) => order.indexOf(a.outcome) - order.indexOf(b.outcome));
       const bare = !run.config && { reason: 'у продукта нет настроек выкатки (блок `deploy`)', noDeployBlock: true };
-      const result = { outcome: rows[0]?.outcome ?? (bare ? order[2] : null), ...bare, targets: rows, followups: run.followups ?? [], noTargets: !rows.length && !bare, projectUpdateAllowed: rows.length > 0 && rows.every(row => row.versionProven && ['выкатили и проверили', 'выкатили, не проверено'].includes(row.outcome)) };
+      // MONO-520 (U7): the four QA lists of the merged build reach the outcome; only the passed gate.json of that head counts.
+      const gate = fs.existsSync(gateFile(request.root, run.issue, run.head)) ? readJson(gateFile(request.root, run.issue, run.head)) : null;
+      const result = { outcome: rows[0]?.outcome ?? (bare ? order[2] : null), ...bare, targets: rows, followups: run.followups ?? [], noTargets: !rows.length && !bare, projectUpdateAllowed: rows.length > 0 && rows.every(row => row.versionProven && ['выкатили и проверили', 'выкатили, не проверено'].includes(row.outcome)),
+        ...(gate?.state === 'passed' && gate.lists ? { qa: { state: gate.state, lists: gate.lists } } : {}) };
       run.closedAt = now(); run.outcome = result; persist();
       return { state: 'closed', ...result };
     }
