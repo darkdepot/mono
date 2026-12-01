@@ -1115,7 +1115,10 @@ the product's live tickets, 1 by default) and the machine fewer than
 `machine.json` `{seats, measured}` allows; a missing or invalid `machine.json`
 is one seat with one warning. Waiters are served by request time; a waiter whose
 product is full does not block another product. Every transition runs under one
-directory lock (exclusive create; a dead holder's lock is moved to a tombstone).
+directory lock: a chain of numbered files `lock.<n>`; after a release or the
+death of the holder the next one creates `lock.<n+1>` exclusively, and a lock
+file that may be the newest is never removed, so a stale reading cannot let a
+second holder in.
 There is no "no directory, no limit" mode: the first `hold` creates the
 directory, and a directory that cannot be created or written is an error with
 no seat. Nothing calls the queue yet; the QA rule adopts it later.
@@ -1141,7 +1144,8 @@ ticket; a hold that filed an earlier request of a key reopened after
 cancellation sees it closed. Before a grant a screen check must still match `collectionId` and head
 of `consumed/<KEY>-a<N>/screen-check-request.json` under `--root`, a QA pass
 `tasks[<KEY>].head` of `<root>/qa/state.json`, a pinned head must exist in
-`--repo`; otherwise the ticket is `abandoned`.
+`--repo`; otherwise the ticket is `abandoned`. A stale waiter is abandoned
+before the grant, so it neither takes a seat nor lowers its product limit.
 
 `hold` waits, prints `granted ticket=<id> ...` and exits; a keeper process
 watches the orchestrator session (the nearest `claude` or `codex` ancestor, or
@@ -1173,7 +1177,10 @@ The evidence file is JSON `{ticket, run, udid, attempt, checks}` with each check
   not happen and left nothing) or this `run` with `runFinished` and
   `resourcesGone`.
 
-`journal.jsonl` beside the queue is append-only with UTC times: `requested`,
+`journal.jsonl` beside the queue is append-only with UTC times; every line
+carries the queue revision it belongs to (`rev`, `n`). The queue is saved
+first, then its events; events lost to a failure in between are appended by the
+next transaction, and a reader keeps each `rev`/`n` once. Events: `requested`,
 `granted` (with `waitMs` = granted − requested), `stand-starting`,
 `stand-ready`, `check-started`/`check-ended`, `stand-stopped` (evidence, peak
 load, least free memory), `verdict`, `cancelled`, `abandoned`. A check interval

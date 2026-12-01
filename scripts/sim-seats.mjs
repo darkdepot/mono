@@ -12,7 +12,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { claimOne, reclaim, readOwner, ownerAlive } from './host-slots.mjs';
+import { claimOne, readOwner, ownerAlive } from './host-slots.mjs';
 import { canonical, processStartEpoch, syncDir } from './runtime.mjs';
 import { screenCheckRequestFile } from './review-rounds.mjs';
 
@@ -61,20 +61,20 @@ export function productLimit(tickets, product) {
 }
 
 // The grant, a pure function: holders count first, waiters are taken by requestedAt (then request order); a waiter
-// gets a seat while its product holds fewer than the product limit and the machine fewer than its seats. A stale
-// waiter (fresh() false) is abandoned instead and no longer counts. Each grant counts for the next waiter.
+// gets a seat while its product holds fewer than the product limit and the machine fewer than its seats. Stale waiters
+// (fresh() false) are abandoned first, so they neither take a seat nor lower a product limit. Each grant counts for
+// the next waiter.
 export function grant(tickets, seats, fresh = () => true) {
-  const granted = [], abandoned = [];
-  const live = () => tickets.filter(ticket => LIVE.has(ticket.status) && !abandoned.includes(ticket.id));
-  const holding = ticket => HOLDING.has(ticket.status) || granted.includes(ticket.id);
+  const granted = [];
   const waiting = tickets.filter(ticket => ticket.status === 'waiting')
     .sort((a, b) => a.requestedAt.localeCompare(b.requestedAt) || a.seq - b.seq);
+  const abandoned = waiting.filter(ticket => !fresh(ticket)).map(ticket => ticket.id);
+  const live = tickets.filter(ticket => LIVE.has(ticket.status) && !abandoned.includes(ticket.id));
+  const holding = ticket => HOLDING.has(ticket.status) || granted.includes(ticket.id);
   for (const ticket of waiting) {
-    const now = live();
-    if (now.filter(holding).length >= seats) break;
-    const limit = productLimit(now, ticket.product);
-    if (now.filter(other => other.product === ticket.product && holding(other)).length >= limit) continue;
-    if (!fresh(ticket)) { abandoned.push(ticket.id); continue; }
+    if (abandoned.includes(ticket.id)) continue;
+    if (live.filter(holding).length >= seats) break;
+    if (live.filter(other => other.product === ticket.product && holding(other)).length >= productLimit(live, ticket.product)) continue;
     granted.push(ticket.id);
   }
   return { granted, abandoned };
@@ -173,31 +173,43 @@ export function sessionAlive(session) {
 
 // The directory lock: exclusive create; a lock whose holder died is moved to a tombstone. The critical section is
 // synchronous and never nested, so this process never sees its own lock.
-function withLock(dir, work) {
-  const file = path.join(dir, 'lock'), deadline = Date.now() + LOCK_WAIT_MS;
-  let token;
+// The directory lock is a chain of numbered files lock.<n> (exclusive create from host-slots). The holder is the owner
+// of the highest number until it writes lock.<n>.released. The next holder, after a release or the death of the owner
+// (pid and start time), creates lock.<n+1>: exactly one process can create it, and no lock file is ever removed or
+// moved while it may be the newest, so a stale reading can never displace a live holder. A creator that finds a higher
+// number afterwards (its reading was older than a pruning) withdraws. Old numbers are pruned by the holder.
+const LOCK_KEEP = 64;
+const lockFile = (dir, n) => path.join(dir, `lock.${n}`);
+function lockNumbers(dir) {
+  return fs.readdirSync(dir).map(name => /^lock\.([1-9][0-9]*)$/u.exec(name)).filter(Boolean).map(match => Number(match[1])).sort((a, b) => a - b);
+}
+export const lockHooks = { beforeClaim: null };
+export function acquireLock(dir, { waitMs = LOCK_WAIT_MS } = {}) {
+  const deadline = Date.now() + waitMs;
   for (;;) {
-    token = claimOne(file, 'sim-seats');
-    if (token) break;
-    const owner = readOwner(file);
-    if (owner !== null && !ownerAlive(owner)) { clearDeadLock(file, owner); continue; }
-    if (Date.now() > deadline) throw new SeatError(`sim seats lock busy: ${file}`);
+    const top = lockNumbers(dir).at(-1) ?? 0;
+    let free = top === 0 || fs.existsSync(`${lockFile(dir, top)}.released`);
+    if (!free) { const owner = readOwner(lockFile(dir, top)); free = owner !== null && !ownerAlive(owner); }
+    if (free) {
+      lockHooks.beforeClaim?.(top);
+      const token = claimOne(lockFile(dir, top + 1), 'sim-seats');
+      if (token) {
+        if (lockNumbers(dir).at(-1) === top + 1) return { n: top + 1, token };
+        fs.writeFileSync(`${lockFile(dir, top + 1)}.released`, token);
+      }
+      continue;
+    }
+    if (Date.now() > deadline) throw new SeatError(`sim seats lock busy: ${lockFile(dir, top)}`);
     sleepSync(5);
   }
-  try { return work(); } finally { try { if (readOwner(file)?.token === token) fs.unlinkSync(file); } catch {} }
 }
-
-// Only the holder of the reclaim guard removes a dead lock, and only after reading the same dead owner again under the
-// guard: a stale observation never removes a lock that a live process took meanwhile. A guard left by a dead process is
-// moved aside to its tombstone (host-slots reclaim).
-function clearDeadLock(file, seen) {
-  const guard = `${file}.reclaim`, token = claimOne(guard, 'sim-seats reclaim');
-  if (!token) { const owner = readOwner(guard); if (owner !== null && !ownerAlive(owner)) reclaim(guard, owner); return; }
-  try {
-    const owner = readOwner(file);
-    if (owner !== null && owner.token === seen.token && !!owner.garbage === !!seen.garbage && !ownerAlive(owner)) fs.unlinkSync(file);
-  } catch (error) { if (error.code !== 'ENOENT') throw error; }
-  finally { try { if (readOwner(guard)?.token === token) fs.unlinkSync(guard); } catch {} }
+export function releaseLock(dir, { n, token }) {
+  try { fs.writeFileSync(`${lockFile(dir, n)}.released`, token); } catch (error) { if (error.code === 'ENOENT') return; throw error; }
+  for (const old of lockNumbers(dir)) if (old < n - LOCK_KEEP) for (const file of [lockFile(dir, old), `${lockFile(dir, old)}.released`]) try { fs.unlinkSync(file); } catch {}
+}
+function withLock(dir, work) {
+  const held = acquireLock(dir);
+  try { return work(); } finally { releaseLock(dir, held); }
 }
 
 // Never creates the directory: a queue whose directory was removed stays removed.
@@ -210,6 +222,29 @@ function writeState(dir, state) {
   } catch (error) { try { fs.unlinkSync(temp); } catch {} throw error; }
   syncDir(dir);
 }
+export const journalHooks = { afterState: null };
+function appendJournal(dir, events) {
+  if (!events.length) return;
+  const fd = fs.openSync(journalFile(dir), 'a', 0o600);
+  try { fs.writeSync(fd, events.map(event => JSON.stringify(event) + '\n').join('')); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+// Appends the events of the saved revision that the journal lacks (a failure after the queue was written).
+function recoverJournal(dir, state) {
+  const pending = state.lastEvents ?? [];
+  if (!pending.length) return;
+  const have = new Set(journalTail(dir).filter(event => event.rev === state.rev).map(event => event.n));
+  appendJournal(dir, pending.filter(event => !have.has(event.n)));
+}
+function journalTail(dir, bytes = 1 << 16) {
+  let fd;
+  try { fd = fs.openSync(journalFile(dir), 'r'); } catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  try {
+    const size = fs.fstatSync(fd).size, length = Math.min(size, bytes), buffer = Buffer.alloc(length);
+    fs.readSync(fd, buffer, 0, length, size - length);
+    return parseLines(buffer.toString('utf8'));
+  } finally { fs.closeSync(fd); }
+}
+const parseLines = text => text.split('\n').flatMap(line => { try { return line ? [JSON.parse(line)] : []; } catch { return []; } });
 function readState(dir) {
   try { return JSON.parse(fs.readFileSync(stateFile(dir), 'utf8')); }
   catch (error) { if (error.code === 'ENOENT') return { version: 1, seq: 0, tickets: {} }; throw new SeatError(`sim seats state unreadable: ${error.message}`); }
@@ -227,7 +262,9 @@ function ensureDir(dir) {
 // One transaction: lock, read, sweep dead sessions, the change, grant, write, journal. Returns the change's result.
 function transact(dir, change, { now = () => new Date() } = {}) {
   return withLock(dir, () => {
-    const state = readState(dir), before = JSON.stringify(state), events = [];
+    const state = readState(dir);
+    recoverJournal(dir, state);
+    const before = JSON.stringify(state), events = [];
     const at = now().toISOString();
     const emit = (event, ticket, extra = {}) => events.push({ at, event, ticket: ticket.id, product: ticket.product, issue: ticket.issue ?? null, kind: ticket.kind, continuation: ticket.key.continuation, ...extra });
     const tickets = () => Object.values(state.tickets);
@@ -250,9 +287,15 @@ function transact(dir, change, { now = () => new Date() } = {}) {
       const { generation, key, seq, product, productName, seats, kind, issue, label, status, requestedAt, grantedAt, closedAt, verdicts } = ticket;
       state.tickets[id] = { id, generation, key, seq, product, productName, seats, kind, issue, label, status, requestedAt, grantedAt, closedAt, verdicts, compacted: true, session: null, checks: [] };
     }
-    // The journal first: a transition whose events cannot be written is not committed.
-    if (events.length) fs.appendFileSync(journalFile(dir), events.map(event => JSON.stringify(event) + '\n').join(''));
-    if (JSON.stringify(state) !== before) writeState(dir, state);
+    // The queue first, with a new revision and its events; then the journal lines carrying that revision. A failure
+    // between the two is repaired by the next transaction (recoverJournal), never written twice.
+    if (JSON.stringify(state) !== before) {
+      state.rev = (state.rev ?? 0) + 1;
+      state.lastEvents = events.map((event, n) => ({ rev: state.rev, n, ...event }));
+      writeState(dir, state);
+      journalHooks.afterState?.();
+      appendJournal(dir, state.lastEvents);
+    }
     if (typeof result === 'function') return result(state);
     // A returned ticket shows its state after this transaction's grant.
     if (result?.ticket?.id && state.tickets[result.ticket.id]) result.ticket = view(state.tickets[result.ticket.id]);
@@ -478,9 +521,12 @@ export function show(input, { dir = simSeatsDir() } = {}) {
   requireDir(dir);
   return transact(dir, state => ({ code: EXIT.ok, ticket: view(ticketOf(state, input.ticket)) }));
 }
+// The journal's events, each once (a line cut short by a crash is skipped; a revision's event is kept once).
 export const readJournal = (dir = simSeatsDir()) => {
-  try { return fs.readFileSync(journalFile(dir), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)); }
-  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  let text;
+  try { text = fs.readFileSync(journalFile(dir), 'utf8'); } catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  const seen = new Set();
+  return parseLines(text).filter(event => { const id = `${event.rev}:${event.n}`; if (seen.has(id)) return false; seen.add(id); return true; });
 };
 
 const USAGE = `Usage:

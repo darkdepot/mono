@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { EXIT, grant, hold, request, mark, stopped, end, verdict, show, readJournal, ticketKey, ticketId, simSeatsDir, findSession, productLimit } from './sim-seats.mjs';
+import { EXIT, grant, hold, request, acquireLock, releaseLock, lockHooks, journalHooks, mark, stopped, end, verdict, show, readJournal, ticketKey, ticketId, simSeatsDir, findSession, productLimit } from './sim-seats.mjs';
 import { processStartEpoch } from './runtime.mjs';
 import { screenCheckRequestFile } from './review-rounds.mjs';
 
@@ -35,7 +35,7 @@ const started = new Set();
 process.on('exit', () => { for (const child of started) try { child.kill('SIGKILL'); } catch {} });
 function session(t) {
   const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e6)'], { stdio: 'ignore' });
-  started.add(child); child.unref();
+  started.add(child);
   t.after(() => { try { child.kill('SIGKILL'); } catch {} });
   return { pid: child.pid, procStart: processStartEpoch(child.pid), child };
 }
@@ -320,7 +320,7 @@ test('cli: parallel holds of one key give one ticket and one "already granted"; 
 test('cli: a dead holder of the directory lock is moved aside by its tombstone and the queue goes on', async t => {
   const dir = seatsDir(t, 1), owner = session(t);
   const code = `import(${JSON.stringify(path.join(packRoot, 'scripts/host-slots.mjs'))}).then(({ claimOne }) => {
-    claimOne(${JSON.stringify(path.join(dir, 'lock'))}, 'sim-seats'); console.log('locked'); setInterval(() => {}, 1e6); });`;
+    claimOne(${JSON.stringify(path.join(dir, 'lock.1'))}, 'sim-seats'); console.log('locked'); setInterval(() => {}, 1e6); });`;
   const holder = spawn(process.execPath, ['-e', code], { stdio: ['ignore', 'pipe', 'inherit'] });
   t.after(() => { try { holder.kill('SIGKILL'); } catch {} });
   await new Promise((resolve, reject) => { holder.stdout.on('data', data => { if (String(data).includes('locked')) resolve(); }); holder.once('exit', () => reject(new Error('lock holder exited'))); });
@@ -382,6 +382,62 @@ test('review fixes: a found run confirms a several-seat stop; check intervals pa
   // A retried check after the stop is recognised; a pinned version needs no issue.
   assert.equal(mark({ ticket: shared.id, check: 'ended', udid: 'U-3', evidence: 'r1' }, { dir }).code, EXIT.ok);
   assert.doesNotThrow(() => ask(dir, { ...pinned('ZENI-1'), issue: undefined, repo: scratch(t) }, other));
+});
+
+test('lock: a stale reading never lets a second holder in, whatever happens between reading and claiming', t => {
+  const dir = seatsDir(t, 1), owner = session(t);
+  fs.mkdirSync(dir, { recursive: true });
+  const live = { pid: owner.pid, procStart: owner.procStart, token: 'live' };
+  t.after(() => { lockHooks.beforeClaim = null; });
+  // The holder of lock.1 died. Between this process reading that and claiming lock.2, a live process takes lock.2.
+  fs.writeFileSync(path.join(dir, 'lock.1'), JSON.stringify({ pid: spawnSync(process.execPath, ['-e', '']).pid, token: 'dead' }));
+  lockHooks.beforeClaim = top => { if (top === 1) fs.writeFileSync(path.join(dir, 'lock.2'), JSON.stringify(live)); };
+  assert.throws(() => acquireLock(dir, { waitMs: 200 }), /lock busy: .*lock\.2/, 'the live holder keeps the lock');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'lock.2'), 'utf8')).token, 'live', 'its lock file is untouched');
+  // A reading older than a pruning: lock.3 was pruned, a live lock.4 exists; the late creator of lock.3 withdraws.
+  fs.writeFileSync(path.join(dir, 'lock.2.released'), 'x');
+  lockHooks.beforeClaim = top => { if (top === 2) fs.writeFileSync(path.join(dir, 'lock.4'), JSON.stringify(live)); };
+  assert.throws(() => acquireLock(dir, { waitMs: 200 }), /lock busy: .*lock\.4/);
+  assert.ok(fs.existsSync(path.join(dir, 'lock.3.released')), 'the late creator withdrew');
+  // Released, the lock goes to the next number.
+  lockHooks.beforeClaim = null;
+  fs.writeFileSync(path.join(dir, 'lock.4.released'), 'x');
+  const held = acquireLock(dir, { waitMs: 200 });
+  assert.equal(held.n, 5);
+  releaseLock(dir, held);
+  assert.equal(acquireLock(dir, { waitMs: 200 }).n, 6);
+});
+
+test('a stale waiter neither takes a seat nor lowers its product limit', t => {
+  const tickets = [row('h', 'p', 'ready', 3, at(8, 0), 1), row('stale', 'p', 'waiting', 1, at(8, 1), 2), row('w', 'p', 'waiting', 3, at(8, 2), 3)];
+  assert.deepEqual(grant(tickets, 5, ticket => ticket.id !== 'stale'), { granted: ['w'], abandoned: ['stale'] });
+  // Through the queue: a stale screen check behind the queue does not hold back a fresh pass of the same product.
+  const dir = seatsDir(t, 3), owner = session(t), root = scratch(t), head = 'e'.repeat(40);
+  const note = screenCheckRequestFile(root, 'ZENI-1', 1);
+  fs.mkdirSync(path.dirname(note), { recursive: true });
+  fs.writeFileSync(note, JSON.stringify({ head, collectionId: 'old' }));
+  const holder = ask(dir, stand('ZENI-9', { seats: 3 }), owner);
+  const stale = ask(dir, { product: 'zeni', seats: 1, kind: 'screen-check', issue: 'ZENI-1', attempt: 1, head, collection: 'new', root }, owner);
+  assert.equal(stale.status, 'abandoned');
+  assert.equal(ask(dir, stand('ZENI-2', { seats: 3 }), owner).status, 'granted');
+  assert.equal(status(dir, holder.id).status, 'granted');
+});
+
+test('journal: a failure after the queue is saved is repaired once by the next transaction', t => {
+  const dir = seatsDir(t, 1), owner = session(t);
+  t.after(() => { journalHooks.afterState = null; });
+  journalHooks.afterState = () => { throw new Error('disk full'); };
+  assert.throws(() => ask(dir, stand('ZENI-1'), owner), /disk full/);
+  journalHooks.afterState = null;
+  assert.deepEqual(readJournal(dir), [], 'nothing journaled yet');
+  const ticket = status(dir, ticketId(ticketKey(stand('ZENI-1'))));
+  assert.equal(ticket.status, 'granted', 'the queue was saved');
+  assert.deepEqual(readJournal(dir).map(event => event.event), ['requested', 'granted'], 'the next transaction appends the missing events');
+  status(dir, ticket.id); end({ ticket: ticket.id }, { dir });
+  assert.deepEqual(readJournal(dir).map(event => event.event), ['requested', 'granted', 'cancelled'], 'each event once');
+  const lines = fs.readFileSync(path.join(dir, 'journal.jsonl'), 'utf8').trim().split('\n');
+  assert.equal(lines.length, 3);
+  assert.ok(lines.map(line => JSON.parse(line)).every(event => Number.isSafeInteger(event.rev)));
 });
 
 test('cli: an unwritable state root fails hold with an error and grants nothing', async t => {
