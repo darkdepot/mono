@@ -38,7 +38,8 @@ contract does not change. The fix head passes the gate like any fix after a roun
 (fast path: the worker's full verification; strict path: the next round while
 one is left, else the exits below). `successor` bugs never hold
 merge: `qa-status` lists them as `successors`, and after merge the task's Linear
-writer files each as a new Issue. From the second pass on a task, before the pass,
+writer files each row of `lists.separate` as a new Issue; visual remarks
+(`lists.polish`, `why: visual`) are not filed, they wait for the polish task. From the second pass on a task, before the pass,
 write `purpose`, `recipeDigest` (`qa.mjs digest`, saved for every pass) and the
 `recheck` block (prior head, its report/expectations, `live` items with reasons:
 screens of touched files, `smoke`: a short smoke set) into `task-expected.json` per
@@ -83,6 +84,17 @@ the tested base. Moving main alone does not restart QA.
 `delivery-state.mjs qa-status --root <root> --config <config> --report <ship-report>`
 returns the same QA state used by deploy preparation, landing record/status and
 wave verification: `waiting` (exit 2), `failed` (1), `passed` or `not-connected` (0).
+A connected state also carries `lists` (`qaLists`, read before the verdict):
+`passed`, `holding`, `polish` (visual remarks for the polish task), `standGap`
+(not verified by the stand) and `separate` (other successors and excluded items,
+each its own Issue with its link). `qa-status` and `qa.mjs prepare` print them on
+refusal too. `deploy.mjs merge` checks QA first, before the repair binding and any
+run record: it writes the lists to `qa/<KEY>/<head>/gate.json` on pass and refusal,
+and a refusal returns `blocked` with no run file, so the next head of the same PR
+merges normally. `outcome` adds `qa.lists` from the passed `gate.json` of the merged head.
+Expectations with `kind` (mockup items) follow `templates/qa-output.md`: only
+`action`, `value`, `state` and `task` items hold; a failed `look` is a visual remark;
+`standGap` marks a look or state the recipe cannot reach. Without `kind` nothing changes.
 Ship green remains a code/review milestone **before QA**, not permission to merge.
 Do not require QA in the worker's ship publication: the host launches it afterwards.
 Save the green certificate read back from Issue comments/resources as host JSON

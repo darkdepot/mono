@@ -65,7 +65,8 @@
 
 Close at confirmed merge; comment outcome, version ID/address, each check,
 unverified reason/checker/date, rollback/repair and project update; read back.
-No targets: note only. Repair label Прод на откате; unverified label Не проверено.
+QA `blocked`: no merge, its `lists` go to the Issue, `holding` first. Outcome
+`qa.lists`: comment all four; `standGap` adds «Влито с пометкой: <что>».
 Original rolled-back Issue stays closed and links repair; update awaits delivery.
 
 Domain red/own URL green (web.md): no «Проверил» line. Without signed-in

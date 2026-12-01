@@ -113,7 +113,7 @@ test('latest Ship marker on this head admits resolved replies and ignores earlie
  const f=fixture(t);f.mutate(s=>{s.comments=[{user:{login:'owner'},body:`<!-- mono:ship --> ${H}`,created_at:new Date(T-3000).toISOString()},{body:'earlier',created_at:new Date(T-2000).toISOString()},{user:{login:'owner'},body:`<!-- mono:ship --> ${H}`,created_at:new Date(T-1000).toISOString()}];s.threads=[{id:'x',isResolved:true,comments:[{id:'reply'}]}];s.reviewComments=[{node_id:'reply',body:'fixed',updated_at:new Date(T+100).toISOString()}];});await f.call('merge');
 });
 test('invalid deploy block refuses; QA beforeMerge without proof refuses',async t=>{
- const f=fixture(t);const cfg=JSON.parse(fs.readFileSync(f.config));for(const bad of [null,{},{targets:[]},{targets:[{kind:'vercel'}]}]){cfg.deploy=bad;fs.writeFileSync(f.config,JSON.stringify(cfg));await assert.rejects(f.call('merge'),/deploy:/);}assert.equal(f.read().calls.length,0);cfg.deploy={targets:[web]};cfg.qa.beforeMerge=true;fs.writeFileSync(f.config,JSON.stringify(cfg));await assert.rejects(f.call('merge'),/QA:/);
+ const f=fixture(t);const cfg=JSON.parse(fs.readFileSync(f.config));for(const bad of [null,{},{targets:[]},{targets:[{kind:'vercel'}]}]){cfg.deploy=bad;fs.writeFileSync(f.config,JSON.stringify(cfg));await assert.rejects(f.call('merge'),/deploy:/);}assert.equal(f.read().calls.length,0);cfg.deploy={targets:[web]};cfg.qa.beforeMerge=true;fs.writeFileSync(f.config,JSON.stringify(cfg));assert.match((await f.call('merge')).reason,/QA:/);
 });
 for(const scenario of ['drop migration','no browser','stale browser','different browser deployment'])test(`night waits without merge: ${scenario}`,async t=>{
  const f=fixture(t);if(scenario==='drop migration')f.mutate(s=>s.files=[{filename:'migrations/one.sql',patch:'+DROP TABLE users;'}]);
@@ -682,7 +682,7 @@ for(const [name,change,pattern] of [['red check',s=>s.checks[0].conclusion='FAIL
  const f=fixture(t);noBlock(f);f.mutate(change);await assert.rejects(f.call('merge'),pattern);assert.equal(f.read().calls.some(c=>c[1]==='pr'&&c[2]==='merge'),false);
 });
 test('no deploy block still honours QA beforeMerge',async t=>{
- const f=fixture(t);const cfg=JSON.parse(fs.readFileSync(f.config));delete cfg.deploy;cfg.qa.beforeMerge=true;fs.writeFileSync(f.config,JSON.stringify(cfg));await assert.rejects(f.call('merge'),/QA:/);assert.equal(f.read().merged,false);
+ const f=fixture(t);const cfg=JSON.parse(fs.readFileSync(f.config));delete cfg.deploy;cfg.qa.beforeMerge=true;fs.writeFileSync(f.config,JSON.stringify(cfg));assert.match((await f.call('merge')).reason,/QA:/);assert.equal(f.read().merged,false);
 });
 const walledBrowser = (f,kind='quick') => f.check(kind,'unavailable','new','browser',1,{reason:'Cloudflare Access login on own URL',who:'owner',blockedBy:'auth'});
 test('login-walled own URL with green production quick and scenario is verified with a note',async t=>{
@@ -737,4 +737,70 @@ for(const [name,extra,result,pattern] of [['other observed version',{observed:OL
 test('none checks need observed version, merge id and a none target',async t=>{
  const f=fixture(t,[none]);await f.call('merge');await assert.rejects(noneCheck(f,{}),/observed/);await assert.rejects(noneCheck(f,{observed:M},'green',OLD),/not in run/);await assert.rejects(noneCheck(f,{observed:M,release:'latest'}),/release/);await assert.rejects(f.call('check',{kind:'quick',result:'green',id:M,surface:'none',attempt:1,observed:M}),/model observations/);
  const g=fixture(t);await g.prove();await assert.rejects(noneCheck(g,{observed:M}),/mismatches target/);
+});
+
+// MONO-520: QA before merge runs first; a refusal leaves no run and no repair binding, gate.json keeps the lists.
+function qaGate(f, issue, head, { green = false, fullPass } = {}) {
+  const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg));
+  const data = JSON.parse(fs.readFileSync(new URL('./fixtures/qa-kinds/ae4.json', import.meta.url)));
+  const dir = path.join(f.root, 'qa', issue, head);
+  const abs = rel => { const file = path.join(dir, rel); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, 'evidence'); return file; };
+  const expected = { scope: 'task', issue, head, base: OLD, kind: 'behavior', mode: 'ship', recipeSource: 'config', evidenceRoot: dir,
+    ...data.expected, ...(fullPass ? { fullPass: { reason: fullPass } } : {}) };
+  const qaCert = { scope: 'task', issue, head, base: OLD, mode: 'ship', recipeSource: 'config', gateEligible: true, kind: 'behavior', ...data.certificate };
+  for (const item of qaCert.items) {
+    item.evidence = item.evidence.map(abs);
+    if (green && ['V-BALANCE', 'A-TOPUP'].includes(item.id)) { item.outcome = 'passed'; delete item.reason; item.evidence = [abs(`${item.id}.cast`)]; }
+  }
+  if (green) qaCert.verdict = 'passed';
+  fs.writeFileSync(path.join(dir, 'task-expected.json'), JSON.stringify(expected));
+  fs.writeFileSync(path.join(dir, 'task-report.json'), JSON.stringify({ certificate: 'mono-qa certificate\n' + JSON.stringify(qaCert) }));
+  fs.writeFileSync(path.join(f.root, 'qa/state.json'), JSON.stringify({ tasks: { [issue]: { head, project: null } }, projects: {} }));
+  return path.join(dir, 'gate.json');
+}
+const runFiles = f => fs.existsSync(path.join(f.root, 'landing/deploy')) ? fs.readdirSync(path.join(f.root, 'landing/deploy')).filter(name => name.endsWith('.json')) : [];
+test('MONO-520 QA refusal returns blocked without a run file; gate.json and the outcome carry the four lists', async t => {
+  const f = fixture(t), gate = qaGate(f, 'MONO-423', H);
+  const r = await f.call('merge');
+  assert.equal(r.state, 'blocked'); assert.equal(r.qa, 'failed'); assert.match(r.lines[0], /тестировщик держит/);
+  assert.deepEqual(r.lists.holding.map(row => row.item).sort(), ['A-TOPUP', 'V-BALANCE']);
+  assert.deepEqual(JSON.parse(fs.readFileSync(gate)).lists.standGap.map(row => row.item), ['L-EMPTY']);
+  assert.deepEqual(runFiles(f), []); assert.equal(f.read().merged, false);
+  assert.equal(f.read().calls.some(c => c[0] === 'vercel'), false, 'no production baseline read before QA');
+  qaGate(f, 'MONO-423', H, { green: true });
+  assert.equal((await f.call('merge')).state, 'merged');
+  const saved = JSON.parse(fs.readFileSync(gate));
+  assert.equal(saved.state, 'passed'); assert.deepEqual(saved.lists.holding, []);
+  await f.call('prove');
+  const out = await f.call('outcome');
+  assert.equal(out.qa.state, 'passed');
+  assert.deepEqual(Object.keys(out.qa.lists), ['passed', 'holding', 'polish', 'standGap', 'separate']);
+  assert.deepEqual(out.qa.lists.standGap.map(row => row.item), ['L-EMPTY']);
+});
+test('MONO-520 waiting tester blocks merge without a run; a run merged before gate.json closes without lists', async t => {
+  const f = fixture(t);
+  const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg));
+  const r = await f.call('merge');
+  assert.deepEqual([r.state, r.qa], ['blocked', 'waiting']); assert.deepEqual(runFiles(f), []);
+  cfg.qa.beforeMerge = false; fs.writeFileSync(f.config, JSON.stringify(cfg));
+  await f.call('merge'); await f.call('prove');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, 'qa/MONO-423', H, 'gate.json'))).state, 'not-connected', 'a later unconnected merge replaces the stale gate');
+  assert.equal(Object.hasOwn(await f.call('outcome'), 'qa'), false);
+});
+test('MONO-520 a refused repair build never binds the repair; the next build of the same PR merges', async t => {
+  const f = fixture(t);
+  await f.badNew(); await f.call('rollback', { repairIssue: 'MONO-424' }); await f.call('outcome');
+  const toHead = head => {
+    f.request.head = head; f.request.issue = 'MONO-424'; f.request.certificate = cert(head, 'MONO-424');
+    f.mutate(s => { s.head = head; s.merge = FM; s.main = FM; s.merged = false; s.checks[0].checkSuite.commit.oid = head;
+      s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${head}`, created_at: new Date(s.clock).toISOString() }]; });
+  };
+  toHead(F); const gate = qaGate(f, 'MONO-424', F);
+  const r = await f.call('merge', { fix: 'MONO-424' });
+  assert.equal(r.state, 'blocked'); assert.ok(fs.existsSync(gate));
+  assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix ?? null, null);
+  assert.equal(fs.existsSync(path.join(f.root, 'landing/deploy', `${F}.json`)), false);
+  const G = '9'.repeat(40); toHead(G); qaGate(f, 'MONO-424', G, { green: true, fullPass: 'Fix rewrote the empty account' });
+  assert.equal((await f.call('merge', { fix: 'MONO-424' })).state, 'merged');
+  assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix.head, G);
 });

@@ -1,0 +1,67 @@
+{
+ "note": "Synthetic AE2 after Ship: a named chart height holds, label padding goes to polish.",
+ "expected": {
+  "purpose": "change",
+  "expectedItems": [
+   {
+    "id": "T-CHART",
+    "source": "task",
+    "artboard": "artboard-07",
+    "mode": "light",
+    "expectation": "The chart is 180 pt high, within 2 px."
+   },
+   {
+    "id": "L07",
+    "source": "design",
+    "kind": "look",
+    "artboard": "artboard-07",
+    "mode": "light",
+    "expectation": "Artboard 07 matches: labels, spacing, colors."
+   }
+  ],
+  "taskCriteria": [
+   "T-CHART"
+  ]
+ },
+ "certificate": {
+  "verdict": "failed",
+  "items": [
+   {
+    "id": "T-CHART",
+    "source": "task",
+    "expectation": "The chart is 180 pt high, within 2 px.",
+    "outcome": "failed",
+    "reason": "The chart is 164 pt high.",
+    "evidence": [
+     "ae2/chart.png"
+    ]
+   },
+   {
+    "id": "L07",
+    "source": "design",
+    "expectation": "Artboard 07 matches: labels, spacing, colors.",
+    "outcome": "failed",
+    "reason": "Axis labels sit 4 px closer than on the artboard.",
+    "evidence": [
+     "ae2/labels.png"
+    ]
+   }
+  ],
+  "bugs": [
+   {
+    "id": "B1",
+    "class": "blocking",
+    "why": "acceptance",
+    "item": "T-CHART",
+    "summary": "Chart height is 164 pt instead of 180."
+   },
+   {
+    "id": "R1",
+    "class": "successor",
+    "why": "visual",
+    "item": "L07",
+    "summary": "Axis label padding differs from artboard 07."
+   }
+  ]
+ }
+}

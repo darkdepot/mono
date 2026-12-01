@@ -6,6 +6,12 @@ import { validateShipCertificate } from './ship-certificate.mjs';
 import { readQaRecipeFile } from './qa-recipe.mjs';
 
 const SOURCES = ['task', 'requirement', 'acceptance', 'design', 'heuristic', 'scenario'];
+// MONO-520 (U1): a mockup item names its artboard, mode and kind. Only the expectations carry them;
+// an item without `kind` keeps the rules it had before.
+const KINDS = ['look', 'action', 'value', 'state'];
+const MARKS = ['kind', 'artboard', 'mode'];
+const sameMarks = (a, b) => MARKS.every(key => (a?.[key] ?? null) === (b?.[key] ?? null));
+const REMARK_OUTCOMES = ['repeated', 'closed', 'not-rechecked'];
 export const QA_MARKER = 'mono-qa certificate';
 // The certificate a task report carries after its marker line.
 export const reportCertificate = report => JSON.parse(report.certificate.slice(QA_MARKER.length).trim());
@@ -93,17 +99,18 @@ function priorPass(cert, expected, ctx) {
   for (const item of prevCert.items) if (['failed', 'unverified'].includes(item.outcome)) live.add(item.id);
   for (const item of expected.expectedItems) {
     const old = prevExpectations.get(item.id);
-    if (!old || old.source !== item.source || old.expectation !== item.expectation) live.add(item.id);
+    if (!old || old.source !== item.source || old.expectation !== item.expectation || !sameMarks(old, item)) live.add(item.id);
   }
-  return { taskDir, live, items: new Map(prevCert.items.map(item => [item.id, item])), previousHead: block.previousHead,
+  return { taskDir, live, items: new Map(prevCert.items.map(item => [item.id, item])), expectations: prevExpectations, previousHead: block.previousHead,
     successors: prevCert.successors };
 }
 
-function carriedItem(item, prior) {
+function carriedItem(item, prior, bound) {
   need(sha(item.carriedFrom), 'carriedFrom must be a head');
   need(!prior.live.has(item.id), `item ${item.id} must be checked live`);
   const old = prior.items.get(item.id);
-  need(old && old.source === item.source && old.expectation === item.expectation, `carried item ${item.id} differs from the previous report`);
+  need(old && old.source === item.source && old.expectation === item.expectation
+    && sameMarks(prior.expectations.get(item.id), bound), `carried item ${item.id} differs from the previous report`);
   need(old.outcome === item.outcome && (old.outcome === 'passed' || (old.outcome === 'excluded'
     && old.successor === item.successor && old.reason === item.reason)), `carried item ${item.id} was not green on the previous head`);
   need(item.carriedFrom === (old.carriedFrom ?? prior.previousHead), `carried item ${item.id} must name the head where it was observed`);
@@ -126,12 +133,20 @@ function triage(cert, expected, prior, before) {
   const bugs = cert.bugs ?? [];
   need(Array.isArray(bugs), 'bugs must be an array');
   const items = new Map(cert.items.map(item => [item.id, item])), ids = new Set();
+  const kinds = new Map(expected.expectedItems.map(item => [item.id, item.kind]));
+  // Unmarked items keep any successor why, visual included, as in old certificates.
+  const kinded = expected.expectedItems.some(item => item.kind !== undefined);
   for (const bug of bugs) {
     need(object(bug) && text(bug.id) && !ids.has(bug.id) && text(bug.summary), 'bug requires a unique id and summary');
     ids.add(bug.id);
     need(['blocking', 'successor'].includes(bug.class), `bug ${bug.id} requires class blocking or successor`);
     need(bug.item === undefined || items.has(bug.item), `bug ${bug.id} names an unknown item`);
     need(bug.class === 'blocking' || !BLOCKING.includes(bug.why), `bug ${bug.id} with why ${bug.why} is a blocking bug, not a successor`);
+    // MONO-520 (U3): a look item fails as a successor remark with why visual, never as acceptance or regression.
+    const look = bug.item !== undefined && kinds.get(bug.item) === 'look';
+    need(bug.why !== 'visual' || (bug.class === 'successor' && (look || kinds.get(bug.item) === undefined)), `bug ${bug.id} with why visual must be a successor on a look item`);
+    need(!look || bug.class === 'blocking' || bug.why === 'visual', `successor ${bug.id} on look item ${bug.item} requires why visual`);
+    need(!look || !['acceptance', 'regression'].includes(bug.why), `look item ${bug.item} cannot hold as ${bug.why}; it is a visual remark`);
     if (bug.class === 'blocking') {
       need(BLOCKING.includes(bug.why), `blocking bug ${bug.id} requires why: ${BLOCKING.join(', ')}`);
       need(!['acceptance', 'regression'].includes(bug.why) || items.get(bug.item)?.outcome === 'failed',
@@ -140,6 +155,8 @@ function triage(cert, expected, prior, before) {
   }
   const successorFor = id => bugs.some(bug => bug.class === 'successor' && bug.item === id);
   for (const item of cert.items) {
+    // A failed look is always a visual remark, whatever its source; it is never in taskCriteria.
+    if (item.outcome === 'failed' && kinds.get(item.id) === 'look') { need(successorFor(item.id), `failed look item ${item.id} requires a visual remark`); continue; }
     if (item.outcome !== 'failed' || !successorFor(item.id)) continue;
     need(!PROTECTED.includes(item.source) && !expected.taskCriteria.includes(item.id), `failed acceptance item ${item.id} is a blocking bug`);
     // A baseline counts only for the same expectation: changed text under the same id is a new item.
@@ -148,14 +165,17 @@ function triage(cert, expected, prior, before) {
       `item ${item.id} passed on the previous head: regression is a blocking bug`);
   }
   const holding = bugs.some(bug => bug.class === 'blocking')
-    || cert.items.some(item => item.outcome === 'unverified' || (item.outcome === 'failed' && !successorFor(item.id)));
+    || cert.items.some(item => (item.outcome === 'unverified' && item.standGap !== true) || (item.outcome === 'failed' && !successorFor(item.id)));
   if (cert.verdict === 'passed') need(!holding, 'green verdict has a blocking bug, a failed or an unverified item');
   else need(holding || !bugs.length, 'successor bugs alone cannot hold the verdict');
+  // With kind, remarks and stand gaps alone never hold: such a pass is green.
+  if (kinded && cert.verdict !== 'passed') need(holding, `verdict ${cert.verdict} needs a holding item, bug or unverified result`);
   // Successors found on earlier heads stay listed in every second pass until the current pass sees their item
   // pass live or lists them in `resolved` ({head, id}).
   const resolved = cert.resolved ?? [];
   need(Array.isArray(resolved) && resolved.every(entry => object(entry) && sha(entry.head) && text(entry.id)), 'resolved entries need head and id');
-  const own = bugs.filter(bug => bug.class === 'successor').map(bug => ({ ...bug, head: cert.head }));
+  const marks = new Map(expected.expectedItems.map(item => [item.id, item]));
+  const own = bugs.filter(bug => bug.class === 'successor').map(bug => ({ ...bug, head: cert.head, ...foundOn(items.get(bug.item), marks.get(bug.item)) }));
   const key = bug => JSON.stringify([bug.item ?? null, bug.summary]);
   const seen = new Set(own.map(key));
   const earlier = [...(prior?.successors ?? []), ...before.successors].filter(bug => !seen.has(key(bug)) && seen.add(key(bug))
@@ -186,8 +206,11 @@ function secondPass(expected, ctx, prior, enforce) {
     // Host-written reports of this task; an unreadable one is checked where it is carried, not here.
     try {
       const old = reportCertificate(JSON.parse(fs.readFileSync(path.join(taskDir, name, 'task-report.json'), 'utf8')));
+      let saved = []; try { saved = JSON.parse(fs.readFileSync(path.join(taskDir, name, 'task-expected.json'), 'utf8')).expectedItems ?? []; } catch { /* marks unknown */ }
+      const oldItems = new Map((old.items ?? []).map(item => [item?.id, item])), oldMarks = new Map(saved.map(item => [item?.id, item]));
       for (const item of old.items ?? []) if (item?.outcome === 'passed') passed.push(item);
-      for (const bug of old.bugs ?? []) if (bug?.class === 'successor') successors.push({ ...bug, head: name });
+      for (const bug of old.bugs ?? []) if (bug?.class === 'successor')
+        successors.push({ ...bug, head: name, ...(bug.found ? {} : foundOn(oldItems.get(bug.item), oldMarks.get(bug.item))) });
     } catch { /* not a behavior report */ }
   }
   if (!others.length || !enforce) return found;
@@ -225,17 +248,27 @@ function validate(report, expected, ctx) {
   need(Array.isArray(expected.expectedItems) && expected.expectedItems.every(item => object(item) && text(item.id)
     && text(item.expectation) && SOURCES.includes(item.source))
     && new Set(expected.expectedItems.map(item => item.id)).size === expected.expectedItems.length, 'unique expectation list required');
+  for (const item of expected.expectedItems) if (item.kind !== undefined)
+    need(KINDS.includes(item.kind) && text(item.artboard) && text(item.mode), `item ${item.id} requires kind look, action, value or state with artboard and mode`);
+  const remarks = expected.remarks ?? [];
+  need(Array.isArray(remarks) && remarks.every(remark => object(remark) && text(remark.id))
+    && new Set(remarks.map(remark => remark.id)).size === remarks.length, 'remarks need unique ids');
   const expectations = new Map(expected.expectedItems.map(item => [item.id, item]));
   need(!(cert.kind === 'no-behavior' && expected.expectedItems.some(item => item.source === 'scenario')), 'scenario cannot use no-behavior');
   if (cert.kind === 'no-behavior') {
     need(cert.scope === 'task' && text(cert.reason), 'no-behavior requires task and reason');
     need(cert.items === undefined && cert.bugs === undefined, 'no-behavior cannot replace item results');
-    return { ...cert, gateEligible, successors: [] };
+    need(!remarks.length && expected.expectedItems.every(item => item.kind === undefined), 'open remarks and mockup items need a behavior pass');
+    return { ...cert, gateEligible, successors: [], openRemarks: [] };
   }
   need(Array.isArray(cert.items) && cert.items.length > 0, 'items must be nonempty');
   need(text(expected.evidenceRoot), 'evidenceRoot required');
   need(expected.expectedItems.length > 0, 'unique expectation list required');
   need(Array.isArray(expected.taskCriteria) && expected.taskCriteria.every(id => expectations.has(id)), 'taskCriteria must be bound to expectations');
+  // MONO-520 (U1): action, value and state hold as task criteria; look never does.
+  for (const item of expected.expectedItems) if (item.kind !== undefined)
+    need(expected.taskCriteria.includes(item.id) === (item.kind !== 'look'),
+      `${item.kind} item ${item.id} ${item.kind === 'look' ? 'cannot be' : 'must be'} in taskCriteria`);
   const prior = expected.recheck === undefined ? null : priorPass(cert, expected, ctx);
   if (expected.fullPass !== undefined) need(cert.scope === 'task' && cert.kind === 'behavior', 'fullPass only for a task pass');
   const ids = new Set();
@@ -244,13 +277,17 @@ function validate(report, expected, ctx) {
     ids.add(item.id);
     need(SOURCES.includes(item.source), 'item source required');
     const bound = expectations.get(item.id);
-    need(bound && bound.source === item.source && bound.expectation === item.expectation, 'expectation text or source changed/mismatch');
+    need(bound && bound.source === item.source && bound.expectation === item.expectation
+      && MARKS.every(key => item[key] === undefined || item[key] === bound[key]), 'expectation text or source changed/mismatch');
     need(item.source !== 'scenario' || item.outcome !== 'excluded', 'scenario cannot be excluded');
     need(['passed', 'failed', 'unverified', 'excluded'].includes(item.outcome), 'item outcome required');
     need(Array.isArray(item.evidence), 'item evidence required');
+    // MONO-520 (U6a): the stand cannot reach a look or state the recipe has no way to; it never holds.
+    if (item.standGap !== undefined) need(item.standGap === true && item.outcome === 'unverified' && ['look', 'state'].includes(bound.kind)
+      && item.evidence.length > 0, `standGap only on an unverified look or state item with the recipe and reseed log as evidence (${item.id})`);
     if (item.carriedFrom !== undefined) {
       need(prior, 'carried items require a recheck block with purpose change');
-      carriedItem(item, prior);
+      carriedItem(item, prior, bound);
     } else {
       for (const file of item.evidence) evidenceFile(file, expected.evidenceRoot);
       if (prior) {
@@ -267,10 +304,80 @@ function validate(report, expected, ctx) {
   }
   need(Array.isArray(expected.expectedItems) && expected.expectedItems.length > 0
     && expected.expectedItems.length === ids.size && expected.expectedItems.every(item => ids.has(item.id)), 'expectation list missing or incomplete');
+  remarkOutcomes(cert, remarks, expected.evidenceRoot);
   const passedBefore = ctx.top && cert.scope === 'task' && cert.mode === 'ship' && cert.recipeSource !== 'file'
     ? secondPass(expected, ctx, prior, !['release', 'acceptance'].includes(expected.purpose)) : { passed: [], successors: [] };
   const successors = triage(cert, expected, prior, passedBefore);
-  return { ...cert, gateEligible, successors };
+  const marked = cert.items.map(item => ({ ...item, ...marksOf(expectations.get(item.id)) }));
+  return { ...cert, items: marked, gateEligible, successors, openRemarks: remarks };
+}
+const marksOf = item => Object.fromEntries(MARKS.filter(key => item?.[key] !== undefined).map(key => [key, item[key]]));
+// MONO-520 (U7): what a successor's item looked like on the build where it was found, kept with the successor.
+const foundOn = (item, marked = item) => ({ found: { ...marksOf(marked), expected: item?.expectation ?? null,
+  actual: item?.reason ?? null, evidence: Array.isArray(item?.evidence) ? item.evidence : [] } });
+
+// MONO-520 (U4): every open remark handed to the pass gets an outcome; none is dropped silently.
+function remarkOutcomes(cert, remarks, evidenceRoot) {
+  const outcomes = cert.remarks ?? [];
+  need(Array.isArray(outcomes) && outcomes.every(entry => object(entry) && text(entry.id) && REMARK_OUTCOMES.includes(entry.outcome))
+    && new Set(outcomes.map(entry => entry.id)).size === outcomes.length, `remark outcomes need a unique id and ${REMARK_OUTCOMES.join(', ')}`);
+  for (const remark of remarks) need(outcomes.some(entry => entry.id === remark.id), `open remark ${remark.id} has no outcome`);
+  for (const entry of outcomes) {
+    need(remarks.some(remark => remark.id === entry.id), `remark ${entry.id} was not handed to this pass`);
+    need(entry.evidence === undefined || Array.isArray(entry.evidence), `remark ${entry.id} evidence must be a list`);
+    need(entry.outcome !== 'closed' || entry.evidence?.length > 0, `closed remark ${entry.id} requires evidence`);
+    for (const file of entry.evidence ?? []) evidenceFile(file, evidenceRoot);
+  }
+}
+
+// MONO-520 (U7): the four lists of a validated certificate, for any verdict; old certificates read as they are.
+// `separate` keeps the other successors and excluded items: each becomes its own task with its link.
+export function qaLists(cert, remarks = cert?.openRemarks ?? []) {
+  const lists = { passed: [], holding: [], polish: [], standGap: [], separate: [] };
+  if (!object(cert) || !Array.isArray(cert.items)) return lists;
+  const bugs = Array.isArray(cert.bugs) ? cert.bugs : [];
+  const successors = Array.isArray(cert.successors) ? cert.successors
+    : bugs.filter(bug => bug.class === 'successor').map(bug => ({ ...bug, head: cert.head }));
+  const items = new Map(cert.items.map(item => [item.id, item]));
+  const row = (item, extra = {}) => ({ item: item.id, ...marksOf(item), expected: item.expectation, actual: item.actual ?? item.reason ?? null,
+    evidence: item.evidence ?? [], head: cert.head,
+    ...(item.carriedFrom ? { carriedFrom: item.carriedFrom, basis: 'не задет правкой' } : {}), ...extra });
+  const covered = id => bugs.some(bug => bug.class === 'successor' && bug.item === id);
+  for (const item of cert.items) {
+    if (item.outcome === 'passed') lists.passed.push(row(item));
+    else if (item.outcome === 'unverified' && item.standGap === true) lists.standGap.push(row(item));
+    else if (item.outcome === 'excluded') lists.separate.push(row(item, { link: item.successor }));
+    else if (!(item.outcome === 'failed' && covered(item.id))) {
+      const bug = bugs.find(entry => entry.class === 'blocking' && entry.item === item.id);
+      lists.holding.push(row(item, bug ? { bug: bug.id, why: bug.why, summary: bug.summary } : {}));
+    }
+  }
+  for (const bug of bugs) if (bug.class === 'blocking' && !lists.holding.some(entry => entry.bug === bug.id))
+    lists.holding.push({ item: bug.item ?? bug.id, bug: bug.id, why: bug.why, expected: items.get(bug.item)?.expectation ?? null,
+      actual: bug.summary, evidence: items.get(bug.item)?.evidence ?? [], head: cert.head });
+  for (const bug of successors) {
+    // Every successor row shows the item as it was found on its own build (`found`), never the current item.
+    const seen = bug.found ?? foundOn(bug.head === cert.head ? items.get(bug.item) : undefined).found;
+    (bug.why === 'visual' ? lists.polish : lists.separate).push({ item: bug.item ?? bug.id, ...marksOf(seen), bug: bug.id,
+      expected: seen.expected ?? null, actual: seen.actual ?? bug.summary, summary: bug.summary, evidence: seen.evidence ?? [], head: bug.head });
+  }
+  // An outcome applies to the row of the same finding: the same item (or remark id without one) on the build where it
+  // was found; a repeat may also meet this pass's own row for the item. Closed removes the row, repeated with fresh
+  // evidence moves it to this build. Bug ids are unique only within one certificate, so ids alone never match.
+  const outcomes = new Map((Array.isArray(cert.remarks) ? cert.remarks : []).map(entry => [entry.id, entry]));
+  for (const remark of Array.isArray(remarks) ? remarks : []) {
+    const outcome = outcomes.get(remark.id), same = entry => remark.item !== undefined ? entry.item === remark.item : entry.bug === remark.id;
+    const index = [remark.head, ...(outcome?.outcome === 'repeated' ? [cert.head] : [])]
+      .map(head => lists.polish.findIndex(entry => !entry.remark && entry.head === head && same(entry))).find(at => at >= 0) ?? -1;
+    if (outcome?.outcome === 'closed') { if (index >= 0) lists.polish.splice(index, 1); continue; }
+    const fresh = outcome?.outcome === 'repeated' && outcome.evidence?.length > 0;
+    const base = index >= 0 ? lists.polish[index] : { item: remark.item ?? remark.id, ...marksOf(remark),
+      expected: remark.expected ?? null, actual: remark.actual ?? null, evidence: remark.evidence ?? [], head: remark.head ?? null };
+    const entry = { ...base, remark: remark.id, outcome: outcome?.outcome ?? null,
+      ...(fresh ? { evidence: outcome.evidence, head: cert.head } : {}), ...(outcome?.outcome === 'repeated' ? { seenOn: cert.head } : {}) };
+    if (index >= 0) lists.polish[index] = entry; else lists.polish.push(entry);
+  }
+  return lists;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

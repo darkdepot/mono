@@ -1,0 +1,594 @@
+{
+ "note": "Anonymized shape of a ship pass 5 on a mockup task, items with kind (MONO-520).",
+ "expected": {
+  "purpose": "change",
+  "expectedItems": [
+   {
+    "id": "L01",
+    "source": "design",
+    "kind": "look",
+    "artboard": "artboard-01",
+    "mode": "light",
+    "expectation": "Artboard 01 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match."
+   },
+   {
+    "id": "L02",
+    "source": "design",
+    "kind": "look",
+    "artboard": "artboard-02",
+    "mode": "light",
+    "expectation": "Artboard 02 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match."
+   },
+   {
+    "id": "L03",
+    "source": "design",
+    "kind": "look",
+    "artboard": "artboard-03",
+    "mode": "light",
+    "expectation": "Artboard 03 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match."
+   },
+   {
+    "id": "L04",
+    "source": "design",
+    "kind": "look",
+    "artboard": "artboard-04",
+    "mode": "light",
+    "expectation": "Artboard 04 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match."
+   },
+   {
+    "id": "L05",
+    "source": "design",
+    "kind": "look",
+    "artboard": "artboard-05",
+    "mode": "light",
+    "expectation": "Artboard 05 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match."
+   },
+   {
+    "id": "L06",
+    "source": "design",
+    "kind": "look",
+    "artboard": "artboard-06",
+    "mode": "light",
+    "expectation": "Artboard 06 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match."
+   },
+   {
+    "id": "L08",
+    "source": "design",
+    "kind": "look",
+    "artboard": "artboard-08",
+    "mode": "light",
+    "expectation": "Artboard 08 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match."
+   },
+   {
+    "id": "L09",
+    "source": "design",
+    "kind": "look",
+    "artboard": "artboard-09",
+    "mode": "light",
+    "expectation": "Artboard 09 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match."
+   },
+   {
+    "id": "L11",
+    "source": "design",
+    "kind": "look",
+    "artboard": "artboard-11",
+    "mode": "light",
+    "expectation": "Artboard 11 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match."
+   },
+   {
+    "id": "L12",
+    "source": "design",
+    "kind": "look",
+    "artboard": "artboard-12",
+    "mode": "light",
+    "expectation": "Artboard 12 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match."
+   },
+   {
+    "id": "L13",
+    "source": "design",
+    "kind": "look",
+    "artboard": "artboard-13",
+    "mode": "light",
+    "expectation": "Artboard 13 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match."
+   },
+   {
+    "id": "L14",
+    "source": "design",
+    "kind": "look",
+    "artboard": "artboard-14",
+    "mode": "light",
+    "expectation": "Artboard 14 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match."
+   },
+   {
+    "id": "L15",
+    "source": "design",
+    "kind": "look",
+    "artboard": "artboard-15",
+    "mode": "light",
+    "expectation": "Artboard 15 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match."
+   },
+   {
+    "id": "L16",
+    "source": "design",
+    "kind": "look",
+    "artboard": "artboard-16",
+    "mode": "light",
+    "expectation": "Artboard 16 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match."
+   },
+   {
+    "id": "L17",
+    "source": "design",
+    "kind": "look",
+    "artboard": "artboard-17",
+    "mode": "light",
+    "expectation": "Artboard 17 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match."
+   },
+   {
+    "id": "L18",
+    "source": "design",
+    "kind": "look",
+    "artboard": "artboard-18",
+    "mode": "light",
+    "expectation": "Artboard 18 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match."
+   },
+   {
+    "id": "L19",
+    "source": "design",
+    "kind": "look",
+    "artboard": "artboard-19",
+    "mode": "light",
+    "expectation": "Artboard 19 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match."
+   },
+   {
+    "id": "L20",
+    "source": "design",
+    "kind": "look",
+    "artboard": "artboard-20",
+    "mode": "dark",
+    "expectation": "Artboard 20 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match."
+   },
+   {
+    "id": "L41",
+    "source": "design",
+    "kind": "look",
+    "artboard": "artboard-41",
+    "mode": "light",
+    "expectation": "Artboard 41 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match."
+   },
+   {
+    "id": "V04",
+    "source": "design",
+    "kind": "value",
+    "artboard": "artboard-04",
+    "mode": "light",
+    "expectation": "With an active count of 0 the screen shows the none-yet state, not the overview."
+   },
+   {
+    "id": "S04",
+    "source": "design",
+    "kind": "state",
+    "artboard": "artboard-04",
+    "mode": "light",
+    "expectation": "The clean variant of artboard 04 without the review block appears when there is nothing to review."
+   },
+   {
+    "id": "X-DARK",
+    "source": "task",
+    "expectation": "Other screens in the dark theme follow the light artboard layout and tokens."
+   },
+   {
+    "id": "X-AXXL",
+    "source": "heuristic",
+    "expectation": "At the largest accessibility text size words and amounts do not break and sheets scroll."
+   },
+   {
+    "id": "AE1",
+    "source": "acceptance",
+    "expectation": "Offline the card stays, decision buttons are hidden and one network line sits in the header."
+   },
+   {
+    "id": "AE2",
+    "source": "acceptance",
+    "expectation": "A write error returns the card with a retry; nothing changed."
+   },
+   {
+    "id": "AE5",
+    "source": "acceptance",
+    "expectation": "Undo within the window returns the card and writes nothing."
+   },
+   {
+    "id": "DONE",
+    "source": "task",
+    "expectation": "The done screen shows the total from the server; the top card exposes four actions to the screen reader."
+   },
+   {
+    "id": "B112",
+    "source": "task",
+    "expectation": "A card with six payments shows the whole history at the regular size and scrolls at a large size."
+   },
+   {
+    "id": "B77",
+    "source": "task",
+    "expectation": "After a refused write the overview shows the fresh count and amount without a refresh gesture."
+   },
+   {
+    "id": "B81",
+    "source": "task",
+    "expectation": "The first done frame during Undo shows the server total, not the pending one."
+   },
+   {
+    "id": "H-NAV",
+    "source": "heuristic",
+    "expectation": "Overview to card and back, deck opens and closes, months switch, overview refreshes after decisions."
+   },
+   {
+    "id": "H-LATE",
+    "source": "task",
+    "expectation": "A late response after Undo leaves the dependent screens on the values the stand API returns."
+   }
+  ],
+  "taskCriteria": [
+   "AE1",
+   "AE2",
+   "AE5",
+   "B112",
+   "B77",
+   "B81",
+   "DONE",
+   "H-LATE",
+   "S04",
+   "V04",
+   "X-DARK"
+  ]
+ },
+ "certificate": {
+  "verdict": "failed",
+  "items": [
+   {
+    "id": "L01",
+    "source": "design",
+    "expectation": "Artboard 01 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/l01-1.png",
+     "pass5/l01-2.png"
+    ]
+   },
+   {
+    "id": "L02",
+    "source": "design",
+    "expectation": "Artboard 02 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/l02-1.png",
+     "pass5/l02-2.png"
+    ]
+   },
+   {
+    "id": "L03",
+    "source": "design",
+    "expectation": "Artboard 03 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/l03-1.png",
+     "pass5/l03-2.png"
+    ]
+   },
+   {
+    "id": "L04",
+    "source": "design",
+    "expectation": "Artboard 04 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match.",
+    "outcome": "failed",
+    "reason": "The empty-state glyph differs from artboard 04: the mockup draws a loop icon, the build shows the tab icon. Title, text, circle and fonts match.",
+    "evidence": [
+     "pass5/l04-1.png"
+    ]
+   },
+   {
+    "id": "L05",
+    "source": "design",
+    "expectation": "Artboard 05 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/l05-1.png",
+     "pass5/l05-2.png"
+    ]
+   },
+   {
+    "id": "L06",
+    "source": "design",
+    "expectation": "Artboard 06 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/l06-1.png",
+     "pass5/l06-2.png"
+    ]
+   },
+   {
+    "id": "L08",
+    "source": "design",
+    "expectation": "Artboard 08 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/l08-1.png",
+     "pass5/l08-2.png"
+    ]
+   },
+   {
+    "id": "L09",
+    "source": "design",
+    "expectation": "Artboard 09 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/l09-1.png",
+     "pass5/l09-2.png"
+    ]
+   },
+   {
+    "id": "L11",
+    "source": "design",
+    "expectation": "Artboard 11 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/l11-1.png",
+     "pass5/l11-2.png"
+    ]
+   },
+   {
+    "id": "L12",
+    "source": "design",
+    "expectation": "Artboard 12 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/l12-1.png",
+     "pass5/l12-2.png"
+    ]
+   },
+   {
+    "id": "L13",
+    "source": "design",
+    "expectation": "Artboard 13 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/l13-1.png",
+     "pass5/l13-2.png"
+    ]
+   },
+   {
+    "id": "L14",
+    "source": "design",
+    "expectation": "Artboard 14 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/l14-1.png",
+     "pass5/l14-2.png"
+    ]
+   },
+   {
+    "id": "L15",
+    "source": "design",
+    "expectation": "Artboard 15 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/l15-1.png",
+     "pass5/l15-2.png"
+    ]
+   },
+   {
+    "id": "L16",
+    "source": "design",
+    "expectation": "Artboard 16 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/l16-1.png",
+     "pass5/l16-2.png"
+    ]
+   },
+   {
+    "id": "L17",
+    "source": "design",
+    "expectation": "Artboard 17 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/l17-1.png",
+     "pass5/l17-2.png"
+    ]
+   },
+   {
+    "id": "L18",
+    "source": "design",
+    "expectation": "Artboard 18 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/l18-1.png",
+     "pass5/l18-2.png"
+    ]
+   },
+   {
+    "id": "L19",
+    "source": "design",
+    "expectation": "Artboard 19 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/l19-1.png",
+     "pass5/l19-2.png"
+    ]
+   },
+   {
+    "id": "L20",
+    "source": "design",
+    "expectation": "Artboard 20 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/l20-1.png",
+     "pass5/l20-2.png"
+    ]
+   },
+   {
+    "id": "L41",
+    "source": "design",
+    "expectation": "Artboard 41 side by side with the same screen on this build: headers, spacing, fonts, colors, icons, texts, order match.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/l41-1.png",
+     "pass5/l41-2.png"
+    ]
+   },
+   {
+    "id": "V04",
+    "source": "design",
+    "expectation": "With an active count of 0 the screen shows the none-yet state, not the overview.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/v04-1.png",
+     "pass5/v04-2.png"
+    ]
+   },
+   {
+    "id": "S04",
+    "source": "design",
+    "expectation": "The clean variant of artboard 04 without the review block appears when there is nothing to review.",
+    "outcome": "unverified",
+    "evidence": [
+     "pass5/s04-1.png"
+    ],
+    "reason": "The clean variant was not reached: two review candidates could not be closed on the stand, although the recipe can reseed them."
+   },
+   {
+    "id": "X-DARK",
+    "source": "task",
+    "expectation": "Other screens in the dark theme follow the light artboard layout and tokens.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/x-dark-1.png",
+     "pass5/x-dark-2.png",
+     "pass5/x-dark-3.png"
+    ]
+   },
+   {
+    "id": "X-AXXL",
+    "source": "heuristic",
+    "expectation": "At the largest accessibility text size words and amounts do not break and sheets scroll.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/x-axxl-1.png",
+     "pass5/x-axxl-2.png",
+     "pass5/x-axxl-3.png"
+    ]
+   },
+   {
+    "id": "AE1",
+    "source": "acceptance",
+    "expectation": "Offline the card stays, decision buttons are hidden and one network line sits in the header.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/ae1-1.png",
+     "pass5/ae1-2.png",
+     "pass5/ae1-3.png"
+    ]
+   },
+   {
+    "id": "AE2",
+    "source": "acceptance",
+    "expectation": "A write error returns the card with a retry; nothing changed.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/ae2-1.png",
+     "pass5/ae2-2.png",
+     "pass5/ae2-3.png"
+    ]
+   },
+   {
+    "id": "AE5",
+    "source": "acceptance",
+    "expectation": "Undo within the window returns the card and writes nothing.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/ae5-1.png",
+     "pass5/ae5-2.png",
+     "pass5/ae5-3.png"
+    ]
+   },
+   {
+    "id": "DONE",
+    "source": "task",
+    "expectation": "The done screen shows the total from the server; the top card exposes four actions to the screen reader.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/done-1.png",
+     "pass5/done-2.png",
+     "pass5/done-3.png"
+    ]
+   },
+   {
+    "id": "B112",
+    "source": "task",
+    "expectation": "A card with six payments shows the whole history at the regular size and scrolls at a large size.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/b112-1.png",
+     "pass5/b112-2.png",
+     "pass5/b112-3.png"
+    ]
+   },
+   {
+    "id": "B77",
+    "source": "task",
+    "expectation": "After a refused write the overview shows the fresh count and amount without a refresh gesture.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/b77-1.png",
+     "pass5/b77-2.png",
+     "pass5/b77-3.png"
+    ]
+   },
+   {
+    "id": "B81",
+    "source": "task",
+    "expectation": "The first done frame during Undo shows the server total, not the pending one.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/b81-1.png",
+     "pass5/b81-2.png",
+     "pass5/b81-3.png"
+    ]
+   },
+   {
+    "id": "H-NAV",
+    "source": "heuristic",
+    "expectation": "Overview to card and back, deck opens and closes, months switch, overview refreshes after decisions.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/h-nav-1.png",
+     "pass5/h-nav-2.png",
+     "pass5/h-nav-3.png"
+    ]
+   },
+   {
+    "id": "H-LATE",
+    "source": "task",
+    "expectation": "A late response after Undo leaves the dependent screens on the values the stand API returns.",
+    "outcome": "passed",
+    "evidence": [
+     "pass5/h-late-1.png",
+     "pass5/h-late-2.png",
+     "pass5/h-late-3.png"
+    ]
+   }
+  ],
+  "bugs": [
+   {
+    "id": "R1",
+    "class": "successor",
+    "why": "visual",
+    "item": "L04",
+    "summary": "Empty-state glyph is the tab icon instead of the loop icon of artboard 04."
+   },
+   {
+    "id": "S1",
+    "class": "successor",
+    "summary": "Offline switch to an unloaded month shows an extra error line above the no-connection screen."
+   }
+  ]
+ }
+}
