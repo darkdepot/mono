@@ -194,13 +194,17 @@ function openDatabase(dir) {
   try {
     db = new DatabaseSync(databaseFile(dir));
     db.exec(`PRAGMA busy_timeout = ${BUSY_MS}`);
-    db.exec('PRAGMA journal_mode = WAL');
+    // Switching to WAL does not wait on the busy handler: a first open racing another one retries. WAL then persists.
+    for (const deadline = Date.now() + BUSY_MS; ;) {
+      try { if (db.prepare('PRAGMA journal_mode').get().journal_mode !== 'wal') db.exec('PRAGMA journal_mode = WAL'); break; }
+      catch (error) { if (!/locked|busy/iu.test(error.message) || Date.now() > deadline) throw error; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10); }
+    }
     db.exec('PRAGMA synchronous = FULL');
     db.exec(SCHEMA);
     return db;
   } catch (error) {
     try { db?.close(); } catch {}
-    throw new SeatError(`sim seats database ${databaseFile(dir)} cannot be opened or written (${error.code ?? error.message}); no seat is granted`);
+    throw new SeatError(`sim seats database ${databaseFile(dir)} cannot be opened or written (${error.message}); no seat is granted`);
   }
 }
 function readState(db) {
