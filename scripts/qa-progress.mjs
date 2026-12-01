@@ -9,8 +9,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { atomicJson, digest } from "./runtime.mjs";
-import { qaRecipeDigest } from "./qa-gate.mjs";
-import { reportCertificate } from "./qa-certificate.mjs";
+import { qaRecipeDigest, qaRecipeSource } from "./qa-gate.mjs";
+import { reportCertificate, validateQaCertificate } from "./qa-certificate.mjs";
 import { transferCertificateRemarks } from "./qa-remarks.mjs";
 import { detectSleep, readPmsetLog } from "./qa-sleep.mjs";
 
@@ -61,24 +61,51 @@ export function progressKey({ config, issue, head, scope, expected }) {
 const sameKey = (a, b) => digest(a) === digest(b);
 const buildOf = build => JSON.stringify([...(build ?? [])].map(({ issue, head }) => ({ issue, head })).sort((a, b) => a.issue.localeCompare(b.issue)));
 
-// One host step at a time per pass file: start, step, pause and settle run under a lock next to it. A lock left by a
-// dead process (the host crashed) is taken over, so recovery after a crash is never stuck behind it.
-function locked(file, action) {
+// One host step at a time per pass file: start, step, pause and settle run under a lock next to it. The lock is
+// published whole (a temporary file linked into place), so it is never seen empty; an unreadable lock counts as held
+// for a short grace. A dead holder's lock (the host crashed) is moved aside by one rename: only one command gets it,
+// and one that got a lock which changed meanwhile puts it back. A lock is removed only by its owner's token.
+export const LOCK_GRACE_MS = 5000;
+export function readLock(lock) {
+  let raw;
+  try { raw = fs.readFileSync(lock, "utf8"); } catch (error) { return error.code === "ENOENT" ? null : { held: true }; }
+  try { const owner = JSON.parse(raw); return owner && typeof owner === "object" ? owner : { garbage: true }; } catch { return { garbage: true }; }
+}
+function lockDead(lock, owner) {
+  if (owner.held) return false;
+  if (owner.garbage || !Number.isSafeInteger(owner.pid) || owner.pid <= 0) {
+    const stat = fs.statSync(lock, { throwIfNoEntry: false });
+    return !!stat && Date.now() - stat.mtimeMs > LOCK_GRACE_MS;
+  }
+  try { process.kill(owner.pid, 0); return false; } catch (error) { return error.code === "ESRCH"; }
+}
+function claimLock(lock) {
+  const token = crypto.randomUUID(), temp = `${lock}.${token}.new`;
+  fs.writeFileSync(temp, JSON.stringify({ pid: process.pid, token, at: new Date().toISOString() }), { mode: 0o600 });
+  try { fs.linkSync(temp, lock); return token; }
+  catch (error) { if (error.code === "EEXIST") return null; throw error; }
+  finally { fs.rmSync(temp, { force: true }); }
+}
+function reclaimLock(lock, seen) {
+  const tomb = `${lock}.dead-${crypto.randomUUID()}`;
+  try { fs.renameSync(lock, tomb); } catch (error) { if (error.code === "ENOENT") return; throw error; }
+  // The renamer got exactly the lock it judged dead only when the content is the same; otherwise a live lock was
+  // claimed meanwhile and goes back with an exclusive link.
+  if (JSON.stringify(readLock(tomb)) !== JSON.stringify(seen)) { try { fs.linkSync(tomb, lock); } catch {} }
+  fs.rmSync(tomb, { force: true });
+}
+export function locked(file, action, { tries = 100, waitMs = 100 } = {}) {
   const lock = `${file}.lock`;
   for (let attempt = 0; ; attempt++) {
-    let fd;
-    try { fd = fs.openSync(lock, "wx", 0o600); }
-    catch (error) {
-      if (error.code !== "EEXIST") throw error;
-      let pid = null; try { pid = JSON.parse(fs.readFileSync(lock, "utf8")).pid; } catch {}
-      let alive = true; try { process.kill(pid, 0); } catch (gone) { alive = gone.code === "EPERM"; }
-      if (!Number.isInteger(pid) || !alive) { fs.rmSync(lock, { force: true }); continue; }
-      need(attempt < 50, `pass file locked by process ${pid}: ${file}`);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
-      continue;
+    const token = claimLock(lock);
+    if (token) {
+      try { return action(); }
+      finally { if (readLock(lock)?.token === token) fs.rmSync(lock, { force: true }); }
     }
-    try { fs.writeFileSync(fd, JSON.stringify({ pid: process.pid })); return action(); }
-    finally { fs.closeSync(fd); fs.rmSync(lock, { force: true }); }
+    const owner = readLock(lock);
+    need(attempt < tries, `pass file locked${owner?.pid ? ` by process ${owner.pid}` : ""}: ${file}`);
+    if (owner && lockDead(lock, owner)) { reclaimLock(lock, owner); continue; }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
   }
 }
 const nextItems = (progress, expected) => expected.expectedItems.map(item => item.id).filter(id => !progress.results?.[id]);
@@ -163,10 +190,10 @@ function pauseLocked({ root, issue, head, scope, reason, now, journal }) {
 // The next host step after the certificate is published (and recovery after a crash in between): a report with
 // the same pass number and a result for every item first moves its visual remarks (by id, no duplicates), then closes
 // the file. A report of another pass, a missing item or a changed key keeps the file open and the gate waiting.
-export function settlePass({ root, config, issue, head, scope, now = new Date().toISOString() }) {
-  return locked(progressFile(root, issue, head, scope), () => settleLocked({ root, config, issue, head, scope, now }));
+export function settlePass({ root, config, issue, head, scope, shipCertificate, now = new Date().toISOString() }) {
+  return locked(progressFile(root, issue, head, scope), () => settleLocked({ root, config, issue, head, scope, shipCertificate, now }));
 }
-function settleLocked({ root, config, issue, head, scope, now }) {
+function settleLocked({ root, config, issue, head, scope, shipCertificate, now }) {
   const { file, progress } = openProgress(root, issue, head, scope);
   const expected = expectedOf(root, issue, head, scope);
   if (!sameKey(progress.key, progressKey({ config, issue, head, scope, expected })))
@@ -183,6 +210,12 @@ function settleLocked({ root, config, issue, head, scope, now }) {
   const items = new Map((Array.isArray(cert.items) ? cert.items : []).filter(item => OUTCOMES.includes(item?.outcome)).map(item => [item.id, item]));
   const missing = expected.expectedItems.filter(item => !items.has(item.id)).map(item => item.id);
   if (missing.length) return { action: "waiting", reason: `report of pass ${progress.pass} has no result for ${missing.join(", ")}` };
+  // The certificate passes the validator the gate uses, on the gate's inputs, before anything is written: an invalid
+  // report is never bound to the closed pass and its remark outcomes never reach remarks.json.
+  try {
+    validateQaCertificate(JSON.parse(report), { ...expected, issue, head, scope, mode: expected.mode ?? "ship", recipeSource: qaRecipeSource(config),
+      ...(shipCertificate ? { shipCertificate } : {}) }, { taskDir: path.join(root, "qa", issue) });
+  } catch (error) { return { action: "waiting", reason: `report of pass ${progress.pass} is not a valid certificate: ${error.message}` }; }
   // Every result the pass recorded is the one its certificate states.
   const differs = Object.entries(progress.results ?? {}).filter(([id, entry]) => items.get(id)?.outcome !== entry.result).map(([id]) => id);
   if (differs.length) return { action: "waiting", reason: `report of pass ${progress.pass} states other results than the pass recorded for ${differs.join(", ")}` };

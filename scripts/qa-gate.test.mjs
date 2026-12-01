@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { qaDeliveryState, qaRecipeDigest, qaRecipeSource, requireQaPassed } from './qa-gate.mjs';
-import { startPass, recordStep, pausePass, settlePass, progressFile } from './qa-progress.mjs';
+import { startPass, recordStep, pausePass, settlePass, progressFile, locked, readLock, LOCK_GRACE_MS } from './qa-progress.mjs';
 import { parsePmsetLog, detectSleep, readPmsetLog, sleepByGap } from './qa-sleep.mjs';
 import { readRemarks, transferCertificateRemarks } from './qa-remarks.mjs';
 
@@ -604,7 +604,7 @@ const passData = {
 const at = minutes => new Date(Date.parse('2026-11-29T17:51:00Z') + minutes * 60000).toISOString();
 function passGate(t) {
   const f = kindGate(t, structuredClone(passData));
-  const base = { root: f.root, issue: f.issue, head: f.head, scope: 'task' };
+  const base = { root: f.root, issue: f.issue, head: f.head, scope: 'task', shipCertificate: f.input.shipCertificate };
   const publish = pass => { f.cert.pass = pass; f.save(); };
   return { ...f, base, publish, progress: () => JSON.parse(fs.readFileSync(progressFile(f.root, f.issue, f.head, 'task'), 'utf8')) };
 }
@@ -781,4 +781,43 @@ test('MONO-521 a project pass records its visual remarks apart from the task pas
     [`V-${f.head.slice(0, 12)}-p1-R1`, `V-${f.head.slice(0, 12)}-project-p1-R1`]);
   const [first] = readRemarks(f.root, f.issue);
   assert.ok(first.evidence.every(file => file.startsWith(path.join(fs.realpathSync(f.root), 'qa', f.issue, f.head) + path.sep)));
+});
+
+// Greptile P1 on MONO-521: a lock being written is never taken for a dead one; only a dead holder's lock is taken over,
+// and a lock is removed only by its owner.
+test('MONO-521 pass lock: an empty or live lock is held, a stale or dead one is taken over once, only the owner removes it', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pass-lock-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'task-progress.json'), lock = `${file}.lock`, fast = { tries: 2, waitMs: 1 };
+  let ran = 0; const work = () => { ran++; return 'done'; };
+  fs.writeFileSync(lock, '');
+  assert.throws(() => locked(file, work, fast), /pass file locked/, 'an empty lock inside the grace is a holder still writing');
+  const old = (Date.now() - LOCK_GRACE_MS - 1000) / 1000; fs.utimesSync(lock, old, old);
+  assert.equal(locked(file, work, fast), 'done', 'an empty lock past the grace is dead');
+  fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, token: 'live' }));
+  assert.throws(() => locked(file, work, fast), /locked by process/, 'a live holder keeps it');
+  const dead = Number(spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' }).stdout.trim());
+  fs.writeFileSync(lock, JSON.stringify({ pid: dead, token: 'dead' }));
+  assert.equal(locked(file, work, fast), 'done', 'a dead holder is taken over');
+  assert.equal(fs.existsSync(lock), false);
+  // The action's lock replaced by another owner (taken over meanwhile) is not removed by the first owner.
+  locked(file, () => fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, token: 'other' })), fast);
+  assert.equal(readLock(lock).token, 'other');
+  assert.equal(ran, 2);
+  assert.deepEqual(fs.readdirSync(dir).filter(name => /\.(new|dead-)/.test(name)), [], 'no temporary or tomb files left');
+});
+
+// Greptile P1 on MONO-521: settle validates the certificate like the gate before it writes anything.
+test('MONO-521 settle refuses an invalid certificate before moving remarks or closing the pass', t => {
+  const f = passGate(t);
+  startPass({ ...f.base, config: f.config, now: at(0) });
+  f.cert.pass = 1; f.cert.gateEligible = false; f.save();
+  const refused = settlePass({ ...f.base, config: f.config, now: at(5) });
+  assert.match(refused.reason, /not a valid certificate: .*gateEligible mismatch/);
+  assert.equal(f.progress().closedAt, null, 'the pass stays open');
+  assert.deepEqual(readRemarks(f.root, f.issue), [], 'no remark from an invalid certificate');
+  const { shipCertificate, ...noShip } = f.base;
+  f.cert.gateEligible = true; f.save();
+  assert.match(settlePass({ ...noShip, config: f.config, now: at(6) }).reason, /not a valid certificate: .*ship/i, 'a ship pass needs its ship certificate');
+  assert.equal(settlePass({ ...f.base, config: f.config, now: at(7) }).action, 'closed');
 });

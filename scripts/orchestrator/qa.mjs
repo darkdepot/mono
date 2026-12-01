@@ -40,7 +40,9 @@ function progress(action, args) {
   if (action === 'start') return startPass({ ...base, config: readJson(args.config) });
   if (action === 'step') return recordStep({ ...base, item: args.item, result: args.result, stand: args.stand ?? 'ok' });
   if (action === 'pause') return pausePass({ ...base, reason: args.reason });
-  if (action === 'settle') return settlePass({ ...base, config: readJson(args.config) });
+  // settle validates the certificate like the gate: it needs the read-back ship certificate of a ship pass.
+  if (action === 'settle') return settlePass({ ...base, config: readJson(args.config),
+    ...(args['ship-report'] ? { shipCertificate: readJson(args['ship-report']).certificate } : {}) });
   throw new Error('progress: action must be start, step, pause or settle');
 }
 
@@ -51,7 +53,7 @@ if (isMain(import.meta.url)) {
       ' | screen-check --pins <dispatch/KEY-aN/pins.json> --head <SHA> (--outcome passed|mismatches | --findings <file>) --report <link>' +
       ' | screen-items --pins <dispatch/KEY-aN/pins.json> --head <SHA> --items <file>' +
       ' | progress start|step|pause|settle --root <root> --issue <KEY> --head <SHA> [--scope task|project]' +
-      ' [--config <file>] [--item <id> --result <outcome>] [--stand ok|failed] [--reason limit|stand|refused|sleep|time-limit]' +
+      ' [--config <file>] [--ship-report <file>] [--item <id> --result <outcome>] [--stand ok|failed] [--reason limit|stand|refused|sleep|time-limit]' +
       ' | sleep-check --from <ISO> [--to <ISO>]';
     if (command === 'digest') {
       allowedFlags(args, ['config']);
@@ -68,7 +70,7 @@ if (isMain(import.meta.url)) {
       for (const key of ['pins', 'head', 'items']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       console.log(JSON.stringify({ file: recordScreenItems(args) }));
     } else if (command === 'progress') {
-      allowedFlags(args, ['root', 'issue', 'head', 'scope', 'config', 'item', 'result', 'stand', 'reason']);
+      allowedFlags(args, ['root', 'issue', 'head', 'scope', 'config', 'item', 'result', 'stand', 'reason', 'ship-report']);
       for (const key of ['root', 'issue', 'head']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       if (['start', 'settle'].includes(argv[0]) && !args.config) throw new Error(`${usage}\nmissing --config`);
       console.log(JSON.stringify(progress(argv[0], args)));
