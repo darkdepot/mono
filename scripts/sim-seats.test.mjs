@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { EXIT, grant, hold, request, listTickets, databaseFile, mark, stopped, end, verdict, show, readJournal, ticketKey, ticketId, simSeatsDir, findSession, productLimit } from './sim-seats.mjs';
+import { EXIT, grant, hold, request, listTickets, databaseFile, mark, stopped, end, verdict, show, readJournal, ticketKey, ticketId, simSeatsDir, findSession, productLimit, statusLines, startTrial, endTrial, summarize, trialSummary } from './sim-seats.mjs';
 import { processStartEpoch } from './runtime.mjs';
 import { screenCheckRequestFile } from './review-rounds.mjs';
 
@@ -469,4 +469,238 @@ test('cli: an unwritable state root fails hold with an error and grants nothing'
 test('host slots keep their own directory', () => {
   assert.notEqual(simSeatsDir({ MONO_WORKFLOW_STATE_ROOT: '/s' }), path.join('/s', 'host-slots'));
   execFileSync(process.execPath, ['--check', script]);
+});
+
+// MONO-527: the waiting line, the trial of seats and its summary.
+const app = (issue, extra = {}) => stand(issue, { productName: 'App', ...extra });
+const other = (product, issue) => ({ product, productName: product.toUpperCase(), seats: 1, kind: 'stand', issue, launch: `launch-${issue}` });
+const LINE = 'ждёт места для проверки на симуляторе';
+
+test('status: AE2 a full product, R3 a free product on a full machine, AE4 after Y starts, queue order', t => {
+  const owner = session(t);
+  // AE2: 2 of 2 held by APP-884 and APP-880, APP-882 and APP-883 wait.
+  const full = seatsDir(t, 2);
+  const a = ask(full, app('APP-884'), owner), b = ask(full, app('APP-880'), owner);
+  raise(full, a.id); raise(full, b.id);
+  ask(full, app('APP-882'), owner); ask(full, app('APP-883'), owner);
+  assert.deepEqual(statusLines({}, { dir: full }), [
+    `\`APP-882\` ${LINE}: места App 2 из 2 (\`APP-884\`, \`APP-880\`), машина 2 из 2; первая в очереди`,
+    `\`APP-883\` ${LINE}: места App 2 из 2 (\`APP-884\`, \`APP-880\`), машина 2 из 2; вторая в очереди`,
+  ]);
+  // R3: the product's seats are free, the machine is held by other products' tasks.
+  const busy = seatsDir(t, 2);
+  raise(busy, ask(busy, other('x', 'X-1'), owner).id); raise(busy, ask(busy, other('y', 'Y-1'), owner).id);
+  ask(busy, app('APP-882'), owner);
+  assert.deepEqual(statusLines({}, { dir: busy }), [`\`APP-882\` ${LINE}: места App 0 из 2, машина 2 из 2 (\`X-1\`, \`Y-1\`); первая в очереди`]);
+  assert.deepEqual(statusLines({ product: 'x' }, { dir: busy }), [], '--product keeps only that product\'s lines');
+  assert.equal(statusLines({ product: 'app' }, { dir: busy }).length, 1);
+  // AE4: machine 3, X has one seat held by X-1; after Y starts X-2 still waits.
+  const ae4 = seatsDir(t, 3);
+  raise(ae4, ask(ae4, other('x', 'X-1'), owner).id);
+  ask(ae4, other('x', 'X-2'), owner);
+  const y = ask(ae4, other('y', 'Y-1'), owner);
+  assert.equal(y.status, 'granted');
+  raise(ae4, y.id);
+  assert.deepEqual(statusLines({}, { dir: ae4 }), [`\`X-2\` ${LINE}: места X 1 из 1 (\`X-1\`), машина 2 из 3; первая в очереди`]);
+});
+
+test('status: declared seats that differ are shown; a stop not confirmed has its own line; no directory prints nothing', t => {
+  const owner = session(t), dir = seatsDir(t, 3);
+  const a = ask(dir, app('APP-1', { seats: 3 }), owner);
+  raise(dir, a.id);
+  const narrow = ask(dir, app('APP-2', { seats: 1 }), owner);
+  assert.deepEqual(statusLines({}, { dir }), [`\`APP-2\` ${LINE}: места App 1 из 1 (\`APP-1\`), машина 1 из 3; первая в очереди; места App объявлены по-разному (1, 3), действует 1`]);
+  end({ ticket: narrow.id }, { dir });
+  // The holder's stop is not confirmed: the seat stays held and the line names the run, the task and the time.
+  const since = () => new Date(Date.UTC(2026, 10, 26, 14, 5));
+  assert.equal(end({ ticket: a.id }, { dir, now: since }).code, EXIT.notConfirmed);
+  const stuck = ask(dir, app('APP-3', { seats: 3, launch: 'l3' }), owner);
+  mark({ ticket: stuck.id, stand: 'starting', attempt: 'a3' }, { dir });
+  end({ ticket: stuck.id }, { dir, now: since });
+  const lines = statusLines({}, { dir });
+  assert.ok(lines.includes(`\`APP-1\` ждёт подтверждения остановки: прогон \`run-${a.id}\`, место App занято с 26.11.2026 14:05 UTC`), lines.join('\n'));
+  assert.ok(lines.includes('`APP-3` ждёт подтверждения остановки: прогон не назван (попытка `a3`), место App занято с 26.11.2026 14:05 UTC'), lines.join('\n'));
+  assert.deepEqual(statusLines({ product: 'x' }, { dir }), []);
+  const none = path.join(scratch(t), 'sim-seats');
+  assert.deepEqual(statusLines({}, { dir: none }), []);
+  assert.equal(fs.existsSync(none), false, 'status never creates the directory');
+});
+
+// A scratch repository with n commits, for pinned versions.
+function repoWith(t, n) {
+  const repo = scratch(t), git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
+  git('init', '-q');
+  return { repo, heads: Array.from({ length: n }, (_, i) => { git('-c', 'user.email=t@example.com', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', `build ${i + 1}`); return git('rev-parse', 'HEAD'); }) };
+}
+const pinned = (repo, head, trial, n) => ({ product: 'app', productName: 'App', seats: 3, kind: 'pinned', head, expectations: 'exp-1', trial, repo, label: `build-${n}` });
+const trialIdOf = child => new Promise((resolve, reject) => {
+  let out = '';
+  child.stdout.on('data', data => { out += data; const match = /trial=(\S+)/.exec(out); if (match) resolve(match[1]); });
+  child.once('exit', code => reject(new Error(`trial exited ${code} before printing its id`)));
+});
+
+test('trial --seats 2: two pinned checks run, the third waits with a line and starts after a stop; killing the trial restores machine.json', async t => {
+  const dir = seatsDir(t, 1), owner = session(t), { repo, heads } = repoWith(t, 4);
+  const machine = fs.readFileSync(path.join(dir, 'machine.json'));
+  const run = cli(t, dir, ['trial', '--seats', '2', '--until', '+10m']);
+  const id = await trialIdOf(run.child);
+  const [b1, b2, b3] = heads.slice(0, 3).map((head, i) => ask(dir, pinned(repo, head, id, i + 1), owner));
+  assert.deepEqual([b1.status, b2.status, b3.status], ['granted', 'granted', 'waiting']);
+  const r1 = raise(dir, b1.id); raise(dir, b2.id);
+  const lines = statusLines({}, { dir });
+  assert.match(lines[0], new RegExp(`^Идёт испытание мест \`${id}\`: машина 2 места до \\d\\d\\.\\d\\d\\.\\d{4} \\d\\d:\\d\\d UTC, по machine.json 1$`));
+  assert.equal(lines[1], `\`build-3\` ${LINE}: места App 2 из 3, машина 2 из 2 (\`build-1\`, \`build-2\`); первая в очереди`);
+  stopRun(dir, b1.id, r1);
+  assert.equal(status(dir, b3.id).status, 'granted', 'the third starts after one stops');
+  // The trial process dies: the limit is machine.json's again at the next transition, machine.json untouched.
+  run.child.kill('SIGKILL');
+  await run;
+  const b4 = ask(dir, pinned(repo, heads[3], id, 4), owner);
+  assert.equal(b4.status, 'waiting', 'one machine seat again');
+  const ended = readJournal(dir).filter(event => event.event === 'trial-ended');
+  assert.deepEqual(ended.map(event => [event.trial, event.reason]), [[id, 'process-ended']]);
+  assert.deepEqual(fs.readFileSync(path.join(dir, 'machine.json')), machine);
+  assert.equal(statusLines({}, { dir }).some(line => line.startsWith('Идёт испытание')), false);
+});
+
+test('trial: the deadline and an interrupt end it; a second live trial is refused; machine.json is never written', async t => {
+  const dir = seatsDir(t), owner = session(t);
+  // Deadline: the process ends by itself and journals it; a clean machine keeps no machine.json.
+  const soon = new Date(Date.now() + 1500).toISOString();
+  const run = cli(t, dir, ['trial', '--seats', '3', '--until', soon]);
+  const id = await trialIdOf(run.child);
+  const done = await run;
+  assert.equal(done.code, EXIT.ok, done.stderr);
+  assert.match(done.stdout, new RegExp(`trial ended trial=${id} reason=deadline`));
+  assert.equal(fs.existsSync(path.join(dir, 'machine.json')), false);
+  // Interrupt.
+  const again = cli(t, dir, ['trial', '--seats', '2', '--until', '+10m']);
+  const second = await trialIdOf(again.child);
+  // Only one trial at a time.
+  const refused = await cli(t, dir, ['trial', '--seats', '3', '--until', '+5m']);
+  assert.equal(refused.code, EXIT.error);
+  assert.match(refused.stderr, new RegExp(`trial ${second} is running`));
+  again.child.kill('SIGTERM');
+  assert.equal((await again).code, EXIT.ok);
+  assert.deepEqual(readJournal(dir).filter(event => event.event.startsWith('trial-')).map(event => [event.event, event.trial, event.reason ?? null]),
+    [['trial-started', id, null], ['trial-ended', id, 'deadline'], ['trial-started', second, null], ['trial-ended', second, 'interrupted']]);
+  // The deadline holds without the process: a live owner past until is one seat.
+  const t0 = Date.UTC(2026, 11, 2, 10, 0), clock = ms => () => new Date(t0 + ms);
+  const as = { pid: owner.pid, procStart: owner.procStart };
+  const record = startTrial({ seats: 2, until: '+1m' }, { dir, owner: as, now: clock(0) });
+  assert.equal(record.seats, 2);
+  assert.throws(() => startTrial({ seats: 2, until: '+1m' }, { dir, owner: as, now: clock(1000) }), /is running/);
+  assert.throws(() => startTrial({ seats: 2, until: new Date(t0 - 1).toISOString() }, { dir, owner: as, now: clock(120000) }), /--until/);
+  assert.deepEqual(statusLines({}, { dir, now: clock(120000) }), []);
+  assert.equal(readJournal(dir).at(-1).reason, 'deadline');
+  assert.equal(endTrial({ trial: record.id, reason: 'interrupted' }, { dir }).status, 'ended', 'ending an ended trial changes nothing');
+  assert.equal(readJournal(dir).filter(event => event.event === 'trial-ended').length, 3);
+  assert.equal(fs.existsSync(path.join(dir, 'machine.json')), false);
+  assert.throws(() => startTrial({ seats: 0, until: '+1m' }, { dir, owner: as }), /--seats/);
+});
+
+test('trial: a repeated delivery changes nothing; three builds x modes 1/2/3 give nine tickets and nine verdicts', t => {
+  const dir = seatsDir(t, 1), owner = session(t), { repo, heads } = repoWith(t, 3);
+  const as = { pid: owner.pid, procStart: owner.procStart };
+  const trials = [];
+  for (const seats of [1, 2, 3]) {
+    const trial = startTrial({ seats, until: '+10m' }, { dir, owner: as });
+    trials.push(trial.id);
+    const tickets = heads.map((head, i) => ask(dir, pinned(repo, head, trial.id, i + 1), owner));
+    assert.deepEqual(heads.map((head, i) => ask(dir, pinned(repo, head, trial.id, i + 1), owner).id), tickets.map(ticket => ticket.id), 'a repeat is the same ticket');
+    assert.equal(tickets.filter(ticket => ticket.status === 'granted').length, seats);
+    for (let left = [...tickets]; left.length;) {
+      const ready = left.filter(ticket => status(dir, ticket.id).status === 'granted');
+      assert.ok(ready.length, 'a ticket is granted');
+      for (const ticket of ready) {
+        const run = raise(dir, ticket.id);
+        verdict({ ticket: ticket.id, outcome: 'passed' }, { dir });
+        verdict({ ticket: ticket.id, outcome: 'passed' }, { dir });
+        stopRun(dir, ticket.id, run);
+      }
+      left = left.filter(ticket => !ready.includes(ticket));
+    }
+    endTrial({ trial: trial.id, reason: 'interrupted' }, { dir });
+  }
+  const journal = readJournal(dir);
+  assert.equal(journal.filter(event => event.event === 'requested').length, 9);
+  assert.equal(journal.filter(event => event.event === 'verdict').length, 9);
+  for (const [i, id] of trials.entries()) {
+    const summary = trialSummary({ trial: id }, { dir });
+    assert.deepEqual([summary.seats, summary.tickets, summary.verdicts, summary.runs, summary.standFailures], [i + 1, 3, 3, 3, 0]);
+  }
+  assert.deepEqual(journal.filter(event => event.event === 'granted' && trials.includes(event.trial)).map(event => event.seats.machine), [1, 1, 1, 2, 2, 2, 3, 3, 3]);
+});
+
+// Synthetic journal rows for the summary.
+const ev = (m, event, ticket, extra = {}) => ({ at: at(10, m), event, ...(ticket ? { ticket, issue: ticket.toUpperCase() } : {}), ...extra });
+const req = (m, ticket, trial = 'tr-1', continuation = 0) => ev(m, 'requested', ticket, { requestedAt: at(10, m), key: { kind: 'pinned', head: ticket, trial, continuation } });
+const gr = (m, ticket, requested = 1) => ev(m, 'granted', ticket, { waitMs: (m - requested) * 60000 });
+
+test('summary: last verdict from the common start, check overlap, waits, load, memory and stand failures by S13', () => {
+  const events = [
+    ev(0, 'trial-started', null, { trial: 'tr-1', seats: 2, machineSeats: 1, until: at(12, 0) }),
+    req(1, 'a'), req(1, 'b'), req(1, 'c'), req(1, 'd'), req(1, 'e'), req(1, 'f'), req(1, 'z', 'tr-2'),
+    gr(1, 'a'), gr(1, 'b'), ev(2, 'cancelled', 'f'), ev(5, 'abandoned', 'e'),
+    ev(2, 'stand-starting', 'a'), ev(3, 'stand-starting', 'b'),
+    ev(5, 'check-started', 'a', { udid: 'u-a', evidence: 'ra' }), ev(10, 'check-started', 'b', { udid: 'u-b', evidence: 'rb' }),
+    ev(20, 'check-ended', 'a', { udid: 'u-a', evidence: 'ra' }), ev(21, 'verdict', 'a', { outcome: 'failed' }),
+    ev(22, 'stand-stopped', 'a', { peakLoad: 5, minFreeMem: 2e9 }), gr(22, 'c'), ev(23, 'stand-starting', 'c'),
+    ev(30, 'check-ended', 'b', { udid: 'u-b', evidence: 'rb' }), ev(30, 'verdict', 'c', { outcome: 'stand-failure' }),
+    ev(31, 'verdict', 'b', { outcome: 'paused' }), ev(31, 'stand-stopped', 'c', { peakLoad: 6, minFreeMem: 3e9 }),
+    ev(32, 'stand-stopped', 'b', { peakLoad: 7, minFreeMem: 1e9 }), gr(32, 'd'), req(32, 'b2', 'tr-1', 1), ev(33, 'stand-starting', 'd'),
+    ev(40, 'stand-stopped', 'd', { peakLoad: 4, minFreeMem: null }), gr(40, 'b2', 32), ev(41, 'stand-starting', 'b2'),
+    ev(50, 'verdict', 'b2', { outcome: 'passed' }), ev(51, 'stand-stopped', 'b2', { peakLoad: 3, minFreeMem: 4e9 }),
+    gr(52, 'z'), ev(53, 'stand-starting', 'z'), ev(59, 'verdict', 'z', { outcome: 'passed' }),
+    ev(55, 'trial-ended', null, { trial: 'tr-1', reason: 'interrupted' }),
+  ];
+  const summary = summarize(events, 'tr-1');
+  assert.equal(summary.seats, 2);
+  assert.equal(summary.start, at(10, 1));
+  assert.equal(summary.lastVerdictMs, 49 * 60000, 'the last verdict (paused is not one) from the first request');
+  assert.deepEqual([summary.tickets, summary.verdicts], [7, 4]);
+  assert.deepEqual(summary.checks.map(check => [check.ticket, check.ms]), [['a', 15 * 60000], ['b', 20 * 60000]]);
+  assert.deepEqual([summary.overlapMs, summary.maxConcurrent], [10 * 60000, 2]);
+  assert.deepEqual(summary.waits.map(wait => [wait.ticket, wait.waitMs]), [['a', 0], ['b', 0], ['c', 21 * 60000], ['d', 31 * 60000], ['b2', 8 * 60000]]);
+  assert.equal(summary.maxWaitMs, 31 * 60000);
+  assert.deepEqual([summary.peakLoad, summary.minFreeMem], [7, 1e9]);
+  // failed is not a stand failure; stand-failure and a stop without any verdict are; abandoned and cancelled are not runs.
+  assert.deepEqual([summary.runs, summary.standFailures, summary.standFailureShare], [5, 2, 0.4]);
+  assert.deepEqual(summary.failedTickets, ['c', 'd']);
+  assert.equal(summary.endReason, 'interrupted');
+  assert.match(summary.line, /^Испытание `tr-1` на 2 места: заявок 7, вердиктов 4; последний вердикт через 49 мин от общего начала; проверки на симуляторе пересекались 10 мин, до 2 одновременно; ожидание до 31 мин/);
+  assert.match(summary.line, /пик загрузки 7\.00, минимум свободной памяти 0\.9 ГБ; прогонов 5, без вердикта из-за стенда 2 \(40%\)\.$/);
+  // A pause with a successful continuation is no stand failure; without check-* no overlap is claimed.
+  const paused = summarize([
+    req(0, 'p'), gr(0, 'p', 0), ev(1, 'stand-starting', 'p'), ev(5, 'verdict', 'p', { outcome: 'paused' }), ev(6, 'stand-stopped', 'p', { peakLoad: 2, minFreeMem: 5e9 }),
+    req(6, 'p2', 'tr-1', 1), gr(7, 'p2', 6), ev(8, 'stand-starting', 'p2'), ev(20, 'verdict', 'p2', { outcome: 'passed' }), ev(21, 'stand-stopped', 'p2', { peakLoad: 2, minFreeMem: 5e9 }),
+  ], 'tr-1');
+  assert.deepEqual([paused.runs, paused.standFailures, paused.overlapMs, paused.maxConcurrent, paused.checks.length], [2, 0, null, null, 0]);
+  assert.equal(paused.seats, null);
+  assert.match(paused.line, /пересечение проверок не заявляется: нет интервалов check-\*/);
+  assert.throws(() => summarize([], 'tr-9'), /no journal events for trial tr-9/);
+});
+
+test('cli: status lines and the summary as JSON or one line', async t => {
+  const dir = seatsDir(t, 1), owner = session(t);
+  const held = ask(dir, app('APP-1'), owner);
+  raise(dir, held.id);
+  ask(dir, app('APP-2'), owner);
+  const lines = await cli(t, dir, ['status', '--product', 'app']);
+  assert.equal(lines.code, EXIT.ok, lines.stderr);
+  assert.equal(lines.stdout, `\`APP-2\` ${LINE}: места App 1 из 2, машина 1 из 1 (\`APP-1\`); первая в очереди\n`);
+  assert.equal((await cli(t, dir, ['status'])).stdout, lines.stdout);
+  const run = cli(t, dir, ['trial', '--seats', '2', '--until', '+10m']);
+  const id = await trialIdOf(run.child);
+  run.child.kill('SIGINT');
+  await run;
+  const json = await cli(t, dir, ['summary', '--trial', id, '--json']);
+  assert.equal(json.code, EXIT.ok, json.stderr);
+  const parsed = JSON.parse(json.stdout);
+  assert.deepEqual([parsed.trial, parsed.seats, parsed.tickets, parsed.overlapMs], [id, 2, 0, null]);
+  const human = await cli(t, dir, ['summary', '--trial', id]);
+  assert.equal(human.stdout, `${parsed.line}\n`);
+  assert.equal((await cli(t, dir, ['summary', '--trial', 'tr-none'])).code, EXIT.error);
+  const empty = await cli(t, path.join(scratch(t), 'sim-seats'), ['status']);
+  assert.deepEqual([empty.code, empty.stdout], [EXIT.ok, '']);
 });
