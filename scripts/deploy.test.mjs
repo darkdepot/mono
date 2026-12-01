@@ -39,6 +39,7 @@ if(name==='gh') {
  const endpoint=a.find(x=>x.startsWith('repos/'));
  if(a[1]==='graphql') {
   if(s.advanceOnSnapshot&&!s.advanced){s.clock+=600001;s.advanced=true;}
+  if(s.writeOnSnapshot&&!s.wroteOnSnapshot){fs.writeFileSync(s.writeOnSnapshot.file,s.writeOnSnapshot.body);s.wroteOnSnapshot=true;}
   const q=a.find(x=>x.startsWith('query='));
   if(q.includes('reviewThreads')) send({data:{repository:{pullRequest:{reviewThreads:conn(s.threads)}}}});
   if(q.includes('reviews(')) send({data:{repository:{pullRequest:{reviews:s.reviewPages?s.reviewPages[a.some(v=>v.startsWith('after='))?1:0]:conn(s.reviewBodies||s.reviews.map(r=>({...r,commit:{oid:r.commit_id},submittedAt:r.submitted_at,updatedAt:r.updated_at||r.submitted_at})))}}}});
@@ -837,6 +838,37 @@ test('MONO-520 a refused repair build never binds the repair; the next build of 
   assert.equal(r.state, 'blocked'); assert.ok(fs.existsSync(gate));
   assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix ?? null, null);
   assert.equal(fs.existsSync(path.join(f.root, 'landing/deploy', `${F}.json`)), false);
+  const G = '9'.repeat(40); toHead(G); qaGate(f, 'MONO-424', G, { green: true, fullPass: 'Fix rewrote the empty account' });
+  assert.equal((await f.call('merge', { fix: 'MONO-424' })).state, 'merged');
+  assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix.head, G);
+});
+
+// MONO-529 (finding 6): QA is read again right before `gh pr merge`; a pass opened on this SHA after the first check
+// holds the merge, and a repair head refused after green QA never binds the repair.
+test('MONO-529 finding 6: a QA pass opened on the same SHA during the pre-merge reads holds the merge', async t => {
+  const f = fixture(t), gate = qaGate(f, 'MONO-423', H, { green: true });
+  f.mutate(s => { s.writeOnSnapshot = { file: path.join(path.dirname(gate), 'task-progress.json'),
+    body: JSON.stringify({ issue: 'MONO-423', head: H, scope: 'task', pass: 2, results: {}, steps: [], pauses: [{ at: '2026-11-15T10:00:00.000Z', reason: 'stand' }], closedAt: null }) }; });
+  const r = await f.call('merge');
+  assert.deepEqual([r.state, r.qa], ['blocked', 'waiting']); assert.match(r.reason, /task pass 2 .* is not finished/);
+  assert.equal(f.read().merged, false); assert.deepEqual(runFiles(f), []);
+  assert.equal(JSON.parse(fs.readFileSync(gate)).state, 'waiting', 'gate.json keeps the last check');
+  assert.equal(f.read().calls.some(c => c[0] === 'gh' && c[1] === 'pr' && c[2] === 'merge'), false);
+});
+test('MONO-529 finding 6: a repair head refused after green QA never binds; the next head of the same PR merges', async t => {
+  const f = fixture(t);
+  await f.badNew(); await f.call('rollback', { repairIssue: 'MONO-424' }); await f.call('outcome');
+  const toHead = head => {
+    f.request.head = head; f.request.issue = 'MONO-424'; f.request.certificate = cert(head, 'MONO-424');
+    f.mutate(s => { s.head = head; s.merge = FM; s.main = FM; s.merged = false; s.checks[0].checkSuite.commit.oid = head;
+      s.checks[0].conclusion = 'SUCCESS'; s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${head}`, created_at: new Date(s.clock).toISOString() }]; });
+  };
+  toHead(F); qaGate(f, 'MONO-424', F, { green: true });
+  f.mutate(s => { s.checks[0].conclusion = 'FAILURE'; });
+  await assert.rejects(f.call('merge', { fix: 'MONO-424' }), /checks unfinished or red/);
+  assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix ?? null, null, 'QA was green, Ship checks were not: no binding');
+  // A binding left on an unmerged head of the same PR (an earlier pack bound before its checks) gives way too.
+  const rb = JSON.parse(fs.readFileSync(f.rbFile())); rb.fix = { issue: 'MONO-424', pr: 1, head: F }; fs.writeFileSync(f.rbFile(), JSON.stringify(rb));
   const G = '9'.repeat(40); toHead(G); qaGate(f, 'MONO-424', G, { green: true, fullPass: 'Fix rewrote the empty account' });
   assert.equal((await f.call('merge', { fix: 'MONO-424' })).state, 'merged');
   assert.equal(JSON.parse(fs.readFileSync(f.rbFile())).fix.head, G);
