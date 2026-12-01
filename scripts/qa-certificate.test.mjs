@@ -564,6 +564,8 @@ test('MONO-520 AE4: a stand gap on the empty look is listed, balance and top-up 
   }
   assert.equal(f.check(green).verdict, 'passed');
   assert.deepEqual(ids(qaLists(f.check(green)).standGap), ['L-EMPTY']);
+  // A stand gap alone cannot keep the verdict unverified: the pass is green with a mark.
+  assert.throws(() => f.check({ ...green, verdict: 'unverified' }), /verdict unverified needs a holding item/);
 });
 
 test('MONO-520 standGap only on an unverified look or state with evidence', t => {
@@ -630,8 +632,15 @@ test('MONO-520 a look fails only as a visual successor; it never holds as accept
   assert.throws(() => f.check(bugs({ id: 'R1', class: 'blocking', why: 'acceptance', item: 'L04', summary: 'glyph' })), /cannot hold as acceptance/);
   assert.throws(() => f.check(bugs({ id: 'R1', class: 'successor', why: 'visual', item: 'X-AXXL', summary: 'x' })), /why visual must be a successor on a look item/);
   assert.throws(() => f.check(bugs({ id: 'R1', class: 'successor', why: 'visual', summary: 'x' })), /why visual must be a successor on a look item/);
-  // A failed look without its visual remark still holds the verdict.
-  assert.deepEqual(ids(qaLists(f.check(bugs())).holding).sort(), ['L04', 'S04']);
+  // A failed look always comes with its visual remark, whatever its source.
+  assert.throws(() => f.check(bugs()), /failed look item L04 requires a visual remark/);
+  const acceptance = structuredClone(f.expected); acceptance.expectedItems.find(item => item.id === 'L04').source = 'acceptance';
+  const relabelled = structuredClone(f.cert); f.item(relabelled, 'L04').source = 'acceptance';
+  assert.deepEqual(ids(qaLists(f.check(relabelled, acceptance)).polish), ['L04']);
+  // Old certificates without kind keep any successor why, visual included.
+  const legacy = kindFixture(t, 'pass5-legacy');
+  const old = structuredClone(legacy.cert); old.bugs[1].why = 'visual';
+  assert.equal(legacy.check(old).verdict, 'failed');
 });
 
 test('MONO-520 a look that matched on the previous head and now fails is a remark, an action is still a regression', t => {
@@ -686,7 +695,14 @@ test('MONO-520 every open remark handed to the pass gets an outcome', t => {
   assert.throws(() => f.check(f.cert, { ...f.expected, remarks: [remark, remark] }), /unique ids/);
   // A short certificate cannot drop open remarks.
   const short = { ...f.cert, kind: 'no-behavior', reason: 'Only text' }; delete short.items; delete short.bugs;
-  assert.throws(() => f.check(short, { ...expected, kind: 'no-behavior' }), /open remarks need a behavior pass/);
+  assert.throws(() => f.check(short, { ...expected, kind: 'no-behavior' }), /open remarks and mockup items need a behavior pass/);
+  // Mockup items never take the short form either.
+  const shortKind = { ...f.cert, kind: 'no-behavior', reason: 'Only text' }; delete shortKind.items; delete shortKind.bugs;
+  assert.throws(() => f.check(shortKind, { ...f.expected, kind: 'no-behavior' }), /mockup items need a behavior pass/);
+  // Two remarks on one item stay two rows.
+  const twice = { ...f.expected, remarks: [remark, { ...remark, id: 'RM-2' }] };
+  const both = { ...f.cert, remarks: [{ id: 'RM-1', outcome: 'not-rechecked' }, { id: 'RM-2', outcome: 'not-rechecked' }] };
+  assert.deepEqual(qaLists(f.check(both, twice)).polish.map(row => row.remark ?? row.bug), ['R1', 'RM-1', 'RM-2']);
 });
 
 test('MONO-520 lists of an old certificate are read as they are; carried rows name the source build', t => {

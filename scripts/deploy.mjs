@@ -157,7 +157,9 @@ export async function runDeploy(command, request, clock = {}) {
         let qa;
         try { qa = requireQaPassed({ root: request.root, config, issue: request.issue, head: request.head, shipCertificate: request.certificate }); }
         catch (error) { if (!error.qa) throw error; qa = error.qa; }
-        if (qa.lists) save(gateFile(request.root, request.issue, request.head), { issue: request.issue, head: request.head, state: qa.state, reason: qa.reason, lists: qa.lists, at: now() });
+        // The latest check replaces an earlier gate.json of this head, so a stale pass never reaches the outcome.
+        const file = gateFile(request.root, request.issue, request.head);
+        if (qa.lists || fs.existsSync(file)) save(file, { issue: request.issue, head: request.head, state: qa.state, reason: qa.reason, lists: qa.lists ?? null, at: now() });
         if (!['passed', 'not-connected'].includes(qa.state)) return { state: 'blocked', outcome: null, qa: qa.state, reason: qa.reason, lists: qa.lists,
           lines: [`Не вливаю: ${qa.state === 'waiting' ? 'нет итога тестировщика на этой сборке' : 'тестировщик держит задачу'}.`] };
       }
@@ -547,7 +549,7 @@ export async function runDeploy(command, request, clock = {}) {
       // MONO-520 (U7): the four QA lists of the merged build reach the outcome; only the passed gate.json of that head counts.
       const gate = fs.existsSync(gateFile(request.root, run.issue, run.head)) ? readJson(gateFile(request.root, run.issue, run.head)) : null;
       const result = { outcome: rows[0]?.outcome ?? (bare ? order[2] : null), ...bare, targets: rows, followups: run.followups ?? [], noTargets: !rows.length && !bare, projectUpdateAllowed: rows.length > 0 && rows.every(row => row.versionProven && ['выкатили и проверили', 'выкатили, не проверено'].includes(row.outcome)),
-        ...(gate?.state === 'passed' && gate.lists ? { qa: { state: gate.state, lists: gate.lists } } : {}) };
+        ...(gate?.state === 'passed' && gate.issue === run.issue && gate.head === run.head && gate.lists ? { qa: { state: gate.state, lists: gate.lists } } : {}) };
       run.closedAt = now(); run.outcome = result; persist();
       return { state: 'closed', ...result };
     }

@@ -134,6 +134,8 @@ function triage(cert, expected, prior, before) {
   need(Array.isArray(bugs), 'bugs must be an array');
   const items = new Map(cert.items.map(item => [item.id, item])), ids = new Set();
   const kinds = new Map(expected.expectedItems.map(item => [item.id, item.kind]));
+  // The visual rules apply only to expectations the host marked with kind; old certificates keep any successor why.
+  const kinded = expected.expectedItems.some(item => item.kind !== undefined);
   for (const bug of bugs) {
     need(object(bug) && text(bug.id) && !ids.has(bug.id) && text(bug.summary), 'bug requires a unique id and summary');
     ids.add(bug.id);
@@ -142,7 +144,7 @@ function triage(cert, expected, prior, before) {
     need(bug.class === 'blocking' || !BLOCKING.includes(bug.why), `bug ${bug.id} with why ${bug.why} is a blocking bug, not a successor`);
     // MONO-520 (U3): a look item fails as a successor remark with why visual, never as acceptance or regression.
     const look = bug.item !== undefined && kinds.get(bug.item) === 'look';
-    need(bug.why !== 'visual' || (bug.class === 'successor' && look), `bug ${bug.id} with why visual must be a successor on a look item`);
+    need(!kinded || bug.why !== 'visual' || (bug.class === 'successor' && look), `bug ${bug.id} with why visual must be a successor on a look item`);
     need(!look || bug.class === 'blocking' || bug.why === 'visual', `successor ${bug.id} on look item ${bug.item} requires why visual`);
     need(!look || !['acceptance', 'regression'].includes(bug.why), `look item ${bug.item} cannot hold as ${bug.why}; it is a visual remark`);
     if (bug.class === 'blocking') {
@@ -153,17 +155,21 @@ function triage(cert, expected, prior, before) {
   }
   const successorFor = id => bugs.some(bug => bug.class === 'successor' && bug.item === id);
   for (const item of cert.items) {
+    // A failed look is always a visual remark, whatever its source; it is never in taskCriteria.
+    if (item.outcome === 'failed' && kinds.get(item.id) === 'look') { need(successorFor(item.id), `failed look item ${item.id} requires a visual remark`); continue; }
     if (item.outcome !== 'failed' || !successorFor(item.id)) continue;
     need(!PROTECTED.includes(item.source) && !expected.taskCriteria.includes(item.id), `failed acceptance item ${item.id} is a blocking bug`);
     // A baseline counts only for the same expectation: changed text under the same id is a new item.
     const same = old => old?.outcome === 'passed' && old.source === item.source && old.expectation === item.expectation;
-    need(kinds.get(item.id) === 'look' || !(same(prior?.items.get(item.id)) || before.passed.some(old => old.id === item.id && same(old))),
+    need(!(same(prior?.items.get(item.id)) || before.passed.some(old => old.id === item.id && same(old))),
       `item ${item.id} passed on the previous head: regression is a blocking bug`);
   }
   const holding = bugs.some(bug => bug.class === 'blocking')
     || cert.items.some(item => (item.outcome === 'unverified' && item.standGap !== true) || (item.outcome === 'failed' && !successorFor(item.id)));
   if (cert.verdict === 'passed') need(!holding, 'green verdict has a blocking bug, a failed or an unverified item');
   else need(holding || !bugs.length, 'successor bugs alone cannot hold the verdict');
+  // With kind, remarks and stand gaps alone never hold: such a pass is green.
+  if (kinded && cert.verdict !== 'passed') need(holding, `verdict ${cert.verdict} needs a holding item, bug or unverified result`);
   // Successors found on earlier heads stay listed in every second pass until the current pass sees their item
   // pass live or lists them in `resolved` ({head, id}).
   const resolved = cert.resolved ?? [];
@@ -248,7 +254,7 @@ function validate(report, expected, ctx) {
   if (cert.kind === 'no-behavior') {
     need(cert.scope === 'task' && text(cert.reason), 'no-behavior requires task and reason');
     need(cert.items === undefined && cert.bugs === undefined, 'no-behavior cannot replace item results');
-    need(!remarks.length, 'open remarks need a behavior pass');
+    need(!remarks.length && expected.expectedItems.every(item => item.kind === undefined), 'open remarks and mockup items need a behavior pass');
     return { ...cert, gateEligible, successors: [], openRemarks: [] };
   }
   need(Array.isArray(cert.items) && cert.items.length > 0, 'items must be nonempty');
@@ -343,14 +349,15 @@ export function qaLists(cert, remarks = cert?.openRemarks ?? []) {
     lists.holding.push({ item: bug.item ?? bug.id, bug: bug.id, why: bug.why, expected: items.get(bug.item)?.expectation ?? null,
       actual: bug.summary, evidence: items.get(bug.item)?.evidence ?? [], head: cert.head });
   for (const bug of successors) {
-    const item = items.get(bug.item), own = bug.head === cert.head ? item : undefined;
-    (bug.why === 'visual' ? lists.polish : lists.separate).push({ item: bug.item ?? bug.id, ...marksOf(item), bug: bug.id,
-      expected: item?.expectation ?? null, actual: own?.reason ?? bug.summary, summary: bug.summary, evidence: own?.evidence ?? [], head: bug.head });
+    // A successor kept from an earlier head is shown as found there, without the current item's fields.
+    const own = bug.head === cert.head ? items.get(bug.item) : undefined;
+    (bug.why === 'visual' ? lists.polish : lists.separate).push({ item: bug.item ?? bug.id, ...marksOf(own), bug: bug.id,
+      expected: own?.expectation ?? null, actual: own?.reason ?? bug.summary, summary: bug.summary, evidence: own?.evidence ?? [], head: bug.head });
   }
   const outcomes = new Map((Array.isArray(cert.remarks) ? cert.remarks : []).map(entry => [entry.id, entry]));
   for (const remark of Array.isArray(remarks) ? remarks : []) {
     const outcome = outcomes.get(remark.id);
-    if (outcome?.outcome === 'closed' || lists.polish.some(entry => remark.item !== undefined && entry.item === remark.item)) continue;
+    if (outcome?.outcome === 'closed') continue;
     const repeated = outcome?.outcome === 'repeated';
     lists.polish.push({ item: remark.item ?? remark.id, ...marksOf(remark), remark: remark.id, outcome: outcome?.outcome ?? null,
       expected: remark.expected ?? null, actual: remark.actual ?? null,

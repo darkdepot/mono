@@ -784,6 +784,7 @@ test('MONO-520 waiting tester blocks merge without a run; a run merged before ga
   assert.deepEqual([r.state, r.qa], ['blocked', 'waiting']); assert.deepEqual(runFiles(f), []);
   cfg.qa.beforeMerge = false; fs.writeFileSync(f.config, JSON.stringify(cfg));
   await f.call('merge'); await f.call('prove');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, 'qa/MONO-423', H, 'gate.json'))).state, 'not-connected', 'a later unconnected merge replaces the stale gate');
   assert.equal(Object.hasOwn(await f.call('outcome'), 'qa'), false);
 });
 test('MONO-520 a refused repair build never binds the repair; the next build of the same PR merges', async t => {
