@@ -681,6 +681,12 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     write(screenNote, { issue: request.issue, attempt: 1, head, collectionId: `preflight-collect:${head}:1`, pins: "fixture", requestedAt: new Date().toISOString() });
     const screenWatch = pass(run(process.execPath, [path.join(runtime, "watch-workers.mjs"), "--root", state, "--once"], root, env));
     assert.ok(screenWatch.stdout.includes(`EVENT:screen-check MONO-999 screen check needed: MONO-999 head ${head} attempt 1`), screenWatch.stdout);
+    // MONO-521: a check by items with unfinished items asks for its continuation under the same event.
+    const screenResult = path.join(state, "consumed/MONO-999-a1/screen-check", `${head}.json`);
+    write(screenResult, { head, outcome: "continue", unfinished: ["L1", "A1"] });
+    assert.ok(pass(run(process.execPath, [path.join(runtime, "watch-workers.mjs"), "--root", state, "--once"], root, env)).stdout
+      .includes(`EVENT:screen-check MONO-999 screen check needed: MONO-999 head ${head} attempt 1 (continuation: 2 items without a result)`));
+    fs.rmSync(path.dirname(screenResult), { recursive: true, force: true });
     fs.unlinkSync(screenNote);
     assert.doesNotMatch(pass(run(process.execPath, [path.join(runtime, "watch-workers.mjs"), "--root", state, "--once"], root, env)).stdout, /EVENT:screen-check/);
     const preflightReport = publishPhase({ ...report, phase: "preflight", capsule: { ...report.capsule, phase: "preflight" } }, path.join(state, "reports/MONO-999-phase-preflight.json"));

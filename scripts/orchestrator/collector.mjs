@@ -169,6 +169,8 @@ async function collection(options, entry, admission) {
       if (prior?.head !== request.head || prior?.collectionId !== request.collectionId)
         atomicJson(note, { issue: options.issue, attempt: options.attempt, head: request.head, collectionId: request.collectionId,
           pins: entry.pins.file, requestedAt: new Date().toISOString() });
+      // MONO-521: a check by items with unfinished items waits for its continuation on the same head.
+      if (hold.continuation) throw new RoundWaiting(`screen check continuation waiting: ${request.head}: continue mono:qa given-version on the items without a result, then qa.mjs screen-check --findings`);
       throw new RoundWaiting(`screen check waiting: ${request.head}: run mono:qa given-version on this head, then qa.mjs screen-check`);
     }
   }

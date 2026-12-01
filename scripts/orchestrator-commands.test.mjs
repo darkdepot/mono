@@ -15,7 +15,7 @@ import { digest, readJson, atomicJson, withLock, canonical, REVIEW_PRODUCER } fr
 import { publishPhase } from "./delivery-state.mjs";
 import { effectivePins, admitCollection, collectionPinsBinding, checkCollectionRequest, pinnedShipPolicy } from "./orchestrator/command-state.mjs";
 import { acceptAck } from "./orchestrator/accept.mjs";
-import { readLedger, recordResult, roundRequestName, writeScreenCheck } from "./review-rounds.mjs";
+import { readLedger, recordResult, roundRequestName, writeScreenCheck, writeScreenItems, writeScreenFindings } from "./review-rounds.mjs";
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
@@ -903,6 +903,31 @@ test("MONO-481 collector keeps the first round in flight without a gate launch u
     assert.equal(fs.existsSync(note), false, "the note is removed once the head has a result");
     // The stub gate writes no receipt, so the round ends like any receipt-less collection.
     assert.match(readLedger(f.options.root, f.options.issue, 1)[0].result.reason, /collection retries exhausted/);
+  }, false, { screenCheck: true });
+});
+
+test("MONO-521 collector keeps the first round in flight while the host's screen check by items needs a continuation", async () => {
+  await collectorAttentionFixture(async f => {
+    const launches = path.join(f.scratch, "gate-launches");
+    write(path.join(f.skillsRoot, "scripts/gate.mjs"), `import fs from 'node:fs'; fs.appendFileSync(${JSON.stringify(launches)}, 'gate\\n'); console.log('gate preflight: pass: fixture admission');\n`);
+    const binding = f.entry.pins, shot = path.join(f.scratch, "shot.png");
+    write(shot, "png");
+    writeScreenItems(f.head, [{ id: "A1", source: "design", kind: "action", artboard: "01", mode: "light", expectation: "Save stores the entry." },
+      { id: "L1", source: "design", kind: "look", artboard: "01", mode: "dark", expectation: "Artboard 01 in dark mode." }], binding);
+    atomicJson(f.roundFile, f.round(1));
+    await f.poll();
+    // The dark mode was not reached: no holding item, but the check is not finished.
+    assert.equal(writeScreenFindings(f.head, [{ id: "A1", outcome: "passed", evidence: [shot] }], "https://linear.app/x#comment-1", binding).outcome, "continue");
+    await f.poll(); await f.poll();
+    assert.equal(fs.existsSync(launches), false, "no gate launch while the continuation is missing");
+    assert.equal(readLedger(f.options.root, f.options.issue, 1)[0].result ?? null, null, "the round stays in flight");
+    assert.ok(f.lines().some(line => line.includes(`attention: screen check continuation waiting: ${f.head}`)), f.lines().join("\n"));
+    const note = path.join(f.options.root, "consumed", `${f.options.issue}-a1`, "screen-check-request.json");
+    assert.equal(JSON.parse(fs.readFileSync(note, "utf8")).head, f.head, "the note stands, so the watcher keeps asking");
+    assert.equal(writeScreenFindings(f.head, [{ id: "L1", outcome: "remark", actual: "Smaller title.", evidence: [shot] }], "https://linear.app/x#comment-2", binding).outcome, "passed");
+    await f.poll();
+    assert.ok(fs.readFileSync(launches, "utf8").length > 0, "the finished check releases the round to the gate");
+    assert.equal(fs.existsSync(note), false);
   }, false, { screenCheck: true });
 });
 

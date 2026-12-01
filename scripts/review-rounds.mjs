@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { atomicJson, canonical, digest, readJson, lockTreeDead, syncDir, processTable, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
+import { addRemarks } from "./qa-remarks.mjs";
 
 export const TERMINAL = ["done", "refused", "failed"];
 export const roundRequestName = (issue, attempt) => `${issue}-round-a${attempt}.json`;
@@ -275,17 +276,205 @@ export function screenDesignDigest(pinsFile) {
 const attemptNumber = pinsFile => Number(/-a([1-9][0-9]*)$/.exec(path.basename(path.dirname(pinsFile)))?.[1] ?? NaN);
 // The result is bound to the attempt (its launch pins file and digest, attempt number) and to the approved design
 // digest: it counts for that attempt and those images only.
-export function writeScreenCheck(head, outcome, report, pins) {
+function pinsBinding(head, pins) {
   if (!/^[a-f0-9]{40}$/.test(head ?? "")) throw new Error("screen check: head must be a full commit SHA");
-  if (!SCREEN_OUTCOMES.includes(outcome)) throw new Error(`screen check: outcome must be ${SCREEN_OUTCOMES.join(" or ")}`);
-  if (typeof report !== "string" || !report.trim() || /[\r\n]/.test(report)) throw new Error("screen check: report must name the check report on one line");
   if (!path.isAbsolute(pins?.file ?? "") || !/^[a-f0-9]{64}$/.test(pins?.digest ?? "")) throw new Error("screen check: launch pins binding {file, digest} required");
-  const file = screenCheckFile(pins.file, head, true);
+}
+const oneLine = report => { if (typeof report !== "string" || !report.trim() || /[\r\n]/.test(report)) throw new Error("screen check: report must name the check report on one line"); };
+function noSymlink(file) {
   try { if (fs.lstatSync(file).isSymbolicLink()) throw new Error(`screen check: symlink in the result path: ${file}`); }
   catch (error) { if (error.code !== "ENOENT") throw error; }
+}
+export function writeScreenCheck(head, outcome, report, pins) {
+  pinsBinding(head, pins);
+  if (!SCREEN_OUTCOMES.includes(outcome)) throw new Error(`screen check: outcome must be ${SCREEN_OUTCOMES.join(" or ")}`);
+  oneLine(report);
+  // MONO-521 (U5): an attempt whose host saved a list of screen items for any head is checked by --findings only.
+  if (attemptItemized(pins.file)) throw new Error("screen check: this attempt has a saved list of screen items; record the check with --findings");
+  const file = screenCheckFile(pins.file, head, true);
+  noSymlink(file);
   atomicJson(file, { head, outcome, report, pins: { file: pins.file, digest: pins.digest }, attempt: attemptNumber(pins.file),
     design: screenDesignDigest(pins.file), recordedAt: new Date().toISOString() });
   return file;
+}
+
+// MONO-521 (U1, U2, U5): the screen check by items, for attempts whose expectations carry `kind`. Before the first
+// check of a head the host saves the list (the task's artboards x drawn modes x items, plus look fixes the task names
+// outright as `task` items) beside the result, bound to the head, the attempt and the mockup digest. Each check gives
+// every item one outcome:
+//   passed; holds (an action, value, state or named fix is broken); blocked (the screen sits behind a broken
+//   transition, holds at once); remark (a look differs: never holds, goes to qa/<KEY>/remarks.json); transient (the
+//   stand failed: unfinished); stand-gap (a look or state the recipe cannot reach: does not hold).
+// Any holds or blocked: mismatches. Otherwise any unfinished item (transient, or no outcome at all, a whole drawn
+// mode included): continue, and the round keeps waiting. Only a list with every item finished is passed.
+export const SCREEN_ITEM_OUTCOMES = ["passed", "holds", "blocked", "remark", "transient", "stand-gap"];
+const FINAL = ["passed", "holds", "blocked", "remark", "stand-gap"];
+const CARRIED = ["passed", "remark", "stand-gap"];
+const SCREEN_KINDS = ["look", "action", "value", "state"];
+const itemsFile = (pinsFile, head, create = false) => { const dir = screenCheckDir(pinsFile, create); return dir && path.join(dir, `${head}.items.json`); };
+const nonEmpty = value => typeof value === "string" && value.trim().length > 0;
+const itemIdentity = item => digest({ id: item.id, source: item.source, kind: item.kind ?? null, artboard: item.artboard, mode: item.mode, expectation: item.expectation });
+function readRegular(file) {
+  const stat = file ? fs.lstatSync(file, { throwIfNoEntry: false }) : null;
+  return stat?.isFile() && !stat.isSymbolicLink() ? readJson(file) : null;
+}
+const readScreenCheckFile = (head, pinsFile) => { try { return readRegular(screenCheckFile(pinsFile, head)); } catch { return null; } };
+// Once any head of the attempt has a saved list, every head of it is checked by items (an unreadable entry counts too).
+function attemptItemized(pinsFile) {
+  const dir = screenCheckDir(pinsFile);
+  return !!dir && fs.readdirSync(dir).some(name => /^[a-f0-9]{40}\.items\.json$/.test(name));
+}
+// The outcome follows from the item results against the list; a stored outcome that does not is no result.
+function screenVerdict(list, results) {
+  const byId = new Map(results.map(result => [result.id, result]));
+  const unfinished = list.items.filter(item => !FINAL.includes(byId.get(item.id)?.outcome)).map(item => item.id);
+  const holding = list.items.filter(item => ["holds", "blocked"].includes(byId.get(item.id)?.outcome)).map(item => item.id);
+  return { outcome: holding.length ? "mismatches" : unfinished.length ? "continue" : "passed", unfinished, holding };
+}
+
+function validScreenItems(items) {
+  if (!Array.isArray(items) || !items.length) throw new Error("screen check: the list needs items");
+  const ids = new Set();
+  for (const item of items) {
+    if (!item || typeof item !== "object" || !nonEmpty(item.id) || ids.has(item.id)) throw new Error("screen check: each item needs a unique id");
+    ids.add(item.id);
+    if (!nonEmpty(item.artboard) || !nonEmpty(item.mode) || !nonEmpty(item.expectation)) throw new Error(`screen check: item ${item.id} needs artboard, mode and expectation`);
+    // A mockup item carries its kind; a look fix named in «Готово, когда» is a task item without kind and holds.
+    if (item.source === "design") { if (!SCREEN_KINDS.includes(item.kind)) throw new Error(`screen check: design item ${item.id} needs kind look, action, value or state`); }
+    else if (item.source !== "task" || item.kind !== undefined) throw new Error(`screen check: item ${item.id} must be a design item with kind or a task item without kind`);
+  }
+  return items.map(({ id, source, kind, artboard, mode, expectation }) => ({ id, source, ...(kind ? { kind } : {}), artboard, mode, expectation }));
+}
+
+// Saved before the first check of the head; once the head has a result its list is fixed. The list of a later head
+// names the head it follows (the latest saved list of the attempt) and keeps, with the same identity, every item left
+// held, blocked or unfinished there (all of them when that head was never checked) and every drawn mode of its list:
+// a shorter or rewritten list cannot drop what still holds. `recheck` names the items the fix touched: they never
+// carry over and need an outcome on this head.
+export function writeScreenItems(head, items, pins, { recheck = [] } = {}) {
+  pinsBinding(head, pins);
+  const list = validScreenItems(items);
+  if (readScreenCheckFile(head, pins.file)) throw new Error("screen check: this head already has a result; its list is fixed");
+  const ids = new Map(list.map(item => [item.id, item]));
+  if (!Array.isArray(recheck) || !recheck.every(id => ids.has(id))) throw new Error("screen check: recheck must name items of the list");
+  const prior = latestList(head, pins);
+  if (prior) {
+    const pairs = new Set(list.map(item => `${item.artboard} ${item.mode}`)), before = new Map(prior.list.items.map(item => [item.id, item]));
+    const open = prior.result ? [...prior.result.holding, ...prior.result.unfinished] : prior.list.items.map(item => item.id);
+    const dropped = open.filter(id => !ids.has(id) || itemIdentity(ids.get(id)) !== itemIdentity(before.get(id)));
+    if (dropped.length) throw new Error(`screen check: the list drops or rewrites items left open on head ${prior.list.head}: ${dropped.join(", ")}`);
+    const modes = [...new Set(prior.list.items.map(item => `${item.artboard} ${item.mode}`))].filter(pair => !pairs.has(pair));
+    if (modes.length) throw new Error(`screen check: the list drops drawn modes of head ${prior.list.head}: ${modes.join(", ")}`);
+  }
+  const file = itemsFile(pins.file, head, true);
+  noSymlink(file);
+  atomicJson(file, { head, attempt: attemptNumber(pins.file), pins: { file: pins.file, digest: pins.digest }, design: screenDesignDigest(pins.file),
+    items: list, digest: digest(list), recheck: [...new Set(recheck)], previousHead: prior?.list.head ?? null, savedAt: new Date().toISOString() });
+  return file;
+}
+// The saved list of this head for this attempt and mockup; anything else counts as no list.
+export function readScreenItems(head, binding) {
+  try {
+    const list = readRegular(itemsFile(binding.file, head));
+    return list?.head === head && list.pins?.file === binding.file && list.pins?.digest === binding.digest && list.attempt === attemptNumber(binding.file)
+      && list.design === screenDesignDigest(binding.file) && Array.isArray(list.items) && list.digest === digest(list.items) ? list : null;
+  } catch { return null; }
+}
+
+function validFindings(findings, byId) {
+  const entries = Array.isArray(findings) ? findings : findings?.items;
+  if (!Array.isArray(entries)) throw new Error("screen check: findings need an items list");
+  const seen = new Set();
+  for (const entry of entries) {
+    const item = byId.get(entry?.id);
+    if (!item) throw new Error(`screen check: finding ${entry?.id} is not on the saved list`);
+    if (seen.has(entry.id)) throw new Error(`screen check: finding ${entry.id} is given twice`);
+    seen.add(entry.id);
+    if (!SCREEN_ITEM_OUTCOMES.includes(entry.outcome)) throw new Error(`screen check: finding ${entry.id} needs outcome ${SCREEN_ITEM_OUTCOMES.join(", ")}`);
+    // The saved kind decides what may not hold: a look differs only as a remark; only a look or state may be out of reach.
+    if (entry.outcome === "remark" && item.kind !== "look") throw new Error(`screen check: ${entry.id} is not a look item; a difference there holds`);
+    if (entry.outcome === "holds" && item.kind === "look") throw new Error(`screen check: look item ${entry.id} never holds; it is a remark`);
+    if (entry.outcome === "stand-gap" && !["look", "state"].includes(item.kind)) throw new Error(`screen check: stand-gap only on a look or state item (${entry.id})`);
+    const evidence = entry.evidence ?? [];
+    if (!Array.isArray(evidence) || !evidence.every(file => nonEmpty(file) && path.isAbsolute(file) && fs.statSync(file, { throwIfNoEntry: false })?.isFile()))
+      throw new Error(`screen check: finding ${entry.id} evidence must be existing absolute files`);
+    if (["passed", "holds", "remark", "stand-gap"].includes(entry.outcome) && !evidence.length) throw new Error(`screen check: ${entry.outcome} ${entry.id} needs evidence`);
+    if (["holds", "remark"].includes(entry.outcome) && !nonEmpty(entry.actual)) throw new Error(`screen check: ${entry.outcome} ${entry.id} needs what was seen (actual)`);
+    if (["blocked", "transient", "stand-gap"].includes(entry.outcome) && !nonEmpty(entry.reason)) throw new Error(`screen check: ${entry.outcome} ${entry.id} needs a reason`);
+  }
+  return entries;
+}
+
+// A valid result by items of another head of this attempt, with its list (readScreenCheck's checks).
+function itemResult(head, pins) {
+  const result = readScreenCheck(head, pins), list = result && readScreenItems(head, pins);
+  return result && list && Array.isArray(result.results) ? { result, list } : null;
+}
+// The latest saved list of another head of the attempt, with its result when that head was checked; read when a
+// later head's list is saved. Carry-over follows that link only.
+function latestList(head, pins) {
+  const dir = screenCheckDir(pins.file);
+  if (!dir) return null;
+  const latest = fs.readdirSync(dir).map(name => /^([a-f0-9]{40})\.items\.json$/.exec(name)?.[1]).filter(other => other && other !== head)
+    .map(other => readScreenItems(other, pins)).filter(Boolean).sort((a, b) => Date.parse(b.savedAt) - Date.parse(a.savedAt))[0];
+  return latest ? { list: latest, result: itemResult(latest.head, pins)?.result ?? null } : null;
+}
+
+// Records one check of the head by items. The same head merges: items with a result keep it, only items without one
+// (transient or not given) may be checked. The next head of the attempt carries passed, remark and stand-gap items of
+// the same identity unless checked again; held, blocked and unfinished ones need an outcome there. Remarks go to
+// qa/<KEY>/remarks.json with their evidence beside the build.
+export function writeScreenFindings(head, findings, report, pins, { now = new Date().toISOString() } = {}) {
+  pinsBinding(head, pins);
+  oneLine(report);
+  const list = readScreenItems(head, pins);
+  if (!list) throw new Error("screen check: no saved list of screen items for this head, attempt and mockup; save it with screen-items, or use --outcome");
+  const byId = new Map(list.items.map(item => [item.id, item]));
+  const entries = validFindings(findings, byId);
+  const file = screenCheckFile(pins.file, head, true);
+  noSymlink(file);
+  const same = readScreenCheckFile(head, pins.file);
+  if (same && (!Array.isArray(same.results) || same.items !== list.digest)) throw new Error("screen check: this head already has a result of another list");
+  const results = new Map((same?.results ?? []).map(result => [result.id, result]));
+  for (const entry of entries) if (FINAL.includes(results.get(entry.id)?.outcome))
+    throw new Error(`screen check: ${entry.id} already has a result on this head; a check of the same head covers only items without one`);
+  // A previous head that was never checked (or whose result is gone) carries nothing: every item needs an outcome.
+  const prior = !same && list.previousHead ? itemResult(list.previousHead, pins)?.result : null;
+  for (const old of prior?.results ?? []) {
+    const item = byId.get(old.id);
+    if (item && !(list.recheck ?? []).includes(old.id) && CARRIED.includes(old.outcome) && old.identity === itemIdentity(item))
+      results.set(old.id, { ...old, carriedFrom: old.carriedFrom ?? prior.head });
+  }
+  const fresh = [];
+  for (const entry of entries) {
+    const item = byId.get(entry.id);
+    const result = { id: item.id, source: item.source, ...(item.kind ? { kind: item.kind } : {}), artboard: item.artboard, mode: item.mode,
+      expectation: item.expectation, identity: itemIdentity(item), outcome: entry.outcome, ...(entry.actual ? { actual: entry.actual } : {}),
+      ...(entry.reason ? { reason: entry.reason } : {}), evidence: entry.evidence ?? [], head, checkedAt: now };
+    results.set(item.id, result); fresh.push(result);
+  }
+  const ordered = list.items.map(item => results.get(item.id)).filter(Boolean);
+  const { outcome, unfinished, holding } = screenVerdict(list, ordered);
+  // A drawn mode of an artboard with no finished item at all is named, so the report says what was not looked at.
+  const missingModes = [...new Set(list.items.map(item => `${item.artboard} ${item.mode}`))]
+    .filter(pair => !ordered.some(result => `${result.artboard} ${result.mode}` === pair && FINAL.includes(result.outcome)));
+  // The collector's note names the request this check answers: task, attempt, head and collection stay its identity.
+  let request = null;
+  try {
+    const note = readJson(path.join(path.dirname(path.dirname(file)), "screen-check-request.json"));
+    if (note?.head === head) request = { collectionId: note.collectionId ?? null, requestedAt: note.requestedAt ?? null };
+  } catch {}
+  // Remarks reach the ledger before the result is visible: a crash in between leaves the check to repeat, never a
+  // released round with a remark lost (the ledger keeps ids, so the repeat adds nothing twice).
+  const issue = /^([A-Z][A-Z0-9]*-\d+)-a\d+$/.exec(path.basename(path.dirname(pins.file)))[1];
+  const root = path.dirname(path.dirname(path.dirname(pins.file)));
+  const added = addRemarks(root, issue, head, fresh.filter(result => result.outcome === "remark").map(result => ({ id: `SC-${result.id}`,
+    source: "screen-check", item: result.id, artboard: result.artboard, mode: result.mode, kind: result.kind, expected: result.expectation,
+    actual: result.actual, evidence: result.evidence })), now);
+  atomicJson(file, { head, outcome, report, pins: { file: pins.file, digest: pins.digest }, attempt: attemptNumber(pins.file),
+    design: screenDesignDigest(pins.file), items: list.digest, results: ordered, unfinished, holding, missingModes,
+    request: same?.request ?? request, checks: [...(same?.checks ?? []), { recordedAt: now, report, findings: entries.length }], recordedAt: now });
+  return { file, outcome, unfinished, holding, missingModes, remarks: added };
 }
 // The collector's note that a round waits for the host's screen check, in the host-owned ledger (outside worker
 // grants); the watcher reports it as EVENT:screen-check until the collector removes it.
@@ -307,23 +496,35 @@ export function spentRounds(evidenceRoot, pinsFile) {
 // was checked against other approved images counts as no result. Read fresh at every decision, never cached.
 export function readScreenCheck(head, binding) {
   try {
-    const file = screenCheckFile(binding.file, head), stat = file ? fs.lstatSync(file) : null;
-    if (!stat) return null;
-    const result = stat.isFile() && !stat.isSymbolicLink() ? readJson(file) : null;
-    return result?.head === head && SCREEN_OUTCOMES.includes(result.outcome) && typeof binding?.file === "string" &&
-      result.pins?.file === binding.file && result.pins?.digest === binding.digest && result.attempt === attemptNumber(binding.file) &&
-      result.design === screenDesignDigest(binding.file) ? result : null;
+    const result = readRegular(screenCheckFile(binding.file, head));
+    if (!(result?.head === head && typeof binding?.file === "string" && result.pins?.file === binding.file && result.pins?.digest === binding.digest
+      && result.attempt === attemptNumber(binding.file) && result.design === screenDesignDigest(binding.file))) return null;
+    // MONO-521: with a saved list only a result by items for that very list counts; without one only the old form.
+    // Once the attempt is checked by items, a head without its own valid list has no result.
+    const list = readScreenItems(head, binding);
+    if (list) {
+      if (!Array.isArray(result.results) || result.items !== list.digest) return null;
+      const ids = new Set(list.items.map(item => item.id));
+      if (!result.results.every(entry => ids.has(entry?.id) && SCREEN_ITEM_OUTCOMES.includes(entry.outcome))) return null;
+      const verdict = screenVerdict(list, result.results);
+      return verdict.outcome === result.outcome ? { ...result, ...verdict } : null;
+    }
+    return !attemptItemized(binding.file) && result.results === undefined && SCREEN_OUTCOMES.includes(result.outcome) ? result : null;
   } catch { return null; }
 }
+const NO_RESULT = "screen check on the host has no result for this head yet; no round spent, request this head again after a few minutes";
 export function screenCheckHold({ pins, binding, spent, head }) {
   if (pins?.screenCheck !== true || spent > 0) return null;
   const result = readScreenCheck(head, binding);
-  if (!result)
-    return { state: "waiting", reason: "screen check on the host has no result for this head yet; no round spent, request this head again after a few minutes" };
+  if (!result) return { state: "waiting", reason: NO_RESULT };
+  // MONO-521 (U5): unfinished items without holding ones: the round waits for the continuation on this head.
+  if (result.outcome === "continue")
+    return { state: "waiting", continuation: true, reason: `screen check on the host needs a continuation on this head (${(result.unfinished ?? []).length} items ` +
+      "without a result); no round spent, request this head again after a few minutes" };
   if (result.outcome === "mismatches")
-    return { state: "mismatches", reason: `screen check on the host found mismatches with the mockup on this head (report ${String(result.report ?? "").replace(/\s+/g, " ").slice(0, 500)}); ` +
-      "fix them from the task change and request the new head; no round spent" };
-  return null;
+    return { state: "mismatches", reason: `screen check on the host found mismatches with the mockup on this head (report ${String(result.report ?? "").replace(/\s+/g, " ").slice(0, 500)}` +
+      `${result.holding?.length ? `; holding: ${result.holding.slice(0, 20).join(", ")}` : ""}); fix them from the task change and request the new head; no round spent` };
+  return result.outcome === "passed" ? null : { state: "waiting", reason: NO_RESULT };
 }
 
 export function validRoundRequest(round) {

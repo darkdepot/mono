@@ -1191,8 +1191,16 @@ function checkPhase(log, entry, nowMs) {
   // host-owned ledger until a result for that head exists. Repeats every --repeat-sec while the note stands.
   try {
     const note = JSON.parse(fs.readFileSync(screenCheckRequestFile(args.root, log.issue, entry.attempt), "utf8"));
-    if (/^[a-f0-9]{40}$/.test(note.head ?? "") && note.issue === log.issue && note.attempt === entry.attempt)
-      emitEvent("screen-check", log.issue, `screen check needed: ${log.issue} head ${note.head} attempt ${entry.attempt}`, `screen-check:${log.issue}:${entry.attempt}:${note.head}`, nowMs);
+    if (/^[a-f0-9]{40}$/.test(note.head ?? "") && note.issue === log.issue && note.attempt === entry.attempt) {
+      // MONO-521: a check by items with unfinished items asks for its continuation, not a new check.
+      let unfinished = null;
+      try {
+        const result = JSON.parse(fs.readFileSync(path.join(path.dirname(screenCheckRequestFile(args.root, log.issue, entry.attempt)), "screen-check", `${note.head}.json`), "utf8"));
+        if (result.head === note.head && result.outcome === "continue" && Array.isArray(result.unfinished)) unfinished = result.unfinished.length;
+      } catch {}
+      emitEvent("screen-check", log.issue, `screen check needed: ${log.issue} head ${note.head} attempt ${entry.attempt}` +
+        (unfinished === null ? "" : ` (continuation: ${unfinished} items without a result)`), `screen-check:${log.issue}:${entry.attempt}:${note.head}`, nowMs);
+    }
   } catch {}
   // A review round in flight: the worker's round request has no result yet. It waits only
   // while the collector of this attempt lives; a stopped collector is a stall to report.

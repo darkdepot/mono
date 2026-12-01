@@ -5,6 +5,9 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { qaDeliveryState, qaRecipeDigest, qaRecipeSource, requireQaPassed } from './qa-gate.mjs';
+import { startPass, recordStep, pausePass, settlePass, progressFile, locked, readLock, LOCK_GRACE_MS } from './qa-progress.mjs';
+import { parsePmsetLog, detectSleep, readPmsetLog, sleepByGap } from './qa-sleep.mjs';
+import { readRemarks, transferCertificateRemarks } from './qa-remarks.mjs';
 
 // The gate result without the four lists (MONO-520), for shape assertions written before them.
 const core = ({ lists, ...rest }) => rest;
@@ -506,7 +509,7 @@ test('MONO-503 the gate opens with successor bugs, lists them, and refuses a sec
 // MONO-520: the gate reads the four lists before the verdict and hands them out in every connected state.
 function kindGate(t, name) {
   const f = fixture(t);
-  const data = JSON.parse(fs.readFileSync(new URL(`./fixtures/qa-kinds/${name}.json`, import.meta.url)));
+  const data = typeof name === 'string' ? JSON.parse(fs.readFileSync(new URL(`./fixtures/qa-kinds/${name}.json`, import.meta.url))) : name;
   const dir = path.join(f.root, 'qa', f.issue, f.head);
   const abs = rel => { const file = path.join(dir, rel); fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, `evidence ${rel}`); return file; };
@@ -582,4 +585,239 @@ test('MONO-520 waiting and old certificates still carry lists; an unconnected pr
   f.saveState(); f.save();
   assert.deepEqual(items(qaDeliveryState(f.input).lists.passed), ['C1']);
   assert.equal(Object.hasOwn(qaDeliveryState({ config: {} }), 'lists'), false);
+});
+
+// MONO-521 (U6 b): a pass interrupted by a transient failure continues from the first item without a result.
+// Synthetic three-item pass of a task with a look remark; the old report on the same build stands for an earlier pass.
+const passData = {
+  expected: { expectedItems: [
+    { id: 'A1', source: 'design', kind: 'action', artboard: '01', mode: 'light', expectation: 'Save stores the entry.' },
+    { id: 'L1', source: 'design', kind: 'look', artboard: '01', mode: 'light', expectation: 'Artboard 01 in light mode.' },
+    { id: 'V2', source: 'design', kind: 'value', artboard: '02', mode: 'dark', expectation: 'The total shows the sum.' },
+  ], taskCriteria: ['A1', 'V2'] },
+  certificate: { verdict: 'passed', items: [
+    { id: 'A1', source: 'design', expectation: 'Save stores the entry.', outcome: 'passed', evidence: ['a1.mp4'] },
+    { id: 'L1', source: 'design', expectation: 'Artboard 01 in light mode.', outcome: 'failed', reason: 'The title font is smaller.', evidence: ['l1.png'] },
+    { id: 'V2', source: 'design', expectation: 'The total shows the sum.', outcome: 'passed', evidence: ['v2.png'] },
+  ], bugs: [{ id: 'R1', class: 'successor', why: 'visual', item: 'L1', summary: 'Smaller title font' }] },
+};
+const at = minutes => new Date(Date.parse('2026-11-29T17:51:00Z') + minutes * 60000).toISOString();
+function passGate(t) {
+  const f = kindGate(t, structuredClone(passData));
+  const base = { root: f.root, issue: f.issue, head: f.head, scope: 'task', shipCertificate: f.input.shipCertificate };
+  const publish = pass => { f.cert.pass = pass; f.save(); };
+  return { ...f, base, publish, progress: () => JSON.parse(fs.readFileSync(progressFile(f.root, f.issue, f.head, 'task'), 'utf8')) };
+}
+
+test('MONO-521 AE3: a pass cut by the request limit waits, resumes from the first item without a result and closes on its own certificate', t => {
+  const f = passGate(t);
+  assert.equal(qaDeliveryState(f.input).state, 'passed', 'the earlier report on this build');
+  assert.deepEqual(startPass({ ...f.base, config: f.config, now: at(0) }), { action: 'start', pass: 1, next: 'A1', pending: ['A1', 'L1', 'V2'],
+    file: progressFile(f.root, f.issue, f.head, 'task') });
+  recordStep({ ...f.base, item: 'A1', result: 'passed', now: at(2) });
+  pausePass({ ...f.base, reason: 'limit', now: at(3), journal: null });
+  const waiting = qaDeliveryState(f.input);
+  assert.equal(waiting.state, 'waiting', 'an open progress file holds the gate even over the earlier report');
+  assert.match(waiting.reason, /task pass 1 on a{40} is not finished \(paused: limit\)/);
+  assert.throws(() => requireQaPassed(f.input), /QA: waiting/);
+  const resumed = startPass({ ...f.base, config: f.config, now: at(65) });
+  assert.deepEqual([resumed.action, resumed.pass, resumed.next, resumed.pending], ['resume', 1, 'L1', ['L1', 'V2']]);
+  recordStep({ ...f.base, item: 'L1', result: 'failed', now: at(66) });
+  recordStep({ ...f.base, item: 'V2', result: 'passed', now: at(67) });
+  // The earlier full report (no pass number) neither closes the file nor opens the gate.
+  assert.match(settlePass({ ...f.base, config: f.config, now: at(68) }).reason, /not of pass 1/);
+  assert.equal(qaDeliveryState(f.input).state, 'waiting');
+  f.publish(1);
+  assert.deepEqual(settlePass({ ...f.base, config: f.config, now: at(70) }), { action: 'closed', pass: 1, artboards: ['01', '02'] });
+  const closed = f.progress();
+  assert.deepEqual([closed.closedAt, closed.closedBy, closed.pauses.map(pause => pause.reason), closed.resumes.length, closed.artboards],
+    [at(70), 'certificate', ['limit'], 1, ['01', '02']], 'the closed file stays as the record of pauses, resumes and artboards');
+  assert.match(closed.certificate, /^[a-f0-9]{64}$/);
+  assert.equal(qaDeliveryState(f.input).state, 'passed', 'a closed file does not hold the gate');
+  assert.deepEqual(readRemarks(f.root, f.issue).map(remark => [remark.id, remark.item, remark.artboard, remark.mode]), [[`V-${f.head.slice(0, 12)}-p1-R1`, 'L1', '01', 'light']]);
+});
+
+test('MONO-521 another key (recipe, expectations) starts a full pass with a new number; the old file is kept closed', t => {
+  const f = passGate(t);
+  startPass({ ...f.base, config: f.config, now: at(0) });
+  recordStep({ ...f.base, item: 'A1', result: 'passed', now: at(1) });
+  pausePass({ ...f.base, reason: 'stand', now: at(2), journal: null });
+  const config = { ...f.config, qa: { ...f.config.qa, start: 'node --version --changed' } };
+  const restarted = startPass({ ...f.base, config, now: at(10) });
+  assert.deepEqual([restarted.action, restarted.pass, restarted.next], ['start', 2, 'A1'], 'a changed recipe: full pass');
+  const old = JSON.parse(fs.readFileSync(path.join(f.root, 'qa', f.issue, f.head, 'task-progress-1.json'), 'utf8'));
+  assert.deepEqual([old.closedBy, old.closedAt, Object.keys(old.results)], ['key-changed', at(10), ['A1']]);
+  f.expected.expectedItems[2].expectation = 'The total shows the sum in the account currency.'; f.save();
+  const third = startPass({ ...f.base, config, now: at(20) });
+  assert.deepEqual([third.action, third.pass, third.next], ['start', 3, 'A1'], 'changed expectations: full pass');
+  // A complete report of pass 2 on the same build does not close pass 3.
+  for (const item of f.cert.items) if (item.id === 'V2') item.expectation = f.expected.expectedItems[2].expectation;
+  f.publish(2);
+  assert.match(settlePass({ ...f.base, config, now: at(30) }).reason, /not of pass 3/);
+  assert.equal(qaDeliveryState({ ...f.input, config }).state, 'waiting');
+});
+
+test('MONO-521 crash between the certificate and the close: the next host step moves remarks without duplicates, then closes', t => {
+  const f = passGate(t);
+  startPass({ ...f.base, config: f.config, now: at(0) });
+  for (const [n, item] of ['A1', 'L1', 'V2'].entries()) recordStep({ ...f.base, item, result: item === 'L1' ? 'failed' : 'passed', now: at(n + 1) });
+  f.publish(1);
+  // The host died after moving the remarks, before closing: the gate still waits.
+  transferCertificateRemarks(f.root, f.issue, f.cert, f.expected);
+  assert.equal(qaDeliveryState(f.input).state, 'waiting');
+  // A report missing an item of the list does not close the file either.
+  const full = f.cert.items;
+  f.cert.items = full.slice(0, 2); f.save();
+  assert.match(settlePass({ ...f.base, config: f.config, now: at(9) }).reason, /no result for V2/);
+  f.cert.items = full; f.save();
+  assert.equal(settlePass({ ...f.base, config: f.config, now: at(10) }).action, 'closed');
+  assert.equal(readRemarks(f.root, f.issue).length, 1, 'one remark, no duplicate after the repeated transfer');
+  assert.equal(qaDeliveryState(f.input).state, 'passed');
+  assert.deepEqual(items(qaDeliveryState(f.input).lists.polish), ['L1']);
+});
+
+test('MONO-521 an unreadable or symlinked progress file holds the gate', t => {
+  const f = passGate(t);
+  const file = progressFile(f.root, f.issue, f.head, 'task');
+  fs.writeFileSync(file, '{not json');
+  assert.equal(qaDeliveryState(f.input).state, 'waiting');
+  fs.rmSync(file); fs.writeFileSync(path.join(f.root, 'elsewhere.json'), JSON.stringify({ closedAt: at(1) }));
+  fs.symlinkSync(path.join(f.root, 'elsewhere.json'), file);
+  assert.match(qaDeliveryState(f.input).reason, /unreadable/);
+});
+
+// The power journal format of `pmset -g log`: local time with its offset, a padded type column, a tab, details.
+const pmsetLines = [
+  'Total Sleep/Wakes since boot:400',
+  '2026-11-30 01:51:04 +0800 Assertions          \tPID 996(cloudd) Created PreventUserIdleSystemSleep "x" 00:00:00',
+  '2026-11-30 02:05:00 +0800 Wake Requests       \t[process=mDNSResponder request=Maintenance deltaSecs=515]',
+  '2026-11-30 03:43:29 +0800 Sleep               \tEntering Sleep state due to \'Clamshell Sleep\':TCPKeepAlive=active Using AC (Charge:80%) 4 secs',
+  '2026-11-30 03:44:10 +0800 DarkWake            \tDarkWake from Deep Idle [CDNPB] : due to rtc/Maintenance Using AC (Charge:80%) 10 secs',
+  '2026-11-30 03:44:20 +0800 Sleep               \tEntering Sleep state due to \'Maintenance Sleep\':TCPKeepAlive=active Using AC (Charge:80%) 68 secs',
+  '2026-11-30 09:00:00 +0800 Wake                \tDarkWake to FullWake from Deep Idle [CDNVA] : due to UserActivity Assertion Using BATT (Charge:100%)',
+  '2026-11-30 09:00:01 +0800 WakeDetails         \tDriverReason:UserActivity',
+];
+
+test('MONO-521 pmset journal: only Sleep, Wake and DarkWake lines, local time with its offset', () => {
+  const events = parsePmsetLog(pmsetLines.join('\n'));
+  assert.deepEqual(events.map(event => [event.type, new Date(event.at).toISOString(), event.reason]), [
+    ['Sleep', '2026-11-29T19:43:29.000Z', 'Clamshell Sleep'],
+    ['DarkWake', '2026-11-29T19:44:10.000Z', null],
+    ['Sleep', '2026-11-29T19:44:20.000Z', 'Maintenance Sleep'],
+    ['Wake', '2026-11-30T01:00:00.000Z', null],
+  ]);
+  assert.equal(parsePmsetLog('2026-11-30 03:43:29 -0500 Sleep               \tEntering Sleep state due to \'Idle Sleep\'')[0].at, Date.parse('2026-11-30T08:43:29Z'));
+  // Pass 4 shape: steps passed until the lid closed, then the stand answered 500.
+  assert.deepEqual(detectSleep({ journal: pmsetLines.join('\n'), from: '2026-11-29T19:06:15Z', to: '2026-11-29T20:30:00Z' }),
+    { sleep: true, source: 'pmset', at: '2026-11-29T19:43:29.000Z', reason: 'Clamshell Sleep' });
+  assert.deepEqual(detectSleep({ journal: pmsetLines.join('\n'), from: '2026-11-30T02:00:00Z', to: '2026-11-30T03:00:00Z' }), { sleep: false, source: 'pmset' });
+  // A failed or unavailable pmset call is «no journal», never «no sleep».
+  assert.equal(readPmsetLog(() => ({ status: 1, stdout: '' })), null);
+  assert.equal(readPmsetLog(() => ({ status: null, error: new Error('ENOBUFS'), stdout: 'partial' })), null);
+});
+
+test('MONO-521 sleep without a journal: a gap over 10 minutes followed by a stand failure; a long successful step is not sleep', t => {
+  assert.deepEqual(sleepByGap([{ at: at(0), stand: 'ok' }, { at: at(3), stand: 'ok' }, { at: at(25), stand: 'failed' }]), { from: at(3), to: at(25), gapMs: 22 * 60000 });
+  assert.equal(sleepByGap([{ at: at(0), stand: 'ok' }, { at: at(25), stand: 'ok' }, { at: at(26), stand: 'failed' }]), null, 'a long step that succeeded');
+  assert.equal(sleepByGap([{ at: at(0), stand: 'ok' }, { at: at(9), stand: 'failed' }]), null, 'a short gap is a stand failure');
+  const f = passGate(t);
+  startPass({ ...f.base, config: f.config, now: at(0) });
+  recordStep({ ...f.base, item: 'A1', result: 'passed', now: at(1) });
+  recordStep({ ...f.base, stand: 'failed', now: at(30) });
+  assert.deepEqual(pausePass({ ...f.base, reason: 'stand', now: at(31), journal: null }).reason, 'sleep', 'no journal: the gap rule');
+  assert.equal(pausePass({ ...f.base, reason: 'stand', now: at(32), journal: pmsetLines.join('\n') }).reason, 'stand', 'a journal without sleep in the pass wins over the gap');
+  assert.throws(() => recordStep({ ...f.base, item: 'X', result: 'passed', now: at(33) }), /unknown item X/);
+  assert.throws(() => pausePass({ ...f.base, reason: 'tired', now: at(33), journal: null }), /pause reason/);
+  assert.equal(qaDeliveryState(f.input).state, 'waiting');
+});
+
+// Review round 1 on MONO-521: settle checks what the report is; a closed pass binds the report it was closed with.
+test('MONO-521 settle refuses a report of another build or without outcomes; an older report put back over a closed pass holds', t => {
+  const f = passGate(t);
+  const older = fs.readFileSync(path.join(f.root, 'qa', f.issue, f.head, 'task-report.json'));
+  startPass({ ...f.base, config: f.config, now: at(0) });
+  f.cert.pass = 1; f.cert.head = 'c'.repeat(40); f.save();
+  assert.match(settlePass({ ...f.base, config: f.config, now: at(5) }).reason, /another scope, task, base or build/);
+  f.cert.head = f.head; const outcome = f.cert.items[2].outcome; delete f.cert.items[2].outcome; f.save();
+  assert.match(settlePass({ ...f.base, config: f.config, now: at(6) }).reason, /no result for V2/);
+  f.cert.items[2].outcome = outcome; f.save();
+  assert.equal(settlePass({ ...f.base, config: f.config, now: at(7) }).action, 'closed');
+  assert.equal(qaDeliveryState(f.input).state, 'passed');
+  fs.writeFileSync(path.join(f.root, 'qa', f.issue, f.head, 'task-report.json'), older);
+  const held = qaDeliveryState(f.input);
+  assert.deepEqual([held.state, /not the certificate pass 1 was closed with/.test(held.reason)], ['waiting', true]);
+});
+
+test('MONO-521 a recheck and a release pass over the same items have different keys', t => {
+  const f = passGate(t);
+  f.expected.purpose = 'change'; f.save();
+  startPass({ ...f.base, config: f.config, now: at(0) });
+  f.expected.purpose = 'release'; f.save();
+  assert.deepEqual(startPass({ ...f.base, config: f.config, now: at(1) }).action, 'start');
+});
+
+// Review round 2 on MONO-521.
+test('MONO-521 settle needs the results the pass recorded; no-behavior has no progress; a dead lock is taken over', t => {
+  const f = passGate(t);
+  startPass({ ...f.base, config: f.config, now: at(0) });
+  recordStep({ ...f.base, item: 'A1', result: 'failed', now: at(1) });
+  f.publish(1);
+  assert.match(settlePass({ ...f.base, config: f.config, now: at(2) }).reason, /other results than the pass recorded for A1/);
+  assert.equal(qaDeliveryState(f.input).state, 'waiting');
+  recordStep({ ...f.base, item: 'A1', result: 'passed', now: at(3) });
+  // A lock left by a process that no longer runs (the host crashed mid-step) does not block recovery.
+  const dead = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' }).stdout.trim();
+  fs.writeFileSync(`${progressFile(f.root, f.issue, f.head, 'task')}.lock`, JSON.stringify({ pid: Number(dead) }));
+  assert.equal(settlePass({ ...f.base, config: f.config, now: at(4) }).action, 'closed');
+  f.expected.kind = 'no-behavior'; f.save();
+  assert.throws(() => startPass({ ...f.base, config: f.config, now: at(5) }), /no-behavior pass has no items to continue/);
+});
+
+test('MONO-521 a project pass records its visual remarks apart from the task pass of the same build', t => {
+  const f = passGate(t);
+  transferCertificateRemarks(f.root, f.issue, { ...f.cert, pass: 1 }, f.expected);
+  transferCertificateRemarks(f.root, f.issue, { ...f.cert, scope: 'project', project: 'P', pass: 1 }, f.expected);
+  assert.deepEqual(readRemarks(f.root, f.issue).map(remark => remark.id),
+    [`V-${f.head.slice(0, 12)}-p1-R1`, `V-${f.head.slice(0, 12)}-project-p1-R1`]);
+  const [first] = readRemarks(f.root, f.issue);
+  assert.ok(first.evidence.every(file => file.startsWith(path.join(fs.realpathSync(f.root), 'qa', f.issue, f.head) + path.sep)));
+});
+
+// Greptile P1 on MONO-521: a lock being written is never taken for a dead one; only a dead holder's lock is taken over,
+// and a lock is removed only by its owner.
+test('MONO-521 pass lock: an empty or live lock is held, a stale or dead one is taken over once, only the owner removes it', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pass-lock-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'task-progress.json'), lock = `${file}.lock`, fast = { tries: 2, waitMs: 1 };
+  let ran = 0; const work = () => { ran++; return 'done'; };
+  fs.writeFileSync(lock, '');
+  assert.throws(() => locked(file, work, fast), /pass file locked/, 'an empty lock inside the grace is a holder still writing');
+  const old = (Date.now() - LOCK_GRACE_MS - 1000) / 1000; fs.utimesSync(lock, old, old);
+  assert.equal(locked(file, work, fast), 'done', 'an empty lock past the grace is dead');
+  fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, token: 'live' }));
+  assert.throws(() => locked(file, work, fast), /locked by process/, 'a live holder keeps it');
+  const dead = Number(spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' }).stdout.trim());
+  fs.writeFileSync(lock, JSON.stringify({ pid: dead, token: 'dead' }));
+  assert.equal(locked(file, work, fast), 'done', 'a dead holder is taken over');
+  assert.equal(fs.existsSync(lock), false);
+  // The action's lock replaced by another owner (taken over meanwhile) is not removed by the first owner.
+  locked(file, () => fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, token: 'other' })), fast);
+  assert.equal(readLock(lock).token, 'other');
+  assert.equal(ran, 2);
+  assert.deepEqual(fs.readdirSync(dir).filter(name => /\.(new|dead-)/.test(name)), [], 'no temporary or tomb files left');
+});
+
+// Greptile P1 on MONO-521: settle validates the certificate like the gate before it writes anything.
+test('MONO-521 settle refuses an invalid certificate before moving remarks or closing the pass', t => {
+  const f = passGate(t);
+  startPass({ ...f.base, config: f.config, now: at(0) });
+  f.cert.pass = 1; f.cert.gateEligible = false; f.save();
+  const refused = settlePass({ ...f.base, config: f.config, now: at(5) });
+  assert.match(refused.reason, /not a valid certificate: .*gateEligible mismatch/);
+  assert.equal(f.progress().closedAt, null, 'the pass stays open');
+  assert.deepEqual(readRemarks(f.root, f.issue), [], 'no remark from an invalid certificate');
+  const { shipCertificate, ...noShip } = f.base;
+  f.cert.gateEligible = true; f.save();
+  assert.match(settlePass({ ...noShip, config: f.config, now: at(6) }).reason, /not a valid certificate: .*ship/i, 'a ship pass needs its ship certificate');
+  assert.equal(settlePass({ ...f.base, config: f.config, now: at(7) }).action, 'closed');
 });
