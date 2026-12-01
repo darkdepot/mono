@@ -49,7 +49,8 @@ export function probeLogin(engine, env) {
     child.once('close', code => {
       if (/not logged in/i.test(out)) return finish(false);
       if (engine === 'codex') return finish(code === 0 && /Logged in/.test(out) ? true : null);
-      let auth; try { auth = JSON.parse(out.trim().split('\n').at(-1)); } catch { return finish(null); }
+      // The CLI prints its status as indented JSON.
+      let auth; try { auth = JSON.parse(out.trim()); } catch { return finish(null); }
       finish(auth?.loggedIn === true ? true : auth?.loggedIn === false ? false : null);
     });
   });
