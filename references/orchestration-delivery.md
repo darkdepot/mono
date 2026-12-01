@@ -85,18 +85,26 @@ the tested base. Moving main alone does not restart QA.
 returns the same QA state used by deploy preparation, landing record/status and
 wave verification: `waiting` (exit 2), `failed` (1), `passed` or `not-connected` (0).
 A connected state also carries `lists` (`qaLists`, read before the verdict):
-`passed`, `holding`, `polish` (visual remarks for the polish task), `standGap`
+`passed`, `holding`, `polish` (visual remarks for the polish task; only with `kind`,
+a kind-less visual successor stays in `separate` as in 0.58), `standGap`
 (not verified by the stand) and `separate` (other successors and excluded items,
 each its own Issue with its link). `qa-status` and `qa.mjs prepare` print them on
 refusal too. `deploy.mjs merge` checks QA first, before the repair binding and any
 run record: it writes the lists to `qa/<KEY>/<head>/gate.json` on pass and refusal,
 and a refusal returns `blocked` with no run file, so the next head of the same PR
-merges normally. `outcome` adds `qa.lists` from the passed `gate.json` of the merged head.
+merges normally. It reads QA again right before `gh pr merge`, after the GitHub
+checks and the landing guard, rewriting `gate.json`; the repair is bound only then,
+so a head refused at any check binds nothing, and a binding on a head of the same PR
+that never merged gives way to its next head. `outcome` adds `qa.lists` from the passed `gate.json` of the merged head.
 Expectations with `kind` (mockup items) follow `templates/qa-output.md`: only
 `action`, `value`, `state` and `task` items hold; a failed `look` is a visual remark;
 `standGap` marks a look or state the recipe cannot reach. Without `kind` nothing changes.
 
-Interrupted passes (host only; a pass the host started this way). Before the first
+Interrupted passes (host only; a pass the host started this way; only expectations
+with `kind`: without kind `progress start` refuses and the gate never reads a progress
+file, as in 0.58). Host steps of one task (progress of every build and scope, and
+`qa/<KEY>/remarks.json`) run under its mutex `qa/<KEY>/host-mutex.db` (SQLite `BEGIN
+IMMEDIATE`, released when the host dies). Before the first
 action run `qa.mjs progress start --root <root> --issue <KEY> --head <SHA> [--scope
 task|project] --config <config>`: it opens `qa/<KEY>/<head>/<scope>-progress.json` with
 the key (kind of pass, build, project composition, recipe digest, expectations digest)
