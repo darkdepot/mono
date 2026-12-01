@@ -1228,6 +1228,64 @@ Only the `check-*` intervals prove that checks ran at the same time. Closed
 tickets older than 30 days shrink to key and outcome but stay, so an old key
 never starts a stand again.
 
+```bash
+node '<pack-root>/scripts/sim-seats.mjs' status [--product <slug>]
+node '<pack-root>/scripts/sim-seats.mjs' trial --seats <n> --until <ISO time with zone|+<n>s|m|h>
+node '<pack-root>/scripts/sim-seats.mjs' summary --trial <id> [--json]
+```
+
+`status` prints one Russian line for the owner per waiting ticket, in the
+machine's queue order (the position is in the one queue of the machine, also
+under `--product`). The line names the task, the product's seats (named by
+`--product-name`, default the slug) and the machine's seats; when the product is
+full it lists the product's holders, otherwise the machine is full and it lists
+the machine's holders: «`APP-882` ждёт места для проверки на симуляторе: места
+App 2 из 2 (`APP-884`, `APP-880`), машина 2 из 2; первая в очереди», «… места
+App 0 из 2, машина 2 из 2 (`X-1`, `Y-1`); первая в очереди». Declared seats
+that differ among the product's live tickets are added with the limit in force,
+on its own line when nobody of the product waits.
+A ticket whose stop is not confirmed has its own line with the run (or the start
+attempt), the task and the time since when. A live trial adds a first line with
+its seats and deadline. Without a database `status` prints nothing and creates
+nothing. A pinned version without an issue is named by `--label`, else its head.
+
+`trial` sets a temporary machine limit for a measurement: it prints
+`trial=<id> seats=<n> until=<time> machine=<machine.json seats>` and holds the
+limit while its own process lives and the deadline has not passed. The limit is
+computed in every transaction from the trial record in `seats.db` (its process
+with its start time, and the deadline): after the freshness checks and the
+owner probe, on a clock read right at the grant decision. The owner's start
+time must be readable and match, so a pid reused by any later process, the
+caller included, is not the owner; a start already over at its first decision
+is refused and leaves nothing. So a kill, a crash or the deadline
+returns the machine to `machine.json` at the next transition without any
+cleanup; a signal or the deadline also ends it tidily (`trial ended trial=<id>
+reason=interrupted|deadline`). `machine.json` is never written. One trial at a
+time; lowering the limit takes no seat away. The measurement files a `pinned`
+hold per build with `--trial <id>`, so a repeated delivery is the same ticket and
+three builds in modes 1/2/3 are nine tickets. The journal gets `trial-started`
+and `trial-ended` (`deadline`, `interrupted` or `process-ended`), and each
+`granted` carries the machine limit in force and the trial id.
+
+`summary` reads one trial's journal: the trial's tickets are those whose
+`requested` key names it. It reports the time from the common start (the first
+request of the trial) to the last verdict that is not `paused`; the closed
+`check-*` intervals, their overlap between different tickets and the most at
+once (no `check-*` intervals: the overlap is `null` and not claimed); each
+wait; the peak load and least free memory of the stops; the number of runs
+(tickets that reached `stand-starting`) and the stand failures among them:
+`stand-failure`, or a stop without any verdict. Only verdicts after the run's
+`stand-starting` count, also for the number of verdicts and the last verdict. `failed` and `paused` are not
+stand failures; `abandoned` and `cancelled` before a grant are not runs. `--json`
+prints the whole summary with its `line`; without it only the line for the owner.
+A ticket of the trial whose `granted` does not name the trial (it waited past
+the trial's end) stays
+in the counts, is left out of the mode's measurements and is named in
+`outsideTrial` and the line. One check, or checks that only touch, is reported
+as no overlap.
+Review role times and 600 s timeouts come from the product side's results, not
+from this summary.
+
 ## Plugin Installation
 
 For Design, connect the selected Paper or Wonder tools in the stage session;

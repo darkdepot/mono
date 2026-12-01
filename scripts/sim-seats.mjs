@@ -190,6 +190,7 @@ const SCHEMA = `
   CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY, body TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS keys (base TEXT PRIMARY KEY, id TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS trials (id TEXT PRIMARY KEY, body TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS journal (rev INTEGER NOT NULL, n INTEGER NOT NULL, at TEXT NOT NULL, event TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (rev, n));`;
 function openDatabase(dir) {
   let db;
@@ -217,7 +218,8 @@ function readState(db) {
   const meta = Object.fromEntries(db.prepare('SELECT k, v FROM meta').all().map(row => [row.k, row.v]));
   const tickets = Object.fromEntries(db.prepare('SELECT id, body FROM tickets').all().map(row => [row.id, JSON.parse(row.body)]));
   const keys = Object.fromEntries(db.prepare('SELECT base, id FROM keys').all().map(row => [row.base, row.id]));
-  return { seq: meta.seq ?? 0, rev: meta.rev ?? 0, keys, tickets };
+  const trials = Object.fromEntries(db.prepare('SELECT id, body FROM trials').all().map(row => [row.id, JSON.parse(row.body)]));
+  return { seq: meta.seq ?? 0, rev: meta.rev ?? 0, keys, tickets, trials };
 }
 // Test hook: runs inside the transaction, after its writes and before COMMIT.
 export const txHooks = { beforeCommit: null };
@@ -227,6 +229,8 @@ function writeState(db, state, before, events) {
   for (const [id, ticket] of Object.entries(state.tickets)) { const body = JSON.stringify(ticket); if (before.tickets[id] !== body) putTicket.run(id, body); }
   const putKey = db.prepare('INSERT INTO keys (base, id) VALUES (?, ?) ON CONFLICT (base) DO UPDATE SET id = excluded.id');
   for (const [base, id] of Object.entries(state.keys)) if (before.keys[base] !== id) putKey.run(base, id);
+  const putTrial = db.prepare('INSERT INTO trials (id, body) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET body = excluded.body');
+  for (const [id, trial] of Object.entries(state.trials)) { const body = JSON.stringify(trial); if (before.trials[id] !== body) putTrial.run(id, body); }
   const putMeta = db.prepare('INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v');
   putMeta.run('seq', state.seq); putMeta.run('rev', rev);
   const putEvent = db.prepare('INSERT INTO journal (rev, n, at, event, body) VALUES (?, ?, ?, ?, ?)');
@@ -260,10 +264,12 @@ function transact(dir, change, { now = () => new Date() } = {}) {
 function step(db, dir, change, now) {
   {
     const state = readState(db);
-    const before = { tickets: Object.fromEntries(Object.entries(state.tickets).map(([id, ticket]) => [id, JSON.stringify(ticket)])), keys: { ...state.keys } };
+    const bodies = records => Object.fromEntries(Object.entries(records).map(([id, record]) => [id, JSON.stringify(record)]));
+    const before = { tickets: bodies(state.tickets), keys: { ...state.keys }, trials: bodies(state.trials) };
     const snapshot = JSON.stringify(state), events = [];
     const at = now().toISOString();
     const emit = (event, ticket, extra = {}) => events.push({ at, event, ticket: ticket.id, product: ticket.product, issue: ticket.issue ?? null, kind: ticket.kind, continuation: ticket.key.continuation, ...extra });
+    const note = (event, extra) => events.push({ at, event, ...extra });
     const tickets = () => Object.values(state.tickets);
     const sweep = statuses => { for (const ticket of tickets()) {
       if (!statuses.has(ticket.status) || sessionAlive(ticket.session)) continue;
@@ -271,16 +277,32 @@ function step(db, dir, change, now) {
       else if (ticket.status !== 'awaiting-stop') awaitStop(ticket, at, 'session ended after stand starting');
     } };
     sweep(LIVE);
-    const result = change(state, { at, emit });
+    // A trial whose process died or whose deadline passed ends here, in the same transaction as the next grant.
+    // A trial ends at the first decision that finds its process gone or its deadline passed; the end carries that time.
+    const endTrials = (when, alive = trial => ownerAlive(trial.owner)) => {
+      for (const trial of Object.values(state.trials)) if (trial.status === 'active' && !(Date.parse(when) < Date.parse(trial.until) && alive(trial)))
+        finishTrial(trial, Date.parse(when) >= Date.parse(trial.until) ? 'deadline' : 'process-ended', when, note);
+    };
+    endTrials(at);
+    const result = change(state, { at, emit, note });
     // Tickets this change filed or reopened are checked too: a waiter is granted only with a live session.
     sweep(new Set(['waiting']));
-    const seats = machineSeats(dir);
-    const { granted, abandoned } = grant(tickets(), seats, ticket => { const reason = staleReason(ticket); if (reason) ticket.staleReason = reason; return !reason; });
-    for (const id of abandoned) { const ticket = state.tickets[id]; close(ticket, 'abandoned', at, emit, { reason: ticket.staleReason }); delete ticket.staleReason; }
+    // Freshness first (it may run git), then the machine's limit on a fresh clock: a live trial's seats, else
+    // machine.json. Computed in every transaction, never stored, so a trial past its deadline never grants.
+    const stale = new Map();
+    for (const ticket of tickets()) if (ticket.status === 'waiting') { const reason = staleReason(ticket); if (reason) stale.set(ticket.id, reason); }
+    // The slow probes (machine.json, the owner's process) come first; the clock is read last, right at the decision.
+    const machine = machineSeats(dir);
+    const owners = new Map(Object.values(state.trials).filter(trial => trial.status === 'active').map(trial => [trial.id, ownerAlive(trial.owner)]));
+    endTrials(new Date(Math.max(Date.parse(at), now().getTime())).toISOString(), trial => owners.get(trial.id));
+    const trial = Object.values(state.trials).find(record => record.status === 'active') ?? null;
+    const seats = trial ? trial.seats : machine;
+    const { granted, abandoned } = grant(tickets(), seats, ticket => !stale.has(ticket.id));
+    for (const id of abandoned) close(state.tickets[id], 'abandoned', at, emit, { reason: stale.get(id) });
     for (const id of granted) {
       const ticket = state.tickets[id];
       Object.assign(ticket, { status: 'granted', grantedAt: at });
-      emit('granted', ticket, { requestedAt: ticket.requestedAt, waitMs: Date.parse(at) - Date.parse(ticket.requestedAt), seats: { product: productLimit(tickets(), ticket.product), machine: seats } });
+      emit('granted', ticket, { requestedAt: ticket.requestedAt, waitMs: Date.parse(at) - Date.parse(ticket.requestedAt), seats: { product: productLimit(tickets(), ticket.product), machine: seats }, trial: trial?.id ?? null });
     }
     // Old closed tickets shrink to their key and outcome but stay, so the same key never starts a stand again.
     for (const [id, ticket] of Object.entries(state.tickets)) if (!ticket.compacted && ticket.closedAt && Date.parse(at) - Date.parse(ticket.closedAt) > KEEP_CLOSED_MS) {
@@ -289,7 +311,7 @@ function step(db, dir, change, now) {
     }
     // Tickets, keys and journal rows of this transition commit together or not at all.
     if (JSON.stringify(state) !== snapshot || events.length) writeState(db, state, before, events);
-    if (typeof result === 'function') return result(state);
+    if (typeof result === 'function') return result(state, { seats, machine, trial });
     // A returned ticket shows its state after this transaction's grant.
     if (result?.ticket?.id && state.tickets[result.ticket.id]) result.ticket = view(state.tickets[result.ticket.id]);
     return result;
@@ -302,6 +324,19 @@ function close(ticket, status, at, emit, extra) {
 function awaitStop(ticket, at, reason) {
   ticket.stage ??= ticket.status;
   Object.assign(ticket, { status: 'awaiting-stop', awaitingStop: { since: ticket.awaitingStop?.since ?? at, reason } });
+}
+// A trial holds its seats while its process lives and its deadline has not passed (U8); nothing has to undo it.
+// The owner is checked strictly: a pid reused by this very process (a later hold, keeper or trial) is not the owner.
+const ownStart = processStartEpoch(process.pid);
+// The start time must be known and match: an unreadable one fails closed (machine.json applies).
+const ownerAlive = owner => {
+  if (!Number.isFinite(owner?.procStart)) return false;
+  if (owner.pid === process.pid) return owner.procStart === ownStart;
+  return sessionAlive(owner) && processStartEpoch(owner.pid) === owner.procStart;
+};
+function finishTrial(trial, reason, at, note) {
+  Object.assign(trial, { status: 'ended', endedAt: at, reason });
+  note('trial-ended', { at, trial: trial.id, seats: trial.seats, reason });
 }
 function sample(ticket) {
   const load = os.loadavg()[0], free = os.freemem();
@@ -534,6 +569,190 @@ export function listTickets(dir = simSeatsDir()) {
   try { return db.prepare('SELECT body FROM tickets').all().map(row => JSON.parse(row.body)); } finally { db.close(); }
 }
 
+// The trial of seats (U8, S11): a temporary machine limit while the trial process lives and until its deadline.
+// machine.json is never written; the process ending in any way (deadline, signal, kill) leaves machine.json in force.
+export function parseUntil(text, now) {
+  const relative = /^\+(\d+)(s|m|h)$/u.exec(text ?? '');
+  const at = relative ? now.getTime() + Number(relative[1]) * { s: 1e3, m: 6e4, h: 36e5 }[relative[2]]
+    : /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:?\d\d)$/u.test(text ?? '') ? Date.parse(text) : NaN;
+  need(Number.isFinite(at) && at > now.getTime(), '--until must be a future time: ISO 8601 with a zone, or +<n>s|m|h');
+  return new Date(at).toISOString();
+}
+export function startTrial(input, { dir = simSeatsDir(), now, owner } = {}) {
+  need(Number.isSafeInteger(input.seats) && input.seats >= 1, '--seats must be an integer >= 1');
+  const until = parseUntil(input.until, (now ?? (() => new Date()))());
+  ensureDir(dir);
+  const me = owner ?? { pid: process.pid, procStart: processStartEpoch(process.pid) };
+  need(Number.isFinite(me.procStart), 'the trial process start time cannot be read; no trial', EXIT.error);
+  return transact(dir, (state, { at, note }) => {
+    // Ended trials were swept before this change: an active one is live.
+    const running = Object.values(state.trials).find(trial => trial.status === 'active');
+    if (running) throw new SeatError(`trial ${running.id} is running until ${running.until}; one trial at a time`);
+    need(Date.parse(until) > Date.parse(at), '--until passed before the trial could start');
+    const id = `tr-${at.replace(/[-:]/gu, '').replace(/\.\d+Z$/u, 'Z')}-${crypto.randomBytes(3).toString('hex')}`;
+    const machine = machineSeats(dir);
+    state.trials[id] = { id, seats: input.seats, until, owner: me, status: 'active', startedAt: at, endedAt: null, reason: null, machineSeats: machine };
+    note('trial-started', { trial: id, seats: input.seats, until, machineSeats: machine });
+    // Checked again at the grant decision of this transaction: a start that is already over is no start.
+    return current => {
+      const trial = current.trials[id];
+      if (trial.status !== 'active') throw new SeatError(trial.reason === 'deadline' ? '--until passed before the trial could start' : 'the trial process is not running (pid or start time do not match); no trial');
+      return { ...current.trials[id] };
+    };
+  }, { now });
+}
+export function endTrial(input, { dir = simSeatsDir(), now } = {}) {
+  requireDir(dir);
+  return transact(dir, (state, { at, note }) => {
+    const trial = state.trials[input.trial];
+    if (!trial) throw new SeatError(`unknown trial ${input.trial}`);
+    if (trial.status === 'active') finishTrial(trial, input.reason, at, note);
+    return current => ({ ...current.trials[input.trial] });
+  }, { now });
+}
+const SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+async function runTrial(input, dir) {
+  // Signals are taken before the id is printed, so a caller may interrupt as soon as it reads the id.
+  let interrupted = false, wake = null;
+  const onSignal = () => { interrupted = true; wake?.('interrupted'); };
+  for (const signal of SIGNALS) process.on(signal, onSignal);
+  const trial = startTrial(input, { dir });
+  process.stdout.write(`trial=${trial.id} seats=${trial.seats} until=${trial.until} machine=${trial.machineSeats}\n`);
+  const reason = await new Promise(resolve => {
+    let timer;
+    const finish = why => { clearTimeout(timer); for (const signal of SIGNALS) process.removeListener(signal, onSignal); resolve(why); };
+    wake = finish;
+    if (interrupted) return finish('interrupted');
+    const tick = () => { const left = Date.parse(trial.until) - Date.now(); if (left <= 0) finish('deadline'); else timer = setTimeout(tick, Math.min(left, 60000)); };
+    tick();
+  });
+  const ended = endTrial({ trial: trial.id, reason }, { dir });
+  process.stdout.write(`trial ended trial=${trial.id} reason=${ended.reason}\n`);
+}
+
+// The waiting line (U6): one line per waiting ticket in queue order, one per stop not confirmed. Text for the owner.
+const ORDINALS = ['первая', 'вторая', 'третья', 'четвёртая', 'пятая', 'шестая', 'седьмая', 'восьмая', 'девятая', 'десятая'];
+const ordinal = n => ORDINALS[n - 1] ?? `${n}-я`;
+const seatWord = n => n % 10 === 1 && n % 100 !== 11 ? 'место' : [2, 3, 4].includes(n % 10) && ![12, 13, 14].includes(n % 100) ? 'места' : 'мест';
+// Display values stay on one line and cannot close the quote.
+const quote = text => `\`${String(text).replace(/\s+/gu, ' ').replace(/`/gu, "'")}\``;
+const nameOf = ticket => ticket.issue ?? ticket.label ?? (ticket.key?.head ? ticket.key.head.slice(0, 12) : ticket.id);
+const names = tickets => tickets.length ? ` (${tickets.map(ticket => quote(nameOf(ticket))).join(', ')})` : '';
+const utc = iso => {
+  const date = new Date(iso), two = n => String(n).padStart(2, '0');
+  return `${two(date.getUTCDate())}.${two(date.getUTCMonth() + 1)}.${date.getUTCFullYear()} ${two(date.getUTCHours())}:${two(date.getUTCMinutes())} UTC`;
+};
+export function renderStatus(tickets, { seats, machine = seats, trial = null } = {}, product) {
+  const live = tickets.filter(ticket => LIVE.has(ticket.status));
+  const holders = live.filter(ticket => HOLDING.has(ticket.status)).sort((a, b) => a.seq - b.seq);
+  const waiting = live.filter(ticket => ticket.status === 'waiting').sort((a, b) => a.requestedAt.localeCompare(b.requestedAt) || a.seq - b.seq);
+  const shown = ticket => !product || ticket.product === product;
+  const productName = ticket => String(ticket.productName || ticket.product).replace(/\s+/gu, ' ');
+  const lines = [];
+  if (trial) lines.push(`Идёт испытание мест ${quote(trial.id)}: машина ${trial.seats} ${seatWord(trial.seats)} до ${utc(trial.until)}, по machine.json ${machine}`);
+  // The position is in the machine's one queue; a waiter is held back by a full product (named holders of the product)
+  // or a full machine (named holders of the machine).
+  // Declared seats that differ among a product's live tickets (U1) ride on its waiting lines, or stand alone.
+  const mismatch = ticket => {
+    const declared = [...new Set(live.filter(other => other.product === ticket.product).map(other => other.seats))].sort((a, b) => a - b);
+    return declared.length > 1 ? `места ${productName(ticket)} объявлены по-разному (${declared.join(', ')}), действует ${productLimit(live, ticket.product)}` : null;
+  };
+  waiting.forEach((ticket, index) => {
+    if (!shown(ticket)) return;
+    const mine = holders.filter(other => other.product === ticket.product), limit = productLimit(live, ticket.product), full = mine.length >= limit;
+    const text = `${quote(nameOf(ticket))} ждёт места для проверки на симуляторе: места ${productName(ticket)} ${mine.length} из ${limit}${full ? names(mine) : ''}, `
+      + `машина ${holders.length} из ${seats}${full ? '' : names(holders)}; ${ordinal(index + 1)} в очереди`;
+    lines.push(mismatch(ticket) ? `${text}; ${mismatch(ticket)}` : text);
+  });
+  for (const product of new Set(holders.filter(shown).map(ticket => ticket.product))) {
+    const first = holders.find(ticket => ticket.product === product);
+    if (!waiting.some(ticket => ticket.product === product) && mismatch(first)) { const text = mismatch(first); lines.push(text[0].toUpperCase() + text.slice(1)); }
+  }
+  for (const ticket of holders) if (ticket.status === 'awaiting-stop' && shown(ticket)) {
+    const run = ticket.run ? `прогон ${quote(ticket.run)}` : `прогон не назван${ticket.attempt ? ` (попытка ${quote(ticket.attempt)})` : ''}`;
+    lines.push(`${quote(nameOf(ticket))} ждёт подтверждения остановки: ${run}, место ${productName(ticket)} занято с ${utc(ticket.awaitingStop?.since ?? ticket.startingAt)}`);
+  }
+  return lines;
+}
+// The lines after this transaction's sweep and grant; no database prints nothing and creates nothing.
+export function statusLines({ product } = {}, { dir = simSeatsDir(), now } = {}) {
+  if (!fs.existsSync(databaseFile(dir))) return [];
+  return transact(dir, () => (state, limits) => renderStatus(Object.values(state.tickets), limits, product), { now });
+}
+
+// The summary of one trial from the journal (U4, U10, S13). The common start is the trial's first request; the last
+// verdict is the last one that is not `paused`. Overlap is claimed only from closed check-* intervals of different
+// tickets. A run is a ticket that reached stand-starting; it failed by the stand when it got `stand-failure` or was
+// stopped without any verdict.
+export function summarize(events, trialId) {
+  const ids = [...new Set(events.filter(event => event.event === 'requested' && event.key?.trial === trialId).map(event => event.ticket))];
+  const own = events.filter(event => event.trial === trialId && event.event.startsWith('trial-'));
+  if (!ids.length && !own.length) throw new SeatError(`no journal events for trial ${trialId}`);
+  const started = own.find(event => event.event === 'trial-started') ?? null, ended = own.find(event => event.event === 'trial-ended') ?? null;
+  // A ticket granted outside this trial (it waited past the trial's end) is kept in the counts but left out of the
+  // mode's measurements, and the summary says so.
+  const outside = ids.filter(id => events.some(event => event.event === 'granted' && event.ticket === id && event.trial !== trialId));
+  const measured = new Set(ids.filter(id => !outside.includes(id)));
+  const set = new Set(ids);
+  const mine = events.filter(event => measured.has(event.ticket)), of = name => mine.filter(event => event.event === name);
+  const span = (from, to) => Date.parse(to) - Date.parse(from);
+  const start = events.filter(event => event.event === 'requested' && set.has(event.ticket)).map(event => event.at).sort()[0] ?? started?.at ?? null;
+  // A run's verdicts are those after its stand-starting, in journal order.
+  const after = (list, id) => { const begin = list.findIndex(event => event.event === 'stand-starting' && event.ticket === id); return begin < 0 ? [] : list.slice(begin + 1).filter(event => event.ticket === id); };
+  const all = events.filter(event => set.has(event.ticket));
+  const verdicts = ids.flatMap(id => after(all, id).filter(event => event.event === 'verdict'));
+  const last = verdicts.filter(event => measured.has(event.ticket) && event.outcome !== 'paused').map(event => event.at).sort().at(-1) ?? null;
+  const checks = [];
+  for (const begin of of('check-started')) {
+    const close = of('check-ended').find(event => event.ticket === begin.ticket && event.evidence === begin.evidence);
+    if (close) checks.push({ ticket: begin.ticket, issue: begin.issue ?? null, udid: begin.udid ?? null, evidence: begin.evidence, startedAt: begin.at, endedAt: close.at, ms: span(begin.at, close.at) });
+  }
+  // Each ticket's intervals are merged first, so only different tickets overlap.
+  const merged = [...measured].flatMap(id => checks.filter(check => check.ticket === id).map(check => [Date.parse(check.startedAt), Date.parse(check.endedAt)]).sort((a, b) => a[0] - b[0])
+    .reduce((out, [from, to]) => { const prev = out.at(-1); if (prev && from <= prev[1]) prev[1] = Math.max(prev[1], to); else out.push([from, to]); return out; }, []));
+  let overlapMs = null, maxConcurrent = null;
+  if (checks.length) {
+    overlapMs = 0; maxConcurrent = 0;
+    let depth = 0, prev = null;
+    for (const [time, step] of merged.flatMap(([from, to]) => [[from, 1], [to, -1]]).sort((a, b) => a[0] - b[0] || a[1] - b[1])) {
+      if (depth >= 2) overlapMs += time - prev;
+      depth += step; maxConcurrent = Math.max(maxConcurrent, depth); prev = time;
+    }
+  }
+  const waits = of('granted').map(event => ({ ticket: event.ticket, issue: event.issue ?? null, waitMs: event.waitMs }));
+  const stops = of('stand-stopped'), finite = values => values.filter(Number.isFinite);
+  const loads = finite(stops.map(event => event.peakLoad)), mems = finite(stops.map(event => event.minFreeMem));
+  // Only verdicts after the run's stand-starting count for the run (a verdict before it does not hide a stand failure).
+  const runs = [...measured].filter(id => of('stand-starting').some(event => event.ticket === id));
+  const has = (list, name) => list.some(event => event.event === name);
+  const failedTickets = runs.filter(id => { const rest = after(mine, id); return rest.some(event => event.event === 'verdict' && event.outcome === 'stand-failure') || (has(rest, 'stand-stopped') && !has(rest, 'verdict')); });
+  const summary = {
+    trial: trialId, seats: started?.seats ?? null, machineSeats: started?.machineSeats ?? null, until: started?.until ?? null,
+    startedAt: started?.at ?? null, endedAt: ended?.at ?? null, endReason: ended?.reason ?? null,
+    start, lastVerdictAt: last, lastVerdictMs: start && last ? span(start, last) : null,
+    tickets: ids.length, verdicts: verdicts.length, checks, openChecks: of('check-started').length - checks.length, overlapMs, maxConcurrent,
+    waits, maxWaitMs: waits.length ? Math.max(...waits.map(wait => wait.waitMs)) : null, totalWaitMs: waits.length ? waits.reduce((sum, wait) => sum + wait.waitMs, 0) : null,
+    peakLoad: loads.length ? Math.max(...loads) : null, minFreeMem: mems.length ? Math.min(...mems) : null,
+    runs: runs.length, standFailures: failedTickets.length, standFailureShare: runs.length ? failedTickets.length / runs.length : null, failedTickets,
+    unfinished: runs.filter(id => { const rest = after(mine, id); return !has(rest, 'stand-stopped') && !has(rest, 'verdict'); }).length,
+    outsideTrial: outside,
+  };
+  const minutes = ms => ms > 0 && ms < 6000 ? '<0.1 мин' : `${Number((ms / 60000).toFixed(1))} мин`;
+  summary.line = [
+    `Испытание ${quote(trialId)}${summary.seats ? ` на ${summary.seats} ${seatWord(summary.seats)}` : ''}: заявок ${summary.tickets}, вердиктов ${summary.verdicts}`,
+    summary.lastVerdictMs === null ? 'последнего вердикта нет' : `последний вердикт через ${minutes(summary.lastVerdictMs)} от общего начала`,
+    !checks.length ? 'пересечение проверок не заявляется: нет интервалов check-*'
+      : maxConcurrent >= 2 && overlapMs > 0 ? `проверки на симуляторе пересекались ${minutes(overlapMs)}, до ${maxConcurrent} одновременно`
+        : `проверки на симуляторе не пересекались (интервалов ${checks.length})`,
+    waits.length ? `ожидание до ${minutes(summary.maxWaitMs)}, всего ${minutes(summary.totalWaitMs)}` : 'выдач не было',
+    `пик загрузки ${summary.peakLoad === null ? 'не записан' : summary.peakLoad.toFixed(2)}, минимум свободной памяти ${summary.minFreeMem === null ? 'не записан' : `${(summary.minFreeMem / 2 ** 30).toFixed(1)} ГБ`}`,
+    `прогонов ${summary.runs}, без вердикта из-за стенда ${summary.standFailures}${summary.runs ? ` (${Math.round(summary.standFailureShare * 100)}%)` : ''}`,
+    ...(outside.length ? [`вне испытания получили место и не учтены в замере: ${outside.map(id => quote(events.find(event => event.ticket === id)?.issue ?? id)).join(', ')}`] : []),
+  ].join('; ') + '.';
+  return summary;
+}
+export const trialSummary = (input, { dir = simSeatsDir() } = {}) => summarize(readJournal(dir), input.trial);
+
 const USAGE = `Usage:
   sim-seats.mjs hold --product <slug> [--product-name <name>] [--seats <n>] --kind screen-check|qa-pass|pinned|stand
                      [--issue <KEY>] [--head <sha>] [--attempt <n>] [--collection <id>] [--scope task|project]
@@ -546,6 +765,9 @@ const USAGE = `Usage:
   sim-seats.mjs end --ticket <id>
   sim-seats.mjs verdict --ticket <id> --outcome passed|failed|paused|stand-failure [--id <verdict id>]
   sim-seats.mjs show --ticket <id>
+  sim-seats.mjs status [--product <slug>]
+  sim-seats.mjs trial --seats <n> --until <ISO time with zone|+<n>s|m|h>
+  sim-seats.mjs summary --trial <id> [--json]
   sim-seats.mjs journal --jsonl`;
 const NUMBERS = new Set(['seats', 'continuation', 'session']);
 function parse(argv) {
@@ -575,8 +797,18 @@ async function main(argv) {
     for (const event of readJournal(dir)) process.stdout.write(JSON.stringify(event) + '\n');
     return;
   }
+  if (command === 'summary') {
+    const json = rest.includes('--json'), args = parse(rest.filter(arg => arg !== '--json'));
+    need(typeof args.trial === 'string', `summary: --trial <id> required\n${USAGE}`);
+    requireDir(dir);
+    const summary = trialSummary(args, { dir });
+    process.stdout.write((json ? JSON.stringify(summary) : summary.line) + '\n');
+    return;
+  }
   const args = parse(rest);
   if (command === 'keep') return keep({ id: args.ticket, dir });
+  if (command === 'status') { for (const text of statusLines(args, { dir })) process.stdout.write(text + '\n'); return; }
+  if (command === 'trial') return runTrial(args, dir);
   let result;
   if (command === 'hold') result = await hold({ ...args, seats: args.seats ?? 1, attempt: args.attempt === undefined ? undefined : Number(args.attempt) }, { dir });
   else if (command === 'mark') result = mark(args, { dir });
