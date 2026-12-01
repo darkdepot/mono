@@ -354,7 +354,8 @@ test('MONO-503 successor bugs do not hold the green verdict and are listed', t =
   green.verdict = 'passed';
   const result = checkA(green);
   assert.equal(result.verdict, 'passed');
-  assert.deepEqual(result.successors, [{ ...certA.bugs[1], head: f.heads.A }]);
+  assert.deepEqual(result.successors.map(({ found, ...bug }) => bug), [{ ...certA.bugs[1], head: f.heads.A }]);
+  assert.deepEqual(result.successors[0].found, { expected: 'Empty list shows a hint', actual: 'Hint is 4px lower than the mockup', evidence: certA.items[1].evidence });
   // A failed item without any bug still holds; an acceptance item cannot be a successor.
   assert.throws(() => checkA({ ...green, bugs: [] }), /green verdict/);
   const acceptance = structuredClone(green);
@@ -721,4 +722,36 @@ test('MONO-520 lists of an old certificate are read as they are; carried rows na
     [[f.heads.A, 'не задет правкой', f.heads.B], [f.heads.A, 'не задет правкой', f.heads.B]]);
   assert.deepEqual([lists.holding, lists.polish, lists.standGap, lists.separate], [[], [], [], []]);
   assert.deepEqual(qaLists(null), { passed: [], holding: [], polish: [], standGap: [], separate: [] });
+});
+
+test('MONO-520 review: an earlier visual remark keeps its own fields and takes this pass outcome', t => {
+  const f = kindFixture(t, 'pass5-kind');
+  // The glyph was found on an earlier build; this pass cannot reach the screen (stand gap), so the remark stays.
+  const prev = 'c'.repeat(40), prevDir = path.join(f.root, 'qa', f.issue, prev);
+  fs.mkdirSync(prevDir, { recursive: true });
+  const old = structuredClone(f.cert); old.head = prev;
+  const oldProof = path.join(prevDir, 'l04.png'); fs.writeFileSync(oldProof, 'old proof');
+  f.item(old, 'L04').evidence = [oldProof];
+  fs.writeFileSync(path.join(prevDir, 'task-report.json'), JSON.stringify(f.report(old)));
+  fs.writeFileSync(path.join(prevDir, 'task-expected.json'), JSON.stringify({ ...f.expected, head: prev }));
+  const cert = structuredClone(f.cert); cert.bugs = [f.cert.bugs[1]];
+  Object.assign(f.item(cert, 'L04'), { outcome: 'unverified', standGap: true, reason: 'screen not reachable', evidence: [f.abs('pass5/recipe.md')] });
+  const base = { ...f.expected, fullPass: { reason: 'Fix touched the shared empty state' } };
+  const polish = (outcome, remarks) => qaLists(f.check({ ...cert, ...(outcome ? { remarks: [{ id: 'RM-1', ...outcome }] } : {}) },
+    { ...base, ...(remarks ? { remarks } : {}) })).polish;
+  // Saved fields of the earlier build, not the current item.
+  const [row] = polish();
+  assert.deepEqual([row.item, row.bug, row.head, row.artboard, row.mode, row.evidence], ['L04', 'R1', prev, 'artboard-04', 'light', [oldProof]]);
+  assert.match(row.actual, /glyph differs/); assert.match(row.expected, /^Artboard 04/);
+  // The host hands the same finding back as a remark: its outcome applies to that row.
+  const remark = { id: 'RM-1', item: 'L04', artboard: 'artboard-04', mode: 'light', head: prev, expected: 'loop icon', actual: 'tab icon', evidence: [oldProof] };
+  assert.deepEqual(polish({ outcome: 'closed', evidence: [f.abs('pass5/l04-ok.png')] }, [remark]), []);
+  const repeated = polish({ outcome: 'repeated', evidence: [f.abs('pass5/l04-again.png')] }, [remark]);
+  assert.deepEqual(repeated.map(entry => [entry.bug, entry.remark, entry.head, entry.seenOn, entry.evidence.length]), [['R1', 'RM-1', f.head, f.head, 1]]);
+  const kept = polish({ outcome: 'not-rechecked' }, [remark]);
+  assert.deepEqual(kept.map(entry => [entry.bug, entry.remark, entry.head]), [['R1', 'RM-1', prev]]);
+  // Bug ids repeat across certificates: a remark R1 on another item is a different finding.
+  const other = { ...remark, id: 'R1', item: 'L05', artboard: 'artboard-05' };
+  const both = qaLists(f.check({ ...cert, remarks: [{ id: 'R1', outcome: 'not-rechecked' }] }, { ...base, remarks: [other] })).polish;
+  assert.deepEqual(both.map(entry => [entry.item, entry.bug ?? null, entry.remark ?? null]), [['L04', 'R1', null], ['L05', null, 'R1']]);
 });

@@ -490,7 +490,7 @@ test('MONO-503 the gate opens with successor bugs, lists them, and refuses a sec
   cert.items[1] = { ...cert.items[1], outcome: 'failed', reason: 'Hint offset' };
   cert.bugs = [{ id: 'B1', class: 'successor', item: 'C2', summary: 'Hint offset against the mockup' }];
   fs.writeFileSync(file, JSON.stringify({ certificate: 'mono-qa certificate\n' + JSON.stringify(cert) }));
-  assert.deepEqual(core(qaDeliveryState(f.input)), { state: 'passed', reason: 'task QA passed',
+  assert.deepEqual(core({ ...qaDeliveryState(f.input), successors: qaDeliveryState(f.input).successors.map(({ found, ...bug }) => bug) }), { state: 'passed', reason: 'task QA passed',
     successors: [{ ...cert.bugs[0], head: f.head, scope: 'task' }] });
   const expectedFile = path.join(f.dir(f.head), 'task-expected.json');
   const { recheck, ...plain } = JSON.parse(fs.readFileSync(expectedFile, 'utf8'));

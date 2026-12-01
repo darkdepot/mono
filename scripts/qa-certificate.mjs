@@ -174,7 +174,8 @@ function triage(cert, expected, prior, before) {
   // pass live or lists them in `resolved` ({head, id}).
   const resolved = cert.resolved ?? [];
   need(Array.isArray(resolved) && resolved.every(entry => object(entry) && sha(entry.head) && text(entry.id)), 'resolved entries need head and id');
-  const own = bugs.filter(bug => bug.class === 'successor').map(bug => ({ ...bug, head: cert.head }));
+  const marks = new Map(expected.expectedItems.map(item => [item.id, item]));
+  const own = bugs.filter(bug => bug.class === 'successor').map(bug => ({ ...bug, head: cert.head, ...foundOn(items.get(bug.item), marks.get(bug.item)) }));
   const key = bug => JSON.stringify([bug.item ?? null, bug.summary]);
   const seen = new Set(own.map(key));
   const earlier = [...(prior?.successors ?? []), ...before.successors].filter(bug => !seen.has(key(bug)) && seen.add(key(bug))
@@ -205,8 +206,11 @@ function secondPass(expected, ctx, prior, enforce) {
     // Host-written reports of this task; an unreadable one is checked where it is carried, not here.
     try {
       const old = reportCertificate(JSON.parse(fs.readFileSync(path.join(taskDir, name, 'task-report.json'), 'utf8')));
+      let saved = []; try { saved = JSON.parse(fs.readFileSync(path.join(taskDir, name, 'task-expected.json'), 'utf8')).expectedItems ?? []; } catch { /* marks unknown */ }
+      const oldItems = new Map((old.items ?? []).map(item => [item?.id, item])), oldMarks = new Map(saved.map(item => [item?.id, item]));
       for (const item of old.items ?? []) if (item?.outcome === 'passed') passed.push(item);
-      for (const bug of old.bugs ?? []) if (bug?.class === 'successor') successors.push({ ...bug, head: name });
+      for (const bug of old.bugs ?? []) if (bug?.class === 'successor')
+        successors.push({ ...bug, head: name, ...(bug.found ? {} : foundOn(oldItems.get(bug.item), oldMarks.get(bug.item))) });
     } catch { /* not a behavior report */ }
   }
   if (!others.length || !enforce) return found;
@@ -308,6 +312,9 @@ function validate(report, expected, ctx) {
   return { ...cert, items: marked, gateEligible, successors, openRemarks: remarks };
 }
 const marksOf = item => Object.fromEntries(MARKS.filter(key => item?.[key] !== undefined).map(key => [key, item[key]]));
+// MONO-520 (U7): what a successor's item looked like on the build where it was found, kept with the successor.
+const foundOn = (item, marked = item) => ({ found: { ...marksOf(marked), expected: item?.expectation ?? null,
+  actual: item?.reason ?? null, evidence: Array.isArray(item?.evidence) ? item.evidence : [] } });
 
 // MONO-520 (U4): every open remark handed to the pass gets an outcome; none is dropped silently.
 function remarkOutcomes(cert, remarks, evidenceRoot) {
@@ -349,21 +356,26 @@ export function qaLists(cert, remarks = cert?.openRemarks ?? []) {
     lists.holding.push({ item: bug.item ?? bug.id, bug: bug.id, why: bug.why, expected: items.get(bug.item)?.expectation ?? null,
       actual: bug.summary, evidence: items.get(bug.item)?.evidence ?? [], head: cert.head });
   for (const bug of successors) {
-    // A successor kept from an earlier head is shown as found there, without the current item's fields.
-    const own = bug.head === cert.head ? items.get(bug.item) : undefined;
-    (bug.why === 'visual' ? lists.polish : lists.separate).push({ item: bug.item ?? bug.id, ...marksOf(own), bug: bug.id,
-      expected: own?.expectation ?? null, actual: own?.reason ?? bug.summary, summary: bug.summary, evidence: own?.evidence ?? [], head: bug.head });
+    // Every successor row shows the item as it was found on its own build (`found`), never the current item.
+    const seen = bug.found ?? foundOn(bug.head === cert.head ? items.get(bug.item) : undefined).found;
+    (bug.why === 'visual' ? lists.polish : lists.separate).push({ item: bug.item ?? bug.id, ...marksOf(seen), bug: bug.id,
+      expected: seen.expected ?? null, actual: seen.actual ?? bug.summary, summary: bug.summary, evidence: seen.evidence ?? [], head: bug.head });
   }
+  // An outcome applies to the row of the same finding: the same item (or remark id without one) on the build where it
+  // was found; a repeat may also meet this pass's own row for the item. Closed removes the row, repeated with fresh
+  // evidence moves it to this build. Bug ids are unique only within one certificate, so ids alone never match.
   const outcomes = new Map((Array.isArray(cert.remarks) ? cert.remarks : []).map(entry => [entry.id, entry]));
   for (const remark of Array.isArray(remarks) ? remarks : []) {
-    const outcome = outcomes.get(remark.id);
-    if (outcome?.outcome === 'closed' || lists.polish.some(entry => entry.bug === remark.id)) continue;
-    // Fresh evidence moves the row to this build; otherwise it keeps the build where the remark was found.
-    const repeated = outcome?.outcome === 'repeated' && outcome.evidence?.length > 0;
-    lists.polish.push({ item: remark.item ?? remark.id, ...marksOf(remark), remark: remark.id, outcome: outcome?.outcome ?? null,
-      expected: remark.expected ?? null, actual: remark.actual ?? null,
-      evidence: repeated ? outcome.evidence : remark.evidence ?? [], head: repeated ? cert.head : remark.head ?? null,
-      ...(outcome?.outcome === 'repeated' ? { seenOn: cert.head } : {}) });
+    const outcome = outcomes.get(remark.id), same = entry => remark.item !== undefined ? entry.item === remark.item : entry.bug === remark.id;
+    const index = [remark.head, ...(outcome?.outcome === 'repeated' ? [cert.head] : [])]
+      .map(head => lists.polish.findIndex(entry => !entry.remark && entry.head === head && same(entry))).find(at => at >= 0) ?? -1;
+    if (outcome?.outcome === 'closed') { if (index >= 0) lists.polish.splice(index, 1); continue; }
+    const fresh = outcome?.outcome === 'repeated' && outcome.evidence?.length > 0;
+    const base = index >= 0 ? lists.polish[index] : { item: remark.item ?? remark.id, ...marksOf(remark),
+      expected: remark.expected ?? null, actual: remark.actual ?? null, evidence: remark.evidence ?? [], head: remark.head ?? null };
+    const entry = { ...base, remark: remark.id, outcome: outcome?.outcome ?? null,
+      ...(fresh ? { evidence: outcome.evidence, head: cert.head } : {}), ...(outcome?.outcome === 'repeated' ? { seenOn: cert.head } : {}) };
+    if (index >= 0) lists.polish[index] = entry; else lists.polish.push(entry);
   }
   return lists;
 }
