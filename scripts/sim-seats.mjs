@@ -13,7 +13,7 @@ import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { claimOne, reclaim, readOwner, ownerAlive } from './host-slots.mjs';
-import { atomicJson, canonical, processStartEpoch } from './runtime.mjs';
+import { canonical, processStartEpoch, syncDir } from './runtime.mjs';
 import { screenCheckRequestFile } from './review-rounds.mjs';
 
 export const KINDS = ['screen-check', 'qa-pass', 'pinned', 'stand'];
@@ -85,7 +85,7 @@ export function ticketKey(input) {
   const base = { product: input.product, kind: input.kind, continuation: input.continuation ?? 0 };
   if (input.kind === 'screen-check') return { ...base, issue: input.issue, attempt: input.attempt, head: input.head, collection: input.collection };
   if (input.kind === 'qa-pass') return { ...base, issue: input.issue, head: input.head, scope: input.scope, expectations: input.expectations };
-  if (input.kind === 'pinned') return { ...base, issue: input.issue, head: input.head, expectations: input.expectations, trial: input.trial ?? null };
+  if (input.kind === 'pinned') return { ...base, head: input.head, expectations: input.expectations, trial: input.trial ?? null };
   return { ...base, issue: input.issue ?? null, label: input.label ?? null, launch: input.launch };
 }
 export const ticketId = key => `s-${crypto.createHash('sha256').update(canonical(key)).digest('hex').slice(0, 16)}`;
@@ -180,13 +180,33 @@ function withLock(dir, work) {
     token = claimOne(file, 'sim-seats');
     if (token) break;
     const owner = readOwner(file);
-    if (owner !== null && !ownerAlive(owner)) { reclaim(file, owner); continue; }
+    if (owner !== null && !ownerAlive(owner)) { clearDeadLock(file, owner); continue; }
     if (Date.now() > deadline) throw new SeatError(`sim seats lock busy: ${file}`);
     sleepSync(5);
   }
   try { return work(); } finally { try { if (readOwner(file)?.token === token) fs.unlinkSync(file); } catch {} }
 }
 
+// Only the holder of the reclaim guard removes a dead lock, and only after reading the same dead owner again under the
+// guard: a stale observation never removes a lock that a live process took meanwhile. A guard left by a dead process is
+// moved aside to its tombstone (host-slots reclaim).
+function clearDeadLock(file, seen) {
+  const guard = `${file}.reclaim`, token = claimOne(guard, 'sim-seats reclaim');
+  if (!token) { const owner = readOwner(guard); if (owner !== null && !ownerAlive(owner)) reclaim(guard, owner); return; }
+  try {
+    const owner = readOwner(file);
+    if (owner !== null && owner.token === seen.token && !!owner.garbage === !!seen.garbage && !ownerAlive(owner)) fs.unlinkSync(file);
+  } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  finally { try { if (readOwner(guard)?.token === token) fs.unlinkSync(guard); } catch {} }
+}
+
+// Never creates the directory: a queue whose directory was removed stays removed.
+function writeState(dir, state) {
+  const file = stateFile(dir), temp = `${file}.${crypto.randomUUID()}.tmp`;
+  const fd = fs.openSync(temp, 'wx', 0o600);
+  try { fs.writeFileSync(fd, JSON.stringify(state, null, 2) + '\n'); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  fs.renameSync(temp, file); syncDir(dir);
+}
 function readState(dir) {
   try { return JSON.parse(fs.readFileSync(stateFile(dir), 'utf8')); }
   catch (error) { if (error.code === 'ENOENT') return { version: 1, seq: 0, tickets: {} }; throw new SeatError(`sim seats state unreadable: ${error.message}`); }
@@ -222,9 +242,14 @@ function transact(dir, change, { now = () => new Date() } = {}) {
       Object.assign(ticket, { status: 'granted', grantedAt: at });
       emit('granted', ticket, { requestedAt: ticket.requestedAt, waitMs: Date.parse(at) - Date.parse(ticket.requestedAt), seats: { product: productLimit(tickets(), ticket.product), machine: seats } });
     }
-    for (const [id, ticket] of Object.entries(state.tickets)) if (ticket.closedAt && Date.parse(at) - Date.parse(ticket.closedAt) > KEEP_CLOSED_MS) delete state.tickets[id];
-    if (JSON.stringify(state) !== before) atomicJson(stateFile(dir), state);
+    // Old closed tickets shrink to their key and outcome but stay, so the same key never starts a stand again.
+    for (const [id, ticket] of Object.entries(state.tickets)) if (!ticket.compacted && ticket.closedAt && Date.parse(at) - Date.parse(ticket.closedAt) > KEEP_CLOSED_MS) {
+      const { key, seq, product, productName, seats, kind, issue, label, status, requestedAt, grantedAt, closedAt } = ticket;
+      state.tickets[id] = { id, key, seq, product, productName, seats, kind, issue, label, status, requestedAt, grantedAt, closedAt, compacted: true, session: null, checks: [], verdicts: [] };
+    }
+    // The journal first: a transition whose events cannot be written is not committed.
     if (events.length) fs.appendFileSync(journalFile(dir), events.map(event => JSON.stringify(event) + '\n').join(''));
+    if (JSON.stringify(state) !== before) writeState(dir, state);
     if (typeof result === 'function') return result(state);
     // A returned ticket shows its state after this transaction's grant.
     if (result?.ticket?.id && state.tickets[result.ticket.id]) result.ticket = view(state.tickets[result.ticket.id]);
@@ -272,10 +297,13 @@ export function request(input, { dir = simSeatsDir(), now, session } = {}) {
   }, { now });
 }
 // Claims the announcement of a granted ticket: exactly one caller gets announced=true for a grant.
-function announce(dir, id, now) {
+// The announcing hold's session becomes the ticket's session. A hold bound to an earlier request of the key (seq) sees
+// the ticket as closed instead of claiming the new request.
+function announce(dir, id, seq, session, now) {
   return transact(dir, state => {
     const ticket = ticketOf(state, id);
-    if (ticket.status === 'granted' && !ticket.announced) { ticket.announced = true; return { code: EXIT.ok, ticket: view(ticket) }; }
+    if (ticket.seq !== seq) return { code: EXIT.closed, ticket: view(ticket) };
+    if (ticket.status === 'granted' && !ticket.announced) { Object.assign(ticket, { announced: true, session }); return { code: EXIT.ok, ticket: view(ticket) }; }
     if (HOLDING.has(ticket.status) || ticket.status === 'stopped') return { code: HOLDING.has(ticket.status) ? EXIT.alreadyGranted : EXIT.closed, ticket: view(ticket) };
     if (ticket.status === 'abandoned') return { code: EXIT.abandoned, ticket: view(ticket) };
     if (ticket.status === 'cancelled') return { code: EXIT.closed, ticket: view(ticket) };
@@ -284,10 +312,11 @@ function announce(dir, id, now) {
 }
 // hold: request, make sure a keeper watches the ticket, wait for the grant. Returns {code, ticket}.
 export async function hold(input, { dir = simSeatsDir(), pollMs = envMs('MONO_SIM_SEATS_POLL_MS', POLL_MS), keeper = true, now, session } = {}) {
-  const ticket = request(input, { dir, now, session });
+  const recorded = session ?? findSession(input.session);
+  const ticket = request(input, { dir, now, session: recorded });
   if (keeper && !isTerminal(ticket)) ensureKeeper(dir, ticket);
   for (;;) {
-    const outcome = announce(dir, ticket.id, now);
+    const outcome = announce(dir, ticket.id, ticket.seq, recorded, now);
     if (outcome) return outcome;
     await new Promise(resolve => setTimeout(resolve, pollMs));
   }
@@ -304,8 +333,8 @@ export async function keep({ id, dir = simSeatsDir(), sampleMs = envMs('MONO_SIM
   const me = { pid: process.pid, procStart: processStartEpoch(process.pid) };
   for (;;) {
     let done;
+    try { requireDir(dir); } catch { return; }
     try {
-      requireDir(dir);
       done = transact(dir, state => {
         const ticket = state.tickets[id];
         if (!ticket || isTerminal(ticket)) return true;
@@ -314,7 +343,11 @@ export async function keep({ id, dir = simSeatsDir(), sampleMs = envMs('MONO_SIM
         if (HOLDING.has(ticket.status)) { sample(ticket); ticket.sampledAt = new Date().toISOString(); }
         return false;
       });
-    } catch { return; }
+    } catch (error) {
+      // A transient failure (a busy lock, a full disk) is retried; the keeper ends only with its ticket or directory.
+      process.stderr.write(`sim-seats keeper ${id}: ${error.message}\n`);
+      done = false;
+    }
     if (done) return;
     await new Promise(resolve => setTimeout(resolve, sampleMs));
   }
@@ -348,7 +381,14 @@ export function mark(input, { dir = simSeatsDir(), now } = {}) {
       need(typeof input.evidence === 'string' && input.evidence.trim(), 'mark --check: --evidence <record> required');
       need(ticket.status === 'ready', `ticket ${ticket.id} is ${ticket.status}, not ready`, EXIT.error);
       need(input.udid === ticket.udid, `mark --check: --udid must be the ticket's simulator ${ticket.udid}`, EXIT.error);
-      ticket.checks.push({ state: input.check, udid: input.udid, evidence: input.evidence, at });
+      // A check interval is one evidence record: started once, then ended once; repeats change nothing.
+      const record = ticket.checks.find(check => check.evidence === input.evidence);
+      if (input.check === 'started') { if (record) return { code: EXIT.ok, ticket: view(ticket) }; ticket.checks.push({ evidence: input.evidence, udid: input.udid, startedAt: at, endedAt: null }); }
+      else {
+        need(record, `mark --check ended: no check started with evidence ${input.evidence}`, EXIT.error);
+        if (record.endedAt) return { code: EXIT.ok, ticket: view(ticket) };
+        record.endedAt = at;
+      }
       emit(`check-${input.check}`, ticket, { udid: input.udid, evidence: input.evidence });
       return { code: EXIT.ok, ticket: view(ticket) };
     }
@@ -372,7 +412,10 @@ export function stopProblem(ticket, evidence) {
   }
   if (evidence.udid !== ticket.udid) return `evidence names simulator ${evidence.udid}, not ${ticket.udid}`;
   if (ticket.run) return evidence.run !== ticket.run ? `evidence names run ${evidence.run}, not ${ticket.run}` : lacking(CHECKS.run);
-  if (evidence.run !== null) return 'the stand reported no run id: evidence run must be null';
+  // The stand reported no run id: the run found afterwards and stopped by the recipe, or (one product seat only) the
+  // stopped group, the silent port and the gone simulator.
+  if (typeof evidence.run === 'string' && evidence.run.trim()) return lacking(CHECKS.run);
+  if (evidence.run !== null) return 'evidence run must be the found run id or null';
   if (ticket.seats !== 1) return 'a product with several seats needs the run id to confirm the stop';
   return lacking(CHECKS.noRun);
 }
@@ -391,7 +434,7 @@ export function stopped(input, { dir = simSeatsDir(), now } = {}) {
     sample(ticket);
     const stage = ticket.status === 'awaiting-stop' ? ticket.stage : ticket.status;
     Object.assign(ticket, { status: 'stopped', stage, closedAt: at, awaitingStop: null, evidence: input.evidence });
-    emit('stand-stopped', ticket, { evidence: input.evidence, run: ticket.run, udid: ticket.udid, checks: evidence.checks, peakLoad: ticket.peakLoad, minFreeMem: ticket.minFreeMem });
+    emit('stand-stopped', ticket, { evidence: input.evidence, run: evidence.run ?? ticket.run, attempt: ticket.attempt, udid: ticket.udid, checks: evidence.checks, peakLoad: ticket.peakLoad, minFreeMem: ticket.minFreeMem });
     return { code: EXIT.ok, ticket: view(ticket) };
   }, { now });
 }

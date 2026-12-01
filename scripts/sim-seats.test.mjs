@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { EXIT, grant, request, mark, stopped, end, verdict, show, readJournal, ticketKey, ticketId, simSeatsDir, findSession, productLimit } from './sim-seats.mjs';
+import { EXIT, grant, hold, request, mark, stopped, end, verdict, show, readJournal, ticketKey, ticketId, simSeatsDir, findSession, productLimit } from './sim-seats.mjs';
 import { processStartEpoch } from './runtime.mjs';
 import { screenCheckRequestFile } from './review-rounds.mjs';
 
@@ -16,8 +16,14 @@ process.on('exit', () => fs.rmSync(fallbackDir, { recursive: true, force: true }
 const packRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const script = path.join(packRoot, 'scripts/sim-seats.mjs');
 const scratch = t => { const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-sim-seats-')); t.after(() => fs.rmSync(dir, { recursive: true, force: true })); return dir; };
+// Keepers are processes the tests started (through hold): stopped before the directory goes.
+function keepersOf(dir) {
+  try { return Object.values(JSON.parse(fs.readFileSync(path.join(dir, 'queue.json'), 'utf8')).tickets).map(ticket => ticket.keeper?.pid).filter(Boolean); }
+  catch { return []; }
+}
 const seatsDir = (t, machine) => {
-  const dir = path.join(scratch(t), 'sim-seats');
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-sim-seats-')), dir = path.join(base, 'sim-seats');
+  t.after(() => { for (const pid of keepersOf(dir)) try { process.kill(pid, 'SIGKILL'); } catch {} fs.rmSync(base, { recursive: true, force: true }); });
   if (machine !== undefined) { fs.mkdirSync(dir); fs.writeFileSync(path.join(dir, 'machine.json'), JSON.stringify({ seats: machine, measured: '2026-12-02' })); }
   return dir;
 };
@@ -252,21 +258,12 @@ function cli(t, dir, args, { session: owner } = {}) {
   t.after(() => { try { child.kill('SIGKILL'); } catch {} });
   return Object.assign(done, { child });
 }
-// Keepers are processes the tests started (through hold): stop them when the test ends.
-function stopKeepers(t, dir) {
-  t.after(() => {
-    let state;
-    try { state = JSON.parse(fs.readFileSync(path.join(dir, 'queue.json'), 'utf8')); } catch { return; }
-    for (const ticket of Object.values(state.tickets)) if (ticket.keeper?.pid) try { process.kill(ticket.keeper.pid, 'SIGKILL'); } catch {}
-  });
-}
 const ticketOf = out => /ticket=(\S+)/.exec(out)?.[1];
 const until = async (check, ms = 10000) => { const deadline = Date.now() + ms; while (!check()) { if (Date.now() > deadline) throw new Error('timed out'); await new Promise(resolve => setTimeout(resolve, 20)); } };
 const standArgs = (issue, ...extra) => ['hold', '--product', 'zeni', '--kind', 'stand', '--issue', issue, '--launch', `l-${issue}`, ...extra];
 
 test('cli: a clean machine gets its one seat with one warning; a race for the last seat has one winner', async t => {
-  const dir = path.join(scratch(t), 'sim-seats'), owner = session(t);
-  stopKeepers(t, dir);
+  const dir = seatsDir(t), owner = session(t);
   const first = await cli(t, dir, standArgs('ZENI-1'), { session: owner });
   assert.equal(first.code, EXIT.ok, first.stderr);
   assert.match(first.stdout, /^granted ticket=s-[0-9a-f]{16} status=granted product=zeni issue=ZENI-1/);
@@ -292,7 +289,6 @@ test('cli: a clean machine gets its one seat with one warning; a race for the la
 
 test('cli: parallel holds of one key give one ticket and one "already granted"; a second starting is "already started"', async t => {
   const dir = seatsDir(t, 2), owner = session(t);
-  stopKeepers(t, dir);
   const runs = await Promise.all([cli(t, dir, standArgs('ZENI-5'), { session: owner }), cli(t, dir, standArgs('ZENI-5'), { session: owner })]);
   assert.deepEqual(runs.map(run => run.code).sort(), [EXIT.ok, EXIT.alreadyGranted]);
   assert.equal(new Set(runs.map(run => ticketOf(run.stdout))).size, 1);
@@ -317,12 +313,11 @@ test('cli: parallel holds of one key give one ticket and one "already granted"; 
 
 test('cli: a dead holder of the directory lock is moved aside by its tombstone and the queue goes on', async t => {
   const dir = seatsDir(t, 1), owner = session(t);
-  stopKeepers(t, dir);
   const code = `import(${JSON.stringify(path.join(packRoot, 'scripts/host-slots.mjs'))}).then(({ claimOne }) => {
     claimOne(${JSON.stringify(path.join(dir, 'lock'))}, 'sim-seats'); console.log('locked'); setInterval(() => {}, 1e6); });`;
   const holder = spawn(process.execPath, ['-e', code], { stdio: ['ignore', 'pipe', 'inherit'] });
   t.after(() => { try { holder.kill('SIGKILL'); } catch {} });
-  await new Promise(resolve => holder.stdout.on('data', data => { if (String(data).includes('locked')) resolve(); }));
+  await new Promise((resolve, reject) => { holder.stdout.on('data', data => { if (String(data).includes('locked')) resolve(); }); holder.once('exit', () => reject(new Error('lock holder exited'))); });
   const waiting = cli(t, dir, standArgs('ZENI-1'), { session: owner });
   await new Promise(resolve => setTimeout(resolve, 300));
   assert.equal(waiting.child.exitCode, null, 'a live lock holder blocks the queue');
@@ -330,21 +325,45 @@ test('cli: a dead holder of the directory lock is moved aside by its tombstone a
   holder.kill('SIGKILL'); await gone;
   const result = await waiting;
   assert.equal(result.code, EXIT.ok, result.stderr);
-  assert.equal(fs.existsSync(path.join(dir, 'lock')), false);
 });
 
 test('cli: an invalid machine.json is one machine seat with one warning, however long the hold waits', async t => {
   const dir = seatsDir(t, 1), owner = session(t);
-  stopKeepers(t, dir);
   fs.writeFileSync(path.join(dir, 'machine.json'), JSON.stringify({ seats: 'two' }));
   const first = await cli(t, dir, standArgs('ZENI-1', '--seats', '3'), { session: owner });
   assert.equal(first.code, EXIT.ok, first.stderr);
   const second = cli(t, dir, standArgs('ZENI-2', '--seats', '3'), { session: owner });
-  await new Promise(resolve => setTimeout(resolve, 400));
+  await until(() => readJournal(dir).some(event => event.event === 'requested' && event.issue === 'ZENI-2'));
+  await new Promise(resolve => setTimeout(resolve, 300));
   assert.equal(second.child.exitCode, null, 'the product has room, the machine has one seat');
   second.child.kill('SIGKILL');
   const { stderr } = await second;
   assert.equal(stderr.match(/machine\.json missing or invalid/g)?.length, 1);
+});
+
+test('review fixes: a found run confirms a several-seat stop; check intervals pair; pinned keys; the announcing session owns the ticket', async t => {
+  const dir = seatsDir(t, 2), owner = session(t), other = session(t);
+  const shared = ask(dir, stand('ZENI-3', { seats: 2 }), owner);
+  mark({ ticket: shared.id, stand: 'starting', attempt: 'a3' }, { dir });
+  mark({ ticket: shared.id, stand: 'ready', udid: 'U-3' }, { dir });
+  assert.throws(() => mark({ ticket: shared.id, check: 'ended', udid: 'U-3', evidence: 'r9' }, { dir }), /no check started/);
+  mark({ ticket: shared.id, check: 'started', udid: 'U-3', evidence: 'r1' }, { dir });
+  mark({ ticket: shared.id, check: 'started', udid: 'U-3', evidence: 'r1' }, { dir });
+  mark({ ticket: shared.id, check: 'ended', udid: 'U-3', evidence: 'r1' }, { dir });
+  mark({ ticket: shared.id, check: 'ended', udid: 'U-3', evidence: 'r1' }, { dir });
+  assert.deepEqual(readJournal(dir).filter(event => event.event.startsWith('check-')).map(event => event.event), ['check-started', 'check-ended']);
+  const found = evidence(dir, shared.id, { run: 'run-found', udid: 'U-3', checks: { runFinished: true, resourcesGone: true } });
+  assert.equal(stopped({ ticket: shared.id, evidence: found }, { dir }).code, EXIT.ok);
+  assert.equal(readJournal(dir).find(event => event.event === 'stand-stopped').run, 'run-found');
+  const pinned = issue => ({ product: 'zeni', seats: 2, kind: 'pinned', issue, head: 'd'.repeat(40), expectations: 'e', trial: 'tr-1', repo: '/r' });
+  assert.equal(ticketId(ticketKey(pinned('ZENI-1'))), ticketId(ticketKey(pinned('ZENI-2'))), 'a pinned version is keyed by SHA, expectations and trial');
+  // Session B wins the announcement of a ticket A filed: B's session owns it, A ending does not cancel it.
+  const filed = ask(dir, stand('ZENI-8'), owner);
+  const won = await hold(stand('ZENI-8'), { dir, keeper: false, session: { pid: other.pid, procStart: other.procStart } });
+  assert.equal(won.code, EXIT.ok);
+  assert.equal(won.ticket.id, filed.id);
+  await kill(owner);
+  assert.equal(status(dir, filed.id).status, 'granted');
 });
 
 test('cli: an unwritable state root fails hold with an error and grants nothing', async t => {

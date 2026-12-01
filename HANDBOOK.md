@@ -1124,18 +1124,20 @@ node '<pack-root>/scripts/sim-seats.mjs' verdict --ticket <id> --outcome passed|
 
 The ticket key tells a repeated delivery from a new pass: a screen check is
 issue, attempt, head and `--collection`; a QA pass issue, head, `--scope
-task|project` and `--expectations`; a pinned version issue, head,
-`--expectations` and `--trial`; a `stand` launch `--issue` or `--label` and a
+task|project` and `--expectations`; a pinned version head, `--expectations`
+and `--trial` (its issue is only a label); a `stand` launch `--issue` or `--label` and a
 stable `--launch` id; each with `--continuation` (a continuation after a pause
 is a new ticket with its own request time). The same key returns the same
-ticket. Before a grant a screen check must still match `collectionId` and head
+ticket; a hold that filed an earlier request of a key reopened after
+cancellation sees it closed. Before a grant a screen check must still match `collectionId` and head
 of `consumed/<KEY>-a<N>/screen-check-request.json` under `--root`, a QA pass
 `tasks[<KEY>].head` of `<root>/qa/state.json`, a pinned head must exist in
 `--repo`; otherwise the ticket is `abandoned`.
 
 `hold` waits, prints `granted ticket=<id> ...` and exits; a keeper process
 watches the orchestrator session (the nearest `claude` or `codex` ancestor, or
-`--session`) and every 30 s records load and free memory. Exit codes: 0 granted
+`--session`; the hold that announces the grant records its own session) and,
+while the seat is held, records load and free memory every 30 s. Exit codes: 0 granted
 or done, 3 already granted (another `hold` of the key announced it; do not
 start a stand), 4 already started (a later `stand starting` of the ticket), 5
 abandoned, 6 closed, 7 the stop is not confirmed.
@@ -1146,15 +1148,17 @@ How a seat returns:
   the ticket;
 - after it: only `stopped` with evidence of this run's stop. Session death, the
   exit of `hold`, the keeper or the `qa.start` group, and `end` keep the seat;
-  the ticket is `awaiting-stop` with the reason until the stop is confirmed.
+  session death, `end` and refused evidence turn the ticket `awaiting-stop`
+  with the reason until the stop is confirmed.
 
 The evidence file is JSON `{ticket, run, udid, attempt, checks}` with each check
 `true`:
 
 - ready with a run id: `run` equal to `--run`, `udid`, `runFinished`, `resourcesGone`;
-- ready without a run id: `run: null`, `udid`, `groupStopped`, `portSilent`,
-  `simulatorGone`; accepted only for a ticket with one product seat, never with
-  several;
+- ready without a run id: the run found afterwards and stopped by the recipe
+  (`run`, `udid`, `runFinished`, `resourcesGone`), or `run: null`, `udid`,
+  `groupStopped`, `portSilent`, `simulatorGone`, accepted only for a ticket with
+  one product seat, never with several;
 - broken between `starting` and `ready`: `attempt` equal to the start attempt,
   then either `run: null` with `noRunForAttempt` and `portFree` (the launch will
   not happen and left nothing) or this `run` with `runFinished` and
@@ -1163,8 +1167,11 @@ The evidence file is JSON `{ticket, run, udid, attempt, checks}` with each check
 `journal.jsonl` beside the queue is append-only with UTC times: `requested`,
 `granted` (with `waitMs` = granted − requested), `stand-starting`,
 `stand-ready`, `check-started`/`check-ended`, `stand-stopped` (evidence, peak
-load, least free memory), `verdict`, `cancelled`, `abandoned`. Only the
-`check-*` intervals prove that checks ran at the same time.
+load, least free memory), `verdict`, `cancelled`, `abandoned`. A check interval
+is one `--evidence` record: `ended` needs its `started`, repeats add nothing.
+Only the `check-*` intervals prove that checks ran at the same time. Closed
+tickets older than 30 days shrink to key and outcome but stay, so an old key
+never starts a stand again.
 
 ## Plugin Installation
 
