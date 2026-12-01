@@ -620,7 +620,8 @@ async function verifyPreflight(request, live = null, allowPending = false) {
   const policyBase = pins?.base ?? base;
   const landing = validateLanding(baseModelConfig(repo, policyBase));
   const pinnedIssue = request.pins ? /^([A-Z][A-Z0-9]*-[1-9][0-9]*)-a[1-9][0-9]*$/.exec(path.basename(path.dirname(request.pins.file)))?.[1] : null;
-  const fragment = ownFragment(landing, pinnedIssue ?? request.issue);
+  // MONO-518: only a regular file at head is the own fragment; a symlink or a deletion under that name gets no exemption.
+  const fragment = [ownFragment(landing, pinnedIssue ?? request.issue)].find(file => file && /^100(644|755) blob /.test(git(repo, "ls-tree", head, "--", file))) ?? null;
   if (landing?.serialPaths !== undefined) {
     requireThat(pins && request.pins, "landing policy requires pinned dispatch");
     requireThat(git(repo, "merge-base", base, policyBase) === policyBase, "landing policy base is not an ancestor of the review base");

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { digest, resolveRole, runtimePackRoot, isMain, NETWORK_SIGNS, stderrInfraCause, streamFailureCause } from './runtime.mjs';
+import { digest, resolveRole, runtimePackRoot, isMain, baseModelConfig, validateLanding, ownFragment as fragmentOf, NETWORK_SIGNS, stderrInfraCause, streamFailureCause } from './runtime.mjs';
 export { NETWORK_SIGNS };
 import { ensureClaudeLogin, claudeLoginFailure, LOGIN_FAILURE_REASON } from './claude-login.mjs';
 import { acquireHostSlot, SLOT_POLL_MS } from './host-slots.mjs';
@@ -1328,14 +1328,21 @@ export function formatReviewReport(record) {
     'Это ручной отчёт: без допуска ворот, записи в Linear и запуска verify.',
   ].join('\n');
 }
+// MONO-518: the own release fragment comes only from the base config and the issue key, as in delivery, never from the request.
+export function manualReviewInput(request) {
+  const { ownFragment: _ignored, ...manual } = request;
+  const fragment = typeof manual.issue === 'string' && typeof manual.worktree === 'string' && /^[a-f0-9]{40}$/.test(manual.base ?? '')
+    ? fragmentOf(validateLanding(baseModelConfig(manual.worktree, manual.base)), manual.issue) : null;
+  return { ...manual, ...(fragment ? { ownFragment: fragment } : {}) };
+}
 export async function main(argv) {
-  if (argv.includes('--help')) { console.log('Usage: node scripts/code-review.mjs --request <json> [--json]\nRead-only manual report. Request: worktree, head, base, contract, risk?, stageRecord?, config?. No writes, verify or certificate.'); return; }
+  if (argv.includes('--help')) { console.log('Usage: node scripts/code-review.mjs --request <json> [--json]\nRead-only manual report. Request: worktree, head, base, contract, risk?, stageRecord?, config?, issue?. No writes, verify or certificate.'); return; }
   requireValue(argv[0] === '--request' && text(argv[1]) && argv.slice(2).every(arg => arg === '--json'), 'use --request <json> [--json]');
   let request;
   try { request = JSON.parse(fs.readFileSync(argv[1], 'utf8')); }
   catch { throw new Error('review request JSON unreadable'); }
   // The executable pack, never repository/request code, owns prompts and transports.
-  const record = await runReviewRound({ ...request, packRoot: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..') });
+  const record = await runReviewRound({ ...manualReviewInput(request), packRoot: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..') });
   console.log(argv.includes('--json') ? JSON.stringify(record, null, 2) : formatReviewReport(record));
   process.exitCode = record.outcome === 'clean' ? 0 : record.outcome === 'not-reviewed' ? 2 : 1;
 }

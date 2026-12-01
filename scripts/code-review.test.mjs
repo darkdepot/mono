@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { runReviewRound, runRemarkCheck, remarkDigest, prRemarkFindings, parseReviewer, parseChecker, findingKey, formatReviewReport, resolveReviewRoles, roleInvocation, subscriptionStatus, reviewGit, MAX_ANSWER_BYTES } from './code-review.mjs';
+import { runReviewRound, manualReviewInput, runRemarkCheck, remarkDigest, prRemarkFindings, parseReviewer, parseChecker, findingKey, formatReviewReport, resolveReviewRoles, roleInvocation, subscriptionStatus, reviewGit, MAX_ANSWER_BYTES } from './code-review.mjs';
 import { requiredPairings, validateModels, digest, REVIEW_PRODUCER } from './runtime.mjs';
 import { reviewHistory, roundOutcome } from './gate.mjs';
 import { scoreCheckerProbes } from './code-review-eval.mjs';
@@ -572,6 +572,14 @@ test('MONO-518: own changelog fragment is never out of contract; another key fra
   assert.equal(roundOutcome(record,2).outcome,expected,'the gate parks needs-decision only on the flagged fragment');
   assert.ok(contexts.length&&contexts.every(context=>context.ownFragment===ownFragment),'the roles see the own fragment only when the product has one');
  });
+});
+test('MONO-518: manual review derives ownFragment from base config and issue key, never from the request',async t=>{
+ const f=fixture(t);
+ assert.equal(manualReviewInput({...f.request,ownFragment:'changelog.d/ZENI-1.md'}).ownFragment,undefined,'a request field alone grants nothing');
+ assert.equal(manualReviewInput({...f.request,issue:'ZENI-1',ownFragment:'src/app.mjs'}).ownFragment,undefined,'no landing config on base: nothing');
+ fs.mkdirSync(path.join(f.worktree,'.agents'));fs.writeFileSync(path.join(f.worktree,'.agents/mono-workflow.config.json'),JSON.stringify({landing:{changelog:{fragmentDir:'changelog.d/',target:'CHANGELOG.md',heading:'## [Unreleased]'}}}));
+ f.git('add','.');f.git('commit','-qm','landing');const base=f.git('rev-parse','HEAD');
+ assert.equal(manualReviewInput({...f.request,base,issue:'ZENI-1',ownFragment:'src/app.mjs'}).ownFragment,'changelog.d/ZENI-1.md');
 });
 test('two-round cap cannot reset by changing contract/base; an amended contract continues the record, read whole once',async t=>{
  const f=fixture(t);let record;
