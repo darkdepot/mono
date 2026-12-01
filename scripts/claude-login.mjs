@@ -32,9 +32,9 @@ export function expiryFromCredential(raw) {
 }
 
 // MONO-516: a second profile (CLAUDE_CONFIG_DIR) keeps its login under the entry suffixed with the first eight hex
-// characters of the SHA-256 of the directory exactly as given; before, such a profile was never read nor refreshed.
+// characters of the SHA-256 of the directory as given, NFC-normalized as Claude Code does; before, such a profile was never read nor refreshed.
 export function keychainService(env = process.env) {
-  return env.CLAUDE_CONFIG_DIR ? `${KEYCHAIN_SERVICE}-${crypto.createHash('sha256').update(env.CLAUDE_CONFIG_DIR).digest('hex').slice(0, 8)}` : KEYCHAIN_SERVICE;
+  return env.CLAUDE_CONFIG_DIR ? `${KEYCHAIN_SERVICE}-${crypto.createHash('sha256').update(env.CLAUDE_CONFIG_DIR.normalize('NFC')).digest('hex').slice(0, 8)}` : KEYCHAIN_SERVICE;
 }
 
 // Default reader: macOS keychain entry of the subscription login, expiry only.
@@ -99,18 +99,26 @@ export async function ensureClaudeLogin({ force = false, env = process.env, now 
   readExpiry = () => readClaudeLoginExpiry({ env }), runRefresh = () => runClaudeRefresh({ env }) } = {}) {
   try {
     const before = await readExpiry();
-    if (!Number.isFinite(before?.expiresAt)) return { status: 'unknown', reason: before?.unknown ?? 'expiry unreadable' };
+    if (!Number.isFinite(before?.expiresAt)) {
+      // MONO-516: an explicit forced refresh (the CLI said logged out) still runs on the host when the expiry is unreadable.
+      const reason = before?.unknown ?? 'expiry unreadable';
+      if (!force || inWorkerSandbox(env)) return { status: 'unknown', reason };
+      const run = await runRefresh(), after = await readExpiry();
+      if (!Number.isFinite(after?.expiresAt)) return { refreshRan: true, status: 'unknown', reason: `${reason}; forced ${describeRun(run)}` };
+      return after.expiresAt > now() ? { refreshRan: true, status: 'refreshed', expiresAt: after.expiresAt }
+        : { refreshRan: true, status: 'failed', expiresAt: after.expiresAt, reason: `${describeRun(run)}; login still expired` };
+    }
     if (!force && before.expiresAt - now() > LOGIN_MARGIN_MS) return { status: 'fresh', expiresAt: before.expiresAt };
     if (inWorkerSandbox(env)) return before.expiresAt > now()
       ? { status: 'fresh', expiresAt: before.expiresAt, reason: 'expires soon; it refreshes on the host' }
       : { status: 'failed', expiresAt: before.expiresAt, reason: 'expired; it refreshes only on the host, outside the worker sandbox' };
     const run = await runRefresh();
     const after = await readExpiry();
-    if (!Number.isFinite(after?.expiresAt)) return { status: 'failed', reason: `${describeRun(run)}; login unreadable afterwards (${after?.unknown ?? 'expiry unreadable'})` };
-    if (after.expiresAt > before.expiresAt) return { status: 'refreshed', expiresAt: after.expiresAt };
+    if (!Number.isFinite(after?.expiresAt)) return { refreshRan: true, status: 'failed', reason: `${describeRun(run)}; login unreadable afterwards (${after?.unknown ?? 'expiry unreadable'})` };
+    if (after.expiresAt > before.expiresAt) return { refreshRan: true, status: 'refreshed', expiresAt: after.expiresAt };
     // The CLI refreshes only an expired or nearly expired login; one still valid is not a failure.
-    if (after.expiresAt > now()) return { status: 'fresh', expiresAt: after.expiresAt, reason: `still valid; ${describeRun(run)}, not renewed early` };
-    return { status: 'failed', expiresAt: after.expiresAt, reason: `${describeRun(run)}; login still expired` };
+    if (after.expiresAt > now()) return { refreshRan: true, status: 'fresh', expiresAt: after.expiresAt, reason: `still valid; ${describeRun(run)}, not renewed early` };
+    return { refreshRan: true, status: 'failed', expiresAt: after.expiresAt, reason: `${describeRun(run)}; login still expired` };
   } catch { return { status: 'failed', reason: 'login check error' }; }
 }
 

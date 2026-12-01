@@ -6,6 +6,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { atomicJson } from './runtime.mjs';
 import { installPack } from './pack-install.mjs';
+process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
 const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 function fixture(t) {

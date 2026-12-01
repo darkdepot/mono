@@ -17,6 +17,7 @@ import { effectivePins, admitCollection, collectionPinsBinding, checkCollectionR
 import { acceptAck } from "./orchestrator/accept.mjs";
 import { readLedger, recordResult, roundRequestName, writeScreenCheck } from "./review-rounds.mjs";
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
+process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
 const checkout = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const fixture = name => fs.readFileSync(path.join(checkout, "scripts/fixtures", name), "utf8");

@@ -7,6 +7,7 @@ import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import { workerTransport } from "./worker-transport.mjs";
 import { correlatedDeliveryReport } from "./delivery-state.mjs";
+process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
 // Event shapes come from the documented discovery. Real round waits and
 // collection remain the orchestrator's closeout probe. Synthetic logs below are

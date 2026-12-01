@@ -13,6 +13,7 @@ import { test } from "node:test";
 import { installReviewClis, setReview, reviewCalls, reviewFinding } from "./test-fixtures/review-clis.mjs";
 import { guardScratch, ownerWatchdog, reapScratch } from "./test-fixtures/fixture-processes.mjs";
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
+process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
 const checkout = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const write = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, typeof value === "string" ? value : JSON.stringify(value)); };
@@ -815,7 +816,7 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
     process.env.MONO_FAKE_CODEX_LINEAR = JSON.stringify({ mcp: "absent" });
     for (const [spec, message] of [[{ claude: false }, /login-expired: войди в Claude в профиле \S*profiles\/second: CLAUDE_CONFIG_DIR=\S*profiles\/second claude \/login \(нужен для code-review-checker, remark-check\)/],
       [{ codex: false }, /login-expired: войди в Codex в профиле \S*codex-home: CODEX_HOME=\S*codex-home codex login \(нужен для code-review\)/]]) {
-      process.env.MONO_FAKE_LOGIN = JSON.stringify({ ...spec, seenFile });
+      process.env.MONO_FAKE_LOGIN = JSON.stringify({ ...spec, seenFile, lockFile: path.join(state, "launch.lock") });
       await assert.rejects(spawnWorker({ ...request, worktree: alias }), message);
       assert.equal(starts().length, 0); assert.equal(fs.existsSync(path.join(state, "attempts.json")), false, "a login refusal spends no attempt");
       assert.deepEqual(json(path.join(state, "workers.json")), {});
@@ -823,6 +824,7 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
     }
     const seen = fs.readFileSync(seenFile, "utf8").trim().split("\n").map(JSON.parse);
     assert.ok(seen.some(probe => probe.engine === "claude" && probe.profile === loginProfile), "the Claude login is probed in the review roles' profile");
+    assert.ok(seen.every(probe => probe.locked === false), "login probes run before the shared launch lock is taken");
     process.env.MONO_FAKE_LOGIN = JSON.stringify({});
     const appGrant = `apps.${appId}.tools={"linear.save_comment"={approval_mode="approve"},"linear.save_issue"={approval_mode="approve"}}`;
     const appPath = args => { assert.ok(!args.includes("--disable"), "apps stay on for the Linear app");
@@ -830,6 +832,9 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
       assert.deepEqual(args.filter(arg => arg.startsWith("apps.")), [`apps.${appId}.default_tools_approval_mode="auto"`, appGrant]); };
     await spawnWorker({ ...request, worktree: alias });
     const entry = json(path.join(state, "workers.json"))[request.issue];
+    // The attempt records each checked profile as its roles see it; the watcher checks exactly these.
+    assert.deepEqual(entry.loginTargets.map(({ engine, configDir, uses }) => ({ engine, configDir, uses })),
+      [{ engine: "codex", configDir: codexHome, uses: ["code-review"] }, { engine: "claude", configDir: loginProfile, uses: ["code-review-checker", "remark-check"] }]);
     assert.deepEqual(entry.linearPath, { kind: "app", connectorId: appId }); appPath(starts().at(-1).args);
     for (const actual of [entry.writable_roots, entry.workerWritableRoots, entry.capsule.writable_roots]) assert.deepEqual(actual, canonicalExpected);
     const argsRoots = args => JSON.parse(args.find(a => a.startsWith("sandbox_workspace_write.writable_roots=")).split("=").slice(1).join("="));
@@ -871,12 +876,14 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
     await assert.rejects(resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile }), /this attempt writes Linear through the linear MCP server, which is no longer usable/);
     write(path.join(state, "workers.json"), pinned); assert.equal(starts().length, 1);
     // MONO-516: a resume checks the same logins and leaves the registry untouched when one is gone.
-    process.env.MONO_FAKE_LOGIN = JSON.stringify({ claude: false });
+    process.env.MONO_FAKE_LOGIN = JSON.stringify({ claude: false, seenFile, lockFile: path.join(state, "launch.lock") });
+    fs.rmSync(seenFile);
     await assert.rejects(resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile }), /login-expired: войди в Claude/);
     assert.deepEqual(json(path.join(state, "workers.json")), pinned); assert.equal(starts().length, 1);
+    assert.ok(fs.readFileSync(seenFile, "utf8").trim().split("\n").map(JSON.parse).every(probe => probe.locked === false), "resume probes before the lock too");
     process.env.MONO_FAKE_LOGIN = JSON.stringify({});
     await resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile });
-    for (const name of ["MONO_LOGIN_PROBE_BIN", "MONO_FAKE_LOGIN", "CLAUDE_CONFIG_DIR"]) delete process.env[name];
+    for (const name of ["MONO_FAKE_LOGIN", "CLAUDE_CONFIG_DIR"]) delete process.env[name];
     for (let i = 0; i < 100 && starts().length < 2; i++) await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(starts().length, 2); appPath(starts().at(-1).args);
     assert.deepEqual(argsRoots(starts().at(-1).args), canonicalExpected);

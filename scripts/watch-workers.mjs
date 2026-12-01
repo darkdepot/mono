@@ -62,7 +62,7 @@ import { atomicJson, deliveryConfig, processStart, IDENTITY_FIELDS, identity, pa
 
 import { workerTransport } from "./worker-transport.mjs";
 import { loginKeepalive } from "./claude-login.mjs";
-import { loginTargets, loginWatch, loginAdvice } from "./login-preflight.mjs";
+import { recordedTargets, loginWatch, loginAdvice, enableLoginProbe } from "./login-preflight.mjs";
 
 const DEFAULT_STALL_SEC = 120;
 const MIN_STALL_SEC = 90;
@@ -188,6 +188,7 @@ function parseArgs(argv) {
 }
 
 const args = parseArgs(process.argv.slice(2));
+enableLoginProbe(); // MONO-516: the watcher is an entry point of the real CLI login probe
 const startedAt = new Date().toISOString();
 const procStart = processStart(process.pid);
 const packVersion = packLayout(runtimePackRoot()).identity().packVersion;
@@ -1255,16 +1256,17 @@ const claudeLogin = loginKeepalive({ report: result => {
   else if (result.status === "unknown" && result.reason !== "check disabled") warnOnce(`Claude login freshness unknown: ${result.reason ?? "unknown reason"}`);
 } });
 
-// MONO-516: hourly, the logins the registered attempts' pinned roles need; one event per engine/profile and change.
+// MONO-516: hourly, the logins each registered attempt recorded at launch (engine, profile, roles); one event per
+// engine/profile and change. An attempt launched before MONO-516 recorded none and is not checked.
 const LOGIN_WATCH_MS = 60 * 60 * 1000;
-const watchLogins = loginWatch({ report: (event, target) => emitEvent(event, "-",
-  `engine=${target.engine} profile=${target.profile}: ${loginAdvice(target)}`, `${event}:${target.key}:${Date.now()}`, Date.now()) });
+const watchLogins = loginWatch({ report: (event, target, state) => emitEvent(event, "-",
+  `engine=${target.engine} profile=${target.profile}: ${loginAdvice(target, state)}`, `${event}:${target.key}:${Date.now()}`, Date.now()) });
 let loginTargetsNow = [];
 const loginCheck = loginKeepalive({ intervalMs: LOGIN_WATCH_MS, ensure: () => watchLogins(loginTargetsNow) });
 function registeredLoginTargets(registry) {
   const targets = new Map();
   for (const entry of Object.values(registry))
-    for (const target of loginTargets(entry?.modelRoutes, entry?.model_policy?.role)) {
+    for (const target of recordedTargets(entry?.loginTargets)) {
       const known = targets.get(target.key);
       if (known) known.uses = [...new Set([...known.uses, ...target.uses])]; else targets.set(target.key, target);
     }

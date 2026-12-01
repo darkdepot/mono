@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { checkResearch, lintResearchDraft, RESEARCH_GATE_DEFAULT_SINCE } from './idea-gate.mjs';
 import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs';
+process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
 const projectId = 'c45ee7dc-3226-4401-854d-a82944949601';
 const otherId = '11111111-1111-1111-1111-111111111111';
