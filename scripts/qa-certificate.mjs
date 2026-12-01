@@ -10,7 +10,8 @@ const SOURCES = ['task', 'requirement', 'acceptance', 'design', 'heuristic', 'sc
 // an item without `kind` keeps the rules it had before.
 const KINDS = ['look', 'action', 'value', 'state'];
 const MARKS = ['kind', 'artboard', 'mode'];
-const sameMarks = (a, b) => MARKS.every(key => (a?.[key] ?? null) === (b?.[key] ?? null));
+// MONO-529: the marks bind only an item with `kind` on either side; kind-less items compare as in 0.58.
+const sameMarks = (a, b) => (a?.kind === undefined && b?.kind === undefined) || MARKS.every(key => (a?.[key] ?? null) === (b?.[key] ?? null));
 const REMARK_OUTCOMES = ['repeated', 'closed', 'not-rechecked'];
 export const QA_MARKER = 'mono-qa certificate';
 // The certificate a task report carries after its marker line.
@@ -292,7 +293,7 @@ function validate(report, expected, ctx) {
     need(SOURCES.includes(item.source), 'item source required');
     const bound = expectations.get(item.id);
     need(bound && bound.source === item.source && bound.expectation === item.expectation
-      && MARKS.every(key => item[key] === undefined || item[key] === bound[key]), 'expectation text or source changed/mismatch');
+      && (bound.kind === undefined || MARKS.every(key => item[key] === undefined || item[key] === bound[key])), 'expectation text or source changed/mismatch');
     need(item.source !== 'scenario' || item.outcome !== 'excluded', 'scenario cannot be excluded');
     need(['passed', 'failed', 'unverified', 'excluded'].includes(item.outcome), 'item outcome required');
     need(Array.isArray(item.evidence), 'item evidence required');
@@ -350,7 +351,7 @@ function remarkOutcomes(cert, remarks, evidenceRoot, polish = false) {
 
 // MONO-520 (U7): the four lists of a validated certificate, for any verdict; old certificates read as they are.
 // `separate` keeps the other successors and excluded items: each becomes its own task with its link.
-export function qaLists(cert, remarks = cert?.openRemarks ?? []) {
+export function qaLists(cert, remarks = cert?.openRemarks ?? [], { kinded: newRules } = {}) {
   const lists = { passed: [], holding: [], polish: [], standGap: [], separate: [] };
   if (!object(cert) || !Array.isArray(cert.items)) return lists;
   const bugs = Array.isArray(cert.bugs) ? cert.bugs : [];
@@ -361,6 +362,9 @@ export function qaLists(cert, remarks = cert?.openRemarks ?? []) {
     evidence: item.evidence ?? [], head: cert.head,
     ...(item.carriedFrom ? { carriedFrom: item.carriedFrom, basis: 'не задет правкой' } : {}), ...extra });
   const covered = id => bugs.some(bug => bug.class === 'successor' && bug.item === id);
+  // MONO-529: only a pass on the new rules (items with kind, or a build the gate knows is on them) sends visual
+  // successors «в доводку»; without kind a visual successor stays its own task, as in 0.58.
+  const kinded = newRules ?? cert.items.some(item => item?.kind !== undefined);
   for (const item of cert.items) {
     if (item.outcome === 'passed') lists.passed.push(row(item));
     else if (item.outcome === 'unverified' && item.standGap === true) lists.standGap.push(row(item));
@@ -376,7 +380,7 @@ export function qaLists(cert, remarks = cert?.openRemarks ?? []) {
   for (const bug of successors) {
     // Every successor row shows the item as it was found on its own build (`found`), never the current item.
     const seen = bug.found ?? foundOn(bug.head === cert.head ? items.get(bug.item) : undefined).found;
-    (bug.why === 'visual' ? lists.polish : lists.separate).push({ item: bug.item ?? bug.id, ...marksOf(seen), bug: bug.id,
+    (bug.why === 'visual' && kinded ? lists.polish : lists.separate).push({ item: bug.item ?? bug.id, ...marksOf(seen), bug: bug.id,
       expected: seen.expected ?? null, actual: seen.actual ?? bug.summary, summary: bug.summary, evidence: seen.evidence ?? [], head: bug.head });
   }
   // An outcome applies to the row of the same finding: the same item (or remark id without one) on the build where it

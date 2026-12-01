@@ -845,3 +845,40 @@ test('MONO-522 advisor: the recheck of a polish task reads its earlier pass by t
   const expectedB = { ...mark(f.expectedB), polish: true };
   assert.equal(f.check(f.certB, expectedB).verdict, 'passed');
 });
+
+// MONO-529: items without kind keep the rules of 0.58. The values asserted for kind-less inputs are the ones the
+// v0.58.0 validator returns on the same inputs (checked against the tag when written; the tests need no tag).
+test('MONO-529 finding 2: a kind-less item keeps 0.58 matching; the report may name its mode, carry ignores marks', t => {
+  const { cert, expected, check } = fixture(t);
+  Object.assign(cert.items[0], { mode: 'dark', artboard: 'artboard-01' });
+  // v0.58.0: passed, gate eligible.
+  assert.deepEqual([check().verdict, check().gateEligible], ['passed', true]);
+  // With kind the marks in the report must still be those of the expectation.
+  const kinded = structuredClone(expected); Object.assign(kinded.expectedItems[0], { kind: 'action', artboard: 'artboard-01', mode: 'light' });
+  assert.throws(() => check(cert, kinded), /expectation text or source changed\/mismatch/);
+  Object.assign(kinded.expectedItems[0], { mode: 'dark' }); assert.equal(check(cert, kinded).verdict, 'passed');
+  // A recheck carries a kind-less item whose saved mode or artboard changed (v0.58.0: passed).
+  const f = recheckFixture(t);
+  const expectedA = structuredClone(f.expectedA); Object.assign(expectedA.expectedItems[1], { mode: 'light', artboard: 'artboard-02' });
+  f.save(f.heads.A, f.certA, expectedA);
+  assert.equal(f.check().verdict, 'passed');
+});
+
+test('MONO-529 finding 3: a kind-less visual successor stays a separate task as in 0.58; with kind it goes to polish', t => {
+  const { cert, expected, check, root } = fixture(t);
+  const hint = { id: 'C2', source: 'heuristic', expectation: 'Empty list shows a hint' };
+  expected.expectedItems.push(hint);
+  const shot = path.join(root, 'hint.png'); fs.writeFileSync(shot, 'screenshot');
+  cert.items.push({ ...hint, outcome: 'failed', reason: 'Hint is 4px lower', evidence: [shot] });
+  cert.bugs = [{ id: 'B1', class: 'successor', why: 'visual', item: 'C2', summary: 'Hint offset' }];
+  const old = check();
+  // v0.58.0: passed with one successor, filed as its own Issue.
+  assert.deepEqual([old.verdict, old.successors.length], ['passed', 1]);
+  const lists = qaLists(old);
+  assert.deepEqual([lists.polish.length, lists.separate.map(row => row.bug)], [0, ['B1']]);
+  const kinded = structuredClone(expected);
+  Object.assign(kinded.expectedItems[0], { kind: 'action', artboard: 'artboard-01', mode: 'light' });
+  Object.assign(kinded.expectedItems[1], { kind: 'look', artboard: 'artboard-01', mode: 'light' });
+  const fresh = qaLists(check(cert, kinded));
+  assert.deepEqual([fresh.polish.map(row => row.bug), fresh.separate.length], [['B1'], 0]);
+});

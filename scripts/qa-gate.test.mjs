@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { qaDeliveryState, qaRecipeDigest, qaRecipeSource, requireQaPassed, closePolish } from './qa-gate.mjs';
-import { startPass, recordStep, pausePass, settlePass, progressFile, locked, readLock, LOCK_GRACE_MS } from './qa-progress.mjs';
+import { startPass, recordStep, pausePass, settlePass, progressFile } from './qa-progress.mjs';
+import { withTaskMutex } from './qa-mutex.mjs';
 import { parsePmsetLog, detectSleep, readPmsetLog, sleepByGap } from './qa-sleep.mjs';
 import { readRemarks, transferCertificateRemarks, polishRemarks } from './qa-remarks.mjs';
 
@@ -765,9 +766,10 @@ test('MONO-521 settle needs the results the pass recorded; no-behavior has no pr
   assert.match(settlePass({ ...f.base, config: f.config, now: at(2) }).reason, /other results than the pass recorded for A1/);
   assert.equal(qaDeliveryState(f.input).state, 'waiting');
   recordStep({ ...f.base, item: 'A1', result: 'passed', now: at(3) });
-  // A lock left by a process that no longer runs (the host crashed mid-step) does not block recovery.
-  const dead = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' }).stdout.trim();
-  fs.writeFileSync(`${progressFile(f.root, f.issue, f.head, 'task')}.lock`, JSON.stringify({ pid: Number(dead) }));
+  // A host that died inside its step (here: killed while holding the task mutex) does not block recovery.
+  const killed = spawnSync(process.execPath, ['--input-type=module', '-e', `import { withTaskMutex } from ${JSON.stringify(path.resolve('scripts/qa-mutex.mjs'))};
+    withTaskMutex(${JSON.stringify(f.root)}, ${JSON.stringify(f.issue)}, () => process.kill(process.pid, 'SIGKILL'));`], { encoding: 'utf8' });
+  assert.equal(killed.signal, 'SIGKILL');
   assert.equal(settlePass({ ...f.base, config: f.config, now: at(4) }).action, 'closed');
   f.expected.kind = 'no-behavior'; f.save();
   assert.throws(() => startPass({ ...f.base, config: f.config, now: at(5) }), /no-behavior pass has no items to continue/);
@@ -783,28 +785,34 @@ test('MONO-521 a project pass records its visual remarks apart from the task pas
   assert.ok(first.evidence.every(file => file.startsWith(path.join(fs.realpathSync(f.root), 'qa', f.issue, f.head) + path.sep)));
 });
 
-// Greptile P1 on MONO-521: a lock being written is never taken for a dead one; only a dead holder's lock is taken over,
-// and a lock is removed only by its owner.
-test('MONO-521 pass lock: an empty or live lock is held, a stale or dead one is taken over once, only the owner removes it', t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pass-lock-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const file = path.join(dir, 'task-progress.json'), lock = `${file}.lock`, fast = { tries: 2, waitMs: 1 };
-  let ran = 0; const work = () => { ran++; return 'done'; };
-  fs.writeFileSync(lock, '');
-  assert.throws(() => locked(file, work, fast), /pass file locked/, 'an empty lock inside the grace is a holder still writing');
-  const old = (Date.now() - LOCK_GRACE_MS - 1000) / 1000; fs.utimesSync(lock, old, old);
-  assert.equal(locked(file, work, fast), 'done', 'an empty lock past the grace is dead');
-  fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, token: 'live' }));
-  assert.throws(() => locked(file, work, fast), /locked by process/, 'a live holder keeps it');
-  const dead = Number(spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' }).stdout.trim());
-  fs.writeFileSync(lock, JSON.stringify({ pid: dead, token: 'dead' }));
-  assert.equal(locked(file, work, fast), 'done', 'a dead holder is taken over');
-  assert.equal(fs.existsSync(lock), false);
-  // The action's lock replaced by another owner (taken over meanwhile) is not removed by the first owner.
-  locked(file, () => fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, token: 'other' })), fast);
-  assert.equal(readLock(lock).token, 'other');
-  assert.equal(ran, 2);
-  assert.deepEqual(fs.readdirSync(dir).filter(name => /\.(new|dead-)/.test(name)), [], 'no temporary or tomb files left');
+// MONO-529 finding 8: progress files and the remark ledger of a task share one SQLite mutex (BEGIN IMMEDIATE). A live
+// holder keeps it, a killed one releases it with its process, and concurrent ledger writers lose nothing.
+const mutexScript = path.resolve('scripts/qa-mutex.mjs'), remarksScript = path.resolve('scripts/qa-remarks.mjs');
+const child = code => spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: ['ignore', 'pipe', 'pipe'] });
+const line = proc => new Promise((resolve, reject) => { proc.stdout.once('data', data => resolve(String(data).trim())); proc.once('exit', code => reject(new Error(`child exited ${code}`))); });
+test('MONO-529 finding 8: the task mutex is held by a live host, released by a killed one, and re-entrant in-process', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-mutex-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const holder = child(`import { withTaskMutex } from ${JSON.stringify(mutexScript)};
+    withTaskMutex(${JSON.stringify(root)}, 'EXAMPLE-1', () => { console.log('held'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000); });`);
+  t.after(() => holder.kill('SIGKILL'));
+  assert.equal(await line(holder), 'held');
+  assert.throws(() => withTaskMutex(root, 'EXAMPLE-1', () => 'never', { busyMs: 50 }), error => error.code === 'QA_MUTEX_BUSY');
+  assert.equal(withTaskMutex(root, 'EXAMPLE-2', () => 'other task'), 'other task', 'another task folder is not held');
+  const exited = new Promise(resolve => holder.once('exit', resolve)); holder.kill('SIGKILL'); await exited;
+  assert.equal(withTaskMutex(root, 'EXAMPLE-1', () => withTaskMutex(root, 'EXAMPLE-1', () => 'nested', { busyMs: 0 })), 'nested');
+  assert.deepEqual(fs.readdirSync(path.join(root, 'qa', 'EXAMPLE-1')), ['host-mutex.db'], 'nothing but the mutex database is left');
+});
+test('MONO-529 finding 8: two hosts adding remarks to one ledger at once lose none of them', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-ledger-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const head = 'a'.repeat(40), proof = path.join(root, 'shot.png'); fs.writeFileSync(proof, 'screenshot');
+  const writer = name => child(`import { addRemarks } from ${JSON.stringify(remarksScript)};
+    for (let i = 0; i < 25; i++) addRemarks(${JSON.stringify(root)}, 'EXAMPLE-1', ${JSON.stringify(head)}, [{ id: '${name}-' + i, source: 'qa', evidence: [${JSON.stringify(proof)}] }]);
+    console.log('done');`);
+  const done = await Promise.all(['A', 'B', 'C'].map(name => line(writer(name))));
+  assert.deepEqual(done, ['done', 'done', 'done']);
+  assert.equal(readRemarks(root, 'EXAMPLE-1').length, 75);
 });
 
 // Greptile P1 on MONO-521: settle validates the certificate like the gate before it writes anything.
@@ -1061,4 +1069,22 @@ test('MONO-522 Greptile: bug ids repeated in task and project reports stay two i
   project.expected.remarks = [{ id: 'OLD-1' }]; project.cert.remarks = [{ id: 'OLD-1', outcome: 'not-rechecked' }]; project.flush();
   const state = qaDeliveryState({ ...p.input, head: pr, shipCertificate: task.expected.shipCertificate });
   assert.equal(state.state, 'passed', state.reason);
+});
+
+// MONO-529 finding 1: expectations without kind keep 0.58 (v0.58.0 returns `passed`, «task QA passed» for this green
+// report whatever lies beside it): no progress file starts, and an open one left by a host never holds the gate.
+test('MONO-529 finding 1: a kind-less build has no progress file; an open one beside a green report keeps it passed as in 0.58', t => {
+  const f = fixture(t); f.save(); f.saveState();
+  const base = { root: f.root, issue: f.issue, head: f.head, scope: 'task' };
+  assert.throws(() => startPass({ ...base, config: f.config }), /expectations without kind keep the old rules/);
+  fs.writeFileSync(progressFile(f.root, f.issue, f.head, 'task'), JSON.stringify({ issue: f.issue, head: f.head, scope: 'task', pass: 2,
+    results: {}, steps: [{ at: '2026-12-01T00:00:00.000Z', stand: 'failed' }], pauses: [{ at: '2026-12-01T00:01:00.000Z', reason: 'stand' }], closedAt: null }));
+  assert.deepEqual(core(qaDeliveryState(f.input)), { state: 'passed', reason: 'task QA passed' });
+  // A closed file bound to other bytes holds only on the new rules, too.
+  fs.writeFileSync(progressFile(f.root, f.issue, f.head, 'task'), JSON.stringify({ pass: 1, closedAt: '2026-12-01T00:02:00.000Z', closedBy: 'certificate', certificate: '0'.repeat(64) }));
+  assert.equal(qaDeliveryState(f.input).state, 'passed');
+  // A project pass is on the new rules when the task expectations of its build carry kind.
+  const k = passGate(t);
+  startPass({ ...k.base, config: k.config, now: at(0) });
+  assert.equal(qaDeliveryState(k.input).state, 'waiting');
 });

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateQaCertificate, qaLists } from './qa-certificate.mjs';
 import { validateQaConfig } from './qa-recipe.mjs';
-import { openPassReason } from './qa-progress.mjs';
+import { openPassReason, newRulesBuild } from './qa-progress.mjs';
 import { atomicJson } from './runtime.mjs';
 import { POLISH_LABEL } from './polish-gate.mjs';
 
@@ -145,11 +145,13 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
         return;
       }
       const dir = path.join(root, 'qa', target.issue, target.head);
-      // MONO-521 (U6): an open progress file holds the gate, even over an older report on this build.
-      const open = openPassReason(root, target.issue, target.head, scope);
-      if (open) throw Object.assign(new Error(`QA: ${open}`), { code: 'QA_PASS_OPEN' });
       const expected = { ...read(path.join(dir, `${scope}-expected.json`)), ...overrides,
         issue: target.issue, head: target.head, scope, mode, recipeSource };
+      // MONO-521 (U6): an open progress file holds the gate, even over an older report on this build. MONO-529: only
+      // on the new rules (expectations with kind); without kind the gate reads the report as 0.58 did.
+      const newRules = newRulesBuild(dir, scope, expected);
+      const open = newRules && openPassReason(root, target.issue, target.head, scope);
+      if (open) throw Object.assign(new Error(`QA: ${open}`), { code: 'QA_PASS_OPEN' });
       // New rules only: the task expectations of that build carry `kind` (the project pass reads its task's).
       const kinded = items => Array.isArray(items) && items.some(item => item?.kind !== undefined);
       const taskItems = scope === 'task' ? expected.expectedItems : target.issue === issue ? (taskPolish ? [{ kind: 'look' }] : [])
@@ -163,11 +165,11 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       // A scoped recheck (MONO-484) reads its prior pass only from this task's qa/<KEY>/ folder.
       // One read of the report: the bytes a closed pass is bound to are the bytes validated.
       const reportBytes = fs.readFileSync(path.join(dir, `${scope}-report.json`));
-      const closed = openPassReason(root, target.issue, target.head, scope, reportBytes);
+      const closed = newRules && openPassReason(root, target.issue, target.head, scope, reportBytes);
       if (closed) throw Object.assign(new Error(`QA: ${closed}`), { code: 'QA_PASS_OPEN' });
       const cert = validateQaCertificate(JSON.parse(reportBytes), expected,
         { taskDir: path.join(root, 'qa', target.issue) });
-      for (const [name, rows] of Object.entries(qaLists(cert))) lists[name].push(...rows.map(row => ({ ...row, scope })));
+      for (const [name, rows] of Object.entries(qaLists(cert, undefined, { kinded: newRules }))) lists[name].push(...rows.map(row => ({ ...row, scope })));
       need(cert.gateEligible, `${scope} certificate cannot open gates`);
       need(cert.verdict === 'passed', `${scope} QA ${cert.verdict}`);
       successors.push(...cert.successors.map(bug => ({ ...bug, scope })));
