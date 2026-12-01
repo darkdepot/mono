@@ -40,7 +40,7 @@ function session(t) {
   return { pid: child.pid, procStart: processStartEpoch(child.pid), child };
 }
 const kill = async owner => { const gone = new Promise(resolve => owner.child.once('exit', resolve)); owner.child.kill('SIGKILL'); await gone; };
-const stand = (issue, extra = {}) => ({ product: 'zeni', seats: 2, kind: 'stand', issue, launch: `launch-${issue}`, ...extra });
+const stand = (issue, extra = {}) => ({ product: 'app', seats: 2, kind: 'stand', issue, launch: `launch-${issue}`, ...extra });
 const ask = (dir, input, owner) => request(input, { dir, session: { pid: owner.pid, procStart: owner.procStart } });
 const status = (dir, id) => show({ ticket: id }, { dir }).ticket;
 function evidence(dir, ticket, body) {
@@ -63,7 +63,7 @@ test('grant: holders first, waiters by request time, a product limit and a machi
   const tickets = [row('X-1', 'x', 'ready', 1, at(9, 0), 1), row('X-2', 'x', 'waiting', 1, at(10, 0), 2), row('Y-1', 'y', 'waiting', 1, at(10, 5), 3)];
   assert.deepEqual(grant(tickets, 3), { granted: ['Y-1'], abandoned: [] });
   // 26.11.2026 with two seats: 884 holds, 880 gets the second seat at once, 882 the first one freed.
-  const day = [row('884', 'zeni', 'ready', 2, at(8, 0), 1), row('880', 'zeni', 'waiting', 2, at(9, 0), 2), row('882', 'zeni', 'waiting', 2, at(9, 30), 3)];
+  const day = [row('884', 'app', 'ready', 2, at(8, 0), 1), row('880', 'app', 'waiting', 2, at(9, 0), 2), row('882', 'app', 'waiting', 2, at(9, 30), 3)];
   assert.deepEqual(grant(day, 2).granted, ['880']);
   day[1].status = 'ready'; day[0].status = 'stopped';
   assert.deepEqual(grant(day, 2).granted, ['882']);
@@ -80,10 +80,10 @@ test('grant: holders first, waiters by request time, a product limit and a machi
 
 test('AE1: product and machine with two seats; 880 gets a seat beside 884, after its stop the next waiter gets it', t => {
   const dir = seatsDir(t, 2), owner = session(t);
-  const pass884 = ask(dir, stand('ZENI-884'), owner); raise(dir, pass884.id);
-  const check880 = ask(dir, stand('ZENI-880'), owner);
+  const pass884 = ask(dir, stand('APP-884'), owner); raise(dir, pass884.id);
+  const check880 = ask(dir, stand('APP-880'), owner);
   assert.equal(check880.status, 'granted', '880 is granted at once');
-  const waiting882 = ask(dir, stand('ZENI-882'), owner);
+  const waiting882 = ask(dir, stand('APP-882'), owner);
   assert.equal(waiting882.status, 'waiting');
   const run880 = raise(dir, check880.id);
   assert.equal(stopRun(dir, check880.id, run880).code, EXIT.ok);
@@ -93,15 +93,15 @@ test('AE1: product and machine with two seats; 880 gets a seat beside 884, after
 
 test('AE2 and AE3: a full product waits; the first waiter gets the freed seat; one seat lets one check at a time', t => {
   const dir = seatsDir(t, 2), owner = session(t);
-  const a = ask(dir, stand('ZENI-884'), owner), b = ask(dir, stand('ZENI-880'), owner);
+  const a = ask(dir, stand('APP-884'), owner), b = ask(dir, stand('APP-880'), owner);
   const runA = raise(dir, a.id); raise(dir, b.id);
-  const w882 = ask(dir, stand('ZENI-882'), owner), w883 = ask(dir, stand('ZENI-883'), owner);
+  const w882 = ask(dir, stand('APP-882'), owner), w883 = ask(dir, stand('APP-883'), owner);
   assert.deepEqual([w882.status, w883.status], ['waiting', 'waiting'], 'no grant while 2 of 2 are held');
   stopRun(dir, a.id, runA);
   assert.deepEqual([status(dir, w882.id).status, status(dir, w883.id).status], ['granted', 'waiting']);
   // AE3: a product with one seat.
   const single = seatsDir(t, 3);
-  const first = ask(single, stand('ZENI-1', { seats: 1 }), owner), second = ask(single, stand('ZENI-2', { seats: 1 }), owner);
+  const first = ask(single, stand('APP-1', { seats: 1 }), owner), second = ask(single, stand('APP-2', { seats: 1 }), owner);
   assert.deepEqual([first.status, second.status], ['granted', 'waiting']);
   const run = raise(single, first.id);
   assert.equal(status(single, second.id).status, 'waiting');
@@ -112,19 +112,19 @@ test('AE2 and AE3: a full product waits; the first waiter gets the freed seat; o
 test('U3: before starting end or session death returns the seat; after it only a confirmed stop does', async t => {
   const dir = seatsDir(t, 1), owner = session(t), next = session(t);
   // end before starting.
-  const ended = ask(dir, stand('ZENI-1'), owner), queued = ask(dir, stand('ZENI-2'), next);
+  const ended = ask(dir, stand('APP-1'), owner), queued = ask(dir, stand('APP-2'), next);
   assert.equal(end({ ticket: ended.id }, { dir }).code, EXIT.ok);
   assert.equal(status(dir, queued.id).status, 'granted');
   assert.equal(end({ ticket: queued.id }, { dir }).code, EXIT.ok);
   // Session death before starting.
-  const dying = session(t), lost = ask(dir, stand('ZENI-3'), dying), after = ask(dir, stand('ZENI-4'), next);
+  const dying = session(t), lost = ask(dir, stand('APP-3'), dying), after = ask(dir, stand('APP-4'), next);
   assert.equal(lost.status, 'granted');
   await kill(dying);
   assert.equal(status(dir, after.id).status, 'granted', 'the dead session\'s ticket was cancelled');
   assert.equal(status(dir, lost.id).status, 'cancelled');
   assert.equal(end({ ticket: after.id }, { dir }).code, EXIT.ok);
   // After starting: session death and end keep the seat; the next waits for stopped.
-  const crashed = session(t), held = ask(dir, stand('ZENI-5'), crashed), waiter = ask(dir, stand('ZENI-6'), next);
+  const crashed = session(t), held = ask(dir, stand('APP-5'), crashed), waiter = ask(dir, stand('APP-6'), next);
   mark({ ticket: held.id, stand: 'starting', attempt: 'attempt-5' }, { dir });
   await kill(crashed);
   assert.equal(status(dir, waiter.id).status, 'waiting');
@@ -141,7 +141,7 @@ test('U3: before starting end or session death returns the seat; after it only a
   assert.equal(stopped({ ticket: held.id, evidence: branchA }, { dir }).code, EXIT.ok);
   assert.equal(status(dir, waiter.id).status, 'granted');
   // (b) this run was found and its cleanup confirmed.
-  const queued2 = ask(dir, stand('ZENI-7'), next);
+  const queued2 = ask(dir, stand('APP-7'), next);
   mark({ ticket: waiter.id, stand: 'starting', attempt: 'attempt-6' }, { dir });
   const wrongAttempt = evidence(dir, waiter.id, { attempt: 'attempt-5', run: 'run-6', checks: { runFinished: true, resourcesGone: true } });
   assert.equal(stopped({ ticket: waiter.id, evidence: wrongAttempt }, { dir }).code, EXIT.notConfirmed);
@@ -153,8 +153,8 @@ test('U3: before starting end or session death returns the seat; after it only a
 test('keys: a repeat is one ticket; task and project, a continuation and another launch are new tickets', t => {
   const dir = seatsDir(t, 4), owner = session(t), root = scratch(t), head = 'a'.repeat(40);
   fs.mkdirSync(path.join(root, 'qa'));
-  fs.writeFileSync(path.join(root, 'qa/state.json'), JSON.stringify({ tasks: { 'ZENI-9': { head } } }));
-  const pass = scope => ({ product: 'zeni', seats: 4, kind: 'qa-pass', issue: 'ZENI-9', head, scope, expectations: 'e1', root });
+  fs.writeFileSync(path.join(root, 'qa/state.json'), JSON.stringify({ tasks: { 'APP-9': { head } } }));
+  const pass = scope => ({ product: 'app', seats: 4, kind: 'qa-pass', issue: 'APP-9', head, scope, expectations: 'e1', root });
   const task = ask(dir, pass('task'), owner), again = ask(dir, pass('task'), owner), project = ask(dir, pass('project'), owner);
   assert.equal(task.id, again.id);
   assert.notEqual(task.id, project.id);
@@ -162,39 +162,39 @@ test('keys: a repeat is one ticket; task and project, a continuation and another
   assert.notEqual(continued.id, task.id);
   assert.ok(continued.requestedAt >= task.requestedAt && continued.seq > task.seq, 'the continuation has its own request time');
   // stand: the same launch id is the same ticket, another launch of the same task a new one.
-  const first = ask(dir, stand('ZENI-9', { seats: 4 }), owner);
-  assert.equal(ask(dir, stand('ZENI-9', { seats: 4 }), owner).id, first.id);
-  assert.notEqual(ask(dir, stand('ZENI-9', { seats: 4, launch: 'other' }), owner).id, first.id);
-  assert.equal(ticketId(ticketKey(stand('ZENI-9'))), ticketId(ticketKey(stand('ZENI-9', { seats: 3 }))), 'declared seats are not part of the key');
+  const first = ask(dir, stand('APP-9', { seats: 4 }), owner);
+  assert.equal(ask(dir, stand('APP-9', { seats: 4 }), owner).id, first.id);
+  assert.notEqual(ask(dir, stand('APP-9', { seats: 4, launch: 'other' }), owner).id, first.id);
+  assert.equal(ticketId(ticketKey(stand('APP-9'))), ticketId(ticketKey(stand('APP-9', { seats: 3 }))), 'declared seats are not part of the key');
   assert.equal(readJournal(dir).filter(event => event.event === 'requested').length, 5);
 });
 
 test('freshness: a changed build or another collectionId abandons the ticket instead of granting it', t => {
   const dir = seatsDir(t, 1), owner = session(t), root = scratch(t), head = 'b'.repeat(40);
-  const note = screenCheckRequestFile(root, 'ZENI-880', 2);
+  const note = screenCheckRequestFile(root, 'APP-880', 2);
   fs.mkdirSync(path.dirname(note), { recursive: true });
-  fs.writeFileSync(note, JSON.stringify({ issue: 'ZENI-880', attempt: 2, head, collectionId: 'c-2' }));
+  fs.writeFileSync(note, JSON.stringify({ issue: 'APP-880', attempt: 2, head, collectionId: 'c-2' }));
   fs.mkdirSync(path.join(root, 'qa'));
-  fs.writeFileSync(path.join(root, 'qa/state.json'), JSON.stringify({ tasks: { 'ZENI-884': { head } } }));
-  const blocker = ask(dir, stand('ZENI-1'), owner);
-  const check = ask(dir, { product: 'zeni', seats: 2, kind: 'screen-check', issue: 'ZENI-880', attempt: 2, head, collection: 'c-2', root }, owner);
-  const pass = ask(dir, { product: 'zeni', seats: 2, kind: 'qa-pass', issue: 'ZENI-884', head, scope: 'task', expectations: 'e', root }, owner);
+  fs.writeFileSync(path.join(root, 'qa/state.json'), JSON.stringify({ tasks: { 'APP-884': { head } } }));
+  const blocker = ask(dir, stand('APP-1'), owner);
+  const check = ask(dir, { product: 'app', seats: 2, kind: 'screen-check', issue: 'APP-880', attempt: 2, head, collection: 'c-2', root }, owner);
+  const pass = ask(dir, { product: 'app', seats: 2, kind: 'qa-pass', issue: 'APP-884', head, scope: 'task', expectations: 'e', root }, owner);
   assert.deepEqual([check.status, pass.status], ['waiting', 'waiting']);
-  fs.writeFileSync(note, JSON.stringify({ issue: 'ZENI-880', attempt: 2, head, collectionId: 'c-3' }));
-  fs.writeFileSync(path.join(root, 'qa/state.json'), JSON.stringify({ tasks: { 'ZENI-884': { head: 'c'.repeat(40) } } }));
+  fs.writeFileSync(note, JSON.stringify({ issue: 'APP-880', attempt: 2, head, collectionId: 'c-3' }));
+  fs.writeFileSync(path.join(root, 'qa/state.json'), JSON.stringify({ tasks: { 'APP-884': { head: 'c'.repeat(40) } } }));
   end({ ticket: blocker.id }, { dir });
   assert.equal(status(dir, check.id).status, 'abandoned');
   assert.equal(status(dir, pass.id).status, 'abandoned');
   const abandoned = readJournal(dir).filter(event => event.event === 'abandoned');
   assert.deepEqual(abandoned.map(event => event.reason), ['screen-check request has another collectionId', 'qa/state.json has another head for the task']);
   // A current request is granted.
-  fs.writeFileSync(note, JSON.stringify({ issue: 'ZENI-880', attempt: 2, head, collectionId: 'c-3' }));
-  assert.equal(ask(dir, { product: 'zeni', seats: 2, kind: 'screen-check', issue: 'ZENI-880', attempt: 2, head, collection: 'c-3', root }, owner).status, 'granted');
+  fs.writeFileSync(note, JSON.stringify({ issue: 'APP-880', attempt: 2, head, collectionId: 'c-3' }));
+  assert.equal(ask(dir, { product: 'app', seats: 2, kind: 'screen-check', issue: 'APP-880', attempt: 2, head, collection: 'c-3', root }, owner).status, 'granted');
 });
 
 test('the old recipe end to end: ready without a run id, checks, stop evidence; several seats need the run id', t => {
   const dir = seatsDir(t, 2), owner = session(t);
-  const one = ask(dir, stand('ZENI-1', { seats: 1 }), owner), two = ask(dir, stand('ZENI-2', { seats: 1 }), owner);
+  const one = ask(dir, stand('APP-1', { seats: 1 }), owner), two = ask(dir, stand('APP-2', { seats: 1 }), owner);
   mark({ ticket: one.id, stand: 'starting', attempt: 'a1' }, { dir });
   mark({ ticket: one.id, stand: 'ready', udid: 'U-1' }, { dir });
   assert.throws(() => mark({ ticket: one.id, check: 'started', udid: 'U-other', evidence: 'rec' }, { dir }), /simulator U-1/);
@@ -208,7 +208,7 @@ test('the old recipe end to end: ready without a run id, checks, stop evidence; 
   assert.equal(status(dir, two.id).status, 'granted');
   // A product with two seats and no run id: the same evidence does not return the seat.
   const many = seatsDir(t, 2);
-  const shared = ask(many, stand('ZENI-3', { seats: 2 }), owner);
+  const shared = ask(many, stand('APP-3', { seats: 2 }), owner);
   mark({ ticket: shared.id, stand: 'starting', attempt: 'a3' }, { dir: many });
   mark({ ticket: shared.id, stand: 'ready', udid: 'U-3' }, { dir: many });
   const same = evidence(many, shared.id, { run: null, udid: 'U-3', checks: { groupStopped: true, portSilent: true, simulatorGone: true } });
@@ -220,7 +220,7 @@ test('the old recipe end to end: ready without a run id, checks, stop evidence; 
 
 test('journal: UTC events from request to verdict, wait = granted - requested, verdicts kept apart', t => {
   const dir = seatsDir(t, 1), owner = session(t);
-  const first = ask(dir, stand('ZENI-1', { seats: 1 }), owner), second = ask(dir, stand('ZENI-2', { seats: 1 }), owner);
+  const first = ask(dir, stand('APP-1', { seats: 1 }), owner), second = ask(dir, stand('APP-2', { seats: 1 }), owner);
   const run = raise(dir, first.id);
   mark({ ticket: first.id, check: 'started', udid: run.udid, evidence: 'r1' }, { dir });
   mark({ ticket: first.id, check: 'ended', udid: run.udid, evidence: 'r1' }, { dir });
@@ -234,7 +234,7 @@ test('journal: UTC events from request to verdict, wait = granted - requested, v
   assert.ok(journal.every(event => /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(event.at)), 'UTC times');
   assert.deepEqual(journal.filter(event => event.ticket === first.id).map(event => event.event),
     ['requested', 'granted', 'stand-starting', 'stand-ready', 'check-started', 'check-ended', 'verdict', 'stand-stopped']);
-  assert.deepEqual(journal.filter(event => event.event === 'verdict').map(event => [event.issue, event.outcome]), [['ZENI-1', 'failed'], ['ZENI-2', 'stand-failure']]);
+  assert.deepEqual(journal.filter(event => event.event === 'verdict').map(event => [event.issue, event.outcome]), [['APP-1', 'failed'], ['APP-2', 'stand-failure']]);
   const granted = journal.find(event => event.event === 'granted' && event.ticket === second.id);
   assert.equal(granted.waitMs, Date.parse(granted.at) - Date.parse(granted.requestedAt));
   const stop = journal.find(event => event.event === 'stand-stopped' && event.ticket === first.id);
@@ -245,13 +245,13 @@ test('environment: the first hold creates the directory; one that cannot be crea
   const parent = scratch(t), blocked = path.join(parent, 'file');
   fs.writeFileSync(blocked, '');
   const owner = session(t);
-  assert.throws(() => ask(path.join(blocked, 'sim-seats'), stand('ZENI-1'), owner), error => error.exitCode === EXIT.error && /cannot be created or written/.test(error.message));
+  assert.throws(() => ask(path.join(blocked, 'sim-seats'), stand('APP-1'), owner), error => error.exitCode === EXIT.error && /cannot be created or written/.test(error.message));
   assert.throws(() => mark({ ticket: 's-x', stand: 'starting', attempt: 'a' }, { dir: path.join(parent, 'missing') }), /hold creates it/);
   assert.equal(simSeatsDir({ MONO_WORKFLOW_STATE_ROOT: '/state' }), '/state/sim-seats');
   assert.equal(simSeatsDir({}), path.join(os.homedir(), '.mono-agent-workflow', 'sim-seats'));
   const dead = spawnSync(process.execPath, ['-e', '']).pid;
   assert.throws(() => findSession(dead), /not running/);
-  assert.throws(() => request({ ...stand('ZENI-1'), seats: 0 }, { dir: path.join(parent, 'x'), session: owner }), /--seats/);
+  assert.throws(() => request({ ...stand('APP-1'), seats: 0 }, { dir: path.join(parent, 'x'), session: owner }), /--seats/);
 });
 
 // The command line: real processes, a keeper per ticket, a fake orchestrator session.
@@ -266,17 +266,17 @@ function cli(t, dir, args, { session: owner } = {}) {
 }
 const ticketOf = out => /ticket=(\S+)/.exec(out)?.[1];
 const until = async (check, ms = 10000) => { const deadline = Date.now() + ms; while (!check()) { if (Date.now() > deadline) throw new Error('timed out'); await new Promise(resolve => setTimeout(resolve, 20)); } };
-const standArgs = (issue, ...extra) => ['hold', '--product', 'zeni', '--kind', 'stand', '--issue', issue, '--launch', `l-${issue}`, ...extra];
+const standArgs = (issue, ...extra) => ['hold', '--product', 'app', '--kind', 'stand', '--issue', issue, '--launch', `l-${issue}`, ...extra];
 
 test('cli: a clean machine gets its one seat with one warning; a race for the last seat has one winner', async t => {
   const dir = seatsDir(t), owner = session(t);
-  const first = await cli(t, dir, standArgs('ZENI-1'), { session: owner });
+  const first = await cli(t, dir, standArgs('APP-1'), { session: owner });
   assert.equal(first.code, EXIT.ok, first.stderr);
-  assert.match(first.stdout, /^granted ticket=s-[0-9a-f]{16} status=granted product=zeni issue=ZENI-1/);
+  assert.match(first.stdout, /^granted ticket=s-[0-9a-f]{16} status=granted product=app issue=APP-1/);
   assert.equal(first.stderr.match(/machine\.json missing or invalid/g)?.length, 1, 'one warning');
   assert.ok(fs.statSync(dir).isDirectory());
   // Two processes race for the seat after the first returns it.
-  const racers = [cli(t, dir, standArgs('ZENI-2'), { session: owner }), cli(t, dir, standArgs('ZENI-3'), { session: owner })];
+  const racers = [cli(t, dir, standArgs('APP-2'), { session: owner }), cli(t, dir, standArgs('APP-3'), { session: owner })];
   await until(() => readJournal(dir).filter(event => event.event === 'requested').length === 3);
   const ended = await cli(t, dir, ['end', '--ticket', ticketOf(first.stdout)]);
   assert.equal(ended.code, EXIT.ok, ended.stderr);
@@ -296,7 +296,7 @@ test('cli: a clean machine gets its one seat with one warning; a race for the la
 test('cli: parallel holds of one key give one ticket and one "already granted"; a second starting is "already started"', async t => {
   // Two orchestrator sessions deliver the same event; the same session asking again is covered by the next test.
   const dir = seatsDir(t, 2), owner = session(t), twin = session(t);
-  const runs = await Promise.all([cli(t, dir, standArgs('ZENI-5'), { session: owner }), cli(t, dir, standArgs('ZENI-5'), { session: twin })]);
+  const runs = await Promise.all([cli(t, dir, standArgs('APP-5'), { session: owner }), cli(t, dir, standArgs('APP-5'), { session: twin })]);
   assert.deepEqual(runs.map(run => run.code).sort(), [EXIT.ok, EXIT.alreadyGranted]);
   assert.equal(new Set(runs.map(run => ticketOf(run.stdout))).size, 1);
   assert.equal(readJournal(dir).filter(event => event.event === 'requested').length, 1);
@@ -305,7 +305,7 @@ test('cli: parallel holds of one key give one ticket and one "already granted"; 
   assert.deepEqual(starts.map(run => run.code).sort(), [EXIT.ok, EXIT.alreadyStarted]);
   assert.equal((await cli(t, dir, ['mark', '--ticket', id, '--stand', 'starting', '--attempt', 'a1'])).code, EXIT.alreadyStarted);
   // After starting the hold of the same key is still "already granted"; the keeper and the hold exiting keep the seat.
-  assert.equal((await cli(t, dir, standArgs('ZENI-5'), { session: owner })).code, EXIT.alreadyGranted);
+  assert.equal((await cli(t, dir, standArgs('APP-5'), { session: owner })).code, EXIT.alreadyGranted);
   const keeper = status(dir, id).keeper.pid;
   process.kill(keeper, 'SIGKILL');
   await until(() => { try { process.kill(keeper, 0); return false; } catch { return true; } });
@@ -321,10 +321,10 @@ test('cli: parallel holds of one key give one ticket and one "already granted"; 
 test('cli: an invalid machine.json is one machine seat with one warning, however long the hold waits', async t => {
   const dir = seatsDir(t, 1), owner = session(t);
   fs.writeFileSync(path.join(dir, 'machine.json'), JSON.stringify({ seats: 'two' }));
-  const first = await cli(t, dir, standArgs('ZENI-1', '--seats', '3'), { session: owner });
+  const first = await cli(t, dir, standArgs('APP-1', '--seats', '3'), { session: owner });
   assert.equal(first.code, EXIT.ok, first.stderr);
-  const second = cli(t, dir, standArgs('ZENI-2', '--seats', '3'), { session: owner });
-  await until(() => readJournal(dir).some(event => event.event === 'requested' && event.issue === 'ZENI-2'));
+  const second = cli(t, dir, standArgs('APP-2', '--seats', '3'), { session: owner });
+  await until(() => readJournal(dir).some(event => event.event === 'requested' && event.issue === 'APP-2'));
   await new Promise(resolve => setTimeout(resolve, 300));
   assert.equal(second.child.exitCode, null, 'the product has room, the machine has one seat');
   second.child.kill('SIGKILL');
@@ -334,7 +334,7 @@ test('cli: an invalid machine.json is one machine seat with one warning, however
 
 test('review fixes: a found run confirms a several-seat stop; check intervals pair; pinned keys; the announcing session owns the ticket', async t => {
   const dir = seatsDir(t, 2), owner = session(t), other = session(t);
-  const shared = ask(dir, stand('ZENI-3', { seats: 2 }), owner);
+  const shared = ask(dir, stand('APP-3', { seats: 2 }), owner);
   mark({ ticket: shared.id, stand: 'starting', attempt: 'a3' }, { dir });
   mark({ ticket: shared.id, stand: 'ready', udid: 'U-3' }, { dir });
   assert.throws(() => mark({ ticket: shared.id, check: 'ended', udid: 'U-3', evidence: 'r9' }, { dir }), /no check started/);
@@ -346,27 +346,27 @@ test('review fixes: a found run confirms a several-seat stop; check intervals pa
   const found = evidence(dir, shared.id, { run: 'run-found', udid: 'U-3', checks: { runFinished: true, resourcesGone: true } });
   assert.equal(stopped({ ticket: shared.id, evidence: found }, { dir }).code, EXIT.ok);
   assert.equal(readJournal(dir).find(event => event.event === 'stand-stopped').run, 'run-found');
-  const pinned = issue => ({ product: 'zeni', seats: 2, kind: 'pinned', issue, head: 'd'.repeat(40), expectations: 'e', trial: 'tr-1', repo: '/r' });
-  assert.equal(ticketId(ticketKey(pinned('ZENI-1'))), ticketId(ticketKey(pinned('ZENI-2'))), 'a pinned version is keyed by SHA, expectations and trial');
+  const pinned = issue => ({ product: 'app', seats: 2, kind: 'pinned', issue, head: 'd'.repeat(40), expectations: 'e', trial: 'tr-1', repo: '/r' });
+  assert.equal(ticketId(ticketKey(pinned('APP-1'))), ticketId(ticketKey(pinned('APP-2'))), 'a pinned version is keyed by SHA, expectations and trial');
   // Session B wins the announcement of a ticket A filed: B's session owns it, A ending does not cancel it.
-  const filed = ask(dir, stand('ZENI-8'), owner);
-  const won = await hold(stand('ZENI-8'), { dir, keeper: false, session: { pid: other.pid, procStart: other.procStart } });
+  const filed = ask(dir, stand('APP-8'), owner);
+  const won = await hold(stand('APP-8'), { dir, keeper: false, session: { pid: other.pid, procStart: other.procStart } });
   assert.equal(won.code, EXIT.ok);
   assert.equal(won.ticket.id, filed.id);
   await kill(owner);
   assert.equal(status(dir, filed.id).status, 'granted');
   // A reopened key is a new ticket: a late end or mark naming the old one never touches it.
   assert.equal(end({ ticket: filed.id }, { dir }).code, EXIT.ok);
-  const reopened = ask(dir, stand('ZENI-8'), other);
+  const reopened = ask(dir, stand('APP-8'), other);
   assert.equal(reopened.id, `${filed.id}-2`);
   assert.equal(reopened.status, 'granted');
   assert.equal(end({ ticket: filed.id }, { dir }).code, EXIT.ok);
   assert.throws(() => mark({ ticket: filed.id, stand: 'starting', attempt: 'late' }, { dir }), /cancelled/);
   assert.equal(status(dir, reopened.id).status, 'granted');
-  assert.equal(ask(dir, stand('ZENI-8'), other).id, reopened.id, 'the key now names the new ticket');
+  assert.equal(ask(dir, stand('APP-8'), other).id, reopened.id, 'the key now names the new ticket');
   // A retried check after the stop is recognised; a pinned version needs no issue.
   assert.equal(mark({ ticket: shared.id, check: 'ended', udid: 'U-3', evidence: 'r1' }, { dir }).code, EXIT.ok);
-  assert.doesNotThrow(() => ask(dir, { ...pinned('ZENI-1'), issue: undefined, repo: scratch(t) }, other));
+  assert.doesNotThrow(() => ask(dir, { ...pinned('APP-1'), issue: undefined, repo: scratch(t) }, other));
 });
 
 test('a stale waiter neither takes a seat nor lowers its product limit', t => {
@@ -374,13 +374,13 @@ test('a stale waiter neither takes a seat nor lowers its product limit', t => {
   assert.deepEqual(grant(tickets, 5, ticket => ticket.id !== 'stale'), { granted: ['w'], abandoned: ['stale'] });
   // Through the queue: a stale screen check behind the queue does not hold back a fresh pass of the same product.
   const dir = seatsDir(t, 3), owner = session(t), root = scratch(t), head = 'e'.repeat(40);
-  const note = screenCheckRequestFile(root, 'ZENI-1', 1);
+  const note = screenCheckRequestFile(root, 'APP-1', 1);
   fs.mkdirSync(path.dirname(note), { recursive: true });
   fs.writeFileSync(note, JSON.stringify({ head, collectionId: 'old' }));
-  const holder = ask(dir, stand('ZENI-9', { seats: 3 }), owner);
-  const stale = ask(dir, { product: 'zeni', seats: 1, kind: 'screen-check', issue: 'ZENI-1', attempt: 1, head, collection: 'new', root }, owner);
+  const holder = ask(dir, stand('APP-9', { seats: 3 }), owner);
+  const stale = ask(dir, { product: 'app', seats: 1, kind: 'screen-check', issue: 'APP-1', attempt: 1, head, collection: 'new', root }, owner);
   assert.equal(stale.status, 'abandoned');
-  assert.equal(ask(dir, stand('ZENI-2', { seats: 3 }), owner).status, 'granted');
+  assert.equal(ask(dir, stand('APP-2', { seats: 3 }), owner).status, 'granted');
   assert.equal(status(dir, holder.id).status, 'granted');
 });
 
@@ -388,7 +388,7 @@ test('race: two processes for the last seat, many times, always exactly one winn
   const owner = session(t);
   for (let round = 0; round < 8; round++) {
     const dir = seatsDir(t, 1);
-    const racers = [cli(t, dir, standArgs(`ZENI-${round}1`), { session: owner }), cli(t, dir, standArgs(`ZENI-${round}2`), { session: owner })];
+    const racers = [cli(t, dir, standArgs(`APP-${round}1`), { session: owner }), cli(t, dir, standArgs(`APP-${round}2`), { session: owner })];
     const first = await Promise.race(racers);
     assert.equal(first.code, EXIT.ok, `${first.stdout}${first.stderr}`);
     await until(() => readJournal(dir).filter(event => event.event === 'requested').length === 2);
@@ -402,10 +402,10 @@ test('race: two processes for the last seat, many times, always exactly one winn
 
 test('crash: a process killed inside a transaction leaves the queue and journal as they were, and the queue goes on', async t => {
   const dir = seatsDir(t, 1), owner = session(t);
-  const before = ask(dir, stand('ZENI-1'), owner);
+  const before = ask(dir, stand('APP-1'), owner);
   const code = `import(${JSON.stringify(script)}).then(({ request, txHooks }) => {
     txHooks.beforeCommit = () => { require('node:fs').writeSync(1, 'in-tx\\n'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); };
-    request(${JSON.stringify(stand('ZENI-2'))}, { dir: ${JSON.stringify(dir)}, session: ${JSON.stringify({ pid: owner.pid, procStart: owner.procStart })} });
+    request(${JSON.stringify(stand('APP-2'))}, { dir: ${JSON.stringify(dir)}, session: ${JSON.stringify({ pid: owner.pid, procStart: owner.procStart })} });
   });`;
   const child = spawn(process.execPath, ['--input-type=commonjs', '-e', code], { stdio: ['ignore', 'pipe', 'inherit'] });
   t.after(() => { try { child.kill('SIGKILL'); } catch {} });
@@ -413,10 +413,10 @@ test('crash: a process killed inside a transaction leaves the queue and journal 
   const gone = new Promise(resolve => child.once('exit', resolve));
   child.kill('SIGKILL'); await gone;
   // Nothing of the killed transaction is visible: no ticket, no journal rows; the database is usable at once.
-  assert.deepEqual(listTickets(dir).map(ticket => ticket.issue), ['ZENI-1']);
+  assert.deepEqual(listTickets(dir).map(ticket => ticket.issue), ['APP-1']);
   assert.deepEqual(readJournal(dir).map(event => event.event), ['requested', 'granted']);
   assert.equal(end({ ticket: before.id }, { dir }).code, EXIT.ok);
-  const next = ask(dir, stand('ZENI-2'), owner);
+  const next = ask(dir, stand('APP-2'), owner);
   assert.equal(next.status, 'granted');
   assert.deepEqual(readJournal(dir).map(event => [event.rev, event.n, event.event]), [[1, 0, 'requested'], [1, 1, 'granted'], [2, 0, 'cancelled'], [3, 0, 'requested'], [3, 1, 'granted']]);
   // The journal export is the same rows as JSON lines.
@@ -429,12 +429,12 @@ test('round 3: a lost grant line is recovered by the same session; verdicts are 
   const dir = seatsDir(t, 2), owner = session(t), other = session(t);
   const asOwner = { pid: owner.pid, procStart: owner.procStart }, asOther = { pid: other.pid, procStart: other.procStart };
   // The first hold announced the grant and died before printing it: the same session gets it again, another does not.
-  const first = await hold(stand('ZENI-1'), { dir, keeper: false, session: asOwner });
+  const first = await hold(stand('APP-1'), { dir, keeper: false, session: asOwner });
   assert.equal(first.code, EXIT.ok);
-  assert.equal((await hold(stand('ZENI-1'), { dir, keeper: false, session: asOwner })).code, EXIT.ok);
-  assert.equal((await hold(stand('ZENI-1'), { dir, keeper: false, session: asOther })).code, EXIT.alreadyGranted);
+  assert.equal((await hold(stand('APP-1'), { dir, keeper: false, session: asOwner })).code, EXIT.ok);
+  assert.equal((await hold(stand('APP-1'), { dir, keeper: false, session: asOther })).code, EXIT.alreadyGranted);
   mark({ ticket: first.ticket.id, stand: 'starting', attempt: 'a1' }, { dir });
-  assert.equal((await hold(stand('ZENI-1'), { dir, keeper: false, session: asOwner })).code, EXIT.alreadyGranted, 'after starting nobody gets the launch again');
+  assert.equal((await hold(stand('APP-1'), { dir, keeper: false, session: asOwner })).code, EXIT.alreadyGranted, 'after starting nobody gets the launch again');
   // A repeated verdict is one event; a verdict with its own id is another.
   verdict({ ticket: first.ticket.id, outcome: 'failed' }, { dir });
   verdict({ ticket: first.ticket.id, outcome: 'failed' }, { dir });
@@ -446,10 +446,10 @@ test('round 3: a lost grant line is recovered by the same session; verdicts are 
   t.after(() => { try { parent.kill('SIGKILL'); } catch {} });
   const zombie = Number(await new Promise(resolve => parent.stdout.once('data', data => resolve(String(data).trim()))));
   await until(() => { try { return execFileSync('ps', ['-o', 'stat=', '-p', String(zombie)], { encoding: 'utf8' }).trim().startsWith('Z'); } catch { return false; } });
-  assert.equal(ask(dir, stand('ZENI-2'), { pid: zombie, procStart: processStartEpoch(zombie) }).status, 'cancelled');
+  assert.equal(ask(dir, stand('APP-2'), { pid: zombie, procStart: processStartEpoch(zombie) }).status, 'cancelled');
   // A request whose session is already gone is never granted.
   const dead = spawnSync(process.execPath, ['-e', '']).pid;
-  assert.equal(request(stand('ZENI-3'), { dir, session: { pid: dead, procStart: null } }).status, 'cancelled');
+  assert.equal(request(stand('APP-3'), { dir, session: { pid: dead, procStart: null } }).status, 'cancelled');
   // A directory that cannot be written refuses every transition.
   fs.chmodSync(dir, 0o500);
   t.after(() => { try { fs.chmodSync(dir, 0o700); } catch {} });
@@ -460,7 +460,7 @@ test('round 3: a lost grant line is recovered by the same session; verdicts are 
 test('cli: an unwritable state root fails hold with an error and grants nothing', async t => {
   const parent = scratch(t), owner = session(t);
   fs.writeFileSync(path.join(parent, 'root'), '');
-  const result = await cli(t, path.join(parent, 'root', 'sim-seats'), standArgs('ZENI-1'), { session: owner });
+  const result = await cli(t, path.join(parent, 'root', 'sim-seats'), standArgs('APP-1'), { session: owner });
   assert.equal(result.code, EXIT.error);
   assert.match(result.stderr, /cannot be created or written/);
   assert.equal(result.stdout, '');
