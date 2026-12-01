@@ -102,7 +102,7 @@ export function validateRequest(input) {
     need(typeof input.launch === 'string' && input.launch.trim(), 'stand: --launch <stable launch id> required');
     return;
   }
-  need(issue, '--issue <KEY> required');
+  need(issue || (input.kind === 'pinned' && input.issue === undefined), '--issue <KEY> required');
   need(head, '--head <commit> required');
   if (input.kind === 'screen-check') {
     need(Number.isSafeInteger(input.attempt) && input.attempt >= 1, 'screen-check: --attempt <n> required');
@@ -204,8 +204,11 @@ function clearDeadLock(file, seen) {
 function writeState(dir, state) {
   const file = stateFile(dir), temp = `${file}.${crypto.randomUUID()}.tmp`;
   const fd = fs.openSync(temp, 'wx', 0o600);
-  try { fs.writeFileSync(fd, JSON.stringify(state, null, 2) + '\n'); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-  fs.renameSync(temp, file); syncDir(dir);
+  try {
+    try { fs.writeFileSync(fd, JSON.stringify(state, null, 2) + '\n'); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    fs.renameSync(temp, file);
+  } catch (error) { try { fs.unlinkSync(temp); } catch {} throw error; }
+  syncDir(dir);
 }
 function readState(dir) {
   try { return JSON.parse(fs.readFileSync(stateFile(dir), 'utf8')); }
@@ -244,8 +247,8 @@ function transact(dir, change, { now = () => new Date() } = {}) {
     }
     // Old closed tickets shrink to their key and outcome but stay, so the same key never starts a stand again.
     for (const [id, ticket] of Object.entries(state.tickets)) if (!ticket.compacted && ticket.closedAt && Date.parse(at) - Date.parse(ticket.closedAt) > KEEP_CLOSED_MS) {
-      const { key, seq, product, productName, seats, kind, issue, label, status, requestedAt, grantedAt, closedAt } = ticket;
-      state.tickets[id] = { id, key, seq, product, productName, seats, kind, issue, label, status, requestedAt, grantedAt, closedAt, compacted: true, session: null, checks: [], verdicts: [] };
+      const { generation, key, seq, product, productName, seats, kind, issue, label, status, requestedAt, grantedAt, closedAt, verdicts } = ticket;
+      state.tickets[id] = { id, generation, key, seq, product, productName, seats, kind, issue, label, status, requestedAt, grantedAt, closedAt, verdicts, compacted: true, session: null, checks: [] };
     }
     // The journal first: a transition whose events cannot be written is not committed.
     if (events.length) fs.appendFileSync(journalFile(dir), events.map(event => JSON.stringify(event) + '\n').join(''));
@@ -277,18 +280,23 @@ function ticketOf(state, id) {
 const view = ticket => ({ ...ticket, seat: HOLDING.has(ticket.status) });
 
 // Files a request (or finds the same key's ticket) and runs one grant. A cancelled or abandoned ticket of the same key
-// is requested again with a new request time; any other ticket of the key is returned as it is.
+// is requested again as a new ticket (`<id>-<n>`, its own request time and keeper); the old one stays closed, so a late
+// end or mark naming it never touches the new request. Any other ticket of the key is returned as it is.
 export function request(input, { dir = simSeatsDir(), now, session } = {}) {
   validateRequest(input);
   ensureDir(dir);
   const recorded = session ?? findSession(input.session);
-  const key = ticketKey(input), id = ticketId(key);
+  const key = ticketKey(input), base = ticketId(key);
   return transact(dir, (state, { at, emit }) => {
-    let ticket = state.tickets[id];
+    state.keys ??= {};
+    let id = state.keys[base] ?? base, ticket = state.tickets[id];
     if (!ticket || ['cancelled', 'abandoned'].includes(ticket.status)) {
-      ticket = { id, key, seq: ++state.seq, product: input.product, productName: input.productName || input.product, seats: input.seats,
+      const generation = ticket ? (ticket.generation ?? 1) + 1 : 1;
+      id = generation === 1 ? base : `${base}-${generation}`;
+      state.keys[base] = id;
+      ticket = { id, generation, key, seq: ++state.seq, product: input.product, productName: input.productName || input.product, seats: input.seats,
         kind: input.kind, issue: input.issue ?? null, label: input.label ?? null, root: input.root ?? null, repo: input.repo ?? null,
-        session: recorded, keeper: ticket?.keeper ?? null, status: 'waiting', requestedAt: at, grantedAt: null, announced: false,
+        session: recorded, keeper: null, status: 'waiting', requestedAt: at, grantedAt: null, announced: false,
         attempt: null, run: null, udid: null, awaitingStop: null, checks: [], verdicts: [], peakLoad: null, minFreeMem: null, closedAt: null };
       state.tickets[id] = ticket;
       emit('requested', ticket, { requestedAt: at, seats: input.seats, key });
@@ -303,7 +311,10 @@ function announce(dir, id, seq, session, now) {
   return transact(dir, state => {
     const ticket = ticketOf(state, id);
     if (ticket.seq !== seq) return { code: EXIT.closed, ticket: view(ticket) };
-    if (ticket.status === 'granted' && !ticket.announced) { Object.assign(ticket, { announced: true, session }); return { code: EXIT.ok, ticket: view(ticket) }; }
+    if (ticket.status === 'granted' && !ticket.announced) {
+      if (!sessionAlive(session)) return { code: EXIT.closed, ticket: view(ticket), problem: 'the announcing session ended' };
+      Object.assign(ticket, { announced: true, session }); return { code: EXIT.ok, ticket: view(ticket) };
+    }
     if (HOLDING.has(ticket.status) || ticket.status === 'stopped') return { code: HOLDING.has(ticket.status) ? EXIT.alreadyGranted : EXIT.closed, ticket: view(ticket) };
     if (ticket.status === 'abandoned') return { code: EXIT.abandoned, ticket: view(ticket) };
     if (ticket.status === 'cancelled') return { code: EXIT.closed, ticket: view(ticket) };
@@ -333,7 +344,7 @@ export async function keep({ id, dir = simSeatsDir(), sampleMs = envMs('MONO_SIM
   const me = { pid: process.pid, procStart: processStartEpoch(process.pid) };
   for (;;) {
     let done;
-    try { requireDir(dir); } catch { return; }
+    if (!fs.existsSync(dir)) return;
     try {
       done = transact(dir, state => {
         const ticket = state.tickets[id];
@@ -379,10 +390,11 @@ export function mark(input, { dir = simSeatsDir(), now } = {}) {
     }
     if (['started', 'ended'].includes(input.check)) {
       need(typeof input.evidence === 'string' && input.evidence.trim(), 'mark --check: --evidence <record> required');
-      need(ticket.status === 'ready', `ticket ${ticket.id} is ${ticket.status}, not ready`, EXIT.error);
-      need(input.udid === ticket.udid, `mark --check: --udid must be the ticket's simulator ${ticket.udid}`, EXIT.error);
       // A check interval is one evidence record: started once, then ended once; repeats change nothing.
       const record = ticket.checks.find(check => check.evidence === input.evidence);
+      if (record && record.udid === input.udid && (input.check === 'started' || record.endedAt)) return { code: EXIT.ok, ticket: view(ticket) };
+      need(ticket.status === 'ready', `ticket ${ticket.id} is ${ticket.status}, not ready`, EXIT.error);
+      need(input.udid === ticket.udid, `mark --check: --udid must be the ticket's simulator ${ticket.udid}`, EXIT.error);
       if (input.check === 'started') { if (record) return { code: EXIT.ok, ticket: view(ticket) }; ticket.checks.push({ evidence: input.evidence, udid: input.udid, startedAt: at, endedAt: null }); }
       else {
         need(record, `mark --check ended: no check started with evidence ${input.evidence}`, EXIT.error);

@@ -23,13 +23,19 @@ function keepersOf(dir) {
 }
 const seatsDir = (t, machine) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-sim-seats-')), dir = path.join(base, 'sim-seats');
-  t.after(() => { for (const pid of keepersOf(dir)) try { process.kill(pid, 'SIGKILL'); } catch {} fs.rmSync(base, { recursive: true, force: true }); });
+  t.after(() => {
+    for (const pid of keepersOf(dir)) try { process.kill(pid, 'SIGKILL'); } catch {}
+    try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 }); } catch {}
+  });
   if (machine !== undefined) { fs.mkdirSync(dir); fs.writeFileSync(path.join(dir, 'machine.json'), JSON.stringify({ seats: machine, measured: '2026-12-02' })); }
   return dir;
 };
 // A stand-in orchestrator session: a process the test owns and may stop.
+const started = new Set();
+process.on('exit', () => { for (const child of started) try { child.kill('SIGKILL'); } catch {} });
 function session(t) {
   const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e6)'], { stdio: 'ignore' });
+  started.add(child); child.unref();
   t.after(() => { try { child.kill('SIGKILL'); } catch {} });
   return { pid: child.pid, procStart: processStartEpoch(child.pid), child };
 }
@@ -275,10 +281,10 @@ test('cli: a clean machine gets its one seat with one warning; a race for the la
   const ended = await cli(t, dir, ['end', '--ticket', ticketOf(first.stdout)]);
   assert.equal(ended.code, EXIT.ok, ended.stderr);
   const winner = await Promise.race(racers);
-  assert.equal(winner.code, EXIT.ok);
+  assert.equal(winner.code, EXIT.ok, `${winner.stdout}${winner.stderr}`);
   await new Promise(resolve => setTimeout(resolve, 300));
   const granted = readJournal(dir).filter(event => event.event === 'granted');
-  assert.equal(granted.length, 2, 'exactly one racer got the seat');
+  assert.equal(granted.length, 2, `exactly one racer got the seat: ${JSON.stringify(readJournal(dir))}`);
   const loser = racers.find(run => run.child.exitCode === null);
   assert.ok(loser, 'the other racer still waits');
   // The keeper of the waiting ticket samples nothing yet, the holder's keeper samples load and memory.
@@ -364,6 +370,18 @@ test('review fixes: a found run confirms a several-seat stop; check intervals pa
   assert.equal(won.ticket.id, filed.id);
   await kill(owner);
   assert.equal(status(dir, filed.id).status, 'granted');
+  // A reopened key is a new ticket: a late end or mark naming the old one never touches it.
+  assert.equal(end({ ticket: filed.id }, { dir }).code, EXIT.ok);
+  const reopened = ask(dir, stand('ZENI-8'), other);
+  assert.equal(reopened.id, `${filed.id}-2`);
+  assert.equal(reopened.status, 'granted');
+  assert.equal(end({ ticket: filed.id }, { dir }).code, EXIT.ok);
+  assert.throws(() => mark({ ticket: filed.id, stand: 'starting', attempt: 'late' }, { dir }), /cancelled/);
+  assert.equal(status(dir, reopened.id).status, 'granted');
+  assert.equal(ask(dir, stand('ZENI-8'), other).id, reopened.id, 'the key now names the new ticket');
+  // A retried check after the stop is recognised; a pinned version needs no issue.
+  assert.equal(mark({ ticket: shared.id, check: 'ended', udid: 'U-3', evidence: 'r1' }, { dir }).code, EXIT.ok);
+  assert.doesNotThrow(() => ask(dir, { ...pinned('ZENI-1'), issue: undefined, repo: scratch(t) }, other));
 });
 
 test('cli: an unwritable state root fails hold with an error and grants nothing', async t => {
