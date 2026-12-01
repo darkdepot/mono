@@ -1,0 +1,21 @@
+{
+  "note": "Synthetic AE1: a smaller font and a missing account icon while actions and values are right: passed, both looks are remarks.",
+  "items": [
+    { "id": "L-01", "source": "design", "kind": "look", "artboard": "01-overview", "mode": "light", "expectation": "The overview matches artboard 01 in light mode." },
+    { "id": "L-02", "source": "design", "kind": "look", "artboard": "02-detail", "mode": "light", "expectation": "The detail matches artboard 02 in light mode." },
+    { "id": "A-01", "source": "design", "kind": "action", "artboard": "01-overview", "mode": "light", "expectation": "Tapping a row opens its detail." },
+    { "id": "V-02", "source": "design", "kind": "value", "artboard": "02-detail", "mode": "light", "expectation": "The detail shows the row's total." }
+  ],
+  "checks": [
+    {
+      "head": "a",
+      "findings": [
+        { "id": "L-01", "outcome": "remark", "actual": "The title font is smaller than on the artboard.", "evidence": ["01-pair.png"] },
+        { "id": "L-02", "outcome": "remark", "actual": "The account icon is missing next to the name.", "evidence": ["02-pair.png"] },
+        { "id": "A-01", "outcome": "passed", "evidence": ["01-tap.mp4"] },
+        { "id": "V-02", "outcome": "passed", "evidence": ["02-total.png"] }
+      ],
+      "expect": { "outcome": "passed", "holding": [], "unfinished": [], "remarks": ["SC-L-01", "SC-L-02"] }
+    }
+  ]
+}

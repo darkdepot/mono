@@ -1018,7 +1018,24 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         // The fixed head needs its own screen check before the first round.
         const second = commit('export const second = 2;\n');
         await round(at(second), 1, waiting);
-        screen(second, 'passed');
+        // MONO-521: the fixed head is checked by items. A transient item without holding ones keeps the round waiting for
+        // the continuation; --outcome cannot go around the saved list; the continuation finishes it and the round runs.
+        const qaCli = (...args) => spawnSync(process.execPath, ['scripts/orchestrator/qa.mjs', ...args], { env, encoding: 'utf8' });
+        const shot = path.join(scratch, 'screen-shot.png'); fs.writeFileSync(shot, 'png');
+        write(path.join(scratch, 'screen-items.json'), JSON.stringify({ items: [
+          { id: 'A1', source: 'design', kind: 'action', artboard: '01', mode: 'light', expectation: 'Save stores the entry.' },
+          { id: 'L1', source: 'design', kind: 'look', artboard: '01', mode: 'light', expectation: 'Artboard 01 in light mode.' }] }));
+        assert.equal(qaCli('screen-items', '--pins', pinsFile, '--head', second, '--items', path.join(scratch, 'screen-items.json')).status, 0);
+        const findings = (name, items) => { write(path.join(scratch, name), JSON.stringify({ items })); return path.join(scratch, name); };
+        let checked = qaCli('screen-check', '--pins', pinsFile, '--head', second, '--report', 'https://linear.app/darkdepot/issue/MONO-999/x#comment-screen-1',
+          '--findings', findings('f1.json', [{ id: 'A1', outcome: 'passed', evidence: [shot] }, { id: 'L1', outcome: 'transient', reason: 'The stand answered 500.' }]));
+        assert.equal(JSON.parse(checked.stdout).outcome, 'continue', checked.stderr);
+        await round(at(second, 4), 1, /fail: screen check on the host needs a continuation on this head \(1 items without a result\); no round spent/);
+        assert.match(qaCli('screen-check', '--pins', pinsFile, '--head', second, '--outcome', 'passed', '--report', 'x').stderr, /record the check with --findings/);
+        checked = qaCli('screen-check', '--pins', pinsFile, '--head', second, '--report', 'https://linear.app/darkdepot/issue/MONO-999/x#comment-screen-passed',
+          '--findings', findings('f2.json', [{ id: 'L1', outcome: 'remark', actual: 'The title font is smaller.', evidence: [shot] }]));
+        assert.deepEqual([JSON.parse(checked.stdout).outcome, JSON.parse(checked.stdout).remarks], ['passed', ['SC-L1']], checked.stderr);
+        assert.equal(reviewCalls(bin).length, 0, 'waiting for the continuation ran no reviewer');
         // Waiting refusals never count toward not-reviewed: the first one after them is not yet blocked.
         setReview(bin, { loggedOut: 'codex' });
         receipt = await round(at(second, 2), 1, /fail: not-reviewed: .*no round spent, request this head once more/);
