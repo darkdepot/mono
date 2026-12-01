@@ -233,6 +233,7 @@ new spawns/resumes, not running workers. Escalate only after the healing ladder
 (nudge → respawn → session rotation) is exhausted or an Always-ask decision exists.
 Keep actual decisions/results in ledger; a no-change wakeup is neither. Delivery budget is guidance, not a gate.
 Material scope drift parks scope-drift-needs-handoff and goes to owner decision.
+The task's own release fragment (`<landing.changelog.fragmentDir>/<KEY>.md`) is always in scope: never drift, a task change or out of contract; other fragments are not.
 
 ## Review rounds
 

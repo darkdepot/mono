@@ -36,7 +36,7 @@ Origin is relative to the task base: introduced by the task, contract violation
 even if old, or pre-existing with no task-contract violation. Older non-dangerous
 bugs are reported, not blocking. An unresolved finding remains open regardless
 of origin. Mark outOfContract/riskRaised only when the fixes expanded beyond the
-approved task or increased its risk, with a specific basis.
+approved task or increased its risk, with a specific basis; never for ownFragment.
 
 R7 danger is the actual consequence on a concrete path: data corruption/loss
 (data), security exposure (security), gates admitting unverified work

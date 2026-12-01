@@ -5,7 +5,7 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import os from "node:os";
 import { execFileSync, spawnSync, spawn } from "node:child_process";
-import { atomicJson, canonical, digest, readJson, flags, identity, isMain, processStart, deliveryConfig, shipBotChecks, withLock, resolvedLocation, validateEvidenceGrants, resolveRole, baseModelConfig, validateLanding, changedPaths, packLayout, REVIEW_PRODUCER, REVIEW_ROUND_ROLES } from "./runtime.mjs";
+import { atomicJson, canonical, digest, readJson, flags, identity, isMain, processStart, deliveryConfig, shipBotChecks, withLock, resolvedLocation, validateEvidenceGrants, resolveRole, baseModelConfig, validateLanding, ownFragment, changedPaths, packLayout, REVIEW_PRODUCER, REVIEW_ROUND_ROLES } from "./runtime.mjs";
 import { checkCollectionRequest, pinnedShipPolicy, verifyIdeaArtifact, effectivePins, collectionPinsBinding, sha256File, taskChanges, reviewRetries } from "./orchestrator/command-state.mjs";
 
 import { runReviewRound, prRemarkFindings, STRICT_DANGER, ROUND_LIMIT } from './code-review.mjs';
@@ -619,17 +619,19 @@ async function verifyPreflight(request, live = null, allowPending = false) {
   requireThat(head === request.head, "head differs from collection/verification request");
   const policyBase = pins?.base ?? base;
   const landing = validateLanding(baseModelConfig(repo, policyBase));
+  const pinnedIssue = request.pins ? /^([A-Z][A-Z0-9]*-[1-9][0-9]*)-a[1-9][0-9]*$/.exec(path.basename(path.dirname(request.pins.file)))?.[1] : null;
+  // MONO-518: only a regular file at head is the own fragment; a symlink or a deletion under that name gets no exemption.
+  const fragment = [ownFragment(landing, pinnedIssue ?? request.issue)].find(file => file && /^100(644|755) blob /.test(git(repo, "ls-tree", head, "--", file))) ?? null;
   if (landing?.serialPaths !== undefined) {
     requireThat(pins && request.pins, "landing policy requires pinned dispatch");
     requireThat(git(repo, "merge-base", base, policyBase) === policyBase, "landing policy base is not an ancestor of the review base");
     if (pins.release !== true) {
-      const touched = changedPaths(repo, base, head).find(file => landing.serialPaths.some(serial =>
+      const touched = changedPaths(repo, base, head).find(file => file !== fragment && landing.serialPaths.some(serial =>
         serial.endsWith("/") ? file.startsWith(serial) : file === serial));
       const action = landing.changelog ? `write ${landing.changelog.fragmentDir.replace(/\/$/, "")}/<KEY>.md or dispatch a release task` : "dispatch a release task";
       requireThat(!touched, `serial path touched: ${touched}; landing.serialPaths on ${policyBase}; ${action}`);
     }
   }
-  const pinnedIssue = request.pins ? /^([A-Z][A-Z0-9]*-[1-9][0-9]*)-a[1-9][0-9]*$/.exec(path.basename(path.dirname(request.pins.file)))?.[1] : null;
   if (request.issue !== undefined) requireThat(/^[A-Z][A-Z0-9]*-[1-9][0-9]*$/.test(request.issue) &&
     (!pinnedIssue || request.issue === pinnedIssue), "explicit Issue must match the pinned attempt");
   const idea = pins?.idea ? verifyIdeaArtifact(pins.idea, pinnedIssue ?? request.issue) : null;
@@ -758,7 +760,7 @@ async function verifyPreflight(request, live = null, allowPending = false) {
       const groupStore = contractDigest ? reviewGroupStore(evidenceRoot, { head, base, contractDigest, pinsFile: request.pins?.file ?? null }, { root: request.root, pins }) : null;
       const record = await runReviewRound({ worktree: repo, head, base, contract, risk: request.critical ? 'riskyCritical' : request.risk,
         config: baseModelConfig(repo, request.modelRoutes?.base ?? base), packRoot: path.resolve(scriptDir, '..'), roundLimit: ROUND_LIMIT, ...(prior.record ? { stageRecord: prior.record } : {}),
-        ...(request.prRemarks?.length ? { remarks: request.prRemarks } : {}) }, { groupStore });
+        ...(request.prRemarks?.length ? { remarks: request.prRemarks } : {}), ...(fragment ? { ownFragment: fragment } : {}) }, { groupStore });
       // A spent round covered every group of every pass; its saved answers go once its receipt is durable (below).
       if (record.outcome !== 'not-reviewed') spentGroups = groupStore;
       const { costs, host, cause: _cause, ...stageRecord } = record;

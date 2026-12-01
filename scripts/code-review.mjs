@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { digest, resolveRole, runtimePackRoot, isMain, NETWORK_SIGNS, stderrInfraCause, streamFailureCause } from './runtime.mjs';
+import { digest, resolveRole, runtimePackRoot, isMain, baseModelConfig, validateLanding, ownFragment as fragmentOf, NETWORK_SIGNS, stderrInfraCause, streamFailureCause } from './runtime.mjs';
 export { NETWORK_SIGNS };
 import { ensureClaudeLogin, claudeLoginFailure, LOGIN_FAILURE_REASON } from './claude-login.mjs';
 import { acquireHostSlot, SLOT_POLL_MS } from './host-slots.mjs';
@@ -864,7 +864,9 @@ const inHostSlot = async (role, secondMs, launch) => {
 };
 // The only round boundary. Callers persist/sign the returned record; manual mode only prints it.
 export async function runReviewRound(input, { runRole = executeRole, ensureLogin: baseLogin = ensureClaudeLogin, promptLimits = {}, clock = systemClock, load = hostLoad, secondMs = 1000, groupStore = null, pause = pauseFor } = {}) {
-  const { worktree, head, base, contract, risk = 'standard', config = {}, packRoot = runtimePackRoot() } = input;
+  const { worktree, head, base, contract, risk = 'standard', config = {}, packRoot = runtimePackRoot(), ownFragment = null } = input;
+  // MONO-518: the task's own release fragment is always inside its scope: a finding there is never out of contract.
+  const ownScope = finding => !!ownFragment && finding?.file === ownFragment;
   const record = structuredClone(input.stageRecord ?? { schemaVersion: 1, rounds: [], findings: [], failures: [] });
   requireValue(object(record) && ['rounds', 'findings', 'failures'].every(key => Array.isArray(record[key] ?? [])), 'stage record unreadable');
   record.rounds ??= []; record.findings ??= []; record.failures ??= [];
@@ -965,7 +967,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     exported = exportReviewTree(worktree, head, binary);
     const rulesFile = path.join(exported.root, 'AGENTS.md');
     const rules = fs.existsSync(rulesFile) ? fs.readFileSync(rulesFile, 'utf8') : '';
-    const context = { worktree: exported.root, symlinks: exported.symlinks, head, base, contract, rules, round: number, scope: narrow ? 'fixes-and-open-findings' : 'full', files, diff: view(scoped), ...(taskChange ? { taskChange } : {}) };
+    const context = { worktree: exported.root, symlinks: exported.symlinks, head, base, contract, rules, round: number, scope: narrow ? 'fixes-and-open-findings' : 'full', files, diff: view(scoped), ...(taskChange ? { taskChange } : {}), ...(ownFragment ? { ownFragment } : {}) };
     // MONO-494: every group carries the map of the whole change; reused lists the groups answered by an earlier collection.
     const map = changeMap(full.parts.filter(part => !binary.has(part.file)), [...binary]), reused = [];
     const limitFor = role => {
@@ -1181,7 +1183,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
         !reported.has(verdict.key) && !unreviewedFiles.has(finding.file);
       // A PR remark sent as fixed closes only with a verified fix; settling it without code is the read-only pass's job.
       const retained = (danger || unreviewedFiles.has(finding.file) || finding.class === 'pr-remark') && verdict.outcome === 'rejected' && !agreedFix;
-      return { ...verdict, outOfContract: !!saved?.outOfContract || verdict.outOfContract, riskRaised: !!saved?.riskRaised || verdict.riskRaised,
+      return { ...verdict, outOfContract: !ownScope(finding) && (!!saved?.outOfContract || verdict.outOfContract), riskRaised: !!saved?.riskRaised || verdict.riskRaised,
         ...(deletionEvidence ? { deletionEvidence } : {}), checkerDanger: verdict.danger, dangerMaximum, danger,
         origin: !verdict.unchecked && saved && savedDanger(saved) !== false ? saved.origin : verdict.origin,
         // The checker may relabel the weight, never lower the one that gates.
@@ -1203,7 +1205,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
       merged.set(verdict.key, { ...finding, ...verdict, unchecked: verdict.unchecked === true, status: verdict.closed ? 'closed' : verdict.outcome,
         danger: verdict.danger !== false, afterFirstRound, firstSeenHead: old?.firstSeenHead ?? head, lastCheckedHead: head });
     }
-    const current = [...merged.values()];
+    const current = [...merged.values()].map(finding => ownScope(finding) && finding.outOfContract ? { ...finding, outOfContract: false } : finding);
     const active = current.filter(finding => !['closed', 'rejected'].includes(finding.status));
     // An owner's instruction on the PR stays blocking until it is done, whatever its origin.
     const ownerRemark = finding => finding.class === 'pr-remark' && finding.source === 'owner';
@@ -1326,14 +1328,21 @@ export function formatReviewReport(record) {
     'Это ручной отчёт: без допуска ворот, записи в Linear и запуска verify.',
   ].join('\n');
 }
+// MONO-518: the own release fragment comes only from the base config and the issue key, as in delivery, never from the request.
+export function manualReviewInput(request) {
+  const { ownFragment: _ignored, ...manual } = request;
+  const fragment = typeof manual.issue === 'string' && typeof manual.worktree === 'string' && /^[a-f0-9]{40}$/.test(manual.base ?? '')
+    ? fragmentOf(validateLanding(baseModelConfig(manual.worktree, manual.base)), manual.issue) : null;
+  return { ...manual, ...(fragment ? { ownFragment: fragment } : {}) };
+}
 export async function main(argv) {
-  if (argv.includes('--help')) { console.log('Usage: node scripts/code-review.mjs --request <json> [--json]\nRead-only manual report. Request: worktree, head, base, contract, risk?, stageRecord?, config?. No writes, verify or certificate.'); return; }
+  if (argv.includes('--help')) { console.log('Usage: node scripts/code-review.mjs --request <json> [--json]\nRead-only manual report. Request: worktree, head, base, contract, risk?, stageRecord?, config?, issue?. No writes, verify or certificate.'); return; }
   requireValue(argv[0] === '--request' && text(argv[1]) && argv.slice(2).every(arg => arg === '--json'), 'use --request <json> [--json]');
   let request;
   try { request = JSON.parse(fs.readFileSync(argv[1], 'utf8')); }
   catch { throw new Error('review request JSON unreadable'); }
   // The executable pack, never repository/request code, owns prompts and transports.
-  const record = await runReviewRound({ ...request, packRoot: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..') });
+  const record = await runReviewRound({ ...manualReviewInput(request), packRoot: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..') });
   console.log(argv.includes('--json') ? JSON.stringify(record, null, 2) : formatReviewReport(record));
   process.exitCode = record.outcome === 'clean' ? 0 : record.outcome === 'not-reviewed' ? 2 : 1;
 }
