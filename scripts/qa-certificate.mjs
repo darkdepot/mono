@@ -82,7 +82,8 @@ function priorPass(cert, expected, ctx) {
   'previous expectations must be a ship pass of this task and head with the same recipe source');
   need(digest(expected.recipeDigest) && prevExpected.recipeDigest === expected.recipeDigest, 'recipe changed since the previous pass');
   // The prior pass is checked by the same rules, without a ship certificate for its head.
-  const prevCert = carryStep('previous QA report invalid', () => validate(prevReport, prevExpected,
+  // MONO-522: the earlier pass of the polish task is read by the same polish rules as this one.
+  const prevCert = carryStep('previous QA report invalid', () => validate(prevReport, { ...prevExpected, ...(expected.polish === true ? { polish: true } : {}) },
     { skipShip: true, taskDir, seen: new Set([...ctx.seen, expected.head]) }));
   need(prevCert.kind === 'behavior', 'previous report has no item results');
   const prevExpectations = new Map(prevExpected.expectedItems.map(item => [item.id, item]));
@@ -136,6 +137,8 @@ function triage(cert, expected, prior, before) {
   const kinds = new Map(expected.expectedItems.map(item => [item.id, item.kind]));
   // Unmarked items keep any successor why, visual included, as in old certificates.
   const kinded = expected.expectedItems.some(item => item.kind !== undefined);
+  // MONO-522 (U8): the final pass of the polish task holds on look like any task criterion.
+  const polish = expected.polish === true;
   for (const bug of bugs) {
     need(object(bug) && text(bug.id) && !ids.has(bug.id) && text(bug.summary), 'bug requires a unique id and summary');
     ids.add(bug.id);
@@ -144,9 +147,10 @@ function triage(cert, expected, prior, before) {
     need(bug.class === 'blocking' || !BLOCKING.includes(bug.why), `bug ${bug.id} with why ${bug.why} is a blocking bug, not a successor`);
     // MONO-520 (U3): a look item fails as a successor remark with why visual, never as acceptance or regression.
     const look = bug.item !== undefined && kinds.get(bug.item) === 'look';
-    need(bug.why !== 'visual' || (bug.class === 'successor' && (look || kinds.get(bug.item) === undefined)), `bug ${bug.id} with why visual must be a successor on a look item`);
-    need(!look || bug.class === 'blocking' || bug.why === 'visual', `successor ${bug.id} on look item ${bug.item} requires why visual`);
-    need(!look || !['acceptance', 'regression'].includes(bug.why), `look item ${bug.item} cannot hold as ${bug.why}; it is a visual remark`);
+    need(bug.why !== 'visual' || (bug.class === 'successor' && ((look && !polish) || kinds.get(bug.item) === undefined)),
+      `bug ${bug.id} with why visual must be a successor on a look item${polish ? ' outside the polish task' : ''}`);
+    need(!look || polish || bug.class === 'blocking' || bug.why === 'visual', `successor ${bug.id} on look item ${bug.item} requires why visual`);
+    need(!look || polish || !['acceptance', 'regression'].includes(bug.why), `look item ${bug.item} cannot hold as ${bug.why}; it is a visual remark`);
     if (bug.class === 'blocking') {
       need(BLOCKING.includes(bug.why), `blocking bug ${bug.id} requires why: ${BLOCKING.join(', ')}`);
       need(!['acceptance', 'regression'].includes(bug.why) || items.get(bug.item)?.outcome === 'failed',
@@ -156,7 +160,7 @@ function triage(cert, expected, prior, before) {
   const successorFor = id => bugs.some(bug => bug.class === 'successor' && bug.item === id);
   for (const item of cert.items) {
     // A failed look is always a visual remark, whatever its source; it is never in taskCriteria.
-    if (item.outcome === 'failed' && kinds.get(item.id) === 'look') { need(successorFor(item.id), `failed look item ${item.id} requires a visual remark`); continue; }
+    if (item.outcome === 'failed' && kinds.get(item.id) === 'look' && !polish) { need(successorFor(item.id), `failed look item ${item.id} requires a visual remark`); continue; }
     if (item.outcome !== 'failed' || !successorFor(item.id)) continue;
     need(!PROTECTED.includes(item.source) && !expected.taskCriteria.includes(item.id), `failed acceptance item ${item.id} is a blocking bug`);
     // A baseline counts only for the same expectation: changed text under the same id is a new item.
@@ -164,9 +168,11 @@ function triage(cert, expected, prior, before) {
     need(!(same(prior?.items.get(item.id)) || before.passed.some(old => old.id === item.id && same(old))),
       `item ${item.id} passed on the previous head: regression is a blocking bug`);
   }
-  const holding = bugs.some(bug => bug.class === 'blocking')
+  // In the polish pass a repeated remark is a defect still there: it holds like a failed look.
+  const repeated = polish && (cert.remarks ?? []).some(entry => entry?.outcome === 'repeated');
+  const holding = repeated || bugs.some(bug => bug.class === 'blocking')
     || cert.items.some(item => (item.outcome === 'unverified' && item.standGap !== true) || (item.outcome === 'failed' && !successorFor(item.id)));
-  if (cert.verdict === 'passed') need(!holding, 'green verdict has a blocking bug, a failed or an unverified item');
+  if (cert.verdict === 'passed') need(!holding, `green verdict has a blocking bug, a failed or an unverified item${repeated ? ' or a repeated remark of the polish pass' : ''}`);
   else need(holding || !bugs.length, 'successor bugs alone cannot hold the verdict');
   // With kind, remarks and stand gaps alone never hold: such a pass is green.
   if (kinded && cert.verdict !== 'passed') need(holding, `verdict ${cert.verdict} needs a holding item, bug or unverified result`);
@@ -235,11 +241,13 @@ function validate(report, expected, ctx) {
   need(['passed', 'failed', 'unverified'].includes(cert.verdict), 'verdict required');
   // MONO-521 (U6): the pass number the host gave at the start of the pass; it closes that pass's progress file.
   need(cert.pass === undefined || (Number.isInteger(cert.pass) && cert.pass > 0), 'pass must be a positive integer');
-  need(['ship', 'given-version'].includes(cert.mode), 'mode required');
+  // MONO-522 (U8): main-final checks the current main SHA without a ship certificate or PR; only the polish closure.
+  need(['ship', 'given-version', 'main-final'].includes(cert.mode), 'mode required');
   need(['config', 'registry', 'file'].includes(cert.recipeSource), 'recipeSource required');
   need(cert.mode === expected.mode && cert.recipeSource === expected.recipeSource, 'mode/recipe source mismatch');
   if (cert.recipeSource === 'file') readQaRecipeFile(expected.recipeFile);
-  const gateEligible = cert.mode === 'ship' && cert.recipeSource !== 'file';
+  need(expected.polish === undefined || typeof expected.polish === 'boolean', 'polish must be a boolean');
+  const gateEligible = cert.recipeSource !== 'file' && (cert.mode === 'ship' || (cert.mode === 'main-final' && expected.polish === true));
   need(typeof cert.gateEligible === 'boolean' && cert.gateEligible === gateEligible, 'gateEligible mismatch');
   if (cert.mode === 'ship' && !ctx.skipShip) validateShipCertificate({ issue: expected.issue, head: expected.head, certificate: expected.shipCertificate });
   if (cert.scope === 'project') need(buildIdentity(cert.build) === buildIdentity(expected.build), 'project build changed');
@@ -257,6 +265,9 @@ function validate(report, expected, ctx) {
     && new Set(remarks.map(remark => remark.id)).size === remarks.length, 'remarks need unique ids');
   const expectations = new Map(expected.expectedItems.map(item => [item.id, item]));
   need(!(cert.kind === 'no-behavior' && expected.expectedItems.some(item => item.source === 'scenario')), 'scenario cannot use no-behavior');
+  // MONO-522 (U8): the polish pass checks every artboard; it is never short and always has look items.
+  if (expected.polish === true && cert.scope === 'task') need(cert.kind === 'behavior' && expected.expectedItems.some(item => item.kind === 'look'),
+    'the polish pass needs a behavior pass with look items of every artboard');
   if (cert.kind === 'no-behavior') {
     need(cert.scope === 'task' && text(cert.reason), 'no-behavior requires task and reason');
     need(cert.items === undefined && cert.bugs === undefined, 'no-behavior cannot replace item results');
@@ -267,10 +278,11 @@ function validate(report, expected, ctx) {
   need(text(expected.evidenceRoot), 'evidenceRoot required');
   need(expected.expectedItems.length > 0, 'unique expectation list required');
   need(Array.isArray(expected.taskCriteria) && expected.taskCriteria.every(id => expectations.has(id)), 'taskCriteria must be bound to expectations');
-  // MONO-520 (U1): action, value and state hold as task criteria; look never does.
+  // MONO-520 (U1): action, value and state hold as task criteria; look never does, except in the final pass of the
+  // polish task (MONO-522, U8), where every mockup item, look included, is a task criterion.
   for (const item of expected.expectedItems) if (item.kind !== undefined)
-    need(expected.taskCriteria.includes(item.id) === (item.kind !== 'look'),
-      `${item.kind} item ${item.id} ${item.kind === 'look' ? 'cannot be' : 'must be'} in taskCriteria`);
+    need(expected.taskCriteria.includes(item.id) === (item.kind !== 'look' || expected.polish === true),
+      `${item.kind} item ${item.id} ${item.kind === 'look' && expected.polish !== true ? 'cannot be' : 'must be'} in taskCriteria`);
   const prior = expected.recheck === undefined ? null : priorPass(cert, expected, ctx);
   if (expected.fullPass !== undefined) need(cert.scope === 'task' && cert.kind === 'behavior', 'fullPass only for a task pass');
   const ids = new Set();
@@ -306,12 +318,12 @@ function validate(report, expected, ctx) {
   }
   need(Array.isArray(expected.expectedItems) && expected.expectedItems.length > 0
     && expected.expectedItems.length === ids.size && expected.expectedItems.every(item => ids.has(item.id)), 'expectation list missing or incomplete');
-  remarkOutcomes(cert, remarks, expected.evidenceRoot);
+  remarkOutcomes(cert, remarks, expected.evidenceRoot, expected.polish === true);
   const passedBefore = ctx.top && cert.scope === 'task' && cert.mode === 'ship' && cert.recipeSource !== 'file'
     ? secondPass(expected, ctx, prior, !['release', 'acceptance'].includes(expected.purpose)) : { passed: [], successors: [] };
   const successors = triage(cert, expected, prior, passedBefore);
   const marked = cert.items.map(item => ({ ...item, ...marksOf(expectations.get(item.id)) }));
-  return { ...cert, items: marked, gateEligible, successors, openRemarks: remarks };
+  return { ...cert, items: marked, gateEligible, successors, openRemarks: remarks, ...(expected.polish === true ? { polish: true } : {}) };
 }
 const marksOf = item => Object.fromEntries(MARKS.filter(key => item?.[key] !== undefined).map(key => [key, item[key]]));
 // MONO-520 (U7): what a successor's item looked like on the build where it was found, kept with the successor.
@@ -319,7 +331,7 @@ const foundOn = (item, marked = item) => ({ found: { ...marksOf(marked), expecte
   actual: item?.reason ?? null, evidence: Array.isArray(item?.evidence) ? item.evidence : [] } });
 
 // MONO-520 (U4): every open remark handed to the pass gets an outcome; none is dropped silently.
-function remarkOutcomes(cert, remarks, evidenceRoot) {
+function remarkOutcomes(cert, remarks, evidenceRoot, polish = false) {
   const outcomes = cert.remarks ?? [];
   need(Array.isArray(outcomes) && outcomes.every(entry => object(entry) && text(entry.id) && REMARK_OUTCOMES.includes(entry.outcome))
     && new Set(outcomes.map(entry => entry.id)).size === outcomes.length, `remark outcomes need a unique id and ${REMARK_OUTCOMES.join(', ')}`);
@@ -328,6 +340,10 @@ function remarkOutcomes(cert, remarks, evidenceRoot) {
     need(remarks.some(remark => remark.id === entry.id), `remark ${entry.id} was not handed to this pass`);
     need(entry.evidence === undefined || Array.isArray(entry.evidence), `remark ${entry.id} evidence must be a list`);
     need(entry.outcome !== 'closed' || entry.evidence?.length > 0, `closed remark ${entry.id} requires evidence`);
+    // MONO-522 (U13): the polish pass checks every artboard, so each remark is repeated or closed; only a remark the
+    // stand could not reach (standGap) may stay not rechecked again, with its reason, and stays in the report.
+    if (polish && entry.outcome === 'not-rechecked') need(remarks.find(remark => remark.id === entry.id)?.standGap === true && text(entry.reason),
+      `the polish pass must repeat or close remark ${entry.id}; not-rechecked only for a stand gap with its reason`);
     for (const file of entry.evidence ?? []) evidenceFile(file, evidenceRoot);
   }
 }
@@ -377,6 +393,10 @@ export function qaLists(cert, remarks = cert?.openRemarks ?? []) {
       expected: remark.expected ?? null, actual: remark.actual ?? null, evidence: remark.evidence ?? [], head: remark.head ?? null };
     const entry = { ...base, remark: remark.id, outcome: outcome?.outcome ?? null,
       ...(fresh ? { evidence: outcome.evidence, head: cert.head } : {}), ...(outcome?.outcome === 'repeated' ? { seenOn: cert.head } : {}) };
+    // MONO-522: in the polish pass a repeated remark holds, so it is listed as holding.
+    if (cert.polish === true && outcome?.outcome === 'repeated') { if (index >= 0) lists.polish.splice(index, 1); lists.holding.push(entry); continue; }
+    // MONO-522 (U13): a stand gap handed to the polish pass and still out of reach stays «не проверено стендом».
+    if (remark.standGap === true && outcome?.outcome !== 'repeated') { lists.standGap.push({ ...entry, reason: outcome?.reason ?? null }); continue; }
     if (index >= 0) lists.polish[index] = entry; else lists.polish.push(entry);
   }
   return lists;

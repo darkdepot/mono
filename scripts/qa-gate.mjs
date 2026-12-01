@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { validateQaCertificate, qaLists } from './qa-certificate.mjs';
 import { validateQaConfig } from './qa-recipe.mjs';
 import { openPassReason } from './qa-progress.mjs';
+import { atomicJson } from './runtime.mjs';
+import { POLISH_LABEL } from './polish-gate.mjs';
 
 const registry = fileURLToPath(new URL('../references/qa-recipes.md', import.meta.url));
 const sha = value => /^[a-f0-9]{40}$/.test(value ?? '');
@@ -42,20 +44,35 @@ export function qaRecipeDigest(config) {
 
 // This host-owned state is refreshed from Linear/GitHub before merge and install.
 // Expectations are saved before QA; certificates cannot choose their own inputs.
-export function qaDeliveryState({ root, config, issue, head, shipCertificate }) {
-  let connected = false;
+// MONO-522 (U8): `mode: 'main-final'` checks the polish task on the current main SHA without a ship certificate or PR.
+export const MOBILE_RELEASE_LINE = 'мобильный выпуск решает владелец';
+const gateFile = (root, issue, head) => path.join(root, 'qa', issue, head, 'gate.json');
+// A polish task closed without changes stays closed by its own gate.json; nothing is validated again (rollback too).
+function closedGate(root, row) {
+  const gate = read(gateFile(root, row.issue, row.head));
+  need(gate?.state === 'passed' && gate.mode === 'main-final' && gate.closedWithoutChanges === true
+    && gate.issue === row.issue && gate.head === row.head, `${row.issue} closed without changes needs its passed main-final gate.json`);
+  return gate;
+}
+export function qaDeliveryState({ root, config, issue, head, shipCertificate, mode = 'ship' }) {
+  let connected = false, polish, taskPolish = false, closesProject = false, last = false;
   // MONO-520 (U7): the four lists are read before the verdict and returned in every connected state.
   const lists = { passed: [], holding: [], polish: [], standGap: [], separate: [] };
   try {
     const recipeSource = qaRecipeSource(config);
     if (!recipeSource) return { state: 'not-connected', reason: 'тестировщик не подключён' };
-    // The product turned the merge gate off: QA still runs on request and before a release.
-    if (config.qa?.beforeMerge === false) return { state: 'not-connected', reason: 'тестировщик по запросу' };
+    // The product turned the merge gate off: QA still runs on request and before a release. The polish closure on
+    // main is an explicit request and still checks both passes.
+    if (config.qa?.beforeMerge === false && mode === 'ship') return { state: 'not-connected', reason: 'тестировщик по запросу' };
     connected = true;
     const state = read(path.join(root, 'qa/state.json')), task = state.tasks?.[issue];
     need(task && task.head === head && sha(head), 'current task/head missing from host state');
     need(task.project === null || (typeof task.project === 'string' && task.project.trim()), 'task project must be explicit');
+    need(['ship', 'main-final'].includes(mode), 'mode must be ship or main-final');
+    need(task.polish === undefined || typeof task.polish === 'boolean', 'task polish must be a boolean');
     let project, build, final;
+    // The polish task: label Доводка in the project rows, or the host's flag on a task without a project.
+    polish = task.project === null ? task.polish === true : undefined;
     if (task.project !== null) {
       project = state.projects?.[task.project];
       need(Array.isArray(project?.issues) && project.issues.length > 0, 'current project issues required');
@@ -66,6 +83,13 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate }) 
       const implementation = project.issues.filter(row => !row.labels.includes('Этап'));
       const current = implementation.find(row => row.issue === issue);
       need(current?.head === head, 'current project task/head mismatch');
+      polish = current.labels.includes(POLISH_LABEL);
+      // A row closed without changes counts as merged at its SHA only with its own passed main-final gate.json.
+      for (const row of implementation) if (row.closedWithoutChanges !== undefined) {
+        need(row.closedWithoutChanges === true && sha(row.head) && typeof row.mergedAt === 'string' && row.labels.includes(POLISH_LABEL),
+          `${row.issue}: only a polish task with head and mergedAt is closed without changes`);
+        closedGate(root, row);
+      }
       const eligible = implementation.filter(row => !['canceled', 'duplicate'].includes(row.statusType));
       need(eligible.some(row => row.issue === issue), 'current implementation is canceled or duplicate');
       need(eligible.every(row => row.mergedAt === null || (typeof row.mergedAt === 'string'
@@ -95,13 +119,43 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate }) 
         final = target;
       } else final = null;
     }
+    need(mode === 'ship' || polish, 'main-final checks only the polish task');
+    // The last unmerged task of a project closes it (a held fix included) when the project's polish task already
+    // passed on the new rules: its merged build's gate.json names it. This task's own polish pass is added below.
+    const mergedPolish = row => { try { return read(gateFile(root, row.issue, row.head)).polish === 'project'; } catch { return false; } };
+    last = Boolean(project) && project.issues.filter(row => !row.labels.includes('Этап')
+      && !['canceled', 'duplicate'].includes(row.statusType) && row.mergedAt === null).every(row => row.issue === issue);
+    closesProject = last && project.issues.some(row => row.issue !== issue && row.labels.includes(POLISH_LABEL) && row.mergedAt !== null && mergedPolish(row));
+    // A project polish closes on main only after every other task merged (a fix of the project pass included), so the
+    // project pass on that SHA is always required.
+    if (mode === 'main-final' && project) {
+      const open = project.issues.filter(row => !row.labels.includes('Этап') && !['canceled', 'duplicate'].includes(row.statusType)
+        && row.issue !== issue && row.mergedAt === null);
+      if (open.length) throw Object.assign(new Error(`QA: main-final waits for ${open.map(row => row.issue).join(', ')} to merge`), { code: 'ENOENT' });
+      need(final?.issue === issue, 'main-final needs the project pass of the polish task');
+    }
     const check = (scope, target, overrides) => {
+      const row = project?.issues.find(entry => entry.issue === target.issue);
+      // Each report is checked by the label of its own build's task: a held fix after a polish PR is not a polish pass.
+      // Only expectations the host saved with `kind` (new rules) are polish passes; a label alone switches nothing.
+      const targetPolish = (project ? Boolean(row?.labels.includes(POLISH_LABEL)) : polish === true);
+      if (row?.closedWithoutChanges === true && mode === 'ship') {
+        const gate = closedGate(root, row);
+        for (const [name, rows] of Object.entries(gate.lists ?? {})) if (lists[name]) lists[name].push(...rows.filter(entry => entry.scope === scope));
+        return;
+      }
       const dir = path.join(root, 'qa', target.issue, target.head);
       // MONO-521 (U6): an open progress file holds the gate, even over an older report on this build.
       const open = openPassReason(root, target.issue, target.head, scope);
       if (open) throw Object.assign(new Error(`QA: ${open}`), { code: 'QA_PASS_OPEN' });
       const expected = { ...read(path.join(dir, `${scope}-expected.json`)), ...overrides,
-        issue: target.issue, head: target.head, scope, mode: 'ship', recipeSource };
+        issue: target.issue, head: target.head, scope, mode, recipeSource };
+      // New rules only: the task expectations of that build carry `kind` (the project pass reads its task's).
+      const kinded = items => Array.isArray(items) && items.some(item => item?.kind !== undefined);
+      const taskItems = scope === 'task' ? expected.expectedItems : target.issue === issue ? (taskPolish ? [{ kind: 'look' }] : [])
+        : (() => { try { return read(path.join(dir, 'task-expected.json')).expectedItems; } catch { return []; } })();
+      expected.polish = targetPolish && kinded(taskItems);
+      if (scope === 'task' && target.issue === issue) taskPolish = expected.polish;
       // The saved fingerprint is verified against the live recipe, never replaced by it;
       // the certificate check then compares it with the prior pass.
       if (expected.recheck !== undefined || expected.recipeDigest !== undefined)
@@ -120,17 +174,61 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate }) 
     };
     // MONO-503: successor bugs never hold merge; the orchestrator files each one as a new issue.
     const successors = [];
-    check('task', { issue, head }, { shipCertificate });
+    check('task', { issue, head }, mode === 'ship' ? { shipCertificate } : {});
+    // main-final is only for a task the host put on the new rules (expectations with kind).
+    need(mode === 'ship' || taskPolish, 'main-final needs the polish pass with kind items');
     if (final) {
       check('project', final, { project: task.project, build,
-        ...(final.issue === issue ? { shipCertificate } : {}) });
+        ...(final.issue === issue && mode === 'ship' ? { shipCertificate } : {}) });
     }
     return { state: 'passed', reason: final ? 'task and project QA passed' : 'task QA passed',
-      ...(successors.length ? { successors } : {}), lists };
+      ...(successors.length ? { successors } : {}), lists, ...(taskPolish ? { polish: task.project === null ? 'issue' : 'project' } : {}),
+      ...((closesProject || (taskPolish && project && last)) ? { closesProject: true } : {}) };
   } catch (error) {
     return { state: ['ENOENT', 'QA_PASS_OPEN'].includes(error.code) ? 'waiting' : 'failed',
-      reason: error.message.startsWith('QA: ') ? error.message : `QA: ${error.message}`, connected, ...(connected ? { lists } : {}) };
+      reason: error.message.startsWith('QA: ') ? error.message : `QA: ${error.message}`, connected, ...(connected ? { lists } : {}),
+      ...(polish ? { polish: true } : {}) };
   }
+}
+
+// MONO-522 (U8): the polish task closes without changes when every required check on one SHA of the current main
+// passed: its task pass and, in a project, the project pass, both main-final. The caller supplies the freshly read main
+// SHA as `head`; the host state already names it as the polish task head. gate.json of that SHA keeps the four lists;
+// the project row is recorded as closed without changes there, and the gates count it merged at that SHA, with no PR.
+export function closePolish({ root, config, issue, head, at = new Date().toISOString() }) {
+  need(/^[A-Z][A-Z0-9]*-\d+$/.test(issue ?? '') && sha(head), 'close-polish needs an issue key and a full main SHA');
+  const stateFile = path.join(root, 'qa/state.json'), before = read(stateFile);
+  const file = gateFile(root, issue, head);
+  // A retry after the closure answers from the closure itself and never rewrites its gate.json.
+  if (before.tasks?.[issue]?.closedWithoutChanges === true && before.tasks[issue].head === head) {
+    const gate = closedGate(root, { issue, head });
+    return { state: 'closed', issue, head, at: gate.at, lists: gate.lists, ...(gate.polish === 'project' ? { closing: MOBILE_RELEASE_LINE } : {}) };
+  }
+  const qa = qaDeliveryState({ root, config, issue, head, mode: 'main-final' });
+  if (qa.state === 'not-connected') return { state: 'blocked', reason: 'QA: closing without changes needs the tester', qa: qa.state };
+  let passed = qa.state === 'passed' && Boolean(qa.polish);
+  // gate.json goes only into the real build folder of this task: qa/, qa/<KEY>/ and qa/<KEY>/<head>/ without symlinks.
+  const real = file => { try { return fs.lstatSync(file).isSymbolicLink() ? null : fs.realpathSync(file); } catch { return null; } };
+  const qaDir = real(path.join(root, 'qa')), taskDir = real(path.join(root, 'qa', issue)), dir = real(path.dirname(file));
+  const safe = qaDir !== null && taskDir === path.join(qaDir, issue) && dir === path.join(qaDir, issue, head);
+  // The state is reread before anything is published: it must still name this SHA and the same composition.
+  const state = read(stateFile), task = state.tasks?.[issue];
+  const sameRows = key => JSON.stringify(state.projects?.[key]?.issues ?? null) === JSON.stringify(before.projects?.[key]?.issues ?? null);
+  const unchanged = task?.head === head && task.project === before.tasks?.[issue]?.project && (task.project === null || sameRows(task.project));
+  if (!unchanged) passed = false;
+  let previous = null; try { previous = read(file); } catch {}
+  if (safe && previous?.closedWithoutChanges !== true)
+    atomicJson(file, { issue, head, state: passed ? qa.state : unchanged ? qa.state : 'waiting',
+      reason: unchanged ? qa.reason : 'QA: host state changed during the closure', lists: qa.lists ?? null, mode: 'main-final',
+      polish: qa.polish ?? null, closedWithoutChanges: passed && safe, at });
+  if (!unchanged) return { state: 'waiting', reason: 'QA: host state changed during the closure; run close-polish again', lists: qa.lists };
+  if (!passed) return { state: qa.state === 'waiting' ? 'waiting' : 'blocked', reason: qa.reason, lists: qa.lists };
+  need(safe, `build folder qa/${issue}/${head} must be a real folder inside qa/${issue}/`);
+  state.tasks[issue] = { ...task, closedWithoutChanges: true, mergedAt: at };
+  const row = qa.polish === 'project' ? state.projects[task.project].issues.find(entry => entry.issue === issue) : null;
+  if (row) Object.assign(row, { mergedAt: at, closedWithoutChanges: true });
+  atomicJson(stateFile, state);
+  return { state: 'closed', issue, head, at, lists: qa.lists, ...(qa.polish === 'project' ? { closing: MOBILE_RELEASE_LINE } : {}) };
 }
 
 export function requireQaPassed(input) {

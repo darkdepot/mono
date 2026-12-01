@@ -9,7 +9,7 @@ import { validateDeployConfig, affected } from './deploy-config.mjs';
 import { validateShipCertificate } from './ship-certificate.mjs';
 import { readShipSnapshot, isReviewBot, isBotCheck } from './gate.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
-import { requireQaPassed } from './qa-gate.mjs';
+import { requireQaPassed, MOBILE_RELEASE_LINE } from './qa-gate.mjs';
 import { check as landingCheck } from './orchestrator/landing-guard.mjs';
 
 const scripts = path.dirname(fileURLToPath(import.meta.url));
@@ -159,7 +159,8 @@ export async function runDeploy(command, request, clock = {}) {
         catch (error) { if (!error.qa) throw error; qa = error.qa; }
         // The latest check replaces an earlier gate.json of this head, so a stale pass never reaches the outcome.
         const file = gateFile(request.root, request.issue, request.head);
-        if (qa.lists || fs.existsSync(file)) save(file, { issue: request.issue, head: request.head, state: qa.state, reason: qa.reason, lists: qa.lists ?? null, at: now() });
+        if (qa.lists || fs.existsSync(file)) save(file, { issue: request.issue, head: request.head, state: qa.state, reason: qa.reason, lists: qa.lists ?? null,
+          ...(typeof qa.polish === 'string' ? { polish: qa.polish } : {}), ...(qa.closesProject ? { closesProject: true } : {}), at: now() });
         if (!['passed', 'not-connected'].includes(qa.state)) return { state: 'blocked', outcome: null, qa: qa.state, reason: qa.reason, lists: qa.lists,
           lines: [`Не вливаю: ${qa.state === 'waiting' ? 'нет итога тестировщика на этой сборке' : 'тестировщик держит задачу'}.`] };
       }
@@ -549,7 +550,9 @@ export async function runDeploy(command, request, clock = {}) {
       // MONO-520 (U7): the four QA lists of the merged build reach the outcome; only the passed gate.json of that head counts.
       const gate = fs.existsSync(gateFile(request.root, run.issue, run.head)) ? readJson(gateFile(request.root, run.issue, run.head)) : null;
       const result = { outcome: rows[0]?.outcome ?? (bare ? order[2] : null), ...bare, targets: rows, followups: run.followups ?? [], noTargets: !rows.length && !bare, projectUpdateAllowed: rows.length > 0 && rows.every(row => row.versionProven && ['выкатили и проверили', 'выкатили, не проверено'].includes(row.outcome)),
-        ...(gate?.state === 'passed' && gate.issue === run.issue && gate.head === run.head && gate.lists ? { qa: { state: gate.state, lists: gate.lists } } : {}) };
+        ...(gate?.state === 'passed' && gate.issue === run.issue && gate.head === run.head && gate.lists ? { qa: { state: gate.state, lists: gate.lists,
+          // MONO-522 (U8): the polish task of a project closes it even without a proven mobile release, with this line.
+          ...(gate.polish ? { polish: gate.polish } : {}), ...(gate.closesProject ? { closing: MOBILE_RELEASE_LINE } : {}) } } : {}) };
       run.closedAt = now(); run.outcome = result; persist();
       return { state: 'closed', ...result };
     }

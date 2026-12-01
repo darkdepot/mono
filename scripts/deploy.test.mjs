@@ -777,6 +777,43 @@ test('MONO-520 QA refusal returns blocked without a run file; gate.json and the 
   assert.deepEqual(Object.keys(out.qa.lists), ['passed', 'holding', 'polish', 'standGap', 'separate']);
   assert.deepEqual(out.qa.lists.standGap.map(row => row.item), ['L-EMPTY']);
 });
+test('MONO-522 the polish task merged by PR: look in taskCriteria holds; the outcome names the polish task', async t => {
+  const f = fixture(t), gate = qaGate(f, 'MONO-423', H, { green: true });
+  const stateFile = path.join(f.root, 'qa/state.json'), expectedFile = path.join(path.dirname(gate), 'task-expected.json');
+  fs.writeFileSync(stateFile, JSON.stringify({ tasks: { 'MONO-423': { head: H, project: null, polish: true } }, projects: {} }));
+  // The polish pass needs every look as a task criterion.
+  const r = await f.call('merge');
+  assert.equal(r.state, 'blocked'); assert.match(r.reason, /look item L-EMPTY must be in taskCriteria/);
+  const expected = JSON.parse(fs.readFileSync(expectedFile)); expected.taskCriteria.push('L-EMPTY');
+  fs.writeFileSync(expectedFile, JSON.stringify(expected));
+  assert.equal((await f.call('merge')).state, 'merged');
+  assert.equal(JSON.parse(fs.readFileSync(gate)).polish, 'issue');
+  await f.call('prove');
+  const out = await f.call('outcome');
+  assert.deepEqual([out.qa.polish, out.qa.closing], ['issue', undefined]);
+  // A stand gap still out of reach stays in the report: the task merged with it.
+  assert.deepEqual(out.qa.lists.standGap.map(row => row.item), ['L-EMPTY']);
+});
+test('MONO-522 the project polish task merged by PR: the outcome carries the owner line for the project close', async t => {
+  const f = fixture(t), gate = qaGate(f, 'MONO-423', H, { green: true }), dir = path.dirname(gate);
+  const expectedFile = path.join(dir, 'task-expected.json'), expected = JSON.parse(fs.readFileSync(expectedFile));
+  expected.taskCriteria.push('L-EMPTY'); fs.writeFileSync(expectedFile, JSON.stringify(expected));
+  const before = 'c'.repeat(40), build = [{ issue: 'MONO-400', head: before }, { issue: 'MONO-423', head: H }];
+  fs.writeFileSync(path.join(f.root, 'qa/state.json'), JSON.stringify({ tasks: { 'MONO-423': { head: H, project: 'p' }, 'MONO-400': { head: before, project: 'p' } },
+    projects: { p: { issues: [{ issue: 'MONO-400', head: before, statusType: 'completed', mergedAt: '2026-12-01T00:00:00Z', labels: [] },
+      { issue: 'MONO-423', head: H, statusType: 'started', mergedAt: null, labels: ['Доводка'] }] } } }));
+  const proof = path.join(dir, 'r1.cast'); fs.writeFileSync(proof, 'evidence');
+  const items = [{ id: 'R1', source: 'requirement', expectation: 'Whole project flow works' }];
+  const project = { scope: 'project', project: 'p', issue: 'MONO-423', head: H, base: OLD, kind: 'behavior', mode: 'ship', recipeSource: 'config',
+    evidenceRoot: dir, build, expectedItems: items, taskCriteria: [] };
+  fs.writeFileSync(path.join(dir, 'project-expected.json'), JSON.stringify(project));
+  fs.writeFileSync(path.join(dir, 'project-report.json'), JSON.stringify({ certificate: 'mono-qa certificate\n' + JSON.stringify({ ...project,
+    gateEligible: true, verdict: 'passed', items: items.map(item => ({ ...item, outcome: 'passed', evidence: [proof] })) }) }));
+  assert.equal((await f.call('merge')).state, 'merged');
+  await f.call('prove');
+  const out = await f.call('outcome');
+  assert.deepEqual([out.qa.polish, out.qa.closing], ['project', 'мобильный выпуск решает владелец']);
+});
 test('MONO-520 waiting tester blocks merge without a run; a run merged before gate.json closes without lists', async t => {
   const f = fixture(t);
   const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg));

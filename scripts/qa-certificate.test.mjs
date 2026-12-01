@@ -755,3 +755,93 @@ test('MONO-520 review: an earlier visual remark keeps its own fields and takes t
   const both = qaLists(f.check({ ...cert, remarks: [{ id: 'R1', outcome: 'not-rechecked' }] }, { ...base, remarks: [other] })).polish;
   assert.deepEqual(both.map(entry => [entry.item, entry.bug ?? null, entry.remark ?? null]), [['L04', 'R1', null], ['L05', null, 'R1']]);
 });
+
+// MONO-522 (U8): the final pass of the polish task holds on look; main-final opens gates only for the polish closure.
+const polishOf = f => {
+  const expected = structuredClone(f.expected);
+  expected.polish = true;
+  expected.taskCriteria = [...new Set([...expected.taskCriteria, ...expected.expectedItems.filter(item => item.kind === 'look').map(item => item.id)])];
+  return expected;
+};
+test('MONO-522 polish final pass: look is a task criterion and a failed look holds', t => {
+  const f = kindFixture(t, 'pass5-kind');
+  // The polish pass needs look in taskCriteria; the plain pass refuses it there.
+  assert.throws(() => f.check(f.cert, { ...f.expected, polish: true }), /look item L01 must be in taskCriteria/);
+  const expected = polishOf(f);
+  // A visual remark cannot cover a look in the polish pass: the glyph holds as acceptance.
+  assert.throws(() => f.check(f.cert, expected), /why visual must be a successor on a look item outside the polish task/);
+  const holding = structuredClone(f.cert);
+  holding.bugs = holding.bugs.map(bug => bug.item === 'L04' ? { ...bug, class: 'blocking', why: 'acceptance' } : bug);
+  const lists = qaLists(f.check(holding, expected));
+  assert.ok(ids(lists.holding).includes('L04'));
+  assert.deepEqual(lists.polish, []);
+  // A failed look without any bug is a failed task criterion: still holding.
+  const bare = structuredClone(holding); bare.bugs = bare.bugs.filter(bug => bug.item !== 'L04');
+  assert.ok(ids(qaLists(f.check(bare, expected)).holding).includes('L04'));
+  // Green requires the look too.
+  const green = structuredClone(bare); green.bugs = green.bugs.filter(bug => bug.class !== 'blocking'); green.verdict = 'passed';
+  assert.throws(() => f.check(green, expected), /green verdict has a blocking bug, a failed or an unverified item/);
+  assert.throws(() => f.check(f.cert, { ...expected, polish: 'yes' }), /polish must be a boolean/);
+});
+
+test('MONO-522 polish final pass repeats or closes every remark; a stand gap may stay with its reason', t => {
+  const f = kindFixture(t, 'pass5-kind');
+  const expected = polishOf(f);
+  const remark = { id: 'EXAMPLE-3:RM-1', item: 'L05', artboard: 'artboard-05', mode: 'light', expected: 'No error line', actual: 'An extra error line', head: 'c'.repeat(40), evidence: [] };
+  const gap = { id: 'EXAMPLE-3:stand:L09', item: 'L09', artboard: 'artboard-09', mode: 'light', expected: 'Empty feed', actual: null, head: 'c'.repeat(40), evidence: [], standGap: true };
+  const cert = structuredClone(f.cert);
+  cert.bugs = cert.bugs.map(bug => bug.item === 'L04' ? { ...bug, class: 'blocking', why: 'acceptance' } : bug);
+  const run = outcomes => f.check({ ...cert, remarks: outcomes }, { ...expected, remarks: [remark, gap] });
+  assert.throws(() => run([{ id: remark.id, outcome: 'not-rechecked' }, { id: gap.id, outcome: 'not-rechecked', reason: 'no seed for an empty feed' }]),
+    /the polish pass must repeat or close remark EXAMPLE-3:RM-1/);
+  assert.throws(() => run([{ id: remark.id, outcome: 'repeated' }, { id: gap.id, outcome: 'not-rechecked' }]), /stand gap with its reason/);
+  assert.throws(() => run([{ id: remark.id, outcome: 'repeated' }]), /open remark EXAMPLE-3:stand:L09 has no outcome/);
+  const lists = qaLists(run([{ id: remark.id, outcome: 'closed', evidence: [f.abs('polish/rm-1-ok.png')] }, { id: gap.id, outcome: 'not-rechecked', reason: 'no seed for an empty feed' }]));
+  assert.deepEqual(lists.standGap.map(row => [row.remark, row.reason]), [[gap.id, 'no seed for an empty feed']]);
+  assert.equal(lists.polish.some(row => row.remark === remark.id), false);
+});
+
+test('MONO-522 main-final opens gates only for the polish closure; given-version never does', t => {
+  const f = fixture(t), check = f.check;
+  // A polish pass carries look items of every artboard, task criteria there.
+  const look = { id: 'L1', source: 'design', expectation: 'Artboard 01 1 to 1', kind: 'look', artboard: 'artboard-01', mode: 'light' };
+  const expected = { ...f.expected, expectedItems: [...f.expected.expectedItems, look], taskCriteria: ['C1', 'L1'] };
+  const cert = { ...f.cert, items: [...f.cert.items, { id: 'L1', source: 'design', expectation: look.expectation, outcome: 'passed', evidence: [f.proof] }] };
+  const mainFinal = { ...cert, mode: 'main-final', gateEligible: false };
+  const plain = { ...expected, mode: 'main-final', shipCertificate: undefined };
+  const bare = { ...f.expected, mode: 'main-final', shipCertificate: undefined }, bareCert = { ...f.cert, mode: 'main-final', gateEligible: false };
+  assert.equal(check(bareCert, bare).gateEligible, false);
+  assert.throws(() => check({ ...bareCert, gateEligible: true }, bare), /gateEligible mismatch/);
+  // No ship certificate is read in main-final; the polish closure is eligible.
+  assert.equal(check({ ...mainFinal, gateEligible: true }, { ...plain, polish: true }).gateEligible, true);
+  assert.throws(() => check({ ...cert, mode: 'given-version', gateEligible: true }, { ...expected, mode: 'given-version', polish: true }), /gateEligible mismatch/);
+  assert.equal(check({ ...cert, mode: 'given-version', gateEligible: false }, { ...expected, mode: 'given-version', polish: true }).gateEligible, false);
+  // A file recipe never opens gates, main-final included.
+  assert.throws(() => check({ ...mainFinal, gateEligible: true, recipeSource: 'file' }, { ...plain, polish: true, recipeSource: 'file' }), /gateEligible mismatch/);
+});
+
+test('MONO-522 review: a repeated remark holds the polish pass; the polish pass is never short or without looks', t => {
+  const f = kindFixture(t, 'pass5-kind');
+  const expected = polishOf(f);
+  const remark = { id: 'EXAMPLE-3:RM-1', item: 'L05', artboard: 'artboard-05', mode: 'light', head: 'c'.repeat(40), evidence: [] };
+  const green = structuredClone(f.cert);
+  green.bugs = []; green.verdict = 'passed';
+  for (const item of green.items) { item.outcome = 'passed'; delete item.reason; if (!item.evidence.length) item.evidence = [f.abs(`polish/${item.id}.png`)]; }
+  const run = (outcome, verdict = 'passed') => f.check({ ...green, verdict, remarks: [{ id: remark.id, outcome, ...(outcome === 'closed' ? { evidence: [f.abs('polish/ok.png')] } : {}) }] },
+    { ...expected, remarks: [remark] });
+  assert.equal(run('closed').verdict, 'passed');
+  assert.throws(() => run('repeated'), /repeated remark of the polish pass/);
+  assert.equal(run('repeated', 'failed').verdict, 'failed');
+  const short = { ...f.cert, kind: 'no-behavior', reason: 'Only text' }; delete short.items; delete short.bugs;
+  assert.throws(() => f.check(short, { ...expected, kind: 'no-behavior' }), /polish pass needs a behavior pass with look items/);
+});
+
+test('MONO-522 advisor: the recheck of a polish task reads its earlier pass by the polish rules', t => {
+  const f = recheckFixture(t);
+  const look = { kind: 'look', artboard: 'artboard-02', mode: 'light' };
+  const mark = expected => { const copy = structuredClone(expected); Object.assign(copy.expectedItems[1], look); copy.taskCriteria = ['C1', 'C2', 'C3']; return copy; };
+  // Head A saved its expectations without the polish flag (the gate set it); B rechecks with it.
+  f.save(f.heads.A, f.certA, mark(f.expectedA));
+  const expectedB = { ...mark(f.expectedB), polish: true };
+  assert.equal(f.check(f.certB, expectedB).verdict, 'passed');
+});
