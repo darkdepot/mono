@@ -59,7 +59,8 @@ about 1 MB (six groups a pass) takes three waves a pass, well inside it; if a ga
 anyway, the finished groups are already saved and the collection retry runs only the missing ones. A crash before a receipt
 may retry `collectionRetries` times (default 1) with the same admission; failure
 receipts reconcile without another review. Receipts are unsigned: `evidenceRoot`
-outside every worker grant is the trust anchor.
+outside every worker grant is the trust anchor. A hostile operator is out of scope:
+one user on one host.
 See [collection recovery](references/orchestration-delivery.md#delivery-write-barriers).
 
 ## Один владелец этапа
@@ -855,6 +856,24 @@ Handoff keeps an Issue to one screen or one flow, about 400 changed lines or 25 
 продолжаются без нового согласия. Формат и резолвер прежние. Окно перед стартом
 и неизвестный после перезапуска незаписанный отзыв остаются принятыми ограничениями.
 
+The [issue-only lane](references/issue-only-lane.md) background: the `issue-only`
+label is the filterable human signal, the marker the machine receipt. This repository
+opted in for its own one-PR work with its owner principal; consumer products stay
+disabled until their repository opts in explicitly. The assurance vector,
+route-record and reducer stay outside the lane; deep/risky fall back until later
+safety modules exist, and live QA may later add per-step acceptance-ID tracing.
+`scripts/resolve-issue-context.mjs` follows the config-script shape of
+`scripts/project-config.mjs`. Its fingerprint is SHA-256 over the whole body with
+every marker block removed, trailing whitespace stripped, blank-line runs collapsed
+and leading indentation kept; no section-derived fingerprint exists, and
+oracle/risk/completeness parsing never narrows hash coverage (fences, nesting,
+duplicates or delimiters cannot carry unbound scope). `broken marker` covers an
+unknown version, missing/extra/duplicate fields, unparseable machine lines,
+invalid or mismatched risk, an empty oracle, incomplete self-contained
+scope/behavior or non-goals, mismatched Acceptance IDs and forbidden route-record
+fields; `stale marker` covers a stale body; `invalid config` a malformed lane (a
+non-object lane or non-boolean `enabled`). Installation: [install](references/install.md).
+
 Use `mono:handoff` for [Project-first repair](references/repair-machine.md#classification-table): classify the exact proposed change, obtain report-only review, apply the class-specific worker, snapshot, approval and lifecycle effects, then check readiness. Risk growth or ambiguity raises the class. Review never repairs; `mono:check` never mutates. Accepted pre-ship drift belongs to `mono:ship`.
 
 ## Gates
@@ -873,6 +892,19 @@ A gate proves only its stated boundary. `mono:review` returns quality/risk findi
 | Deploy verification and live QA | Certified change was merged and delivered to the target; acceptance was checked where consumed, with explicit evidence or a permitted recorded skip |
 
 Ship also requires recorded valid outcomes for pre-ship review, readiness, and documentation. Apply only the repository's accepted check exceptions. Pending or unknown evidence is not success; terminal failures stop the gate. A new head invalidates its old proof. The gate accumulates evidence on the current head, waits the configured quiet interval after events, and stops at its deadline rather than waiting forever.
+
+Ship clocks come from `orchestration.delivery`: `pollSec` 10, `quietSec` 120 and
+`evidenceLimitSec` 7200 by default, all positive seconds.
+
+The installed `gate.mjs ship --request <json>` passes only an open stable head with
+sealed head/merge-base preflight, passed pre-ship review and readiness, docs run,
+unchanged or authorized unavailable, CI green or accepted terminal non-blocking, bot
+replied, timed out or absent, no unresolved threads, own drafts, change requests or
+unaddressed remarks, and a finished quiet pause. Merge state must be MERGEABLE/CLEAN,
+or UNSTABLE only for accepted failures; UNKNOWN and empty rollups are awaited.
+A bot check still running after the bot outcome is settled does not block. A
+rules API 403/404 is unavailable, not success; other reads retry to the evidence
+deadline and their expiry parks.
 
 Configure PR bots with `orchestration.ship.botChecks`: unique names, default
 `["Greptile Review"]`, or `[]` for no bot. Dispatch pins the immutable-base policy;
@@ -965,6 +997,11 @@ The review round runs on a read-only export of the pinned tree and needs no writ
 Record technical decisions as “Decided independently” in owner-facing reporting. Ask about scope, slicing, risk acceptance and design with prepared options and a recommendation; show design choices visually. Do not ask questions whose answer is already in the repository, Linear or config. The worker sends a blocked question and recommendation through its report to the orchestrator. When the owner has said to work without him, the orchestrator decides technical and reversible questions itself with «Решил сам:», sends owner questions as non-blocking messages, never a question window, and keeps working.
 
 The orchestrator uses the owner-selected launch model and reports its authoritative identity or «не удалось определить», without a policy verdict; product overrides for this role remain refused. Second Voice selection still follows the actual orchestrator family. Resolve other role defaults from [the roles table](references/model-policy.md#roles) plus validated product `models` overrides, never helper defaults. Risk has four classes: `tiny`, `standard`, `deep`, `risky`; use the higher approved/final-diff class. Risk controls review depth and artifact needs, while a complex worker is an explicit orchestrator launch decision with a recorded reason. Preserve model/effort provenance; missing authoritative runtime data means unverified, not compliant. Policy changes govern new launches after installation, without rewriting historical records; role models change only between waves, never while attempts are live.
+
+Owner decision dates for the policy roles: `orchestrator` 2026-10-13; `scout`
+2026-10-17; `code-review` 2026-11-01; `second-voice`, `second-voice-alt`,
+`worker-default`, `worker-complex`, `worker-claude`, `idea-helper` and
+`code-review-checker` 2026-11-27; `qa` and `autoreview` undated.
 
 Mono pilots product `models` overrides in [config](.agents/mono-workflow.config.json): [role:second-voice](references/model-policy.md#roles) reviews packages and decisions (Project, PRD, Tech Spec, Issues); [role:code-review](references/model-policy.md#roles) reviews code before the PR, with [role:code-review-checker](references/model-policy.md#roles) only for P0/P1 of a risky task. Each role resolves independently from the policy table and product overrides. The pilot accepts same-family Codex worker/code-reviewer pairing. Remove `models` to roll back.
 
@@ -1466,7 +1503,22 @@ relative * / ** globs; omitted means all files. See the [web](skills/deploy/refe
 [local](skills/deploy/references/local.md) and [pack](skills/deploy/references/pack.md)
 recipes. Each block needs owner yes in its own product session. Web paths cover
 the product's ignore-build list and mobile uses none. Mono's exact block is
-`{"targets":[{"kind":"pack"}]}`.
+`{"targets":[{"kind":"pack"}]}`. Product sessions write their own blocks; Mono
+only reads other products' blocks. Block examples:
+
+- web: `{"targets":[{"kind":"vercel","paths":["src/**"],"domain":"app.example.com","team":"team_id","check":"node scripts/smoke.mjs"}]}`;
+- local: `{"targets":[{"kind":"local","paths":["src/**"],"command":"node scripts/local.mjs","check":"node scripts/health.mjs"}]}`.
+
+The local `command` is the product's own script with three subcommands:
+`install <commit>`, `restore <commit>` and `status`. `install` saves the prior
+build BEFORE changing any file; when it cannot save it, it refuses and the
+install stops before files are replaced. `status` prints JSON with `copyCommit`,
+`processCommit`, `startedAt` (ISO or epoch milliseconds) and the booleans
+`installing` and `restoring`. Deploy then requires both the copy and the running
+process to contain the merge, with the process started after the install intent.
+`deploy.mjs merge` locks the run and rereads PR, head, checks, remarks, QA and
+landing before merging, and records the previous deployment; `qa.beforeMerge`
+needs the host tester's pass on the same head.
 
 `deploy.mjs` commands merge/prove/local/check/rollback/return/outcome accept
 `--request FILE`. It locks one open run per product in landing/deploy, records
@@ -1562,6 +1614,13 @@ node scripts/project-config.mjs --repo /path/to/product --check
 Configure product/team names, Linear/repository languages, narrow artifact roots, ship, documentation, review-feedback and deploy targets. Ship and review feedback are built into `mono:ship`: `workflows.ship` accepts `null`, `mono` or `gstack ship`, `workflows.reviewFeedback` accepts `null`, `mono` or `compound-engineering:ce-resolve-pr-feedback`; all of them mean the built-in Ship, and any other value fails the config check with that reason. The old `prerequisites.autoreviewHelper` field is no longer required and is accepted silently. `workflows.implementation` remains valid for existing configs but is no longer read by mono:implement; no external implementation engine or learnings helper is needed. Optional workflows may be `null`. Without a `deploy` block a green PR still merges after all pre-merge checks and closes «выкатили, не проверено»; an invalid block refuses; old `workflows.deploy` and `deployApproval` are accepted and ignored. Optional QA/authentication policy defines how live verification accesses the product; owner-session access requires permission. `--clean` removes legacy generated Mono and previous-brand workflow files while migrating project policy.
 
 Optional `models.roles` overrides model routes within the [role/transport matrix](references/model-policy.md#product-overrides).
+A role override names `engine` or `transport`, `model`, `effort` or `effortByRisk`
+and `provider{id,endpoint,credentialEnv}`; an engine change needs a compatible
+model, effort and provider. Efforts: Claude/Codex low|medium|high|xhigh|max;
+Kimi on|off; Pi off|minimal|low|medium|high|xhigh. A `pairingAccepted` entry is
+`{producer,reviewer,riskClasses,linearDecision,by,date}`; routes bind engine/model,
+effort or effortByRisk, `provider{id,endpoint}` and credentialEnv, and the
+producer route adds its role.
 The legacy `autoreview` role (old pins and configs only; it never runs) accepts claude, kimi, pi or codex with `effortByRisk` for all five risk keys.
 Worker Codex roles stay on Codex, worker Claude stays on Claude; Second Voice stays
 cross-vendor and the orchestrator is not overridable. The CLI worker launcher
@@ -1866,7 +1925,9 @@ on Claude Code 2.1.316 / pack 0.42.0 confirmed replies, thread resolution and PR
 comments with existing transport permissions. Use one bare `gh api` per Bash
 call. A compound-command denial means retry the same write bare; only denial
 of the bare write stops delivery with «нет права публиковать ответы». Raw GitHub responses and denied/successful
-session fixtures for the next Ship work live in `scripts/fixtures/claude-pr-replies/`;
+session fixtures for the next Ship work live in `scripts/fixtures/claude-pr-replies/`
+(its [README](scripts/fixtures/claude-pr-replies/README.md) records the `COMMENTED`
+read-back, the bot mention and the PR #244 cleanup);
 replay them with `node --test scripts/claude-delivery.test.mjs`. Replay does not
 replace the orchestrator's live GitHub check before merge.
 The model-policy scan treats only the exact recorded journals and launch JSON
@@ -1894,6 +1955,7 @@ node scripts/verify.mjs
 ```
 
 The entry point includes `git diff --check`, syntax checks, artifact/workflow checks and isolated plugin runtime fixtures.
+A green run also prints both reading budgets from `scripts/read-budget.mjs` (delivery and Deploy): bytes, ceiling and remaining bytes.
 Its session-audit step runs every `*.test.mjs` of the project skill `.claude/skills/session-audit/scripts/` (not part of the pack) on synthetic fixtures without listing the files.
 It also runs the recorded code-review round and evaluation fixtures:
 `node --test scripts/code-review.test.mjs scripts/code-review-eval.test.mjs scripts/code-review-real.test.mjs scripts/code-review-login.test.mjs scripts/code-review-cause.test.mjs scripts/claude-login.test.mjs scripts/login-preflight.test.mjs`.
