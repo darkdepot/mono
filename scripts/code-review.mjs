@@ -1027,16 +1027,16 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
       const added = new Set([...t.keys()].filter(line => t.get(line) > (o.get(line) ?? 0))), removed = new Set([...o.keys()].filter(line => o.get(line) > (t.get(line) ?? 0)));
       const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-review-undone-'));
       try {
-        const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+        const policy = gitReadPolicy(worktree);
         const [fo, ft, fm, fn, fe] = ['old', 'task', 'main', 'now', 'expected'].map(name => path.join(scratch, name));
         [fo, ft, fm, fn].forEach((name, index) => fs.writeFileSync(name, sides[index]));
-        const merged = spawnSync('git', ['merge-file', '-p', '--', ft, fo, fm], { cwd: scratch, env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-        if (merged.status === 0) {
-          fs.writeFileSync(fe, merged.stdout);
-          const diff = spawnSync('git', ['diff', '--no-index', '--no-color', '--no-ext-diff', '--no-textconv', '--unified=0', '--', fe, fn], { cwd: scratch, env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-          if (![0, 1].includes(diff.status)) return [];
+        let merged = null;
+        try { merged = readGit(scratch, policy.env, policy.args, ['merge-file', '-p', '--', ft, fo, fm]); } catch { /* conflicts: count lines below */ }
+        if (merged !== null) {
+          fs.writeFileSync(fe, merged);
+          const diff = readGit(scratch, policy.env, policy.args, ['diff', '--no-index', '--no-color', '--no-ext-diff', '--no-textconv', '--unified=0', '--', fe, fn], false, null, [0, 1]);
           let inHunk = false;
-          for (const row of diff.stdout.split('\n')) {
+          for (const row of diff.split('\n')) {
             if (row.startsWith('@@')) { inHunk = true; continue; }
             if (!inHunk || !row.slice(1).trim()) continue;
             if (row.startsWith('-') && added.has(row.slice(1))) gone.push(row);
