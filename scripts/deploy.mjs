@@ -169,11 +169,26 @@ export async function runDeploy(command, request, clock = {}) {
         if (run.qaRevision === null) try { run.qaRevision = advanceHostState(request.root, { issue: request.issue, head: request.head, at: merged.merged_at }); persist(); }
         catch (error) { if (gated()) throw new Error(`deploy: merge confirmed, qa/state.json not advanced (${error.message}); repeat merge`); }
       };
-      // Repaying that debt is all a repeated call of a recorded merge does: no QA read, rollback or repair check.
-      if (run?.merge && run.qaRevision === null && pr.merged) {
-        recordQaMerge(pr);
+      // GitHub's merge fact, then the state advance; right after `gh pr merge` this runs under the same state mutex.
+      const confirmMerge = () => {
+        const merged = gh(`repos/${request.repo}/pulls/${binding.pr}`);
+        need(merged.merged && merged.head.sha === request.head && SHA.test(merged.merge_commit_sha) && Number.isFinite(stamp(merged.merged_at)), 'merge not confirmed');
+        run.merge = merged.merge_commit_sha; run.mergedAt = stamp(merged.merged_at);
+        recordQaMerge(merged);
+      };
+      // The landing work after a confirmed merge (pack install record, main check) is done on every path to success.
+      const finish = async () => {
+        confirmMerge();
+        if (run.targets.some(target => target.recipe.kind === 'pack') && config.landing) {
+          const registryFile = path.join(request.root, 'workers.json');
+          const entry = fs.existsSync(registryFile) ? readJson(registryFile)[request.issue] : null;
+          if (entry?.attempt) cli(process.execPath, [path.join(scripts, 'orchestrator/landing-drain.mjs'), 'record', '--root', request.root, '--issue', request.issue, '--attempt', String(entry.attempt), '--pr', String(binding.pr), '--repo', request.repo, '--config', request.config]);
+        }
+        if (config.landing?.validation) { run.landing = await landingCheck({ root: request.root, repo: request.repo, sha: run.merge, config: request.config }); persist(); }
         return { state: run.landing && run.landing.code !== 0 ? 'waiting-validation' : 'merged', head: run.head, merge: run.merge, landing: run.landing, targets: run.targets.map(target => target.index) };
-      }
+      };
+      // Repaying that debt skips the QA read, rollback and repair checks, never the landing work.
+      if (run?.merge && run.qaRevision === null && pr.merged) return finish();
       let files, fileError;
       try { files = pages(`repos/${request.repo}/pulls/${binding.pr}/files`); }
       catch (error) { fileError = error.message; }
@@ -336,21 +351,12 @@ export async function runDeploy(command, request, clock = {}) {
           bindRepairs();
           persist(); // Immutable pre-merge rollback target is read back before gh writes.
           cli('gh', ['pr', 'merge', String(binding.pr), '--repo', request.repo, '--squash', '--match-head-commit', request.head]);
+          confirmMerge(); // before the state mutex is released: no snapshot read in between can predate the advance
           return null;
         });
         if (late) return late;
       }
-      const merged = gh(`repos/${request.repo}/pulls/${binding.pr}`);
-      need(merged.merged && merged.head.sha === request.head && SHA.test(merged.merge_commit_sha) && Number.isFinite(stamp(merged.merged_at)), 'merge not confirmed');
-      run.merge = merged.merge_commit_sha; run.mergedAt = stamp(merged.merged_at);
-      recordQaMerge(merged);
-      if (run.targets.some(target => target.recipe.kind === 'pack') && config.landing) {
-        const registryFile = path.join(request.root, 'workers.json');
-        const entry = fs.existsSync(registryFile) ? readJson(registryFile)[request.issue] : null;
-        if (entry?.attempt) cli(process.execPath, [path.join(scripts, 'orchestrator/landing-drain.mjs'), 'record', '--root', request.root, '--issue', request.issue, '--attempt', String(entry.attempt), '--pr', String(binding.pr), '--repo', request.repo, '--config', request.config]);
-      }
-      if (config.landing?.validation) { run.landing = await landingCheck({ root: request.root, repo: request.repo, sha: run.merge, config: request.config }); persist(); }
-      return { state: run.landing && run.landing.code !== 0 ? 'waiting-validation' : 'merged', head: run.head, merge: run.merge, landing: run.landing, targets: run.targets.map(target => target.index) };
+      return finish();
     }
     need(run?.merge, 'merged run required');
     const target = run.targets.find(row => row.index === Number(request.target));

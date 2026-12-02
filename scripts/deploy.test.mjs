@@ -64,6 +64,7 @@ if(name==='gh') {
  if(endpoint?.includes('/git/tags/')) send({object:{type:'commit',sha:s.tagObjects[endpoint.split('/').at(-1)]}});
  if(endpoint?.includes('/compare/')) { const pair=endpoint.split('/compare/')[1]; send(s.comparisons[pair]||{status:pair.split('...')[0]===pair.split('...')[1]?'identical':'behind',files:[]}); }
  if(endpoint?.includes('/check-runs')) { if(s.checkDelay) s.clock+=s.checkDelay; if(s.merged&&s.landingPending>0&&s.landingPending--) send({total_count:1,check_runs:[{id:1,name:'validate',head_sha:s.main,status:'in_progress',conclusion:null}]}); send({total_count:1,check_runs:[{id:1,name:'validate',head_sha:s.main,status:'completed',conclusion:s.landingRed?'failure':'success',completed_at:new Date(s.clock).toISOString()}]}); }
+ if(endpoint?.endsWith('/pulls/1')&&s.merged&&s.probeOnConfirm&&!s.confirmProbe){ try{ require('node:child_process').execFileSync(process.execPath,[s.probeScript,JSON.stringify(s.probeOnConfirm)],{stdio:'ignore'}); s.confirmProbe='free'; }catch{ s.confirmProbe='held'; } }
  if(endpoint?.endsWith('/pulls/1')) send({number:1,changed_files:Object.hasOwn(s,'changedFiles')?s.changedFiles:s.files.length,user:{login:'owner'},head:{sha:s.head},base:{ref:'main',repo:{full_name:'test/product'}},state:s.merged?'closed':'open',merged:s.merged,mergeable_state:(s.mergeState||'CLEAN').toLowerCase(),merged_at:s.merged?new Date(s.clock- (s.mergeAge||0)).toISOString():null,merge_commit_sha:s.merge});
  fail('unexpected gh '+JSON.stringify(a));
 }
@@ -1142,7 +1143,7 @@ test('MONO-529 review 3: an ungated outcome keeps the finished task rows while t
 // (run qaRevision null) holds every later gated merge on that root until its own merge call is repeated.
 test('MONO-529 review 3: an owed state advance of an ungated merge holds the next gated merge', async t => {
   const f = fixture(t), state = () => JSON.parse(fs.readFileSync(path.join(f.root, 'qa/state.json')));
-  let refuse = 1; const rename = fs.renameSync;
+  let refuse = 2; /* the confirmation under the lock and the tail each try once */ const rename = fs.renameSync;
   t.mock.method(fs, 'renameSync', (from, to) => { if (refuse && String(to).endsWith(path.join('qa', 'state.json'))) { refuse--; throw Object.assign(new Error('EIO: i/o error, rename'), { code: 'EIO' }); } return rename(from, to); });
   assert.equal((await f.call('merge')).state, 'merged', 'an ungated merge never stops on qa/');
   assert.equal(f.savedRun().qaRevision, null);
@@ -1171,7 +1172,7 @@ test('MONO-529 review 3: an owed state advance of an ungated merge holds the nex
 // still lets the retry advance an existing state; an invalid gated recipe keeps its structured refusal.
 test('MONO-529 review 3: an owed advance is repaid past a rollback, without a recipe, and an invalid recipe still refuses as before', async t => {
   const f = fixture(t), state = g => JSON.parse(fs.readFileSync(path.join(g.root, 'qa/state.json')));
-  let refuse = 1; const rename = fs.renameSync;
+  let refuse = 2; /* the confirmation under the lock and the tail each try once */ const rename = fs.renameSync;
   t.mock.method(fs, 'renameSync', (from, to) => { if (refuse && String(to).endsWith(path.join('qa', 'state.json'))) { refuse--; throw Object.assign(new Error('EIO: i/o error, rename'), { code: 'EIO' }); } return rename(from, to); });
   await f.badNew(); assert.equal(f.savedRun().qaRevision, null);
   await f.call('rollback', { repairIssue: 'MONO-424' }); await f.call('outcome');
@@ -1188,4 +1189,30 @@ test('MONO-529 review 3: an owed advance is repaid past a rollback, without a re
   const h = fixture(t); const bad = JSON.parse(fs.readFileSync(h.config)); bad.qa.beforeMerge = true; delete bad.qa.start; fs.writeFileSync(h.config, JSON.stringify(bad));
   const refused = await h.call('merge');
   assert.deepEqual([refused.state, refused.qa], ['blocked', 'failed']); assert.match(refused.reason, /start is required/);
+});
+
+// MONO-529 Greptile on #405: repaying an owed state advance skips the QA and rollback checks but still does the landing
+// work of the merge (the main check here), before it answers merged.
+test('MONO-529 Greptile: repaying an owed advance still runs the landing check', async t => {
+  const f = fixture(t, [{ kind: 'pack' }]); qaGate(f, 'MONO-423', H, { green: true });
+  const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.landing = { validation: { check: 'validate', timeoutSec: 1 } }; fs.writeFileSync(f.config, JSON.stringify(cfg));
+  let refuse = 1; const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (from, to) => { if (refuse && String(to).endsWith(path.join('qa', 'state.json'))) { refuse--; throw Object.assign(new Error('EIO: i/o error, rename'), { code: 'EIO' }); } return rename(from, to); });
+  await assert.rejects(f.call('merge'), /qa\/state.json not advanced/);
+  assert.deepEqual([f.read().merged, f.savedRun().qaRevision, f.savedRun().landing ?? null], [true, null, null]);
+  assert.equal((await f.call('merge')).state, 'merged');
+  assert.equal(typeof f.savedRun().qaRevision, 'number');
+  assert.equal(f.savedRun().landing.sha, M, 'the main check of the merge commit ran on the repaying call');
+});
+
+// MONO-529 Greptile on #405: GitHub's merge fact and the state advance come before the state mutex is released, so a
+// host state write tried while Deploy confirms the merge waits and cannot land a snapshot older than the advance.
+test('MONO-529 Greptile: the merge is confirmed and the state advanced under the state mutex', async t => {
+  const f = fixture(t); qaGate(f, 'MONO-423', H, { green: true });
+  const stateFile = path.join(f.root, 'qa/state.json'), stale = path.join(f.root, 'stale.json');
+  fs.copyFileSync(stateFile, stale);
+  f.mutate(s => { s.probeScript = probeScript; s.probeOnConfirm = { kind: 'state-write', root: f.root, source: stale, target: stateFile }; });
+  assert.equal((await f.call('merge')).state, 'merged');
+  assert.equal(f.read().confirmProbe, 'held', 'the state write tried during the confirmation was refused');
+  assert.equal(JSON.parse(fs.readFileSync(stateFile)).revision, 1);
 });
