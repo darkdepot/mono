@@ -1648,8 +1648,10 @@ values, the source of each value (`pack` or `product`) and the deprecated fields
 Launch pins, `baseModelConfig`, `deliveryConfig`, `shipBotChecks` and the QA host
 check read the raw main file, so pins and fingerprints do not move. A role `model`
 of `gpt-latest` or `claude-latest` follows the pack's model for that role and
-family; the alias pins the family, and an `engine` of the other family fails the
-check. While the main file has the old shape (it carries a deprecated field other
+family; the alias pins the family, and an `engine` of the other family is an
+error. The reader resolves aliases now; launches and pins take them with the next
+task of this package, so until then the config check refuses an alias and asks
+for the model name. While the main file has the old shape (it carries a deprecated field other
 than `workflows.deploy` and `workflows.qa`), a choice the pack writes itself goes
 to `.agents/mono-workflow.choices.json` next to it and the main file stays as it
 is; with a new-shape file the choice goes into the main file

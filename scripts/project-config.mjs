@@ -311,7 +311,11 @@ function validateConfig(config, failures) {
   if (hasPlaceholder(currentFields)) {
     failures.push("Project config contains unresolved <...> placeholder");
   }
-  try { validateModels(resolveAliases(config).config); } catch (error) { failures.push(error.message); }
+  // The reader resolves gpt-latest / claude-latest (U3), but launches and pins take them only with the next task of
+  // the package (T4); until then the check refuses an alias so the check and the launch agree.
+  const aliased = Object.entries(config.models?.roles ?? {}).filter(([, route]) => ["gpt-latest", "claude-latest"].includes(route?.model));
+  for (const [role, route] of aliased) failures.push(`models: ${role}: model alias ${route.model} works in launches from the next task of the package; name the model for now`);
+  if (!aliased.length) try { validateModels(resolveAliases(config).config); } catch (error) { failures.push(error.message); }
   try { validateLanding(config); } catch (error) { failures.push(error.message); }
   try { validateIdeaGate(config.ideaGate); } catch (error) { failures.push(error.message); }
   try { validateResearchGate(config.researchGate); } catch (error) { failures.push(error.message); }

@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import * as runtime from './runtime.mjs';
 import { packDefaults, readSettings, deprecatedFields, isOldShape, writeChoice, resolveAliases, CHOICES_FILE, CONFIG_FILE } from './settings.mjs';
 import { copyDesignSnapshot } from './orchestrator/design-snapshot.mjs';
@@ -162,7 +163,7 @@ test('a new product gets a minimal file of explicit choices that passes the chec
     // An alias naming one family with an engine of the other fails the check.
     fs.writeFileSync(path.join(repo, CONFIG_FILE), JSON.stringify({ ...config, models: { roles: { 'worker-default': { engine: 'claude', model: 'gpt-latest' } } } }));
     const alias = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', repo, '--check'], { encoding: 'utf8' });
-    assert.equal(alias.status, 1); assert.match(alias.stderr, /another family/);
+    assert.equal(alias.status, 1); assert.match(alias.stderr, /alias gpt-latest works in launches from the next task/);
   } finally { fs.rmSync(repo, { recursive: true, force: true }); }
 });
 
@@ -179,11 +180,11 @@ test('a choice goes to the choices file while the main file is old, to the main 
       child.stdout.on('data', data => { out += data; }); child.stderr.on('data', data => { err += data; });
       child.on('close', code => code === 0 ? resolve(out.trim()) : reject(new Error(err)));
     });
-    const written = await Promise.all([run('design.tool="figma"'), run('orchestration.ship.botChecks=[]'), run('models.roles.worker-default.model="gpt-latest"')]);
+    const written = await Promise.all([run('design.tool="figma"'), run('orchestration.ship.botChecks=[]'), run(`models.roles.worker-default.model=${JSON.stringify(model('worker-default', 'gpt'))}`)]);
     assert.deepEqual(written, [choices, choices, choices]);
     assert.deepEqual(fs.readFileSync(main), bytes);
     const saved = JSON.parse(fs.readFileSync(choices, 'utf8'));
-    assert.equal(saved.design.tool, 'figma'); assert.deepEqual(saved.orchestration.ship.botChecks, []); assert.equal(saved.models.roles['worker-default'].model, 'gpt-latest');
+    assert.equal(saved.design.tool, 'figma'); assert.deepEqual(saved.orchestration.ship.botChecks, []); assert.equal(saved.models.roles['worker-default'].model, model('worker-default', 'gpt'));
     const settings = readSettings({ file: main });
     assert.equal(settings.effective.design.tool, 'figma');
     assert.deepEqual(settings.effective.reviewBots, []);
@@ -312,5 +313,47 @@ test('the comparison sees choices and aliases as a difference and refuses two ol
     result = spawnSync(process.execPath, ['scripts/settings-compare.mjs', '--old', legacy, '--old-ref', 'HEAD', file], { encoding: 'utf8' });
     assert.equal(result.status, 1); assert.match(result.stderr, /not both/);
     assert.ok(fs.existsSync(legacy));
+  } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+});
+
+test('the config check and the launch agree on aliases until launches take them (T4)', () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-alias-check-'));
+  try {
+    fs.mkdirSync(path.join(repo, '.agents'));
+    const file = path.join(repo, CONFIG_FILE), check = () => spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', repo, '--check'], { encoding: 'utf8' });
+    const minimal = { schemaVersion: 1, projectName: 'Fixture', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } };
+    // Launch routes do not resolve aliases yet (T4) and refuse this route; the check refuses it too, with the reason.
+    fs.writeFileSync(file, JSON.stringify({ ...minimal, models: { roles: { 'worker-default': { model: 'gpt-latest' } } } }));
+    const refused = check();
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /worker-default: model alias gpt-latest works in launches from the next task of the package; name the model for now/);
+    assert.throws(() => runtime.resolveRole('worker-default', JSON.parse(fs.readFileSync(file, 'utf8'))), /models:/);
+    // The name the reader resolves the alias to passes the check and launches as that name.
+    const named = readSettings({ file, overlay: false }).effective.models.codex['worker-default'].model;
+    fs.writeFileSync(file, JSON.stringify({ ...minimal, models: { roles: { 'worker-default': { model: named } } } }));
+    assert.equal(check().status, 0);
+    assert.equal(runtime.resolveRole('worker-default', JSON.parse(fs.readFileSync(file, 'utf8'))).model, named);
+  } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+});
+
+test('skills selection reads the product settings with the choices file over them', () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-skills-select-'));
+  try {
+    const own = path.resolve(import.meta.dirname, '..');
+    fs.mkdirSync(path.join(scratch, '.agents'));
+    const file = path.join(scratch, CONFIG_FILE);
+    fs.writeFileSync(file, JSON.stringify({ schemaVersion: 1, projectName: 'Fixture', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' }, workflows: { implementation: null } }));
+    const select = () => {
+      const request = path.join(scratch, `request-${crypto.randomUUID()}.json`);
+      fs.writeFileSync(request, JSON.stringify({ configFile: file, worktree: own, base: 'HEAD', head: 'HEAD', purpose: 'change' }));
+      const result = spawnSync(process.execPath, ['scripts/skills-select.mjs', request], { encoding: 'utf8' });
+      assert.equal(result.status, 0, result.stderr);
+      return JSON.parse(result.stdout);
+    };
+    assert.deepEqual(select().hosts, []);
+    // The tester's skills set chosen in the choices file (the main file is old-shape and stays as it is).
+    const qa = JSON.parse(fs.readFileSync(path.join(own, '.agents/mono-workflow.config.json'), 'utf8')).qa;
+    fs.writeFileSync(path.join(scratch, CHOICES_FILE), JSON.stringify({ qa: { ...qa, skills: { ...qa.skills, perChange: false } } }));
+    assert.deepEqual(select().hosts, qa.skills.hosts);
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 });

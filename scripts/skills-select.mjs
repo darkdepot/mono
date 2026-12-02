@@ -5,7 +5,8 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { validateQaConfig } from './qa-recipe.mjs';
 import { loadCatalog } from './skills-catalog.mjs';
-import { readConfigFile } from './settings.mjs';
+// The product's settings with its choices file over them (MONO-545), as the stages see them.
+import { readSettings } from './settings.mjs';
 
 const git = (cwd, ...args) => execFileSync('git', args, {cwd, encoding:'utf8'});
 const matches = (file, rule) => rule.endsWith('/') ? file.startsWith(rule) : file === rule;
@@ -102,7 +103,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   try {
     const request = JSON.parse(fs.readFileSync(process.argv[2],'utf8'));
     const selection = request.configFile
-      ? selectQaScenarios({...request,config:readConfigFile(request.configFile),expected:request.expectedFile?JSON.parse(fs.readFileSync(request.expectedFile,'utf8')):request.expected})
+      ? selectQaScenarios({...request,config:readSettings({file:request.configFile}).merged,expected:request.expectedFile?JSON.parse(fs.readFileSync(request.expectedFile,'utf8')):request.expected})
       : selectScenarios(request);
     if (!request.configFile) saveSelection(request.output,selection);
     console.log(JSON.stringify(selection,null,2));
