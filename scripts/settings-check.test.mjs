@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import crypto from 'node:crypto';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults, readSettings, writeChoice, isOldShape } from './settings.mjs';
 import { settingsCheck, settingsApply, settingsRefuse, readersState, rewritePlan, legacyOffers, packVersion, REFUSALS_FILE } from './settings-check.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
@@ -218,7 +219,7 @@ test('U10: an unfinished attempt on an older pack waits; once it landed the rewr
   assert.equal(rewriteOffer(await settingsCheck(f.options)).waiting, false);
 });
 
-test('S8: a choice written after the show stops the write; an interrupted rewrite is finished without losing the choice', async t => {
+test('S8: a choice written after the show stops the write; a rewrite killed between the two files is finished without losing a choice', async t => {
   const f = fixture(t);
   writeChoice(f.repo, { 'design.tool': 'wonder' });
   const shown = await settingsCheck(f.options);
@@ -228,17 +229,56 @@ test('S8: a choice written after the show stops the write; an interrupted rewrit
   await assert.rejects(settingsApply({ ...f.options, consent: shown.consent, rewrite: true }), error => error.code === 'SHOW_AGAIN');
   assert.equal(f.bytes(), before);
   const fresh = await settingsCheck(f.options);
-  // Stop between the main file and the choices file: the main file is written, the choices file is still there.
-  const plan = rewritePlan(f.read(), JSON.parse(fs.readFileSync(path.join(f.repo, CHOICES_FILE), 'utf8')));
-  fs.writeFileSync(path.join(f.repo, CONFIG_FILE), JSON.stringify(plan.after, null, 2) + '\n');
+  // The writer died after replacing the main file: its journal and its settings lock stay, the choices file too.
+  const choicesBytes = fs.readFileSync(path.join(f.repo, CHOICES_FILE));
+  const output = JSON.stringify(rewritePlan(f.read(), JSON.parse(choicesBytes)).after, null, 2) + '\n';
+  const digest = value => crypto.createHash('sha256').update(value).digest('hex');
+  const journal = path.join(f.state, 'settings', `rewrite-${digest(path.resolve(f.repo)).slice(0, 16)}.json`);
+  fs.mkdirSync(path.dirname(journal), { recursive: true });
+  fs.writeFileSync(journal, JSON.stringify({ consent: fresh.consent, repo: f.repo, output: digest(output), choices: digest(choicesBytes) }));
+  fs.writeFileSync(path.join(f.repo, CONFIG_FILE), output);
+  const dead = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' });
+  fs.writeFileSync(path.join(f.repo, '.agents/mono-workflow.settings.lock'), JSON.stringify({ pid: Number(dead.stdout), lockId: 'dead-writer' }));
   assert.equal(readSettings({ file: path.join(f.repo, CONFIG_FILE) }).effective.design.tool, 'wonder');
+  // Another consent, or a main file that is not the journal's output, is never finished.
+  await assert.rejects(settingsApply({ ...f.options, consent: shown.consent, rewrite: true }), error => error.code === 'SHOW_AGAIN');
   const resumed = await settingsApply({ ...f.options, consent: fresh.consent, rewrite: true });
   assert.equal(resumed.resumed, true);
   assert.equal(fs.existsSync(path.join(f.repo, CHOICES_FILE)), false);
+  assert.equal(fs.existsSync(journal), false);
   const after = f.read();
   assert.equal(after.design.tool, 'wonder');
   assert.equal(after.qa.beforeMerge, false);
   assert.equal(isOldShape(after), false);
+  // An unrelated edit after a crash is not taken for the interrupted rewrite.
+  const g = fixture(t);
+  writeChoice(g.repo, { 'design.tool': 'wonder' });
+  const shownG = await settingsCheck(g.options);
+  const edited = { ...rewritePlan(g.read(), { design: { tool: 'wonder' } }).after, linearTeam: 'Edited' };
+  fs.writeFileSync(path.join(g.repo, CONFIG_FILE), JSON.stringify(edited, null, 2) + '\n');
+  await assert.rejects(settingsApply({ ...g.options, consent: shownG.consent, rewrite: true }), error => error.code === 'SHOW_AGAIN');
+  assert.equal(fs.existsSync(path.join(g.repo, CHOICES_FILE)), true);
+});
+
+test('choices that are not an object, or simulator seats in them, are never merged away', async t => {
+  const f = fixture(t);
+  fs.writeFileSync(path.join(f.repo, CHOICES_FILE), JSON.stringify([{ role: 'fixture' }]));
+  await assert.rejects(settingsCheck(f.options), /is not a JSON object/);
+  await assert.rejects(settingsApply({ ...f.options, consent: 'x.y.z', rewrite: true }), /is not a JSON object/);
+  assert.equal(fs.existsSync(path.join(f.repo, CHOICES_FILE)), true);
+  fs.writeFileSync(path.join(f.repo, CHOICES_FILE), JSON.stringify({ qa: { seats: 3 }, design: { tool: 'wonder' } }));
+  const plan = rewritePlan(f.read(), { qa: { seats: 3 }, design: { tool: 'wonder' } });
+  assert.equal(plan.after.qa, undefined, 'seats stay the main file\'s');
+  assert.equal(plan.after.design.tool, 'wonder');
+});
+
+test('an unreadable refusal store offers nothing and keeps the store', async t => {
+  const f = fixture(t);
+  fs.mkdirSync(path.join(f.state, 'settings'), { recursive: true });
+  fs.writeFileSync(path.join(f.state, REFUSALS_FILE), '{ broken');
+  await assert.rejects(settingsCheck(f.options), /память отказов/);
+  assert.throws(() => settingsRefuse({ repo: f.repo, offers: ['rewrite'], env: f.env }), /память отказов/);
+  assert.equal(fs.readFileSync(path.join(f.state, REFUSALS_FILE), 'utf8'), '{ broken');
 });
 
 test('U17: a file rewritten by this release with a later design.tool figma and a Design record with tool=figma pass this release', async t => {
@@ -283,4 +323,19 @@ test('every entry point with a person runs the check (U16)', () => {
   assert.match(fs.readFileSync(path.join(OWN, 'references/settings-check.md'), 'utf8'), /`node <pack-root>\/scripts\/settings-check\.mjs --repo /);
   for (const skill of ['orchestrate', 'idea', 'research', 'discovery', 'design', 'tech-evaluation', 'handoff', 'issue', 'implement'])
     assert.match(fs.readFileSync(path.join(OWN, 'skills', skill, 'SKILL.md'), 'utf8'), /scripts\/settings-check\.mjs|references\/settings-check\.md/, skill);
+});
+
+test('U10: an unreadable Codex inventory or a failed process probe is a wait, never a pass', t => {
+  const f = fixture(t);
+  const codexHome = path.join(f.tmp, 'codex-home');
+  fs.mkdirSync(path.join(codexHome, 'plugins'), { recursive: true });
+  const env = { ...f.env, CODEX_HOME: codexHome };
+  const host = { ...f.host, installed: place => { if (place.kind === 'codex') throw Object.assign(new Error('spawn codex ENOENT'), { code: 'ENOENT' }); return f.world.installs; } };
+  const state = readersState({ repo: f.repo, config: f.read(), home: f.home, env, host, root: f.options.root });
+  assert.match(state.waits.join('\n'), /установки Codex в .* не прочитаны/);
+  // No Codex program and no plugins in its home: no Codex reader.
+  fs.rmSync(path.join(codexHome, 'plugins'), { recursive: true });
+  assert.equal(readersState({ repo: f.repo, config: f.read(), home: f.home, env, host, root: f.options.root }).ok, true);
+  f.world.processes = [{ pid: 999010, ppid: 1, state: 'S', command: '' }, { pid: 999011, ppid: 1, state: 'S', command: '' }];
+  assert.match(readersState({ repo: f.repo, config: f.read(), home: f.home, env: f.env, host: f.host, root: f.options.root }).waits.join('\n'), /список открытых сессий неполный/);
 });

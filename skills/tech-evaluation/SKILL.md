@@ -23,7 +23,7 @@ description: >-
 - `references/run.md`;
 - `references/examples.md`.
 Прочитай, когда:
-- `<корень>/references/settings-check.md`: на входе, когда в разговоре есть человек;
+- `<корень>/references/settings-check.md`: на входе с человеком;
 - `<корень>/references/brief.md`: перед записью брифа;
 - `<корень>/references/owner-dialog.md`: до показа итога, для любого владельца;
 - `references/design.md`: при годной записи дизайна, до чтения продукта и показа;
