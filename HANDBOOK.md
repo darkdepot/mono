@@ -1700,7 +1700,10 @@ older model names come in their own «Устаревшее» block. `--json` giv
 as `value` (the product's field, `null` when absent), `resolved` and `source`
 (`pack` or `product`). `--to <pack folder>` or `--to-ref <tag>` adds «сменится с X
 на Y» to values that follow the pack, only when that pack version has the defaults
-file; otherwise no such line appears. `--print` still prints the file as it is.
+file; that side is resolved by that pack's own reader, otherwise no such line
+appears. A provider override shows its endpoint and the credential variable's
+name. The command exits 1 when either side has a settings error (an invalid
+recipe or rule date included). `--print` still prints the file as it is.
 
 Optional `design.tool` selects `paper`, `wonder` or `figma`; omitted `design` or `tool`
 means `paper`. For example: `"design": {"tool": "wonder"}`. The config checker

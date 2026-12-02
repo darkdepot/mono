@@ -2,12 +2,14 @@
 // MONO-546 (U12): shows a product's effective settings and where each value comes from. A thin view over the one
 // reader (settings.mjs): every value, what an alias resolves to, «следует за паком» or «закреплено продуктом» (for a
 // role separately for family and model), deprecated fields and older model names. The text and `--json` come from
-// one list of rows. «сменится с X на Y» appears only against another pack folder that has the defaults file; the
-// same reader resolves both, with that folder as its pack root. Read only: nothing is written.
+// one list of rows. «сменится с X на Y» appears only against another pack folder that has the defaults file; that
+// side is resolved by that pack's own reader (its defaults, routes and QA registry). Read only: nothing is written.
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ROLE_ENGINES } from './runtime.mjs';
+import { validateIdeaGate, validateResearchGate } from './idea-gate.mjs';
+import { validatePolishGate } from './polish-gate.mjs';
 import { CONFIG_FILE, hasPackDefaults, packDefaults, readSettings } from './settings.mjs';
 import { extractRef } from './settings-compare.mjs';
 
@@ -38,11 +40,15 @@ function roleView(role, host, settings, defaults) {
   const standard = defaults.models.roles[role]?.[family]?.model ?? null;
   const legacy = (defaults.models.legacyNames?.[role]?.[family] ?? []).includes(route.model);
   const effortKey = role === 'autoreview' ? 'effortByRisk' : 'effort';
+  // The provider is shown only by the credential variable's name, never a value.
+  const provider = { value: override.provider ?? null, resolved: { ...route.provider, credentialEnv: route.credentialEnv ?? null },
+    source: Object.hasOwn(override, 'provider') ? 'product' : 'pack' };
   return {
     family: { value: override.transport ?? override.engine ?? alias?.alias ?? null, resolved: family, engine: route.engine, source: source('engine') },
     model: { value: override.model ?? null, resolved: route.model, source: source('model'), standard,
       ...(alias ? { alias: alias.alias } : {}), ...(legacy ? { legacy: true } : {}) },
     effort: { value: override[effortKey] ?? null, resolved: route[effortKey] ?? null, source: source('effort') },
+    provider,
   };
 }
 
@@ -56,20 +62,31 @@ function valueRows(settings) {
   if (effective.reviewBots) add('reviewBots', 'Боты ревью, которых ждёт Ship', 'orchestration.ship.botChecks', effective.reviewBots, sources.reviewBots);
   if ('landing' in effective) add('landing', 'Посадка (landing)', 'landing', effective.landing, sources.landing);
   add('qa.beforeMerge', 'Тестировщик перед вливанием', 'qa.beforeMerge', effective.qa.beforeMerge, sources['qa.beforeMerge']);
-  add('qa.recipe', 'Рецепт тестировщика', 'qa', effective.qa.recipe, effective.qa.recipe === 'config' ? 'product' : 'pack');
+  add('qa.recipe', 'Рецепт тестировщика', 'qa', effective.qa.recipe, getPath(settings.merged, 'qa') !== undefined ? 'product' : 'pack');
   if (effective.design) add('design.tool', 'Инструмент макетов', 'design.tool', effective.design.tool, sources['design.tool']);
   for (const [key, field, stage] of [['ideaSince', 'ideaGate.since', 'Idea'], ['researchSince', 'researchGate.since', 'Research'], ['polishSince', 'polishGate.since', 'Polish']])
     if (effective.rules) add(`rules.${key}`, `Правило ${stage} действует с`, field, effective.rules[key], sources[`rules.${key}`]);
   return rows;
 }
 
-// The view of one product's settings; `to` is another pack folder to compare with.
-export function settingsView({ file, worktree, config, choices, packRoot = OWN_ROOT, to = null } = {}) {
-  const settings = readSettings({ file, worktree, config, choices, packRoot });
-  const defaults = packDefaults(packRoot);
+// Rule dates the reader passes through; the gates refuse an invalid one, so the view names it.
+function ruleErrors(merged) {
+  const errors = [];
+  for (const [check, field] of [[validateIdeaGate, 'ideaGate'], [validateResearchGate, 'researchGate'], [validatePolishGate, 'polishGate']])
+    try { check(merged?.[field]); } catch (error) { errors.push(`rules: ${error.message}`); }
+  return errors;
+}
+
+// The view of one product's settings; `to` is another pack folder to compare with, resolved by its own reader.
+export async function settingsView({ file, worktree, config, choices, packRoot = OWN_ROOT, to = null } = {}) {
+  const reader = packRoot === OWN_ROOT ? readSettings : (await import(pathToFileURL(path.join(packRoot, 'scripts', 'settings.mjs')).href)).readSettings;
+  const settings = reader({ file, worktree, config, choices, packRoot });
+  const defaults = packRoot === OWN_ROOT ? packDefaults() : JSON.parse(fs.readFileSync(path.join(packRoot, 'scripts', 'settings-defaults.json'), 'utf8'));
+  const errors = [...settings.errors, ...ruleErrors(settings.merged)];
+  if (to && !fs.existsSync(path.join(to, 'scripts'))) throw new Error(`not a pack folder: ${to}`);
   const comparison = to ? { to, version: version(to), available: hasPackDefaults(to) } : null;
   if (comparison && !comparison.available) comparison.reason = 'the other pack version has no settings defaults file';
-  const next = comparison?.available ? settingsView({ file, worktree, config, choices, packRoot: to }) : null;
+  const next = comparison?.available ? await settingsView({ file, worktree, config, choices, packRoot: to }) : null;
   if (next) comparison.errors = next.errors;
   const roles = {};
   for (const role of Object.keys(ROLE_ENGINES)) {
@@ -78,7 +95,7 @@ export function settingsView({ file, worktree, config, choices, packRoot = OWN_R
       const view = roleView(role, host, settings, defaults);
       const other = next?.roles[role]?.[host];
       if (other && !view.error) for (const part of ['family', 'model', 'effort'])
-        if (view[part].source === 'pack' && !other.error && !same(view[part].resolved, other[part].resolved)) view[part].change = { from: view[part].resolved, to: other[part].resolved };
+        if (view[part].source === 'pack' && !other.error && other[part] && !same(view[part].resolved, other[part].resolved)) view[part].change = { from: view[part].resolved, to: other[part].resolved };
       roles[role][host] = view;
     }
   }
@@ -93,7 +110,7 @@ export function settingsView({ file, worktree, config, choices, packRoot = OWN_R
       legacyModels.push({ role, host, model: view.model.resolved, packModel: view.model.standard });
   return {
     file: file ?? (worktree ? path.join(worktree, CONFIG_FILE) : null), pack: { root: packRoot, version: version(packRoot) },
-    shape: settings.shape, roles, values, deprecated: settings.deprecated, legacyModels, errors: settings.errors, comparison,
+    shape: settings.shape, roles, values, deprecated: settings.deprecated, legacyModels, errors, comparison,
   };
 }
 
@@ -105,14 +122,19 @@ function modelText(model) {
   if (model.resolved === 'session-selected') return 'модель сессии';
   return model.alias ? `${model.alias} → ${model.resolved}` : model.resolved;
 }
+function providerText(provider) {
+  if (!provider || (provider.source === 'pack' && provider.resolved.endpoint === null && provider.resolved.credentialEnv === null)) return '';
+  const { id, endpoint, credentialEnv } = provider.resolved;
+  return `, провайдер ${id}${endpoint ? ` ${endpoint}` : ''}${credentialEnv ? ` (ключ из ${credentialEnv})` : ''} ${provider.source === 'product' ? 'закреплён продуктом' : 'следует за паком'}`;
+}
 function roleLine(view) {
   if (view.error) return `ошибка: ${view.error}`;
   const { family, model, effort } = view;
   const effortText = effort.resolved === null ? 'по сессии' : plain(effort.resolved);
-  if ([family, model, effort].every(part => part.source === 'pack')) {
+  if ([family, model, effort, view.provider ?? { source: 'pack' }].every(part => part.source === 'pack')) {
     const changes = [['семья', family], ['модель', model], ['глубина', effort]].filter(([, part]) => part.change)
       .map(([name, part]) => `${name} сменится с ${plain(part.change.from)} на ${plain(part.change.to)}`);
-    return `${modelText(model)}, глубина ${effortText}, следует за паком${changes.length ? `; ${changes.join('; ')}` : ''}`;
+    return `${modelText(model)}, глубина ${effortText}, следует за паком${changes.length ? `; ${changes.join('; ')}` : ''}${providerText(view.provider)}`;
   }
   let note = '';
   if (model.legacy) note = ` (старое имя, пак выпускает ${model.standard})`;
@@ -121,7 +143,7 @@ function roleLine(view) {
     `семья ${FAMILY_LABELS[family.resolved] ?? family.resolved} ${sourceText(family.source, true)}${changeText(family.change)}`,
     `модель ${modelText(model)} ${sourceText(model.source, true)}${note}${changeText(model.change)}`,
     `глубина ${effortText} ${sourceText(effort.source, true)}${changeText(effort.change)}`,
-  ].join(', ');
+  ].join(', ') + providerText(view.provider);
 }
 function valueText(row) {
   const resolved = row.key === 'qa.beforeMerge' ? (row.resolved ? 'включён' : 'выключен')
@@ -158,7 +180,7 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
   try {
     while (argv.length) {
       const arg = argv.shift();
-      if (['--repo', '--config', '--to', '--to-ref'].includes(arg)) { if (!argv[0]) throw new Error(`${arg} needs a value`); options[arg.slice(2)] = argv.shift(); }
+      if (['--repo', '--config', '--to', '--to-ref'].includes(arg)) { if (!argv[0] || argv[0].startsWith('--')) throw new Error(`${arg} needs a value`); options[arg.slice(2)] = argv.shift(); }
       else if (arg === '--json') options.json = true;
       else if (arg === '--help') options.help = true;
       else throw new Error(`unknown argument ${arg}`);
@@ -173,10 +195,11 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
       if (!fs.existsSync(file)) throw new Error(`settings file missing: ${file}`);
       extracted = options['to-ref'] ? extractRef(options['to-ref']) : null;
       const to = extracted ?? (options.to ? path.resolve(options.to) : null);
-      const view = settingsView({ file, to });
+      const view = await settingsView({ file, to });
       if (view.comparison && !view.comparison.available) console.error(`No comparison: ${options['to-ref'] ?? options.to} has no settings defaults file.`);
       console.log(options.json ? JSON.stringify(view, null, 2) : renderText(view));
-      process.exitCode = view.errors.length ? 1 : 0;
+      // Errors on either side (this pack or the compared one) fail the command.
+      process.exitCode = view.errors.length || view.comparison?.errors?.length ? 1 : 0;
     }
   } catch (error) { console.error(error.message); process.exitCode = 1; }
   finally { if (extracted) fs.rmSync(extracted, { recursive: true, force: true }); }

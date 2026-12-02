@@ -42,7 +42,7 @@ const scratchFile = (dir, config) => {
 };
 const show = (...args) => spawnSync(process.execPath, ['scripts/settings-show.mjs', ...args], { cwd: own, encoding: 'utf8' });
 
-test('the Mono shape shows the С2 lines, deprecated fields in their own block, and --json with value, resolved and source', () => {
+test('the Mono shape shows the С2 lines, deprecated fields in their own block, and --json with value, resolved and source', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-show-'));
   try {
     const file = scratchFile(dir, monoShape());
@@ -78,11 +78,11 @@ test('the Mono shape shows the С2 lines, deprecated fields in their own block, 
     assert.ok(view.deprecated.some(entry => entry.field === 'models.roles.autoreview' && entry.kind === 'warn'));
     assert.equal(view.comparison, null);
     // Text and JSON are one view.
-    assert.equal(renderText(settingsView({ file })), text.stdout.trimEnd());
+    assert.equal(renderText(await settingsView({ file })), text.stdout.trimEnd());
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('an alias shows what it resolves to; an older model name is marked with the model the pack releases', () => {
+test('an alias shows what it resolves to; an older model name is marked with the model the pack releases', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-show-alias-'));
   try {
     const config = { schemaVersion: 1, projectName: 'Fixture', models: { roles: {
@@ -91,7 +91,7 @@ test('an alias shows what it resolves to; an older model name is marked with the
     } } };
     config.models.pairingAccepted = pairings({ models: { roles: { 'worker-complex': config.models.roles['worker-complex'] } } });
     const file = scratchFile(dir, config);
-    const view = settingsView({ file });
+    const view = await settingsView({ file });
     assert.deepEqual(view.errors, []);
     const worker = view.roles['worker-default'].codex;
     assert.equal(worker.model.alias, 'gpt-latest');
@@ -143,4 +143,33 @@ test('«сменится с X на Y» only against another pack with the defaul
     assert.match(without.stderr, /no settings defaults file/);
     assert.equal(JSON.parse(show('--config', file, '--to', older, '--json').stdout).comparison.available, false);
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+});
+
+test('a provider override, an invalid recipe and an invalid rule date are shown as the product set them; bad arguments refuse', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-show-errors-'));
+  try {
+    const provider = { id: 'openai', endpoint: 'https://fixture.example/v1', credentialEnv: 'FIXTURE_KEY' };
+    const file = scratchFile(dir, { schemaVersion: 1, projectName: 'Fixture', models: { roles: { 'idea-helper': { engine: 'codex', model: model('idea-helper', 'gpt'), provider } } } });
+    const view = await settingsView({ file });
+    assert.deepEqual(view.errors, []);
+    assert.deepEqual(view.roles['idea-helper'].codex.provider, { value: provider, resolved: { id: 'openai', endpoint: provider.endpoint, credentialEnv: 'FIXTURE_KEY' }, source: 'product' });
+    assert.ok(renderText(view).includes('провайдер openai https://fixture.example/v1 (ключ из FIXTURE_KEY) закреплён продуктом'));
+    assert.equal(view.roles['code-review'].codex.provider.source, 'pack');
+
+    scratchFile(dir, { schemaVersion: 1, projectName: 'Fixture', qa: { beforeMerge: false }, researchGate: { since: null } });
+    const broken = show('--repo', dir, '--json');
+    assert.equal(broken.status, 1);
+    const brokenView = JSON.parse(broken.stdout);
+    const recipe = brokenView.values.find(row => row.key === 'qa.recipe');
+    assert.deepEqual([recipe.value, recipe.resolved, recipe.source], [{ beforeMerge: false }, null, 'product']);
+    assert.ok(brokenView.errors.some(error => error.startsWith('qa: ')));
+    assert.ok(brokenView.errors.some(error => /^rules: researchGate\.since/.test(error)), brokenView.errors.join('\n'));
+
+    assert.equal(show('--repo', dir, '--to', '--json').status, 1);
+    assert.match(show('--repo', dir, '--to', path.join(dir, 'missing')).stderr, /not a pack folder/);
+    for (const args of [['--print', '--json'], ['--print', '--show', '--json'], ['--check', '--json']]) {
+      const run = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', dir, ...args], { cwd: own, encoding: 'utf8' });
+      assert.equal(run.status, 2, args.join(' '));
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
