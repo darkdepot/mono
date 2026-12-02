@@ -283,4 +283,28 @@ test("a collector check records each reviewer group in its started file before t
   delete process.env.MONO_REVIEW_PROCESSES_FILE;
   await runInvocation(role, "again", 10_000);
   assert.equal(readJson(started).reviewers.length, 1);
+  // A registration lock left by a holder that died is removed by pid and start time; a live holder's is kept.
+  const { withReviewerLock } = await import("./code-review.mjs");
+  fs.writeFileSync(`${started}.lock`, JSON.stringify({ pid: FAKE, procStart: FAKE_START, lockId: "dead" }));
+  process.env.MONO_REVIEW_PROCESSES_FILE = started;
+  assert.equal((await runInvocation(role, "after a dead holder", 10_000)).stdout, "after a dead holder");
+  assert.equal(readJson(started).reviewers.length, 2);
+  assert.ok(!fs.existsSync(`${started}.lock`));
+  fs.writeFileSync(`${started}.lock`, JSON.stringify({ pid: process.pid, procStart: processStart(process.pid), lockId: "live" }));
+  assert.throws(() => withReviewerLock(`${started}.lock`, () => {}, { tries: 3, delayMs: 1 }), /operation locked/u);
+  assert.equal(readJson(`${started}.lock`).lockId, "live");
+});
+
+test("collectorStop with a verified identity refuses a lock that names another process, before any signal", { skip }, async t => {
+  const f = fixture(t), verified = f.start(), planted = f.start();
+  atomicJson(path.join(f.root, "reports", `${ISSUE}-collector-a1.lock`), { ...planted, ready: true, lockId: "swapped" });
+  const { collectorStop, CollectorChanged } = await import("./orchestrator/collector.mjs");
+  assert.throws(() => collectorStop({ root: f.root, issue: ISSUE, attempt: 1 }, "SIGKILL", { reclaimStale: false, expect: { pid: verified.pid, procStart: verified.procStart } }),
+    error => error instanceof CollectorChanged && /refusing signal/u.test(error.message));
+  await sleep(200);
+  assert.ok(alive(planted.pid), "the process named by the swapped lock got no signal");
+  assert.ok(alive(verified.pid));
+  // The same identity passes and is signalled.
+  collectorStop({ root: f.root, issue: ISSUE, attempt: 1 }, "SIGKILL", { reclaimStale: false, expect: { pid: planted.pid, procStart: planted.procStart } });
+  assert.ok(await gone(planted.pid));
 });

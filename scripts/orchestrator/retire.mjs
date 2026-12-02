@@ -9,7 +9,7 @@ import { spawn, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { atomicJson, canonical, readJson, reclaimLock, lockTreeDead, processTable, processStart, processStartEpoch, readProcessAttemptReference, syncDir, isMain } from "../runtime.mjs";
 import { commandFlags, allowedFlags, confirmedShip, retireFiles } from "./command-state.mjs";
-import { collectorStop } from "./collector.mjs";
+import { collectorStop, CollectorChanged } from "./collector.mjs";
 import { collectorLock, hostRunsInProgress, stopHostGroup } from "../review-rounds.mjs";
 
 const KEY = /^[A-Z][A-Z0-9]*-\d+$/u;
@@ -188,9 +188,14 @@ export async function stopAttempt(root, issue, attempt, entry) {
       if (record.host) done = !(await stopHostGroup(record.group, record.procStart));
       else {
         // A collector that died since the scan is stopped; its lock stays for the planned move (no reclaim).
+        // collectorStop signals only the identity verified here: a lock replaced in reports/ since then refuses before
+        // any signal. Without a lock the verified host record alone is signalled below.
         if (record.collector && groupState(record, table()) === "live")
-          try { collectorStop({ root, issue, attempt }, "SIGKILL", { reclaimStale: false }); }
-          catch (error) { if (groupState(record, table()) !== "stopped") refuse(`collector: ${error.message}${named()}`); }
+          try { collectorStop({ root, issue, attempt }, "SIGKILL", { reclaimStale: false, expect: { pid: record.pid, procStart: record.procStart } }); }
+          catch (error) {
+            if (error instanceof CollectorChanged) { if (collectorHolder(root, issue, attempt)) refuse(`collector: ${error.message}${named()}`); }
+            else if (groupState(record, table()) !== "stopped") refuse(`collector: ${error.message}${named()}`);
+          }
         done = await stopGroup(record, record.collector ? ["SIGKILL"] : undefined);
       }
       if (first) { first = false; crashPoint("after-first-stop"); }

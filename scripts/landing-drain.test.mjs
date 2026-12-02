@@ -519,6 +519,23 @@ test("landing U7 default status output names blocking attempts and reasons", t =
   assert.equal(r.status, 2, r.stdout + r.stderr); assert.match(r.stdout, /MONO-901/); assert.match(r.stdout, /unfinished start/);
 });
 
+test("MONO-542 a retired attempt with only a pending installation record still verifies from its retire receipt and archive", t => {
+  const f = fixture(t); atomicJson(f.pending, [f.record]);
+  const retire = spawnSync(process.execPath, [path.resolve("scripts/orchestrator/retire.mjs"), "--root", f.root, "--issue", f.issue, "--attempt", "1", "--mode", "retry"], { cwd: f.repo, env: f.env, encoding: "utf8" });
+  assert.equal(retire.status, 0, retire.stdout + retire.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, "workers.json")))[f.issue], undefined);
+  assert.ok(fs.existsSync(path.join(f.root, `consumed/${f.issue}-a1/retired/reports/${f.issue}-phase-ship.json`)));
+  atomicJson(path.join(f.root, "control.json"), { state: "active", halt: true });
+  const r = f.run("verify", ["--install-sha", f.tip]);
+  assert.equal(r.status, 0, r.stdout + r.stderr); assert.equal(JSON.parse(r.stdout).outcome, "verified");
+  // A receipt whose head differs from the archived Ship is refused.
+  fs.rmSync(path.join(f.root, `landing/batch-${f.tip}.json`));
+  const receipt = path.join(f.root, `consumed/${f.issue}-a1/retired.json`);
+  atomicJson(receipt, { ...JSON.parse(fs.readFileSync(receipt)), deployHead: "b".repeat(40) });
+  const refused = f.run("verify", ["--install-sha", f.tip]);
+  assert.notEqual(refused.status, 0); assert.match(refused.stderr + refused.stdout, /retire receipt head differs/);
+});
+
 test("landing U7 default verify output includes per-task installation evidence", t => {
   const f = fixture(t); atomicJson(f.pending, [f.record]); atomicJson(path.join(f.root, "control.json"), { state: "active", halt: true });
   const r = spawnSync(process.execPath, f.args("verify", ["--install-sha", f.tip]).filter(arg => arg !== "--json"), { cwd: f.repo, env: f.env, encoding: "utf8" });

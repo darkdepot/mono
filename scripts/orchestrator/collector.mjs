@@ -311,8 +311,13 @@ export function collectorStatus(options) {
 }
 // MONO-542: retire stops the collector with SIGKILL, so the collector's own cleanup never changes reports/
 // before the retire plan exists.
-export function collectorStop(options, signal = "SIGTERM", { reclaimStale = true } = {}) {
+// `expect` (pid and procStart) is an identity the caller already verified: a lock that names anything else refuses
+// before any signal (the lock lives in the worker-writable reports/).
+export class CollectorChanged extends Error {}
+export function collectorStop(options, signal = "SIGTERM", { reclaimStale = true, expect = null } = {}) {
   const status = collectorStatus(options);
+  if (expect && (status.pid !== expect.pid || status.procStart !== expect.procStart))
+    throw new CollectorChanged(`collector lock names ${status.pid ?? "no process"}, not the verified ${expect.pid}; refusing signal`);
   if (status.status === "stopped") return status;
   if (status.status === "stale") { if (reclaimStale) reclaimLock(lockPath(options)); return { status: "stopped" }; }
   if (!status.procStart || processStart(status.pid) !== status.procStart) throw new Error("collector incarnation not verified; refusing signal");

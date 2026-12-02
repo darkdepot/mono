@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { digest, atomicJson, readJson, withLockSync, processStart, processStartEpoch, resolveRole, runtimePackRoot, isMain, baseModelConfig, validateLanding, ownFragment as fragmentOf, NETWORK_SIGNS, stderrInfraCause, streamFailureCause } from './runtime.mjs';
+import { digest, atomicJson, readJson, processStart, processStartEpoch, resolveRole, runtimePackRoot, isMain, baseModelConfig, validateLanding, ownFragment as fragmentOf, NETWORK_SIGNS, stderrInfraCause, streamFailureCause } from './runtime.mjs';
 export { NETWORK_SIGNS };
 import { ensureClaudeLogin, claudeLoginFailure, LOGIN_FAILURE_REASON } from './claude-login.mjs';
 import { acquireHostSlot, SLOT_POLL_MS } from './host-slots.mjs';
@@ -432,6 +433,35 @@ function observeServedModels(boundary, stdout, phase = 'task') {
       }
   }
 }
+// The reviewer registration lock of a collector's started file. Its holder is published complete (pid and start time,
+// a hard link of a written file); a holder whose pid no longer runs with that start time died holding it and its lock
+// is removed, as reclaimLock does. A live holder is waited for with a bounded backoff.
+export function withReviewerLock(file, action, { tries = 50, delayMs = 20 } = {}) {
+  const holder = { pid: process.pid, procStart: processStart(process.pid), lockId: crypto.randomUUID() };
+  const temp = `${file}.${holder.lockId}.tmp`;
+  fs.writeFileSync(temp, JSON.stringify(holder), { mode: 0o600 });
+  try {
+    for (let attempt = 1; ; attempt++) {
+      try { fs.linkSync(temp, file); break; }
+      catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        let prior = null; try { prior = readJson(file); } catch {}
+        const dead = prior && Number.isSafeInteger(prior.pid) && (processStart(prior.pid) ?? null) !== (prior.procStart ?? null);
+        const abandoned = !prior && Date.now() - fs.statSync(file).mtimeMs > 10_000;
+        if (attempt >= tries) throw new Error(`operation locked: ${file}; retry after the holder completes`);
+        if (dead || abandoned) {
+          // Remove only the dead holder's lock: the file is read again and compared before the unlink.
+          try { if (canonicalText(file) === (prior ? JSON.stringify(prior) : null)) fs.unlinkSync(file); } catch {}
+          continue;
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(delayMs * attempt, 500));
+      }
+    }
+  } finally { fs.rmSync(temp, { force: true }); }
+  try { return action(); }
+  finally { try { if (readJson(file).lockId === holder.lockId) fs.unlinkSync(file); } catch {} }
+}
+const canonicalText = file => { try { return JSON.stringify(readJson(file)); } catch { return null; } };
 // The released role: the first input line must be "go"; the rest of the input is the role's prompt. Fixed code, the
 // command arrives as data in argv.
 const RELEASED_ROLE = `let head=Buffer.alloc(0),child=null;
@@ -481,7 +511,7 @@ export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeou
       if (processes) try {
         const procStart = processStart(child.pid);
         if (!procStart) throw new Error('reviewer start identity unavailable');
-        withLockSync(`${processes}.lock`, () => {
+        withReviewerLock(`${processes}.lock`, () => {
           const started = readJson(processes);
           atomicJson(processes, { ...started, reviewers: [...(started.reviewers ?? []), { pid: child.pid, procStart, procStartEpoch: processStartEpoch(child.pid), group: child.pid, at: new Date().toISOString() }] });
         });
