@@ -6,6 +6,7 @@ import { validateQaCertificate, qaLists } from './qa-certificate.mjs';
 import { validateQaConfig } from './qa-recipe.mjs';
 import { openPassReason, newRulesBuild } from './qa-progress.mjs';
 import { atomicJson } from './runtime.mjs';
+import { withStateMutex } from './qa-mutex.mjs';
 import { POLISH_LABEL } from './polish-gate.mjs';
 
 const registry = fileURLToPath(new URL('../references/qa-recipes.md', import.meta.url));
@@ -54,7 +55,8 @@ function closedGate(root, row) {
     && gate.issue === row.issue && gate.head === row.head, `${row.issue} closed without changes needs its passed main-final gate.json`);
   return gate;
 }
-export function qaDeliveryState({ root, config, issue, head, shipCertificate, mode = 'ship' }) {
+// `state` is a snapshot of qa/state.json the caller read under the state mutex (Deploy); without it the file is read.
+export function qaDeliveryState({ root, config, issue, head, shipCertificate, mode = 'ship', state: snapshot }) {
   let connected = false, polish, taskPolish = false, closesProject = false, last = false;
   // MONO-520 (U7): the four lists are read before the verdict and returned in every connected state.
   const lists = { passed: [], holding: [], polish: [], standGap: [], separate: [] };
@@ -65,7 +67,7 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
     // main is an explicit request and still checks both passes.
     if (config.qa?.beforeMerge === false && mode === 'ship') return { state: 'not-connected', reason: 'тестировщик по запросу' };
     connected = true;
-    const state = read(path.join(root, 'qa/state.json')), task = state.tasks?.[issue];
+    const state = snapshot ?? read(path.join(root, 'qa/state.json')), task = state.tasks?.[issue];
     need(task && task.head === head && sha(head), 'current task/head missing from host state');
     need(task.project === null || (typeof task.project === 'string' && task.project.trim()), 'task project must be explicit');
     need(['ship', 'main-final'].includes(mode), 'mode must be ship or main-final');
@@ -198,8 +200,12 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
 // passed: its task pass and, in a project, the project pass, both main-final. The caller supplies the freshly read main
 // SHA as `head`; the host state already names it as the polish task head. gate.json of that SHA keeps the four lists;
 // the project row is recorded as closed without changes there, and the gates count it merged at that SHA, with no PR.
-export function closePolish({ root, config, issue, head, at = new Date().toISOString() }) {
-  need(/^[A-Z][A-Z0-9]*-\d+$/.test(issue ?? '') && sha(head), 'close-polish needs an issue key and a full main SHA');
+export function closePolish(input) {
+  need(/^[A-Z][A-Z0-9]*-\d+$/.test(input.issue ?? '') && sha(input.head), 'close-polish needs an issue key and a full main SHA');
+  // MONO-529: the closure writes qa/state.json, so it runs under the state mutex like every other write of it.
+  return withStateMutex(input.root, () => closePolishLocked(input));
+}
+function closePolishLocked({ root, config, issue, head, at = new Date().toISOString() }) {
   const stateFile = path.join(root, 'qa/state.json'), before = read(stateFile);
   const file = gateFile(root, issue, head);
   // A retry after the closure answers from the closure itself and never rewrites its gate.json.
@@ -232,6 +238,15 @@ export function closePolish({ root, config, issue, head, at = new Date().toISOSt
   if (row) Object.assign(row, { mergedAt: at, closedWithoutChanges: true });
   atomicJson(stateFile, state);
   return { state: 'closed', issue, head, at, lists: qa.lists, ...(qa.polish === 'project' ? { closing: MOBILE_RELEASE_LINE } : {}) };
+}
+
+// MONO-529: the host writes qa/state.json only through this, under the state mutex, so a refresh never lands between
+// Deploy's last QA check and its merge.
+export function writeHostState(root, value) {
+  need(value !== null && typeof value === 'object' && !Array.isArray(value) && typeof value.tasks === 'object' && value.tasks !== null
+    && !Array.isArray(value.tasks) && (value.projects === undefined || (typeof value.projects === 'object' && value.projects !== null && !Array.isArray(value.projects))),
+  'host state needs tasks and projects objects');
+  return withStateMutex(root, () => { atomicJson(path.join(root, 'qa/state.json'), value); return path.join(root, 'qa/state.json'); });
 }
 
 export function requireQaPassed(input) {

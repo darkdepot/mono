@@ -935,3 +935,22 @@ test('MONO-529 review: the task mutex is held from the last QA check through gh 
   assert.equal((await f.call('merge')).state, 'merged');
   assert.equal(f.read().probe, 'held');
 });
+// Greptile P1 on #401: the late gate and the choice of locks use one snapshot of qa/state.json read under the state
+// mutex; a host refresh of the state (here: adding a project task while the merge runs) cannot land before the merge.
+test('MONO-529 Greptile: a host state write injected during the merge waits for it; the gate reads the snapshot it locked', async t => {
+  const f = fixture(t); qaGate(f, 'MONO-423', H, { green: true });
+  const stateFile = path.join(f.root, 'qa/state.json'), changed = path.join(f.root, 'changed-state.json');
+  fs.writeFileSync(changed, JSON.stringify({ tasks: { 'MONO-423': { head: H, project: 'p' }, 'MONO-500': { head: OLD, project: 'p' } },
+    projects: { p: { issues: [{ issue: 'MONO-423', head: H, statusType: 'started', mergedAt: null, labels: [] },
+      { issue: 'MONO-500', head: OLD, statusType: 'started', mergedAt: null, labels: [] }] } } }));
+  f.mutate(s => { s.probeMutex = `import { withStateMutex } from ${JSON.stringify(path.resolve('scripts/qa-mutex.mjs'))};
+    import fs from 'node:fs';
+    withStateMutex(${JSON.stringify(f.root)}, () => fs.writeFileSync(${JSON.stringify(stateFile)}, fs.readFileSync(${JSON.stringify(changed)})), { busyMs: 0 });`; });
+  assert.equal((await f.call('merge')).state, 'merged');
+  assert.equal(f.read().probe, 'held', 'the injected state write was refused while Deploy held the state');
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(stateFile)).tasks), ['MONO-423'], 'the state the gate read is the state at merge');
+  // After the merge the host writes the state through the same lock.
+  const cli = spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'state-write', '--root', f.root, '--file', changed], { encoding: 'utf8' });
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(stateFile)).tasks), ['MONO-423', 'MONO-500']);
+});

@@ -2,7 +2,7 @@
 import { readJson, isMain } from '../runtime.mjs';
 import path from 'node:path';
 import { commandFlags, allowedFlags, sha256File } from './command-state.mjs';
-import { qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, closePolish } from '../qa-gate.mjs';
+import { qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, closePolish, writeHostState } from '../qa-gate.mjs';
 import { polishRemarks } from '../qa-remarks.mjs';
 import { validateShipCertificate } from '../ship-certificate.mjs';
 import { writeScreenCheck, writeScreenItems, writeScreenFindings } from '../review-rounds.mjs';
@@ -78,7 +78,7 @@ if (isMain(import.meta.url)) {
       ' | screen-items --pins <dispatch/KEY-aN/pins.json> --head <SHA> --items <file>' +
       ' | progress start|step|pause|settle --root <root> --issue <KEY> --head <SHA> [--scope task|project]' +
       ' [--config <file>] [--ship-report <file>] [--item <id> --result <outcome>] [--stand ok|failed] [--reason limit|stand|refused|sleep|time-limit]' +
-      ' | sleep-check --from <ISO> [--to <ISO>] | rollback-check --root <root>' +
+      ' | sleep-check --from <ISO> [--to <ISO>] | rollback-check --root <root> | state-write --root <root> --file <state.json>' +
       ' | polish-remarks --root <root> --sources <file: [{issue, head}] merged source builds>' +
       ' | close-polish --root <root> --config <file> --issue <KEY> --head <current main SHA>';
     if (command === 'digest') {
@@ -112,6 +112,11 @@ if (isMain(import.meta.url)) {
       const closed = closePolish({ root: path.resolve(args.root), config: readJson(args.config), issue: args.issue, head: args.head });
       console.log(JSON.stringify(closed));
       if (closed.state !== 'closed') process.exitCode = closed.state === 'waiting' ? 2 : 1;
+    } else if (command === 'state-write') {
+      // MONO-529: the host's refresh of qa/state.json, written under the state mutex.
+      allowedFlags(args, ['root', 'file']);
+      for (const key of ['root', 'file']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
+      console.log(JSON.stringify({ file: writeHostState(path.resolve(args.root), readJson(args.file)) }));
     } else if (command === 'rollback-check') {
       allowedFlags(args, ['root']);
       if (!args.root) throw new Error(`${usage}\nmissing --root`);

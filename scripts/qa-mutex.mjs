@@ -30,11 +30,10 @@ export const MUTEX_FILE = "host-mutex.db";
 export const MUTEX_BUSY_MS = 60000;
 const held = new Set();
 
-// qa/ and qa/<KEY>/ as real folders, created when missing; a symlink is refused.
-function taskFolder(root, issue) {
-  if (!KEY.test(issue ?? "")) throw new Error("QA mutex: issue key required");
+// The real folders under root (created when missing); a symlink is refused.
+function realFolder(root, parts) {
   let dir = fs.realpathSync(root);
-  for (const part of ["qa", issue]) {
+  for (const part of parts) {
     dir = path.join(dir, part);
     let stat = fs.lstatSync(dir, { throwIfNoEntry: false });
     if (!stat) { fs.mkdirSync(dir, { recursive: true, mode: 0o700 }); stat = fs.lstatSync(dir); }
@@ -43,20 +42,31 @@ function taskFolder(root, issue) {
   return dir;
 }
 
-// Runs the synchronous `action` while this process holds the mutex of qa/<KEY>/; waits up to `busyMs` for another.
-export function withTaskMutex(root, issue, action, { busyMs = MUTEX_BUSY_MS } = {}) {
-  const file = path.join(taskFolder(root, issue), MUTEX_FILE);
+function hold(file, label, action, busyMs) {
   if (held.has(file)) return action();
   const db = database(file);
   try {
     db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.trunc(busyMs))}`);
     try { db.exec("BEGIN IMMEDIATE"); }
     catch (error) {
-      if (/locked|busy/iu.test(error.message)) throw Object.assign(new Error(`QA mutex: qa/${issue}/ is held by another host step (${error.message})`), { code: "QA_MUTEX_BUSY" });
+      if (/locked|busy/iu.test(error.message)) throw Object.assign(new Error(`QA mutex: ${label} is held by another host step (${error.message})`), { code: "QA_MUTEX_BUSY" });
       throw error;
     }
     held.add(file);
     try { return action(); }
     finally { held.delete(file); try { db.exec("ROLLBACK"); } catch {} }
   } finally { db.close(); }
+}
+
+// Runs the synchronous `action` while this process holds the mutex of qa/<KEY>/; waits up to `busyMs` for another.
+export function withTaskMutex(root, issue, action, { busyMs = MUTEX_BUSY_MS } = {}) {
+  if (!KEY.test(issue ?? "")) throw new Error("QA mutex: issue key required");
+  return hold(path.join(realFolder(root, ["qa", issue]), MUTEX_FILE), `qa/${issue}/`, action, busyMs);
+}
+
+// The host state qa/state.json: every write of it (qa.mjs state-write, close-polish) and Deploy's read of one snapshot
+// from its last QA check through `gh pr merge` run under qa/state-mutex.db. Taken before any task mutex, never inside.
+export const STATE_MUTEX_FILE = "state-mutex.db";
+export function withStateMutex(root, action, { busyMs = MUTEX_BUSY_MS } = {}) {
+  return hold(path.join(realFolder(root, ["qa"]), STATE_MUTEX_FILE), "qa/state.json", action, busyMs);
 }

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { qaDeliveryState, qaRecipeDigest, qaRecipeSource, requireQaPassed, closePolish } from './qa-gate.mjs';
+import { qaDeliveryState, qaRecipeDigest, qaRecipeSource, requireQaPassed, closePolish, writeHostState } from './qa-gate.mjs';
 import { startPass, recordStep, pausePass, settlePass, progressFile, newRulesBuild } from './qa-progress.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
 import { parsePmsetLog, detectSleep, readPmsetLog, sleepByGap } from './qa-sleep.mjs';
@@ -1096,6 +1096,17 @@ test('MONO-522 Greptile: bug ids repeated in task and project reports stay two i
   project.expected.remarks = [{ id: 'OLD-1' }]; project.cert.remarks = [{ id: 'OLD-1', outcome: 'not-rechecked' }]; project.flush();
   const state = qaDeliveryState({ ...p.input, head: pr, shipCertificate: task.expected.shipCertificate });
   assert.equal(state.state, 'passed', state.reason);
+});
+
+test('MONO-529 Greptile: the gate reads the state snapshot it is handed, not a file written after it', t => {
+  const f = fixture(t); f.save(); f.saveState();
+  const snapshot = JSON.parse(fs.readFileSync(path.join(f.root, 'qa/state.json'), 'utf8'));
+  f.state.tasks[f.issue].head = 'c'.repeat(40); f.saveState();
+  assert.equal(qaDeliveryState(f.input).state, 'failed');
+  assert.equal(qaDeliveryState({ ...f.input, state: snapshot }).state, 'passed');
+  assert.throws(() => writeHostState(f.root, { tasks: [] }), /tasks and projects objects/);
+  writeHostState(f.root, snapshot);
+  assert.equal(qaDeliveryState(f.input).state, 'passed');
 });
 
 // MONO-529 finding 1: expectations without kind keep 0.58 (v0.58.0 returns `passed`, «task QA passed» for this green

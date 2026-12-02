@@ -54,7 +54,9 @@ recorded decision; changed user-visible behavior goes to the owner before rerun.
 
 ### Current host inputs
 
-Only the host writes `<root>/qa/state.json`, refreshed from **all paginated**
+Only the host writes `<root>/qa/state.json`, always through `qa.mjs state-write --root
+<root> --file <state.json>` (under the state mutex `qa/state-mutex.db`, which Deploy
+holds with one snapshot from its last QA check through the merge), refreshed from **all paginated**
 Project Issues in Linear and their current GitHub heads before preparation,
 merge, landing record, and installation verification. Missing/unknown facts are
 blocking. Keep it outside every worker grant; never accept it from a worker.
