@@ -80,6 +80,11 @@ descriptive. Report/task correlation remains strict for every present identity
 field. Resolve scripts and policy from the task's saved pack folder. If that
 folder is gone or the format differs, refuse with **start a new attempt**; never
 redirect the task to new files. Protect both roots from worker writes.
+A product model alias (`gpt-latest` / `claude-latest`) follows the installed pack
+for new attempts only: an attempt keeps the model names it pinned and its own pack
+folder. A model the installed Codex catalog or the pack's Claude list does not have
+refuses the launch before registration: update Codex or the pack, or pin the earlier
+model by name in `models.roles.<role>.model`.
 
 ## Quiescence
 

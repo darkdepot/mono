@@ -81,6 +81,7 @@ function usage(exitCode = 2) {
   );
   console.error("       node scripts/resolve-issue-context.mjs --owner-principal [--session-user <id>] --config <path>");
   console.error("       node scripts/resolve-issue-context.mjs --verify-owner <comment.json> --config <path>");
+  console.error("       node scripts/resolve-issue-context.mjs --marker-approval <comment-body.md>");
   console.error("");
   console.error("Options:");
   console.error("  --issue <path>          Issue body markdown (required)");
@@ -92,13 +93,14 @@ function usage(exitCode = 2) {
   console.error("  --owner-principal       Print the owner ID for the approval comment: ownerPrincipal, else --session-user");
   console.error("  --session-user <id>     Linear user ID of the session recording the approval (get_user me)");
   console.error("  --verify-owner <path>   Linear approval comment JSON {body, author.id}; prints the verified owner or exits 1");
+  console.error("  --marker-approval <path> Comment text; prints {marker, approval} of its latest real marker (exits 1 on a broken one)");
   console.error("  --help, -h              Show this help and exit");
   process.exit(exitCode);
 }
 
 function parseArgs(argv) {
   const args = { issue: "", marker: "", config: "", label: "", approvalVerified: "", emitFingerprint: false,
-    ownerPrincipal: false, sessionUser: "", verifyOwner: "" };
+    ownerPrincipal: false, sessionUser: "", verifyOwner: "", markerApproval: "" };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--issue") {
@@ -119,6 +121,8 @@ function parseArgs(argv) {
       args.sessionUser = argv[++index] || "";
     } else if (arg === "--verify-owner") {
       args.verifyOwner = argv[++index] || "";
+    } else if (arg === "--marker-approval") {
+      args.markerApproval = argv[++index] || "";
     } else if (arg === "--help" || arg === "-h") {
       usage(0);
     } else {
@@ -129,7 +133,7 @@ function parseArgs(argv) {
   if (args.ownerPrincipal && args.verifyOwner) usage();
   // Owner modes need the product config: omitting it must never hide a pinned owner.
   if ((args.ownerPrincipal || args.verifyOwner) && !args.config) usage();
-  if (!args.issue && !args.ownerPrincipal && !args.verifyOwner) usage();
+  if (!args.issue && !args.ownerPrincipal && !args.verifyOwner && !args.markerApproval) usage();
   if (args.issue) args.issue = path.resolve(args.issue);
   if (args.verifyOwner) args.verifyOwner = path.resolve(args.verifyOwner);
   if (args.marker) args.marker = path.resolve(args.marker);
@@ -891,6 +895,15 @@ function resolve(args) {
 }
 
 const args = parseArgs(process.argv.slice(2));
+
+// MONO-548: the marker of one comment as this resolver reads it (both marker names, a standalone line outside fences
+// and HTML comments, the latest block wins): {marker:false} for none, else its Approval token ("" when absent).
+if (args.markerApproval) {
+  const block = findMarkerBlock(readFileOrFail(path.resolve(args.markerApproval), "comment"));
+  const key = block ? Object.keys(block).find((name) => normalizeKey(name) === "approval") : undefined;
+  process.stdout.write(`${JSON.stringify(block ? { marker: true, approval: (block[key] ?? "").trim().split(/\s+/)[0] ?? "" } : { marker: false })}\n`);
+  process.exit(0);
+}
 
 if (args.ownerPrincipal) {
   process.stdout.write(`${ownerPrincipal(args)}\n`);

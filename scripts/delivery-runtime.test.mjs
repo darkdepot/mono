@@ -1145,7 +1145,7 @@ test('launch pins resolve BASE config and refuse unsupported transport before la
   }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
 
-test('installed collector takes review roles from the immutable BASE config; one model family is not-reviewed', async () => {
+test('installed collector takes review roles from the immutable BASE config; one model family is refused before launch', async () => {
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'mono-engines-'));
   const skills=path.join(root,'skills'),repo=path.join(root,'repo'),state=path.join(root,'state'),bin=path.join(root,'bin');
   const env={...process.env,HOME:path.join(root,'home'),MONO_WORKFLOW_STATE_ROOT:path.join(root,'state-root'),
@@ -1171,11 +1171,10 @@ fs.chmodSync(root,0o500);let r;try{r=cp.spawnSync(command[0],command.slice(1),{s
     const base=commit('base with one family',config),head=commit('head config differs',{});
     const request=(baseRef,n)=>({product:'fixture',workerVerification:{ head:head, exitCode:0 }, collectionId:`preflight-collect:${head}:${n}`,root:state,worktree:repo,head,skillsRoot:skills,risk:'risky',critical:null,baseRef,evidenceRoot:path.join(root,'evidence'),
       workerWritableRoots:[repo,state],collect:true,modelRoutes:resolveModelRoutes(repo,baseRef,'worker-default'),verification:{command:process.execPath,args:['-e','process.exit(0)']}});
-    const file=path.join(root,'request.json'),call=installedAdmissionFixture(runtime,file,repo,env),receiptPath=path.join(root,'evidence',head+'.json');
-    write(file,request(base,1));
-    const refused=call();assert.equal(refused.status,1,refused.stdout+refused.stderr);
-    assert.match(refused.stdout,/fail: not-reviewed: reviewer\/checker must use different families/);
-    assert.deepEqual([json(receiptPath).receipt.review.spent,reviewCalls(bin)],[false,[]],'no role is launched and no round is spent');
+    const file=path.join(root,'request.json'),call=installedAdmissionFixture(runtime,file,repo,env);
+    // MONO-548 (U4): one family is refused before launch, so no attempt pins it and no round can run on it.
+    assert.throws(()=>request(base,1),/code-review and code-review-checker must be of different families/);
+    assert.deepEqual(reviewCalls(bin),[],'no role is launched');
     // The same head against a base without the override resolves the default pair, whatever the diff says.
     write(file,request(ancestor,2));
     assert.match(pass(call()).stdout,/pass: review clean \(round 1 of 2\)/);

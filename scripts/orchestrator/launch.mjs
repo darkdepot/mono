@@ -1,15 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
-import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, deliveryConfig, canonical, resolvedLocation, validateEvidenceGrants, digest, resolveModelRoutes, baseModelConfig, processStart, processStartEpoch, packLayout, runtimePackRoot } from "../runtime.mjs";
+import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, deliveryConfig, canonical, resolvedLocation, validateEvidenceGrants, digest, resolveModelRoutes, baseModelConfig, engineFamily, processStart, processStartEpoch, packLayout, runtimePackRoot } from "../runtime.mjs";
 import { startGate, issuePasses, progressStop, EXITS } from "../gate.mjs";
 import crypto from "node:crypto";
 import os from "node:os";
 import { workerTransport } from "../worker-transport.mjs";
-import { effectivePins, attemptState, recordTaskChange, dropTaskChange, recordReviewRetry, dropReviewRetry, voidReviewRetry, attemptCapState, ATTEMPT_LIMIT, uncountedReason, uncountedAttempts, uncountedFile, retireState } from "./command-state.mjs";
+import { effectivePins, attemptState, recordTaskChange, dropTaskChange, recordReviewRetry, dropReviewRetry, voidReviewRetry, attemptCapState, ATTEMPT_LIMIT, uncountedReason, uncountedAttempts, uncountedFile, retireState, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { ensureCollector } from "./collector.mjs";
 import { hostRunsInProgress, settleRetiredHostRunsSync, inFlight, readLedger } from "../review-rounds.mjs";
-import { checkLogins } from "../login-preflight.mjs";
+import { checkLogins, checkModels } from "../login-preflight.mjs";
 
 function releasePin(request) {
   if (!request.pins) return false;
@@ -67,7 +67,9 @@ export function resolveWorkerPins(request) {
   const transport = selectedTransport(request);
   // A dispatch prepared before the review roles were pinned keeps its legacy reviewer pin.
   const legacyReviewer = Object.hasOwn(request.modelRoutes?.roles ?? {}, 'autoreview');
-  const modelRoutes = resolveModelRoutes(request.worktree, request.base, request.role, { packRoot: request.packRoot, legacyReviewer });
+  // A dispatch prepared before the choices file joined the pins keeps the main-file rule it was prepared with.
+  const choices = request.modelRoutes ? request.modelRoutes.choices === true : true;
+  const modelRoutes = resolveModelRoutes(request.worktree, request.base, request.role, { packRoot: request.packRoot, legacyReviewer, choices });
   transport.validateRoute?.(modelRoutes.roles[request.role]);
   if (request.modelRoutes && canonical(request.modelRoutes) !== canonical(modelRoutes)) throw new Error('dispatch model route fingerprint mismatch');
   return modelRoutes;
@@ -302,10 +304,29 @@ export async function spawnWorker(request, preparation = {}) {
   const transport = selectedTransport(request);
   const launch = deliveryLaunch(request, transport);
   const modelRoutes = resolveWorkerPins(request);
+  // MONO-548: an issue-only attempt starts only after a fresh owner re-check, whichever entry point launches it
+  // (dispatch, or spawn.mjs --request retrying a saved request with --owner-comments).
+  if (launch.pins) {
+    const pinned = readJson(launch.pins.file);
+    if (pinned.packageKind === "issue-only")
+      verifyIssueOnlyOwner(readJson(path.join(pinned.idea?.path ?? "", "issue-only.json")), request.ownerComments, request.config);
+  } else {
+    // A request without pins cannot step around an issue-only dispatch prepared for this issue's next attempt.
+    const attemptsFile = path.join(request.root, "attempts.json");
+    const next = ((fs.existsSync(attemptsFile) ? readJson(attemptsFile)[request.issue] : 0) ?? 0) + 1;
+    const prepared = path.join(request.root, "dispatch", `${request.issue}-a${next}`, "pins.json");
+    if (fs.existsSync(prepared) && readJson(prepared).packageKind === "issue-only")
+      throw new Error("issue-only start requires its dispatch pins and a fresh --owner-comments read; retry the saved spawn.json");
+  }
   guard(request.root);
   // MONO-516: the CLI login probes and refreshes (up to a minute) run before the shared launch lock; the result
   // is applied under it, with no second refresh.
   const logins = await checkLogins(modelRoutes, request.role);
+  // MONO-548 (U5): the pinned models exist where they will run (the Codex catalog, the pack's Claude list); applied with the logins.
+  const models = checkModels(modelRoutes, { packRoot: request.packRoot });
+  // U4: a worker and its code reviewer of one family are allowed and named in the launch record.
+  const family = engineFamily(modelRoutes.roles[request.role]?.engine);
+  const sameFamily = family && family === engineFamily(modelRoutes.roles["code-review"]?.engine) ? family : null;
   const launched = await withLock(path.join(request.root, "launch.lock"), async () => {
     guard(request.root);
     requireWatcher(request.root);
@@ -323,7 +344,11 @@ export async function spawnWorker(request, preparation = {}) {
       // MONO-509: the Linear write path is settled before anything of the attempt exists; a refusal spends nothing.
       // MONO-516: so are the CLI logins of the pinned roles, each in the profile it will run with.
       let linearPath;
-      try { if (logins.refusal) throw new Error(logins.refusal); linearPath = transport.resolveLinearPath?.({ cwd: request.worktree }); }
+      try {
+        if (logins.refusal) throw new Error(logins.refusal);
+        if (models.refusal) throw new Error(models.refusal);
+        linearPath = transport.resolveLinearPath?.({ cwd: request.worktree });
+      }
       catch (error) {
         atomicJson(path.join(request.root, "launch-refusals", request.issue + "-a" + (used + 1) + ".json"),
           { issue: request.issue, status: "refused", action: error.message, attempt_registered: false });
@@ -372,7 +397,8 @@ export async function spawnWorker(request, preparation = {}) {
           atomicJson(uncountedFile(request.root), { ...all, [request.issue]: [...list, { attempt, reason: uncounted, recordedAt: entry.spawned_at }] }); }
         registry[request.issue] = entry; atomicJson(file, registry);
         appendLog(log, { type: "mono.launch", timestamp: entry.spawned_at, issue: entry.issue, attempt, modelRoutes, model_policy, model_launch,
-          model: entry.model, effort: entry.effort, ...(uncounted ? { uncounted } : {}), ...(request.approach ? { approach: request.approach } : {}) });
+          model: entry.model, effort: entry.effort, ...(uncounted ? { uncounted } : {}), ...(request.approach ? { approach: request.approach } : {}),
+          ...(sameFamily ? { sameFamilyReview: sameFamily } : {}) });
       } }) }; }
       catch (error) { if (!registry[request.issue]) fs.unlinkSync(log); throw error; }
     } catch (error) {
@@ -381,7 +407,7 @@ export async function spawnWorker(request, preparation = {}) {
     }
   });
   const started = await confirmStartup(request.root, launched.entry, launched);
-  return { attempt: launched.entry.attempt, ...started, collector: await startCollector(request.root, launched.entry) };
+  return { attempt: launched.entry.attempt, ...started, ...(sameFamily ? { sameFamilyReview: sameFamily } : {}), collector: await startCollector(request.root, launched.entry) };
 }
 // The collector starts with the attempt, without an orchestrator turn, and waits for round requests.
 // A failure is reported, not fatal: the worker's wait-round names a stopped collector.

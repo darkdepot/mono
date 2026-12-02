@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { atomicJson, canonical, digest, readJson, flags, isMain, baseModelConfig } from './runtime.mjs';
+import { atomicJson, canonical, digest, readJson, flags, isMain, attemptModelConfig } from './runtime.mjs';
 import { readShipSnapshot } from './gate.mjs';
 import { runRemarkCheck, remarkDigest } from './code-review.mjs';
 
@@ -233,7 +233,7 @@ const usage = `Usage: ship-pr.mjs <command> [flags]
   push    --worktree W --repo R --remote origin --branch B                                                  check secrets, then push a round's fix
   remarks --repo R --pr N [--out FILE]                                                                     open remarks on the head (bot, CI, owner) as JSON
   body    --repo R --pr N --head SHA --issue KEY --file AUTHOR.md [--deferred "a;b"]                      rewrite the author part (templates/pr-body.md) and the «Проверки» line
-  check   --worktree W --base SHA --head SHA --state-file S --remarks FILE                              read-only pass: remarks settled without a code change (decision, evidence)
+  check   --worktree W --base SHA --head SHA --state-file S --remarks FILE [--pins PINS.json]            read-only pass: remarks settled without a code change (decision, evidence); --pins: the attempt's checker
   ready   --repo R --pr N --head SHA --state-file S --preflight REQUEST                                 leave draft: clean receipt, no failed CI, remarks settled
   undo    --repo R --pr N                                                                                  back to draft (gh pr ready --undo)
   mention --repo R --pr N --mention @greptileai                                                            ask the bot once for this head
@@ -269,8 +269,13 @@ async function main(argv) {
     const remarks = (args.remarks ? readJson(args.remarks) : []).map(({ id, source, title, body, urgent, head, decision, evidence }) => ({ id, source, title, body, urgent, head, decision, evidence }));
     if (!remarks.length) return console.log(JSON.stringify({ needsFix: [] }));
     const worktree = path.resolve(args.worktree), file = u6File(path.resolve(args['state-file']), args.head);
-    const result = await runRemarkCheck({ worktree, base: args.base, head: args.head, remarks, config: baseModelConfig(worktree, args.base) });
-    atomicJson(file, { ...result, recordedAt: new Date().toISOString() });
+    // MONO-548: in a delivery the checker is the one the attempt pinned, run by the attempt's pack; by hand, the base's.
+    const pinned = args.pins ? readJson(path.resolve(args.pins)) : null, routes = pinned?.modelRoutes;
+    const result = await runRemarkCheck({ worktree, base: args.base, head: args.head, remarks,
+      config: attemptModelConfig(worktree, routes?.base ?? args.base, { choices: !routes || routes.choices === true }).config,
+      ...(routes?.roles?.['code-review'] && routes.roles['code-review-checker'] ? { roles: routes.roles } : {}),
+      ...(pinned?.packRoot ? { packRoot: pinned.packRoot } : {}) });
+    atomicJson(file, { ...result, checker: routes?.roles?.['code-review-checker']?.fingerprint ?? null, recordedAt: new Date().toISOString() });
     const needs = result.verdicts.filter(verdict => verdict.verdict !== 'confirmed');
     console.log(JSON.stringify({ file, needsFix: needs }));
     if (needs.length) process.exitCode = 1;
@@ -286,6 +291,10 @@ async function main(argv) {
     requireThat(snapshot.head === args.head, `PR head moved: ${snapshot.head}`);
     const file = u6File(path.resolve(args['state-file']), args.head);
     const check = fs.existsSync(file) ? readJson(file) : null;
+    // MONO-548: a remark verdict counts only from the checker this attempt pinned (check --pins with this attempt's pins).
+    const pinnedChecker = request.modelRoutes?.roles?.['code-review-checker']?.fingerprint;
+    if (check && pinnedChecker) requireThat(check.checker === pinnedChecker,
+      'stays draft: the remark check ran another checker than this attempt pinned; rerun ship-pr.mjs check with --pins <this attempt pins>');
     const blockers = readyBlockers({ head: args.head, remarks: collectRemarks(found), sent: request.prRemarks ?? [], check });
     requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
     gh('pr', 'ready', String(args.pr), '--repo', args.repo);

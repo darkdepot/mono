@@ -5,7 +5,7 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import os from "node:os";
 import { execFileSync, spawnSync, spawn } from "node:child_process";
-import { atomicJson, canonical, digest, readJson, flags, identity, isMain, processStart, deliveryConfig, shipBotChecks, withLock, resolvedLocation, validateEvidenceGrants, resolveRole, baseModelConfig, validateLanding, ownFragment, changedPaths, packLayout, REVIEW_PRODUCER, REVIEW_ROUND_ROLES } from "./runtime.mjs";
+import { atomicJson, canonical, digest, readJson, flags, identity, isMain, processStart, deliveryConfig, shipBotChecks, withLock, resolvedLocation, validateEvidenceGrants, resolveRole, baseModelConfig, attemptModelConfig, validateLanding, ownFragment, changedPaths, packLayout, REVIEW_PRODUCER, REVIEW_ROUND_ROLES } from "./runtime.mjs";
 import { checkCollectionRequest, pinnedShipPolicy, verifyIdeaArtifact, effectivePins, collectionPinsBinding, sha256File, taskChanges, reviewRetries } from "./orchestrator/command-state.mjs";
 
 import { runReviewRound, prRemarkFindings, STRICT_DANGER, ROUND_LIMIT } from './code-review.mjs';
@@ -14,6 +14,9 @@ import { withHostSlot } from './host-slots.mjs';
 import { hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, reviewGroupStore } from './review-rounds.mjs';
 
 export { reviewEnvironment } from "./model-environment.mjs";
+import { packDefaults } from './settings.mjs';
+// MONO-548: the built-in review bots come from the pack's defaults file: required for Ship and recognized.
+const BOTS = packDefaults().reviewBots;
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const safeGitArgs = ["--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.pager=cat", "-c", "advice.graftFileDeprecated=false"];
@@ -115,15 +118,17 @@ export function startGate(request, { beforeSpawn = false } = {}) {
 
 // Launch pins bind the review round roles (code-review, code-review-checker); an attempt launched by an
 // older pack pinned the legacy reviewer route instead and stays valid. Every pinned role must still resolve
-// to its fingerprint on the pinned BASE config.
+// to its fingerprint on the pinned BASE config: the main file with the choices file of the same commit, aliases
+// resolved by the attempt's pack (MONO-548); configDigest is the main file's.
 export function verifyModelPins(request, base) {
   const pins = request.modelRoutes;
-  const config = baseModelConfig(request.worktree, pins?.base ?? base);
+  // Pins built with the choices file say so; older pins keep the main-file rule they were built with.
+  const { config, configDigest } = attemptModelConfig(request.worktree, pins?.base ?? base, { choices: pins?.choices === true });
   if (pins) {
     requireThat(git(request.worktree, 'merge-base', base, pins.base) === pins.base, 'model route base is not an ancestor of the review base');
     const reviewer = REVIEW_ROUND_ROLES.every(role => pins.roles?.[role]) || pins.roles?.autoreview;
-    requireThat(pins.configDigest === digest(config) && reviewer, 'model route config fingerprint mismatch');
-    for (const [role, route] of Object.entries(pins.roles)) requireThat(canonical(route) === canonical(resolveRole(role, config, { packRoot: request.packRoot, skillsRoot: request.skillsRoot })), `model route fingerprint mismatch: ${role}`);
+    requireThat(pins.configDigest === configDigest && reviewer, 'model route config fingerprint mismatch');
+    for (const [role, route] of Object.entries(pins.roles)) requireThat(canonical(route) === canonical(resolveRole(role, config, { packRoot: request.packRoot, skillsRoot: request.skillsRoot, configDigest })), `model route fingerprint mismatch: ${role}`);
   } else requireThat(config.models === undefined, 'modelRoutes launch pins required for product model overrides');
   requireThat(['tiny', 'standard', 'deep', 'risky'].includes(request.risk) && (!request.critical || request.risk === 'risky'), 'unresolved final risk route');
 }
@@ -760,7 +765,9 @@ async function verifyPreflight(request, live = null, allowPending = false) {
       // Off whenever this attempt or any attempt of the root has host verification (reviewGroupStore).
       const groupStore = contractDigest ? reviewGroupStore(evidenceRoot, { head, base, contractDigest, pinsFile: request.pins?.file ?? null }, { root: request.root, pins }) : null;
       const record = await runReviewRound({ worktree: repo, head, base, contract, risk: request.critical ? 'riskyCritical' : request.risk,
-        config: baseModelConfig(repo, request.modelRoutes?.base ?? base), packRoot: path.resolve(scriptDir, '..'), roundLimit: ROUND_LIMIT, ...(prior.record ? { stageRecord: prior.record } : {}),
+        config: attemptModelConfig(repo, request.modelRoutes?.base ?? base, { choices: request.modelRoutes?.choices === true }).config, packRoot: path.resolve(scriptDir, '..'), roundLimit: ROUND_LIMIT,
+        // MONO-548: the round runs the roles this attempt pinned (verified above); legacy pins resolve them on the pinned base.
+        ...(REVIEW_ROUND_ROLES.every(role => request.modelRoutes?.roles?.[role]) ? { roles: request.modelRoutes.roles } : {}), ...(prior.record ? { stageRecord: prior.record } : {}),
         ...(request.prRemarks?.length ? { remarks: request.prRemarks } : {}), ...(fragment ? { ownFragment: fragment } : {}) }, { groupStore });
       // A spent round covered every group of every pass; its saved answers go once its receipt is durable (below).
       if (record.outcome !== 'not-reviewed') spentGroups = groupStore;
@@ -889,12 +896,12 @@ const reviewBotLogin = check => {
     ? (check.creator?.__typename === 'Bot' ? check.creator.login : null) : check.checkSuite?.app?.slug;
   return login ? (login.endsWith('[bot]') ? login : `${login}[bot]`) : null;
 };
-export const isReviewBot = (user, names = ['Greptile Review', 'Devin Review'], checks = []) =>
+export const isReviewBot = (user, names = BOTS.recognized, checks = []) =>
   (names.includes('Greptile Review') && ['greptile-apps[bot]', 'greptile[bot]'].includes(user?.login)) ||
   (names.includes('Devin Review') && ['devin-ai-integration[bot]', 'devin-ai[bot]'].includes(user?.login)) ||
   (user?.login !== 'github-actions[bot]' && checks.some(check => names.includes(check.name ?? check.context) &&
     reviewBotLogin(check) === user?.login));
-export const isBotCheck = (name, snapshot, policy) => [...(policy.botChecks ?? []), 'Greptile Review', 'Devin Review'].includes(name) &&
+export const isBotCheck = (name, snapshot, policy) => [...(policy.botChecks ?? []), ...BOTS.recognized].includes(name) &&
   ![...(snapshot.requiredChecks ?? []), ...(policy.requiredChecks ?? [])].includes(name);
 const greenCheck = check => check.__typename === 'CheckRun'
   ? check.status === 'COMPLETED' && check.conclusion === 'SUCCESS'
@@ -903,7 +910,7 @@ export function advanceBotWait(previous, snapshot, policy, now) {
   requireThat(!previous || ((previous.startedAt === null || (Number.isFinite(previous.startedAt) && previous.startedAt <= now)) &&
     [null, 'ответил', 'молчал', 'нет'].includes(previous.outcome)), 'invalid bot clock');
   const state = previous ? { ...previous } : { startedAt: null, outcome: null };
-  const names = policy.botChecks ?? ['Greptile Review'];
+  const names = policy.botChecks ?? BOTS.ship;
   if (!names.length) return { ...state, outcome: 'нет' };
   if (state.outcome) return state;
   const required = [...new Set([...(snapshot.requiredChecks ?? []), ...(policy.requiredChecks ?? [])])];
@@ -980,7 +987,7 @@ export function evaluateShip(snapshot, judgment, policy = {}) {
     if (!s.checks.some(c => (c.name ?? c.context) === name) || pendingChecks.has(name)) pending(`required check ${name} absent or pending`);
     else requireThat(successful.has(name), `required check ${name} not successful`);
   }
-  if (!policy.botOutcome && !policy.botUnavailable?.trim()) for (const name of policy.botChecks ?? ["Greptile Review"]) {
+  if (!policy.botOutcome && !policy.botUnavailable?.trim()) for (const name of policy.botChecks ?? BOTS.ship) {
     if (!s.checks.some(c => (c.name ?? c.context) === name) || pendingChecks.has(name)) pending(`bot ${name} pending on head`);
     else requireThat(botSuccessful.has(name), `bot ${name} not completed on head`);
   }

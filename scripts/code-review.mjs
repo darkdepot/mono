@@ -294,8 +294,11 @@ export function parseChecker(value, findings, { separateContradictoryMerges = fa
     ...(contradictory ? { mergeKey: expected.get(id).key } : {}), key: expected.get(id).key })) };
 }
 
-export function resolveReviewRoles(config = {}, packRoot = runtimePackRoot()) {
-  const roles = Object.fromEntries(['code-review', 'code-review-checker'].map(role => [role, resolveRole(role, config, { packRoot })]));
+// MONO-548: `pinned` are the attempt's launch pins (the round runs on the models the attempt started with); without
+// them the roles resolve from the config. Either way the family rule below holds.
+export function resolveReviewRoles(config = {}, packRoot = runtimePackRoot(), pinned = null) {
+  const roles = Object.fromEntries(['code-review', 'code-review-checker'].map(role => [role, pinned ? pinned[role] : resolveRole(role, config, { packRoot })]));
+  requireValue(Object.values(roles).every(route => object(route) && object(route.provider)), 'pinned review roles incomplete');
   const families = [];
   for (const route of Object.values(roles)) {
     const family = route.engine === 'codex' && /^gpt-/.test(route.model) ? 'openai'
@@ -600,7 +603,7 @@ async function executeRole({ role, route, prompt, worktree, packRoot, timeoutMs 
 // model, a rate limit) let the orchestrator retry the review after restoring the host without a task change and without
 // a round; everything else (a malformed answer, a CLI that could not start, an output limit, an interruption) is 'other'
 // and stays with the work.
-export const ENVIRONMENT_CAUSES = ['timeout', 'host-slept', 'network', 'login', 'capacity', 'rate-limit'];
+export const ENVIRONMENT_CAUSES = ['timeout', 'host-slept', 'network', 'login', 'capacity', 'rate-limit', 'model'];
 export const SLEEP_GAP_MS = 60_000;
 // MONO-504: an overloaded model or a rate limit waits this long before the role's second attempt (scaled by secondMs).
 export const INFRA_PAUSE_SEC = 60;
@@ -973,7 +976,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     requireValue(git(worktree, ['rev-parse', 'HEAD']).trim() === head && !git(worktree, ['status', '--porcelain=v1', '--untracked-files=all']).trim(), 'review requires the clean pinned HEAD');
     requireValue(git(worktree, ['merge-base', base, head]).trim() === base, 'base must be an ancestor of the reviewed head');
     const identity = treeIdentity(worktree);
-    const roles = resolveReviewRoles(config, packRoot);
+    const roles = resolveReviewRoles(config, packRoot, input.roles);
     const timeout = roleTimeout(secondMs);
     // Groups run in parallel: login checks and refreshes of one round run one at a time.
     let loginChain = Promise.resolve();
@@ -1368,7 +1371,7 @@ export async function runRemarkCheck(input, { runRole = executeRole, ensureLogin
   requireValue(new Set(remarks.map(remark => remark.id)).size === remarks.length, 'repeated remark id');
   requireValue(git(worktree, ['rev-parse', 'HEAD']).trim() === head && !git(worktree, ['status', '--porcelain=v1', '--untracked-files=all']).trim(), 'remark check requires the clean pinned HEAD');
   requireValue(git(worktree, ['merge-base', base, head]).trim() === base, 'base must be an ancestor of the checked head');
-  const route = resolveReviewRoles(config, packRoot)['code-review-checker'];
+  const route = resolveReviewRoles(config, packRoot, input.roles)['code-review-checker'];
   const timeout = roleTimeout(secondMs);
   const files = git(worktree, ['diff', '--name-only', '--no-renames', '-z', base, head, '--']).split('\0').filter(Boolean);
   const changed = pinnedDiff(worktree, base, head, files), binary = new Set(changed.binary);

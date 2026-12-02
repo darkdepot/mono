@@ -1153,25 +1153,23 @@ test('R1: rejected scope/risk flags remain structural even after new checker evi
  }
 });
 
-test('R2: reviewer and checker route changes require exact new-circle pairing acceptance',()=>{
+// MONO-548 (U4): reviewer and checker move by the product file alone; pair records decide nothing, the family rule stays.
+test('R2: reviewer and checker route changes need no pair records; one family is refused before any round',()=>{
  const accept=config=>{config.models.pairingAccepted=requiredPairings(config,{packRoot,reviewerRole:'code-review'}).map(pair=>({...pair,by:'owner',date:'2026-11-04',linearDecision:'https://linear.app/example/issue/TEST-1#decision'}));return config;};
  for(const role of ['code-review','code-review-checker']){
   const config={models:{roles:{[role]:{model:role==='code-review'?'gpt-fixture-review':'claude-fixture-checker'}}}};
-  assert.throws(()=>resolveReviewRoles(config,packRoot),/pair.*pairingAccepted/);
-  assert.throws(()=>validateModels(config,{packRoot}),/pair.*pairingAccepted/);
-  accept(config);assert.doesNotThrow(()=>resolveReviewRoles(config,packRoot));
-  for(const field of ['model','effort']){
-   const stale=structuredClone(config);stale.models.roles[role][field]=field==='model'?'fixture-changed-model':'low';
-   assert.throws(()=>resolveReviewRoles(stale,packRoot),/pair.*changed/);
-  }
+  assert.equal(resolveReviewRoles(config,packRoot)[role].model,config.models.roles[role].model);
+  assert.doesNotThrow(()=>validateModels(config,{packRoot}));
+  const records=accept(structuredClone(config));
+  assert.equal(resolveReviewRoles(records,packRoot)[role].model,config.models.roles[role].model,'records change nothing');
  }
- const both=accept({models:{roles:{'code-review':{model:'gpt-fixture-review'}}}});
- both.models.roles['code-review-checker']={model:'fixture-changed-checker'};
- assert.throws(()=>resolveReviewRoles(both,packRoot),/pair.*changed/);
+ const same={models:{roles:{'code-review':{engine:'claude',model:'claude-fixture-review',effort:'high'}}}};
+ assert.throws(()=>resolveReviewRoles(same,packRoot),/different families/);
+ assert.throws(()=>validateModels(same,{packRoot,reviewerRole:'code-review'}),/different families/);
+ assert.throws(()=>resolveReviewRoles(accept(same),packRoot),/different families/,'a record never waives the family rule');
  const legacy={models:{roles:{'worker-default':{model:'fixture-worker'}}}};
- legacy.models.pairingAccepted=requiredPairings(legacy,{packRoot}).map(pair=>({...pair,by:'owner',date:'2026-11-04',linearDecision:'https://linear.app/example/issue/TEST-1#legacy'}));
  assert.doesNotThrow(()=>validateModels(legacy,{packRoot}));
- assert.throws(()=>resolveReviewRoles(legacy,packRoot),/pair.*pairingAccepted/);
+ assert.doesNotThrow(()=>resolveReviewRoles(legacy,packRoot));
 });
 
 test('R5: closing task defects in the last round converges with old non-dangerous findings report-only',async t=>{

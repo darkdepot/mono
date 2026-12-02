@@ -3,7 +3,10 @@ import { validateShipCertificate } from "../ship-certificate.mjs";
 import { qaDeliveryState, requireQaPassed } from '../qa-gate.mjs';
 import path from "node:path";
 import crypto from "node:crypto";
-import { atomicJson, canonical, digest, readJson, identity, IDENTITY_FIELDS, withLock, withLockSync, shipBotChecks, baseModelConfig, processStart, workerDeathCause, INFRA_CAUSES } from "../runtime.mjs";
+import os from "node:os";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { atomicJson, canonical, digest, readJson, identity, IDENTITY_FIELDS, withLock, withLockSync, shipBotChecks, baseModelConfig, processStart, workerDeathCause, INFRA_CAUSES, MODEL_CAUSE } from "../runtime.mjs";
 import { configParseDeath } from "../transports/codex-linear.mjs";
 import { validatePhase, requirePredecessors } from "../delivery-state.mjs";
 import { readLedger, inFlight, admissionFor, admitRound, requestDigest, validRoundRequest } from "../review-rounds.mjs";
@@ -37,6 +40,78 @@ export function dispatchIdea(directory, config, issue, lane = null) {
     if (error.message.startsWith('idea-gate: fail:')) throw error;
     refuse('read-failed');
   }
+}
+
+// MONO-548 (orchestrator addition): an issue-only start re-checks the owner's approval on a fresh read of the Issue's
+// comments (list_comments: {comments:[...]} or the list), never on the saved snapshot. Only text outside code fences and
+// quotes counts. A decision is the saved approval or any comment with an owner words line («Владелец: ответил»), an
+// `Owner principal:` line or a `Старт:` line (a stop or a deferral is one too); the marker is not. The saved approval must
+// still be there; every decision must pass resolve-issue-context.mjs --verify-owner against the product config and name
+// one owner (so the saved approval's owner); the latest decision must carry the snapshot's fingerprint and exactly one
+// `Старт: сейчас`; the latest marker must approve that fingerprint. Otherwise the task does not start. Markers are read
+// by the resolver itself (resolve-issue-context.mjs --marker-approval: both marker names, standalone, outside fences).
+const plainLines = body => {
+  const lines = []; let fence = null;
+  for (const line of body.split(/\r?\n/u)) {
+    const open = /^ {0,3}(`{3,}|~{3,})/u.exec(line);
+    if (fence) { if (open && open[1][0] === fence[0] && open[1].length >= fence.length) fence = null; continue; }
+    if (open) { fence = open[1]; continue; }
+    if (!/^ {0,3}>/u.test(line)) lines.push(line);
+  }
+  return lines;
+};
+const DECISION_LINE = /^ {0,3}(?:Владелец: ответил «|Owner principal:|Старт:)/u;
+const RESOLVER = () => fileURLToPath(new URL("../resolve-issue-context.mjs", import.meta.url));
+// A broken marker block is a marker that approves nothing (fail closed).
+function markerOf(body, directory) {
+  const file = path.join(directory, `marker-${crypto.randomUUID()}.md`);
+  fs.writeFileSync(file, body);
+  try { return JSON.parse(execFileSync(process.execPath, [RESOLVER(), "--marker-approval", file], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })); }
+  catch { return { marker: true, approval: "" }; }
+  finally { fs.rmSync(file, { force: true }); }
+}
+export function verifyIssueOnlyOwner(lane, commentsFile, configFile) {
+  if (!path.isAbsolute(commentsFile ?? "")) throw new Error("issue-only start requires --owner-comments: an absolute file with a fresh list_comments read of the Issue");
+  const read = readJson(commentsFile), comments = Array.isArray(read) ? read : read?.comments;
+  if (!Array.isArray(comments)) throw new Error("owner approval: --owner-comments must hold the Issue's comments");
+  const fingerprint = typeof lane?.fingerprint === "string" ? lane.fingerprint.trim() : "";
+  const savedId = typeof lane?.ownerApproval?.id === "string" ? lane.ownerApproval.id : null;
+  const deny = reason => new Error(`owner approval: ${reason}; the task does not start`);
+  if (!savedId) throw deny("the snapshot's ownerApproval names no comment id");
+  if (!comments.some(comment => comment?.id === savedId)) throw deny(`the saved approval ${savedId} is not in the fresh Issue comments`);
+  const time = comment => { const value = Date.parse(comment.createdAt); return Number.isFinite(value) ? value : Infinity; };
+  const texts = comments.filter(comment => typeof comment?.body === "string").sort((a, b) => time(a) - time(b));
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "mono-owner-")), file = path.join(directory, "approval-comment.json");
+  try {
+    const markers = new Map(texts.map(comment => [comment, markerOf(comment.body, directory)]));
+    const decisions = texts.filter(comment => !markers.get(comment).marker &&
+      (comment.id === savedId || plainLines(comment.body).some(line => DECISION_LINE.test(line))));
+    if (!decisions.length) throw deny("no owner decision in the fresh Issue comments");
+    // The latest decision is a start now of exactly this body; a later stop, deferral or another body refuses.
+    const latest = decisions.at(-1), plain = plainLines(latest.body);
+    const starts = plain.map(line => /^ {0,3}Старт:[ \t]*(.*)$/u.exec(line)?.[1]).filter(value => value !== undefined);
+    if (!fingerprint || !plain.some(line => line.includes(fingerprint)) || starts.length !== 1 || !/^сейчас(?!\p{L})/u.test(starts[0].trim()))
+      throw deny(`the latest decision (comment ${latest.id ?? "without id"}) is not one «Старт: сейчас» for fingerprint ${fingerprint}`);
+    // A later marker that supersedes or revokes this body's approval (any name the resolver reads) cancels the start.
+    const marker = texts.filter(comment => markers.get(comment).marker).at(-1);
+    if (marker) {
+      const approval = markers.get(marker).approval;
+      if (approval !== fingerprint) throw deny(`the latest marker (comment ${marker.id ?? "without id"}) approves ${approval || "nothing"}, not ${fingerprint}`);
+    }
+    let owner = null;
+    for (const comment of decisions) {
+      const refuse = reason => new Error(`owner approval not verified on the fresh read (comment ${comment.id ?? "without id"}): ${reason}; the task does not start`);
+      fs.writeFileSync(file, JSON.stringify({ body: comment.body, author: { id: comment.author?.id ?? "" } }));
+      let verified;
+      try {
+        verified = JSON.parse(execFileSync(process.execPath, [RESOLVER(), "--verify-owner", file, "--config", configFile],
+          { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })).owner;
+      } catch (error) { throw refuse(String(error.stderr || error.message).trim()); }
+      if (owner !== null && verified !== owner) throw refuse(`it names another owner ${verified} than the earlier decision's ${owner}`);
+      owner = verified;
+    }
+    return { owner, approval: latest.id ?? null };
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 }
 
 // Canonical contents, including all saved idea files, are distinct from the
@@ -408,6 +483,8 @@ export function uncountedReason(root, issue, used, surfaceRevision) {
   if (used < 1) return null;
   const log = path.join(root, "logs", `${issue}-mono-deliver-a${used}.jsonl`), died = workerDeathCause(log);
   if (INFRA_CAUSES.includes(died)) return `environment: attempt ${used} died of ${died}`;
+  // MONO-548 (U5): the installed CLI did not run the pinned model; the pack checked the name, the program is the owner's.
+  if (died === MODEL_CAUSE) return `environment: attempt ${used} stopped: the installed CLI did not run the pinned model; update Claude Code (or Codex) or pin an earlier model in models.roles.<role>.model`;
   // MONO-509: Codex could not parse its config before any thread started; not resumable, so not an infra cause.
   if (configParseDeath(log)) return `environment: attempt ${used} died loading Codex config.toml before thread.started`;
   const pins = path.join(root, "dispatch", `${issue}-a${used}`, "pins.json");

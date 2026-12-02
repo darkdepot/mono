@@ -3,7 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
-import { packDefaults, hasPackDefaults, readBaseConfig, shipBotChecks as settingsShipBotChecks, deliveryConfig as settingsDeliveryConfig } from "./settings.mjs";
+import { packDefaults, hasPackDefaults, readBaseConfig, resolveAliases, overlayChoices, CHOICES_FILE, shipBotChecks as settingsShipBotChecks, deliveryConfig as settingsDeliveryConfig } from "./settings.mjs";
 
 export const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 export const SURFACE_REVISION = 6;
@@ -428,14 +428,20 @@ export const INFRA_CAUSES = Object.freeze(["capacity", "rate-limit", "network"])
 const httpStatus = code => new RegExp(`(?:\\bstatus(?: code)?[:=]?\\s*|"status"\\s*:\\s*|\\bHTTP(?:/[\\d.]+)?\\s+)${code}\\b`, "i");
 const CAPACITY = [httpStatus(529), /\bmodel is (?:currently )?at capacity\b|\boverloaded_error\b|\b529 overloaded\b/i];
 const RATE_LIMIT = [httpStatus(429), /\brate_limit_error\b|\b429 too many requests\b|\brate limit reached for \S+ in organization\b|\byou've hit your usage limit\b|\bclaude ai usage limit reached\b/i];
+// MONO-548 (U5): the installed CLI did not run the pinned model (Claude Code does not know it, or the provider has no such
+// model). An environmental cause too, but not an outage: resuming repeats it. The attempt after it does not count; the
+// owner updates the CLI or pins an earlier model. `[claude-code:unrecognized_model]` is Claude Code's own stderr line.
+export const MODEL_CAUSE = "model";
+const MODEL_UNAVAILABLE = [/\[claude-code:unrecognized_model\]/, /\bissue with the selected model\b/i, /\bmodel\b[^\n]{0,80}\bdoes not exist or you do not have access\b/i];
 export function infraCause(message) {
   const text = String(message ?? "");
   if (CAPACITY.some(sign => sign.test(text))) return "capacity";
   if (RATE_LIMIT.some(sign => sign.test(text))) return "rate-limit";
+  if (MODEL_UNAVAILABLE.some(sign => sign.test(text))) return MODEL_CAUSE;
   return NETWORK_SIGNS.test(text) ? "network" : null;
 }
-const statusCause = status => status === 529 ? "capacity" : status === 429 ? "rate-limit" : null;
-const typeCause = type => type === "overloaded_error" ? "capacity" : type === "rate_limit_error" ? "rate-limit" : null;
+const statusCause = status => status === 529 ? "capacity" : status === 429 ? "rate-limit" : status === 404 ? MODEL_CAUSE : null;
+const typeCause = type => type === "overloaded_error" ? "capacity" : type === "rate_limit_error" ? "rate-limit" : type === "not_found_error" ? MODEL_CAUSE : null;
 // A CLI's stderr: the same provider-only rules, line by line; a line about a tool's failure is the tool's, not the model's.
 export function stderrInfraCause(stderr) {
   return infraCause(String(stderr ?? "").split("\n").filter(line => !/\btool\b/i.test(line)).join("\n"));
@@ -459,16 +465,27 @@ export function streamFailureCause(stdout) {
   }
   return null;
 }
-// Why a worker died, from the last 64 KB of its attempt log: capacity | rate-limit | network | other; null when unreadable.
+function logTail(file, bytes) {
+  const size = fs.statSync(file).size, start = Math.max(0, size - bytes), buffer = Buffer.alloc(size - start);
+  const fd = fs.openSync(file, "r");
+  try { fs.readSync(fd, buffer, 0, buffer.length, start); } finally { fs.closeSync(fd); }
+  const text = buffer.toString("utf8");
+  return start > 0 ? text.slice(text.indexOf("\n") + 1) : text;
+}
+// Why a worker died, from the last 64 KB of its attempt log: capacity | rate-limit | network | model | other; null when
+// unreadable. `model`: the run ended on an error result and Claude Code's stderr beside the log named the model unknown.
 export function workerDeathCause(logFile, bytes = 64 * 1024) {
+  let text;
+  try { text = logTail(logFile, bytes); } catch { return null; }
+  const found = streamFailureCause(text);
+  if (found) return found;
   try {
-    const size = fs.statSync(logFile).size, start = Math.max(0, size - bytes), buffer = Buffer.alloc(size - start);
-    const fd = fs.openSync(logFile, "r");
-    try { fs.readSync(fd, buffer, 0, buffer.length, start); } finally { fs.closeSync(fd); }
-    let text = buffer.toString("utf8");
-    if (start > 0) text = text.slice(text.indexOf("\n") + 1);
-    return streamFailureCause(text) ?? "other";
-  } catch { return null; }
+    const last = text.split("\n").filter(line => line.trim()).at(-1);
+    const event = last ? JSON.parse(last) : null;
+    if (logFile.endsWith(".jsonl") && event?.type === "result" && event.is_error === true &&
+        MODEL_UNAVAILABLE[0].test(logTail(logFile.replace(/\.jsonl$/, ".stderr.log"), bytes))) return MODEL_CAUSE;
+  } catch {}
+  return "other";
 }
 export const isMain = (url) => process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(url));
 export function positive(value, fallback, name) {
@@ -597,8 +614,19 @@ function checkCredentialFields(value, location = '') {
     checkCredentialFields(entry, at);
   }
 }
+// MONO-548 (U3): gpt-latest / claude-latest resolve against the pack that resolves the routes (the attempt's pack for
+// its pins), so a launch, its pin check and its review agree; a pack without the defaults file knows no alias.
+export const MODEL_ALIASES = ['gpt-latest', 'claude-latest'];
+function withAliases(config, skillsRoot) {
+  const roles = config?.models?.roles;
+  if (!object(roles) || !Object.values(roles).some(route => MODEL_ALIASES.includes(route?.model))) return config;
+  const root = packLayout(skillsRoot ?? runtimePackRoot()).root;
+  need(hasPackDefaults(root), 'a model alias needs a pack with scripts/settings-defaults.json; name the model or update the pack');
+  return resolveAliases(config, root).config;
+}
 function modelState(config, skillsRoot, host) {
   need(object(config), 'config must be an object');
+  config = withAliases(config, skillsRoot);
   const defaults = roleDefaults(skillsRoot, host), roles = structuredClone(defaults);
   if (config.models === undefined) return { defaults, roles, records: [] };
   checkCredentialFields(config.models, 'models');
@@ -650,44 +678,50 @@ export function requiredPairings(config, { packRoot, skillsRoot, host, reviewerR
   need(['autoreview', 'code-review'].includes(reviewerRole), 'unsupported reviewer pairing role');
   return changedPairs(modelState(config, packRoot ?? skillsRoot, host), reviewerRole);
 }
+// MONO-548 (U4): pairingAccepted records are accepted quietly and decide nothing. The family rules stay: Second Voice
+// is native Codex (modelState), and the code reviewer and its P0/P1 checker are native and of different families.
+export const engineFamily = engine => ({ codex: 'gpt', claude: 'claude' })[engine] ?? null;
+function reviewFamilies(roles) {
+  const routes = ['code-review', 'code-review-checker'].map(role => roles[role]);
+  // The round (code-review.mjs resolveReviewRoles) knows a family by engine and model name; the launch uses the same rule.
+  const known = route => (route.engine === 'codex' && /^gpt-/.test(route.model)) || (route.engine === 'claude' && /^claude-/.test(route.model));
+  need(routes.every(route => known(route) && route.provider.id === NATIVE_PROVIDERS[route.engine] &&
+    route.provider.endpoint === null && route.credentialEnv === null), 'code-review and code-review-checker require native subscriptions and a known family (gpt-… on Codex, claude-… on Claude)');
+  need(engineFamily(routes[0].engine) !== engineFamily(routes[1].engine), 'code-review and code-review-checker must be of different families');
+}
 export function validateModels(config, { packRoot, skillsRoot, host, reviewerRole = 'autoreview' } = {}) {
   need(['autoreview', 'code-review'].includes(reviewerRole), 'unsupported reviewer pairing role');
   const state = modelState(config, packRoot ?? skillsRoot, host);
-  for (const record of state.records) {
-    fields(record, ['producer', 'reviewer', 'riskClasses', 'linearDecision', 'by', 'date'], 'pairingAccepted record');
-    need(typeof record.linearDecision === 'string' && /^https:\/\/linear\.app\/[^\s]+/.test(record.linearDecision), 'pairingAccepted.linearDecision must reference a Linear decision');
-    need(typeof record.by === 'string' && record.by.trim() && typeof record.date === 'string' && /^\d{4}-\d{2}-\d{2}(?:T.*Z)?$/.test(record.date) && Number.isFinite(Date.parse(record.date)), 'pairingAccepted by/date required');
-    const role = record.producer?.role;
-    need(['worker-default', 'worker-complex', 'worker-claude'].includes(role), 'pairingAccepted producer role invalid');
-    const actual = { producer: record.producer, reviewer: record.reviewer, riskClasses: record.riskClasses };
-    const reviewerRole = record.reviewer?.role ?? 'autoreview';
-    need(['autoreview', 'code-review'].includes(reviewerRole), 'unsupported reviewer pairing role');
-    need(canonical(actual) === canonical(pairFor(role, state.roles, reviewerRole)), `pair ${role} -> ${reviewerRole} changed; renew its bound acceptance`);
-  }
-  const reviewers = new Set(['autoreview', reviewerRole]);
-  if (['code-review', 'code-review-checker'].some(role => Object.hasOwn(config.models?.roles ?? {}, role))) reviewers.add('code-review');
-  for (const reviewer of reviewers) for (const pair of changedPairs(state, reviewer)) need(state.records.some(record =>
-    canonical({ producer: record.producer, reviewer: record.reviewer, riskClasses: record.riskClasses }) === canonical(pair)),
-  `pair ${pair.producer.role} -> ${reviewer} requires bound pairingAccepted and linearDecision`);
+  if (reviewerRole === 'code-review') reviewFamilies(state.roles);
   return state.roles;
 }
-export function resolveRole(role, config = {}, options = {}) {
+// The fingerprint binds the route to the product's main file (`configDigest`, U9), not to the choices overlay.
+export function resolveRole(role, config = {}, { configDigest, ...options } = {}) {
   const roles = validateModels(config, { ...options, ...(['code-review', 'code-review-checker'].includes(role) ? { reviewerRole: 'code-review' } : {}) });
   need(Object.hasOwn(roles, role), `unknown role ${role}`);
   const route = roles[role];
-  return { ...route, fingerprint: digest({ route, configDigest: digest(config) }) };
+  return { ...route, fingerprint: digest({ route, configDigest: configDigest ?? digest(config) }) };
 }
 export function baseModelConfig(worktree, base) {
   return readBaseConfig(worktree, base);
 }
+// MONO-548 (U9): the model settings of an attempt: the main file and the choices file at the same commit, the choices
+// laid over before any role resolves; `configDigest` stays the main file's. Launch, the pin check and the review use it.
+// Pins built this way say so (`modelRoutes.choices: true`); pins without it were built from the main file alone and keep
+// that rule (`choices: false`) until their attempt ends.
+export function attemptModelConfig(worktree, base, { choices = true } = {}) {
+  const raw = readBaseConfig(worktree, base);
+  return { raw, config: choices ? overlayChoices(raw, readBaseConfig(worktree, base, CHOICES_FILE, null)) : raw, configDigest: digest(raw) };
+}
 // Launch pins bind the worker and the review round roles; a launch prepared by an older pack pinned the
 // legacy reviewer instead (legacyReviewer), and both shapes stay valid until that attempt ends.
 export const REVIEW_ROUND_ROLES = ['code-review', 'code-review-checker'];
-export function resolveModelRoutes(worktree, base, role, { legacyReviewer = false, ...options } = {}) {
-  const config = baseModelConfig(worktree, base);
+export function resolveModelRoutes(worktree, base, role, { legacyReviewer = false, choices = true, ...options } = {}) {
+  const { config, configDigest } = attemptModelConfig(worktree, base, { choices });
   need(['worker-default', 'worker-complex', 'worker-claude', 'second-voice'].includes(role), 'unsupported launch role');
   const pinned = [...new Set([role, ...(legacyReviewer ? ['autoreview'] : REVIEW_ROUND_ROLES)])];
-  return { base, configDigest: digest(config), roles: Object.fromEntries(pinned.map(name => [name, resolveRole(name, config, options)])) };
+  return { base, configDigest, ...(choices ? { choices: true } : {}),
+    roles: Object.fromEntries(pinned.map(name => [name, resolveRole(name, config, { ...options, configDigest })])) };
 }
 
 if (isMain(import.meta.url)) {

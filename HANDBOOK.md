@@ -1105,7 +1105,7 @@ Owner decision dates for the policy roles: `orchestrator` 2026-10-13; `scout`
 `worker-default`, `worker-complex`, `worker-claude`, `idea-helper` and
 `code-review-checker` 2026-11-27; `qa` and `autoreview` undated.
 
-Mono pilots product `models` overrides in [config](.agents/mono-workflow.config.json): [role:second-voice](references/model-policy.md#roles) reviews packages and decisions (Project, PRD, Tech Spec, Issues); [role:code-review](references/model-policy.md#roles) reviews code before the PR, with [role:code-review-checker](references/model-policy.md#roles) only for P0/P1 of a risky task. Each role resolves independently from the policy table and product overrides. The pilot accepts same-family Codex worker/code-reviewer pairing. Remove `models` to roll back.
+Mono pilots product `models` overrides in [config](.agents/mono-workflow.config.json): [role:second-voice](references/model-policy.md#roles) reviews packages and decisions (Project, PRD, Tech Spec, Issues); [role:code-review](references/model-policy.md#roles) reviews code before the PR, with [role:code-review-checker](references/model-policy.md#roles) only for P0/P1 of a risky task. Each role resolves independently from the policy table and product overrides. A Codex worker and code reviewer of one family are allowed and reported. Remove `models` to roll back.
 
 In orchestrated mode, use the configured transport or documented runtime detection. The managed Codex CLI and Claude Code transports support one resumable worker session per Issue. The registry, mailbox and append-only ledger support recovery; write only observed events with their actual recording times. Start the installed watcher as a tracked background process after every session restart, before launching or resuming workers. Observe its stdout continuously for the whole wave (`persistent: true` or equivalent); periodic wakeups require a recorded degradation. No-change wakeups, including inspected false alarms and already-consumed reports, produce no owner message or routine ledger entry; actual monitoring recovery and healing remain recorded. A silent live writer with unfinished Codex/Claude commands defers stall using a fixed 60-minute best-effort diagnostic from first watcher observation (reset on watcher restart; observation and bounded scanning can affect timing), then emits one marked stall for progress inspection. Missing writer evidence, dead workers and protocol wait deadlines retain priority. It reports each changed phase file, repeats `parked` and `green` for a stopped or ship-green attempt until a reaction, and writes `watcher.json` every tick; launches require a fresh pulse and the same live process, refusing without spending an attempt. Refused launches and resumes can retry when their cause is resolved; a launch registers its attempt at the real spawn boundary and keeps it even if process creation fails; a resume drops its task change when no process started. Losing the session and watcher together during running work needs supervision from the surrounding environment. Dispatch prepares the evidence directory and registered launch pins. `control.json.halt` stops new launches/resumes without interrupting running workers; persistent attempt limits bound retries. Keep compaction wiring outside product repos and carry exact next action, pending obligations and decisions through compaction.
 
@@ -1129,8 +1129,9 @@ The value is read from the Issue's immutable base commit. Editing it therefore n
 changes a worker that is already running: an attempt keeps the worker, rights and
 model it started with, and the new value applies to the next launch. A worker is also
 never chosen from the diff it delivers. An unknown value, a role belonging to the
-other tool, or a producer/reviewer pair without an accepted `pairingAccepted` record
-refuses the launch before the attempt is registered. `claude-cli` additionally
+other tool, a code reviewer and checker of one family, or a model the installed
+Codex catalog or the pack's Claude list does not have refuses the launch before the
+attempt is registered; producer/reviewer pairs need no records. `claude-cli` additionally
 requires the native Anthropic route: a provider key or an address override on
 `worker-claude` refuses that launch, while Codex roles may keep them.
 
@@ -1678,13 +1679,20 @@ and efforts per family, known older model names, delivery timings, Ship and
 recognised review bots, rule dates, deprecated fields). Every script reads
 settings through one reader, `scripts/settings.mjs`: the raw file, the effective
 values, the source of each value (`pack` or `product`) and the deprecated fields.
-Launch pins, `baseModelConfig`, `deliveryConfig`, `shipBotChecks` and the QA host
-check read the raw main file, so pins and fingerprints do not move. A role `model`
-of `gpt-latest` or `claude-latest` follows the pack's model for that role and
-family; the alias pins the family, and an `engine` of the other family is an
-error. The reader resolves aliases now; launches and pins take them with the next
-task of this package, so until then the config check refuses an alias and asks
-for the model name. While the main file has the old shape (it carries a deprecated field other
+`baseModelConfig`, `deliveryConfig`, `shipBotChecks` and the QA host check read
+the raw main file. A role `model` is a name, pinned by the product (also when it
+equals the pack's model), or `gpt-latest` / `claude-latest`, which follows the
+pack's model for that role and family; the alias pins the family, and an `engine`
+of the other family is an error. The code reviewer and its checker follow their
+own roles, not the worker's. Launch pins take the main file and the choices file
+at the same base commit, the choices laid over first, and resolve aliases with the
+launching pack; the pins hold the model name and `choices: true`, `configDigest`
+stays the main file's (pins without `choices`, built before this, keep verifying
+by the main file alone), and resume, the pin check and the review round use the attempt's pins and
+its own pack folder (gone: «start a new attempt»), so a newer pack moves only new
+attempts. Changing a model, or moving it to an alias, is a product file edit with
+no Linear record; when the pack writes it, it goes through the same choice helper
+(`--set models.roles.<role>.model=<name or alias>`, below). While the main file has the old shape (it carries a deprecated field other
 than `workflows.deploy` and `workflows.qa`), a choice the pack writes itself goes
 to `.agents/mono-workflow.choices.json` next to it and the main file stays as it
 is; with a new-shape file the choice goes into the main file
@@ -1766,10 +1774,8 @@ Optional `models.roles` overrides model routes within the [role/transport matrix
 A role override names `engine` or `transport`, `model`, `effort` or `effortByRisk`
 and `provider{id,endpoint,credentialEnv}`; an engine change needs a compatible
 model, effort and provider. Efforts: Claude/Codex low|medium|high|xhigh|max;
-Kimi on|off; Pi off|minimal|low|medium|high|xhigh. A `pairingAccepted` entry is
-`{producer,reviewer,riskClasses,linearDecision,by,date}`; routes bind engine/model,
-effort or effortByRisk, `provider{id,endpoint}` and credentialEnv, and the
-producer route adds its role.
+Kimi on|off; Pi off|minimal|low|medium|high|xhigh. `models.pairingAccepted`
+records from earlier packs are accepted quietly and decide nothing.
 The legacy `autoreview` role (old pins and configs only; it never runs) accepts claude, kimi, pi or codex with `effortByRisk` for all five risk keys.
 Worker Codex roles stay on Codex, worker Claude stays on Claude; Second Voice stays
 cross-vendor and the orchestrator is not overridable. The CLI worker launcher
@@ -1777,14 +1783,27 @@ supports Codex workers and managed Claude Code workers selected by `orchestratio
 and credentialEnv; external credentials are environment variable **names**, never
 values. Pi supports native xai/google/minimax with a null endpoint, or OpenAI-compatible
 routing via `OPENAI_BASE_URL`; unsupported endpoint mappings are refused.
-Routes that authenticate from the environment must declare `provider.credentialEnv`; under the field-for-field rule, this is a pair change requiring a bound `pairingAccepted` record.
+Routes that authenticate from the environment must declare `provider.credentialEnv`.
 
-Every changed producer/reviewer pair needs a `pairingAccepted` record with the exact
-producer and reviewer routes (including both providers, credential variable names
-and risk efforts), all risk classes, a `linearDecision` URL, `by` and `date`.
-`requiredPairings(config)` in `scripts/runtime.mjs` returns that pair data for review;
-`project-config.mjs --check` refuses absent or changed bindings and names the pair.
-It validates the recorded decision's binding, not model capability.
+The family rules hold without records: Second Voice is native Codex for a Claude
+orchestrator, and `code-review` and `code-review-checker` are native and of
+different families; `project-config.mjs --check` and the launch refuse otherwise.
+A worker and its code reviewer of one family are allowed; the launch result, its
+`mono.launch` log event and the dispatch ledger line name it (`sameFamilyReview`).
+
+Model availability is checked at launch beside the logins, before the attempt is
+registered, for every pinned native role. Codex: the model and effort must be in
+the installed program's own catalog (`codex debug models --bundled`, no model
+call, no key); otherwise «обнови Codex или закрепи прежнюю модель в
+`models.roles.<role>.model`». Claude: the pack does not track the Claude Code
+version; it checks the name and effort against its own list
+(`models.claudeModels` in the defaults file); an unknown name refuses with «модель
+X неизвестна этой версии пака: проверь имя или обнови пак». Neither refusal spends
+an attempt. If the installed Claude Code still refuses a name the pack knows, that
+shows at the role's first run: the worker's death is `cause=model` (an error result
+with Claude Code's `[claude-code:unrecognized_model]` stderr line, or the provider's
+404 / `not_found_error`), the next attempt does not count, and a review role
+failing so does not spend the round; update Claude Code or pin an earlier model.
 
 Before dispatch, `orchestrator/spawn.mjs --pins <request-json>` prints `modelRoutes`
 from the immutable base commit. Carry those pins into launch and collection requests;
@@ -2044,13 +2063,9 @@ stage outcome.
 
 Roles [code-review](references/model-policy.md#roles) and
 [code-review-checker](references/model-policy.md#roles) resolve separately with
-native subscription auth and different known families. New circle pairing
-records use `requiredPairings(config,{reviewerRole:'code-review'})`; existing
-role-less records still refer to the legacy `autoreview` role. New records bind the full checker
-route in `reviewer.checker`; either role change requires renewed acceptance.
-New circle launches also check changed producer routes against that pair.
-Pair acceptance cannot waive the
-new roles' family boundary. Each launch has its own read-only permissions and a
+native subscription auth and different known families, checked before launch and
+again at the round; a round runs the roles its attempt pinned. Either role moves by
+the product file alone, without pair records. Each launch has its own read-only permissions and a
 neutral working directory, with user/project configuration, hooks and connectors
 excluded. Codex gets a temporary auth-only CODEX_HOME and a native catalog with
 write/delegation tool selectors removed. Each launch probes its live tool list;
