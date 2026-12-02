@@ -9,9 +9,13 @@ import { POLISH_RULES_DEFAULT_SINCE } from './idea-gate.mjs';
 
 const RELEASE = '2026-12-03T10:00:00Z';
 const PROJECT = '11111111-2222-4333-8444-555555555555';
-const record = ({ id, createdAt, version = 1, previous = 'none', design = '<ссылка>, версия 1', tasks }) => ({ id, createdAt, body: [
-  '```text', `mono-package: recorded project=${PROJECT} version=${version} previous=${previous} class=${version === 1 ? 'new' : '3'} sha256=${'a'.repeat(64)}`, '```', '',
-  '`````mono-package', '## Кратко', 'Синтетика.', '', '## Входы', `- Дизайн: ${design}`, '- Риск: risky', '', '## Задачи', ...tasks, '`````', ''].join('\n') });
+// The header carries the record's own sha256, as record.md writes it (MONO-529 review 3 binds a start to both).
+const record = ({ id, createdAt, version = 1, previous = 'none', design = '<ссылка>, версия 1', tasks, headerSha }) => {
+  const body = sha => ['```text', `mono-package: recorded project=${PROJECT} version=${version} previous=${previous} class=${version === 1 ? 'new' : '3'} sha256=${sha}`, '```', '',
+    '`````mono-package', '## Кратко', 'Синтетика.', '', '## Входы', `- Дизайн: ${design}`, '- Риск: risky', '', '## Задачи', ...tasks, '`````', ''].join('\n');
+  const hash = packageRecords([{ id, createdAt, body: body('a'.repeat(64)) }]).get(id).hash;
+  return { id, createdAt, body: body(headerSha ?? hash) };
+};
 const T1 = '- T1. Экран A; причина: одна; зависит от: нет; покрывает: R1';
 const T2 = '- T2. Экран B; причина: too-big; зависит от: T1; покрывает: R2';
 const POLISH = '- T3. Доводка; причина: доводка; зависит от: T1, T2; покрывает: R6';
@@ -240,4 +244,24 @@ test('MONO-529 review: a start without research or of another project is incompl
   assert.deepEqual(checkPolishPackage({ comments, since: RELEASE, issues: swapped }).missing, ['T2']);
   assert.equal(checkPolishPackage({ comments, since: RELEASE, issues: [...issues(), issues()[0]] }).code, 'issues-duplicate');
   assert.equal(checkPolishPackage({ comments, since: RELEASE, issues: issues() }).ok, true);
+});
+
+// MONO-529 review 3 (P2): record times with an offset read like the dump reader; a start bound to the body hash but not
+// to the header's sha256 is incomplete; a start naming a record missing from the dump exits 1.
+test('MONO-529 review 3: offset record times, the header sha256 and a start without its record', t => {
+  const r1 = record({ id: 'r1', createdAt: '2026-12-03T10:00:00+00:00', tasks: [T1, T2, POLISH] });
+  assert.deepEqual([packageRules({ comments: [r1], since: RELEASE }).rules, packageRules({ comments: [r1], since: RELEASE }).code], ['new', 'polish-in-package']);
+  assert.equal(kindEnabled({ projectId: PROJECT, comments: [r1, start(r1, '2026-12-03T11:00:00+00:00')], since: RELEASE }).kind, true);
+  const forged = record({ id: 'r1', createdAt: '2026-12-03T10:00:00Z', tasks: [T1, T2, POLISH], headerSha: 'b'.repeat(64) });
+  assert.equal(kindEnabled({ projectId: PROJECT, comments: [forged, start(forged, '2026-12-03T11:00:00Z')], since: RELEASE }).code, 'start-incomplete');
+  const bare = { ...r1, body: r1.body.replace(/ sha256=[0-9a-f]{64}/, '') };
+  assert.equal(kindEnabled({ projectId: PROJECT, comments: [bare, start(bare, '2026-12-03T11:00:00Z')], since: RELEASE }).code, 'start-incomplete', 'a header without sha256');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'polish-gate-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const orphan = { ...start(r1, '2026-12-03T11:00:00Z'), updatedAt: '2026-12-03T11:00:00Z' };
+  fs.writeFileSync(path.join(dir, 'comments-1.json'), JSON.stringify({ comments: [orphan], hasNextPage: false }));
+  fs.writeFileSync(path.join(dir, 'comments-1.request.json'), '{}'); fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ uuid: PROJECT }));
+  const config = path.join(dir, 'config.json'); fs.writeFileSync(config, JSON.stringify({ qa: QA, polishGate: { since: RELEASE } }));
+  const cli = spawnSync(process.execPath, [path.resolve('scripts/polish-gate.mjs'), 'kind', '--dump', dir, '--config', config], { encoding: 'utf8' });
+  assert.deepEqual([cli.status, JSON.parse(cli.stdout).code], [1, 'start-without-record']);
 });

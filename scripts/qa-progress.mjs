@@ -88,16 +88,40 @@ function passNumbers(dir, scope) {
   });
 }
 
+// MONO-529 (review 3): the host publishes <scope>-expected.json and <scope>-report.json of a build only through this,
+// under the task mutex of the build's task, with and without kind: Deploy holds the mutexes of every task its gate reads
+// from its last QA check through `gh pr merge`, so no report or expectation is replaced in between.
+const PARTS = ["expected", "report"];
+export function publishPassFile({ root, issue, head, scope, part, value }) {
+  need(SCOPES.includes(scope) && PARTS.includes(part), "scope task|project and part expected|report required");
+  need(value !== null && typeof value === "object" && !Array.isArray(value), `${part} must be a JSON object`);
+  need(part !== "report" || typeof value.certificate === "string", "a report carries its certificate string");
+  return locked(root, issue, () => {
+    const dir = folder(root, issue, head);
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(folder(root, issue, head), `${scope}-${part}.json`);
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    need(!stat || (stat.isFile() && !stat.isSymbolicLink()), `${file} must be a regular file`);
+    atomicJson(file, value);
+    return { file };
+  });
+}
+
 // Starts a pass or continues the open one. Same key: resume from the first item without a result. Another key
 // (build, recipe, expectations): the open file is closed as superseded and a full pass starts with a new number.
 export function startPass({ root, config, issue, head, scope, now = new Date().toISOString() }) {
-  const file = progressFile(root, issue, head, scope), expected = expectedOf(root, issue, head, scope);
-  // A pass without behavior has no items to continue; its short certificate never needs a progress file.
-  need(expected.kind !== "no-behavior", "a no-behavior pass has no items to continue; run it without a progress file");
-  need(newRulesBuild(path.dirname(file), scope, expected) === true, "expectations without kind keep the old rules: no progress file, run the pass whole");
-  const key = progressKey({ config, issue, head, scope, expected });
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  return locked(root, issue, () => startLocked({ file, expected, key, issue, head, scope, now }));
+  const file = progressFile(root, issue, head, scope);
+  // MONO-529 (review 3): the expectations are read under the task mutex, so a start delayed past a newer publish and
+  // start never supersedes that pass with the older expectations.
+  return locked(root, issue, () => {
+    const expected = expectedOf(root, issue, head, scope);
+    // A pass without behavior has no items to continue; its short certificate never needs a progress file.
+    need(expected.kind !== "no-behavior", "a no-behavior pass has no items to continue; run it without a progress file");
+    need(newRulesBuild(path.dirname(file), scope, expected) === true, "expectations without kind keep the old rules: no progress file, run the pass whole");
+    const key = progressKey({ config, issue, head, scope, expected });
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    return startLocked({ file, expected, key, issue, head, scope, now });
+  });
 }
 function startLocked({ file, expected, key, issue, head, scope, now }) {
   const current = readFile(file);
@@ -117,20 +141,25 @@ function startLocked({ file, expected, key, issue, head, scope, now }) {
   return { action: "start", pass, next: expected.expectedItems[0].id, pending: nextItems(progress, expected), file };
 }
 
-const openProgress = (root, issue, head, scope) => {
+// MONO-529 (review 3): a step or pause names the pass that issued it (the number `progress start` gave); a late step of
+// a pass superseded since never lands in the next one.
+// Settle passes `any`: it binds the pass by the certificate's own pass number.
+const openProgress = (root, issue, head, scope, pass) => {
+  need(pass === "any" || (Number.isSafeInteger(pass) && pass > 0), "the step names its pass (--pass <n> from progress start)");
   const file = progressFile(root, issue, head, scope), progress = readFile(file);
   need(progress && !progress.closedAt, `no open pass for ${scope} of ${issue} on ${head}`);
+  need(pass === "any" || progress.pass === pass, `pass ${pass} is not the open pass ${progress.pass} of ${scope} on ${head}; its step is refused`);
   return { file, progress };
 };
 
 // One step of the pass: an item's result and whether the stand answered. A step that found the stand not answering
 // records no result for its item.
-export function recordStep({ root, issue, head, scope, item, result, stand = "ok", now = new Date().toISOString() }) {
+export function recordStep({ root, issue, head, scope, pass, item, result, stand = "ok", now = new Date().toISOString() }) {
   progressFile(root, issue, head, scope);
-  return locked(root, issue, () => stepLocked({ root, issue, head, scope, item, result, stand, now }));
+  return locked(root, issue, () => stepLocked({ root, issue, head, scope, pass, item, result, stand, now }));
 }
-function stepLocked({ root, issue, head, scope, item, result, stand, now }) {
-  const { file, progress } = openProgress(root, issue, head, scope);
+function stepLocked({ root, issue, head, scope, pass, item, result, stand, now }) {
+  const { file, progress } = openProgress(root, issue, head, scope, pass);
   need(["ok", "failed"].includes(stand), "stand must be ok or failed");
   need(stand === "failed" ? result === undefined : (item === undefined) === (result === undefined), "a step with a result names its item");
   if (result !== undefined) {
@@ -145,12 +174,12 @@ function stepLocked({ root, issue, head, scope, item, result, stand, now }) {
 
 // A transient failure or the pass limit: a pause, no certificate. A stand failure is told apart from sleep by the
 // power journal of the pass window; without a journal by the 10-minute gap rule (qa-sleep.mjs).
-export function pausePass({ root, issue, head, scope, reason, now = new Date().toISOString(), journal = readPmsetLog() }) {
+export function pausePass({ root, issue, head, scope, pass, reason, now = new Date().toISOString(), journal = readPmsetLog() }) {
   progressFile(root, issue, head, scope);
-  return locked(root, issue, () => pauseLocked({ root, issue, head, scope, reason, now, journal }));
+  return locked(root, issue, () => pauseLocked({ root, issue, head, scope, pass, reason, now, journal }));
 }
-function pauseLocked({ root, issue, head, scope, reason, now, journal }) {
-  const { file, progress } = openProgress(root, issue, head, scope);
+function pauseLocked({ root, issue, head, scope, pass, reason, now, journal }) {
+  const { file, progress } = openProgress(root, issue, head, scope, pass);
   need(PAUSE_REASONS.includes(reason), `pause reason must be ${PAUSE_REASONS.join(", ")}`);
   const from = progress.resumes?.at(-1)?.at ?? progress.startedAt;
   const sleep = detectSleep({ journal, steps: progress.steps.filter(step => Date.parse(step.at) >= Date.parse(from)), from, to: now });
@@ -168,7 +197,7 @@ export function settlePass({ root, config, issue, head, scope, shipCertificate, 
   return locked(root, issue, () => settleLocked({ root, config, issue, head, scope, shipCertificate, now }));
 }
 function settleLocked({ root, config, issue, head, scope, shipCertificate, now }) {
-  const { file, progress } = openProgress(root, issue, head, scope);
+  const { file, progress } = openProgress(root, issue, head, scope, "any");
   const expected = expectedOf(root, issue, head, scope);
   if (!sameKey(progress.key, progressKey({ config, issue, head, scope, expected })))
     return { action: "waiting", reason: "the pass key changed since the pass started; start a full pass" };

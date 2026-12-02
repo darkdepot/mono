@@ -32,6 +32,8 @@ function date(value, cutoff = false) {
   if (!cutoff && (Number(value.slice(11, 13)) > 23 || Number(value.slice(14, 16)) > 59 || Number(value.slice(17, 19)) > 59)) return NaN;
   return Date.parse(value);
 }
+// The time of a dumped record (Z or an offset), as the dump reader accepts it; polish-gate reads package records by it.
+export const recordTime = value => date(value);
 
 function headingDictionary(headings = 'ru') {
   const language = { Russian: 'ru', English: 'en' }[headings] ?? headings;

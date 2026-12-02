@@ -148,7 +148,8 @@ function triage(cert, expected, prior, before) {
     need(bug.class === 'blocking' || !BLOCKING.includes(bug.why), `bug ${bug.id} with why ${bug.why} is a blocking bug, not a successor`);
     // MONO-520 (U3): a look item fails as a successor remark with why visual, never as acceptance or regression.
     const look = bug.item !== undefined && kinds.get(bug.item) === 'look';
-    need(bug.why !== 'visual' || (bug.class === 'successor' && ((look && !polish) || kinds.get(bug.item) === undefined)),
+    // MONO-529 (review 3): a pass with the polish duty defers nothing as visual, an item-less successor included.
+    need(bug.why !== 'visual' || (bug.class === 'successor' && !polish && (look || kinds.get(bug.item) === undefined)),
       `bug ${bug.id} with why visual must be a successor on a look item${polish ? ' outside the polish task' : ''}`);
     need(!look || polish || bug.class === 'blocking' || bug.why === 'visual', `successor ${bug.id} on look item ${bug.item} requires why visual`);
     need(!look || polish || !['acceptance', 'regression'].includes(bug.why), `look item ${bug.item} cannot hold as ${bug.why}; it is a visual remark`);
@@ -221,7 +222,7 @@ function secondPass(expected, ctx, prior, enforce) {
       const oldItems = new Map((old.items ?? []).map(item => [item?.id, item])), oldMarks = new Map(saved.map(item => [item?.id, item]));
       for (const item of old.items ?? []) if (item?.outcome === 'passed') passed.push(item);
       for (const bug of old.bugs ?? []) if (bug?.class === 'successor')
-        successors.push({ ...bug, head: name, ...(Number.isInteger(old.pass) ? { pass: old.pass } : {}),
+        successors.push({ ...bug, head: name, ...(Number.isInteger(old.pass) && old.pass > 0 ? { pass: old.pass } : {}),
           ...(bug.found ? {} : foundOn(oldItems.get(bug.item), oldMarks.get(bug.item))) });
     } catch { /* not a behavior report */ }
   }
@@ -246,6 +247,12 @@ function validate(report, expected, ctx) {
   need(sha(cert.head) && sha(cert.base) && cert.head === expected.head && cert.base === expected.base, 'head/base mismatch');
   need(['passed', 'failed', 'unverified'].includes(cert.verdict), 'verdict required');
   // MONO-521 (U6): the pass number the host gave at the start of the pass; it closes that pass's progress file.
+  // MONO-529 (review 3): kind-less expectations read a certificate as 0.58 did, where `pass` and `standGap` were free
+  // extension fields: a pass that is not a positive integer is read as absent, `standGap: false` as no stand gap.
+  const legacy = !(Array.isArray(expected.expectedItems) && expected.expectedItems.some(item => item?.kind !== undefined));
+  if (legacy && cert.pass !== undefined && !(Number.isInteger(cert.pass) && cert.pass > 0)) delete cert.pass;
+  // `standGap` is a 0.59 mark of items with kind: a kind-less report keeps 0.58 verdicts, whatever the field says.
+  if (legacy && Array.isArray(cert.items)) for (const item of cert.items) if (object(item)) delete item.standGap;
   need(cert.pass === undefined || (Number.isInteger(cert.pass) && cert.pass > 0), 'pass must be a positive integer');
   // MONO-522 (U8): main-final checks the current main SHA without a ship certificate or PR; only the polish closure.
   need(['ship', 'given-version', 'main-final'].includes(cert.mode), 'mode required');

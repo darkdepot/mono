@@ -6,7 +6,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { approvalBlocks, readCommentDump, POLISH_RULES_DEFAULT_SINCE } from './idea-gate.mjs';
+import { approvalBlocks, readCommentDump, POLISH_RULES_DEFAULT_SINCE, recordTime } from './idea-gate.mjs';
 import { isMain } from './runtime.mjs';
 import { qaRecipeSource } from './qa-recipe.mjs';
 
@@ -23,6 +23,9 @@ export function instant(value) {
   const time = Date.parse(value);
   return Number.isFinite(time) && new Date(time).toISOString().slice(0, 19) === value.slice(0, 19) ? time : NaN;
 }
+// MONO-529 (review 3): record, comment and start times are read like the shared dump reader (Z or an offset such as
+// +00:00); only the release moment `since` stays an exact Z instant.
+const stamp = recordTime;
 
 export function validatePolishGate(config) {
   if (config === undefined) return;
@@ -79,7 +82,8 @@ export function packageRecords(comments) {
     if (!fields) continue;
     const version = Number(fields.version);
     if (!Number.isInteger(version) || version < 1 || !fields.previous || (version === 1) !== (fields.previous === 'none')) fail('bad-record');
-    records.set(comment.id, { id: comment.id, createdAt: comment.createdAt, version, previous: fields.previous, class: fields.class ?? null, ...recordBody(comment.body) });
+    records.set(comment.id, { id: comment.id, createdAt: comment.createdAt, version, previous: fields.previous, class: fields.class ?? null,
+      headerSha: fields.sha256 ?? null, ...recordBody(comment.body) });
   }
   return records;
 }
@@ -102,16 +106,16 @@ function chainOf(records, current) {
 export function packageRules({ comments, since, current, tester = true }) {
   const records = packageRecords(comments);
   if (!records.size) return { rules: 'old', code: 'legacy-package', record: null };
-  const latest = [...records.values()].sort((a, b) => instant(b.createdAt) - instant(a.createdAt));
+  const latest = [...records.values()].sort((a, b) => stamp(b.createdAt) - stamp(a.createdAt));
   const record = current ? records.get(current) : latest[0];
   if (!record) fail('bad-record');
   const chain = chainOf(records, record), first = chain.at(-1);
   const sinceMs = since == null ? NaN : instant(since);
   if (since != null && !Number.isFinite(sinceMs)) fail('bad-since');
-  const firstAt = instant(first.createdAt);
+  const firstAt = stamp(first.createdAt);
   if (!Number.isFinite(firstAt)) fail('bad-record');
   // Only a polish task recorded at or after the release counts: an earlier record never switches rules on.
-  const repaired = Number.isFinite(sinceMs) && chain.some(entry => hasPolish(entry) && instant(entry.createdAt) >= sinceMs);
+  const repaired = Number.isFinite(sinceMs) && chain.some(entry => hasPolish(entry) && stamp(entry.createdAt) >= sinceMs);
   const after = Number.isFinite(sinceMs) && firstAt >= sinceMs;
   // Before the release sets the moment (null) nothing switches on, a polish task in a package included.
   const rules = Number.isFinite(sinceMs) && tester && record.mockup && (after || repaired) ? 'new' : 'old';
@@ -179,7 +183,9 @@ function completeStart(comment, fields, record) {
   const approvals = lines.filter(line => line.startsWith('approval_status'));
   const pairs = (fields.issues ?? '').split(',').map(pair => pair.split(':'));
   const tasks = pairs.map(([task]) => task), keys = pairs.map(([, key]) => key);
+  // MONO-529 (review 3): the start's sha256 is the record's body hash and the one its header names (record.md requires it).
   const complete = typeof fields.project === 'string' && fields.project.trim().length > 0 && fields.sha256 === record.hash
+    && record.headerSha === fields.sha256
     && UUID.test(fields.research ?? '')
     && ['owner', 'orchestrator'].includes(fields.by) && approvals.length === 1 && approvals[0] === 'approval_status=approved'
     && pairs.every(pair => pair.length === 2 && /^T\d+$/.test(pair[0]) && KEY.test(pair[1]))
@@ -188,13 +194,13 @@ function completeStart(comment, fields, record) {
   return complete ? new Map(pairs) : null;
 }
 const startsOf = comments => comments.map(comment => ({ comment, fields: header(comment.body, 'mono-package: start') }))
-  .filter(entry => entry.fields).sort((a, b) => instant(b.comment.createdAt) - instant(a.comment.createdAt));
+  .filter(entry => entry.fields).sort((a, b) => stamp(b.comment.createdAt) - stamp(a.comment.createdAt));
 export function kindEnabled({ projectId, comments = [], startedAt, since, tester = true }) {
   const sinceMs = since == null ? NaN : instant(since);
   if (!Number.isFinite(sinceMs)) return { kind: false, code: 'not-released' };
   if (!tester) return { kind: false, code: 'no-tester' };
   if (!projectId) {
-    const at = instant(startedAt);
+    const at = stamp(startedAt);
     return { kind: Number.isFinite(sinceMs) && Number.isFinite(at) && at >= sinceMs, code: 'issue-only' };
   }
   const starts = startsOf(comments);
@@ -202,11 +208,11 @@ export function kindEnabled({ projectId, comments = [], startedAt, since, tester
   const records = packageRecords(comments), record = records.get(starts[0].fields.record);
   if (!record) return { kind: false, code: 'start-without-record' };
   // A class 3 repair recorded after the start replaces it: no kind until the new version is started.
-  const startAt = instant(starts[0].comment.createdAt);
-  if ([...records.values()].some(later => later.version > record.version && later.class === '3' && instant(later.createdAt) > startAt))
+  const startAt = stamp(starts[0].comment.createdAt);
+  if ([...records.values()].some(later => later.version > record.version && later.class === '3' && stamp(later.createdAt) > startAt))
     return { kind: false, code: 'start-superseded', record: record.id };
   // A record that cannot switch kind on keeps the old rules whatever its start looks like (a legacy start is not refused).
-  const released = instant(record.createdAt) >= sinceMs;
+  const released = stamp(record.createdAt) >= sinceMs;
   if (!hasPolish(record) || !released) return { kind: false, code: !hasPolish(record) ? 'start-without-polish' : 'recorded-before-release', record: record.id };
   // The start belongs to the project of the freshly read task when its id is known (the dump's project.json).
   if (!completeStart(starts[0].comment, starts[0].fields, record) || (UUID.test(projectId) && starts[0].fields.project !== projectId))
@@ -239,6 +245,7 @@ if (isMain(import.meta.url)) {
       ? checkPolishPackage({ comments, since, tester, issues: args.dump && fs.existsSync(path.join(args.dump, 'issues.json')) ? issueRows(readJson(path.join(args.dump, 'issues.json'))) : undefined })
       : kindEnabled({ projectId: args.dump ? projectOf(args.dump) : null, comments, startedAt: args.started, since, tester });
     console.log(JSON.stringify(result));
-    process.exitCode = (command === 'check' && !result.ok) || result.code === 'start-incomplete' ? 1 : 0;
+    // A start naming a record that is not in the dump is as unusable as an incomplete one (MONO-529 review 3).
+    process.exitCode = (command === 'check' && !result.ok) || ['start-incomplete', 'start-without-record'].includes(result.code) ? 1 : 0;
   } catch (error) { console.error(`polish-gate: ${error.code ?? error.message}`); process.exitCode = 1; }
 }
