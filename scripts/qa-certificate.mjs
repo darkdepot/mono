@@ -381,17 +381,22 @@ export function qaLists(cert, remarks = cert?.openRemarks ?? [], { kinded: newRu
   for (const bug of successors) {
     // Every successor row shows the item as it was found on its own build (`found`), never the current item.
     const seen = bug.found ?? foundOn(bug.head === cert.head ? items.get(bug.item) : undefined).found;
+    // This pass's own rows carry its pass number: bug ids repeat across passes of one build too.
+    const own = bug.head === cert.head && Number.isInteger(cert.pass) ? { pass: cert.pass } : {};
     (bug.why === 'visual' && kinded ? lists.polish : lists.separate).push({ item: bug.item ?? bug.id, ...marksOf(seen), bug: bug.id,
-      expected: seen.expected ?? null, actual: seen.actual ?? bug.summary, summary: bug.summary, evidence: seen.evidence ?? [], head: bug.head });
+      expected: seen.expected ?? null, actual: seen.actual ?? bug.summary, summary: bug.summary, evidence: seen.evidence ?? [], head: bug.head, ...own });
   }
-  // An outcome applies to the row of the same finding: the same item (or remark id without one) on the build where it
-  // was found; a repeat may also meet this pass's own row for the item. Closed removes the row, repeated with fresh
-  // evidence moves it to this build. Bug ids are unique only within one certificate, so ids alone never match.
+  // MONO-529 (finding 5): an outcome applies only to the row of the same finding: the remark names the bug it was
+  // recorded from (`bug`, with `scope` and `pass` when known) on the build where it was found. A remark without a bug (a
+  // screen check remark) is its own finding and never removes or absorbs a bug row, even on the same item and build.
+  // Closed removes the row, repeated with fresh evidence moves it to this build.
   const outcomes = new Map((Array.isArray(cert.remarks) ? cert.remarks : []).map(entry => [entry.id, entry]));
+  const known = value => value !== undefined && value !== null;
   for (const remark of Array.isArray(remarks) ? remarks : []) {
-    const outcome = outcomes.get(remark.id), same = entry => remark.item !== undefined ? entry.item === remark.item : entry.bug === remark.id;
-    const index = [remark.head, ...(outcome?.outcome === 'repeated' ? [cert.head] : [])]
-      .map(head => lists.polish.findIndex(entry => !entry.remark && entry.head === head && same(entry))).find(at => at >= 0) ?? -1;
+    const outcome = outcomes.get(remark.id);
+    const same = entry => known(remark.bug) && entry.bug === remark.bug && entry.head === remark.head
+      && (remark.scope ?? 'task') === (cert.scope ?? 'task') && (!known(remark.pass) || !known(entry.pass) || entry.pass === remark.pass);
+    const index = lists.polish.findIndex(entry => !entry.remark && same(entry));
     if (outcome?.outcome === 'closed') { if (index >= 0) lists.polish.splice(index, 1); continue; }
     const fresh = outcome?.outcome === 'repeated' && outcome.evidence?.length > 0;
     const base = index >= 0 ? lists.polish[index] : { item: remark.item ?? remark.id, ...marksOf(remark),

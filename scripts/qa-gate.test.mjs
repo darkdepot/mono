@@ -1188,3 +1188,28 @@ test('MONO-529 finding 4: the project pass of the chain after a polish task hold
   f.state.projects.project.issues[3].mergedAt = null; f.saveState();
   assert.deepEqual([mergeF().state, items(mergeF().lists.polish)], ['passed', ['L1']]);
 });
+
+// MONO-529 finding 5: the ledger keeps the finding of a certificate remark (bug, scope, pass); the polish input drops a
+// gate row only for the same finding, never for a screen check remark on the same item and build.
+test('MONO-529 finding 5: ledger and polish input match remarks by finding, not by item', t => {
+  const f = kindGate(t, 'pass5-kind');
+  f.cert.pass = 2; f.save();
+  transferCertificateRemarks(f.root, f.issue, f.cert, f.expected);
+  const [ledger] = readRemarks(f.root, f.issue);
+  assert.deepEqual([ledger.bug, ledger.scope, ledger.pass, ledger.item], ['R1', 'task', 2, 'L04']);
+  const write = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value)); };
+  const evidence = path.join(f.root, 'margin.png'); fs.writeFileSync(evidence, 'png');
+  const remarks = JSON.parse(fs.readFileSync(path.join(f.root, 'qa', f.issue, 'remarks.json')));
+  remarks.remarks.push({ id: 'SC-L04', source: 'screen-check', item: 'L04', head: f.head, evidence: [evidence], outcome: 'open' });
+  write(path.join(f.root, 'qa', f.issue, 'remarks.json'), remarks);
+  // The gate rows of the merged build: the same R1 (pass 2) is the ledger entry; an R1 of the project pass is another.
+  write(path.join(f.root, 'qa', f.issue, f.head, 'gate.json'), { issue: f.issue, head: f.head, state: 'passed', lists: { polish: [
+    { item: 'L04', bug: 'R1', head: f.head, scope: 'task', pass: 2 }, { item: 'L04', bug: 'R1', head: f.head, scope: 'project' }] } });
+  const input = polishRemarks(f.root, [{ issue: f.issue, head: f.head }]);
+  assert.deepEqual(input.map(remark => [remark.id, remark.bug ?? null]),
+    [[`${f.issue}:${ledger.id}`, 'R1'], [`${f.issue}:SC-L04`, null], [`${f.issue}:project:${f.head}:R1`, 'R1']]);
+  // Without the ledger's certificate remark, the gate row of R1 is kept beside the screen check remark on its item.
+  remarks.remarks.shift(); write(path.join(f.root, 'qa', f.issue, 'remarks.json'), remarks);
+  assert.deepEqual(polishRemarks(f.root, [{ issue: f.issue, head: f.head }]).map(remark => remark.id),
+    [`${f.issue}:SC-L04`, `${f.issue}:task:${f.head}:R1`, `${f.issue}:project:${f.head}:R1`]);
+});

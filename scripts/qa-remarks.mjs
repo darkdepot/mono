@@ -87,8 +87,11 @@ function addLocked(root, issue, head, entries, now) {
       if (known.head !== head && !(known.seenOn ?? []).includes(head)) { known.seenOn = [...(known.seenOn ?? []), head]; changed = true; }
       continue;
     }
+    // MONO-529 (finding 5): a remark of a certificate keeps the identity of its finding (bug, scope, pass); a screen
+    // check remark has none and is a finding of its own.
+    const identity = entry.bug !== undefined && entry.bug !== null ? { bug: entry.bug, scope: entry.scope ?? "task", ...(Number.isInteger(entry.pass) ? { pass: entry.pass } : {}) } : {};
     remarks.push({ id: entry.id, source: entry.source, item: entry.item ?? null, artboard: entry.artboard ?? null, mode: entry.mode ?? null,
-      kind: entry.kind ?? null, expected: entry.expected ?? null, actual: entry.actual ?? null, head,
+      kind: entry.kind ?? null, expected: entry.expected ?? null, actual: entry.actual ?? null, head, ...identity,
       evidence: keepEvidence(root, issue, head, entry.id, entry.evidence), outcome: "open", foundAt: now });
     added.push(entry.id); changed = true;
   }
@@ -136,7 +139,8 @@ function transferLocked(root, issue, cert, expected) {
   const own = (cert.bugs ?? []).filter(bug => bug?.class === "successor" && bug.why === "visual");
   const added = addRemarks(root, issue, cert.head, own.map(bug => {
     const item = items.get(bug.item);
-    return { id: certificateRemarkId(cert.head, bug.id, cert.pass, cert.scope), source: "qa", item: bug.item ?? null, artboard: item?.artboard, mode: item?.mode,
+    return { id: certificateRemarkId(cert.head, bug.id, cert.pass, cert.scope), source: "qa", bug: bug.id, scope: cert.scope, pass: cert.pass,
+      item: bug.item ?? null, artboard: item?.artboard, mode: item?.mode,
       kind: item?.kind, expected: item?.expectation ?? null, actual: item?.reason ?? bug.summary, evidence: item?.evidence ?? [] };
   }));
   applyRemarkOutcomes(root, issue, cert.head, cert.remarks ?? []);
@@ -150,15 +154,21 @@ function transferLocked(root, issue, cert, expected) {
 // build, is the ledger entry. Stand gaps are marked so the pass may leave them out of reach again, with a reason.
 export function polishRemarks(root, sources) {
   need(Array.isArray(sources) && sources.every(source => KEY.test(source?.issue ?? "") && SHA.test(source?.head ?? "")), "sources need issue and merged head");
-  const result = [], seen = new Set(), ledger = new Set();
-  // Ledger entries are distinct by id, even several on one item; a gate row is dropped only when it names a ledger id
-  // or shows a ledger finding (same item and build) without one.
+  const result = [], seen = new Set(), ledger = [];
+  // Ledger entries are distinct by id, even several on one item. MONO-529 (finding 5): a gate row is dropped only when
+  // it names a ledger id or is the same finding as a ledger entry: the same bug on the same build, scope and pass. A
+  // screen check remark on the same item and build is another finding and drops nothing.
+  const known = value => value !== undefined && value !== null;
+  const sameFinding = (issue, row, entry) => entry.issue === issue && known(row.bug) && row.bug === entry.bug && (row.head ?? null) === entry.head
+    && (row.scope ?? "task") === entry.scope && (!known(row.pass) || !known(entry.pass) || row.pass === entry.pass);
   const add = (issue, id, row, extra = {}, fromLedger = false) => {
-    const key = `${issue}:${id}`, finding = row.item ? `${issue}|${row.item}|${row.head ?? ""}|${extra.standGap === true}` : null;
-    if (seen.has(key) || (!fromLedger && !row.remark && finding && ledger.has(finding))) return;
-    seen.add(key); if (fromLedger && finding) ledger.add(finding);
+    const key = `${issue}:${id}`;
+    if (seen.has(key) || (!fromLedger && !row.remark && extra.standGap !== true && ledger.some(entry => sameFinding(issue, row, entry)))) return;
+    seen.add(key);
+    if (fromLedger && known(row.bug)) ledger.push({ issue, bug: row.bug, head: row.head ?? null, scope: row.scope ?? "task", pass: row.pass ?? null });
     result.push({ id: key, source: issue, item: row.item ?? null, artboard: row.artboard ?? null, mode: row.mode ?? null, kind: row.kind ?? null,
-      expected: row.expected ?? null, actual: row.actual ?? null, head: row.head ?? null, evidence: row.evidence ?? [], ...extra });
+      expected: row.expected ?? null, actual: row.actual ?? null, head: row.head ?? null, evidence: row.evidence ?? [],
+      ...(known(row.bug) ? { bug: row.bug, scope: row.scope ?? "task", ...(known(row.pass) ? { pass: row.pass } : {}) } : {}), ...extra });
   };
   for (const { issue, head } of sources) {
     for (const remark of readRemarks(root, issue)) if (remark.outcome === "open") add(issue, remark.id, remark, {}, true);
