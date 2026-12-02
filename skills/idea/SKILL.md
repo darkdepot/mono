@@ -17,6 +17,7 @@ description: >-
 - `references/find-in-linear.md`;
 - `references/find-in-code.md`.
 Прочитай, когда:
+- `<корень>/references/settings-check.md`: на входе с человеком;
 - `references/initiative.md`: проект связан с инициативой или разведка нашла похожий пункт её карты;
 - `<корень>/references/brief.md`: перед подготовкой и записью брифа;
 - `references/record.md`: пока ищут разведчики, не позже описания на утверждение; сразу, если проект уже есть в Linear;

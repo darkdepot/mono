@@ -96,6 +96,10 @@ the tested orchestrator session cannot launch it and messages cannot reach a
 session launched by the orchestrator. Design under delegation is an agent too;
 its end of turn returns control. Owner-led separate-session Design stays separate.
 
+Settings check (`references/settings-check.md`): a stage agent you launch talks to
+no person and does not run it; you run it at session start and every resume and
+carry its text to the owner as is. You never answer it, delegated work included.
+
 ## Approval countercheck
 
 Research start `by=orchestrator` is not approval: reason, no second model.

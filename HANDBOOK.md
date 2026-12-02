@@ -1786,6 +1786,43 @@ side has a settings error (an invalid recipe, rule date or design tool included)
 `--show` never runs with `--write` or `--clean`; `--print` still prints the file
 as it is.
 
+An old-shape file is rewritten only with the owner's «да»
+([settings check](references/settings-check.md)). Orchestrator session start and
+the entry of every stage with a person (Idea, Research, Discovery, Design, Tech
+Evaluation, Handoff, an issue without a project, development in the owner's
+session) run `node scripts/settings-check.mjs --repo <product>`; it writes
+nothing and prints «было / станет»: the listed deprecated fields and the pair
+records go, the choices file is merged into the main file and removed (only what the pack
+writes there itself: `design.tool`, `qa`, a role's `model`; anything else is moved by hand first), empty
+`artifactRoots` and empty `workflows.documentation|deploy|qa` go; non-empty
+artifact roots, documentation workflow and human text (`workflows.deploy`,
+`workflows.qa`) stay, the text with an offer to move it; roles written by a name
+equal to the pack's model on both hosts are a separate item and stay pinned
+(`--follow <roles>` only on their own «да»). A role pinned to a name from the
+defaults' list of older names for its role and family gets its own offer of
+`gpt-latest` / `claude-latest` (`--latest <roles>`), with or without a rewrite;
+any other name is left alone. `apply --consent <token> --rewrite` writes the
+main file atomically under the settings lock and then removes the choices file;
+the token binds the bytes of both files and the pack release, so a change after
+the show refuses the write (exit 3, show again), and a rewrite stopped between
+the two files is finished by the same token without losing a choice. It refuses
+when the effective settings (models, efforts, pairings, timings, tester, bots,
+landing, rule dates; the never-launched `autoreview` role aside) would differ,
+or when the file would gain a config check failure. A rewrite is offered only
+while every reader reads the new shape: each installed plugin (Claude profiles,
+the Codex home, profiles of the registry's pack folders), each project copy,
+each open Claude or Codex session of the product and its worktrees (started after
+the install moment the installer recorded; earlier, no recorded moment, unknown start
+or unreadable folder: wait for it to close; the session running the check counts as confirmed) and each registry
+attempt that has not landed must use a pack whose `scripts/settings-defaults.json`
+carries `"fullSet": true` (added with this rewrite; later releases keep it).
+Otherwise the text names what to wait for (exit 4 from `apply`). `refuse --offer
+rewrite|model:<role>` remembers a «нет» per product and pack release in
+`<state root>/settings/refusals.json`; an edit in the same release does not
+reopen the question. A stage agent launched by the orchestrator and a delivery
+worker do not run it; the orchestrator carries the text to the owner and never
+answers it. Other computers are not polled.
+
 Optional `design.tool` selects `paper`, `wonder` or `figma`; omitted `design` or `tool`
 means `paper`. For example: `"design": {"tool": "wonder"}`. The config checker
 rejects unsupported tools with a `design.tool` error. Design approval records

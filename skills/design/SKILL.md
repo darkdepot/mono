@@ -20,6 +20,7 @@ description: >-
 Прочитай сразу: прочитай бриф проекта.
 - `references/run.md`.
 Прочитай, когда:
+- `<корень>/references/settings-check.md`: на входе с человеком;
 - `<корень>/references/brief.md`: перед записью брифа;
 - `<корень>/references/owner-dialog.md`: до показа итога, для любого владельца;
 - `references/memory.md`: перед чтением и изменением памяти;

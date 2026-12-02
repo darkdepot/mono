@@ -7224,7 +7224,9 @@ const MACHINE_TOKENS = new Set([
   "Чем рискуем:",
   "Что пошло не так:",
   "Что решаем:",
-  "Что уже доказано:"
+  "Что уже доказано:",
+  // MONO-549 (U16, S12): the settings check every entry with a person runs, its reference and the full-set marker.
+  "scripts/settings-check.mjs", "references/settings-check.md", "scripts/settings-check.test.mjs", "\"fullSet\": true"
 ]);
 
 // Document skeleton and existing machine shapes; agent-only rules stay in text and review.
@@ -7321,7 +7323,18 @@ function validateDocumentSkeleton() {
   for (const token of ["screenCheck", "screen-check/<head>.json"])
     if (requireMachineToken(token) && !(screenSection ?? []).join("\n").includes(token)) fail(`references/orchestration-delivery.md: Screen check before review missing ${token}`);
   failures.push(...laneFieldFaults(read("references/issue-only-lane.md")));
+  validateSettingsCheckEntries();
   console.log(`Prose-pin counter = ${rejectedStringPins}; machine-token list self-check ${rejectedStringPins ? "red" : "green"}.`);
+}
+// MONO-549 (U16): orchestrator start and every stage entry with a person run the settings check, through its
+// reference or (implement, inside the delivery read budget) the command itself; later releases keep the marker (U17).
+function validateSettingsCheckEntries() {
+  assertIncludes("references/settings-check.md", "scripts/settings-check.mjs");
+  assertIncludes("scripts/settings-defaults.json", "\"fullSet\": true");
+  assertIncludes("scripts/verify.mjs", "scripts/settings-check.test.mjs");
+  for (const skill of ["orchestrate", "idea", "research", "discovery", "design", "tech-evaluation", "handoff", "issue"])
+    assertIncludes(`skills/${skill}/SKILL.md`, "references/settings-check.md");
+  assertIncludes("skills/implement/SKILL.md", "scripts/settings-check.mjs");
 }
 // Mode declarations are a machine dictionary, separate from explanatory prose.
 function validateLandingSurface() {

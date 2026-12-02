@@ -78,13 +78,17 @@ function codexEntries(place, env) {
   if (!Array.isArray(entries)) throw new Error('Codex installed list unavailable');
   return entries;
 }
-function installed(place, env) {
+export function installed(place, env) {
   if (place.kind === 'claude') return claudeEntries(place).filter(row => !row.projectPath);
   return codexEntries(place, env).filter(row => row.pluginId === plugin).map(row => {
-    let metadata;
-    try { metadata = readJson(path.join(row.source.path, '.codex-marketplace-install.json')); }
-    catch { /* A partial write is a failed proof, not a missing installation. */ }
-    return { version: row.version, installPath: row.source?.path, gitCommitSha: metadata?.revision ?? null };
+    let metadata, lastUpdated = null;
+    try {
+      const file = path.join(row.source.path, '.codex-marketplace-install.json');
+      metadata = readJson(file);
+      // Codex writes this record at every install: its time is the install moment (settings-check.mjs, MONO-549).
+      lastUpdated = fs.statSync(file).mtime.toISOString();
+    } catch { /* A partial write is a failed proof, not a missing installation. */ }
+    return { version: row.version, installPath: row.source?.path, gitCommitSha: metadata?.revision ?? null, lastUpdated };
   });
 }
 function inspect(place, expected, env, pins = true) {
@@ -167,6 +171,20 @@ function put(place, expected, env, original) {
     run('codex', ['plugin', 'add', plugin, '--json'], { env });
   }
 }
+// The Claude profiles of this home that carry a plugin registry (~/.claude, ~/.claude-*).
+export function claudeProfiles(home) {
+  return fs.readdirSync(home).filter(name => name.startsWith('.claude')).map(name => path.join(home, name)).filter(dir => fs.existsSync(path.join(dir, 'plugins/installed_plugins.json')));
+}
+// Project copies of the plugin: a local mono@mono-dev or a project-scoped install, in Claude profiles and Codex homes.
+export function pluginCopies(claudeDirs, codexPlaces, env) {
+  const copies = [];
+  for (const dir of [...new Set(claudeDirs)]) {
+    const entries = optional(registryFile({ place: dir }), { plugins: {} }).plugins ?? {};
+    for (const [id, rows] of Object.entries(entries)) for (const row of rows) if (id === 'mono@mono-dev' || id === plugin && row.projectPath) copies.push({ place: dir, plugin: id, ...row });
+  }
+  for (const place of codexPlaces) for (const row of codexEntries(place, env)) if (row.pluginId === 'mono@mono-dev' || row.pluginId === plugin && row.projectPath) copies.push({ place: place.place, plugin: row.pluginId, ...row });
+  return copies;
+}
 function fresh(place, verified, env, cwd) {
   const prompt = 'Find the installed mono:ship skill in this fresh session. Do not invoke it or change files. Return only JSON {"skill":"mono:ship","path":"absolute path to its SKILL.md"}. If unavailable return {"skill":null,"path":null}.';
   let message;
@@ -179,13 +197,13 @@ function fresh(place, verified, env, cwd) {
   const result = JSON.parse(message);
   if (result.skill !== 'mono:ship' || !verified.folders.some(folder => result.path === path.join(folder, 'skills/ship/SKILL.md'))) throw new Error(`fresh session cannot find mono:ship at ${place.place}`);
 }
-function cwdOf(pid) {
+export function cwdOf(pid) {
   if (process.platform === 'linux') return fs.readlinkSync(`/proc/${pid}/cwd`);
   const value = run('lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn']).split('\n').find(line => line.startsWith('n'));
   if (!value) throw new Error(`process cwd unavailable: ${pid}`);
   return value.slice(1);
 }
-function processPlaces(host) {
+export function processPlaces(host) {
   return host.processes().flatMap(row => {
     const command = /(?:^|[\s/])(claude|codex)(?:\.(?:js|mjs))?(?:\s|$)/.exec(row.command)?.[1];
     if (!command || row.state?.startsWith('Z')) return [];
@@ -257,7 +275,7 @@ export async function replayClosedWave(args, places, close = closeDrain) {
 
 // The first release record and control snapshot never change. Later completed
 // runs may append first-seen recovery records for additional places.
-function installRecord(file) {
+export function installRecord(file) {
   const record = readJson(file), directory = file.replace(/\.json$/, '.places');
   const places = [...record.places];
   if (fs.existsSync(directory)) for (const name of fs.readdirSync(directory).sort()) {
@@ -353,7 +371,7 @@ export async function installPack(input, overrides = {}) {
             value.halt !== undefined && typeof value.halt !== 'boolean') throw new Error(`invalid product control: ${dir}`);
       }
       const history = fs.existsSync(installDir) ? fs.readdirSync(installDir).filter(file => /^v.*\.json$/.test(file) && !file.endsWith('.progress.json')).map(file => installRecord(path.join(installDir, file))).sort((a, b) => a.createdAt.localeCompare(b.createdAt)) : [];
-      const profiles = fs.readdirSync(options.home).filter(name => name.startsWith('.claude')).map(name => path.join(options.home, name)).filter(dir => fs.existsSync(path.join(dir, 'plugins/installed_plugins.json')));
+      const profiles = claudeProfiles(options.home);
       const discovered = [path.join(options.home, '.claude'), ...profiles.filter(dir => claudeEntries({ place: dir }).length), ...options.profiles];
       places = [...new Map(discovered.map(place => [resolvedLocation(path.resolve(place)), { kind: 'claude', place: path.resolve(place) }])).values()];
       places.push({ kind: 'codex', place: path.resolve(options.env.CODEX_HOME || path.join(options.home, '.codex')) });
@@ -379,15 +397,8 @@ export async function installPack(input, overrides = {}) {
           !progress.intents.some(intent => intent.place === place.place && intent.result) && !history.some(record => record.tag !== expected.tag && record.places.some(prior => prior.place === place.place));
         if (!pendingCreate) throw new Error(`remembered place disappeared: ${place.place}; requires --remove-place`);
       }
-      function localCopies() {
-        const copies = [];
-        for (const dir of [...new Set([...profiles, ...places.filter(place => place.kind === 'claude').map(place => place.place)])]) {
-          const entries = optional(registryFile({ place: dir }), { plugins: {} }).plugins ?? {};
-          for (const [id, rows] of Object.entries(entries)) for (const row of rows) if (id === 'mono@mono-dev' || id === plugin && row.projectPath) copies.push({ place: dir, plugin: id, ...row });
-        }
-        for (const place of places.filter(place => place.kind === 'codex')) for (const row of codexEntries(place, options.env)) if (row.pluginId === 'mono@mono-dev' || row.pluginId === plugin && row.projectPath) copies.push({ place: place.place, plugin: row.pluginId, ...row });
-        return copies;
-      }
+      const localCopies = () => pluginCopies([...profiles, ...places.filter(place => place.kind === 'claude').map(place => place.place)],
+        places.filter(place => place.kind === 'codex'), options.env);
       result.localCopies = localCopies();
       const before = places.map(place => ({ ...place, entries: installed(place, options.env) }));
       // Protect the rollback targets too, including after a partial installation

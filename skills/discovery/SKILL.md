@@ -20,6 +20,7 @@ description: >-
 - `references/run.md`;
 - `references/examples.md`.
 Прочитай, когда:
+- `<корень>/references/settings-check.md`: на входе с человеком;
 - `<корень>/references/brief.md`: перед записью брифа;
 - `references/exits.md`: совет Research не просто «делать», исход «фактов не хватило», закрыть или отложить;
 - `references/helpers.md`: перед разведчиком, второй моделью или строителем;

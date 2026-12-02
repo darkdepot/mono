@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
-import { deliveryConfig, validateModels, validateLanding } from "./runtime.mjs";
+import { deliveryConfig, validateModels, validateLanding, isMain } from "./runtime.mjs";
 import { CHOICES_FILE, deprecatedFields, overlayChoices } from "./settings.mjs";
 import { settingsView, renderText } from "./settings-show.mjs";
 import { preapplyMandate } from "./orchestrator/preapply.mjs";
@@ -210,7 +210,8 @@ function hasPlaceholder(value) {
   return false;
 }
 
-function validateConfig(config, failures) {
+// The product file check without the repository scan; settings-check.mjs compares it before and after a rewrite.
+export function validateConfig(config, failures) {
   if (!config || typeof config !== "object" || Array.isArray(config)) {
     failures.push("Project config must be a JSON object");
     return;
@@ -449,70 +450,72 @@ function checkProject(repo) {
   console.log(`Mono workflow project config check passed for ${repo}`);
 }
 
-const args = parseArgs(process.argv.slice(2));
-if (!fs.existsSync(args.repo) || !fs.statSync(args.repo).isDirectory()) {
-  console.error(`Project repo does not exist: ${args.repo}`);
-  process.exit(1);
-}
-
-const projectName = args.projectName || titleize(path.basename(args.repo));
-const monoConfigPath = path.join(args.repo, CONFIG_RELATIVE_PATH);
-const migratableConfigPaths = [
-  LEGACY_CONFIG_RELATIVE_PATH,
-  PREVIOUS_CONFIG_RELATIVE_PATH,
-  PREVIOUS_LEGACY_CONFIG_RELATIVE_PATH,
-].map((relativePath) => path.join(args.repo, relativePath));
-
-if (args.write) {
-  let config = null;
-  try {
-    config = configFromRepo(args.repo, projectName);
-  } catch (error) {
-    console.error(error.message);
+if (isMain(import.meta.url)) {
+  const args = parseArgs(process.argv.slice(2));
+  if (!fs.existsSync(args.repo) || !fs.statSync(args.repo).isDirectory()) {
+    console.error(`Project repo does not exist: ${args.repo}`);
     process.exit(1);
   }
-  writeConfig(args.repo, config);
-  console.log(`Wrote ${CONFIG_RELATIVE_PATH} for ${args.repo}`);
-}
 
-if (args.clean) {
-  if (
-    !args.write &&
-    !fs.existsSync(monoConfigPath) &&
-    migratableConfigPaths.some((configPath) => fs.existsSync(configPath))
-  ) {
-    console.error(
-      `Refusing to clean the only project config. Run with --write --clean to migrate it to ${CONFIG_RELATIVE_PATH}.`
-    );
-    process.exit(1);
+  const projectName = args.projectName || titleize(path.basename(args.repo));
+  const monoConfigPath = path.join(args.repo, CONFIG_RELATIVE_PATH);
+  const migratableConfigPaths = [
+    LEGACY_CONFIG_RELATIVE_PATH,
+    PREVIOUS_CONFIG_RELATIVE_PATH,
+    PREVIOUS_LEGACY_CONFIG_RELATIVE_PATH,
+  ].map((relativePath) => path.join(args.repo, relativePath));
+
+  if (args.write) {
+    let config = null;
+    try {
+      config = configFromRepo(args.repo, projectName);
+    } catch (error) {
+      console.error(error.message);
+      process.exit(1);
+    }
+    writeConfig(args.repo, config);
+    console.log(`Wrote ${CONFIG_RELATIVE_PATH} for ${args.repo}`);
   }
-  cleanLegacyProjectFiles(args.repo);
-  console.log(`Cleaned legacy Mono workflow files for ${args.repo}`);
-}
 
-if (args.print) {
-  try {
-    console.log(JSON.stringify(configFromRepo(args.repo, projectName), null, 2));
-    // --print shows the file as it is; the effective settings with the source of each value: --show.
-    console.error(`Effective settings with sources: node scripts/settings-show.mjs --repo ${args.repo}`);
-  } catch (error) {
-    console.error(error.message);
-    process.exit(1);
+  if (args.clean) {
+    if (
+      !args.write &&
+      !fs.existsSync(monoConfigPath) &&
+      migratableConfigPaths.some((configPath) => fs.existsSync(configPath))
+    ) {
+      console.error(
+        `Refusing to clean the only project config. Run with --write --clean to migrate it to ${CONFIG_RELATIVE_PATH}.`
+      );
+      process.exit(1);
+    }
+    cleanLegacyProjectFiles(args.repo);
+    console.log(`Cleaned legacy Mono workflow files for ${args.repo}`);
   }
-}
 
-// The effective settings and where each value comes from (MONO-546): the same view as settings-show.mjs.
-if (args.show) {
-  try {
-    const view = settingsView({ file: monoConfigPath });
-    console.log(args.json ? JSON.stringify(view, null, 2) : renderText(view));
-    if (view.errors.length) process.exitCode = 1;
-  } catch (error) {
-    console.error(error.message);
-    process.exit(1);
+  if (args.print) {
+    try {
+      console.log(JSON.stringify(configFromRepo(args.repo, projectName), null, 2));
+      // --print shows the file as it is; the effective settings with the source of each value: --show.
+      console.error(`Effective settings with sources: node scripts/settings-show.mjs --repo ${args.repo}`);
+    } catch (error) {
+      console.error(error.message);
+      process.exit(1);
+    }
   }
-}
 
-if (args.check) {
-  checkProject(args.repo);
+  // The effective settings and where each value comes from (MONO-546): the same view as settings-show.mjs.
+  if (args.show) {
+    try {
+      const view = settingsView({ file: monoConfigPath });
+      console.log(args.json ? JSON.stringify(view, null, 2) : renderText(view));
+      if (view.errors.length) process.exitCode = 1;
+    } catch (error) {
+      console.error(error.message);
+      process.exit(1);
+    }
+  }
+
+  if (args.check) {
+    checkProject(args.repo);
+  }
 }
