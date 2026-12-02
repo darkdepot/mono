@@ -45,23 +45,19 @@ test('design config accepts paper/wonder/figma or omitted tool and rejects unsup
     }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
-test('ship and review feedback accept only built-in Ship names and say why others fail', () => {
+// MONO-545 (U2): Ship is built in; workflows.ship and workflows.reviewFeedback are deprecated fields that warn and
+// never fail the check, whatever they hold.
+test('ship and review feedback are deprecated: any value warns once and passes', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ship-workflow-config-'));
   try {
     const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
     fs.mkdirSync(path.join(root, '.agents'));
-    for (const [field, value, valid] of [
-      ['ship', null, true], ['ship', 'mono', true], ['ship', 'gstack ship', true],
-      ['ship', 'custom ship', false], ['ship', 'compound-engineering:ce-resolve-pr-feedback', false],
-      ['reviewFeedback', null, true], ['reviewFeedback', 'mono', true],
-      ['reviewFeedback', 'compound-engineering:ce-resolve-pr-feedback', true],
-      ['reviewFeedback', 'gstack ship', false], ['reviewFeedback', 'my-resolver', false],
-    ]) {
+    for (const [field, value] of [['ship', null], ['ship', 'gstack ship'], ['ship', 'custom ship'], ['reviewFeedback', 'my-resolver']]) {
       const workflows = { ...config.workflows, [field]: value };
       fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify({ ...config, workflows }));
       const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
-      assert.equal(result.status, valid ? 0 : 1, `${field}=${value}: ${result.stderr}`);
-      if (!valid) assert.match(result.stderr, new RegExp(`workflows\\.${field} .*Ship is built in.*"mono"`));
+      assert.equal(result.status, 0, `${field}=${value}: ${result.stderr}`);
+      assert.equal(result.stdout.split('\n').filter(line => line === `Warning: workflows.${field} is deprecated`).length, 1, result.stdout);
     }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

@@ -16,8 +16,13 @@ const SECTIONS = ['models', 'efforts', 'pairings', 'delivery', 'tester', 'review
 const attempt = compute => { try { return compute(); } catch (error) { return { error: error.message }; } };
 const load = async (pack, name) => fs.existsSync(path.join(pack, 'scripts', name)) ? import(pathToFileURL(path.join(pack, 'scripts', name)).href) : {};
 
-// What one pack version makes of one parsed product file.
-export async function effectiveSummary(pack, config) {
+// What one pack version makes of one product file. A pack with the settings reader sees the file as its stages do:
+// with the sibling choices file and aliases resolved (none of the products has either today); an older pack sees
+// the raw file. Then both run the same exports, so a choice or an alias shows up as a difference.
+export async function effectiveSummary(pack, raw, file = null) {
+  const settings = await load(pack, 'settings.mjs');
+  const config = settings.readSettings && settings.resolveAliases ? settings.resolveAliases(settings.readSettings({ config: raw, file, packRoot: pack,
+    choices: file ? undefined : null }).merged, pack).config : raw;
   const runtime = await load(pack, 'runtime.mjs'), idea = await load(pack, 'idea-gate.mjs'), polish = await load(pack, 'polish-gate.mjs');
   const recipe = await load(pack, 'qa-recipe.mjs'), gate = await load(pack, 'qa-gate.mjs');
   const models = {}, efforts = {}, pairings = {};
@@ -64,7 +69,7 @@ export async function compareFiles({ oldPack, newPack = OWN_ROOT, files }) {
   const rows = [];
   for (const file of files) {
     const identity = fileIdentity(file), config = JSON.parse(fs.readFileSync(file, 'utf8'));
-    const before = await effectiveSummary(oldPack, config), after = await effectiveSummary(newPack, config);
+    const before = await effectiveSummary(oldPack, config, file), after = await effectiveSummary(newPack, config, file);
     const sections = Object.fromEntries(SECTIONS.map(name => [name, JSON.stringify(before[name]) === JSON.stringify(after[name])]));
     rows.push({ ...identity, sections, same: Object.values(sections).every(Boolean), ...(Object.values(sections).every(Boolean) ? {} :
       { differences: Object.fromEntries(SECTIONS.filter(name => !sections[name]).map(name => [name, { old: before[name], new: after[name] }])) }) });
@@ -89,13 +94,15 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
       else if (arg === '--help') { options.help = true; }
       else options.files.push(path.resolve(arg));
     }
+    if (options.old && options['old-ref']) throw new Error('use --old or --old-ref, not both');
     if (options.help || (!options.old && !options['old-ref']) || !options.files.length) {
       console.log('Usage: settings-compare.mjs (--old PACK_DIR | --old-ref TAG) [--new PACK_DIR] [--json] CONFIG_FILE...');
       process.exitCode = options.help ? 0 : 2;
     } else {
-      const oldPack = options.old ? path.resolve(options.old) : extractRef(options['old-ref']);
-      const rows = await compareFiles({ oldPack, newPack: options.new ? path.resolve(options.new) : OWN_ROOT, files: options.files });
-      if (options['old-ref']) fs.rmSync(oldPack, { recursive: true, force: true });
+      const extracted = options['old-ref'] ? extractRef(options['old-ref']) : null;
+      let rows;
+      try { rows = await compareFiles({ oldPack: extracted ?? path.resolve(options.old), newPack: options.new ? path.resolve(options.new) : OWN_ROOT, files: options.files }); }
+      finally { if (extracted) fs.rmSync(extracted, { recursive: true, force: true }); }
       if (options.json) console.log(JSON.stringify(rows, null, 2));
       else {
         console.log(['file', 'commit', 'sha256', ...SECTIONS].join(' | '));

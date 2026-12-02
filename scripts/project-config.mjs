@@ -225,7 +225,8 @@ function validateConfig(config, failures) {
   } else if (!config.workflows || typeof config.workflows !== "object" || Array.isArray(config.workflows)) {
     failures.push("Project config workflows must be an object");
   } else {
-    for (const field of ["implementation", "ship", "documentation", "reviewFeedback"]) {
+    // implementation, ship and reviewFeedback are deprecated (MONO-545): a warning, never a failure.
+    for (const field of ["documentation"]) {
       if (!(field in config.workflows)) continue;
       const value = config.workflows[field];
       if (value !== null && (typeof value !== "string" || value.trim().length === 0)) {

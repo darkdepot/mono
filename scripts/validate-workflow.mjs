@@ -5604,6 +5604,8 @@ function checkModelPolicy(base) {
   }
   try {
     const defaults = JSON.parse(body(SETTINGS_DEFAULTS_PATH));
+    const extra = Object.keys(defaults.models.roles).filter((role) => !roles.has(role));
+    if (extra.length) errors.push(`${SETTINGS_DEFAULTS_PATH}: roles missing from ${MODEL_POLICY_PATH}: ${extra.join(", ")}`);
     for (const [role, entry] of roles) {
       const cells = defaultsPolicyCells(defaults, role);
       if (cells.model !== entry.model || cells.effort !== entry.effort) errors.push(`${MODEL_POLICY_PATH}: role ${role} differs from ${SETTINGS_DEFAULTS_PATH}`);

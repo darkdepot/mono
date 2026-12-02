@@ -34,11 +34,11 @@ function positive(value, fallback, name) {
   return value;
 }
 // Delivery timings: the product's orchestration.delivery over the pack's defaults.
-export function deliveryConfig(source) {
+export function deliveryConfig(source, packRoot = OWN_ROOT) {
   const root = typeof source === 'string' ? readJson(source) : source ?? {};
   const configured = root?.orchestration?.delivery;
   if (configured !== undefined && !object(configured)) throw new Error('orchestration.delivery must be an object');
-  const config = configured ?? {}, pack = packDefaults().delivery;
+  const config = configured ?? {}, pack = packDefaults(packRoot).delivery;
   // confirmationTimeoutSec, collectionTimeoutSec and attemptCap (MONO-505) no longer exist; older configs may still carry them.
   const result = {
     collectionRetries: config.collectionRetries ?? pack.collectionRetries,
@@ -59,8 +59,8 @@ export function deliveryConfig(source) {
   return result;
 }
 // Bots Ship waits for: the product's orchestration.ship.botChecks, otherwise the pack's.
-export function shipBotChecks(config = {}) {
-  const checks = config.orchestration?.ship?.botChecks === undefined ? packDefaults().reviewBots.ship : config.orchestration.ship.botChecks;
+export function shipBotChecks(config = {}, packRoot = OWN_ROOT) {
+  const checks = config.orchestration?.ship?.botChecks === undefined ? packDefaults(packRoot).reviewBots.ship : config.orchestration.ship.botChecks;
   if (!Array.isArray(checks) || checks.some(name => typeof name !== 'string' || !name.trim() || name !== name.trim()) ||
       new Set(checks).size !== checks.length) throw new Error('orchestration.ship.botChecks must be a list of unique bot names');
   return [...checks];
@@ -89,11 +89,18 @@ const has = (value, dotted) => {
   return true;
 };
 const getPath = (value, dotted) => dotted.split('.').reduce((at, key) => object(at) ? at[key] : undefined, value);
+const FIELD = /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/;
+const UNSAFE = new Set(['__proto__', 'prototype', 'constructor']);
+function fieldPath(dotted) {
+  const keys = typeof dotted === 'string' && FIELD.test(dotted) ? dotted.split('.') : null;
+  if (!keys || keys.some(key => UNSAFE.has(key))) throw new Error(`choice: invalid field ${JSON.stringify(dotted)}`);
+  return keys;
+}
 function setPath(target, dotted, value) {
-  const keys = dotted.split('.');
+  const keys = fieldPath(dotted);
   let at = target;
   for (const key of keys.slice(0, -1)) {
-    if (!object(at[key])) at[key] = {};
+    if (!Object.hasOwn(at, key) || !object(at[key])) at[key] = {};
     at = at[key];
   }
   at[keys.at(-1)] = value;
@@ -202,11 +209,11 @@ export function readSettings({ file, worktree, base, config, choices, overlay = 
     return out;
   });
   section('delivery', () => {
-    const value = deliveryConfig(merged);
+    const value = deliveryConfig(merged, packRoot);
     for (const key of Object.keys(value)) sources[`delivery.${key}`] = source(`orchestration.delivery.${key}`);
     return value;
   });
-  section('reviewBots', () => { sources.reviewBots = source('orchestration.ship.botChecks'); return shipBotChecks(merged); });
+  section('reviewBots', () => { sources.reviewBots = source('orchestration.ship.botChecks'); return shipBotChecks(merged, packRoot); });
   section('landing', () => { sources.landing = source('landing'); return validateLanding(merged); });
   sources['qa.beforeMerge'] = source('qa.beforeMerge');
   effective.qa = { beforeMerge: merged.qa?.beforeMerge !== false };
@@ -225,24 +232,30 @@ export function readSettings({ file, worktree, base, config, choices, overlay = 
     shape: isOldShape(raw, defaults) ? 'old' : 'new', errors };
 }
 
+// The replacement keeps an existing file's permissions; a new file gets the umask's.
 function writeFileAtomic(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
+  const mode = fs.existsSync(file) ? fs.statSync(file).mode & 0o777 : null;
   const temp = `${file}.${crypto.randomUUID()}.tmp`;
-  const fd = fs.openSync(temp, 'wx', 0o644);
-  try { fs.writeFileSync(fd, JSON.stringify(value, null, 2) + '\n'); fs.fsyncSync(fd); }
-  finally { fs.closeSync(fd); }
+  const fd = fs.openSync(temp, 'wx', mode ?? 0o666);
+  try {
+    if (mode !== null) fs.fchmodSync(fd, mode);
+    fs.writeFileSync(fd, JSON.stringify(value, null, 2) + '\n'); fs.fsyncSync(fd);
+  } finally { fs.closeSync(fd); }
   fs.renameSync(temp, file);
 }
 // U9: the one helper for a choice the pack writes itself (design tool, tester switch, recipe, a model). With the main
 // file in the old shape the choice goes to the choices file and the main file stays byte for byte; otherwise into
-// the main file. Under a lock and atomic, so concurrent writers keep both choices. Returns the written file; the
-// product commits it its usual way.
+// the main file. A choices file that already exists keeps taking choices (it overlays the main file, so a choice
+// written under it would not show); only the rewrite merges it into the main file. Under a lock and atomic, so
+// concurrent writers keep both choices. Returns the written file; the product commits it its usual way.
 export function writeChoice(repo, values) {
   if (!object(values) || !Object.keys(values).length) throw new Error('choice: nothing to write');
+  for (const field of Object.keys(values)) fieldPath(field);
   const main = path.join(repo, CONFIG_FILE), choices = path.join(repo, CHOICES_FILE);
   if (!fs.existsSync(main)) throw new Error(`choice: ${CONFIG_FILE} missing; create it with project-config.mjs --write`);
   return withLockSync(path.join(repo, '.agents', 'mono-workflow.settings.lock'), () => {
-    const config = readJson(main), target = isOldShape(config) ? choices : main;
+    const config = readJson(main), target = isOldShape(config) || fs.existsSync(choices) ? choices : main;
     const current = target === main ? config : fs.existsSync(choices) ? readJson(choices) : {};
     for (const [field, value] of Object.entries(values)) setPath(current, field, value);
     writeFileAtomic(target, current);

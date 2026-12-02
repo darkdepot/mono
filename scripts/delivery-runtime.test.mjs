@@ -598,6 +598,10 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     const policyFile = path.join(skills, "references/model-policy.md");
     const originalPolicy = fs.readFileSync(policyFile, "utf8");
     write(policyFile, originalPolicy.replace(/(\| `worker-default` \| )`[^`]+` \| `[^`]+`/, '$1`fixture-model` | `medium`'));
+    // MONO-545: the role defaults are read from the pack's defaults file; the table mirrors it.
+    const defaultsFile = path.join(skills, "scripts/settings-defaults.json"), originalDefaults = fs.readFileSync(defaultsFile, "utf8");
+    const changedDefaults = JSON.parse(originalDefaults); changedDefaults.models.roles["worker-default"].gpt = { model: "fixture-model", effort: "medium" };
+    write(defaultsFile, changedDefaults);
     await assert.rejects(spawnWorker({ ...request, writable_roots: [root], workerWritableRoots: [root, repo, mailbox] }), /evidenceRoot must be outside/);
     await assert.rejects(spawnWorker({ ...request, workerWritableRoots: [repo] }), /effective write grants differ/);
     await assert.rejects(spawnWorker({ ...request, writable_roots: [state], workerWritableRoots: [repo, mailbox, state] }), /only reports may be worker-writable/);
@@ -696,7 +700,7 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     publishPhase({ ...report, phase: "ship", capsule: { ...report.capsule, phase: "ship" } }, path.join(state, "reports/MONO-999-phase-ship.json"));
     const shipPhaseWatch = pass(run(process.execPath, [path.join(runtime, "watch-workers.mjs"), "--root", state, "--once"], root, env));
     assert.match(shipPhaseWatch.stdout, /EVENT:phase.*phase ship sequence 1/);
-    write(policyFile, originalPolicy);
+    write(policyFile, originalPolicy); write(defaultsFile, originalDefaults);
     process.kill(livePid, "SIGTERM"); livePid = null;
     await new Promise(resolve => setTimeout(resolve, 100));
     write(path.join(repo, "recovery-dirty.txt"), "preserve recovery work");

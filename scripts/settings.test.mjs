@@ -271,3 +271,46 @@ test('the comparison command reports same for one pack and a difference when the
     assert.equal(row.sections.models, true);
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 });
+
+test('the choice writer refuses prototype keys, keeps file permissions and keeps writing to an existing choices file', () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-guard-'));
+  try {
+    fs.mkdirSync(path.join(repo, '.agents'));
+    const main = path.join(repo, CONFIG_FILE), choices = path.join(repo, CHOICES_FILE);
+    fs.writeFileSync(main, JSON.stringify({ schemaVersion: 1, projectName: 'Fixture', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } }));
+    fs.chmodSync(main, 0o600);
+    for (const field of ['__proto__.polluted', 'design.constructor.x', 'a..b', '']) assert.throws(() => writeChoice(repo, { [field]: true }), /invalid field|nothing/);
+    assert.equal({}.polluted, undefined);
+    assert.equal(writeChoice(repo, { 'design.tool': 'wonder' }), main);
+    assert.equal(fs.statSync(main).mode & 0o777, 0o600);
+    // A choices file left from the old shape still overlays the main file, so later choices go there too.
+    fs.writeFileSync(choices, JSON.stringify({ design: { tool: 'figma' } }));
+    assert.equal(writeChoice(repo, { 'design.tool': 'paper' }), choices);
+    assert.equal(readSettings({ file: main }).effective.design.tool, 'paper');
+  } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+});
+
+test('the comparison sees choices and aliases as a difference and refuses two old packs', () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-compare-reader-'));
+  try {
+    const own = path.resolve(import.meta.dirname, '..');
+    const legacy = path.join(scratch, 'legacy');
+    for (const name of ['scripts', 'references']) fs.cpSync(path.join(own, name), path.join(legacy, name), { recursive: true });
+    fs.copyFileSync(path.join(own, 'VERSION'), path.join(legacy, 'VERSION'));
+    // A pack without the reader sees the raw file: hide the reader view (resolveAliases) in the copy.
+    const reader = path.join(legacy, 'scripts/settings.mjs');
+    fs.writeFileSync(reader, fs.readFileSync(reader, 'utf8').replace('export function resolveAliases(', 'function resolveAliases('));
+    const repo = path.join(scratch, 'product'); fs.mkdirSync(path.join(repo, '.agents'), { recursive: true });
+    const file = path.join(repo, CONFIG_FILE);
+    fs.writeFileSync(file, JSON.stringify({ projectName: 'Fixture' }));
+    let result = spawnSync(process.execPath, ['scripts/settings-compare.mjs', '--old', legacy, '--json', file], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    fs.writeFileSync(path.join(repo, CHOICES_FILE), JSON.stringify({ models: { roles: { scout: { model: 'gpt-latest' } } } }));
+    result = spawnSync(process.execPath, ['scripts/settings-compare.mjs', '--old', legacy, '--json', file], { encoding: 'utf8' });
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(JSON.parse(result.stdout)[0].sections.models, false);
+    result = spawnSync(process.execPath, ['scripts/settings-compare.mjs', '--old', legacy, '--old-ref', 'HEAD', file], { encoding: 'utf8' });
+    assert.equal(result.status, 1); assert.match(result.stderr, /not both/);
+    assert.ok(fs.existsSync(legacy));
+  } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+});
