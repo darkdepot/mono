@@ -19,6 +19,7 @@ const raw = (cwd, ...args) => {
 };
 const git = (cwd, ...args) => raw(cwd, ...args).trim();
 const nulList = text => text.split("\0").filter(Boolean);
+export const onBranch = (worktree, branch) => run(worktree, ["symbolic-ref", "-q", "HEAD"]).stdout?.trim() === `refs/heads/${branch}`;
 const UNCHANGED = "nothing changed, attempt not spent";
 const refuse = reason => { throw new Error(`launch merge refused: ${reason}; ${UNCHANGED}`); };
 const failure = result => (result.error?.code === "ETIMEDOUT" ? `no answer within ${NETWORK_TIMEOUT_MS / 1000} s` : (result.stderr || result.error?.message || `exit ${result.status}`).trim().split("\n").at(-1));
@@ -42,10 +43,13 @@ export function requireAuthor(cwd) {
 // An existing path must be a worktree of its own, not a directory inside another checkout.
 export function prepareWorktree(repo, worktree, branch, base) {
   if (fs.existsSync(worktree)) {
-    const top = run(worktree, ["rev-parse", "--show-toplevel"]);
-    if (top.status !== 0 || fs.realpathSync(top.stdout.trim()) !== fs.realpathSync(worktree)) refuse(`${worktree} exists but is not a worktree of its own`);
+    const top = run(worktree, ["rev-parse", "--show-toplevel"]), common = cwd => run(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).stdout?.trim();
+    if (top.status !== 0 || fs.realpathSync(top.stdout.trim()) !== fs.realpathSync(worktree) || !common(worktree) || fs.realpathSync(common(worktree)) !== fs.realpathSync(common(repo)))
+      refuse(`${worktree} exists but is not a worktree of this repository`);
     return { created: false };
   }
+  // A checkout runs smudge filters: the task-writable repository settings must not name any before one.
+  refuseExecutableSettings(repo, FILTERS);
   if (run(repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]).status !== 0) {
     git(repo, "worktree", "add", "-b", branch, worktree, base);
     return { created: true, existingBranch: false };
@@ -77,12 +81,13 @@ export function launchTreeChanges(worktree, state) {
 }
 
 // Repository settings the task can write must not run programs with the orchestrator's rights during the merge.
-function refuseExecutableSettings(worktree) {
+const FILTERS = "^filter\\..*\\.(clean|smudge|process)$", RUNNERS = "^(merge\\..*\\.driver|filter\\..*\\.(clean|smudge|process))$";
+function refuseExecutableSettings(worktree, pattern = RUNNERS) {
   const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
-  const result = run(worktree, ["config", "--null", "--name-only", "--get-regexp", "^(merge\\..*\\.driver|filter\\..*\\.(clean|smudge|process))$"], { env });
+  const result = run(worktree, ["config", "--null", "--name-only", "--get-regexp", pattern], { env });
   if (![0, 1].includes(result.status)) refuse(`cannot read the repository's git settings: ${(result.stderr || "").trim()}`);
   const names = nulList(result.stdout ?? "");
-  if (names.length) refuse(`repository git settings run programs during a merge: ${names.join(", ")}`);
+  if (names.length) refuse(`repository git settings run programs during a checkout or merge: ${names.join(", ")}`);
 }
 
 // Called first in beforeStart (under launch.lock, after the registry and limit checks), before pre-application.
@@ -117,16 +122,15 @@ export function mergeBaseOnLaunch({ worktree, branch, base, issue, attempt }) {
   const tip = remote.stdout.split("\n").map(line => line.split("\t")).find(([, ref]) => ref === `refs/heads/${branch}`)?.[0];
   if (tip && (run(worktree, ["cat-file", "-e", `${tip}^{commit}`]).status !== 0 || run(worktree, ["merge-base", "--is-ancestor", tip, originalHead]).status !== 0))
     refuse(`origin/${branch} has commits that are not in the local branch (tip ${tip.slice(0, 12)})`);
+  if (!onBranch(worktree, branch)) refuse(`the worktree is no longer on ${branch}`);
   const forward = run(worktree, ["merge", "--ff-only", "--no-overwrite-ignore", "--no-edit", "--quiet", commit]);
   if (forward.status !== 0 || git(worktree, "rev-parse", "HEAD") !== commit) {
     const reason = (forward.stderr || "").trim();
     if (git(worktree, "rev-parse", "HEAD") !== originalHead) throw new Error(`launch merge failed after moving the branch: ${reason}; inspect ${worktree}`);
-    // The checkout may have run before the branch update failed: put the original tree back, and drop paths it added.
+    // Git refuses before writing when a change is in the way; anything left in the tree is not ours to discard.
     const leftovers = launchTreeChanges(worktree, state);
-    if (leftovers.length || run(worktree, ["diff", "--cached", "--quiet", originalHead]).status !== 0) {
-      git(worktree, "reset", "--quiet", "--hard", originalHead);
-      for (const name of added) if (!ignored.has(name) && fs.existsSync(path.join(worktree, name)) && launchTreeChanges(worktree, state).includes(name)) fs.rmSync(path.join(worktree, name), { force: true });
-    }
+    if (leftovers.length || run(worktree, ["diff", "--cached", "--quiet", originalHead]).status !== 0)
+      throw new Error(`launch merge failed: the fast-forward stopped (${reason}); branch at the original head, the tree differs in: ${leftovers.join(", ") || "the index"}; inspect ${worktree}; attempt not spent`);
     refuse(`fast-forward to the merge failed: ${reason}`);
   }
   state.commit = commit;
@@ -139,14 +143,14 @@ export function mergeBaseOnLaunch({ worktree, branch, base, issue, attempt }) {
 export function rollbackLaunchMerge(worktree, state, branch) {
   if (!state?.commit) return null;
   const kept = reason => `launch merge kept: ${reason}; branch at ${state.commit.slice(0, 12)}, original head ${state.originalHead.slice(0, 12)}`;
-  const current = run(worktree, ["symbolic-ref", "-q", "HEAD"]).stdout?.trim();
-  if (branch && current !== `refs/heads/${branch}`) return kept(`the worktree is no longer on ${branch}`);
+  if (branch && !onBranch(worktree, branch)) return kept(`the worktree is no longer on ${branch}`);
   if (git(worktree, "rev-parse", "HEAD") !== state.commit) return kept("HEAD is no longer the launch merge");
   const before = launchTreeChanges(worktree, state);
   if (before.length) return kept(`the tree changed after the merge: ${before.join(", ")}`);
   // A file the original head tracks and the merge removed must not exist now (status does not show ignored files).
   const removed = nulList(raw(worktree, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=D", state.originalHead, state.commit));
-  const reappeared = removed.filter(name => { try { fs.lstatSync(path.join(worktree, name)); return true; } catch { return false; } });
+  // A directory there is the merge's own (main turned the file into a directory); anything else came back.
+  const reappeared = removed.filter(name => { try { return !fs.lstatSync(path.join(worktree, name)).isDirectory(); } catch { return false; } });
   if (reappeared.length) return kept(`files the merge removed exist again: ${reappeared.join(", ")}`);
   // --keep refuses instead of overwriting a change made after the check above.
   const reset = run(worktree, ["reset", "--quiet", "--keep", state.originalHead]);

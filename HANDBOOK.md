@@ -1010,7 +1010,8 @@ check), repository settings that would run a program during the merge (`merge.*.
 conflict (files named, or Git's message), a merge that would overwrite an ignored file, a server branch whose tip
 is not local or not an ancestor of HEAD (a fresh `git ls-remote` right before the branch moves), an unreachable
 server on the fetch or on `ls-remote` (no terminal, no asking program, 60 s), a `.worktrees/<KEY>` that is not a
-worktree of its own. A worktree the refused dispatch created on an existing branch is removed again while untouched.
+worktree of this repository; repository filters refuse before a new worktree is checked out.
+A worktree the refused dispatch created on an existing branch is removed again while untouched.
 A refusal after the merge and before the attempt is recorded undoes pre-application first (its saved bytes,
 already from the merged main), then the merge (`git reset --keep`), while the task branch is checked out at the
 launch merge, the tree is clean and no file the merge removed exists again; ignored files that the merge made

@@ -1022,6 +1022,30 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
       if (sides.some(value => value.includes('\0'))) return [];
       const counts = value => value.split('\n').filter(line => line.trim()).reduce((map, line) => map.set(line, (map.get(line) ?? 0) + 1), new Map());
       const [o, t, m, n] = sides.map(counts), gone = [], back = [];
+      // By place: what the merge alone gives (git merge-file of the earlier task head and main over the earlier base),
+      // against the head; a line gone that the task had added, or back that it had removed, undoes its edit.
+      const added = new Set([...t.keys()].filter(line => t.get(line) > (o.get(line) ?? 0))), removed = new Set([...o.keys()].filter(line => o.get(line) > (t.get(line) ?? 0)));
+      const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-review-undone-'));
+      try {
+        const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' };
+        const [fo, ft, fm, fn, fe] = ['old', 'task', 'main', 'now', 'expected'].map(name => path.join(scratch, name));
+        [fo, ft, fm, fn].forEach((name, index) => fs.writeFileSync(name, sides[index]));
+        const merged = spawnSync('git', ['merge-file', '-p', '--', ft, fo, fm], { cwd: scratch, env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+        if (merged.status === 0) {
+          fs.writeFileSync(fe, merged.stdout);
+          const diff = spawnSync('git', ['diff', '--no-index', '--no-color', '--no-ext-diff', '--no-textconv', '--unified=0', '--', fe, fn], { cwd: scratch, env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+          if (![0, 1].includes(diff.status)) return [];
+          let inHunk = false;
+          for (const row of diff.stdout.split('\n')) {
+            if (row.startsWith('@@')) { inHunk = true; continue; }
+            if (!inHunk || !row.slice(1).trim()) continue;
+            if (row.startsWith('-') && added.has(row.slice(1))) gone.push(row);
+            if (row.startsWith('+') && removed.has(row.slice(1))) back.push(row);
+          }
+          return [...gone, ...back];
+        }
+      } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+      // The earlier head and main do not merge cleanly by themselves: compare line counts instead.
       for (const line of new Set([...o.keys(), ...t.keys()])) {
         // The same change on both sides merges once, independent changes add up.
         const [co, ct, cm, cn] = [o, t, m, n].map(map => map.get(line) ?? 0), task = ct - co, main = cm - co;

@@ -1477,7 +1477,7 @@ test("MONO-543 AE1 AE2: launch merge of fresh main on real git with a bare remot
     });
     await t.test("AE2 repository settings that would run a program during the merge", () => {
       git(repo, "config", "merge.task.driver", "touch merged-by-driver %A");
-      try { refused(/run programs during a merge: merge\.task\.driver/u); } finally { git(repo, "config", "--unset", "merge.task.driver"); }
+      try { refused(/run programs during a checkout or merge: merge\.task\.driver/u); } finally { git(repo, "config", "--unset", "merge.task.driver"); }
     });
     await t.test("AE2 server unreachable on git fetch and on git ls-remote", () => {
       git(repo, "remote", "set-url", "origin", path.join(scratch, "missing.git"));
@@ -1526,6 +1526,13 @@ if(isMain(import.meta.url)){ fs.writeFileSync(${JSON.stringify(path.join(worktre
       git(repo, "worktree", "add", other, branch);
       try { refused(/branch mono\/mono-996 is checked out in another worktree/u); assert.equal(fs.existsSync(worktree), false); }
       finally { git(repo, "worktree", "remove", "--force", other); }
+      // A filter in the repository settings refuses before the checkout of a new worktree could run it.
+      git(repo, "config", "filter.task.smudge", "touch smudged-by-filter");
+      try { refused(/run programs during a checkout or merge: filter\.task\.smudge/u); assert.equal(fs.existsSync(worktree), false); }
+      finally { git(repo, "config", "--unset", "filter.task.smudge"); }
+      // A separate clone at the worktree path is not this repository's worktree.
+      git(scratch, "clone", "-q", "--branch", branch, origin, worktree);
+      try { refused(/is not a worktree of this repository/u); } finally { fs.rmSync(worktree, { recursive: true, force: true }); }
       // A refused launch on the free branch removes the worktree it created for it.
       mainCommit({ "a.txt": "one\ntwo main\nthree\n" }, "main edits the same line");
       try { refused(/conflict with main in: a\.txt/u); assert.equal(fs.existsSync(worktree), false); } finally { mainAt(m1); }

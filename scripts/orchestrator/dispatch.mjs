@@ -10,7 +10,7 @@ import { extractSnapshot, section } from "./snapshot.mjs";
 import { copyDesignSnapshot } from "./design-snapshot.mjs";
 import { copyChainSnapshot } from './chain-snapshot.mjs';
 import { preapplyManifest, preapplyMandate, applyPreapply } from "./preapply.mjs";
-import { fetchMain, requireAuthor, prepareWorktree, mergeBaseOnLaunch, rollbackLaunchMerge, launchTreeChanges, removeCreatedWorktree } from "./launch-merge.mjs";
+import { fetchMain, requireAuthor, prepareWorktree, mergeBaseOnLaunch, rollbackLaunchMerge, launchTreeChanges, removeCreatedWorktree, onBranch } from "./launch-merge.mjs";
 import { workerTransport } from "../worker-transport.mjs";
 import { spawnWorker, approachChange } from "./launch.mjs";
 import { enableLoginProbe } from "../login-preflight.mjs";
@@ -240,7 +240,7 @@ async function prepareDispatch(args, cleanup = {}) {
   const onRefusal = () => {
     const used = fs.existsSync(attemptsFile) ? readJson(attemptsFile)[issue] ?? 0 : 0;
     if (used >= attempt) return;
-    if (preapplied?.created && git(worktree, "rev-parse", "HEAD") === preapplied.commit && !launchTreeChanges(worktree, launchMerge).length) {
+    if (preapplied?.created && onBranch(worktree, branch) && git(worktree, "rev-parse", "HEAD") === preapplied.commit && !launchTreeChanges(worktree, launchMerge).length) {
       git(worktree, "reset", "--hard", originalHead);
       preapplied.restoreFiles();
       try { if (fs.existsSync(ledgerFile)) fs.writeFileSync(ledgerFile, fs.readFileSync(ledgerFile, "utf8").split("\n").filter(line => !line.endsWith(` ${preapplyLine}`)).join("\n")); }

@@ -782,6 +782,15 @@ test('MONO-543: the same edit made by the task and by main is not an undone edit
  assert.ok(second.round,JSON.stringify(second.failures));const [c]=seen(runner);
  assert.ok(!c.diff.includes('undone'),c.diff);assert.deepEqual(changedRows(c.diff),['-export const a5 = 5;','+export const a5 = 55;']);
 });
+test('MONO-543: a guard the task drops is reported even when main added the same line elsewhere',async t=>{
+ const f=deltaFixture(t),guarded=f.lines('a').replace('a2 = 2;\n','a2 = 2;\nguard();\n'),drop=f.commit('a.mjs',guarded,'task adds a guard');
+ const first=await runReviewRound({...f.request,head:drop},echo({findings:[sample]}));
+ const mainText=f.lines('a').replace('a7 = 7;\n','a7 = 7;\nguard();\n').replace('a9 = 9','a9 = 900'),main=mainMerged(f,'a.mjs',mainText);
+ const head=f.commit('a.mjs',mainText,'drop the task guard');
+ const runner=echo(),second=await runReviewRound({...f.request,base:main,head,stageRecord:first},runner);
+ assert.ok(second.round,JSON.stringify(second.failures));const [c]=seen(runner);assert.deepEqual(c.files,['a.mjs']);
+ assert.match(c.diff,/earlier task edits undone[^\n]*\n-guard\(\);\n/u);
+});
 test('MONO-543: a binary file both changed is listed, the round still reviews the text files',async t=>{
  const f=deltaFixture(t);fs.writeFileSync(path.join(f.worktree,'img.bin'),Buffer.from([0xff,0xfe,0,1]));f.git('add','.');f.git('commit','-qm','task binary');
  const first=await runReviewRound({...f.request,head:f.git('rev-parse','HEAD')},echo({findings:[sample]}));
