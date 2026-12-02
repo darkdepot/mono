@@ -33,11 +33,15 @@ const gateFile = (root, issue, head) => path.join(root, 'qa', issue, head, 'gate
 // MONO-520 (U7): the four QA lists of the merged build reach the outcome; only the passed gate.json of that head counts.
 // MONO-529 (review 3): an ungated merge (not-connected) brings the lists of the tester pass that ran to a verdict on
 // that head (passed or failed, or none saved); a pass still open brings none.
+// MONO-529 (review 3, P1 7): per scope (`tester.scopes`) a finished task or project pass brings its rows even while the
+// other scope waits or has none saved; the lists hold only rows of finished scopes.
 function qaOutcome(root, run) {
   let gate = null; try { gate = JSON.parse(fs.readFileSync(gateFile(root, run.issue, run.head), 'utf8')); } catch {}
-  const ungated = gate?.state === 'not-connected' && ['passed', 'failed', 'none'].includes(gate.tester?.state);
+  const scopes = gate?.tester?.scopes, finished = scopes ? Object.values(scopes).some(scope => scope?.finished === true && scope.state !== 'none') : false;
+  const ungated = gate?.state === 'not-connected' && (['passed', 'failed', 'none'].includes(gate.tester?.state) || finished);
   return (gate?.state === 'passed' || ungated) && gate.issue === run.issue && gate.head === run.head && gate.lists ? { qa: { state: gate.state, lists: gate.lists,
-    ...(ungated ? { tester: gate.tester.state } : {}), ...(gate.projectOpen ? { projectOpen: gate.projectOpen } : {}),
+    ...(ungated ? { tester: gate.tester.state, ...(scopes ? { scopes: Object.fromEntries(Object.entries(scopes).map(([name, scope]) => [name, scope.state])) } : {}) } : {}),
+    ...(gate.projectOpen ? { projectOpen: gate.projectOpen } : {}),
     // MONO-522 (U8): the polish task of a project closes it even without a proven mobile release, with this line.
     ...(gate.polish ? { polish: gate.polish } : {}), ...(gate.closesProject ? { closing: MOBILE_RELEASE_LINE } : {}) } } : {};
 }
@@ -190,11 +194,11 @@ export async function runDeploy(command, request, clock = {}) {
           // stops the read before an open project pass. A pass open or a report not yet published is not finished.
           if (qaRecipeSource(config)) try {
             const seen = qaDeliveryState({ root: request.root, config: { ...config, qa: { ...config.qa, beforeMerge: true } }, issue: request.issue,
-              head: request.head, shipCertificate: request.certificate, ...(snapshot ? { state: snapshot } : {}) });
+              head: request.head, shipCertificate: request.certificate, scopes: true, ...(snapshot ? { state: snapshot } : {}) });
             const tester = seen.state === 'waiting' ? (seen.waitingOn === 'expectations' ? 'none' : 'waiting') : seen.state;
             qa = { ...qa, lists: seen.lists ?? null, ...(seen.projectOpen ? { projectOpen: seen.projectOpen } : {}),
               ...(seen.closedRemarks ? { closedRemarks: seen.closedRemarks } : {}),
-              tester: { state: tester, reason: seen.reason, finished: tester === 'passed' || tester === 'none' } };
+              tester: { state: tester, reason: seen.reason, finished: tester === 'passed' || tester === 'none', ...(seen.scopes ? { scopes: seen.scopes } : {}) } };
             record();
           } catch { /* the polish input then asks for it */ }
         } else if (qa.lists || fs.existsSync(file)) record();
@@ -311,15 +315,20 @@ export async function runDeploy(command, request, clock = {}) {
           bindRepairs();
           persist(); // Immutable pre-merge rollback target is read back before gh writes.
           cli('gh', ['pr', 'merge', String(binding.pr), '--repo', request.repo, '--squash', '--match-head-commit', request.head]);
-          // MONO-529 (review 3): the merge advances the state revision, so a refresh read before it is refused.
-          if (qaRecipeSource(config)) try { advanceHostState(request.root, { issue: request.issue, head: request.head }); } catch { /* the merge happened; the next refresh reads it */ }
           return null;
         });
         if (late) return late;
       }
       const merged = gh(`repos/${request.repo}/pulls/${binding.pr}`);
       need(merged.merged && merged.head.sha === request.head && SHA.test(merged.merge_commit_sha) && Number.isFinite(stamp(merged.merged_at)), 'merge not confirmed');
-      run.merge = merged.merge_commit_sha; run.mergedAt = stamp(merged.merged_at); persist();
+      run.merge = merged.merge_commit_sha; run.mergedAt = stamp(merged.merged_at);
+      // MONO-529 (review 3, P1 1): only a confirmed merge advances qa/state.json (its row gets GitHub's merge time), on every
+      // path here: a lost merge answer or a failed write is repaired by the next merge call. With the gate on, the merge is
+      // not reported and the run does not close (no other deploy run opens) until then; an ungated one never stops on it.
+      if (qaRecipeSource(config) && run.qaRevision === undefined) run.qaRevision = null;
+      persist();
+      if (run.qaRevision === null) try { run.qaRevision = advanceHostState(request.root, { issue: request.issue, head: request.head, at: merged.merged_at }); persist(); }
+      catch (error) { if (qaConnected()) throw new Error(`deploy: merge confirmed, qa/state.json not advanced (${error.message}); repeat merge`); }
       if (run.targets.some(target => target.recipe.kind === 'pack') && config.landing) {
         const registryFile = path.join(request.root, 'workers.json');
         const entry = fs.existsSync(registryFile) ? readJson(registryFile)[request.issue] : null;
@@ -576,6 +585,7 @@ export async function runDeploy(command, request, clock = {}) {
       } catch (error) { return stopped(error.message, target); }
     }
     if (command === 'outcome') {
+      need(run.qaRevision !== null || config.qa?.beforeMerge === false, 'merge not recorded in qa/state.json; repeat merge');
       if (run.stop) return stopped(run.stop.reason, run.targets.find(t => t.key === run.stop.target), run.stop.browser);
       const order = ['откатили', 'выкатка упала, прод на старой версии', 'выкатили, не проверено', 'влито, ждёт выпуска', 'выкатили и проверили'];
       const rows = [];
