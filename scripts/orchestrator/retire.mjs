@@ -1,0 +1,408 @@
+#!/usr/bin/env node
+// MONO-542: one command retires an attempt of an Issue. The order is fixed: mode check, stop, plan, move,
+// receipt, registry entry removed last. Everything from the mode check to the entry removal runs under
+// deploy.lock, dispatch.lock and launch.lock (the order of deploy and landing bookkeeping).
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { spawn, execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { atomicJson, canonical, readJson, reclaimLock, lockTreeDead, processTable, processStart, processStartEpoch, readProcessAttemptReference, syncDir, isMain } from "../runtime.mjs";
+import { commandFlags, allowedFlags, confirmedShip, retireFiles } from "./command-state.mjs";
+import { collectorStop, CollectorChanged } from "./collector.mjs";
+import { collectorLock, hostRunsInProgress, stopHostGroup } from "../review-rounds.mjs";
+
+const KEY = /^[A-Z][A-Z0-9]*-\d+$/u;
+const LINEAR_URL = /^https:\/\/linear\.app\/\S+$/u;
+const ROLLED_BACK = "откатили";
+export class NotComplete extends Error {}
+const refuse = reason => { throw new NotComplete(reason); };
+const sameStart = (a, b) => typeof a === "string" && typeof b === "string" && a.replace(/\s+/g, " ").trim() === b.replace(/\s+/g, " ").trim();
+const crashPoint = point => { if (process.env.MONO_RETIRE_CRASH === point) process.kill(process.pid, "SIGKILL"); };
+const waits = () => {
+  const ms = Number(process.env.MONO_RETIRE_WAIT_MS);
+  return Number.isFinite(ms) && ms >= 0 ? { graceMs: ms, killMs: ms } : { graceMs: 3000, killMs: 5000 };
+};
+
+export function parseRetireArgs(argv) {
+  const args = commandFlags(argv, ["inner"]);
+  allowedFlags(args, ["root", "issue", "attempt", "mode", "closeout", "repair", "inner"]);
+  const attempt = Number(args.attempt);
+  if (!path.isAbsolute(args.root ?? "") || !KEY.test(args.issue ?? "") || !Number.isSafeInteger(attempt) || attempt < 1)
+    throw new Error("absolute --root, --issue KEY and positive --attempt N required");
+  if (!["retry", "closeout"].includes(args.mode)) throw new Error("--mode retry|closeout required");
+  if (args.mode === "closeout" ? !LINEAR_URL.test(args.closeout ?? "") : args.closeout !== undefined)
+    throw new Error("--closeout <Linear link> is required with --mode closeout and only there");
+  if (args.repair !== undefined && !KEY.test(args.repair)) throw new Error("--repair takes an Issue key");
+  return { root: args.root, issue: args.issue, attempt, mode: args.mode, closeout: args.closeout ?? null, repair: args.repair ?? null, inner: !!args.inner };
+}
+
+// ---- mode (U4) -------------------------------------------------------------------------------------------
+const jsonFiles = directory => fs.existsSync(directory) ? fs.readdirSync(directory).filter(name => name.endsWith(".json")).sort().map(name => path.join(directory, name)) : [];
+function deployRuns(root, issue) {
+  // A head superseded before it merged is not a run of this Issue any more.
+  return jsonFiles(path.join(root, "landing/deploy")).map(file => readJson(file)).filter(run => run?.issue === issue && !(run.supersededBy && !run.merge));
+}
+function installWave(root, issue, attempt) {
+  const named = row => row?.issue === issue && row.attempt === attempt;
+  const batches = fs.existsSync(path.join(root, "landing")) ? fs.readdirSync(path.join(root, "landing")).filter(name => /^batch-[a-f0-9]{40}\.json$/u.test(name)) : [];
+  const started = batches.some(name => (readJson(path.join(root, "landing", name)).records ?? []).some(named));
+  const closed = jsonFiles(path.join(root, "landing/installed")).some(file => (readJson(file).records ?? []).some(named));
+  return started && !closed;
+}
+function rollbackRecord(root, key, head) {
+  const live = path.join(root, "landing/rollback", `${key}.json`), archived = path.join(root, "landing/rollback/archive", `${key}-${head}.json`);
+  for (const file of [live, archived]) if (fs.existsSync(file)) { const record = readJson(file); if (record.head === head) return record; }
+  return null;
+}
+export function checkMode(options, entry) {
+  const { root, issue, mode, repair } = options;
+  if (installWave(root, issue, options.attempt)) refuse(`a${options.attempt} is in a started installation wave; retire after the wave closes`);
+  const runs = deployRuns(root, issue);
+  if (mode === "retry") {
+    const blocking = runs.find(run => !run.closedAt || run.merge);
+    if (blocking) refuse(`retry: deploy run ${blocking.head} is ${blocking.merge ? "merged" : "open"}; a new attempt is possible only before the merge`);
+    let head = null; try { head = confirmedShip(root, entry).report.head; } catch {}
+    return { mode, head, run: null, rolledBack: [] };
+  }
+  let head;
+  try { head = confirmedShip(root, entry).report.head; } catch (error) { refuse(`closeout: no confirmed green Ship of this attempt: ${error.message}`); }
+  const run = runs.find(row => row.head === head);
+  if (!run?.merge || !run.closedAt || !run.outcome) refuse(`closeout: the deploy run of the Ship head ${head} is ${!run ? "absent" : !run.merge ? "not merged" : "not closed with an outcome"}`);
+  const rolledBack = [];
+  for (const row of run.outcome.targets ?? []) {
+    if (row.outcome !== ROLLED_BACK) continue;
+    const target = (run.targets ?? []).find(item => item.index === row.target);
+    if (!target) refuse(`closeout: rolled back target ${row.target} absent from the run`);
+    if (!repair) refuse(`closeout: target ${row.target} rolled back; --repair <KEY> of the repair Issue required`);
+    if (target.recipe?.kind !== "pack") {
+      const record = rollbackRecord(root, target.key, run.head);
+      if (!record) refuse(`closeout: no rollback record of target ${row.target} for ${run.head}`);
+      if (record.issue !== repair) refuse(`closeout: rollback record of target ${row.target} names repair ${record.issue ?? "none"}, not ${repair}`);
+    }
+    rolledBack.push({ target: row.target, key: target.key, kind: target.recipe?.kind ?? null });
+  }
+  if (run.outcome.outcome === ROLLED_BACK && !rolledBack.length) refuse("closeout: run rolled back without a target row");
+  return { mode, head, run: { head: run.head, pr: run.pr, merge: run.merge, closedAt: run.closedAt, outcome: run.outcome.outcome ?? null }, rolledBack };
+}
+
+// ---- processes (U3) --------------------------------------------------------------------------------------
+// A group is stopped when no live member carries its id. A live leader with the recorded start identity that leads
+// the recorded group confirms it; a live pid with another start identity is not ours (our group is gone, its id can
+// only be reused once it is empty); a dead leader with a live group, or a leader outside the recorded group, cannot
+// be confirmed.
+// Start identity: the UTC epoch when both sides have it (a different TZ never looks like pid reuse), else the ps text.
+const sameIdentity = (row, record) => Number.isFinite(record.procStartEpoch) && Number.isFinite(row.procStartEpoch)
+  ? row.procStartEpoch === record.procStartEpoch : sameStart(row.procStart, record.procStart);
+// Every recorded group is led by its recorded pid (all of them are spawned detached).
+export function groupState(record, table) {
+  const live = table.filter(row => !row.state.startsWith("Z"));
+  const leader = live.find(row => row.pid === record.pid);
+  if (leader) {
+    if (!record.procStart || record.pid !== record.group) return "unconfirmed";
+    if (!sameIdentity(leader, record)) return "stopped";
+    return leader.group === record.group ? "live" : "unconfirmed";
+  }
+  return live.some(row => row.group === record.group) ? "unconfirmed" : "stopped";
+}
+// A record known only from the worker-writable reports/ (a collector lock without its host-owned record, the gate of a
+// reconciliation run) is confirmed only when the live process's arguments name the given path of this root or attempt.
+const referenced = (record, table) => !record.reference ||
+  readProcessAttemptReference(table.find(row => row.pid === record.pid) ?? {}, record.reference) === "matched";
+const gateRecord = (name, gate, reference) => ({ name, pid: gate.pid, procStart: gate.procStart ?? null, procStartEpoch: gate.procStartEpoch ?? null,
+  group: gate.processGroup ?? gate.pid, ...(reference ? { reference } : {}) });
+// Host-owned records first (registry, consumed/KEY-aN/collections/), then the collector lock in reports/.
+function attemptProcesses(root, issue, attempt, entry) {
+  const found = [], seen = new Set();
+  const add = record => {
+    const id = `${record.pid}:${record.procStart}`;
+    if (!seen.has(id)) { seen.add(id); found.push(record); }
+  };
+  if (Number.isSafeInteger(entry.pid) && entry.pid > 0)
+    add({ name: "worker", pid: entry.pid, procStart: entry.procStart ?? null, procStartEpoch: entry.procStartEpoch ?? null, group: entry.processGroup ?? entry.pid });
+  for (const file of jsonFiles(path.join(root, "consumed", `${issue}-a${attempt}`, "collections"))) {
+    const started = readJson(file), id = path.basename(file, ".json");
+    if (started.gate) add(gateRecord(`gate ${id}`, started.gate));
+    for (const reviewer of started.reviewers ?? []) add({ name: `reviewer ${id} ${reviewer.pid}`, pid: reviewer.pid, procStart: reviewer.procStart ?? null,
+      procStartEpoch: reviewer.procStartEpoch ?? null, group: reviewer.group ?? reviewer.pid });
+  }
+  // The collector publishes its identity in the attempt directory when it becomes ready; its lock lives in reports/.
+  const hostFile = path.join(root, "consumed", `${issue}-a${attempt}`, "collector.json");
+  const host = fs.existsSync(hostFile) ? readJson(hostFile) : null, holder = collectorHolder(root, issue, attempt);
+  const collector = (record, reference) => add({ name: "collector", collector: true, pid: record.pid, procStart: record.procStart ?? null,
+    procStartEpoch: record.procStartEpoch ?? null, group: record.processGroup ?? record.pid, ...(reference ? { reference } : {}) });
+  if (host) collector(host);
+  if (holder && !(host && holder.pid === host.pid && holder.procStart === host.procStart)) collector(holder, [root]);
+  if (holder?.gate) add(gateRecord("gate", holder.gate, [path.join(root, "reports", `${issue}-collector-a${attempt}-request.json`)]));
+  return found;
+}
+function hostRuns(root, issue, attempt) {
+  const pins = path.join(root, "dispatch", `${issue}-a${attempt}`, "pins.json");
+  return hostRunsInProgress(root).map(marker => ({ marker, state: readJson(marker) })).filter(({ state }) => state.pinsFile === pins && state.group !== null)
+    .map(({ marker, state }) => ({ name: `host check ${path.basename(marker, ".running")}`, host: true, group: state.group, procStart: state.procStart ?? null }));
+}
+function collectorHolder(root, issue, attempt) {
+  const file = collectorLock(root, issue, attempt);
+  return fs.existsSync(file) ? readJson(file) : null;
+}
+const table = () => { try { return processTable(); } catch (error) { refuse(`process table unavailable: ${error.message}`); } };
+const until = async (done, ms) => {
+  const deadline = Date.now() + ms;
+  while (!done()) { if (Date.now() >= deadline) return false; await new Promise(resolve => setTimeout(resolve, 100)); }
+  return true;
+};
+// Every signal follows a fresh identity check of the same group; an identity that stops being confirmed is never signalled.
+async function stopGroup(record, signals = ["SIGTERM", "SIGKILL"]) {
+  const { graceMs, killMs } = waits();
+  for (const [index, signal] of signals.entries()) {
+    const state = groupState(record, table());
+    if (state === "stopped") return true;
+    if (state !== "live") return false;
+    try { process.kill(-record.group, signal); } catch (error) { if (!["ESRCH", "EPERM"].includes(error.code)) throw error; }
+    if (await until(() => groupState(record, table()) === "stopped", index ? killMs : graceMs)) return true;
+  }
+  return groupState(record, table()) === "stopped";
+}
+// Identity of every process is checked before the first signal. The collector is stopped first (SIGKILL through
+// collectorStop, so its own cleanup never touches reports/ and it launches no new gate), then gates, then reviewers
+// read again after the gates are gone, host checks and the worker. Passes repeat until one finds nothing live, so a
+// process registered meanwhile (a collector started by an earlier resume, a reviewer of a dying gate) is caught too.
+export async function stopAttempt(root, issue, attempt, entry) {
+  const stopped = new Map();
+  const state = (record, rows) => record.host ? hostState(record, rows) : groupState(record, rows);
+  const named = () => stopped.size ? `; stopped: ${[...stopped.keys()].join(", ")}` : "";
+  let first = true;
+  for (let pass = 0; pass < 4; pass++) {
+    const records = [...attemptProcesses(root, issue, attempt, entry), ...hostRuns(root, issue, attempt)].sort((a, b) => rank(a) - rank(b));
+    const rows = records.length ? table() : [];
+    for (const record of records) if (state(record, rows) === "stopped" && !stopped.has(record.name)) stopped.set(record.name, "already stopped");
+    const live = records.filter(record => state(record, rows) !== "stopped");
+    if (!live.length) return [...stopped.keys()];
+    for (const record of live) {
+      if (record.host ? !Number.isSafeInteger(record.group) || record.group <= 0 || !record.procStart :
+        !Number.isSafeInteger(record.pid) || record.pid <= 0 || !Number.isSafeInteger(record.group) || record.group <= 0) refuse(`${record.name}: identity unavailable`);
+      if (state(record, rows) === "unconfirmed" || !referenced(record, rows)) refuse(`${record.name} ${record.pid ?? record.group}: identity not confirmed${named()}`);
+    }
+    for (const record of live) {
+      let done;
+      if (record.host) done = !(await stopHostGroup(record.group, record.procStart));
+      else {
+        // A collector that died since the scan is stopped; its lock stays for the planned move (no reclaim).
+        // collectorStop signals only the identity verified here: a lock replaced in reports/ since then refuses before
+        // any signal. Without a lock the verified host record alone is signalled below.
+        if (record.collector && groupState(record, table()) === "live")
+          try { collectorStop({ root, issue, attempt }, "SIGKILL", { reclaimStale: false, expect: { pid: record.pid, procStart: record.procStart } }); }
+          catch (error) {
+            if (error instanceof CollectorChanged) { if (collectorHolder(root, issue, attempt)) refuse(`collector: ${error.message}${named()}`); }
+            else if (groupState(record, table()) !== "stopped") refuse(`collector: ${error.message}${named()}`);
+          }
+        done = await stopGroup(record, record.collector ? ["SIGKILL"] : undefined);
+      }
+      if (first) { first = false; crashPoint("after-first-stop"); }
+      // A later record may depend on this one being gone (gates after the collector, reviewers after their gate).
+      if (!done) refuse(`not stopped within the wait: ${record.name}${named()}`);
+      stopped.set(record.name, "stopped");
+    }
+  }
+  refuse(`attempt processes keep appearing after four passes${named()}`);
+}
+const rank = record => record.collector ? 0 : record.name.startsWith("gate") ? 1 : record.name.startsWith("reviewer") ? 2 : record.host ? 3 : 4;
+// Like stopHostGroup: no live member, or a live leader with another start identity, means the run's group ended.
+function hostState(record, rows) {
+  const members = rows.filter(row => !row.state.startsWith("Z") && row.group === record.group), leader = members.find(row => row.pid === record.group);
+  if (!members.length) return "stopped";
+  if (!record.procStart) return "unconfirmed";
+  return leader && !sameStart(leader.procStart, record.procStart) ? "stopped" : "live";
+}
+
+// ---- moves -----------------------------------------------------------------------------------------------
+// Files and folders KEY-…: every attempt token (a word a<number>) equals N, or there is none and the report
+// inside names this issue and attempt. Anything else stays and is named.
+const present = file => { try { fs.lstatSync(file); return true; } catch { return false; } };
+const fileDigest = file => {
+  const stat = fs.lstatSync(file);
+  return stat.isFile() ? crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex") : null;
+};
+function belongs(file, name, issue, attempt) {
+  const tokens = name.slice(issue.length + 1).split(/[^A-Za-z0-9]+/u).filter(token => /^a\d+$/u.test(token));
+  if (tokens.length) return tokens.every(token => token === `a${attempt}`);
+  try {
+    if (!fs.lstatSync(file).isFile() || !name.endsWith(".json")) return false;
+    const report = readJson(file);
+    return report?.issue === issue && report.attempt === attempt;
+  } catch { return false; }
+}
+function composeMoves(root, issue, attempt, entry) {
+  const archive = retireFiles(root, issue, attempt).archive, moves = [], left = [];
+  const sources = [["reports", path.join(root, "reports")]];
+  if (path.isAbsolute(entry.worktree ?? "")) sources.push(["fallback", path.join(entry.worktree, ".orchestrator")]);
+  for (const [place, directory] of sources) {
+    for (const name of fs.existsSync(directory) ? fs.readdirSync(directory).sort() : []) {
+      if (!name.startsWith(`${issue}-`)) continue;
+      const from = path.join(directory, name);
+      // A file, a folder or a link moves as itself; a file's digest guards the replay.
+      if (belongs(from, name, issue, attempt)) moves.push({ from, to: path.join(archive, place, name), digest: fileDigest(from) });
+      else left.push(path.join(place, name));
+    }
+  }
+  return { moves, left };
+}
+// A move never removes what sits at its source path after the move started: across volumes the source is first
+// renamed to a staging name of this attempt on its own volume, copied from there, and only the staging copy is removed.
+// Replay after a crash: a target in place means the move is done (a leftover staging copy is removed); anything found
+// again at the source path is newer work, stays and is named. Returns whether the source path is now free.
+const staging = (from, attempt) => path.join(path.dirname(from), `.${path.basename(from)}.retired-a${attempt}`);
+function moveOne({ from, to, digest }, attempt) {
+  const staged = staging(from, attempt);
+  if (!present(to)) {
+    if (!present(staged)) {
+      if (!present(from)) throw new NotComplete(`planned file vanished: ${from}`);
+      if (digest && fileDigest(from) !== digest) throw new NotComplete(`planned file changed since the plan: ${from}`);
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      try { fs.renameSync(from, to); syncDir(path.dirname(to)); return true; }
+      catch (error) { if (error.code !== "EXDEV") throw error; }
+      fs.renameSync(from, staged);
+    }
+    // Another volume (the worktree's mailbox): copy beside the target, then rename into place.
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    const temp = `${to}.${process.pid}.tmp`;
+    fs.rmSync(temp, { recursive: true, force: true });
+    fs.cpSync(staged, temp, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
+    fs.renameSync(temp, to);
+    syncDir(path.dirname(to));
+  }
+  fs.rmSync(staged, { recursive: true, force: true });
+  return !present(from);
+}
+// ---- journal ---------------------------------------------------------------------------------------------
+function journal(root, value) {
+  const file = path.join(root, "ledger.md");
+  const rows = fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n") : [];
+  if (rows.some(row => { const match = /^- \S+ RETIRED (.+)$/u.exec(row); return match && canonical(JSON.parse(match[1])) === canonical(value); })) return;
+  const stamp = execFileSync("date", ["-u", "+%Y-%m-%dT%H:%M:%SZ"], { encoding: "utf8" }).trim();
+  const fd = fs.openSync(file, "a", 0o600);
+  try { fs.writeSync(fd, `- ${stamp} RETIRED ${JSON.stringify(value)}\n`); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+const summary = receipt => `retire: ${receipt.issue} a${receipt.attempt} retired (${receipt.mode})` +
+  `${receipt.deployHead ? `, deploy head ${receipt.deployHead}` : ""}${receipt.repair ? `, repair ${receipt.repair}` : ""}` +
+  `; stopped: ${receipt.stopped.length ? receipt.stopped.join(", ") : "nothing live"}; moved ${receipt.moved.length}` +
+  `; left: ${receipt.left.length ? receipt.left.join(", ") : "none"}`;
+
+// ---- the transaction -------------------------------------------------------------------------------------
+// The lock files have the shape of withLock's, plus retire: true, published complete in one step (a hard link of a
+// written file), so a killed retire run never leaves a lock it cannot recognise. Only locks of a dead retire run are
+// reclaimed (with a reclaim marker left by a dead reclaimer); any other holder refuses.
+function reclaimRetireLock(file) {
+  const marker = `${file}.reclaim`;
+  if (present(marker)) {
+    let owner = null; try { owner = readJson(marker); } catch {}
+    // A reclaimer writes its marker within milliseconds: an unreadable one that old was left by a killed reclaimer.
+    const abandoned = owner ? Number.isSafeInteger(owner.pid) && !sameStart(processStart(owner.pid), owner.procStart)
+      : Date.now() - fs.lstatSync(marker).mtimeMs > 10_000;
+    if (abandoned) fs.rmSync(marker, { force: true });
+  }
+  if (!fs.existsSync(file)) return;
+  let holder = null; try { holder = readJson(file); } catch {}
+  if (holder?.retire === true && lockTreeDead(holder)) reclaimLock(file);
+}
+async function holdLock(file, action) {
+  reclaimRetireLock(file);
+  if (fs.existsSync(`${file}.reclaim`)) throw new Error(`operation locked: ${file}.reclaim`);
+  let processGroup = null;
+  try { processGroup = processTable().find(row => row.pid === process.pid)?.group ?? null; } catch {}
+  const holder = { pid: process.pid, procStart: processStart(process.pid), procStartEpoch: processStartEpoch(process.pid), processGroup,
+    lockId: crypto.randomUUID(), createdAt: new Date().toISOString(), retire: true };
+  // Only a lock a later run can prove dead is published: a start identity and a process group of its own.
+  if (!holder.procStart || processGroup !== process.pid) throw new Error("retire process identity or own process group unavailable");
+  const temp = `${file}.${holder.lockId}.tmp`;
+  fs.writeFileSync(temp, JSON.stringify(holder), { mode: 0o600 });
+  try { fs.linkSync(temp, file); }
+  catch (error) {
+    if (error.code !== "EEXIST") throw error;
+    throw new Error(`operation locked: ${file}; retry after the holder completes`);
+  } finally { fs.rmSync(temp, { force: true }); }
+  syncDir(path.dirname(file));
+  try { return await action(); }
+  finally { try { if (readJson(file).lockId === holder.lockId) { fs.unlinkSync(file); syncDir(path.dirname(file)); } } catch {} }
+}
+async function underLocks(root, action, index = 0) {
+  const names = ["deploy.lock", "dispatch.lock", "launch.lock"];
+  if (index === names.length) return action();
+  return holdLock(path.join(root, names[index]), () => underLocks(root, action, index + 1));
+}
+async function finish(options, plan) {
+  const { root, issue, attempt } = options, files = retireFiles(root, issue, attempt);
+  if (!fs.existsSync(path.join(files.archive, "entry.json"))) atomicJson(path.join(files.archive, "entry.json"), plan.entry);
+  const kept = [];
+  plan.moves.forEach((move, index) => {
+    if (!moveOne(move, attempt)) kept.push(path.relative(path.dirname(path.dirname(move.from)), move.from));
+    if (index === 0) crashPoint("after-first-move");
+  });
+  const receipt = {
+    issue, attempt, mode: plan.mode, retiredAt: new Date().toISOString(), stopped: plan.stopped,
+    moved: plan.moves.map(move => path.relative(files.archive, move.to)), left: [...plan.left, ...kept.map(name => `${name} (newer than the move)`)],
+    deployHead: plan.verdict.head, deployRun: plan.verdict.run, rolledBack: plan.verdict.rolledBack, repair: plan.repair,
+    links: { ...(plan.closeout ? { closeout: plan.closeout } : {}) }
+  };
+  atomicJson(files.receipt, receipt);
+  crashPoint("after-receipt");
+  return finalize(options, receipt);
+}
+// After the receipt: the ledger line, the plan completed, then the registry entry of this attempt removed last.
+// Resume and deploy refuse a retired attempt, so the entry left by a crash here is never used again.
+function finalize(options, receipt) {
+  const { root, issue, attempt } = options, files = retireFiles(root, issue, attempt);
+  journal(root, { issue, attempt, mode: receipt.mode, deployHead: receipt.deployHead, repair: receipt.repair });
+  const plan = fs.existsSync(files.plan) ? readJson(files.plan) : null;
+  if (plan && !plan.completedAt) atomicJson(files.plan, { ...plan, completedAt: new Date().toISOString() });
+  const registryFile = path.join(root, "workers.json"), registry = fs.existsSync(registryFile) ? readJson(registryFile) : {};
+  if (registry[issue]?.attempt === attempt) { delete registry[issue]; atomicJson(registryFile, registry); }
+  return summary(receipt);
+}
+export async function retire(options) {
+  const { root, issue, attempt } = options, files = retireFiles(root, issue, attempt);
+  return underLocks(root, async () => {
+    // A written receipt means every move is done: only the ledger, the plan and this attempt's entry are finished.
+    if (fs.existsSync(files.receipt)) return finalize(options, readJson(files.receipt));
+    const plan = fs.existsSync(files.plan) ? readJson(files.plan) : null;
+    if (plan && !plan.completedAt) {
+      if (plan.issue !== issue || plan.attempt !== attempt) refuse("retire plan names another attempt");
+      return finish(options, plan); // The mode was checked before the plan; it is not checked again.
+    }
+    const entry = (fs.existsSync(path.join(root, "workers.json")) ? readJson(path.join(root, "workers.json")) : {})[issue];
+    if (entry?.attempt !== attempt) return `retire: ${issue} a${attempt} is not in the registry; nothing changed`;
+    if (entry.stage !== "mono-deliver") refuse(`registry entry of ${issue} is not a delivery attempt`);
+    const verdict = checkMode(options, entry);
+    const stopped = await stopAttempt(root, issue, attempt, entry);
+    const { moves, left } = composeMoves(root, issue, attempt, entry);
+    const next = { issue, attempt, mode: options.mode, verdict, closeout: options.closeout, repair: options.repair, entry, stopped, moves, left, createdAt: new Date().toISOString() };
+    atomicJson(files.plan, next);
+    return finish(options, next);
+  });
+}
+
+const self = fileURLToPath(import.meta.url);
+const USAGE = "Usage: retire.mjs --root DIR --issue KEY --attempt N --mode retry|closeout [--closeout <Linear link>] [--repair KEY]\n" +
+  "Retires attempt N of KEY: stops its worker, collector, gate, reviewers and host checks, moves its reports to " +
+  "consumed/KEY-aN/retired/, writes consumed/KEY-aN/retired.json and removes the registry entry last. attempts.json and logs/ stay. " +
+  "Exit 0: retired, already retired or not in the registry; 2: not complete, nothing changed or the same command finishes it.";
+if (isMain(import.meta.url)) {
+  const argv = process.argv.slice(2);
+  if (argv.includes("--help")) console.log(USAGE);
+  else {
+    let options;
+    try { options = parseRetireArgs(argv); } catch (error) { console.error(`retire: ${error.message}`); process.exitCode = 1; }
+    if (options && !options.inner) {
+      // The process that holds the retire locks runs in its own process group, so a later run can reclaim its
+      // locks by pid and start time while the caller is still alive.
+      const child = spawn(process.execPath, [self, ...argv, "--inner"], { detached: true, stdio: "inherit" });
+      child.once("exit", (code, signal) => {
+        if (signal) { console.log(`retire: снятие не завершено: the retire process ended by ${signal}; run the same command again`); process.exitCode = 2; }
+        else process.exitCode = code ?? 2;
+      });
+    } else if (options) {
+      try { console.log(await retire(options)); }
+      catch (error) { console.log(`retire: снятие не завершено: ${error.message}`); process.exitCode = 2; }
+    }
+  }
+}

@@ -3,8 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn } from "node:child_process";
-import { atomicJson, canonical, digest, readJson, isMain, withLock, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, REVIEW_PRODUCER } from "../runtime.mjs";
-import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins } from "./command-state.mjs";
+import { atomicJson, canonical, digest, readJson, isMain, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, REVIEW_PRODUCER } from "../runtime.mjs";
+import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, retireFiles } from "./command-state.mjs";
 import { readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, hostRunMarker, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile } from "../review-rounds.mjs";
 
 const lockPath = ({ root, issue, attempt }) => collectorLock(root, issue, attempt);
@@ -100,7 +100,9 @@ setInterval(() => { if (Date.now() >= ${ceilingAt} + (globalThis.monoHostSlotWai
 process.argv = ${JSON.stringify([process.execPath, script, "preflight", "--request", file])};
 try { await import(${JSON.stringify(pathToFileURL(script).href)}); }
 catch (error) { console.error(error); process.exitCode = 1; }`;
-  const child = spawn(process.execPath, ["--input-type=module", "-e", runner], { detached: true, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, MONO_HOST_SLOTS_WAIT_FILE: waitFile } });
+  const child = spawn(process.execPath, ["--input-type=module", "-e", runner], { detached: true, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, MONO_HOST_SLOTS_WAIT_FILE: waitFile,
+    // MONO-542: the review records pid, start time and group of every reviewer it launches in this started file.
+    ...(startedFile ? { MONO_REVIEW_PROCESSES_FILE: startedFile } : {}) } });
   const locks = [lockPath(options), heldLock].filter(Boolean);
   child.stdin.on("error", () => {}); // Child exit may close the release pipe.
   let gate;
@@ -189,7 +191,9 @@ async function collection(options, entry, admission) {
     const launches = prior?.launches ?? (prior ? 1 : 0);
     if (launches >= retries + 1) throw new Error('collection retries exhausted without a receipt');
     if (fs.existsSync(headLock)) reclaimLock(headLock);
-    atomicJson(started, { collectionId: admission.collectionId, requestDigest: admission.requestDigest, launches: launches + 1, startedAt: new Date().toISOString() });
+    // Reviewers of an earlier launch stay recorded: retire stops their groups too.
+    atomicJson(started, { collectionId: admission.collectionId, requestDigest: admission.requestDigest, launches: launches + 1, startedAt: new Date().toISOString(),
+      ...(prior?.reviewers ? { reviewers: prior.reviewers } : {}) });
     log(options, `collection ${admission.collectionId} launch ${launches + 1}`);
     try { await runGate(options, { ...request, collect: true }, null, started); }
     catch (error) {
@@ -305,12 +309,19 @@ export function collectorStatus(options) {
   const holder = readJson(lock);
   return { status: lockTreeDead(holder) ? "stale" : "running-or-unverified", ...holder };
 }
-export function collectorStop(options) {
+// MONO-542: retire stops the collector with SIGKILL, so the collector's own cleanup never changes reports/
+// before the retire plan exists.
+// `expect` (pid and procStart) is an identity the caller already verified: a lock that names anything else refuses
+// before any signal (the lock lives in the worker-writable reports/).
+export class CollectorChanged extends Error {}
+export function collectorStop(options, signal = "SIGTERM", { reclaimStale = true, expect = null } = {}) {
   const status = collectorStatus(options);
+  if (expect && (status.pid !== expect.pid || status.procStart !== expect.procStart))
+    throw new CollectorChanged(`collector lock names ${status.pid ?? "no process"}, not the verified ${expect.pid}; refusing signal`);
   if (status.status === "stopped") return status;
-  if (status.status === "stale") { reclaimLock(lockPath(options)); return { status: "stopped" }; }
+  if (status.status === "stale") { if (reclaimStale) reclaimLock(lockPath(options)); return { status: "stopped" }; }
   if (!status.procStart || processStart(status.pid) !== status.procStart) throw new Error("collector incarnation not verified; refusing signal");
-  process.kill(status.pid, "SIGTERM");
+  process.kill(status.pid, signal);
   return { status: "stopping", pid: status.pid };
 }
 if (isMain(import.meta.url)) {
@@ -327,7 +338,16 @@ if (isMain(import.meta.url)) {
         await withLock(lockPath(options), async () => {
           const holder = readJson(lockPath(options));
           if (!holder.procStart || holder.processGroup !== process.pid) throw new Error("collector isolated process incarnation unavailable");
-          atomicJson(lockPath(options), { ...holder, ready: true });
+          // MONO-542: readiness is published under launch.lock, which retire holds from its scan to the entry removal:
+          // a collector is either seen and stopped by retire, or starts after it and finds no entry or a retire plan.
+          withLockSync(path.join(options.root, "launch.lock"), () => {
+            registryEntry(options.root, options.issue, options.attempt);
+            if (fs.existsSync(retireFiles(options.root, options.issue, options.attempt).plan)) throw new Error("request not registry-correlated: attempt is being retired");
+            // The host-owned copy of this identity is what retire trusts; the lock in reports/ is the worker mailbox.
+            atomicJson(path.join(options.root, "consumed", `${options.issue}-a${options.attempt}`, "collector.json"),
+              { pid: holder.pid, procStart: holder.procStart, procStartEpoch: holder.procStartEpoch ?? null, processGroup: holder.processGroup });
+            atomicJson(lockPath(options), { ...holder, ready: true });
+          }, { tries: 10, delayMs: 50 });
           log(options, "started");
           while (!stopping) {
             try { await collectOnce(options); }

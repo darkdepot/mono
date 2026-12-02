@@ -422,6 +422,37 @@ export function attemptCapState(root, issue) {
   const uncounted = uncountedAttempts(root, issue).list.filter(item => item.attempt <= used).length, counted = used - uncounted;
   return { issue, used, counted, uncounted, limit: ATTEMPT_LIMIT, exhausted: counted >= ATTEMPT_LIMIT };
 }
+// MONO-542: the retire files of an attempt, outside every worker grant. The plan is written before the first move;
+// until it has completedAt, resume and deploy of that attempt refuse. The receipt marks a retired attempt.
+export function retireFiles(root, issue, attempt) {
+  const directory = path.join(root, "consumed", `${issue}-a${attempt}`);
+  return { directory, plan: path.join(directory, "retire-plan.json"), archive: path.join(directory, "retired"), receipt: path.join(directory, "retired.json") };
+}
+export function retireState(root, issue, attempt) {
+  const files = retireFiles(root, issue, attempt);
+  const plan = fs.existsSync(files.plan) ? readJson(files.plan) : null;
+  return { unfinished: Boolean(plan && !plan.completedAt), retired: fs.existsSync(files.receipt) };
+}
+// MONO-542: the confirmed Ship of a retired attempt, from its retire receipt and archive (a pending installation
+// record may outlive the registry entry). Issue, attempt and head must agree across receipt, entry and Ship report.
+export function retiredShip(root, issue, attempt, repo) {
+  const files = retireFiles(root, issue, attempt);
+  if (!fs.existsSync(files.receipt)) throw new Error(`${issue} a${attempt} is neither registered nor retired`);
+  const receipt = readJson(files.receipt), entry = readJson(path.join(files.archive, "entry.json"));
+  if (receipt.issue !== issue || receipt.attempt !== attempt || entry.issue !== issue || entry.attempt !== attempt)
+    throw new Error(`retire receipt or archived entry of ${issue} a${attempt} names another attempt`);
+  const reports = ["reports", "fallback"].map(place => path.join(files.archive, place, `${issue}-phase-ship.json`)).filter(file => fs.existsSync(file));
+  if (reports.length !== 1) throw new Error(`archived ship report of ${issue} a${attempt} absent or in both places`);
+  const report = validatePhase(readJson(reports[0]));
+  if (report.issue !== issue || report.attempt !== attempt || report.phase !== "ship" || report.status !== "green")
+    throw new Error(`archived ship report of ${issue} a${attempt} is not green for this attempt`);
+  if (receipt.deployHead && receipt.deployHead !== report.head) throw new Error(`retire receipt head differs from the archived Ship of ${issue} a${attempt}`);
+  const { repo: certificateRepo, pr } = validateShipCertificate(report, repo);
+  if (!certificateRepo) throw new Error("numeric ship certificate requires the record repository");
+  const branch = effectivePins(entry).baseRef?.replace(/^refs\/remotes\//, "").replace(/^origin\//, "").replace(/^refs\/heads\//, "");
+  if (!branch || branch.startsWith("-") || /[\s~^:?*\[\\]/.test(branch)) throw new Error("landing branch unavailable in pins");
+  return { repo: certificateRepo, pr, head: report.head, branch };
+}
 export function recordTaskChange(pinsDirectory, url, text) {
   if (!LINEAR_URL.test(url ?? "") || !text.includes(url))
     throw new Error("taskChange must be the Linear URL of the «Изменение задачи» comment, quoted in the resume file");

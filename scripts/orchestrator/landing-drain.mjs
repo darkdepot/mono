@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { atomicJson, canonical, readJson, validateLanding, withLock, syncDir, isMain } from "../runtime.mjs";
-import { commandFlags, allowedFlags, registryEntry, landedShip, attemptState } from "./command-state.mjs";
+import { commandFlags, allowedFlags, registryEntry, landedShip, attemptState, retiredShip } from "./command-state.mjs";
 import { check } from "./landing-guard.mjs";
 
 const SHA = /^[a-f0-9]{40}$/;
@@ -116,7 +116,11 @@ export async function verify(args, { underInstallLocks = false } = {}) {
     if (!records.length) throw new Error("no pending installation records");
     let repo, branch;
     for (const record of records) {
-      const ship = landedShip(args.root, registryEntry(args.root, record.issue, record.attempt), record.repo, readJson(args.config));
+      // MONO-542: an attempt retired with its record still pending is read from its retire receipt and archive.
+      const registryFile = path.join(args.root, "workers.json");
+      const registered = (fs.existsSync(registryFile) ? readJson(registryFile) : {})[record.issue]?.attempt === record.attempt;
+      const ship = registered ? landedShip(args.root, registryEntry(args.root, record.issue, record.attempt), record.repo, readJson(args.config))
+        : retiredShip(args.root, record.issue, record.attempt, record.repo);
       if (repo && (repo !== ship.repo || branch !== ship.branch)) throw new Error("batch contains different repositories/landing branches");
       repo = ship.repo; branch = ship.branch;
       if (ship.pr !== record.pr || ship.head !== record.head || ship.repo !== record.repo) throw new Error("pending record differs from confirmed certificate");

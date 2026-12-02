@@ -1,0 +1,310 @@
+// MONO-542 (AE3): retire.mjs on real process groups and files in a temporary root.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { test } from "node:test";
+import { atomicJson, processStart, readJson, withLock } from "./runtime.mjs";
+import { retireState, retireFiles } from "./orchestrator/command-state.mjs";
+import { guardScratch, processTableAvailable, reapScratch } from "./test-fixtures/fixture-processes.mjs";
+
+const script = path.resolve("scripts/orchestrator/retire.mjs");
+const skip = processTableAvailable() ? false : "process table unavailable (sandbox)";
+const ISSUE = "MONO-777";
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+// A killed child of this test process stays a zombie until the event loop reaps it.
+const gone = async pid => { for (let i = 0; i < 60 && alive(pid); i++) await sleep(50); return !alive(pid); };
+const FAKE = 4999990, FAKE_START = "Mon Jan  1 00:00:00 2024";
+// A collector is confirmed only by a command that names its attempt, as the real one does.
+const collectorArgs = ["collector.mjs", "start", "--root", "ROOT", "--issue", ISSUE, "--attempt", "1", "--foreground"];
+
+function fixture(t) {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-retire-"));
+  guardScratch(scratch);
+  t.after(async () => { await reapScratch(scratch, { graceMs: 0 }); fs.rmSync(scratch, { recursive: true, force: true }); });
+  const root = path.join(scratch, "root"), worktree = path.join(scratch, "worktree"), bin = path.join(scratch, "bin");
+  for (const dir of [root, path.join(root, "reports"), path.join(root, "logs"), path.join(worktree, ".orchestrator"), bin]) fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(scratch, "sleeper.mjs"), "setInterval(() => {}, 1000);\n");
+  // A leader that leaves its child in its group and exits.
+  fs.writeFileSync(path.join(scratch, "orphan.mjs"), `import { spawn } from "node:child_process";
+spawn(process.execPath, [${JSON.stringify(path.join(scratch, "sleeper.mjs"))}], { stdio: "ignore" }); setTimeout(() => process.exit(0), 800);\n`);
+  // A ps that also lists one fake process which never dies: a group that outlives the wait.
+  fs.writeFileSync(path.join(bin, "ps"), `#!/usr/bin/env node
+const { execFileSync } = require("node:child_process"), fs = require("node:fs"), path = require("node:path");
+if (process.env.RETIRE_PS_STUB) process.exit(70); // never call itself
+const self = fs.realpathSync(__filename);
+const real = process.env.PATH.split(path.delimiter).map(dir => path.join(dir, "ps")).find(file => fs.existsSync(file) && fs.realpathSync(file) !== self);
+const args = process.argv.slice(2), p = args.indexOf("-p");
+if (p >= 0 && Number(args[p + 1]) === ${FAKE}) { console.log(${JSON.stringify(FAKE_START)}); process.exit(0); }
+try { process.stdout.write(execFileSync(real, args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, env: { ...process.env, RETIRE_PS_STUB: "1" } })); }
+catch (error) { process.stdout.write(error.stdout ?? ""); process.exit(error.status ?? 1); }
+const format = args[args.indexOf("-axo") + 1];
+if (args.includes("-axo")) console.log(format === "pid=,ppid=,pgid=,stat=,lstart=" ? "${FAKE} 1 ${FAKE} S ${FAKE_START}" : format === "pid=,lstart=" ? "${FAKE} ${FAKE_START}" : "${FAKE} fake");
+`);
+  fs.chmodSync(path.join(bin, "ps"), 0o755);
+  const start = (file = "sleeper.mjs", args = []) => {
+    const child = spawn(process.execPath, [path.join(scratch, file), ...args], { detached: true, stdio: "ignore" });
+    child.unref();
+    return { pid: child.pid, procStart: processStart(child.pid), processGroup: child.pid };
+  };
+  const worker = start();
+  const entry = { issue: ISSUE, attempt: 1, stage: "mono-deliver", worktree, pid: worker.pid, procStart: worker.procStart, thread_id: "thread-1",
+    packVersion: "fixture", surfaceRevision: 4, spawned_at: "2026-12-01T00:00:00Z", log: path.join(root, "logs", `${ISSUE}-mono-deliver-a1.jsonl`) };
+  const workers = { [ISSUE]: entry, "MONO-5": { issue: "MONO-5", attempt: 1, stage: "mono-deliver", worktree: path.join(scratch, "other") } };
+  atomicJson(path.join(root, "workers.json"), workers);
+  atomicJson(path.join(root, "attempts.json"), { [ISSUE]: 1, "MONO-5": 1 });
+  fs.writeFileSync(entry.log, "{\"type\":\"thread.started\"}\n");
+  const report = (phase, attempt = 1, issue = ISSUE) => ({ issue, attempt, phase, kind: "phase" });
+  atomicJson(path.join(root, "reports", `${ISSUE}-phase-code.json`), report("code"));
+  atomicJson(path.join(root, "reports", `${ISSUE}-round-a1.json`), { issue: ISSUE, attempt: 1 });
+  fs.writeFileSync(path.join(root, "reports", `${ISSUE}-collector-a1.log`), "started\n");
+  fs.writeFileSync(path.join(root, "reports", `${ISSUE}-collector-a2.log`), "foreign attempt\n");
+  fs.writeFileSync(path.join(root, "reports", `${ISSUE}-notes.txt`), "no attempt token, no report\n");
+  atomicJson(path.join(root, "reports", "MONO-5-phase-code.json"), report("code", 1, "MONO-5"));
+  atomicJson(path.join(root, "reports", "MONO-7770-phase-code.json"), report("code", 1, "MONO-7770"));
+  atomicJson(path.join(worktree, ".orchestrator", `${ISSUE}-phase-preflight.json`), report("preflight"));
+  atomicJson(path.join(worktree, ".orchestrator", `${ISSUE}-phase-ship.json`), report("ship", 2));
+  const run = (env = {}, more = []) => spawnSync(process.execPath, [script, "--root", root, "--issue", ISSUE, "--attempt", "1", "--mode", "retry", ...more],
+    { encoding: "utf8", env: { ...process.env, MONO_RETIRE_WAIT_MS: "400", ...env } });
+  const snapshot = () => {
+    const files = {};
+    const walk = dir => { for (const name of fs.existsSync(dir) ? fs.readdirSync(dir).sort() : []) {
+      const file = path.join(dir, name), stat = fs.lstatSync(file);
+      if (stat.isDirectory()) walk(file); else if (dir !== root || !/\.lock(\.|$)/u.test(name)) files[path.relative(scratch, file)] = fs.readFileSync(file, "utf8");
+    } };
+    walk(root); walk(path.join(worktree, ".orchestrator"));
+    return files;
+  };
+  return { scratch, root, worktree, bin, entry, workers, worker, start, run, snapshot };
+}
+const files = f => retireFiles(f.root, ISSUE, 1);
+function assertRetired(f, result) {
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(result.stdout.trim().split("\n").length, 1, "one summary line");
+  assert.match(result.stdout, /^retire: MONO-777 a1 retired \(retry\)/u);
+  const { archive, receipt, plan } = files(f);
+  assert.deepEqual(fs.readdirSync(path.join(archive, "reports")).filter(name => !name.endsWith(".lock")).sort(), [`${ISSUE}-collector-a1.log`, `${ISSUE}-phase-code.json`, `${ISSUE}-round-a1.json`]);
+  assert.deepEqual(fs.readdirSync(path.join(archive, "fallback")), [`${ISSUE}-phase-preflight.json`]);
+  assert.deepEqual(readJson(path.join(archive, "entry.json")), f.entry);
+  const saved = readJson(receipt);
+  assert.equal(saved.mode, "retry");
+  assert.deepEqual(saved.left.sort(), [`fallback/${ISSUE}-phase-ship.json`, `reports/${ISSUE}-collector-a2.log`, `reports/${ISSUE}-notes.txt`]);
+  assert.ok(readJson(plan).completedAt);
+  // Foreign files stay; the counter, the logs and other Issues are untouched.
+  for (const name of [`${ISSUE}-collector-a2.log`, `${ISSUE}-notes.txt`, "MONO-5-phase-code.json", "MONO-7770-phase-code.json"]) assert.ok(fs.existsSync(path.join(f.root, "reports", name)), name);
+  assert.ok(fs.existsSync(path.join(f.worktree, ".orchestrator", `${ISSUE}-phase-ship.json`)));
+  assert.deepEqual(readJson(path.join(f.root, "attempts.json")), { [ISSUE]: 1, "MONO-5": 1 });
+  assert.ok(fs.existsSync(f.entry.log));
+  const registry = readJson(path.join(f.root, "workers.json"));
+  assert.equal(registry[ISSUE], undefined); assert.deepEqual(registry["MONO-5"], f.workers["MONO-5"]);
+  assert.equal(fs.readFileSync(path.join(f.root, "ledger.md"), "utf8").match(/ RETIRED /gu).length, 1);
+  for (const lock of ["deploy.lock", "dispatch.lock", "launch.lock"]) assert.ok(!fs.existsSync(path.join(f.root, lock)), lock);
+  assert.deepEqual(retireState(f.root, ISSUE, 1), { unfinished: false, retired: true });
+}
+function assertUnchanged(f, before) {
+  assert.deepEqual(f.snapshot(), before);
+  for (const file of Object.values(files(f)).slice(1)) assert.ok(!fs.existsSync(file), file);
+}
+
+test("AE3 retire a1 stops only its worker, archives its reports, writes the receipt and removes the entry last", { skip }, async t => {
+  const f = fixture(t), bystander = f.start();
+  assertRetired(f, f.run());
+  assert.ok(await gone(f.worker.pid), "the worker group stopped");
+  assert.ok(alive(bystander.pid), "another process untouched");
+  assert.match(readJson(files(f).receipt).stopped.join(","), /worker/u);
+});
+
+test("AE3 retiring a1 again after a2 started reports a1 and changes nothing of a2", { skip }, async t => {
+  const f = fixture(t);
+  assertRetired(f, f.run());
+  const a2 = { ...f.entry, attempt: 2, ...f.start() };
+  atomicJson(path.join(f.root, "workers.json"), { ...readJson(path.join(f.root, "workers.json")), [ISSUE]: a2 });
+  atomicJson(path.join(f.root, "attempts.json"), { [ISSUE]: 2, "MONO-5": 1 });
+  atomicJson(path.join(f.root, "reports", `${ISSUE}-phase-code.json`), { issue: ISSUE, attempt: 2, phase: "code" });
+  const before = f.snapshot();
+  const again = f.run();
+  assert.equal(again.status, 0, again.stdout + again.stderr);
+  assert.match(again.stdout, /^retire: MONO-777 a1 retired \(retry\)/u);
+  assert.deepEqual(f.snapshot(), before);
+  assert.ok(alive(a2.pid), "a2 keeps working");
+  // Never retired and not in the registry: said so, nothing changed.
+  const other = spawnSync(process.execPath, [script, "--root", f.root, "--issue", ISSUE, "--attempt", "3", "--mode", "retry"], { encoding: "utf8" });
+  assert.equal(other.status, 0); assert.match(other.stdout, /a3 is not in the registry/u);
+  assert.deepEqual(f.snapshot(), before);
+});
+
+for (const point of ["after-first-move", "after-receipt"]) test(`AE3 a retire process killed ${point} is finished by the same command without removing locks by hand`, { skip }, async t => {
+  const f = fixture(t);
+  const killed = f.run({ MONO_RETIRE_CRASH: point });
+  assert.equal(killed.status, 2, killed.stdout + killed.stderr);
+  assert.match(killed.stdout, /снятие не завершено/u);
+  assert.equal(retireState(f.root, ISSUE, 1).unfinished, true);
+  for (const lock of ["deploy.lock", "dispatch.lock", "launch.lock"]) assert.ok(fs.existsSync(path.join(f.root, lock)), `${lock} left by the killed process`);
+  assertRetired(f, f.run());
+});
+
+test("AE3 a retire process killed after the first stop and before the plan changes nothing; the same command finishes", { skip }, async t => {
+  const f = fixture(t), before = f.snapshot();
+  const killed = f.run({ MONO_RETIRE_CRASH: "after-first-stop" });
+  assert.equal(killed.status, 2, killed.stdout + killed.stderr);
+  assert.ok(await gone(f.worker.pid));
+  assertUnchanged(f, before);
+  assertRetired(f, f.run());
+  // The retry names the worker the killed run stopped.
+  assert.deepEqual(readJson(files(f).receipt).stopped, ["worker"]);
+});
+
+test("AE3 identity not confirmed refuses before any signal; a dead leader with a live group refuses", { skip }, async t => {
+  const f = fixture(t);
+  const registry = readJson(path.join(f.root, "workers.json"));
+  registry[ISSUE] = { ...f.entry, procStart: null }; atomicJson(path.join(f.root, "workers.json"), registry);
+  let before = f.snapshot(), result = f.run();
+  assert.equal(result.status, 2); assert.match(result.stdout, /снятие не завершено: worker \d+: identity not confirmed/u);
+  assert.ok(alive(f.worker.pid), "no signal before identity"); assertUnchanged(f, before);
+  const orphan = f.start("orphan.mjs");
+  registry[ISSUE] = { ...f.entry, pid: orphan.pid, procStart: orphan.procStart }; atomicJson(path.join(f.root, "workers.json"), registry);
+  await sleep(1500);
+  before = f.snapshot(); result = f.run();
+  assert.equal(result.status, 2); assert.match(result.stdout, /worker \d+: identity not confirmed/u); assertUnchanged(f, before);
+});
+
+test("AE3 collector with an active check: gate killed, a reviewer that outlives the wait gives code 2 and nothing changes; the retry finishes", { skip }, async t => {
+  const f = fixture(t);
+  const collector = f.start("sleeper.mjs", collectorArgs.map(arg => arg === "ROOT" ? f.root : arg)), gate = f.start();
+  atomicJson(path.join(f.root, "reports", `${ISSUE}-collector-a1.lock`), { ...collector, ready: true, lockId: "fixture", gate });
+  const started = path.join(f.root, "consumed", `${ISSUE}-a1`, "collections", "preflight-collect:x:1.json");
+  atomicJson(started, { collectionId: "preflight-collect:x:1", launches: 1, gate, reviewers: [{ pid: FAKE, procStart: FAKE_START, group: FAKE }] });
+  process.kill(-gate.pid, "SIGKILL"); await sleep(200);
+  const before = f.snapshot();
+  const result = f.run({ PATH: f.bin + path.delimiter + process.env.PATH });
+  assert.equal(result.status, 2, result.stdout + result.stderr);
+  assert.match(result.stdout, /not stopped within the wait: reviewer preflight-collect:x:1 4999990/u);
+  assert.match(result.stdout, /stopped: .*collector/u);
+  assert.ok(await gone(collector.pid));
+  // The collector is stopped by SIGKILL, so even its own lock in reports/ stays as it was.
+  assertUnchanged(f, before);
+  const done = f.run();
+  assert.equal(done.status, 0, done.stdout + done.stderr);
+  assert.ok(await gone(f.worker.pid));
+  assert.ok(fs.existsSync(path.join(files(f).archive, "reports", `${ISSUE}-collector-a1.lock`)));
+  assert.deepEqual(readJson(files(f).receipt).stopped.sort(), ["collector", "gate preflight-collect:x:1", `reviewer preflight-collect:x:1 ${FAKE}`, "worker"].sort());
+});
+
+test("AE3 a collector lock naming a process whose command is not this attempt's collector refuses before any signal", { skip }, async t => {
+  const f = fixture(t), other = f.start();
+  atomicJson(path.join(f.root, "reports", `${ISSUE}-collector-a1.lock`), { ...other, ready: true, lockId: "planted" });
+  const before = f.snapshot(), result = f.run();
+  assert.equal(result.status, 2); assert.match(result.stdout, /collector \d+: identity not confirmed/u);
+  assert.ok(alive(other.pid)); assert.ok(alive(f.worker.pid)); assertUnchanged(f, before);
+});
+
+test("AE3 a dead collector with a live gate: the gate is stopped and the retire finishes", { skip }, async t => {
+  const f = fixture(t), collector = f.start("sleeper.mjs", collectorArgs.map(arg => arg === "ROOT" ? f.root : arg)), gate = f.start("sleeper.mjs", [path.join(f.root, "reports", `${ISSUE}-collector-a1-request.json`)]);
+  atomicJson(path.join(f.root, "reports", `${ISSUE}-collector-a1.lock`), { ...collector, ready: true, lockId: "fixture", gate });
+  process.kill(-collector.pid, "SIGKILL");
+  assert.ok(await gone(collector.pid));
+  assertRetired(f, f.run());
+  assert.ok(await gone(gate.pid));
+  assert.deepEqual(readJson(files(f).receipt).stopped.sort(), ["collector", "gate", "worker"]);
+});
+
+test("AE3 a replay never removes a newer file written at a moved path; a dead reclaimer's marker does not block", { skip }, async t => {
+  const f = fixture(t);
+  const killed = f.run({ MONO_RETIRE_CRASH: "after-first-move" });
+  assert.equal(killed.status, 2);
+  const moved = readJson(files(f).plan).moves[0];
+  assert.ok(!fs.existsSync(moved.from) && fs.existsSync(moved.to));
+  fs.writeFileSync(moved.from, "written by the next attempt\n");
+  atomicJson(path.join(f.root, "deploy.lock.reclaim"), { pid: FAKE + 1, procStart: FAKE_START });
+  const done = f.run();
+  assert.equal(done.status, 0, done.stdout + done.stderr);
+  assert.equal(fs.readFileSync(moved.from, "utf8"), "written by the next attempt\n");
+  assert.ok(readJson(files(f).receipt).left.some(name => name.includes(path.basename(moved.from)) && /newer than the move/u.test(name)));
+  assert.ok(readJson(files(f).plan).completedAt);
+  assert.equal(readJson(path.join(f.root, "workers.json"))[ISSUE], undefined);
+});
+
+test("AE3 a started installation wave holds the attempt until it closes; pending-install alone does not", { skip }, async t => {
+  const f = fixture(t), sha = "f".repeat(40), record = { repo: "o/r", issue: ISSUE, attempt: 1, pr: 1, head: "a".repeat(40), mergeSha: "b".repeat(40), mergedAt: "2026-12-01T00:00:00Z" };
+  atomicJson(path.join(f.root, "landing/pending-install.json"), [record]);
+  atomicJson(path.join(f.root, "landing", `batch-${sha}.json`), { installSha: sha, records: [record] });
+  const before = f.snapshot(), held = f.run();
+  assert.equal(held.status, 2); assert.match(held.stdout, /started installation wave/u);
+  assert.ok(alive(f.worker.pid)); assertUnchanged(f, before);
+  atomicJson(path.join(f.root, "landing/installed", `${sha}.json`), { installSha: sha, records: [record] });
+  assertRetired(f, f.run());
+  // An ordinary pack PR waiting for a release (only pending-install.json) retires.
+  const g = fixture(t);
+  atomicJson(path.join(g.root, "landing/pending-install.json"), [record]);
+  assertRetired(g, g.run());
+});
+
+test("AE3 retire of a pack release Issue and a foreign lock holder", { skip }, async t => {
+  const f = fixture(t);
+  const pins = path.join(f.root, "dispatch", `${ISSUE}-a1`, "pins.json");
+  atomicJson(pins, { release: true, baseRef: "origin/main" });
+  const registry = readJson(path.join(f.root, "workers.json"));
+  f.entry.pins = { file: pins, digest: "fixture" }; registry[ISSUE] = f.entry; atomicJson(path.join(f.root, "workers.json"), registry);
+  // A live deploy holding deploy.lock is never reclaimed: refused, nothing changed.
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const holding = withLock(path.join(f.root, "deploy.lock"), () => held);
+  const before = f.snapshot(), refused = f.run();
+  assert.equal(refused.status, 2); assert.match(refused.stdout, /operation locked/u); assertUnchanged(f, before);
+  release(); await holding;
+  assertRetired(f, f.run());
+});
+
+test("retire arguments: closeout needs its Linear link, retry refuses one", () => {
+  const base = ["--root", "/tmp/x", "--issue", ISSUE, "--attempt", "1"];
+  for (const args of [[...base, "--mode", "closeout"], [...base, "--mode", "retry", "--closeout", "https://linear.app/x"], [...base, "--mode", "other"], [...base, "--mode", "retry", "--repair", "bad"]]) {
+    const result = spawnSync(process.execPath, [script, ...args], { encoding: "utf8" });
+    assert.equal(result.status, 1, args.join(" ")); assert.match(result.stderr, /retire:/u);
+  }
+});
+
+test("a collector check records each reviewer group in its started file before the role gets its prompt", { skip }, async t => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-retire-reviewer-"));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const started = path.join(scratch, "started.json");
+  atomicJson(started, { collectionId: "preflight-collect:x:1", launches: 1 });
+  const { runInvocation } = await import("./code-review.mjs");
+  const prior = process.env.MONO_REVIEW_PROCESSES_FILE;
+  t.after(() => { if (prior === undefined) delete process.env.MONO_REVIEW_PROCESSES_FILE; else process.env.MONO_REVIEW_PROCESSES_FILE = prior; });
+  process.env.MONO_REVIEW_PROCESSES_FILE = started;
+  const role = { command: process.execPath, args: ["-e", "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>process.stdout.write(s))"], cwd: scratch, env: process.env };
+  assert.equal((await runInvocation(role, "prompt", 10_000)).stdout, "prompt");
+  const [reviewer] = readJson(started).reviewers;
+  assert.ok(Number.isSafeInteger(reviewer.pid) && reviewer.group === reviewer.pid && reviewer.procStart);
+  assert.equal(readJson(started).collectionId, "preflight-collect:x:1");
+  // Without the variable (a check outside the collector) nothing is recorded.
+  delete process.env.MONO_REVIEW_PROCESSES_FILE;
+  await runInvocation(role, "again", 10_000);
+  assert.equal(readJson(started).reviewers.length, 1);
+  // A registration lock left by a holder that died is removed by pid and start time; a live holder's is kept.
+  const { withReviewerLock } = await import("./code-review.mjs");
+  fs.writeFileSync(`${started}.lock`, JSON.stringify({ pid: FAKE, procStart: FAKE_START, lockId: "dead" }));
+  process.env.MONO_REVIEW_PROCESSES_FILE = started;
+  assert.equal((await runInvocation(role, "after a dead holder", 10_000)).stdout, "after a dead holder");
+  assert.equal(readJson(started).reviewers.length, 2);
+  assert.ok(!fs.existsSync(`${started}.lock`));
+  fs.writeFileSync(`${started}.lock`, JSON.stringify({ pid: process.pid, procStart: processStart(process.pid), lockId: "live" }));
+  assert.throws(() => withReviewerLock(`${started}.lock`, () => {}, { tries: 3, delayMs: 1 }), /operation locked/u);
+  assert.equal(readJson(`${started}.lock`).lockId, "live");
+});
+
+test("collectorStop with a verified identity refuses a lock that names another process, before any signal", { skip }, async t => {
+  const f = fixture(t), verified = f.start(), planted = f.start();
+  atomicJson(path.join(f.root, "reports", `${ISSUE}-collector-a1.lock`), { ...planted, ready: true, lockId: "swapped" });
+  const { collectorStop, CollectorChanged } = await import("./orchestrator/collector.mjs");
+  assert.throws(() => collectorStop({ root: f.root, issue: ISSUE, attempt: 1 }, "SIGKILL", { reclaimStale: false, expect: { pid: verified.pid, procStart: verified.procStart } }),
+    error => error instanceof CollectorChanged && /refusing signal/u.test(error.message));
+  await sleep(200);
+  assert.ok(alive(planted.pid), "the process named by the swapped lock got no signal");
+  assert.ok(alive(verified.pid));
+  // The same identity passes and is signalled.
+  collectorStop({ root: f.root, issue: ISSUE, attempt: 1 }, "SIGKILL", { reclaimStale: false, expect: { pid: planted.pid, procStart: planted.procStart } });
+  assert.ok(await gone(planted.pid));
+});

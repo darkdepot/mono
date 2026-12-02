@@ -4,7 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { atomicJson, canonical, digest, readJson, flags, isMain, withLock, shipBotChecks } from './runtime.mjs';
+import { atomicJson, canonical, digest, readJson, flags, isMain, withLock, withLockSync, shipBotChecks } from './runtime.mjs';
 import { validateDeployConfig, affected } from './deploy-config.mjs';
 import { validateShipCertificate } from './ship-certificate.mjs';
 import { readShipSnapshot, isReviewBot, isBotCheck } from './gate.mjs';
@@ -12,6 +12,28 @@ import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
 import { requireQaPassed, qaDeliveryState, qaRecipeSource, advanceHostState, MOBILE_RELEASE_LINE } from './qa-gate.mjs';
 import { withTaskMutex, withStateMutex } from './qa-mutex.mjs';
 import { check as landingCheck } from './orchestrator/landing-guard.mjs';
+import { confirmedShip, retireState } from './orchestrator/command-state.mjs';
+
+// MONO-542: a managed Issue (its key in attempts.json) merges only the request of its registered attempt
+// (`workerAttempt`), with the certificate of that attempt's confirmed green Ship on this head. A retired attempt,
+// one with an unfinished retire plan, a missing or foreign number refuse; the PR stays open. Manual PRs as before.
+function requireCurrentAttempt(request) {
+  const attempts = path.join(request.root, 'attempts.json');
+  if (!fs.existsSync(attempts) || !Object.hasOwn(readJson(attempts), request.issue)) return;
+  const number = request.workerAttempt;
+  need(Number.isSafeInteger(number) && number > 0, 'managed Issue: workerAttempt (registered attempt number) required; PR stays open');
+  const retired = retireState(request.root, request.issue, number);
+  need(!retired.unfinished, `attempt ${number} has an unfinished retire plan; PR stays open`);
+  need(!retired.retired, `attempt ${number} is retired; PR stays open`);
+  const registry = path.join(request.root, 'workers.json');
+  const entry = fs.existsSync(registry) ? readJson(registry)[request.issue] : null;
+  need(entry?.attempt === number, `workerAttempt ${number} is not the registered attempt ${entry?.attempt ?? 'none'}; PR stays open`);
+  let report;
+  try { ({ report } = confirmedShip(request.root, entry)); }
+  catch (error) { need(false, `no confirmed green Ship of attempt ${number}: ${error.message}; PR stays open`); }
+  need(report.head === request.head, `confirmed Ship of attempt ${number} is on ${report.head}, not this head; PR stays open`);
+  need(report.certificate === request.certificate, `certificate differs from the confirmed Ship of attempt ${number}; PR stays open`);
+}
 
 const scripts = path.dirname(fileURLToPath(import.meta.url));
 const need = (ok, message) => { if (!ok) throw new Error(`deploy: ${message}`); };
@@ -155,6 +177,7 @@ export async function runDeploy(command, request, clock = {}) {
       const pr = gh(`repos/${request.repo}/pulls/${binding.pr}`);
       need(pr.head?.sha === request.head, 'head changed; back to Ship');
       need(pr.state === 'open' || pr.merged === true, 'PR is not open');
+      if (!pr.merged) requireCurrentAttempt(request);
       // A head superseded before it merged (MONO-529) that comes back as the PR head starts a fresh run.
       if (run?.supersededBy && !run.merge) run = null;
       if (run) need(run.pr === binding.pr, 'run belongs to another PR');
@@ -348,9 +371,14 @@ export async function runDeploy(command, request, clock = {}) {
           if (request.afk && run.targets.some(target => target.recipe.kind === 'vercel' && !browserReady(target))) return { state: 'waiting-morning', outcome: null, reason: 'browser with Vercel login not ready' };
           return qaRefusal(snapshot);
         }, () => {
-          bindRepairs();
-          persist(); // Immutable pre-merge rollback target is read back before gh writes.
-          cli('gh', ['pr', 'merge', String(binding.pr), '--repo', request.repo, '--squash', '--match-head-commit', request.head]);
+          // MONO-542: the attempt is checked again right before the merge, under launch.lock (which every attempt
+          // registration holds) through `gh pr merge`, so no first attempt registers between the check and the merge.
+          withLockSync(path.join(request.root, 'launch.lock'), () => {
+            requireCurrentAttempt(request);
+            bindRepairs();
+            persist(); // Immutable pre-merge rollback target is read back before gh writes.
+            cli('gh', ['pr', 'merge', String(binding.pr), '--repo', request.repo, '--squash', '--match-head-commit', request.head]);
+          });
           confirmMerge(); // before the state mutex is released: no snapshot read in between can predate the advance
           return null;
         });

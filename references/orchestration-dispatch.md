@@ -677,11 +677,20 @@ separate from the policy target:
 Worktree provisioning: for `codex-cli`, `claude-cli` and `fallback` the orchestrator
 creates the worker's worktree before spawn
 (`git worktree add <repo>/.worktrees/<ISSUE-KEY> -b <branch>`), keeps it
-across stages, and removes it only after deploy closeout. Deploy retirement is
-also the only normal removal point for the active registry: after verified
-deploy and Linear closeout, remove the Issue entry from `workers.json`. Keep
-its reports and logs as history. A blocked or incomplete closeout does not
-retire the entry.
+across stages, and removes it only after deploy closeout. An attempt leaves
+`workers.json` only through `node '<pack-root>/scripts/orchestrator/retire.mjs'
+--root <root> --issue <KEY> --attempt <N> --mode retry|closeout [--closeout
+<Linear link>] [--repair <KEY>]`, never by hand. `closeout` after verified deploy
+and Linear closeout, with the link of the closeout you confirmed; a rolled-back
+outcome needs `--repair` after you confirm in Linear that the original Issue is
+closed and linked to that repair. `retry` before a new attempt, only while no
+deploy run of the Issue is open or merged. It stops the attempt's worker,
+collector, gate, reviewers and host checks, moves its reports to
+`consumed/KEY-aN/retired/`, writes `retired.json` and removes the entry last;
+attempts.json and logs stay. Exit 2 names what is not done: nothing changed, or
+the same command finishes the recorded plan. A blocked or incomplete closeout
+does not retire the entry. Deploy merges a managed Issue only with
+`workerAttempt` equal to the registered attempt and its confirmed Ship.
 `claude-code-desktop` uses platform-provided worktrees.
 
 State the chosen binding in the first status update, and never block on a

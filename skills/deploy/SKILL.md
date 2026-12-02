@@ -32,7 +32,8 @@ Read when:
    No block: same merge gates, close unverified; invalid block refuses. Ignore
    legacy workflows.deploy / deployApproval.
 2. Request JSON outside checkout: absolute root/config/worktree, repo, issue, head,
-   certificate (full text); root is existing product state root. Run
+   certificate (full text), workerAttempt (registry attempt number) for an Issue in
+   attempts.json; root is existing product state root. Run
    `node <pack-root>/scripts/deploy.mjs merge --request <file>`; merge waits up to
    8 min for the main check; `waiting-validation`: repeat the same call.
    Night: afk:true; destructive
