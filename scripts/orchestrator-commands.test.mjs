@@ -404,7 +404,7 @@ test("accept-rejected-incomplete-ack: rejection consumes without allowing applie
 test("installed command workflow on scratch: refusals, dispatch, ack, sessions, round admission and task change", async t => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-command-fixture-"));
   const skills = path.join(scratch, "skills"), root = path.join(scratch, "orchestrator"), repo = path.join(scratch, "repo"), bin = path.join(scratch, "bin"), temp = path.join(scratch, "worker-temp");
-  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, };
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid" };
   const processes = fixtureProcesses();
   const run = (cmd, args, cwd = checkout) => {
     const result = spawnSync(cmd, args, { cwd, env, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
@@ -1337,7 +1337,7 @@ test("preapply AE12 named contracts on installed scratch", async t => {
     await t.test("preapply-launch-lock-covers-commit-through-registration", async () => {
       const gate = path.join(runtime, "gate.mjs"), original = fs.readFileSync(gate, "utf8"), backup = path.join(runtime, "gate-original.mjs"), probe = path.join(scratch, "competing-launch.json");
       write(backup, original);
-      write(gate, `import fs from "node:fs"; import path from "node:path"; import {spawnSync,execFileSync} from "node:child_process"; import {isMain} from "./runtime.mjs"; export {startGate,reviewEnvironment,EXITS,issuePasses,progressStop} from "./gate-original.mjs";
+      write(gate, `import fs from "node:fs"; import path from "node:path"; import {spawnSync,execFileSync} from "node:child_process"; import {isMain} from "./runtime.mjs"; export {startGate,reviewEnvironment,EXITS,issuePasses,progressStop,requireCleanTree} from "./gate-original.mjs";
 if(isMain(import.meta.url)){ const args=process.argv.slice(2), request=path.join(path.dirname(args[args.indexOf("--request")+1]),"spawn.json"); const other=spawnSync(process.execPath,[${JSON.stringify(path.join(runtime, "orchestrator/spawn.mjs"))},"--request",request],{encoding:"utf8"}); fs.writeFileSync(${JSON.stringify(probe)},JSON.stringify({status:other.status,stderr:other.stderr})); if(other.status===0)process.kill(JSON.parse(other.stdout).pid,"SIGTERM"); process.stdout.write(execFileSync(process.execPath,[${JSON.stringify(backup)},...args],{encoding:"utf8"})); }
 `);
       try {
@@ -1370,6 +1370,223 @@ if(isMain(import.meta.url)){ const args=process.argv.slice(2), request=path.join
     });
   } finally {
     processes.track(pid); processes.registry(path.join(root, "workers.json"));
+    try { await processes.cleanup(); } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+  }
+});
+
+// MONO-543 (U1, U2): a new attempt on an existing task branch merges the pinned base itself, or refuses and changes nothing.
+test("MONO-543 AE1 AE2: launch merge of fresh main on real git with a bare remote", async t => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-launch-merge-"));
+  const skills = path.join(scratch, "skills"), repo = path.join(scratch, "repo"), root = path.join(scratch, "orchestrator"), bin = path.join(scratch, "bin");
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`,
+    GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid" };
+  const processes = fixtureProcesses();
+  const run = (cmd, args, cwd = checkout, runEnv = env) => {
+    const result = spawnSync(cmd, args, { cwd, env: runEnv, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+    processes.registry(path.join(root, "workers.json"));
+    return result;
+  };
+  const git = (cwd, ...args) => pass(run("git", args, cwd));
+  const issue = "MONO-996", branch = "mono/mono-996", worktree = path.join(repo, ".worktrees", issue), attemptsFile = path.join(root, "attempts.json");
+  const { validatePreflight } = await import("./gate.mjs");
+  try {
+    for (const dir of [repo, bin, path.join(root, "reports")]) fs.mkdirSync(dir, { recursive: true });
+    copyPluginFixture(skills);
+    const runtime = path.join(skills, "scripts");
+    write(path.join(bin, "codex"), '#!/usr/bin/env node\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"ae543"}));setInterval(()=>{},1000);\n'); fs.chmodSync(path.join(bin, "codex"), 0o700);
+    atomicJson(path.join(root, "control.json"), { state: "active", halt: false }); atomicJson(path.join(root, "workers.json"), {}); writeWatcherFixture(root, env);
+    git(repo, "init", "-b", "main"); const origin = path.join(scratch, "origin.git"); git(scratch, "init", "--bare", origin); git(repo, "remote", "add", "origin", origin);
+    const config = path.join(repo, ".agents/mono-workflow.config.json"), policy = readJson(path.join(checkout, ".agents/mono-workflow.config.json"));
+    const mandate = JSON.parse(fixture("preapply-ae12.json")).mandate;
+    Object.assign(policy, { ideaGate: { since: "2026-10-17" } });
+    Object.assign(policy.orchestration, { transport: "codex-cli", preapply: { mandate },
+      dispatch: { product: "ae543", evidenceRoot: path.join(scratch, "evidence"), openDecisions: 0, lifecycle_moves: [], verification: { command: "node", args: ["scripts/verify.mjs"] } } });
+    atomicJson(path.join(root, "attempts-uncounted.json"), { [issue]: Array.from({ length: 10 }, (_, index) => ({ attempt: index + 1, reason: "MONO-543 fixture attempt" })) });
+    write(config, JSON.stringify(policy, null, 2) + "\n"); write(path.join(repo, ".gitignore"), ".worktrees/\ncache/\n");
+    write(path.join(repo, "a.txt"), "one\ntwo\nthree\n"); write(path.join(repo, ".agents/notes.txt"), "main notes\n");
+    git(repo, "add", "."); git(repo, "commit", "-m", "base"); git(repo, "push", "-q", "origin", "main");
+    const base0 = git(repo, "rev-parse", "HEAD");
+    // Attempt a1 worked on the branch: a task commit and a local ignored file inside an ignored directory.
+    git(repo, "worktree", "add", "-b", branch, worktree, "origin/main");
+    write(path.join(worktree, "a.txt"), "one\ntwo task\nthree\n"); git(worktree, "commit", "-qam", "a1 task change");
+    const a1Head = git(worktree, "rev-parse", "HEAD"), ignoredBytes = Buffer.from([0, 1, 2, 255, 10]);
+    fs.mkdirSync(path.join(worktree, "cache")); fs.writeFileSync(path.join(worktree, "cache/data.bin"), ignoredBytes);
+    atomicJson(attemptsFile, { [issue]: 1 });
+    const snapshot = path.join(scratch, "snapshot");
+    write(path.join(snapshot, "approval.md"), "Approved MONO-543 fixture; project Delivery."); write(path.join(snapshot, "project-brief.md"), "Launch merge"); write(path.join(snapshot, "prd.md"), "## Кратко\nLaunch merge.\n");
+    ideaDispatchFixture(snapshot, issue);
+    write(path.join(snapshot, `issue-${issue}.md`), "# Launch merge\n# Что сделать\nMerge.\n# Готовность агента\nAFK\n# Покрытие PRD/Spec\nU7\n# Как проверить\n1. AE1\n# Ключевые контракты\nU1.\nРиск: standard\n");
+    const hash = value => createHash("sha256").update(value).digest("hex");
+    const setSpec = (manifest = "") => write(path.join(snapshot, "tech-spec.md"), `- U7. Launch merge\n${manifest ? `  - Предприменение:\n${manifest}` : ""}- U8. Uncovered\n`);
+    setSpec();
+    const writable = path.join(scratch, "writable.json"), temp = path.join(scratch, "worker-temp"); fs.mkdirSync(temp); write(writable, [temp]);
+    const options = [path.join(runtime, "orchestrator/dispatch.mjs"), "--issue", issue, "--root", root, "--config", config, "--snapshot", snapshot, "--worker-writable-roots", writable];
+    // Main moves on the server; the main checkout follows it.
+    const mainAt = sha => { git(repo, "reset", "-q", "--hard", sha); git(repo, "push", "-q", "-f", "origin", "main"); return sha; };
+    const mainCommit = (files, message) => { mainAt(base0); for (const [name, value] of Object.entries(files)) write(path.join(repo, name), value); git(repo, "add", "-A"); git(repo, "commit", "-qm", message); git(repo, "push", "-q", "-f", "origin", "main"); return git(repo, "rev-parse", "HEAD"); };
+    const read = file => fs.existsSync(file) ? fs.readFileSync(file).toString("base64") : null;
+    const state = () => ({ head: git(repo, "rev-parse", `refs/heads/${branch}`), index: fs.existsSync(worktree) ? git(worktree, "ls-files", "-s") : null,
+      status: fs.existsSync(worktree) ? git(worktree, "status", "--porcelain", "--untracked-files=all", "--ignored") : null,
+      remote: git(repo, "ls-remote", origin, `refs/heads/${branch}`), attempts: fs.readFileSync(attemptsFile, "utf8"), workers: fs.readFileSync(path.join(root, "workers.json"), "utf8"),
+      files: Object.fromEntries(["a.txt", "b.txt", ".gitignore", ".agents/notes.txt", "cache/data.bin", "cache/new.bin", "scratch.txt"].map(name => [name, read(path.join(worktree, name))])) });
+    const refused = (pattern, { flags = [], runEnv = env } = {}) => {
+      const before = state(), result = run(process.execPath, [...options, ...flags], checkout, runEnv);
+      if (result.status === 0) processes.track(JSON.parse(result.stdout).pid);
+      assert.notEqual(result.status, 0, result.stdout); assert.match(result.stderr, pattern);
+      assert.deepEqual(state(), before, "branch, index, files, new files, the server branch and the attempt counter as they were");
+      return result.stderr;
+    };
+    const m1 = mainCommit({ "b.txt": "b from main\n" }, "main moves on");
+
+    await t.test("AE2 author not configured: refused before any change, even when no commit would follow", () => {
+      const bare = { ...env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+      for (const key of ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"]) delete bare[key];
+      refused(/author is not configured/u, { runEnv: bare });
+      mainAt(base0); try { refused(/author is not configured/u, { runEnv: bare }); } finally { mainAt(m1); }
+    });
+    await t.test("AE2 dirty tree: new, staged and unstaged work stay", () => {
+      write(path.join(worktree, "scratch.txt"), "local work\n"); refused(/working tree is dirty/u); fs.unlinkSync(path.join(worktree, "scratch.txt"));
+      write(path.join(worktree, "a.txt"), "one\ntwo staged\nthree\n"); git(worktree, "add", "a.txt"); refused(/working tree is dirty/u);
+      write(path.join(worktree, "a.txt"), "one\ntwo unstaged\nthree\n"); refused(/working tree is dirty/u);
+      git(worktree, "reset", "-q", "--hard", a1Head);
+    });
+    await t.test("AE2 conflict names the files", () => {
+      mainCommit({ "a.txt": "one\ntwo main\nthree\n" }, "main edits the same line");
+      refused(/conflict with main in: a\.txt;.*attempt not spent/u);
+      mainAt(m1);
+    });
+    await t.test("AE2 a merge that would overwrite an ignored file, in its place or under it", () => {
+      for (const name of ["cache/data.bin", "cache/data.bin/inner"]) {
+        mainAt(base0); write(path.join(repo, name), "tracked by main\n"); git(repo, "add", "-f", name); git(repo, "commit", "-qm", `main tracks ${name}`); git(repo, "push", "-q", "-f", "origin", "main");
+        refused(/the merge would overwrite ignored file cache\/data\.bin;/u);
+        assert.equal(fs.readFileSync(path.join(worktree, "cache/data.bin")).equals(ignoredBytes), true);
+      }
+      mainAt(m1);
+    });
+    await t.test("AE2 a commit on the server that the local branch lacks", () => {
+      const serverOnly = git(worktree, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "pushed from elsewhere");
+      git(worktree, "push", "-q", "origin", `${serverOnly}:refs/heads/${branch}`);
+      refused(/origin\/mono\/mono-996 has commits that are not in the local branch/u);
+      git(worktree, "push", "-q", "origin", "--delete", branch);
+      // A tip this repository has never seen: pushed from another clone.
+      const clone = path.join(scratch, "clone"); git(scratch, "clone", "-q", "--branch", "main", origin, clone);
+      write(path.join(clone, "remote.txt"), "remote only\n"); git(clone, "add", "remote.txt"); git(clone, "commit", "-qm", "remote only");
+      git(clone, "push", "-q", "origin", `HEAD:refs/heads/${branch}`);
+      try { refused(/origin\/mono\/mono-996 has commits that are not in the local branch/u); }
+      finally { git(clone, "push", "-q", "origin", "--delete", branch); fs.rmSync(clone, { recursive: true, force: true }); }
+    });
+    await t.test("AE2 repository settings that would run a program during the merge", () => {
+      git(repo, "config", "merge.task.driver", "touch merged-by-driver %A");
+      try { refused(/run programs during a checkout or merge: merge\.task\.driver/u); } finally { git(repo, "config", "--unset", "merge.task.driver"); }
+    });
+    await t.test("AE2 server unreachable on git fetch and on git ls-remote", () => {
+      git(repo, "remote", "set-url", "origin", path.join(scratch, "missing.git"));
+      try { refused(/remote unreachable on git fetch origin main/u); } finally { git(repo, "remote", "set-url", "origin", origin); }
+      git(repo, "config", "core.repositoryformatversion", "1"); git(repo, "config", "extensions.worktreeConfig", "true");
+      git(worktree, "config", "--worktree", "remote.origin.uploadpack", path.join(scratch, "missing-upload-pack"));
+      try { refused(/remote unreachable on git ls-remote/u); } finally { git(worktree, "config", "--worktree", "--unset", "remote.origin.uploadpack"); }
+    });
+    await t.test("AE2 gate refusal after the merge: main dropped the ignore rule, the ignored file is kept byte for byte", () => {
+      mainCommit({ ".gitignore": ".worktrees/\n" }, "main drops the cache rule");
+      assert.match(refused(/working tree is dirty/u), /launch merge undone: branch back at/u);
+      assert.equal(fs.readFileSync(path.join(worktree, "cache/data.bin")).equals(ignoredBytes), true);
+      // With pre-application too: the visible ignored file refuses it, and the merge is undone the same way.
+      const approved = "approved notes\n";
+      setSpec(`    - \`.agents/notes.txt\` sha256 \`${hash(approved)}\`\n\`\`\`text\n${approved}\`\`\`\n`);
+      try { assert.match(refused(/dirty/u, { flags: ["--preapply"] }), /launch merge undone/u); } finally { setSpec(); }
+    });
+    await t.test("AE2 a new file in that directory after the merge stops the rollback", () => {
+      const gate = path.join(runtime, "gate.mjs"), original = fs.readFileSync(gate, "utf8"), backup = path.join(runtime, "gate-original.mjs");
+      write(backup, original);
+      write(gate, `import fs from "node:fs"; import {isMain} from "./runtime.mjs"; export * from "./gate-original.mjs";
+if(isMain(import.meta.url)){ fs.writeFileSync(${JSON.stringify(path.join(worktree, "cache/new.bin"))},"new\\n"); console.log("gate start: fail: fixture"); process.exit(1); }
+`);
+      try {
+        const result = run(process.execPath, options); assert.notEqual(result.status, 0); assert.match(result.stderr, /launch merge kept: the tree changed after the merge: cache\/new\.bin/u);
+        const head = git(worktree, "rev-parse", "HEAD"); assert.notEqual(head, a1Head); assert.equal(git(worktree, "rev-parse", "HEAD^1"), a1Head);
+        assert.equal(fs.readFileSync(path.join(worktree, "cache/data.bin")).equals(ignoredBytes), true); assert.deepEqual(readJson(attemptsFile), { [issue]: 1 });
+      } finally { write(gate, original); fs.rmSync(backup, { force: true }); fs.rmSync(path.join(worktree, "cache/new.bin"), { force: true }); git(worktree, "reset", "-q", "--hard", a1Head); }
+      mainAt(m1);
+    });
+    await t.test("AE2 ignored files inside a directory that replaced a file keep the merge and are not deleted", () => {
+      mainAt(base0); fs.rmSync(path.join(repo, ".agents/notes.txt")); write(path.join(repo, ".agents/notes.txt/inner.txt"), "now a directory\n");
+      write(path.join(repo, ".gitignore"), ".worktrees/\ncache/\n*.log\n"); git(repo, "add", "-A"); git(repo, "commit", "-qm", "main turns a file into a directory"); git(repo, "push", "-q", "-f", "origin", "main");
+      const gate = path.join(runtime, "gate.mjs"), original = fs.readFileSync(gate, "utf8"), backup = path.join(runtime, "gate-original.mjs"), log = path.join(worktree, ".agents/notes.txt/new.log");
+      write(backup, original);
+      write(gate, `import fs from "node:fs"; import {isMain} from "./runtime.mjs"; export * from "./gate-original.mjs";
+if(isMain(import.meta.url)){ fs.writeFileSync(${JSON.stringify(log)},"local log\\n"); console.log("gate start: fail: fixture"); process.exit(1); }
+`);
+      try {
+        const result = run(process.execPath, options); assert.notEqual(result.status, 0);
+        assert.match(result.stderr, /launch merge rollback not done: ignored files appeared in \.agents\/notes\.txt/u);
+        assert.equal(git(worktree, "rev-parse", "HEAD^1"), a1Head); assert.equal(fs.readFileSync(log, "utf8"), "local log\n"); assert.deepEqual(readJson(attemptsFile), { [issue]: 1 });
+      } finally {
+        write(gate, original); fs.rmSync(backup, { force: true }); fs.rmSync(path.join(worktree, ".agents/notes.txt"), { recursive: true, force: true });
+        git(worktree, "reset", "-q", "--hard", a1Head); mainAt(m1);
+      }
+    });
+    await t.test("AE2 late refusal after the merge and pre-application of an .agents file main also changed", () => {
+      mainCommit({ ".agents/notes.txt": "main notes v2\n", "b.txt": "b from main\n" }, "main edits the .agents file");
+      const approved = "approved notes\n", log = path.join(root, `logs/${issue}-mono-deliver-a2.jsonl`);
+      setSpec(`    - \`.agents/notes.txt\` sha256 \`${hash(approved)}\`\n\`\`\`text\n${approved}\`\`\`\n`); write(log, "existing log fixture\n");
+      try {
+        assert.match(refused(/EEXIST/u, { flags: ["--preapply"] }), /launch merge undone/u);
+        assert.equal(fs.readFileSync(path.join(worktree, ".agents/notes.txt"), "utf8"), "main notes\n");
+        assert.equal(fs.existsSync(path.join(root, "ledger.md")) && fs.readFileSync(path.join(root, "ledger.md"), "utf8").includes("PREAPPLY"), false);
+      } finally { fs.unlinkSync(log); setSpec(); }
+      mainAt(m1);
+    });
+    await t.test("AE2 branch taken by another worktree", () => {
+      git(worktree, "push", "-q", "origin", branch);
+      git(repo, "worktree", "remove", "--force", worktree);
+      const other = path.join(scratch, "other");
+      git(repo, "worktree", "add", other, branch);
+      try { refused(/branch mono\/mono-996 is checked out in another worktree/u); assert.equal(fs.existsSync(worktree), false); }
+      finally { git(repo, "worktree", "remove", "--force", other); }
+      // A filter in the repository settings refuses before the checkout of a new worktree could run it.
+      git(repo, "config", "filter.task.smudge", "touch smudged-by-filter");
+      try { refused(/run programs during a checkout or merge: filter\.task\.smudge/u); assert.equal(fs.existsSync(worktree), false); }
+      finally { git(repo, "config", "--unset", "filter.task.smudge"); }
+      // A separate clone at the worktree path is not this repository's worktree.
+      git(scratch, "clone", "-q", "--branch", branch, origin, worktree);
+      try { refused(/is not a worktree of this repository/u); } finally { fs.rmSync(worktree, { recursive: true, force: true }); }
+      // A refused launch on the free branch removes the worktree it created for it.
+      mainCommit({ "a.txt": "one\ntwo main\nthree\n" }, "main edits the same line");
+      try { refused(/conflict with main in: a\.txt/u); assert.equal(fs.existsSync(worktree), false); } finally { mainAt(m1); }
+    });
+    await t.test("AE1 a2 on a lagging clean branch without a worktree: merge commit with the pinned base, nothing pushed", async () => {
+      const launched = JSON.parse(pass(run(process.execPath, options))); const pid = processes.track(launched.pid);
+      const head = git(worktree, "rev-parse", "HEAD");
+      assert.deepEqual(git(worktree, "rev-list", "--parents", "-n", "1", head).split(" "), [head, a1Head, m1], "parents: the old head and the pinned base");
+      assert.equal(git(worktree, "branch", "--show-current"), branch);
+      assert.equal(git(repo, "ls-remote", "origin", `refs/heads/${branch}`).split("\t")[0], a1Head, "the server branch is untouched");
+      assert.equal(launched.attempt, 2); assert.deepEqual(readJson(attemptsFile), { [issue]: 2 });
+      const pins = readJson(path.join(root, `dispatch/${issue}-a2/pins.json`)); assert.equal(pins.base, m1);
+      assert.throws(() => validatePreflight({ producer: REVIEW_PRODUCER, review: { outcome: "clean" }, head: a1Head, base: base0 }, head, m1), /stale/u, "a1's verdicts do not admit the new head");
+      assert.ok(fs.readFileSync(path.join(root, "ledger.md"), "utf8").includes(`DISPATCHED ${issue} a2:`) && fs.readFileSync(path.join(root, "ledger.md"), "utf8").includes(`merged main ${m1} as ${head}`));
+      assert.match(fs.readFileSync(launched.dispatchFile, "utf8"), new RegExp(`## Влитый main[\\s\\S]*${head}`, "u"));
+      assert.match(pass(run(process.execPath, [path.join(runtime, "gate.mjs"), "start", "--request", launched.gateFile])), /gate start: pass/u);
+      await processes.stop(pid); atomicJson(path.join(root, "workers.json"), {});
+      // The branch already holds the base: the next attempt starts without another commit.
+      const next = JSON.parse(pass(run(process.execPath, options))); processes.track(next.pid);
+      assert.equal(next.attempt, 3); assert.equal(git(worktree, "rev-parse", "HEAD"), head);
+      await processes.stop(next.pid); atomicJson(path.join(root, "workers.json"), {});
+    });
+    await t.test("AE1 first launch on an existing branch without a worktree", async () => {
+      const other = "MONO-995", otherBranch = "mono/mono-995", otherSnapshot = path.join(scratch, "snapshot-995");
+      fs.cpSync(snapshot, otherSnapshot, { recursive: true }); fs.renameSync(path.join(otherSnapshot, `issue-${issue}.md`), path.join(otherSnapshot, `issue-${other}.md`));
+      ideaDispatchFixture(otherSnapshot, other);
+      git(repo, "branch", otherBranch, git(repo, "commit-tree", `${base0}^{tree}`, "-p", base0, "-m", "earlier work on the branch"));
+      const before = git(repo, "rev-parse", otherBranch), otherOptions = [...options];
+      otherOptions[otherOptions.indexOf("--issue") + 1] = other; otherOptions[otherOptions.indexOf("--snapshot") + 1] = otherSnapshot;
+      const launched = JSON.parse(pass(run(process.execPath, otherOptions))); processes.track(launched.pid);
+      const otherTree = path.join(repo, ".worktrees", other), head = git(otherTree, "rev-parse", "HEAD");
+      assert.equal(launched.attempt, 1); assert.equal(git(otherTree, "branch", "--show-current"), otherBranch);
+      assert.deepEqual(git(otherTree, "rev-list", "--parents", "-n", "1", head).split(" "), [head, before, m1]);
+      await processes.stop(launched.pid); atomicJson(path.join(root, "workers.json"), {});
+    });
+  } finally {
+    processes.registry(path.join(root, "workers.json"));
     try { await processes.cleanup(); } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
   }
 });
