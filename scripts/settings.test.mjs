@@ -1,0 +1,273 @@
+// MONO-545: the settings reader over the pack's defaults file. Product-shaped configs here are synthetic: the same
+// fields as the four products' files, with fixture names and ids, and model names taken from the defaults file.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
+import * as runtime from './runtime.mjs';
+import { packDefaults, readSettings, deprecatedFields, isOldShape, writeChoice, resolveAliases, CHOICES_FILE, CONFIG_FILE } from './settings.mjs';
+import { copyDesignSnapshot } from './orchestrator/design-snapshot.mjs';
+process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname;
+process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname;
+
+const defaults = packDefaults();
+const model = (role, family) => defaults.models.roles[role][family].model;
+const owner = '00000000-0000-4000-8000-000000000001';
+const decision = 'https://linear.app/fixture/issue/FIX-1#comment-1';
+// The old shape every product carries today (S1), plus the product-specific blocks of each.
+const base = name => ({
+  schemaVersion: 1, projectName: name, linearTeam: name, languages: { linear: 'Russian', repo: 'English' }, artifactRoots: [],
+  workflows: { implementation: null, ship: 'gstack ship', documentation: null, reviewFeedback: 'compound-engineering:ce-resolve-pr-feedback' },
+  prerequisites: { autoreviewHelper: true },
+});
+const pairings = config => ['autoreview', 'code-review'].flatMap(reviewerRole => runtime.requiredPairings(config, { reviewerRole }))
+  .map(pair => ({ ...pair, linearDecision: decision, by: 'fixture', date: '2026-11-27' }));
+const productShapes = {
+  // Zeni shape: delivery windows from before MONO-505, a QA recipe, deploy targets, role overrides and a pairing record.
+  zeniShape: {
+    ...base('Fixture Mobile'), workflows: { ...base('x').workflows, deploy: 'fixture deploy text' }, deployApproval: 'risky-only',
+    issueOnlyLane: { enabled: true, ownerPrincipal: owner }, landing: { serialPaths: ['VERSION', 'CHANGELOG.md'] },
+    qa: { mode: 'mobile', install: ['node fixture install'], start: 'FIXTURE_PORT=$QA_PORT node fixture start', ready: { command: 'node fixture ready', identity: 'node fixture identity' },
+      data: { source: 'synthetic', description: 'Synthetic fixture accounts only' }, forbiddenActions: ['Do not touch real data'] },
+    orchestration: { delivery: { collectionTimeoutSec: 4500, confirmationTimeoutSec: 5400, evidenceLimitSec: 6000 } },
+    deploy: { targets: [{ kind: 'none', paths: ['mobile/**'], reason: 'fixture' }] },
+    models: {
+      roles: {
+        'worker-default': { model: model('worker-default', 'gpt'), effort: 'high' },
+        'worker-complex': { model: model('second-voice', 'gpt'), effort: 'xhigh' },
+        'idea-helper': { engine: 'codex', model: model('idea-helper', 'gpt'), effort: 'high' },
+      },
+    },
+  },
+  // Red shape: the smallest old file.
+  redShape: { ...base('Fixture Skills'), workflows: { ...base('x').workflows, ship: null, reviewFeedback: null, deploy: 'fixture merge text' }, deployApproval: 'always' },
+  // CallCatch shape: transport, attempt cap, landing with fragments, deploy command and workflows.qa text.
+  callcatchShape: {
+    ...base('Fixture Desktop'), artifactRoots: ['docs/fixture'], workflows: { ...base('x').workflows, deploy: 'fixture install text', qa: 'fixture qa text' }, deployApproval: 'risky-only',
+    orchestration: { transport: 'codex-cli', maxParallelWorkers: 2, delivery: { attemptCap: 4 } },
+    landing: { serialPaths: ['CHANGELOG.md'], changelog: { fragmentDir: 'changelog.d', target: 'CHANGELOG.md', heading: '## [Unreleased]' }, validation: { check: 'build-test', timeoutSec: 1800 }, install: 'per-merge' },
+    issueOnlyLane: { enabled: true, ownerPrincipal: owner }, deploy: { targets: [{ kind: 'local', command: 'node fixture install', check: 'node fixture health' }] },
+  },
+  // Mono shape: host verification, legacy reviewer override with its pairing, QA with skills and the switch off.
+  monoShape: {
+    ...base('Fixture Pack'), artifactRoots: ['plans'], deploy: { targets: [{ kind: 'pack' }] },
+    orchestration: { transport: 'codex-cli', maxParallelWorkers: 3, delivery: { evidenceLimitSec: 5400, hostVerification: true } },
+    issueOnlyLane: { enabled: true, ownerPrincipal: owner },
+    models: { roles: { autoreview: { engine: 'codex', model: model('code-review', 'gpt'), effortByRisk: defaults.models.roles.autoreview.claude.effortByRisk } } },
+    qa: { mode: 'terminal', install: [], start: 'node fixture verify', ready: { command: 'pwd', identity: 'fixture copy' }, data: { source: 'synthetic', description: 'fixtures only' },
+      forbiddenActions: ['No publication'], beforeMerge: false },
+  },
+};
+for (const name of ['zeniShape', 'monoShape']) productShapes[name].models.pairingAccepted = pairings(productShapes[name]);
+
+test('the reader gives the four product shapes the same result as the existing exports', () => {
+  for (const [name, config] of Object.entries(productShapes)) {
+    const settings = readSettings({ config, overlay: false });
+    assert.deepEqual(settings.errors, [], name);
+    assert.equal(settings.shape, 'old', name);
+    for (const host of ['claude-code', 'codex']) for (const role of Object.keys(runtime.ROLE_ENGINES)) {
+      const { fingerprint, ...route } = runtime.resolveRole(role, config, { host });
+      assert.deepEqual(settings.effective.models[host][role], route, `${name} ${host} ${role}`);
+    }
+    assert.deepEqual(settings.effective.delivery, runtime.deliveryConfig(config), name);
+    assert.deepEqual(settings.effective.reviewBots, runtime.shipBotChecks(config), name);
+    assert.deepEqual(settings.effective.landing, runtime.validateLanding(config), name);
+  }
+  // The defaults themselves: delivery timings and Ship bots come from the defaults file.
+  assert.deepEqual(runtime.deliveryConfig({}), defaults.delivery);
+  assert.deepEqual(runtime.shipBotChecks({}), defaults.reviewBots.ship);
+  const mono = readSettings({ config: productShapes.monoShape, overlay: false });
+  assert.equal(mono.sources['delivery.evidenceLimitSec'], 'product');
+  assert.equal(mono.sources['delivery.pollSec'], 'pack');
+  assert.equal(mono.sources['models.codex.autoreview.model'], 'product');
+  assert.equal(mono.sources['models.codex.worker-default.model'], 'pack');
+  assert.equal(mono.effective.qa.beforeMerge, false);
+});
+
+test('BASE reads keep the raw main file: baseModelConfig, pins and fingerprints ignore the choices file', () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-base-'));
+  try {
+    const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+    git('init', '-q', '-b', 'main');
+    fs.mkdirSync(path.join(repo, '.agents'));
+    fs.writeFileSync(path.join(repo, CONFIG_FILE), JSON.stringify(productShapes.zeniShape, null, 2) + '\n');
+    git('add', '.'); git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-q', '-m', 'main');
+    const before = git('rev-parse', 'HEAD'), pinsBefore = runtime.resolveModelRoutes(repo, before, 'worker-default');
+    const choice = { models: { roles: { 'worker-default': { model: 'gpt-latest' } } }, design: { tool: 'figma' } };
+    fs.writeFileSync(path.join(repo, CHOICES_FILE), JSON.stringify(choice));
+    git('add', '.'); git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-q', '-m', 'choices');
+    const after = git('rev-parse', 'HEAD');
+    assert.deepEqual(runtime.baseModelConfig(repo, after), productShapes.zeniShape);
+    assert.deepEqual(runtime.resolveModelRoutes(repo, after, 'worker-default'), { ...pinsBefore, base: after });
+    // The reader at the same base overlays the choices; the raw stays the main file.
+    const settings = readSettings({ worktree: repo, base: after });
+    assert.deepEqual(settings.raw, productShapes.zeniShape);
+    assert.equal(settings.effective.design.tool, 'figma');
+    assert.equal(settings.sources['design.tool'], 'product');
+  } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+});
+
+test('aliases follow the pack model of the role and family; the family is the product\'s', () => {
+  const config = { models: { roles: { 'worker-default': { model: 'gpt-latest' }, qa: { model: 'claude-latest', effort: 'medium' }, scout: { model: 'gpt-latest' } } } };
+  const settings = readSettings({ config, overlay: false });
+  assert.deepEqual(settings.errors, []);
+  assert.equal(settings.effective.models.codex['worker-default'].model, model('worker-default', 'gpt'));
+  assert.equal(settings.effective.models.codex['worker-default'].effort, defaults.models.roles['worker-default'].gpt.effort);
+  assert.equal(settings.effective.models.codex.qa.effort, 'medium');
+  // A scout alias names the GPT family even on the Claude Code host.
+  assert.equal(settings.effective.models['claude-code'].scout.engine, 'codex');
+  assert.equal(settings.effective.models['claude-code'].scout.model, model('scout', 'gpt'));
+  assert.equal(settings.sources['models.codex.worker-default.engine'], 'product');
+  assert.equal(settings.sources['models.codex.worker-default.model'], 'pack');
+  assert.equal(settings.sources['models.codex.worker-default.effort'], 'pack');
+  assert.throws(() => resolveAliases({ models: { roles: { 'worker-default': { engine: 'claude', model: 'gpt-latest' } } } }), /another family/);
+  assert.throws(() => resolveAliases({ models: { roles: { 'worker-default': { model: 'claude-latest' } } } }), /no claude model/);
+});
+
+test('deprecated fields warn once each through the config check; pairing records and the lane switch stay quiet', () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-deprecated-'));
+  try {
+    fs.mkdirSync(path.join(repo, '.agents'));
+    const config = structuredClone(productShapes.monoShape);
+    Object.assign(config, { deployApproval: 'risky-only' });
+    config.workflows = { ...config.workflows, deploy: 'text', qa: 'text' };
+    config.orchestration.delivery = { ...config.orchestration.delivery, attemptCap: 4, collectionTimeoutSec: 1, confirmationTimeoutSec: 1 };
+    fs.writeFileSync(path.join(repo, CONFIG_FILE), JSON.stringify(config));
+    const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', repo, '--check'], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    const warnings = result.stdout.split('\n').filter(line => line.startsWith('Warning: '));
+    const expected = [...defaults.deprecatedFields.warn, ...defaults.deprecatedFields.humanText];
+    assert.deepEqual(warnings.map(line => line.split(' ')[1]).sort(), [...expected].sort());
+    for (const field of defaults.deprecatedFields.silent) assert.doesNotMatch(result.stdout, new RegExp(field.replace('.', '\\.')));
+    assert.deepEqual(deprecatedFields(config).map(entry => entry.field).sort(), [...expected, ...defaults.deprecatedFields.silent].sort());
+  } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+});
+
+test('a new product gets a minimal file of explicit choices that passes the check in the new shape', () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-new-'));
+  try {
+    const write = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', repo, '--project-name', 'Fixture New', '--write'], { encoding: 'utf8' });
+    assert.equal(write.status, 0, write.stderr);
+    const config = JSON.parse(fs.readFileSync(path.join(repo, CONFIG_FILE), 'utf8'));
+    assert.deepEqual(Object.keys(config), ['schemaVersion', 'projectName', 'linearTeam', 'languages']);
+    assert.equal(isOldShape(config), false);
+    const check = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', repo, '--check'], { encoding: 'utf8' });
+    assert.equal(check.status, 0, check.stderr);
+    assert.doesNotMatch(check.stdout, /Warning/);
+    // design.tool figma is accepted ahead of the Figma stage (U17).
+    fs.writeFileSync(path.join(repo, CONFIG_FILE), JSON.stringify({ ...config, design: { tool: 'figma' } }));
+    assert.equal(spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', repo, '--check'], { encoding: 'utf8' }).status, 0);
+    // An alias naming one family with an engine of the other fails the check.
+    fs.writeFileSync(path.join(repo, CONFIG_FILE), JSON.stringify({ ...config, models: { roles: { 'worker-default': { engine: 'claude', model: 'gpt-latest' } } } }));
+    const alias = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', repo, '--check'], { encoding: 'utf8' });
+    assert.equal(alias.status, 1); assert.match(alias.stderr, /another family/);
+  } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+});
+
+test('a choice goes to the choices file while the main file is old, to the main file once it is new, and concurrent writers keep both', async () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-choice-'));
+  try {
+    fs.mkdirSync(path.join(repo, '.agents'));
+    const main = path.join(repo, CONFIG_FILE), choices = path.join(repo, CHOICES_FILE);
+    fs.writeFileSync(main, JSON.stringify(productShapes.redShape, null, 2) + '\n');
+    const bytes = fs.readFileSync(main);
+    const run = set => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo, '--set', set], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '', err = '';
+      child.stdout.on('data', data => { out += data; }); child.stderr.on('data', data => { err += data; });
+      child.on('close', code => code === 0 ? resolve(out.trim()) : reject(new Error(err)));
+    });
+    const written = await Promise.all([run('design.tool="figma"'), run('orchestration.ship.botChecks=[]'), run('models.roles.worker-default.model="gpt-latest"')]);
+    assert.deepEqual(written, [choices, choices, choices]);
+    assert.deepEqual(fs.readFileSync(main), bytes);
+    const saved = JSON.parse(fs.readFileSync(choices, 'utf8'));
+    assert.equal(saved.design.tool, 'figma'); assert.deepEqual(saved.orchestration.ship.botChecks, []); assert.equal(saved.models.roles['worker-default'].model, 'gpt-latest');
+    const settings = readSettings({ file: main });
+    assert.equal(settings.effective.design.tool, 'figma');
+    assert.deepEqual(settings.effective.reviewBots, []);
+    assert.equal(settings.effective.models.codex['worker-default'].model, model('worker-default', 'gpt'));
+    assert.deepEqual(readSettings({ file: main, overlay: false }).effective.design, { tool: 'paper' });
+    // The config check covers main and choices together.
+    assert.equal(spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', repo, '--check'], { encoding: 'utf8' }).status, 0);
+    // A new-shape main file takes the choice itself.
+    fs.rmSync(choices);
+    fs.writeFileSync(main, JSON.stringify({ schemaVersion: 1, projectName: 'Fixture', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } }));
+    assert.equal(writeChoice(repo, { 'design.tool': 'wonder' }), main);
+    assert.equal(JSON.parse(fs.readFileSync(main, 'utf8')).design.tool, 'wonder');
+    assert.equal(fs.existsSync(choices), false);
+  } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+});
+
+test('the scout helper takes the product scout override on the Claude Code host', () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-scout-'));
+  try {
+    fs.mkdirSync(path.join(repo, '.agents'));
+    const file = path.join(repo, CONFIG_FILE);
+    fs.writeFileSync(file, JSON.stringify({ models: { roles: { scout: { model: 'haiku', effort: 'low' } } } }));
+    const result = spawnSync(process.execPath, ['scripts/idea-gate.mjs', 'helper', '--host', 'claude-code', '--config', file], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    const route = JSON.parse(result.stdout);
+    assert.equal(route.model, 'haiku'); assert.equal(route.effort, 'low'); assert.equal(route.engine, 'claude');
+    const { fingerprint, ...expected } = runtime.resolveRole('scout', JSON.parse(fs.readFileSync(file, 'utf8')), { host: 'claude-code' });
+    assert.deepEqual(route, { ...expected, fingerprint });
+  } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+});
+
+test('a Design record with tool=figma passes the design gate and the worker design snapshot (U17)', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-figma-'));
+  const previousHome = process.env.HOME;
+  process.env.HOME = root;
+  try {
+    const project = '11111111-1111-1111-1111-111111111111', recordId = '44444444-4444-4444-4444-444444444444';
+    const images = '0e66fc587d5356f31cdfea5131276c0d91a3fb207004689e65920d7c964e5b73';
+    const source = path.join(root, 'source'), target = path.join(root, 'snapshot'), repo = path.join(root, 'product'), dump = path.join(source, 'design-input');
+    fs.mkdirSync(target, { recursive: true });
+    fs.cpSync(new URL('./fixtures/design-gate/valid/', import.meta.url), dump, { recursive: true });
+    const comments = path.join(dump, 'comments-1.json');
+    const text = fs.readFileSync(comments, 'utf8');
+    assert.match(text, /paper=https:\/\/app\.paper\.design\/file\/demo/);
+    fs.writeFileSync(comments, text.replace('paper=https://app.paper.design/file/demo', 'canvas=https://www.figma.com/design/fixture tool=figma'));
+    const directory = path.join(root, '.mono-agent-workflow/design/demo-product');
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(path.join(directory, 'memory.md'), `Репозиторий: ${repo}\n`);
+    fs.cpSync(path.join(dump, 'approved'), path.join(directory, 'approved', project), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.agents'), { recursive: true });
+    const config = path.join(repo, CONFIG_FILE);
+    fs.writeFileSync(config, JSON.stringify({ projectName: 'Demo Product', design: { tool: 'figma' } }));
+    fs.writeFileSync(path.join(source, 'design.json'), JSON.stringify({ issue: 'MONO-999', recordId, images, dump: 'design-input' }));
+    const body = `# Прочитать сначала\nДизайн: запись mono-design ${recordId}, images ${images}\n\n# Снимок контекста\nПравило.\n`;
+    const result = copyDesignSnapshot(source, target, 'MONO-999', body, config, project);
+    assert.equal(result.recordId, recordId);
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the comparison command reports same for one pack and a difference when the defaults change', () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-compare-'));
+  try {
+    const files = Object.entries(productShapes).map(([name, config]) => {
+      const file = path.join(scratch, `${name}.json`); fs.writeFileSync(file, JSON.stringify(config)); return file;
+    });
+    const own = path.resolve(import.meta.dirname, '..');
+    const same = spawnSync(process.execPath, ['scripts/settings-compare.mjs', '--old', own, '--json', ...files], { encoding: 'utf8' });
+    assert.equal(same.status, 0, same.stderr);
+    const rows = JSON.parse(same.stdout);
+    assert.equal(rows.length, 4);
+    for (const row of rows) { assert.equal(row.same, true); assert.match(row.sha256, /^[a-f0-9]{64}$/); }
+    const changed = path.join(scratch, 'pack');
+    for (const name of ['scripts', 'references']) fs.cpSync(path.join(own, name), path.join(changed, name), { recursive: true });
+    fs.copyFileSync(path.join(own, 'VERSION'), path.join(changed, 'VERSION'));
+    const file = path.join(changed, 'scripts/settings-defaults.json'), edited = JSON.parse(fs.readFileSync(file, 'utf8'));
+    edited.delivery.pollSec = 11;
+    fs.writeFileSync(file, JSON.stringify(edited));
+    const differs = spawnSync(process.execPath, ['scripts/settings-compare.mjs', '--old', changed, '--json', files[1]], { encoding: 'utf8' });
+    assert.equal(differs.status, 1, differs.stderr);
+    const [row] = JSON.parse(differs.stdout);
+    assert.equal(row.sections.delivery, false);
+    assert.equal(row.sections.models, true);
+  } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+});

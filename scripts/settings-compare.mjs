@@ -1,0 +1,108 @@
+#!/usr/bin/env node
+// MONO-545 (U15): compares the effective settings two pack versions give the same product files: models and efforts
+// of every role on both hosts (with fingerprints and required pairings), delivery timings, tester, review bots,
+// landing and rule dates. Product files are read only; their paths are arguments, nothing is copied into the pack.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { pathToFileURL, fileURLToPath } from 'node:url';
+
+const OWN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const HOSTS = ['claude-code', 'codex'];
+const SECTIONS = ['models', 'efforts', 'pairings', 'delivery', 'tester', 'reviewBots', 'landing', 'rules'];
+
+const attempt = compute => { try { return compute(); } catch (error) { return { error: error.message }; } };
+const load = async (pack, name) => fs.existsSync(path.join(pack, 'scripts', name)) ? import(pathToFileURL(path.join(pack, 'scripts', name)).href) : {};
+
+// What one pack version makes of one parsed product file.
+export async function effectiveSummary(pack, config) {
+  const runtime = await load(pack, 'runtime.mjs'), idea = await load(pack, 'idea-gate.mjs'), polish = await load(pack, 'polish-gate.mjs');
+  const recipe = await load(pack, 'qa-recipe.mjs'), gate = await load(pack, 'qa-gate.mjs');
+  const models = {}, efforts = {}, pairings = {};
+  for (const host of HOSTS) {
+    models[host] = {}; efforts[host] = {};
+    for (const role of Object.keys(runtime.ROLE_ENGINES)) {
+      const route = attempt(() => runtime.resolveRole(role, config, { packRoot: pack, host }));
+      if (route.error) { models[host][role] = route; efforts[host][role] = route; continue; }
+      const { effort, effortByRisk, fingerprint, ...rest } = route;
+      models[host][role] = { ...rest, fingerprint };
+      efforts[host][role] = effortByRisk ?? effort;
+    }
+    pairings[host] = Object.fromEntries(['autoreview', 'code-review'].map(reviewerRole =>
+      [reviewerRole, attempt(() => runtime.requiredPairings(config, { packRoot: pack, host, reviewerRole }))]));
+  }
+  const source = recipe.qaRecipeSource ?? gate.qaRecipeSource;
+  return {
+    models, efforts, pairings,
+    delivery: attempt(() => runtime.deliveryConfig(config)),
+    tester: {
+      valid: attempt(() => { if (config.qa !== undefined) recipe.validateQaConfig(config.qa, config); return true; }),
+      recipe: attempt(() => source(config)),
+      recipeDigest: attempt(() => gate.qaRecipeDigest(config)),
+      beforeMerge: config.qa?.beforeMerge !== false,
+    },
+    reviewBots: attempt(() => runtime.shipBotChecks(config)),
+    landing: attempt(() => runtime.validateLanding(config)),
+    rules: {
+      ideaSince: config.ideaGate?.since ?? idea.IDEA_GATE_DEFAULT_SINCE,
+      researchSince: config.researchGate?.since === undefined ? idea.RESEARCH_GATE_DEFAULT_SINCE : config.researchGate.since,
+      polishSince: attempt(() => polish.polishSince ? polish.polishSince(config) : null),
+    },
+  };
+}
+
+function fileIdentity(file) {
+  const bytes = fs.readFileSync(file);
+  let commit = null;
+  try { commit = execFileSync('git', ['-C', path.dirname(file), 'log', '-1', '--format=%H', '--', path.basename(file)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null; } catch {}
+  return { file, commit, sha256: crypto.createHash('sha256').update(bytes).digest('hex') };
+}
+
+export async function compareFiles({ oldPack, newPack = OWN_ROOT, files }) {
+  const rows = [];
+  for (const file of files) {
+    const identity = fileIdentity(file), config = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const before = await effectiveSummary(oldPack, config), after = await effectiveSummary(newPack, config);
+    const sections = Object.fromEntries(SECTIONS.map(name => [name, JSON.stringify(before[name]) === JSON.stringify(after[name])]));
+    rows.push({ ...identity, sections, same: Object.values(sections).every(Boolean), ...(Object.values(sections).every(Boolean) ? {} :
+      { differences: Object.fromEntries(SECTIONS.filter(name => !sections[name]).map(name => [name, { old: before[name], new: after[name] }])) }) });
+  }
+  return rows;
+}
+
+function extractRef(ref) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-old-'));
+  const archive = execFileSync('git', ['-C', OWN_ROOT, 'archive', '--format=tar', ref], { maxBuffer: 1 << 30 });
+  execFileSync('tar', ['-x', '-C', dir], { input: archive });
+  return dir;
+}
+
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {
+  const argv = process.argv.slice(2), options = { files: [] };
+  try {
+    while (argv.length) {
+      const arg = argv.shift();
+      if (['--old', '--new', '--old-ref'].includes(arg)) { if (!argv[0]) throw new Error(`${arg} needs a value`); options[arg.slice(2)] = argv.shift(); }
+      else if (arg === '--json') options.json = true;
+      else if (arg === '--help') { options.help = true; }
+      else options.files.push(path.resolve(arg));
+    }
+    if (options.help || (!options.old && !options['old-ref']) || !options.files.length) {
+      console.log('Usage: settings-compare.mjs (--old PACK_DIR | --old-ref TAG) [--new PACK_DIR] [--json] CONFIG_FILE...');
+      process.exitCode = options.help ? 0 : 2;
+    } else {
+      const oldPack = options.old ? path.resolve(options.old) : extractRef(options['old-ref']);
+      const rows = await compareFiles({ oldPack, newPack: options.new ? path.resolve(options.new) : OWN_ROOT, files: options.files });
+      if (options['old-ref']) fs.rmSync(oldPack, { recursive: true, force: true });
+      if (options.json) console.log(JSON.stringify(rows, null, 2));
+      else {
+        console.log(['file', 'commit', 'sha256', ...SECTIONS].join(' | '));
+        for (const row of rows) console.log([row.file, row.commit ?? 'not in git', row.sha256, ...SECTIONS.map(name => row.sections[name] ? 'same' : 'DIFF')].join(' | '));
+        for (const row of rows.filter(row => !row.same)) console.log(`\n${row.file}\n${JSON.stringify(row.differences, null, 2)}`);
+      }
+      process.exitCode = rows.every(row => row.same) ? 0 : 1;
+    }
+  } catch (error) { console.error(error.message); process.exitCode = 1; }
+}

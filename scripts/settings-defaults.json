@@ -1,0 +1,78 @@
+{
+  "schemaVersion": 1,
+  "models": {
+    "families": { "gpt": "codex", "claude": "claude" },
+    "aliases": { "gpt-latest": "gpt", "claude-latest": "claude" },
+    "roles": {
+      "orchestrator": { "claude": { "model": "session-selected", "effort": null } },
+      "second-voice": { "gpt": { "model": "gpt-6.2-astra", "effort": "high" } },
+      "second-voice-alt": { "claude": { "model": "claude-opus-5-5", "effort": "high" } },
+      "worker-default": { "gpt": { "model": "gpt-6.2-sol", "effort": "high" } },
+      "worker-complex": { "gpt": { "model": "gpt-6.2-sol", "effort": "xhigh" } },
+      "worker-claude": { "claude": { "model": "claude-opus-5-5", "effort": "high" } },
+      "idea-helper": {
+        "claude": { "model": "claude-opus-5-5", "effort": "high" },
+        "gpt": { "model": "gpt-6.2-sol", "effort": "high" }
+      },
+      "scout": {
+        "claude": { "model": "sonnet", "effort": "medium" },
+        "gpt": { "model": "gpt-6-luna", "effort": "high" }
+      },
+      "qa": { "claude": { "model": "claude-opus-5-5", "effort": "high" } },
+      "code-review": { "gpt": { "model": "gpt-6.1-sol", "effort": "high" } },
+      "code-review-checker": { "claude": { "model": "claude-opus-5-5", "effort": "high" } },
+      "autoreview": {
+        "claude": {
+          "model": "claude-opus-5-5",
+          "effortByRisk": { "tiny": "low", "standard": "medium", "deep": "high", "risky": "high", "riskyCritical": "xhigh" }
+        }
+      }
+    },
+    "hostFamilies": { "claude-code": "claude", "codex": "gpt" },
+    "legacyNames": {
+      "second-voice": { "gpt": ["gpt-6-astra", "gpt-6.1-sol"] },
+      "second-voice-alt": { "claude": ["claude-opus-5"] },
+      "worker-default": { "gpt": ["gpt-6-sol", "gpt-5.6-sol", "gpt-6.1-sol"] },
+      "worker-complex": { "gpt": ["gpt-6-astra", "gpt-6-sol", "gpt-5.6-sol", "gpt-6.1-sol"] },
+      "worker-claude": { "claude": ["claude-opus-5"] },
+      "idea-helper": { "gpt": ["gpt-6-sol", "gpt-5.6-sol", "gpt-6.1-sol"], "claude": ["claude-opus-5"] },
+      "qa": { "claude": ["claude-opus-5"] },
+      "code-review": { "gpt": ["gpt-6-sol", "gpt-5.6-sol"] },
+      "code-review-checker": { "claude": ["claude-opus-5"] },
+      "autoreview": { "claude": ["claude-opus-5"] }
+    }
+  },
+  "delivery": {
+    "collectionRetries": 1,
+    "quietSec": 120,
+    "evidenceLimitSec": 7200,
+    "pollSec": 10,
+    "stallSec": 120,
+    "ackWaitSec": 420,
+    "hostVerification": false
+  },
+  "reviewBots": {
+    "ship": ["Greptile Review"],
+    "recognized": ["Greptile Review", "Devin Review"]
+  },
+  "rules": {
+    "ideaSince": "2026-10-18",
+    "researchSince": "2026-10-19",
+    "polishSince": null
+  },
+  "deprecatedFields": {
+    "warn": [
+      "workflows.implementation",
+      "workflows.ship",
+      "workflows.reviewFeedback",
+      "deployApproval",
+      "prerequisites.autoreviewHelper",
+      "orchestration.delivery.attemptCap",
+      "orchestration.delivery.collectionTimeoutSec",
+      "orchestration.delivery.confirmationTimeoutSec",
+      "models.roles.autoreview"
+    ],
+    "silent": ["models.pairingAccepted", "issueOnlyLane.enabled"],
+    "humanText": ["workflows.deploy", "workflows.qa"]
+  }
+}

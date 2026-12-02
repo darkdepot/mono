@@ -1,7 +1,8 @@
 # Model Policy
 
 Validate routes before commands/dispatches/certificates.
-Link `role:<role>` to `#roles`; report values.
+Link `role:<role>` to `#roles`; report values. Source:
+`scripts/settings-defaults.json`; the table mirrors it.
 
 ## Roles
 
@@ -29,17 +30,17 @@ Owner approves pairs; disclose equal-model review.
 
 ## Product overrides
 
-`.agents/mono-workflow.config.json` `models.roles` overrides a role route (engine|transport,
+`models.roles` in the product config overrides a role route (engine|transport,
 model, effort|effortByRisk, provider); omissions inherit, unknown fields/secrets fail
-(fields and efforts: HANDBOOK Project Config; engine matrix `ROLE_ENGINES`).
+(HANDBOOK Project Config; matrix `ROLE_ENGINES`).
 `orchestrator` and `second-voice-alt` cannot be overridden; Second Voice requires
 native Codex. Workers: codex-cli → worker-default|worker-complex; claude-cli →
 worker-claude (native subscription).
 
 `models.pairingAccepted[]` binds producer and reviewer routes field for field across
 five risks (`requiredPairings(config,{reviewerRole:'code-review'})`: reviewer.role
-and reviewer.checker); any change renews owner acceptance. Default: legacy
-`autoreview`. Acceptance never waives native auth or different families.
+and reviewer.checker); any change renews owner acceptance. Acceptance never
+waives native auth or different families.
 
 ## Audience profile
 
@@ -47,7 +48,7 @@ and reviewer.checker); any change renews owner acceptance. Default: legacy
 
 ## Application boundary
 
-`resolveRole(role, config)`: table → override. Launch from immutable BASE; pin
+`resolveRole(role, config)`: defaults → override. Launch from immutable BASE; pin
 `modelRoutes{base,configDigest,roles}` (launch role, `code-review`,
 `code-review-checker`; legacy `autoreview` pins valid) in dispatch/request/registry.
 Resume keeps pins; edits reach new launches only; change role models only between waves.

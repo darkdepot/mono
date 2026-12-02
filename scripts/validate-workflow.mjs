@@ -5407,6 +5407,22 @@ function validateProjectUpdateSurface() {
 // MONO-69: model cells are data, never fixture expectations. Role bindings,
 // command fields, route keys and effort values are structural contracts.
 const MODEL_POLICY_PATH = "references/model-policy.md";
+// MONO-545 (U2): the role models and efforts live in the pack's defaults file; the policy table mirrors it and this
+// check holds the two equal, so the table stays the readable reference and the file the one source.
+const SETTINGS_DEFAULTS_PATH = "scripts/settings-defaults.json";
+const HOST_ROLES = ["idea-helper", "scout"];
+function defaultsPolicyCells(defaults, role) {
+  const entry = defaults.models.roles[role];
+  if (role === "orchestrator") return { model: entry.claude.model, effort: "n/a" };
+  if (role === "autoreview") return { model: entry.claude.model, effort: Object.entries(entry.claude.effortByRisk).map(([risk, effort]) => `${risk}: ${effort}`).join("; ") };
+  if (HOST_ROLES.includes(role)) {
+    const [claude, gpt] = [entry.claude, entry.gpt];
+    return { model: `claude-code: ${claude.model}; codex: ${gpt.model}`,
+      effort: claude.effort === gpt.effort ? claude.effort : `claude-code: ${claude.effort}; codex: ${gpt.effort}` };
+  }
+  const [only] = Object.values(entry);
+  return { model: only.model, effort: only.effort };
+}
 const MODEL_ROLES = [
   "orchestrator", "second-voice", "second-voice-alt", "worker-default",
   "worker-complex", "worker-claude", "autoreview", "idea-helper", "scout", "qa", "code-review", "code-review-checker",
@@ -5586,9 +5602,23 @@ function checkModelPolicy(base) {
       errors.push(`${file}: role binding must be ${expected.join(", ")}; found ${[...found].join(", ") || "none"}`);
     }
   }
+  try {
+    const defaults = JSON.parse(body(SETTINGS_DEFAULTS_PATH));
+    for (const [role, entry] of roles) {
+      const cells = defaultsPolicyCells(defaults, role);
+      if (cells.model !== entry.model || cells.effort !== entry.effort) errors.push(`${MODEL_POLICY_PATH}: role ${role} differs from ${SETTINGS_DEFAULTS_PATH}`);
+    }
+    // Claude Code reads a scout's model and effort from the agent file's front matter: it equals the pack's scout default.
+    for (const name of fs.readdirSync(path.join(base, "agents")).filter((name) => name.endsWith(".md"))) {
+      const head = body(`agents/${name}`).split("---")[1] ?? "";
+      const field = (key) => new RegExp(`^${key}: (.+)$`, "m").exec(head)?.[1].trim();
+      if (field("model") !== defaults.models.roles.scout.claude.model || field("effort") !== defaults.models.roles.scout.claude.effort)
+        errors.push(`agents/${name}: scout model/effort differs from ${SETTINGS_DEFAULTS_PATH}`);
+    }
+  } catch (error) { errors.push(`${SETTINGS_DEFAULTS_PATH}: ${error.message}`); }
   for (const file of [...modelActiveFiles(base), "AGENTS.md"]) {
     const text = body(file);
-    if (file !== MODEL_POLICY_PATH) {
+    if (file !== MODEL_POLICY_PATH && file !== SETTINGS_DEFAULTS_PATH) {
       for (const id of executableModelIds(text)) errors.push(`${file}: executable model id outside policy: ${id}`);
     }
     for (const ref of modelRoleReferences(text)) {
@@ -5684,13 +5714,33 @@ function validateModelPolicyFixtures() {
     const file = (name) => path.join(scratch, name);
     const originalPolicy = fs.readFileSync(file(MODEL_POLICY_PATH), "utf8");
     const originals = new Map();
-    function change(name, transform) {
+    function change(name, transform, { sync = true } = {}) {
       const before = fs.readFileSync(file(name), "utf8");
       const after = transform(before);
       if (typeof after !== "string" || after === before) throw new Error(`Fixture did not change ${name}`);
       if (!originals.has(name)) originals.set(name, before);
       fs.writeFileSync(file(name), after);
       if (fs.readFileSync(file(name), "utf8") !== after) throw new Error(`Fixture write failed: ${name}`);
+      if (name === MODEL_POLICY_PATH && sync) syncDefaults();
+    }
+    // A policy cell fixture moves the defaults file with the table (the authority moved there in MONO-545); the
+    // table/file equality has its own negative fixtures below.
+    function syncDefaults() {
+      const before = fs.readFileSync(file(SETTINGS_DEFAULTS_PATH), "utf8");
+      if (!originals.has(SETTINGS_DEFAULTS_PATH)) originals.set(SETTINGS_DEFAULTS_PATH, before);
+      const defaults = JSON.parse(before), split = (value) => Object.fromEntries(value.split(";").map((part) => part.split(":").map((x) => x.trim())));
+      for (const line of fs.readFileSync(file(MODEL_POLICY_PATH), "utf8").split("\n")) {
+        const role = rowKey(line), entry = defaults.models.roles[role];
+        if (!entry || !MODEL_ROLES.includes(role)) continue;
+        const [model, effort] = line.split("|").slice(2, 4).map((cell) => cell.trim().replaceAll("`", ""));
+        if (HOST_ROLES.includes(role)) {
+          const models = model.includes(":") ? split(model) : {}, efforts = effort.includes(":") ? split(effort) : { "claude-code": effort, codex: effort };
+          Object.assign(entry.claude, { model: models["claude-code"] ?? model, effort: efforts["claude-code"] });
+          Object.assign(entry.gpt, { model: models.codex ?? model, effort: efforts.codex });
+        } else if (role === "autoreview") Object.assign(entry.claude, { model, effortByRisk: split(effort) });
+        else Object.assign(Object.values(entry)[0], { model, effort: role === "orchestrator" ? null : effort });
+      }
+      fs.writeFileSync(file(SETTINGS_DEFAULTS_PATH), `${JSON.stringify(defaults, null, 2)}\n`);
     }
     function restore() {
       for (const [name, text] of originals) {
@@ -5764,6 +5814,17 @@ function validateModelPolicyFixtures() {
     check();
     console.log("PASS model-policy AE1: changed cell, unchanged fixtures");
     restore(); check();
+    // A role default or the Claude scout front matter kept on one side only is a second authority.
+    function negativeEarly(label, mutate, expected) {
+      try { mutate(); expectCommandFailure(label, check, expected); } finally { restore(); check(); }
+      console.log(`PASS model-policy ${label}: red (${expected}), restored green`);
+    }
+    negativeEarly("table without defaults file", () => change(MODEL_POLICY_PATH, (text) => cell(text, "worker-default", 1, fabricated("gpt", "c")), { sync: false }),
+      `${MODEL_POLICY_PATH}: role worker-default differs from ${SETTINGS_DEFAULTS_PATH}`);
+    negativeEarly("defaults file without table", () => change(SETTINGS_DEFAULTS_PATH, (text) => text.replace(`"effort": "xhigh"`, `"effort": "max"`)),
+      `${MODEL_POLICY_PATH}: role worker-complex differs from ${SETTINGS_DEFAULTS_PATH}`);
+    negativeEarly("scout front matter", () => change("agents/code-scout.md", (text) => text.replace(/^effort: .+$/m, "effort: low")),
+      `agents/code-scout.md: scout model/effort differs from ${SETTINGS_DEFAULTS_PATH}`);
     function negative(label, mutate, expected) {
       const previousFailures = failures.length;
       try {

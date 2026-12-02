@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { deliveryConfig, validateModels, validateLanding } from "./runtime.mjs";
+import { CHOICES_FILE, deprecatedFields, overlayChoices, resolveAliases } from "./settings.mjs";
 import { preapplyMandate } from "./orchestrator/preapply.mjs";
 import { validateIdeaGate, validateResearchGate } from "./idea-gate.mjs";
 import { validatePolishGate } from "./polish-gate.mjs";
@@ -104,6 +105,8 @@ function parseList(value) {
     .filter(Boolean);
 }
 
+// MONO-545: a new product's file holds only its explicit choices (name, Linear team, languages); everything else
+// comes from the pack's defaults (scripts/settings-defaults.json) through scripts/settings.mjs.
 function defaultConfig(projectName) {
   return {
     schemaVersion: 1,
@@ -113,18 +116,16 @@ function defaultConfig(projectName) {
       linear: "Russian",
       repo: "English",
     },
-    artifactRoots: [],
-    workflows: {
-      implementation: null,
-      ship: null,
-      documentation: null,
-      reviewFeedback: null,
-    },
   };
 }
 
 function parseLegacyMarkdownConfig(text, projectName) {
-  const config = defaultConfig(projectName);
+  // A migrated legacy file keeps what it carried, in its old shape.
+  const config = {
+    ...defaultConfig(projectName),
+    artifactRoots: [],
+    workflows: { implementation: null, ship: null, documentation: null, reviewFeedback: null },
+  };
   for (const line of text.split("\n")) {
     const match = line.match(/^\s*-\s*([^:]+):\s*(.*)$/);
     if (!match) continue;
@@ -211,19 +212,21 @@ function validateConfig(config, failures) {
       }
     }
   }
-  if (!Array.isArray(config.artifactRoots)) {
+  // artifactRoots and workflows are optional (MONO-545); a value present is still checked.
+  if (!("artifactRoots" in config)) {
+    // absent: no artifact roots
+  } else if (!Array.isArray(config.artifactRoots)) {
     failures.push("Project config artifactRoots must be an array");
   } else if (!config.artifactRoots.every((entry) => typeof entry === "string" && entry.trim().length > 0)) {
     failures.push("Project config artifactRoots entries must be non-empty strings");
   }
-  if (!config.workflows || typeof config.workflows !== "object") {
-    failures.push("Project config missing workflows");
+  if (!("workflows" in config)) {
+    // absent: built-in workflows
+  } else if (!config.workflows || typeof config.workflows !== "object" || Array.isArray(config.workflows)) {
+    failures.push("Project config workflows must be an object");
   } else {
     for (const field of ["implementation", "ship", "documentation", "reviewFeedback"]) {
-      if (!(field in config.workflows)) {
-        failures.push(`Project config missing workflows.${field}`);
-        continue;
-      }
+      if (!(field in config.workflows)) continue;
       const value = config.workflows[field];
       if (value !== null && (typeof value !== "string" || value.trim().length === 0)) {
         failures.push(`Project config workflows.${field} must be a string or null`);
@@ -245,8 +248,8 @@ function validateConfig(config, failures) {
     const design = config.design;
     if (!design || typeof design !== "object" || Array.isArray(design)) {
       failures.push("Project config design must be an object");
-    } else if ("tool" in design && !["paper", "wonder"].includes(design.tool)) {
-      failures.push("Project config design.tool must be one of: paper, wonder (omitted defaults to paper)");
+    } else if ("tool" in design && !["paper", "wonder", "figma"].includes(design.tool)) {
+      failures.push("Project config design.tool must be one of: paper, wonder, figma (omitted defaults to paper)");
     }
   }
   if ("issueOnlyLane" in config) {
@@ -307,7 +310,7 @@ function validateConfig(config, failures) {
   if (hasPlaceholder(currentFields)) {
     failures.push("Project config contains unresolved <...> placeholder");
   }
-  try { validateModels(config); } catch (error) { failures.push(error.message); }
+  try { validateModels(resolveAliases(config).config); } catch (error) { failures.push(error.message); }
   try { validateLanding(config); } catch (error) { failures.push(error.message); }
   try { validateIdeaGate(config.ideaGate); } catch (error) { failures.push(error.message); }
   try { validateResearchGate(config.researchGate); } catch (error) { failures.push(error.message); }
@@ -382,13 +385,28 @@ function writeConfig(repo, config) {
 
 function checkProject(repo) {
   const failures = [];
+  const warnings = [];
   const configPath = path.join(repo, CONFIG_RELATIVE_PATH);
   if (!fs.existsSync(configPath)) {
     failures.push(`Missing project config: ${CONFIG_RELATIVE_PATH}`);
   } else {
     const config = readJsonConfig(configPath, failures);
-    if (config) validateConfig(config, failures);
+    // The pack's own choices for an old-shape file live next to it (MONO-545, U9); the check covers both together.
+    const choicesPath = path.join(repo, CHOICES_FILE);
+    let choices = null;
+    if (config && fs.existsSync(choicesPath)) {
+      try { choices = JSON.parse(fs.readFileSync(choicesPath, "utf8")); } catch (error) { failures.push(`Choices file is not valid JSON: ${CHOICES_FILE} (${error.message})`); }
+      if (choices !== null && (typeof choices !== "object" || Array.isArray(choices))) { failures.push(`Choices file must be a JSON object: ${CHOICES_FILE}`); choices = null; }
+    }
+    if (config) validateConfig(choices ? overlayChoices(config, choices) : config, failures);
+    // Deprecated fields are accepted with one warning line each; pairingAccepted and issueOnlyLane.enabled quietly.
+    if (config && typeof config === "object" && !Array.isArray(config)) {
+      for (const { field, kind } of deprecatedFields(config)) {
+        if (kind !== "silent") warnings.push(`Warning: ${field} is deprecated${kind === "humanText" ? "; its text stays until you move it" : ""}`);
+      }
+    }
   }
+  for (const warning of warnings) console.log(warning);
 
   const legacyFiles = scanLegacyProjectFiles(repo);
   for (const relativePath of legacyFiles) {

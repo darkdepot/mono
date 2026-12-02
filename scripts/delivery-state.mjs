@@ -15,7 +15,7 @@ export { captureCriteria } from "./delivery-criteria.mjs";
 
 export const PHASES = ["code", "preflight", "ship"];
 export const PARKED_REASONS = ["blocked", "needs-decision", "needs-human", "drift-candidate", "timed-out", "scope-drift-needs-handoff", "write-unconfirmed", "evidence-limit"];
-export function correlatedDeliveryReport(report, stat, entry, logStat, stallSec = 120) {
+export function correlatedDeliveryReport(report, stat, entry, logStat, stallSec = deliveryConfig({}).stallSec) {
   return workerTransport(entry?.transport)?.correlatesReports === true && entry.stage === "mono-deliver" && identity(entry) && identity(report) &&
     report.issue === entry.issue && report.stage === entry.stage && report.attempt === entry.attempt &&
     IDENTITY_FIELDS.every(field => report[field] === entry[field]) &&

@@ -60,8 +60,8 @@ Spec или задача, созданные во время Idea без явн�
 `ready|hold|not-required` и непустой `reason` для `hold` и `not-required`; иначе
 FAIL → `mono:research`. Без документа можно, только если у последнего старта или
 утверждения пакета (того, по которому был запуск) `approval.createdAt` строго
-раньше `researchGate.since` из конфига, иначе `RESEARCH_GATE_DEFAULT_SINCE` из
-`<корень>/scripts/idea-gate.mjs`. Иначе FAIL → `mono:research`.
+раньше `researchGate.since` из конфига, иначе `rules.researchSince` из
+`<корень>/scripts/settings-defaults.json`. Иначе FAIL → `mono:research`.
 
 Старый путь: ни одной записи `mono-prd: approved` и одобренный старый пакет —
 комментарий утверждения прежнего Handoff, который принимает запуск (ровно один

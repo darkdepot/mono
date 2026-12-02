@@ -172,7 +172,7 @@ mono-package: recorded project=<uuid проекта> version=<n> previous=<id к
 по всем задачам проекта; без задачи пакета `tasks-missing`).
 Новые правила: первая версия записи (`version=1 previous=none` в цепочке
 `previous=`) создана не раньше момента выпуска (`polishGate.since` конфига, иначе
-`POLISH_RULES_DEFAULT_SINCE` в `<корень>/scripts/idea-gate.mjs`; точный момент
+`rules.polishSince` в `<корень>/scripts/settings-defaults.json`; точный момент
 ISO UTC, равенство уже новые правила) или ремонт добавил задачу доводки. Тогда
 последняя строка «Задач» — одна задача с причиной `доводка`, зависит от всех
 остальных; в Linear метка `Доводка` тем же путём, что `Этап`, и Blocked by всеми

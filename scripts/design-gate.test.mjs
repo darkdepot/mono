@@ -18,10 +18,13 @@ function fixture(run) {
   const config = path.join(repo, '.agents', 'mono-workflow.config.json');
   fs.writeFileSync(config, JSON.stringify({ projectName:'Demo Product' }));
   // Isolate the home directory while exercising the shipped route switch.
-  const script = path.join(root, 'idea-gate.mjs');
+  // A pack-shaped copy: the gate reads its rule dates through the settings reader beside it (MONO-545).
+  const script = path.join(root, 'scripts', 'idea-gate.mjs');
+  fs.mkdirSync(path.dirname(script));
   fs.writeFileSync(script, fs.readFileSync(new URL('./idea-gate.mjs', import.meta.url), 'utf8')
     .replace("const DESIGN_HOME = path.join(os.homedir(), '.mono-agent-workflow', 'design');", `const DESIGN_HOME = ${JSON.stringify(home)};`));
-  fs.copyFileSync(new URL('./runtime.mjs', import.meta.url), path.join(root, 'runtime.mjs'));
+  for (const name of ['runtime.mjs', 'settings.mjs', 'settings-defaults.json', 'qa-recipe.mjs'])
+    fs.copyFileSync(new URL(`./${name}`, import.meta.url), path.join(root, 'scripts', name));
   const change = (name, mutate) => {
     const file = path.join(dump, name), value = JSON.parse(fs.readFileSync(file));
     mutate(value); fs.writeFileSync(file, JSON.stringify(value));
@@ -63,7 +66,7 @@ for (const fields of [
   'paper=https://example.test/old canvas=https://example.test/new',
   'paper=https://example.test/old tool=paper',
   'canvas=https://example.test/new', 'tool=paper',
-  'canvas=https://example.test/new tool=figma',
+  'canvas=https://example.test/new tool=sketch',
   'canvas=http://example.test/new tool=wonder',
   'canvas=https://example.test/new tool=paper tool=wonder',
 ]) test(`newest malformed design never falls back: ${fields}`, () => fixture(({ change, check }) => {
