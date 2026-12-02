@@ -1137,3 +1137,31 @@ test('MONO-529 review 3: an ungated outcome keeps the finished task rows while t
   assert.deepEqual([out.qa.tester, out.qa.scopes, out.qa.lists.separate.map(row => `${row.scope}:${row.bug}`), out.qa.lists.standGap.map(row => row.item)],
     ['waiting', { task: 'passed', project: 'waiting' }, ['task:S1'], ['L-EMPTY']]);
 });
+
+// MONO-529 review 3 round 1 (Codex, P1): an ungated merge whose state write failed still closes, but its owed advance
+// (run qaRevision null) holds every later gated merge on that root until its own merge call is repeated.
+test('MONO-529 review 3: an owed state advance of an ungated merge holds the next gated merge', async t => {
+  const f = fixture(t), state = () => JSON.parse(fs.readFileSync(path.join(f.root, 'qa/state.json')));
+  let refuse = 1; const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (from, to) => { if (refuse && String(to).endsWith(path.join('qa', 'state.json'))) { refuse--; throw Object.assign(new Error('EIO: i/o error, rename'), { code: 'EIO' }); } return rename(from, to); });
+  assert.equal((await f.call('merge')).state, 'merged', 'an ungated merge never stops on qa/');
+  assert.equal(f.savedRun().qaRevision, null);
+  await f.call('prove'); assert.equal((await f.call('outcome')).state, 'closed');
+  // The next task is gated and green, but the earlier merge is not in qa/state.json yet.
+  const toHead = (head, issue, merged) => {
+    f.request.head = head; f.request.issue = issue; f.request.certificate = cert(head, issue);
+    f.mutate(s => { s.head = head; s.merged = merged; s.checks[0].checkSuite.commit.oid = head;
+      s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${head}`, created_at: new Date(s.clock).toISOString() }]; });
+  };
+  toHead(F, 'MONO-424', false); qaGate(f, 'MONO-424', F, { green: true });
+  const held = await f.call('merge');
+  assert.deepEqual([held.state, f.read().merged], ['blocked', false]);
+  assert.match(held.reason, /merge of MONO-423 \(a{40}\) is not recorded in qa\/state.json; repeat its deploy merge/);
+  // Repeating the earlier merge call records it; the gated merge then goes ahead.
+  const revision = state().revision ?? 0;
+  toHead(H, 'MONO-423', true);
+  assert.equal((await f.call('merge')).state, 'merged');
+  assert.equal(state().revision, revision + 1);
+  toHead(F, 'MONO-424', false);
+  assert.equal((await f.call('merge')).state, 'merged');
+});

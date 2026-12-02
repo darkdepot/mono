@@ -1698,3 +1698,26 @@ test('MONO-529 review 3: per-scope tester outcome keeps the finished rows of eac
   assert.deepEqual([red.state, red.scopes.task, red.scopes.project.state, bugs(red)],
     ['failed', { state: 'failed', finished: true }, 'passed', ['task:S1', 'project:S2']]);
 });
+
+// MONO-529 review 3 round 1 (Codex): per scope, a project waiting for the PR of a held task still lets the task pass
+// bring its rows; a settled verdict keeps its own name (unverified is not reported as failed).
+test('MONO-529 review 3: per scope a held chain waiting for a PR keeps the task rows; verdicts keep their name', t => {
+  const f = fixture(t); f.state.tasks[f.issue].project = 'project';
+  const project = f.state.projects.project = { heldIssues: [f.issue, 'EXAMPLE-3'], issues: [
+    { issue: f.issue, head: f.head, statusType: 'started', mergedAt: null, labels: [] },
+    { issue: 'EXAMPLE-3', head: null, statusType: 'unstarted', mergedAt: null, labels: [] }] };
+  f.saveState();
+  const task = f.save('task'); task.cert.bugs = [{ id: 'S1', class: 'successor', why: 'copy', summary: 'label typo' }]; task.flush();
+  const plain = qaDeliveryState(f.input), each = qaDeliveryState({ ...f.input, scopes: true });
+  assert.deepEqual(plain, { state: 'waiting', reason: 'QA: waiting for PR of EXAMPLE-3', connected: true,
+    lists: { passed: [], holding: [], polish: [], standGap: [], separate: [] } }, 'without the option nothing changes');
+  assert.deepEqual([each.state, each.reason, each.scopes, each.lists.separate.map(row => row.bug)],
+    ['waiting', 'QA: waiting for PR of EXAMPLE-3', { project: { state: 'waiting', finished: false }, task: { state: 'passed', finished: true } }, ['S1']]);
+  // The project's last build, no task expectations, a settled unverified project pass.
+  project.heldIssues = []; project.issues.pop(); f.saveState();
+  fs.rmSync(path.join(task.dir, 'task-expected.json'));
+  const proj = f.save('project', f.issue, f.head, [{ issue: f.issue, head: f.head }]);
+  proj.cert.verdict = 'unverified'; proj.cert.items[0].outcome = 'unverified'; proj.cert.items[0].reason = 'stand down'; proj.flush();
+  const unverified = qaDeliveryState({ ...f.input, scopes: true });
+  assert.deepEqual([unverified.state, unverified.scopes], ['waiting', { task: { state: 'none', finished: true }, project: { state: 'unverified', finished: true } }]);
+});

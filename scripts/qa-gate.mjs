@@ -139,11 +139,17 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
         need(typeof final === 'string', 'final issue required');
         need(eligible.every(row => sha(row.head) || (row.mergedAt === null && row.head == null)), 'project build head missing');
         const missingPr = eligible.find(row => row.head == null);
-        if (missingPr) return { state: 'waiting', reason: `QA: waiting for PR of ${missingPr.issue}`, connected, lists };
-        const target = implementation.find(row => row.issue === final);
-        need(target && sha(target.head), 'final issue/head missing');
-        need(state.tasks?.[final]?.head === target.head && state.tasks[final].project === task.project, 'final task state mismatch');
-        final = target;
+        if (missingPr && !each) return { state: 'waiting', reason: `QA: waiting for PR of ${missingPr.issue}`, connected, lists };
+        // Per scope the project waits for that PR while the task pass is still read.
+        if (missingPr) {
+          scopeErrors.push(Object.assign(new Error(`QA: waiting for PR of ${missingPr.issue}`), { code: 'ENOENT' }));
+          scopes.project = { state: 'waiting', finished: false }; final = null;
+        } else {
+          const target = implementation.find(row => row.issue === final);
+          need(target && sha(target.head), 'final issue/head missing');
+          need(state.tasks?.[final]?.head === target.head && state.tasks[final].project === task.project, 'final task state mismatch');
+          final = target;
+        }
       } else final = null;
     }
     need(mode === 'ship' || polish, 'main-final checks only the polish task');
@@ -214,7 +220,7 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       for (const [name, rows] of Object.entries(qaLists(cert, undefined, { kinded: newRules }))) lists[name].push(...rows.map(row => ({ ...row, scope })));
       need(cert.gateEligible, `${scope} certificate cannot open gates`);
       // A settled red verdict is a finished observation of that scope (its rows are already in the lists).
-      if (cert.verdict !== 'passed') throw Object.assign(new Error(`QA: ${scope} QA ${cert.verdict}`), { code: 'QA_VERDICT' });
+      if (cert.verdict !== 'passed') throw Object.assign(new Error(`QA: ${scope} QA ${cert.verdict}`), { code: 'QA_VERDICT', verdict: cert.verdict });
       if (each) scopes[scope] = { state: 'passed', finished: true };
       successors.push(...cert.successors.map(bug => ({ ...bug, scope })));
       closedRemarks.push(...(cert.remarks ?? []).filter(entry => entry.outcome === 'closed').map(entry => entry.id));
@@ -226,7 +232,8 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       try { check(scope, ...args); }
       catch (error) {
         const waiting = ['ENOENT', 'QA_PASS_OPEN'].includes(error.code), none = waiting && /-expected\.json$/.test(error.path ?? '');
-        scopes[scope] = { state: none ? 'none' : waiting ? 'waiting' : 'failed', finished: none || error.code === 'QA_VERDICT' };
+        // A settled verdict keeps its name (failed, unverified, …).
+        scopes[scope] = { state: none ? 'none' : waiting ? 'waiting' : error.verdict ?? 'failed', finished: none || error.code === 'QA_VERDICT' };
         scopeErrors.push(error);
       }
     };

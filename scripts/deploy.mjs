@@ -172,6 +172,12 @@ export async function runDeploy(command, request, clock = {}) {
       // MONO-520 (U7): QA runs before the repair binding and before any run record, so a refusal leaves
       // neither an open run nor a bound repair; its four lists go to qa/<KEY>/<head>/gate.json either way.
       const qaRefusal = snapshot => {
+        // MONO-529 (review 3, P1 1): a merge whose qa/state.json advance is still owed (its run says qaRevision null, open
+        // or closed) leaves every snapshot stale: no gated merge is authorized until its merge call is repeated.
+        const owed = !pr.merged && qaRecipeSource(config) && config.qa?.beforeMerge !== false
+          && filesIn(path.dirname(runFile)).map(file => readJson(file)).find(row => row.head !== request.head && row.merge && row.qaRevision === null);
+        if (owed) return { state: 'blocked', outcome: null, qa: 'waiting', reason: `QA: merge of ${owed.issue} (${owed.head}) is not recorded in qa/state.json; repeat its deploy merge`,
+          lines: ['Не вливаю: прошлое вливание не записано в состояние тестировщика.'] };
         let qa;
         try { qa = requireQaPassed({ root: request.root, config, issue: request.issue, head: request.head, shipCertificate: request.certificate,
           ...(snapshot ? { state: snapshot } : {}) }); }
