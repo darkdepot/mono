@@ -1019,16 +1019,18 @@ refuses.
 - Another attempt or none in the registry: the summary of `a<N>`'s receipt or «not in the registry», exit 0, nothing changed.
 - Order: mode, stop, plan, move, receipt, entry removed last. Every process is identified before the first signal:
   the worker by `pid` and `procStart` (its group is signalled with a confirmed leader; a dead leader or a pid taken
-  by another process is stopped; a dead leader with a live group is not confirmed), the collector through
-  `collectorStop`, then the group of its check (`gate`) and of every reviewer that check launched (the collector
+  by another process is stopped; a dead leader with a live group or a leader outside the recorded group is not
+  confirmed; every signal follows a fresh check), the collector first through `collectorStop` with SIGKILL (its
+  own cleanup would change `reports/` before the plan, and it launches no new gate), then the group of its check (`gate`) and of every reviewer that check launched (the collector
   passes its started file `consumed/KEY-aN/collections/<id>.json` as `MONO_REVIEW_PROCESSES_FILE`; the review
   records pid, start and group of each reviewer there before the role gets its prompt), and host checks through
-  `stopHostGroup`. An unconfirmed identity, or a process still alive after the wait, gives «снятие не завершено»
+  `stopHostGroup`; passes repeat until none of them is live. An unconfirmed identity, or a process still alive after the wait, gives «снятие не завершено»
   with its name and exit 2; the registry entry, reports, `attempts.json`, plan, archive and receipt are unchanged
   (process logs may show the stop) and a repeat finishes, counting dead processes as stopped.
 - The plan `consumed/KEY-aN/retire-plan.json` holds the checked mode result and the full move list before the
-  first move. A repeat reads it, reclaims the dead retire run's locks and finishes the rest without checking the
-  mode again. Until it has `completedAt`, resume and deploy of that attempt refuse.
+  first move, with the digest of each moved file. A repeat reads it, reclaims the dead retire run's locks and
+  finishes the rest without checking the mode again; a file found again at a moved path stays unless it is the
+  same bytes. Until it has `completedAt`, resume and deploy of that attempt refuse.
 - The archive `consumed/KEY-aN/retired/` is outside worker grants: `entry.json` (instead of `workers.json.bak-*`
   copies), `reports/` and `fallback/` (from `<worktree>/.orchestrator/`). Files and folders `KEY-…` move when every
   attempt token (a word `a<number>`) equals N, or there is none and the report inside names this issue and attempt;
