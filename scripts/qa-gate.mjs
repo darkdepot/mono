@@ -166,11 +166,12 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
     // MONO-529 (finding 4): once the polish task is on the new rules, the project pass of every later build carries its
     // duty (look holds): a polish task held in the chain before the final build (its task expectations carry kind), or
     // one that merged after a polish pass. The final build's own task may well have no mockup items at all.
-    // Unreadable expectations of a merged polish task keep the duty (fail closed); a held one must have its own pass.
-    const kindedAt = (row, unknown = false) => { try { return kinded(read(path.join(root, 'qa', row.issue, row.head, 'task-expected.json')).expectedItems); } catch { return unknown; } };
+    // MONO-529 (review 4): only a positive mark carries the duty (kind in its expectations, its merged gate.json, a saved
+    // project duty); a missing or unreadable file of a legacy project, or the label alone, keeps the 0.58 rules.
+    const kindedAt = row => { try { return kinded(read(path.join(root, 'qa', row.issue, row.head, 'task-expected.json')).expectedItems); } catch { return false; } };
     const carriedPolish = target => Boolean(project) && project.issues.some(row => row.issue !== target.issue && row.labels.includes(POLISH_LABEL)
       && !row.labels.includes('Этап') && !['canceled', 'duplicate'].includes(row.statusType) && sha(row.head)
-      && (row.mergedAt === null ? (project.heldIssues ?? []).includes(row.issue) && kindedAt(row) : mergedPolish(row) || kindedAt(row, true)));
+      && (row.mergedAt === null ? (project.heldIssues ?? []).includes(row.issue) && kindedAt(row) : mergedPolish(row) || kindedAt(row)));
     // A project polish closes on main only after every other task merged (a fix of the project pass included), so the
     // project pass on that SHA is always required.
     if (mode === 'main-final' && project) {
@@ -378,6 +379,63 @@ export function advanceHostState(root, { issue, head, at = new Date().toISOStrin
     if (state.tasks?.[issue] && typeof state.tasks[issue] === 'object') state.tasks[issue].head = head;
     return swapState(root, state, currentRevision(file)).revision;
   });
+}
+
+// MONO-529 (review 3): the tester outcome of an ungated merge (Deploy at merge and at outcome): the lists of the pass
+// that ran on the head, apart from the decision to merge without it. Finished: a passed pass, or none saved for a scope.
+export function ungatedTester({ root, config, issue, head, shipCertificate, state }) {
+  // The host state the pass was read on (`basis`: this task, its project and its tasks): an outcome read later keeps
+  // the classification of the merge even after a refresh changed the project (MONO-529 review 4).
+  let basis = state; try { basis ??= read(path.join(root, 'qa/state.json')); } catch {}
+  const project = basis?.tasks?.[issue]?.project, rows = typeof project === 'string' ? basis.projects?.[project] : undefined;
+  const keys = [issue, ...(Array.isArray(rows?.issues) ? rows.issues.map(row => row?.issue) : [])];
+  const kept = basis && typeof basis === 'object' ? { tasks: Object.fromEntries(keys.filter(key => basis.tasks?.[key]).map(key => [key, basis.tasks[key]])),
+    projects: rows ? { [project]: rows } : {} } : undefined;
+  const seen = qaDeliveryState({ root, config: { ...config, qa: { ...config.qa, beforeMerge: true } }, issue, head, shipCertificate,
+    scopes: true, ...(state ? { state } : {}) });
+  const tester = seen.state === 'waiting' ? (seen.waitingOn === 'expectations' ? 'none' : 'waiting') : seen.state;
+  return { lists: seen.lists ?? null, ...(seen.projectOpen ? { projectOpen: seen.projectOpen } : {}), ...(seen.closedRemarks ? { closedRemarks: seen.closedRemarks } : {}),
+    tester: { state: tester, reason: seen.reason, finished: tester === 'passed' || tester === 'none', ...(seen.scopes ? { scopes: seen.scopes } : {}),
+      ...(kept ? { basis: kept } : {}) } };
+}
+// The gate.json the closeout reads: passed, or ungated with a tester pass that ran to a verdict (or none saved), or a
+// finished scope (MONO-529 review 3).
+export function finishedGate(gate) {
+  const scopes = Object.values(gate?.tester?.scopes ?? {});
+  return Boolean(gate?.lists) && (gate.state === 'passed' || (gate.state === 'not-connected'
+    && (['passed', 'failed', 'none'].includes(gate.tester?.state) || scopes.some(scope => scope?.finished === true && scope.state !== 'none'))));
+}
+// MONO-529 (review 4): a merged head's gate.json read again (a repeated merge, an outcome) never takes back what the
+// earlier record already gave the closeout: its rows stay and only new ones are added, a finished scope stays finished,
+// and a finished record never becomes unfinished. An unfinished earlier record is replaced as before.
+const rowKey = row => JSON.stringify([row?.scope ?? null, row?.bug ?? null, row?.item ?? null, row?.head ?? null, row?.pass ?? null, row?.remark ?? null]);
+export function keepConfirmedGate(prev, next) {
+  if (prev?.issue !== next.issue || prev.head !== next.head) return next;
+  // The host state of the merge stays the basis of every later read, finished or not (Greptile on #407).
+  if (!finishedGate(prev)) return prev.tester?.basis && next.tester ? { ...next, tester: { ...next.tester, basis: prev.tester.basis } } : next;
+  const lists = {};
+  for (const name of new Set([...Object.keys(prev.lists), ...Object.keys(next.lists ?? {})])) {
+    const rows = Array.isArray(prev.lists[name]) ? [...prev.lists[name]] : [], seen = new Set(rows.map(rowKey));
+    for (const row of Array.isArray(next.lists?.[name]) ? next.lists[name] : []) if (!seen.has(rowKey(row))) { seen.add(rowKey(row)); rows.push(row); }
+    lists[name] = rows;
+  }
+  const closedRemarks = [...new Set([...(prev.closedRemarks ?? []), ...(next.closedRemarks ?? [])])];
+  // The decision of the merge stays: an ungated record stays ungated, a passed one never becomes unfinished.
+  const keepPrev = (prev.state === 'passed' && next.state !== 'passed') || (prev.state === 'not-connected' && next.state !== 'not-connected')
+    || !finishedGate({ ...next, lists });
+  const kept = { ...(keepPrev ? prev : next), lists, at: next.at ?? prev.at, ...(closedRemarks.length ? { closedRemarks } : {}) };
+  if (kept.tester && prev.tester && !keepPrev) {
+    const scopes = { ...(kept.tester.scopes ?? {}) };
+    for (const [name, scope] of Object.entries(prev.tester.scopes ?? {})) if (scope?.finished === true && scopes[name]?.finished !== true) scopes[name] = scope;
+    kept.tester = { ...kept.tester, scopes, ...(prev.tester.basis ? { basis: prev.tester.basis } : {}),
+      ...(prev.tester.finished === true && kept.tester.finished !== true ? { state: prev.tester.state, reason: prev.tester.reason, finished: true } : {}) };
+  }
+  // A visual finding kept from the earlier record keeps the project open.
+  if (lists.polish?.length || prev.projectOpen) {
+    delete kept.closesProject;
+    kept.projectOpen = kept.projectOpen ?? prev.projectOpen ?? 'visual findings remain in lists.polish';
+  }
+  return kept;
 }
 
 export function requireQaPassed(input) {

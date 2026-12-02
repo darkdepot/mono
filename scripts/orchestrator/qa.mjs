@@ -62,7 +62,18 @@ export function rollbackCheck(root) {
   for (const issue of dirs(qa).filter(name => /^[A-Z][A-Z0-9]*-\d+$/.test(name)))
     for (const remark of readRemarks(root, issue)) if (remark.outcome === 'open')
       remarks.push({ issue, id: remark.id, item: remark.item ?? null, head: remark.head ?? null, actual: remark.actual ?? null });
-  return { held, remarks };
+  // MONO-529 (review 4): the `lists.separate` rows of every merge whose closeout never ran: 0.58 closes such a run
+  // without them, so the rollback hands each to the Issue writer first (a row with `link` already has its Issue).
+  const separate = [], runs = path.join(root, 'landing/deploy');
+  for (const name of fs.existsSync(runs) ? fs.readdirSync(runs).filter(file => file.endsWith('.json')) : []) {
+    const run = readJson(path.join(runs, name));
+    if (!run?.merge || run.closedAt || run.supersededBy) continue;
+    // A gate.json that exists but cannot be read fails the check, like an unreadable folder.
+    let gate = null; try { gate = readJson(path.join(qa, run.issue, run.head, 'gate.json')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    for (const row of Array.isArray(gate?.lists?.separate) ? gate.lists.separate : [])
+      separate.push({ ...row, issue: run.issue, deployHead: run.head });
+  }
+  return { held, remarks, separate };
 }
 
 // MONO-529 (finding 11): the standalone sleep diagnostic. With the power journal it reads the journal; without one it

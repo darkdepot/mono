@@ -38,7 +38,7 @@ contract does not change. The fix head passes the gate like any fix after a roun
 (fast path: the worker's full verification; strict path: the next round while
 one is left, else the exits below). `successor` bugs never hold
 merge: `qa-status` lists them as `successors`, and after merge the task's Linear
-writer files each row of `lists.separate` as a new Issue; visual remarks
+writer files each row of `lists.separate` without `link` as a new Issue; visual remarks
 (`lists.polish`, `why: visual`) are not filed, they wait for the polish task. From the second pass on a task, before the pass,
 write `purpose`, `recipeDigest` (`qa.mjs digest`, saved for every pass) and the
 `recheck` block (prior head, its report/expectations, `live` items with reasons:

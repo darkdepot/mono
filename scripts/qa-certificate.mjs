@@ -253,6 +253,8 @@ function validate(report, expected, ctx) {
   if (legacy && cert.pass !== undefined && !(Number.isInteger(cert.pass) && cert.pass > 0)) delete cert.pass;
   // `standGap` is a 0.59 mark of items with kind: a kind-less report keeps 0.58 verdicts, whatever the field says.
   if (legacy && Array.isArray(cert.items)) for (const item of cert.items) if (object(item)) delete item.standGap;
+  // MONO-529 (review 4): `remarks` was a free field in 0.58 too: a kind-less pass handed no remark ignores any value of it.
+  if (legacy && !(Array.isArray(expected.remarks) && expected.remarks.length) && cert.remarks !== undefined) delete cert.remarks;
   need(cert.pass === undefined || (Number.isInteger(cert.pass) && cert.pass > 0), 'pass must be a positive integer');
   // MONO-522 (U8): main-final checks the current main SHA without a ship certificate or PR; only the polish closure.
   need(['ship', 'given-version', 'main-final'].includes(cert.mode), 'mode required');
