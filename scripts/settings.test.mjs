@@ -404,6 +404,9 @@ test('MONO-528 qa.seats: the product value, else the pack default 1; a pack defa
   assert.deepEqual([product.effective.qa.seats, product.sources['qa.seats']], [3, 'product']);
   const plain = readSettings({ config: { projectName: 'Fixture' }, overlay: false });
   assert.deepEqual([plain.effective.qa.seats, plain.sources['qa.seats']], [1, 'pack']);
+  // The QA host and the seat queue read the recipe from the main file: a choices file does not change the seats.
+  const chosen = readSettings({ config: { projectName: 'Fixture', qa: { seats: 1 } }, choices: { qa: { seats: 3 } } });
+  assert.deepEqual([chosen.effective.qa.seats, chosen.sources['qa.seats']], [1, 'product']);
   // An earlier pack (settings-show --to) has no qa section in its defaults.
   const older = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-older-'));
   t.after(() => fs.rmSync(older, { recursive: true, force: true }));

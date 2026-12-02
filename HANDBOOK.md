@@ -1366,18 +1366,21 @@ node '<pack-root>/scripts/sim-seats.mjs' journal --jsonl
 ```
 
 The ticket key tells a repeated delivery from a new pass: a screen check is
-issue, attempt, head and `--collection`; a QA pass issue, head, `--scope
+issue, attempt, head, `--collection` and the digest of the attempt's approved
+design (read from `<root>/dispatch/<KEY>-a<N>/` beside its pins, so a mockup
+refreshed on the same head is a new check); a QA pass issue, head, `--scope
 task|project` and `--expectations`; a pinned version head, `--expectations`
 and `--trial` (its issue is only a label); a `stand` launch `--issue` or `--label` and a
 stable `--launch` id; each with `--continuation` (a continuation after a pause
 is a new ticket with its own request time). `--continuation auto`, the host
-rule's form, lets the queue number it: the event's latest ticket, or the next
-number once that ticket stopped after a `paused` verdict, so a repeated event
-before or after a pause is one ticket and a finished check is not filed again
-(exit 6). The same key returns the same
+rule's form, lets the queue number it: the event's ticket with the highest
+continuation, or the next number once that ticket stopped without a final
+verdict (`paused`, `stand-failure` or none), so a repeated event before or
+after a pause is one ticket and a check with a final `passed` or `failed` is
+not filed again (exit 6). The same key returns the same
 ticket; a hold that filed an earlier request of a key reopened after
 cancellation sees it closed. Before a grant a screen check must still match `collectionId` and head
-of `consumed/<KEY>-a<N>/screen-check-request.json` under `--root`, a QA pass
+of `consumed/<KEY>-a<N>/screen-check-request.json` under `--root` and its approved design, a QA pass
 `tasks[<KEY>].head` of `<root>/qa/state.json`, a pinned head must exist in
 `--repo`; otherwise the ticket is `abandoned`. A stale waiter is abandoned
 before the grant, so it neither takes a seat nor lowers its product limit.

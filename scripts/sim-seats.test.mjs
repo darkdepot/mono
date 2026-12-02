@@ -951,3 +951,50 @@ test('MONO-528 S6: the queue reads the screen-check request and qa/state.json as
   assert.equal(done.status, 'stopped');
   assert.equal(readJournal(dir).filter(event => event.kind === 'screen-check' && event.event === 'requested').length, 2);
 });
+
+test('MONO-528 review 2: auto continues after a lost verdict and past a gap, closes on a final verdict; a refreshed mockup is a new screen check', t => {
+  const dir = seatsDir(t, 2), owner = session(t), root = scratch(t), head = 'f'.repeat(40);
+  hostState(root, { 'APP-5': head });
+  const passOf = continuation => ({ product: 'app', seats: 2, kind: 'qa-pass', issue: 'APP-5', head, scope: 'task', expectations: 'e', root, continuation });
+  // The session died after stand starting, before any verdict: the orchestrator confirms the stop; the check continues.
+  const first = ask(dir, passOf('auto'), owner), run = raise(dir, first.id);
+  assert.equal(stopRun(dir, first.id, run).code, EXIT.ok);
+  const second = ask(dir, passOf('auto'), owner);
+  assert.equal(second.key.continuation, 1);
+  // A final verdict closes the event; a `paused` written late changes nothing.
+  const run2 = raise(dir, second.id);
+  verdict({ ticket: second.id, outcome: 'failed' }, { dir });
+  stopRun(dir, second.id, run2);
+  verdict({ ticket: second.id, outcome: 'paused' }, { dir });
+  assert.equal(ask(dir, passOf('auto'), owner).id, second.id);
+  // An explicit number past a gap: auto finds the highest one.
+  const gap = ask(dir, passOf(4), owner);
+  assert.equal(ask(dir, passOf('auto'), owner).id, gap.id);
+  // Screen check: the key carries the approved design of the attempt; a refreshed snapshot is a new check, and a
+  // waiting check whose design changed is abandoned.
+  const snapshot = path.join(root, 'dispatch/APP-6-a1/snapshot');
+  fs.mkdirSync(path.join(snapshot, 'design'), { recursive: true });
+  fs.writeFileSync(path.join(snapshot, 'design.json'), JSON.stringify({ artboards: ['Home'] }));
+  fs.writeFileSync(path.join(snapshot, 'design/home.png'), 'v1');
+  const note = screenCheckRequestFile(root, 'APP-6', 1), collectionId = `preflight-collect:${head}:1`;
+  fs.mkdirSync(path.dirname(note), { recursive: true });
+  fs.writeFileSync(note, JSON.stringify({ issue: 'APP-6', attempt: 1, head, collectionId, pins: path.join(root, 'dispatch/APP-6-a1/pins.json'), requestedAt: '2026-12-03T08:00:00.000Z' }));
+  const check = { product: 'app', seats: 2, kind: 'screen-check', issue: 'APP-6', attempt: 1, head, collection: collectionId, root, continuation: 'auto' };
+  const old = ask(dir, check, owner), oldRun = raise(dir, old.id);
+  verdict({ ticket: old.id, outcome: 'passed' }, { dir });
+  stopRun(dir, old.id, oldRun);
+  assert.equal(ask(dir, check, owner).id, old.id, 'the same mockup: the finished check stays closed');
+  fs.writeFileSync(path.join(snapshot, 'design/home.png'), 'v2');
+  const fresh = ask(dir, check, owner);
+  assert.notEqual(fresh.id, old.id);
+  assert.notEqual(fresh.key.design, old.key.design);
+  // The mockup changes again while a check waits: it is abandoned, not granted.
+  const one = seatsDir(t, 1);
+  const holder = ask(one, { product: 'app', seats: 1, kind: 'stand', issue: 'APP-9', launch: 'l9' }, owner);
+  const queued = ask(one, { ...check, seats: 1 }, owner);
+  assert.equal(queued.status, 'waiting');
+  fs.writeFileSync(path.join(snapshot, 'design/home.png'), 'v3');
+  end({ ticket: holder.id }, { dir: one });
+  assert.equal(status(one, queued.id).status, 'abandoned');
+  assert.equal(readJournal(one).find(event => event.event === 'abandoned').reason, 'the approved design changed');
+});

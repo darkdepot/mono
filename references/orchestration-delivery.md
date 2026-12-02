@@ -616,10 +616,13 @@ contract a product meets before it declares more than one seat:
   заняты» from the stand, which is a transient failure) writes `verdict
   --outcome paused` before `stopped`, stops its run and returns the seat. The
   host files the continuation with the same arguments and `--continuation
-  auto`: the queue gives a new ticket once the previous one stopped after
-  `paused`, with or without a progress file, and the same ticket on a repeated
-  event; a check that ended otherwise answers exit 6. It waits by its own
-  request time, with no priority.
+  auto`: the queue gives a new ticket once the previous one stopped without a
+  final verdict (`paused`, `stand-failure`, or none because the session died),
+  with or without a progress file, and the same ticket on a repeated event; a
+  check with a final `passed` or `failed` answers exit 6. It waits by its own
+  request time, with no priority. A pass without a progress file (expectations
+  without `kind`) does not pause: at its 60/120 minute limit it ends with its
+  report and final verdict as before.
   `stand-failure` is for a check that ends without a verdict because of the
   stand.
 - The seat returns only on a confirmed stop of this run (`stopped --evidence`):
