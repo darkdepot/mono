@@ -1006,13 +1006,16 @@ it as one merge commit (parents: the old head and BASE, built with `git merge-tr
 touching the tree, then a fast-forward); a branch that already holds BASE gets no commit. Nothing is pushed
 and history is never rewritten. A refusal names its reason, changes nothing and spends no attempt: author or
 committer not set in git settings (`user.useConfigOnly`, checked always), a dirty tree (the start gate's
-check), a conflict (files named), a merge that would overwrite an ignored file, a server branch whose tip is
-not local or not an ancestor of HEAD (a fresh `git ls-remote` right before the branch moves), an unreachable
-server on the fetch or on `ls-remote`.
+check), repository settings that would run a program during the merge (`merge.*.driver`, `filter.*`), a
+conflict (files named, or Git's message), a merge that would overwrite an ignored file, a server branch whose tip
+is not local or not an ancestor of HEAD (a fresh `git ls-remote` right before the branch moves), an unreachable
+server on the fetch or on `ls-remote` (no terminal, no asking program, 60 s), a `.worktrees/<KEY>` that is not a
+worktree of its own. A worktree the refused dispatch created on an existing branch is removed again while untouched.
 A refusal after the merge and before the attempt is recorded undoes pre-application first (its saved bytes,
-already from the merged main), then the merge, while HEAD is still the launch merge and the tree is clean;
-ignored files that the merge made visible (main dropped their rule) do not count and stay byte for byte, any
-other change keeps the merge and the refusal says «launch merge kept» with the reason. The new head is a new
+already from the merged main), then the merge (`git reset --keep`), while the task branch is checked out at the
+launch merge, the tree is clean and no file the merge removed exists again; ignored files that the merge made
+visible (main dropped their rule) do not count and stay byte for byte, any other change keeps the merge and the
+refusal says «launch merge kept» with the reason. The new head is a new
 version: the attempt has its own pins, and verdicts of the earlier attempt never admit it.
 
 ### Retiring an attempt

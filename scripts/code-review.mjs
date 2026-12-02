@@ -1015,12 +1015,17 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     // what the head holds. Fewer copies of a line the task added, or more of a line it removed, undo its edit.
     const blobText = (revision, file) => /^\d{6} blob /.test(git(worktree, ['ls-tree', revision, '--', file])) ? git(worktree, ['cat-file', 'blob', `${revision}:${file}`]) : '';
     const undoneEdits = file => {
-      const sides = [previousBase, previous, base, head].map(revision => blobText(revision, file));
+      // A binary file is listed, never decoded: its four sides may not be text.
+      if (full.binary.includes(file)) return [];
+      let sides;
+      try { sides = [previousBase, previous, base, head].map(revision => blobText(revision, file)); } catch { return []; }
       if (sides.some(value => value.includes('\0'))) return [];
       const counts = value => value.split('\n').filter(line => line.trim()).reduce((map, line) => map.set(line, (map.get(line) ?? 0) + 1), new Map());
       const [o, t, m, n] = sides.map(counts), gone = [], back = [];
       for (const line of new Set([...o.keys(), ...t.keys()])) {
-        const [co, ct, cm, cn] = [o, t, m, n].map(map => map.get(line) ?? 0), expected = ct + cm - co;
+        // The same change on both sides merges once, independent changes add up.
+        const [co, ct, cm, cn] = [o, t, m, n].map(map => map.get(line) ?? 0), task = ct - co, main = cm - co;
+        const expected = co + (task * main > 0 ? (task > 0 ? Math.max(task, main) : Math.min(task, main)) : task + main);
         if (ct > co && cn < expected) gone.push(...Array(Math.min(ct - co, expected - cn)).fill(`-${line}`));
         if (co > ct && cn > expected) back.push(...Array(Math.min(co - ct, cn - expected)).fill(`+${line}`));
       }

@@ -1442,6 +1442,7 @@ test("MONO-543 AE1 AE2: launch merge of fresh main on real git with a bare remot
       const bare = { ...env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
       for (const key of ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"]) delete bare[key];
       refused(/author is not configured/u, { runEnv: bare });
+      mainAt(base0); try { refused(/author is not configured/u, { runEnv: bare }); } finally { mainAt(m1); }
     });
     await t.test("AE2 dirty tree: new, staged and unstaged work stay", () => {
       write(path.join(worktree, "scratch.txt"), "local work\n"); refused(/working tree is dirty/u); fs.unlinkSync(path.join(worktree, "scratch.txt"));
@@ -1467,6 +1468,16 @@ test("MONO-543 AE1 AE2: launch merge of fresh main on real git with a bare remot
       git(worktree, "push", "-q", "origin", `${serverOnly}:refs/heads/${branch}`);
       refused(/origin\/mono\/mono-996 has commits that are not in the local branch/u);
       git(worktree, "push", "-q", "origin", "--delete", branch);
+      // A tip this repository has never seen: pushed from another clone.
+      const clone = path.join(scratch, "clone"); git(scratch, "clone", "-q", "--branch", "main", origin, clone);
+      write(path.join(clone, "remote.txt"), "remote only\n"); git(clone, "add", "remote.txt"); git(clone, "commit", "-qm", "remote only");
+      git(clone, "push", "-q", "origin", `HEAD:refs/heads/${branch}`);
+      try { refused(/origin\/mono\/mono-996 has commits that are not in the local branch/u); }
+      finally { git(clone, "push", "-q", "origin", "--delete", branch); fs.rmSync(clone, { recursive: true, force: true }); }
+    });
+    await t.test("AE2 repository settings that would run a program during the merge", () => {
+      git(repo, "config", "merge.task.driver", "touch merged-by-driver %A");
+      try { refused(/run programs during a merge: merge\.task\.driver/u); } finally { git(repo, "config", "--unset", "merge.task.driver"); }
     });
     await t.test("AE2 server unreachable on git fetch and on git ls-remote", () => {
       git(repo, "remote", "set-url", "origin", path.join(scratch, "missing.git"));
@@ -1515,6 +1526,9 @@ if(isMain(import.meta.url)){ fs.writeFileSync(${JSON.stringify(path.join(worktre
       git(repo, "worktree", "add", other, branch);
       try { refused(/branch mono\/mono-996 is checked out in another worktree/u); assert.equal(fs.existsSync(worktree), false); }
       finally { git(repo, "worktree", "remove", "--force", other); }
+      // A refused launch on the free branch removes the worktree it created for it.
+      mainCommit({ "a.txt": "one\ntwo main\nthree\n" }, "main edits the same line");
+      try { refused(/conflict with main in: a\.txt/u); assert.equal(fs.existsSync(worktree), false); } finally { mainAt(m1); }
     });
     await t.test("AE1 a2 on a lagging clean branch without a worktree: merge commit with the pinned base, nothing pushed", async () => {
       const launched = JSON.parse(pass(run(process.execPath, options))); const pid = processes.track(launched.pid);

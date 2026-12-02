@@ -10,7 +10,7 @@ import { extractSnapshot, section } from "./snapshot.mjs";
 import { copyDesignSnapshot } from "./design-snapshot.mjs";
 import { copyChainSnapshot } from './chain-snapshot.mjs';
 import { preapplyManifest, preapplyMandate, applyPreapply } from "./preapply.mjs";
-import { fetchMain, requireAuthor, prepareWorktree, mergeBaseOnLaunch, rollbackLaunchMerge, launchTreeChanges } from "./launch-merge.mjs";
+import { fetchMain, requireAuthor, prepareWorktree, mergeBaseOnLaunch, rollbackLaunchMerge, launchTreeChanges, removeCreatedWorktree } from "./launch-merge.mjs";
 import { workerTransport } from "../worker-transport.mjs";
 import { spawnWorker, approachChange } from "./launch.mjs";
 import { enableLoginProbe } from "../login-preflight.mjs";
@@ -52,10 +52,14 @@ export function screenCheckPinned(baseConfig, designSnapshot) {
 }
 export async function dispatch(args) {
   if (!path.isAbsolute(args.root ?? "")) throw new Error("absolute --root required");
-  return withLock(path.join(args.root, "dispatch.lock"), () => prepareDispatch(args));
+  const cleanup = {};
+  return withLock(path.join(args.root, "dispatch.lock"), async () => {
+    try { return await prepareDispatch(args, cleanup); }
+    catch (error) { try { cleanup.run?.(); } catch { /* the refusal stays the reported outcome */ } throw error; }
+  });
 }
 
-async function prepareDispatch(args) {
+async function prepareDispatch(args, cleanup = {}) {
   allowedFlags(args, ["issue", "root", "config", "snapshot", "risk", "critical", "profile", "handshake", "role", "reason", "full-snapshot", "preapply",
     "skills-root", "moves", "gates", "open-decisions", "verification", "worker-writable-roots", "release", "approach-changed"]);
   // MONO-505: a new attempt after a stalled pass names what changes in the approach.
@@ -122,8 +126,12 @@ async function prepareDispatch(args) {
   if (role === transport.complexRole && !reason?.trim()) throw new Error("complex worker requires --reason");
   if (!transport.handshakeModes.includes(handshake)) throw new Error(transport.transport + " requires handshake " + transport.handshakeModes.join(" or "));
   if (transport.linearWrites !== true) throw new Error(transport.transport + " delivery workers have no Linear MCP to write and read back their own comments and statuses; set orchestration.transport to codex-cli on BASE");
-  requireAuthor(repo); // MONO-543: before the first change (a worktree or branch), even when no commit follows
-  prepareWorktree(repo, worktree, branch, base);
+  requireAuthor(fs.existsSync(worktree) ? worktree : repo); // MONO-543: before the first change, even when no commit follows
+  const createdWorktree = prepareWorktree(repo, worktree, branch, base);
+  cleanup.run = () => {
+    const used = fs.existsSync(attemptsFile) ? readJson(attemptsFile)[issue] ?? 0 : 0;
+    if (used < attempt) removeCreatedWorktree(repo, worktree, createdWorktree);
+  };
   const actualBranch = git(worktree, "branch", "--show-current");
   if (actualBranch !== branch) throw new Error("existing dispatch worktree has another branch");
   const product = settings.product ?? config.projectName?.toLowerCase().replace(/[^a-z0-9]+/gu, "-").replace(/^-|-$/gu, "");
@@ -235,9 +243,11 @@ async function prepareDispatch(args) {
     if (preapplied?.created && git(worktree, "rev-parse", "HEAD") === preapplied.commit && !launchTreeChanges(worktree, launchMerge).length) {
       git(worktree, "reset", "--hard", originalHead);
       preapplied.restoreFiles();
-      if (fs.existsSync(ledgerFile)) fs.writeFileSync(ledgerFile, fs.readFileSync(ledgerFile, "utf8").split("\n").filter(line => !line.endsWith(` ${preapplyLine}`)).join("\n"));
+      try { if (fs.existsSync(ledgerFile)) fs.writeFileSync(ledgerFile, fs.readFileSync(ledgerFile, "utf8").split("\n").filter(line => !line.endsWith(` ${preapplyLine}`)).join("\n")); }
+      catch (error) { rollbackNote = `ledger entry ${preapplyLine} not removed: ${error.message}`; }
     }
-    rollbackNote = rollbackLaunchMerge(worktree, launchMerge);
+    const merge = rollbackLaunchMerge(worktree, launchMerge, branch);
+    rollbackNote = [rollbackNote, merge].filter(Boolean).join("; ") || null;
   };
   let launched;
   try { launched = await spawnWorker(request, { beforeStart, onRefusal }); }

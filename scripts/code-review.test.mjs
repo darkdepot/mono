@@ -775,6 +775,21 @@ test('MONO-543: attempt 2 after the launch merge carries attempt 1\'s record ont
  assert.deepEqual([second.round.number,second.round.scope,c.files],[1,'fixes-and-open-findings',['a.mjs']]);
  assert.deepEqual(changedRows(c.diff),['-export const a0 = 100;','+export const a0 = 0;'],'the undone guard, nothing of main');
 });
+test('MONO-543: the same edit made by the task and by main is not an undone edit',async t=>{
+ const f=deltaFixture(t),first=await runReviewRound(f.request,echo({findings:[sample]}));
+ const main=mainMerged(f,'a.mjs',f.lines('a').replace('a0 = 0','a0 = 100').replace('a9 = 9','a9 = 900')),head=f.commit('a.mjs',f.lines('a').replace('a0 = 0','a0 = 100').replace('a9 = 9','a9 = 900').replace('a5 = 5','a5 = 55'),'another edit');
+ const runner=echo(),second=await runReviewRound({...f.request,base:main,head,stageRecord:first},runner);
+ assert.ok(second.round,JSON.stringify(second.failures));const [c]=seen(runner);
+ assert.ok(!c.diff.includes('undone'),c.diff);assert.deepEqual(changedRows(c.diff),['-export const a5 = 5;','+export const a5 = 55;']);
+});
+test('MONO-543: a binary file both changed is listed, the round still reviews the text files',async t=>{
+ const f=deltaFixture(t);fs.writeFileSync(path.join(f.worktree,'img.bin'),Buffer.from([0xff,0xfe,0,1]));f.git('add','.');f.git('commit','-qm','task binary');
+ const first=await runReviewRound({...f.request,head:f.git('rev-parse','HEAD')},echo({findings:[sample]}));
+ const branch=f.git('rev-parse','--abbrev-ref','HEAD');f.git('checkout','-q','-b','main-line',f.base);fs.writeFileSync(path.join(f.worktree,'img.bin'),Buffer.from([0xfe,0xff,0,2]));f.git('add','.');f.git('commit','-qm','main binary');const main=f.git('rev-parse','HEAD');
+ f.git('checkout','-q',branch);f.git('merge','-q','-X','ours','--no-edit','main-line');const head=f.commit('a.mjs',f.lines('a').replace('a0 = 0','a0 = 7'),'text fix');
+ const runner=echo(),second=await runReviewRound({...f.request,base:main,head,stageRecord:first},runner);
+ assert.ok(second.round,JSON.stringify(second.failures));assert.deepEqual(seen(runner)[0].files,['a.mjs']);assert.ok(second.binaryFiles?.includes('img.bin')||JSON.stringify(second).includes('img.bin'));
+});
 test('MONO-543: undoing the task\'s earlier addition after the launch merge is reviewed',async t=>{
  const f=deltaFixture(t),first=await runReviewRound(f.request,echo({findings:[sample]}));
  const main=mainMerged(f,'a.mjs',f.lines('a').replace('a9 = 9','a9 = 900'));
