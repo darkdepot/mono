@@ -17,6 +17,7 @@ import { enableLoginProbe } from "../login-preflight.mjs";
 import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot } from '../idea-gate.mjs';
 import { SCREEN_HOST_CONFLICT, screenHostConflict } from '../qa-recipe.mjs';
 import { qaRecipeSource } from '../qa-gate.mjs';
+import { productId } from '../settings.mjs';
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
 const q = value => `'${String(value).replaceAll("'", "'\\''")}'`;
@@ -137,8 +138,8 @@ async function prepareDispatch(args, cleanup = {}) {
   };
   const actualBranch = git(worktree, "branch", "--show-current");
   if (actualBranch !== branch) throw new Error("existing dispatch worktree has another branch");
-  const product = settings.product ?? config.projectName?.toLowerCase().replace(/[^a-z0-9]+/gu, "-").replace(/^-|-$/gu, "");
-  if (!/^[a-z0-9][a-z0-9-]*$/u.test(product ?? "")) throw new Error("product slug required");
+  const product = productId(config); // MONO-528: the same id as `sim-seats.mjs hold --config`
+  if (!product) throw new Error("product slug required");
   const evidenceRoot = settings.evidenceRoot ?? path.join(os.homedir(), ".mono-agent-workflow/evidence", product);
   const extras = args["worker-writable-roots"] ? readJson(args["worker-writable-roots"]) : [fs.realpathSync(os.tmpdir())];
   if (!Array.isArray(extras) || extras.some(root => !path.isAbsolute(root))) throw new Error("absolute worker writable roots required");

@@ -5,9 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { EXIT, grant, hold, request, listTickets, databaseFile, mark, stopped, end, verdict, show, readJournal, ticketKey, ticketId, simSeatsDir, findSession, productLimit, statusLines, startTrial, endTrial, summarize, trialSummary } from './sim-seats.mjs';
+import { EXIT, configRequest, grant, hold, request, listTickets, databaseFile, mark, stopped, end, verdict, show, readJournal, ticketKey, ticketId, simSeatsDir, findSession, productLimit, statusLines, startTrial, endTrial, summarize, trialSummary } from './sim-seats.mjs';
 import { processStartEpoch } from './runtime.mjs';
-import { screenCheckRequestFile } from './review-rounds.mjs';
+import { screenCheckRequestFile, readLedger, writeScreenCheckRequest } from './review-rounds.mjs';
+import { productId } from './settings.mjs';
+import { writeHostState, advanceHostState } from './qa-gate.mjs';
+import { progressFile } from './qa-progress.mjs';
 
 // MONO-526: the machine's simulator seats. Tests never touch the real ~/.mono-agent-workflow/sim-seats.
 const fallbackDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-sim-seats-'));
@@ -770,4 +773,263 @@ test('cli: status lines and the summary as JSON or one line', async t => {
   assert.equal((await cli(t, dir, ['summary', '--trial', 'tr-none'])).code, EXIT.error);
   const empty = await cli(t, path.join(scratch(t), 'sim-seats'), ['status']);
   assert.deepEqual([empty.code, empty.stdout], [EXIT.ok, '']);
+});
+
+// MONO-528: the product declares its seats (qa.seats) and the host rule takes a seat before every mobile stand.
+const mobileRecipe = { mode: 'mobile', install: [], start: 'stand up --port $QA_PORT', ready: { command: 'stand ready', identity: 'run id and udid' },
+  data: { source: 'synthetic', description: 'Synthetic stand data' }, forbiddenActions: ['No real data writes'] };
+function productConfig(t, { projectName = 'Example Ledger', qa = mobileRecipe, dispatch } = {}) {
+  const repo = scratch(t);
+  fs.mkdirSync(path.join(repo, '.agents'));
+  const file = path.join(repo, '.agents/mono-workflow.config.json');
+  fs.writeFileSync(file, JSON.stringify({ projectName, ...(qa ? { qa } : {}), ...(dispatch ? { orchestration: { dispatch } } : {}) }));
+  return file;
+}
+// Every file under a host root with its bytes: waiting for a seat must leave it as it was.
+const tree = dir => fs.readdirSync(dir, { recursive: true }).sort().map(name => {
+  const file = path.join(dir, name);
+  return fs.statSync(file).isFile() ? `${name}:${fs.readFileSync(file, 'base64')}` : `${name}/`;
+});
+const hostState = (root, heads) => writeHostState(root, { tasks: Object.fromEntries(Object.entries(heads).map(([issue, head]) => [issue, { head, project: null }])), projects: {} }, { expect: 0 });
+
+test('MONO-528 U1: dispatch and hold --config name one product; seats from qa.seats, absent = 1; web, terminal and bad configs are refused', t => {
+  for (const [config, expected] of [[{ projectName: 'Example Ledger' }, 'example-ledger'], [{ projectName: ' Example  App 2 ' }, 'example-app-2'],
+    [{ projectName: 'Example', orchestration: { dispatch: { product: 'ledger' } } }, 'ledger'], [{ projectName: '!!!' }, null],
+    [{ projectName: 'Example', orchestration: { dispatch: { product: 'Bad Slug' } } }, null], [{}, null]])
+    assert.equal(productId(config), expected, JSON.stringify(config));
+  assert.deepEqual(configRequest(productConfig(t)), { product: 'example-ledger', productName: 'Example Ledger', seats: 1 });
+  assert.deepEqual(configRequest(productConfig(t, { qa: { ...mobileRecipe, seats: 3 }, dispatch: { product: 'ledger' } })), { product: 'ledger', productName: 'Example Ledger', seats: 3 });
+  // A registry record counts by the mode of its section: the pack's own record is terminal; no recipe takes no seat.
+  assert.throws(() => configRequest(productConfig(t, { projectName: 'Mono Agent Workflow', qa: null })), /qa.mode terminal takes no simulator seat/);
+  assert.throws(() => configRequest(productConfig(t, { qa: null })), /no QA recipe with a mode/);
+  // The main file is read as dispatch and the QA host read it: a sibling choices file does not change the recipe.
+  const main = productConfig(t, { qa: { ...mobileRecipe, seats: 2 } });
+  fs.writeFileSync(path.join(path.dirname(main), 'mono-workflow.choices.json'), JSON.stringify({ qa: { ...mobileRecipe, mode: 'web', seats: 5 } }));
+  assert.deepEqual(configRequest(main), { product: 'example-ledger', productName: 'Example Ledger', seats: 2 });
+  assert.throws(() => configRequest(productConfig(t, { qa: { ...mobileRecipe, mode: 'web' } })), /qa.mode web takes no simulator seat/);
+  assert.throws(() => configRequest(productConfig(t, { qa: { ...mobileRecipe, mode: 'terminal', start: 'node cli.mjs' } })), /qa.mode terminal takes no simulator seat/);
+  assert.throws(() => configRequest(productConfig(t, { qa: { ...mobileRecipe, seats: 0 } })), /seats must be a whole number/);
+  assert.throws(() => configRequest(productConfig(t, { projectName: '!!!' })), /no product id/);
+  assert.throws(() => configRequest(path.join(scratch(t), 'missing.json')), /unreadable: ENOENT/);
+  // Dispatch takes its pinned product from the same function.
+  const dispatch = fs.readFileSync(path.join(packRoot, 'scripts/orchestrator/dispatch.mjs'), 'utf8');
+  assert.match(dispatch, /const product = productId\(config\);/);
+  assert.doesNotMatch(dispatch, /projectName\?\.toLowerCase/);
+});
+
+test('MONO-528 AE3 and the rule: one seat without qa.seats; the second pass waits before it starts, spends nothing, and starts after the stop (old recipe, S12)', async t => {
+  const dir = seatsDir(t, 2), owner = session(t), root = scratch(t), config = productConfig(t), head = 'a'.repeat(40);
+  hostState(root, { 'APP-1': head, 'APP-2': head });
+  fs.writeFileSync(path.join(root, 'attempts.json'), JSON.stringify({ 'APP-1': 1, 'APP-2': 1 }));
+  const pass = issue => ['hold', '--config', config, '--kind', 'qa-pass', '--issue', issue, '--head', head, '--scope', 'task', '--expectations', `e-${issue}`, '--root', root, '--continuation', 'auto'];
+  const first = await cli(t, dir, pass('APP-1'), { session: owner });
+  assert.equal(first.code, EXIT.ok, first.stderr);
+  assert.match(first.stdout, /^granted ticket=\S+ status=granted product=example-ledger issue=APP-1/);
+  assert.equal((await cli(t, dir, [...pass('APP-1'), '--seats', '2'], { session: owner })).code, EXIT.usage, '--config replaces --seats');
+  const before = tree(root);
+  const second = cli(t, dir, pass('APP-2'), { session: owner });
+  await until(() => readJournal(dir).filter(event => event.event === 'requested').length === 2);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal(second.child.exitCode, null, 'no grant: the host does not launch the tester');
+  assert.deepEqual(statusLines({}, { dir }), [`\`APP-2\` ${LINE}: места Example Ledger 1 из 1 (\`APP-1\`), машина 1 из 2; первая в очереди`]);
+  assert.deepEqual(tree(root), before, 'waiting writes nothing under the host root');
+  assert.equal(fs.existsSync(progressFile(root, 'APP-2', head, 'task')), false, 'no pass started, no 60/120 minute limit running');
+  assert.deepEqual(readLedger(root, 'APP-2', 1), [], 'no review round');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'attempts.json'), 'utf8'))['APP-2'], 1, 'no attempt');
+  // The holder runs an old recipe: ready without a run id; the stop by group, port and simulator (one product seat).
+  const id = ticketOf(first.stdout);
+  assert.equal((await cli(t, dir, ['mark', '--ticket', id, '--stand', 'starting', '--attempt', 'start-1'])).code, EXIT.ok);
+  assert.equal((await cli(t, dir, ['mark', '--ticket', id, '--stand', 'ready', '--udid', 'SIM-1'])).code, EXIT.ok);
+  assert.equal((await cli(t, dir, ['verdict', '--ticket', id, '--outcome', 'passed'])).code, EXIT.ok);
+  const partial = evidence(dir, id, { run: null, udid: 'SIM-1', checks: { groupStopped: true } });
+  assert.equal((await cli(t, dir, ['stopped', '--ticket', id, '--evidence', partial])).code, EXIT.notConfirmed, 'the group stop alone keeps the seat');
+  assert.equal(second.child.exitCode, null);
+  const proof = evidence(dir, id, { run: null, udid: 'SIM-1', checks: { groupStopped: true, portSilent: true, simulatorGone: true } });
+  assert.equal((await cli(t, dir, ['stopped', '--ticket', id, '--evidence', proof])).code, EXIT.ok);
+  const granted = await second;
+  assert.equal(granted.code, EXIT.ok, granted.stderr);
+  assert.match(granted.stdout, /^granted .*issue=APP-2/);
+});
+
+test('MONO-528 rule: only the machine is full; the line names the machine holders and the pass starts after their stop', async t => {
+  const dir = seatsDir(t, 1), owner = session(t), config = productConfig(t, { qa: { ...mobileRecipe, seats: 2 } });
+  const zeta = ask(dir, { product: 'zeta', productName: 'Zeta', seats: 1, kind: 'stand', issue: 'ZETA-1', launch: 'z-1' }, owner);
+  const run = raise(dir, zeta.id);
+  const waiting = cli(t, dir, ['hold', '--config', config, '--kind', 'stand', '--issue', 'APP-7', '--launch', 'l-7'], { session: owner });
+  await until(() => statusLines({}, { dir }).length === 1);
+  assert.deepEqual(statusLines({}, { dir }), [`\`APP-7\` ${LINE}: места Example Ledger 0 из 2, машина 1 из 1 (\`ZETA-1\`); первая в очереди`]);
+  assert.equal(waiting.child.exitCode, null);
+  stopRun(dir, zeta.id, run);
+  const done = await waiting;
+  assert.equal(done.code, EXIT.ok, done.stderr);
+  assert.match(done.stdout, /product=example-ledger issue=APP-7/);
+});
+
+test('MONO-528 U7: a repeated event, a pause, the seat to another task, the continuation waits by its own request time', async t => {
+  const dir = seatsDir(t, 1), owner = session(t), root = scratch(t), head = 'c'.repeat(40);
+  hostState(root, { 'APP-1': head, 'APP-2': head });
+  // The host rule's form: `--continuation auto`; the pass has no progress file (expectations without kind).
+  const passOf = (issue, continuation = 'auto') => ({ product: 'app', productName: 'App', seats: 1, kind: 'qa-pass', issue, head, scope: 'task', expectations: `e-${issue}`, root, continuation });
+  const options = { dir, keeper: false, session: owner, pollMs: 10 };
+  const first = await hold(passOf('APP-1'), options);
+  assert.equal(first.code, EXIT.ok);
+  // The event is delivered again by the same session: the same ticket; `stand starting` is the one launch gate.
+  const again = await hold(passOf('APP-1'), options);
+  assert.equal(again.ticket.id, first.ticket.id);
+  const other = ask(dir, passOf('APP-2'), owner);
+  assert.equal(other.status, 'waiting');
+  const run = raise(dir, first.ticket.id);
+  assert.equal(mark({ ticket: first.ticket.id, stand: 'starting', attempt: 'again' }, { dir }).code, EXIT.alreadyStarted, 'a repeat raises no second stand');
+  // The pass pauses (a stand failure, a limit or sleep): the verdict `paused`, then the seat returns by the stop.
+  assert.equal(verdict({ ticket: first.ticket.id, outcome: 'paused', id: 'pause-1' }, { dir }).code, EXIT.ok);
+  assert.equal(verdict({ ticket: first.ticket.id, outcome: 'paused', id: 'pause-1' }, { dir }).code, EXIT.ok);
+  assert.equal(stopRun(dir, first.ticket.id, run).code, EXIT.ok);
+  assert.equal(status(dir, other.id).status, 'granted', 'the seat goes to the task that waited');
+  // The continuation is a new ticket with its own request time; it waits behind the holder, no priority.
+  const continuation = ask(dir, passOf('APP-1'), owner);
+  assert.notEqual(continuation.id, first.ticket.id);
+  assert.equal(continuation.status, 'waiting');
+  assert.ok(continuation.requestedAt >= other.requestedAt);
+  assert.equal(ask(dir, passOf('APP-1'), owner).id, continuation.id, 'a repeated continuation event is the same ticket');
+  assert.equal(ask(dir, passOf('APP-1', 1), owner).id, continuation.id, 'auto numbered it 1');
+  assert.deepEqual(statusLines({}, { dir }), [`\`APP-1\` ${LINE}: места App 1 из 1 (\`APP-2\`), машина 1 из 1; первая в очереди`]);
+  stopRun(dir, other.id, raise(dir, other.id));
+  assert.equal(status(dir, continuation.id).status, 'granted');
+  let journal = readJournal(dir).filter(event => event.issue === 'APP-1');
+  assert.equal(journal.filter(event => event.event === 'stand-starting').length, 1, 'one stand so far: the continuation has not started');
+  assert.deepEqual(journal.filter(event => event.event === 'verdict').map(event => event.outcome), ['paused']);
+  assert.deepEqual(journal.filter(event => event.event === 'requested').map(event => event.continuation), [0, 1]);
+  // The continuation finishes: a late repeat of the event files nothing and launches nothing (closed).
+  const runC = raise(dir, continuation.id);
+  verdict({ ticket: continuation.id, outcome: 'passed' }, { dir });
+  stopRun(dir, continuation.id, runC);
+  const late = await hold(passOf('APP-1'), options);
+  assert.deepEqual([late.code, late.ticket.id], [EXIT.closed, continuation.id]);
+  journal = readJournal(dir).filter(event => event.issue === 'APP-1');
+  assert.equal(journal.filter(event => event.event === 'requested').length, 2);
+  assert.throws(() => ask(dir, passOf('APP-1', 'later'), owner), /--continuation must be auto or an integer/);
+});
+
+test('MONO-528 S6: the queue reads the screen-check request and qa/state.json as the collector and the host write them after MONO-521/522', async t => {
+  const dir = seatsDir(t, 2), owner = session(t), root = scratch(t), head = 'd'.repeat(40);
+  // The collector's note through the collector's own writer, and the host state through writeHostState (revision, projects).
+  const note = screenCheckRequestFile(root, 'APP-3', 1), collectionId = `preflight-collect:${head}:1`;
+  fs.mkdirSync(path.dirname(note), { recursive: true });
+  assert.equal(writeScreenCheckRequest(root, 'APP-3', 1, { head, collectionId, pins: path.join(root, 'dispatch/APP-3-a1/pins.json') }), note);
+  const firstNote = JSON.parse(fs.readFileSync(note, 'utf8'));
+  writeScreenCheckRequest(root, 'APP-3', 1, { head, collectionId, pins: path.join(root, 'dispatch/APP-3-a1/pins.json'), now: '2099-01-01T00:00:00.000Z' });
+  assert.deepEqual(JSON.parse(fs.readFileSync(note, 'utf8')), firstNote, 'a repeat for the same head and collection keeps the note');
+  const written = hostState(root, { 'APP-4': head });
+  assert.equal(written.revision, 1);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'qa/state.json'), 'utf8')).revision, 1);
+  const check = { product: 'app', seats: 2, kind: 'screen-check', issue: 'APP-3', attempt: 1, head, collection: collectionId, root };
+  const pass = { product: 'app', seats: 2, kind: 'qa-pass', issue: 'APP-4', head, scope: 'project', expectations: 'e', root };
+  const options = { dir, keeper: false, session: owner, pollMs: 10 };
+  // A repeated delivery of each event: one ticket, one stand, one verdict.
+  for (const input of [check, pass]) {
+    const one = await hold(input, options), two = await hold(input, options);
+    assert.deepEqual([one.code, two.code, one.ticket.id], [EXIT.ok, EXIT.ok, two.ticket.id], input.kind);
+    raise(dir, one.ticket.id);
+    assert.equal(mark({ ticket: one.ticket.id, stand: 'starting', attempt: 'second' }, { dir }).code, EXIT.alreadyStarted);
+    verdict({ ticket: one.ticket.id, outcome: 'passed', id: `v-${input.kind}` }, { dir });
+    verdict({ ticket: one.ticket.id, outcome: 'passed', id: `v-${input.kind}` }, { dir });
+  }
+  const journal = readJournal(dir);
+  for (const kind of ['screen-check', 'qa-pass'])
+    assert.deepEqual(['requested', 'stand-starting', 'verdict'].map(name => journal.filter(event => event.kind === kind && event.event === name).length), [1, 1, 1], kind);
+  // The continuation of a check by items keeps the note (same head, same collection): its ticket is current.
+  const continued = ask(dir, { ...check, continuation: 1 }, owner);
+  assert.equal(continued.status, 'waiting');
+  // A merge advances the host state (advanceHostState): a pass waiting for the old build is abandoned, not granted.
+  const stale = ask(dir, { ...pass, scope: 'task' }, owner);
+  advanceHostState(root, { issue: 'APP-4', head: 'e'.repeat(40) });
+  for (const ticket of listTickets(dir).filter(ticket => ticket.status === 'ready')) stopRun(dir, ticket.id, { run: ticket.run, udid: ticket.udid });
+  assert.equal(status(dir, continued.id).status, 'granted');
+  assert.equal(status(dir, stale.id).status, 'abandoned');
+  assert.equal(readJournal(dir).find(event => event.event === 'abandoned').reason, 'qa/state.json has another head for the task');
+  // The screen check finished (`passed`, stopped) while the collector's note still stands: a replayed event with
+  // `--continuation auto` finds the event's latest ticket and launches nothing new.
+  assert.equal(ask(dir, { ...check, continuation: 'auto' }, owner).id, continued.id);
+  const done = listTickets(dir).find(ticket => ticket.kind === 'screen-check' && ticket.key.continuation === 0);
+  assert.equal(done.status, 'stopped');
+  assert.equal(readJournal(dir).filter(event => event.kind === 'screen-check' && event.event === 'requested').length, 2);
+});
+
+test('MONO-528 review 2: auto continues after a lost verdict and past a gap, closes on a final verdict; a refreshed mockup is a new screen check', t => {
+  const dir = seatsDir(t, 2), owner = session(t), root = scratch(t), head = 'f'.repeat(40);
+  hostState(root, { 'APP-5': head });
+  const passOf = continuation => ({ product: 'app', seats: 2, kind: 'qa-pass', issue: 'APP-5', head, scope: 'task', expectations: 'e', root, continuation });
+  // The session died after stand starting, before any verdict: the orchestrator confirms the stop; the check continues.
+  const first = ask(dir, passOf('auto'), owner), run = raise(dir, first.id);
+  assert.equal(stopRun(dir, first.id, run).code, EXIT.ok);
+  const second = ask(dir, passOf('auto'), owner);
+  assert.equal(second.key.continuation, 1);
+  // A final verdict closes the event; a `paused` written late changes nothing.
+  const run2 = raise(dir, second.id);
+  verdict({ ticket: second.id, outcome: 'failed' }, { dir });
+  stopRun(dir, second.id, run2);
+  verdict({ ticket: second.id, outcome: 'paused' }, { dir });
+  assert.equal(ask(dir, passOf('auto'), owner).id, second.id);
+  // An explicit number past a gap: auto finds the highest one.
+  const gap = ask(dir, passOf(4), owner);
+  assert.equal(ask(dir, passOf('auto'), owner).id, gap.id);
+  // Screen check: the key carries the approved design of the attempt; a refreshed snapshot is a new check, and a
+  // waiting check whose design changed is abandoned.
+  const snapshot = path.join(root, 'dispatch/APP-6-a1/snapshot');
+  fs.mkdirSync(path.join(snapshot, 'design'), { recursive: true });
+  fs.writeFileSync(path.join(snapshot, 'design.json'), JSON.stringify({ artboards: ['Home'] }));
+  fs.writeFileSync(path.join(snapshot, 'design/home.png'), 'v1');
+  const note = screenCheckRequestFile(root, 'APP-6', 1), collectionId = `preflight-collect:${head}:1`;
+  fs.mkdirSync(path.dirname(note), { recursive: true });
+  writeScreenCheckRequest(root, 'APP-6', 1, { head, collectionId, pins: path.join(root, 'dispatch/APP-6-a1/pins.json') });
+  const check = { product: 'app', seats: 2, kind: 'screen-check', issue: 'APP-6', attempt: 1, head, collection: collectionId, root, continuation: 'auto' };
+  const old = ask(dir, check, owner), oldRun = raise(dir, old.id);
+  verdict({ ticket: old.id, outcome: 'passed' }, { dir });
+  stopRun(dir, old.id, oldRun);
+  assert.equal(ask(dir, check, owner).id, old.id, 'the same mockup: the finished check stays closed');
+  fs.writeFileSync(path.join(snapshot, 'design/home.png'), 'v2');
+  const fresh = ask(dir, check, owner);
+  assert.notEqual(fresh.id, old.id);
+  assert.notEqual(fresh.key.design, old.key.design);
+  // The mockup changes again while a check waits: it is abandoned, not granted.
+  const one = seatsDir(t, 1);
+  const holder = ask(one, { product: 'app', seats: 1, kind: 'stand', issue: 'APP-9', launch: 'l9' }, owner);
+  const queued = ask(one, { ...check, seats: 1 }, owner);
+  assert.equal(queued.status, 'waiting');
+  fs.writeFileSync(path.join(snapshot, 'design/home.png'), 'v3');
+  end({ ticket: holder.id }, { dir: one });
+  assert.equal(status(one, queued.id).status, 'abandoned');
+  assert.equal(readJournal(one).find(event => event.event === 'abandoned').reason, 'the approved design changed');
+});
+
+test('MONO-528 Greptile: a screen-check ticket saved under the key form before the design binding is reused; no second stand', async t => {
+  const dir = seatsDir(t, 2), owner = session(t), root = scratch(t), head = '9'.repeat(40);
+  const collectionId = `preflight-collect:${head}:1`, note = screenCheckRequestFile(root, 'APP-8', 1);
+  fs.mkdirSync(path.dirname(note), { recursive: true });
+  writeScreenCheckRequest(root, 'APP-8', 1, { head, collectionId, pins: path.join(root, 'dispatch/APP-8-a1/pins.json') });
+  const check = { product: 'app', seats: 2, kind: 'screen-check', issue: 'APP-8', attempt: 1, head, collection: collectionId, root };
+  // A ticket as MONO-526/527 saved it: its key has no `design`. Filed, then rewritten into the earlier key form.
+  const filed = ask(dir, { ...check, design: null }, owner);
+  const { DatabaseSync } = await import('node:sqlite');
+  const legacy = { ...filed.key }; delete legacy.design;
+  const legacyId = ticketId(legacy);
+  const db = new DatabaseSync(databaseFile(dir));
+  const body = JSON.parse(db.prepare('SELECT body FROM tickets WHERE id = ?').get(filed.id).body);
+  db.prepare('DELETE FROM tickets WHERE id = ?').run(filed.id);
+  db.prepare('DELETE FROM keys WHERE id = ?').run(filed.id);
+  db.prepare('INSERT INTO tickets (id, body) VALUES (?, ?)').run(legacyId, JSON.stringify({ ...body, id: legacyId, key: legacy }));
+  db.prepare('INSERT INTO keys (base, id) VALUES (?, ?)').run(legacyId, legacyId);
+  db.close();
+  const run = raise(dir, legacyId);
+  // The repeated event (with the design binding now, explicit or auto continuation) finds the earlier ticket.
+  for (const input of [check, { ...check, continuation: 'auto' }]) {
+    const again = await hold(input, { dir, keeper: false, session: owner, pollMs: 10 });
+    assert.deepEqual([again.code, again.ticket.id], [EXIT.alreadyGranted, legacyId]);
+  }
+  assert.equal(mark({ ticket: legacyId, stand: 'starting', attempt: 'again' }, { dir }).code, EXIT.alreadyStarted);
+  verdict({ ticket: legacyId, outcome: 'passed' }, { dir });
+  stopRun(dir, legacyId, run);
+  assert.equal((await hold({ ...check, continuation: 'auto' }, { dir, keeper: false, session: owner, pollMs: 10 })).code, EXIT.closed);
+  assert.equal(listTickets(dir).length, 1, 'no second ticket');
+  assert.equal(readJournal(dir).filter(event => event.event === 'stand-starting').length, 1, 'one stand');
 });

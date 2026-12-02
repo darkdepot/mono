@@ -12,7 +12,7 @@ export const screenHostConflict = config => config?.qa?.screenCheck === true && 
 export function validateQaConfig(qa, config = {}) {
   const need = (ok, message) => { if (!ok) throw new Error(`qa: ${message}`); };
   need(object(qa), 'must be an object');
-  need(Object.keys(qa).every(key => ['mode', 'install', 'start', 'ready', 'data', 'forbiddenActions', 'skills', 'beforeMerge', 'earlyStart', 'screenCheck'].includes(key)), 'unknown field');
+  need(Object.keys(qa).every(key => ['mode', 'install', 'start', 'ready', 'data', 'forbiddenActions', 'skills', 'beforeMerge', 'earlyStart', 'screenCheck', 'seats'].includes(key)), 'unknown field');
   if (Object.hasOwn(qa, 'beforeMerge')) need(typeof qa.beforeMerge === 'boolean', 'beforeMerge must be boolean');
   // Off by default: only an explicit true lets the tester start before green Ship.
   if (Object.hasOwn(qa, 'earlyStart')) need(typeof qa.earlyStart === 'boolean', 'earlyStart must be boolean');
@@ -20,6 +20,11 @@ export function validateQaConfig(qa, config = {}) {
   if (Object.hasOwn(qa, 'screenCheck')) need(typeof qa.screenCheck === 'boolean', 'screenCheck must be boolean');
   if (screenHostConflict({ ...config, qa })) throw new Error(SCREEN_HOST_CONFLICT);
   need(['web', 'terminal', 'mobile'].includes(qa.mode), 'mode must be web, terminal or mobile');
+  // MONO-528 (U1): the simulator seats the product's stand offers; absent is one seat. Only a mobile stand takes seats.
+  if (Object.hasOwn(qa, 'seats')) {
+    need(qa.mode === 'mobile', `seats applies only to mode mobile (web and terminal checks take no simulator seat); remove it for mode ${qa.mode}`);
+    need(Number.isSafeInteger(qa.seats) && qa.seats >= 1, 'seats must be a whole number of simulator seats, 1 or more');
+  }
   need(Array.isArray(qa.install) && qa.install.every(text), 'install must be an array of commands (empty when no installation is needed)');
   need(text(qa.start), 'start is required');
   if (qa.mode !== 'terminal') need(/\$(?:QA_PORT(?![A-Za-z0-9_])|\{QA_PORT\})/.test(qa.start), 'start must use the assigned $QA_PORT');
@@ -57,4 +62,14 @@ export function qaRecipeSource(config) {
   const name = config.projectName;
   return typeof name === 'string' && name.trim() && !/[\r\n<>]/.test(name)
     && fs.readFileSync(QA_REGISTRY, 'utf8').split('\n').includes(`<!-- mono-qa product: ${name} -->`) ? 'registry' : null;
+}
+// MONO-528: the recipe's mode, from the config block or the `## <mode>: ...` section holding the registry record;
+// null without a recipe or when the section names no mode.
+export function qaRecipeMode(config) {
+  const source = qaRecipeSource(config);
+  if (source === 'config') return config.qa.mode;
+  if (source !== 'registry') return null;
+  const lines = fs.readFileSync(QA_REGISTRY, 'utf8').split('\n');
+  const heading = lines.slice(0, lines.indexOf(`<!-- mono-qa product: ${config.projectName} -->`)).reverse().find(line => /^## /.test(line));
+  return /^## (web|terminal|mobile):/.exec(heading ?? '')?.[1] ?? null;
 }

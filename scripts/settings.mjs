@@ -28,6 +28,16 @@ export function hasPackDefaults(root = OWN_ROOT) {
   return fs.existsSync(path.join(root, SETTINGS_DEFAULTS_FILE));
 }
 
+// MONO-528 (U1): the product id of dispatch pins and of the simulator seat queue, one function for both. Input is the
+// parsed main settings file as dispatch reads it: `orchestration.dispatch.product`, else the slug of `projectName`;
+// null when neither gives a slug (dispatch refuses that).
+export function productId(config) {
+  const explicit = config?.orchestration?.dispatch?.product;
+  const product = explicit ?? (typeof config?.projectName === 'string'
+    ? config.projectName.toLowerCase().replace(/[^a-z0-9]+/gu, '-').replace(/^-|-$/gu, '') : undefined);
+  return typeof product === 'string' && /^[a-z0-9][a-z0-9-]*$/u.test(product) ? product : null;
+}
+
 function positive(value, fallback, name) {
   value = value ?? fallback;
   if (!Number.isFinite(value) || value <= 0) throw new Error(`invalid ${name}`);
@@ -226,7 +236,10 @@ export function readSettings({ file, worktree, base, config, choices, overlay = 
   section('reviewBots', () => { sources.reviewBots = source('orchestration.ship.botChecks'); return shipBotChecks(merged, packRoot); });
   section('landing', () => { sources.landing = source('landing'); return validateLanding(merged); });
   sources['qa.beforeMerge'] = source('qa.beforeMerge');
-  effective.qa = { beforeMerge: merged.qa?.beforeMerge !== false };
+  // MONO-528 (U1): the product's simulator seats, from the main file as the QA host and the seat queue read the recipe
+  // (a choices file never changes them); no field is the pack's one seat (an older pack's defaults have no qa section).
+  sources['qa.seats'] = has(raw, 'qa.seats') && raw.qa.seats !== null ? 'product' : 'pack';
+  effective.qa = { beforeMerge: merged.qa?.beforeMerge !== false, seats: raw.qa?.seats ?? defaults.qa?.seats ?? 1 };
   try { effective.qa.recipe = qaRecipeSource(merged); } catch (error) { effective.qa.recipe = null; errors.push(`qa: ${error.message}`); }
   section('design', () => { sources['design.tool'] = source('design.tool'); return { tool: getPath(merged, 'design.tool') ?? 'paper' }; });
   section('rules', () => {

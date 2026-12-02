@@ -571,13 +571,66 @@ default stays off without an error, and an explicit `screenCheck: true` is refus
   again before its first round. A
   `passed` result needs no write: the first round's gate line ends with
   «screen check on the host passed on this head (report <link>)».
-- Queue: simulator checks and QA passes share one stand; at most one of them
-  runs on the host at a time, in one queue by request time, with no priority.
-  Web checks run on their own copy and port and never wait in this queue.
+- Queue: a screen check on a simulator takes a seat of the machine's queue
+  before its stand starts, like every mobile stand: [Simulator seat
+  rule](#simulator-seat-rule). Web checks run on their own copy and port and
+  never wait in this queue.
 - Proof: the report names its head. The worker and Preflight count it as the
   visibility check only for the same head; otherwise the item stays
   `unverified` («сверка экранов на хосте»).
 - QA after Ship is unchanged and checks the full list again.
+
+## Simulator seat rule
+
+Every mobile stand the host raises takes a seat first: a screen check, a QA
+pass (task or project), a pinned version and any other launch of the stand.
+Web and terminal checks never take a seat. The queue, its exit codes and the
+stop evidence: [Simulator seats](../HANDBOOK.md#simulator-seats). The stand
+contract a product meets before it declares more than one seat:
+[Стенд на несколько мест](qa-recipes.md#стенд-на-несколько-мест).
+
+- Who files: the host, once, before it launches the tester or the check:
+  `node '<pack-root>/scripts/sim-seats.mjs' hold --config <product config>
+  --kind screen-check --issue <KEY> --attempt <N> --head <SHA> --collection
+  <collectionId of the collector's note> --root <root>` or `--kind qa-pass
+  --issue <KEY> --head <SHA> --scope task|project --expectations <digest of the
+  saved expectations> --root <root>`, each with `--continuation auto`. Run it
+  as a tracked background command: it exits only on a decision. Whoever raises
+  another stand files it: a pinned version `--kind pinned --head <SHA>
+  --expectations <digest> --repo <repo> [--trial <id>]` (the measurement, one
+  per build), any other launch `--kind stand --issue <KEY>|--label <text>
+  --launch <stable launch id>`.
+- Launch: only on `granted` (exit 0). The host passes the ticket id in the
+  tester's assignment; the tester writes the marks, the verdict and the stop.
+  Exit 3 (another delivery already holds it): no launch, nothing to do; 5
+  (abandoned: the request or the build changed): read the event again; 6
+  closed: file again only for a new event.
+- While the ticket waits nothing of the check exists: no `progress start`, no
+  copy, no attempt, no review round, no 60/120 minute limit; an occupied seat
+  never makes an item «не проверено стендом». The screen check round keeps
+  waiting as before without spending a round. Each owner status carries the
+  lines of `sim-seats.mjs status` verbatim under «Очередь на симулятор».
+- A repeated delivery of the event is the same ticket and raises one stand:
+  only the first `mark --stand starting` launches (exit 4 for any other).
+- Pause and continuation: a paused pass (limit, stand failure, sleep, «места
+  заняты» from the stand, which is a transient failure) writes `verdict
+  --outcome paused` before `stopped`, stops its run and returns the seat. The
+  host files the continuation with the same arguments and `--continuation
+  auto`: the queue gives a new ticket once the previous one stopped without a
+  final verdict (`paused`, `stand-failure`, or none because the session died),
+  with or without a progress file, and the same ticket on a repeated event; a
+  check with a final `passed` or `failed` answers exit 6. It waits by its own
+  request time, with no priority. A pass without a progress file (expectations
+  without `kind`) does not pause: at its 60/120 minute limit it ends with its
+  report and final verdict as before.
+  `stand-failure` is for a check that ends without a verdict because of the
+  stand.
+- The seat returns only on a confirmed stop of this run (`stopped --evidence`):
+  with a run id by the recipe's own way (the run finished, none of its
+  resources left); without one only for a product with one seat (group stopped,
+  port silent, simulator gone). A ticket shown «ждёт подтверждения остановки»
+  is the orchestrator's: stop that run by the recipe, check, confirm with
+  `stopped`.
 
 ## Delivery Write Barriers
 

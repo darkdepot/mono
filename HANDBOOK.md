@@ -560,8 +560,25 @@ Ready — готовность, не старт: обычный проект и 
 Шаг и пауза прохода называют его номер: шаг прохода, заменённого новым, отклоняется.
 Перед откатом на 0.58 `qa.mjs rollback-check` перечисляет проходы, которые ещё держат
 ворота, и открытые замечания журналов для заведения задачами; порядок отката в [UPGRADING](UPGRADING.md). Исполнитель экраны не снимает, новых стоянок у него нет; видимость
-у него `unverified`, пока нет отчёта хоста о той же голове. Сверка и QA делят один
-стенд, QA после Ship остаётся полным: [Screen check before review](references/orchestration-delivery.md#screen-check-before-review).
+у него `unverified`, пока нет отчёта хоста о той же голове. QA после Ship остаётся
+полным: [Screen check before review](references/orchestration-delivery.md#screen-check-before-review).
+
+Места на симуляторах: продукт объявляет `qa.seats` (целое ≥ 1, только при `qa.mode:
+mobile`; нет поля = одно место, как раньше), отпечаток рецепта от этого не меняется.
+Каждый подъём мобильного стенда на хосте (сверка экранов, проход тестировщика,
+закреплённая версия, прочий запуск) идёт через общую очередь мест машины
+([Simulator seats](#simulator-seats)): хост подаёт `sim-seats.mjs hold --config <конфиг
+продукта>` до запуска тестировщика или сверки и запускает их только по выданному
+месту, передавая id заявки в задание. Пока заявка ждёт, проход не начат: попытка, круг
+ревью и лимит 60/120 минут не тратятся, занятое место не даёт «не проверено стендом»,
+а строка ожидания из `sim-seats.mjs status` идёт в статус владельцу. Тестировщик
+отмечает начало стенда и проверок, пишет вердикт в заявку и возвращает место только
+подтверждённой остановкой своего прогона; повтор доставки события поднимает стенд
+один раз. Продолжение после паузы берёт новую заявку с номером продолжения и ждёт по
+своему времени. Отказ стенда «места заняты» — временный сбой. Веб и терминал идут без
+очереди. `qa.seats` объявлять только после установки выпуска с этим правилом, перед
+откатом на прежний выпуск убрать (старый валидатор отвергает поле). Правило:
+[Simulator seat rule](references/orchestration-delivery.md#simulator-seat-rule).
 
 Последнюю задачу определяет состояние PR в GitHub: задача закрывается при
 вливании своего PR. После последнего merge финальная
@@ -1322,11 +1339,23 @@ transition is one `BEGIN IMMEDIATE` transaction that updates the tickets and
 inserts its journal rows together, so an event is never lost, duplicated or
 half written, and the database lock goes with a process that dies. There is no "no directory, no limit" mode: the first `hold` creates the
 directory, and a directory that cannot be created or written is an error with
-no seat. Nothing calls the queue yet; the QA rule adopts it later.
+no seat. The host rule takes a seat before every mobile stand it raises
+([Simulator seat rule](references/orchestration-delivery.md#simulator-seat-rule));
+web and terminal checks never wait here.
+
+`hold --config <product settings file>` is the host's form: the product is the id
+dispatch pins (`orchestration.dispatch.product`, else the slug of `projectName`,
+one shared function), its name in the waiting line is `projectName`, and its
+seats are `qa.seats` through the settings reader (absent = 1). A web or terminal
+recipe, an invalid `qa` block or a file without a product id is refused, and
+`--config` never goes with `--product`, `--product-name` or `--seats`, which
+stay for launches without a product config (the measurement, tests). A product
+declares `qa.seats` only after installing the release with this rule and removes
+it before rolling back to an earlier one, whose validator refuses the field.
 
 ```bash
-node '<pack-root>/scripts/sim-seats.mjs' hold --product <slug> [--product-name <name>] [--seats <n>] \
-  --kind screen-check|qa-pass|pinned|stand [--issue <KEY>] [--continuation <n>] [--session <pid>] ...
+node '<pack-root>/scripts/sim-seats.mjs' hold --config <file> | --product <slug> [--product-name <name>] [--seats <n>] \
+  --kind screen-check|qa-pass|pinned|stand [--issue <KEY>] [--continuation <n>|auto] [--session <pid>] ...
 node '<pack-root>/scripts/sim-seats.mjs' mark --ticket <id> --stand starting --attempt <id>
 node '<pack-root>/scripts/sim-seats.mjs' mark --ticket <id> --stand ready --udid <udid> [--run <id>]
 node '<pack-root>/scripts/sim-seats.mjs' mark --ticket <id> --check started|ended --udid <udid> --evidence <record>
@@ -1337,14 +1366,21 @@ node '<pack-root>/scripts/sim-seats.mjs' journal --jsonl
 ```
 
 The ticket key tells a repeated delivery from a new pass: a screen check is
-issue, attempt, head and `--collection`; a QA pass issue, head, `--scope
+issue, attempt, head, `--collection` and the digest of the attempt's approved
+design (read from `<root>/dispatch/<KEY>-a<N>/` beside its pins, so a mockup
+refreshed on the same head is a new check); a QA pass issue, head, `--scope
 task|project` and `--expectations`; a pinned version head, `--expectations`
 and `--trial` (its issue is only a label); a `stand` launch `--issue` or `--label` and a
 stable `--launch` id; each with `--continuation` (a continuation after a pause
-is a new ticket with its own request time). The same key returns the same
+is a new ticket with its own request time). `--continuation auto`, the host
+rule's form, lets the queue number it: the event's ticket with the highest
+continuation, or the next number once that ticket stopped without a final
+verdict (`paused`, `stand-failure` or none), so a repeated event before or
+after a pause is one ticket and a check with a final `passed` or `failed` is
+not filed again (exit 6). The same key returns the same
 ticket; a hold that filed an earlier request of a key reopened after
 cancellation sees it closed. Before a grant a screen check must still match `collectionId` and head
-of `consumed/<KEY>-a<N>/screen-check-request.json` under `--root`, a QA pass
+of `consumed/<KEY>-a<N>/screen-check-request.json` under `--root` and its approved design, a QA pass
 `tasks[<KEY>].head` of `<root>/qa/state.json`, a pinned head must exist in
 `--repo`; otherwise the ticket is `abandoned`. A stale waiter is abandoned
 before the grant, so it neither takes a seat nor lowers its product limit.
@@ -1405,7 +1441,9 @@ node '<pack-root>/scripts/sim-seats.mjs' summary --trial <id> [--json]
 `status` prints one Russian line for the owner per waiting ticket, in the
 machine's queue order (the position is in the one queue of the machine, also
 under `--product`). The line names the task, the product's seats (named by
-`--product-name`, default the slug) and the machine's seats; when the product is
+`projectName` under `--config`, else `--product-name`, default the slug) and the
+machine's seats; the orchestrator copies the lines verbatim into the owner's
+status («Очередь на симулятор»). When the product is
 full it lists the product's holders, otherwise the machine is full and it lists
 the machine's holders: «`APP-882` ждёт места для проверки на симуляторе: места
 App 2 из 2 (`APP-884`, `APP-880`), машина 2 из 2; первая в очереди», «… места

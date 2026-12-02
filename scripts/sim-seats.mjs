@@ -14,7 +14,9 @@ import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { canonical, processStartEpoch } from './runtime.mjs';
-import { screenCheckRequestFile } from './review-rounds.mjs';
+import { screenCheckRequestFile, screenDesignDigest } from './review-rounds.mjs';
+import { productId, readSettings } from './settings.mjs';
+import { qaRecipeMode } from './qa-recipe.mjs';
 
 // node:sqlite is experimental on older Node releases: only its ExperimentalWarning is silenced, while it loads.
 const { DatabaseSync } = await (async () => {
@@ -92,7 +94,7 @@ export function grant(tickets, seats, fresh = () => true) {
 // The ticket key tells a repeated delivery from a new pass (U2, U5, S11).
 export function ticketKey(input) {
   const base = { product: input.product, kind: input.kind, continuation: input.continuation ?? 0 };
-  if (input.kind === 'screen-check') return { ...base, issue: input.issue, attempt: input.attempt, head: input.head, collection: input.collection };
+  if (input.kind === 'screen-check') return { ...base, issue: input.issue, attempt: input.attempt, head: input.head, collection: input.collection, design: input.design ?? null };
   if (input.kind === 'qa-pass') return { ...base, issue: input.issue, head: input.head, scope: input.scope, expectations: input.expectations };
   if (input.kind === 'pinned') return { ...base, head: input.head, expectations: input.expectations, trial: input.trial ?? null };
   return { ...base, issue: input.issue ?? null, label: input.label ?? null, launch: input.launch };
@@ -103,7 +105,7 @@ export function validateRequest(input) {
   need(/^[a-z0-9][a-z0-9-]*$/u.test(input.product ?? ''), '--product must be a dispatch product slug');
   need(Number.isSafeInteger(input.seats) && input.seats >= 1, '--seats must be an integer >= 1');
   need(KINDS.includes(input.kind), `--kind must be ${KINDS.join(', ')}`);
-  need(Number.isSafeInteger(input.continuation ?? 0) && (input.continuation ?? 0) >= 0, '--continuation must be an integer >= 0');
+  need(input.continuation === 'auto' || (Number.isSafeInteger(input.continuation ?? 0) && (input.continuation ?? 0) >= 0), '--continuation must be auto or an integer >= 0');
   const issue = /^[A-Z][A-Z0-9]*-[0-9]+$/u.test(input.issue ?? '');
   const head = /^[0-9a-f]{7,64}$/u.test(input.head ?? '');
   if (input.kind === 'stand') {
@@ -127,6 +129,26 @@ export function validateRequest(input) {
   }
 }
 
+// MONO-528 (U1, S4): `hold --config <file>` takes the product from the product's main settings file, read once and
+// as dispatch and the QA host read it (no choices overlay): the product id and name (productId, projectName), the
+// recipe and its mode, and the seats through the settings reader (`qa.seats`, absent = the pack's 1). Only a mobile
+// recipe (config block or registry record) takes a seat; web, terminal and no recipe are refused.
+export function configRequest(file) {
+  let raw, settings;
+  try { raw = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (error) { throw new SeatError(`--config ${file} unreadable: ${error.code ?? error.message}`); }
+  need(raw !== null && typeof raw === 'object' && !Array.isArray(raw), `--config ${file} must hold a settings object`);
+  let mode;
+  try { settings = readSettings({ config: raw, overlay: false }); mode = qaRecipeMode(raw); }
+  catch (error) { throw new SeatError(`--config ${file}: ${error.message}`); }
+  need(mode === 'mobile', `--config ${file}: ${mode ? `qa.mode ${mode} takes no simulator seat` : 'no QA recipe with a mode'}; only mobile checks wait in this queue`);
+  const product = productId(raw);
+  need(product, `--config ${file}: no product id (orchestration.dispatch.product or projectName)`);
+  return { product, productName: typeof raw.projectName === 'string' && raw.projectName.trim() ? raw.projectName.trim() : product, seats: settings.effective.qa.seats };
+}
+
+// MONO-528: the digest of the attempt's approved design (the registered dispatch/KEY-aN/pins.json beside its snapshot),
+// the one the screen check result binds: a mockup refreshed on the same head is a new screen check.
+const approvedDesign = (root, issue, attempt) => screenDesignDigest(path.join(root, 'dispatch', `${issue}-a${attempt}`, 'pins.json'));
 // Freshness before a grant (U2, S6): only collectionId and head of the screen-check request, only tasks[KEY].head of
 // qa/state.json, the commit for a pinned version; a stand launch is always current.
 export function staleReason(ticket) {
@@ -136,6 +158,7 @@ export function staleReason(ticket) {
       const request = read(screenCheckRequestFile(ticket.root, ticket.issue, ticket.key.attempt));
       if (request?.collectionId !== ticket.key.collection) return 'screen-check request has another collectionId';
       if (request?.head !== ticket.key.head) return 'screen-check request has another head';
+      if (ticket.key.design && approvedDesign(ticket.root, ticket.issue, ticket.key.attempt) !== ticket.key.design) return 'the approved design changed';
     } else if (ticket.kind === 'qa-pass') {
       if (read(path.join(ticket.root, 'qa/state.json'))?.tasks?.[ticket.issue]?.head !== ticket.key.head) return 'qa/state.json has another head for the task';
     } else if (ticket.kind === 'pinned') {
@@ -353,14 +376,50 @@ const view = ticket => ({ ...ticket, seat: HOLDING.has(ticket.status) });
 // Files a request (or finds the same key's ticket) and runs one grant. A cancelled or abandoned ticket of the same key
 // is requested again as a new ticket (`<id>-<n>`, its own request time and keeper); the old one stays closed, so a late
 // end or mark naming it never touches the new request. Any other ticket of the key is returned as it is.
+// MONO-528 (U5, U7): `continuation: 'auto'` lets the queue number the continuation of an event: the event's ticket with
+// the highest continuation (its key without the continuation, the current generation), or the next number once that
+// ticket stopped without a final verdict (`passed` or `failed`): a pause, a stand failure or a session that died
+// before its verdict. A repeated event, before or after the pause, so maps to one ticket, and a check with a final
+// verdict is never filed again.
+const FINAL = new Set(['passed', 'failed']);
+// A screen-check key saved before MONO-528 has no `design`: the same event without it is that earlier key form.
+const withoutDesign = key => { const { design, ...rest } = key; return rest; };
+const legacyKey = key => key.kind === 'screen-check' && Object.hasOwn(key, 'design') ? withoutDesign(key) : null;
+// The current ticket of a key, else (screen check) a live or finished ticket saved under the earlier key form.
+function ticketOfKey(state, key) {
+  const base = ticketId(key), ticket = state.tickets[state.keys?.[base] ?? base];
+  if (ticket) return ticket;
+  const legacy = legacyKey(key);
+  if (!legacy) return undefined;
+  const old = state.tickets[state.keys?.[ticketId(legacy)] ?? ticketId(legacy)];
+  return old && !['cancelled', 'abandoned'].includes(old.status) ? old : undefined;
+}
+export function nextContinuation(state, input) {
+  const eventKey = ticketKey({ ...input, continuation: 0 });
+  const event = canonical({ ...eventKey, continuation: null }), legacy = legacyKey(eventKey);
+  const earlier = legacy && canonical({ ...legacy, continuation: null });
+  let best = -1;
+  for (const ticket of Object.values(state.tickets)) {
+    const form = ticket.key && canonical({ ...ticket.key, continuation: null });
+    if (form && (form === event || (earlier && !Object.hasOwn(ticket.key, 'design') && form === earlier))) best = Math.max(best, ticket.key.continuation ?? 0);
+  }
+  if (best < 0) return 0;
+  const latest = ticketOfKey(state, ticketKey({ ...input, continuation: best }));
+  return latest?.status === 'stopped' && !latest.verdicts.some(entry => FINAL.has(entry.outcome)) ? best + 1 : best;
+}
 export function request(input, { dir = simSeatsDir(), now, session } = {}) {
   validateRequest(input);
   ensureDir(dir);
+  // A screen check is bound to the attempt's approved design (read before the transaction; it hashes the snapshot).
+  if (input.kind === 'screen-check' && input.design === undefined) input = { ...input, design: approvedDesign(input.root, input.issue, input.attempt) };
   const recorded = session ?? findSession(input.session);
-  const key = ticketKey(input), base = ticketId(key);
   return transact(dir, (state, { at, emit }) => {
     state.keys ??= {};
+    if (input.continuation === 'auto') input = { ...input, continuation: nextContinuation(state, input) };
+    const key = ticketKey(input), base = ticketId(key);
     let id = state.keys[base] ?? base, ticket = state.tickets[id];
+    // A repeated event whose ticket was saved under the earlier key form reuses it: no second stand.
+    if (!ticket) { const old = ticketOfKey(state, key); if (old) return current => view(current.tickets[old.id]); }
     if (!ticket || ['cancelled', 'abandoned'].includes(ticket.status)) {
       const generation = ticket ? (ticket.generation ?? 1) + 1 : 1;
       id = generation === 1 ? base : `${base}-${generation}`;
@@ -754,9 +813,10 @@ export function summarize(events, trialId) {
 export const trialSummary = (input, { dir = simSeatsDir() } = {}) => summarize(readJournal(dir), input.trial);
 
 const USAGE = `Usage:
-  sim-seats.mjs hold --product <slug> [--product-name <name>] [--seats <n>] --kind screen-check|qa-pass|pinned|stand
+  sim-seats.mjs hold --config <product settings file> | --product <slug> [--product-name <name>] [--seats <n>]
+                     --kind screen-check|qa-pass|pinned|stand
                      [--issue <KEY>] [--head <sha>] [--attempt <n>] [--collection <id>] [--scope task|project]
-                     [--expectations <digest>] [--trial <id>] [--label <text>] [--launch <id>] [--continuation <n>]
+                     [--expectations <digest>] [--trial <id>] [--label <text>] [--launch <id>] [--continuation <n>|auto]
                      [--root <dir>] [--repo <dir>] [--session <pid>]
   sim-seats.mjs mark --ticket <id> --stand starting --attempt <id>
   sim-seats.mjs mark --ticket <id> --stand ready --udid <udid> [--run <id>]
@@ -776,7 +836,7 @@ function parse(argv) {
     const flag = argv[i];
     need(/^--[a-z-]+$/u.test(flag ?? '') && argv[i + 1] !== undefined, `bad argument ${flag}\n${USAGE}`);
     const name = flag.slice(2).replace(/-([a-z])/gu, (_, c) => c.toUpperCase());
-    args[name] = NUMBERS.has(name) ? Number(argv[i + 1]) : argv[i + 1];
+    args[name] = NUMBERS.has(name) && !(name === 'continuation' && argv[i + 1] === 'auto') ? Number(argv[i + 1]) : argv[i + 1];
   }
   return args;
 }
@@ -810,7 +870,15 @@ async function main(argv) {
   if (command === 'status') { for (const text of statusLines(args, { dir })) process.stdout.write(text + '\n'); return; }
   if (command === 'trial') return runTrial(args, dir);
   let result;
-  if (command === 'hold') result = await hold({ ...args, seats: args.seats ?? 1, attempt: args.attempt === undefined ? undefined : Number(args.attempt) }, { dir });
+  if (command === 'hold') {
+    let input = { ...args, seats: args.seats ?? 1 };
+    if (args.config !== undefined) {
+      need(args.product === undefined && args.seats === undefined && args.productName === undefined, 'hold: --config replaces --product, --product-name and --seats');
+      const { config, ...rest } = args;
+      input = { ...rest, ...configRequest(path.resolve(config)) };
+    }
+    result = await hold({ ...input, attempt: args.attempt === undefined ? undefined : Number(args.attempt) }, { dir });
+  }
   else if (command === 'mark') result = mark(args, { dir });
   else if (command === 'stopped') result = stopped(args, { dir });
   else if (command === 'end') result = end(args, { dir });

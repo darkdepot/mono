@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
+import { validateQaConfig } from './qa-recipe.mjs';
 import { qaDeliveryState, qaRecipeDigest, qaRecipeSource, requireQaPassed, closePolish, writeHostState, advanceHostState, keepConfirmedGate } from './qa-gate.mjs';
 import { startPass, recordStep, pausePass, settlePass, progressFile, newRulesBuild, publishPassFile } from './qa-progress.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
@@ -447,6 +448,24 @@ test('MONO-481 qa.screenCheck is an optional boolean and not part of the recipe 
   const host = { ...f.config, orchestration: { delivery: { hostVerification: true } } };
   assert.throws(() => qaRecipeSource({ ...host, qa: { ...f.config.qa, screenCheck: true } }), /screenCheck and hostVerification cannot both be on/);
   for (const screenCheck of [false, undefined]) assert.equal(qaRecipeSource({ ...host, qa: { ...f.config.qa, ...(screenCheck === undefined ? {} : { screenCheck }) } }), 'config');
+});
+
+test('MONO-528 qa.seats: a whole number of seats only for mobile, not part of the recipe fingerprint', t => {
+  const f = recheckGate(t);
+  const mobile = { ...f.config, qa: { ...f.config.qa, mode: 'mobile', start: 'run --port $QA_PORT' } };
+  const seats = { ...mobile, qa: { ...mobile.qa, seats: 3 } };
+  assert.equal(qaRecipeSource(seats), 'config', 'qa.seats: 3 with mode mobile is valid');
+  assert.equal(validateQaConfig(seats.qa, seats).seats, 3);
+  assert.equal(qaRecipeDigest(seats), qaRecipeDigest(mobile), 'declaring seats keeps the fingerprint');
+  assert.equal(qaRecipeDigest({ ...seats, qa: { ...seats.qa, seats: 1 } }), qaRecipeDigest(mobile));
+  for (const bad of [0, -1, 1.5, '3', null, true])
+    assert.throws(() => qaRecipeSource({ ...mobile, qa: { ...mobile.qa, seats: bad } }), /qa: seats must be a whole number of simulator seats, 1 or more/, `seats ${JSON.stringify(bad)}`);
+  for (const mode of ['web', 'terminal']) {
+    const qa = { ...f.config.qa, mode, ...(mode === 'terminal' ? { start: 'node cli.mjs' } : {}), seats: 2 };
+    assert.throws(() => qaRecipeSource({ ...f.config, qa }), new RegExp(`seats applies only to mode mobile.*mode ${mode}`));
+  }
+  // forbiddenActions is the stand's contract: changing it changes the fingerprint (the next pass is full).
+  assert.notEqual(qaRecipeDigest({ ...seats, qa: { ...seats.qa, forbiddenActions: [...seats.qa.forbiddenActions, 'Do not stop a neighbour run'] } }), qaRecipeDigest(seats));
 });
 
 test('MONO-484 review: switching the product recipe refuses carried items', t => {

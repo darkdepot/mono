@@ -56,6 +56,9 @@
     "ackWaitSec": 420,
     "hostVerification": false
   },
+  "qa": {
+    "seats": 1
+  },
   "reviewBots": {
     "ship": ["Greptile Review"],
     "recognized": ["Greptile Review", "Devin Review"]
