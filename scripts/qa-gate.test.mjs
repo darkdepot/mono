@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { qaDeliveryState, qaRecipeDigest, qaRecipeSource, requireQaPassed, closePolish, writeHostState, advanceHostState } from './qa-gate.mjs';
+import { qaDeliveryState, qaRecipeDigest, qaRecipeSource, requireQaPassed, closePolish, writeHostState, advanceHostState, keepConfirmedGate } from './qa-gate.mjs';
 import { startPass, recordStep, pausePass, settlePass, progressFile, newRulesBuild, publishPassFile } from './qa-progress.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
 import { parsePmsetLog, detectSleep, readPmsetLog, sleepByGap } from './qa-sleep.mjs';
@@ -793,7 +793,7 @@ test('MONO-521 a project pass records its visual remarks apart from the task pas
 test('MONO-529 finding 12: rollback-check lists an open pass and a closed one whose report was replaced, nothing else', t => {
   const f = passGate(t);
   const run = () => spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'rollback-check', '--root', f.root], { encoding: 'utf8' });
-  assert.deepEqual([run().status, JSON.parse(run().stdout)], [0, { held: [], remarks: [] }], 'a report without a progress file is read alike by both');
+  assert.deepEqual([run().status, JSON.parse(run().stdout)], [0, { held: [], remarks: [], separate: [] }], 'a report without a progress file is read alike by both');
   const older = fs.readFileSync(path.join(f.root, 'qa', f.issue, f.head, 'task-report.json'));
   startPass({ ...f.base, config: f.config, now: at(0) });
   let out = run();
@@ -1738,4 +1738,86 @@ test('MONO-529 review 3: a merge advance marks a row that still names an earlier
   // The next task is now the last unmerged one: its gate needs the project pass.
   f.save('task', 'EXAMPLE-2', next);
   assert.equal(qaDeliveryState({ ...f.input, issue: 'EXAMPLE-2', head: next, shipCertificate: `mono-ship green certificate\nShip: green\nIssue(s): EXAMPLE-2\nHead SHA: ${next}\nPR: #1` }).state, 'waiting');
+});
+
+// MONO-529 review 4 (P1 1): a legacy project infers no polish duty from a missing file or the label alone. An earlier
+// merged task labelled Доводка without saved expectations or gate.json leaves the final build on the 0.58 rules: its
+// project pass with a kind-less `why: visual` successor passes and the successor is its own task.
+test('MONO-529 review 4: a merged polish label without expectations keeps a legacy project on 0.58 rules', t => {
+  const f = fixture(t), polishHead = 'd'.repeat(40), polish = 'EXAMPLE-3';
+  f.state.tasks[f.issue] = { head: f.head, project: 'project' };
+  f.state.tasks[polish] = { head: polishHead, project: 'project' };
+  f.state.projects.project = { issues: [
+    { issue: polish, head: polishHead, statusType: 'completed', mergedAt: '2026-11-01T00:00:00Z', labels: ['Доводка'] },
+    { issue: f.issue, head: f.head, statusType: 'started', mergedAt: null, labels: [] }] };
+  f.saveState();
+  f.save('task');
+  const project = f.save('project', f.issue, f.head, [{ issue: polish, head: polishHead }, { issue: f.issue, head: f.head }]);
+  project.cert.bugs = [{ id: 'B1', class: 'successor', why: 'visual', summary: 'spacing differs' }]; project.flush();
+  const result = qaDeliveryState(f.input);
+  assert.equal(result.state, 'passed', result.reason);
+  assert.deepEqual([result.lists.polish, result.lists.separate.map(row => `${row.scope}:${row.bug}`)], [[], ['project:B1']]);
+});
+
+// MONO-529 review 4 (P2): a kind-less certificate keeps the 0.58 free field `remarks`, whatever its value.
+test('MONO-529 review 4: a kind-less certificate with a legacy remarks string passes as in 0.58', t => {
+  const f = fixture(t); f.saveState();
+  const task = f.save('task'); task.cert.remarks = 'ticket ABC'; task.flush();
+  assert.equal(qaDeliveryState(f.input).state, 'passed');
+  task.cert.remarks = ['ticket ABC']; task.flush();
+  assert.equal(qaDeliveryState(f.input).state, 'passed');
+});
+
+// MONO-529 review 4 (P1 5): rollback-check lists the `lists.separate` rows of every merge whose closeout never ran;
+// closed and superseded runs are not listed, and the rows never change the exit code.
+test('MONO-529 review 4: rollback-check lists the separate rows of merges without a closeout', t => {
+  const f = fixture(t), runs = path.join(f.root, 'landing/deploy'); fs.mkdirSync(runs, { recursive: true });
+  const other = 'c'.repeat(40), third = 'e'.repeat(40);
+  const gate = (issue, head, separate) => { const dir = path.join(f.root, 'qa', issue, head); fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'gate.json'), JSON.stringify({ issue, head, state: 'not-connected', lists: { passed: [], holding: [], polish: [], standGap: [], separate } })); };
+  gate(f.issue, f.head, [{ scope: 'task', item: 'B1', bug: 'B1', summary: 'label typo', head: f.head },
+    { scope: 'task', item: 'X1', head: f.head, link: 'https://linear.app/example/issue/EX-9' }]);
+  gate('EXAMPLE-2', other, [{ scope: 'project', item: 'B2', bug: 'B2', head: other }]);
+  gate('EXAMPLE-3', third, [{ scope: 'task', item: 'B3', bug: 'B3', head: third }]);
+  fs.writeFileSync(path.join(runs, `${f.head}.json`), JSON.stringify({ issue: f.issue, head: f.head, merge: 'f'.repeat(40) }));
+  fs.writeFileSync(path.join(runs, `${other}.json`), JSON.stringify({ issue: 'EXAMPLE-2', head: other, merge: '9'.repeat(40), closedAt: 1 }));
+  fs.writeFileSync(path.join(runs, `${third}.json`), JSON.stringify({ issue: 'EXAMPLE-3', head: third }));
+  const out = spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'rollback-check', '--root', f.root], { encoding: 'utf8' });
+  assert.equal(out.status, 0, out.stderr);
+  assert.deepEqual(JSON.parse(out.stdout).separate.map(row => [row.issue, row.scope, row.bug, row.link]),
+    [[f.issue, 'task', 'B1', null], [f.issue, 'task', null, 'https://linear.app/example/issue/EX-9']]);
+});
+
+// MONO-529 review 4 (Codex on part 5): what a merged head's record already gave the closeout is never taken back by a
+// later read: a finished tester outcome stays finished, an ungated decision stays ungated, a visual finding keeps the
+// project open.
+test('MONO-529 review 4: a confirmed gate record keeps its decision, finished outcome and open project', () => {
+  const head = 'a'.repeat(40), issue = 'EXAMPLE-1';
+  const lists = rows => ({ passed: [], holding: [], polish: [], standGap: [], separate: [], ...rows });
+  const ungated = { issue, head, state: 'not-connected', lists: lists({ separate: [{ scope: 'project', bug: 'B2', head }] }),
+    tester: { state: 'passed', finished: true, scopes: { task: { state: 'passed', finished: true }, project: { state: 'passed', finished: true } } } };
+  // Another project pass opens: the saved outcome stays finished.
+  const reopened = keepConfirmedGate(ungated, { issue, head, state: 'not-connected', lists: lists({}),
+    tester: { state: 'waiting', finished: false, scopes: { task: { state: 'passed', finished: true }, project: { state: 'waiting', finished: false } } } });
+  assert.deepEqual([reopened.tester.state, reopened.tester.finished, reopened.tester.scopes.project.state, reopened.lists.separate.length], ['passed', true, 'passed', 1]);
+  // The gate is switched on later: the ungated decision and its tester outcome stay.
+  const gatedNow = keepConfirmedGate(ungated, { issue, head, state: 'passed', lists: lists({ separate: [{ scope: 'task', bug: 'S1', head }] }) });
+  assert.deepEqual([gatedNow.state, gatedNow.tester.state, gatedNow.lists.separate.map(row => row.bug)], ['not-connected', 'passed', ['B2', 'S1']]);
+  // A visual finding of the earlier record keeps the project open whatever a later pass says.
+  const open = { issue, head, state: 'passed', projectOpen: 'visual findings remain in lists.polish', lists: lists({ polish: [{ scope: 'project', bug: 'V1', head }] }) };
+  const later = keepConfirmedGate(open, { issue, head, state: 'passed', closesProject: true, lists: lists({}) });
+  assert.deepEqual([later.closesProject, later.projectOpen, later.lists.polish.length], [undefined, 'visual findings remain in lists.polish', 1]);
+  // An unfinished earlier record is replaced as before.
+  const waiting = { issue, head, state: 'waiting', lists: lists({ separate: [{ bug: 'X' }] }) };
+  const fresh = { issue, head, state: 'passed', lists: lists({}) };
+  assert.equal(keepConfirmedGate(waiting, fresh), fresh);
+});
+
+test('MONO-529 review 4: rollback-check fails on a gate.json it cannot read', t => {
+  const f = fixture(t), runs = path.join(f.root, 'landing/deploy'), dir = path.join(f.root, 'qa', f.issue, f.head);
+  fs.mkdirSync(runs, { recursive: true }); fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(runs, `${f.head}.json`), JSON.stringify({ issue: f.issue, head: f.head, merge: 'f'.repeat(40) }));
+  fs.writeFileSync(path.join(dir, 'gate.json'), '{"issue":');
+  const out = spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'rollback-check', '--root', f.root], { encoding: 'utf8' });
+  assert.equal(out.status, 1);
 });
