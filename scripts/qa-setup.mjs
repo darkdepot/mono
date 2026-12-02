@@ -12,15 +12,28 @@ import { CONFIG_FILE, readGateConfig, writeChoice } from './settings.mjs';
 import { QA_SWITCHES, hasQaRecipe, qaBeforeMerge, qaRecipeSource, validateQaConfig } from './qa-recipe.mjs';
 import { TESTER_LINES, TESTER_DEFAULT_FILE, SETUP_LOG } from './qa-gate.mjs';
 import { readConfigFile } from './settings.mjs';
+import { confirmedShip } from './orchestrator/command-state.mjs';
+import crypto from 'node:crypto';
 
 export { SETUP_LOG };
+
+// The attempts with a confirmed green Ship right now, read by the host from its registry (issue and head). These lists
+// are what the earlier-order exceptions trust; a date a worker wrote never counts.
+export function greenAttempts(root, confirm = confirmedShip) {
+  let workers; try { workers = readJson(path.join(root, 'workers.json')); } catch { return []; }
+  const rows = [];
+  for (const entry of Object.values(workers && typeof workers === 'object' ? workers : {})) {
+    try { const { report } = confirm(root, entry); rows.push({ issue: entry.issue, head: report.head }); } catch { /* not green */ }
+  }
+  return rows.sort((a, b) => a.issue.localeCompare(b.issue));
+}
 
 // The installation of the release that brings the default (pack-install.mjs, or `installed` after the manual install
 // steps) records, once per product state root, the moment and whether the product had a recipe then, read from its
 // main settings file as the earlier pack read it. An attempt green before that moment keeps the earlier order; a later
 // install, a rollback or a reinstall never moves it. A file that cannot be read counts as connected (gated). One root
 // failing does not stop the others; its error is returned and the next install writes it.
-export function recordTesterDefault(entries, { version, at = new Date().toISOString() } = {}) {
+export function recordTesterDefault(entries, { version, at = new Date().toISOString(), confirm } = {}) {
   const written = [], errors = [];
   for (const { root, config } of entries) {
     try {
@@ -28,7 +41,7 @@ export function recordTesterDefault(entries, { version, at = new Date().toISOStr
       if (fs.existsSync(file)) continue;
       let connected = true;
       try { connected = Boolean(qaRecipeSource(readConfigFile(config))); } catch { /* fail closed: the gate stays */ }
-      const value = { since: at, packVersion: version ?? null, connected };
+      const value = { since: at, packVersion: version ?? null, connected, green: greenAttempts(root, confirm) };
       fs.mkdirSync(path.dirname(file), { recursive: true });
       // Write once even against a concurrent install: a complete temporary file is linked into place, never renamed over.
       const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
@@ -74,7 +87,7 @@ export function setupStatus({ root, repo }) {
     line: tester === 'setup' ? TESTER_LINES.setup : tester === 'on-request' ? TESTER_LINES['on-request'] : 'тестировщик перед вливанием подключён' };
 }
 
-export function writeRecipe({ root, repo, recipe, at = new Date().toISOString() }) {
+export function writeRecipe({ root, repo, recipe, at = new Date().toISOString(), confirm }) {
   checkPaths({ root, repo });
   need(object(recipe) && hasQaRecipe(recipe), 'the recipe must be a JSON object with the qa recipe fields');
   const extra = Object.keys(recipe).filter(key => [...QA_SWITCHES, 'seats'].includes(key));
@@ -83,10 +96,35 @@ export function writeRecipe({ root, repo, recipe, at = new Date().toISOString() 
   const config = readGateConfig(path.join(repo, CONFIG_FILE));
   validateQaConfig(recipe, config);
   const values = Object.fromEntries(Object.entries(recipe).map(([key, value]) => [`qa.${key}`, value]));
-  const file = writeChoice(repo, values, { unless: merged => !qaBeforeMerge(merged) ? 'the tester is off (qa.beforeMerge: false); nothing is composed'
-    : qaRecipeSource(merged) ? 'the product already has a recipe' : null });
-  append(root, { at, outcome: 'written', file: path.relative(repo, file), mode: recipe.mode });
-  return { written: file, line: `тестировщик настроен: рецепт ${recipe.mode} записан в ${path.relative(repo, file)}` };
+  const line = file => `тестировщик настроен: рецепт ${recipe.mode} записан в ${path.relative(repo, file)}`;
+  // A setup stopped between the recipe and its finished entry is completed by the retry (its intent already counts).
+  const open = openIntent(root);
+  if (open && qaRecipeSource(config)) {
+    append(root, { at, outcome: 'written', id: open.id, file: open.file ?? null, mode: open.mode, green: open.green, completed: true });
+    return { written: null, completed: true, line: 'тестировщик настроен: запись прошлой настройки завершена' };
+  }
+  need(qaBeforeMerge(config), 'the tester is off (qa.beforeMerge: false); nothing is composed');
+  need(!qaRecipeSource(config), 'the product already has a recipe');
+  // The intent with the attempts green now goes first, so they keep the earlier order whatever stops after it.
+  const id = crypto.randomUUID(), green = greenAttempts(root, confirm);
+  append(root, { at, outcome: 'writing', id, mode: recipe.mode, green });
+  let file;
+  try {
+    file = writeChoice(repo, values, { unless: merged => !qaBeforeMerge(merged) ? 'the tester is off (qa.beforeMerge: false); nothing is composed'
+      : qaRecipeSource(merged) ? 'the product already has a recipe' : null });
+  } catch (error) {
+    if (error.code === 'CHOICE_REFUSED') append(root, { at, outcome: 'refused', id, reason: error.message });
+    throw error;
+  }
+  append(root, { at, outcome: 'written', id, file: path.relative(repo, file), mode: recipe.mode, green });
+  return { written: file, line: line(file) };
+}
+
+// The last intent with no finished or refused entry after it (a setup stopped between its writes).
+function openIntent(root) {
+  const attempts = log(root).attempts;
+  const intent = attempts.findLast(row => row?.outcome === 'writing');
+  return intent && !attempts.some(row => row?.id === intent.id && row.outcome !== 'writing') ? intent : null;
 }
 
 export function recordFailure({ root, repo, reason, unsupported = false, at = new Date().toISOString() }) {

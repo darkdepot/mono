@@ -65,8 +65,8 @@ in every product.
 5. For each product with an orchestrator state root: `node <new version
    folder>/scripts/qa-setup.mjs installed --root <state root> --config <product
    settings file>`. It records once when the tester before merge became the
-   default and whether the product had a recipe; PRs green before it keep the
-   earlier order. A repeat changes nothing.
+   default, whether the product had a recipe and which attempts had a confirmed
+   green Ship then; those keep the earlier order. A repeat changes nothing.
 
 A mismatch or failed fresh run means the place is not installed: repeat the
 commands, or report it with the reason. Deploy's `packResult` lists each place

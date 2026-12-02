@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import { validateShipCertificate } from "./ship-certificate.mjs";
-import { qaDeliveryState, shipGreenAt } from './qa-gate.mjs';
+import { qaDeliveryState } from './qa-gate.mjs';
 import { readGateConfig } from './settings.mjs';
 export { qaDeliveryState } from './qa-gate.mjs';
 import path from "node:path";
@@ -170,9 +170,9 @@ if (isMain(import.meta.url)) {
       const report = readJson(args.report);
       if (['stage', 'phase', 'attempt', 'sequence', 'capsule'].some(key => Object.hasOwn(report, key))) validatePhase(report);
       validateShipCertificate(report);
-      // MONO-532: the same settings and ship time as Deploy (choices overlay, earlier order).
+      // MONO-532: the same settings as Deploy (choices overlay).
       const qa = qaDeliveryState({ root: args.root, config: readGateConfig(args.config), issue: report.issue,
-        head: report.head, shipCertificate: report.certificate, shipAt: shipGreenAt({ root: args.root, issue: report.issue, head: report.head, report }) });
+        head: report.head, shipCertificate: report.certificate });
       console.log(JSON.stringify(qa));
       process.exitCode = qa.state === 'waiting' ? 2 : qa.state === 'failed' ? 1 : 0;
     } else if (command === "capture-criteria") {

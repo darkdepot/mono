@@ -2,7 +2,7 @@
 import { readJson, isMain } from '../runtime.mjs';
 import path from 'node:path';
 import { commandFlags, allowedFlags, sha256File } from './command-state.mjs';
-import { qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, closePolish, writeHostState, shipGreenAt } from '../qa-gate.mjs';
+import { qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, closePolish, writeHostState } from '../qa-gate.mjs';
 import { readGateConfig } from '../settings.mjs';
 import { polishRemarks, readRemarks } from '../qa-remarks.mjs';
 import { validateShipCertificate } from '../ship-certificate.mjs';
@@ -13,16 +13,13 @@ import { execFileSync } from 'node:child_process';
 import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
 
 // Read-only deploy preparation; the caller supplies the freshly read PR head.
-// MONO-532 (R9): the ship report's time decides the earlier order (an attempt green before the tester was turned on).
+// MONO-532 (R9): the attempt (issue and head) decides the earlier order, against the host's own records.
 export function prepareQa({ root, config, issue, head, shipReport }) {
-  if (!qaRecipeSource(config)) {
-    let shipAt = null; try { shipAt = shipGreenAt({ root, issue, head, report: shipReport ? readJson(shipReport) : undefined }); } catch {}
-    return qaDeliveryState({ root, config, shipAt });
-  }
+  if (!qaRecipeSource(config)) return qaDeliveryState({ root, config, issue, head });
   const report = readJson(shipReport);
   if (report.issue !== issue || report.head !== head) throw new Error('QA: current issue/PR head differs from ship');
   validateShipCertificate(report);
-  return requireQaPassed({ root, config, issue, head, shipCertificate: report.certificate, shipAt: shipGreenAt({ root, issue, head, report }) });
+  return requireQaPassed({ root, config, issue, head, shipCertificate: report.certificate });
 }
 
 function launchPins(pins) {

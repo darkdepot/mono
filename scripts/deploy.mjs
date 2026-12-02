@@ -9,8 +9,8 @@ import { validateDeployConfig, affected } from './deploy-config.mjs';
 import { validateShipCertificate } from './ship-certificate.mjs';
 import { readShipSnapshot, isReviewBot, isBotCheck } from './gate.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
-import { requireQaPassed, qaRecipeSource, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, testerMode, shipGreenAt } from './qa-gate.mjs';
-import { packDefaults, readGateConfig } from './settings.mjs';
+import { requireQaPassed, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, testerMode } from './qa-gate.mjs';
+import { packDefaults, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { withTaskMutex, withStateMutex } from './qa-mutex.mjs';
 import { check as landingCheck } from './orchestrator/landing-guard.mjs';
 import { confirmedShip, retireState } from './orchestrator/command-state.mjs';
@@ -129,11 +129,14 @@ export async function runDeploy(command, request, clock = {}) {
   // MONO-532 (U9): the tester switch and a recipe the pack wrote come from the choices file too; the rest is the main file's.
   let config = readGateConfig(request.config);
   const started = now(); // No block: merge after the same gates, honest «не проверено».
-  // MONO-532 (R9): an attempt green before the release that turned the tester on keeps the earlier order.
-  const shipAt = shipGreenAt({ root: request.root, issue: request.issue, head: request.head, worktree: request.worktree });
-  const tester = () => { try { return testerMode(config, { root: request.root, shipAt }); } catch { return 'gate'; } };
-  // A recipe or switch written meanwhile (another delivery's recipe setup) is read again under the locks before a merge.
+  // MONO-532 (R9): an attempt the host listed green before the tester default or the recipe setup keeps the earlier order.
+  const tester = () => { try { return testerMode(config, { root: request.root, issue: request.issue, head: request.head }); } catch { return 'gate'; } };
+  // A recipe or switch written meanwhile (another delivery's recipe setup) is read again under the locks before a merge;
+  // the settings lock (the one every settings write takes) is held from that last read through `gh pr merge`.
   const refreshQa = () => { const { qa, ...rest } = config, fresh = readGateConfig(request.config).qa; config = fresh === undefined ? rest : { ...rest, qa: fresh }; };
+  const settingsLock = settingsLockFile(request.config);
+  const underSettings = action => settingsLock ? withLockSync(settingsLock, () => { refreshQa(); return action(); }, SETTINGS_LOCK_OPTIONS) : (refreshQa(), action());
+  const recipeDigest = () => { try { return qaRecipeSource(config) ? qaRecipeDigest(config) : null; } catch { return 'invalid'; } };
   const deploy = Object.hasOwn(config, 'deploy') ? validateDeployConfig(config.deploy) : null;
   const lock = path.join(request.root, 'deploy.lock'), runFile = path.join(request.root, 'landing/deploy', `${request.head}.json`);
   // The ledger gets a line only when the run state changes, not on every repeated call.
@@ -261,7 +264,7 @@ export async function runDeploy(command, request, clock = {}) {
           lines: ['Не вливаю: прошлое вливание не записано в состояние тестировщика.'] };
         let qa;
         try { qa = requireQaPassed({ root: request.root, config, issue: request.issue, head: request.head, shipCertificate: request.certificate,
-          shipAt, ...(snapshot ? { state: snapshot } : {}) }); }
+          ...(snapshot ? { state: snapshot } : {}) }); }
         catch (error) { if (!error.qa) throw error; qa = error.qa; }
         testerLine = qa.state === 'not-connected' ? qa.reason : null;
         // The latest check replaces an earlier gate.json of this head, so a stale pass never reaches the outcome.
@@ -314,10 +317,10 @@ export async function runDeploy(command, request, clock = {}) {
       const underTasks = (keys, action) => keys.length ? withTaskMutex(request.root, keys[0], () => underTasks(keys.slice(1), action)) : action();
       const underQaMutex = (gate, action) => {
         refreshQa();
-        if (!qaRecipeSource(config)) return gate(undefined) ?? action();
+        if (!qaRecipeSource(config)) return underSettings(() => gate(undefined) ?? action());
         const locked = () => withStateMutex(request.root, () => {
           let snapshot; try { snapshot = readJson(path.join(request.root, 'qa/state.json')); } catch { snapshot = undefined; }
-          return underTasks(qaTasks(snapshot), () => { entered = true; refreshQa(); return gate(snapshot) ?? action(); });
+          return underTasks(qaTasks(snapshot), () => { entered = true; return underSettings(() => gate(snapshot) ?? action()); });
         });
         let entered = false;
         if (qaConnected()) return locked();
@@ -325,7 +328,7 @@ export async function runDeploy(command, request, clock = {}) {
         // while close-polish reads the tip, nor records a tester outcome while a pass starts. A qa/ where the mutexes
         // cannot be created (read-only) still never stops an ungated merge.
         try { return locked(); }
-        catch (error) { if (entered || error.code === 'QA_MUTEX_BUSY') throw error; return gate(undefined) ?? action(); }
+        catch (error) { if (entered || error.code === 'QA_MUTEX_BUSY') throw error; return underSettings(() => gate(undefined) ?? action()); }
       };
       // MONO-529 (finding 6): a run of an earlier head of this PR that never merged (gh refused it, or the host stopped
       // before) is superseded by the current head of the same PR instead of blocking it.
@@ -393,20 +396,21 @@ export async function runDeploy(command, request, clock = {}) {
         // first check holds it, and gate.json keeps the lists of this last check. The task mutexes of every task the gate
         // may consult (this task and its project's tasks) are held from that check through `gh pr merge`, so no host
         // step starts or settles a pass in between.
-        let lateGated = false;
+        let lateGated = false, lateDigest = null;
         const late = underQaMutex(snapshot => {
           // Waiting for a busy task must not outlive the browser approval of an AFK merge.
           if (request.afk && run.targets.some(target => target.recipe.kind === 'vercel' && !browserReady(target))) return { state: 'waiting-morning', outcome: null, reason: 'browser with Vercel login not ready' };
-          lateGated = gated();
+          lateGated = gated(); lateDigest = recipeDigest();
           return qaRefusal(snapshot);
         }, () => {
           // MONO-542: the attempt is checked again right before the merge, under launch.lock (which every attempt
           // registration holds) through `gh pr merge`, so no first attempt registers between the check and the merge.
           withLockSync(path.join(request.root, 'launch.lock'), () => {
             requireCurrentAttempt(request);
-            // MONO-532: a recipe or switch written since that check (recipe setup of another delivery) is not merged past.
+            // MONO-532: the settings lock holds since the QA check; a change made without it (an edit by hand) still stops
+            // the merge: the tester decision and the recipe fingerprint must be the checked ones.
             refreshQa();
-            need(lateGated || !gated(), 'the tester was connected since the QA check; repeat deploy merge');
+            need(gated() === lateGated && recipeDigest() === lateDigest, 'the tester settings changed since the QA check; repeat deploy merge');
             bindRepairs();
             persist(); // Immutable pre-merge rollback target is read back before gh writes.
             cli('gh', ['pr', 'merge', String(binding.pr), '--repo', request.repo, '--squash', '--match-head-commit', request.head]);

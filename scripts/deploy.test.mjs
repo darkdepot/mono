@@ -1515,3 +1515,21 @@ test('MONO-529 review 4: a repeated merge before any report keeps the merge basi
   await f.call('prove');
   assert.deepEqual(separateOf((await f.call('outcome')).qa.lists.separate), ['project:B2']);
 });
+
+// MONO-532: the settings lock every settings write takes is held from the last settings read through `gh pr merge`,
+// so a recipe or switch written meanwhile waits for the merge; the result carries the tester line.
+test('MONO-532: a settings write waits while the tester settings are read and the PR merges', async t => {
+  const f = fixture(t);
+  const main = path.join(f.root, 'product', '.agents', 'mono-workflow.config.json'), lock = path.join(path.dirname(main), 'mono-workflow.settings.lock');
+  fs.mkdirSync(path.dirname(main), { recursive: true });
+  const config = JSON.parse(fs.readFileSync(f.config)); config.qa.beforeMerge = false;
+  fs.writeFileSync(main, JSON.stringify(config));
+  const probe = path.join(f.root, 'settings-lock-probe.cjs');
+  fs.writeFileSync(probe, "const fs=require('node:fs');const {file}=JSON.parse(process.argv[2]);try{fs.closeSync(fs.openSync(file,'wx'));fs.unlinkSync(file);}catch{process.exit(1);}");
+  f.mutate(s => { s.probeScript = probe; s.probeMutex = { file: lock }; });
+  const result = await f.call('merge', { config: main });
+  assert.equal(result.state, 'merged');
+  assert.equal(result.tester, 'тестировщик по запросу');
+  assert.equal(f.read().probe, 'held');
+  assert.equal(fs.existsSync(lock), false, 'released after the merge');
+});

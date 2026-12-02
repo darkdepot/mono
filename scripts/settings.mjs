@@ -294,12 +294,18 @@ function writeFileAtomic(file, value) {
 // concurrent writers keep both choices. Returns the written file; the product commits it its usual way.
 // `unless(merged)` (MONO-532) runs under the same lock on the main file with the choices laid over it; a text it
 // returns refuses the write (for example «the recipe appeared meanwhile»).
+// The lock every write of a product's settings takes (writeChoice); Deploy holds it from its last settings read through
+// the merge (MONO-532). Lock order there: deploy.lock, the QA mutexes, this lock, launch.lock; a writer takes this one alone.
+export const SETTINGS_LOCK_OPTIONS = { tries: 100, delayMs: 20 };
+export function settingsLockFile(mainFile) {
+  return path.basename(mainFile) === path.basename(CONFIG_FILE) ? path.join(path.dirname(mainFile), 'mono-workflow.settings.lock') : null;
+}
 export function writeChoice(repo, values, { unless } = {}) {
   if (!object(values) || !Object.keys(values).length) throw new Error('choice: nothing to write');
   for (const field of Object.keys(values)) fieldPath(field);
   const main = path.join(repo, CONFIG_FILE), choices = path.join(repo, CHOICES_FILE);
   if (!fs.existsSync(main)) throw new Error(`choice: ${CONFIG_FILE} missing; create it with project-config.mjs --write`);
-  return withLockSync(path.join(repo, '.agents', 'mono-workflow.settings.lock'), () => {
+  return withLockSync(settingsLockFile(main), () => {
     const config = readJson(main), target = isOldShape(config) || fs.existsSync(choices) ? choices : main;
     const current = target === main ? config : fs.existsSync(choices) ? readJson(choices) : {};
     const refused = unless?.(overlayChoices(config, target === main ? null : current));
@@ -307,7 +313,7 @@ export function writeChoice(repo, values, { unless } = {}) {
     for (const [field, value] of Object.entries(values)) setPath(current, field, value);
     writeFileAtomic(target, current);
     return target;
-  }, { tries: 100, delayMs: 20 });
+  }, SETTINGS_LOCK_OPTIONS);
 }
 
 function parseValue(text) {

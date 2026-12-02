@@ -16,18 +16,17 @@ const kinded = items => Array.isArray(items) && items.some(item => item?.kind !=
 
 export { qaRecipeSource };
 
-// MONO-532 (U7, R9): the tester before merge is on by default. The release that turns it on writes, once per product
-// state root, the moment it did and whether the product had a recipe then (pack-install.mjs). An attempt whose Ship
-// was green before that moment keeps the earlier order to the end: without a recipe then it merges without the tester,
-// even when a recipe was written since. A root without the record has no earlier order.
+// MONO-532 (U7, R9): the tester before merge is on by default. The host never takes a worker-written date for an
+// exception: the install of the release that turned it on (pack-install.mjs or `qa-setup.mjs installed`) records, once
+// per product state root, whether the product had a recipe then and which attempts had a confirmed green Ship at that
+// moment (`green`: issue and head, read by the host). Such an attempt keeps the earlier order to the end: without a
+// recipe then it merges without the tester, even when a recipe was written since. The recipe setup (qa-setup.mjs)
+// records the same list when it writes the recipe: those attempts merge as before the write (`pending`), so the task
+// that set it up is never held afterwards. An attempt in neither list, or a root without the records, gets the new order.
 export const TESTER_DEFAULT_FILE = 'qa/tester-default.json';
-export const TESTER_LINES = { 'on-request': 'тестировщик по запросу', setup: 'тестировщик ещё не настроен', pending: 'тестировщик ещё не настроен', earlier: 'тестировщик не подключён' };
-// The recipe setup log (qa-setup.mjs) in the state root: an attempt whose Ship was green before the agent wrote the
-// recipe merges as it would have before the write (`pending`), so the task that set it up is never held afterwards.
 export const SETUP_LOG = 'qa/setup.json';
-const recipeWrittenAt = root => {
-  try { return Date.parse(read(path.join(root, SETUP_LOG)).attempts.filter(row => row?.outcome === 'written').at(-1)?.at); } catch { return NaN; }
-};
+export const TESTER_LINES = { 'on-request': 'тестировщик по запросу', setup: 'тестировщик ещё не настроен', pending: 'тестировщик ещё не настроен', earlier: 'тестировщик не подключён' };
+const listed = (rows, issue, head) => Array.isArray(rows) && sha(head) && rows.some(row => row?.issue === issue && row.head === head);
 export function testerDefault(root) {
   if (!root) return null;
   try {
@@ -35,32 +34,25 @@ export function testerDefault(root) {
     return Number.isFinite(Date.parse(value?.since)) && typeof value.connected === 'boolean' ? value : null;
   } catch { return null; }
 }
-const shipTime = shipAt => typeof shipAt === 'number' ? shipAt : Date.parse(shipAt);
-const earlierOrder = (root, shipAt) => {
-  const record = testerDefault(root), at = shipTime(shipAt);
-  return Boolean(record) && record.connected === false && Number.isFinite(at) && at < Date.parse(record.since);
+// Attempts green when the recipe was set up: an intent (`writing`, saved before the recipe) counts like the finished
+// entry, so a setup stopped between the two writes strands nobody.
+const greenAtSetup = (root, issue, head) => {
+  try {
+    const attempts = read(path.join(root, SETUP_LOG)).attempts;
+    const refused = new Set(attempts.filter(row => row?.outcome === 'refused').map(row => row.id));
+    return attempts.some(row => ['writing', 'written'].includes(row?.outcome) && !refused.has(row.id) && listed(row.green, issue, head));
+  } catch { return false; }
 };
-// When the attempt's Ship turned green: the given ship report when it carries its publication time, else the ship
-// phase report of this head (root, else the worktree copy); null without one (no earlier order then).
-export function shipGreenAt({ root, issue, head, worktree, report } = {}) {
-  // Without a worktree the registry names the attempt's (its `.orchestrator` copy of the phase report).
-  if (root && !worktree) try { worktree = read(path.join(root, 'workers.json'))?.[issue]?.worktree; } catch {}
-  const files = [root && path.join(root, 'reports', `${issue}-phase-ship.json`), worktree && path.join(worktree, '.orchestrator', `${issue}-phase-ship.json`)].filter(Boolean);
-  for (const candidate of [...(report ? [report] : []), ...files]) {
-    let value; try { value = typeof candidate === 'string' ? read(candidate) : candidate; } catch { continue; }
-    if (value?.phase === 'ship' && value.status === 'green' && value.issue === issue && value.head === head && Number.isFinite(Date.parse(value.publishedAt))) return value.publishedAt;
-  }
-  return null;
-}
-// How the tester stands before merge for this product, from the settings alone: `gate` (recipe and switch on),
-// `on-request` (switched off), `setup` (on without a recipe: the agent composes one), `earlier` (held by the earlier
-// order) or `pending` (green before the agent wrote the recipe).
-export function testerMode(config, { root, shipAt } = {}) {
+// How the tester stands before merge for this product and attempt: `gate` (recipe and switch on), `on-request`
+// (switched off), `setup` (on without a recipe: the agent composes one), `earlier` (held by the earlier order) or
+// `pending` (green before the agent wrote the recipe).
+export function testerMode(config, { root, issue, head } = {}) {
   const recipe = qaRecipeSource(config);
   if (!qaBeforeMerge(config)) return 'on-request';
-  if (earlierOrder(root, shipAt)) return 'earlier';
+  const record = testerDefault(root);
+  if (record?.connected === false && listed(record.green, issue, head)) return 'earlier';
   if (!recipe) return 'setup';
-  return root && shipTime(shipAt) < recipeWrittenAt(root) ? 'pending' : 'gate';
+  return root && greenAtSetup(root, issue, head) ? 'pending' : 'gate';
 }
 
 const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]`
@@ -125,7 +117,7 @@ export function visualAfterPolish(root, rows, issue, closedNow = []) {
 // MONO-529 (review 3, P1 7): `scopes: true` (Deploy's read of an ungated merge) reads the task and project passes each on
 // its own and returns `scopes` ({ task, project }: state passed, failed, waiting or none, and finished): a scope with no
 // expectations saved or still waiting never hides the finished rows of the other. The aggregate answer stays as without it.
-export function qaDeliveryState({ root, config, issue, head, shipCertificate, mode = 'ship', state: snapshot, scopes: each = false, shipAt }) {
+export function qaDeliveryState({ root, config, issue, head, shipCertificate, mode = 'ship', state: snapshot, scopes: each = false }) {
   let connected = false, polish, taskPolish = false, closesProject = false, last = false;
   // MONO-520 (U7): the four lists are read before the verdict and returned in every connected state.
   const lists = { passed: [], holding: [], polish: [], standGap: [], separate: [] };
@@ -135,7 +127,7 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
     // MONO-532 (R9): the merge goes on without the tester, with its line: switched off (on request and before a release),
     // held by the earlier order, or on without a recipe yet (`setup`: the agent composes one on this delivery task).
     // The polish closure on main is an explicit request and still checks both passes.
-    const tester = testerMode(config, { root, shipAt });
+    const tester = testerMode(config, { root, issue, head });
     if (!recipeSource || (tester !== 'gate' && mode === 'ship'))
       return { state: 'not-connected', reason: TESTER_LINES[tester === 'gate' ? 'setup' : tester], ...(tester === 'setup' ? { setup: 'recipe' } : {}) };
     connected = true;

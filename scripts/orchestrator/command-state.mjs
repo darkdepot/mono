@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { validateShipCertificate } from "../ship-certificate.mjs";
-import { qaDeliveryState, requireQaPassed, shipGreenAt } from '../qa-gate.mjs';
+import { qaDeliveryState, requireQaPassed } from '../qa-gate.mjs';
 import path from "node:path";
 import crypto from "node:crypto";
 import os from "node:os";
@@ -249,8 +249,7 @@ export function landedShip(root, entry, repo, config) {
   const pins = effectivePins(entry);
   const branch = pins.baseRef?.replace(/^refs\/remotes\//, "").replace(/^origin\//, "").replace(/^refs\/heads\//, "");
   if (!branch || branch.startsWith("-") || /[\s~^:?*\[\\]/.test(branch)) throw new Error("landing branch unavailable in pins");
-  requireQaPassed({ root, config: qaConfig(root, entry, config), issue: entry.issue, head: report.head, shipCertificate: report.certificate,
-    shipAt: shipGreenAt({ issue: entry.issue, head: report.head, report }) });
+  requireQaPassed({ root, config: qaConfig(root, entry, config), issue: entry.issue, head: report.head, shipCertificate: report.certificate });
   return { repo, pr, head: report.head, branch };
 }
 
@@ -277,8 +276,7 @@ export function attemptState(root, entry, config) {
     const fallback = path.join(entry.worktree, '.orchestrator', `${entry.issue}-phase-ship.json`);
     if (fs.existsSync(shipFile) || fs.existsSync(fallback)) {
       const { report } = confirmedShip(root, entry);
-      qa = qaDeliveryState({ root, config, issue: entry.issue, head: report.head, shipCertificate: report.certificate,
-        shipAt: shipGreenAt({ issue: entry.issue, head: report.head, report }) });
+      qa = qaDeliveryState({ root, config, issue: entry.issue, head: report.head, shipCertificate: report.certificate });
       if (!['passed', 'not-connected'].includes(qa.state)) return active(qa.reason);
     }
     if (!Number.isInteger(entry.pid) || entry.pid <= 0 || !entry.thread_id) return active("unfinished start or suspended attempt");

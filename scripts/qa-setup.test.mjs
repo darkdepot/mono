@@ -7,9 +7,9 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { qaDeliveryState, testerMode, shipGreenAt, TESTER_DEFAULT_FILE, qaRecipeDigest } from './qa-gate.mjs';
+import { qaDeliveryState, testerMode, TESTER_DEFAULT_FILE, qaRecipeDigest } from './qa-gate.mjs';
 import { qaRecipeSource, validateQaConfig, qaBeforeMerge } from './qa-recipe.mjs';
-import { setupStatus, writeRecipe, recordFailure, recordTesterDefault, SETUP_LOG } from './qa-setup.mjs';
+import { setupStatus, writeRecipe, recordFailure, recordTesterDefault, greenAttempts, SETUP_LOG } from './qa-setup.mjs';
 import { readGateConfig, readSettings, CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
 import { TESTER_DEFAULT_MARKER } from './pack-install.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
@@ -36,6 +36,10 @@ const snapshot = dir => {
     else rows.push([path.relative(dir, file), crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')]); } };
   walk(dir); return rows;
 };
+// The host's registry with attempts whose Ship the host confirmed green (the stub stands for confirmedShip).
+const OTHER = 'FIX-2', LATER = 'c'.repeat(40);
+const registry = (f, rows) => fs.writeFileSync(path.join(f.root, 'workers.json'), JSON.stringify(Object.fromEntries(rows.map(([issue, head]) => [issue, { issue, head }]))));
+const confirm = (root, entry) => { if (!entry.head) throw new Error('not green'); return { report: { head: entry.head } }; };
 const gate = (f, extra = {}) => qaDeliveryState({ root: f.root, config: readGateConfig(f.main), issue: ISSUE, head: HEAD, shipCertificate: 'fixture', ...extra });
 
 test('the pack default turns the tester on; a product without a recipe merges with «тестировщик ещё не настроен», never silently', t => {
@@ -76,7 +80,9 @@ test('the stand fails on the first delivery task: a reason line, the merge goes 
   const again = setupStatus(f);
   assert.equal(again.compose, true, 'the next delivery task tries again');
   assert.equal(again.last.outcome, 'failed');
-  const written = writeRecipe({ ...f, recipe, at: '2026-12-03T11:00:00.000Z' });
+  // The setup task (FIX-1) is green and merged when the recipe is written; FIX-2 is not green yet.
+  registry(f, [[ISSUE, HEAD], [OTHER, null]]);
+  const written = writeRecipe({ ...f, recipe, at: '2026-12-03T11:00:00.000Z', confirm });
   // Old-shape main file: the recipe goes to the choices file, the main file stays byte for byte (U9).
   assert.equal(written.written, path.join(f.repo, CHOICES_FILE));
   assert.ok(fs.readFileSync(f.main).equals(mainBytes));
@@ -85,11 +91,11 @@ test('the stand fails on the first delivery task: a reason line, the merge goes 
   assert.equal(qaRecipeSource(config), 'config');
   assert.equal(setupStatus(f).tester, 'gate');
   // The gate now holds the merge for the tester (no host state yet: not a silent merge).
-  assert.notEqual(gate(f).state, 'not-connected');
-  assert.notEqual(gate(f, { shipAt: '2026-12-03T11:30:00.000Z' }).state, 'not-connected');
+  assert.notEqual(gate(f, { issue: OTHER, head: LATER }).state, 'not-connected');
+  assert.notEqual(gate(f, { head: LATER }).state, 'not-connected', 'a new head of the setup task is not listed');
   // The task that set it up (green before the write) is never held afterwards: landing and installs read it as merged.
-  assert.deepEqual(gate(f, { shipAt: '2026-12-03T10:30:00.000Z' }), { state: 'not-connected', reason: 'тестировщик ещё не настроен' });
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root, SETUP_LOG))).attempts.map(row => row.outcome), ['failed', 'written']);
+  assert.deepEqual(gate(f), { state: 'not-connected', reason: 'тестировщик ещё не настроен' });
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root, SETUP_LOG))).attempts.map(row => row.outcome), ['failed', 'writing', 'written']);
   // A second writer finds the recipe under the same lock and refuses.
   assert.throws(() => writeRecipe({ ...f, recipe }), /already has a recipe/);
 });
@@ -132,31 +138,79 @@ test('status and a recorded failure write nothing into a product that only reads
 
 test('an attempt green before the release that turned the tester on keeps the earlier order, even with a new recipe', t => {
   const f = product(t, oldShape());
-  const since = '2026-12-03T12:00:00.000Z', before = '2026-12-03T11:00:00.000Z', after = '2026-12-03T13:00:00.000Z';
-  // The release that brings the default writes the moment once per root, only when its tree carries the marker.
+  const since = '2026-12-03T12:00:00.000Z', after = '2026-12-03T13:00:00.000Z';
   // pack-install.mjs records it only for a release whose tree carries the setup command (this one does).
   assert.ok(fs.existsSync(new URL(`../${TESTER_DEFAULT_MARKER}`, import.meta.url)));
-  assert.deepEqual(recordTesterDefault([{ root: f.root, config: f.main }], { version: '0.60.0', at: since }), { written: [path.join(f.root, TESTER_DEFAULT_FILE)], errors: [] });
-  assert.deepEqual(recordTesterDefault([{ root: f.root, config: f.main }], { version: '0.61.0', at: after }), { written: [], errors: [] }, 'the moment never moves');
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root, TESTER_DEFAULT_FILE))), { since, packVersion: '0.60.0', connected: false });
+  // At the install FIX-1 waits for merge with a green Ship; FIX-2 is still in work.
+  registry(f, [[ISSUE, HEAD], [OTHER, null]]);
+  assert.deepEqual(recordTesterDefault([{ root: f.root, config: f.main }], { version: '0.60.0', at: since, confirm }), { written: [path.join(f.root, TESTER_DEFAULT_FILE)], errors: [] });
+  assert.deepEqual(recordTesterDefault([{ root: f.root, config: f.main }], { version: '0.61.0', at: after, confirm }), { written: [], errors: [] }, 'the moment never moves');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root, TESTER_DEFAULT_FILE))), { since, packVersion: '0.60.0', connected: false, green: [{ issue: ISSUE, head: HEAD }] });
   // The polish release came earlier (polish rules still off); this PR turned green between the two releases.
-  writeRecipe({ ...f, recipe });
-  assert.equal(testerMode(readGateConfig(f.main), { root: f.root, shipAt: before }), 'earlier');
-  assert.deepEqual(gate(f, { shipAt: before }), { state: 'not-connected', reason: 'тестировщик не подключён' });
-  // Green after the moment, or with no ship time: the new order.
-  assert.notEqual(gate(f, { shipAt: after }).state, 'not-connected');
-  assert.notEqual(gate(f).state, 'not-connected');
+  registry(f, [[OTHER, null]]);
+  writeRecipe({ ...f, recipe, confirm });
+  assert.equal(testerMode(readGateConfig(f.main), { root: f.root, issue: ISSUE, head: HEAD }), 'earlier');
+  assert.deepEqual(gate(f), { state: 'not-connected', reason: 'тестировщик не подключён' });
+  // Green after the install (not on the host's list): the new order, and a new head of the listed task too.
+  assert.notEqual(gate(f, { issue: OTHER, head: LATER }).state, 'not-connected');
+  assert.notEqual(gate(f, { head: LATER }).state, 'not-connected');
   // A root without the record has no earlier order.
   const g = product(t, oldShape({ qa: recipe }));
-  assert.equal(testerMode(readGateConfig(g.main), { root: g.root, shipAt: before }), 'gate');
+  assert.equal(testerMode(readGateConfig(g.main), { root: g.root, issue: ISSUE, head: HEAD }), 'gate');
+});
+
+test('a worker that backdates its Ship report gets no exception: only the host lists count', t => {
+  const f = product(t, oldShape());
+  registry(f, []);
+  recordTesterDefault([{ root: f.root, config: f.main }], { version: '0.60.0', at: '2026-12-03T12:00:00.000Z', confirm });
+  writeRecipe({ ...f, recipe, at: '2026-12-03T13:00:00.000Z', confirm });
+  // The worker-writable mailbox claims a Ship green long before both moments.
+  fs.mkdirSync(path.join(f.root, 'reports'));
+  fs.writeFileSync(path.join(f.root, 'reports', `${OTHER}-phase-ship.json`), JSON.stringify({ issue: OTHER, head: LATER, phase: 'ship', status: 'green', publishedAt: '2020-01-01T00:00:00.000Z' }));
+  assert.equal(testerMode(readGateConfig(f.main), { root: f.root, issue: OTHER, head: LATER }), 'gate');
+  assert.notEqual(gate(f, { issue: OTHER, head: LATER }).state, 'not-connected');
+});
+
+test('a setup stopped between its intent and its finished entry strands nobody; the retry completes the record', t => {
+  const f = product(t, oldShape());
+  registry(f, [[ISSUE, HEAD]]);
+  // Stop after the intent and the recipe: no finished entry.
+  const original = writeRecipe({ ...f, recipe, confirm });
+  const logFile = path.join(f.root, SETUP_LOG), log = JSON.parse(fs.readFileSync(logFile));
+  log.attempts = log.attempts.filter(row => row.outcome !== 'written'); fs.writeFileSync(logFile, JSON.stringify(log));
+  assert.ok(original.written);
+  assert.deepEqual(gate(f), { state: 'not-connected', reason: 'тестировщик ещё не настроен' }, 'the intent already keeps the green task');
+  const retry = writeRecipe({ ...f, recipe, confirm });
+  assert.equal(retry.completed, true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(logFile)).attempts.map(row => row.outcome), ['writing', 'written']);
+  assert.deepEqual(gate(f), { state: 'not-connected', reason: 'тестировщик ещё не настроен' });
+  assert.throws(() => writeRecipe({ ...f, recipe, confirm }), /already has a recipe/, 'a finished setup is not repeated');
+  // Stopped before the recipe: the next delivery task composes again; a refused intent grants nothing.
+  const g = product(t, oldShape());
+  registry(g, [[ISSUE, HEAD]]);
+  fs.writeFileSync(path.join(g.repo, CHOICES_FILE), JSON.stringify({ qa: { beforeMerge: false } }));
+  assert.throws(() => writeRecipe({ ...g, recipe, confirm }), /tester is off/);
+  fs.rmSync(path.join(g.repo, CHOICES_FILE));
+  fs.writeFileSync(path.join(g.repo, CONFIG_FILE), JSON.stringify(oldShape({ qa: recipe })));
+  assert.equal(testerMode(readGateConfig(g.main), { root: g.root, issue: ISSUE, head: HEAD }), 'gate');
+});
+
+test('the host reads green attempts from its registry through the confirmed Ship check', t => {
+  const f = product(t, oldShape());
+  registry(f, [[ISSUE, HEAD], [OTHER, null]]);
+  assert.deepEqual(greenAttempts(f.root, confirm), [{ issue: ISSUE, head: HEAD }]);
+  // The real check refuses an attempt without its sealed reports.
+  assert.deepEqual(greenAttempts(f.root), []);
+  assert.deepEqual(greenAttempts(path.join(f.root, 'missing')), []);
 });
 
 test('a product that had a recipe at the release stays gated for every attempt; an unreadable file counts as connected', t => {
   const f = product(t, oldShape({ qa: recipe }));
   const since = '2026-12-03T12:00:00.000Z';
-  recordTesterDefault([{ root: f.root, config: f.main }], { version: '0.60.0', at: since });
+  registry(f, [[ISSUE, HEAD]]);
+  recordTesterDefault([{ root: f.root, config: f.main }], { version: '0.60.0', at: since, confirm });
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, TESTER_DEFAULT_FILE))).connected, true);
-  assert.equal(testerMode(readGateConfig(f.main), { root: f.root, shipAt: '2026-12-01T00:00:00.000Z' }), 'gate');
+  assert.equal(testerMode(readGateConfig(f.main), { root: f.root, issue: ISSUE, head: HEAD }), 'gate');
   const g = product(t, oldShape());
   fs.writeFileSync(g.main, '{ broken');
   // One root that cannot be written does not stop the others.
@@ -164,18 +218,6 @@ test('a product that had a recipe at the release stays gated for every attempt; 
   const both = recordTesterDefault([{ root: blocked, config: g.main }, { root: g.root, config: g.main }], { version: '0.60.0', at: since });
   assert.equal(both.written.length, 1); assert.equal(both.errors.length, 1);
   assert.equal(JSON.parse(fs.readFileSync(path.join(g.root, TESTER_DEFAULT_FILE))).connected, true);
-});
-
-test('the ship time comes from the confirmed green ship report of this head', t => {
-  const f = product(t, oldShape());
-  fs.mkdirSync(path.join(f.root, 'reports'));
-  const report = { issue: ISSUE, head: HEAD, phase: 'ship', status: 'green', publishedAt: '2026-12-03T11:00:00.000Z' };
-  fs.writeFileSync(path.join(f.root, 'reports', `${ISSUE}-phase-ship.json`), JSON.stringify(report));
-  assert.equal(shipGreenAt({ root: f.root, issue: ISSUE, head: HEAD }), report.publishedAt);
-  assert.equal(shipGreenAt({ root: f.root, issue: ISSUE, head: 'b'.repeat(40) }), null);
-  assert.equal(shipGreenAt({ issue: ISSUE, head: HEAD, report: { ...report, status: 'red' } }), null);
-  // A ship read-back without its publication time ({issue, head, certificate}) falls back to the confirmed phase report.
-  assert.equal(shipGreenAt({ root: f.root, issue: ISSUE, head: HEAD, report: { issue: ISSUE, head: HEAD, certificate: 'x' } }), report.publishedAt);
 });
 
 test('the switches stay out of the recipe fingerprint; simulator seats too', () => {
