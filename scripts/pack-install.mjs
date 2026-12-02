@@ -9,8 +9,7 @@ import { updateBlockers, verifyQuiescence } from './verify-pack-state.mjs';
 import { verify as verifyDrain, close as closeDrain } from './orchestrator/landing-drain.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
 import { readConfigFile } from './settings.mjs';
-import { qaRecipeSource } from './qa-recipe.mjs';
-import { TESTER_DEFAULT_FILE } from './qa-gate.mjs';
+import { recordTesterDefault } from './qa-setup.mjs';
 
 const plugin = 'mono@mono-marketplace', marketplace = 'mono-marketplace';
 const optional = (file, fallback) => fs.existsSync(file) ? readJson(file) : fallback;
@@ -227,26 +226,8 @@ async function locks(files, action, index = 0) {
 }
 
 // MONO-532 (U7, R9): the release that turns the tester on before merge by default (its tree carries qa-setup.mjs)
-// writes, once per product state root, when it was installed and whether the product had a recipe then, read from its
-// main settings file as the earlier pack read it. An attempt green before that moment keeps the earlier order; a later
-// install, a rollback or a reinstall never moves the moment. A file that cannot be read counts as connected (gated).
+// records, once per product state root, when it was installed (qa-setup.mjs recordTesterDefault).
 export const TESTER_DEFAULT_MARKER = 'scripts/qa-setup.mjs';
-export function recordTesterDefault(entries, expected, at = new Date().toISOString()) {
-  if (!expected.tree.has(TESTER_DEFAULT_MARKER)) return [];
-  const written = [];
-  for (const { root, config } of entries) {
-    const file = path.join(root, TESTER_DEFAULT_FILE);
-    if (fs.existsSync(file)) continue;
-    let connected = true;
-    try { connected = Boolean(qaRecipeSource(readConfigFile(config))); } catch { /* fail closed: the gate stays */ }
-    const value = { since: at, packVersion: expected.version, connected };
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    atomicJson(file, value);
-    if (canonical(readJson(file)) !== canonical(value)) throw new Error('tester default read-back differs');
-    written.push(file);
-  }
-  return written;
-}
 
 export function verifyInstallQuiescence(root, roots, config, wave = false) {
   for (const dir of roots) {
@@ -576,7 +557,11 @@ export async function installPack(input, overrides = {}) {
         result.localCopies = localCopies();
         Object.assign(result, { code: progress.phase === 'rollback' ? 1 : 0, outcome: progress.phase === 'rollback' ? 'rolled-back' : 'installed', ...(progress.reason ? { reason: progress.reason } : {}) });
         // A record that cannot be written never undoes the installation: the next install writes it.
-        if (result.outcome === 'installed') try { result.testerDefault = recordTesterDefault(watcherConfigs, expected); } catch (error) { result.testerDefaultError = error.message; }
+        if (result.outcome === 'installed' && expected.tree.has(TESTER_DEFAULT_MARKER)) {
+          const recorded = recordTesterDefault(watcherConfigs, { version: expected.version });
+          result.testerDefault = recorded.written;
+          if (recorded.errors.length) result.testerDefaultErrors = recorded.errors;
+        }
         progress.outcome = result.outcome; progress.places = result.places; persist();
         completed = true;
         return result;

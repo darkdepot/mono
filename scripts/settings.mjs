@@ -189,8 +189,8 @@ function readChoices({ file, worktree, base, choices }) {
 export function withQaChoices(raw, choices) {
   if (!object(choices?.qa)) return raw;
   const { seats, ...qa } = choices.qa;
-  for (const key of Object.keys(qa)) if (UNSAFE.has(key)) throw new Error(`choices: invalid field ${JSON.stringify(key)}`);
-  return { ...raw, qa: { ...(object(raw?.qa) ? raw.qa : {}), ...structuredClone(qa) } };
+  // The same deep overlay as the settings reader, so both see one recipe.
+  return { ...raw, qa: overlayChoices({ qa: object(raw?.qa) ? raw.qa : {} }, { qa }).qa };
 }
 // The choices file beside a main settings file; null without one (a copy such as cap4.local has none).
 export function choicesBeside(file) {

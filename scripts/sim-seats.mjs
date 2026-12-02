@@ -15,7 +15,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { canonical, processStartEpoch } from './runtime.mjs';
 import { screenCheckRequestFile, screenDesignDigest } from './review-rounds.mjs';
-import { productId, readSettings } from './settings.mjs';
+import { productId, readSettings, withQaChoices, choicesBeside } from './settings.mjs';
 import { qaRecipeMode } from './qa-recipe.mjs';
 
 // node:sqlite is experimental on older Node releases: only its ExperimentalWarning is silenced, while it loads.
@@ -138,7 +138,8 @@ export function configRequest(file) {
   try { raw = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (error) { throw new SeatError(`--config ${file} unreadable: ${error.code ?? error.message}`); }
   need(raw !== null && typeof raw === 'object' && !Array.isArray(raw), `--config ${file} must hold a settings object`);
   let mode;
-  try { settings = readSettings({ config: raw, overlay: false }); mode = qaRecipeMode(raw); }
+  // MONO-532 (U9): the recipe may be one the pack wrote into the choices file; the seats stay the main file's.
+  try { settings = readSettings({ config: raw, overlay: false }); mode = qaRecipeMode(withQaChoices(raw, choicesBeside(file))); }
   catch (error) { throw new SeatError(`--config ${file}: ${error.message}`); }
   need(mode === 'mobile', `--config ${file}: ${mode ? `qa.mode ${mode} takes no simulator seat` : 'no QA recipe with a mode'}; only mobile checks wait in this queue`);
   const product = productId(raw);

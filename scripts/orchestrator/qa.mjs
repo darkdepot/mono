@@ -16,13 +16,13 @@ import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
 // MONO-532 (R9): the ship report's time decides the earlier order (an attempt green before the tester was turned on).
 export function prepareQa({ root, config, issue, head, shipReport }) {
   if (!qaRecipeSource(config)) {
-    let shipAt = null; try { shipAt = shipReport ? shipGreenAt({ issue, head, report: readJson(shipReport) }) : null; } catch {}
+    let shipAt = null; try { shipAt = shipGreenAt({ root, issue, head, report: shipReport ? readJson(shipReport) : undefined }); } catch {}
     return qaDeliveryState({ root, config, shipAt });
   }
   const report = readJson(shipReport);
   if (report.issue !== issue || report.head !== head) throw new Error('QA: current issue/PR head differs from ship');
   validateShipCertificate(report);
-  return requireQaPassed({ root, config, issue, head, shipCertificate: report.certificate, shipAt: shipGreenAt({ issue, head, report }) });
+  return requireQaPassed({ root, config, issue, head, shipCertificate: report.certificate, shipAt: shipGreenAt({ root, issue, head, report }) });
 }
 
 function launchPins(pins) {
@@ -99,13 +99,13 @@ export function sleepCheck({ root, issue, head, scope = 'task', from, to = new D
 // MONO-521 (U6): the pass progress file of qa/<KEY>/<head>/<scope>-progress.json, written by the host only.
 function progress(action, args) {
   const scope = args.scope ?? 'task', base = { root: path.resolve(args.root), issue: args.issue, head: args.head, scope };
-  if (action === 'start') return startPass({ ...base, config: readJson(args.config) });
+  if (action === 'start') return startPass({ ...base, config: readGateConfig(args.config) });
   // MONO-529 (review 3): step and pause name the pass `start` gave; a step of another pass is refused.
   const pass = /^[1-9][0-9]*$/.test(args.pass ?? '') ? Number(args.pass) : undefined;
   if (action === 'step') return recordStep({ ...base, pass, item: args.item, result: args.result, stand: args.stand ?? 'ok' });
   if (action === 'pause') return pausePass({ ...base, pass, reason: args.reason });
   // settle validates the certificate like the gate: it needs the read-back ship certificate of a ship pass.
-  if (action === 'settle') return settlePass({ ...base, config: readJson(args.config),
+  if (action === 'settle') return settlePass({ ...base, config: readGateConfig(args.config),
     ...(args['ship-report'] ? { shipCertificate: readJson(args['ship-report']).certificate } : {}) });
   throw new Error('progress: action must be start, step, pause or settle');
 }
@@ -125,7 +125,7 @@ if (isMain(import.meta.url)) {
     if (command === 'digest') {
       allowedFlags(args, ['config']);
       if (!args.config) throw new Error(`${usage}\nmissing --config`);
-      console.log(JSON.stringify({ recipeDigest: qaRecipeDigest(readJson(args.config)) }));
+      console.log(JSON.stringify({ recipeDigest: qaRecipeDigest(readGateConfig(args.config)) }));
     } else if (command === 'screen-check') {
       allowedFlags(args, ['pins', 'head', 'outcome', 'findings', 'report']);
       for (const key of ['pins', 'head', 'report']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
@@ -160,7 +160,7 @@ if (isMain(import.meta.url)) {
       for (const key of ['root', 'config', 'issue', 'head', 'repo']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       const mainTip = () => JSON.parse(execFileSync('gh', ['api', `repos/${args.repo}/commits/main`], { encoding: 'utf8', timeout: 60_000,
         stdio: ['ignore', 'pipe', 'pipe'] })).sha;
-      const closed = closePolish({ root: path.resolve(args.root), config: readJson(args.config), issue: args.issue, head: args.head, mainTip });
+      const closed = closePolish({ root: path.resolve(args.root), config: readGateConfig(args.config), issue: args.issue, head: args.head, mainTip });
       console.log(JSON.stringify(closed));
       if (closed.state !== 'closed') process.exitCode = closed.state === 'waiting' ? 2 : 1;
     } else if (command === 'state-write') {

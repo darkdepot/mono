@@ -233,10 +233,12 @@ function qaConfig(root, entry, provided) {
   if (file === undefined && provided !== undefined) return provided;
   if (!path.isAbsolute(file ?? '')) throw new Error('QA: trusted host configuration unavailable');
   // Raw against raw (MONO-545, U1): the settings reader's main file, no choices overlay or defaults.
-  const current = readConfigFile(file);
-  if (provided !== undefined && canonical(current) !== canonical(provided)) throw new Error('QA: host configuration mismatch');
-  // MONO-532 (U9): the gate then reads the tester switch and a pack-written recipe of the choices file too.
-  return withQaChoices(current, choicesBeside(file));
+  const current = readConfigFile(file), gate = withQaChoices(current, choicesBeside(file));
+  // MONO-532 (U9): the gate then reads the tester switch and a pack-written recipe of the choices file too; a caller
+  // that already laid them over (attemptState before landedShip) passes the same overlay.
+  if (provided !== undefined && canonical(current) !== canonical(provided) && canonical(gate) !== canonical(provided))
+    throw new Error('QA: host configuration mismatch');
+  return gate;
 }
 
 export function landedShip(root, entry, repo, config) {

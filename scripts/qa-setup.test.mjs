@@ -9,9 +9,9 @@ import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { qaDeliveryState, testerMode, shipGreenAt, TESTER_DEFAULT_FILE, qaRecipeDigest } from './qa-gate.mjs';
 import { qaRecipeSource, validateQaConfig, qaBeforeMerge } from './qa-recipe.mjs';
-import { setupStatus, writeRecipe, recordFailure, SETUP_LOG } from './qa-setup.mjs';
+import { setupStatus, writeRecipe, recordFailure, recordTesterDefault, SETUP_LOG } from './qa-setup.mjs';
 import { readGateConfig, readSettings, CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
-import { recordTesterDefault, TESTER_DEFAULT_MARKER } from './pack-install.mjs';
+import { TESTER_DEFAULT_MARKER } from './pack-install.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
 
 const ISSUE = 'FIX-1', HEAD = 'a'.repeat(40);
@@ -131,10 +131,10 @@ test('an attempt green before the release that turned the tester on keeps the ea
   const f = product(t, oldShape());
   const since = '2026-12-03T12:00:00.000Z', before = '2026-12-03T11:00:00.000Z', after = '2026-12-03T13:00:00.000Z';
   // The release that brings the default writes the moment once per root, only when its tree carries the marker.
-  const tree = new Map([[TESTER_DEFAULT_MARKER, {}]]);
-  assert.deepEqual(recordTesterDefault([{ root: f.root, config: f.main }], { tree: new Map(), version: '0.59.0' }, since), []);
-  assert.deepEqual(recordTesterDefault([{ root: f.root, config: f.main }], { tree, version: '0.60.0' }, since), [path.join(f.root, TESTER_DEFAULT_FILE)]);
-  assert.deepEqual(recordTesterDefault([{ root: f.root, config: f.main }], { tree, version: '0.61.0' }, after), [], 'the moment never moves');
+  // pack-install.mjs records it only for a release whose tree carries the setup command (this one does).
+  assert.ok(fs.existsSync(new URL(`../${TESTER_DEFAULT_MARKER}`, import.meta.url)));
+  assert.deepEqual(recordTesterDefault([{ root: f.root, config: f.main }], { version: '0.60.0', at: since }), { written: [path.join(f.root, TESTER_DEFAULT_FILE)], errors: [] });
+  assert.deepEqual(recordTesterDefault([{ root: f.root, config: f.main }], { version: '0.61.0', at: after }), { written: [], errors: [] }, 'the moment never moves');
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root, TESTER_DEFAULT_FILE))), { since, packVersion: '0.60.0', connected: false });
   // The polish release came earlier (polish rules still off); this PR turned green between the two releases.
   writeRecipe({ ...f, recipe });
@@ -150,13 +150,16 @@ test('an attempt green before the release that turned the tester on keeps the ea
 
 test('a product that had a recipe at the release stays gated for every attempt; an unreadable file counts as connected', t => {
   const f = product(t, oldShape({ qa: recipe }));
-  const tree = new Map([[TESTER_DEFAULT_MARKER, {}]]), since = '2026-12-03T12:00:00.000Z';
-  recordTesterDefault([{ root: f.root, config: f.main }], { tree, version: '0.60.0' }, since);
+  const since = '2026-12-03T12:00:00.000Z';
+  recordTesterDefault([{ root: f.root, config: f.main }], { version: '0.60.0', at: since });
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, TESTER_DEFAULT_FILE))).connected, true);
   assert.equal(testerMode(readGateConfig(f.main), { root: f.root, shipAt: '2026-12-01T00:00:00.000Z' }), 'gate');
   const g = product(t, oldShape());
   fs.writeFileSync(g.main, '{ broken');
-  recordTesterDefault([{ root: g.root, config: g.main }], { tree, version: '0.60.0' }, since);
+  // One root that cannot be written does not stop the others.
+  const blocked = path.join(path.dirname(g.root), 'blocked'); fs.writeFileSync(blocked, 'not a folder');
+  const both = recordTesterDefault([{ root: blocked, config: g.main }, { root: g.root, config: g.main }], { version: '0.60.0', at: since });
+  assert.equal(both.written.length, 1); assert.equal(both.errors.length, 1);
   assert.equal(JSON.parse(fs.readFileSync(path.join(g.root, TESTER_DEFAULT_FILE))).connected, true);
 });
 
@@ -168,6 +171,8 @@ test('the ship time comes from the confirmed green ship report of this head', t 
   assert.equal(shipGreenAt({ root: f.root, issue: ISSUE, head: HEAD }), report.publishedAt);
   assert.equal(shipGreenAt({ root: f.root, issue: ISSUE, head: 'b'.repeat(40) }), null);
   assert.equal(shipGreenAt({ issue: ISSUE, head: HEAD, report: { ...report, status: 'red' } }), null);
+  // A ship read-back without its publication time ({issue, head, certificate}) falls back to the confirmed phase report.
+  assert.equal(shipGreenAt({ root: f.root, issue: ISSUE, head: HEAD, report: { issue: ISSUE, head: HEAD, certificate: 'x' } }), report.publishedAt);
 });
 
 test('the switches stay out of the recipe fingerprint; simulator seats too', () => {
@@ -203,5 +208,25 @@ test('the setup command prints JSON lines and refuses bad arguments', t => {
   assert.equal(written.status, 0, written.stderr);
   assert.equal(run('write', '--root', f.root, '--repo', f.repo, '--recipe', file).status, 1);
   assert.equal(run('status', '--repo', 'relative').status, 1);
+  const installed = run('installed', '--root', f.root, '--config', f.main);
+  assert.equal(installed.status, 0, installed.stderr);
+  // The earlier pack read only the main file: a recipe in the choices file did not connect the product there.
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, TESTER_DEFAULT_FILE))).connected, false);
   assert.equal(run('nothing').status, 2);
+});
+
+test('a recipe in the choices file is the one every tester reader sees: digest, seats queue, deep overlay', async t => {
+  const f = product(t, oldShape());
+  const mobile = { ...recipe, mode: 'mobile', start: 'run $QA_PORT' };
+  writeRecipe({ ...f, recipe: mobile });
+  const qa = spawnSync(process.execPath, [new URL('./orchestrator/qa.mjs', import.meta.url).pathname, 'digest', '--config', f.main], { encoding: 'utf8' });
+  assert.equal(qa.status, 0, qa.stderr);
+  assert.equal(JSON.parse(qa.stdout).recipeDigest, qaRecipeDigest(readGateConfig(f.main)));
+  const { configRequest } = await import('./sim-seats.mjs');
+  assert.equal(configRequest(f.main).seats, 1, 'the mobile recipe of the choices file takes a seat; seats stay the main file');
+  // A choice of one nested field keeps the rest of it, as in the settings reader.
+  const g = product(t, oldShape({ qa: mobile }));
+  fs.writeFileSync(path.join(g.repo, CHOICES_FILE), JSON.stringify({ qa: { ready: { command: 'true' } } }));
+  assert.deepEqual(readGateConfig(g.main).qa.ready, { command: 'true', identity: recipe.ready.identity });
+  assert.deepEqual(readGateConfig(g.main).qa.ready, readSettings({ file: g.main }).merged.qa.ready);
 });

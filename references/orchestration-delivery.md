@@ -23,7 +23,8 @@ merge, compose the recipe on the host:
 [Recipe setup](qa-recipes.md#recipe-setup-by-the-agent). A failure gets its
 reason line and the next delivery task tries again while the gate stays on.
 An attempt whose Ship was green before the release that turned the gate on
-(`qa/tester-default.json`, written once per state root by `pack-install.mjs`)
+(`qa/tester-default.json`, written once per state root by the install:
+`pack-install.mjs` or `qa-setup.mjs installed`)
 keeps the earlier order to the end: no recipe then means «тестировщик не
 подключён», even after a recipe was written.
 

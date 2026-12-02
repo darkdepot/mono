@@ -33,11 +33,11 @@ const earlierOrder = (root, shipAt) => {
   const record = testerDefault(root), at = typeof shipAt === 'number' ? shipAt : Date.parse(shipAt);
   return Boolean(record) && record.connected === false && Number.isFinite(at) && at < Date.parse(record.since);
 };
-// When the attempt's Ship turned green: the confirmed ship phase report of this head (root, else the worktree copy);
-// null without one (no earlier order then).
+// When the attempt's Ship turned green: the given ship report when it carries its publication time, else the ship
+// phase report of this head (root, else the worktree copy); null without one (no earlier order then).
 export function shipGreenAt({ root, issue, head, worktree, report } = {}) {
-  const files = report ? [] : [root && path.join(root, 'reports', `${issue}-phase-ship.json`), worktree && path.join(worktree, '.orchestrator', `${issue}-phase-ship.json`)].filter(Boolean);
-  for (const candidate of report ? [report] : files) {
+  const files = [root && path.join(root, 'reports', `${issue}-phase-ship.json`), worktree && path.join(worktree, '.orchestrator', `${issue}-phase-ship.json`)].filter(Boolean);
+  for (const candidate of [...(report ? [report] : []), ...files]) {
     let value; try { value = typeof candidate === 'string' ? read(candidate) : candidate; } catch { continue; }
     if (value?.phase === 'ship' && value.status === 'green' && value.issue === issue && value.head === head && Number.isFinite(Date.parse(value.publishedAt))) return value.publishedAt;
   }

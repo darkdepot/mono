@@ -62,6 +62,11 @@ in every product.
    the full commit of `v<VERSION>`; otherwise the Codex place is not verified.
 4. Fresh run in each host: `claude -p` and `codex exec` must load a Mono skill
    from the new version folder. Running sessions keep old rules until restarted.
+5. For each product with an orchestrator state root: `node <new version
+   folder>/scripts/qa-setup.mjs installed --root <state root> --config <product
+   settings file>`. It records once when the tester before merge became the
+   default and whether the product had a recipe; PRs green before it keep the
+   earlier order. A repeat changes nothing.
 
 A mismatch or failed fresh run means the place is not installed: repeat the
 commands, or report it with the reason. Deploy's `packResult` lists each place

@@ -127,10 +127,13 @@ export async function runDeploy(command, request, clock = {}) {
   need(path.isAbsolute(request.root ?? '') && path.isAbsolute(request.config ?? '') && path.isAbsolute(request.worktree ?? ''), 'absolute root/config/worktree required');
   need(/^[\w.-]+\/[\w.-]+$/.test(request.repo ?? '') && SHA.test(request.head ?? '') && /^[A-Z][A-Z0-9]*-\d+$/.test(request.issue ?? ''), 'repo, head and issue required');
   // MONO-532 (U9): the tester switch and a recipe the pack wrote come from the choices file too; the rest is the main file's.
-  const config = readGateConfig(request.config), started = now(); // No block: merge after the same gates, honest «не проверено».
+  let config = readGateConfig(request.config);
+  const started = now(); // No block: merge after the same gates, honest «не проверено».
   // MONO-532 (R9): an attempt green before the release that turned the tester on keeps the earlier order.
   const shipAt = shipGreenAt({ root: request.root, issue: request.issue, head: request.head, worktree: request.worktree });
   const tester = () => { try { return testerMode(config, { root: request.root, shipAt }); } catch { return 'gate'; } };
+  // A recipe or switch written meanwhile (another delivery's recipe setup) is read again under the locks before a merge.
+  const refreshQa = () => { const { qa, ...rest } = config, fresh = readGateConfig(request.config).qa; config = fresh === undefined ? rest : { ...rest, qa: fresh }; };
   const deploy = Object.hasOwn(config, 'deploy') ? validateDeployConfig(config.deploy) : null;
   const lock = path.join(request.root, 'deploy.lock'), runFile = path.join(request.root, 'landing/deploy', `${request.head}.json`);
   // The ledger gets a line only when the run state changes, not on every repeated call.
@@ -141,6 +144,7 @@ export async function runDeploy(command, request, clock = {}) {
     try { fs.writeSync(fd, `- ${new Date(now()).toISOString()} DEPLOY ${JSON.stringify({ head: r.head, command, closed: !!r.closedAt })}\n`); fs.fsyncSync(fd); } finally { fs.closeSync(fd); } return phase(r);
   };
   const result = await withLock(lock, async () => {
+    refreshQa();
     let run = fs.existsSync(runFile) ? readJson(runFile) : null, logged = run && phase(run);
     const persist = () => { logged = write(run, logged); };
     // MONO-529 (review 4): repaying an owed state advance accepts the recorded merge after a later change of the deploy block.
@@ -309,10 +313,11 @@ export async function runDeploy(command, request, clock = {}) {
       };
       const underTasks = (keys, action) => keys.length ? withTaskMutex(request.root, keys[0], () => underTasks(keys.slice(1), action)) : action();
       const underQaMutex = (gate, action) => {
+        refreshQa();
         if (!qaRecipeSource(config)) return gate(undefined) ?? action();
         const locked = () => withStateMutex(request.root, () => {
           let snapshot; try { snapshot = readJson(path.join(request.root, 'qa/state.json')); } catch { snapshot = undefined; }
-          return underTasks(qaTasks(snapshot), () => { entered = true; return gate(snapshot) ?? action(); });
+          return underTasks(qaTasks(snapshot), () => { entered = true; refreshQa(); return gate(snapshot) ?? action(); });
         });
         let entered = false;
         if (qaConnected()) return locked();

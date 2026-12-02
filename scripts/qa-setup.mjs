@@ -10,9 +10,33 @@ import path from 'node:path';
 import { atomicJson, readJson, isMain } from './runtime.mjs';
 import { CONFIG_FILE, readGateConfig, writeChoice } from './settings.mjs';
 import { QA_SWITCHES, hasQaRecipe, qaBeforeMerge, qaRecipeSource, validateQaConfig } from './qa-recipe.mjs';
-import { TESTER_LINES } from './qa-gate.mjs';
+import { TESTER_LINES, TESTER_DEFAULT_FILE } from './qa-gate.mjs';
+import { readConfigFile } from './settings.mjs';
 
 export const SETUP_LOG = 'qa/setup.json';
+
+// The installation of the release that brings the default (pack-install.mjs, or `installed` after the manual install
+// steps) records, once per product state root, the moment and whether the product had a recipe then, read from its
+// main settings file as the earlier pack read it. An attempt green before that moment keeps the earlier order; a later
+// install, a rollback or a reinstall never moves it. A file that cannot be read counts as connected (gated). One root
+// failing does not stop the others; its error is returned and the next install writes it.
+export function recordTesterDefault(entries, { version, at = new Date().toISOString() } = {}) {
+  const written = [], errors = [];
+  for (const { root, config } of entries) {
+    try {
+      const file = path.join(root, TESTER_DEFAULT_FILE);
+      if (fs.existsSync(file)) continue;
+      let connected = true;
+      try { connected = Boolean(qaRecipeSource(readConfigFile(config))); } catch { /* fail closed: the gate stays */ }
+      const value = { since: at, packVersion: version ?? null, connected };
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      atomicJson(file, value);
+      if (JSON.stringify(readJson(file)) !== JSON.stringify(value)) throw new Error('read-back differs');
+      written.push(file);
+    } catch (error) { errors.push(`${root}: ${error.message}`); }
+  }
+  return { written, errors };
+}
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 // A set of skills (like Red or the pack itself): its recipe must carry the skills check (`qa.skills`).
@@ -78,14 +102,20 @@ if (isMain(import.meta.url)) {
       const key = argv.shift();
       if (key === '--unsupported') { options.unsupported = true; continue; }
       const value = argv.shift();
-      if (!['--root', '--repo', '--recipe', '--reason'].includes(key) || value === undefined) throw new Error(`invalid argument ${key}`);
+      if (!['--root', '--repo', '--recipe', '--reason', '--config', '--version'].includes(key) || value === undefined) throw new Error(`invalid argument ${key}`);
       options[key.slice(2)] = value;
     }
     const result = command === 'status' ? setupStatus(options)
       : command === 'write' ? writeRecipe({ ...options, recipe: options.recipe ? readJson(options.recipe) : undefined })
-        : command === 'fail' ? recordFailure(options) : null;
+        : command === 'fail' ? recordFailure(options)
+          : command === 'installed' ? (() => {
+            need(path.isAbsolute(options.root ?? '') && path.isAbsolute(options.config ?? ''), 'installed needs absolute --root and --config');
+            const recorded = recordTesterDefault([{ root: options.root, config: options.config }], { version: options.version ?? fs.readFileSync(new URL('../VERSION', import.meta.url), 'utf8').trim() });
+            if (recorded.errors.length) throw new Error(`qa-setup: ${recorded.errors.join('; ')}`);
+            return { written: recorded.written };
+          })() : null;
     if (!result) {
-      console.log('Usage: qa-setup.mjs status --root STATE --repo CHECKOUT\n       qa-setup.mjs write --root STATE --repo CHECKOUT --recipe FILE\n       qa-setup.mjs fail --root STATE --repo CHECKOUT --reason TEXT [--unsupported]');
+      console.log('Usage: qa-setup.mjs status --root STATE --repo CHECKOUT\n       qa-setup.mjs write --root STATE --repo CHECKOUT --recipe FILE\n       qa-setup.mjs fail --root STATE --repo CHECKOUT --reason TEXT [--unsupported]\n       qa-setup.mjs installed --root STATE --config FILE   (after installing the release, once per product)');
       process.exitCode = command === '--help' ? 0 : 2;
     } else console.log(JSON.stringify(result));
   } catch (error) { console.error(error.message); process.exitCode = 1; }
