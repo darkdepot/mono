@@ -1012,3 +1012,17 @@ test('MONO-529 review 2: provisional gate is read again, late gate reaches the c
   fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, 'gate.json'), '{}'); fs.chmodSync(dir, 0o500);
   try { assert.equal((await h.call('merge')).state, 'merged'); } finally { fs.chmodSync(dir, 0o700); }
 });
+
+// MONO-529 Greptile: an ungated record is read again on every merge call, so a tester pass run on request after the
+// merge still brings its lists (stand gaps for the polish task).
+test('MONO-529 Greptile: a later on-request pass reaches the gate.json of an ungated merge', async t => {
+  const f = fixture(t);
+  assert.equal((await f.call('merge')).state, 'merged');
+  const file = path.join(f.root, 'qa/MONO-423', H, 'gate.json');
+  const first = JSON.parse(fs.readFileSync(file));
+  assert.deepEqual([first.state, first.lists?.standGap ?? []], ['not-connected', []], 'no pass yet: nothing to carry');
+  qaGate(f, 'MONO-423', H, { green: true });
+  const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = false; fs.writeFileSync(f.config, JSON.stringify(cfg));
+  assert.equal((await f.call('merge')).state, 'merged');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)).lists.standGap.map(row => row.item), ['L-EMPTY']);
+});

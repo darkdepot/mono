@@ -711,3 +711,21 @@ test("MONO-529 review 2: a held item stays in the list after the refresh, on a s
     writeScreenItems(sha("b"), items, f.pins);
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
+
+// MONO-529 Greptile: after a mockup refresh an open item may change its wording, never its source, kind, artboard or
+// mode: a held action cannot come back as a look that only gives a remark.
+test("MONO-529 Greptile: a held item keeps its kind and place in a refreshed list", () => {
+  const f = screenAttempt("mono-screen-refresh4-");
+  const items = [
+    { id: "T-01", source: "design", kind: "look", artboard: "01", mode: "light", expectation: "Title." },
+    { id: "S-01", source: "design", kind: "action", artboard: "01", mode: "light", expectation: "Save stores the entry." },
+  ];
+  try {
+    writeScreenItems(sha("a"), items, f.pins);
+    writeScreenFindings(sha("a"), f.findings([{ id: "S-01", outcome: "holds", actual: "nothing saved", evidence: ["s.png"] }]), "r1", f.pins);
+    fs.writeFileSync(path.join(path.dirname(f.pins.file), "snapshot/design/01-screen.png"), "png v2");
+    for (const change of [{ kind: "look" }, { mode: "dark" }, { artboard: "02" }])
+      assert.throws(() => writeScreenItems(sha("a"), [items[0], { ...items[1], ...change }], f.pins), /changes the source, kind, artboard or mode of items left open on head a{40}: S-01/);
+    writeScreenItems(sha("a"), [items[0], { ...items[1], expectation: "Save stores the entry, new mockup." }], f.pins);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});

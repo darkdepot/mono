@@ -378,6 +378,11 @@ export function writeScreenItems(head, items, pins, { recheck = [] } = {}) {
   if (latest && latest.open.length) {
     const dropped = latest.open.filter(id => !ids.has(id));
     if (dropped.length) throw new Error(`screen check: the list drops items left open on head ${latest.head} (checked before): ${dropped.join(", ")}`);
+    // Only the wording may change: an open item keeps its source, kind, artboard and mode, so a held action can never
+    // come back as a look that only gives a remark.
+    const marks = item => JSON.stringify([item?.source ?? null, item?.kind ?? null, item?.artboard ?? null, item?.mode ?? null]);
+    const changed = latest.open.filter(id => latest.items.has(id) && marks(latest.items.get(id)) !== marks(ids.get(id)));
+    if (changed.length) throw new Error(`screen check: the list changes the source, kind, artboard or mode of items left open on head ${latest.head}: ${changed.join(", ")}`);
   }
   // Every check passed: only now the stale pair is set aside.
   if (stale) setAsideStale(pins.file, head);
@@ -398,9 +403,11 @@ function latestRawResult(pins) {
   }).filter(Boolean).sort((a, b) => Date.parse(b.result.recordedAt) - Date.parse(a.result.recordedAt));
   if (!rows.length) return null;
   const { name, result } = rows[0];
-  let open = Array.isArray(result.holding) && Array.isArray(result.unfinished) ? [...result.holding, ...result.unfinished] : null;
-  if (!open) { try { open = readRegular(path.join(dir, name.replace(/\.json$/, ".items.json")))?.items?.map(item => item?.id) ?? []; } catch { open = []; } }
-  return { head: result.head, open };
+  let listed = []; try { const list = readRegular(path.join(dir, name.replace(/\.json$/, ".items.json"))); if (Array.isArray(list?.items)) listed = list.items; } catch {}
+  // The marks of every item as that result knew it: its saved list, then the results themselves.
+  const items = new Map([...listed, ...result.results].filter(item => item && typeof item.id === "string").map(item => [item.id, item]));
+  const open = Array.isArray(result.holding) && Array.isArray(result.unfinished) ? [...result.holding, ...result.unfinished] : listed.map(item => item?.id);
+  return { head: result.head, open, items };
 }
 // The stale result is renamed first, then the list: a crash in between leaves a list without a result, which a new
 // screen-items replaces as before (nothing with a result is ever overwritten in place).

@@ -196,7 +196,9 @@ export async function runDeploy(command, request, clock = {}) {
       else {
         let recorded = null; try { recorded = readJson(gateFile(request.root, request.issue, request.head)); } catch {}
         // A record Deploy wrote before a merge it never confirmed (gh refused, the PR merged elsewhere) is provisional.
-        if (!run?.merge || !['passed', 'not-connected'].includes(recorded?.state)) qaRefusal();
+        // An ungated record (not-connected) is read again on every call: a tester pass run on request later on this head
+        // still brings its lists (Greptile, MONO-529).
+        if (!run?.merge || recorded?.state !== 'passed') qaRefusal();
       }
       // The late check reads one snapshot of qa/state.json under the state mutex (every host write of the file takes it:
       // qa.mjs state-write, close-polish), locks every task that snapshot names for this task and its project, and runs
