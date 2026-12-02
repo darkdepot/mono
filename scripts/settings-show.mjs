@@ -12,6 +12,7 @@ import { ROLE_ENGINES } from './runtime.mjs';
 import { validateIdeaGate, validateResearchGate } from './idea-gate.mjs';
 import { validatePolishGate } from './polish-gate.mjs';
 import { CONFIG_FILE, hasPackDefaults, packDefaults, readSettings } from './settings.mjs';
+import { hasQaRecipe } from './qa-recipe.mjs';
 import { extractRef } from './settings-compare.mjs';
 
 const OWN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -64,7 +65,7 @@ function valueRows(settings) {
   if (effective.reviewBots) add('reviewBots', 'Боты ревью, которых ждёт Ship', 'orchestration.ship.botChecks', effective.reviewBots, sources.reviewBots);
   if ('landing' in effective) add('landing', 'Посадка (landing)', 'landing', effective.landing, sources.landing);
   add('qa.beforeMerge', 'Тестировщик перед вливанием', 'qa.beforeMerge', effective.qa.beforeMerge, sources['qa.beforeMerge']);
-  add('qa.recipe', 'Рецепт тестировщика', 'qa', effective.qa.recipe, getPath(settings.merged, 'qa') !== undefined ? 'product' : 'pack');
+  add('qa.recipe', 'Рецепт тестировщика', 'qa', effective.qa.recipe, hasQaRecipe(getPath(settings.merged, 'qa')) ? 'product' : 'pack');
   add('qa.seats', 'Места продукта на симуляторах', 'qa.seats', effective.qa.seats, sources['qa.seats']);
   if (effective.design) add('design.tool', 'Инструмент макетов', 'design.tool', effective.design.tool, sources['design.tool']);
   for (const [key, field, stage] of [['ideaSince', 'ideaGate.since', 'Idea'], ['researchSince', 'researchGate.since', 'Research'], ['polishSince', 'polishGate.since', 'Polish']])
@@ -90,7 +91,7 @@ function passThroughErrors(settings) {
 }
 // The QA recipe source as the other pack would find it: the product's own recipe, or that pack's registry.
 function recipeFrom(merged, packRoot) {
-  if (getPath(merged, 'qa') !== undefined) return 'config';
+  if (hasQaRecipe(getPath(merged, 'qa'))) return 'config';
   const name = merged?.projectName;
   if (typeof name !== 'string' || !name.trim() || /[\r\n<>]/.test(name)) return null;
   try { return fs.readFileSync(path.join(packRoot, 'references', 'qa-recipes.md'), 'utf8').split('\n').includes(`<!-- mono-qa product: ${name} -->`) ? 'registry' : null; }

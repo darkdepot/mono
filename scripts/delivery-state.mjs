@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import { validateShipCertificate } from "./ship-certificate.mjs";
 import { qaDeliveryState } from './qa-gate.mjs';
+import { readGateConfig } from './settings.mjs';
 export { qaDeliveryState } from './qa-gate.mjs';
 import path from "node:path";
 import { atomicJson, canonical, digest, readJson, identity, IDENTITY_FIELDS, isMain, flags, deliveryConfig } from "./runtime.mjs";
@@ -169,7 +170,8 @@ if (isMain(import.meta.url)) {
       const report = readJson(args.report);
       if (['stage', 'phase', 'attempt', 'sequence', 'capsule'].some(key => Object.hasOwn(report, key))) validatePhase(report);
       validateShipCertificate(report);
-      const qa = qaDeliveryState({ root: args.root, config: readJson(args.config), issue: report.issue,
+      // MONO-532: the same settings as Deploy (choices overlay).
+      const qa = qaDeliveryState({ root: args.root, config: readGateConfig(args.config), issue: report.issue,
         head: report.head, shipCertificate: report.certificate });
       console.log(JSON.stringify(qa));
       process.exitCode = qa.state === 'waiting' ? 2 : qa.state === 'failed' ? 1 : 0;

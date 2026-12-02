@@ -9,6 +9,18 @@ const text = value => typeof value === 'string' && value.trim().length > 0;
 export const SCREEN_HOST_CONFLICT = 'screenCheck and hostVerification cannot both be on: host verification runs worker code with host rights and could forge the screen check';
 export const screenHostConflict = config => config?.qa?.screenCheck === true && config?.orchestration?.delivery?.hostVerification === true;
 
+// MONO-532 (U7): the gate switches are not the recipe. A `qa` block holding only switches (for example the one line
+// `"qa": {"beforeMerge": false}`) is valid and leaves the product without a recipe of its own.
+export const QA_SWITCHES = ['beforeMerge', 'earlyStart', 'screenCheck'];
+export const hasQaRecipe = qa => object(qa) && Object.keys(qa).some(key => !QA_SWITCHES.includes(key));
+const PACK_DEFAULTS = fileURLToPath(new URL('./settings-defaults.json', import.meta.url));
+// The tester before merge: the product's switch, otherwise the pack's default (on).
+export function qaBeforeMerge(config) {
+  const value = config?.qa?.beforeMerge;
+  if (typeof value === 'boolean') return value;
+  try { return JSON.parse(fs.readFileSync(PACK_DEFAULTS, 'utf8')).qa?.beforeMerge !== false; } catch { return true; }
+}
+
 export function validateQaConfig(qa, config = {}) {
   const need = (ok, message) => { if (!ok) throw new Error(`qa: ${message}`); };
   need(object(qa), 'must be an object');
@@ -19,6 +31,7 @@ export function validateQaConfig(qa, config = {}) {
   // MONO-481/506, on by default: a task with a mockup waits for the host's screen check before the first review round; false turns it off.
   if (Object.hasOwn(qa, 'screenCheck')) need(typeof qa.screenCheck === 'boolean', 'screenCheck must be boolean');
   if (screenHostConflict({ ...config, qa })) throw new Error(SCREEN_HOST_CONFLICT);
+  if (!hasQaRecipe(qa)) return qa;
   need(['web', 'terminal', 'mobile'].includes(qa.mode), 'mode must be web, terminal or mobile');
   // MONO-528 (U1): the simulator seats the product's stand offers; absent is one seat. Only a mobile stand takes seats.
   if (Object.hasOwn(qa, 'seats')) {
@@ -58,7 +71,7 @@ export function readQaRecipeFile(file) {
 // null when the tester is not connected. Here (not in qa-gate.mjs) so polish-gate.mjs can read it without a cycle.
 export const QA_REGISTRY = fileURLToPath(new URL('../references/qa-recipes.md', import.meta.url));
 export function qaRecipeSource(config) {
-  if (Object.hasOwn(config, 'qa')) { validateQaConfig(config.qa, config); return 'config'; }
+  if (Object.hasOwn(config, 'qa')) { validateQaConfig(config.qa, config); if (hasQaRecipe(config.qa)) return 'config'; }
   const name = config.projectName;
   return typeof name === 'string' && name.trim() && !/[\r\n<>]/.test(name)
     && fs.readFileSync(QA_REGISTRY, 'utf8').split('\n').includes(`<!-- mono-qa product: ${name} -->`) ? 'registry' : null;

@@ -7,14 +7,27 @@ unreconciled, and before QA, merge or deploy of a shipped Issue.
 
 ## Independent QA before merge
 
-After every confirmed green ship (by default), resolve the recipe from the product config's
-`qa` block or the product's explicit `<!-- mono-qa product: NAME -->` record in
-`references/qa-recipes.md`. Examples, `workflows.qa`, `qaAuth` and assignment
-files do not connect a product. No recipe: do not launch a tester; preserve the
-existing merge path and record «тестировщик не подключён» in closeout.
-A recipe with `beforeMerge: false` turns this gate off for the product: merge does
-not wait for a tester and closeout records «тестировщик по запросу»; run `mono:qa`
-on request and once before a release.
+After every confirmed green ship, resolve the recipe from the product config's
+`qa` block (with `.agents/mono-workflow.choices.json` laid over it) or the
+product's explicit `<!-- mono-qa product: NAME -->` record in
+`references/qa-recipes.md`. Examples, `workflows.qa`, `qaAuth`, assignment
+files and a `qa` block of switches only do not connect a product. The gate is on
+by default (`qa.beforeMerge`, pack default `true`). One line `"qa":
+{"beforeMerge": false}` turns it off, recipe or not: merge does not wait for a
+tester and closeout records «тестировщик по запросу»; run `mono:qa` on request
+and once before a release.
+
+On without a recipe: do not launch a tester; merge as before and record
+«тестировщик ещё не настроен» (the gate's `setup: "recipe"`). After that task's
+merge, compose the recipe on the host:
+[Recipe setup](qa-recipes.md#recipe-setup-by-the-agent). A failure gets its
+reason line and the next delivery task tries again while the gate stays on.
+Attempts the host listed with a confirmed green Ship when the recipe was
+written merge as before it. An attempt the install listed the same way when the
+release turned the gate on (`qa/tester-default.json`, written once per state
+root by `pack-install.mjs` or `qa-setup.mjs installed`; worker-written dates never count)
+keeps the earlier order to the end: no recipe then means «тестировщик не
+подключён», even after a recipe was written.
 
 For connected products launch **mono:qa on the host**, on role `qa`, outside the
 worker's copy. Give it the task, approved PRD/design, current PR head, confirmed

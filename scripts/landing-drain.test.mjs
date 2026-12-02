@@ -749,11 +749,11 @@ test('MONO-522 QA wave installation counts a polish task closed without changes 
   assert.equal(project.issues.length, 2);
 });
 
-test('QA no recipe preserves deploy and landing and reports tester not connected', t => {
+test('QA no recipe preserves deploy and landing and reports the tester not set up yet (MONO-532)', t => {
   const f = qaFixture(t);
   atomicJson(f.config, { landing: { install: 'wave-drain' } });
   const r = f.prepare(); assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.match(r.stdout, /тестировщик не подключён/);
+  assert.match(r.stdout, /тестировщик ещё не настроен/);
   assert.equal(f.run('record', ['--issue', f.issue, '--attempt', '1', '--pr', '901']).status, 0);
   f.report.certificate = f.report.certificate.replace('https://github.com/owner/repo/pull/901', '#901');
   f.publish();
@@ -765,7 +765,7 @@ test('QA no-recipe preparation does not require orchestrator worker records', t 
   const f = fixture(t);
   const r = spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'prepare', '--config', f.config], { env: f.env, encoding: 'utf8' });
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.match(r.stdout, /тестировщик не подключён/);
+  assert.match(r.stdout, /тестировщик ещё не настроен/);
 });
 
 test('QA default observers read host config even when worker config is missing', t => {

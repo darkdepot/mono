@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { approvalBlocks, readCommentDump, POLISH_RULES_DEFAULT_SINCE, recordTime } from './idea-gate.mjs';
 import { isMain } from './runtime.mjs';
+import { readGateConfig } from './settings.mjs';
 import { qaRecipeSource } from './qa-recipe.mjs';
 
 export const POLISH_LABEL = 'Доводка';
@@ -237,7 +238,8 @@ if (isMain(import.meta.url)) {
       + 'check: comments-N.json pages of the project (as idea-gate route) and optional issues.json (identifier, labels, statusType, blockedBy).\n'
       + 'kind: --dump of the project of the freshly read task; a task without a project passes --started with its start approval time.');
     if (command === 'check' && !args.dump) throw new Error('check needs --dump');
-    const config = readJson(args.config), since = polishSince(config);
+    // MONO-532 (U9): a recipe the pack wrote into the choices file connects the tester here too.
+    const config = readGateConfig(args.config), since = polishSince(config);
     // MONO-529 (finding 7): the polish task needs a connected tester (a `qa` recipe or a registry record).
     const tester = Boolean(qaRecipeSource(config));
     const comments = args.dump ? readCommentDump(args.dump) : [];

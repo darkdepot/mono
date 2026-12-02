@@ -802,10 +802,14 @@ test('MONO-528 U1: dispatch and hold --config name one product; seats from qa.se
   // A registry record counts by the mode of its section: the pack's own record is terminal; no recipe takes no seat.
   assert.throws(() => configRequest(productConfig(t, { projectName: 'Mono Agent Workflow', qa: null })), /qa.mode terminal takes no simulator seat/);
   assert.throws(() => configRequest(productConfig(t, { qa: null })), /no QA recipe with a mode/);
-  // The main file is read as dispatch and the QA host read it: a sibling choices file does not change the recipe.
+  // MONO-532 (U9): the recipe is read as the QA host reads it, with a recipe the pack wrote into the choices file;
+  // the declared seats stay the main file's (a choices file never changes them).
   const main = productConfig(t, { qa: { ...mobileRecipe, seats: 2 } });
-  fs.writeFileSync(path.join(path.dirname(main), 'mono-workflow.choices.json'), JSON.stringify({ qa: { ...mobileRecipe, mode: 'web', seats: 5 } }));
+  fs.writeFileSync(path.join(path.dirname(main), 'mono-workflow.choices.json'), JSON.stringify({ qa: { ...mobileRecipe, seats: 5 } }));
   assert.deepEqual(configRequest(main), { product: 'example-ledger', productName: 'Example Ledger', seats: 2 });
+  const composed = productConfig(t, { qa: null });
+  fs.writeFileSync(path.join(path.dirname(composed), 'mono-workflow.choices.json'), JSON.stringify({ qa: mobileRecipe }));
+  assert.deepEqual(configRequest(composed), { product: 'example-ledger', productName: 'Example Ledger', seats: 1 });
   assert.throws(() => configRequest(productConfig(t, { qa: { ...mobileRecipe, mode: 'web' } })), /qa.mode web takes no simulator seat/);
   assert.throws(() => configRequest(productConfig(t, { qa: { ...mobileRecipe, mode: 'terminal', start: 'node cli.mjs' } })), /qa.mode terminal takes no simulator seat/);
   assert.throws(() => configRequest(productConfig(t, { qa: { ...mobileRecipe, seats: 0 } })), /seats must be a whole number/);

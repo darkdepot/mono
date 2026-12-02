@@ -9,6 +9,7 @@ import { updateBlockers, verifyQuiescence } from './verify-pack-state.mjs';
 import { verify as verifyDrain, close as closeDrain } from './orchestrator/landing-drain.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
 import { readConfigFile } from './settings.mjs';
+import { recordTesterDefault } from './qa-setup.mjs';
 
 const plugin = 'mono@mono-marketplace', marketplace = 'mono-marketplace';
 const optional = (file, fallback) => fs.existsSync(file) ? readJson(file) : fallback;
@@ -223,6 +224,10 @@ async function restartWatcher(folder, options, expected) {
 async function locks(files, action, index = 0) {
   return index === files.length ? action() : withLock(files[index], () => locks(files, action, index + 1), { reclaim: true });
 }
+
+// MONO-532 (U7, R9): the release that turns the tester on before merge by default (its tree carries qa-setup.mjs)
+// records, once per product state root, when it was installed (qa-setup.mjs recordTesterDefault).
+export const TESTER_DEFAULT_MARKER = 'scripts/qa-setup.mjs';
 
 export function verifyInstallQuiescence(root, roots, config, wave = false) {
   for (const dir of roots) {
@@ -551,6 +556,13 @@ export async function installPack(input, overrides = {}) {
         result.restart = processPlaces(host).map(({ argv, ...row }) => row);
         result.localCopies = localCopies();
         Object.assign(result, { code: progress.phase === 'rollback' ? 1 : 0, outcome: progress.phase === 'rollback' ? 'rolled-back' : 'installed', ...(progress.reason ? { reason: progress.reason } : {}) });
+        // A record that cannot be written never undoes the installation: the next install writes it.
+        if (result.outcome === 'installed' && expected.tree.has(TESTER_DEFAULT_MARKER)) {
+          // The moment is the installation record's (the first run of this tag), so a retry never moves it.
+          const recorded = recordTesterDefault(watcherConfigs, { version: expected.version, at: baseline.createdAt });
+          result.testerDefault = recorded.written;
+          if (recorded.errors.length) result.testerDefaultErrors = recorded.errors;
+        }
         progress.outcome = result.outcome; progress.places = result.places; persist();
         completed = true;
         return result;

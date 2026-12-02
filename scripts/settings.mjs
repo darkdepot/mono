@@ -183,6 +183,24 @@ function readChoices({ file, worktree, base, choices }) {
   return choicesFile && fs.existsSync(choicesFile) ? readJson(choicesFile) : null;
 }
 
+// MONO-532 (U7, U9): what the tester gates read: the main file with the `qa` of the choices file laid over it (the
+// switch and a recipe the pack wrote), so a choice written while the main file is old shape reaches the gates.
+// Everything else stays the main file's, and so do the declared simulator seats (MONO-528).
+export function withQaChoices(raw, choices) {
+  if (!object(choices?.qa)) return raw;
+  const { seats, ...qa } = choices.qa;
+  // The same deep overlay as the settings reader, so both see one recipe.
+  return { ...raw, qa: overlayChoices({ qa: object(raw?.qa) ? raw.qa : {} }, { qa }).qa };
+}
+// The choices file beside a main settings file; null without one (a copy such as cap4.local has none).
+export function choicesBeside(file) {
+  const choicesFile = sibling(file, CHOICES_FILE);
+  return choicesFile && fs.existsSync(choicesFile) ? readJson(choicesFile) : null;
+}
+export function readGateConfig(file) {
+  return withQaChoices(readJson(file), choicesBeside(file));
+}
+
 // One route per role and host with the product's choices and aliases resolved.
 export function roleRoute(role, config, { host = 'codex', packRoot = OWN_ROOT } = {}) {
   const { config: resolved } = resolveAliases(config, packRoot);
@@ -239,7 +257,9 @@ export function readSettings({ file, worktree, base, config, choices, overlay = 
   // MONO-528 (U1): the product's simulator seats, from the main file as the QA host and the seat queue read the recipe
   // (a choices file never changes them); no field is the pack's one seat (an older pack's defaults have no qa section).
   sources['qa.seats'] = has(raw, 'qa.seats') && raw.qa.seats !== null ? 'product' : 'pack';
-  effective.qa = { beforeMerge: merged.qa?.beforeMerge !== false, seats: raw.qa?.seats ?? defaults.qa?.seats ?? 1 };
+  // MONO-532 (U7): the switch is the product's when set, otherwise the pack's (on); an older pack's defaults have none.
+  effective.qa = { beforeMerge: typeof merged.qa?.beforeMerge === 'boolean' ? merged.qa.beforeMerge : defaults.qa?.beforeMerge !== false,
+    seats: raw.qa?.seats ?? defaults.qa?.seats ?? 1 };
   try { effective.qa.recipe = qaRecipeSource(merged); } catch (error) { effective.qa.recipe = null; errors.push(`qa: ${error.message}`); }
   section('design', () => { sources['design.tool'] = source('design.tool'); return { tool: getPath(merged, 'design.tool') ?? 'paper' }; });
   section('rules', () => {
@@ -272,18 +292,28 @@ function writeFileAtomic(file, value) {
 // the main file. A choices file that already exists keeps taking choices (it overlays the main file, so a choice
 // written under it would not show); only the rewrite merges it into the main file. Under a lock and atomic, so
 // concurrent writers keep both choices. Returns the written file; the product commits it its usual way.
-export function writeChoice(repo, values) {
+// `unless(merged)` (MONO-532) runs under the same lock on the main file with the choices laid over it; a text it
+// returns refuses the write (for example «the recipe appeared meanwhile»).
+// The lock every write of a product's settings takes (writeChoice); Deploy holds it from its last settings read through
+// the merge (MONO-532). Lock order there: deploy.lock, the QA mutexes, this lock, launch.lock; a writer takes this one alone.
+export const SETTINGS_LOCK_OPTIONS = { tries: 100, delayMs: 20 };
+export function settingsLockFile(mainFile) {
+  return path.basename(mainFile) === path.basename(CONFIG_FILE) ? path.join(path.dirname(mainFile), 'mono-workflow.settings.lock') : null;
+}
+export function writeChoice(repo, values, { unless } = {}) {
   if (!object(values) || !Object.keys(values).length) throw new Error('choice: nothing to write');
   for (const field of Object.keys(values)) fieldPath(field);
   const main = path.join(repo, CONFIG_FILE), choices = path.join(repo, CHOICES_FILE);
   if (!fs.existsSync(main)) throw new Error(`choice: ${CONFIG_FILE} missing; create it with project-config.mjs --write`);
-  return withLockSync(path.join(repo, '.agents', 'mono-workflow.settings.lock'), () => {
+  return withLockSync(settingsLockFile(main), () => {
     const config = readJson(main), target = isOldShape(config) || fs.existsSync(choices) ? choices : main;
     const current = target === main ? config : fs.existsSync(choices) ? readJson(choices) : {};
+    const refused = unless?.(overlayChoices(config, target === main ? null : current));
+    if (refused) throw Object.assign(new Error(`choice: ${refused}`), { code: 'CHOICE_REFUSED' });
     for (const [field, value] of Object.entries(values)) setPath(current, field, value);
     writeFileAtomic(target, current);
     return target;
-  }, { tries: 100, delayMs: 20 });
+  }, SETTINGS_LOCK_OPTIONS);
 }
 
 function parseValue(text) {
