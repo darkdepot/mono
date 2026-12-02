@@ -847,7 +847,14 @@ Handoff keeps an Issue to one screen or one flow, about 400 changed lines or 25 
 До показа владельцу перечитанное живое тело проверяется резолвером с черновым маркером из пяти полей; «Ревью-гейт» называет ровно один класс.
 Владелец видит до 120 слов: изменение, проверка, исключения и ссылка, затем
 позиция и один вопрос. «Да» утверждает и запускает, «да, но позже» ждёт «запускай».
-Отпечаток и прежние пять полей остаются внутри, автор проверяется по ownerPrincipal.
+Отпечаток и прежние пять полей остаются внутри. Путь открыт у любого продукта
+без настройки: `issueOnlyLane.enabled` ничего не выключает. Владелец — заданный
+`issueOnlyLane.ownerPrincipal`, иначе пользователь Linear сессии, где он отвечает
+(`get_user` с `me`). Комментарий одобрения несёт строку `Owner principal: <id>` вне
+маркера (`resolve-issue-context.mjs --owner-principal`); любая сессия, включая
+`mono:check issue` и `mono:implement`, проверяет его `--verify-owner`: автор равен
+строке и заданному `ownerPrincipal`, прежнее одобрение без строки проходит только
+от заданного `ownerPrincipal`, одобрение оркестратора (`by=orchestrator`) не проходит.
 Правка требует «Было / Стало» и нового согласия, отзыв блокирует старт;
 [порядок и таблица восстановления](skills/issue/references/decisions.md) задают
 шаги записи и сбои. После одобрения обязательны новое чтение задачи и комментариев
@@ -870,9 +877,9 @@ Handoff keeps an Issue to one screen or one flow, about 400 changed lines or 25 
 и неизвестный после перезапуска незаписанный отзыв остаются принятыми ограничениями.
 
 The [issue-only lane](references/issue-only-lane.md) background: the `issue-only`
-label is the filterable human signal, the marker the machine receipt. This repository
-opted in for its own one-PR work with its owner principal; consumer products stay
-disabled until their repository opts in explicitly. The assurance vector,
+label is the filterable human signal, the marker the machine receipt. Every product
+has the lane without a config switch; the owner is the configured principal or the
+Linear user of the approving session. The assurance vector,
 route-record and reducer stay outside the lane; deep/risky fall back until later
 safety modules exist, and live QA may later add per-step acceptance-ID tracing.
 `scripts/resolve-issue-context.mjs` follows the config-script shape of
@@ -1788,7 +1795,7 @@ builds provider environment from the route and keeps the existing two invocation
 sealed-head requirement and all certification checks. No provider key value belongs
 in config, dispatch, registry or receipts. Resumes keep their original pins.
 
-The owner approves a product deploy block once; the block adds version proof and checks to guarded merge without another approval, and a product without one merges unverified. Mono alone uses delegated package approval. Configure targets with at most five fields (kind included), unknown fields fail. No block is inferred from repository files. Configure `orchestration.transport` and `maxParallelWorkers` (default 3) when needed. Delivery settings default (values in the defaults file) to a 120-second quiet interval, 7,200-second evidence limit, 10-second polling, 420-second acknowledgement wait, one collection retry and at most three counted attempts per task (fixed, with no raise; an `attemptCap` left in the config is ignored). This repository opts in to its own issue-only lane with its owner ID; the lane stays off by default, and consumers enable it explicitly with `issueOnlyLane.enabled` and the canonical approving `ownerPrincipal`. Plugin compatibility and helper policy: [guide](references/install.md).
+The owner approves a product deploy block once; the block adds version proof and checks to guarded merge without another approval, and a product without one merges unverified. Mono alone uses delegated package approval. Configure targets with at most five fields (kind included), unknown fields fail. No block is inferred from repository files. Configure `orchestration.transport` and `maxParallelWorkers` (default 3) when needed. Delivery settings default (values in the defaults file) to a 120-second quiet interval, 7,200-second evidence limit, 10-second polling, 420-second acknowledgement wait, one collection retry and at most three counted attempts per task (fixed, with no raise; an `attemptCap` left in the config is ignored). Every product has the issue-only lane without a switch (`issueOnlyLane.enabled` is ignored); optional `issueOnlyLane.ownerPrincipal` pins the approving owner, otherwise the Linear user of the approving session owns it. Plugin compatibility and helper policy: [guide](references/install.md).
 
 The optional `workflows."qa"` setting selects live-sweep browser automation;
 absent or null uses the available runtime tool. `qaAuth` accepts `cookie-import`,

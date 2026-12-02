@@ -6,6 +6,11 @@
 // contract as JSON to stdout. It is the seam that every issue-only-lane consumer
 // reads FIRST. See references/issue-only-lane.md for the contract.
 //
+// Two owner modes need no --issue: --owner-principal names the owner an approval
+// comment records (`issueOnlyLane.ownerPrincipal`, else the session's Linear user
+// ID), and --verify-owner checks a Linear approval comment's `author.id` against
+// its `Owner principal:` line and the configured principal.
+//
 // It is NOT a spine-resolver: it emits no assurance vector, no route-record, and
 // no required_artifacts. The marker it reads is a lightweight approval receipt,
 // not a route-record ("маркер ≠ route-record").
@@ -29,6 +34,10 @@ const MARKER_LINE = "mono-issue-only marker";
 const MARKER_LINE_RE = /^ {0,3}(?:mono|linear)-issue-only marker[ \t]*$/;
 const MARKER_VERSION = 1;
 const ISSUE_ONLY_LABEL = "issue-only";
+const OWNER_LINE_RE = /^ {0,3}Owner principal:[ \t]*(.*?)[ \t]*$/;
+// The owner's verbatim reply may span lines: from the opening « to a » ending a line.
+const OWNER_WORDS_RE = /^ {0,3}Владелец: ответил «[^]+?»[ \t]*$/m;
+const ORCHESTRATOR_APPROVAL_RE = /\bby=orchestrator\b/;
 const RISK_CLASSES = ["tiny", "standard", "deep", "risky"];
 // Phase-1 eligibility envelope for the issue-only lane. deep/risky stays
 // project-first until the Phase-3 safety modules land (see plan 015 README).
@@ -70,6 +79,8 @@ function usage(exitCode = 2) {
   console.error(
     "Usage: node scripts/resolve-issue-context.mjs --issue <path> [--marker <path>] [--config <path>] [--label <names>] [--approval-verified <fp>] [--emit-fingerprint]"
   );
+  console.error("       node scripts/resolve-issue-context.mjs --owner-principal [--session-user <id>] --config <path>");
+  console.error("       node scripts/resolve-issue-context.mjs --verify-owner <comment.json> --config <path>");
   console.error("");
   console.error("Options:");
   console.error("  --issue <path>          Issue body markdown (required)");
@@ -78,12 +89,16 @@ function usage(exitCode = 2) {
   console.error("  --label <names>         Trusted, caller-verified Linear labels on the Issue (comma-separated; names may contain spaces)");
   console.error("  --approval-verified <fp>  Caller-verified owner-approval fingerprint from the authenticated Linear comment");
   console.error("  --emit-fingerprint      Print the computed scope fingerprint for --issue and exit");
+  console.error("  --owner-principal       Print the owner ID for the approval comment: ownerPrincipal, else --session-user");
+  console.error("  --session-user <id>     Linear user ID of the session recording the approval (get_user me)");
+  console.error("  --verify-owner <path>   Linear approval comment JSON {body, author.id}; prints the verified owner or exits 1");
   console.error("  --help, -h              Show this help and exit");
   process.exit(exitCode);
 }
 
 function parseArgs(argv) {
-  const args = { issue: "", marker: "", config: "", label: "", approvalVerified: "", emitFingerprint: false };
+  const args = { issue: "", marker: "", config: "", label: "", approvalVerified: "", emitFingerprint: false,
+    ownerPrincipal: false, sessionUser: "", verifyOwner: "" };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--issue") {
@@ -98,6 +113,12 @@ function parseArgs(argv) {
       args.approvalVerified = argv[++index] || "";
     } else if (arg === "--emit-fingerprint") {
       args.emitFingerprint = true;
+    } else if (arg === "--owner-principal") {
+      args.ownerPrincipal = true;
+    } else if (arg === "--session-user") {
+      args.sessionUser = argv[++index] || "";
+    } else if (arg === "--verify-owner") {
+      args.verifyOwner = argv[++index] || "";
     } else if (arg === "--help" || arg === "-h") {
       usage(0);
     } else {
@@ -105,8 +126,12 @@ function parseArgs(argv) {
       usage();
     }
   }
-  if (!args.issue) usage();
-  args.issue = path.resolve(args.issue);
+  if (args.ownerPrincipal && args.verifyOwner) usage();
+  // Owner modes need the product config: omitting it must never hide a pinned owner.
+  if ((args.ownerPrincipal || args.verifyOwner) && !args.config) usage();
+  if (!args.issue && !args.ownerPrincipal && !args.verifyOwner) usage();
+  if (args.issue) args.issue = path.resolve(args.issue);
+  if (args.verifyOwner) args.verifyOwner = path.resolve(args.verifyOwner);
   if (args.marker) args.marker = path.resolve(args.marker);
   if (args.config) args.config = path.resolve(args.config);
   return args;
@@ -627,6 +652,88 @@ function readConfig(configPath) {
   }
 }
 
+// The lane has no switch: `issueOnlyLane.enabled` is accepted silently and ignored.
+// A present lane must be an object, and a present `ownerPrincipal` a non-empty
+// stable Linear user ID — a blank one never falls back to the session user.
+// Returns the configured owner principal or "".
+function configuredOwner(configPath) {
+  if (!configPath) return "";
+  const config = readConfig(configPath);
+  if (!config || !Object.prototype.hasOwnProperty.call(config, "issueOnlyLane")) return "";
+  const lane = config.issueOnlyLane;
+  if (typeof lane !== "object" || lane === null || Array.isArray(lane)) {
+    violation("invalid config: issueOnlyLane must be an object");
+  }
+  if (!Object.prototype.hasOwnProperty.call(lane, "ownerPrincipal")) return "";
+  if (typeof lane.ownerPrincipal !== "string" || lane.ownerPrincipal.trim() === "") {
+    violation("invalid config: issueOnlyLane.ownerPrincipal must be a non-empty stable Linear user ID");
+  }
+  return lane.ownerPrincipal.trim();
+}
+
+// Owner for a new approval comment: the configured principal, else the Linear
+// user of the session where the owner answers. Another session never becomes
+// the owner: it only verifies (verifyOwner).
+function ownerPrincipal(args) {
+  const configured = configuredOwner(args.config);
+  if (configured) return configured;
+  const session = args.sessionUser.trim();
+  if (!session) violation("owner: no issueOnlyLane.ownerPrincipal and no --session-user (Linear get_user me id)");
+  return session;
+}
+
+// Verify one Linear approval comment. The `Owner principal:` line (outside
+// fences) must name the comment author; with a configured principal both must
+// equal it, and a new-format approval carries the owner-words line. An approval
+// without the line (written before it existed) is accepted only from the
+// configured principal; its words stay the caller's check as before. An
+// orchestrator attribution (`by=orchestrator`, fenced machine records included,
+// the quoted owner words excluded) never approves an issue-only Issue, and the
+// approval comment is never the marker comment.
+function verifyOwner(args) {
+  let comment;
+  try {
+    comment = JSON.parse(readFileOrFail(args.verifyOwner, "approval comment"));
+  } catch (error) {
+    violation(`owner mismatch: approval comment is not JSON (${error.message})`);
+  }
+  const body = typeof comment?.body === "string" ? comment.body : "";
+  const author = typeof comment?.author?.id === "string" ? comment.author.id.trim() : "";
+  if (!body || !author) violation("owner mismatch: approval comment needs body and author.id");
+  const lines = [];
+  // The quoted owner words (possibly several lines) are cut out first: they are
+  // the owner's text, never attribution or an owner line. They count only when
+  // their first line is outside a fence.
+  const words = OWNER_WORDS_RE.exec(body);
+  const wordsLine = words ? body.slice(0, words.index).split(/\r?\n/).length - 1 : -1;
+  const ownerWords = words !== null && [...contentTokens(body)].some(({ index, inFence }) => index === wordsLine && !inFence);
+  const rest = words ? body.slice(0, words.index) + body.slice(words.index + words[0].length) : body;
+  // Attribution is read from the raw rest (fences and HTML comments included).
+  const orchestrator = ORCHESTRATOR_APPROVAL_RE.test(rest);
+  for (const { text, inFence } of contentTokens(rest)) {
+    if (inFence) continue;
+    const match = OWNER_LINE_RE.exec(text);
+    if (match) lines.push(match[1]);
+  }
+  if (orchestrator) violation("owner mismatch: the orchestrator does not approve an issue-only Issue");
+  if (markerLineIndices(body).length) violation("owner mismatch: the approval comment must not carry the marker");
+  if (lines.length > 1) violation("owner mismatch: more than one Owner principal line");
+  const configured = configuredOwner(args.config);
+  const recorded = lines[0];
+  if (recorded !== undefined) {
+    if (!ownerWords) violation("owner mismatch: no owner words line «Владелец: ответил «…»»");
+    if (!recorded) violation("owner mismatch: empty Owner principal line");
+    if (author !== recorded) violation(`owner mismatch: author ${author} is not the recorded owner ${recorded}`);
+    if (configured && recorded !== configured) {
+      violation(`owner mismatch: recorded owner ${recorded} is not issueOnlyLane.ownerPrincipal ${configured}`);
+    }
+    return { owner: recorded, source: "line" };
+  }
+  if (!configured) violation("owner mismatch: no Owner principal line and no issueOnlyLane.ownerPrincipal");
+  if (author !== configured) violation(`owner mismatch: author ${author} is not issueOnlyLane.ownerPrincipal ${configured}`);
+  return { owner: configured, source: "config" };
+}
+
 function projectFirstResult() {
   return {
     package_kind: "project-first",
@@ -640,39 +747,9 @@ function projectFirstResult() {
 function resolve(args) {
   const issueText = readFileOrFail(args.issue, "issue body");
 
-  // Config opt-in gate. The issue-only lane is OFF by default: it activates only
-  // when --config names it enabled AND designates a stable owner principal.
-  // Structural corruption of `issueOnlyLane` (not an object, or a non-boolean
-  // `enabled`) is a hard violation; every other shape — no --config, no
-  // `issueOnlyLane`, `enabled !== true`, or a missing/empty `ownerPrincipal` —
-  // simply leaves the lane un-opted-in (`laneOptedIn = false`), which fails
-  // closed to project-first at the opt-in gate AFTER marker integrity is checked
-  // below. Deferring the fail-closed decision keeps a corrupt marker hard-failing
-  // even when no config is supplied. The resolver stays a pure structural /
-  // eligibility gate: it requires the opt-in to be present and to name an owner,
-  // but it does NOT authenticate the Linear comment author — that remains the
-  // create-then-approve intake transaction's job.
-  let laneOptedIn = false;
-  if (args.config) {
-    const config = readConfig(args.config);
-    if (config && Object.prototype.hasOwnProperty.call(config, "issueOnlyLane")) {
-      const lane = config.issueOnlyLane;
-      // Fail closed on a structurally malformed lane: a stringly-typed `"false"`
-      // (or a non-object lane) must never be mistaken for a valid opt-in.
-      if (typeof lane !== "object" || lane === null || typeof lane.enabled !== "boolean") {
-        violation("invalid config: issueOnlyLane must be an object with a boolean `enabled`");
-      }
-      // The opt-in must both enable the lane AND name a non-empty owner
-      // principal (a stable Linear user ID). A missing/empty `ownerPrincipal`
-      // leaves the lane un-opted-in rather than raising a violation — the
-      // resolver fails closed, the project-config check is what flags it as a
-      // misconfiguration.
-      laneOptedIn =
-        lane.enabled === true &&
-        typeof lane.ownerPrincipal === "string" &&
-        lane.ownerPrincipal.trim().length > 0;
-    }
-  }
+  // The lane has no config switch (MONO-547): config is only validated here.
+  // Owner authenticity stays upstream (--verify-owner, then --approval-verified).
+  configuredOwner(args.config);
 
   const markerText = args.marker ? readFileOrFail(args.marker, "marker") : issueText;
   const marker = findMarkerBlock(markerText);
@@ -763,16 +840,6 @@ function resolve(args) {
     violation(`stale marker: scope fingerprint mismatch (marker ${markerFingerprint} vs body ${scope.fingerprint})`);
   }
 
-  // Config opt-in gate (fail-closed). Even a fully valid, integrity-checked
-  // marker resolves to project-first unless the project opted the lane in via
-  // --config (issueOnlyLane.enabled === true with a non-empty ownerPrincipal).
-  // This runs AFTER every marker-integrity violation above, so a corrupt marker
-  // still hard-fails regardless of whether the lane is opted in — integrity is
-  // never conditional on the opt-in.
-  if (!laneOptedIn) {
-    return projectFirstResult();
-  }
-
   // Phase-1 eligibility envelope — checked only AFTER every integrity gate above,
   // so a corrupt deep/risky marker (stale fingerprint, mismatched acceptance IDs)
   // still hard-fails rather than silently falling back. A structurally valid
@@ -824,6 +891,16 @@ function resolve(args) {
 }
 
 const args = parseArgs(process.argv.slice(2));
+
+if (args.ownerPrincipal) {
+  process.stdout.write(`${ownerPrincipal(args)}\n`);
+  process.exit(0);
+}
+if (args.verifyOwner) {
+  process.stdout.write(`${JSON.stringify(verifyOwner(args))}\n`);
+  process.exit(0);
+}
+if (!args.issue) usage();
 
 if (args.emitFingerprint) {
   const issueText = readFileOrFail(args.issue, "issue body");

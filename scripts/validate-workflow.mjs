@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolveRole, roleDefaults, requiredPairings } from "./runtime.mjs";
 import { checkPlugin, resolveSkillPath } from "./validate-plugin.mjs";
 import { measureReadBudget, readingPaths, READ_BUDGET_MAX_BYTES, DELIVERY_SKILLS } from "./read-budget.mjs";
@@ -389,12 +389,9 @@ function issueOnlyLaneActivationError(config) {
   if (!lane || typeof lane !== "object" || Array.isArray(lane)) {
     return "issueOnlyLane must be an object";
   }
-  if (typeof lane.enabled !== "boolean") {
-    return "issueOnlyLane.enabled must be a boolean";
-  }
-  if (!lane.enabled) return null;
-  if (typeof lane.ownerPrincipal !== "string" || lane.ownerPrincipal.trim().length === 0) {
-    return "enabled issueOnlyLane requires a non-empty ownerPrincipal";
+  // MONO-547: no switch; `enabled` is ignored, a set ownerPrincipal must be non-empty.
+  if ("ownerPrincipal" in lane && (typeof lane.ownerPrincipal !== "string" || lane.ownerPrincipal.trim().length === 0)) {
+    return "issueOnlyLane.ownerPrincipal must be a non-empty stable Linear user ID when set";
   }
   return null;
 }
@@ -1065,10 +1062,18 @@ function validateProjectConfigBehavior() {
     fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
     runNode(["scripts/project-config.mjs", "--repo", repo, "--check"]);
 
-    config.issueOnlyLane = { enabled: true };
+    // MONO-547: the lane has no switch. A lane without ownerPrincipal and an old
+    // `enabled: false` both pass silently; only a blank set principal fails.
+    for (const lane of [{ enabled: true }, { enabled: false }, { enabled: "false" }]) {
+      config.issueOnlyLane = lane;
+      fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+      const output = runNode(["scripts/project-config.mjs", "--repo", repo, "--check"]);
+      if (/issueOnlyLane/.test(output)) fail(`project-config --check must accept issueOnlyLane ${JSON.stringify(lane)} silently`);
+    }
+    config.issueOnlyLane = { enabled: true, ownerPrincipal: "  " };
     fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
     expectCommandFailure(
-      "project-config --check issue-only lane without ownerPrincipal fixture",
+      "project-config --check issue-only lane with a blank ownerPrincipal fixture",
       () => runNode(["scripts/project-config.mjs", "--repo", repo, "--check"]),
       "ownerPrincipal"
     );
@@ -1200,7 +1205,8 @@ const ISSUE_DECISION_STEPS = {
 const ISSUE_STEP_INPUTS = {
   "issue-start:label": ["issue-only"],
   "issue-start:linear-readback": ["get_issue", "<start-issue-response.json>"],
-  "issue-start:owner-author": ["issueOnlyLane.ownerPrincipal"],
+  "issue-start:approval-comment": ["Owner principal:", "--owner-principal"],
+  "issue-start:owner-author": ["--verify-owner"],
   "issue-start:live-fingerprint": ["--emit-fingerprint"],
   "issue-start:readiness-check": ["mono:check issue", "PASS"],
   "issue-edit:linear-readback": ["get_issue", "<edit-issue-response.json>"],
@@ -1357,6 +1363,137 @@ function validateIssueRecoveryStates() {
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 }
 
+// MONO-547 (U6, AE3): the issue-only lane is open to every product; the owner is
+// issueOnlyLane.ownerPrincipal, else the Linear user of the approving session.
+// One fixture group per «Как проверить» point; inputs in scripts/fixtures/issue-owner/.
+function validateIssueOwnerFixtures() {
+  const fixtureDir = path.join(root, "scripts/fixtures/issue-owner");
+  const owner = "00000000-0000-4000-8000-000000000001";
+  const other = "00000000-0000-4000-8000-000000000002";
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mono-issue-owner-"));
+  const resolver = path.join(root, "scripts/resolve-issue-context.mjs");
+  const run = (...args) => spawnSync(process.execPath, [resolver, ...args], { encoding: "utf8" });
+  const writeJson = (name, value) => {
+    const file = path.join(dir, `${name}.json`);
+    fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
+    return file;
+  };
+  const issuePath = path.join(fixtureDir, "issue.md");
+  const fingerprint = run("--issue", issuePath, "--emit-fingerprint").stdout.trim();
+  const approval = (name, author, ownerLine, { words = true, answer = "да, запускай", extra = "" } = {}) => writeJson(`comment-${name}`, {
+    id: `comment-${name}`,
+    author: { id: author, name: "fixture" },
+    body: [
+      "Задача без проекта утверждена владельцем.",
+      "",
+      `Отпечаток: ${fingerprint}`,
+      ...(words ? [`Владелец: ответил «${answer}»`] : []),
+      "Старт: сейчас",
+      ...(ownerLine === undefined ? [] : [`Owner principal: ${ownerLine}`]),
+      ...(extra ? [extra] : []),
+    ].join("\n"),
+  });
+  const principal = (configPath, sessionUser) => run("--owner-principal", "--config", configPath, ...(sessionUser ? ["--session-user", sessionUser] : []));
+  const verify = (commentPath, configPath) => run("--verify-owner", commentPath, "--config", configPath);
+  const expectOwner = (label, result, expected) => {
+    if (result.status !== 0 || result.stdout.trim() !== expected) fail(`issue owner ${label}: expected ${expected}, got ${result.status} ${result.stdout}${result.stderr}`);
+  };
+  const expectVerified = (label, result) => {
+    if (result.status !== 0) fail(`issue owner ${label}: expected a verified owner, got ${result.status} ${result.stderr}`);
+  };
+  const expectRefused = (label, result, text = "issue-only-lane: owner mismatch") => {
+    if (result.status !== 1 || !result.stderr.includes(text)) fail(`issue owner ${label}: expected exit 1 with "${text}", got ${result.status} ${result.stdout}${result.stderr}`);
+  };
+  const before = failures.length;
+  try {
+    const noLane = writeJson("no-lane", { schemaVersion: 1 });
+    const pinned = writeJson("pinned", { schemaVersion: 1, issueOnlyLane: { ownerPrincipal: owner } });
+    const legacyOff = path.join(fixtureDir, "legacy-enabled-false.json");
+    const markerPath = path.join(dir, "marker.md");
+    const writeMarker = (...tail) => fs.writeFileSync(markerPath, ["mono-issue-only marker", "Marker version: 1", `Scope fingerprint: ${fingerprint}`,
+      "Acceptance IDs: AC1", "Risk class: standard", `Approval: ${fingerprint}`, ...tail, ""].join("\n"));
+    const seamFor = configPath => {
+      const result = run("--issue", issuePath, "--marker", markerPath, "--config", configPath, "--label", "issue-only", "--approval-verified", fingerprint);
+      try { return JSON.parse(result.stdout); } catch { return { error: `${result.status} ${result.stderr}` }; }
+    };
+    const openLane = seam => seam?.package_kind === "issue-only" && seam.approval_status === "approved-fresh";
+
+    // 1. No issueOnlyLane: the lane is open and the owner is the session's Linear user.
+    expectOwner("no issueOnlyLane: owner from session", principal(noLane, owner), owner);
+    expectRefused("no issueOnlyLane and no session user", principal(noLane), "issue-only-lane: owner");
+    for (const mode of [["--owner-principal", "--session-user", other], ["--verify-owner", approval("no-config", other, other)]]) {
+      if (run(...mode).status !== 2) fail(`issue owner ${mode[0]} without --config must be refused (a pinned owner cannot be skipped)`);
+    }
+    expectVerified("no issueOnlyLane: owner-authored approval", verify(approval("session-owner", owner, owner), noLane));
+
+    // 2. ownerPrincipal set: it is the owner even in another user's session, and
+    // that other user's approval gives no start.
+    expectOwner("ownerPrincipal beats the session user", principal(pinned, other), owner);
+    expectRefused("ownerPrincipal: other user's approval with own line", verify(approval("other-own-line", other, other), pinned));
+    expectRefused("ownerPrincipal: other user's approval naming the owner", verify(approval("other-owner-line", other, owner), pinned));
+    expectVerified("ownerPrincipal: owner's approval", verify(approval("pinned-owner", owner, owner), pinned));
+
+    // 3. AE3: the orchestrator never approves, even under the owner's Linear login.
+    for (const configPath of [noLane, pinned]) {
+      expectRefused("orchestrator approval", verify(approval("orchestrator", owner, owner, { extra: "Утвердил: by=orchestrator, причина: делегировано" }), configPath), "orchestrator");
+      expectRefused("orchestrator attribution in an HTML comment", verify(approval("orchestrator-hidden", owner, owner, { extra: "<!-- by=orchestrator -->" }), configPath), "orchestrator");
+      expectRefused("fenced orchestrator record", verify(approval("orchestrator-fenced", owner, owner, { extra: "```text\nmono-issue: approve by=orchestrator\n```" }), configPath), "orchestrator");
+      expectRefused("approval without owner words", verify(approval("no-words", owner, owner, { words: false }), configPath));
+      expectRefused("approval comment carrying the marker", verify(approval("with-marker", owner, owner, { extra: `\nmono-issue-only marker\nMarker version: 1` }), configPath), "marker");
+    }
+    expectVerified("multi-line owner words", verify(approval("multi-line", owner, owner, { answer: "Да.\nЗапускай." }), noLane));
+    expectVerified("owner words quoting by=orchestrator", verify(approval("quoted", owner, owner, { answer: "да, и не by=orchestrator" }), noLane));
+
+    // 4. End to end without issueOnlyLane: Idea routes one-PR work to mono:issue
+    // (skeleton check of its entry rule), the approval records the owner line,
+    // another session's check passes and another author fails; then the resolver
+    // and the Idea gate see issue-only.
+    if (!/путь открыт у любого продукта без настройки/.test(read("skills/idea/SKILL.md"))) {
+      fail("issue owner end to end: Idea must route one-PR work to mono:issue without a config switch");
+    }
+    const recorded = principal(noLane, owner).stdout.trim();
+    const comment = approval("end-to-end", owner, recorded);
+    if (!JSON.parse(fs.readFileSync(comment, "utf8")).body.includes(`Owner principal: ${owner}`)) fail("issue owner end to end: approval must carry the owner line");
+    expectVerified("end to end: check from another session", verify(comment, noLane));
+    expectRefused("end to end: approval by another author", verify(approval("end-to-end-other", other, recorded), noLane));
+    const approvedFingerprint = /Отпечаток: ([0-9a-f]{64})/.exec(JSON.parse(fs.readFileSync(comment, "utf8")).body)?.[1];
+    if (approvedFingerprint !== fingerprint) fail("issue owner end to end: the verified approval must carry the live body fingerprint");
+    writeMarker();
+    const seam = seamFor(noLane);
+    if (!openLane(seam)) fail(`issue owner end to end: resolver without issueOnlyLane must give issue-only approved-fresh, got ${JSON.stringify(seam)}`);
+    const otherApproval = run("--issue", issuePath, "--marker", markerPath, "--config", noLane, "--label", "issue-only", "--approval-verified", "b".repeat(64));
+    if (!otherApproval.stdout.includes('"package_kind": "project-first"')) fail("issue owner end to end: an approval of another fingerprint must give no start");
+    const ideaGate = spawnSync(process.execPath, ["--input-type=module", "-e",
+      `import { checkIdea } from ${JSON.stringify(pathToFileURL(path.join(root, "scripts/idea-gate.mjs")).href)}; process.stdout.write(checkIdea({ mode: "approved", since: "2026-10-17", issueOnlySeam: ${JSON.stringify(seam)} }).code);`],
+      { encoding: "utf8" });
+    if (ideaGate.stdout !== "issue-only") fail(`issue owner end to end: Idea gate must accept the seam as issue-only, got ${ideaGate.stdout}${ideaGate.stderr}`);
+    writeMarker(`Owner principal: ${owner}`);
+    expectRefused("owner line inside the marker block", run("--issue", issuePath, "--marker", markerPath, "--config", noLane), "broken marker");
+
+    // 5. An approval written before the owner line, with ownerPrincipal set and the
+    // right author, still verifies; without ownerPrincipal it gives no start.
+    expectVerified("legacy approval, ownerPrincipal author", verify(approval("legacy-owner", owner), pinned));
+    expectVerified("legacy approval without the words wrapper", verify(approval("legacy-plain", owner, undefined, { words: false }), pinned));
+    expectRefused("legacy approval, other author", verify(approval("legacy-other", other), pinned));
+    expectRefused("legacy approval without ownerPrincipal", verify(approval("legacy-no-principal", owner), noLane));
+    expectRefused("two owner lines", verify(approval("two-lines", owner, owner, { extra: `Owner principal: ${owner}` }), noLane));
+
+    // 6. An old file with issueOnlyLane.enabled: false passes the check silently and the lane stays open.
+    expectOwner("enabled: false keeps the lane open", principal(legacyOff, owner), owner);
+    expectVerified("enabled: false: owner approval", verify(approval("legacy-off", owner, owner), legacyOff));
+    const repo = fs.mkdtempSync(path.join(dir, "repo-"));
+    fs.mkdirSync(path.join(repo, ".agents"), { recursive: true });
+    fs.copyFileSync(legacyOff, path.join(repo, ".agents/mono-workflow.config.json"));
+    const check = spawnSync(process.execPath, [path.join(root, "scripts/project-config.mjs"), "--repo", repo, "--check"], { encoding: "utf8" });
+    if (check.status !== 0 || /issueOnlyLane|Warning/.test(check.stdout + check.stderr)) {
+      fail(`issue owner enabled: false: project-config --check must pass silently, got ${check.status} ${check.stdout}${check.stderr}`);
+    }
+    writeMarker();
+    if (!openLane(seamFor(legacyOff))) fail("issue owner enabled: false: the lane must stay open");
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  if (failures.length === before) console.log("PASS issue owner fixtures: session owner, ownerPrincipal, orchestrator, end to end, legacy approval, enabled: false");
+}
+
 function validateIssueOnlyLaneBehavior() {
   const activeProjectConfig = JSON.parse(read(".agents/mono-workflow.config.json"));
   const activeProjectConfigError = issueOnlyLaneActivationError(activeProjectConfig);
@@ -1364,17 +1501,16 @@ function validateIssueOnlyLaneBehavior() {
     fail(`Upstream project config is invalid: ${activeProjectConfigError}`);
   }
 
-  // MONO-25 negative fixture: activation without an owner principal is invalid,
-  // even though a disabled or absent lane remains a valid project-first config.
-  const missingOwnerConfig = structuredClone(activeProjectConfig);
-  missingOwnerConfig.issueOnlyLane = { enabled: true };
-  const missingOwnerConfigError = issueOnlyLaneActivationError(missingOwnerConfig);
-  if (!missingOwnerConfigError?.includes("ownerPrincipal")) {
-    fail("enabled issueOnlyLane without a non-empty ownerPrincipal fixture must fail validation");
+  // MONO-547: a lane without ownerPrincipal is valid (the session user owns it),
+  // `enabled` is ignored; a blank set principal and a non-object lane are invalid.
+  for (const issueOnlyLane of [{ enabled: true }, { enabled: false }, { enabled: "true" }]) {
+    const config = structuredClone(activeProjectConfig);
+    config.issueOnlyLane = issueOnlyLane;
+    if (issueOnlyLaneActivationError(config)) fail(`issueOnlyLane ${JSON.stringify(issueOnlyLane)} fixture must pass validation`);
   }
   for (const [label, issueOnlyLane] of [
     ["non-object", "invalid"],
-    ["non-boolean enabled", { enabled: "true" }],
+    ["blank ownerPrincipal", { ownerPrincipal: " " }],
   ]) {
     const malformedConfig = structuredClone(activeProjectConfig);
     malformedConfig.issueOnlyLane = issueOnlyLane;
@@ -1385,13 +1521,8 @@ function validateIssueOnlyLaneBehavior() {
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mono-workflow-issue-only-"));
   try {
-    // MONO-19: the issue-only lane is a config opt-in. issue-only is granted only
-    // when --config enables the lane AND names an owner principal. Every fixture
-    // that expects issue-only — and every project-first fixture whose intent is a
-    // downstream soft gate (eligibility envelope, verified label, fresh approval)
-    // — passes this enabling config, so the ONLY reason it fails closed is the
-    // specific gate under test. The dedicated opt-in fixtures below omit or weaken
-    // it on purpose.
+    // MONO-547: the lane has no config switch; fixtures still pass a synthetic
+    // config naming an owner so the config path stays exercised.
     const enableConfigPath = path.join(dir, "config-enabled.json");
     fs.writeFileSync(
       enableConfigPath,
@@ -1493,7 +1624,8 @@ function validateIssueOnlyLaneBehavior() {
     }
     fs.writeFileSync(markerPath, validMarker);
 
-    // The real repository config with the lane switched off must fall back to project-first.
+    // MONO-547: the real repository config with an old `enabled: false` keeps the
+    // lane open; the switch is accepted silently.
     const laneOffConfigPath = path.join(dir, "config-lane-off.json");
     const laneOffConfig = JSON.parse(read(".agents/mono-workflow.config.json"));
     laneOffConfig.issueOnlyLane = { enabled: false };
@@ -1501,11 +1633,8 @@ function validateIssueOnlyLaneBehavior() {
     const upstreamDisabled = JSON.parse(
       runNode(["scripts/resolve-issue-context.mjs", "--issue", issuePath, "--marker", markerPath, "--config", laneOffConfigPath, ...issueOnlyArgs])
     );
-    if (upstreamDisabled.package_kind !== "project-first") {
-      fail("resolve-issue-context disabled project config must fall back to project-first");
-    }
-    if (upstreamDisabled.behavioral_oracle !== null) {
-      fail("resolve-issue-context disabled project config must have no behavioral oracle");
+    if (JSON.stringify(upstreamDisabled) !== JSON.stringify(happy)) {
+      fail("resolve-issue-context must ignore an old issueOnlyLane.enabled: false (the lane has no switch)");
     }
 
     // Fixture 7 — resume-discovery. Linear narrows the scan to open,
@@ -2897,13 +3026,11 @@ function validateIssueOnlyLaneBehavior() {
       fail("resolve-issue-context must fail closed to project-first on a stale (superseded) owner approval");
     }
 
-    // ── Config opt-in gate (MONO-19) ─────────────────────────────────────────
-    // The issue-only lane is OFF by default. A fully valid marker + verified
-    // label + fresh approval resolves issue-only ONLY when --config opts the lane
-    // in AND names an owner principal. Every other config shape fails closed to
-    // project-first; only structural corruption of issueOnlyLane is a hard
-    // violation. (The happy fixture above already proves the enabled +
-    // ownerPrincipal grant, so these cover the fail-closed cases.)
+    // ── No config switch (MONO-547, was the MONO-19 opt-in gate) ─────────────
+    // A fully valid marker + verified label + fresh approval resolves issue-only
+    // whatever the config says about the lane: no --config, no issueOnlyLane,
+    // `enabled: false`, a non-boolean `enabled`, or no ownerPrincipal. Only a
+    // structurally broken lane (non-object, blank set principal) hard-fails.
     writeMarker([
       "Marker version: 1",
       `Scope fingerprint: ${fingerprint}`,
@@ -2911,78 +3038,33 @@ function validateIssueOnlyLaneBehavior() {
       "Risk class: standard",
       `Approval: ${fingerprint}`,
     ]);
-
-    // (a) No --config at all ⇒ project-first, even with a valid marker + verified
-    // label + fresh approval. The lane never activates without the opt-in.
-    const noConfig = JSON.parse(
-      runNode(["scripts/resolve-issue-context.mjs", "--issue", issuePath, "--marker", markerPath, ...issueOnlyArgs])
-    );
-    if (noConfig.package_kind !== "project-first") {
-      fail("resolve-issue-context must fail closed to project-first without the opt-in config");
+    const laneConfig = (name, lane) => {
+      const configPath = path.join(dir, `config-${name}.json`);
+      fs.writeFileSync(configPath, `${JSON.stringify({ schemaVersion: 1, ...(lane === undefined ? {} : { issueOnlyLane: lane }) }, null, 2)}\n`);
+      return ["--config", configPath];
+    };
+    for (const [name, configArgs] of [
+      ["no --config", []],
+      ["no issueOnlyLane", laneConfig("no-lane")],
+      ["enabled: false", laneConfig("disabled", { enabled: false, ownerPrincipal: "user_owner_1" })],
+      ["enabled without ownerPrincipal", laneConfig("no-owner", { enabled: true })],
+      ["non-boolean enabled", laneConfig("bad-enabled", { enabled: "false" })],
+    ]) {
+      const open = JSON.parse(
+        runNode(["scripts/resolve-issue-context.mjs", "--issue", issuePath, "--marker", markerPath, ...configArgs, ...issueOnlyArgs])
+      );
+      if (open.package_kind !== "issue-only" || open.approval_status !== "approved-fresh") {
+        fail(`resolve-issue-context must resolve issue-only with ${name} (the lane has no switch)`);
+      }
     }
-
-    // (b) issueOnlyLane.enabled === false ⇒ project-first even with a valid
-    // marker and a named owner.
-    const disabledConfigPath = path.join(dir, "config-disabled.json");
-    fs.writeFileSync(
-      disabledConfigPath,
-      `${JSON.stringify({ schemaVersion: 1, issueOnlyLane: { enabled: false, ownerPrincipal: "user_owner_1" } }, null, 2)}\n`
-    );
-    const disabled = JSON.parse(
-      runNode(["scripts/resolve-issue-context.mjs", "--issue", issuePath, "--marker", markerPath, "--config", disabledConfigPath, ...issueOnlyArgs])
-    );
-    if (disabled.package_kind !== "project-first") {
-      fail("resolve-issue-context must fail closed to project-first when the lane is disabled by config");
-    }
-
-    // (c) enabled === true but no ownerPrincipal ⇒ project-first (fail-closed).
-    // The opt-in must both enable the lane AND designate the owner principal.
-    const noOwnerConfigPath = path.join(dir, "config-no-owner.json");
-    fs.writeFileSync(
-      noOwnerConfigPath,
-      `${JSON.stringify({ schemaVersion: 1, issueOnlyLane: { enabled: true } }, null, 2)}\n`
-    );
-    const noOwner = JSON.parse(
-      runNode(["scripts/resolve-issue-context.mjs", "--issue", issuePath, "--marker", markerPath, "--config", noOwnerConfigPath, ...issueOnlyArgs])
-    );
-    if (noOwner.package_kind !== "project-first") {
-      fail("resolve-issue-context must fail closed to project-first when the enabled lane names no ownerPrincipal");
-    }
-
-    // (c′) enabled === true with an empty/whitespace ownerPrincipal ⇒ project-first.
-    const blankOwnerConfigPath = path.join(dir, "config-blank-owner.json");
-    fs.writeFileSync(
-      blankOwnerConfigPath,
-      `${JSON.stringify({ schemaVersion: 1, issueOnlyLane: { enabled: true, ownerPrincipal: "   " } }, null, 2)}\n`
-    );
-    const blankOwner = JSON.parse(
-      runNode(["scripts/resolve-issue-context.mjs", "--issue", issuePath, "--marker", markerPath, "--config", blankOwnerConfigPath, ...issueOnlyArgs])
-    );
-    if (blankOwner.package_kind !== "project-first") {
-      fail("resolve-issue-context must fail closed to project-first when ownerPrincipal is empty/whitespace");
-    }
-
-    // (d) A structurally malformed issueOnlyLane is a hard violation, never a
-    // silent enable — a non-boolean `enabled` and a non-object lane both fail
-    // closed with the stable invalid-config line.
-    const badEnabledConfigPath = path.join(dir, "config-bad-enabled.json");
-    fs.writeFileSync(
-      badEnabledConfigPath,
-      `${JSON.stringify({ schemaVersion: 1, issueOnlyLane: { enabled: "false" } }, null, 2)}\n`
-    );
     expectCommandFailure(
-      "resolve-issue-context malformed config enabled fixture",
-      () => runNode(["scripts/resolve-issue-context.mjs", "--issue", issuePath, "--marker", markerPath, "--config", badEnabledConfigPath, ...issueOnlyArgs]),
+      "resolve-issue-context blank ownerPrincipal fixture",
+      () => runNode(["scripts/resolve-issue-context.mjs", "--issue", issuePath, "--marker", markerPath, ...laneConfig("blank-owner", { ownerPrincipal: "   " }), ...issueOnlyArgs]),
       "issue-only-lane: invalid config"
-    );
-    const nonObjectLaneConfigPath = path.join(dir, "config-nonobject-lane.json");
-    fs.writeFileSync(
-      nonObjectLaneConfigPath,
-      `${JSON.stringify({ schemaVersion: 1, issueOnlyLane: "enabled" }, null, 2)}\n`
     );
     expectCommandFailure(
       "resolve-issue-context non-object issueOnlyLane fixture",
-      () => runNode(["scripts/resolve-issue-context.mjs", "--issue", issuePath, "--marker", markerPath, "--config", nonObjectLaneConfigPath, ...issueOnlyArgs]),
+      () => runNode(["scripts/resolve-issue-context.mjs", "--issue", issuePath, "--marker", markerPath, ...laneConfig("nonobject-lane", "enabled"), ...issueOnlyArgs]),
       "issue-only-lane: invalid config"
     );
 
@@ -6144,7 +6226,7 @@ const STRING_PINS = [
   ["references/issue-only-lane.md","risk_class"],
   ["references/issue-only-lane.md","approval_status"],
   ["references/issue-only-lane.md","scripts/resolve-issue-context.mjs"],
-  ["references/issue-only-lane.md","issueOnlyLane.enabled: true"],
+  ["references/issue-only-lane.md","--verify-owner"],
   ["references/issue-only-lane.md","ownerPrincipal"],
   ["references/issue-only-lane.md","scripts/resolve-issue-context.mjs"],
   ["skills/implement/SKILL.md","lifecycle_state_entity=issue"],
@@ -6964,7 +7046,7 @@ const MACHINE_TOKENS = new Set([
   "issue",
   "issue-only",
   "issue-verification",
-  "issueOnlyLane.enabled: true",
+  "--verify-owner",
   "issueOnlyLane.ownerPrincipal",
   "item",
   "label",
@@ -7724,6 +7806,7 @@ validateRepairAndRoutingContract();
 validateLandingBehavior();
 validateProjectConfigBehavior();
 validateIssueOnlyLaneBehavior();
+validateIssueOwnerFixtures();
 validateIssueDecisionSteps();
 validateIssueRecoveryStates();
 validateWatcherContaminationBehavior();

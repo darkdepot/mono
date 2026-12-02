@@ -273,15 +273,14 @@ function validateConfig(config, failures) {
   }
   if ("issueOnlyLane" in config) {
     const lane = config.issueOnlyLane;
-    if (typeof lane !== "object" || lane === null || typeof lane.enabled !== "boolean") {
-      failures.push("Project config issueOnlyLane must be an object with a boolean `enabled`");
+    // The lane has no switch: `enabled` is accepted silently and ignored.
+    if (typeof lane !== "object" || lane === null || Array.isArray(lane)) {
+      failures.push("Project config issueOnlyLane must be an object");
     } else if (
-      lane.enabled === true &&
+      "ownerPrincipal" in lane &&
       (typeof lane.ownerPrincipal !== "string" || lane.ownerPrincipal.trim().length === 0)
     ) {
-      failures.push(
-        "Project config issueOnlyLane.ownerPrincipal must be a non-empty stable Linear user ID when the lane is enabled"
-      );
+      failures.push("Project config issueOnlyLane.ownerPrincipal must be a non-empty stable Linear user ID when set");
     }
   }
   if ("qa" in config) {
