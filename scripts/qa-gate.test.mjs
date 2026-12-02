@@ -10,6 +10,9 @@ import { withTaskMutex } from './qa-mutex.mjs';
 import { parsePmsetLog, detectSleep, readPmsetLog, sleepByGap } from './qa-sleep.mjs';
 import { readRemarks, transferCertificateRemarks, polishRemarks } from './qa-remarks.mjs';
 
+// MONO-529: a second process using the QA mutexes; its spec is JSON data, never code.
+const probeScript = path.resolve('scripts/fixtures/qa-mutex-probe.mjs');
+
 // The gate result without the four lists (MONO-520), for shape assertions written before them.
 const core = ({ lists, ...rest }) => rest;
 
@@ -767,8 +770,7 @@ test('MONO-521 settle needs the results the pass recorded; no-behavior has no pr
   assert.equal(qaDeliveryState(f.input).state, 'waiting');
   recordStep({ ...f.base, item: 'A1', result: 'passed', now: at(3) });
   // A host that died inside its step (here: killed while holding the task mutex) does not block recovery.
-  const killed = spawnSync(process.execPath, ['--input-type=module', '-e', `import { withTaskMutex } from ${JSON.stringify(path.resolve('scripts/qa-mutex.mjs'))};
-    withTaskMutex(${JSON.stringify(f.root)}, ${JSON.stringify(f.issue)}, () => process.kill(process.pid, 'SIGKILL'));`], { encoding: 'utf8' });
+  const killed = spawnSync(process.execPath, [probeScript, JSON.stringify({ kind: 'die', root: f.root, issue: f.issue })], { encoding: 'utf8' });
   assert.equal(killed.signal, 'SIGKILL');
   assert.equal(settlePass({ ...f.base, config: f.config, now: at(4) }).action, 'closed');
   f.expected.kind = 'no-behavior'; f.save();
@@ -814,14 +816,12 @@ test('MONO-529 finding 12: rollback-check lists an open pass and a closed one wh
 
 // MONO-529 finding 8: progress files and the remark ledger of a task share one SQLite mutex (BEGIN IMMEDIATE). A live
 // holder keeps it, a killed one releases it with its process, and concurrent ledger writers lose nothing.
-const mutexScript = path.resolve('scripts/qa-mutex.mjs'), remarksScript = path.resolve('scripts/qa-remarks.mjs');
-const child = code => spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: ['ignore', 'pipe', 'pipe'] });
+const child = spec => spawn(process.execPath, [probeScript, JSON.stringify(spec)], { stdio: ['ignore', 'pipe', 'pipe'] });
 const line = proc => new Promise((resolve, reject) => { proc.stdout.once('data', data => resolve(String(data).trim())); proc.once('exit', code => reject(new Error(`child exited ${code}`))); });
 test('MONO-529 finding 8: the task mutex is held by a live host, released by a killed one, and re-entrant in-process', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-mutex-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const holder = child(`import { withTaskMutex } from ${JSON.stringify(mutexScript)};
-    withTaskMutex(${JSON.stringify(root)}, 'EXAMPLE-1', () => { console.log('held'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000); });`);
+  const holder = child({ kind: 'hold', root, issue: 'EXAMPLE-1' });
   t.after(() => holder.kill('SIGKILL'));
   assert.equal(await line(holder), 'held');
   assert.throws(() => withTaskMutex(root, 'EXAMPLE-1', () => 'never', { busyMs: 50 }), error => error.code === 'QA_MUTEX_BUSY');
@@ -834,9 +834,7 @@ test('MONO-529 finding 8: two hosts adding remarks to one ledger at once lose no
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-ledger-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const head = 'a'.repeat(40), proof = path.join(root, 'shot.png'); fs.writeFileSync(proof, 'screenshot');
-  const writer = name => child(`import { addRemarks } from ${JSON.stringify(remarksScript)};
-    for (let i = 0; i < 25; i++) addRemarks(${JSON.stringify(root)}, 'EXAMPLE-1', ${JSON.stringify(head)}, [{ id: '${name}-' + i, source: 'qa', evidence: [${JSON.stringify(proof)}] }]);
-    console.log('done');`);
+  const writer = name => child({ kind: 'add-remarks', root, issue: 'EXAMPLE-1', head, name, count: 25, proof });
   const done = await Promise.all(['A', 'B', 'C'].map(name => line(writer(name))));
   assert.deepEqual(done, ['done', 'done', 'done']);
   assert.equal(readRemarks(root, 'EXAMPLE-1').length, 75);

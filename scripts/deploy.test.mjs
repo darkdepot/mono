@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { runDeploy, performIntent, afterShip } from './deploy.mjs';
 import { affected } from './deploy-config.mjs';
 import { composeBody } from './ship-pr.mjs';
@@ -36,7 +37,7 @@ const fail=m=>{write(); console.error(m); process.exit(1);};
 const conn=nodes=>({nodes,pageInfo:{hasNextPage:false,endCursor:null}});
 if(name==='gh') {
  if(a[0]==='pr' && a[1]==='merge') { if(a.includes('--auto') || !a.includes('--squash') || a.at(-1)!==s.head) fail('unsafe merge');
-  if(s.probeMutex){ try{ require('node:child_process').execFileSync(process.execPath,['--input-type=module','-e',s.probeMutex],{stdio:'ignore'}); s.probe='free'; }catch{ s.probe='held'; } }
+  if(s.probeMutex){ try{ require('node:child_process').execFileSync(process.execPath,[s.probeScript,JSON.stringify(s.probeMutex)],{stdio:'ignore'}); s.probe='free'; }catch{ s.probe='held'; } }
   if(s.mergeFail){ s.mergeFail=false; fail('merge refused'); } s.merged=true; send({}); }
  const endpoint=a.find(x=>x.startsWith('repos/'));
  if(a[1]==='graphql') {
@@ -928,10 +929,10 @@ test('MONO-529 review 2: a superseded head that returns gets a fresh run; a next
   assert.equal((await g.call('merge', { fix: 'MONO-424' })).state, 'merged');
   assert.equal(JSON.parse(fs.readFileSync(g.rbFile())).fix.head, G);
 });
+const probeScript = fileURLToPath(new URL('./fixtures/qa-mutex-probe.mjs', import.meta.url));
 test('MONO-529 review: the task mutex is held from the last QA check through gh pr merge', async t => {
   const f = fixture(t); qaGate(f, 'MONO-423', H, { green: true });
-  f.mutate(s => { s.probeMutex = `import { withTaskMutex } from ${JSON.stringify(path.resolve('scripts/qa-mutex.mjs'))};
-    withTaskMutex(${JSON.stringify(f.root)}, 'MONO-423', () => 0, { busyMs: 0 });`; });
+  f.mutate(s => { s.probeScript = probeScript; s.probeMutex = { kind: 'task-try', root: f.root, issue: 'MONO-423' }; });
   assert.equal((await f.call('merge')).state, 'merged');
   assert.equal(f.read().probe, 'held');
 });
@@ -943,9 +944,7 @@ test('MONO-529 Greptile: a host state write injected during the merge waits for 
   fs.writeFileSync(changed, JSON.stringify({ tasks: { 'MONO-423': { head: H, project: 'p' }, 'MONO-500': { head: OLD, project: 'p' } },
     projects: { p: { issues: [{ issue: 'MONO-423', head: H, statusType: 'started', mergedAt: null, labels: [] },
       { issue: 'MONO-500', head: OLD, statusType: 'started', mergedAt: null, labels: [] }] } } }));
-  f.mutate(s => { s.probeMutex = `import { withStateMutex } from ${JSON.stringify(path.resolve('scripts/qa-mutex.mjs'))};
-    import fs from 'node:fs';
-    withStateMutex(${JSON.stringify(f.root)}, () => fs.writeFileSync(${JSON.stringify(stateFile)}, fs.readFileSync(${JSON.stringify(changed)})), { busyMs: 0 });`; });
+  f.mutate(s => { s.probeScript = probeScript; s.probeMutex = { kind: 'state-write', root: f.root, source: changed, target: stateFile }; });
   assert.equal((await f.call('merge')).state, 'merged');
   assert.equal(f.read().probe, 'held', 'the injected state write was refused while Deploy held the state');
   assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(stateFile)).tasks), ['MONO-423'], 'the state the gate read is the state at merge');
