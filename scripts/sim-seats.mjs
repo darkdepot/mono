@@ -15,6 +15,8 @@ import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { canonical, processStartEpoch } from './runtime.mjs';
 import { screenCheckRequestFile } from './review-rounds.mjs';
+import { productId, readSettings } from './settings.mjs';
+import { validateQaConfig } from './qa-recipe.mjs';
 
 // node:sqlite is experimental on older Node releases: only its ExperimentalWarning is silenced, while it loads.
 const { DatabaseSync } = await (async () => {
@@ -125,6 +127,24 @@ export function validateRequest(input) {
     need(typeof input.expectations === 'string' && input.expectations.trim(), 'pinned: --expectations <digest> required');
     need(typeof input.repo === 'string' && path.isAbsolute(input.repo), 'pinned: absolute --repo required');
   }
+}
+
+// MONO-528 (U1, S4): `hold --config <file>` takes the product from the product's settings file. The product id and its
+// name come from the main file as dispatch reads it (productId, projectName), so the queue and dispatch name one
+// product; the seats from the settings reader (`qa.seats`, absent = 1). A web or terminal recipe takes no seat.
+export function configRequest(file) {
+  let raw, settings;
+  try { raw = JSON.parse(fs.readFileSync(file, 'utf8')); settings = readSettings({ file }); }
+  catch (error) { throw new SeatError(`--config ${file} unreadable: ${error.code ?? error.message}`); }
+  need(raw !== null && typeof raw === 'object' && !Array.isArray(raw), `--config ${file} must hold a settings object`);
+  const qa = settings.merged.qa;
+  if (qa !== undefined) {
+    try { validateQaConfig(qa, settings.merged); } catch (error) { throw new SeatError(`--config ${file}: ${error.message}`); }
+    need(qa.mode === 'mobile', `--config ${file}: qa.mode ${qa.mode} takes no simulator seat; only mobile checks wait in this queue`);
+  }
+  const product = productId(raw);
+  need(product, `--config ${file}: no product id (orchestration.dispatch.product or projectName)`);
+  return { product, productName: typeof raw.projectName === 'string' && raw.projectName.trim() ? raw.projectName.trim() : product, seats: settings.effective.qa.seats };
 }
 
 // Freshness before a grant (U2, S6): only collectionId and head of the screen-check request, only tasks[KEY].head of
@@ -754,7 +774,8 @@ export function summarize(events, trialId) {
 export const trialSummary = (input, { dir = simSeatsDir() } = {}) => summarize(readJournal(dir), input.trial);
 
 const USAGE = `Usage:
-  sim-seats.mjs hold --product <slug> [--product-name <name>] [--seats <n>] --kind screen-check|qa-pass|pinned|stand
+  sim-seats.mjs hold --config <product settings file> | --product <slug> [--product-name <name>] [--seats <n>]
+                     --kind screen-check|qa-pass|pinned|stand
                      [--issue <KEY>] [--head <sha>] [--attempt <n>] [--collection <id>] [--scope task|project]
                      [--expectations <digest>] [--trial <id>] [--label <text>] [--launch <id>] [--continuation <n>]
                      [--root <dir>] [--repo <dir>] [--session <pid>]
@@ -810,7 +831,15 @@ async function main(argv) {
   if (command === 'status') { for (const text of statusLines(args, { dir })) process.stdout.write(text + '\n'); return; }
   if (command === 'trial') return runTrial(args, dir);
   let result;
-  if (command === 'hold') result = await hold({ ...args, seats: args.seats ?? 1, attempt: args.attempt === undefined ? undefined : Number(args.attempt) }, { dir });
+  if (command === 'hold') {
+    let input = { ...args, seats: args.seats ?? 1 };
+    if (args.config !== undefined) {
+      need(args.product === undefined && args.seats === undefined && args.productName === undefined, 'hold: --config replaces --product, --product-name and --seats');
+      const { config, ...rest } = args;
+      input = { ...rest, ...configRequest(path.resolve(config)) };
+    }
+    result = await hold({ ...input, attempt: args.attempt === undefined ? undefined : Number(args.attempt) }, { dir });
+  }
   else if (command === 'mark') result = mark(args, { dir });
   else if (command === 'stopped') result = stopped(args, { dir });
   else if (command === 'end') result = end(args, { dir });

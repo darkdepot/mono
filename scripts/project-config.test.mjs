@@ -26,6 +26,23 @@ test('deploy config is opt-in, strict per target, and legacy approval is ignored
     if (expected) assert.match(result.stderr, /deploy:/);
   }
 });
+test('MONO-528 qa.seats: mobile with 3 seats passes the project check; 0, a fraction, a string or a web/terminal recipe fail clearly', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-seats-config-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, '.agents'));
+  const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+  const mobile = { mode: 'mobile', install: [], start: 'stand up --port $QA_PORT', ready: { command: 'stand ready', identity: 'run id and udid' },
+    data: { source: 'synthetic', description: 'Synthetic stand data' }, forbiddenActions: ['No real data writes'] };
+  const cases = [[{ ...mobile, seats: 3 }, 0, null], [mobile, 0, null], [{ ...mobile, seats: 0 }, 1, /qa: seats must be a whole number/],
+    [{ ...mobile, seats: 2.5 }, 1, /qa: seats must be a whole number/], [{ ...mobile, seats: '3' }, 1, /qa: seats must be a whole number/],
+    [{ ...config.qa, seats: 2 }, 1, /qa: seats applies only to mode mobile/], [{ ...mobile, mode: 'web', seats: 2 }, 1, /qa: seats applies only to mode mobile/]];
+  for (const [qa, status, message] of cases) {
+    fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify({ ...config, qa }));
+    const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+    assert.equal(result.status, status, `${JSON.stringify(qa.seats)} ${qa.mode}: ${result.stderr}`);
+    if (message) assert.match(result.stderr, message);
+  }
+});
 test('design config accepts paper/wonder/figma or omitted tool and rejects unsupported values clearly', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-design-config-'));
   try {

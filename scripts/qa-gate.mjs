@@ -27,7 +27,8 @@ export function qaRecipeDigest(config) {
   if (!source) throw new Error('QA: no recipe to fingerprint');
   let recipe;
   if (source === 'config') {
-    const { beforeMerge, earlyStart, screenCheck, ...rest } = config.qa;
+    // MONO-528 (U1): declared simulator seats are not the recipe either; forbiddenActions and the rest are.
+    const { beforeMerge, earlyStart, screenCheck, seats, ...rest } = config.qa;
     recipe = canonical(rest);
   } else {
     const lines = fs.readFileSync(registry, 'utf8').split('\n');

@@ -5,9 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { EXIT, grant, hold, request, listTickets, databaseFile, mark, stopped, end, verdict, show, readJournal, ticketKey, ticketId, simSeatsDir, findSession, productLimit, statusLines, startTrial, endTrial, summarize, trialSummary } from './sim-seats.mjs';
+import { EXIT, configRequest, grant, hold, request, listTickets, databaseFile, mark, stopped, end, verdict, show, readJournal, ticketKey, ticketId, simSeatsDir, findSession, productLimit, statusLines, startTrial, endTrial, summarize, trialSummary } from './sim-seats.mjs';
 import { processStartEpoch } from './runtime.mjs';
-import { screenCheckRequestFile } from './review-rounds.mjs';
+import { screenCheckRequestFile, readLedger } from './review-rounds.mjs';
+import { productId } from './settings.mjs';
+import { writeHostState, advanceHostState } from './qa-gate.mjs';
+import { progressFile } from './qa-progress.mjs';
 
 // MONO-526: the machine's simulator seats. Tests never touch the real ~/.mono-agent-workflow/sim-seats.
 const fallbackDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-sim-seats-'));
@@ -770,4 +773,158 @@ test('cli: status lines and the summary as JSON or one line', async t => {
   assert.equal((await cli(t, dir, ['summary', '--trial', 'tr-none'])).code, EXIT.error);
   const empty = await cli(t, path.join(scratch(t), 'sim-seats'), ['status']);
   assert.deepEqual([empty.code, empty.stdout], [EXIT.ok, '']);
+});
+
+// MONO-528: the product declares its seats (qa.seats) and the host rule takes a seat before every mobile stand.
+const mobileRecipe = { mode: 'mobile', install: [], start: 'stand up --port $QA_PORT', ready: { command: 'stand ready', identity: 'run id and udid' },
+  data: { source: 'synthetic', description: 'Synthetic stand data' }, forbiddenActions: ['No real data writes'] };
+function productConfig(t, { projectName = 'Example Ledger', qa = mobileRecipe, dispatch } = {}) {
+  const repo = scratch(t);
+  fs.mkdirSync(path.join(repo, '.agents'));
+  const file = path.join(repo, '.agents/mono-workflow.config.json');
+  fs.writeFileSync(file, JSON.stringify({ projectName, ...(qa ? { qa } : {}), ...(dispatch ? { orchestration: { dispatch } } : {}) }));
+  return file;
+}
+// Every file under a host root with its bytes: waiting for a seat must leave it as it was.
+const tree = dir => fs.readdirSync(dir, { recursive: true }).sort().map(name => {
+  const file = path.join(dir, name);
+  return fs.statSync(file).isFile() ? `${name}:${fs.readFileSync(file, 'base64')}` : `${name}/`;
+});
+const hostState = (root, heads) => writeHostState(root, { tasks: Object.fromEntries(Object.entries(heads).map(([issue, head]) => [issue, { head, project: null }])), projects: {} }, { expect: 0 });
+
+test('MONO-528 U1: dispatch and hold --config name one product; seats from qa.seats, absent = 1; web, terminal and bad configs are refused', t => {
+  for (const [config, expected] of [[{ projectName: 'Example Ledger' }, 'example-ledger'], [{ projectName: ' Example  App 2 ' }, 'example-app-2'],
+    [{ projectName: 'Example', orchestration: { dispatch: { product: 'ledger' } } }, 'ledger'], [{ projectName: '!!!' }, null],
+    [{ projectName: 'Example', orchestration: { dispatch: { product: 'Bad Slug' } } }, null], [{}, null]])
+    assert.equal(productId(config), expected, JSON.stringify(config));
+  assert.deepEqual(configRequest(productConfig(t)), { product: 'example-ledger', productName: 'Example Ledger', seats: 1 });
+  assert.deepEqual(configRequest(productConfig(t, { qa: { ...mobileRecipe, seats: 3 }, dispatch: { product: 'ledger' } })), { product: 'ledger', productName: 'Example Ledger', seats: 3 });
+  assert.deepEqual(configRequest(productConfig(t, { qa: null })), { product: 'example-ledger', productName: 'Example Ledger', seats: 1 }, 'a registry recipe has one seat');
+  assert.throws(() => configRequest(productConfig(t, { qa: { ...mobileRecipe, mode: 'web' } })), /qa.mode web takes no simulator seat/);
+  assert.throws(() => configRequest(productConfig(t, { qa: { ...mobileRecipe, mode: 'terminal', start: 'node cli.mjs' } })), /qa.mode terminal takes no simulator seat/);
+  assert.throws(() => configRequest(productConfig(t, { qa: { ...mobileRecipe, seats: 0 } })), /seats must be a whole number/);
+  assert.throws(() => configRequest(productConfig(t, { projectName: '!!!' })), /no product id/);
+  assert.throws(() => configRequest(path.join(scratch(t), 'missing.json')), /unreadable: ENOENT/);
+  // Dispatch takes its pinned product from the same function.
+  const dispatch = fs.readFileSync(path.join(packRoot, 'scripts/orchestrator/dispatch.mjs'), 'utf8');
+  assert.match(dispatch, /const product = productId\(config\);/);
+  assert.doesNotMatch(dispatch, /projectName\?\.toLowerCase/);
+});
+
+test('MONO-528 AE3 and the rule: one seat without qa.seats; the second pass waits before it starts, spends nothing, and starts after the stop (old recipe, S12)', async t => {
+  const dir = seatsDir(t, 2), owner = session(t), root = scratch(t), config = productConfig(t), head = 'a'.repeat(40);
+  hostState(root, { 'APP-1': head, 'APP-2': head });
+  fs.writeFileSync(path.join(root, 'attempts.json'), JSON.stringify({ 'APP-1': 1, 'APP-2': 1 }));
+  const pass = issue => ['hold', '--config', config, '--kind', 'qa-pass', '--issue', issue, '--head', head, '--scope', 'task', '--expectations', `e-${issue}`, '--root', root];
+  const first = await cli(t, dir, pass('APP-1'), { session: owner });
+  assert.equal(first.code, EXIT.ok, first.stderr);
+  assert.match(first.stdout, /^granted ticket=\S+ status=granted product=example-ledger issue=APP-1/);
+  assert.equal((await cli(t, dir, [...pass('APP-1'), '--seats', '2'], { session: owner })).code, EXIT.usage, '--config replaces --seats');
+  const before = tree(root);
+  const second = cli(t, dir, pass('APP-2'), { session: owner });
+  await until(() => readJournal(dir).filter(event => event.event === 'requested').length === 2);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal(second.child.exitCode, null, 'no grant: the host does not launch the tester');
+  assert.deepEqual(statusLines({}, { dir }), [`\`APP-2\` ${LINE}: места Example Ledger 1 из 1 (\`APP-1\`), машина 1 из 2; первая в очереди`]);
+  assert.deepEqual(tree(root), before, 'waiting writes nothing under the host root');
+  assert.equal(fs.existsSync(progressFile(root, 'APP-2', head, 'task')), false, 'no pass started, no 60/120 minute limit running');
+  assert.deepEqual(readLedger(root, 'APP-2', 1), [], 'no review round');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'attempts.json'), 'utf8'))['APP-2'], 1, 'no attempt');
+  // The holder runs an old recipe: ready without a run id; the stop by group, port and simulator (one product seat).
+  const id = ticketOf(first.stdout);
+  assert.equal((await cli(t, dir, ['mark', '--ticket', id, '--stand', 'starting', '--attempt', 'start-1'])).code, EXIT.ok);
+  assert.equal((await cli(t, dir, ['mark', '--ticket', id, '--stand', 'ready', '--udid', 'SIM-1'])).code, EXIT.ok);
+  assert.equal((await cli(t, dir, ['verdict', '--ticket', id, '--outcome', 'passed'])).code, EXIT.ok);
+  const partial = evidence(dir, id, { run: null, udid: 'SIM-1', checks: { groupStopped: true } });
+  assert.equal((await cli(t, dir, ['stopped', '--ticket', id, '--evidence', partial])).code, EXIT.notConfirmed, 'the group stop alone keeps the seat');
+  assert.equal(second.child.exitCode, null);
+  const proof = evidence(dir, id, { run: null, udid: 'SIM-1', checks: { groupStopped: true, portSilent: true, simulatorGone: true } });
+  assert.equal((await cli(t, dir, ['stopped', '--ticket', id, '--evidence', proof])).code, EXIT.ok);
+  const granted = await second;
+  assert.equal(granted.code, EXIT.ok, granted.stderr);
+  assert.match(granted.stdout, /^granted .*issue=APP-2/);
+});
+
+test('MONO-528 rule: only the machine is full; the line names the machine holders and the pass starts after their stop', async t => {
+  const dir = seatsDir(t, 1), owner = session(t), config = productConfig(t, { qa: { ...mobileRecipe, seats: 2 } });
+  const zeta = ask(dir, { product: 'zeta', productName: 'Zeta', seats: 1, kind: 'stand', issue: 'ZETA-1', launch: 'z-1' }, owner);
+  const run = raise(dir, zeta.id);
+  const waiting = cli(t, dir, ['hold', '--config', config, '--kind', 'stand', '--issue', 'APP-7', '--launch', 'l-7'], { session: owner });
+  await until(() => statusLines({}, { dir }).length === 1);
+  assert.deepEqual(statusLines({}, { dir }), [`\`APP-7\` ${LINE}: места Example Ledger 0 из 2, машина 1 из 1 (\`ZETA-1\`); первая в очереди`]);
+  assert.equal(waiting.child.exitCode, null);
+  stopRun(dir, zeta.id, run);
+  const done = await waiting;
+  assert.equal(done.code, EXIT.ok, done.stderr);
+  assert.match(done.stdout, /product=example-ledger issue=APP-7/);
+});
+
+test('MONO-528 U7: a repeated event, a pause, the seat to another task, the continuation waits by its own request time', async t => {
+  const dir = seatsDir(t, 1), owner = session(t), root = scratch(t), head = 'c'.repeat(40);
+  hostState(root, { 'APP-1': head, 'APP-2': head });
+  const passOf = (issue, continuation = 0) => ({ product: 'app', productName: 'App', seats: 1, kind: 'qa-pass', issue, head, scope: 'task', expectations: `e-${issue}`, root, continuation });
+  const options = { dir, keeper: false, session: owner, pollMs: 10 };
+  const first = await hold(passOf('APP-1'), options);
+  assert.equal(first.code, EXIT.ok);
+  // The event is delivered again by the same session: the same ticket; `stand starting` is the one launch gate.
+  const again = await hold(passOf('APP-1'), options);
+  assert.equal(again.ticket.id, first.ticket.id);
+  const other = ask(dir, passOf('APP-2'), owner);
+  assert.equal(other.status, 'waiting');
+  const run = raise(dir, first.ticket.id);
+  assert.equal(mark({ ticket: first.ticket.id, stand: 'starting', attempt: 'again' }, { dir }).code, EXIT.alreadyStarted, 'a repeat raises no second stand');
+  // The pass pauses (a stand failure, a limit or sleep): the verdict `paused`, then the seat returns by the stop.
+  assert.equal(verdict({ ticket: first.ticket.id, outcome: 'paused', id: 'pause-1' }, { dir }).code, EXIT.ok);
+  assert.equal(verdict({ ticket: first.ticket.id, outcome: 'paused', id: 'pause-1' }, { dir }).code, EXIT.ok);
+  assert.equal(stopRun(dir, first.ticket.id, run).code, EXIT.ok);
+  assert.equal(status(dir, other.id).status, 'granted', 'the seat goes to the task that waited');
+  // The continuation is a new ticket with its own request time; it waits behind the holder, no priority.
+  const continuation = ask(dir, passOf('APP-1', 1), owner);
+  assert.notEqual(continuation.id, first.ticket.id);
+  assert.equal(continuation.status, 'waiting');
+  assert.ok(continuation.requestedAt >= other.requestedAt);
+  assert.equal(ask(dir, passOf('APP-1', 1), owner).id, continuation.id, 'a repeated continuation event is the same ticket');
+  assert.deepEqual(statusLines({}, { dir }), [`\`APP-1\` ${LINE}: места App 1 из 1 (\`APP-2\`), машина 1 из 1; первая в очереди`]);
+  stopRun(dir, other.id, raise(dir, other.id));
+  assert.equal(status(dir, continuation.id).status, 'granted');
+  const journal = readJournal(dir).filter(event => event.issue === 'APP-1');
+  assert.equal(journal.filter(event => event.event === 'stand-starting').length, 1, 'one stand so far: the continuation has not started');
+  assert.deepEqual(journal.filter(event => event.event === 'verdict').map(event => event.outcome), ['paused']);
+  assert.deepEqual(journal.filter(event => event.event === 'requested').map(event => event.continuation), [0, 1]);
+});
+
+test('MONO-528 S6: the queue reads the screen-check request and qa/state.json as the collector and the host write them after MONO-521/522', async t => {
+  const dir = seatsDir(t, 2), owner = session(t), root = scratch(t), head = 'd'.repeat(40);
+  // The collector's note (collector.mjs) and the host state written through writeHostState (revision, projects).
+  const note = screenCheckRequestFile(root, 'APP-3', 1), collectionId = `preflight-collect:${head}:1`;
+  fs.mkdirSync(path.dirname(note), { recursive: true });
+  fs.writeFileSync(note, JSON.stringify({ issue: 'APP-3', attempt: 1, head, collectionId, pins: path.join(root, 'dispatch/APP-3-a1/pins.json'), requestedAt: '2026-12-03T08:00:00.000Z' }));
+  const written = hostState(root, { 'APP-4': head });
+  assert.equal(written.revision, 1);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'qa/state.json'), 'utf8')).revision, 1);
+  const check = { product: 'app', seats: 2, kind: 'screen-check', issue: 'APP-3', attempt: 1, head, collection: collectionId, root };
+  const pass = { product: 'app', seats: 2, kind: 'qa-pass', issue: 'APP-4', head, scope: 'project', expectations: 'e', root };
+  const options = { dir, keeper: false, session: owner, pollMs: 10 };
+  // A repeated delivery of each event: one ticket, one stand, one verdict.
+  for (const input of [check, pass]) {
+    const one = await hold(input, options), two = await hold(input, options);
+    assert.deepEqual([one.code, two.code, one.ticket.id], [EXIT.ok, EXIT.ok, two.ticket.id], input.kind);
+    raise(dir, one.ticket.id);
+    assert.equal(mark({ ticket: one.ticket.id, stand: 'starting', attempt: 'second' }, { dir }).code, EXIT.alreadyStarted);
+    verdict({ ticket: one.ticket.id, outcome: 'passed', id: `v-${input.kind}` }, { dir });
+    verdict({ ticket: one.ticket.id, outcome: 'passed', id: `v-${input.kind}` }, { dir });
+  }
+  const journal = readJournal(dir);
+  for (const kind of ['screen-check', 'qa-pass'])
+    assert.deepEqual(['requested', 'stand-starting', 'verdict'].map(name => journal.filter(event => event.kind === kind && event.event === name).length), [1, 1, 1], kind);
+  // The continuation of a check by items keeps the note (same head, same collection): its ticket is current.
+  const continued = ask(dir, { ...check, continuation: 1 }, owner);
+  assert.equal(continued.status, 'waiting');
+  // A merge advances the host state (advanceHostState): a pass waiting for the old build is abandoned, not granted.
+  const stale = ask(dir, { ...pass, scope: 'task' }, owner);
+  advanceHostState(root, { issue: 'APP-4', head: 'e'.repeat(40) });
+  for (const ticket of listTickets(dir).filter(ticket => ticket.status === 'ready')) stopRun(dir, ticket.id, { run: ticket.run, udid: ticket.udid });
+  assert.equal(status(dir, continued.id).status, 'granted');
+  assert.equal(status(dir, stale.id).status, 'abandoned');
+  assert.equal(readJournal(dir).find(event => event.event === 'abandoned').reason, 'qa/state.json has another head for the task');
 });

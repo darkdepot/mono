@@ -65,6 +65,7 @@ function valueRows(settings) {
   if ('landing' in effective) add('landing', 'Посадка (landing)', 'landing', effective.landing, sources.landing);
   add('qa.beforeMerge', 'Тестировщик перед вливанием', 'qa.beforeMerge', effective.qa.beforeMerge, sources['qa.beforeMerge']);
   add('qa.recipe', 'Рецепт тестировщика', 'qa', effective.qa.recipe, getPath(settings.merged, 'qa') !== undefined ? 'product' : 'pack');
+  add('qa.seats', 'Места продукта на симуляторах', 'qa.seats', effective.qa.seats, sources['qa.seats']);
   if (effective.design) add('design.tool', 'Инструмент макетов', 'design.tool', effective.design.tool, sources['design.tool']);
   for (const [key, field, stage] of [['ideaSince', 'ideaGate.since', 'Idea'], ['researchSince', 'researchGate.since', 'Research'], ['polishSince', 'polishGate.since', 'Polish']])
     if (effective.rules) add(`rules.${key}`, `Правило ${stage} действует с`, field, effective.rules[key], sources[`rules.${key}`]);

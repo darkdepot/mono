@@ -106,6 +106,8 @@ never has to ask for a human version.
 В работе сейчас:
 - <Что пользователь получит, когда это будет готово>. <Где сейчас: пишется код | локальная проверка перед PR | PR, авто-ревью и проверки | выкладка в прод | стоит: <из-за чего>>. <Когда рассчитываю выложить, или честное «срока пока нет»>. (<ISSUE-KEY>)
 
+Очередь на симулятор: <строки `sim-seats.mjs status` дословно, по одной на строку> | нет.
+
 Дальше по очереди:
 1. <Следующий продуктовый результат> — <чего ждёт, чтобы начаться>.
 2. <…>
@@ -159,6 +161,10 @@ Rules that bind every status:
   чего>» in «В работе сейчас:», with the blocker named in product words.
   «Стоит» is not a stage: it says the work is not moving and why, so a
   frozen line cannot masquerade as one still in progress.
+- «Очередь на симулятор:» carries the lines of `sim-seats.mjs status`
+  verbatim, each on its own line: a check waiting for a simulator seat
+  (who holds the seats, the place in the queue) or a stop not confirmed.
+  They name the task by its key on purpose; «нет» when nothing waits.
 - «Модель оркестратора:» follows `references/model-policy.md`. Report the authoritative launch model, or «не удалось определить» when unavailable; do not infer identity from the prompt.
 - «Можешь потрогать:» appears only when there is something to touch — the
   same condition as in `skills/orchestrate/SKILL.md`. With nothing
