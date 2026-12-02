@@ -148,8 +148,10 @@ export async function runDeploy(command, request, clock = {}) {
     const refreshUngated = () => { try {
       const prev = gateOf();
       if (prev?.state !== 'not-connected' || !request.certificate || !qaSource()) return;
-      save(gateFile(request.root, request.issue, request.head), keepConfirmedGate(prev, { issue: prev.issue, head: prev.head, state: prev.state, reason: prev.reason,
-        ...ungatedTester({ root: request.root, config, issue: request.issue, head: request.head, shipCertificate: request.certificate, state: prev.tester?.basis }), at: now() }));
+      const seen = ungatedTester({ root: request.root, config, issue: request.issue, head: request.head, shipCertificate: request.certificate, state: prev.tester?.basis });
+      // Only a report read to a verdict is new; a host state that names no task here adds nothing.
+      if (Object.values(seen.tester.scopes ?? {}).some(scope => scope?.finished === true && scope.state !== 'none'))
+        save(gateFile(request.root, request.issue, request.head), keepConfirmedGate(prev, { issue: prev.issue, head: prev.head, state: prev.state, reason: prev.reason, ...seen, at: now() }));
     } catch { /* an unwritable qa/ never stops the closeout */ } };
     const rollbackFile = target => path.join(request.root, 'landing/rollback', `${target.key}.json`);
     const rollback = target => fs.existsSync(rollbackFile(target)) ? readJson(rollbackFile(target)) : null;
