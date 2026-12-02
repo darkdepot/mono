@@ -639,3 +639,33 @@ test("MONO-521 screen check by items: an item the fix touched does not carry its
     assert.deepEqual([fixed.outcome, fixed.unfinished], ["continue", ["A"]], "the touched action needs its outcome on the fix head");
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
+
+// MONO-529 finding 9: a partial result, then the approved snapshot is refreshed on the same head and attempt. The old
+// list and result no longer count; the list is saved anew (the stale pair set aside) and the head is checked again.
+test("MONO-529 finding 9: a refreshed mockup on the same head lets the list be saved anew; a result that still counts stays fixed", () => {
+  const f = screenAttempt("mono-screen-refresh-");
+  const items = [
+    { id: "L-01", source: "design", kind: "look", artboard: "01", mode: "light", expectation: "Artboard 01." },
+    { id: "A-01", source: "design", kind: "action", artboard: "01", mode: "light", expectation: "Save stores the entry." },
+  ];
+  try {
+    writeScreenItems(sha("a"), items, f.pins);
+    writeScreenFindings(sha("a"), f.findings([{ id: "L-01", outcome: "passed", evidence: ["l.png"] }]), "r1", f.pins);
+    assert.throws(() => writeScreenItems(sha("a"), items, f.pins), /already has a result; its list is fixed/);
+    fs.writeFileSync(path.join(path.dirname(f.pins.file), "snapshot/design/01-screen.png"), "png v2");
+    // The three refusals the review saw: --findings on the stale list and --outcome on the itemized attempt.
+    assert.throws(() => writeScreenFindings(sha("a"), f.findings([{ id: "A-01", outcome: "passed", evidence: ["a.png"] }]), "r2", f.pins), /no saved list/);
+    assert.throws(() => writeScreenCheck(sha("a"), "passed", "r2", f.pins), /record the check with --findings/);
+    assert.equal(holdOf(f, "a").state, "waiting");
+    // Recovery: the list is saved again for the new mockup; every item is checked on it.
+    writeScreenItems(sha("a"), items, f.pins);
+    const dir = path.join(f.root, "consumed", "MONO-999-a1", "screen-check");
+    assert.equal(fs.readdirSync(dir).filter(name => name.startsWith("stale-")).length, 2, "the stale result and list are kept aside");
+    const partial = writeScreenFindings(sha("a"), f.findings([{ id: "A-01", outcome: "passed", evidence: ["a.png"] }]), "r2", f.pins);
+    assert.deepEqual([partial.outcome, partial.unfinished], ["continue", ["L-01"]], "the old pass of L-01 does not carry to the new mockup");
+    const done = writeScreenFindings(sha("a"), f.findings([{ id: "L-01", outcome: "passed", evidence: ["l2.png"] }]), "r3", f.pins);
+    assert.equal(done.outcome, "passed"); assert.equal(holdOf(f, "a"), null);
+    // A result that counts for this mockup keeps its list fixed, held items included.
+    assert.throws(() => writeScreenItems(sha("a"), items, f.pins), /already has a result; its list is fixed/);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});

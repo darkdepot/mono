@@ -354,7 +354,13 @@ function validScreenItems(items) {
 export function writeScreenItems(head, items, pins, { recheck = [] } = {}) {
   pinsBinding(head, pins);
   const list = validScreenItems(items);
-  if (readScreenCheckFile(head, pins.file)) throw new Error("screen check: this head already has a result; its list is fixed");
+  // MONO-529 (finding 9): a result that no longer counts for this attempt and mockup (the approved snapshot was
+  // refreshed on the same head, or the pins changed) leaves the head without a usable list: it is set aside under a
+  // name no reader matches, the list is saved anew and the check runs again. A result that still counts fixes the list.
+  if (readScreenCheckFile(head, pins.file)) {
+    if (readScreenCheck(head, pins)) throw new Error("screen check: this head already has a result; its list is fixed");
+    setAsideStale(pins.file, head);
+  }
   const ids = new Map(list.map(item => [item.id, item]));
   if (!Array.isArray(recheck) || !recheck.every(id => ids.has(id))) throw new Error("screen check: recheck must name items of the list");
   const prior = latestList(head, pins);
@@ -371,6 +377,17 @@ export function writeScreenItems(head, items, pins, { recheck = [] } = {}) {
   atomicJson(file, { head, attempt: attemptNumber(pins.file), pins: { file: pins.file, digest: pins.digest }, design: screenDesignDigest(pins.file),
     items: list, digest: digest(list), recheck: [...new Set(recheck)], previousHead: prior?.list.head ?? null, savedAt: new Date().toISOString() });
   return file;
+}
+// The stale result is renamed first, then the list: a crash in between leaves a list without a result, which a new
+// screen-items replaces as before (nothing with a result is ever overwritten in place).
+function setAsideStale(pinsFile, head) {
+  const dir = screenCheckDir(pinsFile), stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  for (const name of [`${head}.json`, `${head}.items.json`]) {
+    const file = path.join(dir, name), stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) continue;
+    if (!stat.isFile() || stat.isSymbolicLink()) throw new Error(`screen check: symlink or non-file in the result path: ${file}`);
+    fs.renameSync(file, path.join(dir, `stale-${stamp}-${name}`));
+  }
 }
 // The saved list of this head for this attempt and mockup; anything else counts as no list.
 export function readScreenItems(head, binding) {

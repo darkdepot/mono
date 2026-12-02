@@ -9,6 +9,7 @@ import { startPass, recordStep, pausePass, settlePass, progressFile, newRulesBui
 import { withTaskMutex } from './qa-mutex.mjs';
 import { parsePmsetLog, detectSleep, readPmsetLog, sleepByGap } from './qa-sleep.mjs';
 import { readRemarks, transferCertificateRemarks, polishRemarks } from './qa-remarks.mjs';
+import { sleepCheck } from './orchestrator/qa.mjs';
 
 // MONO-529: a second process using the QA mutexes; its spec is JSON data, never code.
 const probeScript = path.resolve('scripts/fixtures/qa-mutex-probe.mjs');
@@ -1049,6 +1050,8 @@ test('MONO-522 review: two ledger remarks on one item stay two inputs of the pol
   fs.mkdirSync(path.join(f.root, 'qa', a), { recursive: true });
   fs.writeFileSync(path.join(f.root, 'qa', a, 'remarks.json'), JSON.stringify({ issue: a, remarks: [
     { id: 'S-1', item: 'L01', head: ha, evidence: [], outcome: 'open' }, { id: 'S-2', item: 'L01', head: ha, evidence: [], outcome: 'open' }] }));
+  fs.mkdirSync(path.join(f.root, 'qa', a, ha), { recursive: true });
+  fs.writeFileSync(path.join(f.root, 'qa', a, ha, 'gate.json'), JSON.stringify({ issue: a, head: ha, state: 'passed', lists: {} }));
   assert.deepEqual(polishRemarks(f.root, [{ issue: a, head: ha }]).map(remark => remark.id), ['EXAMPLE-1:S-1', 'EXAMPLE-1:S-2']);
 });
 
@@ -1233,4 +1236,39 @@ test('MONO-529 finding 7: beforeMerge:false merges the polish PR ungated and clo
   const closed = closePolish({ ...input, at: '2026-12-06T00:00:00.000Z' });
   assert.deepEqual([closed.state, closed.closing], ['closed', 'мобильный выпуск решает владелец']);
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, 'qa/state.json'))).projects.project.issues[3].closedWithoutChanges, true);
+});
+
+// MONO-529 finding 10: the polish input refuses an empty source list and a source build without gate.json instead of
+// reading them as an empty backlog; an ungated merge records its gate.json (state not-connected) and gives nothing.
+test('MONO-529 finding 10: polish-remarks needs sources and the gate.json of every source build', t => {
+  const f = fixture(t), a = 'EXAMPLE-1', ha = 'a'.repeat(40);
+  assert.throws(() => polishRemarks(f.root, []), /at least one source task/);
+  assert.throws(() => polishRemarks(f.root, [{ issue: a, head: ha }]), /no gate.json of EXAMPLE-1 on a{40}: run deploy.mjs merge/);
+  // A stand gap recorded only in that source's report is the case: once gate.json is there, it reaches the input.
+  fs.mkdirSync(path.join(f.root, 'qa', a, ha), { recursive: true });
+  fs.writeFileSync(path.join(f.root, 'qa', a, ha, 'gate.json'), JSON.stringify({ issue: a, head: ha, state: 'passed',
+    lists: { standGap: [{ item: 'L-EMPTY', head: ha, scope: 'task' }] } }));
+  assert.deepEqual(polishRemarks(f.root, [{ issue: a, head: ha }]).map(remark => remark.id), ['EXAMPLE-1:stand:task:L-EMPTY']);
+  fs.writeFileSync(path.join(f.root, 'qa', a, ha, 'gate.json'), JSON.stringify({ issue: a, head: ha, state: 'not-connected', lists: null }));
+  assert.deepEqual(polishRemarks(f.root, [{ issue: a, head: ha }]), []);
+  // The CLI exits 1 on the missing source.
+  const sources = path.join(f.root, 'sources.json'); fs.writeFileSync(sources, JSON.stringify([{ issue: 'EXAMPLE-2', head: ha }]));
+  const cli = spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'polish-remarks', '--root', f.root, '--sources', sources], { encoding: 'utf8' });
+  assert.equal(cli.status, 1); assert.match(cli.stderr, /no gate.json of EXAMPLE-2/);
+});
+
+// MONO-529 finding 11: the standalone sleep check without a power journal reads the steps of the named pass, as
+// `progress pause` does; without a journal and without a pass it refuses instead of answering «no sleep».
+test('MONO-529 finding 11: sleep-check without a journal uses the steps of the pass', t => {
+  const f = passGate(t);
+  startPass({ ...f.base, config: f.config, now: at(0) });
+  recordStep({ ...f.base, item: 'A1', result: 'passed', now: at(1) });
+  recordStep({ ...f.base, stand: 'failed', now: at(30) });
+  const pass = { root: f.root, issue: f.issue, head: f.head, journal: null };
+  assert.deepEqual(sleepCheck({ ...pass, from: at(0), to: at(31) }), { sleep: true, source: 'gap', from: at(1), to: at(30), gapMs: 29 * 60000, steps: 2 });
+  // Only steps inside the window count.
+  assert.deepEqual(sleepCheck({ ...pass, from: at(5), to: at(31) }), { sleep: false, source: 'gap', steps: 1 });
+  assert.throws(() => sleepCheck({ from: at(0), to: at(31), journal: null }), /no power journal here; name the pass/);
+  // A journal still wins.
+  assert.equal(sleepCheck({ ...pass, from: at(0), to: at(31), journal: pmsetLines.join('\n') }).source, 'pmset');
 });

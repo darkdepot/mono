@@ -153,7 +153,8 @@ function transferLocked(root, issue, cert, expected) {
 // only within one task), and one finding is listed once: a gate row naming a ledger remark, or the same item on the same
 // build, is the ledger entry. Stand gaps are marked so the pass may leave them out of reach again, with a reason.
 export function polishRemarks(root, sources) {
-  need(Array.isArray(sources) && sources.every(source => KEY.test(source?.issue ?? "") && SHA.test(source?.head ?? "")), "sources need issue and merged head");
+  need(Array.isArray(sources) && sources.length > 0 && sources.every(source => KEY.test(source?.issue ?? "") && SHA.test(source?.head ?? "")),
+    "sources need at least one source task with issue and merged head");
   const result = [], seen = new Set(), ledger = [];
   // Ledger entries are distinct by id, even several on one item. MONO-529 (finding 5): a gate row is dropped only when
   // it names a ledger id or is the same finding as a ledger entry: the same bug on the same build, scope and pass. A
@@ -172,8 +173,10 @@ export function polishRemarks(root, sources) {
   };
   for (const { issue, head } of sources) {
     for (const remark of readRemarks(root, issue)) if (remark.outcome === "open") add(issue, remark.id, remark, {}, true);
+    // MONO-529 (finding 10): every source build has its gate.json (Deploy writes it at merge, also for a PR merged
+    // before Deploy saw it and for an ungated merge); a missing one stops the input instead of looking empty.
     const file = path.join(root, "qa", issue, head, "gate.json");
-    if (!fs.existsSync(file)) continue;
+    need(fs.existsSync(file), `no gate.json of ${issue} on ${head}: run deploy.mjs merge for its PR again (it records the gate of a merged PR), then repeat`);
     const gate = JSON.parse(fs.readFileSync(file, "utf8"));
     need(gate?.issue === issue && gate.head === head, `gate.json of another task or build: ${file}`);
     // A row linked to a ledger remark keeps that id; other rows are unique per scope and build (bug ids repeat across reports).

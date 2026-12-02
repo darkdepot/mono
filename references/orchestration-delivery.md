@@ -119,7 +119,8 @@ the recipe has a way, or the host's sleep is a transient failure: `progress paus
 120 minute limits are `--reason time-limit`, a pause too. Sleep is read from the
 power journal of `pmset -g log` (a Sleep line inside the pass); without a journal a
 gap over 10 minutes between adjacent steps after which the stand does not answer; a
-long step that succeeded is not sleep; `qa.mjs sleep-check --from <ISO>` shows it.
+long step that succeeded is not sleep; `qa.mjs sleep-check --from <ISO>` shows it
+(without a journal add `--root --issue --head [--scope]` to read that pass's steps).
 `progress start` again with the same key resumes from the first item without a
 result; another key (build, recipe, expectations) closes the old file as superseded
 and starts a full pass with the next number. While the file is open the gate answers
@@ -206,7 +207,10 @@ expectations too (settle and the CLI read them); the gate sets `expected.polish`
 from the state, only for expectations with `kind`; with it the pass is final: every artboard,
 `look` in `taskCriteria` and holding, each open remark repeated or closed (a stand
 gap may stay with its reason). Its `remarks` input is `qa.mjs polish-remarks --root
-<root> --sources <file: [{issue, head}] of every merged source build>` (open
+<root> --sources <file: [{issue, head}] of every merged source build>`; it exits 1
+on an empty list or a source build without `gate.json` (Deploy writes one at merge,
+for a PR it finds already merged and for an ungated merge; run `deploy.mjs merge` for
+that PR again) (open
 `remarks.json` entries and the `polish`/`standGap` rows of their `gate.json`, ids
 prefixed by the source task, once each; a gate row is the ledger entry only for the
 same finding: bug, build, scope and pass). Changes go through its own PR, ship, QA
@@ -513,7 +517,9 @@ default stays off without an error, and an explicit `screenCheck: true` is refus
   `state` items, plus look fixes «Готово, когда» names outright as `task` items
   without `kind`; other task lines stay in QA after Ship. The list sits beside
   the result (`screen-check/<head>.items.json`), bound to head, attempt and
-  mockup digest, and is fixed once the head has a result. Then `qa.mjs
+  mockup digest, and is fixed once the head has a result that still counts; after
+  the approved snapshot is refreshed on the same head, `screen-items` sets the
+  stale result and list aside (`stale-*`) and the head is checked anew. Then `qa.mjs
   screen-check --pins <pins> --head <SHA> --findings <file> --report <link>`:
   each item `passed`, `holds`, `blocked` (behind a broken transition), `remark`
   (a `look` only; never holds), `transient` (the stand failed) or `stand-gap`

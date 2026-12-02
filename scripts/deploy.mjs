@@ -163,13 +163,18 @@ export async function runDeploy(command, request, clock = {}) {
         catch (error) { if (!error.qa) throw error; qa = error.qa; }
         // The latest check replaces an earlier gate.json of this head, so a stale pass never reaches the outcome.
         const file = gateFile(request.root, request.issue, request.head);
-        if (qa.lists || fs.existsSync(file)) save(file, { issue: request.issue, head: request.head, state: qa.state, reason: qa.reason, lists: qa.lists ?? null,
+        // MONO-529 (finding 10): a connected product with the merge gate off records its ungated merge too, so the
+        // polish input can tell «merged without the tester» from a missing record.
+        if (qa.lists || fs.existsSync(file) || (qa.state === 'not-connected' && qaRecipeSource(config))) save(file, { issue: request.issue, head: request.head, state: qa.state, reason: qa.reason, lists: qa.lists ?? null,
           ...(typeof qa.polish === 'string' ? { polish: qa.polish } : {}), ...(qa.closesProject ? { closesProject: true } : {}), at: now() });
         if (!['passed', 'not-connected'].includes(qa.state)) return { state: 'blocked', outcome: null, qa: qa.state, reason: qa.reason, lists: qa.lists,
           lines: [`Не вливаю: ${qa.state === 'waiting' ? 'нет итога тестировщика на этой сборке' : 'тестировщик держит задачу'}.`] };
         return null;
       };
       if (!pr.merged) { const refusal = qaRefusal(); if (refusal) return refusal; }
+      // MONO-529 (finding 10): a PR Deploy first sees already merged still gets the gate.json of its head (the lists of
+      // that build for the polish task); nothing is refused, the merge already happened.
+      else if (!fs.existsSync(gateFile(request.root, request.issue, request.head))) qaRefusal();
       // The late check reads one snapshot of qa/state.json under the state mutex (every host write of the file takes it:
       // qa.mjs state-write, close-polish), locks every task that snapshot names for this task and its project, and runs
       // the gate on that same snapshot; both mutexes stay held through `gh pr merge`. Order: state, then tasks sorted;

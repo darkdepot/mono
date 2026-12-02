@@ -953,3 +953,19 @@ test('MONO-529 Greptile: a host state write injected during the merge waits for 
   assert.equal(cli.status, 0, cli.stderr);
   assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(stateFile)).tasks), ['MONO-423', 'MONO-500']);
 });
+
+// MONO-529 (finding 10): a PR Deploy first sees already merged still records the gate.json of its head, and an ungated
+// merge of a connected product records one too, so the polish input never reads a missing source as empty.
+test('MONO-529 finding 10: gate.json for a PR merged before Deploy saw it and for an ungated merge', async t => {
+  const f = fixture(t), gate = qaGate(f, 'MONO-423', H, { green: true });
+  f.mutate(s => { s.merged = true; });
+  assert.equal(fs.existsSync(gate), false);
+  assert.equal((await f.call('merge')).state, 'merged');
+  const saved = JSON.parse(fs.readFileSync(gate));
+  assert.deepEqual([saved.state, saved.lists.standGap.map(row => row.item)], ['passed', ['L-EMPTY']]);
+  assert.equal(f.read().calls.some(c => c[0] === 'gh' && c[1] === 'pr' && c[2] === 'merge'), false, 'nothing merged again');
+  // beforeMerge:false: the merge is not gated, gate.json says so.
+  const g = fixture(t);
+  assert.equal((await g.call('merge')).state, 'merged');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(g.root, 'qa/MONO-423', H, 'gate.json'))).state, 'not-connected');
+});

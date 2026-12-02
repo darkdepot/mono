@@ -6,7 +6,7 @@ import { qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, close
 import { polishRemarks } from '../qa-remarks.mjs';
 import { validateShipCertificate } from '../ship-certificate.mjs';
 import { writeScreenCheck, writeScreenItems, writeScreenFindings } from '../review-rounds.mjs';
-import { startPass, recordStep, pausePass, settlePass, openPassReason, newRulesBuild } from '../qa-progress.mjs';
+import { startPass, recordStep, pausePass, settlePass, openPassReason, newRulesBuild, progressFile } from '../qa-progress.mjs';
 import fs from 'node:fs';
 import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
 
@@ -58,6 +58,19 @@ export function rollbackCheck(root) {
   return { held };
 }
 
+// MONO-529 (finding 11): the standalone sleep diagnostic. With the power journal it reads the journal; without one it
+// falls back, like `progress pause`, to the steps of the named pass inside the window. Without a journal and without a
+// pass there is nothing to read: that is refused, never answered «no sleep».
+export function sleepCheck({ root, issue, head, scope = 'task', from, to = new Date().toISOString(), journal = readPmsetLog() }) {
+  if (!Number.isFinite(Date.parse(from)) || !Number.isFinite(Date.parse(to))) throw new Error('sleep-check: --from and --to must be ISO times');
+  if (typeof journal === 'string') return detectSleep({ journal, from, to });
+  if (!root || !issue || !head) throw new Error('sleep-check: no power journal here; name the pass with --root --issue --head [--scope] to use its steps');
+  const progress = readJson(progressFile(path.resolve(root), issue, head, scope));
+  const steps = (Array.isArray(progress?.steps) ? progress.steps : [])
+    .filter(step => Date.parse(step.at) >= Date.parse(from) && Date.parse(step.at) <= Date.parse(to));
+  return { ...detectSleep({ journal: null, steps, from, to }), steps: steps.length };
+}
+
 // MONO-521 (U6): the pass progress file of qa/<KEY>/<head>/<scope>-progress.json, written by the host only.
 function progress(action, args) {
   const scope = args.scope ?? 'task', base = { root: path.resolve(args.root), issue: args.issue, head: args.head, scope };
@@ -78,7 +91,7 @@ if (isMain(import.meta.url)) {
       ' | screen-items --pins <dispatch/KEY-aN/pins.json> --head <SHA> --items <file>' +
       ' | progress start|step|pause|settle --root <root> --issue <KEY> --head <SHA> [--scope task|project]' +
       ' [--config <file>] [--ship-report <file>] [--item <id> --result <outcome>] [--stand ok|failed] [--reason limit|stand|refused|sleep|time-limit]' +
-      ' | sleep-check --from <ISO> [--to <ISO>] | rollback-check --root <root> | state-write --root <root> --file <state.json>' +
+      ' | sleep-check --from <ISO> [--to <ISO>] [--root <root> --issue <KEY> --head <SHA> [--scope task|project]] | rollback-check --root <root> | state-write --root <root> --file <state.json>' +
       ' | polish-remarks --root <root> --sources <file: [{issue, head}] merged source builds>' +
       ' | close-polish --root <root> --config <file> --issue <KEY> --head <current main SHA>';
     if (command === 'digest') {
@@ -124,9 +137,9 @@ if (isMain(import.meta.url)) {
       console.log(JSON.stringify(result));
       if (result.held.length) process.exitCode = 1;
     } else if (command === 'sleep-check') {
-      allowedFlags(args, ['from', 'to']);
+      allowedFlags(args, ['from', 'to', 'root', 'issue', 'head', 'scope']);
       if (!args.from) throw new Error(`${usage}\nmissing --from`);
-      console.log(JSON.stringify(detectSleep({ journal: readPmsetLog(), from: args.from, to: args.to ?? new Date().toISOString() })));
+      console.log(JSON.stringify(sleepCheck({ ...args, to: args.to ?? new Date().toISOString() })));
     } else {
       if (command !== 'prepare') throw new Error(usage);
       allowedFlags(args, ['root', 'config', 'issue', 'head', 'ship-report']);
