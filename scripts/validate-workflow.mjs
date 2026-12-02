@@ -5420,8 +5420,10 @@ function defaultsPolicyCells(defaults, role) {
     return { model: `claude-code: ${claude.model}; codex: ${gpt.model}`,
       effort: claude.effort === gpt.effort ? claude.effort : `claude-code: ${claude.effort}; codex: ${gpt.effort}` };
   }
-  const [only] = Object.values(entry);
-  return { model: only.model, effort: only.effort };
+  // A single-family role has exactly one family; a second one would be a default the table does not show.
+  const families = Object.values(entry);
+  if (families.length !== 1) return { model: `${families.length} families`, effort: "" };
+  return { model: families[0].model, effort: families[0].effort };
 }
 const MODEL_ROLES = [
   "orchestrator", "second-voice", "second-voice-alt", "worker-default",

@@ -100,7 +100,9 @@ function setPath(target, dotted, value) {
   const keys = fieldPath(dotted);
   let at = target;
   for (const key of keys.slice(0, -1)) {
-    if (!Object.hasOwn(at, key) || !object(at[key])) at[key] = {};
+    // A choice names a whole value; it never edits inside a list or replaces a list or text with an object.
+    if (Object.hasOwn(at, key) && at[key] !== null && !object(at[key])) throw new Error(`choice: ${dotted} goes inside a value that is not an object`);
+    if (!Object.hasOwn(at, key) || at[key] === null) at[key] = {};
     at = at[key];
   }
   at[keys.at(-1)] = value;
@@ -126,7 +128,10 @@ export function overlayChoices(main, choices) {
   const merge = (left, right) => {
     if (!object(left) || !object(right)) return structuredClone(right);
     const out = structuredClone(left);
-    for (const [key, value] of Object.entries(right)) out[key] = merge(left[key], value);
+    for (const [key, value] of Object.entries(right)) {
+      if (UNSAFE.has(key)) throw new Error(`choices: invalid field ${JSON.stringify(key)}`);
+      out[key] = merge(Object.hasOwn(left, key) ? left[key] : undefined, value);
+    }
     return out;
   };
   return merge(main ?? {}, choices);
@@ -187,7 +192,7 @@ export function readSettings({ file, worktree, base, config, choices, overlay = 
   const chosen = overlay ? readChoices({ file, worktree, base, choices }) : null;
   const merged = overlayChoices(raw, chosen);
   const errors = [], effective = {}, sources = {};
-  const source = field => has(merged, field) ? 'product' : 'pack';
+  const source = field => has(merged, field) && getPath(merged, field) !== null ? 'product' : 'pack';
   const section = (name, compute) => { try { effective[name] = compute(); } catch (error) { errors.push(error.message.startsWith(`${name}:`) ? error.message : `${name}: ${error.message}`); } };
   let aliases = [];
   section('models', () => {
@@ -195,8 +200,13 @@ export function readSettings({ file, worktree, base, config, choices, overlay = 
     aliases = result.aliases;
     const out = {};
     for (const host of HOSTS) {
-      // Each role as resolveRole checks it (the review round roles with their own pairing rule).
-      const routes = Object.fromEntries(Object.keys(ROLE_ENGINES).map(role => [role, roleRoute(role, result.config, { host, packRoot })]));
+      // Each role as resolveRole checks it (the review round roles with their own pairing rule); one refused role
+      // is an error of its own and leaves the other routes.
+      const routes = {};
+      for (const role of Object.keys(ROLE_ENGINES)) {
+        try { routes[role] = roleRoute(role, result.config, { host, packRoot }); }
+        catch (error) { routes[role] = { error: error.message }; errors.push(`models: ${host} ${role}: ${error.message.replace(/^models: /, '')}`); }
+      }
       out[host] = routes;
       for (const role of Object.keys(routes)) for (const field of ['engine', 'model', 'effort']) {
         const alias = aliases.find(entry => entry.role === role);

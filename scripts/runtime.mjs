@@ -3,7 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
-import { packDefaults, hasPackDefaults, readBaseConfig } from "./settings.mjs";
+import { packDefaults, hasPackDefaults, readBaseConfig, shipBotChecks as settingsShipBotChecks, deliveryConfig as settingsDeliveryConfig } from "./settings.mjs";
 
 export const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 export const SURFACE_REVISION = 6;
@@ -478,7 +478,8 @@ export function positive(value, fallback, name) {
 }
 // MONO-545 (U1): settings come through the one reader (scripts/settings.mjs) over the pack's defaults file; these
 // names and signatures stay for their callers, and their output is unchanged.
-export { shipBotChecks, deliveryConfig } from "./settings.mjs";
+export function shipBotChecks(config = {}) { return settingsShipBotChecks(config); }
+export function deliveryConfig(source) { return settingsDeliveryConfig(source); }
 
 export const ROLE_ENGINES = {
   orchestrator: ['claude'], 'second-voice': ['codex'], 'second-voice-alt': ['claude'],

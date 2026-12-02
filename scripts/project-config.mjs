@@ -305,9 +305,12 @@ function validateConfig(config, failures) {
       try { deliveryConfig(config); } catch (error) { failures.push(`Project config orchestration.delivery: ${error.message}`); }
     }
   }
+  // Deprecated fields only warn (MONO-545): their old text is not scanned for placeholders.
   const currentFields = structuredClone(config);
-  delete currentFields.deployApproval;
-  if (currentFields.workflows) delete currentFields.workflows.deploy;
+  for (const { field } of deprecatedFields(config)) {
+    const keys = field.split("."), parent = keys.slice(0, -1).reduce((at, key) => at?.[key], currentFields);
+    if (parent && typeof parent === "object") delete parent[keys.at(-1)];
+  }
   if (hasPlaceholder(currentFields)) {
     failures.push("Project config contains unresolved <...> placeholder");
   }
@@ -403,10 +406,14 @@ function checkProject(repo) {
       try { choices = JSON.parse(fs.readFileSync(choicesPath, "utf8")); } catch (error) { failures.push(`Choices file is not valid JSON: ${CHOICES_FILE} (${error.message})`); }
       if (choices !== null && (typeof choices !== "object" || Array.isArray(choices))) { failures.push(`Choices file must be a JSON object: ${CHOICES_FILE}`); choices = null; }
     }
-    if (config) validateConfig(choices ? overlayChoices(config, choices) : config, failures);
+    let checked = config;
+    if (config && choices) {
+      try { checked = overlayChoices(config, choices); } catch (error) { failures.push(error.message); checked = null; }
+    }
+    if (checked) validateConfig(checked, failures);
     // Deprecated fields are accepted with one warning line each; pairingAccepted and issueOnlyLane.enabled quietly.
-    if (config && typeof config === "object" && !Array.isArray(config)) {
-      for (const { field, kind } of deprecatedFields(config)) {
+    if (checked && typeof checked === "object" && !Array.isArray(checked)) {
+      for (const { field, kind } of deprecatedFields(checked)) {
         if (kind !== "silent") warnings.push(`Warning: ${field} is deprecated${kind === "humanText" ? "; its text stays until you move it" : ""}`);
       }
     }

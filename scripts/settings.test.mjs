@@ -357,3 +357,35 @@ test('skills selection reads the product settings with the choices file over the
     assert.deepEqual(select().hosts, qa.skills.hosts);
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 });
+
+test('review round 2: runtime signatures, list values, prototype keys in choices, per-role errors, placeholders in deprecated text', () => {
+  // The runtime exports keep one argument: mapping over configs still works.
+  assert.deepEqual([{}].map(runtime.deliveryConfig), [defaults.delivery]);
+  assert.deepEqual([{}].map(runtime.shipBotChecks), [defaults.reviewBots.ship]);
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-round2-'));
+  try {
+    fs.mkdirSync(path.join(repo, '.agents'));
+    const main = path.join(repo, CONFIG_FILE), choices = path.join(repo, CHOICES_FILE);
+    const minimal = { schemaVersion: 1, projectName: 'Fixture', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' }, qa: { install: ['one', 'two'] } };
+    fs.writeFileSync(main, JSON.stringify(minimal));
+    assert.throws(() => writeChoice(repo, { 'qa.install.0': 'replacement' }), /not an object/);
+    assert.deepEqual(JSON.parse(fs.readFileSync(main, 'utf8')).qa.install, ['one', 'two']);
+    // A prototype key in the choices file is refused, never merged.
+    fs.writeFileSync(choices, '{"__proto__": {"design": {"tool": "figma"}}}');
+    assert.throws(() => readSettings({ file: main }), /invalid field/);
+    fs.rmSync(choices);
+    // A present null keeps the pack's value and its source.
+    assert.equal(readSettings({ config: { orchestration: { delivery: { pollSec: null } } }, overlay: false }).sources['delivery.pollSec'], 'pack');
+    // Old text with a placeholder in a deprecated field warns, never fails.
+    fs.writeFileSync(main, JSON.stringify({ ...minimal, qa: undefined, workflows: { ship: '<old-ship-command>' } }));
+    const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', repo, '--check'], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Warning: workflows\.ship is deprecated/);
+  } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+  // One refused role leaves the other routes in the effective view.
+  const config = { models: { roles: { 'worker-complex': { model: model('second-voice', 'gpt'), effort: 'xhigh' } } } };
+  config.models.pairingAccepted = runtime.requiredPairings(config, {}).map(pair => ({ ...pair, linearDecision: decision, by: 'fixture', date: '2026-11-27' }));
+  const settings = readSettings({ config, overlay: false });
+  assert.ok(settings.errors.some(error => /code-review/.test(error)), JSON.stringify(settings.errors));
+  assert.equal(settings.effective.models.codex.scout.model, model('scout', 'gpt'));
+});

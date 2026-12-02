@@ -31,7 +31,10 @@ export async function effectiveSummary(pack, raw, file = null) {
     for (const role of Object.keys(runtime.ROLE_ENGINES)) {
       const route = attempt(() => runtime.resolveRole(role, config, { packRoot: pack, host }));
       if (route.error) { models[host][role] = route; efforts[host][role] = route; continue; }
-      const { effort, effortByRisk, fingerprint, ...rest } = route;
+      const { effort, effortByRisk, fingerprint: merged, ...rest } = route;
+      // The fingerprint binds the main file as launches pin it (U9: configDigest is the main file's), not the overlay.
+      const { fingerprint: ignored, ...bare } = route;
+      const fingerprint = config === raw ? merged : runtime.digest({ route: bare, configDigest: runtime.digest(raw) });
       models[host][role] = { ...rest, fingerprint };
       efforts[host][role] = effortByRisk ?? effort;
     }
@@ -78,9 +81,10 @@ export async function compareFiles({ oldPack, newPack = OWN_ROOT, files }) {
 }
 
 function extractRef(ref) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-old-'));
   const archive = execFileSync('git', ['-C', OWN_ROOT, 'archive', '--format=tar', ref], { maxBuffer: 1 << 30 });
-  execFileSync('tar', ['-x', '-C', dir], { input: archive });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-old-'));
+  try { execFileSync('tar', ['-x', '-C', dir], { input: archive }); }
+  catch (error) { fs.rmSync(dir, { recursive: true, force: true }); throw error; }
   return dir;
 }
 
