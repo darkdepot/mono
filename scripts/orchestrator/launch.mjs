@@ -6,7 +6,7 @@ import { startGate, issuePasses, progressStop, EXITS } from "../gate.mjs";
 import crypto from "node:crypto";
 import os from "node:os";
 import { workerTransport } from "../worker-transport.mjs";
-import { effectivePins, attemptState, recordTaskChange, dropTaskChange, recordReviewRetry, dropReviewRetry, voidReviewRetry, attemptCapState, ATTEMPT_LIMIT, uncountedReason, uncountedAttempts, uncountedFile } from "./command-state.mjs";
+import { effectivePins, attemptState, recordTaskChange, dropTaskChange, recordReviewRetry, dropReviewRetry, voidReviewRetry, attemptCapState, ATTEMPT_LIMIT, uncountedReason, uncountedAttempts, uncountedFile, retireState } from "./command-state.mjs";
 import { ensureCollector } from "./collector.mjs";
 import { hostRunsInProgress, settleRetiredHostRunsSync, inFlight, readLedger } from "../review-rounds.mjs";
 import { checkLogins } from "../login-preflight.mjs";
@@ -407,6 +407,9 @@ export async function resumeWorker(request) {
     requireWatcher(request.root);
     const entry = readJson(path.join(request.root, "workers.json"))[request.issue];
     if (!entry || !identity(entry) || !entry.thread_id || entry.stage !== "mono-deliver") throw new Error("no resumable delivery thread");
+    // MONO-542: an attempt whose retire plan is unfinished is finished by retire.mjs, never resumed.
+    const retiring = retireState(request.root, entry.issue, entry.attempt);
+    if (retiring.unfinished || retiring.retired) throw new Error(`retire plan of ${entry.issue} a${entry.attempt} is unfinished; run the same retire.mjs command to finish it`);
     if (entry.pid) {
       try { process.kill(entry.pid, 0); throw new Error("worker process is still live; resume refused"); }
       catch (error) { if (error.code !== "ESRCH") throw error; }

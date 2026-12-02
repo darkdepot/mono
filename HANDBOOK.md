@@ -996,6 +996,64 @@ The collector runs the review round outside worker sandboxes; the worker runs th
 
 The review round runs on a read-only export of the pinned tree and needs no write grant.
 
+### Retiring an attempt
+
+`orchestrator/retire.mjs --root <root> --issue <KEY> --attempt <N> --mode retry|closeout [--closeout <Linear link>] [--repair <KEY>]`
+is the only way an attempt leaves `workers.json`, for any product with git and main, including the pack release Issue
+([rule](references/orchestration-dispatch.md#claude-worker-transports)). When to retire and whether the attempt is
+still alive stay with the caller. The command holds `deploy.lock`, `dispatch.lock` and `launch.lock` (the order of
+deploy and landing bookkeeping) from the mode check to the entry removal, in a process of its own process group, so
+a later run reclaims the locks of a killed retire run by pid and start time while the caller lives; any other holder
+refuses.
+
+- Mode, by the result of the checked version. Deploy runs of the Issue are in `landing/deploy/`; a head superseded
+  before it merged does not count. `retry` refuses while a run is open or merged: a new attempt is possible only
+  before the merge. `closeout` needs `--closeout` (Linear is not visible to the script, the caller confirms the
+  closeout) and the run of the confirmed Ship head merged and closed with an outcome, also without targets or
+  «влито, ждёт выпуска». An outcome «откатили» needs `--repair`: a site or local target must have its rollback
+  record (`landing/rollback/` or its `archive/`) naming that repair for that head; a pack release rollback has no
+  record. The caller checks in Linear that the original Issue is closed and linked to the repair; the receipt keeps
+  the key; rollback records are never touched.
+- An attempt in a started installation wave (in a `landing/batch-*.json`, in no `landing/installed/*.json`) waits
+  for the wave to close; a record only in `landing/pending-install.json` does not hold it, and `landing-drain verify`
+  reads such a retired attempt's Ship from its receipt and `retired/` archive (issue, attempt and head must agree).
+- Another attempt or none in the registry: the summary of `a<N>`'s receipt or «not in the registry», exit 0, nothing changed.
+- Order: mode, stop, plan, move, receipt, entry removed last. Every process is identified before the first signal,
+  and every signal follows a fresh check. A group must be led by its recorded pid with the recorded start (the UTC
+  epoch when recorded); a dead leader or a pid taken by another process is stopped; a dead leader with a live group,
+  or a leader outside its group, is not confirmed. The worker comes from the registry. The collector comes from
+  `consumed/KEY-aN/collector.json`, which it writes with its readiness under `launch.lock` (so it is either seen by
+  retire or starts after it and finds no entry or a retire plan); a lock in `reports/` without that record, and the
+  gate named only there, count only when the process arguments name this root or the attempt's request file. The
+  collector stops first, through `collectorStop` with SIGKILL and the verified pid and start (a lock replaced since
+  the check refuses before any signal; its own cleanup would change `reports/`, and it launches no new gate), then the gates and reviewers of its checks (the collector passes its started file
+  `consumed/KEY-aN/collections/<id>.json` as `MONO_REVIEW_PROCESSES_FILE`; the review records pid, start and group of
+  each reviewer there under a lock that a later reviewer reclaims from a dead holder by pid and start, and only then
+  releases it with a token, as the collector releases its gate), host checks
+  through `stopHostGroup`, then the worker; passes repeat until none is live. An unconfirmed identity, or a process
+  still alive after the wait, gives «снятие не завершено» with its name and exit 2; the registry entry, reports,
+  `attempts.json`, plan, archive and receipt are unchanged (process logs may show the stop) and a repeat finishes,
+  counting dead processes as stopped.
+- The plan `consumed/KEY-aN/retire-plan.json` holds the checked mode result and the full move list before the
+  first move. A repeat reads it, reclaims the dead retire run's locks (written complete, with a start identity and
+  a group of their own; a dead reclaimer's marker is cleared) and finishes the rest without checking the mode again.
+  A move never removes what appears at its source path later: across volumes the source is first renamed to a
+  staging name of the attempt; a file found again there stays and the receipt names it. After the receipt come the
+  ledger line, `completedAt` and the entry removal; a repeat that finds the receipt only finishes those. Until the
+  plan has `completedAt`, or once the receipt exists, resume and deploy of that attempt refuse.
+- The archive `consumed/KEY-aN/retired/` is outside worker grants: `entry.json` (instead of `workers.json.bak-*`
+  copies), `reports/` and `fallback/` (from `<worktree>/.orchestrator/`). Files and folders `KEY-…` move when every
+  attempt token (a word `a<number>`) equals N, or there is none and the report inside names this issue and attempt;
+  the others stay and are named. The receipt `consumed/KEY-aN/retired.json` keeps mode, time, what was stopped,
+  moved and left, the deploy head and run, the repair key and the closeout link. `attempts.json` and `logs/` stay;
+  the ledger gets one `RETIRED` line; the command prints one line.
+
+Deploy merges a managed Issue (its key in `attempts.json`) only when the request carries `workerAttempt` equal to
+the registered attempt, the attempt is neither retired nor in an unfinished plan, and its confirmed green Ship
+(`confirmedShip`) is on this head with exactly the request's certificate, checked again under `launch.lock` through
+`gh pr merge`; otherwise the PR stays open. A request
+after the merge (`waiting-validation`, a backfill) and a manual PR without attempts merge as before.
+
 ## Roles and Decisions
 
 | Role | Responsibility and decision boundary |
