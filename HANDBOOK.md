@@ -1689,6 +1689,25 @@ accepted quietly. To compare the effective settings two pack versions give
 product files (read only): `node scripts/settings-compare.mjs --old-ref v0.58.0
 <config files>`.
 
+To see a product's effective settings and where each value comes from (read
+only): `node scripts/settings-show.mjs --repo <product>` (or `--config <file>`;
+`project-config.mjs --repo <product> --show` prints the same). Each line gives the
+value, what a `gpt-latest` / `claude-latest` alias resolves to, and «следует за
+паком» or «закреплено продуктом»; a role has a mark for its family and for its
+model, a pinned name equal to the pack's model says «равна стандарту», a name from
+the defaults' list of older names says «пак выпускает Y». Deprecated fields and
+older model names come in their own «Устаревшее» block. `--json` gives each value
+as `value` (the product's field, `null` when absent), `resolved` and `source`
+(`pack` or `product`). `--to <pack folder>` or `--to-ref <tag>` adds «сменится с X
+на Y» to values that follow the pack, only when that pack version has the defaults
+file, otherwise no such line appears; that version is read as data only (its
+defaults file, policy table and QA registry), none of its code runs, and
+`--to-ref` needs a pack checkout with tags. A provider override shows its
+endpoint and the credential variable's name. The command exits 1 when either
+side has a settings error (an invalid recipe, rule date or design tool included).
+`--show` never runs with `--write` or `--clean`; `--print` still prints the file
+as it is.
+
 Optional `design.tool` selects `paper`, `wonder` or `figma`; omitted `design` or `tool`
 means `paper`. For example: `"design": {"tool": "wonder"}`. The config checker
 rejects unsupported tools with a `design.tool` error. Design approval records

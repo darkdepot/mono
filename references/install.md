@@ -123,7 +123,8 @@ and [plugin live proof](landing.md#plugin-installation-proof) own their boundari
 Product repos keep only `.agents/mono-workflow.config.json`; never vendor skill
 bodies, wrappers, workflow lockfiles, checkers or updater CI. Use
 `scripts/project-config.mjs --repo /path/to/product --write --clean` for config
-migration and `--check` for shape, required fields, placeholders and forbidden files.
+migration and `--check` for shape, required fields, placeholders and forbidden files;
+`scripts/settings-show.mjs --repo /path/to/product` shows effective settings and each value's source.
 Config fields/policies: [handbook](../HANDBOOK.md#project-config). Use null for absent
 workflows; without a deploy block merges close unverified. `workflows.deploy` has no Land alias.
 

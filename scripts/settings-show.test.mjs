@@ -1,0 +1,191 @@
+// MONO-546: the settings show command over the reader. The Mono-shaped config here is synthetic: the same fields as
+// the product file, fixture names, and model names taken from the defaults file.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import * as runtime from './runtime.mjs';
+import { packDefaults } from './settings.mjs';
+import { settingsView, renderText } from './settings-show.mjs';
+
+const own = path.resolve(import.meta.dirname, '..');
+const defaults = packDefaults();
+const model = (role, family) => defaults.models.roles[role][family].model;
+const effort = (role, family) => defaults.models.roles[role][family].effort;
+// A model the next pack releases for the code reviewer: another name from the defaults file.
+const nextReviewer = defaults.models.roles['worker-default'].gpt.model;
+const legacyWorker = defaults.models.legacyNames['worker-default'].gpt.at(-1);
+const pairings = config => ['autoreview', 'code-review'].flatMap(reviewerRole => runtime.requiredPairings(config, { reviewerRole }))
+  .map(pair => ({ ...pair, linearDecision: 'https://linear.app/fixture/issue/FIX-1#comment-1', by: 'fixture', date: '2026-11-27' }));
+const withPairings = config => { config.models.pairingAccepted = pairings(config); return config; };
+// Mono shape: workers and Second Voice named with the engine, the legacy reviewer pinned, host verification, QA off.
+const monoShape = () => withPairings({
+  schemaVersion: 1, projectName: 'Fixture Pack', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' }, artifactRoots: ['plans'],
+  workflows: { implementation: null, ship: 'fixture ship', documentation: null, reviewFeedback: 'fixture feedback' },
+  prerequisites: { autoreviewHelper: true }, deploy: { targets: [{ kind: 'pack' }] },
+  orchestration: { transport: 'codex-cli', maxParallelWorkers: 3, delivery: { evidenceLimitSec: 5400, hostVerification: true } },
+  issueOnlyLane: { enabled: true, ownerPrincipal: '00000000-0000-4000-8000-000000000001' },
+  models: { roles: {
+    'worker-default': { engine: 'codex', model: model('worker-default', 'gpt'), effort: effort('worker-default', 'gpt') },
+    'worker-complex': { engine: 'codex', model: model('worker-complex', 'gpt'), effort: effort('worker-complex', 'gpt') },
+    'second-voice': { engine: 'codex', model: model('second-voice', 'gpt'), effort: effort('second-voice', 'gpt') },
+    autoreview: { engine: 'codex', model: model('code-review', 'gpt'), effortByRisk: defaults.models.roles.autoreview.claude.effortByRisk },
+  } },
+  qa: { mode: 'terminal', install: [], start: 'node fixture verify', ready: { command: 'pwd', identity: 'fixture copy' }, data: { source: 'synthetic', description: 'fixtures only' },
+    forbiddenActions: ['No publication'], beforeMerge: false },
+});
+const scratchFile = (dir, config) => {
+  const file = path.join(dir, '.agents', 'mono-workflow.config.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(config, null, 2));
+  return file;
+};
+const show = (...args) => spawnSync(process.execPath, ['scripts/settings-show.mjs', ...args], { cwd: own, encoding: 'utf8' });
+
+test('the Mono shape shows the С2 lines, deprecated fields in their own block, and --json with value, resolved and source', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-show-'));
+  try {
+    const file = scratchFile(dir, monoShape());
+    const text = show('--repo', dir);
+    assert.equal(text.status, 0, text.stderr);
+    assert.ok(text.stdout.includes(`Ревьюер кода: ${model('code-review', 'gpt')}, глубина ${effort('code-review', 'gpt')}, следует за паком`), text.stdout);
+    assert.ok(text.stdout.includes(`Основной исполнитель: семья GPT закреплена продуктом, модель ${model('worker-default', 'gpt')} закреплена продуктом (равна стандарту)`), text.stdout);
+    assert.ok(text.stdout.includes('Тестировщик перед вливанием: выключен, закреплено продуктом'), text.stdout);
+    assert.ok(text.stdout.includes('Доставка, evidenceLimitSec: 5400, закреплено продуктом'));
+    assert.ok(text.stdout.includes('Доставка, pollSec: 10, следует за паком'));
+    // Deprecated fields only in their own block, after the values.
+    const [values, deprecated] = text.stdout.split('\nУстаревшее:\n');
+    assert.ok(deprecated, text.stdout);
+    for (const field of ['workflows.ship', 'prerequisites.autoreviewHelper', 'models.roles.autoreview', 'models.pairingAccepted', 'issueOnlyLane.enabled'])
+      assert.match(deprecated, new RegExp(`^${field.replaceAll('.', '\\.')}: `, 'm'));
+    assert.doesNotMatch(values, /^workflows\.ship:/m);
+    assert.doesNotMatch(text.stdout, /сменится/);
+    // The same view through the config tool.
+    const viaConfig = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', dir, '--show'], { cwd: own, encoding: 'utf8' });
+    assert.equal(viaConfig.status, 0, viaConfig.stderr);
+    assert.equal(viaConfig.stdout, text.stdout);
+
+    const json = show('--config', file, '--json');
+    assert.equal(json.status, 0, json.stderr);
+    const view = JSON.parse(json.stdout);
+    const worker = view.roles['worker-default'].codex;
+    assert.deepEqual(worker.family, { value: 'codex', resolved: 'gpt', engine: 'codex', source: 'product' });
+    assert.deepEqual(worker.model, { value: model('worker-default', 'gpt'), resolved: model('worker-default', 'gpt'), source: 'product', standard: model('worker-default', 'gpt') });
+    assert.deepEqual(view.roles['code-review'].codex.model, { value: null, resolved: model('code-review', 'gpt'), source: 'pack', standard: model('code-review', 'gpt') });
+    const tester = view.values.find(row => row.key === 'qa.beforeMerge');
+    assert.deepEqual(tester, { key: 'qa.beforeMerge', label: 'Тестировщик перед вливанием', value: false, resolved: false, source: 'product' });
+    for (const row of view.values) for (const field of ['value', 'resolved', 'source']) assert.ok(Object.hasOwn(row, field), `${row.key} ${field}`);
+    assert.ok(view.deprecated.some(entry => entry.field === 'models.roles.autoreview' && entry.kind === 'warn'));
+    assert.equal(view.comparison, null);
+    // Text and JSON are one view.
+    assert.equal(renderText(settingsView({ file })), text.stdout.trimEnd());
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('an alias shows what it resolves to; an older model name is marked with the model the pack releases', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-show-alias-'));
+  try {
+    const config = { schemaVersion: 1, projectName: 'Fixture', models: { roles: {
+      'worker-default': { model: 'gpt-latest' },
+      'worker-complex': { model: legacyWorker, effort: 'xhigh' },
+    } } };
+    config.models.pairingAccepted = pairings({ models: { roles: { 'worker-complex': config.models.roles['worker-complex'] } } });
+    const file = scratchFile(dir, config);
+    const view = settingsView({ file });
+    assert.deepEqual(view.errors, []);
+    const worker = view.roles['worker-default'].codex;
+    assert.equal(worker.model.alias, 'gpt-latest');
+    assert.equal(worker.model.resolved, model('worker-default', 'gpt'));
+    assert.equal(worker.model.source, 'pack');
+    assert.equal(worker.family.source, 'product');
+    const text = renderText(view);
+    assert.ok(text.includes(`Основной исполнитель: семья GPT закреплена продуктом, модель gpt-latest → ${model('worker-default', 'gpt')} следует за паком`), text);
+    assert.ok(text.includes(`модель ${legacyWorker} закреплена продуктом (старое имя, пак выпускает ${model('worker-complex', 'gpt')})`), text);
+    assert.ok(text.split('\nУстаревшее:\n')[1].includes(`Сложный исполнитель: модель ${legacyWorker}, пак выпускает ${model('worker-complex', 'gpt')}`), text);
+    assert.deepEqual(view.legacyModels, [{ role: 'worker-complex', host: 'claude-code', model: legacyWorker, packModel: model('worker-complex', 'gpt') }]);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('«сменится с X на Y» only against another pack with the defaults file, and only for values that follow the pack', () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-show-to-'));
+  try {
+    const file = scratchFile(path.join(scratch, 'product'), monoShape());
+    const next = path.join(scratch, 'next'), older = path.join(scratch, 'older');
+    for (const pack of [next, older]) {
+      for (const name of ['scripts', 'references']) fs.cpSync(path.join(own, name), path.join(pack, name), { recursive: true });
+      fs.writeFileSync(path.join(pack, 'VERSION'), '9.9.9\n');
+    }
+    const defaultsFile = path.join(next, 'scripts/settings-defaults.json'), edited = JSON.parse(fs.readFileSync(defaultsFile, 'utf8'));
+    edited.models.roles['code-review'].gpt.model = nextReviewer;
+    edited.models.roles.qa.claude.effort = 'xhigh';
+    edited.delivery.pollSec = 11;
+    edited.delivery.evidenceLimitSec = 9000;
+    fs.writeFileSync(defaultsFile, JSON.stringify(edited));
+    // A pack from before the defaults file: no comparison line at all.
+    fs.rmSync(path.join(older, 'scripts/settings-defaults.json'));
+
+    const changed = show('--config', file, '--to', next);
+    assert.equal(changed.status, 0, changed.stderr);
+    assert.ok(changed.stdout.includes(`Ревьюер кода: ${model('code-review', 'gpt')}, глубина ${effort('code-review', 'gpt')}, следует за паком; модель сменится с ${model('code-review', 'gpt')} на ${nextReviewer}`), changed.stdout);
+    assert.ok(changed.stdout.includes('Доставка, pollSec: 10, следует за паком, сменится с 10 на 11'), changed.stdout);
+    // Pinned by the product: no change line.
+    assert.ok(changed.stdout.includes('Доставка, evidenceLimitSec: 5400, закреплено продуктом\n'), changed.stdout);
+    assert.ok(changed.stdout.includes(`Тестировщик (модель): ${model('qa', 'claude')}, глубина ${effort('qa', 'claude')}, следует за паком; глубина сменится с ${effort('qa', 'claude')} на xhigh`), changed.stdout);
+    assert.doesNotMatch(changed.stdout, /^Основной исполнитель:.*сменится/m);
+    const json = JSON.parse(show('--config', file, '--to', next, '--json').stdout);
+    assert.deepEqual(json.roles['code-review'].codex.model.change, { from: model('code-review', 'gpt'), to: nextReviewer });
+    assert.equal(json.comparison.available, true);
+    assert.deepEqual(json.comparison.errors, []);
+
+    const without = show('--config', file, '--to', older);
+    assert.equal(without.status, 0, without.stderr);
+    assert.doesNotMatch(without.stdout, /сменится/);
+    assert.match(without.stderr, /no settings defaults file/);
+    assert.equal(JSON.parse(show('--config', file, '--to', older, '--json').stdout).comparison.available, false);
+  } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+});
+
+test('a provider override, an invalid recipe and an invalid rule date are shown as the product set them; bad arguments refuse', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-show-errors-'));
+  try {
+    const provider = { id: 'openai', endpoint: 'https://fixture.example/v1', credentialEnv: 'FIXTURE_KEY' };
+    const file = scratchFile(dir, { schemaVersion: 1, projectName: 'Fixture', models: { roles: { 'idea-helper': { engine: 'codex', model: model('idea-helper', 'gpt'), provider } } } });
+    const view = settingsView({ file });
+    assert.deepEqual(view.errors, []);
+    assert.deepEqual(view.roles['idea-helper'].codex.provider, { value: provider, resolved: { id: 'openai', endpoint: provider.endpoint, credentialEnv: 'FIXTURE_KEY' }, source: 'product' });
+    assert.ok(renderText(view).includes('провайдер openai https://fixture.example/v1 (ключ из FIXTURE_KEY) закреплён продуктом'));
+    assert.equal(view.roles['code-review'].codex.provider.source, 'pack');
+
+    scratchFile(dir, { schemaVersion: 1, projectName: 'Fixture', qa: { beforeMerge: false }, researchGate: { since: null } });
+    const broken = show('--repo', dir, '--json');
+    assert.equal(broken.status, 1);
+    const brokenView = JSON.parse(broken.stdout);
+    const recipe = brokenView.values.find(row => row.key === 'qa.recipe');
+    assert.deepEqual([recipe.value, recipe.resolved, recipe.source], [{ beforeMerge: false }, null, 'product']);
+    assert.ok(brokenView.errors.some(error => error.startsWith('qa: ')));
+    assert.ok(brokenView.errors.some(error => /^rules: researchGate\.since/.test(error)), brokenView.errors.join('\n'));
+
+    assert.equal(show('--repo', dir, '--to', '--json').status, 1);
+    assert.match(show('--repo', dir, '--to', path.join(dir, 'missing')).stderr, /not a pack folder/);
+    scratchFile(dir, { schemaVersion: 1, projectName: 'Fixture', design: { tool: 'bogus' } });
+    assert.ok(settingsView({ file: path.join(dir, '.agents', 'mono-workflow.config.json') }).errors.some(error => error.startsWith('design: ')));
+    // An explicit null is checked before the defaults fill in, as the config check reads it.
+    for (const [field, config] of [['ideaGate', { ideaGate: { since: null } }], ['polishGate', { polishGate: { since: null } }], ['design', { design: { tool: null } }]]) {
+      scratchFile(dir, { schemaVersion: 1, projectName: 'Fixture', ...config });
+      const run = show('--repo', dir, '--json');
+      assert.equal(run.status, 1, field);
+      assert.ok(JSON.parse(run.stdout).errors.some(error => error.includes(field)), `${field}: ${run.stdout}`);
+      const check = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', dir, '--check'], { cwd: own, encoding: 'utf8' });
+      assert.equal(check.status, 1, `${field} config check`);
+    }
+    // The pack's unset Polish date stays allowed.
+    scratchFile(dir, { schemaVersion: 1, projectName: 'Fixture' });
+    assert.deepEqual(settingsView({ file: path.join(dir, '.agents', 'mono-workflow.config.json') }).errors, []);
+    for (const args of [['--print', '--json'], ['--print', '--show', '--json'], ['--check', '--json'], ['--show', '--write'], ['--show', '--clean'], ['--project-name', '--show']]) {
+      const run = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', dir, ...args], { cwd: own, encoding: 'utf8' });
+      assert.equal(run.status, 2, args.join(' '));
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
