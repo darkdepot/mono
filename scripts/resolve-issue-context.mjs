@@ -18,6 +18,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
+import { readConfigFile } from "./settings.mjs";
 
 const MARKER_LINE = "mono-issue-only marker";
 // A real marker line stands alone with 0-3 spaces of indentation. A 4+-space (or
@@ -617,9 +618,9 @@ function sameIdSet(a, b) {
 }
 
 function readConfig(configPath) {
-  const raw = readFileOrFail(configPath, "config");
+  readFileOrFail(configPath, "config");
   try {
-    return JSON.parse(raw);
+    return readConfigFile(configPath);
   } catch (error) {
     violation(`invalid config JSON: ${configPath} (${error.message})`);
     return null; // unreachable

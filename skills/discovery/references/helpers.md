@@ -31,8 +31,8 @@
 и рекомендацией; вопросов нет — до сообщения с решениями, не придумывая вопрос.
 Не вернулась к моменту выбора: показывай без неё; пришла позже и против или
 с новым решением: разбери после ответа до утверждения, затем новый итог
-с вопросом. После последнего сообщения хода её результат не вставляй. Модель и усилие роли
-по `<корень>/references/model-policy.md`. Из Claude Code роль `second-voice`:
+с вопросом. После последнего сообщения хода её результат не вставляй. Модель и усилие роли:
+`node <корень>/scripts/settings.mjs role --role <роль> --host claude-code|codex --config <конфиг>`. Из Claude Code роль `second-voice`:
 `codex exec --ignore-user-config --disable apps --skip-git-repo-check -m <модель> -c model_reasoning_effort=<усилие> -s read-only "<задание>" < /dev/null`;
 из Codex роль `second-voice-alt`: `claude -p --strict-mcp-config --model <модель> --effort <усилие> "<задание>" < /dev/null`,
 нужна сеть. Сама вернула ошибку или пустой ответ: повтори один раз; «Execution error» после твоей остановки не ошибка модели.

@@ -4,6 +4,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { atomicJson, canonical, readJson, validateLanding, withLock, syncDir, isMain } from "../runtime.mjs";
 import { commandFlags, allowedFlags } from "./command-state.mjs";
+import { readConfigFile } from "../settings.mjs";
 
 const SHA = /^[a-f0-9]{40}$/;
 const STATUSES = new Set(["queued", "in_progress", "completed", "waiting", "requested", "pending"]);
@@ -78,7 +79,7 @@ export async function check(args) {
   const file = location(args.root, args.sha);
   repository(args.repo);
   if (!args.config) throw new Error("--config required");
-  const validation = validateLanding(readJson(args.config))?.validation;
+  const validation = validateLanding(readConfigFile(args.config))?.validation;
   if (!validation) return { code: 0, outcome: "pass", reason: "not configured", sha: args.sha, checks: [] };
   return withLock(`${file}.lock`, () => {
     let state;

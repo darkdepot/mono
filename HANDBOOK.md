@@ -441,7 +441,7 @@ Ready — готовность, не старт: обычный проект и 
 `mono:check handoff` проверяет её командой `scripts/polish-gate.mjs check`. Новые
 правила: первая версия записи пакета создана не раньше момента выпуска или ремонт
 добавил доводку. Момент выпуска — точное время UTC `POLISH_RULES_DEFAULT_SINCE` в
-`scripts/idea-gate.mjs` (в 0.59.0 он `null`, и все пакеты идут по прежним правилам;
+`scripts/idea-gate.mjs`, значение `rules.polishSince` в `scripts/settings-defaults.json` (в 0.59.0 он `null`, и все пакеты идут по прежним правилам;
 его ставит отдельное включение после MONO-544), конфиг продукта переопределяет его `polishGate.since`
 (`YYYY-MM-DDTHH:MM:SSZ`; равенство уже новые правила). Пакет, записанный раньше, в
 том числе в тот же день или после мелкого ремонта без доводки, и старый пакет без
@@ -1664,10 +1664,36 @@ Deploy does not alter design memory.
 
 ## Project Config
 
-Optional `design.tool` selects `paper` or `wonder`; omitted `design` or `tool`
+Settings, one rule: the product file `.agents/mono-workflow.config.json` keeps only
+the product's explicit choices; everything else comes from the pack's defaults
+in [scripts/settings-defaults.json](scripts/settings-defaults.json) (role models
+and efforts per family, known older model names, delivery timings, Ship and
+recognised review bots, rule dates, deprecated fields). Every script reads
+settings through one reader, `scripts/settings.mjs`: the raw file, the effective
+values, the source of each value (`pack` or `product`) and the deprecated fields.
+Launch pins, `baseModelConfig`, `deliveryConfig`, `shipBotChecks` and the QA host
+check read the raw main file, so pins and fingerprints do not move. A role `model`
+of `gpt-latest` or `claude-latest` follows the pack's model for that role and
+family; the alias pins the family, and an `engine` of the other family is an
+error. The reader resolves aliases now; launches and pins take them with the next
+task of this package, so until then the config check refuses an alias and asks
+for the model name. While the main file has the old shape (it carries a deprecated field other
+than `workflows.deploy` and `workflows.qa`), a choice the pack writes itself goes
+to `.agents/mono-workflow.choices.json` next to it and the main file stays as it
+is; with a new-shape file the choice goes into the main file
+(`node scripts/settings.mjs choose --repo <product> --set field=value`, under a
+lock; commit it the product's usual way). The choices file overlays the main file
+for stages and the config check. Deprecated fields are accepted with one
+`Warning:` line each; `models.pairingAccepted` and `issueOnlyLane.enabled` are
+accepted quietly. To compare the effective settings two pack versions give
+product files (read only): `node scripts/settings-compare.mjs --old-ref v0.58.0
+<config files>`.
+
+Optional `design.tool` selects `paper`, `wonder` or `figma`; omitted `design` or `tool`
 means `paper`. For example: `"design": {"tool": "wonder"}`. The config checker
 rejects unsupported tools with a `design.tool` error. Design approval records
-use `canvas=<https>` and `tool=paper|wonder`; the PNG archive stays unchanged.
+use `canvas=<https>` and `tool=paper|wonder|figma`; the PNG archive stays unchanged.
+A Design stage without a Figma reference says Figma needs a newer pack.
 
 Optional `qa` defines the independent tester's copy recipe and enables the
 current-head QA merge gate after green ship. `workflows.qa` remains
@@ -1708,7 +1734,7 @@ node scripts/project-config.mjs --repo /path/to/product --project-name Product -
 node scripts/project-config.mjs --repo /path/to/product --check
 ```
 
-Configure product/team names, Linear/repository languages, narrow artifact roots, ship, documentation, review-feedback and deploy targets. Ship and review feedback are built into `mono:ship`: `workflows.ship` accepts `null`, `mono` or `gstack ship`, `workflows.reviewFeedback` accepts `null`, `mono` or `compound-engineering:ce-resolve-pr-feedback`; all of them mean the built-in Ship, and any other value fails the config check with that reason. The old `prerequisites.autoreviewHelper` field is no longer required and is accepted silently. `workflows.implementation` remains valid for existing configs but is no longer read by mono:implement; no external implementation engine or learnings helper is needed. Optional workflows may be `null`. Without a `deploy` block a green PR still merges after all pre-merge checks and closes «выкатили, не проверено»; an invalid block refuses; old `workflows.deploy` and `deployApproval` are accepted and ignored. Optional QA/authentication policy defines how live verification accesses the product; owner-session access requires permission. `--clean` removes legacy generated Mono and previous-brand workflow files while migrating project policy.
+`--write` creates a new product's file with only its name, Linear team and languages; `--check` no longer requires `artifactRoots` or `workflows.*`. A legacy file it migrates keeps what it carried. Configure narrow artifact roots, documentation and deploy targets when needed. Ship and review feedback are built into `mono:ship`: `workflows.ship` and `workflows.reviewFeedback` are deprecated, get a warning whatever they hold and are not read. The old `prerequisites.autoreviewHelper` field is no longer required and gets a deprecation warning. `workflows.implementation` remains valid for existing configs (with a warning) but is no longer read by mono:implement; no external implementation engine or learnings helper is needed. Optional workflows may be `null`. Without a `deploy` block a green PR still merges after all pre-merge checks and closes «выкатили, не проверено»; an invalid block refuses; old `workflows.deploy` and `deployApproval` are accepted and ignored. Optional QA/authentication policy defines how live verification accesses the product; owner-session access requires permission. `--clean` removes legacy generated Mono and previous-brand workflow files while migrating project policy.
 
 Optional `models.roles` overrides model routes within the [role/transport matrix](references/model-policy.md#product-overrides).
 A role override names `engine` or `transport`, `model`, `effort` or `effortByRisk`
@@ -1743,7 +1769,7 @@ builds provider environment from the route and keeps the existing two invocation
 sealed-head requirement and all certification checks. No provider key value belongs
 in config, dispatch, registry or receipts. Resumes keep their original pins.
 
-The owner approves a product deploy block once; the block adds version proof and checks to guarded merge without another approval, and a product without one merges unverified. Mono alone uses delegated package approval. Configure targets with at most five fields (kind included), unknown fields fail. No block is inferred from repository files. Configure `orchestration.transport` and `maxParallelWorkers` (default 3) when needed. Delivery settings default to a 120-second quiet interval, 7,200-second evidence limit, 10-second polling, 420-second acknowledgement wait, one collection retry and at most three counted attempts per task (fixed, with no raise; an `attemptCap` left in the config is ignored). This repository opts in to its own issue-only lane with its owner ID; the lane stays off by default, and consumers enable it explicitly with `issueOnlyLane.enabled` and the canonical approving `ownerPrincipal`. Plugin compatibility and helper policy: [guide](references/install.md).
+The owner approves a product deploy block once; the block adds version proof and checks to guarded merge without another approval, and a product without one merges unverified. Mono alone uses delegated package approval. Configure targets with at most five fields (kind included), unknown fields fail. No block is inferred from repository files. Configure `orchestration.transport` and `maxParallelWorkers` (default 3) when needed. Delivery settings default (values in the defaults file) to a 120-second quiet interval, 7,200-second evidence limit, 10-second polling, 420-second acknowledgement wait, one collection retry and at most three counted attempts per task (fixed, with no raise; an `attemptCap` left in the config is ignored). This repository opts in to its own issue-only lane with its owner ID; the lane stays off by default, and consumers enable it explicitly with `issueOnlyLane.enabled` and the canonical approving `ownerPrincipal`. Plugin compatibility and helper policy: [guide](references/install.md).
 
 The optional `workflows."qa"` setting selects live-sweep browser automation;
 absent or null uses the available runtime tool. `qaAuth` accepts `cookie-import`,

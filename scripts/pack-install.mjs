@@ -8,6 +8,7 @@ import { atomicJson, canonical, readJson, withLock, processTable, processStart, 
 import { updateBlockers, verifyQuiescence } from './verify-pack-state.mjs';
 import { verify as verifyDrain, close as closeDrain } from './orchestrator/landing-drain.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
+import { readConfigFile } from './settings.mjs';
 
 const plugin = 'mono@mono-marketplace', marketplace = 'mono-marketplace';
 const optional = (file, fallback) => fs.existsSync(file) ? readJson(file) : fallback;
@@ -228,7 +229,7 @@ export function verifyInstallQuiescence(root, roots, config, wave = false) {
     const workers = readJson(path.join(dir, 'workers.json'));
     // This wave must retain its landed/stopped provenance until close. These
     // records are history, not active attempts; an unproven/paused one still blocks.
-    const active = dir === root && wave ? Object.fromEntries(Object.entries(workers).filter(([, entry]) => attemptState(dir, entry, readJson(config)).state !== 'landed')) : workers;
+    const active = dir === root && wave ? Object.fromEntries(Object.entries(workers).filter(([, entry]) => attemptState(dir, entry, readConfigFile(config)).state !== 'landed')) : workers;
     verifyQuiescence(readJson(path.join(dir, 'control.json')), active);
   }
 }

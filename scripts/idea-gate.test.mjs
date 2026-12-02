@@ -33,11 +33,11 @@ test('shared design reader normalizes legacy fields and rejects the newest damag
   assert.equal(parsed.fields.canvas, 'https://app.paper.design/file/demo');
   assert.equal(parsed.fields.tool, 'paper');
   assert.equal(Object.hasOwn(parsed.fields, 'paper'), false);
-  for (const tool of ['paper', 'wonder']) {
+  for (const tool of ['paper', 'wonder', 'figma']) {
     const current = { ...legacy, body: legacy.body.replace('paper=', 'canvas=').replace(' images=', ` tool=${tool} images=`) };
     assert.deepEqual(latestDesignApproval([current]).fields, { ...parsed.fields, tool });
     for (const [from, to] of [
-      [`tool=${tool}`, 'tool=figma'], [`tool=${tool} `, ''],
+      [`tool=${tool}`, 'tool=sketch'], [`tool=${tool} `, ''],
       ['canvas=https://app.paper.design/file/demo ', ''],
       ['canvas=', 'paper=https://example.test/old canvas='],
       ['canvas=https:', 'canvas=http:'], ['images=', 'unknown=x images='],

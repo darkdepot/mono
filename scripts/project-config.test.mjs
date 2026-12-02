@@ -26,14 +26,14 @@ test('deploy config is opt-in, strict per target, and legacy approval is ignored
     if (expected) assert.match(result.stderr, /deploy:/);
   }
 });
-test('design config accepts paper/wonder or omitted tool and rejects unsupported values clearly', () => {
+test('design config accepts paper/wonder/figma or omitted tool and rejects unsupported values clearly', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-design-config-'));
   try {
     const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
     fs.mkdirSync(path.join(root, '.agents'));
     for (const [design, valid] of [
       [undefined, true], [{}, true], [{ tool: 'paper' }, true], [{ tool: 'wonder' }, true],
-      [{ tool: 'figma' }, false], [{ tool: null }, false], [{ tool: 1 }, false],
+      [{ tool: 'figma' }, true], [{ tool: 'sketch' }, false], [{ tool: null }, false], [{ tool: 1 }, false],
       [null, false], [[], false], ['wonder', false],
     ]) {
       config.design = design;
@@ -41,31 +41,28 @@ test('design config accepts paper/wonder or omitted tool and rejects unsupported
       const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
       assert.equal(result.status, valid ? 0 : 1, `${JSON.stringify(design)}: ${result.stderr}`);
       if (!valid) assert.match(result.stderr, /design/);
-      if (design && Object.hasOwn(design, 'tool') && !valid) assert.match(result.stderr, /design.tool.*paper.*wonder/);
+      if (design && Object.hasOwn(design, 'tool') && !valid) assert.match(result.stderr, /design.tool.*paper.*wonder.*figma/);
     }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
-test('ship and review feedback accept only built-in Ship names and say why others fail', () => {
+// MONO-545 (U2): Ship is built in; workflows.ship and workflows.reviewFeedback are deprecated fields that warn and
+// never fail the check, whatever they hold.
+test('ship and review feedback are deprecated: any value warns once and passes', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ship-workflow-config-'));
   try {
     const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
     fs.mkdirSync(path.join(root, '.agents'));
-    for (const [field, value, valid] of [
-      ['ship', null, true], ['ship', 'mono', true], ['ship', 'gstack ship', true],
-      ['ship', 'custom ship', false], ['ship', 'compound-engineering:ce-resolve-pr-feedback', false],
-      ['reviewFeedback', null, true], ['reviewFeedback', 'mono', true],
-      ['reviewFeedback', 'compound-engineering:ce-resolve-pr-feedback', true],
-      ['reviewFeedback', 'gstack ship', false], ['reviewFeedback', 'my-resolver', false],
-    ]) {
+    for (const [field, value] of [['ship', null], ['ship', 'gstack ship'], ['ship', 'custom ship'], ['reviewFeedback', 'my-resolver']]) {
       const workflows = { ...config.workflows, [field]: value };
       fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify({ ...config, workflows }));
       const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
-      assert.equal(result.status, valid ? 0 : 1, `${field}=${value}: ${result.stderr}`);
-      if (!valid) assert.match(result.stderr, new RegExp(`workflows\\.${field} .*Ship is built in.*"mono"`));
+      assert.equal(result.status, 0, `${field}=${value}: ${result.stderr}`);
+      assert.equal(result.stdout.split('\n').filter(line => line === `Warning: workflows.${field} is deprecated`).length, 1, result.stdout);
     }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
-test('old review helper prerequisite is optional and an existing value is accepted silently', () => {
+// MONO-545 (U2): the old review helper flag is a deprecated field: accepted with one warning line, never a failure.
+test('old review helper prerequisite is optional and an existing value is accepted with a warning', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-helper-flag-config-'));
   try {
     const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
@@ -75,7 +72,8 @@ test('old review helper prerequisite is optional and an existing value is accept
       fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify(config));
       const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
       assert.equal(result.status, 0, `${JSON.stringify(prerequisites)}: ${result.stderr}`);
-      assert.doesNotMatch(result.stdout + result.stderr, /prerequisites|autoreviewHelper/);
+      const warned = result.stdout.split('\n').filter(line => line === 'Warning: prerequisites.autoreviewHelper is deprecated');
+      assert.equal(warned.length, prerequisites && Object.hasOwn(prerequisites, 'autoreviewHelper') ? 1 : 0, result.stdout);
     }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

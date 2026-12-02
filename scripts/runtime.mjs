@@ -3,6 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
+import { packDefaults, hasPackDefaults, readBaseConfig, shipBotChecks as settingsShipBotChecks, deliveryConfig as settingsDeliveryConfig } from "./settings.mjs";
 
 export const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 export const SURFACE_REVISION = 6;
@@ -475,39 +476,10 @@ export function positive(value, fallback, name) {
   if (!Number.isFinite(value) || value <= 0) throw new Error(`invalid ${name}`);
   return value;
 }
-export function shipBotChecks(config = {}) {
-  const checks = config.orchestration?.ship?.botChecks === undefined ? ["Greptile Review"] : config.orchestration.ship.botChecks;
-  if (!Array.isArray(checks) || checks.some(name => typeof name !== "string" || !name.trim() || name !== name.trim()) ||
-      new Set(checks).size !== checks.length) throw new Error("orchestration.ship.botChecks must be a list of unique bot names");
-  return [...checks];
-}
-
-export function deliveryConfig(source) {
-  const root = typeof source === "string" ? readJson(source) : source ?? {};
-  const configured = root?.orchestration?.delivery;
-  if (configured !== undefined && (configured === null || typeof configured !== "object" || Array.isArray(configured))) {
-    throw new Error("orchestration.delivery must be an object");
-  }
-  const config = configured ?? {};
-  // confirmationTimeoutSec, collectionTimeoutSec and attemptCap (MONO-505) no longer exist; older configs may still carry them.
-  const result = {
-    collectionRetries: config.collectionRetries ?? 1,
-    quietSec: positive(config.quietSec, 120, "quietSec"),
-    evidenceLimitSec: positive(config.evidenceLimitSec, 7200, "evidenceLimitSec"),
-    pollSec: positive(config.pollSec, 10, "pollSec"),
-    stallSec: positive(config.stallSec, 120, "stallSec"),
-    ackWaitSec: positive(config.ackWaitSec, 420, "ackWaitSec"),
-    // The product's full verification needs the host (for example the process table): the collection runs it.
-    hostVerification: config.hostVerification ?? false,
-  };
-  if (!Number.isSafeInteger(result.collectionRetries) || result.collectionRetries < 0)
-    throw new Error("invalid collectionRetries");
-  if (typeof result.hostVerification !== "boolean") throw new Error("orchestration.delivery.hostVerification must be true or false");
-  if (result.ackWaitSec > result.stallSec * 4 - result.pollSec) {
-    throw new Error("ackWaitSec must be <= stallSec * 4 - pollSec");
-  }
-  return result;
-}
+// MONO-545 (U1): settings come through the one reader (scripts/settings.mjs) over the pack's defaults file; these
+// names and signatures stay for their callers, and their output is unchanged.
+export function shipBotChecks(config = {}) { return settingsShipBotChecks(config); }
+export function deliveryConfig(source) { return settingsDeliveryConfig(source); }
 
 export const ROLE_ENGINES = {
   orchestrator: ['claude'], 'second-voice': ['codex'], 'second-voice-alt': ['claude'],
@@ -530,9 +502,35 @@ function fields(value, allowed, label) {
 function token(value, label) {
   need(typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._/:\[\]-]{0,199}$/.test(value) && !/^sk[-_]/i.test(value), `${label} must be a non-secret identifier`);
 }
+// Role defaults for a host from the pack's defaults file (U2); `skillsRoot` is the pack folder.
 export function roleDefaults(skillsRoot, host = 'codex') {
   need(['claude-code', 'codex'].includes(host), 'unsupported idea-helper host');
-  const directory = packLayout(skillsRoot).policyDirectory;
+  const layout = packLayout(skillsRoot);
+  if (!hasPackDefaults(layout.root)) return policyTableDefaults(layout.policyDirectory, host);
+  const settings = packDefaults(layout.root), defaults = {};
+  for (const [role, engines] of Object.entries(ROLE_ENGINES)) {
+    const family = ['idea-helper', 'scout'].includes(role) ? settings.models.hostFamilies[host]
+      : Object.keys(settings.models.families).find(name => settings.models.families[name] === engines[0]);
+    const entry = settings.models.roles[role]?.[family], engine = settings.models.families[family];
+    need(object(entry) && engine === (['idea-helper', 'scout'].includes(role) ? (host === 'claude-code' ? 'claude' : 'codex') : engines[0]) &&
+      typeof entry.model === 'string' && entry.model, `policy role unavailable: ${role}`);
+    if (role === 'autoreview') {
+      // Legacy reviewer: only old launch pins and product configs name it, so its route stays resolvable byte for byte.
+      const effortByRisk = entry.effortByRisk;
+      need(object(effortByRisk) && Object.keys(effortByRisk).length === RISK_KEYS.length &&
+        RISK_KEYS.every(risk => EFFORTS.claude.includes(effortByRisk[risk])), 'policy autoreview route invalid');
+      defaults[role] = { engine, model: entry.model, provider: { id: NATIVE_PROVIDERS[engine], endpoint: null }, credentialEnv: null,
+        effortByRisk: Object.fromEntries(RISK_KEYS.map(risk => [risk, effortByRisk[risk]])) };
+      continue;
+    }
+    need(role === 'orchestrator' ? entry.effort === null : EFFORTS[engine].includes(entry.effort), `policy effort unavailable: ${role}`);
+    defaults[role] = { engine, model: entry.model, effort: role === 'orchestrator' ? null : entry.effort,
+      provider: { id: NATIVE_PROVIDERS[engine], endpoint: null }, credentialEnv: null };
+  }
+  return defaults;
+}
+// A pack folder from before MONO-545 has no defaults file: its routes come from its policy table, as that pack read them.
+function policyTableDefaults(directory, host) {
   const policy = fs.readFileSync(path.join(directory, 'model-policy.md'), 'utf8');
   const defaults = {};
   for (const [role, engines] of Object.entries(ROLE_ENGINES)) {
@@ -680,13 +678,7 @@ export function resolveRole(role, config = {}, options = {}) {
   return { ...route, fingerprint: digest({ route, configDigest: digest(config) }) };
 }
 export function baseModelConfig(worktree, base) {
-  need(/^[a-f0-9]{40}$/.test(base), 'immutable base commit required');
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-  Object.assign(env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null', GIT_NO_LAZY_FETCH: '1' });
-  const git = args => execFileSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'advice.graftFileDeprecated=false', ...args], { cwd: worktree, env, encoding: 'utf8' });
-  const file = '.agents/mono-workflow.config.json';
-  if (!git(['ls-tree', base, '--', file]).trim()) return {};
-  return JSON.parse(git(['show', `${base}:${file}`]));
+  return readBaseConfig(worktree, base);
 }
 // Launch pins bind the worker and the review round roles; a launch prepared by an older pack pinned the
 // legacy reviewer instead (legacyReviewer), and both shapes stay valid until that attempt ends.

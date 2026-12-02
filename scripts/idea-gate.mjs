@@ -4,15 +4,18 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { digest, isMain, resolveRole } from './runtime.mjs';
+import { digest, isMain } from './runtime.mjs';
+import { packDefaults, readSettings, roleRoute } from './settings.mjs';
 
-export const IDEA_GATE_DEFAULT_SINCE = '2026-10-18';
-export const RESEARCH_GATE_DEFAULT_SINCE = '2026-10-19';
+// MONO-545 (U2): the rule dates live in the pack's defaults file (`rules` in scripts/settings-defaults.json).
+const RULES = packDefaults().rules;
+export const IDEA_GATE_DEFAULT_SINCE = RULES.ideaSince;
+export const RESEARCH_GATE_DEFAULT_SINCE = RULES.researchSince;
 // MONO-522 (U13): the release moment of the polish task rules, an exact UTC instant (YYYY-MM-DDTHH:MM:SSZ).
 // null until a separate switch-on after MONO-544 sets it: every package stays on the old rules unless a repair adds
 // the polish task.
 // A product overrides it with `polishGate.since` (scripts/polish-gate.mjs).
-export const POLISH_RULES_DEFAULT_SINCE = null;
+export const POLISH_RULES_DEFAULT_SINCE = RULES.polishSince;
 // Entry and all record writers activate together; no product override (U14).
 const DESIGN_ROUTE_ENABLED = true;
 const DESIGN_HOME = path.join(os.homedir(), '.mono-agent-workflow', 'design');
@@ -547,7 +550,7 @@ export function latestDesignApproval(comments) {
   } else if (!Object.hasOwn(d, 'canvas') || !Object.hasOwn(d, 'tool')) fail('bad-record');
   if (!uuid(d.project) || !uuid(d.prd) || !Number.isFinite(date(d['prd-updatedAt'])) ||
       !/^[a-f0-9]{64}$/.test(d.images) || !['tech-evaluation', 'handoff'].includes(d.next) ||
-      !/^https:\/\/[^\s]+$/.test(d.canvas) || !['paper', 'wonder'].includes(d.tool)) fail('bad-record');
+      !/^https:\/\/[^\s]+$/.test(d.canvas) || !['paper', 'wonder', 'figma'].includes(d.tool)) fail('bad-record');
   return approval;
 }
 
@@ -769,12 +772,14 @@ function authoringMain(argv) {
       if (!allowed.includes(key) || key in options || !argv.length || argv[0].startsWith('--')) fail('read-failed');
       options[key] = argv.shift();
     }
-    const config = options['--config'] ? readJson(options['--config']) : {};
+    const config = options['--config'] ? readSettings({ file: options['--config'], overlay: command === 'helper' }).merged : {};
     validateIdeaGate(config.ideaGate);
     if (command === 'record') return recordIdea(options, config);
     if (command === 'helper') {
       if (!['claude-code', 'codex'].includes(options['--host'])) fail('read-failed');
-      console.log(JSON.stringify(resolveRole('scout', config, { host: options['--host'], packRoot: path.resolve(import.meta.dirname, '..') })));
+      // The scout route through the settings reader (the product's choices and aliases), fingerprinted as resolveRole does.
+      const route = roleRoute('scout', config, { host: options['--host'], packRoot: path.resolve(import.meta.dirname, '..') });
+      console.log(JSON.stringify({ ...route, fingerprint: digest({ route, configDigest: digest(config) }) }));
       return;
     }
     result = verifyDump(options, config);

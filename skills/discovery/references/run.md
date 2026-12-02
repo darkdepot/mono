@@ -39,8 +39,8 @@ node <корень>/scripts/idea-gate.mjs check --mode fresh --dump <папка>
 Блок не читается, их несколько, исход вне набора или нет `reason` у `hold`/
 `not-required`: стоп, `mono:research`. Несколько документов: спроси, какой действует,
 ссылку в журнал и комментарий решений. Нет: `mono:research`, кроме пакета с последним
-одобрением строго до `researchGate.since` (нет: `RESEARCH_GATE_DEFAULT_SINCE`
-в `<корень>/scripts/idea-gate.mjs`; в журнал «до Research»).
+одобрением строго до `researchGate.since` (нет: `rules.researchSince`
+в `<корень>/scripts/settings-defaults.json`; в журнал «до Research»).
 
 ## До первого сообщения
 

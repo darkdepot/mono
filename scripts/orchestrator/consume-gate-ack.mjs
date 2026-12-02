@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
-import { flags, readJson, atomicJson, withLock, digest, syncDir, durableDirectory, isMain, processStart } from "../runtime.mjs";
+import { flags, readJson, atomicJson, withLock, digest, syncDir, durableDirectory, isMain, processStart, deliveryConfig } from "../runtime.mjs";
 import { workerTransport } from "../worker-transport.mjs";
 import { correlatedDeliveryReport } from "../delivery-state.mjs";
 
@@ -13,7 +13,7 @@ function waitingWriter(entry, issue, attempt) {
   return transport.waitingCommand(entry, issue, attempt);
 }
 
-export async function consumeAck({ root, issue, attempt, outcome, readback, stallSec = 120 }) {
+export async function consumeAck({ root, issue, attempt, outcome, readback, stallSec = deliveryConfig({}).stallSec }) {
   if (!/^[A-Z][A-Z0-9]*-\d+$/.test(issue) || !Number.isInteger(attempt) || attempt < 1 || !["applied", "blocked", "rejected"].includes(outcome)) throw new Error("invalid consumption request");
   return withLock(path.join(root, "launch.lock"), async () => {
     const registryFile = path.join(root, "workers.json"), registry = readJson(registryFile), entry = registry[issue];

@@ -1,0 +1,305 @@
+#!/usr/bin/env node
+// MONO-545 (U1, U2, U3, U9): the one reader of a product's settings. The pack's defaults live in one file
+// (scripts/settings-defaults.json); the product file keeps only its explicit choices. The reader returns the raw
+// file, the effective settings, where each value comes from (`pack` or `product`) and the deprecated fields it holds.
+// Launch pins and gates keep reading the raw main file (baseModelConfig, deliveryConfig, shipBotChecks in runtime.mjs
+// go through here unchanged), so pins and fingerprints stay as they were.
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { ROLE_ENGINES, validateModels, validateLanding, withLockSync } from './runtime.mjs';
+import { qaRecipeSource } from './qa-recipe.mjs';
+
+export const SETTINGS_DEFAULTS_FILE = 'scripts/settings-defaults.json';
+export const CONFIG_FILE = '.agents/mono-workflow.config.json';
+export const CHOICES_FILE = '.agents/mono-workflow.choices.json';
+const OWN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const HOSTS = ['claude-code', 'codex'];
+const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+
+// The pack's defaults; `root` is a pack folder (the attempt's pack for its own routes).
+export function packDefaults(root = OWN_ROOT) {
+  return readJson(path.join(root, SETTINGS_DEFAULTS_FILE));
+}
+export function hasPackDefaults(root = OWN_ROOT) {
+  return fs.existsSync(path.join(root, SETTINGS_DEFAULTS_FILE));
+}
+
+function positive(value, fallback, name) {
+  value = value ?? fallback;
+  if (!Number.isFinite(value) || value <= 0) throw new Error(`invalid ${name}`);
+  return value;
+}
+// Delivery timings: the product's orchestration.delivery over the pack's defaults.
+export function deliveryConfig(source, packRoot = OWN_ROOT) {
+  const root = typeof source === 'string' ? readJson(source) : source ?? {};
+  const configured = root?.orchestration?.delivery;
+  if (configured !== undefined && !object(configured)) throw new Error('orchestration.delivery must be an object');
+  const config = configured ?? {}, pack = packDefaults(packRoot).delivery;
+  // confirmationTimeoutSec, collectionTimeoutSec and attemptCap (MONO-505) no longer exist; older configs may still carry them.
+  const result = {
+    collectionRetries: config.collectionRetries ?? pack.collectionRetries,
+    quietSec: positive(config.quietSec, pack.quietSec, 'quietSec'),
+    evidenceLimitSec: positive(config.evidenceLimitSec, pack.evidenceLimitSec, 'evidenceLimitSec'),
+    pollSec: positive(config.pollSec, pack.pollSec, 'pollSec'),
+    stallSec: positive(config.stallSec, pack.stallSec, 'stallSec'),
+    ackWaitSec: positive(config.ackWaitSec, pack.ackWaitSec, 'ackWaitSec'),
+    // The product's full verification needs the host (for example the process table): the collection runs it.
+    hostVerification: config.hostVerification ?? pack.hostVerification,
+  };
+  if (!Number.isSafeInteger(result.collectionRetries) || result.collectionRetries < 0)
+    throw new Error('invalid collectionRetries');
+  if (typeof result.hostVerification !== 'boolean') throw new Error('orchestration.delivery.hostVerification must be true or false');
+  if (result.ackWaitSec > result.stallSec * 4 - result.pollSec) {
+    throw new Error('ackWaitSec must be <= stallSec * 4 - pollSec');
+  }
+  return result;
+}
+// Bots Ship waits for: the product's orchestration.ship.botChecks, otherwise the pack's.
+export function shipBotChecks(config = {}, packRoot = OWN_ROOT) {
+  const checks = config.orchestration?.ship?.botChecks === undefined ? packDefaults(packRoot).reviewBots.ship : config.orchestration.ship.botChecks;
+  if (!Array.isArray(checks) || checks.some(name => typeof name !== 'string' || !name.trim() || name !== name.trim()) ||
+      new Set(checks).size !== checks.length) throw new Error('orchestration.ship.botChecks must be a list of unique bot names');
+  return [...checks];
+}
+
+// The product file (or another settings file) at an immutable commit; `missing` is returned when it is absent.
+export function readBaseConfig(worktree, base, file = CONFIG_FILE, missing = {}) {
+  if (!/^[a-f0-9]{40}$/.test(base)) throw new Error('models: immutable base commit required');
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+  Object.assign(env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null', GIT_NO_LAZY_FETCH: '1' });
+  const git = args => execFileSync('git', ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'advice.graftFileDeprecated=false', ...args], { cwd: worktree, env, encoding: 'utf8' });
+  if (!git(['ls-tree', base, '--', file]).trim()) return missing;
+  return JSON.parse(git(['show', `${base}:${file}`]));
+}
+// Raw product file by path: what gates and comparisons use (no overlay, no defaults).
+export function readConfigFile(file) {
+  return readJson(file);
+}
+
+const has = (value, dotted) => {
+  let at = value;
+  for (const key of dotted.split('.')) {
+    if (!object(at) || !Object.hasOwn(at, key)) return false;
+    at = at[key];
+  }
+  return true;
+};
+const getPath = (value, dotted) => dotted.split('.').reduce((at, key) => object(at) ? at[key] : undefined, value);
+const FIELD = /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/;
+const UNSAFE = new Set(['__proto__', 'prototype', 'constructor']);
+function fieldPath(dotted) {
+  const keys = typeof dotted === 'string' && FIELD.test(dotted) ? dotted.split('.') : null;
+  if (!keys || keys.some(key => UNSAFE.has(key))) throw new Error(`choice: invalid field ${JSON.stringify(dotted)}`);
+  return keys;
+}
+function setPath(target, dotted, value) {
+  const keys = fieldPath(dotted);
+  let at = target;
+  for (const key of keys.slice(0, -1)) {
+    // A choice names a whole value; it never edits inside a list or replaces a list or text with an object.
+    if (Object.hasOwn(at, key) && at[key] !== null && !object(at[key])) throw new Error(`choice: ${dotted} goes inside a value that is not an object`);
+    if (!Object.hasOwn(at, key) || at[key] === null) at[key] = {};
+    at = at[key];
+  }
+  at[keys.at(-1)] = value;
+}
+
+// U2: deprecated fields the file still carries; `warn` fields get one warning line each in the config check,
+// `silent` ones are accepted quietly, `humanText` ones are deprecated but stay through a rewrite.
+export function deprecatedFields(config, defaults = packDefaults()) {
+  const found = [];
+  for (const kind of ['warn', 'silent', 'humanText'])
+    for (const field of defaults.deprecatedFields[kind]) if (has(config, field)) found.push({ field, kind });
+  return found;
+}
+// S1: the old shape carries a deprecated field other than the human-text ones; the pack then writes its own
+// choices to the choices file and leaves the main file as it is.
+export function isOldShape(config, defaults = packDefaults()) {
+  return deprecatedFields(config, defaults).some(entry => entry.kind !== 'humanText');
+}
+
+// Choices overlay the main file before anything is resolved: objects merge, any other value replaces.
+export function overlayChoices(main, choices) {
+  if (!object(choices)) return main;
+  const merge = (left, right) => {
+    if (!object(left) || !object(right)) return structuredClone(right);
+    const out = structuredClone(left);
+    for (const [key, value] of Object.entries(right)) {
+      if (UNSAFE.has(key)) throw new Error(`choices: invalid field ${JSON.stringify(key)}`);
+      out[key] = merge(Object.hasOwn(left, key) ? left[key] : undefined, value);
+    }
+    return out;
+  };
+  return merge(main ?? {}, choices);
+}
+
+const familyOfEngine = (defaults, engine) => Object.entries(defaults.models.families).find(([, value]) => value === engine)?.[0] ?? null;
+const TRANSPORT_ENGINES = { 'codex-cli': 'codex', 'claude-cli': 'claude', 'claude-code-desktop': 'claude', fallback: 'claude', codex: 'codex', claude: 'claude', kimi: 'kimi', pi: 'pi' };
+// U3: `gpt-latest` / `claude-latest` follow the pack's model for that role and family. The alias names the family
+// (pinned by the product); an explicit engine of another family is a config error; without one the alias sets it.
+export function resolveAliases(config, packRoot = OWN_ROOT) {
+  const defaults = packDefaults(packRoot), aliases = [];
+  const roles = config?.models?.roles;
+  if (!object(roles) || !Object.values(roles).some(route => object(route) && Object.hasOwn(defaults.models.aliases, route.model)))
+    return { config, aliases };
+  const resolved = structuredClone(config);
+  for (const [role, route] of Object.entries(resolved.models.roles)) {
+    if (!object(route) || !Object.hasOwn(defaults.models.aliases, route.model)) continue;
+    const family = defaults.models.aliases[route.model], engine = defaults.models.families[family];
+    const named = route.transport !== undefined ? TRANSPORT_ENGINES[route.transport] : route.engine;
+    if (named !== undefined && named !== engine) throw new Error(`models: ${role}: ${route.model} names the ${family} family; engine ${named} is another family`);
+    const pack = defaults.models.roles[role]?.[family];
+    if (!pack || !(ROLE_ENGINES[role] ?? []).includes(engine)) throw new Error(`models: ${role}: the pack has no ${family} model for this role`);
+    aliases.push({ role, alias: route.model, family, model: pack.model });
+    route.model = pack.model;
+    if (route.transport === undefined) route.engine = engine;
+    if (role === 'autoreview') { if (route.effortByRisk === undefined) route.effortByRisk = { ...pack.effortByRisk }; }
+    else if (route.effort === undefined && pack.effort !== null) route.effort = pack.effort;
+  }
+  return { config: resolved, aliases };
+}
+
+function sibling(file, name) {
+  return path.basename(file) === path.basename(CONFIG_FILE) ? path.join(path.dirname(file), path.basename(name)) : null;
+}
+function readChoices({ file, worktree, base, choices }) {
+  if (choices !== undefined) return choices;
+  if (base) return readBaseConfig(worktree, base, CHOICES_FILE, null);
+  const choicesFile = file ? sibling(file, CHOICES_FILE) : worktree ? path.join(worktree, CHOICES_FILE) : null;
+  return choicesFile && fs.existsSync(choicesFile) ? readJson(choicesFile) : null;
+}
+
+// One route per role and host with the product's choices and aliases resolved.
+export function roleRoute(role, config, { host = 'codex', packRoot = OWN_ROOT } = {}) {
+  const { config: resolved } = resolveAliases(config, packRoot);
+  const routes = validateModels(resolved, { packRoot, host, ...(['code-review', 'code-review-checker'].includes(role) ? { reviewerRole: 'code-review' } : {}) });
+  if (!Object.hasOwn(routes, role)) throw new Error(`models: unknown role ${role}`);
+  return routes[role];
+}
+
+// U1: the reader. Input: a settings file by path (its copies too), a worktree with an optional immutable `base`,
+// or a parsed `config`. A sibling choices file overlays the main one (U9) unless `overlay` is false.
+export function readSettings({ file, worktree, base, config, choices, overlay = true, packRoot = OWN_ROOT } = {}) {
+  const defaults = packDefaults(packRoot);
+  const raw = config ?? (file ? readJson(file) : base ? readBaseConfig(worktree, base) : (() => {
+    const main = path.join(worktree, CONFIG_FILE);
+    return fs.existsSync(main) ? readJson(main) : {};
+  })());
+  const chosen = overlay ? readChoices({ file, worktree, base, choices }) : null;
+  const merged = overlayChoices(raw, chosen);
+  const errors = [], effective = {}, sources = {};
+  const source = field => has(merged, field) && getPath(merged, field) !== null ? 'product' : 'pack';
+  const section = (name, compute) => { try { effective[name] = compute(); } catch (error) { errors.push(error.message.startsWith(`${name}:`) ? error.message : `${name}: ${error.message}`); } };
+  let aliases = [];
+  section('models', () => {
+    const result = resolveAliases(merged, packRoot);
+    aliases = result.aliases;
+    const out = {};
+    for (const host of HOSTS) {
+      // Each role as resolveRole checks it (the review round roles with their own pairing rule); one refused role
+      // is an error of its own and leaves the other routes.
+      const routes = {};
+      for (const role of Object.keys(ROLE_ENGINES)) {
+        try { routes[role] = roleRoute(role, result.config, { host, packRoot }); }
+        catch (error) { routes[role] = { error: error.message }; errors.push(`models: ${host} ${role}: ${error.message.replace(/^models: /, '')}`); }
+      }
+      out[host] = routes;
+      for (const role of Object.keys(routes)) for (const field of ['engine', 'model', 'effort']) {
+        const alias = aliases.find(entry => entry.role === role);
+        sources[`models.${host}.${role}.${field}`] = alias && field !== 'effort'
+          ? (field === 'engine' ? 'product' : 'pack')
+          : field === 'engine' && has(merged, `models.roles.${role}.transport`) ? 'product'
+            : source(`models.roles.${role}.${field === 'effort' && role === 'autoreview' ? 'effortByRisk' : field}`);
+      }
+    }
+    return out;
+  });
+  section('delivery', () => {
+    const value = deliveryConfig(merged, packRoot);
+    for (const key of Object.keys(value)) sources[`delivery.${key}`] = source(`orchestration.delivery.${key}`);
+    return value;
+  });
+  section('reviewBots', () => { sources.reviewBots = source('orchestration.ship.botChecks'); return shipBotChecks(merged, packRoot); });
+  section('landing', () => { sources.landing = source('landing'); return validateLanding(merged); });
+  sources['qa.beforeMerge'] = source('qa.beforeMerge');
+  effective.qa = { beforeMerge: merged.qa?.beforeMerge !== false };
+  try { effective.qa.recipe = qaRecipeSource(merged); } catch (error) { effective.qa.recipe = null; errors.push(`qa: ${error.message}`); }
+  section('design', () => { sources['design.tool'] = source('design.tool'); return { tool: getPath(merged, 'design.tool') ?? 'paper' }; });
+  section('rules', () => {
+    for (const [key, field] of [['ideaSince', 'ideaGate.since'], ['researchSince', 'researchGate.since'], ['polishSince', 'polishGate.since']])
+      sources[`rules.${key}`] = source(field);
+    return {
+      ideaSince: merged.ideaGate?.since ?? defaults.rules.ideaSince,
+      researchSince: merged.researchGate?.since === undefined ? defaults.rules.researchSince : merged.researchGate.since,
+      polishSince: merged.polishGate?.since ?? defaults.rules.polishSince,
+    };
+  });
+  return { raw, choices: chosen, merged, effective, sources, aliases, deprecated: deprecatedFields(raw, defaults),
+    shape: isOldShape(raw, defaults) ? 'old' : 'new', errors };
+}
+
+// The replacement keeps an existing file's permissions; a new file gets the umask's.
+function writeFileAtomic(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const mode = fs.existsSync(file) ? fs.statSync(file).mode & 0o777 : null;
+  const temp = `${file}.${crypto.randomUUID()}.tmp`;
+  const fd = fs.openSync(temp, 'wx', mode ?? 0o666);
+  try {
+    if (mode !== null) fs.fchmodSync(fd, mode);
+    fs.writeFileSync(fd, JSON.stringify(value, null, 2) + '\n'); fs.fsyncSync(fd);
+  } finally { fs.closeSync(fd); }
+  fs.renameSync(temp, file);
+}
+// U9: the one helper for a choice the pack writes itself (design tool, tester switch, recipe, a model). With the main
+// file in the old shape the choice goes to the choices file and the main file stays byte for byte; otherwise into
+// the main file. A choices file that already exists keeps taking choices (it overlays the main file, so a choice
+// written under it would not show); only the rewrite merges it into the main file. Under a lock and atomic, so
+// concurrent writers keep both choices. Returns the written file; the product commits it its usual way.
+export function writeChoice(repo, values) {
+  if (!object(values) || !Object.keys(values).length) throw new Error('choice: nothing to write');
+  for (const field of Object.keys(values)) fieldPath(field);
+  const main = path.join(repo, CONFIG_FILE), choices = path.join(repo, CHOICES_FILE);
+  if (!fs.existsSync(main)) throw new Error(`choice: ${CONFIG_FILE} missing; create it with project-config.mjs --write`);
+  return withLockSync(path.join(repo, '.agents', 'mono-workflow.settings.lock'), () => {
+    const config = readJson(main), target = isOldShape(config) || fs.existsSync(choices) ? choices : main;
+    const current = target === main ? config : fs.existsSync(choices) ? readJson(choices) : {};
+    for (const [field, value] of Object.entries(values)) setPath(current, field, value);
+    writeFileAtomic(target, current);
+    return target;
+  }, { tries: 100, delayMs: 20 });
+}
+
+function parseValue(text) {
+  try { return JSON.parse(text); } catch { return text; }
+}
+// runtime.mjs imports this module, so its isMain is not ready at this module's top level.
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {
+  const [command, ...argv] = process.argv.slice(2);
+  try {
+    const options = {}, sets = {};
+    while (argv.length) {
+      const key = argv.shift(), value = argv.shift();
+      if (!key?.startsWith('--') || value === undefined) throw new Error(`invalid argument ${key}`);
+      if (key === '--set') {
+        const at = value.indexOf('=');
+        if (at < 1) throw new Error('--set requires FIELD=VALUE');
+        sets[value.slice(0, at)] = parseValue(value.slice(at + 1));
+      } else options[key.slice(2)] = value;
+    }
+    if (command === 'role') {
+      if (!options.role || !HOSTS.includes(options.host ?? 'codex')) throw new Error('role requires --role ROLE [--host claude-code|codex] [--config FILE]');
+      const merged = options.config ? readSettings({ file: path.resolve(options.config) }).merged : {};
+      console.log(JSON.stringify(roleRoute(options.role, merged, { host: options.host ?? 'codex' })));
+    } else if (command === 'choose') {
+      if (!options.repo) throw new Error('choose requires --repo DIR --set FIELD=VALUE');
+      console.log(writeChoice(path.resolve(options.repo), sets));
+    } else {
+      console.log('Usage: settings.mjs role --role ROLE [--host claude-code|codex] [--config FILE]\n       settings.mjs choose --repo DIR --set FIELD=VALUE [--set ...]\n       (compare old and new effective settings: settings-compare.mjs)');
+      if (command !== '--help') process.exitCode = 2;
+    }
+  } catch (error) { console.error(error.message); process.exitCode = 1; }
+}

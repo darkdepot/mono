@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import { atomicJson, canonical, readJson, validateLanding, withLock, syncDir, isMain } from "../runtime.mjs";
 import { commandFlags, allowedFlags, registryEntry, landedShip, attemptState, retiredShip } from "./command-state.mjs";
 import { check } from "./landing-guard.mjs";
+import { readConfigFile } from "../settings.mjs";
 
 const SHA = /^[a-f0-9]{40}$/;
 const sameLanding = (a, b) => ["repo", "issue", "attempt", "pr", "head", "mergeSha", "mergedAt"].every(key => a[key] === b[key]);
@@ -65,7 +66,7 @@ async function record(args) {
       repo = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/?$/.exec(origin)?.[1]?.replace(/\.git$/, "");
       if (!repo) throw new Error("GitHub record repository unavailable; provide --repo OWNER/NAME");
     }
-    const ship = landedShip(args.root, entry, repo, readJson(args.config));
+    const ship = landedShip(args.root, entry, repo, readConfigFile(args.config));
     if (pr !== ship.pr) throw new Error("PR does not match confirmed ship certificate");
     const data = mergedPull(ship, pr);
     const value = { repo: ship.repo, issue: args.issue, attempt, pr, head: ship.head, mergeSha: data.merge_commit_sha, mergedAt: data.merged_at };
@@ -110,7 +111,7 @@ export async function verify(args, { underInstallLocks = false } = {}) {
   const holdLaunch = action => underInstallLocks ? action() : locked(path.join(args.root, "launch.lock"), action);
   return holdLaunch(() => locked(`${pendingFile(args.root)}.lock`, async () => {
     requireHalt(args.root);
-    const readiness = statusUnderLaunchLock(args.root, readJson(args.config));
+    const readiness = statusUnderLaunchLock(args.root, readConfigFile(args.config));
     if (readiness.code !== 0) throw new Error(`active attempts block installation: ${readiness.blockers.map(row => `${row.issue}: ${row.reason}`).join("; ")}`);
     const records = pending(args.root).sort((a, b) => a.issue < b.issue ? -1 : a.issue > b.issue ? 1 : a.attempt - b.attempt);
     if (!records.length) throw new Error("no pending installation records");
@@ -119,7 +120,7 @@ export async function verify(args, { underInstallLocks = false } = {}) {
       // MONO-542: an attempt retired with its record still pending is read from its retire receipt and archive.
       const registryFile = path.join(args.root, "workers.json");
       const registered = (fs.existsSync(registryFile) ? readJson(registryFile) : {})[record.issue]?.attempt === record.attempt;
-      const ship = registered ? landedShip(args.root, registryEntry(args.root, record.issue, record.attempt), record.repo, readJson(args.config))
+      const ship = registered ? landedShip(args.root, registryEntry(args.root, record.issue, record.attempt), record.repo, readConfigFile(args.config))
         : retiredShip(args.root, record.issue, record.attempt, record.repo);
       if (repo && (repo !== ship.repo || branch !== ship.branch)) throw new Error("batch contains different repositories/landing branches");
       repo = ship.repo; branch = ship.branch;
@@ -182,9 +183,9 @@ if (isMain(import.meta.url)) {
       if (!Object.hasOwn(commands, command)) throw new Error("expected record, status, verify or close");
       allowedFlags(args, ["root", "config", "json", ...commands[command]]);
       if (!path.isAbsolute(args.root ?? "") || !args.config) throw new Error("absolute --root and --config required");
-      const policy = validateLanding(readJson(args.config));
+      const policy = validateLanding(readConfigFile(args.config));
       const result = policy?.install !== "wave-drain" ? { code: 0, outcome: "not configured" } :
-        command === "record" ? await record(args) : command === "status" ? await locked(path.join(args.root, "launch.lock"), () => statusUnderLaunchLock(args.root, readJson(args.config))) : command === "verify" ? await verify(args) : await close(args);
+        command === "record" ? await record(args) : command === "status" ? await locked(path.join(args.root, "launch.lock"), () => statusUnderLaunchLock(args.root, readConfigFile(args.config))) : command === "verify" ? await verify(args) : await close(args);
       console.log(args.json ? JSON.stringify(result) : `landing-drain: ${result.outcome}\n${JSON.stringify(result, null, 2)}`); process.exitCode = result.code;
     }
   } catch (error) { console.error(`landing-drain: stop: ${error.message}`); process.exitCode = 1; }
