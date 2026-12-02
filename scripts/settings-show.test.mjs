@@ -171,6 +171,18 @@ test('a provider override, an invalid recipe and an invalid rule date are shown 
     assert.match(show('--repo', dir, '--to', path.join(dir, 'missing')).stderr, /not a pack folder/);
     scratchFile(dir, { schemaVersion: 1, projectName: 'Fixture', design: { tool: 'bogus' } });
     assert.ok(settingsView({ file: path.join(dir, '.agents', 'mono-workflow.config.json') }).errors.some(error => error.startsWith('design: ')));
+    // An explicit null is checked before the defaults fill in, as the config check reads it.
+    for (const [field, config] of [['ideaGate', { ideaGate: { since: null } }], ['polishGate', { polishGate: { since: null } }], ['design', { design: { tool: null } }]]) {
+      scratchFile(dir, { schemaVersion: 1, projectName: 'Fixture', ...config });
+      const run = show('--repo', dir, '--json');
+      assert.equal(run.status, 1, field);
+      assert.ok(JSON.parse(run.stdout).errors.some(error => error.includes(field)), `${field}: ${run.stdout}`);
+      const check = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', dir, '--check'], { cwd: own, encoding: 'utf8' });
+      assert.equal(check.status, 1, `${field} config check`);
+    }
+    // The pack's unset Polish date stays allowed.
+    scratchFile(dir, { schemaVersion: 1, projectName: 'Fixture' });
+    assert.deepEqual(settingsView({ file: path.join(dir, '.agents', 'mono-workflow.config.json') }).errors, []);
     for (const args of [['--print', '--json'], ['--print', '--show', '--json'], ['--check', '--json'], ['--show', '--write'], ['--show', '--clean'], ['--project-name', '--show']]) {
       const run = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', dir, ...args], { cwd: own, encoding: 'utf8' });
       assert.equal(run.status, 2, args.join(' '));

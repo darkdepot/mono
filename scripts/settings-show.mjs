@@ -71,16 +71,21 @@ function valueRows(settings) {
   return rows;
 }
 
-// Values the reader passes through unchecked: rule dates (as the gates read them, a disabled Polish rule included)
-// and the design tool (as the config check reads it). The view names an invalid one as an error.
+// Values the reader passes through unchecked: rule dates and the design tool. The product's own fields are checked
+// before the defaults fill in, as the config check reads them (an explicit null included); the effective rule dates
+// as the gates read them, where an unset Polish date of the pack stays allowed. An invalid one is an error.
 function passThroughErrors(settings) {
-  const errors = [], rules = settings.effective.rules;
+  const errors = new Set(), rules = settings.effective.rules, merged = settings.merged ?? {};
+  for (const [check, field] of [[validateIdeaGate, 'ideaGate'], [validateResearchGate, 'researchGate'], [validatePolishGate, 'polishGate']])
+    try { check(merged[field]); } catch (error) { errors.add(`rules: ${error.message}`); }
   if (rules) for (const [check, field, key] of [[validateIdeaGate, 'ideaGate', 'ideaSince'], [validateResearchGate, 'researchGate', 'researchSince'], [validatePolishGate, 'polishGate', 'polishSince']])
     if (!(key === 'polishSince' && rules[key] === null))
-      try { check({ since: rules[key] }); } catch (error) { errors.push(`rules: ${error.message}`); }
-  const tool = settings.effective.design?.tool;
-  if (tool !== undefined && !DESIGN_TOOLS.includes(tool)) errors.push(`design: design.tool must be one of: ${DESIGN_TOOLS.join(', ')}`);
-  return errors;
+      try { check({ since: rules[key] }); } catch (error) { errors.add(`rules: ${error.message}`); }
+  const design = merged.design;
+  if (design !== undefined && !object(design)) errors.add('design: design must be an object');
+  else if (design !== undefined && 'tool' in design && !DESIGN_TOOLS.includes(design.tool))
+    errors.add(`design: design.tool must be one of: ${DESIGN_TOOLS.join(', ')} (omitted defaults to paper)`);
+  return [...errors];
 }
 // The QA recipe source as the other pack would find it: the product's own recipe, or that pack's registry.
 function recipeFrom(merged, packRoot) {
