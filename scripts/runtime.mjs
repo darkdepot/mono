@@ -683,8 +683,10 @@ export function requiredPairings(config, { packRoot, skillsRoot, host, reviewerR
 export const engineFamily = engine => ({ codex: 'gpt', claude: 'claude' })[engine] ?? null;
 function reviewFamilies(roles) {
   const routes = ['code-review', 'code-review-checker'].map(role => roles[role]);
-  need(routes.every(route => engineFamily(route.engine) && route.provider.id === NATIVE_PROVIDERS[route.engine] &&
-    route.provider.endpoint === null && route.credentialEnv === null), 'code-review and code-review-checker require native subscriptions');
+  // The round (code-review.mjs resolveReviewRoles) knows a family by engine and model name; the launch uses the same rule.
+  const known = route => (route.engine === 'codex' && /^gpt-/.test(route.model)) || (route.engine === 'claude' && /^claude-/.test(route.model));
+  need(routes.every(route => known(route) && route.provider.id === NATIVE_PROVIDERS[route.engine] &&
+    route.provider.endpoint === null && route.credentialEnv === null), 'code-review and code-review-checker require native subscriptions and a known family (gpt-… on Codex, claude-… on Claude)');
   need(engineFamily(routes[0].engine) !== engineFamily(routes[1].engine), 'code-review and code-review-checker must be of different families');
 }
 export function validateModels(config, { packRoot, skillsRoot, host, reviewerRole = 'autoreview' } = {}) {

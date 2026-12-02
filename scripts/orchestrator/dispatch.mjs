@@ -253,7 +253,8 @@ async function prepareDispatch(args, cleanup = {}) {
     rollbackNote = [rollbackNote, merge].filter(Boolean).join("; ") || null;
   };
   let launched;
-  try { launched = await spawnWorker(request, { beforeStart, onRefusal }); }
+  // The fresh owner read goes to the launch, never into spawn.json: a retry of the saved request reads comments again.
+  try { launched = await spawnWorker({ ...request, ...(issueOnly ? { ownerComments: args["owner-comments"] } : {}) }, { beforeStart, onRefusal }); }
   catch (error) { if (rollbackNote) error.message += `; ${rollbackNote}`; throw error; }
   const stamp = execFileSync("date", ["-u", "+%Y-%m-%dT%H:%M:%SZ"], { encoding: "utf8" }).trim();
   const fd = fs.openSync(path.join(args.root, "ledger.md"), "a");

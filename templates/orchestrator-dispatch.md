@@ -26,7 +26,7 @@ compares `git show <sha>` blobs to that block and the snapshot manifest at start
 - Attempt: {{attempt}}
 - handshake: {{handshake}} (default resume)
 - profile: {{profile}} (default full; short requires tiny/standard, critical null, afk true, openDecisions 0)
-- pins: {{pins_file}} / {{pins_digest}} (immutable for this attempt)
+- pins: {{pins_file}} / {{pins_digest}} (immutable for this attempt; pass `--pins {{pins_file}}` to `ship-pr.mjs check` so remarks are checked by this attempt's checker)
 - Gate request: {{gate_request}} (lock/pins/worktree/branch/base)
 - Pack root: {{pack_root}}
 - Runtime scripts: {{runtime_scripts}}

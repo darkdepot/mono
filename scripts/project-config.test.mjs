@@ -246,7 +246,7 @@ test('CLI check: pair records change nothing; the code reviewer and its checker 
     let result = check(); assert.equal(result.status, 0, result.stderr);
     fs.writeFileSync(file, JSON.stringify(accepted(config)));
     result = check(); assert.equal(result.status, 0, result.stderr);
-    config.models.roles['code-review'] = { engine: 'claude', model: 'claude-opus-5-5', effort: 'high' };
+    config.models.roles['code-review'] = { engine: 'claude', model: 'claude-fixture-review', effort: 'high' };
     fs.writeFileSync(file, JSON.stringify(accepted(config)));
     result = check(); assert.equal(result.status, 1); assert.match(result.stderr, /code-review and code-review-checker must be of different families/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }

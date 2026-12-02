@@ -23,9 +23,9 @@ const checkout = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."
 const fixture = name => fs.readFileSync(path.join(checkout, "scripts/fixtures", name), "utf8");
 const write = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, typeof value === "string" ? value : JSON.stringify(value, null, 2)); };
 // MONO-548: an issue-only start re-verifies the owner on a fresh comment read (list_comments shape).
-const ownerApprovalComment = (author = "owner-fixture", at = "2026-12-02T10:00:00.000Z", id = "approval-fixture") => ({ id, createdAt: at, author: { id: author },
-  body: `Одобрено, отпечаток fixture.\nВладелец: ответил «да, запускай»\nСтарт: сейчас\nOwner principal: ${author}` });
-const ownerComments = (file, comments = [ownerApprovalComment()]) => { write(file, { comments }); return file; };
+const ownerApprovalComment = (author = "owner-fixture", at = "2026-12-02T10:00:00.000Z", id = "approval-fixture", fingerprint = "", start = "сейчас") => ({ id, createdAt: at, author: { id: author },
+  body: `Одобрено, отпечаток ${fingerprint}.\nВладелец: ответил «да»\nСтарт: ${start}\nOwner principal: ${author}` });
+const ownerComments = (file, comments) => { write(file, { comments }); return file; };
 const pass = result => { assert.equal(result.status, 0, result.stderr + result.stdout); return result.stdout.trim(); };
 const issueFor = ids => `# Покрытие PRD/Spec\n${ids}\n`;
 
@@ -618,7 +618,8 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
       write(path.join(laneSource, "issue-only.json"), { marker: "fixture marker", label: "issue-only", fingerprint: createHash("sha256").update(body).digest("hex"),
         config: "enabled=true; ownerPrincipal=fixture", ownerApproval: "approved fixture fingerprint",
         seam: { package_kind: "issue-only", lifecycle_state_entity: "issue", behavioral_oracle: "fixture oracle", risk_class: "standard", approval_status: "approved-fresh" } });
-      retry(laneSource, "short", ["--owner-comments", ownerComments(path.join(scratch, "refused-lane-comments.json"))]);
+      retry(laneSource, "short", ["--owner-comments", ownerComments(path.join(scratch, "refused-lane-comments.json"),
+        [ownerApprovalComment("owner-fixture", undefined, undefined, createHash("sha256").update(body).digest("hex"))])]);
       assert.deepEqual(names(), ["approval.md", "idea", "issue-MONO-999.md", "issue-only.json"]);
       retry(snapshot, "short");
       assert.deepEqual(names(), ["approval.json", "approval.md", "idea", "issue-MONO-999.md", "issue-context.json", "prd-extract.md", "project-brief.md", "spec-extract.md"]);
@@ -664,16 +665,22 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     write(path.join(laneSnapshot, "issue-only.json"), lane);
     // MONO-548: the owner is verified again on a fresh comment read before anything of the attempt exists. Without the
     // read, or with a later approval by another author planted after the snapshot was saved, the task does not start.
-    const laneComments = name => path.join(scratch, `lane-comments-${name}.json`);
+    const laneComments = name => path.join(scratch, `lane-comments-${name}.json`), later = "2026-12-02T11:00:00.000Z";
+    const approved = ownerApprovalComment("owner-fixture", undefined, undefined, fingerprint);
     for (const [label, extra, reason] of [
       ["no fresh read", [], /--owner-comments/u],
       // A stranger's own approval with its own Owner principal line names another owner than the saved approval's.
-      ["planted foreign approval", ["--owner-comments", ownerComments(laneComments("planted"), [ownerApprovalComment(),
-        ownerApprovalComment("stranger-fixture", "2026-12-02T11:00:00.000Z", "planted-fixture")])], /owner approval not verified.*planted-fixture.*another owner/u],
+      ["planted foreign approval", ["--owner-comments", ownerComments(laneComments("planted"), [approved,
+        ownerApprovalComment("stranger-fixture", later, "planted-fixture", fingerprint)])], /owner approval not verified.*planted-fixture.*another owner/u],
       // A stranger's comment that names the owner's ID is not the owner's.
-      ["planted approval naming the owner", ["--owner-comments", ownerComments(laneComments("named"), [ownerApprovalComment(),
-        { ...ownerApprovalComment("owner-fixture", "2026-12-02T11:00:00.000Z", "named-fixture"), author: { id: "stranger-fixture" } }])],
+      ["planted approval naming the owner", ["--owner-comments", ownerComments(laneComments("named"), [approved,
+        { ...ownerApprovalComment("owner-fixture", later, "named-fixture", fingerprint), author: { id: "stranger-fixture" } }])],
         /owner approval not verified.*named-fixture.*author stranger-fixture is not the recorded owner owner-fixture/u],
+      // The owner moved the start to later after the snapshot was saved, or approved another body.
+      ["later deferral", ["--owner-comments", ownerComments(laneComments("deferred"), [approved,
+        ownerApprovalComment("owner-fixture", later, "deferred-fixture", fingerprint, "потом")])], /latest decision \(comment deferred-fixture\) is not «Старт: сейчас»/u],
+      ["another body", ["--owner-comments", ownerComments(laneComments("other-body"), [ownerApprovalComment("owner-fixture", undefined, undefined, "0".repeat(64))])],
+        /latest decision \(comment approval-fixture\) is not «Старт: сейчас» for fingerprint/u],
     ]) {
       const response = run(process.execPath, [command, ...laneOptions, ...extra]);
       if (response.status === 0) livePid = JSON.parse(response.stdout).pid;
@@ -681,7 +688,7 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
       assert.equal(fs.existsSync(path.join(laneRoot, "attempts.json")), false, label); assert.deepEqual(readJson(path.join(laneRoot, "workers.json")), {}, label);
       assert.equal(fs.existsSync(path.join(repo, ".worktrees/MONO-998")), false, `${label}: refused before worktree preparation`);
     }
-    laneOptions.push("--owner-comments", ownerComments(laneComments("owner")));
+    laneOptions.push("--owner-comments", ownerComments(laneComments("owner"), [approved]));
     // AC4 config compatibility: obsolete defaults are ignored even when unreadable.
     const laneConfigFile = laneOptions[laneOptions.indexOf("--config") + 1], laneConfig = readJson(laneConfigFile);
     laneConfig.orchestration.dispatch = { ...laneConfig.orchestration.dispatch, reviewDataset: "/missing/retired.md", reviewDatasetVersion: 7 };
@@ -699,6 +706,12 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     assert.ok(laneRendered.includes(fingerprint));
     assert.equal(fs.existsSync(path.join(laneLaunch.snapshot, "prd.md")), false); assert.equal(fs.existsSync(path.join(laneLaunch.snapshot, "tech-spec.md")), false);
     await processes.stop(livePid); livePid = undefined;
+    // MONO-548: a retry of the saved request through spawn.mjs re-checks the owner too; spawn.json carries no comment read.
+    assert.equal(Object.hasOwn(readJson(laneLaunch.spawnFile), "ownerComments"), false);
+    const spawnScript = path.join(runtime, "orchestrator/spawn.mjs");
+    assert.match(run(process.execPath, [spawnScript, "--request", laneLaunch.spawnFile]).stderr, /issue-only start requires --owner-comments/u);
+    assert.match(run(process.execPath, [spawnScript, "--request", laneLaunch.spawnFile, "--owner-comments", laneComments("planted")]).stderr,
+      /owner approval not verified.*planted-fixture/u);
     const launched = JSON.parse(pass(run(process.execPath, [command, ...options]))); livePid = processes.track(launched.pid);
     const registry = readJson(path.join(root, "workers.json")), entry = registry["MONO-999"];
     assert.equal(entry.attempt, 1); assert.equal(entry.pinsVersion, undefined); assert.equal(entry.profile, "short"); assert.equal(entry.handshake, "wait");
@@ -1384,7 +1397,7 @@ if(isMain(import.meta.url)){ const args=process.argv.slice(2), request=path.join
       const laneOptions = [...options]; laneOptions[laneOptions.indexOf("--issue") + 1] = "MONO-996";
       laneOptions[laneOptions.indexOf("--snapshot") + 1] = laneSnapshot;
       const principal = readJson(laneOptions[laneOptions.indexOf("--config") + 1]).issueOnlyLane?.ownerPrincipal ?? "owner-fixture";
-      laneOptions.push("--owner-comments", ownerComments(path.join(scratch, "issue-only-comments.json"), [ownerApprovalComment(principal)]));
+      laneOptions.push("--owner-comments", ownerComments(path.join(scratch, "issue-only-comments.json"), [ownerApprovalComment(principal, undefined, undefined, hash(laneBody))]));
       const launched = JSON.parse(pass(run(process.execPath, [...laneOptions, "--preapply"]))); pid = processes.track(launched.pid);
       assert.equal(fs.readFileSync(path.join(launched.snapshot, "issue-MONO-996.md"), "utf8"), laneBody);
       assert.equal(fs.readFileSync(path.join(repo, ".worktrees/MONO-996", target), "utf8"), bytes);

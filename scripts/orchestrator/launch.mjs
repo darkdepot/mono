@@ -6,7 +6,7 @@ import { startGate, issuePasses, progressStop, EXITS } from "../gate.mjs";
 import crypto from "node:crypto";
 import os from "node:os";
 import { workerTransport } from "../worker-transport.mjs";
-import { effectivePins, attemptState, recordTaskChange, dropTaskChange, recordReviewRetry, dropReviewRetry, voidReviewRetry, attemptCapState, ATTEMPT_LIMIT, uncountedReason, uncountedAttempts, uncountedFile, retireState } from "./command-state.mjs";
+import { effectivePins, attemptState, recordTaskChange, dropTaskChange, recordReviewRetry, dropReviewRetry, voidReviewRetry, attemptCapState, ATTEMPT_LIMIT, uncountedReason, uncountedAttempts, uncountedFile, retireState, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { ensureCollector } from "./collector.mjs";
 import { hostRunsInProgress, settleRetiredHostRunsSync, inFlight, readLedger } from "../review-rounds.mjs";
 import { checkLogins, checkModels } from "../login-preflight.mjs";
@@ -302,6 +302,13 @@ export async function spawnWorker(request, preparation = {}) {
   const transport = selectedTransport(request);
   const launch = deliveryLaunch(request, transport);
   const modelRoutes = resolveWorkerPins(request);
+  // MONO-548: an issue-only attempt starts only after a fresh owner re-check, whichever entry point launches it
+  // (dispatch, or spawn.mjs --request retrying a saved request with --owner-comments).
+  if (launch.pins) {
+    const pinned = readJson(launch.pins.file);
+    if (pinned.packageKind === "issue-only")
+      verifyIssueOnlyOwner(readJson(path.join(pinned.idea?.path ?? "", "issue-only.json")), request.ownerComments, request.config);
+  }
   guard(request.root);
   // MONO-516: the CLI login probes and refreshes (up to a minute) run before the shared launch lock; the result
   // is applied under it, with no second refresh.

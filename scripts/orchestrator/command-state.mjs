@@ -53,9 +53,14 @@ export function verifyIssueOnlyOwner(lane, commentsFile, configFile) {
   if (!Array.isArray(comments)) throw new Error("owner approval: --owner-comments must hold the Issue's comments");
   const savedId = typeof lane?.ownerApproval?.id === "string" ? lane.ownerApproval.id : null;
   const time = comment => { const value = Date.parse(comment.createdAt); return Number.isFinite(value) ? value : Infinity; };
-  const decisions = comments.filter(comment => typeof comment?.body === "string" &&
-    (comment.id === savedId || /^ {0,3}Owner principal:/mu.test(comment.body))).sort((a, b) => time(a) - time(b));
+  // A decision: the saved approval, a comment with an `Owner principal:` line or a «Старт:» line; the marker comment is not one.
+  const decisions = comments.filter(comment => typeof comment?.body === "string" && !/mono-issue-only marker/u.test(comment.body) &&
+    (comment.id === savedId || /^ {0,3}(?:Owner principal|Старт):/mu.test(comment.body))).sort((a, b) => time(a) - time(b));
   if (!decisions.length) throw new Error("owner approval: no owner decision in the fresh Issue comments; the task does not start");
+  // The latest decision must be the start now of the body this snapshot carries; a later «потом» or a new body refuses.
+  const latest = decisions.at(-1);
+  if (!latest.body.includes(lane?.fingerprint ?? "\0") || !/^ {0,3}Старт:[ \t]*сейчас(?!\p{L})/mu.test(latest.body))
+    throw new Error(`owner approval: the latest decision (comment ${latest.id ?? "without id"}) is not «Старт: сейчас» for fingerprint ${lane?.fingerprint}; the task does not start`);
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "mono-owner-")), file = path.join(directory, "approval-comment.json");
   let owner = null;
   try {

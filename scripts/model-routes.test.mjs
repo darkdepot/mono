@@ -16,6 +16,9 @@ import { CONFIG_FILE, CHOICES_FILE } from './settings.mjs';
 const OWN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const defaults = JSON.parse(fs.readFileSync(path.join(OWN, 'scripts/settings-defaults.json'), 'utf8'));
 const packModel = (role, family) => defaults.models.roles[role][family].model;
+// Model names come from the defaults file (validate-workflow keeps model ids out of scripts).
+const SOL = packModel('worker-default', 'gpt'), ASTRA = packModel('second-voice', 'gpt'), OPUS = packModel('worker-claude', 'claude');
+const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const env = { ...process.env, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, env, encoding: 'utf8' }).trim();
 
@@ -87,20 +90,20 @@ test('the choices file joins routes and pins from the same base; configDigest st
   const first = p.commit({ [CONFIG_FILE]: main });
   const early = resolveModelRoutes(p.repo, first, 'worker-default', { packRoot: own });
   // The pack writes a choice into the choices file (the main file stays byte for byte); the reviewer moves to another model.
-  const second = p.commit({ [CHOICES_FILE]: { models: { roles: { 'code-review': { model: 'gpt-6.2-astra' } } } } });
+  const second = p.commit({ [CHOICES_FILE]: { models: { roles: { 'code-review': { model: ASTRA } } } } });
   const chosen = resolveModelRoutes(p.repo, second, 'worker-default', { packRoot: own });
-  assert.equal(chosen.roles['code-review'].model, 'gpt-6.2-astra');
+  assert.equal(chosen.roles['code-review'].model, ASTRA);
   assert.equal(chosen.configDigest, early.configDigest, 'producer and verifier bind the main file only');
   assert.equal(chosen.configDigest, attemptModelConfig(p.repo, second).configDigest);
   // The attempt started before the choice and the new one both pass the pin check on the later base.
   assert.doesNotThrow(() => verify(p.repo, early, own, second));
   assert.doesNotThrow(() => verify(p.repo, chosen, own, second));
   // The choice changes again after the launch: the pins still hold and the review runs the attempt's model.
-  const third = p.commit({ [CHOICES_FILE]: { models: { roles: { 'code-review': { model: 'gpt-6.2-sol' } } } } });
+  const third = p.commit({ [CHOICES_FILE]: { models: { roles: { 'code-review': { model: SOL } } } } });
   assert.doesNotThrow(() => verify(p.repo, chosen, own, third));
   const now = attemptModelConfig(p.repo, third).config;
-  assert.equal(resolveReviewRoles(now, own)['code-review'].model, 'gpt-6.2-sol', 'a new attempt would take the new choice');
-  assert.equal(resolveReviewRoles(now, own, chosen.roles)['code-review'].model, 'gpt-6.2-astra', 'the attempt reviews on its own model');
+  assert.equal(resolveReviewRoles(now, own)['code-review'].model, SOL, 'a new attempt would take the new choice');
+  assert.equal(resolveReviewRoles(now, own, chosen.roles)['code-review'].model, ASTRA, 'the attempt reviews on its own model');
   // An alias in the choices file resolves like one in the main file.
   const fourth = p.commit({ [CHOICES_FILE]: { models: { roles: { 'worker-default': { model: 'gpt-latest' } } } } });
   assert.equal(resolveModelRoutes(p.repo, fourth, 'worker-default', { packRoot: own }).roles['worker-default'].model, packModel('worker-default', 'gpt'));
@@ -126,17 +129,17 @@ test('U5: models outside the Codex catalog or the pack\'s Claude list are refuse
   const broken = path.join(root, 'old-codex.mjs');
   fs.writeFileSync(broken, '#!/usr/bin/env node\nconsole.error("error: unrecognized subcommand debug"); process.exit(2);\n', { mode: 0o755 });
   fs.writeFileSync(catalog, `#!/usr/bin/env node
-console.log(JSON.stringify({ models: [{ slug: 'gpt-6.2-sol', supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'high' }] }] }));
+console.log(JSON.stringify({ models: [{ slug: ${JSON.stringify(SOL)}, supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'high' }] }] }));
 `, { mode: 0o755 });
   const fixture = { ...process.env, MONO_MODEL_CATALOG_BIN: catalog };
   const check = (roles, extra = {}) => checkModels({ roles }, { packRoot: own, env: { ...fixture, ...extra } }).refusal;
-  assert.equal(check({ 'worker-default': route('codex', 'gpt-6.2-sol', 'high'), 'code-review-checker': route('claude', 'claude-opus-5-5', 'high') }), null);
-  assert.match(check({ 'worker-default': route('codex', 'gpt-9-sol', 'high') }),
-    /^model-unavailable: модели gpt-9-sol \(worker-default\) нет в каталоге установленного Codex: обнови Codex или закрепи прежнюю модель в models\.roles\.worker-default\.model; the attempt is not registered$/);
-  assert.match(check({ 'code-review': route('codex', 'gpt-6.2-sol', 'xhigh') }), /модели gpt-6\.2-sol с глубиной xhigh \(code-review\) нет в каталоге установленного Codex/);
-  assert.match(check({ 'worker-default': route('codex', 'gpt-6.2-sol', 'high') }, { MONO_MODEL_CATALOG_BIN: broken }), /каталог моделей установленного Codex недоступен/);
-  assert.match(check({ 'worker-claude': route('claude', 'claude-opus-9', 'high') }), /модель claude-opus-9 \(worker-claude\) неизвестна этой версии пака: проверь имя или обнови пак/);
-  assert.match(check({ 'worker-claude': route('claude', 'claude-opus-5-5', 'turbo') }), /глубина turbo модели claude-opus-5-5 \(worker-claude\) неизвестна этой версии пака/);
+  assert.equal(check({ 'worker-default': route('codex', SOL, 'high'), 'code-review-checker': route('claude', OPUS, 'high') }), null);
+  assert.match(check({ 'worker-default': route('codex', 'gpt-fixture-missing', 'high') }),
+    /^model-unavailable: модели gpt-fixture-missing \(worker-default\) нет в каталоге установленного Codex: обнови Codex или закрепи прежнюю модель в models\.roles\.worker-default\.model; the attempt is not registered$/);
+  assert.match(check({ 'code-review': route('codex', SOL, 'xhigh') }), new RegExp(`модели ${escape(SOL)} с глубиной xhigh \\(code-review\\) нет в каталоге установленного Codex`));
+  assert.match(check({ 'worker-default': route('codex', SOL, 'high') }, { MONO_MODEL_CATALOG_BIN: broken }), /каталог моделей установленного Codex недоступен/);
+  assert.match(check({ 'worker-claude': route('claude', 'claude-fixture-unknown', 'high') }), /модель claude-fixture-unknown \(worker-claude\) неизвестна этой версии пака: проверь имя или обнови пак/);
+  assert.match(check({ 'worker-claude': route('claude', OPUS, 'turbo') }), new RegExp(`глубина turbo модели ${escape(OPUS)} \\(worker-claude\\) неизвестна этой версии пака`));
   // Every Claude name of the pack's own defaults and legacy names is on its list.
   const names = new Set();
   for (const families of Object.values(defaults.models.roles)) if (families.claude) names.add(families.claude.model);
@@ -144,9 +147,9 @@ console.log(JSON.stringify({ models: [{ slug: 'gpt-6.2-sol', supported_reasoning
   names.delete('session-selected');
   for (const name of names) assert.ok(Object.hasOwn(defaults.models.claudeModels, name), name);
   // A route through another provider is not the native program's to check; without the probe the catalog is not run.
-  assert.equal(check({ 'worker-default': { ...route('codex', 'gpt-9-sol', 'high'), provider: { id: 'openai', endpoint: 'https://models.example.invalid' }, credentialEnv: 'FIXTURE_KEY' } }), null);
+  assert.equal(check({ 'worker-default': { ...route('codex', 'gpt-fixture-missing', 'high'), provider: { id: 'openai', endpoint: 'https://models.example.invalid' }, credentialEnv: 'FIXTURE_KEY' } }), null);
   const unprobed = { ...process.env }; delete unprobed.MONO_MODEL_CATALOG_BIN;
-  assert.equal(checkModels({ roles: { 'worker-default': route('codex', 'gpt-9-sol', 'high') } }, { packRoot: own, env: unprobed }).refusal, null);
+  assert.equal(checkModels({ roles: { 'worker-default': route('codex', 'gpt-fixture-missing', 'high') } }, { packRoot: own, env: unprobed }).refusal, null);
 });
 
 test('U5: Claude Code refusing a known name at the role\'s first run is an environment cause and the next attempt does not count', t => {
@@ -156,7 +159,7 @@ test('U5: Claude Code refusing a known name at the role\'s first run is an envir
   assert.equal(streamFailureCause(JSON.stringify({ ...result, api_error_status: 404 })), MODEL_CAUSE);
   assert.equal(streamFailureCause(JSON.stringify({ ...result, error: { type: 'not_found_error' } })), MODEL_CAUSE);
   // Claude Code's own stderr line (captured live 02.12.2026 with an unknown --model).
-  assert.equal(stderrInfraCause('[claude-code:unrecognized_model] {"model":"claude-opus-9-9","query_source":"sdk"}'), MODEL_CAUSE);
+  assert.equal(stderrInfraCause('[claude-code:unrecognized_model] {"model":"claude-fixture-unknown","query_source":"sdk"}'), MODEL_CAUSE);
   assert.equal(roleFailureCause({ processFailure: true, infra: MODEL_CAUSE }), MODEL_CAUSE);
   assert.ok(ENVIRONMENT_CAUSES.includes(MODEL_CAUSE), 'a review role refused this way does not spend the round');
   // A worker log ending on an error result with that stderr line beside it.
@@ -164,8 +167,27 @@ test('U5: Claude Code refusing a known name at the role\'s first run is an envir
   const log = path.join(logs, 'MONO-1-mono-deliver-a1.jsonl');
   fs.writeFileSync(log, JSON.stringify({ type: 'system', subtype: 'init' }) + '\n' + JSON.stringify(result) + '\n');
   assert.equal(workerDeathCause(log), 'other', 'without the stderr line the cause stays with the work');
-  fs.writeFileSync(log.replace(/\.jsonl$/, '.stderr.log'), '[claude-code:unrecognized_model] {"model":"claude-opus-9-9","query_source":"sdk"}\n');
+  fs.writeFileSync(log.replace(/\.jsonl$/, '.stderr.log'), '[claude-code:unrecognized_model] {"model":"claude-fixture-unknown","query_source":"sdk"}\n');
   assert.equal(workerDeathCause(log), MODEL_CAUSE);
   const reason = uncountedReason(root, 'MONO-1', 1, 1);
   assert.match(reason, /^environment: attempt 1 stopped: the installed CLI did not run the pinned model; update Claude Code \(or Codex\) or pin an earlier model in models\.roles\.<role>\.model$/);
+});
+
+test('the Ship remark check runs the checker the attempt pinned, not the one a later base chooses', async t => {
+  const { runRemarkCheck } = await import('./code-review.mjs');
+  const root = scratch(t), own = pack(root, 'pack'), p = product(root);
+  const base = p.commit({ [CONFIG_FILE]: {} });
+  const pins = resolveModelRoutes(p.repo, base, 'worker-default', { packRoot: own });
+  // A later main moves the checker; the attempt keeps its own.
+  fs.writeFileSync(path.join(p.repo, 'change.mjs'), 'export const value = 1;\n');
+  const head = p.commit({ [CHOICES_FILE]: { models: { roles: { 'code-review-checker': { model: 'claude-fixture-later' } } } } });
+  const seen = [], remark = { id: 'B1', source: 'bot', title: 'Remark', body: 'Body', urgent: false, head, decision: 'rejected', evidence: 'No defect here.' };
+  const stop = async ({ route }) => { seen.push(route.model); throw new Error('fixture stop'); };
+  const later = attemptModelConfig(p.repo, head).config, fresh = async () => ({ status: 'fresh' });
+  await assert.rejects(runRemarkCheck({ worktree: p.repo, base, head, remarks: [remark], config: later, packRoot: OWN, roles: pins.roles }, { runRole: stop, ensureLogin: fresh }));
+  const pinnedSeen = seen.length;
+  await assert.rejects(runRemarkCheck({ worktree: p.repo, base, head, remarks: [remark], config: later, packRoot: OWN }, { runRole: stop, ensureLogin: fresh }));
+  assert.ok(pinnedSeen > 0 && seen.length > pinnedSeen, JSON.stringify(seen));
+  assert.deepEqual([...new Set(seen.slice(0, pinnedSeen))], [pins.roles['code-review-checker'].model]);
+  assert.deepEqual([...new Set(seen.slice(pinnedSeen))], ['claude-fixture-later']);
 });
