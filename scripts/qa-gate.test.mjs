@@ -2,12 +2,16 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { qaDeliveryState, qaRecipeDigest, qaRecipeSource, requireQaPassed, closePolish } from './qa-gate.mjs';
-import { startPass, recordStep, pausePass, settlePass, progressFile, locked, readLock, LOCK_GRACE_MS } from './qa-progress.mjs';
+import { qaDeliveryState, qaRecipeDigest, qaRecipeSource, requireQaPassed, closePolish, writeHostState } from './qa-gate.mjs';
+import { startPass, recordStep, pausePass, settlePass, progressFile, newRulesBuild } from './qa-progress.mjs';
+import { withTaskMutex } from './qa-mutex.mjs';
 import { parsePmsetLog, detectSleep, readPmsetLog, sleepByGap } from './qa-sleep.mjs';
 import { readRemarks, transferCertificateRemarks, polishRemarks } from './qa-remarks.mjs';
+
+// MONO-529: a second process using the QA mutexes; its spec is JSON data, never code.
+const probeScript = path.resolve('scripts/fixtures/qa-mutex-probe.mjs');
 
 // The gate result without the four lists (MONO-520), for shape assertions written before them.
 const core = ({ lists, ...rest }) => rest;
@@ -765,9 +769,9 @@ test('MONO-521 settle needs the results the pass recorded; no-behavior has no pr
   assert.match(settlePass({ ...f.base, config: f.config, now: at(2) }).reason, /other results than the pass recorded for A1/);
   assert.equal(qaDeliveryState(f.input).state, 'waiting');
   recordStep({ ...f.base, item: 'A1', result: 'passed', now: at(3) });
-  // A lock left by a process that no longer runs (the host crashed mid-step) does not block recovery.
-  const dead = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' }).stdout.trim();
-  fs.writeFileSync(`${progressFile(f.root, f.issue, f.head, 'task')}.lock`, JSON.stringify({ pid: Number(dead) }));
+  // A host that died inside its step (here: killed while holding the task mutex) does not block recovery.
+  const killed = spawnSync(process.execPath, [probeScript, JSON.stringify({ kind: 'die', root: f.root, issue: f.issue })], { encoding: 'utf8' });
+  assert.equal(killed.signal, 'SIGKILL');
   assert.equal(settlePass({ ...f.base, config: f.config, now: at(4) }).action, 'closed');
   f.expected.kind = 'no-behavior'; f.save();
   assert.throws(() => startPass({ ...f.base, config: f.config, now: at(5) }), /no-behavior pass has no items to continue/);
@@ -783,28 +787,57 @@ test('MONO-521 a project pass records its visual remarks apart from the task pas
   assert.ok(first.evidence.every(file => file.startsWith(path.join(fs.realpathSync(f.root), 'qa', f.issue, f.head) + path.sep)));
 });
 
-// Greptile P1 on MONO-521: a lock being written is never taken for a dead one; only a dead holder's lock is taken over,
-// and a lock is removed only by its owner.
-test('MONO-521 pass lock: an empty or live lock is held, a stale or dead one is taken over once, only the owner removes it', t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pass-lock-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const file = path.join(dir, 'task-progress.json'), lock = `${file}.lock`, fast = { tries: 2, waitMs: 1 };
-  let ran = 0; const work = () => { ran++; return 'done'; };
-  fs.writeFileSync(lock, '');
-  assert.throws(() => locked(file, work, fast), /pass file locked/, 'an empty lock inside the grace is a holder still writing');
-  const old = (Date.now() - LOCK_GRACE_MS - 1000) / 1000; fs.utimesSync(lock, old, old);
-  assert.equal(locked(file, work, fast), 'done', 'an empty lock past the grace is dead');
-  fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, token: 'live' }));
-  assert.throws(() => locked(file, work, fast), /locked by process/, 'a live holder keeps it');
-  const dead = Number(spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' }).stdout.trim());
-  fs.writeFileSync(lock, JSON.stringify({ pid: dead, token: 'dead' }));
-  assert.equal(locked(file, work, fast), 'done', 'a dead holder is taken over');
-  assert.equal(fs.existsSync(lock), false);
-  // The action's lock replaced by another owner (taken over meanwhile) is not removed by the first owner.
-  locked(file, () => fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, token: 'other' })), fast);
-  assert.equal(readLock(lock).token, 'other');
-  assert.equal(ran, 2);
-  assert.deepEqual(fs.readdirSync(dir).filter(name => /\.(new|dead-)/.test(name)), [], 'no temporary or tomb files left');
+// MONO-529 finding 12: before a rollback to 0.58 the host lists every pass that would hold the 0.59 gate.
+test('MONO-529 finding 12: rollback-check lists an open pass and a closed one whose report was replaced, nothing else', t => {
+  const f = passGate(t);
+  const run = () => spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'rollback-check', '--root', f.root], { encoding: 'utf8' });
+  assert.deepEqual([run().status, JSON.parse(run().stdout)], [0, { held: [] }], 'a report without a progress file is read alike by both');
+  const older = fs.readFileSync(path.join(f.root, 'qa', f.issue, f.head, 'task-report.json'));
+  startPass({ ...f.base, config: f.config, now: at(0) });
+  let out = run();
+  assert.equal(out.status, 1); assert.deepEqual(JSON.parse(out.stdout).held.map(row => [row.issue, row.scope]), [[f.issue, 'task']]);
+  for (const [id, minute] of [['A1', 1], ['L1', 2], ['V2', 3]]) recordStep({ ...f.base, item: id, result: id === 'L1' ? 'failed' : 'passed', now: at(minute) });
+  f.publish(1);
+  assert.equal(settlePass({ ...f.base, config: f.config, now: at(4) }).action, 'closed');
+  assert.equal(run().status, 0);
+  fs.writeFileSync(path.join(f.root, 'qa', f.issue, f.head, 'task-report.json'), older);
+  out = run();
+  assert.equal(out.status, 1); assert.match(JSON.parse(out.stdout).held[0].reason, /not the certificate pass 1 was closed with/);
+  // A dangling symlink in place of the progress file holds the gate and is listed too.
+  const progress = progressFile(f.root, f.issue, f.head, 'task'); fs.rmSync(progress); fs.symlinkSync(path.join(f.root, 'gone.json'), progress);
+  assert.equal(qaDeliveryState(f.input).state, 'waiting');
+  assert.equal(run().status, 1);
+  // A kind-less build with an open progress file reads alike in 0.58 and 0.59: not listed.
+  const g = fixture(t); g.save(); g.saveState();
+  fs.writeFileSync(progressFile(g.root, g.issue, g.head, 'task'), JSON.stringify({ pass: 2, closedAt: null }));
+  const legacy = spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'rollback-check', '--root', g.root], { encoding: 'utf8' });
+  assert.deepEqual([legacy.status, JSON.parse(legacy.stdout).held], [0, []]);
+});
+
+// MONO-529 finding 8: progress files and the remark ledger of a task share one SQLite mutex (BEGIN IMMEDIATE). A live
+// holder keeps it, a killed one releases it with its process, and concurrent ledger writers lose nothing.
+const child = spec => spawn(process.execPath, [probeScript, JSON.stringify(spec)], { stdio: ['ignore', 'pipe', 'pipe'] });
+const line = proc => new Promise((resolve, reject) => { proc.stdout.once('data', data => resolve(String(data).trim())); proc.once('exit', code => reject(new Error(`child exited ${code}`))); });
+test('MONO-529 finding 8: the task mutex is held by a live host, released by a killed one, and re-entrant in-process', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-mutex-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const holder = child({ kind: 'hold', root, issue: 'EXAMPLE-1' });
+  t.after(() => holder.kill('SIGKILL'));
+  assert.equal(await line(holder), 'held');
+  assert.throws(() => withTaskMutex(root, 'EXAMPLE-1', () => 'never', { busyMs: 50 }), error => error.code === 'QA_MUTEX_BUSY');
+  assert.equal(withTaskMutex(root, 'EXAMPLE-2', () => 'other task'), 'other task', 'another task folder is not held');
+  const exited = new Promise(resolve => holder.once('exit', resolve)); holder.kill('SIGKILL'); await exited;
+  assert.equal(withTaskMutex(root, 'EXAMPLE-1', () => withTaskMutex(root, 'EXAMPLE-1', () => 'nested', { busyMs: 0 })), 'nested');
+  assert.deepEqual(fs.readdirSync(path.join(root, 'qa', 'EXAMPLE-1')), ['host-mutex.db'], 'nothing but the mutex database is left');
+});
+test('MONO-529 finding 8: two hosts adding remarks to one ledger at once lose none of them', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-ledger-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const head = 'a'.repeat(40), proof = path.join(root, 'shot.png'); fs.writeFileSync(proof, 'screenshot');
+  const writer = name => child({ kind: 'add-remarks', root, issue: 'EXAMPLE-1', head, name, count: 25, proof });
+  const done = await Promise.all(['A', 'B', 'C'].map(name => line(writer(name))));
+  assert.deepEqual(done, ['done', 'done', 'done']);
+  assert.equal(readRemarks(root, 'EXAMPLE-1').length, 75);
 });
 
 // Greptile P1 on MONO-521: settle validates the certificate like the gate before it writes anything.
@@ -1061,4 +1094,46 @@ test('MONO-522 Greptile: bug ids repeated in task and project reports stay two i
   project.expected.remarks = [{ id: 'OLD-1' }]; project.cert.remarks = [{ id: 'OLD-1', outcome: 'not-rechecked' }]; project.flush();
   const state = qaDeliveryState({ ...p.input, head: pr, shipCertificate: task.expected.shipCertificate });
   assert.equal(state.state, 'passed', state.reason);
+});
+
+test('MONO-529 Greptile: the gate reads the state snapshot it is handed, not a file written after it', t => {
+  const f = fixture(t); f.save(); f.saveState();
+  const snapshot = JSON.parse(fs.readFileSync(path.join(f.root, 'qa/state.json'), 'utf8'));
+  f.state.tasks[f.issue].head = 'c'.repeat(40); f.saveState();
+  assert.equal(qaDeliveryState(f.input).state, 'failed');
+  assert.equal(qaDeliveryState({ ...f.input, state: snapshot }).state, 'passed');
+  assert.throws(() => writeHostState(f.root, { tasks: [] }), /tasks and projects objects/);
+  writeHostState(f.root, snapshot);
+  assert.equal(qaDeliveryState(f.input).state, 'passed');
+});
+
+// MONO-529 finding 1: expectations without kind keep 0.58 (v0.58.0 returns `passed`, «task QA passed» for this green
+// report whatever lies beside it): no progress file starts, and an open one left by a host never holds the gate.
+test('MONO-529 finding 1: a kind-less build has no progress file; an open one beside a green report keeps it passed as in 0.58', t => {
+  const f = fixture(t); f.save(); f.saveState();
+  const base = { root: f.root, issue: f.issue, head: f.head, scope: 'task' };
+  assert.throws(() => startPass({ ...base, config: f.config }), /expectations without kind keep the old rules/);
+  fs.writeFileSync(progressFile(f.root, f.issue, f.head, 'task'), JSON.stringify({ issue: f.issue, head: f.head, scope: 'task', pass: 2,
+    results: {}, steps: [{ at: '2026-12-01T00:00:00.000Z', stand: 'failed' }], pauses: [{ at: '2026-12-01T00:01:00.000Z', reason: 'stand' }], closedAt: null }));
+  assert.deepEqual(core(qaDeliveryState(f.input)), { state: 'passed', reason: 'task QA passed' });
+  // A closed file bound to other bytes holds only on the new rules, too.
+  fs.writeFileSync(progressFile(f.root, f.issue, f.head, 'task'), JSON.stringify({ pass: 1, closedAt: '2026-12-01T00:02:00.000Z', closedBy: 'certificate', certificate: '0'.repeat(64) }));
+  assert.equal(qaDeliveryState(f.input).state, 'passed');
+  // A project pass reads the rules from the task expectations of its build; unreadable ones fail closed (undefined:
+  // the gate honours a progress file there and no pass starts).
+  const dir = path.join(f.root, 'qa', f.issue, f.head), project = { expectedItems: [{ id: 'R1' }] };
+  assert.equal(newRulesBuild(dir, 'project', project), false);
+  fs.writeFileSync(path.join(dir, 'task-expected.json'), '{');
+  assert.equal(newRulesBuild(dir, 'project', project), undefined);
+  for (const shape of [{}, { expectedItems: {} }, { expectedItems: [] }]) {
+    fs.writeFileSync(path.join(dir, 'task-expected.json'), JSON.stringify(shape));
+    assert.equal(newRulesBuild(dir, 'project', project), undefined, JSON.stringify(shape));
+  }
+  fs.rmSync(path.join(dir, 'task-expected.json'));
+  assert.equal(newRulesBuild(dir, 'project', project), undefined);
+  assert.equal(newRulesBuild(dir, 'task', project), false);
+  // A project pass is on the new rules when the task expectations of its build carry kind.
+  const k = passGate(t);
+  startPass({ ...k.base, config: k.config, now: at(0) });
+  assert.equal(qaDeliveryState(k.input).state, 'waiting');
 });

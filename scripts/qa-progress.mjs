@@ -13,6 +13,7 @@ import { qaRecipeDigest, qaRecipeSource } from "./qa-gate.mjs";
 import { reportCertificate, validateQaCertificate } from "./qa-certificate.mjs";
 import { transferCertificateRemarks } from "./qa-remarks.mjs";
 import { detectSleep, readPmsetLog } from "./qa-sleep.mjs";
+import { withTaskMutex } from "./qa-mutex.mjs";
 
 const KEY = /^[A-Z][A-Z0-9]*-\d+$/;
 const SHA = /^[a-f0-9]{40}$/;
@@ -49,6 +50,18 @@ const expectedOf = (root, issue, head, scope) => {
   return expected;
 };
 
+// MONO-529: a build is on the new rules when its expectations carry `kind`; a project pass also when the task
+// expectations of its build do. Without kind there is no progress file and the gate never reads one (0.58 rules).
+const kinded = items => Array.isArray(items) && items.some(item => item?.kind !== undefined);
+// Returns undefined when a project pass cannot tell (task expectations of its build missing, unreadable or without items): the gate
+// then still honours a progress file there, and no pass starts.
+export function newRulesBuild(dir, scope, expected) {
+  if (kinded(expected?.expectedItems)) return true;
+  if (scope !== "project") return false;
+  let items; try { items = JSON.parse(fs.readFileSync(path.join(dir, "task-expected.json"), "utf8"))?.expectedItems; } catch { return undefined; }
+  return Array.isArray(items) && items.length ? kinded(items) : undefined;
+}
+
 // The key a continuation must match: kind of pass, build, project composition, recipe and expectations fingerprints.
 export function progressKey({ config, issue, head, scope, expected }) {
   const build = scope === "project" ? [...(expected.build ?? [])].map(({ issue, head }) => ({ issue, head })).sort((a, b) => a.issue.localeCompare(b.issue))
@@ -61,53 +74,10 @@ export function progressKey({ config, issue, head, scope, expected }) {
 const sameKey = (a, b) => digest(a) === digest(b);
 const buildOf = build => JSON.stringify([...(build ?? [])].map(({ issue, head }) => ({ issue, head })).sort((a, b) => a.issue.localeCompare(b.issue)));
 
-// One host step at a time per pass file: start, step, pause and settle run under a lock next to it. The lock is
-// published whole (a temporary file linked into place), so it is never seen empty; an unreadable lock counts as held
-// for a short grace. A dead holder's lock (the host crashed) is moved aside by one rename: only one command gets it,
-// and one that got a lock which changed meanwhile puts it back. A lock is removed only by its owner's token.
-export const LOCK_GRACE_MS = 5000;
-export function readLock(lock) {
-  let raw;
-  try { raw = fs.readFileSync(lock, "utf8"); } catch (error) { return error.code === "ENOENT" ? null : { held: true }; }
-  try { const owner = JSON.parse(raw); return owner && typeof owner === "object" ? owner : { garbage: true }; } catch { return { garbage: true }; }
-}
-function lockDead(lock, owner) {
-  if (owner.held) return false;
-  if (owner.garbage || !Number.isSafeInteger(owner.pid) || owner.pid <= 0) {
-    const stat = fs.statSync(lock, { throwIfNoEntry: false });
-    return !!stat && Date.now() - stat.mtimeMs > LOCK_GRACE_MS;
-  }
-  try { process.kill(owner.pid, 0); return false; } catch (error) { return error.code === "ESRCH"; }
-}
-function claimLock(lock) {
-  const token = crypto.randomUUID(), temp = `${lock}.${token}.new`;
-  fs.writeFileSync(temp, JSON.stringify({ pid: process.pid, token, at: new Date().toISOString() }), { mode: 0o600 });
-  try { fs.linkSync(temp, lock); return token; }
-  catch (error) { if (error.code === "EEXIST") return null; throw error; }
-  finally { fs.rmSync(temp, { force: true }); }
-}
-function reclaimLock(lock, seen) {
-  const tomb = `${lock}.dead-${crypto.randomUUID()}`;
-  try { fs.renameSync(lock, tomb); } catch (error) { if (error.code === "ENOENT") return; throw error; }
-  // The renamer got exactly the lock it judged dead only when the content is the same; otherwise a live lock was
-  // claimed meanwhile and goes back with an exclusive link.
-  if (JSON.stringify(readLock(tomb)) !== JSON.stringify(seen)) { try { fs.linkSync(tomb, lock); } catch {} }
-  fs.rmSync(tomb, { force: true });
-}
-export function locked(file, action, { tries = 100, waitMs = 100 } = {}) {
-  const lock = `${file}.lock`;
-  for (let attempt = 0; ; attempt++) {
-    const token = claimLock(lock);
-    if (token) {
-      try { return action(); }
-      finally { if (readLock(lock)?.token === token) fs.rmSync(lock, { force: true }); }
-    }
-    const owner = readLock(lock);
-    need(attempt < tries, `pass file locked${owner?.pid ? ` by process ${owner.pid}` : ""}: ${file}`);
-    if (owner && lockDead(lock, owner)) { reclaimLock(lock, owner); continue; }
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
-  }
-}
+// One host step at a time per task (MONO-529): start, step, pause and settle of every pass of qa/<KEY>/ and the remark
+// ledger beside them run under the task mutex (qa-mutex.mjs, SQLite BEGIN IMMEDIATE), released by the system when a
+// host dies; there is no lock file to take over.
+const locked = (root, issue, action) => withTaskMutex(root, issue, action);
 const nextItems = (progress, expected) => expected.expectedItems.map(item => item.id).filter(id => !progress.results?.[id]);
 
 function passNumbers(dir, scope) {
@@ -124,9 +94,10 @@ export function startPass({ root, config, issue, head, scope, now = new Date().t
   const file = progressFile(root, issue, head, scope), expected = expectedOf(root, issue, head, scope);
   // A pass without behavior has no items to continue; its short certificate never needs a progress file.
   need(expected.kind !== "no-behavior", "a no-behavior pass has no items to continue; run it without a progress file");
+  need(newRulesBuild(path.dirname(file), scope, expected) === true, "expectations without kind keep the old rules: no progress file, run the pass whole");
   const key = progressKey({ config, issue, head, scope, expected });
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  return locked(file, () => startLocked({ file, expected, key, issue, head, scope, now }));
+  return locked(root, issue, () => startLocked({ file, expected, key, issue, head, scope, now }));
 }
 function startLocked({ file, expected, key, issue, head, scope, now }) {
   const current = readFile(file);
@@ -155,7 +126,8 @@ const openProgress = (root, issue, head, scope) => {
 // One step of the pass: an item's result and whether the stand answered. A step that found the stand not answering
 // records no result for its item.
 export function recordStep({ root, issue, head, scope, item, result, stand = "ok", now = new Date().toISOString() }) {
-  return locked(progressFile(root, issue, head, scope), () => stepLocked({ root, issue, head, scope, item, result, stand, now }));
+  progressFile(root, issue, head, scope);
+  return locked(root, issue, () => stepLocked({ root, issue, head, scope, item, result, stand, now }));
 }
 function stepLocked({ root, issue, head, scope, item, result, stand, now }) {
   const { file, progress } = openProgress(root, issue, head, scope);
@@ -174,7 +146,8 @@ function stepLocked({ root, issue, head, scope, item, result, stand, now }) {
 // A transient failure or the pass limit: a pause, no certificate. A stand failure is told apart from sleep by the
 // power journal of the pass window; without a journal by the 10-minute gap rule (qa-sleep.mjs).
 export function pausePass({ root, issue, head, scope, reason, now = new Date().toISOString(), journal = readPmsetLog() }) {
-  return locked(progressFile(root, issue, head, scope), () => pauseLocked({ root, issue, head, scope, reason, now, journal }));
+  progressFile(root, issue, head, scope);
+  return locked(root, issue, () => pauseLocked({ root, issue, head, scope, reason, now, journal }));
 }
 function pauseLocked({ root, issue, head, scope, reason, now, journal }) {
   const { file, progress } = openProgress(root, issue, head, scope);
@@ -191,7 +164,8 @@ function pauseLocked({ root, issue, head, scope, reason, now, journal }) {
 // the same pass number and a result for every item first moves its visual remarks (by id, no duplicates), then closes
 // the file. A report of another pass, a missing item or a changed key keeps the file open and the gate waiting.
 export function settlePass({ root, config, issue, head, scope, shipCertificate, now = new Date().toISOString() }) {
-  return locked(progressFile(root, issue, head, scope), () => settleLocked({ root, config, issue, head, scope, shipCertificate, now }));
+  progressFile(root, issue, head, scope);
+  return locked(root, issue, () => settleLocked({ root, config, issue, head, scope, shipCertificate, now }));
 }
 function settleLocked({ root, config, issue, head, scope, shipCertificate, now }) {
   const { file, progress } = openProgress(root, issue, head, scope);

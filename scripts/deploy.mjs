@@ -9,7 +9,8 @@ import { validateDeployConfig, affected } from './deploy-config.mjs';
 import { validateShipCertificate } from './ship-certificate.mjs';
 import { readShipSnapshot, isReviewBot, isBotCheck } from './gate.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
-import { requireQaPassed, MOBILE_RELEASE_LINE } from './qa-gate.mjs';
+import { requireQaPassed, qaRecipeSource, MOBILE_RELEASE_LINE } from './qa-gate.mjs';
+import { withTaskMutex, withStateMutex } from './qa-mutex.mjs';
 import { check as landingCheck } from './orchestrator/landing-guard.mjs';
 
 const scripts = path.dirname(fileURLToPath(import.meta.url));
@@ -139,6 +140,8 @@ export async function runDeploy(command, request, clock = {}) {
       const pr = gh(`repos/${request.repo}/pulls/${binding.pr}`);
       need(pr.head?.sha === request.head, 'head changed; back to Ship');
       need(pr.state === 'open' || pr.merged === true, 'PR is not open');
+      // A head superseded before it merged (MONO-529) that comes back as the PR head starts a fresh run.
+      if (run?.supersededBy && !run.merge) run = null;
       if (run) need(run.pr === binding.pr, 'run belongs to another PR');
       let files, fileError;
       try { files = pages(`repos/${request.repo}/pulls/${binding.pr}/files`); }
@@ -153,9 +156,10 @@ export async function runDeploy(command, request, clock = {}) {
         (typeof file.patch !== 'string' || !file.patch.trim() || file.patch.split('\n').some(line => /^\+[^+]/.test(line) && /\b(drop|rename|truncate)\b/i.test(line))))) return { state: 'waiting-morning', outcome: null, reason: 'destructive migration' };
       // MONO-520 (U7): QA runs before the repair binding and before any run record, so a refusal leaves
       // neither an open run nor a bound repair; its four lists go to qa/<KEY>/<head>/gate.json either way.
-      if (!pr.merged) {
+      const qaRefusal = snapshot => {
         let qa;
-        try { qa = requireQaPassed({ root: request.root, config, issue: request.issue, head: request.head, shipCertificate: request.certificate }); }
+        try { qa = requireQaPassed({ root: request.root, config, issue: request.issue, head: request.head, shipCertificate: request.certificate,
+          ...(snapshot ? { state: snapshot } : {}) }); }
         catch (error) { if (!error.qa) throw error; qa = error.qa; }
         // The latest check replaces an earlier gate.json of this head, so a stale pass never reaches the outcome.
         const file = gateFile(request.root, request.issue, request.head);
@@ -163,8 +167,34 @@ export async function runDeploy(command, request, clock = {}) {
           ...(typeof qa.polish === 'string' ? { polish: qa.polish } : {}), ...(qa.closesProject ? { closesProject: true } : {}), at: now() });
         if (!['passed', 'not-connected'].includes(qa.state)) return { state: 'blocked', outcome: null, qa: qa.state, reason: qa.reason, lists: qa.lists,
           lines: [`Не вливаю: ${qa.state === 'waiting' ? 'нет итога тестировщика на этой сборке' : 'тестировщик держит задачу'}.`] };
+        return null;
+      };
+      if (!pr.merged) { const refusal = qaRefusal(); if (refusal) return refusal; }
+      // The late check reads one snapshot of qa/state.json under the state mutex (every host write of the file takes it:
+      // qa.mjs state-write, close-polish), locks every task that snapshot names for this task and its project, and runs
+      // the gate on that same snapshot; both mutexes stay held through `gh pr merge`. Order: state, then tasks sorted;
+      // host steps take one task mutex and never the state one inside it, so there is no cycle.
+      const qaConnected = () => Boolean(qaRecipeSource(config)) && config.qa?.beforeMerge !== false;
+      const qaTasks = state => {
+        const project = state?.tasks?.[request.issue]?.project, rows = project ? state.projects?.[project]?.issues ?? [] : [];
+        return [...new Set([request.issue, ...rows.map(row => row?.issue)])].filter(key => /^[A-Z][A-Z0-9]*-\d+$/.test(key ?? '')).sort();
+      };
+      const underTasks = (keys, action) => keys.length ? withTaskMutex(request.root, keys[0], () => underTasks(keys.slice(1), action)) : action();
+      const underQaMutex = (gate, action) => {
+        if (!qaConnected()) { const refusal = gate(undefined); return refusal ?? action(); }
+        return withStateMutex(request.root, () => {
+          let snapshot; try { snapshot = readJson(path.join(request.root, 'qa/state.json')); } catch { snapshot = undefined; }
+          return underTasks(qaTasks(snapshot), () => gate(snapshot) ?? action());
+        });
+      };
+      // MONO-529 (finding 6): a run of an earlier head of this PR that never merged (gh refused it, or the host stopped
+      // before) is superseded by the current head of the same PR instead of blocking it.
+      const runs = filesIn(path.dirname(runFile)).map(file => ({ file, row: readJson(file) }));
+      for (const { file, row } of runs) if (row.head !== request.head && !row.closedAt && !row.merge
+        && row.pr === binding.pr && row.issue === request.issue && row.repo === request.repo) {
+        row.closedAt = now(); row.supersededBy = request.head; save(file, row);
       }
-      const other = filesIn(path.dirname(runFile)).map(readJson).find(row => row.head !== request.head && !row.closedAt);
+      const other = runs.map(({ row }) => row).find(row => row.head !== request.head && !row.closedAt);
       need(!other, 'another deploy run is open');
       const browserReady = target => {
         const current = domain(target), mark = Array.isArray(request.browserReady) ? request.browserReady.find(mark => mark.target === target.index) : request.browserReady;
@@ -180,6 +210,10 @@ export async function runDeploy(command, request, clock = {}) {
       }
       for (const file of filesIn(path.join(request.root, 'landing/rollback')))
         need(run.targets.some(target => path.basename(file) === `${target.key}.json`), 'product on rollback; repair must affect recorded target');
+      // MONO-529 (finding 6): the repair binding is checked here and written only right before the merge, after the
+      // last QA check: a head refused later (Ship checks, a red QA) never binds the repair, and a bound head of this PR
+      // that never merged gives way to the next head of the same PR.
+      const repairs = [];
       for (const target of run.targets) {
         const rb = rollback(target);
         if (target.recipe.kind === 'vercel') {
@@ -189,10 +223,15 @@ export async function runDeploy(command, request, clock = {}) {
         if (rb) {
           need(request.fix === rb.issue && request.issue === rb.issue, 'product on rollback; only recorded repair Issue allowed');
           const attempt = { issue: request.issue, pr: binding.pr, head: request.head };
-          need(!rb.fix || canonical(rb.fix) === canonical(attempt), 'repair attempt belongs to another PR/head');
-          if (!rb.fix) { rb.fix = attempt; save(rollbackFile(target), rb); }
+          const boundRun = rb.fix && path.join(path.dirname(runFile), `${rb.fix.head}.json`);
+          const unmergedBinding = rb.fix && rb.fix.issue === attempt.issue && rb.fix.pr === attempt.pr
+            && SHA.test(rb.fix.head ?? '') && !(fs.existsSync(boundRun) && readJson(boundRun).merge);
+          need(!rb.fix || canonical(rb.fix) === canonical(attempt) || unmergedBinding, 'repair attempt belongs to another PR/head');
+          if (!rb.fix || canonical(rb.fix) !== canonical(attempt)) repairs.push({ target, rb, attempt });
         }
       }
+      const bindRepairs = () => { for (const { target, rb, attempt } of repairs) { rb.fix = attempt; save(rollbackFile(target), rb); } };
+      if (pr.merged) bindRepairs();
       if (!pr.merged) {
         const snapshot = readShipSnapshot(request.repo, binding.pr, Infinity, binding.bot ? 0 : null);
         need(snapshot.head === request.head && snapshot.state === 'OPEN', 'head changed; back to Ship');
@@ -210,8 +249,21 @@ export async function runDeploy(command, request, clock = {}) {
           need(guard.code === 0 || (guard.code === 1 && record.corrective?.issue === request.issue), 'landing tip is red; corrective authorization required');
         }
         if (request.afk && run.targets.some(target => target.recipe.kind === 'vercel' && !browserReady(target))) return { state: 'waiting-morning', outcome: null, reason: 'browser with Vercel login not ready' };
-        persist(); // Immutable pre-merge rollback target is read back before gh writes.
-        cli('gh', ['pr', 'merge', String(binding.pr), '--repo', request.repo, '--squash', '--match-head-commit', request.head]);
+        // MONO-529 (finding 6): QA is read again right before the merge; a pass started or settled on this SHA since the
+        // first check holds it, and gate.json keeps the lists of this last check. The task mutexes of every task the gate
+        // may consult (this task and its project's tasks) are held from that check through `gh pr merge`, so no host
+        // step starts or settles a pass in between.
+        const late = underQaMutex(snapshot => {
+          // Waiting for a busy task must not outlive the browser approval of an AFK merge.
+          if (request.afk && run.targets.some(target => target.recipe.kind === 'vercel' && !browserReady(target))) return { state: 'waiting-morning', outcome: null, reason: 'browser with Vercel login not ready' };
+          return qaRefusal(snapshot);
+        }, () => {
+          bindRepairs();
+          persist(); // Immutable pre-merge rollback target is read back before gh writes.
+          cli('gh', ['pr', 'merge', String(binding.pr), '--repo', request.repo, '--squash', '--match-head-commit', request.head]);
+          return null;
+        });
+        if (late) return late;
       }
       const merged = gh(`repos/${request.repo}/pulls/${binding.pr}`);
       need(merged.merged && merged.head.sha === request.head && SHA.test(merged.merge_commit_sha) && Number.isFinite(stamp(merged.merged_at)), 'merge not confirmed');

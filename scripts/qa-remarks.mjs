@@ -6,6 +6,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { atomicJson } from "./runtime.mjs";
+import { withTaskMutex } from "./qa-mutex.mjs";
 
 const KEY = /^[A-Z][A-Z0-9]*-\d+$/;
 const SHA = /^[a-f0-9]{40}$/;
@@ -70,7 +71,13 @@ function writeRemarks(root, issue, remarks) {
 
 // Adds remarks found on `head`. An id already in the ledger is kept as first found (its build and evidence);
 // a later sighting is recorded in seenOn. Returns the ids added.
+// MONO-529: every read-modify-write of the ledger runs under the task mutex (qa-mutex.mjs), shared with the pass
+// progress files: two settles or a screen check beside a settle never lose each other's remarks.
 export function addRemarks(root, issue, head, entries, now = new Date().toISOString()) {
+  need(KEY.test(issue ?? ""), "issue key required");
+  return withTaskMutex(root, issue, () => addLocked(root, issue, head, entries, now));
+}
+function addLocked(root, issue, head, entries, now) {
   const remarks = readRemarks(root, issue), added = [];
   let changed = false;
   for (const entry of entries) {
@@ -92,6 +99,10 @@ export function addRemarks(root, issue, head, entries, now = new Date().toISOStr
 // Outcomes a certificate gave to the open remarks it was handed: closed and repeated are recorded with the build;
 // not-rechecked leaves the remark open with its own build.
 export function applyRemarkOutcomes(root, issue, head, outcomes, now = new Date().toISOString()) {
+  need(KEY.test(issue ?? ""), "issue key required");
+  return withTaskMutex(root, issue, () => applyLocked(root, issue, head, outcomes, now));
+}
+function applyLocked(root, issue, head, outcomes, now) {
   const remarks = readRemarks(root, issue);
   let changed = false;
   for (const entry of outcomes ?? []) {
@@ -117,6 +128,9 @@ export const certificateRemarkId = (head, bug, pass, scope = "task") => `V-${hea
 export function transferCertificateRemarks(root, issue, cert, expected = {}) {
   // A project pass records its remarks in the ledger of the task whose build folder holds it (the final task).
   need(cert?.scope === "task" ? cert.issue === issue : cert?.scope === "project", "certificate of another task");
+  return withTaskMutex(root, issue, () => transferLocked(root, issue, cert, expected));
+}
+function transferLocked(root, issue, cert, expected) {
   const marks = new Map((expected.expectedItems ?? []).map(item => [item.id, item]));
   const items = new Map((cert.items ?? []).map(item => [item.id, { ...marks.get(item.id), ...item }]));
   const own = (cert.bugs ?? []).filter(bug => bug?.class === "successor" && bug.why === "visual");
