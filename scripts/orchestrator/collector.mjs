@@ -100,7 +100,9 @@ setInterval(() => { if (Date.now() >= ${ceilingAt} + (globalThis.monoHostSlotWai
 process.argv = ${JSON.stringify([process.execPath, script, "preflight", "--request", file])};
 try { await import(${JSON.stringify(pathToFileURL(script).href)}); }
 catch (error) { console.error(error); process.exitCode = 1; }`;
-  const child = spawn(process.execPath, ["--input-type=module", "-e", runner], { detached: true, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, MONO_HOST_SLOTS_WAIT_FILE: waitFile } });
+  const child = spawn(process.execPath, ["--input-type=module", "-e", runner], { detached: true, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, MONO_HOST_SLOTS_WAIT_FILE: waitFile,
+    // MONO-542: the review records pid, start time and group of every reviewer it launches in this started file.
+    ...(startedFile ? { MONO_REVIEW_PROCESSES_FILE: startedFile } : {}) } });
   const locks = [lockPath(options), heldLock].filter(Boolean);
   child.stdin.on("error", () => {}); // Child exit may close the release pipe.
   let gate;
@@ -189,7 +191,9 @@ async function collection(options, entry, admission) {
     const launches = prior?.launches ?? (prior ? 1 : 0);
     if (launches >= retries + 1) throw new Error('collection retries exhausted without a receipt');
     if (fs.existsSync(headLock)) reclaimLock(headLock);
-    atomicJson(started, { collectionId: admission.collectionId, requestDigest: admission.requestDigest, launches: launches + 1, startedAt: new Date().toISOString() });
+    // Reviewers of an earlier launch stay recorded: retire stops their groups too.
+    atomicJson(started, { collectionId: admission.collectionId, requestDigest: admission.requestDigest, launches: launches + 1, startedAt: new Date().toISOString(),
+      ...(prior?.reviewers ? { reviewers: prior.reviewers } : {}) });
     log(options, `collection ${admission.collectionId} launch ${launches + 1}`);
     try { await runGate(options, { ...request, collect: true }, null, started); }
     catch (error) {

@@ -545,6 +545,11 @@ test("landing U7 resuming a landed release cannot bypass another active release"
   let launched; t.after(() => { if (launched?.pid) process.kill(launched.pid, "SIGTERM"); });
   await assert.rejects(async () => { launched = await resumeWorker({ root: f.root, issue: f.issue, resumeFile: prompt }); }, /release.*MONO-902/);
   delete f.workers["MONO-902"]; f.registry();
+  // MONO-542: an attempt with an unfinished retire plan is finished by retire.mjs, never resumed.
+  const plan = path.join(f.root, `consumed/${f.issue}-a1/retire-plan.json`);
+  atomicJson(plan, { issue: f.issue, attempt: 1 });
+  await assert.rejects(resumeWorker({ root: f.root, issue: f.issue, resumeFile: prompt }), /retire plan of MONO-901 a1 is unfinished/);
+  atomicJson(plan, { issue: f.issue, attempt: 1, completedAt: new Date().toISOString() });
   launched = await resumeWorker({ root: f.root, issue: f.issue, resumeFile: prompt }); assert.ok(launched.pid > 0); process.kill(launched.pid, 0);
 });
 

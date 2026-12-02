@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { digest, resolveRole, runtimePackRoot, isMain, baseModelConfig, validateLanding, ownFragment as fragmentOf, NETWORK_SIGNS, stderrInfraCause, streamFailureCause } from './runtime.mjs';
+import { digest, atomicJson, readJson, withLockSync, processStart, resolveRole, runtimePackRoot, isMain, baseModelConfig, validateLanding, ownFragment as fragmentOf, NETWORK_SIGNS, stderrInfraCause, streamFailureCause } from './runtime.mjs';
 export { NETWORK_SIGNS };
 import { ensureClaudeLogin, claudeLoginFailure, LOGIN_FAILURE_REASON } from './claude-login.mjs';
 import { acquireHostSlot, SLOT_POLL_MS } from './host-slots.mjs';
@@ -437,7 +437,7 @@ export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeou
       const child = spawn(invocation.command, invocation.args, { cwd: invocation.cwd, env: invocation.env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
       const stdout = [], stderr = [];
       // timedOut: the role timer fired; outputLimit: the role wrote more than its output bounds. Both kill the role.
-      let stdoutBytes = 0, stderrBytes = 0, timedOut = false, outputLimit = false, interrupted = false;
+      let stdoutBytes = 0, stderrBytes = 0, timedOut = false, outputLimit = false, interrupted = false, unregistered = null;
       const kill = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} };
       const interrupt = () => { interrupted = true; kill(); };
       process.once('SIGINT', interrupt); process.once('SIGTERM', interrupt);
@@ -451,6 +451,7 @@ export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeou
       child.stdin.on('error', error => { if (error.code !== 'EPIPE') reject(new Error('role process input failed')); });
       child.once('error', () => { cleanup(); reject(new Error('role process could not start')); });
       child.once('close', code => { cleanup(); kill();
+        if (unregistered) { reject(new Error(`reviewer process registration failed: ${unregistered}; no response admitted`)); return; }
         try {
           const result = { stdout: decodeChildBytes(Buffer.concat(stdout)), stderr: decodeChildBytes(Buffer.concat(stderr)) };
           if (interrupted) throw Object.assign(new Error('review interrupted; role process group stopped'), { rawAnswer: result.stdout });
@@ -460,6 +461,17 @@ export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeou
           resolve(result);
         } catch (error) { error.interrupted = interrupted; reject(error); }
       });
+      // MONO-542: a collector's check records each reviewer group in its started file before the role gets its prompt,
+      // so retire can stop it even after the gate died. An unrecorded reviewer is stopped and gets no prompt.
+      const processes = process.env.MONO_REVIEW_PROCESSES_FILE;
+      if (processes) try {
+        const procStart = processStart(child.pid);
+        if (!procStart) throw new Error('reviewer start identity unavailable');
+        withLockSync(`${processes}.lock`, () => {
+          const started = readJson(processes);
+          atomicJson(processes, { ...started, reviewers: [...(started.reviewers ?? []), { pid: child.pid, procStart, group: child.pid, at: new Date().toISOString() }] });
+        });
+      } catch (error) { unregistered = error.message; kill(); child.stdin.destroy(); return; }
       child.stdin.end(prompt);
     });
 }

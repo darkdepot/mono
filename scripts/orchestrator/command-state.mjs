@@ -422,6 +422,17 @@ export function attemptCapState(root, issue) {
   const uncounted = uncountedAttempts(root, issue).list.filter(item => item.attempt <= used).length, counted = used - uncounted;
   return { issue, used, counted, uncounted, limit: ATTEMPT_LIMIT, exhausted: counted >= ATTEMPT_LIMIT };
 }
+// MONO-542: the retire files of an attempt, outside every worker grant. The plan is written before the first move;
+// until it has completedAt, resume and deploy of that attempt refuse. The receipt marks a retired attempt.
+export function retireFiles(root, issue, attempt) {
+  const directory = path.join(root, "consumed", `${issue}-a${attempt}`);
+  return { directory, plan: path.join(directory, "retire-plan.json"), archive: path.join(directory, "retired"), receipt: path.join(directory, "retired.json") };
+}
+export function retireState(root, issue, attempt) {
+  const files = retireFiles(root, issue, attempt);
+  const plan = fs.existsSync(files.plan) ? readJson(files.plan) : null;
+  return { unfinished: Boolean(plan && !plan.completedAt), retired: fs.existsSync(files.receipt) };
+}
 export function recordTaskChange(pinsDirectory, url, text) {
   if (!LINEAR_URL.test(url ?? "") || !text.includes(url))
     throw new Error("taskChange must be the Linear URL of the «Изменение задачи» comment, quoted in the resume file");
