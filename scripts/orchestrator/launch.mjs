@@ -308,6 +308,13 @@ export async function spawnWorker(request, preparation = {}) {
     const pinned = readJson(launch.pins.file);
     if (pinned.packageKind === "issue-only")
       verifyIssueOnlyOwner(readJson(path.join(pinned.idea?.path ?? "", "issue-only.json")), request.ownerComments, request.config);
+  } else {
+    // A request without pins cannot step around an issue-only dispatch prepared for this issue's next attempt.
+    const attemptsFile = path.join(request.root, "attempts.json");
+    const next = ((fs.existsSync(attemptsFile) ? readJson(attemptsFile)[request.issue] : 0) ?? 0) + 1;
+    const prepared = path.join(request.root, "dispatch", `${request.issue}-a${next}`, "pins.json");
+    if (fs.existsSync(prepared) && readJson(prepared).packageKind === "issue-only")
+      throw new Error("issue-only start requires its dispatch pins and a fresh --owner-comments read; retry the saved spawn.json");
   }
   guard(request.root);
   // MONO-516: the CLI login probes and refreshes (up to a minute) run before the shared launch lock; the result

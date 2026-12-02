@@ -113,11 +113,13 @@ refusal names code/project and consumes no attempt. Issue-only keeps its existin
 `issue-only.json` envelope (marker,label,fingerprint,config,ownerApproval,seam),
 passes seam to checkIdea and needs no Project files. Right before dispatch, read the
 Issue's comments again (`list_comments`, authors and times) into a file and pass it
-as `--owner-comments`: every decision comment (with `Owner principal:` or `Старт:`)
-is verified again by `resolve-issue-context.mjs --verify-owner` and must name one
-owner, and the latest one must be «Старт: сейчас» for the snapshot's fingerprint, or
-the task does not start; the saved snapshot never stands in for this read. A retry of
-the saved request (`spawn.mjs --request`) takes the same `--owner-comments`.
+as `--owner-comments`. Text in fences and quotes does not count. The saved approval
+(`ownerApproval.id`) must still be there; every decision comment (owner words,
+`Owner principal:` or `Старт:`) is verified again by `resolve-issue-context.mjs
+--verify-owner` and must name one owner; the latest one must carry the snapshot's
+fingerprint and one «Старт: сейчас»; the latest marker must approve that fingerprint.
+Otherwise the task does not start; the saved snapshot never stands in for this read.
+A retry of the saved request (`spawn.mjs --request`) takes its own `--owner-comments`.
 
 For a UI task with U2, its Read first must contain
 `Дизайн: запись mono-design <id>,` and its full `images` hash. Prepare

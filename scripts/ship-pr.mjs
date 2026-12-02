@@ -275,7 +275,7 @@ async function main(argv) {
       config: attemptModelConfig(worktree, routes?.base ?? args.base).config,
       ...(routes?.roles?.['code-review'] && routes.roles['code-review-checker'] ? { roles: routes.roles } : {}),
       ...(pinned?.packRoot ? { packRoot: pinned.packRoot } : {}) });
-    atomicJson(file, { ...result, recordedAt: new Date().toISOString() });
+    atomicJson(file, { ...result, checker: routes?.roles?.['code-review-checker']?.fingerprint ?? null, recordedAt: new Date().toISOString() });
     const needs = result.verdicts.filter(verdict => verdict.verdict !== 'confirmed');
     console.log(JSON.stringify({ file, needsFix: needs }));
     if (needs.length) process.exitCode = 1;
@@ -291,6 +291,10 @@ async function main(argv) {
     requireThat(snapshot.head === args.head, `PR head moved: ${snapshot.head}`);
     const file = u6File(path.resolve(args['state-file']), args.head);
     const check = fs.existsSync(file) ? readJson(file) : null;
+    // MONO-548: a remark verdict counts only from the checker this attempt pinned (check --pins with this attempt's pins).
+    const pinnedChecker = request.modelRoutes?.roles?.['code-review-checker']?.fingerprint;
+    if (check && pinnedChecker) requireThat(check.checker === pinnedChecker,
+      'stays draft: the remark check ran another checker than this attempt pinned; rerun ship-pr.mjs check with --pins <this attempt pins>');
     const blockers = readyBlockers({ head: args.head, remarks: collectRemarks(found), sent: request.prRemarks ?? [], check });
     requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
     gh('pr', 'ready', String(args.pr), '--repo', args.repo);

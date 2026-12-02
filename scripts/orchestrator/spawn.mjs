@@ -11,6 +11,7 @@ try {
   else {
     // MONO-548: an issue-only request launches only with a fresh read of its comments (--owner-comments FILE).
     const request = readJson(args.request);
+    delete request.ownerComments; // only this invocation's flag counts, never a path saved in the request
     if (args["owner-comments"]) request.ownerComments = path.resolve(args["owner-comments"]);
     console.log(JSON.stringify(await spawnWorker(request)));
   }

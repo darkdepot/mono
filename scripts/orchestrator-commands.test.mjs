@@ -616,7 +616,7 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
       const laneSource = path.join(scratch, "refused-lane-snapshot");
       write(path.join(laneSource, "issue-MONO-999.md"), body); write(path.join(laneSource, "approval.md"), "Approved lane fixture.");
       write(path.join(laneSource, "issue-only.json"), { marker: "fixture marker", label: "issue-only", fingerprint: createHash("sha256").update(body).digest("hex"),
-        config: "enabled=true; ownerPrincipal=fixture", ownerApproval: "approved fixture fingerprint",
+        config: "enabled=true; ownerPrincipal=fixture", ownerApproval: { id: "approval-fixture", body: "approved fixture fingerprint" },
         seam: { package_kind: "issue-only", lifecycle_state_entity: "issue", behavioral_oracle: "fixture oracle", risk_class: "standard", approval_status: "approved-fresh" } });
       retry(laneSource, "short", ["--owner-comments", ownerComments(path.join(scratch, "refused-lane-comments.json"),
         [ownerApprovalComment("owner-fixture", undefined, undefined, createHash("sha256").update(body).digest("hex"))])]);
@@ -649,7 +649,7 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     writeWatcherFixture(laneRoot, env); atomicJson(path.join(laneRoot, "control.json"), { state: "active", halt: false }); atomicJson(path.join(laneRoot, "workers.json"), {});
     const laneBody = body.replaceAll("MONO-999", "MONO-998"), fingerprint = createHash("sha256").update(laneBody).digest("hex");
     write(path.join(laneSnapshot, "issue-MONO-998.md"), laneBody); write(path.join(laneSnapshot, "approval.md"), "Approved issue-only fixture.");
-    const lane = { marker: "fixture marker", label: "issue-only", fingerprint, config: "enabled=true; ownerPrincipal=fixture", ownerApproval: "approved fixture fingerprint",
+    const lane = { marker: "fixture marker", label: "issue-only", fingerprint, config: "enabled=true; ownerPrincipal=fixture", ownerApproval: { id: "approval-fixture", body: "approved fixture fingerprint" },
       seam: { package_kind: "issue-only", lifecycle_state_entity: "issue", behavioral_oracle: "fixture oracle", risk_class: "standard", approval_status: "approved-fresh" } };
     const laneMoves = path.join(scratch, "lane-moves.json"); write(laneMoves, []);
     const laneOptions = ["--issue", "MONO-998", "--root", laneRoot, "--config", config, "--snapshot", laneSnapshot, "--moves", laneMoves, "--worker-writable-roots", writable];
@@ -678,9 +678,24 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
         /owner approval not verified.*named-fixture.*author stranger-fixture is not the recorded owner owner-fixture/u],
       // The owner moved the start to later after the snapshot was saved, or approved another body.
       ["later deferral", ["--owner-comments", ownerComments(laneComments("deferred"), [approved,
-        ownerApprovalComment("owner-fixture", later, "deferred-fixture", fingerprint, "потом")])], /latest decision \(comment deferred-fixture\) is not «Старт: сейчас»/u],
+        ownerApprovalComment("owner-fixture", later, "deferred-fixture", fingerprint, "потом")])], /latest decision \(comment deferred-fixture\) is not one «Старт: сейчас»/u],
       ["another body", ["--owner-comments", ownerComments(laneComments("other-body"), [ownerApprovalComment("owner-fixture", undefined, undefined, "0".repeat(64))])],
-        /latest decision \(comment approval-fixture\) is not «Старт: сейчас» for fingerprint/u],
+        /latest decision \(comment approval-fixture\) is not one «Старт: сейчас» for fingerprint/u],
+      // A later stop by the owner (owner words, no start line) is the latest decision.
+      ["later stop", ["--owner-comments", ownerComments(laneComments("stop"), [approved,
+        { id: "stop-fixture", createdAt: later, author: { id: "owner-fixture" }, body: "Владелец: ответил «стоп»\nOwner principal: owner-fixture" }])],
+        /latest decision \(comment stop-fixture\) is not one «Старт: сейчас»/u],
+      // A quoted earlier approval in a fence does not count; the decision outside it is a deferral.
+      ["quoted approval over a deferral", ["--owner-comments", ownerComments(laneComments("quoted"), [approved,
+        { ...ownerApprovalComment("owner-fixture", later, "quoted-fixture", fingerprint, "потом"), body: `\`\`\`\n${approved.body}\n\`\`\`\nВладелец: ответил «позже»\nСтарт: потом\nOwner principal: owner-fixture` }])],
+        /latest decision \(comment quoted-fixture\) is not one «Старт: сейчас»/u],
+      // Without the saved approval, a stranger's self-attributed approval cannot become the owner.
+      ["saved approval gone", ["--owner-comments", ownerComments(laneComments("gone"), [ownerApprovalComment("stranger-fixture", later, "planted-fixture", fingerprint)])],
+        /saved approval approval-fixture is not in the fresh Issue comments/u],
+      // The latest marker superseded this body's approval.
+      ["superseded marker", ["--owner-comments", ownerComments(laneComments("superseded"), [approved,
+        { id: "marker-fixture", createdAt: later, author: { id: "owner-fixture" }, body: "mono-issue-only marker\nApproval: superseded" }])],
+        /latest marker \(comment marker-fixture\) approves superseded/u],
     ]) {
       const response = run(process.execPath, [command, ...laneOptions, ...extra]);
       if (response.status === 0) livePid = JSON.parse(response.stdout).pid;
@@ -712,6 +727,15 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     assert.match(run(process.execPath, [spawnScript, "--request", laneLaunch.spawnFile]).stderr, /issue-only start requires --owner-comments/u);
     assert.match(run(process.execPath, [spawnScript, "--request", laneLaunch.spawnFile, "--owner-comments", laneComments("planted")]).stderr,
       /owner approval not verified.*planted-fixture/u);
+    // A path saved in the request is never the fresh read; a request without pins cannot skip a prepared issue-only dispatch.
+    const saved = path.join(scratch, "lane-spawn-saved.json"), unpinned = path.join(scratch, "lane-spawn-unpinned.json");
+    write(saved, { ...readJson(laneLaunch.spawnFile), ownerComments: laneComments("owner") });
+    assert.match(run(process.execPath, [spawnScript, "--request", saved]).stderr, /issue-only start requires --owner-comments/u);
+    const { pins: _pins, ...withoutPins } = readJson(laneLaunch.spawnFile);
+    write(unpinned, { ...withoutPins, profile: "full", handshake: "resume" });
+    write(path.join(laneRoot, "dispatch/MONO-998-a2/pins.json"), { packageKind: "issue-only" });
+    assert.match(run(process.execPath, [spawnScript, "--request", unpinned]).stderr, /issue-only start requires its dispatch pins/u);
+    fs.rmSync(path.join(laneRoot, "dispatch/MONO-998-a2"), { recursive: true, force: true });
     const launched = JSON.parse(pass(run(process.execPath, [command, ...options]))); livePid = processes.track(launched.pid);
     const registry = readJson(path.join(root, "workers.json")), entry = registry["MONO-999"];
     assert.equal(entry.attempt, 1); assert.equal(entry.pinsVersion, undefined); assert.equal(entry.profile, "short"); assert.equal(entry.handshake, "wait");
@@ -1391,7 +1415,7 @@ if(isMain(import.meta.url)){ const args=process.argv.slice(2), request=path.join
       const laneSnapshot = path.join(scratch, "issue-only-snapshot");
       write(path.join(laneSnapshot, "approval.md"), "Approved issue-only AE12.");
       write(path.join(laneSnapshot, "issue-MONO-996.md"), laneBody);
-      write(path.join(laneSnapshot, "issue-only.json"), { marker: "fixture", label: "issue-only", fingerprint: hash(laneBody), config: "fixture enabled", ownerApproval: "approved",
+      write(path.join(laneSnapshot, "issue-only.json"), { marker: "fixture", label: "issue-only", fingerprint: hash(laneBody), config: "fixture enabled", ownerApproval: { id: "approval-fixture", body: "approved" },
         seam: { package_kind: "issue-only", lifecycle_state_entity: "issue", behavioral_oracle: "AE12", risk_class: "standard", approval_status: "approved-fresh" } });
       atomicJson(path.join(root, "control.json"), { state: "active", halt: false });
       const laneOptions = [...options]; laneOptions[laneOptions.indexOf("--issue") + 1] = "MONO-996";

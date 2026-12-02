@@ -43,24 +43,46 @@ export function dispatchIdea(directory, config, issue, lane = null) {
 }
 
 // MONO-548 (orchestrator addition): an issue-only start re-checks the owner's approval on a fresh read of the Issue's
-// comments (list_comments: {comments:[...]} or the list), never on the saved snapshot. Every decision comment (one with
-// an `Owner principal:` line, or the saved approval) must pass resolve-issue-context.mjs --verify-owner against the
-// product config and name one owner; otherwise the task does not start. An approval planted by another author after
-// the snapshot was saved therefore refuses the start, whether it names the owner or itself.
+// comments (list_comments: {comments:[...]} or the list), never on the saved snapshot. Only text outside code fences and
+// quotes counts. A decision is the saved approval or any comment with an owner words line («Владелец: ответил»), an
+// `Owner principal:` line or a `Старт:` line (a stop or a deferral is one too); the marker is not. The saved approval must
+// still be there; every decision must pass resolve-issue-context.mjs --verify-owner against the product config and name
+// one owner (so the saved approval's owner); the latest decision must carry the snapshot's fingerprint and exactly one
+// `Старт: сейчас`; the latest marker must approve that fingerprint. Otherwise the task does not start.
+const plainLines = body => {
+  const lines = []; let fence = null;
+  for (const line of body.split(/\r?\n/u)) {
+    const open = /^ {0,3}(`{3,}|~{3,})/u.exec(line);
+    if (fence) { if (open && open[1][0] === fence[0] && open[1].length >= fence.length) fence = null; continue; }
+    if (open) { fence = open[1]; continue; }
+    if (!/^ {0,3}>/u.test(line)) lines.push(line);
+  }
+  return lines;
+};
+const DECISION_LINE = /^ {0,3}(?:Владелец: ответил «|Owner principal:|Старт:)/u, MARKER = /mono-issue-only marker/u;
 export function verifyIssueOnlyOwner(lane, commentsFile, configFile) {
   if (!path.isAbsolute(commentsFile ?? "")) throw new Error("issue-only start requires --owner-comments: an absolute file with a fresh list_comments read of the Issue");
   const read = readJson(commentsFile), comments = Array.isArray(read) ? read : read?.comments;
   if (!Array.isArray(comments)) throw new Error("owner approval: --owner-comments must hold the Issue's comments");
+  const fingerprint = typeof lane?.fingerprint === "string" ? lane.fingerprint.trim() : "";
   const savedId = typeof lane?.ownerApproval?.id === "string" ? lane.ownerApproval.id : null;
+  const deny = reason => new Error(`owner approval: ${reason}; the task does not start`);
+  if (!savedId) throw deny("the snapshot's ownerApproval names no comment id");
+  if (!comments.some(comment => comment?.id === savedId)) throw deny(`the saved approval ${savedId} is not in the fresh Issue comments`);
   const time = comment => { const value = Date.parse(comment.createdAt); return Number.isFinite(value) ? value : Infinity; };
-  // A decision: the saved approval, a comment with an `Owner principal:` line or a «Старт:» line; the marker comment is not one.
-  const decisions = comments.filter(comment => typeof comment?.body === "string" && !/mono-issue-only marker/u.test(comment.body) &&
-    (comment.id === savedId || /^ {0,3}(?:Owner principal|Старт):/mu.test(comment.body))).sort((a, b) => time(a) - time(b));
-  if (!decisions.length) throw new Error("owner approval: no owner decision in the fresh Issue comments; the task does not start");
-  // The latest decision must be the start now of the body this snapshot carries; a later «потом» or a new body refuses.
-  const latest = decisions.at(-1);
-  if (!latest.body.includes(lane?.fingerprint ?? "\0") || !/^ {0,3}Старт:[ \t]*сейчас(?!\p{L})/mu.test(latest.body))
-    throw new Error(`owner approval: the latest decision (comment ${latest.id ?? "without id"}) is not «Старт: сейчас» for fingerprint ${lane?.fingerprint}; the task does not start`);
+  const texts = comments.filter(comment => typeof comment?.body === "string").sort((a, b) => time(a) - time(b));
+  const decisions = texts.filter(comment => !MARKER.test(comment.body) &&
+    (comment.id === savedId || plainLines(comment.body).some(line => DECISION_LINE.test(line))));
+  // The latest decision is a start now of exactly this body; a later stop, deferral or another body refuses.
+  const latest = decisions.at(-1), plain = plainLines(latest.body);
+  const starts = plain.map(line => /^ {0,3}Старт:[ \t]*(.*)$/u.exec(line)?.[1]).filter(value => value !== undefined);
+  if (!fingerprint || !plain.some(line => line.includes(fingerprint)) || starts.length !== 1 || !/^сейчас(?!\p{L})/u.test(starts[0].trim()))
+    throw deny(`the latest decision (comment ${latest.id ?? "without id"}) is not one «Старт: сейчас» for fingerprint ${fingerprint}`);
+  const marker = texts.filter(comment => MARKER.test(comment.body)).at(-1);
+  if (marker) {
+    const approval = plainLines(marker.body).map(line => /^ {0,3}Approval:[ \t]*(\S+)/u.exec(line)?.[1]).filter(Boolean).at(-1);
+    if (approval !== fingerprint) throw deny(`the latest marker (comment ${marker.id ?? "without id"}) approves ${approval ?? "nothing"}, not ${fingerprint}`);
+  }
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "mono-owner-")), file = path.join(directory, "approval-comment.json");
   let owner = null;
   try {
@@ -76,7 +98,7 @@ export function verifyIssueOnlyOwner(lane, commentsFile, configFile) {
       owner = verified;
     }
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
-  return { owner, approval: decisions.at(-1).id ?? null };
+  return { owner, approval: latest.id ?? null };
 }
 
 // Canonical contents, including all saved idea files, are distinct from the
