@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { atomicJson } from "./runtime.mjs";
 import { withTaskMutex } from "./qa-mutex.mjs";
+import { findingOf } from "./qa-certificate.mjs";
 
 const KEY = /^[A-Z][A-Z0-9]*-\d+$/;
 const SHA = /^[a-f0-9]{40}$/;
@@ -161,12 +162,14 @@ export function polishRemarks(root, sources) {
   // screen check remark on the same item and build is another finding and drops nothing.
   const known = value => value !== undefined && value !== null;
   const sameFinding = (issue, row, entry) => entry.issue === issue && known(row.bug) && row.bug === entry.bug && (row.head ?? null) === entry.head
-    && (row.scope ?? "task") === entry.scope && (!known(row.pass) || !known(entry.pass) || row.pass === entry.pass);
+    && (row.scope ?? "task") === entry.scope && (!known(row.pass) || !known(entry.pass) || row.pass === entry.pass)
+    && (!known(entry.item) || row.item === entry.item);
   const add = (issue, id, row, extra = {}, fromLedger = false) => {
     const key = `${issue}:${id}`;
     if (seen.has(key) || (!fromLedger && !row.remark && extra.standGap !== true && ledger.some(entry => sameFinding(issue, row, entry)))) return;
     seen.add(key);
-    if (fromLedger && known(row.bug)) ledger.push({ issue, bug: row.bug, head: row.head ?? null, scope: row.scope ?? "task", pass: row.pass ?? null });
+    const finding = fromLedger ? findingOf({ ...row, id }) : null;
+    if (finding) ledger.push({ issue, ...finding, head: row.head ?? null, item: row.item ?? null });
     result.push({ id: key, source: issue, item: row.item ?? null, artboard: row.artboard ?? null, mode: row.mode ?? null, kind: row.kind ?? null,
       expected: row.expected ?? null, actual: row.actual ?? null, head: row.head ?? null, evidence: row.evidence ?? [],
       ...(known(row.bug) ? { bug: row.bug, scope: row.scope ?? "task", ...(known(row.pass) ? { pass: row.pass } : {}) } : {}), ...extra });

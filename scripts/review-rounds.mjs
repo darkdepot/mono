@@ -362,14 +362,6 @@ export function writeScreenItems(head, items, pins, { recheck = [] } = {}) {
   if (stale && readScreenCheck(head, pins)) throw new Error("screen check: this head already has a result; its list is fixed");
   const ids = new Map(list.map(item => [item.id, item]));
   if (!Array.isArray(recheck) || !recheck.every(id => ids.has(id))) throw new Error("screen check: recheck must name items of the list");
-  // The new list keeps every item the stale result left held, blocked or unfinished (all of the stale list's items
-  // when that cannot be told): the refreshed mockup may reword them, never drop them.
-  if (stale) {
-    let staleItems = []; try { const old = readRegular(itemsFile(pins.file, head)); if (Array.isArray(old?.items)) staleItems = old.items.map(item => item?.id); } catch {}
-    const open = Array.isArray(stale.holding) && Array.isArray(stale.unfinished) ? [...stale.holding, ...stale.unfinished] : staleItems;
-    const dropped = open.filter(id => !ids.has(id));
-    if (dropped.length) throw new Error(`screen check: the list drops items left open on this head before the mockup refresh: ${dropped.join(", ")}`);
-  }
   const prior = latestList(head, pins);
   if (prior) {
     const pairs = new Set(list.map(item => `${item.artboard} ${item.mode}`)), before = new Map(prior.list.items.map(item => [item.id, item]));
@@ -379,6 +371,14 @@ export function writeScreenItems(head, items, pins, { recheck = [] } = {}) {
     const modes = [...new Set(prior.list.items.map(item => `${item.artboard} ${item.mode}`))].filter(pair => !pairs.has(pair));
     if (modes.length) throw new Error(`screen check: the list drops drawn modes of head ${prior.list.head}: ${modes.join(", ")}`);
   }
+  // The new list keeps every item the attempt's latest result left held, blocked or unfinished, read raw (any head,
+  // a result set aside after a mockup refresh included, whatever mockup it was checked against): a refreshed mockup may
+  // reword them, never drop them, on this head, on a second save before any finding, or on the next head.
+  const latest = latestRawResult(pins);
+  if (latest && latest.open.length) {
+    const dropped = latest.open.filter(id => !ids.has(id));
+    if (dropped.length) throw new Error(`screen check: the list drops items left open on head ${latest.head} (checked before): ${dropped.join(", ")}`);
+  }
   // Every check passed: only now the stale pair is set aside.
   if (stale) setAsideStale(pins.file, head);
   const file = itemsFile(pins.file, head, true);
@@ -386,6 +386,21 @@ export function writeScreenItems(head, items, pins, { recheck = [] } = {}) {
   atomicJson(file, { head, attempt: attemptNumber(pins.file), pins: { file: pins.file, digest: pins.digest }, design: screenDesignDigest(pins.file),
     items: list, digest: digest(list), recheck: [...new Set(recheck)], previousHead: prior?.list.head ?? null, savedAt: new Date().toISOString() });
   return file;
+}
+// The latest result of this attempt by recordedAt among `<head>.json` and set-aside `stale-*-<head>.json` files, with its
+// open items (held, blocked, unfinished; every item of its list when the result does not say).
+function latestRawResult(pins) {
+  const dir = screenCheckDir(pins.file);
+  if (!dir) return null;
+  const rows = fs.readdirSync(dir).map(name => /^(?:stale-[0-9TZ-]+-)?([a-f0-9]{40})\.json$/.exec(name) && name).filter(Boolean).map(name => {
+    let result = null; try { result = readRegular(path.join(dir, name)); } catch {}
+    return result && result.pins?.file === pins.file && result.attempt === attemptNumber(pins.file) && Array.isArray(result.results) ? { name, result } : null;
+  }).filter(Boolean).sort((a, b) => Date.parse(b.result.recordedAt) - Date.parse(a.result.recordedAt));
+  if (!rows.length) return null;
+  const { name, result } = rows[0];
+  let open = Array.isArray(result.holding) && Array.isArray(result.unfinished) ? [...result.holding, ...result.unfinished] : null;
+  if (!open) { try { open = readRegular(path.join(dir, name.replace(/\.json$/, ".items.json")))?.items?.map(item => item?.id) ?? []; } catch { open = []; } }
+  return { head: result.head, open };
 }
 // The stale result is renamed first, then the list: a crash in between leaves a list without a result, which a new
 // screen-items replaces as before (nothing with a result is ever overwritten in place).

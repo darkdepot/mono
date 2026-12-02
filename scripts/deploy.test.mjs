@@ -984,3 +984,31 @@ test('MONO-529 review: an unfinished backfilled gate.json of a merged PR is read
   const saved = JSON.parse(fs.readFileSync(file));
   assert.deepEqual([saved.state, saved.lists.standGap.map(row => row.item)], ['passed', ['L-EMPTY']]);
 });
+
+// MONO-529 review round 2 (Codex): a gate.json written before a merge Deploy never confirmed is provisional; a gate
+// recorded after the closeout still reaches the outcome; an ungated merge keeps the lists of a pass that ran and never
+// stops on an unwritable qa/.
+test('MONO-529 review 2: provisional gate is read again, late gate reaches the closed outcome, ungated lists and read-only qa/', async t => {
+  const f = fixture(t), gate = qaGate(f, 'MONO-423', H, { green: true });
+  const file = gate;
+  // A passed record of an earlier check whose merge Deploy never confirmed (gh refused; merged elsewhere later).
+  fs.writeFileSync(file, JSON.stringify({ issue: 'MONO-423', head: H, state: 'passed', closesProject: true, lists: { passed: [], holding: [], polish: [], standGap: [], separate: [] } }));
+  f.mutate(s => { s.merged = true; });
+  assert.equal((await f.call('merge')).state, 'merged');
+  const saved = JSON.parse(fs.readFileSync(file));
+  assert.deepEqual([saved.closesProject, saved.lists.standGap.map(row => row.item)], [undefined, ['L-EMPTY']], 'read again, not trusted');
+  // The closed outcome picks up a gate.json recorded after it.
+  await f.call('prove'); fs.rmSync(file);
+  const out = await f.call('outcome'); assert.equal(Object.hasOwn(out, 'qa'), false);
+  fs.writeFileSync(file, JSON.stringify(saved));
+  assert.deepEqual((await f.call('outcome')).qa.lists.standGap.map(row => row.item), ['L-EMPTY']);
+  // beforeMerge:false: a pass that ran on the head still gives its lists; a read-only qa/ never stops the merge.
+  const g = fixture(t), ungated = qaGate(g, 'MONO-423', H, { green: true });
+  const cfg = JSON.parse(fs.readFileSync(g.config)); cfg.qa.beforeMerge = false; fs.writeFileSync(g.config, JSON.stringify(cfg));
+  assert.equal((await g.call('merge')).state, 'merged');
+  const recorded = JSON.parse(fs.readFileSync(ungated));
+  assert.deepEqual([recorded.state, recorded.lists.standGap.map(row => row.item)], ['not-connected', ['L-EMPTY']]);
+  const h = fixture(t), dir = path.join(h.root, 'qa/MONO-423', H);
+  fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, 'gate.json'), '{}'); fs.chmodSync(dir, 0o500);
+  try { assert.equal((await h.call('merge')).state, 'merged'); } finally { fs.chmodSync(dir, 0o700); }
+});

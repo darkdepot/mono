@@ -354,6 +354,17 @@ function remarkOutcomes(cert, remarks, evidenceRoot, polish = false) {
   }
 }
 
+// MONO-529 (finding 5): the finding a remark was recorded from: its `bug`, `scope` and `pass`, or, for a ledger entry
+// written before those fields, the parts of its certificate remark id V-<head12>[-project][-p<pass>]-<bug>. A remark
+// with neither (a screen check remark) is a finding of its own: null.
+export function findingOf(remark) {
+  if (remark?.bug !== undefined && remark.bug !== null)
+    return { bug: remark.bug, scope: remark.scope ?? 'task', pass: Number.isInteger(remark.pass) ? remark.pass : null };
+  const parts = typeof remark?.id === 'string' && (remark.source === undefined || remark.source === 'qa')
+    ? /^V-[0-9a-f]{12}(-project)?(?:-p([1-9][0-9]*))?-(.+)$/.exec(remark.id) : null;
+  return parts ? { bug: parts[3], scope: parts[1] ? 'project' : 'task', pass: parts[2] ? Number(parts[2]) : null } : null;
+}
+
 // MONO-520 (U7): the four lists of a validated certificate, for any verdict; old certificates read as they are.
 // `separate` keeps the other successors and excluded items: each becomes its own task with its link.
 export function qaLists(cert, remarks = cert?.openRemarks ?? [], { kinded: newRules } = {}) {
@@ -397,9 +408,9 @@ export function qaLists(cert, remarks = cert?.openRemarks ?? [], { kinded: newRu
   const outcomes = new Map((Array.isArray(cert.remarks) ? cert.remarks : []).map(entry => [entry.id, entry]));
   const known = value => value !== undefined && value !== null;
   for (const remark of Array.isArray(remarks) ? remarks : []) {
-    const outcome = outcomes.get(remark.id);
-    const same = entry => known(remark.bug) && entry.bug === remark.bug && entry.head === remark.head
-      && (remark.scope ?? 'task') === (cert.scope ?? 'task') && (!known(remark.pass) || !known(entry.pass) || entry.pass === remark.pass);
+    const outcome = outcomes.get(remark.id), finding = findingOf(remark);
+    const same = entry => Boolean(finding) && entry.bug === finding.bug && entry.head === remark.head && finding.scope === (cert.scope ?? 'task')
+      && (!known(finding.pass) || !known(entry.pass) || entry.pass === finding.pass) && (!known(remark.item) || entry.item === remark.item);
     const index = lists.polish.findIndex(entry => !entry.remark && same(entry));
     if (outcome?.outcome === 'closed') { if (index >= 0) lists.polish.splice(index, 1); continue; }
     const fresh = outcome?.outcome === 'repeated' && outcome.evidence?.length > 0;

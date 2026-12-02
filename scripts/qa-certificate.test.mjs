@@ -945,3 +945,15 @@ test('MONO-529 review: a carried successor keeps its pass; a remark of another p
   assert.deepEqual(run(pass1).map(row => [row.bug, row.head, row.pass]), [['R1', prev, 2]]);
   assert.deepEqual(run({ ...pass1, id: 'V-p2-R1', pass: 2 }), []);
 });
+
+// MONO-529 review round 2 (Codex): a ledger remark written before `bug` existed still names its finding by its id.
+test('MONO-529 review 2: a remark without bug fields is matched by its certificate remark id', t => {
+  const f = kindFixture(t, 'pass5-kind');
+  const cert = { ...f.cert, pass: 2 };
+  const legacy = { id: `V-${f.head.slice(0, 12)}-p2-R1`, source: 'qa', item: 'L04', head: f.head, evidence: [] };
+  const run = remark => qaLists(f.check({ ...cert, remarks: [{ id: remark.id, outcome: 'closed', evidence: [f.abs('pass5/ok.png')] }] },
+    { ...f.expected, remarks: [remark] })).polish;
+  assert.deepEqual(run(legacy), []);
+  assert.deepEqual(run({ ...legacy, id: `V-${f.head.slice(0, 12)}-p1-R1` }).map(row => row.bug), ['R1']);
+  assert.deepEqual(run({ ...legacy, item: 'L05' }).map(row => row.bug), ['R1'], 'another item is another finding');
+});

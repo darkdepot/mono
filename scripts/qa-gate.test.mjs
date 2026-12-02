@@ -1320,3 +1320,61 @@ test('MONO-529 review: polish-remarks refuses an unfinished gate.json of a sourc
     assert.throws(() => polishRemarks(f.root, [{ issue: a, head: ha }]), new RegExp(`gate.json of EXAMPLE-1 on a{40} is ${state}`));
   }
 });
+
+// MONO-529 review round 2 (Codex): close-polish holds the task mutex of the polish task, so no pass starts or settles
+// while the closure reads its reports; the saved project duty survives unreadable polish expectations; the final PR
+// backfilled after everything merged still closes the project.
+test('MONO-529 review 2: close-polish waits for the task mutex of the polish task', async t => {
+  const f = fixture(t), main = 'd'.repeat(40);
+  f.state.tasks[f.issue] = { head: main, project: null, polish: true }; f.saveState();
+  mainFinal(f.save('task', f.issue, main));
+  const configFile = path.join(f.root, 'config.json'); fs.writeFileSync(configFile, JSON.stringify(f.config));
+  const holder = child({ kind: 'hold', root: f.root, issue: f.issue });
+  t.after(() => holder.kill('SIGKILL'));
+  assert.equal(await line(holder), 'held');
+  const started = Date.now();
+  const closing = spawn(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'close-polish', '--root', f.root, '--config', configFile,
+    '--issue', f.issue, '--head', main], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = ''; closing.stdout.on('data', data => { out += data; });
+  const done = new Promise(resolve => closing.once('exit', resolve));
+  setTimeout(() => holder.kill('SIGKILL'), 1000);
+  assert.equal(await done, 0);
+  assert.ok(Date.now() - started >= 1000, 'the closure waited for the host step');
+  assert.equal(JSON.parse(out).state, 'closed');
+});
+
+test('MONO-529 review 2: a saved project duty holds without the polish expectations; the final PR backfilled closes the project', t => {
+  const f = fixture(t), p = polishProject(f), pr = 'e'.repeat(40), fix = 'EXAMPLE-6', fixHead = '7'.repeat(40);
+  Object.assign(f.state.projects.project.issues[3], { head: pr, mergedAt: '2026-12-04T00:00:00Z' }); f.state.tasks[p.polish].head = pr;
+  f.state.projects.project.issues.push({ issue: fix, head: fixHead, statusType: 'started', mergedAt: null, labels: [] });
+  f.state.tasks[fix] = { head: fixHead, project: 'project' }; f.saveState();
+  const look = { id: 'L1', source: 'design', expectation: 'Artboard 01 1 to 1', kind: 'look', artboard: 'artboard-01', mode: 'light' };
+  f.save('task', fix, fixHead);
+  const project = f.save('project', fix, fixHead, [...p.build.slice(0, 2), { issue: p.polish, head: pr }, { issue: fix, head: fixHead }]);
+  project.expected.expectedItems.push(look); project.expected.taskCriteria = ['C1', 'L1']; project.expected.polish = true;
+  project.cert.items.push({ id: 'L1', source: 'design', expectation: look.expectation, outcome: 'failed', reason: 'glyph differs', evidence: project.cert.items[0].evidence });
+  project.cert.bugs = [{ id: 'B1', class: 'successor', why: 'visual', item: 'L1', summary: 'glyph differs' }]; project.flush();
+  // No gate.json and no task-expected.json of the merged polish task: the duty the host saved still holds.
+  const input = { root: f.root, config: f.config, issue: fix, head: fixHead, shipCertificate: `mono-ship green certificate\nShip: green\nIssue(s): ${fix}\nHead SHA: ${fixHead}\nPR: #1` };
+  assert.match(qaDeliveryState(input).reason, /why visual must be a successor on a look item outside the polish task/);
+  // F green and merged last; its gate.json is backfilled later: the latest landing still closes the project.
+  project.cert.bugs = []; project.cert.items[1] = { ...project.cert.items[1], outcome: 'passed' }; delete project.cert.items[1].reason; project.flush();
+  fs.mkdirSync(path.join(f.root, 'qa', p.polish, pr), { recursive: true });
+  fs.writeFileSync(path.join(f.root, 'qa', p.polish, pr, 'gate.json'), JSON.stringify({ issue: p.polish, head: pr, state: 'passed', polish: 'project', lists: {} }));
+  f.state.projects.project.issues[4].mergedAt = '2026-12-05T00:00:00Z'; f.saveState();
+  assert.deepEqual([qaDeliveryState(input).state, qaDeliveryState(input).closesProject], ['passed', true]);
+});
+
+// MONO-529 review round 2: ledger entries written before `bug` existed are matched by their certificate remark id; a
+// ledger finding on another item never suppresses a gate row.
+test('MONO-529 review 2: finding identity from the remark id; another item is another finding', t => {
+  const f = fixture(t), a = 'EXAMPLE-1', ha = 'a'.repeat(40);
+  fs.mkdirSync(path.join(f.root, 'qa', a, ha), { recursive: true });
+  const id = `V-${ha.slice(0, 12)}-p2-B1`;
+  fs.writeFileSync(path.join(f.root, 'qa', a, 'remarks.json'), JSON.stringify({ issue: a, remarks: [
+    { id, source: 'qa', item: 'L2', head: ha, evidence: [], outcome: 'open' }] }));
+  fs.writeFileSync(path.join(f.root, 'qa', a, ha, 'gate.json'), JSON.stringify({ issue: a, head: ha, state: 'passed', lists: { polish: [
+    { item: 'L1', bug: 'B1', head: ha, scope: 'task' }, { item: 'L2', bug: 'B1', head: ha, scope: 'task', pass: 2 }] } }));
+  assert.deepEqual(polishRemarks(f.root, [{ issue: a, head: ha }]).map(remark => [remark.id, remark.item]),
+    [[`${a}:${id}`, 'L2'], [`${a}:task:${ha}:B1`, 'L1']]);
+});

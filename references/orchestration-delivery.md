@@ -197,10 +197,10 @@ a project passes `--started <ISO of its start approval>` instead of `--dump`: tr
 at or after `polishGate.since` (config) or `POLISH_RULES_DEFAULT_SINCE`
 (`scripts/idea-gate.mjs`, an exact UTC instant the release sets; null keeps every
 task on the old rules). Otherwise save expectations without `kind`: old verdicts.
-Only a complete start counts (project, the same as the dump's `project.json`;
-record, the record's `sha256`, an issue for every task, `research`, `by`, one
-`approval_status=approved`): an incomplete one exits 1 with
-`start-incomplete`; repair the start record, never save `kind` by hand. A product
+The dump carries `project.json` (`project-missing` otherwise). A start that could
+switch `kind` on counts only complete (project, the same as `project.json`; record,
+the record's `sha256`, an issue for every task, `research` uuid, `by`, one
+`approval_status=approved`): an incomplete one exits 1 with `start-incomplete`; repair the start record, never save `kind` by hand. A product
 without a recipe (`no-tester`) gets no polish task and no `kind`.
 
 The polish task carries label `Доводка` in its project row; a task without a
@@ -212,7 +212,8 @@ gap may stay with its reason). Its `remarks` input is `qa.mjs polish-remarks --r
 <root> --sources <file: [{issue, head}] of every merged source build>`; it exits 1
 on an empty list or a source build without a finished `gate.json` (`passed` or
 `not-connected`; Deploy writes one at merge, reads a backfilled unfinished one again,
-for a PR it finds already merged and for an ungated merge; run `deploy.mjs merge` for
+for a PR it finds already merged (reading again a record whose merge it never
+confirmed) and for an ungated merge, with the lists of a pass that did run; run `deploy.mjs merge` for
 that PR again) (open
 `remarks.json` entries and the `polish`/`standGap` rows of their `gate.json`, ids
 prefixed by the source task, once each; a gate row is the ledger entry only for the

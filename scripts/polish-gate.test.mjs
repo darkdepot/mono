@@ -152,7 +152,7 @@ test('polish-gate CLI checks a project dump with its issues', t => {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const comments = [record({ id: 'r1', createdAt: '2026-12-04T00:00:00.000Z', tasks: [T1, T2] })].map(comment => ({ ...comment, updatedAt: comment.createdAt }));
   fs.writeFileSync(path.join(dir, 'comments-1.json'), JSON.stringify({ comments, hasNextPage: false }));
-  fs.writeFileSync(path.join(dir, 'comments-1.request.json'), '{}');
+  fs.writeFileSync(path.join(dir, 'comments-1.request.json'), '{}'); fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ uuid: PROJECT }));
   fs.writeFileSync(path.join(dir, 'issues.json'), JSON.stringify({ issues: issues() }));
   const config = path.join(dir, 'config.json');
   const run = (since, command = 'check') => {
@@ -184,7 +184,7 @@ test('MONO-529 finding 7: the polish task is required only with a connected test
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'polish-gate-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.writeFileSync(path.join(dir, 'comments-1.json'), JSON.stringify({ comments: after.map(comment => ({ ...comment, updatedAt: comment.createdAt })), hasNextPage: false }));
-  fs.writeFileSync(path.join(dir, 'comments-1.request.json'), '{}');
+  fs.writeFileSync(path.join(dir, 'comments-1.request.json'), '{}'); fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ uuid: PROJECT }));
   const configFile = path.join(os.tmpdir(), `polish-gate-config7-${process.pid}.json`); t.after(() => fs.rmSync(configFile, { force: true }));
   const run = config => { fs.writeFileSync(configFile, JSON.stringify(config));
     return spawnSync(process.execPath, [path.resolve('scripts/polish-gate.mjs'), 'check', '--dump', dir, '--config', configFile], { encoding: 'utf8' }); };
@@ -212,7 +212,7 @@ test('MONO-529 finding 14: kind needs a complete start; the polish check needs e
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'polish-gate-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.writeFileSync(path.join(dir, 'comments-1.json'), JSON.stringify({ comments: [bare, r1].map(comment => ({ ...comment, updatedAt: comment.createdAt })), hasNextPage: false }));
-  fs.writeFileSync(path.join(dir, 'comments-1.request.json'), '{}');
+  fs.writeFileSync(path.join(dir, 'comments-1.request.json'), '{}'); fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ uuid: PROJECT }));
   const config = path.join(os.tmpdir(), `polish-gate-config-${process.pid}.json`); t.after(() => fs.rmSync(config, { force: true }));
   fs.writeFileSync(config, JSON.stringify({ qa: QA, polishGate: { since: RELEASE } }));
   const cli = spawnSync(process.execPath, [path.resolve('scripts/polish-gate.mjs'), 'kind', '--dump', dir, '--config', config], { encoding: 'utf8' });
