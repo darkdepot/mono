@@ -200,7 +200,7 @@ export function readSettings({ file, worktree, base, config, choices, overlay = 
     aliases = result.aliases;
     const out = {};
     for (const host of HOSTS) {
-      // Each role as resolveRole checks it (the review round roles with their own pairing rule); one refused role
+      // Each role as resolveRole checks it (the review round roles with their family rule); one refused role
       // is an error of its own and leaves the other routes.
       const routes = {};
       for (const role of Object.keys(ROLE_ENGINES)) {

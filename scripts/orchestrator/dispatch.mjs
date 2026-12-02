@@ -5,7 +5,7 @@ import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { atomicJson, readJson, isMain, deliveryConfig, shipBotChecks, RISK_KEYS, withLock, baseModelConfig, validateLanding, ownFragment, validateEvidenceGrants, packLayout, runtimePackRoot } from "../runtime.mjs";
-import { commandFlags, allowedFlags, sha256File, dispatchIdea, ideaBinding } from "./command-state.mjs";
+import { commandFlags, allowedFlags, sha256File, dispatchIdea, ideaBinding, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { extractSnapshot, section } from "./snapshot.mjs";
 import { copyDesignSnapshot } from "./design-snapshot.mjs";
 import { copyChainSnapshot } from './chain-snapshot.mjs';
@@ -61,7 +61,7 @@ export async function dispatch(args) {
 
 async function prepareDispatch(args, cleanup = {}) {
   allowedFlags(args, ["issue", "root", "config", "snapshot", "risk", "critical", "profile", "handshake", "role", "reason", "full-snapshot", "preapply",
-    "skills-root", "moves", "gates", "open-decisions", "verification", "worker-writable-roots", "release", "approach-changed"]);
+    "skills-root", "moves", "gates", "open-decisions", "verification", "worker-writable-roots", "release", "approach-changed", "owner-comments"]);
   // MONO-505: a new attempt after a stalled pass names what changes in the approach.
   const approach = args["approach-changed"] === undefined ? undefined : { changed: true, reason: String(args["approach-changed"]) };
   approachChange(approach);
@@ -113,6 +113,9 @@ async function prepareDispatch(args, cleanup = {}) {
   const ideaResult = dispatchIdea(args.snapshot, config, issue, lane);
   const researchResult = checkResearchSnapshot(args.snapshot, config, ideaResult);
   if (!researchResult.ok) throw new Error(`research-gate: fail: ${researchResult.code} project=${researchResult.projectId}`);
+  // MONO-548: the owner's approval is verified again on a fresh comment read, not taken from the saved snapshot.
+  if (issueOnly) verifyIssueOnlyOwner(lane, args["owner-comments"], args.config);
+  else if (args["owner-comments"] !== undefined) throw new Error("--owner-comments is for an issue-only start");
   const attemptsFile = path.join(args.root, "attempts.json"), attempt = (fs.existsSync(attemptsFile) ? readJson(attemptsFile)[issue] ?? 0 : 0) + 1;
   const worktree = path.join(repo, ".worktrees", issue), branch = `mono/${issue.toLowerCase()}`;
   fetchMain(repo);
@@ -254,7 +257,7 @@ async function prepareDispatch(args, cleanup = {}) {
   catch (error) { if (rollbackNote) error.message += `; ${rollbackNote}`; throw error; }
   const stamp = execFileSync("date", ["-u", "+%Y-%m-%dT%H:%M:%SZ"], { encoding: "utf8" }).trim();
   const fd = fs.openSync(path.join(args.root, "ledger.md"), "a");
-  try { fs.writeSync(fd, `- ${stamp} DISPATCHED ${issue} a${launched.attempt}: ${dispatchFile}; pins ${pinsDigest}; profile ${profile}${launchMerge?.commit ? `; merged main ${base} as ${launchMerge.commit}` : ""}; snapshot ${extracts.note ?? "extracts"}${approach ? `; approach changed: ${approach.reason}` : ""}\n`); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  try { fs.writeSync(fd, `- ${stamp} DISPATCHED ${issue} a${launched.attempt}: ${dispatchFile}; pins ${pinsDigest}; profile ${profile}${launchMerge?.commit ? `; merged main ${base} as ${launchMerge.commit}` : ""}${launched.sameFamilyReview ? `; worker and code reviewer of one family (${launched.sameFamilyReview})` : ""}; snapshot ${extracts.note ?? "extracts"}${approach ? `; approach changed: ${approach.reason}` : ""}\n`); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   return { ...launched, pins: request.pins, gateFile, dispatchFile, spawnFile, snapshot };
 }
 
@@ -262,7 +265,7 @@ if (isMain(import.meta.url)) {
   enableLoginProbe(); // MONO-516: the real CLI login probe runs only from the entry points
   try {
     const args = commandFlags(process.argv.slice(2), ["preapply", "full-snapshot"]);
-    if (args.help) console.log("Usage: dispatch.mjs --issue KEY --root DIR --config FILE --snapshot DIR [--risk tiny|standard|deep|risky] [--critical TEXT] [--profile short|full] [--handshake wait|resume] [--role worker-default|worker-complex|worker-claude --reason TEXT] [--preapply] [--full-snapshot] [--release true|false] [--approach-changed REASON]\nExplicit facts: --moves JSON --open-decisions N --verification JSON [--gates JSON] [--skills-root DIR] [--worker-writable-roots JSON]. Facts may use orchestration.dispatch config defaults. --preapply applies approved .agents/ bytes under a configured mandate before start gates. Project repo derives from the config path; worktree .worktrees/KEY and branch mono/key start at origin/main; an existing branch gets the pinned base merged as a merge commit at launch, or a refusal that changes nothing. Issue-only uses issue-only.json with marker/label/fingerprint/config/ownerApproval/seam; no Project docs. Every pre-spawn refusal leaves attempts unregistered.");
+    if (args.help) console.log("Usage: dispatch.mjs --issue KEY --root DIR --config FILE --snapshot DIR [--risk tiny|standard|deep|risky] [--critical TEXT] [--profile short|full] [--handshake wait|resume] [--role worker-default|worker-complex|worker-claude --reason TEXT] [--preapply] [--full-snapshot] [--release true|false] [--approach-changed REASON]\nExplicit facts: --moves JSON --open-decisions N --verification JSON [--gates JSON] [--skills-root DIR] [--worker-writable-roots JSON]. Facts may use orchestration.dispatch config defaults. --preapply applies approved .agents/ bytes under a configured mandate before start gates. Project repo derives from the config path; worktree .worktrees/KEY and branch mono/key start at origin/main; an existing branch gets the pinned base merged as a merge commit at launch, or a refusal that changes nothing. Issue-only uses issue-only.json with marker/label/fingerprint/config/ownerApproval/seam; no Project docs; --owner-comments FILE (a fresh list_comments read of the Issue) re-verifies the owner's latest approval with resolve-issue-context --verify-owner, or the task does not start. Every pre-spawn refusal leaves attempts unregistered.");
     else console.log(JSON.stringify(await dispatch(args)));
   } catch (error) { console.error(`dispatch: ${error.message}`); process.exitCode = 1; }
 }

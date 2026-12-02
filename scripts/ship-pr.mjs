@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { atomicJson, canonical, digest, readJson, flags, isMain, baseModelConfig } from './runtime.mjs';
+import { atomicJson, canonical, digest, readJson, flags, isMain, attemptModelConfig } from './runtime.mjs';
 import { readShipSnapshot } from './gate.mjs';
 import { runRemarkCheck, remarkDigest } from './code-review.mjs';
 
@@ -269,7 +269,7 @@ async function main(argv) {
     const remarks = (args.remarks ? readJson(args.remarks) : []).map(({ id, source, title, body, urgent, head, decision, evidence }) => ({ id, source, title, body, urgent, head, decision, evidence }));
     if (!remarks.length) return console.log(JSON.stringify({ needsFix: [] }));
     const worktree = path.resolve(args.worktree), file = u6File(path.resolve(args['state-file']), args.head);
-    const result = await runRemarkCheck({ worktree, base: args.base, head: args.head, remarks, config: baseModelConfig(worktree, args.base) });
+    const result = await runRemarkCheck({ worktree, base: args.base, head: args.head, remarks, config: attemptModelConfig(worktree, args.base).config });
     atomicJson(file, { ...result, recordedAt: new Date().toISOString() });
     const needs = result.verdicts.filter(verdict => verdict.verdict !== 'confirmed');
     console.log(JSON.stringify({ file, needsFix: needs }));

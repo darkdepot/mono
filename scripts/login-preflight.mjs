@@ -6,7 +6,8 @@
 // MONO_CLAUDE_LOGIN_CHECK=off turns the real probe off.
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { packDefaults } from './settings.mjs';
 import { ensureClaudeLogin, keychainService } from './claude-login.mjs';
 
 const PROFILE = { claude: ['CLAUDE_CONFIG_DIR', '.claude', 'Claude', 'claude /login'], codex: ['CODEX_HOME', '.codex', 'Codex', 'codex login'] };
@@ -143,4 +144,48 @@ export function loginWatch({ check = checkLogin, report = () => {} } = {}) {
       if (state !== 'ok') { try { report(state === 'expiring' ? 'login-expiring' : 'login-expired', item, state); } catch {} }
     }
   };
+}
+
+// MONO-548 (U5): the pinned models are checked where they will run, before the attempt is registered, beside the logins.
+// Codex: the installed program's own catalog (`codex debug models --bundled`): no model call, no key; it runs with the
+// login probe (the entry points, unless MONO_LOGIN_PROBE_BIN fakes it) or with MONO_MODEL_CATALOG_BIN as a fixture; a catalog
+// that does not answer in time
+// decides nothing. Claude: the pack's list in scripts/settings-defaults.json (models.claudeModels); the version of the
+// installed Claude Code is not tracked, its refusal shows at the role's first run (runtime.mjs MODEL_CAUSE).
+export function codexCatalog(env = process.env) {
+  const probeEnv = Object.fromEntries(PROBE_ENV.filter(name => env[name] !== undefined).map(name => [name, env[name]]));
+  const result = spawnSync(env.MONO_MODEL_CATALOG_BIN || 'codex', ['debug', 'models', '--bundled'], { cwd: os.tmpdir(), env: probeEnv,
+    stdio: ['ignore', 'pipe', 'pipe'], timeout: PROBE_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8' });
+  if (result.error?.code === 'ETIMEDOUT') return { unknown: true };
+  let catalog = null;
+  try { catalog = result.status === 0 ? JSON.parse(result.stdout) : null; } catch {}
+  return Array.isArray(catalog?.models) ? { models: catalog.models } : { unavailable: true };
+}
+const native = route => route?.provider?.endpoint === null && route.credentialEnv === null &&
+  ((route.engine === 'codex' && route.provider.id === 'openai') || (route.engine === 'claude' && route.provider.id === 'anthropic'));
+export function checkModels(modelRoutes, { packRoot, env = process.env, catalog = codexCatalog } = {}) {
+  const routes = Object.entries(modelRoutes?.roles ?? {}).filter(([, route]) => native(route));
+  const efforts = route => route.effortByRisk ? [...new Set(Object.values(route.effortByRisk))] : [route.effort];
+  const refused = [];
+  const claude = routes.filter(([, route]) => route.engine === 'claude');
+  if (claude.length) {
+    const known = packDefaults(packRoot).models.claudeModels ?? {};
+    for (const [role, route] of claude) {
+      if (!Object.hasOwn(known, route.model)) refused.push(`модель ${route.model} (${role}) неизвестна этой версии пака: проверь имя или обнови пак`);
+      else for (const effort of efforts(route)) if (!known[route.model].includes(effort))
+        refused.push(`глубина ${effort} модели ${route.model} (${role}) неизвестна этой версии пака: проверь имя или обнови пак`);
+    }
+  }
+  const codex = routes.filter(([, route]) => route.engine === 'codex');
+  if (codex.length && (env.MONO_MODEL_CATALOG_BIN || (probeEnabled && !env.MONO_LOGIN_PROBE_BIN))) {
+    const found = catalog(env);
+    if (found.unavailable) refused.push('каталог моделей установленного Codex недоступен (codex debug models --bundled): обнови Codex');
+    else if (!found.unknown) for (const [role, route] of codex) {
+      const entry = found.models.find(model => model?.slug === route.model);
+      const levels = (entry?.supported_reasoning_levels ?? []).map(level => level?.effort);
+      for (const effort of entry ? efforts(route).filter(effort => !levels.includes(effort)) : [null])
+        refused.push(`модели ${route.model}${effort ? ` с глубиной ${effort}` : ''} (${role}) нет в каталоге установленного Codex: обнови Codex или закрепи прежнюю модель в models.roles.${role}.model`);
+    }
+  }
+  return { refusal: refused.length ? `model-unavailable: ${refused.join('; ')}; the attempt is not registered` : null };
 }

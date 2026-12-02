@@ -204,28 +204,26 @@ test('models schema rejects unknown roles, engines, efforts, transports and secr
     { autoreview: { ...reviewer(), provider: { ...reviewer().provider, endpoint: 'https://user:password@example.invalid' } } },
   ]) assert.throws(() => runtime.validateModels({ models: { roles } }), /models|role|engine|effort|provider|transport/i);
 });
-test('pairing acceptance binds all route fields, risks and a Linear decision', () => {
+// MONO-548 (U4): pairingAccepted records are accepted quietly and decide nothing; a file with them and without them
+// gives the same routes, and a stale or incomplete record refuses nothing.
+test('pairing records are accepted quietly and decide nothing', () => {
+  const bare = route => { const { fingerprint, ...rest } = route; return rest; };
   const config = { models: { roles: { autoreview: reviewer() } } };
-  assert.throws(() => runtime.validateModels(config), /pair.*worker-default.*autoreview/i);
-  accepted(config);
   assert.doesNotThrow(() => runtime.validateModels(config));
+  const withRecords = accepted(structuredClone(config));
+  for (const role of Object.keys(runtime.ROLE_ENGINES))
+    assert.deepEqual(bare(runtime.resolveRole(role, withRecords)), bare(runtime.resolveRole(role, config)), role);
   for (const mutate of [
     c => c.models.roles.autoreview.model += '-changed',
-    c => c.models.roles.autoreview.provider.endpoint += '/changed',
-    c => c.models.roles.autoreview.provider.id = 'different-provider',
-    c => c.models.roles.autoreview.provider.credentialEnv = 'ANOTHER_CREDENTIAL',
-    c => c.models.roles.autoreview.effortByRisk.tiny = 'low',
     c => c.models.pairingAccepted[0].riskClasses.pop(),
     c => c.models.pairingAccepted[0].linearDecision = '',
     c => c.models.roles['worker-default'] = { engine: 'codex', model: 'example-worker', effort: 'high' },
-  ]) { const changed = structuredClone(config); mutate(changed); assert.throws(() => runtime.validateModels(changed), /pair|linearDecision/i); }
-  const reordered = { models: { pairingAccepted: config.models.pairingAccepted, roles: config.models.roles } };
-  assert.notEqual(JSON.stringify(config), JSON.stringify(reordered));
-  assert.equal(runtime.resolveRole('autoreview', config).fingerprint, runtime.resolveRole('autoreview', reordered).fingerprint);
-  for (const engine of ['claude', 'kimi', 'pi', 'codex']) {
-    const c = accepted({ models: { roles: { autoreview: reviewer(engine) } } });
-    assert.equal(runtime.resolveRole('autoreview', c).engine, engine);
-  }
+  ]) { const changed = structuredClone(withRecords); mutate(changed); assert.doesNotThrow(() => runtime.validateModels(changed)); }
+  const reordered = { models: { pairingAccepted: withRecords.models.pairingAccepted, roles: withRecords.models.roles } };
+  assert.notEqual(JSON.stringify(withRecords), JSON.stringify(reordered));
+  assert.equal(runtime.resolveRole('autoreview', withRecords).fingerprint, runtime.resolveRole('autoreview', reordered).fingerprint);
+  for (const engine of ['claude', 'kimi', 'pi', 'codex'])
+    assert.equal(runtime.resolveRole('autoreview', { models: { roles: { autoreview: reviewer(engine) } } }).engine, engine);
 });
 test('provider endpoints reject credential-shaped path segments before route persistence', () => {
   const config = accepted({ models: { roles: { autoreview: reviewer() } } });
@@ -236,7 +234,7 @@ test('provider endpoints reject credential-shaped path segments before route per
   }
   assert.doesNotThrow(() => runtime.validateModels(config));
 });
-test('CLI check enforces pair refusal and acceptance on real config files', () => {
+test('CLI check: pair records change nothing; the code reviewer and its checker stay of different families', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-role-config-'));
   try {
     const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
@@ -245,9 +243,12 @@ test('CLI check enforces pair refusal and acceptance on real config files', () =
     const file = path.join(root, '.agents/mono-workflow.config.json');
     const check = () => spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
     fs.writeFileSync(file, JSON.stringify(config));
-    let result = check(); assert.equal(result.status, 1); assert.match(result.stderr, /pair.*worker-default.*autoreview/i);
+    let result = check(); assert.equal(result.status, 0, result.stderr);
     fs.writeFileSync(file, JSON.stringify(accepted(config)));
     result = check(); assert.equal(result.status, 0, result.stderr);
+    config.models.roles['code-review'] = { engine: 'claude', model: 'claude-opus-5-5', effort: 'high' };
+    fs.writeFileSync(file, JSON.stringify(accepted(config)));
+    result = check(); assert.equal(result.status, 1); assert.match(result.stderr, /code-review and code-review-checker must be of different families/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 

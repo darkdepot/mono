@@ -462,8 +462,10 @@ test("Claude pre-registration refusals preserve the attempt budget", async t => 
     ["wrong-role", {}, request => request.role = "worker-default", /role/],
     ["wait-handshake", {}, request => request.handshake = "wait", /resume/],
     ["grant-mismatch", {}, request => request.workerWritableRoots.pop(), /grants/],
-    ["unaccepted-pair", { config: { orchestration: { transport: "claude-cli" },
-      models: { roles: { "worker-claude": { model: "unaccepted-model" } } } } }, () => {}, /pair/],
+    // MONO-548 (U5): a Claude name outside the pack's list is refused before registration; pair records are not needed.
+    ["unknown-claude-model", { config: { orchestration: { transport: "claude-cli" },
+      models: { roles: { "worker-claude": { model: "unaccepted-model" } } } } }, () => {},
+      /model-unavailable: модель unaccepted-model \(worker-claude\) неизвестна этой версии пака: проверь имя или обнови пак/],
   ]) await t.test(name, () => fixture(async ({ request, start, registry, root }) => {
     mutate(request);
     await assert.rejects(start("success"), reason);

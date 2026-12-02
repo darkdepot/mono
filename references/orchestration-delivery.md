@@ -338,6 +338,9 @@ as the cause stays environmental; it never opens a new attempt. Should a new
 attempt follow one anyway, or follow a pack surface change (resume refuses an
 incompatible surface), spawn records it in `attempts-uncounted.json` beside
 `attempts.json` and it does not count toward the cap.
+`cause=model`: the installed Claude Code (or the provider) did not run the pinned
+model. Do not resume; tell the owner to update Claude Code or pin an earlier model
+in `models.roles.<role>.model`; the next attempt does not count.
 No-ack/no-report exit (`cause=other`): resume the same thread once demanding its
 capsule/report; a second reportless exit or failed resume rebuilds from Linear plus
 capsule/worktree and uses a verified new attempt, preserving outstanding write IDs

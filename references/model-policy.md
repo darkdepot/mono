@@ -26,21 +26,23 @@ Link `role:<role>` to `#roles`; report values. Source:
 
 ## Reviewer and producer
 
-Owner approves pairs; disclose equal-model review.
+`models.pairingAccepted` decides nothing. `code-review`, `code-review-checker`:
+native, different families, checked before launch. Same-family worker/reviewer:
+allowed, reported (`sameFamilyReview`).
 
 ## Product overrides
 
 `models.roles` in the product config overrides a role route (engine|transport,
 model, effort|effortByRisk, provider); omissions inherit, unknown fields/secrets fail
-(HANDBOOK Project Config; matrix `ROLE_ENGINES`).
+(HANDBOOK Project Config; matrix `ROLE_ENGINES`). `model`: a name (product-pinned)
+or `gpt-latest`|`claude-latest` (the pack's model for that role; pins get the name).
 `orchestrator` and `second-voice-alt` cannot be overridden; Second Voice requires
 native Codex. Workers: codex-cli → worker-default|worker-complex; claude-cli →
 worker-claude (native subscription).
 
-`models.pairingAccepted[]` binds producer and reviewer routes field for field across
-five risks (`requiredPairings(config,{reviewerRole:'code-review'})`: reviewer.role
-and reviewer.checker); any change renews owner acceptance. Acceptance never
-waives native auth or different families.
+Before registration: Codex model/effort in `codex debug models --bundled`, Claude
+in `models.claudeModels`; refusal spends no attempt. Claude Code refusing it at
+first run: `cause=model`.
 
 ## Audience profile
 
@@ -48,10 +50,10 @@ waives native auth or different families.
 
 ## Application boundary
 
-`resolveRole(role, config)`: defaults → override. Launch from immutable BASE; pin
-`modelRoutes{base,configDigest,roles}` (launch role, `code-review`,
+`resolveRole(role, config)`: defaults → override. Launch from immutable BASE (with
+its choices file); pin `modelRoutes{base,configDigest,roles}` (launch role, `code-review`,
 `code-review-checker`; legacy `autoreview` pins valid) in dispatch/request/registry.
-Resume keeps pins; edits reach new launches only; change role models only between waves.
+Resume and review keep pins and the attempt's `packRoot`; edits reach new launches only.
 [Pack compatibility](install.md#compatibility).
 
 ## Orchestrator self-check

@@ -163,7 +163,7 @@ test('a new product gets a minimal file of explicit choices that passes the chec
     // An alias naming one family with an engine of the other fails the check.
     fs.writeFileSync(path.join(repo, CONFIG_FILE), JSON.stringify({ ...config, models: { roles: { 'worker-default': { engine: 'claude', model: 'gpt-latest' } } } }));
     const alias = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', repo, '--check'], { encoding: 'utf8' });
-    assert.equal(alias.status, 1); assert.match(alias.stderr, /alias gpt-latest works in launches from the next task/);
+    assert.equal(alias.status, 1); assert.match(alias.stderr, /worker-default: gpt-latest names the gpt family; engine claude is another family/);
   } finally { fs.rmSync(repo, { recursive: true, force: true }); }
 });
 
@@ -300,7 +300,8 @@ test('the comparison sees choices and aliases as a difference and refuses two ol
     fs.copyFileSync(path.join(own, 'VERSION'), path.join(legacy, 'VERSION'));
     // A pack without the reader sees the raw file: hide the reader view (resolveAliases) in the copy.
     const reader = path.join(legacy, 'scripts/settings.mjs');
-    fs.writeFileSync(reader, fs.readFileSync(reader, 'utf8').replace('export function resolveAliases(', 'function resolveAliases('));
+    // The export stays (runtime.mjs imports it since MONO-548) but is empty, as in a pack without the reader view.
+    fs.writeFileSync(reader, fs.readFileSync(reader, 'utf8').replace('export function resolveAliases(', 'export const resolveAliases = undefined;\nfunction hiddenResolveAliases('));
     const repo = path.join(scratch, 'product'); fs.mkdirSync(path.join(repo, '.agents'), { recursive: true });
     const file = path.join(repo, CONFIG_FILE);
     fs.writeFileSync(file, JSON.stringify({ projectName: 'Fixture' }));
@@ -316,23 +317,29 @@ test('the comparison sees choices and aliases as a difference and refuses two ol
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 });
 
-test('the config check and the launch agree on aliases until launches take them (T4)', () => {
+test('the config check and the launch agree on aliases (MONO-548): the alias passes and launches as the pack model', () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-alias-check-'));
   try {
     fs.mkdirSync(path.join(repo, '.agents'));
     const file = path.join(repo, CONFIG_FILE), check = () => spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', repo, '--check'], { encoding: 'utf8' });
     const minimal = { schemaVersion: 1, projectName: 'Fixture', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } };
-    // Launch routes do not resolve aliases yet (T4) and refuse this route; the check refuses it too, with the reason.
-    fs.writeFileSync(file, JSON.stringify({ ...minimal, models: { roles: { 'worker-default': { model: 'gpt-latest' } } } }));
-    const refused = check();
-    assert.equal(refused.status, 1);
-    assert.match(refused.stderr, /worker-default: model alias gpt-latest works in launches from the next task of the package; name the model for now/);
-    assert.throws(() => runtime.resolveRole('worker-default', JSON.parse(fs.readFileSync(file, 'utf8'))), /models:/);
-    // The name the reader resolves the alias to passes the check and launches as that name.
+    fs.writeFileSync(file, JSON.stringify({ ...minimal, models: { roles: { 'worker-default': { model: 'gpt-latest' }, 'code-review': { model: 'gpt-latest' } } } }));
+    const accepted = check();
+    assert.equal(accepted.status, 0, accepted.stderr);
+    const config = JSON.parse(fs.readFileSync(file, 'utf8'));
     const named = readSettings({ file, overlay: false }).effective.models.codex['worker-default'].model;
+    assert.equal(named, model('worker-default', 'gpt'));
+    assert.equal(runtime.resolveRole('worker-default', config).model, named, 'the launch resolves the alias the reader shows');
+    // The code reviewer follows its own role's pack model, not the worker's (U3: each role separately).
+    assert.equal(runtime.resolveRole('code-review', config).model, model('code-review', 'gpt'));
+    // A name equal to the pack's model is pinned by the product: the same route, its own fingerprint input.
     fs.writeFileSync(file, JSON.stringify({ ...minimal, models: { roles: { 'worker-default': { model: named } } } }));
     assert.equal(check().status, 0);
     assert.equal(runtime.resolveRole('worker-default', JSON.parse(fs.readFileSync(file, 'utf8'))).model, named);
+    // claude-latest on a GPT-only role names the wrong family and fails the check.
+    fs.writeFileSync(file, JSON.stringify({ ...minimal, models: { roles: { 'worker-default': { model: 'claude-latest' } } } }));
+    const refused = check();
+    assert.equal(refused.status, 1); assert.match(refused.stderr, /worker-default/);
   } finally { fs.rmSync(repo, { recursive: true, force: true }); }
 });
 
@@ -383,9 +390,10 @@ test('review round 2: runtime signatures, list values, prototype keys in choices
     assert.match(result.stdout, /Warning: workflows\.ship is deprecated/);
   } finally { fs.rmSync(repo, { recursive: true, force: true }); }
   // One refused role leaves the other routes in the effective view.
-  const config = { models: { roles: { 'worker-complex': { model: model('second-voice', 'gpt'), effort: 'xhigh' } } } };
+  // MONO-548: a code reviewer of the checker's family is the refused role now (pair records decide nothing).
+  const config = { models: { roles: { 'code-review': { engine: 'claude', model: model('code-review-checker', 'claude'), effort: 'high' } } } };
   config.models.pairingAccepted = runtime.requiredPairings(config, {}).map(pair => ({ ...pair, linearDecision: decision, by: 'fixture', date: '2026-11-27' }));
   const settings = readSettings({ config, overlay: false });
-  assert.ok(settings.errors.some(error => /code-review/.test(error)), JSON.stringify(settings.errors));
+  assert.ok(settings.errors.some(error => /code-review.*different families/.test(error)), JSON.stringify(settings.errors));
   assert.equal(settings.effective.models.codex.scout.model, model('scout', 'gpt'));
 });

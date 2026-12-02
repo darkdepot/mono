@@ -3,7 +3,10 @@ import { validateShipCertificate } from "../ship-certificate.mjs";
 import { qaDeliveryState, requireQaPassed } from '../qa-gate.mjs';
 import path from "node:path";
 import crypto from "node:crypto";
-import { atomicJson, canonical, digest, readJson, identity, IDENTITY_FIELDS, withLock, withLockSync, shipBotChecks, baseModelConfig, processStart, workerDeathCause, INFRA_CAUSES } from "../runtime.mjs";
+import os from "node:os";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { atomicJson, canonical, digest, readJson, identity, IDENTITY_FIELDS, withLock, withLockSync, shipBotChecks, baseModelConfig, processStart, workerDeathCause, INFRA_CAUSES, MODEL_CAUSE } from "../runtime.mjs";
 import { configParseDeath } from "../transports/codex-linear.mjs";
 import { validatePhase, requirePredecessors } from "../delivery-state.mjs";
 import { readLedger, inFlight, admissionFor, admitRound, requestDigest, validRoundRequest } from "../review-rounds.mjs";
@@ -37,6 +40,38 @@ export function dispatchIdea(directory, config, issue, lane = null) {
     if (error.message.startsWith('idea-gate: fail:')) throw error;
     refuse('read-failed');
   }
+}
+
+// MONO-548 (orchestrator addition): an issue-only start re-checks the owner's approval on a fresh read of the Issue's
+// comments (list_comments: {comments:[...]} or the list), never on the saved snapshot. Every decision comment (one with
+// an `Owner principal:` line, or the saved approval) must pass resolve-issue-context.mjs --verify-owner against the
+// product config and name one owner; otherwise the task does not start. An approval planted by another author after
+// the snapshot was saved therefore refuses the start, whether it names the owner or itself.
+export function verifyIssueOnlyOwner(lane, commentsFile, configFile) {
+  if (!path.isAbsolute(commentsFile ?? "")) throw new Error("issue-only start requires --owner-comments: an absolute file with a fresh list_comments read of the Issue");
+  const read = readJson(commentsFile), comments = Array.isArray(read) ? read : read?.comments;
+  if (!Array.isArray(comments)) throw new Error("owner approval: --owner-comments must hold the Issue's comments");
+  const savedId = typeof lane?.ownerApproval?.id === "string" ? lane.ownerApproval.id : null;
+  const time = comment => { const value = Date.parse(comment.createdAt); return Number.isFinite(value) ? value : Infinity; };
+  const decisions = comments.filter(comment => typeof comment?.body === "string" &&
+    (comment.id === savedId || /^ {0,3}Owner principal:/mu.test(comment.body))).sort((a, b) => time(a) - time(b));
+  if (!decisions.length) throw new Error("owner approval: no owner decision in the fresh Issue comments; the task does not start");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "mono-owner-")), file = path.join(directory, "approval-comment.json");
+  let owner = null;
+  try {
+    for (const comment of decisions) {
+      const refuse = reason => new Error(`owner approval not verified on the fresh read (comment ${comment.id ?? "without id"}): ${reason}; the task does not start`);
+      fs.writeFileSync(file, JSON.stringify({ body: comment.body, author: { id: comment.author?.id ?? "" } }));
+      let verified;
+      try {
+        verified = JSON.parse(execFileSync(process.execPath, [fileURLToPath(new URL("../resolve-issue-context.mjs", import.meta.url)), "--verify-owner", file, "--config", configFile],
+          { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })).owner;
+      } catch (error) { throw refuse(String(error.stderr || error.message).trim()); }
+      if (owner !== null && verified !== owner) throw refuse(`it names another owner ${verified} than the earlier decision's ${owner}`);
+      owner = verified;
+    }
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+  return { owner, approval: decisions.at(-1).id ?? null };
 }
 
 // Canonical contents, including all saved idea files, are distinct from the
@@ -408,6 +443,8 @@ export function uncountedReason(root, issue, used, surfaceRevision) {
   if (used < 1) return null;
   const log = path.join(root, "logs", `${issue}-mono-deliver-a${used}.jsonl`), died = workerDeathCause(log);
   if (INFRA_CAUSES.includes(died)) return `environment: attempt ${used} died of ${died}`;
+  // MONO-548 (U5): the installed CLI did not run the pinned model; the pack checked the name, the program is the owner's.
+  if (died === MODEL_CAUSE) return `environment: attempt ${used} stopped: the installed CLI did not run the pinned model; update Claude Code (or Codex) or pin an earlier model in models.roles.<role>.model`;
   // MONO-509: Codex could not parse its config before any thread started; not resumable, so not an infra cause.
   if (configParseDeath(log)) return `environment: attempt ${used} died loading Codex config.toml before thread.started`;
   const pins = path.join(root, "dispatch", `${issue}-a${used}`, "pins.json");

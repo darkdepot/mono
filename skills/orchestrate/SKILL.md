@@ -263,7 +263,8 @@ Workflow states:
      60-minute best-effort diagnostic from first watcher observation; process descendants alone prove
      nothing. At «идёт команда дольше 60 минут», inspect progress.
      Missing writer evidence and dead are not deferred. dead|failed cause=capacity|rate-limit|network:
-     resume this attempt at 1, 5, 15, then every 15 min. Else no report: resume once for
+     resume this attempt at 1, 5, 15, then every 15 min. cause=model: no resume; owner updates
+     Claude Code or pins an earlier model, then a new uncounted attempt. Else no report: resume once for
      capsule and report, then a new attempt within cap. Record every healing step/result. Do not steer progressing workers.
 6. `decide-or-escalate`
    - Technical questions: decide, ledger «Решил сам:» with a one-line reason,
