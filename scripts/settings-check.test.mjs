@@ -1,0 +1,286 @@
+// MONO-549: the old settings file check, «было / станет», the rewrite after «да» and the older-model offers. Configs
+// are synthetic (fixture names and ids, the same fields as product files); installs, sessions and attempts are
+// injected, so no real profile, process or state root is read or written.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { CHOICES_FILE, CONFIG_FILE, packDefaults, readSettings, writeChoice, isOldShape } from './settings.mjs';
+import { settingsCheck, settingsApply, settingsRefuse, readersState, rewritePlan, legacyOffers, packVersion, REFUSALS_FILE } from './settings-check.mjs';
+import { effectiveSummary } from './settings-compare.mjs';
+import { latestDesignApproval } from './idea-gate.mjs';
+
+const OWN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const defaults = packDefaults();
+const model = (role, family) => defaults.models.roles[role][family].model;
+const owner = '00000000-0000-4000-8000-000000000001';
+const pair = role => ({ producer: { role, engine: 'codex', model: model('worker-default', 'gpt') }, reviewer: { engine: 'codex', model: 'fixture' },
+  riskClasses: ['tiny'], linearDecision: 'https://linear.app/fixture/issue/FIX-1#comment-1', by: 'fixture', date: '2026-11-27' });
+// An old-shape product file of the same form as the products' files.
+const oldShape = (extra = {}) => ({
+  schemaVersion: 1, projectName: 'Fixture Product', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' },
+  artifactRoots: ['plans'],
+  workflows: { implementation: null, ship: 'gstack ship', documentation: 'fixture docs workflow', reviewFeedback: 'compound-engineering:ce-resolve-pr-feedback' },
+  prerequisites: { autoreviewHelper: true }, deployApproval: 'risky-only',
+  issueOnlyLane: { enabled: true, ownerPrincipal: owner },
+  orchestration: { delivery: { collectionTimeoutSec: 4500, confirmationTimeoutSec: 5400, evidenceLimitSec: 6000 } },
+  models: {
+    roles: {
+      'worker-default': { engine: 'codex', model: model('worker-default', 'gpt'), effort: 'high' },
+      'second-voice': { engine: 'codex', model: model('second-voice', 'gpt'), effort: 'high' },
+      autoreview: { engine: 'codex', model: model('code-review', 'gpt'), effortByRisk: { tiny: 'low', standard: 'medium', deep: 'high', risky: 'high', riskyCritical: 'xhigh' } },
+    },
+    pairingAccepted: [pair('worker-default'), pair('worker-complex')],
+  },
+  ...extra,
+});
+
+function fixture(t, config = oldShape()) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-check-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const repo = path.join(tmp, 'product'), home = path.join(tmp, 'home'), state = path.join(tmp, 'state');
+  fs.mkdirSync(path.join(repo, '.agents'), { recursive: true });
+  fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+  fs.writeFileSync(path.join(repo, CONFIG_FILE), JSON.stringify(config, null, 2) + '\n');
+  // An older pack folder: the same defaults without the full-set marker.
+  const oldPack = path.join(tmp, 'old-pack');
+  fs.mkdirSync(path.join(oldPack, 'scripts'), { recursive: true });
+  const { fullSet, ...older } = defaults;
+  fs.writeFileSync(path.join(oldPack, 'scripts/settings-defaults.json'), JSON.stringify(older));
+  const env = { MONO_WORKFLOW_STATE_ROOT: state, CODEX_HOME: path.join(tmp, 'no-codex') };
+  const world = { installs: [{ installPath: OWN, version: packVersion(), lastUpdated: '2026-12-01T00:00:00.000Z' }], processes: [], cwd: {}, attempts: {} };
+  const host = {
+    installed: () => world.installs, profiles: () => [], copies: () => [], processes: () => world.processes,
+    cwdOf: pid => { if (!world.cwd[pid]) throw new Error('gone'); return world.cwd[pid]; },
+    attemptState: (root, entry) => ({ state: world.attempts[entry.issue] ?? 'active' }),
+  };
+  const options = { repo, home, env, host, root: path.join(state, 'orchestrator', 'fixture-product') };
+  return { tmp, repo, home, state, env, world, host, oldPack, options, read: () => JSON.parse(fs.readFileSync(path.join(repo, CONFIG_FILE), 'utf8')),
+    bytes: () => fs.readFileSync(path.join(repo, CONFIG_FILE), 'utf8') };
+}
+const effective = async config => {
+  const summary = await effectiveSummary(OWN, config, null);
+  for (const host of ['claude-code', 'codex']) {
+    delete summary.models[host].autoreview; delete summary.efforts[host].autoreview; delete summary.pairings[host].autoreview;
+    for (const route of Object.values(summary.models[host])) delete route.fingerprint;
+  }
+  return summary;
+};
+const rewriteOffer = result => result.offers.find(offer => offer.kind === 'rewrite');
+
+test('the defaults file carries the full-set marker that this release adds (S12, U17)', () => {
+  assert.equal(defaults.fullSet, true);
+});
+
+test('«было / станет»: only listed deprecated fields and pair records go; artifact roots, documentation and human text stay; effective settings are the same; a Red-form file with its deploy text gets no second offer', async t => {
+  const f = fixture(t, oldShape({ workflows: { ...oldShape().workflows, deploy: 'fixture deploy text: run the fixture release by hand' } }));
+  const before = f.read();
+  const result = await settingsCheck(f.options);
+  const offer = rewriteOffer(result);
+  assert.equal(offer.waiting, false);
+  assert.match(result.text, /старого вида, всё работает\. Предлагаю обновить, было \/ станет/);
+  assert.match(result.text, /убрать записи пар моделей \(2\)/);
+  assert.match(result.text, /текст в выкатка \(workflows\.deploy\) остаётся/);
+  assert.match(result.text, /Обновить\?/);
+  assert.match(result.text, /apply --repo .* --consent \S+ --rewrite/);
+  assert.equal(f.bytes(), JSON.stringify(before, null, 2) + '\n', 'check writes nothing');
+  await settingsApply({ ...f.options, consent: result.consent, rewrite: true });
+  const after = f.read();
+  assert.equal(isOldShape(after), false);
+  for (const field of ['prerequisites', 'deployApproval']) assert.equal(Object.hasOwn(after, field), false);
+  assert.deepEqual(after.workflows, { documentation: 'fixture docs workflow', deploy: 'fixture deploy text: run the fixture release by hand' });
+  assert.deepEqual(after.artifactRoots, ['plans']);
+  assert.deepEqual(after.issueOnlyLane, { ownerPrincipal: owner });
+  assert.deepEqual(after.orchestration, { delivery: { evidenceLimitSec: 6000 } });
+  assert.equal(Object.hasOwn(after.models, 'pairingAccepted'), false);
+  assert.equal(Object.hasOwn(after.models.roles, 'autoreview'), false);
+  assert.deepEqual(await effective(after), await effective(before));
+  // The human text stays and the rewritten file is new shape: no second offer (S1).
+  const again = await settingsCheck(f.options);
+  assert.equal(rewriteOffer(again), undefined);
+  assert.equal(again.text, '');
+});
+
+test('AE1: «нет» leaves the file and the models; the question does not come back before the next release', async t => {
+  const f = fixture(t), before = f.bytes();
+  const first = await settingsCheck(f.options);
+  assert.ok(rewriteOffer(first));
+  const recorded = settingsRefuse({ repo: f.repo, offers: ['rewrite'], env: f.env });
+  assert.equal(recorded.file, path.join(f.state, REFUSALS_FILE));
+  assert.equal(f.bytes(), before);
+  // A later edit in the same release does not reopen the question.
+  fs.writeFileSync(path.join(f.repo, CONFIG_FILE), before.replace('"Fixture"', '"Fixture Team"'));
+  const second = await settingsCheck(f.options);
+  assert.equal(rewriteOffer(second), undefined);
+  assert.equal(second.text, '');
+  assert.equal(readSettings({ file: path.join(f.repo, CONFIG_FILE) }).effective.models.codex['worker-default'].model, model('worker-default', 'gpt'));
+  // The next release asks again: a refusal of another release does not count.
+  const refusals = JSON.parse(fs.readFileSync(recorded.file, 'utf8'));
+  refusals[recorded.product] = { '0.0.1-older': refusals[recorded.product][recorded.version] };
+  fs.writeFileSync(recorded.file, JSON.stringify(refusals));
+  assert.ok(rewriteOffer(await settingsCheck(f.options)));
+});
+
+test('AE2: a role written with the standard model is a separate item and stays pinned without its own «да»', async t => {
+  const f = fixture(t);
+  const result = await settingsCheck(f.options);
+  const standard = rewriteOffer(result).plan.standard.map(entry => entry.role);
+  assert.deepEqual(standard.sort(), ['second-voice', 'worker-default']);
+  assert.match(result.text, /роли, записанные моделью, равной стандарту: .*; оставляю закреплёнными/);
+  await settingsApply({ ...f.options, consent: result.consent, rewrite: true });
+  assert.equal(f.read().models.roles['worker-default'].model, model('worker-default', 'gpt'));
+  const view = readSettings({ file: path.join(f.repo, CONFIG_FILE) });
+  assert.equal(view.sources['models.codex.worker-default.model'], 'product');
+  // With its own «да» the role follows the pack and the effective model is the same today.
+  const g = fixture(t), shown = await settingsCheck(g.options);
+  await settingsApply({ ...g.options, consent: shown.consent, rewrite: true, follow: ['worker-default'] });
+  assert.equal(Object.hasOwn(g.read().models.roles['worker-default'], 'model'), false);
+  const followed = readSettings({ file: path.join(g.repo, CONFIG_FILE) });
+  assert.equal(followed.sources['models.codex.worker-default.model'], 'pack');
+  assert.equal(followed.effective.models.codex['worker-default'].model, model('worker-default', 'gpt'));
+  await assert.rejects(settingsApply({ ...g.options, consent: shown.consent, rewrite: true, follow: ['worker-complex'] }), /changed|изменился/);
+});
+
+test('AE5: older names in the pack list get the alias offer, another name of the family does not; a «нет» holds for the release', async t => {
+  // The pack's list of older names for the role and family (two older releases of the line), its current model, and
+  // another model of the same family that is the product's own choice (the second voice's model).
+  const legacy = defaults.models.legacyNames['worker-default'].gpt, [older, old] = [legacy[0], legacy.at(-1)];
+  const current = model('worker-default', 'gpt'), other = model('second-voice', 'gpt');
+  assert.ok(older !== old && ![older, old, other].includes(current) && !legacy.includes(other));
+  const config = oldShape();
+  config.models.roles['worker-default'].model = older;
+  config.models.roles['worker-complex'] = { engine: 'codex', model: old, effort: 'xhigh' };
+  config.models.roles['idea-helper'] = { engine: 'codex', model: other, effort: 'high' };
+  assert.equal(model('idea-helper', 'gpt'), current);
+  assert.ok(defaults.models.legacyNames['worker-complex'].gpt.includes(old));
+  const f = fixture(t, config);
+  const offers = legacyOffers(config).map(offer => [offer.role, offer.model, offer.alias, offer.packModel]);
+  assert.deepEqual(offers, [['worker-default', older, 'gpt-latest', current], ['worker-complex', old, 'gpt-latest', model('worker-complex', 'gpt')]]);
+  const result = await settingsCheck(f.options);
+  assert.deepEqual(result.offers.filter(offer => offer.kind === 'model').map(offer => offer.role), ['worker-default', 'worker-complex']);
+  assert.ok(result.text.includes(`«Основной исполнитель» закреплена как ${older}, пак для этой роли выпускает ${current}; предлагаю перейти на gpt-latest`));
+  assert.doesNotMatch(result.text, /Помощник идей/);
+  settingsRefuse({ repo: f.repo, offers: ['model:worker-default'], env: f.env });
+  const again = await settingsCheck(f.options);
+  assert.deepEqual(again.offers.filter(offer => offer.kind === 'model').map(offer => offer.role), ['worker-complex']);
+  // Without «да» nothing changes; with «да» on one role only that role moves (to the choices file: the main file is old).
+  const before = f.bytes();
+  await settingsApply({ ...f.options, consent: again.consent, latest: ['worker-complex'] });
+  assert.equal(f.bytes(), before);
+  const choices = JSON.parse(fs.readFileSync(path.join(f.repo, CHOICES_FILE), 'utf8'));
+  assert.deepEqual(choices, { models: { roles: { 'worker-complex': { model: 'gpt-latest' } } } });
+  const settings = readSettings({ file: path.join(f.repo, CONFIG_FILE) });
+  assert.equal(settings.effective.models.codex['worker-complex'].model, model('worker-complex', 'gpt'));
+  assert.equal(settings.effective.models.codex['worker-default'].model, older);
+});
+
+test('an installation without the full-set marker: no rewrite is offered and the agent names what to wait for', async t => {
+  const f = fixture(t);
+  f.world.installs = [{ installPath: f.oldPack, version: '0.59.0' }];
+  const result = await settingsCheck(f.options);
+  const offer = rewriteOffer(result);
+  assert.equal(offer.waiting, true);
+  assert.match(result.text, /Чего дождаться:\n- установка Claude в .*: пак 0\.59\.0 читает только старый вид файла/);
+  assert.doesNotMatch(result.text, /--rewrite/);
+  await assert.rejects(settingsApply({ ...f.options, consent: result.consent, rewrite: true }), error => error.code === 'WAIT');
+  assert.equal(isOldShape(f.read()), true);
+});
+
+test('U10: an install updated in place while an older session is still open waits for that session; a session started later does not', async t => {
+  const f = fixture(t);
+  const updated = Date.parse('2026-12-01T00:00:00.000Z');
+  f.world.processes = [{ pid: 999001, ppid: 1, state: 'S', command: '/usr/local/bin/claude --resume', procStartEpoch: updated - 3600_000 }];
+  f.world.cwd[999001] = f.repo;
+  const waiting = await settingsCheck(f.options);
+  assert.equal(rewriteOffer(waiting).waiting, true);
+  assert.match(waiting.text, /открытая сессия claude \(pid 999001\) .* начата до обновления пака: дождаться её закрытия/);
+  // The old session closed, a new one loaded the compatible pack: offered.
+  f.world.processes = [{ pid: 999002, ppid: 1, state: 'S', command: 'codex', procStartEpoch: Date.now() + 1000 }];
+  f.world.cwd[999002] = f.repo;
+  assert.equal(rewriteOffer(await settingsCheck(f.options)).waiting, false);
+  // A session of another folder does not count; one whose folder cannot be read is waited for.
+  f.world.processes = [{ pid: 999003, ppid: 1, state: 'S', command: 'claude', procStartEpoch: 1 }, { pid: 999004, ppid: 1, state: 'S', command: 'claude', procStartEpoch: 1 }];
+  f.world.cwd[999003] = f.tmp;
+  const state = readersState({ repo: f.repo, config: f.read(), home: f.home, env: f.env, host: f.host, root: f.options.root });
+  assert.deepEqual(state.waits, ['сессия claude (pid 999004): папка не читается; дождаться её закрытия']);
+});
+
+test('U10: an unfinished attempt on an older pack waits; once it landed the rewrite is offered', async t => {
+  const f = fixture(t);
+  fs.mkdirSync(f.options.root, { recursive: true });
+  fs.writeFileSync(path.join(f.options.root, 'workers.json'), JSON.stringify({ 'FIX-1': { issue: 'FIX-1', attempt: 2, packRoot: f.oldPack, packVersion: '0.58.0' } }));
+  const waiting = await settingsCheck(f.options);
+  assert.match(waiting.text, /незавершённая попытка FIX-1 a2 на паке 0\.58\.0: дождаться её вливания или остановки/);
+  f.world.attempts['FIX-1'] = 'landed';
+  assert.equal(rewriteOffer(await settingsCheck(f.options)).waiting, false);
+});
+
+test('S8: a choice written after the show stops the write; an interrupted rewrite is finished without losing the choice', async t => {
+  const f = fixture(t);
+  writeChoice(f.repo, { 'design.tool': 'wonder' });
+  const shown = await settingsCheck(f.options);
+  assert.match(shown.text, /перенести выборы из \.agents\/mono-workflow\.choices\.json/);
+  writeChoice(f.repo, { 'qa.beforeMerge': false });
+  const before = f.bytes();
+  await assert.rejects(settingsApply({ ...f.options, consent: shown.consent, rewrite: true }), error => error.code === 'SHOW_AGAIN');
+  assert.equal(f.bytes(), before);
+  const fresh = await settingsCheck(f.options);
+  // Stop between the main file and the choices file: the main file is written, the choices file is still there.
+  const plan = rewritePlan(f.read(), JSON.parse(fs.readFileSync(path.join(f.repo, CHOICES_FILE), 'utf8')));
+  fs.writeFileSync(path.join(f.repo, CONFIG_FILE), JSON.stringify(plan.after, null, 2) + '\n');
+  assert.equal(readSettings({ file: path.join(f.repo, CONFIG_FILE) }).effective.design.tool, 'wonder');
+  const resumed = await settingsApply({ ...f.options, consent: fresh.consent, rewrite: true });
+  assert.equal(resumed.resumed, true);
+  assert.equal(fs.existsSync(path.join(f.repo, CHOICES_FILE)), false);
+  const after = f.read();
+  assert.equal(after.design.tool, 'wonder');
+  assert.equal(after.qa.beforeMerge, false);
+  assert.equal(isOldShape(after), false);
+});
+
+test('U17: a file rewritten by this release with a later design.tool figma and a Design record with tool=figma pass this release', async t => {
+  const f = fixture(t);
+  const shown = await settingsCheck(f.options);
+  await settingsApply({ ...f.options, consent: shown.consent, rewrite: true });
+  const written = writeChoice(f.repo, { 'design.tool': 'figma' });
+  assert.equal(written, path.join(f.repo, CONFIG_FILE), 'a new-shape file takes the choice itself');
+  const check = spawnSync(process.execPath, [path.join(OWN, 'scripts/project-config.mjs'), '--repo', f.repo, '--check'], { encoding: 'utf8' });
+  assert.equal(check.status, 0, check.stderr);
+  const settings = readSettings({ file: path.join(f.repo, CONFIG_FILE) });
+  assert.deepEqual(settings.errors, []);
+  assert.equal(settings.effective.design.tool, 'figma');
+  const legacy = JSON.parse(fs.readFileSync(new URL('./fixtures/design-gate/valid/comments-1.json', import.meta.url))).comments[1];
+  const figma = { ...legacy, body: legacy.body.replace('paper=', 'canvas=').replace(' images=', ' tool=figma images=') };
+  assert.equal(latestDesignApproval([figma]).fields.tool, 'figma');
+  assert.equal(rewriteOffer(await settingsCheck(f.options)), undefined);
+});
+
+test('a file that already fails the config check shows that line; the rewrite does not add a failure', async t => {
+  const f = fixture(t, oldShape({ issueOnlyLane: { enabled: true, ownerPrincipal: '<own id>' } }));
+  const result = await settingsCheck(f.options);
+  assert.match(result.text, /файл и сейчас не проходит проверку \(Project config contains unresolved <\.\.\.> placeholder\)/);
+  await settingsApply({ ...f.options, consent: result.consent, rewrite: true });
+  assert.deepEqual(f.read().issueOnlyLane, { ownerPrincipal: '<own id>' });
+});
+
+test('the command never stops a stage entry and prints nothing for a new-shape file without offers', t => {
+  const f = fixture(t, { schemaVersion: 1, projectName: 'Fixture Product', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } });
+  const env = { ...process.env, ...f.env, HOME: f.home };
+  const run = () => spawnSync(process.execPath, [path.join(OWN, 'scripts/settings-check.mjs'), '--repo', f.repo], { encoding: 'utf8', env });
+  let result = run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '');
+  fs.writeFileSync(path.join(f.repo, CONFIG_FILE), '{ broken');
+  result = run();
+  assert.equal(result.status, 0);
+  assert.match(result.stdout, /^Проверка настроек не удалась: /);
+});
+
+test('every entry point with a person runs the check (U16)', () => {
+  assert.match(fs.readFileSync(path.join(OWN, 'references/settings-check.md'), 'utf8'), /`node <pack-root>\/scripts\/settings-check\.mjs --repo /);
+  for (const skill of ['orchestrate', 'idea', 'research', 'discovery', 'design', 'tech-evaluation', 'handoff', 'issue', 'implement'])
+    assert.match(fs.readFileSync(path.join(OWN, 'skills', skill, 'SKILL.md'), 'utf8'), /scripts\/settings-check\.mjs|references\/settings-check\.md/, skill);
+});

@@ -276,7 +276,7 @@ export function readSettings({ file, worktree, base, config, choices, overlay = 
 }
 
 // The replacement keeps an existing file's permissions; a new file gets the umask's.
-function writeFileAtomic(file, value) {
+export function writeFileAtomic(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const mode = fs.existsSync(file) ? fs.statSync(file).mode & 0o777 : null;
   const temp = `${file}.${crypto.randomUUID()}.tmp`;

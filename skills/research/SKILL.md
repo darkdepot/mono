@@ -21,6 +21,7 @@ description: >-
 Прочитай сразу: прочитай бриф проекта.
 - `references/run.md`.
 Прочитай, когда:
+- `<корень>/references/settings-check.md`: на входе, когда в разговоре есть человек;
 - `<корень>/references/brief.md`: перед записью брифа;
 - `references/plan.md`: перед постановкой плана;
 - `<корень>/references/contracts/project.md`: перед сменой статуса;

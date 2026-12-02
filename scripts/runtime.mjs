@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
@@ -486,6 +487,10 @@ export function workerDeathCause(logFile, bytes = 64 * 1024) {
         MODEL_UNAVAILABLE[0].test(logTail(logFile.replace(/\.jsonl$/, ".stderr.log"), bytes))) return MODEL_CAUSE;
   } catch {}
   return "other";
+}
+// The orchestrator state root of this host: MONO_WORKFLOW_STATE_ROOT, otherwise ~/.mono-agent-workflow.
+export function stateRoot(env = process.env) {
+  return path.resolve(env.MONO_WORKFLOW_STATE_ROOT || path.join(os.homedir(), '.mono-agent-workflow'));
 }
 export const isMain = (url) => process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(url));
 export function positive(value, fallback, name) {
