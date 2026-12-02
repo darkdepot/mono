@@ -31,9 +31,12 @@ const save = (file, value) => {
 };
 const gateFile = (root, issue, head) => path.join(root, 'qa', issue, head, 'gate.json');
 // MONO-520 (U7): the four QA lists of the merged build reach the outcome; only the passed gate.json of that head counts.
+// MONO-529 (review 3): an ungated merge (not-connected) brings the lists of the tester pass that finished on that head.
 function qaOutcome(root, run) {
   let gate = null; try { gate = JSON.parse(fs.readFileSync(gateFile(root, run.issue, run.head), 'utf8')); } catch {}
-  return gate?.state === 'passed' && gate.issue === run.issue && gate.head === run.head && gate.lists ? { qa: { state: gate.state, lists: gate.lists,
+  const ungated = gate?.state === 'not-connected' && gate.tester?.finished === true;
+  return (gate?.state === 'passed' || ungated) && gate.issue === run.issue && gate.head === run.head && gate.lists ? { qa: { state: gate.state, lists: gate.lists,
+    ...(ungated ? { tester: gate.tester.state } : {}),
     // MONO-522 (U8): the polish task of a project closes it even without a proven mobile release, with this line.
     ...(gate.polish ? { polish: gate.polish } : {}), ...(gate.closesProject ? { closing: MOBILE_RELEASE_LINE } : {}) } } : {};
 }
@@ -173,15 +176,22 @@ export async function runDeploy(command, request, clock = {}) {
         // MONO-529 (finding 10): a connected product with the merge gate off records its ungated merge too, so the
         // polish input can tell «merged without the tester» from a missing record.
         const record = () => save(file, { issue: request.issue, head: request.head, state: qa.state, reason: qa.reason, lists: qa.lists ?? null,
-          ...(typeof qa.polish === 'string' ? { polish: qa.polish } : {}), ...(qa.closesProject ? { closesProject: true } : {}), at: now() });
+          ...(typeof qa.polish === 'string' ? { polish: qa.polish } : {}), ...(qa.closesProject ? { closesProject: true } : {}),
+          ...(qa.tester ? { tester: qa.tester } : {}), at: now() });
         if (qa.state === 'not-connected') {
           // MONO-529 (finding 10): a connected product with the merge gate off records its ungated merge too, with the
           // lists of a tester pass that did run on this head (an optional pass still feeds the polish task); an
           // unwritable qa/ never stops the merge.
+          // MONO-529 (review 3): the decision (merged without the tester, `state`) and the outcome of the tester pass
+          // (`tester`) are kept apart. Finished: a passed pass, a failed one with its rows, or none saved for a scope
+          // (`expectations`); a pass open or a report not yet published is not finished, whatever its lists.
           if (qaRecipeSource(config)) try {
             const seen = qaDeliveryState({ root: request.root, config: { ...config, qa: { ...config.qa, beforeMerge: true } }, issue: request.issue,
               head: request.head, shipCertificate: request.certificate, ...(snapshot ? { state: snapshot } : {}) });
-            if (seen.lists) qa = { ...qa, lists: seen.lists };
+            const rows = Object.values(seen.lists ?? {}).some(list => list.length > 0);
+            const tester = seen.state === 'waiting' ? (seen.waitingOn === 'expectations' ? 'none' : 'waiting') : seen.state;
+            qa = { ...qa, lists: seen.lists ?? null,
+              tester: { state: tester, reason: seen.reason, finished: tester === 'passed' || tester === 'none' || (tester === 'failed' && rows) } };
             record();
           } catch { /* the polish input then asks for it */ }
         } else if (qa.lists || fs.existsSync(file)) record();

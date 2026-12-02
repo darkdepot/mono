@@ -81,9 +81,17 @@ export function addRemarks(root, issue, head, entries, now = new Date().toISOStr
 function addLocked(root, issue, head, entries, now) {
   const remarks = readRemarks(root, issue), added = [];
   let changed = false;
-  for (const entry of entries) {
+  for (let entry of entries) {
     need(text(entry?.id) && text(entry.source), "remark needs id and source");
-    const known = remarks.find(remark => remark.id === entry.id);
+    let known = remarks.find(remark => remark.id === entry.id);
+    // MONO-529 (review 3): a remark without a bug (a screen check names it by its item) that was closed is a finding
+    // of its own builds; a sighting on another build is a new finding with its own id <id>@<head12>, or the open one of
+    // that item. A repeat of the same check on the same build adds nothing.
+    if (known && (entry.bug === undefined || entry.bug === null) && known.outcome === "closed" && known.head !== head && !(known.seenOn ?? []).includes(head)) {
+      const open = remarks.find(remark => (remark.id === entry.id || remark.id.startsWith(`${entry.id}@`)) && remark.outcome !== "closed");
+      if (open) known = open;
+      else { entry = { ...entry, id: `${entry.id}@${head.slice(0, 12)}` }; known = remarks.find(remark => remark.id === entry.id); }
+    }
     if (known) {
       if (known.head !== head && !(known.seenOn ?? []).includes(head)) { known.seenOn = [...(known.seenOn ?? []), head]; changed = true; }
       continue;
@@ -185,6 +193,9 @@ export function polishRemarks(root, sources) {
     // Only a finished gate is a complete source: passed, or an ungated merge. A waiting or failed one (a backfill before
     // the host had QA state or a report) is refused until Deploy reads it again.
     need(["passed", "not-connected"].includes(gate.state), `gate.json of ${issue} on ${head} is ${gate.state ?? "without a state"}: finish QA of that build, run deploy.mjs merge for its PR again, then repeat`);
+    // MONO-529 (review 3): an ungated merge is a finished source only with a finished tester outcome (a pass that
+    // passed or failed with its rows, or none saved); an open pass or a record without the outcome is refused.
+    need(gate.state !== "not-connected" || gate.tester?.finished === true, `gate.json of ${issue} on ${head} records an ungated merge without a finished tester outcome (${gate.tester?.state ?? "none recorded"}): finish or settle the pass on that build, run deploy.mjs merge for its PR again, then repeat`);
     // A row linked to a ledger remark keeps that id; other rows are unique per scope and build (bug ids repeat across reports).
     for (const row of gate.lists?.polish ?? []) add(issue, row.remark ?? `${row.scope ?? "task"}:${row.head ?? head}:${row.bug ?? row.item}`, row);
     // A row names its scope (task or project pass); the same item id in both scopes is two findings.

@@ -3,11 +3,12 @@ import { readJson, isMain } from '../runtime.mjs';
 import path from 'node:path';
 import { commandFlags, allowedFlags, sha256File } from './command-state.mjs';
 import { qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, closePolish, writeHostState } from '../qa-gate.mjs';
-import { polishRemarks } from '../qa-remarks.mjs';
+import { polishRemarks, readRemarks } from '../qa-remarks.mjs';
 import { validateShipCertificate } from '../ship-certificate.mjs';
 import { writeScreenCheck, writeScreenItems, writeScreenFindings } from '../review-rounds.mjs';
-import { startPass, recordStep, pausePass, settlePass, openPassReason, newRulesBuild, progressFile } from '../qa-progress.mjs';
+import { startPass, recordStep, pausePass, settlePass, openPassReason, newRulesBuild, progressFile, publishPassFile } from '../qa-progress.mjs';
 import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
 
 // Read-only deploy preparation; the caller supplies the freshly read PR head.
@@ -55,7 +56,13 @@ export function rollbackCheck(root) {
       const reason = bytes ? openPassReason(root, issue, head, scope, bytes) : `${scope}-report.json on ${head} is unreadable`;
       if (reason) held.push({ issue, head, scope, reason });
     }
-  return { held };
+  // MONO-529 (review 3): every open remark of the ledgers (a not-rechecked one included): 0.58 has no polish task to
+  // hand them to, so the rollback files each as its own Issue first. Listed, never a hold: they stay open in the ledger.
+  const remarks = [];
+  for (const issue of dirs(qa).filter(name => /^[A-Z][A-Z0-9]*-\d+$/.test(name)))
+    for (const remark of readRemarks(root, issue)) if (remark.outcome === 'open')
+      remarks.push({ issue, id: remark.id, item: remark.item ?? null, head: remark.head ?? null, actual: remark.actual ?? null });
+  return { held, remarks };
 }
 
 // MONO-529 (finding 11): the standalone sleep diagnostic. With the power journal it reads the journal; without one it
@@ -77,8 +84,10 @@ export function sleepCheck({ root, issue, head, scope = 'task', from, to = new D
 function progress(action, args) {
   const scope = args.scope ?? 'task', base = { root: path.resolve(args.root), issue: args.issue, head: args.head, scope };
   if (action === 'start') return startPass({ ...base, config: readJson(args.config) });
-  if (action === 'step') return recordStep({ ...base, item: args.item, result: args.result, stand: args.stand ?? 'ok' });
-  if (action === 'pause') return pausePass({ ...base, reason: args.reason });
+  // MONO-529 (review 3): step and pause name the pass `start` gave; a step of another pass is refused.
+  const pass = /^[1-9][0-9]*$/.test(args.pass ?? '') ? Number(args.pass) : undefined;
+  if (action === 'step') return recordStep({ ...base, pass, item: args.item, result: args.result, stand: args.stand ?? 'ok' });
+  if (action === 'pause') return pausePass({ ...base, pass, reason: args.reason });
   // settle validates the certificate like the gate: it needs the read-back ship certificate of a ship pass.
   if (action === 'settle') return settlePass({ ...base, config: readJson(args.config),
     ...(args['ship-report'] ? { shipCertificate: readJson(args['ship-report']).certificate } : {}) });
@@ -92,10 +101,11 @@ if (isMain(import.meta.url)) {
       ' | screen-check --pins <dispatch/KEY-aN/pins.json> --head <SHA> (--outcome passed|mismatches | --findings <file>) --report <link>' +
       ' | screen-items --pins <dispatch/KEY-aN/pins.json> --head <SHA> --items <file>' +
       ' | progress start|step|pause|settle --root <root> --issue <KEY> --head <SHA> [--scope task|project]' +
-      ' [--config <file>] [--ship-report <file>] [--item <id> --result <outcome>] [--stand ok|failed] [--reason limit|stand|refused|sleep|time-limit]' +
-      ' | sleep-check --from <ISO> [--to <ISO>] [--root <root> --issue <KEY> --head <SHA> [--scope task|project]] | rollback-check --root <root> | state-write --root <root> --file <state.json>' +
+      ' [--config <file>] [--ship-report <file>] [--pass <n> (step, pause)] [--item <id> --result <outcome>] [--stand ok|failed] [--reason limit|stand|refused|sleep|time-limit]' +
+      ' | sleep-check --from <ISO> [--to <ISO>] [--root <root> --issue <KEY> --head <SHA> [--scope task|project]] | rollback-check --root <root> | state-write --root <root> --file <state.json> --expect <revision>' +
+      ' | publish --root <root> --issue <KEY> --head <SHA> [--scope task|project] --part expected|report --file <json>' +
       ' | polish-remarks --root <root> --sources <file: [{issue, head}] merged source builds>' +
-      ' | close-polish --root <root> --config <file> --issue <KEY> --head <current main SHA>';
+      ' | close-polish --root <root> --config <file> --issue <KEY> --head <current main SHA> --repo <owner/name>';
     if (command === 'digest') {
       allowedFlags(args, ['config']);
       if (!args.config) throw new Error(`${usage}\nmissing --config`);
@@ -111,10 +121,16 @@ if (isMain(import.meta.url)) {
       for (const key of ['pins', 'head', 'items']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       console.log(JSON.stringify({ file: recordScreenItems(args) }));
     } else if (command === 'progress') {
-      allowedFlags(args, ['root', 'issue', 'head', 'scope', 'config', 'item', 'result', 'stand', 'reason', 'ship-report']);
+      allowedFlags(args, ['root', 'issue', 'head', 'scope', 'config', 'item', 'result', 'stand', 'reason', 'ship-report', 'pass']);
       for (const key of ['root', 'issue', 'head']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       if (['start', 'settle'].includes(argv[0]) && !args.config) throw new Error(`${usage}\nmissing --config`);
       console.log(JSON.stringify(progress(argv[0], args)));
+    } else if (command === 'publish') {
+      // MONO-529 (review 3): expectations and reports of a build, published under the task mutex.
+      allowedFlags(args, ['root', 'issue', 'head', 'scope', 'part', 'file']);
+      for (const key of ['root', 'issue', 'head', 'part', 'file']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
+      console.log(JSON.stringify(publishPassFile({ root: path.resolve(args.root), issue: args.issue, head: args.head, scope: args.scope ?? 'task',
+        part: args.part, value: readJson(args.file) })));
     } else if (command === 'polish-remarks') {
       // MONO-522 (U13): open remarks and gate rows of the source tasks, the `remarks` input of the polish pass.
       allowedFlags(args, ['root', 'sources']);
@@ -122,16 +138,26 @@ if (isMain(import.meta.url)) {
       console.log(JSON.stringify({ remarks: polishRemarks(path.resolve(args.root), readJson(args.sources)) }));
     } else if (command === 'close-polish') {
       // MONO-522 (U8): closes the polish task without changes on one main SHA; exit 1 when it stays open.
-      allowedFlags(args, ['root', 'config', 'issue', 'head']);
-      for (const key of ['root', 'config', 'issue', 'head']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
-      const closed = closePolish({ root: path.resolve(args.root), config: readJson(args.config), issue: args.issue, head: args.head });
+      // MONO-529 (review 3): the tip of main is read again under the locks (`gh api`), so a main that moved after the
+      // host's read closes nothing.
+      allowedFlags(args, ['root', 'config', 'issue', 'head', 'repo']);
+      for (const key of ['root', 'config', 'issue', 'head', 'repo']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
+      const mainTip = () => JSON.parse(execFileSync('gh', ['api', `repos/${args.repo}/commits/main`], { encoding: 'utf8', timeout: 60_000,
+        stdio: ['ignore', 'pipe', 'pipe'] })).sha;
+      const closed = closePolish({ root: path.resolve(args.root), config: readJson(args.config), issue: args.issue, head: args.head, mainTip });
       console.log(JSON.stringify(closed));
       if (closed.state !== 'closed') process.exitCode = closed.state === 'waiting' ? 2 : 1;
     } else if (command === 'state-write') {
       // MONO-529: the host's refresh of qa/state.json, written under the state mutex.
-      allowedFlags(args, ['root', 'file']);
-      for (const key of ['root', 'file']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
-      console.log(JSON.stringify({ file: writeHostState(path.resolve(args.root), readJson(args.file)) }));
+      // MONO-529 (review 3): a compare-and-swap on the state revision; a stale refresh exits 2 with the current one.
+      allowedFlags(args, ['root', 'file', 'expect']);
+      for (const key of ['root', 'file', 'expect']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
+      if (!/^(0|[1-9][0-9]*)$/.test(args.expect)) throw new Error(`${usage}\n--expect must be the revision read before the refresh`);
+      try { console.log(JSON.stringify(writeHostState(path.resolve(args.root), readJson(args.file), { expect: Number(args.expect) }))); }
+      catch (error) {
+        if (error.code !== 'QA_STATE_STALE') throw error;
+        console.log(JSON.stringify({ state: 'stale', revision: error.revision })); console.error(error.message); process.exitCode = 2;
+      }
     } else if (command === 'rollback-check') {
       allowedFlags(args, ['root']);
       if (!args.root) throw new Error(`${usage}\nmissing --root`);

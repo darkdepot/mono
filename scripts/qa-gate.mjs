@@ -196,13 +196,21 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       check('project', final, { project: task.project, build,
         ...(final.issue === issue && mode === 'ship' ? { shipCertificate } : {}) });
     }
+    // MONO-529 (review 3): a visual finding left in lists.polish (either scope) keeps the project open; the host sends
+    // those rows to a held-chain fix like a defect of the project pass.
+    const closes = closesProject || (taskPolish && project && last);
     return { state: 'passed', reason: final ? 'task and project QA passed' : 'task QA passed',
       ...(successors.length ? { successors } : {}), lists, ...(taskPolish ? { polish: task.project === null ? 'issue' : 'project' } : {}),
-      ...((closesProject || (taskPolish && project && last)) ? { closesProject: true } : {}) };
+      ...(closes && !lists.polish.length ? { closesProject: true } : {}),
+      ...(closes && lists.polish.length ? { projectOpen: 'visual findings remain in lists.polish' } : {}) };
   } catch (error) {
-    return { state: ['ENOENT', 'QA_PASS_OPEN'].includes(error.code) ? 'waiting' : 'failed',
+    const waiting = ['ENOENT', 'QA_PASS_OPEN'].includes(error.code);
+    // MONO-529 (review 3): what a wait is for: `expectations` (no pass was saved for that scope), `pass` (one is open)
+    // or `other` (a report, the host state, a merge); Deploy keeps an ungated merge apart from a tester pass in flight.
+    const waitingOn = error.code === 'QA_PASS_OPEN' ? 'pass' : /-expected\.json$/.test(error.path ?? '') ? 'expectations' : 'other';
+    return { state: waiting ? 'waiting' : 'failed',
       reason: error.message.startsWith('QA: ') ? error.message : `QA: ${error.message}`, connected, ...(connected ? { lists } : {}),
-      ...(polish ? { polish: true } : {}) };
+      ...(waiting ? { waitingOn } : {}), ...(polish ? { polish: true } : {}) };
   }
 }
 
@@ -216,16 +224,35 @@ export function closePolish(input) {
   // The task mutex too: no pass of the polish task starts or settles while its closure reads the reports.
   return withStateMutex(input.root, () => withTaskMutex(input.root, input.issue, () => closePolishLocked(input)));
 }
-function closePolishLocked({ root, config, issue, head, at = new Date().toISOString() }) {
+// MONO-529 (review 3): the project closes only when every other task of its current composition merged and no visual
+// finding is left in lists.polish (a stand gap keeps its own outcome in standGap).
+function projectCloses(state, issue, lists) {
+  const project = state.tasks?.[issue]?.project;
+  if (typeof project !== 'string') return false;
+  const open = (state.projects?.[project]?.issues ?? []).filter(row => row.issue !== issue && !row.labels?.includes('Этап')
+    && !['canceled', 'duplicate'].includes(row.statusType) && row.mergedAt === null);
+  return !open.length && !(lists?.polish?.length);
+}
+function closePolishLocked({ root, config, issue, head, mainTip, at = new Date().toISOString() }) {
   const stateFile = path.join(root, 'qa/state.json'), before = read(stateFile);
   const file = gateFile(root, issue, head);
-  // A retry after the closure answers from the closure itself and never rewrites its gate.json.
+  // A retry after the closure answers from the closure itself and never rewrites its gate.json; whether the project
+  // closes is decided again on the current composition (a repair added since keeps it open).
   if (before.tasks?.[issue]?.closedWithoutChanges === true && before.tasks[issue].head === head) {
     const gate = closedGate(root, { issue, head });
-    return { state: 'closed', issue, head, at: gate.at, lists: gate.lists, ...(gate.polish === 'project' ? { closing: MOBILE_RELEASE_LINE } : {}) };
+    return { state: 'closed', issue, head, at: gate.at, lists: gate.lists,
+      ...(gate.polish === 'project' && projectCloses(before, issue, gate.lists) ? { closing: MOBILE_RELEASE_LINE } : {}) };
+  }
+  // The caller's main SHA is compared with the tip read under the lock: a main that moved meanwhile closes nothing.
+  if (mainTip) {
+    const tip = mainTip();
+    if (tip !== head) return { state: 'waiting', reason: `QA: main is at ${tip}, not ${head}: set the polish head to the fresh main SHA, run both main-final passes there and repeat` };
   }
   const qa = qaDeliveryState({ root, config, issue, head, mode: 'main-final' });
   if (qa.state === 'not-connected') return { state: 'blocked', reason: 'QA: closing without changes needs the tester', qa: qa.state };
+  // A visual finding still in lists.polish keeps the polish task (and its project) open.
+  const visual = qa.state === 'passed' && qa.lists?.polish?.length > 0;
+  if (visual) Object.assign(qa, { state: 'failed', reason: `QA: ${qa.lists.polish.length} visual finding(s) remain in lists.polish; the polish pass repeats or closes each` });
   let passed = qa.state === 'passed' && Boolean(qa.polish);
   // gate.json goes only into the real build folder of this task: qa/, qa/<KEY>/ and qa/<KEY>/<head>/ without symlinks.
   const real = file => { try { return fs.lstatSync(file).isSymbolicLink() ? null : fs.realpathSync(file); } catch { return null; } };
@@ -247,17 +274,33 @@ function closePolishLocked({ root, config, issue, head, at = new Date().toISOStr
   state.tasks[issue] = { ...task, closedWithoutChanges: true, mergedAt: at };
   const row = qa.polish === 'project' ? state.projects[task.project].issues.find(entry => entry.issue === issue) : null;
   if (row) Object.assign(row, { mergedAt: at, closedWithoutChanges: true });
-  atomicJson(stateFile, state);
-  return { state: 'closed', issue, head, at, lists: qa.lists, ...(qa.polish === 'project' ? { closing: MOBILE_RELEASE_LINE } : {}) };
+  swapState(root, state, stateRevision(state));
+  return { state: 'closed', issue, head, at, lists: qa.lists, ...(qa.polish === 'project' && projectCloses(state, issue, qa.lists) ? { closing: MOBILE_RELEASE_LINE } : {}) };
 }
 
 // MONO-529: the host writes qa/state.json only through this, under the state mutex, so a refresh never lands between
-// Deploy's last QA check and its merge.
-export function writeHostState(root, value) {
+// Deploy's last QA check and its merge. Every write is a compare-and-swap on the state revision (`revision`; 0 for a
+// file without one): the host reads the revision before it reads Linear and GitHub and passes it as `expect`; a refresh
+// assembled before another write landed is refused (QA_STATE_STALE) and the host reads, refreshes and writes again.
+export const stateRevision = state => Number.isSafeInteger(state?.revision) && state.revision > 0 ? state.revision : 0;
+function currentRevision(file) {
+  let raw; try { raw = fs.readFileSync(file, 'utf8'); } catch (error) { if (error.code === 'ENOENT') return 0; throw error; }
+  try { return stateRevision(JSON.parse(raw)); } catch { return 0; }
+}
+// Writes `next` as the following revision; the caller holds the state mutex.
+function swapState(root, next, expect) {
+  const file = path.join(root, 'qa/state.json'), revision = currentRevision(file);
+  if (expect !== revision) throw Object.assign(new Error(`QA: host state changed since revision ${expect} (now ${revision}); read it again, refresh and repeat`),
+    { code: 'QA_STATE_STALE', revision });
+  atomicJson(file, { ...next, revision: revision + 1 });
+  return { file, revision: revision + 1 };
+}
+export function writeHostState(root, value, { expect } = {}) {
   need(value !== null && typeof value === 'object' && !Array.isArray(value) && typeof value.tasks === 'object' && value.tasks !== null
     && !Array.isArray(value.tasks) && (value.projects === undefined || (typeof value.projects === 'object' && value.projects !== null && !Array.isArray(value.projects))),
   'host state needs tasks and projects objects');
-  return withStateMutex(root, () => { atomicJson(path.join(root, 'qa/state.json'), value); return path.join(root, 'qa/state.json'); });
+  need(Number.isSafeInteger(expect) && expect >= 0, 'state-write needs the expected revision (--expect <n>, 0 for a state without one)');
+  return withStateMutex(root, () => swapState(root, value, expect));
 }
 
 export function requireQaPassed(input) {

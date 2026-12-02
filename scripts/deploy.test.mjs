@@ -949,7 +949,7 @@ test('MONO-529 Greptile: a host state write injected during the merge waits for 
   assert.equal(f.read().probe, 'held', 'the injected state write was refused while Deploy held the state');
   assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(stateFile)).tasks), ['MONO-423'], 'the state the gate read is the state at merge');
   // After the merge the host writes the state through the same lock.
-  const cli = spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'state-write', '--root', f.root, '--file', changed], { encoding: 'utf8' });
+  const cli = spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'state-write', '--root', f.root, '--file', changed, '--expect', '0'], { encoding: 'utf8' });
   assert.equal(cli.status, 0, cli.stderr);
   assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(stateFile)).tasks), ['MONO-423', 'MONO-500']);
 });
@@ -1025,4 +1025,39 @@ test('MONO-529 Greptile: a later on-request pass reaches the gate.json of an ung
   const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = false; fs.writeFileSync(f.config, JSON.stringify(cfg));
   assert.equal((await f.call('merge')).state, 'merged');
   assert.deepEqual(JSON.parse(fs.readFileSync(file)).lists.standGap.map(row => row.item), ['L-EMPTY']);
+});
+
+// MONO-529 review 3 (P1 7): the decision to merge without the tester and the outcome of the pass that ran are kept apart.
+// A finished pass brings standGap and separate to the outcome; an open pass at merge is not a finished source; no pass
+// saved is an explicit, finished, empty outcome.
+test('MONO-529 review 3: an ungated merge keeps the tester outcome apart; an open pass is not finished', async t => {
+  const ungated = f => { const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = false; fs.writeFileSync(f.config, JSON.stringify(cfg)); };
+  const f = fixture(t), gate = qaGate(f, 'MONO-423', H, { green: true }); ungated(f);
+  const report = path.join(path.dirname(gate), 'task-report.json');
+  const cert = JSON.parse(JSON.parse(fs.readFileSync(report)).certificate.replace(/^mono-qa certificate\n/, ''));
+  cert.bugs = [{ id: 'S1', class: 'successor', why: 'copy', summary: 'label typo' }];
+  fs.writeFileSync(report, JSON.stringify({ certificate: 'mono-qa certificate\n' + JSON.stringify(cert) }));
+  assert.equal((await f.call('merge')).state, 'merged');
+  const saved = JSON.parse(fs.readFileSync(gate));
+  assert.deepEqual([saved.state, saved.tester.state, saved.tester.finished], ['not-connected', 'passed', true]);
+  await f.call('prove');
+  const out = await f.call('outcome');
+  assert.deepEqual([out.qa.state, out.qa.tester, out.qa.lists.standGap.map(row => row.item), out.qa.lists.separate.map(row => row.bug)],
+    ['not-connected', 'passed', ['L-EMPTY'], ['S1']]);
+  // A retry of the pass is open at merge: the record is not a finished source and the outcome carries no lists.
+  const g = fixture(t), open = qaGate(g, 'MONO-423', H, { green: true }); ungated(g);
+  const dir = path.dirname(open);
+  fs.writeFileSync(path.join(dir, 'task-progress.json'), JSON.stringify({ issue: 'MONO-423', head: H, scope: 'task', pass: 2, closedAt: null, results: {}, steps: [], pauses: [], resumes: [] }));
+  assert.equal((await g.call('merge')).state, 'merged');
+  const waiting = JSON.parse(fs.readFileSync(open));
+  assert.deepEqual([waiting.state, waiting.tester.state, waiting.tester.finished], ['not-connected', 'waiting', false]);
+  await g.call('prove');
+  assert.equal(Object.hasOwn(await g.call('outcome'), 'qa'), false);
+  // No pass saved on the head: finished, with nothing to carry.
+  const h = fixture(t);
+  fs.mkdirSync(path.join(h.root, 'qa'), { recursive: true });
+  fs.writeFileSync(path.join(h.root, 'qa/state.json'), JSON.stringify({ tasks: { 'MONO-423': { head: H, project: null } }, projects: {} }));
+  assert.equal((await h.call('merge')).state, 'merged');
+  const none = JSON.parse(fs.readFileSync(path.join(h.root, 'qa/MONO-423', H, 'gate.json')));
+  assert.deepEqual([none.state, none.tester?.state, none.tester?.finished], ['not-connected', 'none', true]);
 });

@@ -55,8 +55,11 @@ recorded decision; changed user-visible behavior goes to the owner before rerun.
 ### Current host inputs
 
 Only the host writes `<root>/qa/state.json`, always through `qa.mjs state-write --root
-<root> --file <state.json>` (under the state mutex `qa/state-mutex.db`, which Deploy
-holds with one snapshot from its last QA check through the merge), refreshed from **all paginated**
+<root> --file <state.json> --expect <revision>` (under the state mutex `qa/state-mutex.db`, which Deploy
+holds with one snapshot from its last QA check through the merge). Read the file's
+`revision` (0 without one) before reading Linear and GitHub and pass it as `--expect`;
+each write advances it, and a write over a newer revision exits 2 with `{state:
+"stale", revision}`: read, refresh and write again. Refreshed from **all paginated**
 Project Issues in Linear and their current GitHub heads before preparation,
 merge, landing record, and installation verification. Missing/unknown facts are
 blocking. Keep it outside every worker grant; never accept it from a worker.
@@ -78,7 +81,10 @@ before the pass. It appends scenario × host entries to the new task-expected.js
 Never call a selected scenario no-behavior or excluded; failed/unverified holds merge.
 After publication/read-back save `task-report.json` with the certificate string.
 For final QA use `project-expected.json` and `project-report.json` at the final
-Issue/head. Save expectations independently before the pass, never extract IDs,
+Issue/head. Save every `<scope>-expected.json` and `<scope>-report.json`, with or
+without `kind`, only through `qa.mjs publish --root <root> --issue <KEY> --head <SHA>
+[--scope task|project] --part expected|report --file <json>`: it writes under the task
+mutex Deploy holds from its last QA check through the merge. Save expectations independently before the pass, never extract IDs,
 kind or composition from the completed certificate. The gate overwrites task,
 head, scope, recipe source, mode and task ship from current inputs; base remains
 the tested base. Moving main alone does not restart QA.
@@ -98,7 +104,8 @@ merges normally. It reads QA again right before `gh pr merge`, after the GitHub
 checks and the landing guard, rewriting `gate.json`, and holds the task mutexes of
 this task and its project's tasks from that check through `gh pr merge`; the repair
 is bound only then, so a head refused at any check binds nothing, and a binding or
-open run of a head of the same PR that never merged gives way to its next head. `outcome` adds `qa.lists` from the passed `gate.json` of the merged head.
+open run of a head of the same PR that never merged gives way to its next head. `outcome` adds `qa.lists` from the passed `gate.json` of the merged head, or of an
+ungated merge whose tester pass finished (`qa.tester`; the merge decision stays `not-connected`).
 Expectations with `kind` (mockup items) follow `templates/qa-output.md`: only
 `action`, `value`, `state` and `task` items hold; a failed `look` is a visual remark;
 `standGap` marks a look or state the recipe cannot reach. Without `kind` nothing changes.
@@ -112,8 +119,9 @@ action run `qa.mjs progress start --root <root> --issue <KEY> --head <SHA> [--sc
 task|project] --config <config>`: it opens `qa/<KEY>/<head>/<scope>-progress.json` with
 the key (kind of pass, build, project composition, recipe digest, expectations digest)
 and gives the pass number the certificate carries as `pass`. Record each item with
-`progress step --item <id> --result <outcome>` and a step that found the stand not
-answering with `--stand failed`. A request limit, a stand crash, a refusal although
+`progress step --pass <n> --item <id> --result <outcome>` and a step that found the stand not
+answering with `--stand failed`; `step` and `pause` name the pass `start` gave, and a
+step of a pass superseded since is refused. A request limit, a stand crash, a refusal although
 the recipe has a way, or the host's sleep is a transient failure: `progress pause
 --reason limit|stand|refused|sleep`, no certificate, restart the stand; the 60 and
 120 minute limits are `--reason time-limit`, a pause too. Sleep is read from the
@@ -133,8 +141,8 @@ then closes the file with `closedAt` and the
 certificate digest; a crash in between is settled by the next run, a report of
 another pass never closes it. The closed file stays: pauses, resumes and the
 artboards checked, for the measurement. Before a rollback to 0.58 `qa.mjs
-rollback-check --root <root>` lists every pass that would still hold this gate
-(UPGRADING has the procedure).
+rollback-check --root <root>` lists every pass that would still hold this gate and,
+in `remarks`, every open ledger remark to file before the switch (UPGRADING has the procedure).
 Ship green remains a code/review milestone **before QA**, not permission to merge.
 Do not require QA in the worker's ship publication: the host launches it afterwards.
 Save the green certificate read back from Issue comments/resources as host JSON
@@ -214,7 +222,8 @@ on an empty list or a source build without a finished `gate.json` (`passed` or
 `not-connected`; Deploy writes one at merge, reads a backfilled unfinished one again,
 for a PR it finds already merged (reading again a record whose merge it never
 confirmed) and for an ungated merge, with the lists of a pass that did run; run `deploy.mjs merge` for
-that PR again) (open
+that PR again; an ungated record counts only with a finished `tester` outcome: a pass
+that passed or failed with its rows, or none saved, never one still open) (open
 `remarks.json` entries and the `polish`/`standGap` rows of their `gate.json`, ids
 prefixed by the source task, once each; a gate row is the ledger entry only for the
 same finding: bug, build, scope and pass). Changes go through its own PR, ship, QA
@@ -223,6 +232,10 @@ task and touched looks are rechecked on the chain's last build. That project pas
 carries the polish duty whenever a polish task on the new rules is held before it
 or merged after its polish pass: save its `project-expected.json` with `polish: true`,
 the touched `look` items with `kind` in `taskCriteria`; a failed look there holds.
+A pass with the polish duty defers nothing as `visual`. A gate with a visual finding
+left in `lists.polish` (either scope) never closes the project: it answers
+`projectOpen` instead of `closesProject`; send those rows to a held-chain fix like a
+project-pass defect. A stand gap keeps its outcome in `standGap`.
 With `qa.beforeMerge: false` the polish PR merges without the tester like any task
 of that product; it then closes on main exactly as below (both `main-final` passes
 on the main SHA that holds it, then `close-polish`), never by the merge alone.
@@ -230,8 +243,10 @@ on the main SHA that holds it, then `close-polish`), never by the merge alone.
 Without changes: set the polish head (task and project row) to the fresh main SHA,
 run the task pass and, in a project, the project pass in mode `main-final` on that
 SHA, then `qa.mjs close-polish --root <root> --config <config> --issue <KEY> --head
-<SHA>`: exit 0 closed, 2 waiting, 1 blocked; a retry after closure answers closed,
-and `qa.beforeMerge: false` does not skip it. A project polish waits until every
+<SHA> --repo <owner/name>`: exit 0 closed, 2 waiting, 1 blocked. It reads the main tip
+again under its locks (a moved main waits) and refuses with a visual finding left in
+`lists.polish`. A retry after closure answers closed for the task, but `closing` only
+while every other task of the current composition merged; `qa.beforeMerge: false` does not skip it. A project polish waits until every
 other task merged. It writes `gate.json` of the SHA with
 the four lists and, on success, marks the row `closedWithoutChanges` with
 `mergedAt`; the gates count it merged there with no PR and trust only that passed
@@ -538,7 +553,8 @@ default stays off without an error, and an explicit `screenCheck: true` is refus
   the items the fix touched in `recheck` of the items file, they never carry.
   With a list, `--outcome` is refused. The result keeps the request time and
   collection of the collector's note; remarks go to `qa/<KEY>/remarks.json` with
-  their evidence copied beside the build.
+  their evidence copied beside the build. A sighting on an item whose remark was
+  closed on another build is a new open remark `SC-<item>@<head12>`, never the closed one.
 - Result: write the mismatches (artboard, expected/actual, snapshot) as one
   «Изменение задачи» comment on the Issue and pass its link as `--report`: the
   live worker gets it in the gate line and fixes without a resume (a stopped
