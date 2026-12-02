@@ -272,7 +272,7 @@ async function main(argv) {
     // MONO-548: in a delivery the checker is the one the attempt pinned, run by the attempt's pack; by hand, the base's.
     const pinned = args.pins ? readJson(path.resolve(args.pins)) : null, routes = pinned?.modelRoutes;
     const result = await runRemarkCheck({ worktree, base: args.base, head: args.head, remarks,
-      config: attemptModelConfig(worktree, routes?.base ?? args.base).config,
+      config: attemptModelConfig(worktree, routes?.base ?? args.base, { choices: !routes || routes.choices === true }).config,
       ...(routes?.roles?.['code-review'] && routes.roles['code-review-checker'] ? { roles: routes.roles } : {}),
       ...(pinned?.packRoot ? { packRoot: pinned.packRoot } : {}) });
     atomicJson(file, { ...result, checker: routes?.roles?.['code-review-checker']?.fingerprint ?? null, recordedAt: new Date().toISOString() });

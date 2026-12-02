@@ -67,7 +67,9 @@ export function resolveWorkerPins(request) {
   const transport = selectedTransport(request);
   // A dispatch prepared before the review roles were pinned keeps its legacy reviewer pin.
   const legacyReviewer = Object.hasOwn(request.modelRoutes?.roles ?? {}, 'autoreview');
-  const modelRoutes = resolveModelRoutes(request.worktree, request.base, request.role, { packRoot: request.packRoot, legacyReviewer });
+  // A dispatch prepared before the choices file joined the pins keeps the main-file rule it was prepared with.
+  const choices = request.modelRoutes ? request.modelRoutes.choices === true : true;
+  const modelRoutes = resolveModelRoutes(request.worktree, request.base, request.role, { packRoot: request.packRoot, legacyReviewer, choices });
   transport.validateRoute?.(modelRoutes.roles[request.role]);
   if (request.modelRoutes && canonical(request.modelRoutes) !== canonical(modelRoutes)) throw new Error('dispatch model route fingerprint mismatch');
   return modelRoutes;

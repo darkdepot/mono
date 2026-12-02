@@ -95,6 +95,16 @@ test('the choices file joins routes and pins from the same base; configDigest st
   assert.equal(chosen.roles['code-review'].model, ASTRA);
   assert.equal(chosen.configDigest, early.configDigest, 'producer and verifier bind the main file only');
   assert.equal(chosen.configDigest, attemptModelConfig(p.repo, second).configDigest);
+  assert.equal(chosen.choices, true, 'new pins say they were built with the choices file');
+  // Pins from before this change were built from the main file alone (no `choices` field), even on a base that already
+  // carried a choices file: they keep verifying by that rule. The same pins marked as new-shape would not.
+  const old = resolveModelRoutes(p.repo, second, 'worker-default', { packRoot: own, choices: false });
+  assert.equal(Object.hasOwn(old, 'choices'), false);
+  assert.equal(old.roles['code-review'].model, packModel('code-review', 'gpt'), 'the old rule ignores the choices file');
+  assert.doesNotThrow(() => verify(p.repo, old, own, second));
+  assert.throws(() => verify(p.repo, { ...old, choices: true }, own, second), /model route fingerprint mismatch: code-review/);
+  const { choices: _flag, ...unmarked } = chosen;
+  assert.throws(() => verify(p.repo, unmarked, own, second), /model route fingerprint mismatch: code-review/);
   // The attempt started before the choice and the new one both pass the pin check on the later base.
   assert.doesNotThrow(() => verify(p.repo, early, own, second));
   assert.doesNotThrow(() => verify(p.repo, chosen, own, second));

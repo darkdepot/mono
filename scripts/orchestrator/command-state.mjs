@@ -48,7 +48,8 @@ export function dispatchIdea(directory, config, issue, lane = null) {
 // `Owner principal:` line or a `Старт:` line (a stop or a deferral is one too); the marker is not. The saved approval must
 // still be there; every decision must pass resolve-issue-context.mjs --verify-owner against the product config and name
 // one owner (so the saved approval's owner); the latest decision must carry the snapshot's fingerprint and exactly one
-// `Старт: сейчас`; the latest marker must approve that fingerprint. Otherwise the task does not start.
+// `Старт: сейчас`; the latest marker must approve that fingerprint. Otherwise the task does not start. Markers are read
+// by the resolver itself (resolve-issue-context.mjs --marker-approval: both marker names, standalone, outside fences).
 const plainLines = body => {
   const lines = []; let fence = null;
   for (const line of body.split(/\r?\n/u)) {
@@ -59,7 +60,16 @@ const plainLines = body => {
   }
   return lines;
 };
-const DECISION_LINE = /^ {0,3}(?:Владелец: ответил «|Owner principal:|Старт:)/u, MARKER = /mono-issue-only marker/u;
+const DECISION_LINE = /^ {0,3}(?:Владелец: ответил «|Owner principal:|Старт:)/u;
+const RESOLVER = () => fileURLToPath(new URL("../resolve-issue-context.mjs", import.meta.url));
+// A broken marker block is a marker that approves nothing (fail closed).
+function markerOf(body, directory) {
+  const file = path.join(directory, `marker-${crypto.randomUUID()}.md`);
+  fs.writeFileSync(file, body);
+  try { return JSON.parse(execFileSync(process.execPath, [RESOLVER(), "--marker-approval", file], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })); }
+  catch { return { marker: true, approval: "" }; }
+  finally { fs.rmSync(file, { force: true }); }
+}
 export function verifyIssueOnlyOwner(lane, commentsFile, configFile) {
   if (!path.isAbsolute(commentsFile ?? "")) throw new Error("issue-only start requires --owner-comments: an absolute file with a fresh list_comments read of the Issue");
   const read = readJson(commentsFile), comments = Array.isArray(read) ? read : read?.comments;
@@ -71,34 +81,37 @@ export function verifyIssueOnlyOwner(lane, commentsFile, configFile) {
   if (!comments.some(comment => comment?.id === savedId)) throw deny(`the saved approval ${savedId} is not in the fresh Issue comments`);
   const time = comment => { const value = Date.parse(comment.createdAt); return Number.isFinite(value) ? value : Infinity; };
   const texts = comments.filter(comment => typeof comment?.body === "string").sort((a, b) => time(a) - time(b));
-  const decisions = texts.filter(comment => !MARKER.test(comment.body) &&
-    (comment.id === savedId || plainLines(comment.body).some(line => DECISION_LINE.test(line))));
-  // The latest decision is a start now of exactly this body; a later stop, deferral or another body refuses.
-  const latest = decisions.at(-1), plain = plainLines(latest.body);
-  const starts = plain.map(line => /^ {0,3}Старт:[ \t]*(.*)$/u.exec(line)?.[1]).filter(value => value !== undefined);
-  if (!fingerprint || !plain.some(line => line.includes(fingerprint)) || starts.length !== 1 || !/^сейчас(?!\p{L})/u.test(starts[0].trim()))
-    throw deny(`the latest decision (comment ${latest.id ?? "without id"}) is not one «Старт: сейчас» for fingerprint ${fingerprint}`);
-  const marker = texts.filter(comment => MARKER.test(comment.body)).at(-1);
-  if (marker) {
-    const approval = plainLines(marker.body).map(line => /^ {0,3}Approval:[ \t]*(\S+)/u.exec(line)?.[1]).filter(Boolean).at(-1);
-    if (approval !== fingerprint) throw deny(`the latest marker (comment ${marker.id ?? "without id"}) approves ${approval ?? "nothing"}, not ${fingerprint}`);
-  }
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "mono-owner-")), file = path.join(directory, "approval-comment.json");
-  let owner = null;
   try {
+    const markers = new Map(texts.map(comment => [comment, markerOf(comment.body, directory)]));
+    const decisions = texts.filter(comment => !markers.get(comment).marker &&
+      (comment.id === savedId || plainLines(comment.body).some(line => DECISION_LINE.test(line))));
+    if (!decisions.length) throw deny("no owner decision in the fresh Issue comments");
+    // The latest decision is a start now of exactly this body; a later stop, deferral or another body refuses.
+    const latest = decisions.at(-1), plain = plainLines(latest.body);
+    const starts = plain.map(line => /^ {0,3}Старт:[ \t]*(.*)$/u.exec(line)?.[1]).filter(value => value !== undefined);
+    if (!fingerprint || !plain.some(line => line.includes(fingerprint)) || starts.length !== 1 || !/^сейчас(?!\p{L})/u.test(starts[0].trim()))
+      throw deny(`the latest decision (comment ${latest.id ?? "without id"}) is not one «Старт: сейчас» for fingerprint ${fingerprint}`);
+    // A later marker that supersedes or revokes this body's approval (any name the resolver reads) cancels the start.
+    const marker = texts.filter(comment => markers.get(comment).marker).at(-1);
+    if (marker) {
+      const approval = markers.get(marker).approval;
+      if (approval !== fingerprint) throw deny(`the latest marker (comment ${marker.id ?? "without id"}) approves ${approval || "nothing"}, not ${fingerprint}`);
+    }
+    let owner = null;
     for (const comment of decisions) {
       const refuse = reason => new Error(`owner approval not verified on the fresh read (comment ${comment.id ?? "without id"}): ${reason}; the task does not start`);
       fs.writeFileSync(file, JSON.stringify({ body: comment.body, author: { id: comment.author?.id ?? "" } }));
       let verified;
       try {
-        verified = JSON.parse(execFileSync(process.execPath, [fileURLToPath(new URL("../resolve-issue-context.mjs", import.meta.url)), "--verify-owner", file, "--config", configFile],
+        verified = JSON.parse(execFileSync(process.execPath, [RESOLVER(), "--verify-owner", file, "--config", configFile],
           { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })).owner;
       } catch (error) { throw refuse(String(error.stderr || error.message).trim()); }
       if (owner !== null && verified !== owner) throw refuse(`it names another owner ${verified} than the earlier decision's ${owner}`);
       owner = verified;
     }
+    return { owner, approval: latest.id ?? null };
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
-  return { owner, approval: latest.id ?? null };
 }
 
 // Canonical contents, including all saved idea files, are distinct from the

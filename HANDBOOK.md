@@ -1686,8 +1686,9 @@ pack's model for that role and family; the alias pins the family, and an `engine
 of the other family is an error. The code reviewer and its checker follow their
 own roles, not the worker's. Launch pins take the main file and the choices file
 at the same base commit, the choices laid over first, and resolve aliases with the
-launching pack; the pins hold the model name, `configDigest` stays the main
-file's, and resume, the pin check and the review round use the attempt's pins and
+launching pack; the pins hold the model name and `choices: true`, `configDigest`
+stays the main file's (pins without `choices`, built before this, keep verifying
+by the main file alone), and resume, the pin check and the review round use the attempt's pins and
 its own pack folder (gone: «start a new attempt»), so a newer pack moves only new
 attempts. Changing a model, or moving it to an alias, is a product file edit with
 no Linear record; when the pack writes it, it goes through the same choice helper

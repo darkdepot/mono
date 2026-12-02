@@ -122,7 +122,8 @@ export function startGate(request, { beforeSpawn = false } = {}) {
 // resolved by the attempt's pack (MONO-548); configDigest is the main file's.
 export function verifyModelPins(request, base) {
   const pins = request.modelRoutes;
-  const { config, configDigest } = attemptModelConfig(request.worktree, pins?.base ?? base);
+  // Pins built with the choices file say so; older pins keep the main-file rule they were built with.
+  const { config, configDigest } = attemptModelConfig(request.worktree, pins?.base ?? base, { choices: pins?.choices === true });
   if (pins) {
     requireThat(git(request.worktree, 'merge-base', base, pins.base) === pins.base, 'model route base is not an ancestor of the review base');
     const reviewer = REVIEW_ROUND_ROLES.every(role => pins.roles?.[role]) || pins.roles?.autoreview;
@@ -764,7 +765,7 @@ async function verifyPreflight(request, live = null, allowPending = false) {
       // Off whenever this attempt or any attempt of the root has host verification (reviewGroupStore).
       const groupStore = contractDigest ? reviewGroupStore(evidenceRoot, { head, base, contractDigest, pinsFile: request.pins?.file ?? null }, { root: request.root, pins }) : null;
       const record = await runReviewRound({ worktree: repo, head, base, contract, risk: request.critical ? 'riskyCritical' : request.risk,
-        config: attemptModelConfig(repo, request.modelRoutes?.base ?? base).config, packRoot: path.resolve(scriptDir, '..'), roundLimit: ROUND_LIMIT,
+        config: attemptModelConfig(repo, request.modelRoutes?.base ?? base, { choices: request.modelRoutes?.choices === true }).config, packRoot: path.resolve(scriptDir, '..'), roundLimit: ROUND_LIMIT,
         // MONO-548: the round runs the roles this attempt pinned (verified above); legacy pins resolve them on the pinned base.
         ...(REVIEW_ROUND_ROLES.every(role => request.modelRoutes?.roles?.[role]) ? { roles: request.modelRoutes.roles } : {}), ...(prior.record ? { stageRecord: prior.record } : {}),
         ...(request.prRemarks?.length ? { remarks: request.prRemarks } : {}), ...(fragment ? { ownFragment: fragment } : {}) }, { groupStore });

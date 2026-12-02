@@ -707,18 +707,21 @@ export function baseModelConfig(worktree, base) {
 }
 // MONO-548 (U9): the model settings of an attempt: the main file and the choices file at the same commit, the choices
 // laid over before any role resolves; `configDigest` stays the main file's. Launch, the pin check and the review use it.
-export function attemptModelConfig(worktree, base) {
-  const raw = readBaseConfig(worktree, base), choices = readBaseConfig(worktree, base, CHOICES_FILE, null);
-  return { raw, config: overlayChoices(raw, choices), configDigest: digest(raw) };
+// Pins built this way say so (`modelRoutes.choices: true`); pins without it were built from the main file alone and keep
+// that rule (`choices: false`) until their attempt ends.
+export function attemptModelConfig(worktree, base, { choices = true } = {}) {
+  const raw = readBaseConfig(worktree, base);
+  return { raw, config: choices ? overlayChoices(raw, readBaseConfig(worktree, base, CHOICES_FILE, null)) : raw, configDigest: digest(raw) };
 }
 // Launch pins bind the worker and the review round roles; a launch prepared by an older pack pinned the
 // legacy reviewer instead (legacyReviewer), and both shapes stay valid until that attempt ends.
 export const REVIEW_ROUND_ROLES = ['code-review', 'code-review-checker'];
-export function resolveModelRoutes(worktree, base, role, { legacyReviewer = false, ...options } = {}) {
-  const { config, configDigest } = attemptModelConfig(worktree, base);
+export function resolveModelRoutes(worktree, base, role, { legacyReviewer = false, choices = true, ...options } = {}) {
+  const { config, configDigest } = attemptModelConfig(worktree, base, { choices });
   need(['worker-default', 'worker-complex', 'worker-claude', 'second-voice'].includes(role), 'unsupported launch role');
   const pinned = [...new Set([role, ...(legacyReviewer ? ['autoreview'] : REVIEW_ROUND_ROLES)])];
-  return { base, configDigest, roles: Object.fromEntries(pinned.map(name => [name, resolveRole(name, config, { ...options, configDigest })])) };
+  return { base, configDigest, ...(choices ? { choices: true } : {}),
+    roles: Object.fromEntries(pinned.map(name => [name, resolveRole(name, config, { ...options, configDigest })])) };
 }
 
 if (isMain(import.meta.url)) {

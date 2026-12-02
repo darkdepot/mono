@@ -696,6 +696,10 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
       ["superseded marker", ["--owner-comments", ownerComments(laneComments("superseded"), [approved,
         { id: "marker-fixture", createdAt: later, author: { id: "owner-fixture" }, body: "mono-issue-only marker\nApproval: superseded" }])],
         /latest marker \(comment marker-fixture\) approves superseded/u],
+      // The legacy marker name supersedes just the same (the resolver reads both names).
+      ["superseded legacy marker", ["--owner-comments", ownerComments(laneComments("legacy-marker"), [approved,
+        { id: "legacy-marker-fixture", createdAt: later, author: { id: "owner-fixture" }, body: "Маркер обновлён.\n\nlinear-issue-only marker\nApproval: superseded" }])],
+        /latest marker \(comment legacy-marker-fixture\) approves superseded/u],
     ]) {
       const response = run(process.execPath, [command, ...laneOptions, ...extra]);
       if (response.status === 0) livePid = JSON.parse(response.stdout).pid;
@@ -703,7 +707,9 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
       assert.equal(fs.existsSync(path.join(laneRoot, "attempts.json")), false, label); assert.deepEqual(readJson(path.join(laneRoot, "workers.json")), {}, label);
       assert.equal(fs.existsSync(path.join(repo, ".worktrees/MONO-998")), false, `${label}: refused before worktree preparation`);
     }
-    laneOptions.push("--owner-comments", ownerComments(laneComments("owner"), [approved]));
+    // A fenced example of a marker is not a marker and does not block the approved start.
+    laneOptions.push("--owner-comments", ownerComments(laneComments("owner"), [approved,
+      { id: "example-fixture", createdAt: later, author: { id: "stranger-fixture" }, body: "Пример:\n```\nmono-issue-only marker\nApproval: superseded\n```" }]));
     // AC4 config compatibility: obsolete defaults are ignored even when unreadable.
     const laneConfigFile = laneOptions[laneOptions.indexOf("--config") + 1], laneConfig = readJson(laneConfigFile);
     laneConfig.orchestration.dispatch = { ...laneConfig.orchestration.dispatch, reviewDataset: "/missing/retired.md", reviewDatasetVersion: 7 };
