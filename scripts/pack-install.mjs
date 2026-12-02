@@ -271,7 +271,7 @@ export async function replayClosedWave(args, places, close = closeDrain) {
 
 // The first release record and control snapshot never change. Later completed
 // runs may append first-seen recovery records for additional places.
-function installRecord(file) {
+export function installRecord(file) {
   const record = readJson(file), directory = file.replace(/\.json$/, '.places');
   const places = [...record.places];
   if (fs.existsSync(directory)) for (const name of fs.readdirSync(directory).sort()) {

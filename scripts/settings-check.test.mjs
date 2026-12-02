@@ -339,3 +339,43 @@ test('U10: an unreadable Codex inventory or a failed process probe is a wait, ne
   f.world.processes = [{ pid: 999010, ppid: 1, state: 'S', command: '' }, { pid: 999011, ppid: 1, state: 'S', command: '' }];
   assert.match(readersState({ repo: f.repo, config: f.read(), home: f.home, env: f.env, host: f.host, root: f.options.root }).waits.join('\n'), /список открытых сессий неполный/);
 });
+
+test('round 2: foreign choice fields, a «нет» after the show, a null choices file and the installed claude.exe', async t => {
+  // A choices field the pack never writes (who approves issues) is not moved silently.
+  const f = fixture(t);
+  fs.writeFileSync(path.join(f.repo, CHOICES_FILE), JSON.stringify({ issueOnlyLane: { ownerPrincipal: '00000000-0000-4000-8000-000000000002' } }));
+  const foreign = await settingsCheck(f.options);
+  assert.equal(rewriteOffer(foreign), undefined);
+  assert.match(foreign.errors.join('\n'), /поля, которые пак сам не пишет \(issueOnlyLane\.ownerPrincipal\)/);
+  // The moved choices are named in «было / станет».
+  fs.writeFileSync(path.join(f.repo, CHOICES_FILE), JSON.stringify({ design: { tool: 'wonder' } }));
+  const shown = await settingsCheck(f.options);
+  assert.match(shown.text, /удалить его: design\.tool = "wonder"/);
+  // A «нет» recorded after the show closes the earlier apply command.
+  settingsRefuse({ repo: f.repo, offers: ['rewrite'], env: f.env });
+  await assert.rejects(settingsApply({ ...f.options, consent: shown.consent, rewrite: true }), error => error.code === 'SHOW_AGAIN');
+  assert.equal(isOldShape(f.read()), true);
+  // A choices file holding JSON null is a present, invalid file: never deleted.
+  const g = fixture(t);
+  fs.writeFileSync(path.join(g.repo, CHOICES_FILE), 'null');
+  await assert.rejects(settingsCheck(g.options), /is not a JSON object/);
+  assert.equal(fs.existsSync(path.join(g.repo, CHOICES_FILE)), true);
+  // The installed Claude binary (…/claude-code/bin/claude.exe) is a session too.
+  g.world.processes = [{ pid: 999020, ppid: 1, state: 'S', command: '/opt/fixture/@anthropic-ai/claude-code/bin/claude.exe --resume', procStartEpoch: 1 }];
+  g.world.cwd[999020] = g.repo;
+  fs.rmSync(path.join(g.repo, CHOICES_FILE));
+  assert.match(readersState({ repo: g.repo, config: g.read(), home: g.home, env: g.env, host: g.host, root: g.options.root }).waits.join('\n'), /сессия claude \(pid 999020\)/);
+});
+
+test('round 2: a profile the installer added later (place extension record) is a reader too', t => {
+  const f = fixture(t);
+  const profile = path.join(f.tmp, 'extra-profile');
+  fs.mkdirSync(profile, { recursive: true });
+  const install = path.join(f.options.root, 'landing/install');
+  fs.mkdirSync(path.join(install, 'v9.9.9.places'), { recursive: true });
+  fs.writeFileSync(path.join(install, 'v9.9.9.json'), JSON.stringify({ tag: 'v9.9.9', sha: 'f'.repeat(40), places: [{ kind: 'claude', place: path.join(f.home, '.claude') }] }));
+  fs.writeFileSync(path.join(install, 'v9.9.9.places/000001.json'), JSON.stringify({ tag: 'v9.9.9', sha: 'f'.repeat(40), places: [{ kind: 'claude', place: profile }] }));
+  const host = { ...f.host, installed: place => place.place === profile ? [{ installPath: f.oldPack, version: '0.58.0' }] : f.world.installs };
+  const state = readersState({ repo: f.repo, config: f.read(), home: f.home, env: f.env, host, root: f.options.root });
+  assert.match(state.waits.join('\n'), new RegExp(`установка Claude в ${profile.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}: пак 0\\.58\\.0`));
+});

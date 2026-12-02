@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { atomicJson, isMain, processTable, readJson, stateRoot, withLockSync } from './runtime.mjs';
 import { CHOICES_FILE, CONFIG_FILE, SETTINGS_DEFAULTS_FILE, SETTINGS_LOCK_OPTIONS, deprecatedFields, isOldShape, overlayChoices,
   packDefaults, productId, readSettings, roleRoute, settingsLockFile, writeChoice, writeFileAtomic } from './settings.mjs';
-import { claudeProfiles, cwdOf, installed, pluginCopies } from './pack-install.mjs';
+import { claudeProfiles, cwdOf, installRecord, installed, pluginCopies } from './pack-install.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
 import { validateConfig } from './project-config.mjs';
@@ -62,16 +62,17 @@ export function packVersion(root = OWN_ROOT) {
 export function hasFullSet(folder) {
   try { return readJson(path.join(folder, SETTINGS_DEFAULTS_FILE))?.[FULL_SET_MARKER] === true; } catch { return false; }
 }
-function defaultsTime(folder) {
-  try { return fs.statSync(path.join(folder, SETTINGS_DEFAULTS_FILE)).mtimeMs; } catch { return 0; }
-}
 
 // The worktrees of the product checkout (none when it is not a repository).
 function productWorktrees(repo) {
   try {
     return execFileSync('git', ['-C', repo, 'worktree', 'list', '--porcelain'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
       .split('\n').filter(line => line.startsWith('worktree ')).map(line => path.resolve(line.slice(9)));
-  } catch { return []; }
+  } catch (error) {
+    // Not a repository: the folder alone. A repository whose worktrees cannot be listed hides possible readers.
+    if (fs.existsSync(path.join(repo, '.git'))) throw new Error(`рабочие копии продукта не прочитаны: ${String(error.message).split('\n')[0]}`);
+    return [];
+  }
 }
 // A shell word: plain when safe, single-quoted otherwise.
 const shellWord = value => /^[A-Za-z0-9_./:=,@+-]+$/.test(value) ? value : `'${String(value).replaceAll("'", `'\\''`)}'`;
@@ -85,7 +86,7 @@ function inputs(repo, packRoot) {
   const main = JSON.parse(mainBytes), choices = choicesBytes === null ? null : JSON.parse(choicesBytes);
   // A choices file that is not an object would be dropped by the overlay: nothing is offered or written over it.
   if (!object(main)) throw new Error(`${CONFIG_FILE} is not a JSON object`);
-  if (choices !== null && !object(choices)) throw new Error(`${CHOICES_FILE} is not a JSON object; fix it by hand first`);
+  if (choicesBytes !== null && !object(choices)) throw new Error(`${CHOICES_FILE} is not a JSON object; fix it by hand first`);
   return { mainFile, choicesFile, mainBytes, choicesBytes, main, choices,
     version, consent: `${sha(mainBytes).slice(0, 12)}.${choicesBytes === null ? 'none' : sha(choicesBytes).slice(0, 12)}.${pack}` };
 }
@@ -106,11 +107,13 @@ export function readersState({ repo, config, home = os.homedir(), env = process.
   const check = (folder, what, version, at) => {
     if (!folder || !path.isAbsolute(folder) || !fs.existsSync(folder)) return wait(`${what}: папка пака недоступна (${folder ?? 'не указана'})`);
     if (!hasFullSet(folder)) return wait(`${what}: пак ${version ?? 'неизвестной версии'} читает только старый вид файла; обнови его до этой версии`);
-    readers.push({ what, folder, version: version ?? null, at: Math.max(Date.parse(at ?? '') || 0, defaultsTime(folder)) });
+    // Only the moment the installer recorded counts; a file time can be older than a session that loaded the old pack.
+    readers.push({ what, folder, version: version ?? null, at: Date.parse(at ?? '') || 0 });
   };
   const inside = (file, dir) => typeof file === 'string' && (file === dir || file.startsWith(dir + path.sep));
   // The product's folders: the checkout and its worktrees.
-  const places = [path.resolve(repo), ...productWorktrees(repo)];
+  const places = [path.resolve(repo)];
+  try { places.push(...productWorktrees(repo)); } catch (error) { wait(error.message); }
   // The product's registry: attempts that have not landed, and the profiles of their pack folders.
   const product = productId(config);
   const registryRoot = root ?? (product ? path.join(stateRoot(env), 'orchestrator', product) : null);
@@ -124,10 +127,12 @@ export function readersState({ repo, config, home = os.homedir(), env = process.
   try { for (const dir of h.profiles(home)) claudeDirs.add(dir); } catch (error) { wait(`профили Claude не прочитаны: ${error.message}`); }
   // Profiles the installer recorded for this product (`--profile`), from its installation records.
   const installDir = registryRoot ? path.join(registryRoot, 'landing/install') : null;
+  const codexHomes = new Set([path.resolve(env.CODEX_HOME || path.join(home, '.codex'))]);
   if (installDir && fs.existsSync(installDir)) {
     try {
       for (const name of fs.readdirSync(installDir).filter(name => /^v.*\.json$/.test(name) && !name.endsWith('.progress.json')))
-        for (const place of readJson(path.join(installDir, name)).places ?? []) if (place?.kind === 'claude' && path.isAbsolute(place.place ?? '')) claudeDirs.add(place.place);
+        for (const place of installRecord(path.join(installDir, name)).places ?? []) if (path.isAbsolute(place?.place ?? ''))
+          (place.kind === 'codex' ? codexHomes : claudeDirs).add(place.place);
     } catch (error) { wait(`записи установки ${installDir} не прочитаны: ${error.message}`); }
   }
   for (const [key, entry] of Object.entries(workers)) {
@@ -147,9 +152,8 @@ export function readersState({ repo, config, home = os.homedir(), env = process.
     try { entries = h.installed({ kind: 'claude', place }, env); } catch (error) { wait(`установка Claude в ${place} не прочитана: ${error.message}`); continue; }
     for (const row of entries) check(row.installPath, `установка Claude в ${place}`, row.version, row.lastUpdated);
   }
-  const codexHome = path.resolve(env.CODEX_HOME || path.join(home, '.codex'));
   const codexPlaces = [];
-  if (fs.existsSync(codexHome)) {
+  for (const codexHome of [...codexHomes].filter(dir => fs.existsSync(dir))) {
     try {
       for (const row of h.installed({ kind: 'codex', place: codexHome }, env)) check(row.installPath, `установка Codex в ${codexHome}`, row.version, null);
       codexPlaces.push({ kind: 'codex', place: codexHome });
@@ -169,7 +173,7 @@ export function readersState({ repo, config, home = os.homedir(), env = process.
   }
   let rows = [];
   try { rows = h.processes(); } catch (error) { wait(`список открытых сессий не прочитан: ${error.message}`); }
-  const sessionOf = row => /(?:^|[\s/])(claude|codex)(?:\.(?:js|mjs))?(?:\s|$)/.exec(row.command ?? '')?.[1];
+  const sessionOf = row => /(?:^|[\s/])(claude|codex)(?:\.(?:js|mjs|exe))?(?:\s|$)/.exec(row.command ?? '')?.[1];
   // The checking session: the nearest Claude or Codex ancestor of this process.
   let own = null;
   for (let pid = process.ppid, guard = 0; pid > 1 && guard < 64 && own === null; guard++) {
@@ -221,7 +225,19 @@ export function legacyOffers(config, packRoot = OWN_ROOT) {
 // human text stays (with an offer to move it); non-empty artifact roots and the documentation workflow stay; empty
 // values that mean the same as absent go. Roles written by name and equal to the standard on every host are listed
 // separately and stay pinned.
+// What the pack writes into the choices file itself (U9): the design tool, the tester switch and recipe, a role's model.
+const CHOICE_FIELDS = [/^design\.tool$/, /^qa(\.|$)/, /^models\.roles\.[A-Za-z0-9_-]+\.model$/];
+function leaves(value, prefix = '') {
+  return object(value) && Object.keys(value).length ? Object.entries(value).flatMap(([key, entry]) => leaves(entry, prefix ? `${prefix}.${key}` : key)) : [[prefix, value]];
+}
+export function choiceEntries(choices) {
+  const entries = leaves(choices ?? {}).filter(([field]) => field);
+  const foreign = entries.filter(([field]) => !CHOICE_FIELDS.some(pattern => pattern.test(field))).map(([field]) => field);
+  if (foreign.length) throw new Error(`в ${CHOICES_FILE} есть поля, которые пак сам не пишет (${foreign.join(', ')}): перенеси их вручную, потом перепись`);
+  return entries.filter(([field]) => field !== 'qa.seats');
+}
 export function rewritePlan(main, choices, packRoot = OWN_ROOT) {
+  const moved = choiceEntries(choices);
   // Simulator seats are the main file's alone (the reader and the seat queue ignore them in the choices file).
   const { seats, ...qaChoices } = object(choices?.qa) ? choices.qa : {};
   let usable = object(choices) ? { ...choices } : null;
@@ -246,7 +262,7 @@ export function rewritePlan(main, choices, packRoot = OWN_ROOT) {
         standard.push({ role, model: route.model });
     } catch { /* a role that does not resolve is not offered */ }
   }
-  return { merged, after, removed, pairs, humanText, kept, standard, choices: choices !== null && choices !== undefined };
+  return { merged, after, removed, pairs, humanText, kept, standard, choices: choices !== null && choices !== undefined, moved };
 }
 
 // What must stay the same through a rewrite: models and efforts of every launched role on both hosts, pairings,
@@ -282,7 +298,8 @@ export function readRefusals(env = process.env) {
   let value;
   try { value = readJson(path.join(stateRoot(env), REFUSALS_FILE)); }
   catch (error) { if (error.code === 'ENOENT') return {}; throw new Error(`память отказов не прочитана: ${error.message}`); }
-  if (!object(value)) throw new Error(`память отказов ${REFUSALS_FILE} не объект`);
+  if (!object(value) || Object.values(value).some(product => !object(product) || Object.values(product).some(entry => !object(entry))))
+    throw new Error(`память отказов ${REFUSALS_FILE} повреждена`);
   return value;
 }
 const productKey = (config, repo) => productId(config) ?? path.basename(repo);
@@ -303,7 +320,7 @@ function render(result, repo, root) {
     if (plan.pairs) lines.push(`- убрать записи пар моделей (${plan.pairs}): пак их больше не проверяет;`);
     const empty = plan.removed.filter(entry => entry.kind === 'empty').map(entry => label(entry.field));
     if (empty.length) lines.push(`- убрать пустые поля, равные стандарту: ${empty.join(', ')};`);
-    if (plan.choices) lines.push(`- перенести выборы из ${CHOICES_FILE} в основной файл и удалить его;`);
+    if (plan.choices) lines.push(`- перенести выборы из ${CHOICES_FILE} в основной файл и удалить его: ${plan.moved.map(([field, value]) => `${field} = ${JSON.stringify(value).slice(0, 60)}`).join(', ') || 'выборов нет'};`);
     if (plan.kept.length) lines.push(`- оставить: ${plan.kept.map(label).join(', ')};`);
     for (const entry of plan.humanText) lines.push(`- текст в ${label(entry.field)} остаётся: «${String(entry.text).slice(0, 120)}»; предлагаю перенести его туда, где его читают люди (например, README продукта);`);
     if (plan.standard.length) lines.push(`- отдельно: роли, записанные моделью, равной стандарту: ${plan.standard.map(entry => `${roleLabel(entry.role)} (${entry.model})`).join(', ')}; оставляю закреплёнными, скажи, если перевести их на «следует за паком»;`);
@@ -369,11 +386,20 @@ function readJournal(file) {
 }
 // The settings lock of a writer that died stays behind; a holder whose process is gone is moved aside first.
 function reclaimDeadLock(lockFile) {
-  let holder;
-  try { holder = readJson(lockFile); } catch { return; }
-  if (!Number.isSafeInteger(holder?.pid) || holder.pid <= 0 || holder.pid === process.pid) return;
-  try { process.kill(holder.pid, 0); return; } catch (error) { if (error.code !== 'ESRCH') return; }
-  try { fs.renameSync(lockFile, `${lockFile}.dead-${crypto.randomUUID()}`); } catch { /* another process took it */ }
+  if (!fs.existsSync(lockFile)) return;
+  withLockSync(`${lockFile}.reclaim`, () => {
+    let holder;
+    try { holder = readJson(lockFile); } catch { return; }
+    if (!Number.isSafeInteger(holder?.pid) || holder.pid <= 0 || holder.pid === process.pid || typeof holder.lockId !== 'string') return;
+    try { process.kill(holder.pid, 0); return; } catch (error) { if (error.code !== 'ESRCH') return; }
+    // Move it only while it is still the same dead holder's lock.
+    const aside = `${lockFile}.dead-${crypto.randomUUID()}`;
+    try { fs.renameSync(lockFile, aside); } catch { return; }
+    let moved;
+    try { moved = readJson(aside); } catch { moved = null; }
+    if (moved?.lockId !== holder.lockId) { try { fs.linkSync(aside, lockFile); } catch { /* the path was taken meanwhile */ } }
+    fs.rmSync(aside, { force: true });
+  }, SETTINGS_LOCK_OPTIONS);
 }
 
 // After the person's «да»: `rewrite` (the shown plan), `follow` (roles equal to the standard that follow the pack from
@@ -400,6 +426,9 @@ export async function settingsApply({ repo, consent, rewrite = false, follow = [
     }
     throw refusedChange('файл настроек изменился после показа: покажи «было / станет» заново');
   }
+  const refused = readRefusals(env)[productKey(input.main, repo)]?.[input.version] ?? {};
+  if (rewrite && refused.rewrite) throw refusedChange('владелец отказался от переписи в этом выпуске пака');
+  for (const role of latest) if (refused[`model:${role}`]) throw refusedChange(`владелец отказался от перехода роли ${role} в этом выпуске пака`);
   const offers = legacyOffers(overlayChoices(input.main, input.choices), packRoot);
   for (const role of latest) if (!offers.some(offer => offer.role === role)) throw new Error(`no older-model offer for ${role}`);
   const alias = role => offers.find(offer => offer.role === role).alias;
@@ -408,9 +437,8 @@ export async function settingsApply({ repo, consent, rewrite = false, follow = [
     const intoMain = !isOldShape(input.main) && input.choicesBytes === null;
     try {
       const file = writeChoice(repo, Object.fromEntries(latest.map(role => [`models.roles.${role}.model`, alias(role)])), { unless: () => {
-        if (inputs(repo, packRoot).consent !== consent) return 'файл настроек изменился после показа: покажи заново';
         if (intoMain) { const readers = state(); if (!readers.ok) throw waitError('записать', readers); }
-        return null;
+        return inputs(repo, packRoot).consent !== consent ? 'файл настроек изменился после показа: покажи заново' : null;
       } });
       return { file, latest };
     } catch (error) { throw error.code === 'CHOICE_REFUSED' ? refusedChange(error.message) : error; }
@@ -426,13 +454,19 @@ export async function settingsApply({ repo, consent, rewrite = false, follow = [
   for (const role of latest) for (const host of HOSTS) roleRoute(role, plan.after, { host, packRoot });
   const output = serialize(plan.after);
   return withLockSync(lockFile, () => {
-    if (inputs(repo, packRoot).consent !== consent) throw refusedChange('файл настроек изменился после показа: покажи «было / станет» заново');
-    // U10 again, under the lock, right before the write.
+    // U10 again, under the lock; then the bytes of both files, the last thing before the write (an editor takes no lock).
     const readers = state();
     if (!readers.ok) throw waitError('переписать', readers);
+    if (inputs(repo, packRoot).consent !== consent) throw refusedChange('файл настроек изменился после показа: покажи «было / станет» заново');
     if (input.choicesBytes !== null) atomicJson(journal, { consent, repo, output: sha(output), choices: sha(input.choicesBytes), at: new Date().toISOString() });
     writeFileAtomic(input.mainFile, plan.after);
-    if (input.choicesBytes !== null) { fs.rmSync(input.choicesFile); fs.rmSync(journal, { force: true }); }
+    if (input.choicesBytes !== null) {
+      // A choice written meanwhile keeps its file (and the journal): the next show merges it.
+      let now = null;
+      try { now = fs.readFileSync(input.choicesFile); } catch { /* gone */ }
+      if (now === null || sha(now) !== sha(input.choicesBytes)) throw refusedChange('файл выборов изменился во время записи: покажи «было / станет» заново');
+      fs.rmSync(input.choicesFile); fs.rmSync(journal, { force: true });
+    }
     return { file: input.mainFile, removedChoices: input.choicesBytes !== null, follow, latest, bytes: output.length };
   }, SETTINGS_LOCK_OPTIONS);
 }

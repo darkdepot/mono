@@ -1792,7 +1792,8 @@ the entry of every stage with a person (Idea, Research, Discovery, Design, Tech
 Evaluation, Handoff, an issue without a project, development in the owner's
 session) run `node scripts/settings-check.mjs --repo <product>`; it writes
 nothing and prints «было / станет»: the listed deprecated fields and the pair
-records go, the choices file is merged into the main file and removed, empty
+records go, the choices file is merged into the main file and removed (only what the pack
+writes there itself: `design.tool`, `qa`, a role's `model`; anything else is moved by hand first), empty
 `artifactRoots` and empty `workflows.documentation|deploy|qa` go; non-empty
 artifact roots, documentation workflow and human text (`workflows.deploy`,
 `workflows.qa`) stay, the text with an offer to move it; roles written by a name
@@ -1810,9 +1811,9 @@ landing, rule dates; the never-launched `autoreview` role aside) would differ,
 or when the file would gain a config check failure. A rewrite is offered only
 while every reader reads the new shape: each installed plugin (Claude profiles,
 the Codex home, profiles of the registry's pack folders), each project copy,
-each open Claude or Codex session of the product (started after those folders
-were installed; earlier, unknown start or unreadable folder: wait for it to
-close; the session running the check counts as confirmed) and each registry
+each open Claude or Codex session of the product and its worktrees (started after
+the install moment the installer recorded; earlier, no recorded moment, unknown start
+or unreadable folder: wait for it to close; the session running the check counts as confirmed) and each registry
 attempt that has not landed must use a pack whose `scripts/settings-defaults.json`
 carries `"fullSet": true` (added with this rewrite; later releases keep it).
 Otherwise the text names what to wait for (exit 4 from `apply`). `refuse --offer
