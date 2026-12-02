@@ -9,7 +9,7 @@ import { validateDeployConfig, affected } from './deploy-config.mjs';
 import { validateShipCertificate } from './ship-certificate.mjs';
 import { readShipSnapshot, isReviewBot, isBotCheck } from './gate.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
-import { requireQaPassed, qaRecipeSource, MOBILE_RELEASE_LINE } from './qa-gate.mjs';
+import { requireQaPassed, qaDeliveryState, qaRecipeSource, MOBILE_RELEASE_LINE } from './qa-gate.mjs';
 import { withTaskMutex, withStateMutex } from './qa-mutex.mjs';
 import { check as landingCheck } from './orchestrator/landing-guard.mjs';
 
@@ -30,6 +30,13 @@ const save = (file, value) => {
   atomicJson(file, data); need(canonical(readJson(file)) === canonical(data), 'state read-back failed');
 };
 const gateFile = (root, issue, head) => path.join(root, 'qa', issue, head, 'gate.json');
+// MONO-520 (U7): the four QA lists of the merged build reach the outcome; only the passed gate.json of that head counts.
+function qaOutcome(root, run) {
+  let gate = null; try { gate = JSON.parse(fs.readFileSync(gateFile(root, run.issue, run.head), 'utf8')); } catch {}
+  return gate?.state === 'passed' && gate.issue === run.issue && gate.head === run.head && gate.lists ? { qa: { state: gate.state, lists: gate.lists,
+    // MONO-522 (U8): the polish task of a project closes it even without a proven mobile release, with this line.
+    ...(gate.polish ? { polish: gate.polish } : {}), ...(gate.closesProject ? { closing: MOBILE_RELEASE_LINE } : {}) } } : {};
+}
 const filesIn = directory => fs.existsSync(directory) ? fs.readdirSync(directory).filter(name => name.endsWith('.json')).map(name => path.join(directory, name)) : [];
 
 // Only the latest Ship publication on this head is the boundary. Resolved replies
@@ -163,13 +170,36 @@ export async function runDeploy(command, request, clock = {}) {
         catch (error) { if (!error.qa) throw error; qa = error.qa; }
         // The latest check replaces an earlier gate.json of this head, so a stale pass never reaches the outcome.
         const file = gateFile(request.root, request.issue, request.head);
-        if (qa.lists || fs.existsSync(file)) save(file, { issue: request.issue, head: request.head, state: qa.state, reason: qa.reason, lists: qa.lists ?? null,
+        // MONO-529 (finding 10): a connected product with the merge gate off records its ungated merge too, so the
+        // polish input can tell «merged without the tester» from a missing record.
+        const record = () => save(file, { issue: request.issue, head: request.head, state: qa.state, reason: qa.reason, lists: qa.lists ?? null,
           ...(typeof qa.polish === 'string' ? { polish: qa.polish } : {}), ...(qa.closesProject ? { closesProject: true } : {}), at: now() });
+        if (qa.state === 'not-connected') {
+          // MONO-529 (finding 10): a connected product with the merge gate off records its ungated merge too, with the
+          // lists of a tester pass that did run on this head (an optional pass still feeds the polish task); an
+          // unwritable qa/ never stops the merge.
+          if (qaRecipeSource(config)) try {
+            const seen = qaDeliveryState({ root: request.root, config: { ...config, qa: { ...config.qa, beforeMerge: true } }, issue: request.issue,
+              head: request.head, shipCertificate: request.certificate, ...(snapshot ? { state: snapshot } : {}) });
+            if (seen.lists) qa = { ...qa, lists: seen.lists };
+            record();
+          } catch { /* the polish input then asks for it */ }
+        } else if (qa.lists || fs.existsSync(file)) record();
         if (!['passed', 'not-connected'].includes(qa.state)) return { state: 'blocked', outcome: null, qa: qa.state, reason: qa.reason, lists: qa.lists,
           lines: [`Не вливаю: ${qa.state === 'waiting' ? 'нет итога тестировщика на этой сборке' : 'тестировщик держит задачу'}.`] };
         return null;
       };
       if (!pr.merged) { const refusal = qaRefusal(); if (refusal) return refusal; }
+      // MONO-529 (finding 10): a PR Deploy first sees already merged still gets the gate.json of its head (the lists of
+      // that build for the polish task); nothing is refused, the merge already happened.
+      // A gate.json left unfinished by such a backfill (waiting, failed: no host state or report yet) is read again.
+      else {
+        let recorded = null; try { recorded = readJson(gateFile(request.root, request.issue, request.head)); } catch {}
+        // A record Deploy wrote before a merge it never confirmed (gh refused, the PR merged elsewhere) is provisional.
+        // An ungated record (not-connected) is read again on every call: a tester pass run on request later on this head
+        // still brings its lists (Greptile, MONO-529).
+        if (!run?.merge || recorded?.state !== 'passed') qaRefusal();
+      }
       // The late check reads one snapshot of qa/state.json under the state mutex (every host write of the file takes it:
       // qa.mjs state-write, close-polish), locks every task that snapshot names for this task and its project, and runs
       // the gate on that same snapshot; both mutexes stay held through `gh pr merge`. Order: state, then tasks sorted;
@@ -284,7 +314,8 @@ export async function runDeploy(command, request, clock = {}) {
       rb.issue = request.repairIssue; save(rollbackFile(target), rb); persist();
       return { state: 'repair-bound', outcome: 'откатили' };
     }
-    if (run.closedAt) return { state: 'closed', ...run.outcome };
+    // MONO-529: a gate.json recorded again after the closeout (a repaired backfill) still reaches the closed outcome.
+    if (run.closedAt) return { state: 'closed', ...run.outcome, ...(run.outcome?.qa ? {} : qaOutcome(request.root, run)) };
     if (config.landing?.validation && (run.landing?.code !== 0 || run.landing.sha !== run.merge) && ['local', 'prove', 'return', 'outcome'].includes(command))
       return { state: 'waiting-validation', outcome: null, open: true, reason: 'green landing-guard check on merge commit not recorded; resume merge', landing: run.landing ?? null };
     if (['prove', 'local', 'check', 'rollback', 'return'].includes(command)) need(target, 'affected target index required');
@@ -599,12 +630,8 @@ export async function runDeploy(command, request, clock = {}) {
       }
       rows.sort((a, b) => order.indexOf(a.outcome) - order.indexOf(b.outcome));
       const bare = !run.config && { reason: 'у продукта нет настроек выкатки (блок `deploy`)', noDeployBlock: true };
-      // MONO-520 (U7): the four QA lists of the merged build reach the outcome; only the passed gate.json of that head counts.
-      const gate = fs.existsSync(gateFile(request.root, run.issue, run.head)) ? readJson(gateFile(request.root, run.issue, run.head)) : null;
       const result = { outcome: rows[0]?.outcome ?? (bare ? order[2] : null), ...bare, targets: rows, followups: run.followups ?? [], noTargets: !rows.length && !bare, projectUpdateAllowed: rows.length > 0 && rows.every(row => row.versionProven && ['выкатили и проверили', 'выкатили, не проверено'].includes(row.outcome)),
-        ...(gate?.state === 'passed' && gate.issue === run.issue && gate.head === run.head && gate.lists ? { qa: { state: gate.state, lists: gate.lists,
-          // MONO-522 (U8): the polish task of a project closes it even without a proven mobile release, with this line.
-          ...(gate.polish ? { polish: gate.polish } : {}), ...(gate.closesProject ? { closing: MOBILE_RELEASE_LINE } : {}) } } : {}) };
+        ...qaOutcome(request.root, run) };
       run.closedAt = now(); run.outcome = result; persist();
       return { state: 'closed', ...result };
     }

@@ -693,9 +693,12 @@ test('MONO-520 every open remark handed to the pass gets an outcome', t => {
   // Repeated without fresh evidence keeps the build of the old proof.
   lists = qaLists(f.check(withOutcome({ outcome: 'repeated' }), expected));
   assert.deepEqual([lists.polish.at(-1).head, lists.polish.at(-1).seenOn], ['c'.repeat(40), f.head]);
-  // A remark repeated under the same id as this pass's visual bug is one row.
-  const same = { ...f.expected, remarks: [{ ...remark, id: 'R1', item: 'L04' }] };
+  // A remark that names this pass's visual bug on its build is that row (MONO-529: by finding, not by item).
+  const same = { ...f.expected, remarks: [{ ...remark, id: 'R1', item: 'L04', bug: 'R1', head: f.head }] };
   assert.deepEqual(qaLists(f.check({ ...f.cert, remarks: [{ id: 'R1', outcome: 'repeated' }] }, same)).polish.map(row => row.item), ['L04']);
+  // Without the bug it names, a remark on the same item is another finding: two rows.
+  const sameItem = { ...f.expected, remarks: [{ ...remark, id: 'R1', item: 'L04' }] };
+  assert.deepEqual(qaLists(f.check({ ...f.cert, remarks: [{ id: 'R1', outcome: 'repeated' }] }, sameItem)).polish.map(row => row.item), ['L04', 'L04']);
   assert.throws(() => f.check(withOutcome({ outcome: 'closed' }), expected), /closed remark RM-1 requires evidence/);
   lists = qaLists(f.check(withOutcome({ outcome: 'closed', evidence: [f.abs('pass5/rm-1-ok.png')] }), expected));
   assert.deepEqual(ids(lists.polish), ['L04']);
@@ -744,14 +747,14 @@ test('MONO-520 review: an earlier visual remark keeps its own fields and takes t
   assert.deepEqual([row.item, row.bug, row.head, row.artboard, row.mode, row.evidence], ['L04', 'R1', prev, 'artboard-04', 'light', [oldProof]]);
   assert.match(row.actual, /glyph differs/); assert.match(row.expected, /^Artboard 04/);
   // The host hands the same finding back as a remark: its outcome applies to that row.
-  const remark = { id: 'RM-1', item: 'L04', artboard: 'artboard-04', mode: 'light', head: prev, expected: 'loop icon', actual: 'tab icon', evidence: [oldProof] };
+  const remark = { id: 'RM-1', bug: 'R1', item: 'L04', artboard: 'artboard-04', mode: 'light', head: prev, expected: 'loop icon', actual: 'tab icon', evidence: [oldProof] };
   assert.deepEqual(polish({ outcome: 'closed', evidence: [f.abs('pass5/l04-ok.png')] }, [remark]), []);
   const repeated = polish({ outcome: 'repeated', evidence: [f.abs('pass5/l04-again.png')] }, [remark]);
   assert.deepEqual(repeated.map(entry => [entry.bug, entry.remark, entry.head, entry.seenOn, entry.evidence.length]), [['R1', 'RM-1', f.head, f.head, 1]]);
   const kept = polish({ outcome: 'not-rechecked' }, [remark]);
   assert.deepEqual(kept.map(entry => [entry.bug, entry.remark, entry.head]), [['R1', 'RM-1', prev]]);
   // Bug ids repeat across certificates: a remark R1 on another item is a different finding.
-  const other = { ...remark, id: 'R1', item: 'L05', artboard: 'artboard-05' };
+  const other = { ...remark, id: 'R1', bug: undefined, item: 'L05', artboard: 'artboard-05' };
   const both = qaLists(f.check({ ...cert, remarks: [{ id: 'R1', outcome: 'not-rechecked' }] }, { ...base, remarks: [other] })).polish;
   assert.deepEqual(both.map(entry => [entry.item, entry.bug ?? null, entry.remark ?? null]), [['L04', 'R1', null], ['L05', null, 'R1']]);
 });
@@ -894,4 +897,63 @@ test('MONO-529 finding 3: a kind-less visual successor stays a separate task as 
   Object.assign(kinded.expectedItems[1], { kind: 'look', artboard: 'artboard-01', mode: 'light' });
   const fresh = qaLists(check(cert, kinded));
   assert.deepEqual([fresh.polish.map(row => row.bug), fresh.separate.length], [['B1'], 0]);
+});
+
+// MONO-529 finding 5: the screen check recorded a margin defect on look L04; the QA pass on the same SHA closes that
+// remark and finds a wrong glyph on the same look. Closing one finding never erases the other.
+test('MONO-529 finding 5: closing a remark removes only its own finding, not another on the same item and build', t => {
+  const f = kindFixture(t, 'pass5-kind');
+  const screen = { id: 'SC-L04', source: 'screen-check', item: 'L04', artboard: 'artboard-04', mode: 'light', kind: 'look',
+    head: f.head, expected: 'Artboard 04 margins', actual: 'margin 12 instead of 16', evidence: [] };
+  const run = (remarks, outcome, cert = f.cert) => qaLists(f.check({ ...cert, remarks: remarks.map(remark => ({ id: remark.id, ...outcome })) },
+    { ...f.expected, remarks }));
+  const closed = { outcome: 'closed', evidence: [f.abs('pass5/margin-ok.png')] };
+  // The glyph bug R1 stays in «в доводку» with its evidence; the margin remark is closed.
+  let lists = run([screen], closed);
+  assert.deepEqual(lists.polish.map(row => [row.item, row.bug ?? null, row.remark ?? null]), [['L04', 'R1', null]]);
+  assert.match(lists.polish[0].actual, /glyph/);
+  // Repeated, the margin remark is a row of its own beside the glyph.
+  lists = run([screen], { outcome: 'repeated', evidence: [f.abs('pass5/margin-again.png')] });
+  assert.deepEqual(lists.polish.map(row => [row.item, row.bug ?? null, row.remark ?? null]), [['L04', 'R1', null], ['L04', null, 'SC-L04']]);
+  // A remark of an earlier pass on this build names its bug and pass: bug ids repeat across passes, so R1 of pass 1
+  // closed leaves R1 of this pass 2; the remark of this very finding (pass 2) removes it.
+  const cert = { ...f.cert, pass: 2 };
+  const earlier = { id: 'V-p1-R1', source: 'qa', bug: 'R1', scope: 'task', pass: 1, item: 'L04', head: f.head, evidence: [] };
+  assert.deepEqual(run([earlier], closed, cert).polish.map(row => [row.bug, row.pass]), [['R1', 2]]);
+  assert.deepEqual(run([{ ...earlier, id: 'V-p2-R1', pass: 2 }], closed, cert).polish, []);
+  // A project-pass remark never applies to a task pass row with the same bug id.
+  assert.deepEqual(run([{ ...earlier, scope: 'project', pass: 2 }], closed, cert).polish.map(row => row.bug), ['R1']);
+});
+
+// MONO-529 review round 1 (Codex): bug ids repeat across passes of one build. A successor carried from an earlier head
+// keeps the pass that found it, so closing the remark of another pass (same id, same head) never removes it.
+test('MONO-529 review: a carried successor keeps its pass; a remark of another pass on that head does not close it', t => {
+  const f = kindFixture(t, 'pass5-kind');
+  const prev = 'c'.repeat(40), prevDir = path.join(f.root, 'qa', f.issue, prev);
+  fs.mkdirSync(prevDir, { recursive: true });
+  const old = structuredClone(f.cert); old.head = prev; old.pass = 2;
+  const oldProof = path.join(prevDir, 'l04.png'); fs.writeFileSync(oldProof, 'old proof');
+  f.item(old, 'L04').evidence = [oldProof];
+  fs.writeFileSync(path.join(prevDir, 'task-report.json'), JSON.stringify(f.report(old)));
+  fs.writeFileSync(path.join(prevDir, 'task-expected.json'), JSON.stringify({ ...f.expected, head: prev }));
+  const cert = structuredClone(f.cert); cert.bugs = [f.cert.bugs[1]];
+  Object.assign(f.item(cert, 'L04'), { outcome: 'unverified', standGap: true, reason: 'screen not reachable', evidence: [f.abs('pass5/recipe.md')] });
+  const base = { ...f.expected, fullPass: { reason: 'Fix touched the shared empty state' } };
+  const run = remark => qaLists(f.check({ ...cert, remarks: [{ id: remark.id, outcome: 'closed', evidence: [f.abs('pass5/ok.png')] }] },
+    { ...base, remarks: [remark] })).polish;
+  const pass1 = { id: 'V-p1-R1', source: 'qa', bug: 'R1', scope: 'task', pass: 1, item: 'L04', head: prev, evidence: [] };
+  assert.deepEqual(run(pass1).map(row => [row.bug, row.head, row.pass]), [['R1', prev, 2]]);
+  assert.deepEqual(run({ ...pass1, id: 'V-p2-R1', pass: 2 }), []);
+});
+
+// MONO-529 review round 2 (Codex): a ledger remark written before `bug` existed still names its finding by its id.
+test('MONO-529 review 2: a remark without bug fields is matched by its certificate remark id', t => {
+  const f = kindFixture(t, 'pass5-kind');
+  const cert = { ...f.cert, pass: 2 };
+  const legacy = { id: `V-${f.head.slice(0, 12)}-p2-R1`, source: 'qa', item: 'L04', head: f.head, evidence: [] };
+  const run = remark => qaLists(f.check({ ...cert, remarks: [{ id: remark.id, outcome: 'closed', evidence: [f.abs('pass5/ok.png')] }] },
+    { ...f.expected, remarks: [remark] })).polish;
+  assert.deepEqual(run(legacy), []);
+  assert.deepEqual(run({ ...legacy, id: `V-${f.head.slice(0, 12)}-p1-R1` }).map(row => row.bug), ['R1']);
+  assert.deepEqual(run({ ...legacy, item: 'L05' }).map(row => row.bug), ['R1'], 'another item is another finding');
 });

@@ -953,3 +953,76 @@ test('MONO-529 Greptile: a host state write injected during the merge waits for 
   assert.equal(cli.status, 0, cli.stderr);
   assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(stateFile)).tasks), ['MONO-423', 'MONO-500']);
 });
+
+// MONO-529 (finding 10): a PR Deploy first sees already merged still records the gate.json of its head, and an ungated
+// merge of a connected product records one too, so the polish input never reads a missing source as empty.
+test('MONO-529 finding 10: gate.json for a PR merged before Deploy saw it and for an ungated merge', async t => {
+  const f = fixture(t), gate = qaGate(f, 'MONO-423', H, { green: true });
+  f.mutate(s => { s.merged = true; });
+  assert.equal(fs.existsSync(gate), false);
+  assert.equal((await f.call('merge')).state, 'merged');
+  const saved = JSON.parse(fs.readFileSync(gate));
+  assert.deepEqual([saved.state, saved.lists.standGap.map(row => row.item)], ['passed', ['L-EMPTY']]);
+  assert.equal(f.read().calls.some(c => c[0] === 'gh' && c[1] === 'pr' && c[2] === 'merge'), false, 'nothing merged again');
+  // beforeMerge:false: the merge is not gated, gate.json says so.
+  const g = fixture(t);
+  assert.equal((await g.call('merge')).state, 'merged');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(g.root, 'qa/MONO-423', H, 'gate.json'))).state, 'not-connected');
+});
+
+// MONO-529 review round 1 (Codex): a backfill written before the host had QA state is unfinished; the next merge call
+// on the merged PR reads QA again and records the finished gate.
+test('MONO-529 review: an unfinished backfilled gate.json of a merged PR is read again', async t => {
+  const f = fixture(t);
+  const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg));
+  f.mutate(s => { s.merged = true; });
+  assert.equal((await f.call('merge')).state, 'merged');
+  const file = path.join(f.root, 'qa/MONO-423', H, 'gate.json');
+  assert.equal(JSON.parse(fs.readFileSync(file)).state, 'waiting');
+  qaGate(f, 'MONO-423', H, { green: true });
+  assert.equal((await f.call('merge')).state, 'merged');
+  const saved = JSON.parse(fs.readFileSync(file));
+  assert.deepEqual([saved.state, saved.lists.standGap.map(row => row.item)], ['passed', ['L-EMPTY']]);
+});
+
+// MONO-529 review round 2 (Codex): a gate.json written before a merge Deploy never confirmed is provisional; a gate
+// recorded after the closeout still reaches the outcome; an ungated merge keeps the lists of a pass that ran and never
+// stops on an unwritable qa/.
+test('MONO-529 review 2: provisional gate is read again, late gate reaches the closed outcome, ungated lists and read-only qa/', async t => {
+  const f = fixture(t), gate = qaGate(f, 'MONO-423', H, { green: true });
+  const file = gate;
+  // A passed record of an earlier check whose merge Deploy never confirmed (gh refused; merged elsewhere later).
+  fs.writeFileSync(file, JSON.stringify({ issue: 'MONO-423', head: H, state: 'passed', closesProject: true, lists: { passed: [], holding: [], polish: [], standGap: [], separate: [] } }));
+  f.mutate(s => { s.merged = true; });
+  assert.equal((await f.call('merge')).state, 'merged');
+  const saved = JSON.parse(fs.readFileSync(file));
+  assert.deepEqual([saved.closesProject, saved.lists.standGap.map(row => row.item)], [undefined, ['L-EMPTY']], 'read again, not trusted');
+  // The closed outcome picks up a gate.json recorded after it.
+  await f.call('prove'); fs.rmSync(file);
+  const out = await f.call('outcome'); assert.equal(Object.hasOwn(out, 'qa'), false);
+  fs.writeFileSync(file, JSON.stringify(saved));
+  assert.deepEqual((await f.call('outcome')).qa.lists.standGap.map(row => row.item), ['L-EMPTY']);
+  // beforeMerge:false: a pass that ran on the head still gives its lists; a read-only qa/ never stops the merge.
+  const g = fixture(t), ungated = qaGate(g, 'MONO-423', H, { green: true });
+  const cfg = JSON.parse(fs.readFileSync(g.config)); cfg.qa.beforeMerge = false; fs.writeFileSync(g.config, JSON.stringify(cfg));
+  assert.equal((await g.call('merge')).state, 'merged');
+  const recorded = JSON.parse(fs.readFileSync(ungated));
+  assert.deepEqual([recorded.state, recorded.lists.standGap.map(row => row.item)], ['not-connected', ['L-EMPTY']]);
+  const h = fixture(t), dir = path.join(h.root, 'qa/MONO-423', H);
+  fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, 'gate.json'), '{}'); fs.chmodSync(dir, 0o500);
+  try { assert.equal((await h.call('merge')).state, 'merged'); } finally { fs.chmodSync(dir, 0o700); }
+});
+
+// MONO-529 Greptile: an ungated record is read again on every merge call, so a tester pass run on request after the
+// merge still brings its lists (stand gaps for the polish task).
+test('MONO-529 Greptile: a later on-request pass reaches the gate.json of an ungated merge', async t => {
+  const f = fixture(t);
+  assert.equal((await f.call('merge')).state, 'merged');
+  const file = path.join(f.root, 'qa/MONO-423', H, 'gate.json');
+  const first = JSON.parse(fs.readFileSync(file));
+  assert.deepEqual([first.state, first.lists?.standGap ?? []], ['not-connected', []], 'no pass yet: nothing to carry');
+  qaGate(f, 'MONO-423', H, { green: true });
+  const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = false; fs.writeFileSync(f.config, JSON.stringify(cfg));
+  assert.equal((await f.call('merge')).state, 'merged');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)).lists.standGap.map(row => row.item), ['L-EMPTY']);
+});

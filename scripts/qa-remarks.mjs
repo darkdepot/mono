@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { atomicJson } from "./runtime.mjs";
 import { withTaskMutex } from "./qa-mutex.mjs";
+import { findingOf } from "./qa-certificate.mjs";
 
 const KEY = /^[A-Z][A-Z0-9]*-\d+$/;
 const SHA = /^[a-f0-9]{40}$/;
@@ -87,8 +88,11 @@ function addLocked(root, issue, head, entries, now) {
       if (known.head !== head && !(known.seenOn ?? []).includes(head)) { known.seenOn = [...(known.seenOn ?? []), head]; changed = true; }
       continue;
     }
+    // MONO-529 (finding 5): a remark of a certificate keeps the identity of its finding (bug, scope, pass); a screen
+    // check remark has none and is a finding of its own.
+    const identity = entry.bug !== undefined && entry.bug !== null ? { bug: entry.bug, scope: entry.scope ?? "task", ...(Number.isInteger(entry.pass) ? { pass: entry.pass } : {}) } : {};
     remarks.push({ id: entry.id, source: entry.source, item: entry.item ?? null, artboard: entry.artboard ?? null, mode: entry.mode ?? null,
-      kind: entry.kind ?? null, expected: entry.expected ?? null, actual: entry.actual ?? null, head,
+      kind: entry.kind ?? null, expected: entry.expected ?? null, actual: entry.actual ?? null, head, ...identity,
       evidence: keepEvidence(root, issue, head, entry.id, entry.evidence), outcome: "open", foundAt: now });
     added.push(entry.id); changed = true;
   }
@@ -136,7 +140,8 @@ function transferLocked(root, issue, cert, expected) {
   const own = (cert.bugs ?? []).filter(bug => bug?.class === "successor" && bug.why === "visual");
   const added = addRemarks(root, issue, cert.head, own.map(bug => {
     const item = items.get(bug.item);
-    return { id: certificateRemarkId(cert.head, bug.id, cert.pass, cert.scope), source: "qa", item: bug.item ?? null, artboard: item?.artboard, mode: item?.mode,
+    return { id: certificateRemarkId(cert.head, bug.id, cert.pass, cert.scope), source: "qa", bug: bug.id, scope: cert.scope, pass: cert.pass,
+      item: bug.item ?? null, artboard: item?.artboard, mode: item?.mode,
       kind: item?.kind, expected: item?.expectation ?? null, actual: item?.reason ?? bug.summary, evidence: item?.evidence ?? [] };
   }));
   applyRemarkOutcomes(root, issue, cert.head, cert.remarks ?? []);
@@ -149,23 +154,37 @@ function transferLocked(root, issue, cert, expected) {
 // only within one task), and one finding is listed once: a gate row naming a ledger remark, or the same item on the same
 // build, is the ledger entry. Stand gaps are marked so the pass may leave them out of reach again, with a reason.
 export function polishRemarks(root, sources) {
-  need(Array.isArray(sources) && sources.every(source => KEY.test(source?.issue ?? "") && SHA.test(source?.head ?? "")), "sources need issue and merged head");
-  const result = [], seen = new Set(), ledger = new Set();
-  // Ledger entries are distinct by id, even several on one item; a gate row is dropped only when it names a ledger id
-  // or shows a ledger finding (same item and build) without one.
+  need(Array.isArray(sources) && sources.length > 0 && sources.every(source => KEY.test(source?.issue ?? "") && SHA.test(source?.head ?? "")),
+    "sources need at least one source task with issue and merged head");
+  const result = [], seen = new Set(), ledger = [];
+  // Ledger entries are distinct by id, even several on one item. MONO-529 (finding 5): a gate row is dropped only when
+  // it names a ledger id or is the same finding as a ledger entry: the same bug on the same build, scope and pass. A
+  // screen check remark on the same item and build is another finding and drops nothing.
+  const known = value => value !== undefined && value !== null;
+  const sameFinding = (issue, row, entry) => entry.issue === issue && known(row.bug) && row.bug === entry.bug && (row.head ?? null) === entry.head
+    && (row.scope ?? "task") === entry.scope && (!known(row.pass) || !known(entry.pass) || row.pass === entry.pass)
+    && (!known(entry.item) || row.item === entry.item);
   const add = (issue, id, row, extra = {}, fromLedger = false) => {
-    const key = `${issue}:${id}`, finding = row.item ? `${issue}|${row.item}|${row.head ?? ""}|${extra.standGap === true}` : null;
-    if (seen.has(key) || (!fromLedger && !row.remark && finding && ledger.has(finding))) return;
-    seen.add(key); if (fromLedger && finding) ledger.add(finding);
+    const key = `${issue}:${id}`;
+    if (seen.has(key) || (!fromLedger && !row.remark && extra.standGap !== true && ledger.some(entry => sameFinding(issue, row, entry)))) return;
+    seen.add(key);
+    const finding = fromLedger ? findingOf({ ...row, id }) : null;
+    if (finding) ledger.push({ issue, ...finding, head: row.head ?? null, item: row.item ?? null });
     result.push({ id: key, source: issue, item: row.item ?? null, artboard: row.artboard ?? null, mode: row.mode ?? null, kind: row.kind ?? null,
-      expected: row.expected ?? null, actual: row.actual ?? null, head: row.head ?? null, evidence: row.evidence ?? [], ...extra });
+      expected: row.expected ?? null, actual: row.actual ?? null, head: row.head ?? null, evidence: row.evidence ?? [],
+      ...(known(row.bug) ? { bug: row.bug, scope: row.scope ?? "task", ...(known(row.pass) ? { pass: row.pass } : {}) } : {}), ...extra });
   };
   for (const { issue, head } of sources) {
     for (const remark of readRemarks(root, issue)) if (remark.outcome === "open") add(issue, remark.id, remark, {}, true);
+    // MONO-529 (finding 10): every source build has its gate.json (Deploy writes it at merge, also for a PR merged
+    // before Deploy saw it and for an ungated merge); a missing one stops the input instead of looking empty.
     const file = path.join(root, "qa", issue, head, "gate.json");
-    if (!fs.existsSync(file)) continue;
+    need(fs.existsSync(file), `no gate.json of ${issue} on ${head}: run deploy.mjs merge for its PR again (it records the gate of a merged PR), then repeat`);
     const gate = JSON.parse(fs.readFileSync(file, "utf8"));
     need(gate?.issue === issue && gate.head === head, `gate.json of another task or build: ${file}`);
+    // Only a finished gate is a complete source: passed, or an ungated merge. A waiting or failed one (a backfill before
+    // the host had QA state or a report) is refused until Deploy reads it again.
+    need(["passed", "not-connected"].includes(gate.state), `gate.json of ${issue} on ${head} is ${gate.state ?? "without a state"}: finish QA of that build, run deploy.mjs merge for its PR again, then repeat`);
     // A row linked to a ledger remark keeps that id; other rows are unique per scope and build (bug ids repeat across reports).
     for (const row of gate.lists?.polish ?? []) add(issue, row.remark ?? `${row.scope ?? "task"}:${row.head ?? head}:${row.bug ?? row.item}`, row);
     // A row names its scope (task or project pass); the same item id in both scopes is two findings.

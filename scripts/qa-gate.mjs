@@ -1,25 +1,19 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { validateQaCertificate, qaLists } from './qa-certificate.mjs';
-import { validateQaConfig } from './qa-recipe.mjs';
+import { qaRecipeSource, QA_REGISTRY as registry } from './qa-recipe.mjs';
 import { openPassReason, newRulesBuild } from './qa-progress.mjs';
 import { atomicJson } from './runtime.mjs';
-import { withStateMutex } from './qa-mutex.mjs';
+import { withStateMutex, withTaskMutex } from './qa-mutex.mjs';
 import { POLISH_LABEL } from './polish-gate.mjs';
 
-const registry = fileURLToPath(new URL('../references/qa-recipes.md', import.meta.url));
 const sha = value => /^[a-f0-9]{40}$/.test(value ?? '');
 const need = (ok, message) => { if (!ok) throw new Error(`QA: ${message}`); };
 const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+const kinded = items => Array.isArray(items) && items.some(item => item?.kind !== undefined);
 
-export function qaRecipeSource(config) {
-  if (Object.hasOwn(config, 'qa')) { validateQaConfig(config.qa, config); return 'config'; }
-  const name = config.projectName;
-  return typeof name === 'string' && name.trim() && !/[\r\n<>]/.test(name)
-    && fs.readFileSync(registry, 'utf8').split('\n').includes(`<!-- mono-qa product: ${name} -->`) ? 'registry' : null;
-}
+export { qaRecipeSource };
 
 const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]`
   : value !== null && typeof value === 'object'
@@ -100,7 +94,10 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       const unmerged = eligible.filter(row => row.mergedAt === null);
       const held = project.heldIssues ?? [];
       need(Array.isArray(held) && new Set(held).size === held.length && held.every(key => eligible.some(row => row.issue === key)), 'invalid held issues');
-      if (unmerged.length === 1) final = unmerged[0].issue;
+      // MONO-529 (finding 7): on main the polish task is the final build once every other task merged, whatever merged
+      // last (its own ungated PR, then a fix of the project pass).
+      if (mode === 'main-final' && unmerged.every(row => row.issue === issue)) final = issue;
+      else if (unmerged.length === 1) final = unmerged[0].issue;
       else if (unmerged.length > 1) {
         need(!held.length || unmerged.every(row => held.includes(row.issue)), 'held chain conflicts with unmerged work');
         final = held.at(-1) ?? null;
@@ -125,9 +122,21 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
     // The last unmerged task of a project closes it (a held fix included) when the project's polish task already
     // passed on the new rules: its merged build's gate.json names it. This task's own polish pass is added below.
     const mergedPolish = row => { try { return read(gateFile(root, row.issue, row.head)).polish === 'project'; } catch { return false; } };
-    last = Boolean(project) && project.issues.filter(row => !row.labels.includes('Этап')
-      && !['canceled', 'duplicate'].includes(row.statusType) && row.mergedAt === null).every(row => row.issue === issue);
+    // MONO-529: the last task is the only unmerged one, or, all merged, the latest landing itself (a backfilled gate.json
+    // of the final PR); a merged earlier task read again never closes the project.
+    const openRows = project ? project.issues.filter(row => !row.labels.includes('Этап')
+      && !['canceled', 'duplicate'].includes(row.statusType) && row.mergedAt === null) : [];
+    last = Boolean(project) && ((openRows.some(row => row.issue === issue) && openRows.every(row => row.issue === issue))
+      || (!openRows.length && final?.issue === issue));
     closesProject = last && project.issues.some(row => row.issue !== issue && row.labels.includes(POLISH_LABEL) && row.mergedAt !== null && mergedPolish(row));
+    // MONO-529 (finding 4): once the polish task is on the new rules, the project pass of every later build carries its
+    // duty (look holds): a polish task held in the chain before the final build (its task expectations carry kind), or
+    // one that merged after a polish pass. The final build's own task may well have no mockup items at all.
+    // Unreadable expectations of a merged polish task keep the duty (fail closed); a held one must have its own pass.
+    const kindedAt = (row, unknown = false) => { try { return kinded(read(path.join(root, 'qa', row.issue, row.head, 'task-expected.json')).expectedItems); } catch { return unknown; } };
+    const carriedPolish = target => Boolean(project) && project.issues.some(row => row.issue !== target.issue && row.labels.includes(POLISH_LABEL)
+      && !row.labels.includes('Этап') && !['canceled', 'duplicate'].includes(row.statusType) && sha(row.head)
+      && (row.mergedAt === null ? (project.heldIssues ?? []).includes(row.issue) && kindedAt(row) : mergedPolish(row) || kindedAt(row, true)));
     // A project polish closes on main only after every other task merged (a fix of the project pass included), so the
     // project pass on that SHA is always required.
     if (mode === 'main-final' && project) {
@@ -147,7 +156,8 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
         return;
       }
       const dir = path.join(root, 'qa', target.issue, target.head);
-      const expected = { ...read(path.join(dir, `${scope}-expected.json`)), ...overrides,
+      const saved = read(path.join(dir, `${scope}-expected.json`));
+      const expected = { ...saved, ...overrides,
         issue: target.issue, head: target.head, scope, mode, recipeSource };
       // MONO-521 (U6): an open progress file holds the gate, even over an older report on this build. MONO-529: only
       // on the new rules (expectations with kind); without kind the gate reads the report as 0.58 did.
@@ -156,10 +166,10 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       const open = honourProgress && openPassReason(root, target.issue, target.head, scope);
       if (open) throw Object.assign(new Error(`QA: ${open}`), { code: 'QA_PASS_OPEN' });
       // New rules only: the task expectations of that build carry `kind` (the project pass reads its task's).
-      const kinded = items => Array.isArray(items) && items.some(item => item?.kind !== undefined);
       const taskItems = scope === 'task' ? expected.expectedItems : target.issue === issue ? (taskPolish ? [{ kind: 'look' }] : [])
         : (() => { try { return read(path.join(dir, 'task-expected.json')).expectedItems; } catch { return []; } })();
-      expected.polish = targetPolish && kinded(taskItems);
+      // A project pass the host saved with the polish duty keeps it (MONO-529); the field is new in 0.59.
+      expected.polish = (targetPolish && kinded(taskItems)) || (scope === 'project' && (carriedPolish(target) || saved?.polish === true));
       if (scope === 'task' && target.issue === issue) taskPolish = expected.polish;
       // The saved fingerprint is verified against the live recipe, never replaced by it;
       // the certificate check then compares it with the prior pass.
@@ -203,7 +213,8 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
 export function closePolish(input) {
   need(/^[A-Z][A-Z0-9]*-\d+$/.test(input.issue ?? '') && sha(input.head), 'close-polish needs an issue key and a full main SHA');
   // MONO-529: the closure writes qa/state.json, so it runs under the state mutex like every other write of it.
-  return withStateMutex(input.root, () => closePolishLocked(input));
+  // The task mutex too: no pass of the polish task starts or settles while its closure reads the reports.
+  return withStateMutex(input.root, () => withTaskMutex(input.root, input.issue, () => closePolishLocked(input)));
 }
 function closePolishLocked({ root, config, issue, head, at = new Date().toISOString() }) {
   const stateFile = path.join(root, 'qa/state.json'), before = read(stateFile);

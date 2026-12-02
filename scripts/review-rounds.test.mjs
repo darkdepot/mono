@@ -639,3 +639,93 @@ test("MONO-521 screen check by items: an item the fix touched does not carry its
     assert.deepEqual([fixed.outcome, fixed.unfinished], ["continue", ["A"]], "the touched action needs its outcome on the fix head");
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
+
+// MONO-529 finding 9: a partial result, then the approved snapshot is refreshed on the same head and attempt. The old
+// list and result no longer count; the list is saved anew (the stale pair set aside) and the head is checked again.
+test("MONO-529 finding 9: a refreshed mockup on the same head lets the list be saved anew; a result that still counts stays fixed", () => {
+  const f = screenAttempt("mono-screen-refresh-");
+  const items = [
+    { id: "L-01", source: "design", kind: "look", artboard: "01", mode: "light", expectation: "Artboard 01." },
+    { id: "A-01", source: "design", kind: "action", artboard: "01", mode: "light", expectation: "Save stores the entry." },
+  ];
+  try {
+    writeScreenItems(sha("a"), items, f.pins);
+    writeScreenFindings(sha("a"), f.findings([{ id: "L-01", outcome: "passed", evidence: ["l.png"] }]), "r1", f.pins);
+    assert.throws(() => writeScreenItems(sha("a"), items, f.pins), /already has a result; its list is fixed/);
+    fs.writeFileSync(path.join(path.dirname(f.pins.file), "snapshot/design/01-screen.png"), "png v2");
+    // The three refusals the review saw: --findings on the stale list and --outcome on the itemized attempt.
+    assert.throws(() => writeScreenFindings(sha("a"), f.findings([{ id: "A-01", outcome: "passed", evidence: ["a.png"] }]), "r2", f.pins), /no saved list/);
+    assert.throws(() => writeScreenCheck(sha("a"), "passed", "r2", f.pins), /record the check with --findings/);
+    assert.equal(holdOf(f, "a").state, "waiting");
+    // Recovery: the list is saved again for the new mockup; every item is checked on it.
+    writeScreenItems(sha("a"), items, f.pins);
+    const dir = path.join(f.root, "consumed", "MONO-999-a1", "screen-check");
+    assert.equal(fs.readdirSync(dir).filter(name => name.startsWith("stale-")).length, 2, "the stale result and list are kept aside");
+    const partial = writeScreenFindings(sha("a"), f.findings([{ id: "A-01", outcome: "passed", evidence: ["a.png"] }]), "r2", f.pins);
+    assert.deepEqual([partial.outcome, partial.unfinished], ["continue", ["L-01"]], "the old pass of L-01 does not carry to the new mockup");
+    const done = writeScreenFindings(sha("a"), f.findings([{ id: "L-01", outcome: "passed", evidence: ["l2.png"] }]), "r3", f.pins);
+    assert.equal(done.outcome, "passed"); assert.equal(holdOf(f, "a"), null);
+    // A result that counts for this mockup keeps its list fixed, held items included.
+    assert.throws(() => writeScreenItems(sha("a"), items, f.pins), /already has a result; its list is fixed/);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+// MONO-529 review round 1 (Codex): the list saved after a mockup refresh keeps every item the stale result left
+// open; a refused list sets nothing aside; once itemized, an attempt never falls back to --outcome.
+test("MONO-529 review: a refreshed list cannot drop a held item; a refusal keeps the stale pair; no --outcome after it", () => {
+  const f = screenAttempt("mono-screen-refresh2-");
+  const items = [
+    { id: "T-01", source: "design", kind: "look", artboard: "01", mode: "light", expectation: "Title." },
+    { id: "S-01", source: "design", kind: "action", artboard: "01", mode: "light", expectation: "Save stores the entry." },
+  ];
+  try {
+    writeScreenItems(sha("a"), items, f.pins);
+    writeScreenFindings(sha("a"), f.findings([{ id: "S-01", outcome: "holds", actual: "nothing saved", evidence: ["s.png"] }]), "r1", f.pins);
+    fs.writeFileSync(path.join(path.dirname(f.pins.file), "snapshot/design/01-screen.png"), "png v2");
+    const dir = path.join(f.root, "consumed", "MONO-999-a1", "screen-check");
+    assert.throws(() => writeScreenItems(sha("a"), [items[0]], f.pins), /drops items left open on head a{40} \(checked before\): S-01/);
+    assert.throws(() => writeScreenItems(sha("a"), items, f.pins, { recheck: ["X"] }), /recheck must name items/);
+    assert.equal(fs.readdirSync(dir).filter(name => name.startsWith("stale-")).length, 0, "a refused list sets nothing aside");
+    writeScreenItems(sha("a"), [{ ...items[0], expectation: "Title, new mockup." }, items[1]], f.pins);
+    assert.throws(() => writeScreenCheck(sha("a"), "passed", "r2", f.pins), /record the check with --findings/);
+    const result = writeScreenFindings(sha("a"), f.findings([{ id: "T-01", outcome: "passed", evidence: ["t.png"] }]), "r2", f.pins);
+    assert.deepEqual([result.outcome, result.unfinished], ["continue", ["S-01"]]);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+// MONO-529 review round 2 (Codex): the held item stays required after the stale result is set aside: on a second save
+// of the same head before any finding, and on the next head.
+test("MONO-529 review 2: a held item stays in the list after the refresh, on a second save and on the next head", () => {
+  const f = screenAttempt("mono-screen-refresh3-");
+  const items = [
+    { id: "T-01", source: "design", kind: "look", artboard: "01", mode: "light", expectation: "Title." },
+    { id: "S-01", source: "design", kind: "action", artboard: "01", mode: "light", expectation: "Save stores the entry." },
+  ];
+  try {
+    writeScreenItems(sha("a"), items, f.pins);
+    writeScreenFindings(sha("a"), f.findings([{ id: "S-01", outcome: "holds", actual: "nothing saved", evidence: ["s.png"] }]), "r1", f.pins);
+    fs.writeFileSync(path.join(path.dirname(f.pins.file), "snapshot/design/01-screen.png"), "png v2");
+    writeScreenItems(sha("a"), items, f.pins);
+    assert.throws(() => writeScreenItems(sha("a"), [items[0]], f.pins), /drops items left open on head a{40} \(checked before\): S-01/);
+    assert.throws(() => writeScreenItems(sha("b"), [items[0]], f.pins), /S-01/);
+    writeScreenItems(sha("b"), items, f.pins);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+// MONO-529 Greptile: after a mockup refresh an open item may change its wording, never its source, kind, artboard or
+// mode: a held action cannot come back as a look that only gives a remark.
+test("MONO-529 Greptile: a held item keeps its kind and place in a refreshed list", () => {
+  const f = screenAttempt("mono-screen-refresh4-");
+  const items = [
+    { id: "T-01", source: "design", kind: "look", artboard: "01", mode: "light", expectation: "Title." },
+    { id: "S-01", source: "design", kind: "action", artboard: "01", mode: "light", expectation: "Save stores the entry." },
+  ];
+  try {
+    writeScreenItems(sha("a"), items, f.pins);
+    writeScreenFindings(sha("a"), f.findings([{ id: "S-01", outcome: "holds", actual: "nothing saved", evidence: ["s.png"] }]), "r1", f.pins);
+    fs.writeFileSync(path.join(path.dirname(f.pins.file), "snapshot/design/01-screen.png"), "png v2");
+    for (const change of [{ kind: "look" }, { mode: "dark" }, { artboard: "02" }])
+      assert.throws(() => writeScreenItems(sha("a"), [items[0], { ...items[1], ...change }], f.pins), /changes the source, kind, artboard or mode of items left open on head a{40}: S-01/);
+    writeScreenItems(sha("a"), [items[0], { ...items[1], expectation: "Save stores the entry, new mockup." }], f.pins);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});

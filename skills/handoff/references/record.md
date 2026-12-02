@@ -164,9 +164,12 @@ mono-package: recorded project=<uuid проекта> version=<n> previous=<id к
 
 ### Задача доводки
 
-Пакет с макетом (строка «Дизайн» не «нет») на новых правилах:
+Пакет с макетом (строка «Дизайн» не «нет») на новых правилах и у продукта с
+подключённым тестировщиком (рецепт `qa` в конфиге или запись реестра; без него
+`no-tester`, доводки нет):
 `node <корень>/scripts/polish-gate.mjs check --dump <папка> --config <конфиг>`,
-выгрузка как у `route` плюс `issues.json` (массив ответов `get_issue` с `relations`).
+выгрузка как у `route` плюс `issues.json` (массив ответов `get_issue` с `relations`
+по всем задачам проекта; без задачи пакета `tasks-missing`).
 Новые правила: первая версия записи (`version=1 previous=none` в цепочке
 `previous=`) создана не раньше момента выпуска (`polishGate.since` конфига, иначе
 `POLISH_RULES_DEFAULT_SINCE` в `<корень>/scripts/idea-gate.mjs`; точный момент

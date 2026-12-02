@@ -119,14 +119,17 @@ the recipe has a way, or the host's sleep is a transient failure: `progress paus
 120 minute limits are `--reason time-limit`, a pause too. Sleep is read from the
 power journal of `pmset -g log` (a Sleep line inside the pass); without a journal a
 gap over 10 minutes between adjacent steps after which the stand does not answer; a
-long step that succeeded is not sleep; `qa.mjs sleep-check --from <ISO>` shows it.
+long step that succeeded is not sleep; `qa.mjs sleep-check --from <ISO>` shows it
+(without a journal add `--root --issue --head [--scope]` to read that pass's steps;
+fewer than two steps answer `sleep: null`, cannot tell).
 `progress start` again with the same key resumes from the first item without a
 result; another key (build, recipe, expectations) closes the old file as superseded
 and starts a full pass with the next number. While the file is open the gate answers
 `waiting`, even over an older report on this build. After publishing the certificate
 run `progress settle`: a report with the same pass number and a result for every
 item first moves its visual remarks into `qa/<KEY>/remarks.json` (by id, no
-duplicates, evidence beside the build), then closes the file with `closedAt` and the
+duplicates, evidence beside the build, each with its finding: bug, scope, pass),
+then closes the file with `closedAt` and the
 certificate digest; a crash in between is settled by the next run, a report of
 another pass never closes it. The closed file stays: pauses, resumes and the
 artboards checked, for the measurement. Before a rollback to 0.58 `qa.mjs
@@ -194,6 +197,11 @@ a project passes `--started <ISO of its start approval>` instead of `--dump`: tr
 at or after `polishGate.since` (config) or `POLISH_RULES_DEFAULT_SINCE`
 (`scripts/idea-gate.mjs`, an exact UTC instant the release sets; null keeps every
 task on the old rules). Otherwise save expectations without `kind`: old verdicts.
+The dump carries `project.json` (`project-missing` otherwise). A start that could
+switch `kind` on counts only complete (project, the same as `project.json`; record,
+the record's `sha256`, an issue for every task, `research` uuid, `by`, one
+`approval_status=approved`): an incomplete one exits 1 with `start-incomplete`; repair the start record, never save `kind` by hand. A product
+without a recipe (`no-tester`) gets no polish task and no `kind`.
 
 The polish task carries label `Доводка` in its project row; a task without a
 project gets `tasks[KEY].polish: true` from that label. Save `polish: true` in its
@@ -201,11 +209,23 @@ expectations too (settle and the CLI read them); the gate sets `expected.polish`
 from the state, only for expectations with `kind`; with it the pass is final: every artboard,
 `look` in `taskCriteria` and holding, each open remark repeated or closed (a stand
 gap may stay with its reason). Its `remarks` input is `qa.mjs polish-remarks --root
-<root> --sources <file: [{issue, head}] of every merged source build>` (open
+<root> --sources <file: [{issue, head}] of every merged source build>`; it exits 1
+on an empty list or a source build without a finished `gate.json` (`passed` or
+`not-connected`; Deploy writes one at merge, reads a backfilled unfinished one again,
+for a PR it finds already merged (reading again a record whose merge it never
+confirmed) and for an ungated merge, with the lists of a pass that did run; run `deploy.mjs merge` for
+that PR again) (open
 `remarks.json` entries and the `polish`/`standGap` rows of their `gate.json`, ids
-prefixed by the source task, once each). Changes go through its own PR, ship, QA
+prefixed by the source task, once each; a gate row is the ledger entry only for the
+same finding: bug, build, scope and pass). Changes go through its own PR, ship, QA
 and `mono:deploy`; the project pass runs on its build, a defect there is a held-chain
-task and touched looks are rechecked on the chain's last build.
+task and touched looks are rechecked on the chain's last build. That project pass
+carries the polish duty whenever a polish task on the new rules is held before it
+or merged after its polish pass: save its `project-expected.json` with `polish: true`,
+the touched `look` items with `kind` in `taskCriteria`; a failed look there holds.
+With `qa.beforeMerge: false` the polish PR merges without the tester like any task
+of that product; it then closes on main exactly as below (both `main-final` passes
+on the main SHA that holds it, then `close-polish`), never by the merge alone.
 
 Without changes: set the polish head (task and project row) to the fresh main SHA,
 run the task pass and, in a project, the project pass in mode `main-final` on that
@@ -501,7 +521,10 @@ default stays off without an error, and an explicit `screenCheck: true` is refus
   `state` items, plus look fixes «Готово, когда» names outright as `task` items
   without `kind`; other task lines stay in QA after Ship. The list sits beside
   the result (`screen-check/<head>.items.json`), bound to head, attempt and
-  mockup digest, and is fixed once the head has a result. Then `qa.mjs
+  mockup digest, and is fixed once the head has a result that still counts; after
+  the approved snapshot is refreshed on the same head, `screen-items` sets the
+  stale result and list aside (`stale-*`) and the head is checked anew; the new
+  list keeps every item the stale result left held, blocked or unfinished. Then `qa.mjs
   screen-check --pins <pins> --head <SHA> --findings <file> --report <link>`:
   each item `passed`, `holds`, `blocked` (behind a broken transition), `remark`
   (a `look` only; never holds), `transient` (the stand failed) or `stand-gap`
