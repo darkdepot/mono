@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn } from "node:child_process";
 import { atomicJson, canonical, digest, readJson, isMain, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, REVIEW_PRODUCER } from "../runtime.mjs";
 import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, retireFiles } from "./command-state.mjs";
-import { readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, hostRunMarker, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile } from "../review-rounds.mjs";
+import { readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, hostRunMarker, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest } from "../review-rounds.mjs";
 
 const lockPath = ({ root, issue, attempt }) => collectorLock(root, issue, attempt);
 const logPath = ({ root, issue, attempt }) => path.join(root, "reports", `${issue}-collector-a${attempt}.log`);
@@ -167,10 +167,7 @@ async function collection(options, entry, admission) {
     const pins = effectivePins(entry);
     const hold = screenCheckHold({ pins, binding: entry.pins, spent: spentRounds(evidenceRoot, entry.pins.file), head: request.head });
     if (hold?.state === "waiting") {
-      const prior = fs.existsSync(note) ? readJson(note) : null;
-      if (prior?.head !== request.head || prior?.collectionId !== request.collectionId)
-        atomicJson(note, { issue: options.issue, attempt: options.attempt, head: request.head, collectionId: request.collectionId,
-          pins: entry.pins.file, requestedAt: new Date().toISOString() });
+      writeScreenCheckRequest(options.root, options.issue, options.attempt, { head: request.head, collectionId: request.collectionId, pins: entry.pins.file });
       // MONO-521: a check by items with unfinished items waits for its continuation on the same head.
       if (hold.continuation) throw new RoundWaiting(`screen check continuation waiting: ${request.head}: continue mono:qa given-version on the items without a result, then qa.mjs screen-check --findings`);
       throw new RoundWaiting(`screen check waiting: ${request.head}: run mono:qa given-version on this head, then qa.mjs screen-check`);

@@ -7,7 +7,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { EXIT, configRequest, grant, hold, request, listTickets, databaseFile, mark, stopped, end, verdict, show, readJournal, ticketKey, ticketId, simSeatsDir, findSession, productLimit, statusLines, startTrial, endTrial, summarize, trialSummary } from './sim-seats.mjs';
 import { processStartEpoch } from './runtime.mjs';
-import { screenCheckRequestFile, readLedger } from './review-rounds.mjs';
+import { screenCheckRequestFile, readLedger, writeScreenCheckRequest } from './review-rounds.mjs';
 import { productId } from './settings.mjs';
 import { writeHostState, advanceHostState } from './qa-gate.mjs';
 import { progressFile } from './qa-progress.mjs';
@@ -912,10 +912,13 @@ test('MONO-528 U7: a repeated event, a pause, the seat to another task, the cont
 
 test('MONO-528 S6: the queue reads the screen-check request and qa/state.json as the collector and the host write them after MONO-521/522', async t => {
   const dir = seatsDir(t, 2), owner = session(t), root = scratch(t), head = 'd'.repeat(40);
-  // The collector's note (collector.mjs) and the host state written through writeHostState (revision, projects).
+  // The collector's note through the collector's own writer, and the host state through writeHostState (revision, projects).
   const note = screenCheckRequestFile(root, 'APP-3', 1), collectionId = `preflight-collect:${head}:1`;
   fs.mkdirSync(path.dirname(note), { recursive: true });
-  fs.writeFileSync(note, JSON.stringify({ issue: 'APP-3', attempt: 1, head, collectionId, pins: path.join(root, 'dispatch/APP-3-a1/pins.json'), requestedAt: '2026-12-03T08:00:00.000Z' }));
+  assert.equal(writeScreenCheckRequest(root, 'APP-3', 1, { head, collectionId, pins: path.join(root, 'dispatch/APP-3-a1/pins.json') }), note);
+  const firstNote = JSON.parse(fs.readFileSync(note, 'utf8'));
+  writeScreenCheckRequest(root, 'APP-3', 1, { head, collectionId, pins: path.join(root, 'dispatch/APP-3-a1/pins.json'), now: '2099-01-01T00:00:00.000Z' });
+  assert.deepEqual(JSON.parse(fs.readFileSync(note, 'utf8')), firstNote, 'a repeat for the same head and collection keeps the note');
   const written = hostState(root, { 'APP-4': head });
   assert.equal(written.revision, 1);
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'qa/state.json'), 'utf8')).revision, 1);
@@ -978,7 +981,7 @@ test('MONO-528 review 2: auto continues after a lost verdict and past a gap, clo
   fs.writeFileSync(path.join(snapshot, 'design/home.png'), 'v1');
   const note = screenCheckRequestFile(root, 'APP-6', 1), collectionId = `preflight-collect:${head}:1`;
   fs.mkdirSync(path.dirname(note), { recursive: true });
-  fs.writeFileSync(note, JSON.stringify({ issue: 'APP-6', attempt: 1, head, collectionId, pins: path.join(root, 'dispatch/APP-6-a1/pins.json'), requestedAt: '2026-12-03T08:00:00.000Z' }));
+  writeScreenCheckRequest(root, 'APP-6', 1, { head, collectionId, pins: path.join(root, 'dispatch/APP-6-a1/pins.json') });
   const check = { product: 'app', seats: 2, kind: 'screen-check', issue: 'APP-6', attempt: 1, head, collection: collectionId, root, continuation: 'auto' };
   const old = ask(dir, check, owner), oldRun = raise(dir, old.id);
   verdict({ ticket: old.id, outcome: 'passed' }, { dir });
@@ -997,4 +1000,36 @@ test('MONO-528 review 2: auto continues after a lost verdict and past a gap, clo
   end({ ticket: holder.id }, { dir: one });
   assert.equal(status(one, queued.id).status, 'abandoned');
   assert.equal(readJournal(one).find(event => event.event === 'abandoned').reason, 'the approved design changed');
+});
+
+test('MONO-528 Greptile: a screen-check ticket saved under the key form before the design binding is reused; no second stand', async t => {
+  const dir = seatsDir(t, 2), owner = session(t), root = scratch(t), head = '9'.repeat(40);
+  const collectionId = `preflight-collect:${head}:1`, note = screenCheckRequestFile(root, 'APP-8', 1);
+  fs.mkdirSync(path.dirname(note), { recursive: true });
+  writeScreenCheckRequest(root, 'APP-8', 1, { head, collectionId, pins: path.join(root, 'dispatch/APP-8-a1/pins.json') });
+  const check = { product: 'app', seats: 2, kind: 'screen-check', issue: 'APP-8', attempt: 1, head, collection: collectionId, root };
+  // A ticket as MONO-526/527 saved it: its key has no `design`. Filed, then rewritten into the earlier key form.
+  const filed = ask(dir, { ...check, design: null }, owner);
+  const { DatabaseSync } = await import('node:sqlite');
+  const legacy = { ...filed.key }; delete legacy.design;
+  const legacyId = ticketId(legacy);
+  const db = new DatabaseSync(databaseFile(dir));
+  const body = JSON.parse(db.prepare('SELECT body FROM tickets WHERE id = ?').get(filed.id).body);
+  db.prepare('DELETE FROM tickets WHERE id = ?').run(filed.id);
+  db.prepare('DELETE FROM keys WHERE id = ?').run(filed.id);
+  db.prepare('INSERT INTO tickets (id, body) VALUES (?, ?)').run(legacyId, JSON.stringify({ ...body, id: legacyId, key: legacy }));
+  db.prepare('INSERT INTO keys (base, id) VALUES (?, ?)').run(legacyId, legacyId);
+  db.close();
+  const run = raise(dir, legacyId);
+  // The repeated event (with the design binding now, explicit or auto continuation) finds the earlier ticket.
+  for (const input of [check, { ...check, continuation: 'auto' }]) {
+    const again = await hold(input, { dir, keeper: false, session: owner, pollMs: 10 });
+    assert.deepEqual([again.code, again.ticket.id], [EXIT.alreadyGranted, legacyId]);
+  }
+  assert.equal(mark({ ticket: legacyId, stand: 'starting', attempt: 'again' }, { dir }).code, EXIT.alreadyStarted);
+  verdict({ ticket: legacyId, outcome: 'passed' }, { dir });
+  stopRun(dir, legacyId, run);
+  assert.equal((await hold({ ...check, continuation: 'auto' }, { dir, keeper: false, session: owner, pollMs: 10 })).code, EXIT.closed);
+  assert.equal(listTickets(dir).length, 1, 'no second ticket');
+  assert.equal(readJournal(dir).filter(event => event.event === 'stand-starting').length, 1, 'one stand');
 });

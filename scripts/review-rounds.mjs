@@ -527,6 +527,15 @@ export function writeScreenFindings(head, findings, report, pins, { now = new Da
 // The collector's note that a round waits for the host's screen check, in the host-owned ledger (outside worker
 // grants); the watcher reports it as EVENT:screen-check until the collector removes it.
 export const screenCheckRequestFile = (root, issue, attempt) => path.join(root, "consumed", `${issue}-a${attempt}`, "screen-check-request.json");
+// The collector writes the note once per head and collection; a repeat for the same pair keeps its request time.
+// The simulator seat queue (sim-seats.mjs) reads its collectionId and head.
+export function writeScreenCheckRequest(root, issue, attempt, { head, collectionId, pins, now = new Date().toISOString() }) {
+  const note = screenCheckRequestFile(root, issue, attempt);
+  const prior = fs.existsSync(note) ? readJson(note) : null;
+  if (prior?.head !== head || prior?.collectionId !== collectionId)
+    atomicJson(note, { issue, attempt, head, collectionId, pins, requestedAt: now });
+  return note;
+}
 // Completed (spent) review rounds of this attempt in the receipt history; unreadable files are not rounds.
 export function spentRounds(evidenceRoot, pinsFile) {
   const history = path.join(evidenceRoot, "history");

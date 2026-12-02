@@ -382,12 +382,29 @@ const view = ticket => ({ ...ticket, seat: HOLDING.has(ticket.status) });
 // before its verdict. A repeated event, before or after the pause, so maps to one ticket, and a check with a final
 // verdict is never filed again.
 const FINAL = new Set(['passed', 'failed']);
+// A screen-check key saved before MONO-528 has no `design`: the same event without it is that earlier key form.
+const withoutDesign = key => { const { design, ...rest } = key; return rest; };
+const legacyKey = key => key.kind === 'screen-check' && Object.hasOwn(key, 'design') ? withoutDesign(key) : null;
+// The current ticket of a key, else (screen check) a live or finished ticket saved under the earlier key form.
+function ticketOfKey(state, key) {
+  const base = ticketId(key), ticket = state.tickets[state.keys?.[base] ?? base];
+  if (ticket) return ticket;
+  const legacy = legacyKey(key);
+  if (!legacy) return undefined;
+  const old = state.tickets[state.keys?.[ticketId(legacy)] ?? ticketId(legacy)];
+  return old && !['cancelled', 'abandoned'].includes(old.status) ? old : undefined;
+}
 export function nextContinuation(state, input) {
-  const event = canonical({ ...ticketKey({ ...input, continuation: 0 }), continuation: null });
+  const eventKey = ticketKey({ ...input, continuation: 0 });
+  const event = canonical({ ...eventKey, continuation: null }), legacy = legacyKey(eventKey);
+  const earlier = legacy && canonical({ ...legacy, continuation: null });
   let best = -1;
-  for (const ticket of Object.values(state.tickets)) if (ticket.key && canonical({ ...ticket.key, continuation: null }) === event) best = Math.max(best, ticket.key.continuation ?? 0);
+  for (const ticket of Object.values(state.tickets)) {
+    const form = ticket.key && canonical({ ...ticket.key, continuation: null });
+    if (form && (form === event || (earlier && !Object.hasOwn(ticket.key, 'design') && form === earlier))) best = Math.max(best, ticket.key.continuation ?? 0);
+  }
   if (best < 0) return 0;
-  const base = ticketId(ticketKey({ ...input, continuation: best })), latest = state.tickets[state.keys?.[base] ?? base];
+  const latest = ticketOfKey(state, ticketKey({ ...input, continuation: best }));
   return latest?.status === 'stopped' && !latest.verdicts.some(entry => FINAL.has(entry.outcome)) ? best + 1 : best;
 }
 export function request(input, { dir = simSeatsDir(), now, session } = {}) {
@@ -401,6 +418,8 @@ export function request(input, { dir = simSeatsDir(), now, session } = {}) {
     if (input.continuation === 'auto') input = { ...input, continuation: nextContinuation(state, input) };
     const key = ticketKey(input), base = ticketId(key);
     let id = state.keys[base] ?? base, ticket = state.tickets[id];
+    // A repeated event whose ticket was saved under the earlier key form reuses it: no second stand.
+    if (!ticket) { const old = ticketOfKey(state, key); if (old) return current => view(current.tickets[old.id]); }
     if (!ticket || ['cancelled', 'abandoned'].includes(ticket.status)) {
       const generation = ticket ? (ticket.generation ?? 1) + 1 : 1;
       id = generation === 1 ? base : `${base}-${generation}`;
