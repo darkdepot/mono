@@ -106,7 +106,8 @@ checks and the landing guard, rewriting `gate.json`, and holds the task mutexes 
 this task and its project's tasks from that check through `gh pr merge`; the repair
 is bound only then, so a head refused at any check binds nothing, and a binding or
 open run of a head of the same PR that never merged gives way to its next head. `outcome` adds `qa.lists` from the passed `gate.json` of the merged head, or of an
-ungated merge whose tester pass finished (`qa.tester`; the merge decision stays `not-connected`).
+ungated merge whose tester pass finished (`qa.tester`; the merge decision stays `not-connected`), per scope
+(`qa.scopes`: a finished task or project pass keeps its rows while the other waits or has none saved).
 Expectations with `kind` (mockup items) follow `templates/qa-output.md`: only
 `action`, `value`, `state` and `task` items hold; a failed `look` is a visual remark;
 `standGap` marks a look or state the recipe cannot reach. Without `kind` nothing changes.
