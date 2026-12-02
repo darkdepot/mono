@@ -701,10 +701,13 @@ function verifyOwner(args) {
   if (!body || !author) violation("owner mismatch: approval comment needs body and author.id");
   const lines = [];
   let ownerWords = false, orchestrator = false;
+  // Attribution is read from the raw body (fences and HTML comments included);
+  // only the quoted owner-words line is exempt.
+  for (const raw of body.split(/\r?\n/)) {
+    if (!OWNER_WORDS_RE.test(raw) && ORCHESTRATOR_APPROVAL_RE.test(raw)) orchestrator = true;
+  }
   for (const { text, inFence } of contentTokens(body)) {
-    const words = !inFence && OWNER_WORDS_RE.test(text);
-    if (words) ownerWords = true;
-    else if (ORCHESTRATOR_APPROVAL_RE.test(text)) orchestrator = true;
+    if (!inFence && OWNER_WORDS_RE.test(text)) ownerWords = true;
     if (inFence) continue;
     const match = OWNER_LINE_RE.exec(text);
     if (match) lines.push(match[1]);

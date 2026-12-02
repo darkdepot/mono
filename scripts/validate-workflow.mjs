@@ -1436,6 +1436,7 @@ function validateIssueOwnerFixtures() {
     // 3. AE3: the orchestrator never approves, even under the owner's Linear login.
     for (const configPath of [noLane, pinned]) {
       expectRefused("orchestrator approval", verify(approval("orchestrator", owner, owner, { extra: "Утвердил: by=orchestrator, причина: делегировано" }), configPath), "orchestrator");
+      expectRefused("orchestrator attribution in an HTML comment", verify(approval("orchestrator-hidden", owner, owner, { extra: "<!-- by=orchestrator -->" }), configPath), "orchestrator");
       expectRefused("fenced orchestrator record", verify(approval("orchestrator-fenced", owner, owner, { extra: "```text\nmono-issue: approve by=orchestrator\n```" }), configPath), "orchestrator");
       expectRefused("approval without owner words", verify(approval("no-words", owner, owner, { words: false }), configPath));
       expectRefused("approval comment carrying the marker", verify(approval("with-marker", owner, owner, { extra: `\nmono-issue-only marker\nMarker version: 1` }), configPath), "marker");
