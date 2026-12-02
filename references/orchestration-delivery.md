@@ -237,8 +237,8 @@ A pass with the polish duty defers nothing as `visual`. A gate with a visual fin
 left in `lists.polish` (either scope, or in the `gate.json` of a task merged after the
 polish task, or no finished `gate.json` of such a task) never closes the project: it
 answers `projectOpen` instead of `closesProject`; send those rows to a held-chain fix
-like a project-pass defect, handing each to its project pass as a remark with its
-`polish-remarks` id (`<KEY>:<scope>:<head>:<bug|item>`); `closed` with evidence there
+like a project-pass defect, handing each to its project pass as a remark with the id
+`qa.mjs polish-remarks` gives it for that source; `closed` with evidence there
 (recorded as `closedRemarks` in its `gate.json`) clears it. A stand gap keeps its outcome in `standGap`.
 With `qa.beforeMerge: false` the polish PR merges without the tester like any task
 of that product; it then closes on main exactly as below (both `main-final` passes

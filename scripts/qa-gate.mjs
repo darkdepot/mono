@@ -7,6 +7,7 @@ import { openPassReason, newRulesBuild } from './qa-progress.mjs';
 import { atomicJson } from './runtime.mjs';
 import { withStateMutex, withTaskMutex } from './qa-mutex.mjs';
 import { POLISH_LABEL } from './polish-gate.mjs';
+import { polishRemarks } from './qa-remarks.mjs';
 
 const sha = value => /^[a-f0-9]{40}$/.test(value ?? '');
 const need = (ok, message) => { if (!ok) throw new Error(`QA: ${message}`); };
@@ -50,11 +51,12 @@ function closedGate(root, row) {
   return gate;
 }
 // MONO-529 (review 3): tasks of the project merged after its polish task whose merged gate.json still lists a visual
-// finding in lists.polish, or has no finished gate.json of that build: the project stays open until a later pass closes
-// each row. A row is closed by a remark outcome `closed` under its polish-remarks id (`<KEY>:<remark>` or
-// `<KEY>:<scope>:<head>:<bug|item>`) in a pass of the current check (`closedNow`) or in the gate.json of a task merged
-// after it. `issue` (the task being decided) is read from its own reports.
-export const visualRowId = (issue, head, row) => `${issue}:${row.remark ?? `${row.scope ?? 'task'}:${row.head ?? head}:${row.bug ?? row.item}`}`;
+// finding (its open remarks or the polish rows of its gate.json), or has no finished gate.json of that build: the
+// project stays open until a later pass closes each one. The findings and their ids are exactly the `polish-remarks`
+// input of that source (a settled certificate's row is its ledger remark `<KEY>:V-…`, others `<KEY>:<scope>:<head>:<bug>`);
+// one is closed by a remark outcome `closed` under that id in a pass of the current check (`closedNow`) or in the
+// gate.json of a task merged after it. Stand gaps keep their outcome. `issue` (the task being decided) is read from its
+// own reports.
 export function visualAfterPolish(root, rows, issue, closedNow = []) {
   const live = rows.filter(row => !row.labels?.includes('Этап') && !['canceled', 'duplicate'].includes(row.statusType));
   const polishAt = Math.max(...live.filter(row => row.labels.includes(POLISH_LABEL) && row.mergedAt).map(row => Date.parse(row.mergedAt)));
@@ -62,11 +64,12 @@ export function visualAfterPolish(root, rows, issue, closedNow = []) {
   const gateOf = row => { try { const gate = read(gateFile(root, row.issue, row.head)); return gate?.issue === row.issue && gate.head === row.head ? gate : null; } catch { return null; } };
   const open = [];
   for (const row of live.filter(entry => entry.issue !== issue && !entry.labels.includes(POLISH_LABEL) && entry.mergedAt && Date.parse(entry.mergedAt) > polishAt)) {
-    const gate = gateOf(row);
-    if (!(gate?.state === 'passed' || (gate?.state === 'not-connected' && gate.tester?.finished === true))) { open.push(row.issue); continue; }
+    // polish-remarks refuses a source without a finished gate.json (passed, or ungated with a finished tester).
+    let findings; try { findings = polishRemarks(root, [{ issue: row.issue, head: row.head }]).filter(entry => entry.standGap !== true); }
+    catch { open.push(row.issue); continue; }
     const resolved = new Set([...closedNow, ...live.filter(other => other.mergedAt && Date.parse(other.mergedAt) > Date.parse(row.mergedAt))
       .flatMap(other => gateOf(other)?.closedRemarks ?? [])]);
-    if ((gate.lists?.polish ?? []).some(entry => !resolved.has(visualRowId(row.issue, row.head, entry)))) open.push(row.issue);
+    if (findings.some(entry => !resolved.has(entry.id))) open.push(row.issue);
   }
   return open;
 }

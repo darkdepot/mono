@@ -1232,10 +1232,20 @@ test('MONO-529 review 3: a visual finding of an intermediate merged repair keeps
   // G's project pass is handed F's row (its polish-remarks id) and closes it with evidence: the project closes.
   write(fix, fixHead, { lists: { polish: [{ item: 'L2', bug: 'B2', head: fixHead }] } });
   const rowId = `${fix}:task:${fixHead}:B2`;
-  project.expected.remarks = [{ id: rowId, item: 'L2' }];
-  project.cert.remarks = [{ id: rowId, outcome: 'closed', evidence: project.cert.items[0].evidence }]; project.flush();
-  const closes = qaDeliveryState(input);
+  const closeWith = id => { project.expected.remarks = [{ id, item: 'L2' }];
+    project.cert.remarks = [{ id, outcome: 'closed', evidence: project.cert.items[0].evidence }]; project.flush(); return qaDeliveryState(input); };
+  const closes = closeWith(rowId);
   assert.deepEqual([closes.state, closes.closesProject, closes.closedRemarks], ['passed', true, [rowId]], closes.reason);
+  // Greptile P1 on #404: F's pass was settled, so its finding is the ledger remark V-<head12>-p1-B2 and polish-remarks
+  // hands out that id (the gate row is the same finding). Closing that id closes the project; the gate-row id does not.
+  write(fix, fixHead, { lists: { polish: [{ item: 'L2', bug: 'B2', head: fixHead, pass: 1, scope: 'task' }] } });
+  const ledgerId = `V-${fixHead.slice(0, 12)}-p1-B2`;
+  fs.writeFileSync(path.join(f.root, 'qa', fix, 'remarks.json'), JSON.stringify({ issue: fix, remarks: [{ id: ledgerId, source: 'qa', item: 'L2',
+    head: fixHead, bug: 'B2', scope: 'task', pass: 1, evidence: [], outcome: 'open' }] }));
+  assert.deepEqual(polishRemarks(f.root, [{ issue: fix, head: fixHead }]).map(entry => entry.id), [`${fix}:${ledgerId}`]);
+  assert.equal(closeWith(rowId).closesProject, undefined, 'the gate-row id is not the finding polish-remarks handed out');
+  const settled = closeWith(`${fix}:${ledgerId}`);
+  assert.deepEqual([settled.state, settled.closesProject], ['passed', true], settled.reason);
 });
 
 // MONO-529 review 3 round 2 (Codex): the polish PR merged ungated, then repair F merged with a visual row; the first
