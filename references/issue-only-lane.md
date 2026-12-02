@@ -5,9 +5,8 @@ contract, deterministic resolver and no-promotion fallback.
 
 ## The Marker
 
-All required: config issueOnlyLane.enabled: true, nonempty ownerPrincipal,
-verified exact issue-only Linear label and a fresh authenticated marker approval.
-Missing opt-in fails closed to project-first; nobody may infer/write config opt-in.
+Open to every product without a switch (issueOnlyLane.enabled is ignored). Needs
+the verified exact issue-only label and a fresh owner-verified marker approval.
 
 A Linear Issue comment starts with an outcome sentence in the configured language
 (Russian by default), then the unchanged machine block, per
@@ -48,15 +47,15 @@ route_revision, assurance_vector, required_artifacts make it malformed.
 ## Trust boundary
 
 Create-then-approve intake alone writes markers: create a non-startable Issue,
-record verified owner approval of the full-contract fingerprint, authenticate
-comment author against ownerPrincipal, read back, write marker and issue-only
-label. Intake never activates delivery; mono:implement owns its check and move.
-Pre-show draft-marker check: skills/issue run.
+record owner approval of the full-contract fingerprint with `Owner principal: <id>`
+outside the marker (`--owner-principal`: ownerPrincipal, else the session's
+Linear user ID), read back, verify, write marker and issue-only label. Intake
+never activates delivery; mono:implement owns its check and move.
 
-Resolver is pure: structure, freshness, eligibility and provenance-agreement,
-not identity authentication. The caller supplies trusted --label issue-only and
---approval-verified <fingerprint> after reading Linear and checking the canonical
-stable Linear owner user ID, not merely a matching public hash; absent signals fall back.
+The resolver checks structure, freshness, eligibility, provenance. Any session
+passes `--verify-owner <comment.json>` first: author.id equals the line, and
+ownerPrincipal when set; without the line the author must be ownerPrincipal; an
+orchestrator never approves. Only then --label issue-only and --approval-verified.
 
 ## The Context Contract (the seam)
 
@@ -77,7 +76,7 @@ valid deep/risky returns project-first, never a silent lane.
 
 Runtime: installed <pack-root>/scripts/resolve-issue-context.mjs (products never
 vendor it). Inputs: --issue <path> (required); --marker <path> (default Issue
-body); --config <path> (opt-in per The Marker, ownerPrincipal a stable Linear
+body); --config <path> (ownerPrincipal a stable Linear
 user ID; malformed lane hard-fails); --label <names> (caller-verified comma-separated
 full labels, exact issue-only); --approval-verified <fingerprint>; --emit-fingerprint
 (whole-body hash for marker authoring and fixtures; never hash yourself).
@@ -85,10 +84,9 @@ full labels, exact issue-only); --approval-verified <fingerprint>; --emit-finger
 Output: 5-field JSON, exit 0. A changed normalized-body fingerprint (scope, criteria,
 verification, non-goals, review-gate, headings, indentation, prose) renews approval.
 
-- No usable marker, or a valid marker without opt-in, eligible risk, verified
+- No usable marker, or a valid marker without eligible risk, verified
   label or matching fresh approval: project-first, exit 0.
-- Present invalid marker: exit 1, one stderr line, never downgrade; integrity is
-  checked before opt-in. Prefixes: issue-only-lane: broken marker, issue-only-lane:
+- Present invalid marker: exit 1, one stderr line, never downgrade. Prefixes: issue-only-lane: broken marker, issue-only-lane:
   stale marker (fingerprint mismatch), issue-only-lane: invalid config.
 
 It reads recorded risk/approval; no classification or route computation.

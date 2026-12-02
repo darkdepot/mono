@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "projectName": "Fixture",
+  "linearTeam": "Fixture",
+  "languages": {
+    "linear": "ru",
+    "chat": "ru",
+    "repo": "en"
+  },
+  "issueOnlyLane": {
+    "enabled": false
+  }
+}

@@ -13,8 +13,10 @@
 `node <корень>/scripts/resolve-issue-context.mjs --issue <файл живого тела> --marker <файл комментария маркера> --config <путь к конфигу> --label issue-only --approval-verified <отпечаток>`.
 
 `--label` передавай только после чтения точной метки `issue-only`, а
-`--approval-verified` — только после сверки стабильного ID автора комментария
-одобрения с `issueOnlyLane.ownerPrincipal`; порядок — в
+`--approval-verified` — только после выхода 0 у
+`node <корень>/scripts/resolve-issue-context.mjs --verify-owner <комментарий одобрения JSON> --config <путь к конфигу>`
+(автор равен строке `Owner principal:` и заданному `ownerPrincipal`; оркестратор
+не утверждает); порядок — в
 `<корень>/skills/issue/references/decisions.md`, раздел «Запись и доверие».
 
 В эту ветку входи только для задачи без родительского проекта, разрешившейся в
