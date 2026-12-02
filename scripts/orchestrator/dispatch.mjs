@@ -10,6 +10,7 @@ import { extractSnapshot, section } from "./snapshot.mjs";
 import { copyDesignSnapshot } from "./design-snapshot.mjs";
 import { copyChainSnapshot } from './chain-snapshot.mjs';
 import { preapplyManifest, preapplyMandate, applyPreapply } from "./preapply.mjs";
+import { fetchMain, requireAuthor, prepareWorktree, mergeBaseOnLaunch, rollbackLaunchMerge, launchTreeChanges, removeCreatedWorktree, onBranch } from "./launch-merge.mjs";
 import { workerTransport } from "../worker-transport.mjs";
 import { spawnWorker, approachChange } from "./launch.mjs";
 import { enableLoginProbe } from "../login-preflight.mjs";
@@ -51,10 +52,14 @@ export function screenCheckPinned(baseConfig, designSnapshot) {
 }
 export async function dispatch(args) {
   if (!path.isAbsolute(args.root ?? "")) throw new Error("absolute --root required");
-  return withLock(path.join(args.root, "dispatch.lock"), () => prepareDispatch(args));
+  const cleanup = {};
+  return withLock(path.join(args.root, "dispatch.lock"), async () => {
+    try { return await prepareDispatch(args, cleanup); }
+    catch (error) { try { cleanup.run?.(); } catch { /* the refusal stays the reported outcome */ } throw error; }
+  });
 }
 
-async function prepareDispatch(args) {
+async function prepareDispatch(args, cleanup = {}) {
   allowedFlags(args, ["issue", "root", "config", "snapshot", "risk", "critical", "profile", "handshake", "role", "reason", "full-snapshot", "preapply",
     "skills-root", "moves", "gates", "open-decisions", "verification", "worker-writable-roots", "release", "approach-changed"]);
   // MONO-505: a new attempt after a stalled pass names what changes in the approach.
@@ -110,7 +115,7 @@ async function prepareDispatch(args) {
   if (!researchResult.ok) throw new Error(`research-gate: fail: ${researchResult.code} project=${researchResult.projectId}`);
   const attemptsFile = path.join(args.root, "attempts.json"), attempt = (fs.existsSync(attemptsFile) ? readJson(attemptsFile)[issue] ?? 0 : 0) + 1;
   const worktree = path.join(repo, ".worktrees", issue), branch = `mono/${issue.toLowerCase()}`;
-  git(repo, "fetch", "origin", "main");
+  fetchMain(repo);
   const base = git(repo, "rev-parse", "origin/main");
   const baseConfig = baseModelConfig(repo, base);
   screenCheckPinned(baseConfig, null); // Refuse both switches on BASE before any worktree or snapshot work.
@@ -121,7 +126,12 @@ async function prepareDispatch(args) {
   if (role === transport.complexRole && !reason?.trim()) throw new Error("complex worker requires --reason");
   if (!transport.handshakeModes.includes(handshake)) throw new Error(transport.transport + " requires handshake " + transport.handshakeModes.join(" or "));
   if (transport.linearWrites !== true) throw new Error(transport.transport + " delivery workers have no Linear MCP to write and read back their own comments and statuses; set orchestration.transport to codex-cli on BASE");
-  if (!fs.existsSync(worktree)) git(repo, "worktree", "add", "-b", branch, worktree, base);
+  requireAuthor(fs.existsSync(worktree) ? worktree : repo); // MONO-543: before the first change, even when no commit follows
+  const createdWorktree = prepareWorktree(repo, worktree, branch, base);
+  cleanup.run = () => {
+    const used = fs.existsSync(attemptsFile) ? readJson(attemptsFile)[issue] ?? 0 : 0;
+    if (used < attempt) removeCreatedWorktree(repo, worktree, createdWorktree);
+  };
   const actualBranch = git(worktree, "branch", "--show-current");
   if (actualBranch !== branch) throw new Error("existing dispatch worktree has another branch");
   const product = settings.product ?? config.projectName?.toLowerCase().replace(/[^a-z0-9]+/gu, "-").replace(/^-|-$/gu, "");
@@ -208,9 +218,12 @@ async function prepareDispatch(args) {
     landing_fragments: ownFragment(landing, issue) ? `\`${landing.changelog.fragmentDir}\`; своя запись \`${ownFragment(landing, issue)}\` всегда в границах задачи, чужие записи нет` : "не задан", landing_release: String(release) });
   const template = fs.readFileSync(layout.template("orchestrator-dispatch.md"), "utf8");
   fs.writeFileSync(dispatchFile, renderDispatch(template, values));
-  let originalHead, preapplied = null, preapplyLine = null;
+  let originalHead, preapplied = null, preapplyLine = null, launchMerge = null, rollbackNote = null;
   const ledgerFile = path.join(args.root, "ledger.md");
   const beforeStart = () => {
+    // MONO-543: fresh main joins an existing branch as a merge commit before pre-application; a refusal changes nothing.
+    launchMerge = mergeBaseOnLaunch({ worktree, branch, base, issue, attempt });
+    if (launchMerge.commit) fs.appendFileSync(dispatchFile, `\n## Влитый main\n\nЗапуск влил базу ${base} коммитом слияния ${launchMerge.commit}.\n`);
     originalHead = git(worktree, "rev-parse", "HEAD");
     preapplied = manifest ? applyPreapply(worktree, issue, manifest) : null;
     preapplyLine = preapplied ? `PREAPPLY ${issue} ${preapplied.commit} per mandate ${mandate}` : null;
@@ -223,19 +236,25 @@ async function prepareDispatch(args) {
     const gateOutput = run("../gate.mjs", ["start", "--request", gateFile, "--before-spawn", "true"]);
     if (!gateOutput.includes("gate start: pass")) throw new Error(gateOutput.trim());
   };
+  // Reverse order: pre-application first (its saved bytes, already from the merged main), then the launch merge.
   const onRefusal = () => {
-    if (!preapplied?.created) return;
     const used = fs.existsSync(attemptsFile) ? readJson(attemptsFile)[issue] ?? 0 : 0;
-    if (used < attempt && git(worktree, "rev-parse", "HEAD") === preapplied.commit && !git(worktree, "status", "--porcelain", "--untracked-files=all")) {
+    if (used >= attempt) return;
+    if (preapplied?.created && onBranch(worktree, branch) && git(worktree, "rev-parse", "HEAD") === preapplied.commit && !launchTreeChanges(worktree, launchMerge).length) {
       git(worktree, "reset", "--hard", originalHead);
       preapplied.restoreFiles();
-      if (fs.existsSync(ledgerFile)) fs.writeFileSync(ledgerFile, fs.readFileSync(ledgerFile, "utf8").split("\n").filter(line => !line.endsWith(` ${preapplyLine}`)).join("\n"));
+      try { if (fs.existsSync(ledgerFile)) fs.writeFileSync(ledgerFile, fs.readFileSync(ledgerFile, "utf8").split("\n").filter(line => !line.endsWith(` ${preapplyLine}`)).join("\n")); }
+      catch (error) { rollbackNote = `ledger entry ${preapplyLine} not removed: ${error.message}`; }
     }
+    const merge = rollbackLaunchMerge(worktree, launchMerge, branch);
+    rollbackNote = [rollbackNote, merge].filter(Boolean).join("; ") || null;
   };
-  const launched = await spawnWorker(request, { beforeStart, onRefusal });
+  let launched;
+  try { launched = await spawnWorker(request, { beforeStart, onRefusal }); }
+  catch (error) { if (rollbackNote) error.message += `; ${rollbackNote}`; throw error; }
   const stamp = execFileSync("date", ["-u", "+%Y-%m-%dT%H:%M:%SZ"], { encoding: "utf8" }).trim();
   const fd = fs.openSync(path.join(args.root, "ledger.md"), "a");
-  try { fs.writeSync(fd, `- ${stamp} DISPATCHED ${issue} a${launched.attempt}: ${dispatchFile}; pins ${pinsDigest}; profile ${profile}; snapshot ${extracts.note ?? "extracts"}${approach ? `; approach changed: ${approach.reason}` : ""}\n`); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  try { fs.writeSync(fd, `- ${stamp} DISPATCHED ${issue} a${launched.attempt}: ${dispatchFile}; pins ${pinsDigest}; profile ${profile}${launchMerge?.commit ? `; merged main ${base} as ${launchMerge.commit}` : ""}; snapshot ${extracts.note ?? "extracts"}${approach ? `; approach changed: ${approach.reason}` : ""}\n`); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   return { ...launched, pins: request.pins, gateFile, dispatchFile, spawnFile, snapshot };
 }
 
@@ -243,7 +262,7 @@ if (isMain(import.meta.url)) {
   enableLoginProbe(); // MONO-516: the real CLI login probe runs only from the entry points
   try {
     const args = commandFlags(process.argv.slice(2), ["preapply", "full-snapshot"]);
-    if (args.help) console.log("Usage: dispatch.mjs --issue KEY --root DIR --config FILE --snapshot DIR [--risk tiny|standard|deep|risky] [--critical TEXT] [--profile short|full] [--handshake wait|resume] [--role worker-default|worker-complex|worker-claude --reason TEXT] [--preapply] [--full-snapshot] [--release true|false] [--approach-changed REASON]\nExplicit facts: --moves JSON --open-decisions N --verification JSON [--gates JSON] [--skills-root DIR] [--worker-writable-roots JSON]. Facts may use orchestration.dispatch config defaults. --preapply applies approved .agents/ bytes under a configured mandate before start gates. Project repo derives from the config path; worktree .worktrees/KEY and branch mono/key start at origin/main. Issue-only uses issue-only.json with marker/label/fingerprint/config/ownerApproval/seam; no Project docs. Every pre-spawn refusal leaves attempts unregistered.");
+    if (args.help) console.log("Usage: dispatch.mjs --issue KEY --root DIR --config FILE --snapshot DIR [--risk tiny|standard|deep|risky] [--critical TEXT] [--profile short|full] [--handshake wait|resume] [--role worker-default|worker-complex|worker-claude --reason TEXT] [--preapply] [--full-snapshot] [--release true|false] [--approach-changed REASON]\nExplicit facts: --moves JSON --open-decisions N --verification JSON [--gates JSON] [--skills-root DIR] [--worker-writable-roots JSON]. Facts may use orchestration.dispatch config defaults. --preapply applies approved .agents/ bytes under a configured mandate before start gates. Project repo derives from the config path; worktree .worktrees/KEY and branch mono/key start at origin/main; an existing branch gets the pinned base merged as a merge commit at launch, or a refusal that changes nothing. Issue-only uses issue-only.json with marker/label/fingerprint/config/ownerApproval/seam; no Project docs. Every pre-spawn refusal leaves attempts unregistered.");
     else console.log(JSON.stringify(await dispatch(args)));
   } catch (error) { console.error(`dispatch: ${error.message}`); process.exitCode = 1; }
 }

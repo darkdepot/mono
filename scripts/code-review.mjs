@@ -1011,12 +1011,69 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
       if (!Number.isFinite(added) || !Number.isFinite(removed)) return false;
       return Math.max(added, removed) > git(worktree, ['cat-file', 'blob', `${previous}:${file}`]).split('\n').length / 2;
     };
+    // Line counts at the four heads: what the merge alone gives (the task's earlier head plus main's own change) against
+    // what the head holds. Fewer copies of a line the task added, or more of a line it removed, undo its edit.
+    const blobText = (revision, file) => /^\d{6} blob /.test(git(worktree, ['ls-tree', revision, '--', file])) ? git(worktree, ['cat-file', 'blob', `${revision}:${file}`]) : '';
+    const undoneEdits = file => {
+      // A binary file is listed, never decoded: its four sides may not be text.
+      if (full.binary.includes(file)) return [];
+      let sides;
+      try { sides = [previousBase, previous, base, head].map(revision => blobText(revision, file)); } catch { return []; }
+      if (sides.some(value => value.includes('\0'))) return [];
+      const counts = value => value.split('\n').filter(line => line.trim()).reduce((map, line) => map.set(line, (map.get(line) ?? 0) + 1), new Map());
+      const [o, t, m, n] = sides.map(counts), gone = [], back = [];
+      // By place: what the merge alone gives (git merge-file of the earlier task head and main over the earlier base),
+      // against the head; a line gone that the task had added, or back that it had removed, undoes its edit.
+      const added = new Set([...t.keys()].filter(line => t.get(line) > (o.get(line) ?? 0))), removed = new Set([...o.keys()].filter(line => o.get(line) > (t.get(line) ?? 0)));
+      const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-review-undone-'));
+      try {
+        const policy = gitReadPolicy(worktree);
+        const [fo, ft, fm, fn, fe] = ['old', 'task', 'main', 'now', 'expected'].map(name => path.join(scratch, name));
+        [fo, ft, fm, fn].forEach((name, index) => fs.writeFileSync(name, sides[index]));
+        let merged = null;
+        try { merged = readGit(scratch, policy.env, policy.args, ['merge-file', '-p', '--', ft, fo, fm]); } catch { /* conflicts: count lines below */ }
+        if (merged !== null) {
+          fs.writeFileSync(fe, merged);
+          const diff = readGit(scratch, policy.env, policy.args, ['diff', '--no-index', '--no-color', '--no-ext-diff', '--no-textconv', '--unified=0', '--', fe, fn], false, null, [0, 1]);
+          let inHunk = false;
+          for (const row of diff.split('\n')) {
+            if (row.startsWith('@@')) { inHunk = true; continue; }
+            if (!inHunk || !row.slice(1).trim()) continue;
+            if (row.startsWith('-') && added.has(row.slice(1))) gone.push(row);
+            if (row.startsWith('+') && removed.has(row.slice(1))) back.push(row);
+          }
+          return [...gone, ...back];
+        }
+      } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+      // The earlier head and main do not merge cleanly by themselves: compare line counts instead.
+      for (const line of new Set([...o.keys(), ...t.keys()])) {
+        // The same change on both sides merges once, independent changes add up.
+        const [co, ct, cm, cn] = [o, t, m, n].map(map => map.get(line) ?? 0), task = ct - co, main = cm - co;
+        const expected = co + (task * main > 0 ? (task > 0 ? Math.max(task, main) : Math.min(task, main)) : task + main);
+        if (ct > co && cn < expected) gone.push(...Array(Math.min(ct - co, expected - cn)).fill(`-${line}`));
+        if (co > ct && cn > expected) back.push(...Array(Math.min(co - ct, cn - expected)).fill(`+${line}`));
+      }
+      return [...gone, ...back];
+    };
+    const sharedPart = (file, own, undone) => !own && !undone.length ? null : { file,
+      diff: (own?.diff ?? `diff --git ${JSON.stringify('a/' + file)} ${JSON.stringify('b/' + file)}\n--- a/${file}\n+++ b/${file}\n`).replace(/\n?$/, '\n') +
+        (undone.length ? `@@ -0,0 +0,0 @@ earlier task edits undone at this head (-: a line it added is gone; +: a line it removed is back)\n${undone.join('\n')}\n` : '') };
     const named = file => taskChange.includes(file) || taskChange.includes(path.posix.basename(file));
     const whole = new Set(narrow ? baseFiles.filter(file => named(file) || (delta.includes(file) && rewritten(file))) : []);
     const scopeFiles = narrow ? [...baseFiles.filter(file => whole.has(file) || delta.includes(file)), ...delta.filter(file => !baseFiles.includes(file))] : baseFiles;
-    const fixes = narrow ? pinnedDiff(worktree, previous, head, delta.filter(file => !whole.has(file))) : full;
-    const scoped = narrow ? { parts: scopeFiles.flatMap(file => [...fixes.parts, ...full.parts.filter(part => whole.has(part.file))].filter(part => part.file === file)),
-      binary: [...fixes.binary, ...full.binary.filter(file => whole.has(file))] } : full;
+    // MONO-543: a file both the task and the merged main changed reads all the task's changes against the new base plus
+    // the undoing of its earlier edits (added lines gone, removed lines back); main's own change is not the task's.
+    const shared = new Set(narrow && previousBase && previousBase !== base ? delta.filter(file => blob(previousBase, file) !== blob(base, file) &&
+      (baseFiles.includes(file) || blob(previous, file) !== blob(previousBase, file))) : []);
+    const fixes = narrow ? pinnedDiff(worktree, previous, head, delta.filter(file => !whole.has(file) && !shared.has(file))) : full;
+    // A shared file back on the new base's content: line counts can miss a moved line the task undid, so it reads the
+    // whole difference from the last reviewed head instead.
+    const backOnBase = [...shared].filter(file => blob(head, file) === blob(base, file));
+    const sinceReviewed = pinnedDiff(worktree, previous, head, backOnBase);
+    const sharedParts = [...shared].map(file => backOnBase.includes(file) ? sinceReviewed.parts.find(part => part.file === file) ?? null
+      : sharedPart(file, full.parts.find(part => part.file === file), undoneEdits(file))).filter(Boolean);
+    const scoped = narrow ? { parts: scopeFiles.flatMap(file => [...fixes.parts, ...sharedParts, ...full.parts.filter(part => whole.has(part.file) && !shared.has(part.file))].filter(part => part.file === file)),
+      binary: [...fixes.binary, ...sinceReviewed.binary, ...full.binary.filter(file => whole.has(file) || shared.has(file))] } : full;
     binaryFiles.push(...new Set([...full.binary, ...scoped.binary]));
     const binary = new Set(binaryFiles), files = scopeFiles.filter(file => !binary.has(file));
     const view = result => result.parts.filter(part => !binary.has(part.file)).map(part => part.diff).join('');

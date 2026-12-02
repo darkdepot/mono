@@ -132,7 +132,7 @@ export function checkPolishPackage({ comments, since, issues, tester = true }) {
   const result = (ok, code, extra = {}) => ({ ok, code, rules: rules.rules, record: rules.record, ...extra });
   if (rules.rules === 'old') return result(true, rules.code);
   const polish = rules.tasks.filter(task => task.reason === POLISH_REASON);
-  // The polish task is not counted in the limit of three: only implementation tasks are.
+  // The polish task is apart from the implementation tasks it waits for.
   const implementation = rules.tasks.filter(task => task.reason !== POLISH_REASON);
   const extra = { implementation: implementation.length, polish: polish[0]?.id ?? null };
   if (polish.length !== 1) return result(false, polish.length ? 'polish-duplicate' : 'polish-missing', extra);
