@@ -254,6 +254,8 @@ test('MONO-529 review 3: offset record times, the header sha256 and a start with
   assert.equal(kindEnabled({ projectId: PROJECT, comments: [r1, start(r1, '2026-12-03T11:00:00+00:00')], since: RELEASE }).kind, true);
   const forged = record({ id: 'r1', createdAt: '2026-12-03T10:00:00Z', tasks: [T1, T2, POLISH], headerSha: 'b'.repeat(64) });
   assert.equal(kindEnabled({ projectId: PROJECT, comments: [forged, start(forged, '2026-12-03T11:00:00Z')], since: RELEASE }).code, 'start-incomplete');
+  const bare = { ...r1, body: r1.body.replace(/ sha256=[0-9a-f]{64}/, '') };
+  assert.equal(kindEnabled({ projectId: PROJECT, comments: [bare, start(bare, '2026-12-03T11:00:00Z')], since: RELEASE }).code, 'start-incomplete', 'a header without sha256');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'polish-gate-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const orphan = { ...start(r1, '2026-12-03T11:00:00Z'), updatedAt: '2026-12-03T11:00:00Z' };

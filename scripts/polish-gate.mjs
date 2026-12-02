@@ -183,9 +183,9 @@ function completeStart(comment, fields, record) {
   const approvals = lines.filter(line => line.startsWith('approval_status'));
   const pairs = (fields.issues ?? '').split(',').map(pair => pair.split(':'));
   const tasks = pairs.map(([task]) => task), keys = pairs.map(([, key]) => key);
-  // MONO-529 (review 3): the start's sha256 is the record's body hash and, when the record header names one, that too.
+  // MONO-529 (review 3): the start's sha256 is the record's body hash and the one its header names (record.md requires it).
   const complete = typeof fields.project === 'string' && fields.project.trim().length > 0 && fields.sha256 === record.hash
-    && (record.headerSha === null || record.headerSha === fields.sha256)
+    && record.headerSha === fields.sha256
     && UUID.test(fields.research ?? '')
     && ['owner', 'orchestrator'].includes(fields.by) && approvals.length === 1 && approvals[0] === 'approval_status=approved'
     && pairs.every(pair => pair.length === 2 && /^T\d+$/.test(pair[0]) && KEY.test(pair[1]))

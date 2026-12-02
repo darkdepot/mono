@@ -110,13 +110,18 @@ export function publishPassFile({ root, issue, head, scope, part, value }) {
 // Starts a pass or continues the open one. Same key: resume from the first item without a result. Another key
 // (build, recipe, expectations): the open file is closed as superseded and a full pass starts with a new number.
 export function startPass({ root, config, issue, head, scope, now = new Date().toISOString() }) {
-  const file = progressFile(root, issue, head, scope), expected = expectedOf(root, issue, head, scope);
-  // A pass without behavior has no items to continue; its short certificate never needs a progress file.
-  need(expected.kind !== "no-behavior", "a no-behavior pass has no items to continue; run it without a progress file");
-  need(newRulesBuild(path.dirname(file), scope, expected) === true, "expectations without kind keep the old rules: no progress file, run the pass whole");
-  const key = progressKey({ config, issue, head, scope, expected });
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  return locked(root, issue, () => startLocked({ file, expected, key, issue, head, scope, now }));
+  const file = progressFile(root, issue, head, scope);
+  // MONO-529 (review 3): the expectations are read under the task mutex, so a start delayed past a newer publish and
+  // start never supersedes that pass with the older expectations.
+  return locked(root, issue, () => {
+    const expected = expectedOf(root, issue, head, scope);
+    // A pass without behavior has no items to continue; its short certificate never needs a progress file.
+    need(expected.kind !== "no-behavior", "a no-behavior pass has no items to continue; run it without a progress file");
+    need(newRulesBuild(path.dirname(file), scope, expected) === true, "expectations without kind keep the old rules: no progress file, run the pass whole");
+    const key = progressKey({ config, issue, head, scope, expected });
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    return startLocked({ file, expected, key, issue, head, scope, now });
+  });
 }
 function startLocked({ file, expected, key, issue, head, scope, now }) {
   const current = readFile(file);

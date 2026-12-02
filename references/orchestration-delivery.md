@@ -58,7 +58,7 @@ Only the host writes `<root>/qa/state.json`, always through `qa.mjs state-write 
 <root> --file <state.json> --expect <revision>` (under the state mutex `qa/state-mutex.db`, which Deploy
 holds with one snapshot from its last QA check through the merge). Read the file's
 `revision` (0 without one) before reading Linear and GitHub and pass it as `--expect`;
-each write advances it, and a write over a newer revision exits 2 with `{state:
+each write and each Deploy merge (under the same mutex, gated or not) advances it, and a write over a newer revision exits 2 with `{state:
 "stale", revision}`: read, refresh and write again. Refreshed from **all paginated**
 Project Issues in Linear and their current GitHub heads before preparation,
 merge, landing record, and installation verification. Missing/unknown facts are
@@ -233,7 +233,8 @@ carries the polish duty whenever a polish task on the new rules is held before i
 or merged after its polish pass: save its `project-expected.json` with `polish: true`,
 the touched `look` items with `kind` in `taskCriteria`; a failed look there holds.
 A pass with the polish duty defers nothing as `visual`. A gate with a visual finding
-left in `lists.polish` (either scope) never closes the project: it answers
+left in `lists.polish` (either scope, or in the `gate.json` of a task merged after the
+polish task) never closes the project: it answers
 `projectOpen` instead of `closesProject`; send those rows to a held-chain fix like a
 project-pass defect. A stand gap keeps its outcome in `standGap`.
 With `qa.beforeMerge: false` the polish PR merges without the tester like any task
@@ -554,7 +555,8 @@ default stays off without an error, and an explicit `screenCheck: true` is refus
   With a list, `--outcome` is refused. The result keeps the request time and
   collection of the collector's note; remarks go to `qa/<KEY>/remarks.json` with
   their evidence copied beside the build. A sighting on an item whose remark was
-  closed on another build is a new open remark `SC-<item>@<head12>`, never the closed one.
+  closed (on another build, or on this one after a refreshed mockup) is a new open
+  remark `SC-<item>@<head12>`, never the closed one.
 - Result: write the mismatches (artboard, expected/actual, snapshot) as one
   «Изменение задачи» comment on the Issue and pass its link as `--report`: the
   live worker gets it in the gate line and fixes without a resume (a stopped

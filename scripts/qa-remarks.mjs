@@ -84,13 +84,17 @@ function addLocked(root, issue, head, entries, now) {
   for (let entry of entries) {
     need(text(entry?.id) && text(entry.source), "remark needs id and source");
     let known = remarks.find(remark => remark.id === entry.id);
-    // MONO-529 (review 3): a remark without a bug (a screen check names it by its item) that was closed is a finding
-    // of its own builds; a sighting on another build is a new finding with its own id <id>@<head12>, or the open one of
-    // that item. A repeat of the same check on the same build adds nothing.
-    if (known && (entry.bug === undefined || entry.bug === null) && known.outcome === "closed" && known.head !== head && !(known.seenOn ?? []).includes(head)) {
+    // MONO-529 (review 3): a remark without a bug (a screen check names it by its item) that was closed stays closed; a
+    // later sighting, on another build or on the same one after a refreshed mockup, is a new finding: the open remark of
+    // that item, or a new id <id>@<head12>[-n]. A repeat of a check adds nothing (it finds that open remark).
+    if (known && (entry.bug === undefined || entry.bug === null) && known.outcome === "closed") {
       const open = remarks.find(remark => (remark.id === entry.id || remark.id.startsWith(`${entry.id}@`)) && remark.outcome !== "closed");
       if (open) known = open;
-      else { entry = { ...entry, id: `${entry.id}@${head.slice(0, 12)}` }; known = remarks.find(remark => remark.id === entry.id); }
+      else {
+        const base = `${entry.id}@${head.slice(0, 12)}`;
+        let id = base; for (let n = 2; remarks.some(remark => remark.id === id); n++) id = `${base}-${n}`;
+        entry = { ...entry, id }; known = null;
+      }
     }
     if (known) {
       if (known.head !== head && !(known.seenOn ?? []).includes(head)) { known.seenOn = [...(known.seenOn ?? []), head]; changed = true; }

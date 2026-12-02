@@ -308,7 +308,7 @@ function validate(report, expected, ctx) {
     need(['passed', 'failed', 'unverified', 'excluded'].includes(item.outcome), 'item outcome required');
     need(Array.isArray(item.evidence), 'item evidence required');
     // MONO-520 (U6a): the stand cannot reach a look or state the recipe has no way to; it never holds.
-    if (item.standGap !== undefined && !(legacy && item.standGap === false)) need(item.standGap === true && item.outcome === 'unverified' && ['look', 'state'].includes(bound.kind)
+    if (item.standGap !== undefined && !(legacy && (item.standGap === false || item.standGap === null))) need(item.standGap === true && item.outcome === 'unverified' && ['look', 'state'].includes(bound.kind)
       && item.evidence.length > 0, `standGap only on an unverified look or state item with the recipe and reseed log as evidence (${item.id})`);
     if (item.carriedFrom !== undefined) {
       need(prior, 'carried items require a recheck block with purpose change');

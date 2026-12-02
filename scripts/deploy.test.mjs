@@ -949,7 +949,10 @@ test('MONO-529 Greptile: a host state write injected during the merge waits for 
   assert.equal(f.read().probe, 'held', 'the injected state write was refused while Deploy held the state');
   assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(stateFile)).tasks), ['MONO-423'], 'the state the gate read is the state at merge');
   // After the merge the host writes the state through the same lock.
-  const cli = spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'state-write', '--root', f.root, '--file', changed, '--expect', '0'], { encoding: 'utf8' });
+  // The merge advanced the revision: a refresh read before it (revision 0) is stale, a fresh one lands.
+  const write = expect => spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'state-write', '--root', f.root, '--file', changed, '--expect', expect], { encoding: 'utf8' });
+  assert.equal(write('0').status, 2);
+  const cli = write('1');
   assert.equal(cli.status, 0, cli.stderr);
   assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(stateFile)).tasks), ['MONO-423', 'MONO-500']);
 });
@@ -1056,8 +1059,19 @@ test('MONO-529 review 3: an ungated merge keeps the tester outcome apart; an ope
   // No pass saved on the head: finished, with nothing to carry.
   const h = fixture(t);
   fs.mkdirSync(path.join(h.root, 'qa'), { recursive: true });
-  fs.writeFileSync(path.join(h.root, 'qa/state.json'), JSON.stringify({ tasks: { 'MONO-423': { head: H, project: null } }, projects: {} }));
+  const stateFile = path.join(h.root, 'qa/state.json'), copy = path.join(h.root, 'copy.json');
+  fs.writeFileSync(stateFile, JSON.stringify({ tasks: { 'MONO-423': { head: H, project: null } }, projects: {} }));
+  fs.copyFileSync(stateFile, copy);
+  // The ungated merge holds the state mutex (close-polish never sees main move under it) and advances the revision.
+  h.mutate(s => { s.probeScript = probeScript; s.probeMutex = { kind: 'state-write', root: h.root, source: copy, target: stateFile }; });
   assert.equal((await h.call('merge')).state, 'merged');
+  assert.equal(h.read().probe, 'held');
+  assert.equal(JSON.parse(fs.readFileSync(stateFile)).revision, 1, 'a refresh read before the merge is now stale');
   const none = JSON.parse(fs.readFileSync(path.join(h.root, 'qa/MONO-423', H, 'gate.json')));
   assert.deepEqual([none.state, none.tester?.state, none.tester?.finished], ['not-connected', 'none', true]);
+  // Closed with nothing to carry, then an on-request pass finishes: the closed outcome brings its lists.
+  await h.call('prove'); assert.deepEqual((await h.call('outcome')).qa?.lists?.standGap ?? [], []);
+  qaGate(h, 'MONO-423', H, { green: true }); ungated(h);
+  assert.equal((await h.call('merge')).state, 'merged');
+  assert.deepEqual((await h.call('outcome')).qa.lists.standGap.map(row => row.item), ['L-EMPTY']);
 });

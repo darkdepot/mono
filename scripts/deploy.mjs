@@ -9,7 +9,7 @@ import { validateDeployConfig, affected } from './deploy-config.mjs';
 import { validateShipCertificate } from './ship-certificate.mjs';
 import { readShipSnapshot, isReviewBot, isBotCheck } from './gate.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
-import { requireQaPassed, qaDeliveryState, qaRecipeSource, MOBILE_RELEASE_LINE } from './qa-gate.mjs';
+import { requireQaPassed, qaDeliveryState, qaRecipeSource, advanceHostState, MOBILE_RELEASE_LINE } from './qa-gate.mjs';
 import { withTaskMutex, withStateMutex } from './qa-mutex.mjs';
 import { check as landingCheck } from './orchestrator/landing-guard.mjs';
 
@@ -36,7 +36,7 @@ function qaOutcome(root, run) {
   let gate = null; try { gate = JSON.parse(fs.readFileSync(gateFile(root, run.issue, run.head), 'utf8')); } catch {}
   const ungated = gate?.state === 'not-connected' && gate.tester?.finished === true;
   return (gate?.state === 'passed' || ungated) && gate.issue === run.issue && gate.head === run.head && gate.lists ? { qa: { state: gate.state, lists: gate.lists,
-    ...(ungated ? { tester: gate.tester.state } : {}),
+    ...(ungated ? { tester: gate.tester.state } : {}), ...(gate.projectOpen ? { projectOpen: gate.projectOpen } : {}),
     // MONO-522 (U8): the polish task of a project closes it even without a proven mobile release, with this line.
     ...(gate.polish ? { polish: gate.polish } : {}), ...(gate.closesProject ? { closing: MOBILE_RELEASE_LINE } : {}) } } : {};
 }
@@ -177,7 +177,7 @@ export async function runDeploy(command, request, clock = {}) {
         // polish input can tell «merged without the tester» from a missing record.
         const record = () => save(file, { issue: request.issue, head: request.head, state: qa.state, reason: qa.reason, lists: qa.lists ?? null,
           ...(typeof qa.polish === 'string' ? { polish: qa.polish } : {}), ...(qa.closesProject ? { closesProject: true } : {}),
-          ...(qa.tester ? { tester: qa.tester } : {}), at: now() });
+          ...(qa.projectOpen ? { projectOpen: qa.projectOpen } : {}), ...(qa.tester ? { tester: qa.tester } : {}), at: now() });
         if (qa.state === 'not-connected') {
           // MONO-529 (finding 10): a connected product with the merge gate off records its ungated merge too, with the
           // lists of a tester pass that did run on this head (an optional pass still feeds the polish task); an
@@ -191,7 +191,10 @@ export async function runDeploy(command, request, clock = {}) {
             const rows = Object.values(seen.lists ?? {}).some(list => list.length > 0);
             const tester = seen.state === 'waiting' ? (seen.waitingOn === 'expectations' ? 'none' : 'waiting') : seen.state;
             qa = { ...qa, lists: seen.lists ?? null,
-              tester: { state: tester, reason: seen.reason, finished: tester === 'passed' || tester === 'none' || (tester === 'failed' && rows) } };
+              // A failure is finished only as a verdict of a valid certificate (`<scope> QA failed|unverified`), never a
+              // refused report or state whose other scope happened to give rows.
+              tester: { state: tester, reason: seen.reason, finished: tester === 'passed' || tester === 'none'
+                || (tester === 'failed' && rows && /^QA: (task|project) QA (failed|unverified)$/.test(seen.reason ?? '')) } };
             record();
           } catch { /* the polish input then asks for it */ }
         } else if (qa.lists || fs.existsSync(file)) record();
@@ -221,7 +224,9 @@ export async function runDeploy(command, request, clock = {}) {
       };
       const underTasks = (keys, action) => keys.length ? withTaskMutex(request.root, keys[0], () => underTasks(keys.slice(1), action)) : action();
       const underQaMutex = (gate, action) => {
-        if (!qaConnected()) { const refusal = gate(undefined); return refusal ?? action(); }
+        // MONO-529 (review 3): an ungated merge of a product with a tester still takes the state mutex, so it never moves
+        // main while close-polish reads the tip and records its closure.
+        if (!qaConnected()) return qaRecipeSource(config) ? withStateMutex(request.root, () => gate(undefined) ?? action()) : gate(undefined) ?? action();
         return withStateMutex(request.root, () => {
           let snapshot; try { snapshot = readJson(path.join(request.root, 'qa/state.json')); } catch { snapshot = undefined; }
           return underTasks(qaTasks(snapshot), () => gate(snapshot) ?? action());
@@ -301,6 +306,8 @@ export async function runDeploy(command, request, clock = {}) {
           bindRepairs();
           persist(); // Immutable pre-merge rollback target is read back before gh writes.
           cli('gh', ['pr', 'merge', String(binding.pr), '--repo', request.repo, '--squash', '--match-head-commit', request.head]);
+          // MONO-529 (review 3): the merge advances the state revision, so a refresh read before it is refused.
+          if (qaRecipeSource(config)) try { advanceHostState(request.root); } catch { /* the merge happened; the next refresh reads it */ }
           return null;
         });
         if (late) return late;
@@ -325,7 +332,8 @@ export async function runDeploy(command, request, clock = {}) {
       return { state: 'repair-bound', outcome: 'откатили' };
     }
     // MONO-529: a gate.json recorded again after the closeout (a repaired backfill) still reaches the closed outcome.
-    if (run.closedAt) return { state: 'closed', ...run.outcome, ...(run.outcome?.qa ? {} : qaOutcome(request.root, run)) };
+    // An ungated outcome is read again: an on-request pass finished after the closeout still brings its lists.
+    if (run.closedAt) return { state: 'closed', ...run.outcome, ...(run.outcome?.qa && run.outcome.qa.state !== 'not-connected' ? {} : qaOutcome(request.root, run)) };
     if (config.landing?.validation && (run.landing?.code !== 0 || run.landing.sha !== run.merge) && ['local', 'prove', 'return', 'outcome'].includes(command))
       return { state: 'waiting-validation', outcome: null, open: true, reason: 'green landing-guard check on merge commit not recorded; resume merge', landing: run.landing ?? null };
     if (['prove', 'local', 'check', 'rollback', 'return'].includes(command)) need(target, 'affected target index required');
