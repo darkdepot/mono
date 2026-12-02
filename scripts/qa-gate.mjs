@@ -372,8 +372,10 @@ export function advanceHostState(root, { issue, head, at = new Date().toISOStrin
     const file = path.join(root, 'qa/state.json');
     let state = null; try { state = read(file); } catch {}
     if (!state || typeof state !== 'object' || Array.isArray(state)) state = { tasks: {}, projects: {} };
+    // A row still naming an earlier head of that task gets the merged one: the state never keeps it unmerged.
     for (const project of Object.values(state.projects ?? {})) for (const row of Array.isArray(project?.issues) ? project.issues : [])
-      if (row?.issue === issue && row.head === head && row.mergedAt === null) row.mergedAt = at;
+      if (row?.issue === issue && row.mergedAt === null) Object.assign(row, { head, mergedAt: at });
+    if (state.tasks?.[issue] && typeof state.tasks[issue] === 'object') state.tasks[issue].head = head;
     return swapState(root, state, currentRevision(file)).revision;
   });
 }

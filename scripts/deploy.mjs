@@ -158,6 +158,22 @@ export async function runDeploy(command, request, clock = {}) {
       // A head superseded before it merged (MONO-529) that comes back as the PR head starts a fresh run.
       if (run?.supersededBy && !run.merge) run = null;
       if (run) need(run.pr === binding.pr, 'run belongs to another PR');
+      // MONO-529 (review 3, P1 1): only a confirmed merge advances qa/state.json (its row gets GitHub's merge time), on every
+      // path: a lost merge answer or a failed write is repaired by the next merge call. A merge that owes it (qaRevision
+      // null) holds every gated merge on this root; with the gate on it is not reported and its run does not close.
+      const qaSource = () => { try { return qaRecipeSource(config); } catch { return null; } };
+      const gated = () => Boolean(qaSource()) && config.qa?.beforeMerge !== false;
+      const recordQaMerge = merged => {
+        if (run.qaRevision === undefined && (qaSource() || fs.existsSync(path.join(request.root, 'qa/state.json')))) run.qaRevision = null;
+        persist();
+        if (run.qaRevision === null) try { run.qaRevision = advanceHostState(request.root, { issue: request.issue, head: request.head, at: merged.merged_at }); persist(); }
+        catch (error) { if (gated()) throw new Error(`deploy: merge confirmed, qa/state.json not advanced (${error.message}); repeat merge`); }
+      };
+      // Repaying that debt is all a repeated call of a recorded merge does: no QA read, rollback or repair check.
+      if (run?.merge && run.qaRevision === null && pr.merged) {
+        recordQaMerge(pr);
+        return { state: run.landing && run.landing.code !== 0 ? 'waiting-validation' : 'merged', head: run.head, merge: run.merge, landing: run.landing, targets: run.targets.map(target => target.index) };
+      }
       let files, fileError;
       try { files = pages(`repos/${request.repo}/pulls/${binding.pr}/files`); }
       catch (error) { fileError = error.message; }
@@ -172,9 +188,8 @@ export async function runDeploy(command, request, clock = {}) {
       // MONO-520 (U7): QA runs before the repair binding and before any run record, so a refusal leaves
       // neither an open run nor a bound repair; its four lists go to qa/<KEY>/<head>/gate.json either way.
       const qaRefusal = snapshot => {
-        // MONO-529 (review 3, P1 1): a merge whose qa/state.json advance is still owed (its run says qaRevision null, open
-        // or closed) leaves every snapshot stale: no gated merge is authorized until its merge call is repeated.
-        const owed = !pr.merged && qaRecipeSource(config) && config.qa?.beforeMerge !== false
+        // A merge whose qa/state.json advance is still owed (open or closed run) leaves every snapshot stale.
+        const owed = !pr.merged && gated()
           && filesIn(path.dirname(runFile)).map(file => readJson(file)).find(row => row.head !== request.head && row.merge && row.qaRevision === null);
         if (owed) return { state: 'blocked', outcome: null, qa: 'waiting', reason: `QA: merge of ${owed.issue} (${owed.head}) is not recorded in qa/state.json; repeat its deploy merge`,
           lines: ['Не вливаю: прошлое вливание не записано в состояние тестировщика.'] };
@@ -328,13 +343,7 @@ export async function runDeploy(command, request, clock = {}) {
       const merged = gh(`repos/${request.repo}/pulls/${binding.pr}`);
       need(merged.merged && merged.head.sha === request.head && SHA.test(merged.merge_commit_sha) && Number.isFinite(stamp(merged.merged_at)), 'merge not confirmed');
       run.merge = merged.merge_commit_sha; run.mergedAt = stamp(merged.merged_at);
-      // MONO-529 (review 3, P1 1): only a confirmed merge advances qa/state.json (its row gets GitHub's merge time), on every
-      // path here: a lost merge answer or a failed write is repaired by the next merge call. With the gate on, the merge is
-      // not reported and the run does not close (no other deploy run opens) until then; an ungated one never stops on it.
-      if (qaRecipeSource(config) && run.qaRevision === undefined) run.qaRevision = null;
-      persist();
-      if (run.qaRevision === null) try { run.qaRevision = advanceHostState(request.root, { issue: request.issue, head: request.head, at: merged.merged_at }); persist(); }
-      catch (error) { if (qaConnected()) throw new Error(`deploy: merge confirmed, qa/state.json not advanced (${error.message}); repeat merge`); }
+      recordQaMerge(merged);
       if (run.targets.some(target => target.recipe.kind === 'pack') && config.landing) {
         const registryFile = path.join(request.root, 'workers.json');
         const entry = fs.existsSync(registryFile) ? readJson(registryFile)[request.issue] : null;

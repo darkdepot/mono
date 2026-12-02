@@ -1165,3 +1165,27 @@ test('MONO-529 review 3: an owed state advance of an ungated merge holds the nex
   toHead(F, 'MONO-424', false);
   assert.equal((await f.call('merge')).state, 'merged');
 });
+
+// MONO-529 review 3 round 2 (Codex): repaying an owed state advance is all a repeated merge call of a recorded merge
+// does, so a rollback since (only its repair Issue may merge) never blocks it; a recipe removed after a lost merge answer
+// still lets the retry advance an existing state; an invalid gated recipe keeps its structured refusal.
+test('MONO-529 review 3: an owed advance is repaid past a rollback, without a recipe, and an invalid recipe still refuses as before', async t => {
+  const f = fixture(t), state = g => JSON.parse(fs.readFileSync(path.join(g.root, 'qa/state.json')));
+  let refuse = 1; const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (from, to) => { if (refuse && String(to).endsWith(path.join('qa', 'state.json'))) { refuse--; throw Object.assign(new Error('EIO: i/o error, rename'), { code: 'EIO' }); } return rename(from, to); });
+  await f.badNew(); assert.equal(f.savedRun().qaRevision, null);
+  await f.call('rollback', { repairIssue: 'MONO-424' }); await f.call('outcome');
+  assert.equal((await f.call('merge')).state, 'merged', 'the rollback does not block repaying the debt');
+  assert.deepEqual([typeof f.savedRun().qaRevision, state(f).revision], ['number', 1]);
+  // Lost merge answer, then the QA recipe is removed: the existing state is still advanced.
+  const g = fixture(t); qaGate(g, 'MONO-423', H, { green: true });
+  g.mutate(s => { s.mergeLost = true; });
+  await assert.rejects(g.call('merge'), /connection reset/);
+  const cfg = JSON.parse(fs.readFileSync(g.config)); delete cfg.qa; fs.writeFileSync(g.config, JSON.stringify(cfg));
+  assert.equal((await g.call('merge')).state, 'merged');
+  assert.equal(state(g).revision, 1);
+  // A gated product with an invalid recipe gets the blocked answer it got before.
+  const h = fixture(t); const bad = JSON.parse(fs.readFileSync(h.config)); bad.qa.beforeMerge = true; delete bad.qa.start; fs.writeFileSync(h.config, JSON.stringify(bad));
+  const refused = await h.call('merge');
+  assert.deepEqual([refused.state, refused.qa], ['blocked', 'failed']); assert.match(refused.reason, /start is required/);
+});
