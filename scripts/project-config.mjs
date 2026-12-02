@@ -5,6 +5,7 @@ import path from "node:path";
 import process from "node:process";
 import { deliveryConfig, validateModels, validateLanding } from "./runtime.mjs";
 import { CHOICES_FILE, deprecatedFields, overlayChoices, resolveAliases } from "./settings.mjs";
+import { settingsView, renderText } from "./settings-show.mjs";
 import { preapplyMandate } from "./orchestrator/preapply.mjs";
 import { validateIdeaGate, validateResearchGate } from "./idea-gate.mjs";
 import { validatePolishGate } from "./polish-gate.mjs";
@@ -32,7 +33,7 @@ const LEGACY_FILES = [
 
 function usage() {
   console.error(
-    "Usage: node scripts/project-config.mjs --repo /path/to/project [--project-name Name] [--consumer-name LegacyName] [--write] [--clean] [--check] [--print]"
+    "Usage: node scripts/project-config.mjs --repo /path/to/project [--project-name Name] [--consumer-name LegacyName] [--write] [--clean] [--check] [--print] [--show [--json]]"
   );
   process.exit(2);
 }
@@ -43,7 +44,9 @@ function parseArgs(argv) {
     clean: false,
     projectName: "",
     print: false,
+    json: false,
     repo: "",
+    show: false,
     write: false,
   };
 
@@ -61,6 +64,10 @@ function parseArgs(argv) {
       args.check = true;
     } else if (arg === "--print") {
       args.print = true;
+    } else if (arg === "--show") {
+      args.show = true;
+    } else if (arg === "--json") {
+      args.json = true;
     } else if (arg === "--help" || arg === "-h") {
       usage();
     } else {
@@ -70,7 +77,7 @@ function parseArgs(argv) {
   }
 
   if (!args.repo) usage();
-  if (!args.write && !args.clean && !args.check && !args.print) usage();
+  if (!args.write && !args.clean && !args.check && !args.print && !args.show) usage();
   args.repo = path.resolve(args.repo);
   return args;
 }
@@ -478,6 +485,20 @@ if (args.clean) {
 if (args.print) {
   try {
     console.log(JSON.stringify(configFromRepo(args.repo, projectName), null, 2));
+    // --print shows the file as it is; the effective settings with the source of each value: --show.
+    console.error(`Effective settings with sources: node scripts/settings-show.mjs --repo ${args.repo}`);
+  } catch (error) {
+    console.error(error.message);
+    process.exit(1);
+  }
+}
+
+// The effective settings and where each value comes from (MONO-546): the same view as settings-show.mjs.
+if (args.show) {
+  try {
+    const view = settingsView({ file: monoConfigPath });
+    console.log(args.json ? JSON.stringify(view, null, 2) : renderText(view));
+    if (view.errors.length) process.exitCode = 1;
   } catch (error) {
     console.error(error.message);
     process.exit(1);

@@ -80,7 +80,7 @@ export async function compareFiles({ oldPack, newPack = OWN_ROOT, files }) {
   return rows;
 }
 
-function extractRef(ref) {
+export function extractRef(ref) {
   const archive = execFileSync('git', ['-C', OWN_ROOT, 'archive', '--format=tar', ref], { maxBuffer: 1 << 30 });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-old-'));
   try { execFileSync('tar', ['-x', '-C', dir], { input: archive }); }
