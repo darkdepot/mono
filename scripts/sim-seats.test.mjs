@@ -799,7 +799,13 @@ test('MONO-528 U1: dispatch and hold --config name one product; seats from qa.se
     assert.equal(productId(config), expected, JSON.stringify(config));
   assert.deepEqual(configRequest(productConfig(t)), { product: 'example-ledger', productName: 'Example Ledger', seats: 1 });
   assert.deepEqual(configRequest(productConfig(t, { qa: { ...mobileRecipe, seats: 3 }, dispatch: { product: 'ledger' } })), { product: 'ledger', productName: 'Example Ledger', seats: 3 });
-  assert.deepEqual(configRequest(productConfig(t, { qa: null })), { product: 'example-ledger', productName: 'Example Ledger', seats: 1 }, 'a registry recipe has one seat');
+  // A registry record counts by the mode of its section: the pack's own record is terminal; no recipe takes no seat.
+  assert.throws(() => configRequest(productConfig(t, { projectName: 'Mono Agent Workflow', qa: null })), /qa.mode terminal takes no simulator seat/);
+  assert.throws(() => configRequest(productConfig(t, { qa: null })), /no QA recipe with a mode/);
+  // The main file is read as dispatch and the QA host read it: a sibling choices file does not change the recipe.
+  const main = productConfig(t, { qa: { ...mobileRecipe, seats: 2 } });
+  fs.writeFileSync(path.join(path.dirname(main), 'mono-workflow.choices.json'), JSON.stringify({ qa: { ...mobileRecipe, mode: 'web', seats: 5 } }));
+  assert.deepEqual(configRequest(main), { product: 'example-ledger', productName: 'Example Ledger', seats: 2 });
   assert.throws(() => configRequest(productConfig(t, { qa: { ...mobileRecipe, mode: 'web' } })), /qa.mode web takes no simulator seat/);
   assert.throws(() => configRequest(productConfig(t, { qa: { ...mobileRecipe, mode: 'terminal', start: 'node cli.mjs' } })), /qa.mode terminal takes no simulator seat/);
   assert.throws(() => configRequest(productConfig(t, { qa: { ...mobileRecipe, seats: 0 } })), /seats must be a whole number/);
@@ -815,7 +821,7 @@ test('MONO-528 AE3 and the rule: one seat without qa.seats; the second pass wait
   const dir = seatsDir(t, 2), owner = session(t), root = scratch(t), config = productConfig(t), head = 'a'.repeat(40);
   hostState(root, { 'APP-1': head, 'APP-2': head });
   fs.writeFileSync(path.join(root, 'attempts.json'), JSON.stringify({ 'APP-1': 1, 'APP-2': 1 }));
-  const pass = issue => ['hold', '--config', config, '--kind', 'qa-pass', '--issue', issue, '--head', head, '--scope', 'task', '--expectations', `e-${issue}`, '--root', root];
+  const pass = issue => ['hold', '--config', config, '--kind', 'qa-pass', '--issue', issue, '--head', head, '--scope', 'task', '--expectations', `e-${issue}`, '--root', root, '--continuation', 'auto'];
   const first = await cli(t, dir, pass('APP-1'), { session: owner });
   assert.equal(first.code, EXIT.ok, first.stderr);
   assert.match(first.stdout, /^granted ticket=\S+ status=granted product=example-ledger issue=APP-1/);
@@ -862,7 +868,8 @@ test('MONO-528 rule: only the machine is full; the line names the machine holder
 test('MONO-528 U7: a repeated event, a pause, the seat to another task, the continuation waits by its own request time', async t => {
   const dir = seatsDir(t, 1), owner = session(t), root = scratch(t), head = 'c'.repeat(40);
   hostState(root, { 'APP-1': head, 'APP-2': head });
-  const passOf = (issue, continuation = 0) => ({ product: 'app', productName: 'App', seats: 1, kind: 'qa-pass', issue, head, scope: 'task', expectations: `e-${issue}`, root, continuation });
+  // The host rule's form: `--continuation auto`; the pass has no progress file (expectations without kind).
+  const passOf = (issue, continuation = 'auto') => ({ product: 'app', productName: 'App', seats: 1, kind: 'qa-pass', issue, head, scope: 'task', expectations: `e-${issue}`, root, continuation });
   const options = { dir, keeper: false, session: owner, pollMs: 10 };
   const first = await hold(passOf('APP-1'), options);
   assert.equal(first.code, EXIT.ok);
@@ -879,18 +886,28 @@ test('MONO-528 U7: a repeated event, a pause, the seat to another task, the cont
   assert.equal(stopRun(dir, first.ticket.id, run).code, EXIT.ok);
   assert.equal(status(dir, other.id).status, 'granted', 'the seat goes to the task that waited');
   // The continuation is a new ticket with its own request time; it waits behind the holder, no priority.
-  const continuation = ask(dir, passOf('APP-1', 1), owner);
+  const continuation = ask(dir, passOf('APP-1'), owner);
   assert.notEqual(continuation.id, first.ticket.id);
   assert.equal(continuation.status, 'waiting');
   assert.ok(continuation.requestedAt >= other.requestedAt);
-  assert.equal(ask(dir, passOf('APP-1', 1), owner).id, continuation.id, 'a repeated continuation event is the same ticket');
+  assert.equal(ask(dir, passOf('APP-1'), owner).id, continuation.id, 'a repeated continuation event is the same ticket');
+  assert.equal(ask(dir, passOf('APP-1', 1), owner).id, continuation.id, 'auto numbered it 1');
   assert.deepEqual(statusLines({}, { dir }), [`\`APP-1\` ${LINE}: места App 1 из 1 (\`APP-2\`), машина 1 из 1; первая в очереди`]);
   stopRun(dir, other.id, raise(dir, other.id));
   assert.equal(status(dir, continuation.id).status, 'granted');
-  const journal = readJournal(dir).filter(event => event.issue === 'APP-1');
+  let journal = readJournal(dir).filter(event => event.issue === 'APP-1');
   assert.equal(journal.filter(event => event.event === 'stand-starting').length, 1, 'one stand so far: the continuation has not started');
   assert.deepEqual(journal.filter(event => event.event === 'verdict').map(event => event.outcome), ['paused']);
   assert.deepEqual(journal.filter(event => event.event === 'requested').map(event => event.continuation), [0, 1]);
+  // The continuation finishes: a late repeat of the event files nothing and launches nothing (closed).
+  const runC = raise(dir, continuation.id);
+  verdict({ ticket: continuation.id, outcome: 'passed' }, { dir });
+  stopRun(dir, continuation.id, runC);
+  const late = await hold(passOf('APP-1'), options);
+  assert.deepEqual([late.code, late.ticket.id], [EXIT.closed, continuation.id]);
+  journal = readJournal(dir).filter(event => event.issue === 'APP-1');
+  assert.equal(journal.filter(event => event.event === 'requested').length, 2);
+  assert.throws(() => ask(dir, passOf('APP-1', 'later'), owner), /--continuation must be auto or an integer/);
 });
 
 test('MONO-528 S6: the queue reads the screen-check request and qa/state.json as the collector and the host write them after MONO-521/522', async t => {
@@ -927,4 +944,10 @@ test('MONO-528 S6: the queue reads the screen-check request and qa/state.json as
   assert.equal(status(dir, continued.id).status, 'granted');
   assert.equal(status(dir, stale.id).status, 'abandoned');
   assert.equal(readJournal(dir).find(event => event.event === 'abandoned').reason, 'qa/state.json has another head for the task');
+  // The screen check finished (`passed`, stopped) while the collector's note still stands: a replayed event with
+  // `--continuation auto` finds the event's latest ticket and launches nothing new.
+  assert.equal(ask(dir, { ...check, continuation: 'auto' }, owner).id, continued.id);
+  const done = listTickets(dir).find(ticket => ticket.kind === 'screen-check' && ticket.key.continuation === 0);
+  assert.equal(done.status, 'stopped');
+  assert.equal(readJournal(dir).filter(event => event.kind === 'screen-check' && event.event === 'requested').length, 2);
 });

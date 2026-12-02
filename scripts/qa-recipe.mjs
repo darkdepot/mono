@@ -63,3 +63,13 @@ export function qaRecipeSource(config) {
   return typeof name === 'string' && name.trim() && !/[\r\n<>]/.test(name)
     && fs.readFileSync(QA_REGISTRY, 'utf8').split('\n').includes(`<!-- mono-qa product: ${name} -->`) ? 'registry' : null;
 }
+// MONO-528: the recipe's mode, from the config block or the `## <mode>: ...` section holding the registry record;
+// null without a recipe or when the section names no mode.
+export function qaRecipeMode(config) {
+  const source = qaRecipeSource(config);
+  if (source === 'config') return config.qa.mode;
+  if (source !== 'registry') return null;
+  const lines = fs.readFileSync(QA_REGISTRY, 'utf8').split('\n');
+  const heading = lines.slice(0, lines.indexOf(`<!-- mono-qa product: ${config.projectName} -->`)).reverse().find(line => /^## /.test(line));
+  return /^## (web|terminal|mobile):/.exec(heading ?? '')?.[1] ?? null;
+}

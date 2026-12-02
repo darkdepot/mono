@@ -397,3 +397,18 @@ test('review round 2: runtime signatures, list values, prototype keys in choices
   assert.ok(settings.errors.some(error => /code-review.*different families/.test(error)), JSON.stringify(settings.errors));
   assert.equal(settings.effective.models.codex.scout.model, model('scout', 'gpt'));
 });
+
+test('MONO-528 qa.seats: the product value, else the pack default 1; a pack defaults file without the qa section gives 1', t => {
+  assert.equal(defaults.qa.seats, 1);
+  const product = readSettings({ config: { projectName: 'Fixture', qa: { seats: 3 } }, overlay: false });
+  assert.deepEqual([product.effective.qa.seats, product.sources['qa.seats']], [3, 'product']);
+  const plain = readSettings({ config: { projectName: 'Fixture' }, overlay: false });
+  assert.deepEqual([plain.effective.qa.seats, plain.sources['qa.seats']], [1, 'pack']);
+  // An earlier pack (settings-show --to) has no qa section in its defaults.
+  const older = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-older-'));
+  t.after(() => fs.rmSync(older, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(older, 'scripts'));
+  const { qa, ...rest } = defaults;
+  fs.writeFileSync(path.join(older, 'scripts/settings-defaults.json'), JSON.stringify(rest));
+  assert.equal(readSettings({ config: { projectName: 'Fixture' }, overlay: false, packRoot: older }).effective.qa.seats, 1);
+});

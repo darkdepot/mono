@@ -238,7 +238,7 @@ export function readSettings({ file, worktree, base, config, choices, overlay = 
   sources['qa.beforeMerge'] = source('qa.beforeMerge');
   sources['qa.seats'] = source('qa.seats');
   // MONO-528 (U1): the product's simulator seats; no field is the pack's one seat.
-  effective.qa = { beforeMerge: merged.qa?.beforeMerge !== false, seats: merged.qa?.seats ?? defaults.qa.seats };
+  effective.qa = { beforeMerge: merged.qa?.beforeMerge !== false, seats: merged.qa?.seats ?? defaults.qa?.seats ?? 1 };
   try { effective.qa.recipe = qaRecipeSource(merged); } catch (error) { effective.qa.recipe = null; errors.push(`qa: ${error.message}`); }
   section('design', () => { sources['design.tool'] = source('design.tool'); return { tool: getPath(merged, 'design.tool') ?? 'paper' }; });
   section('rules', () => {

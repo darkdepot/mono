@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { canonical, processStartEpoch } from './runtime.mjs';
 import { screenCheckRequestFile } from './review-rounds.mjs';
 import { productId, readSettings } from './settings.mjs';
-import { validateQaConfig } from './qa-recipe.mjs';
+import { qaRecipeMode } from './qa-recipe.mjs';
 
 // node:sqlite is experimental on older Node releases: only its ExperimentalWarning is silenced, while it loads.
 const { DatabaseSync } = await (async () => {
@@ -105,7 +105,7 @@ export function validateRequest(input) {
   need(/^[a-z0-9][a-z0-9-]*$/u.test(input.product ?? ''), '--product must be a dispatch product slug');
   need(Number.isSafeInteger(input.seats) && input.seats >= 1, '--seats must be an integer >= 1');
   need(KINDS.includes(input.kind), `--kind must be ${KINDS.join(', ')}`);
-  need(Number.isSafeInteger(input.continuation ?? 0) && (input.continuation ?? 0) >= 0, '--continuation must be an integer >= 0');
+  need(input.continuation === 'auto' || (Number.isSafeInteger(input.continuation ?? 0) && (input.continuation ?? 0) >= 0), '--continuation must be auto or an integer >= 0');
   const issue = /^[A-Z][A-Z0-9]*-[0-9]+$/u.test(input.issue ?? '');
   const head = /^[0-9a-f]{7,64}$/u.test(input.head ?? '');
   if (input.kind === 'stand') {
@@ -129,19 +129,18 @@ export function validateRequest(input) {
   }
 }
 
-// MONO-528 (U1, S4): `hold --config <file>` takes the product from the product's settings file. The product id and its
-// name come from the main file as dispatch reads it (productId, projectName), so the queue and dispatch name one
-// product; the seats from the settings reader (`qa.seats`, absent = 1). A web or terminal recipe takes no seat.
+// MONO-528 (U1, S4): `hold --config <file>` takes the product from the product's main settings file, read once and
+// as dispatch and the QA host read it (no choices overlay): the product id and name (productId, projectName), the
+// recipe and its mode, and the seats through the settings reader (`qa.seats`, absent = the pack's 1). Only a mobile
+// recipe (config block or registry record) takes a seat; web, terminal and no recipe are refused.
 export function configRequest(file) {
   let raw, settings;
-  try { raw = JSON.parse(fs.readFileSync(file, 'utf8')); settings = readSettings({ file }); }
-  catch (error) { throw new SeatError(`--config ${file} unreadable: ${error.code ?? error.message}`); }
+  try { raw = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (error) { throw new SeatError(`--config ${file} unreadable: ${error.code ?? error.message}`); }
   need(raw !== null && typeof raw === 'object' && !Array.isArray(raw), `--config ${file} must hold a settings object`);
-  const qa = settings.merged.qa;
-  if (qa !== undefined) {
-    try { validateQaConfig(qa, settings.merged); } catch (error) { throw new SeatError(`--config ${file}: ${error.message}`); }
-    need(qa.mode === 'mobile', `--config ${file}: qa.mode ${qa.mode} takes no simulator seat; only mobile checks wait in this queue`);
-  }
+  let mode;
+  try { settings = readSettings({ config: raw, overlay: false }); mode = qaRecipeMode(raw); }
+  catch (error) { throw new SeatError(`--config ${file}: ${error.message}`); }
+  need(mode === 'mobile', `--config ${file}: ${mode ? `qa.mode ${mode} takes no simulator seat` : 'no QA recipe with a mode'}; only mobile checks wait in this queue`);
   const product = productId(raw);
   need(product, `--config ${file}: no product id (orchestration.dispatch.product or projectName)`);
   return { product, productName: typeof raw.projectName === 'string' && raw.projectName.trim() ? raw.projectName.trim() : product, seats: settings.effective.qa.seats };
@@ -373,13 +372,27 @@ const view = ticket => ({ ...ticket, seat: HOLDING.has(ticket.status) });
 // Files a request (or finds the same key's ticket) and runs one grant. A cancelled or abandoned ticket of the same key
 // is requested again as a new ticket (`<id>-<n>`, its own request time and keeper); the old one stays closed, so a late
 // end or mark naming it never touches the new request. Any other ticket of the key is returned as it is.
+// MONO-528 (U5, U7): `continuation: 'auto'` lets the queue number the continuation of an event: the latest ticket of
+// the event (its key without the continuation), or the next number when that ticket stopped after a `paused` verdict.
+// A repeated event, before or after the pause, so maps to one ticket, and a finished check is never filed again.
+export function nextContinuation(state, input) {
+  let latest = null;
+  for (let n = 0; ; n++) {
+    const base = ticketId(ticketKey({ ...input, continuation: n })), ticket = state.tickets[state.keys?.[base] ?? base];
+    if (!ticket) break;
+    latest = { n, ticket };
+  }
+  if (!latest) return 0;
+  return latest.ticket.status === 'stopped' && latest.ticket.verdicts.at(-1)?.outcome === 'paused' ? latest.n + 1 : latest.n;
+}
 export function request(input, { dir = simSeatsDir(), now, session } = {}) {
   validateRequest(input);
   ensureDir(dir);
   const recorded = session ?? findSession(input.session);
-  const key = ticketKey(input), base = ticketId(key);
   return transact(dir, (state, { at, emit }) => {
     state.keys ??= {};
+    if (input.continuation === 'auto') input = { ...input, continuation: nextContinuation(state, input) };
+    const key = ticketKey(input), base = ticketId(key);
     let id = state.keys[base] ?? base, ticket = state.tickets[id];
     if (!ticket || ['cancelled', 'abandoned'].includes(ticket.status)) {
       const generation = ticket ? (ticket.generation ?? 1) + 1 : 1;
@@ -777,7 +790,7 @@ const USAGE = `Usage:
   sim-seats.mjs hold --config <product settings file> | --product <slug> [--product-name <name>] [--seats <n>]
                      --kind screen-check|qa-pass|pinned|stand
                      [--issue <KEY>] [--head <sha>] [--attempt <n>] [--collection <id>] [--scope task|project]
-                     [--expectations <digest>] [--trial <id>] [--label <text>] [--launch <id>] [--continuation <n>]
+                     [--expectations <digest>] [--trial <id>] [--label <text>] [--launch <id>] [--continuation <n>|auto]
                      [--root <dir>] [--repo <dir>] [--session <pid>]
   sim-seats.mjs mark --ticket <id> --stand starting --attempt <id>
   sim-seats.mjs mark --ticket <id> --stand ready --udid <udid> [--run <id>]
@@ -797,7 +810,7 @@ function parse(argv) {
     const flag = argv[i];
     need(/^--[a-z-]+$/u.test(flag ?? '') && argv[i + 1] !== undefined, `bad argument ${flag}\n${USAGE}`);
     const name = flag.slice(2).replace(/-([a-z])/gu, (_, c) => c.toUpperCase());
-    args[name] = NUMBERS.has(name) ? Number(argv[i + 1]) : argv[i + 1];
+    args[name] = NUMBERS.has(name) && !(name === 'continuation' && argv[i + 1] === 'auto') ? Number(argv[i + 1]) : argv[i + 1];
   }
   return args;
 }

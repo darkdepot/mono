@@ -1355,7 +1355,7 @@ it before rolling back to an earlier one, whose validator refuses the field.
 
 ```bash
 node '<pack-root>/scripts/sim-seats.mjs' hold --config <file> | --product <slug> [--product-name <name>] [--seats <n>] \
-  --kind screen-check|qa-pass|pinned|stand [--issue <KEY>] [--continuation <n>] [--session <pid>] ...
+  --kind screen-check|qa-pass|pinned|stand [--issue <KEY>] [--continuation <n>|auto] [--session <pid>] ...
 node '<pack-root>/scripts/sim-seats.mjs' mark --ticket <id> --stand starting --attempt <id>
 node '<pack-root>/scripts/sim-seats.mjs' mark --ticket <id> --stand ready --udid <udid> [--run <id>]
 node '<pack-root>/scripts/sim-seats.mjs' mark --ticket <id> --check started|ended --udid <udid> --evidence <record>
@@ -1370,7 +1370,11 @@ issue, attempt, head and `--collection`; a QA pass issue, head, `--scope
 task|project` and `--expectations`; a pinned version head, `--expectations`
 and `--trial` (its issue is only a label); a `stand` launch `--issue` or `--label` and a
 stable `--launch` id; each with `--continuation` (a continuation after a pause
-is a new ticket with its own request time). The same key returns the same
+is a new ticket with its own request time). `--continuation auto`, the host
+rule's form, lets the queue number it: the event's latest ticket, or the next
+number once that ticket stopped after a `paused` verdict, so a repeated event
+before or after a pause is one ticket and a finished check is not filed again
+(exit 6). The same key returns the same
 ticket; a hold that filed an earlier request of a key reopened after
 cancellation sees it closed. Before a grant a screen check must still match `collectionId` and head
 of `consumed/<KEY>-a<N>/screen-check-request.json` under `--root`, a QA pass
