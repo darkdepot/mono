@@ -136,10 +136,10 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(self
     if (json) console.log(JSON.stringify(result, null, 2));
     else {
       for (const entry of result.files) console.log(`${entry.bytes}\t${entry.approximate_tokens}\t${entry.path}`);
-      console.log(`Read budget: ${result.bytes} bytes / ~${result.approximate_tokens} tokens; ${result.files.length} files; ceiling ${result.ceiling_bytes} bytes; ${result.within_ceiling ? "PASS" : "FAIL"}`);
+      console.log(`Read budget: ${result.bytes} bytes / ~${result.approximate_tokens} tokens; ${result.files.length} files; ceiling ${result.ceiling_bytes} bytes; remaining ${result.ceiling_bytes - result.bytes} bytes; ${result.within_ceiling ? "PASS" : "FAIL"}`);
     }
     const deploy = skills === DELIVERY_SKILLS ? measureReadBudget(root, { skills: ['deploy'] }) : null;
-    if (deploy && !json) console.log(`Deploy: ${deploy.bytes} bytes; ceiling ${deploy.ceiling_bytes}; ${deploy.within_ceiling ? 'PASS' : 'FAIL'}`);
+    if (deploy && !json) console.log(`Deploy: ${deploy.bytes} bytes; ceiling ${deploy.ceiling_bytes} bytes; remaining ${deploy.ceiling_bytes - deploy.bytes} bytes; ${deploy.within_ceiling ? 'PASS' : 'FAIL'}`);
     process.exitCode = result.within_ceiling && (!deploy || deploy.within_ceiling) ? 0 : 1;
   } catch (error) {
     console.error(`Read budget: ${error.message}`);

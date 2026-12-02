@@ -1,7 +1,7 @@
 # Вход и старт
 
 Читай config/Git/базу; диспатч задаёт ветку/контекст, иначе свежие Linear/комментарии.
-Допуск/Context seam — worker-contract; Handoff-находки закрыты/приняты/отложены.
+Допуск/Context seam/PC-016/PC-019 — worker-contract; Handoff-находки закрыты/приняты/отложены.
 
 До capture-criteria и любой записи кода — одна проверка старта:
 без диспатча `node <pack-root>/scripts/idea-gate.mjs check --mode approved --snapshot <dir> --config <path>`;
@@ -14,16 +14,13 @@
 Диспатч: Two-Phase Dispatch Handshake/Resume по worker-contract; после переходов
 Delivery/read-back без повтора identity, иначе текущее состояние. Самостоятельно:
 утверждённый пакет/старт, Ready (старый Discovery без Ready) → Delivery,
-mono:check delivery/read-back. issue-only-lane: только Issue → started/read-back.
-
-Старт/PC-016/PC-019 — Context seam в worker-contract.
+mono:check delivery/read-back; issue-only-lane: только Issue → started/read-back.
 
 После допуска, до кода, из корня рабочей копии:
-`node <pack-root>/scripts/delivery-state.mjs capture-criteria --issue <KEY> --attempt <N> --issue-file <file> --root <delivery-root>`.
-file: snapshot/issue-<KEY>.md либо стартовое чтение Issue. Самостоятельно
-`--root .orchestrator`: абсолютный путь от текущей папки.
-`<delivery-root>/reports/<KEY>-criteria-a<N>.json` неизменно; не коммить.
-Отказ захвата — blocked, публикация без выдуманных критериев по worker-contract.
+`node <pack-root>/scripts/delivery-state.mjs capture-criteria --issue <KEY> --attempt <N> --issue-file <file> --root <delivery-root>`
+(file: snapshot/issue-<KEY>.md либо стартовое чтение Issue; самостоятельно
+`--root .orchestrator` абсолютным путём). `<delivery-root>/reports/<KEY>-criteria-a<N>.json`
+неизменно, не коммить. Отказ захвата — blocked, без выдуманных критериев.
 Чужие движки/помощник уроков не нужны.
 
 Устаревшее задание/иной риск/пакет — стоп. Старт в capsule.decisions/отчёте,

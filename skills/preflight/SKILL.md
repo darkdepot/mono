@@ -26,7 +26,7 @@ Read when:
 - `references/review-admission.md` — review rounds, findings or parks.
 
 Before work/resume: identity, package/config/checks, git/diff/base, start
-comments/certificates; apply worker snapshot/Linear Writes rules.
+comments/certificates, worker snapshot/Linear Writes rules.
 
 ## Workflow
 
