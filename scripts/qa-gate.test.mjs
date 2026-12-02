@@ -1026,6 +1026,8 @@ test('MONO-522 review: closure retries answer from the closure, a symlinked buil
 });
 
 test('MONO-522 review: a held fix after a polish PR is checked as an ordinary task, the polish PR as polish', t => {
+  // MONO-529 (finding 4): the fix's own task stays ordinary; its project pass carries the polish duty (look holds),
+  // which a report without look items meets as before.
   const f = fixture(t), p = polishProject(f), pr = 'e'.repeat(40), fix = 'EXAMPLE-6', fixHead = '7'.repeat(40);
   f.state.projects.project.issues[3].head = pr; f.state.tasks[p.polish].head = pr;
   f.state.projects.project.heldIssues = [p.polish, fix];
@@ -1036,7 +1038,6 @@ test('MONO-522 review: a held fix after a polish PR is checked as an ordinary ta
   const polishTask = f.save('task', p.polish, pr);
   polishTask.expected.expectedItems = [look]; polishTask.expected.taskCriteria = ['L1']; Object.assign(polishTask.cert.items[0], { id: 'L1', source: 'design' }); polishTask.flush();
   f.save('task', fix, fixHead); f.save('project', fix, fixHead, build);
-  // The project report of the unlabelled fix is not a polish report, whichever held task is being merged.
   const held = qaDeliveryState({ ...p.input, head: pr, shipCertificate: polishTask.expected.shipCertificate });
   assert.equal(held.state, 'passed', held.reason);
   assert.equal(qaDeliveryState({ root: f.root, config: f.config, issue: fix, head: fixHead,
@@ -1136,4 +1137,54 @@ test('MONO-529 finding 1: a kind-less build has no progress file; an open one be
   const k = passGate(t);
   startPass({ ...k.base, config: k.config, now: at(0) });
   assert.equal(qaDeliveryState(k.input).state, 'waiting');
+});
+
+// MONO-529 finding 4: chain [P, F] (a project defect found on the polish PR). The project pass moves to F, a task
+// without the label and without mockup items; the polish duty moves with it: a failed look on F's build holds, whether
+// P or F is being merged, and the project never closes on it.
+test('MONO-529 finding 4: the project pass of the chain after a polish task holds on look', t => {
+  const f = fixture(t), p = polishProject(f), pr = 'e'.repeat(40), fix = 'EXAMPLE-6', fixHead = '7'.repeat(40);
+  f.state.projects.project.issues[3].head = pr; f.state.tasks[p.polish].head = pr;
+  f.state.projects.project.heldIssues = [p.polish, fix];
+  f.state.projects.project.issues.push({ issue: fix, head: fixHead, statusType: 'started', mergedAt: null, labels: [] });
+  f.state.tasks[fix] = { head: fixHead, project: 'project' }; f.saveState();
+  const build = [...p.build.slice(0, 2), { issue: p.polish, head: pr }, { issue: fix, head: fixHead }];
+  const look = { id: 'L1', source: 'design', expectation: 'Artboard 01 1 to 1', kind: 'look', artboard: 'artboard-01', mode: 'light' };
+  const polishTask = f.save('task', p.polish, pr);
+  polishTask.expected.expectedItems = [look]; polishTask.expected.taskCriteria = ['L1'];
+  Object.assign(polishTask.cert.items[0], { id: 'L1', source: 'design', expectation: look.expectation }); polishTask.flush();
+  f.save('task', fix, fixHead);
+  // F's project pass rechecks the touched look; it still differs and the tester files it as a visual successor.
+  const project = f.save('project', fix, fixHead, build);
+  project.expected.expectedItems.push(look);
+  project.cert.items.push({ id: 'L1', source: 'design', expectation: look.expectation, outcome: 'failed', reason: 'glyph differs', evidence: project.cert.items[0].evidence });
+  project.cert.bugs = [{ id: 'B1', class: 'successor', why: 'visual', item: 'L1', summary: 'glyph differs' }]; project.flush();
+  const shipOf = (key, sha) => `mono-ship green certificate\nShip: green\nIssue(s): ${key}\nHead SHA: ${sha}\nPR: #1`;
+  const mergeP = () => qaDeliveryState({ ...p.input, head: pr, shipCertificate: polishTask.expected.shipCertificate });
+  const mergeF = () => qaDeliveryState({ root: f.root, config: f.config, issue: fix, head: fixHead, shipCertificate: shipOf(fix, fixHead) });
+  // The pass carries the duty: its look must be a task criterion.
+  assert.match(mergeP().reason, /look item L1 must be in taskCriteria/);
+  project.expected.taskCriteria = ['C1', 'L1']; project.flush();
+  for (const merge of [mergeP, mergeF]) {
+    const state = merge();
+    assert.equal(state.state, 'failed'); assert.match(state.reason, /why visual must be a successor on a look item outside the polish task/);
+    assert.equal(state.closesProject, undefined);
+  }
+  // Reported as a holding look (a task criterion of this pass), it holds too.
+  project.cert.bugs = []; project.cert.verdict = 'failed'; project.flush();
+  assert.deepEqual([mergeP().state, items(mergeP().lists.holding)], ['failed', ['L1']]);
+  // P merged after a polish pass (its gate.json says so), F last: F's project pass still holds the look; the project
+  // closes only when it passes.
+  Object.assign(f.state.projects.project.issues[3], { mergedAt: '2026-12-04T00:00:00Z' }); f.saveState();
+  fs.writeFileSync(path.join(polishTask.dir, 'gate.json'), JSON.stringify({ issue: p.polish, head: pr, state: 'passed', polish: 'project', lists: {} }));
+  assert.deepEqual([mergeF().state, mergeF().closesProject], ['failed', undefined]);
+  project.cert.items[1] = { ...project.cert.items[1], outcome: 'passed' }; delete project.cert.items[1].reason; project.cert.verdict = 'passed'; project.flush();
+  assert.deepEqual([mergeF().state, mergeF().closesProject], ['passed', true]);
+  // Without a polish task on the new rules (a label on kind-less expectations), the same look stays a visual remark.
+  polishTask.expected.expectedItems = [{ id: 'L1', source: 'design', expectation: look.expectation }]; polishTask.flush();
+  fs.rmSync(path.join(polishTask.dir, 'gate.json'));
+  project.expected.taskCriteria = ['C1']; project.cert.items[1] = { ...project.cert.items[1], outcome: 'failed', reason: 'glyph differs' };
+  project.cert.bugs = [{ id: 'B1', class: 'successor', why: 'visual', item: 'L1', summary: 'glyph differs' }]; project.flush();
+  f.state.projects.project.issues[3].mergedAt = null; f.saveState();
+  assert.deepEqual([mergeF().state, items(mergeF().lists.polish)], ['passed', ['L1']]);
 });

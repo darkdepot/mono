@@ -13,6 +13,7 @@ const registry = fileURLToPath(new URL('../references/qa-recipes.md', import.met
 const sha = value => /^[a-f0-9]{40}$/.test(value ?? '');
 const need = (ok, message) => { if (!ok) throw new Error(`QA: ${message}`); };
 const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+const kinded = items => Array.isArray(items) && items.some(item => item?.kind !== undefined);
 
 export function qaRecipeSource(config) {
   if (Object.hasOwn(config, 'qa')) { validateQaConfig(config.qa, config); return 'config'; }
@@ -128,6 +129,13 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
     last = Boolean(project) && project.issues.filter(row => !row.labels.includes('Этап')
       && !['canceled', 'duplicate'].includes(row.statusType) && row.mergedAt === null).every(row => row.issue === issue);
     closesProject = last && project.issues.some(row => row.issue !== issue && row.labels.includes(POLISH_LABEL) && row.mergedAt !== null && mergedPolish(row));
+    // MONO-529 (finding 4): once the polish task is on the new rules, the project pass of every later build carries its
+    // duty (look holds): a polish task held in the chain before the final build (its task expectations carry kind), or
+    // one that merged after a polish pass. The final build's own task may well have no mockup items at all.
+    const kindedAt = row => { try { return kinded(read(path.join(root, 'qa', row.issue, row.head, 'task-expected.json')).expectedItems); } catch { return false; } };
+    const carriedPolish = target => Boolean(project) && project.issues.some(row => row.issue !== target.issue && row.labels.includes(POLISH_LABEL)
+      && !row.labels.includes('Этап') && !['canceled', 'duplicate'].includes(row.statusType) && sha(row.head)
+      && (row.mergedAt === null ? (project.heldIssues ?? []).includes(row.issue) && kindedAt(row) : mergedPolish(row)));
     // A project polish closes on main only after every other task merged (a fix of the project pass included), so the
     // project pass on that SHA is always required.
     if (mode === 'main-final' && project) {
@@ -156,10 +164,9 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       const open = honourProgress && openPassReason(root, target.issue, target.head, scope);
       if (open) throw Object.assign(new Error(`QA: ${open}`), { code: 'QA_PASS_OPEN' });
       // New rules only: the task expectations of that build carry `kind` (the project pass reads its task's).
-      const kinded = items => Array.isArray(items) && items.some(item => item?.kind !== undefined);
       const taskItems = scope === 'task' ? expected.expectedItems : target.issue === issue ? (taskPolish ? [{ kind: 'look' }] : [])
         : (() => { try { return read(path.join(dir, 'task-expected.json')).expectedItems; } catch { return []; } })();
-      expected.polish = targetPolish && kinded(taskItems);
+      expected.polish = (targetPolish && kinded(taskItems)) || (scope === 'project' && carriedPolish(target));
       if (scope === 'task' && target.issue === issue) taskPolish = expected.polish;
       // The saved fingerprint is verified against the live recipe, never replaced by it;
       // the certificate check then compares it with the prior pass.
