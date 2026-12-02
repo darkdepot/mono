@@ -14,6 +14,8 @@ const own = path.resolve(import.meta.dirname, '..');
 const defaults = packDefaults();
 const model = (role, family) => defaults.models.roles[role][family].model;
 const effort = (role, family) => defaults.models.roles[role][family].effort;
+// A model the next pack releases for the code reviewer: another name from the defaults file.
+const nextReviewer = defaults.models.roles['worker-default'].gpt.model;
 const legacyWorker = defaults.models.legacyNames['worker-default'].gpt.at(-1);
 const pairings = config => ['autoreview', 'code-review'].flatMap(reviewerRole => runtime.requiredPairings(config, { reviewerRole }))
   .map(pair => ({ ...pair, linearDecision: 'https://linear.app/fixture/issue/FIX-1#comment-1', by: 'fixture', date: '2026-11-27' }));
@@ -116,7 +118,7 @@ test('«сменится с X на Y» only against another pack with the defaul
       fs.writeFileSync(path.join(pack, 'VERSION'), '9.9.9\n');
     }
     const defaultsFile = path.join(next, 'scripts/settings-defaults.json'), edited = JSON.parse(fs.readFileSync(defaultsFile, 'utf8'));
-    edited.models.roles['code-review'].gpt.model = 'gpt-9-fixture';
+    edited.models.roles['code-review'].gpt.model = nextReviewer;
     edited.models.roles.qa.claude.effort = 'xhigh';
     edited.delivery.pollSec = 11;
     edited.delivery.evidenceLimitSec = 9000;
@@ -126,14 +128,14 @@ test('«сменится с X на Y» only against another pack with the defaul
 
     const changed = show('--config', file, '--to', next);
     assert.equal(changed.status, 0, changed.stderr);
-    assert.ok(changed.stdout.includes(`Ревьюер кода: ${model('code-review', 'gpt')}, глубина ${effort('code-review', 'gpt')}, следует за паком; модель сменится с ${model('code-review', 'gpt')} на gpt-9-fixture`), changed.stdout);
+    assert.ok(changed.stdout.includes(`Ревьюер кода: ${model('code-review', 'gpt')}, глубина ${effort('code-review', 'gpt')}, следует за паком; модель сменится с ${model('code-review', 'gpt')} на ${nextReviewer}`), changed.stdout);
     assert.ok(changed.stdout.includes('Доставка, pollSec: 10, следует за паком, сменится с 10 на 11'), changed.stdout);
     // Pinned by the product: no change line.
     assert.ok(changed.stdout.includes('Доставка, evidenceLimitSec: 5400, закреплено продуктом\n'), changed.stdout);
     assert.ok(changed.stdout.includes(`Тестировщик (модель): ${model('qa', 'claude')}, глубина ${effort('qa', 'claude')}, следует за паком; глубина сменится с ${effort('qa', 'claude')} на xhigh`), changed.stdout);
     assert.doesNotMatch(changed.stdout, /^Основной исполнитель:.*сменится/m);
     const json = JSON.parse(show('--config', file, '--to', next, '--json').stdout);
-    assert.deepEqual(json.roles['code-review'].codex.model.change, { from: model('code-review', 'gpt'), to: 'gpt-9-fixture' });
+    assert.deepEqual(json.roles['code-review'].codex.model.change, { from: model('code-review', 'gpt'), to: nextReviewer });
     assert.equal(json.comparison.available, true);
     assert.deepEqual(json.comparison.errors, []);
 
