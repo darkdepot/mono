@@ -309,12 +309,14 @@ export function collectorStatus(options) {
   const holder = readJson(lock);
   return { status: lockTreeDead(holder) ? "stale" : "running-or-unverified", ...holder };
 }
-export function collectorStop(options) {
+// MONO-542: retire stops the collector with SIGKILL, so the collector's own cleanup never changes reports/
+// before the retire plan exists.
+export function collectorStop(options, signal = "SIGTERM") {
   const status = collectorStatus(options);
   if (status.status === "stopped") return status;
   if (status.status === "stale") { reclaimLock(lockPath(options)); return { status: "stopped" }; }
   if (!status.procStart || processStart(status.pid) !== status.procStart) throw new Error("collector incarnation not verified; refusing signal");
-  process.kill(status.pid, "SIGTERM");
+  process.kill(status.pid, signal);
   return { status: "stopping", pid: status.pid };
 }
 if (isMain(import.meta.url)) {

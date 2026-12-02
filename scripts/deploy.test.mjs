@@ -1115,11 +1115,20 @@ test('AE3 managed Issue: no workerAttempt, a retired attempt and a foreign certi
   await assert.rejects(f.call('merge', { workerAttempt: 1, certificate: botCert }), /attempt 1 is retired/);
   await assert.rejects(f.call('merge', { workerAttempt: 2, certificate: botCert }), /certificate differs from the confirmed Ship of attempt 2/);
   await assert.rejects(f.call('merge', { workerAttempt: 3 }), /not the registered attempt 2/);
+  await assert.rejects(f.call('merge', { workerAttempt: 2, certificate: `${cert(H)}\n` }), /certificate differs/);
   assert.equal(merges(f), 0); assert.equal(f.read().merged, false);
   assert.equal((await f.call('merge', { workerAttempt: 2 })).state, 'merged');
   assert.equal(merges(f), 1);
   // A repeat after the merge (waiting-validation, backfill) is not gated.
   assert.equal((await f.call('merge')).state, 'merged');
+});
+
+test('AE3 a first attempt registered while the merge gates run is checked again right before the merge', async t => {
+  const f = fixture(t);
+  // The fake GitHub snapshot read (after the early check) registers the Issue in attempts.json.
+  f.mutate(s => { s.writeOnSnapshot = { file: path.join(f.root, 'attempts.json'), body: JSON.stringify({ 'MONO-423': 1 }) }; });
+  await assert.rejects(f.call('merge'), /workerAttempt .*required; PR stays open/);
+  assert.equal(merges(f), 0); assert.equal(f.read().merged, false);
 });
 
 test('AE3 an unfinished retire plan refuses the merge; retry and merge serialize in both orders', async t => {

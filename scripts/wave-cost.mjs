@@ -233,7 +233,11 @@ function collectWorker(root, logs) {
 
 function loadJsonReports(root, issue) {
   const reports = [];
-  for (const directory of ["reports", "consumed"]) {
+  // MONO-542: a retired attempt keeps its reports in consumed/KEY-aN/retired/{reports,fallback}/.
+  const consumed = path.join(root, "consumed");
+  const retired = isDirectory(consumed) ? fs.readdirSync(consumed).filter((name) => name.startsWith(`${issue}-a`))
+    .flatMap((name) => ["reports", "fallback"].map((place) => path.join("consumed", name, "retired", place))) : [];
+  for (const directory of ["reports", "consumed", ...retired]) {
     const absoluteDir = path.join(root, directory);
     if (!isDirectory(absoluteDir)) continue;
     for (const name of fs.readdirSync(absoluteDir)) {

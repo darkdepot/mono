@@ -32,7 +32,7 @@ function requireCurrentAttempt(request) {
   try { ({ report } = confirmedShip(request.root, entry)); }
   catch (error) { need(false, `no confirmed green Ship of attempt ${number}: ${error.message}; PR stays open`); }
   need(report.head === request.head, `confirmed Ship of attempt ${number} is on ${report.head}, not this head; PR stays open`);
-  need(String(report.certificate).trim() === String(request.certificate).trim(), `certificate differs from the confirmed Ship of attempt ${number}; PR stays open`);
+  need(report.certificate === request.certificate, `certificate differs from the confirmed Ship of attempt ${number}; PR stays open`);
 }
 
 const scripts = path.dirname(fileURLToPath(import.meta.url));
@@ -331,6 +331,8 @@ export async function runDeploy(command, request, clock = {}) {
           if (request.afk && run.targets.some(target => target.recipe.kind === 'vercel' && !browserReady(target))) return { state: 'waiting-morning', outcome: null, reason: 'browser with Vercel login not ready' };
           return qaRefusal(snapshot);
         }, () => {
+          // An attempt registered or retired while the gates ran is checked again right before the merge.
+          requireCurrentAttempt(request);
           bindRepairs();
           persist(); // Immutable pre-merge rollback target is read back before gh writes.
           cli('gh', ['pr', 'merge', String(binding.pr), '--repo', request.repo, '--squash', '--match-head-commit', request.head]);

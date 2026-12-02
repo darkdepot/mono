@@ -4,9 +4,10 @@
 // deploy.lock, dispatch.lock and launch.lock (the order of deploy and landing bookkeeping).
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import { spawn, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { atomicJson, canonical, readJson, withLock, reclaimLock, lockTreeDead, processTable, syncDir, isMain } from "../runtime.mjs";
+import { atomicJson, canonical, readJson, reclaimLock, lockTreeDead, processTable, processStart, processStartEpoch, syncDir, isMain } from "../runtime.mjs";
 import { commandFlags, allowedFlags, confirmedShip, retireFiles } from "./command-state.mjs";
 import { collectorStop } from "./collector.mjs";
 import { collectorLock, hostRunsInProgress, stopHostGroup } from "../review-rounds.mjs";
@@ -86,40 +87,44 @@ export function checkMode(options, entry) {
 }
 
 // ---- processes (U3) --------------------------------------------------------------------------------------
-// A group is stopped when no live member carries its id. A live leader with the recorded start identity confirms
-// the group; a live pid with another start identity is not ours (ours is stopped); a dead leader with a live group
-// cannot be confirmed.
+// A group is stopped when no live member carries its id. A live leader with the recorded start identity that leads
+// the recorded group confirms it; a live pid with another start identity is not ours (our group is gone, its id can
+// only be reused once it is empty); a dead leader with a live group, or a leader outside the recorded group, cannot
+// be confirmed.
 export function groupState(record, table) {
   const live = table.filter(row => !row.state.startsWith("Z"));
-  const members = live.filter(row => row.group === record.group);
   const leader = live.find(row => row.pid === record.pid);
   if (leader) {
     if (!record.procStart) return "unconfirmed";
-    if (sameStart(leader.procStart, record.procStart)) return "live";
-    return members.some(row => row.pid !== record.pid) ? "unconfirmed" : "stopped";
+    if (!sameStart(leader.procStart, record.procStart)) return "stopped";
+    return leader.group === record.group ? "live" : "unconfirmed";
   }
-  return members.length ? "unconfirmed" : "stopped";
+  return live.some(row => row.group === record.group) ? "unconfirmed" : "stopped";
 }
+const gateRecord = (name, gate) => ({ name, pid: gate.pid, procStart: gate.procStart ?? null, group: gate.processGroup ?? gate.pid });
+// Host-owned records first (registry, consumed/KEY-aN/collections/), then the collector lock in reports/.
 function attemptProcesses(root, issue, attempt, entry) {
   const found = [], seen = new Set();
-  const add = (name, record) => {
+  const add = record => {
     const id = `${record.pid}:${record.procStart}`;
-    if (seen.has(id)) return; seen.add(id); found.push({ name, ...record });
+    if (!seen.has(id)) { seen.add(id); found.push(record); }
   };
   if (Number.isSafeInteger(entry.pid) && entry.pid > 0)
-    add("worker", { pid: entry.pid, procStart: entry.procStart ?? null, group: entry.processGroup ?? entry.pid });
-  const collections = path.join(root, "consumed", `${issue}-a${attempt}`, "collections");
-  for (const file of jsonFiles(collections)) {
+    add({ name: "worker", pid: entry.pid, procStart: entry.procStart ?? null, group: entry.processGroup ?? entry.pid });
+  const holder = collectorHolder(root, issue, attempt);
+  if (holder) add({ name: "collector", collector: true, pid: holder.pid, procStart: holder.procStart ?? null, group: holder.processGroup ?? holder.pid });
+  if (holder?.gate) add(gateRecord("gate", holder.gate));
+  for (const file of jsonFiles(path.join(root, "consumed", `${issue}-a${attempt}`, "collections"))) {
     const started = readJson(file), id = path.basename(file, ".json");
-    if (started.gate) add(`gate ${id}`, { pid: started.gate.pid, procStart: started.gate.procStart ?? null, group: started.gate.processGroup ?? started.gate.pid });
-    for (const reviewer of started.reviewers ?? []) add(`reviewer ${id} ${reviewer.pid}`, { pid: reviewer.pid, procStart: reviewer.procStart ?? null, group: reviewer.group ?? reviewer.pid });
+    if (started.gate) add(gateRecord(`gate ${id}`, started.gate));
+    for (const reviewer of started.reviewers ?? []) add({ name: `reviewer ${id} ${reviewer.pid}`, pid: reviewer.pid, procStart: reviewer.procStart ?? null, group: reviewer.group ?? reviewer.pid });
   }
   return found;
 }
 function hostRuns(root, issue, attempt) {
   const pins = path.join(root, "dispatch", `${issue}-a${attempt}`, "pins.json");
   return hostRunsInProgress(root).map(marker => ({ marker, state: readJson(marker) })).filter(({ state }) => state.pinsFile === pins && state.group !== null)
-    .map(({ marker, state }) => ({ name: `host check ${path.basename(marker, ".running")}`, group: state.group, procStart: state.procStart ?? null }));
+    .map(({ marker, state }) => ({ name: `host check ${path.basename(marker, ".running")}`, host: true, group: state.group, procStart: state.procStart ?? null }));
 }
 function collectorHolder(root, issue, attempt) {
   const file = collectorLock(root, issue, attempt);
@@ -131,64 +136,68 @@ const until = async (done, ms) => {
   while (!done()) { if (Date.now() >= deadline) return false; await new Promise(resolve => setTimeout(resolve, 100)); }
   return true;
 };
-async function stopGroup(record) {
+// Every signal follows a fresh identity check of the same group; an identity that stops being confirmed is never signalled.
+async function stopGroup(record, signals = ["SIGTERM", "SIGKILL"]) {
   const { graceMs, killMs } = waits();
-  const stopped = () => groupState(record, table()) === "stopped";
-  for (const [signal, ms] of [["SIGTERM", graceMs], ["SIGKILL", killMs]]) {
-    if (stopped()) return true;
+  for (const [index, signal] of signals.entries()) {
+    const state = groupState(record, table());
+    if (state === "stopped") return true;
+    if (state !== "live") return false;
     try { process.kill(-record.group, signal); } catch (error) { if (!["ESRCH", "EPERM"].includes(error.code)) throw error; }
-    if (await until(stopped, ms)) return true;
+    if (await until(() => groupState(record, table()) === "stopped", index ? killMs : graceMs)) return true;
   }
-  return false;
+  return groupState(record, table()) === "stopped";
 }
-// Identity of every process is checked before the first signal; the collector stops first so it launches no new gate.
+// Identity of every process is checked before the first signal. The collector is stopped first (SIGKILL through
+// collectorStop, so its own cleanup never touches reports/ and it launches no new gate), then gates, then reviewers
+// read again after the gates are gone, host checks and the worker. Passes repeat until one finds nothing live, so a
+// process registered meanwhile (a collector started by an earlier resume, a reviewer of a dying gate) is caught too.
 export async function stopAttempt(root, issue, attempt, entry) {
-  const named = [], failed = [];
-  const verify = list => {
-    if (!list.length) return;
-    const rows = table();
-    for (const record of list) {
-      if (!Number.isSafeInteger(record.pid) || record.pid <= 0 || !Number.isSafeInteger(record.group) || record.group <= 0) refuse(`${record.name}: identity unavailable`);
-      if (groupState(record, rows) === "unconfirmed") refuse(`${record.name} ${record.pid}: identity not confirmed`);
+  const stopped = new Map();
+  const state = (record, rows) => record.host ? hostState(record, rows) : groupState(record, rows);
+  const named = () => stopped.size ? `; stopped: ${[...stopped.keys()].join(", ")}` : "";
+  let first = true;
+  for (let pass = 0; pass < 4; pass++) {
+    const records = [...attemptProcesses(root, issue, attempt, entry), ...hostRuns(root, issue, attempt)].sort((a, b) => rank(a) - rank(b));
+    const rows = records.length ? table() : [];
+    for (const record of records) if (state(record, rows) === "stopped" && !stopped.has(record.name)) stopped.set(record.name, "already stopped");
+    const live = records.filter(record => state(record, rows) !== "stopped");
+    if (!live.length) return [...stopped.keys()];
+    for (const record of live) {
+      if (record.host ? !Number.isSafeInteger(record.group) || record.group <= 0 || !record.procStart :
+        !Number.isSafeInteger(record.pid) || record.pid <= 0 || !Number.isSafeInteger(record.group) || record.group <= 0) refuse(`${record.name}: identity unavailable`);
+      if (state(record, rows) === "unconfirmed") refuse(`${record.name} ${record.pid ?? record.group}: identity not confirmed${named()}`);
     }
-  };
-  const holder = collectorHolder(root, issue, attempt);
-  let collector = null;
-  if (holder) {
-    let dead; try { dead = lockTreeDead(holder); } catch (error) { refuse(`collector: process state unavailable: ${error.message}`); }
-    if (!dead) collector = { name: "collector", pid: holder.pid, procStart: holder.procStart ?? null, group: holder.processGroup ?? holder.pid, gate: holder.gate ?? null };
+    for (const record of live) {
+      let done;
+      if (record.host) done = !(await stopHostGroup(record.group, record.procStart));
+      else {
+        if (record.collector) try { collectorStop({ root, issue, attempt }, "SIGKILL"); } catch (error) { refuse(`collector: ${error.message}${named()}`); }
+        done = await stopGroup(record, record.collector ? ["SIGKILL"] : undefined);
+      }
+      if (first) { first = false; crashPoint("after-first-stop"); }
+      // A later record may depend on this one being gone (gates after the collector, reviewers after their gate).
+      if (!done) refuse(`not stopped within the wait: ${record.name}${named()}`);
+      stopped.set(record.name, "stopped");
+    }
   }
-  const first = attemptProcesses(root, issue, attempt, entry);
-  if (collector?.gate) first.push({ name: "gate", pid: collector.gate.pid, procStart: collector.gate.procStart ?? null, group: collector.gate.processGroup ?? collector.gate.pid });
-  const hosts = hostRuns(root, issue, attempt);
-  verify([...(collector ? [collector] : []), ...first]);
-  for (const host of hosts) if (!Number.isSafeInteger(host.group) || host.group <= 0 || !host.procStart) refuse(`${host.name}: group without a start identity`);
-  if (collector) {
-    try { collectorStop({ root, issue, attempt }); } catch (error) { refuse(`collector: ${error.message}`); }
-    crashPoint("after-first-stop");
-    if (await stopGroup(collector)) named.push("collector"); else failed.push("collector");
-  }
-  if (failed.length) refuse(`not stopped within the wait: ${failed.join(", ")}${named.length ? `; stopped: ${named.join(", ")}` : ""}`);
-  // The collector is gone: what it launched is final now. Read again, verify what is new, then stop all of it.
-  const known = new Set(first.map(record => `${record.pid}:${record.procStart}`));
-  const all = [...first, ...attemptProcesses(root, issue, attempt, entry).filter(record => !known.has(`${record.pid}:${record.procStart}`))];
-  verify(all.filter(record => !known.has(`${record.pid}:${record.procStart}`)));
-  for (const record of all) {
-    if (groupState(record, table()) === "stopped") continue;
-    if (await stopGroup(record)) named.push(record.name); else failed.push(record.name);
-    if (!collector) crashPoint("after-first-stop");
-  }
-  for (const host of hostRuns(root, issue, attempt)) {
-    const failure = await stopHostGroup(host.group, host.procStart);
-    if (failure) failed.push(`${host.name}: ${failure}`); else named.push(host.name);
-  }
-  if (failed.length) refuse(`not stopped within the wait: ${failed.join(", ")}${named.length ? `; stopped: ${named.join(", ")}` : ""}`);
-  return named;
+  refuse(`attempt processes keep appearing after four passes${named()}`);
+}
+const rank = record => record.collector ? 0 : record.name.startsWith("gate") ? 1 : record.name.startsWith("reviewer") ? 2 : record.host ? 3 : 4;
+// Like stopHostGroup: no live member, or a live leader with another start identity, means the run's group ended.
+function hostState(record, rows) {
+  const members = rows.filter(row => !row.state.startsWith("Z") && row.group === record.group), leader = members.find(row => row.pid === record.group);
+  return !members.length || (leader && !sameStart(leader.procStart, record.procStart)) ? "stopped" : "live";
 }
 
 // ---- moves -----------------------------------------------------------------------------------------------
 // Files and folders KEY-…: every attempt token (a word a<number>) equals N, or there is none and the report
 // inside names this issue and attempt. Anything else stays and is named.
+const present = file => { try { fs.lstatSync(file); return true; } catch { return false; } };
+const fileDigest = file => {
+  const stat = fs.lstatSync(file);
+  return stat.isFile() ? crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex") : null;
+};
 function belongs(file, name, issue, attempt) {
   const tokens = name.slice(issue.length + 1).split(/[^A-Za-z0-9]+/u).filter(token => /^a\d+$/u.test(token));
   if (tokens.length) return tokens.every(token => token === `a${attempt}`);
@@ -206,15 +215,23 @@ function composeMoves(root, issue, attempt, entry) {
     for (const name of fs.existsSync(directory) ? fs.readdirSync(directory).sort() : []) {
       if (!name.startsWith(`${issue}-`)) continue;
       const from = path.join(directory, name);
-      if (belongs(from, name, issue, attempt)) moves.push({ from, to: path.join(archive, place, name) });
+      // A file, a folder or a link moves as itself; a file's digest guards the replay.
+      if (belongs(from, name, issue, attempt)) moves.push({ from, to: path.join(archive, place, name), digest: fileDigest(from) });
       else left.push(path.join(place, name));
     }
   }
   return { moves, left };
 }
-function moveOne({ from, to }) {
-  if (fs.existsSync(to)) { fs.rmSync(from, { recursive: true, force: true }); return; } // A move finished before a crash.
-  if (!fs.existsSync(from)) throw new NotComplete(`planned file vanished: ${from}`);
+// Replay after a crash: a finished move leaves only the target. A source still present beside its target is removed
+// only when it is the same bytes (a copy across volumes interrupted before its source was removed); anything else at
+// that path is newer work and stays.
+function moveOne({ from, to, digest }) {
+  if (present(to)) {
+    if (present(from) && digest && fileDigest(from) === digest && fileDigest(to) === digest) fs.rmSync(from, { force: true });
+    return;
+  }
+  if (!present(from)) throw new NotComplete(`planned file vanished: ${from}`);
+  if (digest && fileDigest(from) !== digest) throw new NotComplete(`planned file changed since the plan: ${from}`);
   fs.mkdirSync(path.dirname(to), { recursive: true });
   try { fs.renameSync(from, to); }
   catch (error) {
@@ -222,13 +239,12 @@ function moveOne({ from, to }) {
     // Another volume (the worktree's mailbox): copy beside the target, then rename into place, then remove the source.
     const temp = `${to}.${process.pid}.tmp`;
     fs.rmSync(temp, { recursive: true, force: true });
-    fs.cpSync(from, temp, { recursive: true, preserveTimestamps: true });
+    fs.cpSync(from, temp, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
     fs.renameSync(temp, to);
     fs.rmSync(from, { recursive: true, force: true });
   }
   syncDir(path.dirname(to));
 }
-
 // ---- journal ---------------------------------------------------------------------------------------------
 function journal(root, value) {
   const file = path.join(root, "ledger.md");
@@ -244,19 +260,41 @@ const summary = receipt => `retire: ${receipt.issue} a${receipt.attempt} retired
   `; left: ${receipt.left.length ? receipt.left.join(", ") : "none"}`;
 
 // ---- the transaction -------------------------------------------------------------------------------------
-// Only locks left by a dead retire run are reclaimed; any other holder refuses.
+// The lock files have the shape of withLock's, plus retire: true, published complete in one step (a hard link of a
+// written file), so a killed retire run never leaves a lock it cannot recognise. Only locks of a dead retire run are
+// reclaimed (with a reclaim marker left by a dead reclaimer); any other holder refuses.
+function reclaimRetireLock(file) {
+  const marker = `${file}.reclaim`;
+  if (present(marker)) {
+    let owner = null; try { owner = readJson(marker); } catch {}
+    if (owner && Number.isSafeInteger(owner.pid) && !sameStart(processStart(owner.pid), owner.procStart)) fs.rmSync(marker, { force: true });
+  }
+  if (!fs.existsSync(file)) return;
+  let holder = null; try { holder = readJson(file); } catch {}
+  if (holder?.retire === true && lockTreeDead(holder)) reclaimLock(file);
+}
+async function holdLock(file, action) {
+  reclaimRetireLock(file);
+  if (fs.existsSync(`${file}.reclaim`)) throw new Error(`operation locked: ${file}.reclaim`);
+  let processGroup = null;
+  try { processGroup = processTable().find(row => row.pid === process.pid)?.group ?? null; } catch {}
+  const holder = { pid: process.pid, procStart: processStart(process.pid), procStartEpoch: processStartEpoch(process.pid), processGroup,
+    lockId: crypto.randomUUID(), createdAt: new Date().toISOString(), retire: true };
+  const temp = `${file}.${holder.lockId}.tmp`;
+  fs.writeFileSync(temp, JSON.stringify(holder), { mode: 0o600 });
+  try { fs.linkSync(temp, file); }
+  catch (error) {
+    if (error.code !== "EEXIST") throw error;
+    throw new Error(`operation locked: ${file}; retry after the holder completes`);
+  } finally { fs.rmSync(temp, { force: true }); }
+  syncDir(path.dirname(file));
+  try { return await action(); }
+  finally { try { if (readJson(file).lockId === holder.lockId) { fs.unlinkSync(file); syncDir(path.dirname(file)); } } catch {} }
+}
 async function underLocks(root, action, index = 0) {
   const names = ["deploy.lock", "dispatch.lock", "launch.lock"];
   if (index === names.length) return action();
-  const file = path.join(root, names[index]);
-  if (fs.existsSync(file)) {
-    let holder = null; try { holder = readJson(file); } catch {}
-    if (holder?.retire === true && lockTreeDead(holder)) reclaimLock(file);
-  }
-  return withLock(file, async () => {
-    atomicJson(file, { ...readJson(file), retire: true });
-    return underLocks(root, action, index + 1);
-  });
+  return holdLock(path.join(root, names[index]), () => underLocks(root, action, index + 1));
 }
 async function finish(options, plan) {
   const { root, issue, attempt } = options, files = retireFiles(root, issue, attempt);

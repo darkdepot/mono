@@ -70,7 +70,7 @@ if (args.includes("-axo")) console.log(format === "pid=,ppid=,pgid=,stat=,lstart
     const files = {};
     const walk = dir => { for (const name of fs.existsSync(dir) ? fs.readdirSync(dir).sort() : []) {
       const file = path.join(dir, name), stat = fs.lstatSync(file);
-      if (stat.isDirectory()) walk(file); else if (!name.endsWith(".lock")) files[path.relative(scratch, file)] = fs.readFileSync(file, "utf8");
+      if (stat.isDirectory()) walk(file); else if (dir !== root || !/\.lock(\.|$)/u.test(name)) files[path.relative(scratch, file)] = fs.readFileSync(file, "utf8");
     } };
     walk(root); walk(path.join(worktree, ".orchestrator"));
     return files;
@@ -83,7 +83,7 @@ function assertRetired(f, result) {
   assert.equal(result.stdout.trim().split("\n").length, 1, "one summary line");
   assert.match(result.stdout, /^retire: MONO-777 a1 retired \(retry\)/u);
   const { archive, receipt, plan } = files(f);
-  assert.deepEqual(fs.readdirSync(path.join(archive, "reports")).sort(), [`${ISSUE}-collector-a1.log`, `${ISSUE}-phase-code.json`, `${ISSUE}-round-a1.json`]);
+  assert.deepEqual(fs.readdirSync(path.join(archive, "reports")).filter(name => !name.endsWith(".lock")).sort(), [`${ISSUE}-collector-a1.log`, `${ISSUE}-phase-code.json`, `${ISSUE}-round-a1.json`]);
   assert.deepEqual(fs.readdirSync(path.join(archive, "fallback")), [`${ISSUE}-phase-preflight.json`]);
   assert.deepEqual(readJson(path.join(archive, "entry.json")), f.entry);
   const saved = readJson(receipt);
@@ -150,6 +150,8 @@ test("AE3 a retire process killed after the first stop and before the plan chang
   assert.ok(await gone(f.worker.pid));
   assertUnchanged(f, before);
   assertRetired(f, f.run());
+  // The retry names the worker the killed run stopped.
+  assert.deepEqual(readJson(files(f).receipt).stopped, ["worker"]);
 });
 
 test("AE3 identity not confirmed refuses before any signal; a dead leader with a live group refuses", { skip }, async t => {
@@ -177,12 +179,40 @@ test("AE3 collector with an active check: gate killed, a reviewer that outlives 
   const result = f.run({ PATH: f.bin + path.delimiter + process.env.PATH });
   assert.equal(result.status, 2, result.stdout + result.stderr);
   assert.match(result.stdout, /not stopped within the wait: reviewer preflight-collect:x:1 4999990/u);
-  assert.match(result.stdout, /stopped: collector/u);
-  assert.ok(await gone(collector.pid)); assert.ok(await gone(f.worker.pid));
+  assert.match(result.stdout, /stopped: .*collector/u);
+  assert.ok(await gone(collector.pid));
+  // The collector is stopped by SIGKILL, so even its own lock in reports/ stays as it was.
   assertUnchanged(f, before);
   const done = f.run();
   assert.equal(done.status, 0, done.stdout + done.stderr);
+  assert.ok(await gone(f.worker.pid));
   assert.ok(fs.existsSync(path.join(files(f).archive, "reports", `${ISSUE}-collector-a1.lock`)));
+  assert.deepEqual(readJson(files(f).receipt).stopped.sort(), ["collector", "gate", `reviewer preflight-collect:x:1 ${FAKE}`, "worker"].sort());
+});
+
+test("AE3 a dead collector with a live gate: the gate is stopped and the retire finishes", { skip }, async t => {
+  const f = fixture(t), collector = f.start(), gate = f.start();
+  atomicJson(path.join(f.root, "reports", `${ISSUE}-collector-a1.lock`), { ...collector, ready: true, lockId: "fixture", gate });
+  process.kill(-collector.pid, "SIGKILL");
+  assert.ok(await gone(collector.pid));
+  assertRetired(f, f.run());
+  assert.ok(await gone(gate.pid));
+  assert.deepEqual(readJson(files(f).receipt).stopped.sort(), ["collector", "gate", "worker"]);
+});
+
+test("AE3 a replay never removes a newer file written at a moved path; a dead reclaimer's marker does not block", { skip }, async t => {
+  const f = fixture(t);
+  const killed = f.run({ MONO_RETIRE_CRASH: "after-first-move" });
+  assert.equal(killed.status, 2);
+  const moved = readJson(files(f).plan).moves[0];
+  assert.ok(!fs.existsSync(moved.from) && fs.existsSync(moved.to));
+  fs.writeFileSync(moved.from, "written by the next attempt\n");
+  atomicJson(path.join(f.root, "deploy.lock.reclaim"), { pid: FAKE + 1, procStart: FAKE_START });
+  const done = f.run();
+  assert.equal(done.status, 0, done.stdout + done.stderr);
+  assert.equal(fs.readFileSync(moved.from, "utf8"), "written by the next attempt\n");
+  assert.ok(readJson(files(f).plan).completedAt);
+  assert.equal(readJson(path.join(f.root, "workers.json"))[ISSUE], undefined);
 });
 
 test("AE3 a started installation wave holds the attempt until it closes; pending-install alone does not", { skip }, async t => {
