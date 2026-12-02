@@ -1,7 +1,7 @@
 # Pack
 
-Ordinary pack PR: outcome «влито, ждёт выпуска»; Issue Done on merge. Its
-pending-install record stays open and does not block retirement.
+Ordinary pack PR: outcome «влито, ждёт выпуска»; Issue Done on merge. A registered
+attempt's pending-install record stays open and does not block retirement.
 
 Release: a separate approved PR assembles changelog, version, plugin manifests
 and upgrade steps. Before the tag, run `mono:qa` on the release PR head. After

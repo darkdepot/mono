@@ -27,8 +27,8 @@ Read when:
    Before issue-only merge, reread live Issue/marker/label; verify its whole-body
    fingerprint against approval (../../references/issue-only-lane.md); changed or
    revoked approval: stop.
-   Product block needs owner yes in its product session; Mono only reads other
-   products' blocks and may use delegated package approval/reason.
+   Each product session writes its block with owner yes; Mono only reads others'
+   blocks and may use delegated package approval/reason.
    No block: same merge gates, close unverified; invalid block refuses. Ignore
    legacy workflows.deploy / deployApproval.
 2. Request JSON outside checkout: absolute root/config/worktree, repo, issue, head,

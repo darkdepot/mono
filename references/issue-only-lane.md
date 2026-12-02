@@ -1,14 +1,13 @@
 # Issue-Only Lane Foundation
 
-A one-PR change without Project/PRD/Tech Spec uses the versioned marker, the
-5-field context contract, deterministic resolver and no-promotion fallback below.
+A one-PR change without Project/PRD/Tech Spec: versioned marker, 5-field context
+contract, deterministic resolver and no-promotion fallback.
 
 ## The Marker
 
 All required: config issueOnlyLane.enabled: true, nonempty ownerPrincipal,
 verified exact issue-only Linear label and a fresh authenticated marker approval.
 Missing opt-in fails closed to project-first; nobody may infer/write config opt-in.
-The label is the filterable human signal, the marker the machine receipt.
 
 A Linear Issue comment starts with an outcome sentence in the configured language
 (Russian by default), then the unchanged machine block, per
@@ -36,10 +35,10 @@ Exactly five fields, no extras:
 - Approval: owner's start-approved fingerprint or none; self-attested until the
   caller's matching --approval-verified (Trust boundary).
 
-The latest standalone mono-issue-only marker line outside fences wins. Prose
-mentions/fenced examples never opt in. Remove all inline marker blocks, superseded
-too, before hashing/risk parsing. Approved linear-issue-only receipts stay
-readable; new or renewed comments write mono-issue-only marker.
+The latest standalone mono-issue-only marker line outside fences wins; prose
+mentions/fenced examples never opt in. Hashing/risk parsing removes all inline
+marker blocks, superseded too. Approved linear-issue-only receipts stay readable;
+new or renewed comments write mono-issue-only marker.
 
 ## Marker ≠ Route-Record
 
@@ -58,8 +57,7 @@ five-field marker through the resolver; its review-gate names exactly one class.
 Resolver is pure: structure, freshness, eligibility and provenance-agreement,
 not identity authentication. The caller supplies trusted --label issue-only and
 --approval-verified <fingerprint> after reading Linear and checking the canonical
-stable Linear owner user ID, not merely a matching public hash. Marker approval,
-live scope and verified approval must all agree; absent signals fall back.
+stable Linear owner user ID, not merely a matching public hash; absent signals fall back.
 
 ## The Context Contract (the seam)
 
@@ -85,8 +83,8 @@ user ID; malformed lane hard-fails); --label <names> (caller-verified comma-sepa
 full labels, exact issue-only); --approval-verified <fingerprint>; --emit-fingerprint
 (whole-body hash for marker authoring and fixtures; never hash yourself).
 
-Output: 5-field JSON, exit 0. Any edit to the body (scope, criteria, verification,
-non-goals, review-gate, headings, indentation, prose) renews approval.
+Output: 5-field JSON, exit 0. A changed normalized-body fingerprint (scope, criteria,
+verification, non-goals, review-gate, headings, indentation, prose) renews approval.
 
 - No usable marker, or a valid marker without opt-in, eligible risk, verified
   label or matching fresh approval: project-first, exit 0.
@@ -103,7 +101,7 @@ An issue-only Issue names its theme project in the `Связи` line
 theme fits, so `mono:deploy` publishes the closeout update in that project's
 feed. Not a marker or seam field, not parsed, not a Project relation. The
 fingerprint covers it: adding or changing it renews approval through
-create-then-approve. An older Issue without the line is valid; closeout records `n/a`.
+create-then-approve. An Issue approved before this rule may lack it; closeout records `n/a`.
 
 ## Deterministic Project-first fallback
 

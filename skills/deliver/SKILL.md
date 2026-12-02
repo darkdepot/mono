@@ -40,7 +40,7 @@ Linear: worker-contract Linear Writes.
    gate.mjs ship --request <file> → pass/decision/deadline; ready, In Review, certificate.
    Orchestrator rechecks collect:false at green.
 
-ready/implemented-needs-preflight: intermediate; keep context/dispatch.
+Keep context/dispatch between phases.
 Publish: delivery-state.mjs publish --report <candidate> --output <own phase path>.
 Round wait: foreground; re-read capsule; progress only on exit 0.
 

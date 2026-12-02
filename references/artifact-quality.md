@@ -13,7 +13,7 @@ Apply `references/contracts/prd.md`. PRD-lite explicitly lowers confidence. Arch
 ## Tech Spec
 
 Apply `references/contracts/tech-spec.md` (owners, U IDs, PRD trace, dated deployed API
-evidence, applicable sections, `mono-tech`, seams, no archaeology); relevant
+evidence, applicable sections, seams, no archaeology); `mono-tech` binds page/PRD/Spec body; relevant
 contracts/impact/proof. Legacy no-spec only tiny/low risk.
 
 ## Issue
@@ -34,4 +34,4 @@ Record matching green/current head, merged SHA, target/version proof and checks,
 
 ## Review Findings
 
-Separate blocking/proposed-fix/decision/fyi; each has evidence, impact, recommendation and owner.
+Separate blocking/proposed-fix/decision/fyi; each has artifact, evidence, impact, recommendation and owner.

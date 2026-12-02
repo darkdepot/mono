@@ -47,18 +47,16 @@ and reviewer.checker); any change renews owner acceptance. Default: legacy
 
 ## Application boundary
 
-`resolveRole(role, config)`: table → override; fingerprint binds route/config digest.
-Launch from immutable BASE; pin `modelRoutes{base,configDigest,roles}` in
-dispatch/request/registry; roles: launch role, `code-review`, `code-review-checker`
-(legacy pins: `autoreview`, valid). Resume keeps route pins; edits
-reach new launches only. Change role models only between waves.
+`resolveRole(role, config)`: table → override. Launch from immutable BASE; pin
+`modelRoutes{base,configDigest,roles}` (launch role, `code-review`,
+`code-review-checker`; legacy `autoreview` pins valid) in dispatch/request/registry.
+Resume keeps pins; edits reach new launches only; change role models only between waves.
 [Pack compatibility](install.md#compatibility).
 
 ## Orchestrator self-check
 
 Report «Модель оркестратора: <модель запуска> | не удалось определить» at start
-from authoritative launch data; no verdict. Self-ID is no proof; no session
-switching. Launch ignores `session-selected`.
+from authoritative launch data; no verdict. Launch ignores `session-selected`.
 
 Second Voice by actual family: Claude → `second-voice`, GPT → `second-voice-alt`;
 others need a confirmed cross-family role. Unknown family never waives review.

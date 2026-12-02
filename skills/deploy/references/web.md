@@ -1,7 +1,7 @@
 # Web
 
 Before AFK merge, open current deployment's own URL in owner's Vercel-signed-in
-browser; pass browserReady:{id,at} or [{target,id,at}] (ISO, ≤10 minutes old).
+browser; pass browserReady:{id,at}, or [{target,id,at}] for multiple targets (ISO, ≤10 min old).
 No browser: wait until morning, no merge/outcome. Deploy never signs in.
 
 Proof: READY production

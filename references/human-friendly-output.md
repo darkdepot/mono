@@ -57,7 +57,7 @@ Give options/consequences and supported recommendation, not bare directives.
 
 ## Fresh-Agent Handoff Option
 
-Offer fresh context for long/near-compaction/discovery-heavy sessions or multiple/parallel slices; explain small clean-context speed versus fresh-context safety; subagents only if product/style survive separation. AFK rules win.
+Offer fresh context for long/near-compaction/discovery-heavy sessions, multiple/parallel slices or context concerns; explain small clean-context speed versus fresh-context safety; subagents only if product/style survive separation. AFK rules win.
 
 ## Blocked / Timed-Out Shape
 

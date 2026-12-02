@@ -856,7 +856,8 @@ Handoff keeps an Issue to one screen or one flow, about 400 changed lines or 25 
 продолжаются без нового согласия. Формат и резолвер прежние. Окно перед стартом
 и неизвестный после перезапуска незаписанный отзыв остаются принятыми ограничениями.
 
-The [issue-only lane](references/issue-only-lane.md) background: this repository
+The [issue-only lane](references/issue-only-lane.md) background: the `issue-only`
+label is the filterable human signal, the marker the machine receipt. This repository
 opted in for its own one-PR work with its owner principal; consumer products stay
 disabled until their repository opts in explicitly. The assurance vector,
 route-record and reducer stay outside the lane; deep/risky fall back until later
@@ -894,6 +895,15 @@ Ship also requires recorded valid outcomes for pre-ship review, readiness, and d
 
 Ship clocks come from `orchestration.delivery`: `pollSec` 10, `quietSec` 120 and
 `evidenceLimitSec` 7200 by default, all positive seconds.
+
+The installed `gate.mjs ship --request <json>` passes only an open stable head with
+sealed head/merge-base preflight, passed pre-ship review and readiness, docs run,
+unchanged or authorized unavailable, CI green or accepted terminal non-blocking, bot
+replied, timed out or absent, no unresolved threads, own drafts, change requests or
+unaddressed remarks, and a finished quiet pause. Merge state must be MERGEABLE/CLEAN,
+or UNSTABLE only for accepted failures; UNKNOWN and empty rollups are awaited. A
+rules API 403/404 is unavailable, not success; other reads retry to the evidence
+deadline and their expiry parks.
 
 Configure PR bots with `orchestration.ship.botChecks`: unique names, default
 `["Greptile Review"]`, or `[]` for no bot. Dispatch pins the immutable-base policy;
@@ -1914,7 +1924,9 @@ on Claude Code 2.1.316 / pack 0.42.0 confirmed replies, thread resolution and PR
 comments with existing transport permissions. Use one bare `gh api` per Bash
 call. A compound-command denial means retry the same write bare; only denial
 of the bare write stops delivery with «нет права публиковать ответы». Raw GitHub responses and denied/successful
-session fixtures for the next Ship work live in `scripts/fixtures/claude-pr-replies/`;
+session fixtures for the next Ship work live in `scripts/fixtures/claude-pr-replies/`
+(its [README](scripts/fixtures/claude-pr-replies/README.md) records the `COMMENTED`
+read-back, the bot mention and the PR #244 cleanup);
 replay them with `node --test scripts/claude-delivery.test.mjs`. Replay does not
 replace the orchestrator's live GitHub check before merge.
 The model-policy scan treats only the exact recorded journals and launch JSON

@@ -6,7 +6,7 @@ Set newly created Project leads and Issue assignees to acting user in every owne
 
 Project body: only what/why/outcome/in/out (`Что`, `Зачем`, `Образ результата`, `Что входит`, `Что не входит`). PRD WHAT; Spec HOW; Issue one PR/snapshot, no full copies. Apply `references/execution-quality.md`; judge responsibility before heading spelling. Attach PRD/Spec only to Project; Issue references/resources follow [references/linear-links.md](linear-links.md). Remove obsolete/closed PR chips; no dashboard/mechanics in durable bodies.
 
-Record user/package acceptance in comments, naming package, PRD/Spec links/titles, Issue slices/IDs and start authorization. Legacy: missing/rejected approval or requested changes forbids execution-Issue creation/Delivery (BLOCKED/INCOMPLETE, links). `mono-package`: Issues and Ready precede the owner's recorded start; Handoff records, never grants it; implement verifies it. Raw discovery implementation plans require handoff first.
+Record user/package acceptance in comments: package, PRD/Spec links/titles, Issue slices/IDs, start authorization. Legacy: missing/rejected approval or requested changes forbids execution-Issue creation/Delivery (BLOCKED/INCOMPLETE, links). `mono-package`: Issues and Ready precede the owner's recorded start; Handoff records, never grants it; implement verifies it. Raw discovery implementation plans require handoff first.
 
 Issue-only: canonical-owner approval of the exact whole-body SHA-256 (non-startable Issue → authenticated approval/comment/read-back → marker/label; intake never activates). Body changes stale approval, renewed by mono:issue; implement re-resolves/checks before activation. The issue-only lane reference owns the protocol.
 

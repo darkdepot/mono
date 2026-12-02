@@ -34,7 +34,8 @@ node '<pack-root>/scripts/verify-pack-state.mjs' identity \
 
 At start match `git show <sha>` blobs to dispatch commit/files/sha256 and Issue
 manifest; never edit. Findings: `blocked`, exact replacement bytes; artifact owner
-repairs, then NEW dispatch; never a repaired manifest via resume.
+(handoff: Spec/record; mono:issue renews issue-only) repairs, then NEW dispatch;
+never a repaired manifest via resume.
 
 ## Two-Phase Dispatch Handshake
 
@@ -58,8 +59,8 @@ snapshot, no ack/update. Consumption is not approval.
 
 ## Sandbox ladder
 
-Grants: worktree, derived/common Git dirs, <root>/reports, network; copy them to
-capsule.writable_roots. Orchestrator root/registry/control/consumed/logs: read-only.
+Network on; writable worktree, derived/common Git dirs, <root>/reports, copied as
+absolute paths to capsule.writable_roots. Orchestrator root/registry/control/consumed/logs: read-only.
 No PR/push/unrelated network before preflight prepares the first round request;
 it opens the draft, then pushes via scripts/ship-pr.mjs open|push (secrets first).
 Standalone implement network by exception; preflight/ship network/.git; exact hidden grants.
@@ -74,7 +75,7 @@ Only bare denial: stop «нет права публиковать ответы»
 ## Context seam
 
 Before lifecycle/scope gates snapshot Issue/marker/config/verified label/
-authenticated approval; no inferred oracle/lane. Project-first: approved
+authenticated approval/emitted fingerprint; no inferred oracle/lane. Project-first: approved
 Project/PRD/Spec-record-or-exception/Issue; candidate is not proof.
 Apply `references/issue-only-lane.md` (fingerprint, provenance, fallback, freeze,
 exit): `approval_status=approved-fresh`, matching fingerprints/owner, eligible
@@ -85,7 +86,8 @@ gaps not BLOCKED); PC-019 allows by=orchestrator with reason/countercheck (model
 outside fence, same comment) only by «Ведёт оркестратор:» outside the last Idea
 approval fence or an owner «веди сам» comment, never «до Handoff». Delegated
 stale/legacy-migrate Idea needs new owner words, record, fresh check. Legacy
-package/start, bundled approval or «запускай реализацию» authorize Delivery/branch/code; documents alone do not.
+package/start or bundled approval can authorize code; «запускай реализацию»
+permits Delivery/branch/code; documents alone do not.
 [PC-016/PC-019](contracts/project.md).
 
 ## Delivery and pre-ship gates
@@ -98,15 +100,16 @@ coherent risk-review; docs alone fail. Issue-only pre-activation: oracle/marker/
 label/fresh authenticated approval/review; started/terminal fails. Retry/read-back:
 configured started/nonterminal, no Project for issue-only.
 Pre-ship: diff/Issue match, recoverable current preflight/review/artifacts, synced
-drift, no stale PR chips/raw URLs; lane oracle/fingerprint replaces docs. Reject wrong roles, mechanics/full copies/brittle scripts,
-premature code/Delivery/missing review; no fail-closed package creation.
+drift, no stale PR chips/raw URLs; lane oracle/fingerprint replaces docs. Reject
+wrong roles, mechanics, premature code/Delivery, missing review; no fail-closed package creation.
 
 ## Review contract
 
 Read-only package/config/branch/PR; verdicts per readiness-gates Gate Outcomes,
 findings per artifact-quality Review Findings, repair per Ownership. Check quality,
 coherence/feasibility/one PR/durable AFK-HITL, applicable UI/security/data/ship/
-deep-risky architecture. Return verdict/meaning/mode/risk/gate-reason/inspected/boundary/next.
+deep-risky architecture. Missing disposition blocks; findings name the artifact.
+Return verdict/meaning/mode/risk/gate-reason/inspected/boundary/next.
 
 ## Execution and artifact handling
 
@@ -164,17 +167,20 @@ head/merge-base receipt before judgment; no string substitutes.
 
 Code exits (blocked/needs-human too): criteria, summary (2–3 product-language lines),
 not_built/not_verified arrays (possibly empty); phase_result string.
-After admission capture-criteria freezes «Готово, когда:» into
+After admission capture-criteria freezes «Готово, когда:» (snapshot/start-read) into
 <root>/reports/<KEY>-criteria-a<N>.json, never report fields.
 Immutable: compare items before writes; no omission/addition/rewording/reorder;
 whitespace normalization only. Standalone: uncommitted .orchestrator.
 criteria: criterion, done:boolean, outcome:confirmed|unverified|broken,
 proof (before edits), result (observed), head (40 hex), worktree_fingerprint (64 hex):
 `node <pack-root>/scripts/worktree-fingerprint.mjs --worktree <worktree> --delivery-root <delivery-root>`,
-dirty tree too; unreadable: nonzero refusal, path/reason. confirmed: done:true, rules in implement.
+dirty tree too; unreadable: nonzero refusal, path/reason; reports/logs in delivery-root.
+confirmed: done:true plus the execution-quality confirm rule.
 not_built:[{what,reason}]; not_verified:[{what,why,risk}], one per unverified
 criterion, what=criterion. unverified/done:true built/untested; done:false unfinished;
-broken never becomes unverified. Screens (`screenCheck`) and tiny text-only: implement.
+broken never becomes unverified. Pinned `screenCheck`: confirmed only by a host
+report on the same head. Tiny text-only summary: exactly
+3 lines (result / exception / Preflight handoff). Details: implement.
 Issue comment: summary → «Не проверено» → «Найдена поломка» → evidence
 (criteria, significant-state table before edits, exclusions, decisions).
 implemented-needs-preflight: all done:true/no broken (else blocked, state saved);
@@ -194,18 +200,23 @@ Path: ~/.mono-agent-workflow/orchestrator/<product>/reports/<ISSUE-KEY>-mono-del
 denied: <worktree>/.orchestrator/<ISSUE-KEY>-mono-deliver.json. English JSON.
 
 ```json
-{"issue":"<ISSUE-KEY>","stage":"mono-deliver","attempt":1,
- "status":"<green | parked>","reason":"<parked reason|null if green>",
- "text":"<result/proof/next/owner>","packVersion":"<pin>",
- "sourceCommit":"<pin, omit if absent>","surfaceRevision":<repeat the dispatch pin, integer>,
- "branch":"<branch>","head":"<sha>","phase_result":"<result>","summary":"<lines>",
- "criteria":[{"criterion":"<text>","done":true,"outcome":"confirmed","proof":"<proof>","result":"<result>","head":"<sha>","worktree_fingerprint":"<sha256>"}],
- "not_built":[],"not_verified":[],"changed_files":[],
- "tests":{"run":"<cmd>","result":"<result>"},
- "verification_items":[{"item":"<item>","status":"pass | deferred | not-run","evidence":"<reason/owner>"}],
- "question":"<str|null>","recommendation":"<str|null>","linear_mutations_pending":[],
- "capsule":{"phase":"<code | preflight | ship>","head":"<sha>","open_queue":[],"decisions":[],"writable_roots":["<grant>"]},
- "certificate":"<str|null>","notes":"<str|null>","next":"<mono:deploy|owner>"}
+{
+  "issue":"<ISSUE-KEY>","stage":"mono-deliver","attempt":1,
+  "status":"<green | parked>","reason":"<parked reason|null if green>",
+  "text":"<result/proof/next/owner>","packVersion":"<pin>",
+  "sourceCommit":"<pin, omit if absent>","surfaceRevision":<repeat the dispatch pin, integer>,
+  "branch":"<branch>",
+  "head":"<sha>",
+  "phase_result":"<result>",
+  "summary":"<lines>",
+  "criteria":[{"criterion":"<text>","done":true,"outcome":"confirmed","proof":"<proof>","result":"<result>","head":"<sha>","worktree_fingerprint":"<sha256>"}],
+  "not_built":[],"not_verified":[],"changed_files":[],
+  "tests":{"run":"<cmd>","result":"<result>"},
+  "verification_items":[{"item":"<item>","status":"pass | deferred | not-run","evidence":"<reason/owner>"}],
+  "question":"<str|null>","recommendation":"<str|null>","linear_mutations_pending":[],
+  "capsule":{"phase":"<code | preflight | ship>","head":"<sha>","open_queue":[],"decisions":[],"writable_roots":["<grant>"]},
+  "certificate":"<str|null>","notes":"<str|null>","next":"<mono:deploy|owner>"
+}
 ```
 
 Parked reasons: blocked, needs-decision, needs-human, drift-candidate, timed-out,

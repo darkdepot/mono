@@ -1,6 +1,7 @@
 # Local
 
-Copy and running process both contain merge; process starts after intent.
+Install must save the prior build before writes or refuse. Copy and running
+process both contain merge; process starts after intent.
 New files alone prove nothing.
 
 local runs install/status/health; red repeated once restores saved build, checks
