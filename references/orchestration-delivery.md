@@ -867,7 +867,7 @@ directory's history; retired Issues' logs are outside its scope.
   keep the polling contract here too.
 - `idle` is product-wide (its issue-key slot is `-`) and fires after the active
   registry has been empty longer than `--idle-sec` (default 300). A5 retirement
-  means deploy closeout removed the Issue entry; `control.json` state `idle`
+  means `retire.mjs --mode closeout` removed the Issue entry; `control.json` state `idle`
   does not retire a remaining entry, and entries present while control is
   `active` or `draining` always block `idle`. `idle_since` is the later of the
   registry mtime and the last emitted watcher event, so any emitted event moves
