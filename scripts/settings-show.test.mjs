@@ -158,12 +158,13 @@ test('a provider override, an invalid recipe and an invalid rule date are shown 
     assert.ok(renderText(view).includes('провайдер openai https://fixture.example/v1 (ключ из FIXTURE_KEY) закреплён продуктом'));
     assert.equal(view.roles['code-review'].codex.provider.source, 'pack');
 
-    scratchFile(dir, { schemaVersion: 1, projectName: 'Fixture', qa: { beforeMerge: false }, researchGate: { since: null } });
+    // MONO-532: the switch alone is valid (no recipe); a started recipe without its fields is not.
+    scratchFile(dir, { schemaVersion: 1, projectName: 'Fixture', qa: { beforeMerge: false, mode: 'web' }, researchGate: { since: null } });
     const broken = show('--repo', dir, '--json');
     assert.equal(broken.status, 1);
     const brokenView = JSON.parse(broken.stdout);
     const recipe = brokenView.values.find(row => row.key === 'qa.recipe');
-    assert.deepEqual([recipe.value, recipe.resolved, recipe.source], [{ beforeMerge: false }, null, 'product']);
+    assert.deepEqual([recipe.value, recipe.resolved, recipe.source], [{ beforeMerge: false, mode: 'web' }, null, 'product']);
     assert.ok(brokenView.errors.some(error => error.startsWith('qa: ')));
     assert.ok(brokenView.errors.some(error => /^rules: researchGate\.since/.test(error)), brokenView.errors.join('\n'));
 

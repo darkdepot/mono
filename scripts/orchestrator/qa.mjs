@@ -2,7 +2,8 @@
 import { readJson, isMain } from '../runtime.mjs';
 import path from 'node:path';
 import { commandFlags, allowedFlags, sha256File } from './command-state.mjs';
-import { qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, closePolish, writeHostState } from '../qa-gate.mjs';
+import { qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, closePolish, writeHostState, shipGreenAt } from '../qa-gate.mjs';
+import { readGateConfig } from '../settings.mjs';
 import { polishRemarks, readRemarks } from '../qa-remarks.mjs';
 import { validateShipCertificate } from '../ship-certificate.mjs';
 import { writeScreenCheck, writeScreenItems, writeScreenFindings } from '../review-rounds.mjs';
@@ -12,12 +13,16 @@ import { execFileSync } from 'node:child_process';
 import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
 
 // Read-only deploy preparation; the caller supplies the freshly read PR head.
+// MONO-532 (R9): the ship report's time decides the earlier order (an attempt green before the tester was turned on).
 export function prepareQa({ root, config, issue, head, shipReport }) {
-  if (!qaRecipeSource(config)) return qaDeliveryState({ config });
+  if (!qaRecipeSource(config)) {
+    let shipAt = null; try { shipAt = shipReport ? shipGreenAt({ issue, head, report: readJson(shipReport) }) : null; } catch {}
+    return qaDeliveryState({ root, config, shipAt });
+  }
   const report = readJson(shipReport);
   if (report.issue !== issue || report.head !== head) throw new Error('QA: current issue/PR head differs from ship');
   validateShipCertificate(report);
-  return requireQaPassed({ root, config, issue, head, shipCertificate: report.certificate });
+  return requireQaPassed({ root, config, issue, head, shipCertificate: report.certificate, shipAt: shipGreenAt({ issue, head, report }) });
 }
 
 function launchPins(pins) {
@@ -184,7 +189,7 @@ if (isMain(import.meta.url)) {
       allowedFlags(args, ['root', 'config', 'issue', 'head', 'ship-report']);
       if (!args.config) throw new Error(`${usage}\nmissing --config`);
       let config;
-      try { config = readJson(args.config); }
+      try { config = readGateConfig(args.config); }
       catch (error) {
         if (error.code === 'ENOENT') throw new Error(`QA: config file not found: ${args.config}`);
         throw error;

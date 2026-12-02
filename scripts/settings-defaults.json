@@ -57,6 +57,7 @@
     "hostVerification": false
   },
   "qa": {
+    "beforeMerge": true,
     "seats": 1
   },
   "reviewBots": {

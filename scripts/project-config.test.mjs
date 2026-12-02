@@ -372,7 +372,8 @@ test('qa recipe CLI validates modes, assigned port, copy identity, data and acti
       [{ ...qa, mode: 'web', start: 'serve --port=$QA_PORT_OTHER' }, false],
       [{ ...qa, mode: 'web', start: 'serve --port=$QA_PORT2' }, false],
       [{ ...qa, mode: 'mobile', start: 'build API_PORT=${QA_PORT_X}' }, false],
-      [null, false], [[], false], [{}, false], [{ ...qa, extra: true }, false],
+      // MONO-532: a block with switches only (or none) is valid and holds no recipe; a bad switch is not.
+      [null, false], [[], false], [{}, true], [{ beforeMerge: false }, true], [{ beforeMerge: 'no' }, false], [{ mode: 'web' }, false], [{ ...qa, extra: true }, false],
       [{ ...qa, mode: 'other' }, false], [{ ...qa, mode: 'web' }, false], [{ ...qa, install: '' }, false],
       [{ ...qa, ready: { command: 'true' } }, false], [{ ...qa, forbiddenActions: [] }, false],
       [{ ...qa, data: { source: 'production', description: 'Any writes' } }, false],

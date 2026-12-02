@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { validateQaCertificate, qaLists } from './qa-certificate.mjs';
-import { qaRecipeSource, QA_REGISTRY as registry } from './qa-recipe.mjs';
+import { qaRecipeSource, qaBeforeMerge, QA_REGISTRY as registry } from './qa-recipe.mjs';
 import { openPassReason, newRulesBuild } from './qa-progress.mjs';
 import { atomicJson } from './runtime.mjs';
 import { withStateMutex, withTaskMutex } from './qa-mutex.mjs';
@@ -15,6 +15,42 @@ const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const kinded = items => Array.isArray(items) && items.some(item => item?.kind !== undefined);
 
 export { qaRecipeSource };
+
+// MONO-532 (U7, R9): the tester before merge is on by default. The release that turns it on writes, once per product
+// state root, the moment it did and whether the product had a recipe then (pack-install.mjs). An attempt whose Ship
+// was green before that moment keeps the earlier order to the end: without a recipe then it merges without the tester,
+// even when a recipe was written since. A root without the record has no earlier order.
+export const TESTER_DEFAULT_FILE = 'qa/tester-default.json';
+export const TESTER_LINES = { 'on-request': 'тестировщик по запросу', setup: 'тестировщик ещё не настроен', earlier: 'тестировщик не подключён' };
+export function testerDefault(root) {
+  if (!root) return null;
+  try {
+    const value = read(path.join(root, TESTER_DEFAULT_FILE));
+    return Number.isFinite(Date.parse(value?.since)) && typeof value.connected === 'boolean' ? value : null;
+  } catch { return null; }
+}
+const earlierOrder = (root, shipAt) => {
+  const record = testerDefault(root), at = typeof shipAt === 'number' ? shipAt : Date.parse(shipAt);
+  return Boolean(record) && record.connected === false && Number.isFinite(at) && at < Date.parse(record.since);
+};
+// When the attempt's Ship turned green: the confirmed ship phase report of this head (root, else the worktree copy);
+// null without one (no earlier order then).
+export function shipGreenAt({ root, issue, head, worktree, report } = {}) {
+  const files = report ? [] : [root && path.join(root, 'reports', `${issue}-phase-ship.json`), worktree && path.join(worktree, '.orchestrator', `${issue}-phase-ship.json`)].filter(Boolean);
+  for (const candidate of report ? [report] : files) {
+    let value; try { value = typeof candidate === 'string' ? read(candidate) : candidate; } catch { continue; }
+    if (value?.phase === 'ship' && value.status === 'green' && value.issue === issue && value.head === head && Number.isFinite(Date.parse(value.publishedAt))) return value.publishedAt;
+  }
+  return null;
+}
+// How the tester stands before merge for this product, from the settings alone: `gate` (recipe and switch on),
+// `on-request` (switched off), `setup` (on without a recipe: the agent composes one) or `earlier` (held by the earlier order).
+export function testerMode(config, { root, shipAt } = {}) {
+  const recipe = qaRecipeSource(config);
+  if (!qaBeforeMerge(config)) return 'on-request';
+  if (earlierOrder(root, shipAt)) return 'earlier';
+  return recipe ? 'gate' : 'setup';
+}
 
 const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]`
   : value !== null && typeof value === 'object'
@@ -78,17 +114,19 @@ export function visualAfterPolish(root, rows, issue, closedNow = []) {
 // MONO-529 (review 3, P1 7): `scopes: true` (Deploy's read of an ungated merge) reads the task and project passes each on
 // its own and returns `scopes` ({ task, project }: state passed, failed, waiting or none, and finished): a scope with no
 // expectations saved or still waiting never hides the finished rows of the other. The aggregate answer stays as without it.
-export function qaDeliveryState({ root, config, issue, head, shipCertificate, mode = 'ship', state: snapshot, scopes: each = false }) {
+export function qaDeliveryState({ root, config, issue, head, shipCertificate, mode = 'ship', state: snapshot, scopes: each = false, shipAt }) {
   let connected = false, polish, taskPolish = false, closesProject = false, last = false;
   // MONO-520 (U7): the four lists are read before the verdict and returned in every connected state.
   const lists = { passed: [], holding: [], polish: [], standGap: [], separate: [] };
   const scopes = {}, scopeErrors = [];
   try {
     const recipeSource = qaRecipeSource(config);
-    if (!recipeSource) return { state: 'not-connected', reason: 'тестировщик не подключён' };
-    // The product turned the merge gate off: QA still runs on request and before a release. The polish closure on
-    // main is an explicit request and still checks both passes.
-    if (config.qa?.beforeMerge === false && mode === 'ship') return { state: 'not-connected', reason: 'тестировщик по запросу' };
+    // MONO-532 (R9): the merge goes on without the tester, with its line: switched off (on request and before a release),
+    // held by the earlier order, or on without a recipe yet (`setup`: the agent composes one on this delivery task).
+    // The polish closure on main is an explicit request and still checks both passes.
+    const tester = testerMode(config, { root, shipAt });
+    if (!recipeSource || (tester !== 'gate' && mode === 'ship'))
+      return { state: 'not-connected', reason: TESTER_LINES[tester === 'gate' ? 'setup' : tester], ...(tester === 'setup' ? { setup: 'recipe' } : {}) };
     connected = true;
     const state = snapshot ?? read(path.join(root, 'qa/state.json')), task = state.tasks?.[issue];
     need(task && task.head === head && sha(head), 'current task/head missing from host state');

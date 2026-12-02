@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { validateShipCertificate } from "../ship-certificate.mjs";
-import { qaDeliveryState, requireQaPassed } from '../qa-gate.mjs';
+import { qaDeliveryState, requireQaPassed, shipGreenAt } from '../qa-gate.mjs';
 import path from "node:path";
 import crypto from "node:crypto";
 import os from "node:os";
@@ -11,7 +11,7 @@ import { configParseDeath } from "../transports/codex-linear.mjs";
 import { validatePhase, requirePredecessors } from "../delivery-state.mjs";
 import { readLedger, inFlight, admissionFor, admitRound, requestDigest, validRoundRequest } from "../review-rounds.mjs";
 import { checkIdea, IDEA_GATE_DEFAULT_SINCE } from '../idea-gate.mjs';
-import { readConfigFile } from '../settings.mjs';
+import { readConfigFile, choicesBeside, withQaChoices } from '../settings.mjs';
 
 export function dispatchIdea(directory, config, issue, lane = null) {
   let project = null;
@@ -235,7 +235,8 @@ function qaConfig(root, entry, provided) {
   // Raw against raw (MONO-545, U1): the settings reader's main file, no choices overlay or defaults.
   const current = readConfigFile(file);
   if (provided !== undefined && canonical(current) !== canonical(provided)) throw new Error('QA: host configuration mismatch');
-  return current;
+  // MONO-532 (U9): the gate then reads the tester switch and a pack-written recipe of the choices file too.
+  return withQaChoices(current, choicesBeside(file));
 }
 
 export function landedShip(root, entry, repo, config) {
@@ -246,7 +247,8 @@ export function landedShip(root, entry, repo, config) {
   const pins = effectivePins(entry);
   const branch = pins.baseRef?.replace(/^refs\/remotes\//, "").replace(/^origin\//, "").replace(/^refs\/heads\//, "");
   if (!branch || branch.startsWith("-") || /[\s~^:?*\[\\]/.test(branch)) throw new Error("landing branch unavailable in pins");
-  requireQaPassed({ root, config: qaConfig(root, entry, config), issue: entry.issue, head: report.head, shipCertificate: report.certificate });
+  requireQaPassed({ root, config: qaConfig(root, entry, config), issue: entry.issue, head: report.head, shipCertificate: report.certificate,
+    shipAt: shipGreenAt({ issue: entry.issue, head: report.head, report }) });
   return { repo, pr, head: report.head, branch };
 }
 
@@ -273,7 +275,8 @@ export function attemptState(root, entry, config) {
     const fallback = path.join(entry.worktree, '.orchestrator', `${entry.issue}-phase-ship.json`);
     if (fs.existsSync(shipFile) || fs.existsSync(fallback)) {
       const { report } = confirmedShip(root, entry);
-      qa = qaDeliveryState({ root, config, issue: entry.issue, head: report.head, shipCertificate: report.certificate });
+      qa = qaDeliveryState({ root, config, issue: entry.issue, head: report.head, shipCertificate: report.certificate,
+        shipAt: shipGreenAt({ issue: entry.issue, head: report.head, report }) });
       if (!['passed', 'not-connected'].includes(qa.state)) return active(qa.reason);
     }
     if (!Number.isInteger(entry.pid) || entry.pid <= 0 || !entry.thread_id) return active("unfinished start or suspended attempt");

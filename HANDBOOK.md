@@ -469,8 +469,21 @@ Ready — готовность, не старт: обычный проект и 
 Последняя задача реализации
 с невлитым PR дополнительно ждёт финальный проход всех R/AE PRD на текущем составе сборки.
 Изменился состав — финальный сертификат больше не годится. Правка без поведения
-проходит с коротким сертификатом и причиной; продукт без рецепта продолжает
-прежний путь с записью «тестировщик не подключён».
+проходит с коротким сертификатом и причиной. Тестировщик перед вливанием включён
+по умолчанию (`qa.beforeMerge`, умолчание пака); продукт без рецепта вливается с
+записью «тестировщик ещё не настроен», а оркестратор после вливания первой задачи
+доставки составляет рецепт по репозиторию с живой проверкой и пишет его
+`scripts/qa-setup.mjs write` (под блокировкой записи настроек проверяет, что рецепта
+всё ещё нет; при старом виде файла в файл выборов). Не вышло — причина строкой
+(`fail`, у набора скиллов без проверки скиллов «не поддерживается») и повтор на
+следующей задаче, пока тестировщик включён. Одна строка `"qa": {"beforeMerge":
+false}` выключает его и без рецепта: по запросу и перед выпуском, рецепт не
+составляется. Ворота читают выключатель и рецепт с наложением файла выборов.
+Попытка, чьё Ship зелёное раньше выпуска с этим умолчанием, держит прежний порядок
+до конца: `pack-install.mjs` один раз на корень состояния пишет
+`qa/tester-default.json` (момент и был ли рецепт); без рецепта тогда — «тестировщик
+не подключён», даже с новым рецептом. Порядок: [Recipe
+setup](references/qa-recipes.md#recipe-setup-by-the-agent).
 
 Четыре списка тестировщика: «проверено и прошло», «держит», «в доводку» (замечания
 вида) и «не проверено стендом»; прочие наследники и `excluded` идут отдельными
@@ -925,7 +938,7 @@ A gate proves only its stated boundary. `mono:review` returns quality/risk findi
 | `gate.mjs preflight` | Current committed head/merge-base has an authentic receipt with review `clean` or `clean-with-successors` and the worker's verification exit 0 on that head; missing, stale, fabricated, old-format or incomplete evidence fails |
 | Pre-ship review and check | Diff matches the Issue, readiness is recoverable, required review is complete, artifacts are current and accepted drift is synchronized |
 | `gate.mjs ship` | PR is open on the certified head, mandatory CI covers that head and the task bot wait is settled, threads and bot remarks are resolved/disposed, closure replies are published, no own review draft or outstanding change request remains, and mergeability is acceptable under policy |
-| Independent QA before merge | Connected products require current-head task QA; held final work also requires project QA matching the current build. Ship green precedes this gate. A recipe with `beforeMerge: false` turns it off: QA runs on request and before a release |
+| Independent QA before merge | On by default (`qa.beforeMerge`). Connected products require current-head task QA; held final work also requires project QA matching the current build. Ship green precedes this gate. Without a recipe merge carries «тестировщик ещё не настроен» and the agent composes one (`scripts/qa-setup.mjs`). `"qa": {"beforeMerge": false}` turns it off, recipe or not: QA runs on request and before a release |
 | Deploy verification and live QA | Certified change was merged and delivered to the target; acceptance was checked where consumed, with explicit evidence or a permitted recorded skip |
 
 Ship also requires recorded valid outcomes for pre-ship review, readiness, and documentation. Apply only the repository's accepted check exceptions. Pending or unknown evidence is not success; terminal failures stop the gate. A new head invalidates its old proof. The gate accumulates evidence on the current head, waits the configured quiet interval after events, and stops at its deadline rather than waiting forever.
@@ -1661,7 +1674,10 @@ install stops before files are replaced. `status` prints JSON with `copyCommit`,
 process to contain the merge, with the process started after the install intent.
 `deploy.mjs merge` locks the run and rereads PR, head, checks, remarks, QA and
 landing before merging, and records the previous deployment; `qa.beforeMerge`
-needs the host tester's pass on the same head.
+(on by default) with a recipe needs the host tester's pass on the same head; a
+merge without it returns its `tester` line. The review bots it recognizes come
+from `scripts/settings-defaults.json` (`reviewBots`), none are listed in
+`deploy.mjs`.
 
 `deploy.mjs` commands merge/prove/local/check/rollback/return/outcome accept
 `--request FILE`. It locks one open run per product in landing/deploy, records
@@ -1714,11 +1730,14 @@ Settings, one rule: the product file `.agents/mono-workflow.config.json` keeps o
 the product's explicit choices; everything else comes from the pack's defaults
 in [scripts/settings-defaults.json](scripts/settings-defaults.json) (role models
 and efforts per family, known older model names, delivery timings, Ship and
-recognised review bots, rule dates, deprecated fields). Every script reads
+recognised review bots, the tester switch `qa.beforeMerge` (on), rule dates,
+deprecated fields). Every script reads
 settings through one reader, `scripts/settings.mjs`: the raw file, the effective
 values, the source of each value (`pack` or `product`) and the deprecated fields.
 `baseModelConfig`, `deliveryConfig`, `shipBotChecks` and the QA host check read
-the raw main file. A role `model` is a name, pinned by the product (also when it
+the raw main file; the tester gates then lay the `qa` of the choices file over it
+(`readGateConfig`: the switch and a recipe the pack wrote; simulator seats stay
+the main file's). A role `model` is a name, pinned by the product (also when it
 equals the pack's model), or `gpt-latest` / `claude-latest`, which follows the
 pack's model for that role and family; the alias pins the family, and an `engine`
 of the other family is an error. The code reviewer and its checker follow their

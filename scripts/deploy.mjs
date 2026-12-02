@@ -9,7 +9,8 @@ import { validateDeployConfig, affected } from './deploy-config.mjs';
 import { validateShipCertificate } from './ship-certificate.mjs';
 import { readShipSnapshot, isReviewBot, isBotCheck } from './gate.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
-import { requireQaPassed, qaRecipeSource, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE } from './qa-gate.mjs';
+import { requireQaPassed, qaRecipeSource, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, testerMode, shipGreenAt } from './qa-gate.mjs';
+import { packDefaults, readGateConfig } from './settings.mjs';
 import { withTaskMutex, withStateMutex } from './qa-mutex.mjs';
 import { check as landingCheck } from './orchestrator/landing-guard.mjs';
 import { confirmedShip, retireState } from './orchestrator/command-state.mjs';
@@ -71,7 +72,9 @@ const filesIn = directory => fs.existsSync(directory) ? fs.readdirSync(directory
 
 // Only the latest Ship publication on this head is the boundary. Resolved replies
 // and Ship's own publications are deliberately excluded from new remarks.
-export function afterShip({ snapshot, issueComments, reviewComments, pr, reviewBodies = snapshot.reviews }, head, ignoreBots = false, botChecks = ['Greptile Review', 'Devin Review']) {
+// MONO-532: the review bots Deploy recognizes are the pack's (settings-defaults.json), never a list of its own.
+const recognizedBots = () => packDefaults().reviewBots.recognized;
+export function afterShip({ snapshot, issueComments, reviewComments, pr, reviewBodies = snapshot.reviews }, head, ignoreBots = false, botChecks = recognizedBots()) {
   const ship = comment => !!snapshot.viewer && (comment.user?.login ?? comment.author?.login) === snapshot.viewer && comment.body?.includes(SHIP_MARKER);
   const body = authorPart(pr.body);
   const bodyPublication = body?.head === head && body.publishedAt ? { ...pr, updated_at: body.publishedAt } : null;
@@ -82,7 +85,7 @@ export function afterShip({ snapshot, issueComments, reviewComments, pr, reviewB
   const time = comment => stamp(comment.updated_at ?? comment.updatedAt ?? comment.submitted_at ?? comment.publishedAt ?? comment.created_at);
   const boundary = Math.max(...publications.filter(onHead).map(time));
   need(Number.isFinite(boundary), 'latest Ship publication time missing; republish Ship body');
-  const reviewBot = user => isReviewBot(user, [...botChecks, 'Greptile Review', 'Devin Review'], [...snapshot.checks, ...(snapshot.ciHistory ?? []).flatMap(item => item.checks)]);
+  const reviewBot = user => isReviewBot(user, [...new Set([...botChecks, ...recognizedBots()])], [...snapshot.checks, ...(snapshot.ciHistory ?? []).flatMap(item => item.checks)]);
   const threads = snapshot.threads.filter(thread => !ignoreBots || !reviewBot(thread.comments?.[0]?.author));
   need(threads.every(thread => thread.isResolved === true), 'unresolved review thread');
   const threadComments = new Set(threads.flatMap(thread => thread.comments.map(comment => comment.id)));
@@ -123,7 +126,11 @@ export async function runDeploy(command, request, clock = {}) {
   need(['merge', 'prove', 'local', 'check', 'rollback', 'return', 'outcome'].includes(command), 'unknown command');
   need(path.isAbsolute(request.root ?? '') && path.isAbsolute(request.config ?? '') && path.isAbsolute(request.worktree ?? ''), 'absolute root/config/worktree required');
   need(/^[\w.-]+\/[\w.-]+$/.test(request.repo ?? '') && SHA.test(request.head ?? '') && /^[A-Z][A-Z0-9]*-\d+$/.test(request.issue ?? ''), 'repo, head and issue required');
-  const config = readJson(request.config), started = now(); // No block: merge after the same gates, honest «не проверено».
+  // MONO-532 (U9): the tester switch and a recipe the pack wrote come from the choices file too; the rest is the main file's.
+  const config = readGateConfig(request.config), started = now(); // No block: merge after the same gates, honest «не проверено».
+  // MONO-532 (R9): an attempt green before the release that turned the tester on keeps the earlier order.
+  const shipAt = shipGreenAt({ root: request.root, issue: request.issue, head: request.head, worktree: request.worktree });
+  const tester = () => { try { return testerMode(config, { root: request.root, shipAt }); } catch { return 'gate'; } };
   const deploy = Object.hasOwn(config, 'deploy') ? validateDeployConfig(config.deploy) : null;
   const lock = path.join(request.root, 'deploy.lock'), runFile = path.join(request.root, 'landing/deploy', `${request.head}.json`);
   // The ledger gets a line only when the run state changes, not on every repeated call.
@@ -141,7 +148,7 @@ export async function runDeploy(command, request, clock = {}) {
     if (run) need(run.repo === request.repo && run.issue === request.issue && run.head === request.head && (repaying || canonical(run.config) === canonical(deploy)), 'run/config identity changed');
     // MONO-529 (review 4): only a connected product with the merge gate on owes a state advance; merge and closeout agree.
     const qaSource = () => { try { return qaRecipeSource(config); } catch { return null; } };
-    const gated = () => Boolean(qaSource()) && config.qa?.beforeMerge !== false;
+    const gated = () => Boolean(qaSource()) && tester() === 'gate';
     // null: no gate.json yet; undefined: one that cannot be read, never replaced (MONO-529 review 4).
     const gateOf = () => { try { return readJson(gateFile(request.root, request.issue, request.head)); } catch (error) { return error.code === 'ENOENT' ? null : undefined; } };
     // MONO-529 (review 4): an ungated record is read again at outcome, so a pass finished after the merge reaches it.
@@ -213,6 +220,8 @@ export async function runDeploy(command, request, clock = {}) {
         run.merge = merged.merge_commit_sha; run.mergedAt = stamp(merged.merged_at);
         recordQaMerge(merged);
       };
+      // MONO-532 (R9): a merge without the tester carries its line (по запросу, ещё не настроен, не подключён) to the closeout.
+      let testerLine = null;
       // The landing work after a confirmed merge (pack install record, main check) is done on every path to success.
       const finish = async () => {
         confirmMerge();
@@ -222,7 +231,8 @@ export async function runDeploy(command, request, clock = {}) {
           if (entry?.attempt) cli(process.execPath, [path.join(scripts, 'orchestrator/landing-drain.mjs'), 'record', '--root', request.root, '--issue', request.issue, '--attempt', String(entry.attempt), '--pr', String(binding.pr), '--repo', request.repo, '--config', request.config]);
         }
         if (config.landing?.validation) { run.landing = await landingCheck({ root: request.root, repo: request.repo, sha: run.merge, config: request.config }); persist(); }
-        return { state: run.landing && run.landing.code !== 0 ? 'waiting-validation' : 'merged', head: run.head, merge: run.merge, landing: run.landing, targets: run.targets.map(target => target.index) };
+        return { state: run.landing && run.landing.code !== 0 ? 'waiting-validation' : 'merged', head: run.head, merge: run.merge, landing: run.landing, targets: run.targets.map(target => target.index),
+          ...(testerLine ? { tester: testerLine } : {}) };
       };
       // Repaying that debt skips the QA read, rollback and repair checks, never the landing work.
       if (run?.merge && run.qaRevision === null && pr.merged) return finish();
@@ -247,8 +257,9 @@ export async function runDeploy(command, request, clock = {}) {
           lines: ['Не вливаю: прошлое вливание не записано в состояние тестировщика.'] };
         let qa;
         try { qa = requireQaPassed({ root: request.root, config, issue: request.issue, head: request.head, shipCertificate: request.certificate,
-          ...(snapshot ? { state: snapshot } : {}) }); }
+          shipAt, ...(snapshot ? { state: snapshot } : {}) }); }
         catch (error) { if (!error.qa) throw error; qa = error.qa; }
+        testerLine = qa.state === 'not-connected' ? qa.reason : null;
         // The latest check replaces an earlier gate.json of this head, so a stale pass never reaches the outcome.
         const file = gateFile(request.root, request.issue, request.head);
         // MONO-529 (finding 10): a connected product with the merge gate off records its ungated merge too, so the
@@ -291,7 +302,7 @@ export async function runDeploy(command, request, clock = {}) {
       // qa.mjs state-write, close-polish), locks every task that snapshot names for this task and its project, and runs
       // the gate on that same snapshot; both mutexes stay held through `gh pr merge`. Order: state, then tasks sorted;
       // host steps take one task mutex and never the state one inside it, so there is no cycle.
-      const qaConnected = () => Boolean(qaRecipeSource(config)) && config.qa?.beforeMerge !== false;
+      const qaConnected = () => gated();
       const qaTasks = state => {
         const project = state?.tasks?.[request.issue]?.project, rows = project ? state.projects?.[project]?.issues ?? [] : [];
         return [...new Set([request.issue, ...rows.map(row => row?.issue)])].filter(key => /^[A-Z][A-Z0-9]*-\d+$/.test(key ?? '')).sort();
