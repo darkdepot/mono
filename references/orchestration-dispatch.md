@@ -61,8 +61,15 @@ JSON adds roots including temp; worktree/Git/mailbox roots are derived.
 --skills-root overrides the installed root for scratch tests.
 
 The config is at the project repo's `.agents/mono-workflow.config.json`.
-The command fetches origin/main, creates `.worktrees/KEY` on `mono/key` from it
-or verifies that existing worktree branch. Snapshot: `issue-KEY.md`, `approval.md`,
+The command fetches origin/main (time limit, no password prompt) as the pinned
+base and creates `.worktrees/KEY` on `mono/key` from it, or on the existing branch,
+or verifies that existing worktree branch. A branch that lacks the base gets it at
+launch as one merge commit, nothing pushed; never merge main into it by hand. A
+refusal (author or committer unset in git settings, dirty tree, conflict, ignored
+file in the way, server branch ahead, server unreachable, branch in another
+worktree) names the reason, changes nothing and spends no attempt; a later
+pre-registration refusal undoes pre-application, then the merge, or says «launch
+merge kept» and why ([Fresh main at launch](../HANDBOOK.md#fresh-main-at-launch)). Snapshot: `issue-KEY.md`, `approval.md`,
 `project-brief.md`, `prd.md`, `tech-spec.md`. Before dispatch, read the Issue's
 project relation and Project, then paginate every Project comment. Normalize:
 `idea/project.json` = {id,createdAt,status,body,language}; language from

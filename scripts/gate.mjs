@@ -75,7 +75,8 @@ const git = (cwd, ...args) => {
 };
 const requireThat = (truth, reason) => { if (!truth) throw new Error(reason); };
 class ShipPending extends Error {}
-const cleanTree = (cwd) => requireThat(git(cwd, "status", "--porcelain", "--untracked-files=all") === "", "working tree is dirty");
+// Shared by the start gate and the launch merge (MONO-543).
+export const requireCleanTree = cwd => requireThat(git(cwd, "status", "--porcelain", "--untracked-files=all") === "", "working tree is dirty");
 
 export function startGate(request, { beforeSpawn = false } = {}) {
   requireThat(identity(request), "missing pack identity");
@@ -108,7 +109,7 @@ export function startGate(request, { beforeSpawn = false } = {}) {
   requireThat(git(request.worktree, "branch", "--show-current") === request.branch && !["main", "master", ""].includes(request.branch), "wrong delivery branch");
   const base = git(request.worktree, "rev-parse", "--verify", `${request.base}^{commit}`);
   requireThat(git(request.worktree, "merge-base", "HEAD", base) === base, "branch does not contain dispatched base");
-  cleanTree(request.worktree);
+  requireCleanTree(request.worktree);
   return "pack identity, branch base and clean tree verified";
 }
 
@@ -611,7 +612,7 @@ async function verifyPreflight(request, live = null, allowPending = false) {
   validateEvidenceGrants(request.packRoot ?? request.skillsRoot, request.workerWritableRoots, 'packRoot');
   validateEvidenceGrants(request.skillsRoot, request.workerWritableRoots, 'installed skillsRoot');
   const repo = fs.realpathSync(request.worktree);
-  cleanTree(repo);
+  requireCleanTree(repo);
   let { head, base, contract, contractDigest, history } = reviewContext(request, pins, live?.baseRefOid);
   if (pins && head !== request.head) throw new Error(`collection request mismatch: head; expected ${canonical(head)}`);
   if (pins && !new RegExp(`^preflight-collect:${head}:[1-9][0-9]*$`).test(request.collectionId ?? ""))
@@ -700,7 +701,7 @@ async function verifyPreflight(request, live = null, allowPending = false) {
   }
   const unchanged = () => {
     if (idea) verifyIdeaArtifact(idea, pinnedIssue ?? request.issue);
-    cleanTree(repo);
+    requireCleanTree(repo);
     requireThat(git(repo, "rev-parse", "HEAD") === head && git(repo, "merge-base", head, live?.baseRefOid ?? request.baseRef) === base,
       "head or base changed during verification");
   };

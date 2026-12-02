@@ -1011,12 +1011,35 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
       if (!Number.isFinite(added) || !Number.isFinite(removed)) return false;
       return Math.max(added, removed) > git(worktree, ['cat-file', 'blob', `${previous}:${file}`]).split('\n').length / 2;
     };
+    // Line counts at the four heads: what the merge alone gives (the task's earlier head plus main's own change) against
+    // what the head holds. Fewer copies of a line the task added, or more of a line it removed, undo its edit.
+    const blobText = (revision, file) => /^\d{6} blob /.test(git(worktree, ['ls-tree', revision, '--', file])) ? git(worktree, ['cat-file', 'blob', `${revision}:${file}`]) : '';
+    const undoneEdits = file => {
+      const sides = [previousBase, previous, base, head].map(revision => blobText(revision, file));
+      if (sides.some(value => value.includes('\0'))) return [];
+      const counts = value => value.split('\n').filter(line => line.trim()).reduce((map, line) => map.set(line, (map.get(line) ?? 0) + 1), new Map());
+      const [o, t, m, n] = sides.map(counts), gone = [], back = [];
+      for (const line of new Set([...o.keys(), ...t.keys()])) {
+        const [co, ct, cm, cn] = [o, t, m, n].map(map => map.get(line) ?? 0), expected = ct + cm - co;
+        if (ct > co && cn < expected) gone.push(...Array(Math.min(ct - co, expected - cn)).fill(`-${line}`));
+        if (co > ct && cn > expected) back.push(...Array(Math.min(co - ct, cn - expected)).fill(`+${line}`));
+      }
+      return [...gone, ...back];
+    };
+    const sharedPart = (file, own, undone) => !own && !undone.length ? null : { file,
+      diff: (own?.diff ?? `diff --git ${JSON.stringify('a/' + file)} ${JSON.stringify('b/' + file)}\n--- a/${file}\n+++ b/${file}\n`).replace(/\n?$/, '\n') +
+        (undone.length ? `@@ -0,0 +0,0 @@ earlier task edits undone at this head (-: a line it added is gone; +: a line it removed is back)\n${undone.join('\n')}\n` : '') };
     const named = file => taskChange.includes(file) || taskChange.includes(path.posix.basename(file));
     const whole = new Set(narrow ? baseFiles.filter(file => named(file) || (delta.includes(file) && rewritten(file))) : []);
     const scopeFiles = narrow ? [...baseFiles.filter(file => whole.has(file) || delta.includes(file)), ...delta.filter(file => !baseFiles.includes(file))] : baseFiles;
-    const fixes = narrow ? pinnedDiff(worktree, previous, head, delta.filter(file => !whole.has(file))) : full;
-    const scoped = narrow ? { parts: scopeFiles.flatMap(file => [...fixes.parts, ...full.parts.filter(part => whole.has(part.file))].filter(part => part.file === file)),
-      binary: [...fixes.binary, ...full.binary.filter(file => whole.has(file))] } : full;
+    // MONO-543: a file both the task and the merged main changed reads all the task's changes against the new base plus
+    // the undoing of its earlier edits (added lines gone, removed lines back); main's own change is not the task's.
+    const shared = new Set(narrow && previousBase && previousBase !== base ? delta.filter(file => blob(previousBase, file) !== blob(base, file) &&
+      (baseFiles.includes(file) || blob(previous, file) !== blob(previousBase, file))) : []);
+    const fixes = narrow ? pinnedDiff(worktree, previous, head, delta.filter(file => !whole.has(file) && !shared.has(file))) : full;
+    const sharedParts = [...shared].map(file => sharedPart(file, full.parts.find(part => part.file === file), undoneEdits(file))).filter(Boolean);
+    const scoped = narrow ? { parts: scopeFiles.flatMap(file => [...fixes.parts, ...sharedParts, ...full.parts.filter(part => whole.has(part.file) && !shared.has(part.file))].filter(part => part.file === file)),
+      binary: [...fixes.binary, ...full.binary.filter(file => whole.has(file) || shared.has(file))] } : full;
     binaryFiles.push(...new Set([...full.binary, ...scoped.binary]));
     const binary = new Set(binaryFiles), files = scopeFiles.filter(file => !binary.has(file));
     const view = result => result.parts.filter(part => !binary.has(part.file)).map(part => part.diff).join('');

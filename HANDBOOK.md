@@ -996,6 +996,25 @@ The collector runs the review round outside worker sandboxes; the worker runs th
 
 The review round runs on a read-only export of the pinned tree and needs no write grant.
 
+### Fresh main at launch
+
+`dispatch.mjs` pins fetched `origin/main` as the attempt's BASE (fetch with a time limit and no password
+prompt). A new task branch `mono/<key>` starts at BASE in `.worktrees/<KEY>`; an existing branch without
+that worktree gets one on the branch, and a branch checked out in another worktree refuses. Under
+`launch.lock`, after the registry and limit checks and before pre-application, a branch that lacks BASE gets
+it as one merge commit (parents: the old head and BASE, built with `git merge-tree --write-tree` without
+touching the tree, then a fast-forward); a branch that already holds BASE gets no commit. Nothing is pushed
+and history is never rewritten. A refusal names its reason, changes nothing and spends no attempt: author or
+committer not set in git settings (`user.useConfigOnly`, checked always), a dirty tree (the start gate's
+check), a conflict (files named), a merge that would overwrite an ignored file, a server branch whose tip is
+not local or not an ancestor of HEAD (a fresh `git ls-remote` right before the branch moves), an unreachable
+server on the fetch or on `ls-remote`.
+A refusal after the merge and before the attempt is recorded undoes pre-application first (its saved bytes,
+already from the merged main), then the merge, while HEAD is still the launch merge and the tree is clean;
+ignored files that the merge made visible (main dropped their rule) do not count and stay byte for byte, any
+other change keeps the merge and the refusal says «launch merge kept» with the reason. The new head is a new
+version: the attempt has its own pins, and verdicts of the earlier attempt never admit it.
+
 ### Retiring an attempt
 
 `orchestrator/retire.mjs --root <root> --issue <KEY> --attempt <N> --mode retry|closeout [--closeout <Linear link>] [--repair <KEY>]`
@@ -1171,7 +1190,9 @@ attempt: two at most for any risk, the same head reuses its round,
 never a task change), a task change continues the record (on the
 strict path it keeps the count; the fast path gets one round on the changed task,
 inside the record's two), and main merged into the branch continues it with the same
-count (main's own files stay out of the delta). A new attempt on the same branch with the
+count (main's own files stay out of the delta; a file both the task and the merged main
+changed reads all the task's changes against the new base plus the undoing of its earlier
+edits: lines it added that are gone, lines it removed that are back). A new attempt on the same branch with the
 same risk carries the last record's findings and reviewed head with a fresh count (its
 rounds are never reused). Round 1 reads the whole change;
 later rounds read the fixes and open findings. Findings the checker merged under one
