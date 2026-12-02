@@ -197,7 +197,7 @@ test('U10: an install updated in place while an older session is still open wait
   f.world.cwd[999001] = f.repo;
   const waiting = await settingsCheck(f.options);
   assert.equal(rewriteOffer(waiting).waiting, true);
-  assert.match(waiting.text, /открытая сессия claude \(pid 999001\) .* начата до обновления пака: дождаться её закрытия/);
+  assert.match(waiting.text, /открытая сессия claude \(pid 999001\) .* начата до обновления пака: закрой эту сессию/);
   // The old session closed, a new one loaded the compatible pack: offered.
   f.world.processes = [{ pid: 999002, ppid: 1, state: 'S', command: 'codex', procStartEpoch: Date.now() + 1000 }];
   f.world.cwd[999002] = f.repo;
@@ -378,4 +378,34 @@ test('round 2: a profile the installer added later (place extension record) is a
   const host = { ...f.host, installed: place => place.place === profile ? [{ installPath: f.oldPack, version: '0.58.0' }] : f.world.installs };
   const state = readersState({ repo: f.repo, config: f.read(), home: f.home, env: f.env, host, root: f.options.root });
   assert.match(state.waits.join('\n'), new RegExp(`установка Claude в ${profile.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}: пак 0\\.58\\.0`));
+});
+
+test('U10: a Codex install carries its recorded install moment; without one, each open session is named to close', t => {
+  const f = fixture(t);
+  const codexHome = path.join(f.tmp, 'codex-home');
+  fs.mkdirSync(codexHome, { recursive: true });
+  const env = { ...f.env, CODEX_HOME: codexHome };
+  const installedAt = '2026-12-01T00:00:00.000Z';
+  let codexRows = [{ installPath: OWN, version: packVersion(), lastUpdated: installedAt }];
+  const host = { ...f.host, installed: place => place.kind === 'codex' ? codexRows : f.world.installs };
+  f.world.processes = [{ pid: 999030, ppid: 1, state: 'S', command: 'codex', procStartEpoch: Date.parse(installedAt) + 60_000 }];
+  f.world.cwd[999030] = f.repo;
+  const state = () => readersState({ repo: f.repo, config: f.read(), home: f.home, env, host, root: f.options.root });
+  assert.equal(state().ok, true, 'a session started after the Codex install');
+  codexRows = [{ installPath: OWN, version: packVersion(), lastUpdated: null }];
+  assert.deepEqual(state().waits, [`открытая сессия codex (pid 999030) в ${f.repo}: момент установки пака неизвестен, неясно, какой пак она загрузила; закрой эту сессию`]);
+});
+
+test('pack-install reports the Codex install record time as the install moment', async t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-codex-record-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const folder = path.join(tmp, 'mono-marketplace'), bin = path.join(tmp, 'bin');
+  fs.mkdirSync(folder, { recursive: true }); fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(folder, '.codex-marketplace-install.json'), JSON.stringify({ revision: 'a'.repeat(40) }));
+  const moment = new Date('2026-12-01T00:00:00.000Z');
+  fs.utimesSync(path.join(folder, '.codex-marketplace-install.json'), moment, moment);
+  fs.writeFileSync(path.join(bin, 'codex'), `#!/bin/sh\necho '${JSON.stringify({ installed: [{ pluginId: 'mono@mono-marketplace', version: '9.9.9', source: { path: folder } }] })}'\n`, { mode: 0o755 });
+  const { installed } = await import('./pack-install.mjs');
+  const rows = installed({ kind: 'codex', place: tmp }, { ...process.env, PATH: `${bin}:${process.env.PATH}` });
+  assert.deepEqual(rows, [{ version: '9.9.9', installPath: folder, gitCommitSha: 'a'.repeat(40), lastUpdated: moment.toISOString() }]);
 });

@@ -81,10 +81,14 @@ function codexEntries(place, env) {
 export function installed(place, env) {
   if (place.kind === 'claude') return claudeEntries(place).filter(row => !row.projectPath);
   return codexEntries(place, env).filter(row => row.pluginId === plugin).map(row => {
-    let metadata;
-    try { metadata = readJson(path.join(row.source.path, '.codex-marketplace-install.json')); }
-    catch { /* A partial write is a failed proof, not a missing installation. */ }
-    return { version: row.version, installPath: row.source?.path, gitCommitSha: metadata?.revision ?? null };
+    let metadata, lastUpdated = null;
+    try {
+      const file = path.join(row.source.path, '.codex-marketplace-install.json');
+      metadata = readJson(file);
+      // Codex writes this record at every install: its time is the install moment (settings-check.mjs, MONO-549).
+      lastUpdated = fs.statSync(file).mtime.toISOString();
+    } catch { /* A partial write is a failed proof, not a missing installation. */ }
+    return { version: row.version, installPath: row.source?.path, gitCommitSha: metadata?.revision ?? null, lastUpdated };
   });
 }
 function inspect(place, expected, env, pins = true) {

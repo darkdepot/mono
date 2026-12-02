@@ -155,7 +155,7 @@ export function readersState({ repo, config, home = os.homedir(), env = process.
   const codexPlaces = [];
   for (const codexHome of [...codexHomes].filter(dir => fs.existsSync(dir))) {
     try {
-      for (const row of h.installed({ kind: 'codex', place: codexHome }, env)) check(row.installPath, `установка Codex в ${codexHome}`, row.version, null);
+      for (const row of h.installed({ kind: 'codex', place: codexHome }, env)) check(row.installPath, `установка Codex в ${codexHome}`, row.version, row.lastUpdated);
       codexPlaces.push({ kind: 'codex', place: codexHome });
     } catch (error) {
       // Only a host without the Codex program and without plugins in the Codex home has no Codex reader.
@@ -193,8 +193,9 @@ export function readersState({ repo, config, home = os.homedir(), env = process.
     let cwd;
     try { cwd = h.cwdOf(row.pid); } catch { wait(`сессия ${command} (pid ${row.pid}): папка не читается; дождаться её закрытия`); continue; }
     if (!places.some(dir => inside(path.resolve(cwd), dir))) continue;
-    if (installedAt === null || !Number.isFinite(row.procStartEpoch) || row.procStartEpoch <= installedAt)
-      wait(`открытая сессия ${command} (pid ${row.pid}) в ${cwd} начата до обновления пака: дождаться её закрытия`);
+    if (installedAt === null) wait(`открытая сессия ${command} (pid ${row.pid}) в ${cwd}: момент установки пака неизвестен, неясно, какой пак она загрузила; закрой эту сессию`);
+    else if (!Number.isFinite(row.procStartEpoch) || row.procStartEpoch <= installedAt)
+      wait(`открытая сессия ${command} (pid ${row.pid}) в ${cwd} начата до обновления пака: закрой эту сессию`);
   }
   return { ok: waits.length === 0, waits, readers, root: registryRoot };
 }
