@@ -58,7 +58,8 @@ Only the host writes `<root>/qa/state.json`, always through `qa.mjs state-write 
 <root> --file <state.json> --expect <revision>` (under the state mutex `qa/state-mutex.db`, which Deploy
 holds with one snapshot from its last QA check through the merge). Read the file's
 `revision` (0 without one) before reading Linear and GitHub and pass it as `--expect`;
-each write and each Deploy merge (under the same mutex, gated or not) advances it, and a write over a newer revision exits 2 with `{state:
+each write and each Deploy merge (under the same mutex, gated or not; it also marks the
+merged row `mergedAt`) advances it, and a write over a newer revision exits 2 with `{state:
 "stale", revision}`: read, refresh and write again. Refreshed from **all paginated**
 Project Issues in Linear and their current GitHub heads before preparation,
 merge, landing record, and installation verification. Missing/unknown facts are
@@ -223,7 +224,7 @@ on an empty list or a source build without a finished `gate.json` (`passed` or
 for a PR it finds already merged (reading again a record whose merge it never
 confirmed) and for an ungated merge, with the lists of a pass that did run; run `deploy.mjs merge` for
 that PR again; an ungated record counts only with a finished `tester` outcome: a pass
-that passed or failed with its rows, or none saved, never one still open) (open
+that passed or none saved; a failed or open one reaches the closeout only) (open
 `remarks.json` entries and the `polish`/`standGap` rows of their `gate.json`, ids
 prefixed by the source task, once each; a gate row is the ledger entry only for the
 same finding: bug, build, scope and pass). Changes go through its own PR, ship, QA
@@ -234,9 +235,11 @@ or merged after its polish pass: save its `project-expected.json` with `polish: 
 the touched `look` items with `kind` in `taskCriteria`; a failed look there holds.
 A pass with the polish duty defers nothing as `visual`. A gate with a visual finding
 left in `lists.polish` (either scope, or in the `gate.json` of a task merged after the
-polish task) never closes the project: it answers
-`projectOpen` instead of `closesProject`; send those rows to a held-chain fix like a
-project-pass defect. A stand gap keeps its outcome in `standGap`.
+polish task, or no finished `gate.json` of such a task) never closes the project: it
+answers `projectOpen` instead of `closesProject`; send those rows to a held-chain fix
+like a project-pass defect, handing each to its project pass as a remark with its
+`polish-remarks` id (`<KEY>:<scope>:<head>:<bug|item>`); `closed` with evidence there
+(recorded as `closedRemarks` in its `gate.json`) clears it. A stand gap keeps its outcome in `standGap`.
 With `qa.beforeMerge: false` the polish PR merges without the tester like any task
 of that product; it then closes on main exactly as below (both `main-final` passes
 on the main SHA that holds it, then `close-polish`), never by the merge alone.

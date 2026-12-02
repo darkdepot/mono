@@ -50,15 +50,25 @@ function closedGate(root, row) {
   return gate;
 }
 // MONO-529 (review 3): tasks of the project merged after its polish task whose merged gate.json still lists a visual
-// finding in lists.polish (or has no readable gate.json of that build): no pass resolves those rows any more, so the
-// project stays open until a held-chain fix does. `issue` (the task being decided) is read from its own reports.
-export function visualAfterPolish(root, rows, issue) {
+// finding in lists.polish, or has no finished gate.json of that build: the project stays open until a later pass closes
+// each row. A row is closed by a remark outcome `closed` under its polish-remarks id (`<KEY>:<remark>` or
+// `<KEY>:<scope>:<head>:<bug|item>`) in a pass of the current check (`closedNow`) or in the gate.json of a task merged
+// after it. `issue` (the task being decided) is read from its own reports.
+export const visualRowId = (issue, head, row) => `${issue}:${row.remark ?? `${row.scope ?? 'task'}:${row.head ?? head}:${row.bug ?? row.item}`}`;
+export function visualAfterPolish(root, rows, issue, closedNow = []) {
   const live = rows.filter(row => !row.labels?.includes('Этап') && !['canceled', 'duplicate'].includes(row.statusType));
   const polishAt = Math.max(...live.filter(row => row.labels.includes(POLISH_LABEL) && row.mergedAt).map(row => Date.parse(row.mergedAt)));
   if (!Number.isFinite(polishAt)) return [];
-  return live.filter(row => row.issue !== issue && !row.labels.includes(POLISH_LABEL) && row.mergedAt && Date.parse(row.mergedAt) > polishAt)
-    .filter(row => { try { const gate = read(gateFile(root, row.issue, row.head)); return gate.issue !== row.issue || gate.head !== row.head || (gate.lists?.polish?.length ?? 0) > 0; }
-      catch { return true; } }).map(row => row.issue);
+  const gateOf = row => { try { const gate = read(gateFile(root, row.issue, row.head)); return gate?.issue === row.issue && gate.head === row.head ? gate : null; } catch { return null; } };
+  const open = [];
+  for (const row of live.filter(entry => entry.issue !== issue && !entry.labels.includes(POLISH_LABEL) && entry.mergedAt && Date.parse(entry.mergedAt) > polishAt)) {
+    const gate = gateOf(row);
+    if (!(gate?.state === 'passed' || (gate?.state === 'not-connected' && gate.tester?.finished === true))) { open.push(row.issue); continue; }
+    const resolved = new Set([...closedNow, ...live.filter(other => other.mergedAt && Date.parse(other.mergedAt) > Date.parse(row.mergedAt))
+      .flatMap(other => gateOf(other)?.closedRemarks ?? [])]);
+    if ((gate.lists?.polish ?? []).some(entry => !resolved.has(visualRowId(row.issue, row.head, entry)))) open.push(row.issue);
+  }
+  return open;
 }
 // `state` is a snapshot of qa/state.json the caller read under the state mutex (Deploy); without it the file is read.
 export function qaDeliveryState({ root, config, issue, head, shipCertificate, mode = 'ship', state: snapshot }) {
@@ -197,9 +207,10 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       need(cert.gateEligible, `${scope} certificate cannot open gates`);
       need(cert.verdict === 'passed', `${scope} QA ${cert.verdict}`);
       successors.push(...cert.successors.map(bug => ({ ...bug, scope })));
+      closedRemarks.push(...(cert.remarks ?? []).filter(entry => entry.outcome === 'closed').map(entry => entry.id));
     };
     // MONO-503: successor bugs never hold merge; the orchestrator files each one as a new issue.
-    const successors = [];
+    const successors = [], closedRemarks = [];
     check('task', { issue, head }, mode === 'ship' ? { shipCertificate } : {});
     // main-final is only for a task the host put on the new rules (expectations with kind).
     need(mode === 'ship' || taskPolish, 'main-final needs the polish pass with kind items');
@@ -211,10 +222,11 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
     // those rows to a held-chain fix like a defect of the project pass.
     // A task merged after the polish task with its own visual rows keeps it open as well.
     const closes = closesProject || (taskPolish && project && last);
-    const later = closes ? visualAfterPolish(root, project.issues, issue) : [];
+    const later = closes ? visualAfterPolish(root, project.issues, issue, closedRemarks) : [];
     const open = lists.polish.length || later.length;
     return { state: 'passed', reason: final ? 'task and project QA passed' : 'task QA passed',
       ...(successors.length ? { successors } : {}), lists, ...(taskPolish ? { polish: task.project === null ? 'issue' : 'project' } : {}),
+      ...(closedRemarks.length ? { closedRemarks } : {}),
       ...(closes && !open ? { closesProject: true } : {}),
       ...(closes && open ? { projectOpen: `visual findings remain in lists.polish${later.length ? ` (also of ${later.join(', ')})` : ''}` } : {}) };
   } catch (error) {
@@ -240,13 +252,15 @@ export function closePolish(input) {
 }
 // MONO-529 (review 3): the project closes only when every other task of its current composition merged and no visual
 // finding is left in lists.polish (a stand gap keeps its own outcome in standGap).
-function projectCloses(root, state, issue, lists) {
+function projectCloses(root, state, issue, lists, closedNow = []) {
   const project = state.tasks?.[issue]?.project;
   if (typeof project !== 'string') return false;
-  const rows = state.projects?.[project]?.issues ?? [];
+  // A composition missing from the state proves nothing: the project stays open.
+  const rows = state.projects?.[project]?.issues;
+  if (!Array.isArray(rows) || !rows.some(row => row.issue === issue)) return false;
   const open = rows.filter(row => row.issue !== issue && !row.labels?.includes('Этап')
     && !['canceled', 'duplicate'].includes(row.statusType) && row.mergedAt === null);
-  return !open.length && !(lists?.polish?.length) && !visualAfterPolish(root, rows, issue).length;
+  return !open.length && !(lists?.polish?.length) && !visualAfterPolish(root, rows, issue, closedNow).length;
 }
 function closePolishLocked({ root, config, issue, head, mainTip, at = new Date().toISOString() }) {
   const stateFile = path.join(root, 'qa/state.json'), before = read(stateFile);
@@ -256,7 +270,7 @@ function closePolishLocked({ root, config, issue, head, mainTip, at = new Date()
   if (before.tasks?.[issue]?.closedWithoutChanges === true && before.tasks[issue].head === head) {
     const gate = closedGate(root, { issue, head });
     return { state: 'closed', issue, head, at: gate.at, lists: gate.lists,
-      ...(gate.polish === 'project' && projectCloses(root, before, issue, gate.lists) ? { closing: MOBILE_RELEASE_LINE } : {}) };
+      ...(gate.polish === 'project' && projectCloses(root, before, issue, gate.lists, gate.closedRemarks ?? []) ? { closing: MOBILE_RELEASE_LINE } : {}) };
   }
   // The caller's main SHA is compared with the tip read under the lock: a main that moved meanwhile closes nothing.
   if (mainTip) {
@@ -266,8 +280,9 @@ function closePolishLocked({ root, config, issue, head, mainTip, at = new Date()
   const qa = qaDeliveryState({ root, config, issue, head, mode: 'main-final' });
   if (qa.state === 'not-connected') return { state: 'blocked', reason: 'QA: closing without changes needs the tester', qa: qa.state };
   // A visual finding still in lists.polish keeps the polish task (and its project) open.
-  const visual = qa.state === 'passed' && qa.lists?.polish?.length > 0;
-  if (visual) Object.assign(qa, { state: 'failed', reason: `QA: ${qa.lists.polish.length} visual finding(s) remain in lists.polish; the polish pass repeats or closes each` });
+  // So does one of a task merged after the polish task (the gate's projectOpen).
+  const visual = qa.state === 'passed' && (qa.lists?.polish?.length > 0 || Boolean(qa.projectOpen));
+  if (visual) Object.assign(qa, { state: 'failed', reason: `QA: ${qa.projectOpen ?? 'visual findings remain in lists.polish'}; a pass repeats or closes each` });
   let passed = qa.state === 'passed' && Boolean(qa.polish);
   // gate.json goes only into the real build folder of this task: qa/, qa/<KEY>/ and qa/<KEY>/<head>/ without symlinks.
   const real = file => { try { return fs.lstatSync(file).isSymbolicLink() ? null : fs.realpathSync(file); } catch { return null; } };
@@ -282,15 +297,17 @@ function closePolishLocked({ root, config, issue, head, mainTip, at = new Date()
   if (safe && previous?.closedWithoutChanges !== true)
     atomicJson(file, { issue, head, state: passed ? qa.state : unchanged ? qa.state : 'waiting',
       reason: unchanged ? qa.reason : 'QA: host state changed during the closure', lists: qa.lists ?? null, mode: 'main-final',
-      polish: qa.polish ?? null, closedWithoutChanges: passed && safe, at });
+      polish: qa.polish ?? null, ...(qa.closedRemarks ? { closedRemarks: qa.closedRemarks } : {}), closedWithoutChanges: passed && safe, at });
   if (!unchanged) return { state: 'waiting', reason: 'QA: host state changed during the closure; run close-polish again', lists: qa.lists };
   if (!passed) return { state: qa.state === 'waiting' ? 'waiting' : 'blocked', reason: qa.reason, lists: qa.lists };
   need(safe, `build folder qa/${issue}/${head} must be a real folder inside qa/${issue}/`);
   state.tasks[issue] = { ...task, closedWithoutChanges: true, mergedAt: at };
   const row = qa.polish === 'project' ? state.projects[task.project].issues.find(entry => entry.issue === issue) : null;
-  if (row) Object.assign(row, { mergedAt: at, closedWithoutChanges: true });
+  // A polish PR merged ungated keeps its merge time: tasks merged after it stay after it for visualAfterPolish.
+  if (row) Object.assign(row, { mergedAt: row.mergedAt ?? at, closedWithoutChanges: true });
   swapState(root, state, stateRevision(state));
-  return { state: 'closed', issue, head, at, lists: qa.lists, ...(qa.polish === 'project' && projectCloses(root, state, issue, qa.lists) ? { closing: MOBILE_RELEASE_LINE } : {}) };
+  return { state: 'closed', issue, head, at, lists: qa.lists,
+    ...(qa.polish === 'project' && projectCloses(root, state, issue, qa.lists, qa.closedRemarks ?? []) ? { closing: MOBILE_RELEASE_LINE } : {}) };
 }
 
 // MONO-529: the host writes qa/state.json only through this, under the state mutex, so a refresh never lands between
@@ -318,11 +335,18 @@ export function writeHostState(root, value, { expect } = {}) {
   return withStateMutex(root, () => swapState(root, value, expect));
 }
 // A merge changes the facts every refresh is built from: Deploy advances the revision right after `gh pr merge`, under
-// the state mutex, so a refresh read before the merge is refused. Nothing to advance without a readable state.
-export function advanceHostState(root) {
+// the state mutex, so a refresh read before the merge is refused. The merged task's rows get `mergedAt` (the next refresh
+// replaces it with GitHub's time), so a refresh published just before the merge never names it unmerged. Without a
+// readable state an empty one is written: a refresh read before the merge (revision 0) is refused too, and the gates
+// fail closed until the next refresh.
+export function advanceHostState(root, { issue, head, at = new Date().toISOString() } = {}) {
   return withStateMutex(root, () => {
-    let state; try { state = read(path.join(root, 'qa/state.json')); } catch { return null; }
-    return state && typeof state === 'object' ? swapState(root, state, stateRevision(state)).revision : null;
+    const file = path.join(root, 'qa/state.json');
+    let state = null; try { state = read(file); } catch {}
+    if (!state || typeof state !== 'object' || Array.isArray(state)) state = { tasks: {}, projects: {} };
+    for (const project of Object.values(state.projects ?? {})) for (const row of Array.isArray(project?.issues) ? project.issues : [])
+      if (row?.issue === issue && row.head === head && row.mergedAt === null) row.mergedAt = at;
+    return swapState(root, state, currentRevision(file)).revision;
   });
 }
 

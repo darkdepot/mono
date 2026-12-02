@@ -251,6 +251,8 @@ function validate(report, expected, ctx) {
   // extension fields: a pass that is not a positive integer is read as absent, `standGap: false` as no stand gap.
   const legacy = !(Array.isArray(expected.expectedItems) && expected.expectedItems.some(item => item?.kind !== undefined));
   if (legacy && cert.pass !== undefined && !(Number.isInteger(cert.pass) && cert.pass > 0)) delete cert.pass;
+  // `standGap` is a 0.59 mark of items with kind: a kind-less report keeps 0.58 verdicts, whatever the field says.
+  if (legacy && Array.isArray(cert.items)) for (const item of cert.items) if (object(item)) delete item.standGap;
   need(cert.pass === undefined || (Number.isInteger(cert.pass) && cert.pass > 0), 'pass must be a positive integer');
   // MONO-522 (U8): main-final checks the current main SHA without a ship certificate or PR; only the polish closure.
   need(['ship', 'given-version', 'main-final'].includes(cert.mode), 'mode required');
@@ -308,7 +310,7 @@ function validate(report, expected, ctx) {
     need(['passed', 'failed', 'unverified', 'excluded'].includes(item.outcome), 'item outcome required');
     need(Array.isArray(item.evidence), 'item evidence required');
     // MONO-520 (U6a): the stand cannot reach a look or state the recipe has no way to; it never holds.
-    if (item.standGap !== undefined && !(legacy && (item.standGap === false || item.standGap === null))) need(item.standGap === true && item.outcome === 'unverified' && ['look', 'state'].includes(bound.kind)
+    if (item.standGap !== undefined) need(item.standGap === true && item.outcome === 'unverified' && ['look', 'state'].includes(bound.kind)
       && item.evidence.length > 0, `standGap only on an unverified look or state item with the recipe and reseed log as evidence (${item.id})`);
     if (item.carriedFrom !== undefined) {
       need(prior, 'carried items require a recheck block with purpose change');
