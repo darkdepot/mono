@@ -38,6 +38,12 @@ function usage() {
   process.exit(2);
 }
 
+// A flag's value is never another flag.
+function value(next) {
+  if (!next || next.startsWith("--")) usage();
+  return next;
+}
+
 function parseArgs(argv) {
   const args = {
     check: false,
@@ -53,9 +59,9 @@ function parseArgs(argv) {
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--repo") {
-      args.repo = argv[++index] || "";
+      args.repo = value(argv[++index]);
     } else if (arg === "--project-name" || arg === "--consumer-name") {
-      args.projectName = argv[++index] || "";
+      args.projectName = value(argv[++index]);
     } else if (arg === "--write") {
       args.write = true;
     } else if (arg === "--clean") {
@@ -81,6 +87,8 @@ function parseArgs(argv) {
   // --json belongs to --show, and --show --json is the only stdout producer of its run.
   if (args.json && !args.show) usage();
   if (args.show && args.json && (args.print || args.write || args.clean || args.check)) usage();
+  // --show is read only: it never runs together with a writing action.
+  if (args.show && (args.write || args.clean)) usage();
   args.repo = path.resolve(args.repo);
   return args;
 }
@@ -499,7 +507,7 @@ if (args.print) {
 // The effective settings and where each value comes from (MONO-546): the same view as settings-show.mjs.
 if (args.show) {
   try {
-    const view = await settingsView({ file: monoConfigPath });
+    const view = settingsView({ file: monoConfigPath });
     console.log(args.json ? JSON.stringify(view, null, 2) : renderText(view));
     if (view.errors.length) process.exitCode = 1;
   } catch (error) {
