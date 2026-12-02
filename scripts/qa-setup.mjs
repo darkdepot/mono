@@ -10,10 +10,10 @@ import path from 'node:path';
 import { atomicJson, readJson, isMain } from './runtime.mjs';
 import { CONFIG_FILE, readGateConfig, writeChoice } from './settings.mjs';
 import { QA_SWITCHES, hasQaRecipe, qaBeforeMerge, qaRecipeSource, validateQaConfig } from './qa-recipe.mjs';
-import { TESTER_LINES, TESTER_DEFAULT_FILE } from './qa-gate.mjs';
+import { TESTER_LINES, TESTER_DEFAULT_FILE, SETUP_LOG } from './qa-gate.mjs';
 import { readConfigFile } from './settings.mjs';
 
-export const SETUP_LOG = 'qa/setup.json';
+export { SETUP_LOG };
 
 // The installation of the release that brings the default (pack-install.mjs, or `installed` after the manual install
 // steps) records, once per product state root, the moment and whether the product had a recipe then, read from its
@@ -30,7 +30,10 @@ export function recordTesterDefault(entries, { version, at = new Date().toISOStr
       try { connected = Boolean(qaRecipeSource(readConfigFile(config))); } catch { /* fail closed: the gate stays */ }
       const value = { since: at, packVersion: version ?? null, connected };
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      atomicJson(file, value);
+      // Write once even against a concurrent install: a complete temporary file is linked into place, never renamed over.
+      const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(temp, JSON.stringify(value, null, 2) + '\n', { flag: 'wx' });
+      try { fs.linkSync(temp, file); } catch (error) { if (error.code !== 'EEXIST') throw error; continue; } finally { fs.rmSync(temp, { force: true }); }
       if (JSON.stringify(readJson(file)) !== JSON.stringify(value)) throw new Error('read-back differs');
       written.push(file);
     } catch (error) { errors.push(`${root}: ${error.message}`); }

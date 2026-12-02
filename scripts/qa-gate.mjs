@@ -21,7 +21,13 @@ export { qaRecipeSource };
 // was green before that moment keeps the earlier order to the end: without a recipe then it merges without the tester,
 // even when a recipe was written since. A root without the record has no earlier order.
 export const TESTER_DEFAULT_FILE = 'qa/tester-default.json';
-export const TESTER_LINES = { 'on-request': 'тестировщик по запросу', setup: 'тестировщик ещё не настроен', earlier: 'тестировщик не подключён' };
+export const TESTER_LINES = { 'on-request': 'тестировщик по запросу', setup: 'тестировщик ещё не настроен', pending: 'тестировщик ещё не настроен', earlier: 'тестировщик не подключён' };
+// The recipe setup log (qa-setup.mjs) in the state root: an attempt whose Ship was green before the agent wrote the
+// recipe merges as it would have before the write (`pending`), so the task that set it up is never held afterwards.
+export const SETUP_LOG = 'qa/setup.json';
+const recipeWrittenAt = root => {
+  try { return Date.parse(read(path.join(root, SETUP_LOG)).attempts.filter(row => row?.outcome === 'written').at(-1)?.at); } catch { return NaN; }
+};
 export function testerDefault(root) {
   if (!root) return null;
   try {
@@ -29,13 +35,16 @@ export function testerDefault(root) {
     return Number.isFinite(Date.parse(value?.since)) && typeof value.connected === 'boolean' ? value : null;
   } catch { return null; }
 }
+const shipTime = shipAt => typeof shipAt === 'number' ? shipAt : Date.parse(shipAt);
 const earlierOrder = (root, shipAt) => {
-  const record = testerDefault(root), at = typeof shipAt === 'number' ? shipAt : Date.parse(shipAt);
+  const record = testerDefault(root), at = shipTime(shipAt);
   return Boolean(record) && record.connected === false && Number.isFinite(at) && at < Date.parse(record.since);
 };
 // When the attempt's Ship turned green: the given ship report when it carries its publication time, else the ship
 // phase report of this head (root, else the worktree copy); null without one (no earlier order then).
 export function shipGreenAt({ root, issue, head, worktree, report } = {}) {
+  // Without a worktree the registry names the attempt's (its `.orchestrator` copy of the phase report).
+  if (root && !worktree) try { worktree = read(path.join(root, 'workers.json'))?.[issue]?.worktree; } catch {}
   const files = [root && path.join(root, 'reports', `${issue}-phase-ship.json`), worktree && path.join(worktree, '.orchestrator', `${issue}-phase-ship.json`)].filter(Boolean);
   for (const candidate of [...(report ? [report] : []), ...files]) {
     let value; try { value = typeof candidate === 'string' ? read(candidate) : candidate; } catch { continue; }
@@ -44,12 +53,14 @@ export function shipGreenAt({ root, issue, head, worktree, report } = {}) {
   return null;
 }
 // How the tester stands before merge for this product, from the settings alone: `gate` (recipe and switch on),
-// `on-request` (switched off), `setup` (on without a recipe: the agent composes one) or `earlier` (held by the earlier order).
+// `on-request` (switched off), `setup` (on without a recipe: the agent composes one), `earlier` (held by the earlier
+// order) or `pending` (green before the agent wrote the recipe).
 export function testerMode(config, { root, shipAt } = {}) {
   const recipe = qaRecipeSource(config);
   if (!qaBeforeMerge(config)) return 'on-request';
   if (earlierOrder(root, shipAt)) return 'earlier';
-  return recipe ? 'gate' : 'setup';
+  if (!recipe) return 'setup';
+  return root && shipTime(shipAt) < recipeWrittenAt(root) ? 'pending' : 'gate';
 }
 
 const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]`

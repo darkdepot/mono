@@ -22,6 +22,7 @@ On without a recipe: do not launch a tester; merge as before and record
 merge, compose the recipe on the host:
 [Recipe setup](qa-recipes.md#recipe-setup-by-the-agent). A failure gets its
 reason line and the next delivery task tries again while the gate stays on.
+Tasks whose Ship was green before the recipe was written merge as before it.
 An attempt whose Ship was green before the release that turned the gate on
 (`qa/tester-default.json`, written once per state root by the install:
 `pack-install.mjs` or `qa-setup.mjs installed`)

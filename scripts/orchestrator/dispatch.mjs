@@ -17,7 +17,7 @@ import { enableLoginProbe } from "../login-preflight.mjs";
 import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot } from '../idea-gate.mjs';
 import { SCREEN_HOST_CONFLICT, screenHostConflict } from '../qa-recipe.mjs';
 import { qaRecipeSource } from '../qa-gate.mjs';
-import { productId } from '../settings.mjs';
+import { productId, readBaseConfig, withQaChoices, CHOICES_FILE } from '../settings.mjs';
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
 const q = value => `'${String(value).replaceAll("'", "'\\''")}'`;
@@ -184,7 +184,8 @@ async function prepareDispatch(args, cleanup = {}) {
   pins.idea = ideaBinding(snapshot, ideaResult);
   // MONO-481: from BASE like hostVerification, and only for a task with an approved mockup (design.json in its snapshot):
   // the first review round then waits for the host's screen check of the committed head.
-  if (!pins.hostVerification && screenCheckPinned(baseConfig, designSnapshot)) pins.screenCheck = true;
+  // MONO-532 (U9): a recipe the pack wrote into the choices file (same BASE) counts as the product's recipe.
+  if (!pins.hostVerification && screenCheckPinned(withQaChoices(baseConfig, readBaseConfig(repo, base, CHOICES_FILE, null)), designSnapshot)) pins.screenCheck = true;
   atomicJson(pinsFile, pins); const pinsDigest = sha256File(pinsFile);
   Object.assign(gate, { root: args.root, issue, attempt, risk, critical, pins: { file: pinsFile, digest: pinsDigest } });
   atomicJson(gateFile, gate);

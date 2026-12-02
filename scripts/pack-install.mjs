@@ -558,7 +558,8 @@ export async function installPack(input, overrides = {}) {
         Object.assign(result, { code: progress.phase === 'rollback' ? 1 : 0, outcome: progress.phase === 'rollback' ? 'rolled-back' : 'installed', ...(progress.reason ? { reason: progress.reason } : {}) });
         // A record that cannot be written never undoes the installation: the next install writes it.
         if (result.outcome === 'installed' && expected.tree.has(TESTER_DEFAULT_MARKER)) {
-          const recorded = recordTesterDefault(watcherConfigs, { version: expected.version });
+          // The moment is the installation record's (the first run of this tag), so a retry never moves it.
+          const recorded = recordTesterDefault(watcherConfigs, { version: expected.version, at: baseline.createdAt });
           result.testerDefault = recorded.written;
           if (recorded.errors.length) result.testerDefaultErrors = recorded.errors;
         }

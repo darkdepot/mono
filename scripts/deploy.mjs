@@ -393,15 +393,20 @@ export async function runDeploy(command, request, clock = {}) {
         // first check holds it, and gate.json keeps the lists of this last check. The task mutexes of every task the gate
         // may consult (this task and its project's tasks) are held from that check through `gh pr merge`, so no host
         // step starts or settles a pass in between.
+        let lateGated = false;
         const late = underQaMutex(snapshot => {
           // Waiting for a busy task must not outlive the browser approval of an AFK merge.
           if (request.afk && run.targets.some(target => target.recipe.kind === 'vercel' && !browserReady(target))) return { state: 'waiting-morning', outcome: null, reason: 'browser with Vercel login not ready' };
+          lateGated = gated();
           return qaRefusal(snapshot);
         }, () => {
           // MONO-542: the attempt is checked again right before the merge, under launch.lock (which every attempt
           // registration holds) through `gh pr merge`, so no first attempt registers between the check and the merge.
           withLockSync(path.join(request.root, 'launch.lock'), () => {
             requireCurrentAttempt(request);
+            // MONO-532: a recipe or switch written since that check (recipe setup of another delivery) is not merged past.
+            refreshQa();
+            need(lateGated || !gated(), 'the tester was connected since the QA check; repeat deploy merge');
             bindRepairs();
             persist(); // Immutable pre-merge rollback target is read back before gh writes.
             cli('gh', ['pr', 'merge', String(binding.pr), '--repo', request.repo, '--squash', '--match-head-commit', request.head]);

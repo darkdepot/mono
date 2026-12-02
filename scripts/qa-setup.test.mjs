@@ -86,6 +86,9 @@ test('the stand fails on the first delivery task: a reason line, the merge goes 
   assert.equal(setupStatus(f).tester, 'gate');
   // The gate now holds the merge for the tester (no host state yet: not a silent merge).
   assert.notEqual(gate(f).state, 'not-connected');
+  assert.notEqual(gate(f, { shipAt: '2026-12-03T11:30:00.000Z' }).state, 'not-connected');
+  // The task that set it up (green before the write) is never held afterwards: landing and installs read it as merged.
+  assert.deepEqual(gate(f, { shipAt: '2026-12-03T10:30:00.000Z' }), { state: 'not-connected', reason: 'тестировщик ещё не настроен' });
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.root, SETUP_LOG))).attempts.map(row => row.outcome), ['failed', 'written']);
   // A second writer finds the recipe under the same lock and refuses.
   assert.throws(() => writeRecipe({ ...f, recipe }), /already has a recipe/);
