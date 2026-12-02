@@ -404,7 +404,7 @@ test("accept-rejected-incomplete-ack: rejection consumes without allowing applie
 test("installed command workflow on scratch: refusals, dispatch, ack, sessions, round admission and task change", async t => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-command-fixture-"));
   const skills = path.join(scratch, "skills"), root = path.join(scratch, "orchestrator"), repo = path.join(scratch, "repo"), bin = path.join(scratch, "bin"), temp = path.join(scratch, "worker-temp");
-  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, };
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid" };
   const processes = fixtureProcesses();
   const run = (cmd, args, cwd = checkout) => {
     const result = spawnSync(cmd, args, { cwd, env, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
