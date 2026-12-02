@@ -4,20 +4,17 @@ Require zero-context execution without invented behavior or proof.
 
 ## Project
 
-Body: what/why/outcome/in/out (`PC-005`). Lifecycle, document/Issue references and risk/gate/verdict/evidence/disposition/owner/next belong in metadata/resources/comments/handoff (`PC-006/007/010`). Use [references/linear-links.md](linear-links.md). Separate overview/full docs; remove obsolete PRs/raw URLs where chips exist.
+Body: what/why/outcome/in/out (`PC-005`); lifecycle, document/Issue references and risk/gate/verdict/evidence/disposition/owner/next go to metadata/resources/comments/handoff (`PC-006/007/010`). Use [references/linear-links.md](linear-links.md). Separate overview/full docs; no obsolete PRs/raw URLs where chips exist.
 
 ## PRD
 
-Apply `references/contracts/prd.md`; retain stable R IDs and A/F/AE when sections exist. Cover actor/capability/benefit and command/path-free proof intent. PRD-lite explicitly lowers confidence. Architecture is allowed only where an agent-workflow product's mechanism explains operator experience.
+Apply `references/contracts/prd.md`. PRD-lite explicitly lowers confidence. Architecture only where an agent-workflow product's mechanism explains operator experience.
 
 ## Tech Spec
 
-Apply `references/contracts/tech-spec.md`: new Spec only by Tech Evaluation after
-page approval; legacy repair Handoff, accepted pre-PR drift Ship. Stable U IDs,
-PRD trace, relevant contracts/impact/proof; failures/release/rollback only when
-applicable, no empty sections. Effective `mono-tech` binds page/PRD/Spec body.
-API evidence: deployed enum domains/shapes/edges/date/version or first probe.
-Deep/risky needs a real seam; legacy no-spec only tiny/low risk; no repair archaeology.
+Apply `references/contracts/tech-spec.md` (owners, U IDs, PRD trace, dated deployed API
+evidence, applicable sections, `mono-tech`, seams, no archaeology); relevant
+contracts/impact/proof. Legacy no-spec only tiny/low risk.
 
 ## Issue
 
@@ -33,7 +30,7 @@ Use complete durable `mono-ship green certificate`/`Ship: green` as recorded by 
 
 ## Deploy Closeout
 
-Record matching green/current head, merged SHA, target/version proof and checks, one of five outcomes or open Stop, unverified reason/checker/date, rollback/repair and project-update state. Close Issue on confirmed merge; delivery truth stays in its comment.
+Record matching green/current head, merged SHA, target/version proof and checks, one of five outcomes or open Stop, unverified reason/checker/date, rollback/repair and project-update state; close Issue on confirmed merge, truth in its comment.
 
 ## Review Findings
 

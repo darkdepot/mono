@@ -1,10 +1,6 @@
 # Local
 
-Block: `{"targets":[{"kind":"local","paths":["src/**"],"command":"node scripts/local.mjs","check":"node scripts/health.mjs"}]}`.
-Product script supports install <commit>, restore <commit>, status. Install saves
-prior build BEFORE changing files; failure to save refuses install. status JSON:
-copyCommit, processCommit, startedAt (ISO/epoch ms), installing/restoring booleans.
-Both copy and running process must contain merge; process starts after intent.
+Copy and running process both contain merge; process starts after intent.
 New files alone prove nothing.
 
 local runs install/status/health; red repeated once restores saved build, checks

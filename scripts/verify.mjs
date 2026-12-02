@@ -68,7 +68,8 @@ function sessionAuditTestStep() {
 
 const steps = [
   { label: "node --test deploy", cmd: "node", cmdArgs: ["--test", "scripts/deploy.test.mjs"] },
-  { label: "node scripts/read-budget.mjs", cmd: "node", cmdArgs: ["scripts/read-budget.mjs"] },
+  // A green run still shows both budget lines: bytes, ceiling and what remains.
+  { label: "node scripts/read-budget.mjs", cmd: "node", cmdArgs: ["scripts/read-budget.mjs"], echo: /^(?:Read budget|Deploy):/ },
   { label: "node --test pack installation", cmd: "node", cmdArgs: ["--test", "scripts/pack-install.test.mjs"] },
   { label: "node --test code review rounds and dataset", cmd: "node", cmdArgs: ["--test", "scripts/code-review.test.mjs", "scripts/code-review-eval.test.mjs", "scripts/code-review-real.test.mjs", "scripts/code-review-login.test.mjs", "scripts/code-review-chunked.test.mjs", "scripts/code-review-cause.test.mjs", "scripts/host-slots.test.mjs", "scripts/review-groups.test.mjs", "scripts/claude-login.test.mjs", "scripts/login-preflight.test.mjs"] },
   { label: "node --test skills probe samples", cmd: "node", cmdArgs: ["--test", "scripts/skills-probe.test.mjs", "scripts/skills-owner.test.mjs", "scripts/skills-run.test.mjs", "scripts/skills-trace.test.mjs", "scripts/skills-proof.test.mjs", "scripts/skills-records.test.mjs", "scripts/skills-process.test.mjs", "scripts/skills-catalog.test.mjs", "scripts/skills-dialogue.test.mjs", "scripts/skills-window-roles.test.mjs", "scripts/skills-release.test.mjs"] },
@@ -130,7 +131,10 @@ async function worker() {
     const step = queue.shift();
     const result = await runStep(step);
     console.log(`${result.ok ? "PASS" : "FAIL"} ${step.label}`);
-    if (result.ok) continue;
+    if (result.ok) {
+      if (step.echo) for (const line of result.output.split("\n")) if (step.echo.test(line)) console.log(`  ${line}`);
+      continue;
+    }
     if (result.output) for (const line of result.output.split("\n")) console.log(`  ${line}`);
     failures.push(step.label);
   }

@@ -63,14 +63,14 @@
 
 ## Closeout
 
-Close at confirmed merge; comment outcome, version ID/address, each check,
+Close Issue at confirmed merge; comment outcome, version ID/address, each check,
 unverified reason/checker/date, rollback/repair and project update; read back.
 QA `blocked`: no merge, its `lists` go to the Issue, `holding` first. Outcome
 `qa.lists`: comment all four; `standGap` adds «Влито с пометкой: <что>».
 Original rolled-back Issue stays closed and links repair; update awaits delivery.
 
-Domain red/own URL green (web.md): no «Проверил» line. Without signed-in
-browser, Stop has no outcome and the run stays open. Replace ONLY the Сделал line above:
+Domain red/own URL green: no «Проверил» line. No signed-in browser: Stop
+replaces ONLY its Сделал line:
 ```text
 Сделал: не откатывал, проверить <прошлую сборку | сборку починки> без браузера со входом Vercel не смог; прод сейчас <на какой версии>.
 От тебя: дай браузер со входом Vercel.

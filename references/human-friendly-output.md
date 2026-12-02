@@ -8,9 +8,9 @@ Lead: durable result/readiness/decision/unblock, no phase/command transcript.
 
 ## Product Language For The Owner
 
-Statuses/period/wave/decisions need no board/glossary. Name user-visible change; hide slice codes/internal labels; replace jargon with user action. Single-Issue line: one trailing parenthesized key; groups: none. Replace «ядро», «охват», «журнал», «контрольная сверка», «стенд», «матрица приёмки», «вольются», «прогнать» with user actions.
+Statuses/period/wave/decisions need no board/glossary. Name user-visible change; hide slice codes/internal labels; replace jargon («ядро», «охват», «журнал», «контрольная сверка», «стенд», «матрица приёмки», «вольются», «прогнать») with user actions. Single-Issue line: one trailing parenthesized key; groups: none.
 
-Works/in-production requires latest live proof. Human pass: «проверил вживую на проде»; automatic-only `verify:prod PASS`: «проверка после выкладки прошла»; neither: «выложено, вживую не гонял». No placeholders (`<ISSUE-KEY>`, `~N`, `3xx`): spell unknown numbers, omit unknown keys; include units/meaning. PR/SHA/build/worker/cost/context only in `Техника (можно не читать):` or machine blocks. Always use human form.
+Works/in-production requires latest live proof. Human pass: «проверил вживую на проде»; automatic-only `verify:prod PASS`: «проверка после выкладки прошла»; neither: «выложено, вживую не гонял». No placeholders (`<ISSUE-KEY>`, `~N`, `3xx`): spell unknown numbers, omit unknown keys; include units/meaning. PR/SHA/build/worker/cost/context only in `Техника (можно не читать):` or machine blocks.
 
 Render:
 
@@ -36,7 +36,7 @@ Translate:
 
 ## Checked / Not Checked
 
-Handoff/implement/preflight/review/check/ship/blocked/timed-out finals include:
+Handoff/implement/preflight/review/check/ship/blocked/timed-out finals:
 
 ```text
 Проверено:
@@ -46,9 +46,6 @@ Handoff/implement/preflight/review/check/ship/blocked/timed-out finals include:
 ```
 
 Uninspected = unknown, never pass.
-
-Implement: one Issue comment in order — product summary, «Не проверено»,
-«Найдена поломка», evidence. Screen summary: «экран в браузере не проверен».
 
 ## Boundary Delta Rule
 
@@ -60,7 +57,7 @@ Give options/consequences and supported recommendation, not bare directives.
 
 ## Fresh-Agent Handoff Option
 
-Offer fresh context for long/near-compaction/discovery-heavy sessions, multiple/parallel slices or context concerns/benefit. Explain speed of small clean-context sessions versus fresh-context safety; subagents only if product/style survive separation. AFK rules win.
+Offer fresh context for long/near-compaction/discovery-heavy sessions or multiple/parallel slices; explain small clean-context speed versus fresh-context safety; subagents only if product/style survive separation. AFK rules win.
 
 ## Blocked / Timed-Out Shape
 
@@ -76,12 +73,12 @@ Render:
 
 ## Tooling Glossary
 
-Greptile: «внешний авто-ревьюер PR»; head SHA: «точная версия кода, которую проверяли»; merge state: «можно ли влить без конфликтов»; CI: «автоматические проверки на сервере». Helper paths/exit codes only in Linear machine blocks, never chat finals.
+Greptile: «внешний авто-ревьюер PR»; head SHA: «точная версия кода, которую проверяли»; merge state: «можно ли влить без конфликтов»; CI: «автоматические проверки на сервере». Helper paths/exit codes only in Linear machine blocks.
 
 ## Linear Exit Comments
 
-Blocked/needs-human/scope-drift-needs-handoff/timed-out: short Russian Issue (Idea: Project) comment, result/stop/`Нужно от тебя: <точное решение или unblock>`. Keep happy-path comments/certificates; a dispatched worker writes them itself.
+Blocked/needs-human/scope-drift-needs-handoff/timed-out: short Russian Issue (Idea: Project) comment, result/stop/`Нужно от тебя: <точное решение или unblock>`. Keep happy-path comments/certificates.
 
 ## Machine Blocks In Linear Comments
 
-Certificate/closeout: 1–2 Russian sentences (or configured language), outcome/next, then unchanged English machine core. Keep markers/fields/statuses verbatim; only lead follows comment language.
+Certificate/closeout: 1–2 sentences in the comment language (Russian by default), outcome/next, then the unchanged English machine core with verbatim markers/fields/statuses.

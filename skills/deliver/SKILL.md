@@ -27,17 +27,15 @@ Scripts: dispatched pack root.
 
 ## Sequence and Recovery
 
-Resume/restart/compaction: identity, own capsule/round request, grants, gh PR and Linear facts.
-Recover active dispatch/branch/capsule per worker-contract; missing/conflicting
-inputs park. New head stales proof.
+Resume/restart/compaction: identity, own capsule/round request, grants, gh PR and
+Linear facts per worker-contract; missing/conflicting inputs park. New head stales proof.
 Start: gate.mjs start --request <file>; implement handshake; wait mode runs wait-ack after ack.
-Linear: worker-contract Linear Writes; every write read back before advancing.
+Linear: worker-contract Linear Writes.
 
-1. Implement; publish the two-layer code report (all criteria, exclusions and gaps),
-   post its comment. No broken/unfinished work advances.
-2. Preflight/commit; write the preflight-collect round request, wait-round for its
-   result, gate.mjs preflight collect:false, worker failure rules. Gate line per
-   review-admission. Pass: ready certificate comment once, before formal review.
+1. Implement; publish the code report and post its comment. No broken/unfinished work advances.
+2. Preflight/commit; round request, wait-round, gate.mjs preflight collect:false
+   per worker-contract; gate line per review-admission. Pass: ready certificate
+   comment once, before formal review.
 3. Ship. New head repeats checks/review round/evidence.
    gate.mjs ship --request <file> → pass/decision/deadline; ready, In Review, certificate.
    Orchestrator rechecks collect:false at green.
@@ -47,4 +45,3 @@ Publish: delivery-state.mjs publish --report <candidate> --output <own phase pat
 Round wait: foreground; re-read capsule; progress only on exit 0.
 
 Final: worker Report green/parked, every verification item.
-Report before stops except passed startup pause; park comment is yours.
