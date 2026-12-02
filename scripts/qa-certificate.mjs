@@ -182,7 +182,10 @@ function triage(cert, expected, prior, before) {
   const resolved = cert.resolved ?? [];
   need(Array.isArray(resolved) && resolved.every(entry => object(entry) && sha(entry.head) && text(entry.id)), 'resolved entries need head and id');
   const marks = new Map(expected.expectedItems.map(item => [item.id, item]));
-  const own = bugs.filter(bug => bug.class === 'successor').map(bug => ({ ...bug, head: cert.head, ...foundOn(items.get(bug.item), marks.get(bug.item)) }));
+  // MONO-529 (finding 5): a successor keeps the pass number of the certificate that found it (bug ids repeat across
+  // passes), so a remark of another pass never matches it when it is carried to a later head.
+  const passOf = Number.isInteger(cert.pass) ? { pass: cert.pass } : {};
+  const own = bugs.filter(bug => bug.class === 'successor').map(bug => ({ ...bug, head: cert.head, ...passOf, ...foundOn(items.get(bug.item), marks.get(bug.item)) }));
   const key = bug => JSON.stringify([bug.item ?? null, bug.summary]);
   const seen = new Set(own.map(key));
   const earlier = [...(prior?.successors ?? []), ...before.successors].filter(bug => !seen.has(key(bug)) && seen.add(key(bug))
@@ -218,7 +221,8 @@ function secondPass(expected, ctx, prior, enforce) {
       const oldItems = new Map((old.items ?? []).map(item => [item?.id, item])), oldMarks = new Map(saved.map(item => [item?.id, item]));
       for (const item of old.items ?? []) if (item?.outcome === 'passed') passed.push(item);
       for (const bug of old.bugs ?? []) if (bug?.class === 'successor')
-        successors.push({ ...bug, head: name, ...(bug.found ? {} : foundOn(oldItems.get(bug.item), oldMarks.get(bug.item))) });
+        successors.push({ ...bug, head: name, ...(Number.isInteger(old.pass) ? { pass: old.pass } : {}),
+          ...(bug.found ? {} : foundOn(oldItems.get(bug.item), oldMarks.get(bug.item))) });
     } catch { /* not a behavior report */ }
   }
   if (!others.length || !enforce) return found;
@@ -382,7 +386,7 @@ export function qaLists(cert, remarks = cert?.openRemarks ?? [], { kinded: newRu
     // Every successor row shows the item as it was found on its own build (`found`), never the current item.
     const seen = bug.found ?? foundOn(bug.head === cert.head ? items.get(bug.item) : undefined).found;
     // This pass's own rows carry its pass number: bug ids repeat across passes of one build too.
-    const own = bug.head === cert.head && Number.isInteger(cert.pass) ? { pass: cert.pass } : {};
+    const own = Number.isInteger(bug.pass) ? { pass: bug.pass } : bug.head === cert.head && Number.isInteger(cert.pass) ? { pass: cert.pass } : {};
     (bug.why === 'visual' && kinded ? lists.polish : lists.separate).push({ item: bug.item ?? bug.id, ...marksOf(seen), bug: bug.id,
       expected: seen.expected ?? null, actual: seen.actual ?? bug.summary, summary: bug.summary, evidence: seen.evidence ?? [], head: bug.head, ...own });
   }

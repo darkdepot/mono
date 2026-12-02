@@ -969,3 +969,18 @@ test('MONO-529 finding 10: gate.json for a PR merged before Deploy saw it and fo
   assert.equal((await g.call('merge')).state, 'merged');
   assert.equal(JSON.parse(fs.readFileSync(path.join(g.root, 'qa/MONO-423', H, 'gate.json'))).state, 'not-connected');
 });
+
+// MONO-529 review round 1 (Codex): a backfill written before the host had QA state is unfinished; the next merge call
+// on the merged PR reads QA again and records the finished gate.
+test('MONO-529 review: an unfinished backfilled gate.json of a merged PR is read again', async t => {
+  const f = fixture(t);
+  const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = true; fs.writeFileSync(f.config, JSON.stringify(cfg));
+  f.mutate(s => { s.merged = true; });
+  assert.equal((await f.call('merge')).state, 'merged');
+  const file = path.join(f.root, 'qa/MONO-423', H, 'gate.json');
+  assert.equal(JSON.parse(fs.readFileSync(file)).state, 'waiting');
+  qaGate(f, 'MONO-423', H, { green: true });
+  assert.equal((await f.call('merge')).state, 'merged');
+  const saved = JSON.parse(fs.readFileSync(file));
+  assert.deepEqual([saved.state, saved.lists.standGap.map(row => row.item)], ['passed', ['L-EMPTY']]);
+});

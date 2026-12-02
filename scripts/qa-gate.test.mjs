@@ -1088,7 +1088,7 @@ test('MONO-522 advisor: a held fix merged last closes the project only after a p
 test('MONO-522 Greptile: bug ids repeated in task and project reports stay two inputs; a label without kind keeps old project rules', t => {
   const f = fixture(t), a = 'EXAMPLE-1', ha = 'a'.repeat(40);
   fs.mkdirSync(path.join(f.root, 'qa', a, ha), { recursive: true });
-  fs.writeFileSync(path.join(f.root, 'qa', a, ha, 'gate.json'), JSON.stringify({ issue: a, head: ha, lists: { polish: [
+  fs.writeFileSync(path.join(f.root, 'qa', a, ha, 'gate.json'), JSON.stringify({ issue: a, head: ha, state: 'passed', lists: { polish: [
     { item: 'L03', bug: 'R1', head: ha, scope: 'task' }, { bug: 'R1', head: ha, scope: 'project' }] } }));
   assert.equal(polishRemarks(f.root, [{ issue: a, head: ha }]).length, 2);
   const g = fixture(t), p = polishProject(g), pr = 'e'.repeat(40);
@@ -1266,9 +1266,57 @@ test('MONO-529 finding 11: sleep-check without a journal uses the steps of the p
   recordStep({ ...f.base, stand: 'failed', now: at(30) });
   const pass = { root: f.root, issue: f.issue, head: f.head, journal: null };
   assert.deepEqual(sleepCheck({ ...pass, from: at(0), to: at(31) }), { sleep: true, source: 'gap', from: at(1), to: at(30), gapMs: 29 * 60000, steps: 2 });
-  // Only steps inside the window count.
-  assert.deepEqual(sleepCheck({ ...pass, from: at(5), to: at(31) }), { sleep: false, source: 'gap', steps: 1 });
+  // Only steps inside the window count; fewer than two cannot tell (never «no sleep»).
+  assert.deepEqual(sleepCheck({ ...pass, from: at(5), to: at(31) }), { sleep: null, source: 'gap', steps: 1, reason: 'fewer than two steps of the pass in the window' });
+  recordStep({ ...f.base, item: 'V2', result: 'passed', now: at(32) });
+  assert.deepEqual(sleepCheck({ ...pass, from: at(31), to: at(40) }).sleep, null);
+  assert.deepEqual(sleepCheck({ ...pass, from: at(25), to: at(40) }), { sleep: false, source: 'gap', steps: 2 });
   assert.throws(() => sleepCheck({ from: at(0), to: at(31), journal: null }), /no power journal here; name the pass/);
   // A journal still wins.
   assert.equal(sleepCheck({ ...pass, from: at(0), to: at(31), journal: pmsetLines.join('\n') }).source, 'pmset');
+});
+
+// MONO-529 review round 1 (Codex): the polish duty survives a missing gate.json of the merged polish task; a merged
+// earlier task read again never closes the project; a polish PR merged ungated closes on main after a later fix.
+test('MONO-529 review: polish duty without the polish gate.json; no project close from a merged task; ungated polish after a fix', t => {
+  const f = fixture(t), p = polishProject(f), pr = 'e'.repeat(40), fix = 'EXAMPLE-6', fixHead = '7'.repeat(40);
+  Object.assign(f.state.projects.project.issues[3], { head: pr, mergedAt: '2026-12-04T00:00:00Z' }); f.state.tasks[p.polish].head = pr;
+  f.state.projects.project.heldIssues = [p.polish, fix];
+  f.state.projects.project.issues.push({ issue: fix, head: fixHead, statusType: 'started', mergedAt: null, labels: [] });
+  f.state.tasks[fix] = { head: fixHead, project: 'project' }; f.saveState();
+  const look = { id: 'L1', source: 'design', expectation: 'Artboard 01 1 to 1', kind: 'look', artboard: 'artboard-01', mode: 'light' };
+  const polishTask = f.save('task', p.polish, pr);
+  polishTask.expected.expectedItems = [look]; polishTask.expected.taskCriteria = ['L1'];
+  Object.assign(polishTask.cert.items[0], { id: 'L1', source: 'design', expectation: look.expectation }); polishTask.flush();
+  f.save('task', fix, fixHead);
+  const project = f.save('project', fix, fixHead, [...p.build.slice(0, 2), { issue: p.polish, head: pr }, { issue: fix, head: fixHead }]);
+  project.expected.expectedItems.push(look); project.expected.taskCriteria = ['C1', 'L1'];
+  project.cert.items.push({ id: 'L1', source: 'design', expectation: look.expectation, outcome: 'failed', reason: 'glyph differs', evidence: project.cert.items[0].evidence });
+  project.cert.verdict = 'failed'; project.flush();
+  // P merged outside Deploy: no gate.json of its head, yet its kind-bearing expectations keep the duty on F.
+  const mergeF = () => qaDeliveryState({ root: f.root, config: f.config, issue: fix, head: fixHead,
+    shipCertificate: `mono-ship green certificate\nShip: green\nIssue(s): ${fix}\nHead SHA: ${fixHead}\nPR: #1` });
+  assert.deepEqual([mergeF().state, items(mergeF().lists.holding)], ['failed', ['L1']]);
+  // Everything merged and F's project pass red: an earlier task read again (a backfilled gate.json) closes nothing.
+  f.state.projects.project.issues[4].mergedAt = '2026-12-05T00:00:00Z'; f.saveState();
+  fs.writeFileSync(path.join(polishTask.dir, 'gate.json'), JSON.stringify({ issue: p.polish, head: pr, state: 'passed', polish: 'project', lists: {} }));
+  f.save();
+  const earlier = qaDeliveryState({ ...f.input, shipCertificate: f.input.shipCertificate });
+  assert.deepEqual([earlier.state, earlier.closesProject], ['passed', undefined]);
+  // Ungated polish PR P merged, then fix F merged later: the polish still closes on the main SHA holding both.
+  const config = { ...f.config, qa: { ...f.config.qa, beforeMerge: false } }, main = '6'.repeat(40);
+  f.state.projects.project.heldIssues = [];
+  Object.assign(f.state.projects.project.issues[3], { head: main }); f.state.tasks[p.polish].head = main; f.saveState();
+  mainFinal(f.save('task', p.polish, main));
+  mainFinal(f.save('project', p.polish, main, [...p.build.slice(0, 2), { issue: p.polish, head: main }, { issue: fix, head: fixHead }]));
+  assert.equal(closePolish({ root: f.root, config, issue: p.polish, head: main }).state, 'closed');
+});
+
+test('MONO-529 review: polish-remarks refuses an unfinished gate.json of a source', t => {
+  const f = fixture(t), a = 'EXAMPLE-1', ha = 'a'.repeat(40);
+  fs.mkdirSync(path.join(f.root, 'qa', a, ha), { recursive: true });
+  for (const state of ['waiting', 'failed']) {
+    fs.writeFileSync(path.join(f.root, 'qa', a, ha, 'gate.json'), JSON.stringify({ issue: a, head: ha, state, lists: null }));
+    assert.throws(() => polishRemarks(f.root, [{ issue: a, head: ha }]), new RegExp(`gate.json of EXAMPLE-1 on a{40} is ${state}`));
+  }
 });

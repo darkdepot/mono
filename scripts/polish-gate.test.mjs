@@ -20,7 +20,7 @@ const start = (rec, createdAt, { approval = 'approval_status=approved', issues: 
   const parsed = packageRecords([rec]).get(rec.id);
   const pairs = map ?? parsed.tasks.map((task, index) => `${task.id}:P-${index + 1}`).join(',');
   return { id: `start-${rec.id}`, createdAt, body: ['```text',
-    `mono-package: start project=${PROJECT} record=${rec.id} sha256=${parsed.hash} issues=${pairs} by=owner`, ...(approval ? [approval] : []), '```'].join('\n') };
+    `mono-package: start project=${PROJECT} record=${rec.id} sha256=${parsed.hash} issues=${pairs} research=${PROJECT} by=owner`, ...(approval ? [approval] : []), '```'].join('\n') };
 };
 // A connected tester: the product config has a qa recipe.
 const QA = { mode: 'terminal', install: [], start: 'node --version', ready: { command: 'git rev-parse HEAD', identity: 'copy SHA' },
@@ -223,4 +223,21 @@ test('MONO-529 finding 14: kind needs a complete start; the polish check needs e
     record: 'r1', implementation: 2, polish: 'T3', read: 0 });
   assert.equal(checkPolishPackage({ comments: [r1], since: RELEASE, issues: issues().filter(row => row.identifier !== 'P-1') }).code, 'tasks-missing');
   assert.equal(checkPolishPackage({ comments: [r1], since: RELEASE, issues: issues() }).ok, true);
+});
+
+// MONO-529 review round 1 (Codex): research and the project bind the start; the start's issue map binds the check.
+test('MONO-529 review: a start without research or of another project is incomplete; the start names every task in the read', () => {
+  const r1 = record({ id: 'r1', createdAt: '2026-12-04T00:00:00.000Z', tasks: [T1, T2, POLISH] });
+  const at = '2026-12-04T01:00:00.000Z', kind = comment => kindEnabled({ projectId: PROJECT, comments: [r1, comment], since: RELEASE });
+  const noResearch = start(r1, at); noResearch.body = noResearch.body.replace(/ research=\S+/, '');
+  assert.equal(kind(noResearch).code, 'start-incomplete');
+  const other = start(r1, at); other.body = other.body.replace(`project=${PROJECT}`, 'project=99999999-2222-4333-8444-555555555555');
+  assert.equal(kind(other).code, 'start-incomplete');
+  // An unrelated issue cannot stand in for P-2, and a duplicated row is refused.
+  const comments = [r1, start(r1, at)];
+  const swapped = [issues()[0], { identifier: 'P-9', labels: [], statusType: 'unstarted', blockedBy: [] },
+    { ...issues()[2], blockedBy: ['P-1', 'P-9'] }];
+  assert.deepEqual(checkPolishPackage({ comments, since: RELEASE, issues: swapped }).missing, ['T2']);
+  assert.equal(checkPolishPackage({ comments, since: RELEASE, issues: [...issues(), issues()[0]] }).code, 'issues-duplicate');
+  assert.equal(checkPolishPackage({ comments, since: RELEASE, issues: issues() }).ok, true);
 });

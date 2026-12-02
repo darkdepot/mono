@@ -68,6 +68,8 @@ export function sleepCheck({ root, issue, head, scope = 'task', from, to = new D
   const progress = readJson(progressFile(path.resolve(root), issue, head, scope));
   const steps = (Array.isArray(progress?.steps) ? progress.steps : [])
     .filter(step => Date.parse(step.at) >= Date.parse(from) && Date.parse(step.at) <= Date.parse(to));
+  // Fewer than two steps in the window have no gap to read: that is «cannot tell», never «no sleep».
+  if (steps.length < 2) return { sleep: null, source: 'gap', steps: steps.length, reason: 'fewer than two steps of the pass in the window' };
   return { ...detectSleep({ journal: null, steps, from, to }), steps: steps.length };
 }
 

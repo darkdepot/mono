@@ -94,7 +94,10 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       const unmerged = eligible.filter(row => row.mergedAt === null);
       const held = project.heldIssues ?? [];
       need(Array.isArray(held) && new Set(held).size === held.length && held.every(key => eligible.some(row => row.issue === key)), 'invalid held issues');
-      if (unmerged.length === 1) final = unmerged[0].issue;
+      // MONO-529 (finding 7): on main the polish task is the final build once every other task merged, whatever merged
+      // last (its own ungated PR, then a fix of the project pass).
+      if (mode === 'main-final' && unmerged.every(row => row.issue === issue)) final = issue;
+      else if (unmerged.length === 1) final = unmerged[0].issue;
       else if (unmerged.length > 1) {
         need(!held.length || unmerged.every(row => held.includes(row.issue)), 'held chain conflicts with unmerged work');
         final = held.at(-1) ?? null;
@@ -119,8 +122,11 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
     // The last unmerged task of a project closes it (a held fix included) when the project's polish task already
     // passed on the new rules: its merged build's gate.json names it. This task's own polish pass is added below.
     const mergedPolish = row => { try { return read(gateFile(root, row.issue, row.head)).polish === 'project'; } catch { return false; } };
-    last = Boolean(project) && project.issues.filter(row => !row.labels.includes('Этап')
-      && !['canceled', 'duplicate'].includes(row.statusType) && row.mergedAt === null).every(row => row.issue === issue);
+    // MONO-529: only an unmerged task can be the last one; a merged earlier task read again (a backfilled gate.json)
+    // never closes the project.
+    const openRows = project ? project.issues.filter(row => !row.labels.includes('Этап')
+      && !['canceled', 'duplicate'].includes(row.statusType) && row.mergedAt === null) : [];
+    last = Boolean(project) && openRows.some(row => row.issue === issue) && openRows.every(row => row.issue === issue);
     closesProject = last && project.issues.some(row => row.issue !== issue && row.labels.includes(POLISH_LABEL) && row.mergedAt !== null && mergedPolish(row));
     // MONO-529 (finding 4): once the polish task is on the new rules, the project pass of every later build carries its
     // duty (look holds): a polish task held in the chain before the final build (its task expectations carry kind), or
@@ -128,7 +134,7 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
     const kindedAt = row => { try { return kinded(read(path.join(root, 'qa', row.issue, row.head, 'task-expected.json')).expectedItems); } catch { return false; } };
     const carriedPolish = target => Boolean(project) && project.issues.some(row => row.issue !== target.issue && row.labels.includes(POLISH_LABEL)
       && !row.labels.includes('Этап') && !['canceled', 'duplicate'].includes(row.statusType) && sha(row.head)
-      && (row.mergedAt === null ? (project.heldIssues ?? []).includes(row.issue) && kindedAt(row) : mergedPolish(row)));
+      && (row.mergedAt === null ? (project.heldIssues ?? []).includes(row.issue) && kindedAt(row) : mergedPolish(row) || kindedAt(row)));
     // A project polish closes on main only after every other task merged (a fix of the project pass included), so the
     // project pass on that SHA is always required.
     if (mode === 'main-final' && project) {

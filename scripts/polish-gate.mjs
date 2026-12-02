@@ -135,6 +135,8 @@ export function checkPolishPackage({ comments, since, issues, tester = true }) {
   if (!implementation.every(task => polish[0].deps.includes(task.id))) return result(false, 'polish-not-blocked', extra);
   if (issues === undefined) return result(false, 'issues-missing', extra);
   {
+    const keys = issues.map(issue => issue.identifier);
+    if (new Set(keys).size !== keys.length) return result(false, 'issues-duplicate', extra);
     const live = issues.filter(issue => !['canceled', 'duplicate'].includes(issue.statusType) && !issue.labels.includes(STAGE_LABEL));
     const labelled = live.filter(issue => issue.labels.includes(POLISH_LABEL));
     if (labelled.length !== 1) return result(false, labelled.length ? 'polish-duplicate' : 'polish-label-missing', extra);
@@ -142,6 +144,15 @@ export function checkPolishPackage({ comments, since, issues, tester = true }) {
     // MONO-529 (finding 14): the read covers every task of the package; a dump without one cannot prove the polish
     // task waits for it.
     if (others.length < implementation.length) return result(false, 'tasks-missing', { ...extra, read: others.length });
+    // Once this version is started, its start names the issue of every task: each must be in the read, the polish one
+    // being the labelled issue (before the start the count above is the check).
+    const records = packageRecords(comments), started = startsOf(comments).find(entry => entry.fields.record === rules.record);
+    const mapping = started && completeStart(started.comment, started.fields, records.get(rules.record));
+    if (mapping) {
+      const missing = rules.tasks.filter(task => !live.some(issue => issue.identifier === mapping.get(task.id))).map(task => task.id);
+      if (missing.length) return result(false, 'tasks-missing', { ...extra, missing });
+      if (mapping.get(polish[0].id) !== labelled[0].identifier) return result(false, 'polish-label-missing', extra);
+    }
     if (!others.every(issue => labelled[0].blockedBy.includes(issue.identifier))) return result(false, 'polish-not-blocked', extra);
     extra.issue = labelled[0].identifier;
   }
@@ -155,19 +166,26 @@ export function checkPolishPackage({ comments, since, issues, tester = true }) {
 // task of that record, by owner or orchestrator, and exactly one approval_status=approved in its block. An incomplete
 // one is refused (`start-incomplete`), never read as a start.
 const KEY = /^[A-Z][A-Z0-9]*-\d+$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// Returns the task → issue map of a complete start, or null.
 function completeStart(comment, fields, record) {
+  if (!record) return null;
   const block = approvalBlocks(comment.body, true).filter(entry => entry.fenced && entry.info === 'text')
     .find(entry => entry.content.split(/\r?\n/).some(line => line.trim().startsWith('mono-package: start ')));
   const lines = block.content.split(/\r?\n/).map(line => line.trim());
   const approvals = lines.filter(line => line.startsWith('approval_status'));
   const pairs = (fields.issues ?? '').split(',').map(pair => pair.split(':'));
   const tasks = pairs.map(([task]) => task), keys = pairs.map(([, key]) => key);
-  return typeof fields.project === 'string' && fields.project.trim().length > 0 && fields.sha256 === record.hash
+  const complete = typeof fields.project === 'string' && fields.project.trim().length > 0 && fields.sha256 === record.hash
+    && typeof fields.research === 'string' && fields.research.trim().length > 0
     && ['owner', 'orchestrator'].includes(fields.by) && approvals.length === 1 && approvals[0] === 'approval_status=approved'
     && pairs.every(pair => pair.length === 2 && /^T\d+$/.test(pair[0]) && KEY.test(pair[1]))
     && new Set(tasks).size === tasks.length && new Set(keys).size === keys.length
     && tasks.length === record.tasks.length && record.tasks.every(task => tasks.includes(task.id));
+  return complete ? new Map(pairs) : null;
 }
+const startsOf = comments => comments.map(comment => ({ comment, fields: header(comment.body, 'mono-package: start') }))
+  .filter(entry => entry.fields).sort((a, b) => instant(b.comment.createdAt) - instant(a.comment.createdAt));
 export function kindEnabled({ projectId, comments = [], startedAt, since, tester = true }) {
   const sinceMs = since == null ? NaN : instant(since);
   if (!Number.isFinite(sinceMs)) return { kind: false, code: 'not-released' };
@@ -176,12 +194,13 @@ export function kindEnabled({ projectId, comments = [], startedAt, since, tester
     const at = instant(startedAt);
     return { kind: Number.isFinite(sinceMs) && Number.isFinite(at) && at >= sinceMs, code: 'issue-only' };
   }
-  const starts = comments.map(comment => ({ comment, fields: header(comment.body, 'mono-package: start') }))
-    .filter(entry => entry.fields).sort((a, b) => instant(b.comment.createdAt) - instant(a.comment.createdAt));
+  const starts = startsOf(comments);
   if (!starts.length) return { kind: false, code: 'no-start' };
   const records = packageRecords(comments), record = records.get(starts[0].fields.record);
   if (!record) return { kind: false, code: 'start-without-record' };
-  if (!completeStart(starts[0].comment, starts[0].fields, record)) return { kind: false, code: 'start-incomplete', record: record.id };
+  // The start belongs to the project of the freshly read task when its id is known (the dump's project.json).
+  if (!completeStart(starts[0].comment, starts[0].fields, record) || (UUID.test(projectId) && starts[0].fields.project !== projectId))
+    return { kind: false, code: 'start-incomplete', record: record.id };
   // A class 3 repair recorded after the start replaces it: no kind until the new version is started.
   const startAt = instant(starts[0].comment.createdAt);
   if ([...records.values()].some(later => later.version > record.version && later.class === '3' && instant(later.createdAt) > startAt))
@@ -191,6 +210,8 @@ export function kindEnabled({ projectId, comments = [], startedAt, since, tester
 }
 
 const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+// The project id of a dump with project.json (as `route` writes it); without it the project is only known to exist.
+const projectOf = dump => { try { const id = readJson(path.join(dump, 'project.json')).uuid; return UUID.test(id ?? '') ? id : 'project'; } catch { return 'project'; } };
 const issueRows = raw => (Array.isArray(raw) ? raw : raw?.issues ?? []).map(issue => ({
   identifier: issue.identifier ?? issue.id, statusType: issue.statusType ?? issue.status?.type ?? null,
   labels: (issue.labels ?? []).map(label => typeof label === 'string' ? label : label.name),
@@ -210,7 +231,7 @@ if (isMain(import.meta.url)) {
     const comments = args.dump ? readCommentDump(args.dump) : [];
     const result = command === 'check'
       ? checkPolishPackage({ comments, since, tester, issues: args.dump && fs.existsSync(path.join(args.dump, 'issues.json')) ? issueRows(readJson(path.join(args.dump, 'issues.json'))) : undefined })
-      : kindEnabled({ projectId: args.dump ? 'project' : null, comments, startedAt: args.started, since, tester });
+      : kindEnabled({ projectId: args.dump ? projectOf(args.dump) : null, comments, startedAt: args.started, since, tester });
     console.log(JSON.stringify(result));
     process.exitCode = (command === 'check' && !result.ok) || result.code === 'start-incomplete' ? 1 : 0;
   } catch (error) { console.error(`polish-gate: ${error.code ?? error.message}`); process.exitCode = 1; }

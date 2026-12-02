@@ -322,7 +322,8 @@ const readScreenCheckFile = (head, pinsFile) => { try { return readRegular(scree
 // Once any head of the attempt has a saved list, every head of it is checked by items (an unreadable entry counts too).
 function attemptItemized(pinsFile) {
   const dir = screenCheckDir(pinsFile);
-  return !!dir && fs.readdirSync(dir).some(name => /^[a-f0-9]{40}\.items\.json$/.test(name));
+  // A list set aside after a mockup refresh still marks the attempt as checked by items.
+  return !!dir && fs.readdirSync(dir).some(name => /^(?:stale-[0-9TZ-]+-)?[a-f0-9]{40}\.items\.json$/.test(name));
 }
 // The outcome follows from the item results against the list; a stored outcome that does not is no result.
 function screenVerdict(list, results) {
@@ -357,12 +358,18 @@ export function writeScreenItems(head, items, pins, { recheck = [] } = {}) {
   // MONO-529 (finding 9): a result that no longer counts for this attempt and mockup (the approved snapshot was
   // refreshed on the same head, or the pins changed) leaves the head without a usable list: it is set aside under a
   // name no reader matches, the list is saved anew and the check runs again. A result that still counts fixes the list.
-  if (readScreenCheckFile(head, pins.file)) {
-    if (readScreenCheck(head, pins)) throw new Error("screen check: this head already has a result; its list is fixed");
-    setAsideStale(pins.file, head);
-  }
+  const stale = readScreenCheckFile(head, pins.file);
+  if (stale && readScreenCheck(head, pins)) throw new Error("screen check: this head already has a result; its list is fixed");
   const ids = new Map(list.map(item => [item.id, item]));
   if (!Array.isArray(recheck) || !recheck.every(id => ids.has(id))) throw new Error("screen check: recheck must name items of the list");
+  // The new list keeps every item the stale result left held, blocked or unfinished (all of the stale list's items
+  // when that cannot be told): the refreshed mockup may reword them, never drop them.
+  if (stale) {
+    let staleItems = []; try { const old = readRegular(itemsFile(pins.file, head)); if (Array.isArray(old?.items)) staleItems = old.items.map(item => item?.id); } catch {}
+    const open = Array.isArray(stale.holding) && Array.isArray(stale.unfinished) ? [...stale.holding, ...stale.unfinished] : staleItems;
+    const dropped = open.filter(id => !ids.has(id));
+    if (dropped.length) throw new Error(`screen check: the list drops items left open on this head before the mockup refresh: ${dropped.join(", ")}`);
+  }
   const prior = latestList(head, pins);
   if (prior) {
     const pairs = new Set(list.map(item => `${item.artboard} ${item.mode}`)), before = new Map(prior.list.items.map(item => [item.id, item]));
@@ -372,6 +379,8 @@ export function writeScreenItems(head, items, pins, { recheck = [] } = {}) {
     const modes = [...new Set(prior.list.items.map(item => `${item.artboard} ${item.mode}`))].filter(pair => !pairs.has(pair));
     if (modes.length) throw new Error(`screen check: the list drops drawn modes of head ${prior.list.head}: ${modes.join(", ")}`);
   }
+  // Every check passed: only now the stale pair is set aside.
+  if (stale) setAsideStale(pins.file, head);
   const file = itemsFile(pins.file, head, true);
   noSymlink(file);
   atomicJson(file, { head, attempt: attemptNumber(pins.file), pins: { file: pins.file, digest: pins.digest }, design: screenDesignDigest(pins.file),

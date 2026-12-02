@@ -120,7 +120,8 @@ the recipe has a way, or the host's sleep is a transient failure: `progress paus
 power journal of `pmset -g log` (a Sleep line inside the pass); without a journal a
 gap over 10 minutes between adjacent steps after which the stand does not answer; a
 long step that succeeded is not sleep; `qa.mjs sleep-check --from <ISO>` shows it
-(without a journal add `--root --issue --head [--scope]` to read that pass's steps).
+(without a journal add `--root --issue --head [--scope]` to read that pass's steps;
+fewer than two steps answer `sleep: null`, cannot tell).
 `progress start` again with the same key resumes from the first item without a
 result; another key (build, recipe, expectations) closes the old file as superseded
 and starts a full pass with the next number. While the file is open the gate answers
@@ -196,8 +197,9 @@ a project passes `--started <ISO of its start approval>` instead of `--dump`: tr
 at or after `polishGate.since` (config) or `POLISH_RULES_DEFAULT_SINCE`
 (`scripts/idea-gate.mjs`, an exact UTC instant the release sets; null keeps every
 task on the old rules). Otherwise save expectations without `kind`: old verdicts.
-Only a complete start counts (project, record, the record's `sha256`, an issue for
-every task, `by`, one `approval_status=approved`): an incomplete one exits 1 with
+Only a complete start counts (project, the same as the dump's `project.json`;
+record, the record's `sha256`, an issue for every task, `research`, `by`, one
+`approval_status=approved`): an incomplete one exits 1 with
 `start-incomplete`; repair the start record, never save `kind` by hand. A product
 without a recipe (`no-tester`) gets no polish task and no `kind`.
 
@@ -208,7 +210,8 @@ from the state, only for expectations with `kind`; with it the pass is final: ev
 `look` in `taskCriteria` and holding, each open remark repeated or closed (a stand
 gap may stay with its reason). Its `remarks` input is `qa.mjs polish-remarks --root
 <root> --sources <file: [{issue, head}] of every merged source build>`; it exits 1
-on an empty list or a source build without `gate.json` (Deploy writes one at merge,
+on an empty list or a source build without a finished `gate.json` (`passed` or
+`not-connected`; Deploy writes one at merge, reads a backfilled unfinished one again,
 for a PR it finds already merged and for an ungated merge; run `deploy.mjs merge` for
 that PR again) (open
 `remarks.json` entries and the `polish`/`standGap` rows of their `gate.json`, ids
@@ -519,7 +522,8 @@ default stays off without an error, and an explicit `screenCheck: true` is refus
   the result (`screen-check/<head>.items.json`), bound to head, attempt and
   mockup digest, and is fixed once the head has a result that still counts; after
   the approved snapshot is refreshed on the same head, `screen-items` sets the
-  stale result and list aside (`stale-*`) and the head is checked anew. Then `qa.mjs
+  stale result and list aside (`stale-*`) and the head is checked anew; the new
+  list keeps every item the stale result left held, blocked or unfinished. Then `qa.mjs
   screen-check --pins <pins> --head <SHA> --findings <file> --report <link>`:
   each item `passed`, `holds`, `blocked` (behind a broken transition), `remark`
   (a `look` only; never holds), `transient` (the stand failed) or `stand-gap`

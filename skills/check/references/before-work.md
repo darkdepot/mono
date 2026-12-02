@@ -145,7 +145,7 @@ Ready — сообщи: остаётся Discovery. Старый пакет: Tec
 `id`, `labels`, `statusType`, `relations` для каждой задачи проекта.
 PASS только при exit 0. `polish-missing`, `polish-not-last`, `polish-not-blocked`,
 `polish-label-missing`, `polish-duplicate` → `mono:handoff` (ремонт); `issues-missing`
-и `tasks-missing` (в выгрузке меньше задач, чем в пакете) — дособери `issues.json`
+`tasks-missing` (в выгрузке нет задачи пакета) и `issues-duplicate` — дособери `issues.json`
 по всем задачам проекта и запусти снова. Продукт без тестировщика (`no-tester`)
 проходит по прежним правилам. Пакет с макетом, записанный до момента выпуска
 и без ремонта с доводкой (`recorded-before-release`), без макета (`no-mockup`), до

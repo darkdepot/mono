@@ -179,6 +179,9 @@ export function polishRemarks(root, sources) {
     need(fs.existsSync(file), `no gate.json of ${issue} on ${head}: run deploy.mjs merge for its PR again (it records the gate of a merged PR), then repeat`);
     const gate = JSON.parse(fs.readFileSync(file, "utf8"));
     need(gate?.issue === issue && gate.head === head, `gate.json of another task or build: ${file}`);
+    // Only a finished gate is a complete source: passed, or an ungated merge. A waiting or failed one (a backfill before
+    // the host had QA state or a report) is refused until Deploy reads it again.
+    need(["passed", "not-connected"].includes(gate.state), `gate.json of ${issue} on ${head} is ${gate.state ?? "without a state"}: finish QA of that build, run deploy.mjs merge for its PR again, then repeat`);
     // A row linked to a ledger remark keeps that id; other rows are unique per scope and build (bug ids repeat across reports).
     for (const row of gate.lists?.polish ?? []) add(issue, row.remark ?? `${row.scope ?? "task"}:${row.head ?? head}:${row.bug ?? row.item}`, row);
     // A row names its scope (task or project pass); the same item id in both scopes is two findings.

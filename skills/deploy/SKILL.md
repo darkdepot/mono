@@ -39,13 +39,13 @@ Read when:
    migration or web without fresh signed-in browser mark waits, no outcome.
 3. Follow affected target references. Commands merge, prove, local, check, rollback,
    return, outcome use same request plus target index. Inspect returned JSON;
-   acknowledgement is not proof. Model reports observations; script decides.
+   an acknowledgement is not proof.
    Affected none: check surface none, scenario, id = merge, observed version (+release
    if stated). Verified only if observed is merge or tagged release; else «не проверено: <reason>».
 4. outcome closes/read-backs supported categories, worst first. No targets: note,
    no outcome/update. No block: unverified with reason, no update.
    Stop: no outcome, run open, other PRs wait. Keep state.
-5. Close Issue on confirmed merge; comment truth using output.md. Create/read back
+5. Close Issue on confirmed merge (ungated polish: after `close-polish`); comment truth using output.md. Create/read back
    returned followup Issues. Repair gets Прод на откате; unverified closed Issue
    gets Не проверено, reason/checker/date. Resolve labels at first use. One recorded
    repair only while rolled back; no second failed repair at night. Retire delivered

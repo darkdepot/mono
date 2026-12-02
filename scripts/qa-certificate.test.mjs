@@ -924,3 +924,24 @@ test('MONO-529 finding 5: closing a remark removes only its own finding, not ano
   // A project-pass remark never applies to a task pass row with the same bug id.
   assert.deepEqual(run([{ ...earlier, scope: 'project', pass: 2 }], closed, cert).polish.map(row => row.bug), ['R1']);
 });
+
+// MONO-529 review round 1 (Codex): bug ids repeat across passes of one build. A successor carried from an earlier head
+// keeps the pass that found it, so closing the remark of another pass (same id, same head) never removes it.
+test('MONO-529 review: a carried successor keeps its pass; a remark of another pass on that head does not close it', t => {
+  const f = kindFixture(t, 'pass5-kind');
+  const prev = 'c'.repeat(40), prevDir = path.join(f.root, 'qa', f.issue, prev);
+  fs.mkdirSync(prevDir, { recursive: true });
+  const old = structuredClone(f.cert); old.head = prev; old.pass = 2;
+  const oldProof = path.join(prevDir, 'l04.png'); fs.writeFileSync(oldProof, 'old proof');
+  f.item(old, 'L04').evidence = [oldProof];
+  fs.writeFileSync(path.join(prevDir, 'task-report.json'), JSON.stringify(f.report(old)));
+  fs.writeFileSync(path.join(prevDir, 'task-expected.json'), JSON.stringify({ ...f.expected, head: prev }));
+  const cert = structuredClone(f.cert); cert.bugs = [f.cert.bugs[1]];
+  Object.assign(f.item(cert, 'L04'), { outcome: 'unverified', standGap: true, reason: 'screen not reachable', evidence: [f.abs('pass5/recipe.md')] });
+  const base = { ...f.expected, fullPass: { reason: 'Fix touched the shared empty state' } };
+  const run = remark => qaLists(f.check({ ...cert, remarks: [{ id: remark.id, outcome: 'closed', evidence: [f.abs('pass5/ok.png')] }] },
+    { ...base, remarks: [remark] })).polish;
+  const pass1 = { id: 'V-p1-R1', source: 'qa', bug: 'R1', scope: 'task', pass: 1, item: 'L04', head: prev, evidence: [] };
+  assert.deepEqual(run(pass1).map(row => [row.bug, row.head, row.pass]), [['R1', prev, 2]]);
+  assert.deepEqual(run({ ...pass1, id: 'V-p2-R1', pass: 2 }), []);
+});
