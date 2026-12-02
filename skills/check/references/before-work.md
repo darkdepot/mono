@@ -144,8 +144,10 @@ Ready — сообщи: остаётся Discovery. Старый пакет: Tec
 на выгрузке цепи записей с `issues.json`: JSON-массив ответов `get_issue` с полями
 `id`, `labels`, `statusType`, `relations` для каждой задачи проекта.
 PASS только при exit 0. `polish-missing`, `polish-not-last`, `polish-not-blocked`,
-`polish-label-missing`, `polish-duplicate` → `mono:handoff` (ремонт); `issues-missing` —
-дособери `issues.json` и запусти снова. Пакет с макетом, записанный до момента выпуска
+`polish-label-missing`, `polish-duplicate` → `mono:handoff` (ремонт); `issues-missing`
+и `tasks-missing` (в выгрузке меньше задач, чем в пакете) — дособери `issues.json`
+по всем задачам проекта и запусти снова. Продукт без тестировщика (`no-tester`)
+проходит по прежним правилам. Пакет с макетом, записанный до момента выпуска
 и без ремонта с доводкой (`recorded-before-release`), без макета (`no-mockup`), до
 выпуска правил (`not-released`) или старый без записи (`legacy-package`) проходит по
 прежним правилам; старый пакет без записи и без одобрения по-прежнему FAIL по правилу выше.

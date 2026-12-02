@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { checkPolishPackage, kindEnabled, packageRules, validatePolishGate, polishSince, instant } from './polish-gate.mjs';
+import { checkPolishPackage, kindEnabled, packageRules, packageRecords, validatePolishGate, polishSince, instant } from './polish-gate.mjs';
 import { POLISH_RULES_DEFAULT_SINCE } from './idea-gate.mjs';
 
 const RELEASE = '2026-12-03T10:00:00Z';
@@ -15,8 +15,16 @@ const record = ({ id, createdAt, version = 1, previous = 'none', design = '<сс
 const T1 = '- T1. Экран A; причина: одна; зависит от: нет; покрывает: R1';
 const T2 = '- T2. Экран B; причина: too-big; зависит от: T1; покрывает: R2';
 const POLISH = '- T3. Доводка; причина: доводка; зависит от: T1, T2; покрывает: R6';
-const start = (recordId, createdAt) => ({ id: `start-${recordId}`, createdAt, body: ['```text',
-  `mono-package: start project=${PROJECT} record=${recordId} sha256=${'b'.repeat(64)} issues=T1:P-1 by=owner`, '```'].join('\n') });
+// A complete start (MONO-529, finding 14): the record's sha256, an issue for every task, one approval line.
+const start = (rec, createdAt, { approval = 'approval_status=approved', issues: map } = {}) => {
+  const parsed = packageRecords([rec]).get(rec.id);
+  const pairs = map ?? parsed.tasks.map((task, index) => `${task.id}:P-${index + 1}`).join(',');
+  return { id: `start-${rec.id}`, createdAt, body: ['```text',
+    `mono-package: start project=${PROJECT} record=${rec.id} sha256=${parsed.hash} issues=${pairs} by=owner`, ...(approval ? [approval] : []), '```'].join('\n') };
+};
+// A connected tester: the product config has a qa recipe.
+const QA = { mode: 'terminal', install: [], start: 'node --version', ready: { command: 'git rev-parse HEAD', identity: 'copy SHA' },
+  data: { source: 'local-fixtures', description: 'scratch' }, forbiddenActions: ['external writes'] };
 const issues = (blocked = ['P-1', 'P-2']) => [
   { identifier: 'P-1', labels: [], statusType: 'unstarted', blockedBy: [] },
   { identifier: 'P-2', labels: [], statusType: 'unstarted', blockedBy: ['P-1'] },
@@ -32,7 +40,8 @@ test('polish placeholder keeps every package on the old rules until the release 
   const comments = [record({ id: 'r1', createdAt: '2027-01-01T00:00:00.000Z', tasks: [T1, T2] })];
   assert.deepEqual(checkPolishPackage({ comments, since: polishSince({}, null) }).code, 'not-released');
   // Even a package with a polish task and its start stays on the old rules until the release sets the moment.
-  const polished = [record({ id: 'r1', createdAt: '2027-01-01T00:00:00.000Z', tasks: [T1, T2, POLISH] }), start('r1', '2027-01-01T01:00:00.000Z')];
+  const r1 = record({ id: 'r1', createdAt: '2027-01-01T00:00:00.000Z', tasks: [T1, T2, POLISH] });
+  const polished = [r1, start(r1, '2027-01-01T01:00:00.000Z')];
   assert.deepEqual([packageRules({ comments: polished, since: null }).rules, kindEnabled({ projectId: PROJECT, comments: polished, since: null }).kind], ['old', false]);
   assert.equal(polishSince({ polishGate: { since: RELEASE } }), RELEASE);
   assert.equal(polishSince({ polishGate: { since: RELEASE } }, null), RELEASE);
@@ -94,21 +103,23 @@ test('old package: a small repair after the release keeps the old rules; a repai
   const v1 = record({ id: 'r1', createdAt: '2026-11-20T00:00:00.000Z', tasks: [T1, T2] });
   const small = record({ id: 'r2', createdAt: '2026-12-10T00:00:00.000Z', version: 2, previous: 'r1', tasks: [T1, T2] });
   assert.deepEqual([checkPolishPackage({ comments: [v1, small], since: RELEASE }).ok, packageRules({ comments: [v1, small], since: RELEASE }).rules], [true, 'old']);
-  assert.equal(kindEnabled({ projectId: PROJECT, comments: [v1, small, start('r2', '2026-12-10T01:00:00.000Z')], since: RELEASE }).kind, false);
+  assert.equal(kindEnabled({ projectId: PROJECT, comments: [v1, small, start(small, '2026-12-10T01:00:00.000Z')], since: RELEASE }).kind, false);
   const polished = record({ id: 'r3', createdAt: '2026-12-11T00:00:00.000Z', version: 3, previous: 'r2', tasks: [T1, T2, POLISH] });
-  const comments = [v1, small, polished, start('r2', '2026-12-10T01:00:00.000Z')];
+  const comments = [v1, small, polished, start(small, '2026-12-10T01:00:00.000Z')];
   assert.equal(packageRules({ comments, since: RELEASE }).rules, 'new');
   assert.equal(checkPolishPackage({ comments, since: RELEASE, issues: issues() }).ok, true);
   // New rules for its tasks only after the start of that version: the polish task alone switches nothing.
   assert.deepEqual(kindEnabled({ projectId: PROJECT, comments, since: RELEASE }), { kind: false, code: 'start-superseded', record: 'r2' });
-  const started = [...comments, start('r3', '2026-12-11T01:00:00.000Z')];
+  const started = [...comments, start(polished, '2026-12-11T01:00:00.000Z')];
   assert.equal(kindEnabled({ projectId: PROJECT, comments: started, since: RELEASE }).kind, true);
   // A class 3 repair after that start supersedes it until the new version is started.
-  const repaired = [...started, record({ id: 'r4', createdAt: '2026-12-12T00:00:00.000Z', version: 4, previous: 'r3', tasks: [T1, T2, POLISH] })];
+  const r4 = record({ id: 'r4', createdAt: '2026-12-12T00:00:00.000Z', version: 4, previous: 'r3', tasks: [T1, T2, POLISH] });
+  const repaired = [...started, r4];
   assert.equal(kindEnabled({ projectId: PROJECT, comments: repaired, since: RELEASE }).code, 'start-superseded');
-  assert.equal(kindEnabled({ projectId: PROJECT, comments: [...repaired, start('r4', '2026-12-12T01:00:00.000Z')], since: RELEASE }).kind, true);
+  assert.equal(kindEnabled({ projectId: PROJECT, comments: [...repaired, start(r4, '2026-12-12T01:00:00.000Z')], since: RELEASE }).kind, true);
   // A polish record from before the release never switches rules on, even once the moment is set.
-  const early = [record({ id: 'r1', createdAt: '2026-12-01T00:00:00.000Z', tasks: [T1, T2, POLISH] }), start('r1', '2026-12-01T01:00:00.000Z')];
+  const e1 = record({ id: 'r1', createdAt: '2026-12-01T00:00:00.000Z', tasks: [T1, T2, POLISH] });
+  const early = [e1, start(e1, '2026-12-01T01:00:00.000Z')];
   assert.deepEqual([packageRules({ comments: early, since: RELEASE }).rules, kindEnabled({ projectId: PROJECT, comments: early, since: RELEASE }).kind], ['old', false]);
   // A repair with a polish task on a package without a mockup changes nothing.
   const plain = [record({ id: 'r1', createdAt: '2026-12-10T00:00:00.000Z', design: 'нет', tasks: [T1, T2] })];
@@ -123,10 +134,12 @@ test('legacy package without a record goes the old way; a broken version chain i
 });
 
 test('host writes kind only for a fresh project read with a polish start, or a task without a project started after release', () => {
-  const comments = [record({ id: 'r1', createdAt: '2026-12-04T00:00:00.000Z', tasks: [T1, T2, POLISH] }), start('r1', '2026-12-04T01:00:00.000Z')];
+  const r1 = record({ id: 'r1', createdAt: '2026-12-04T00:00:00.000Z', tasks: [T1, T2, POLISH] });
+  const comments = [r1, start(r1, '2026-12-04T01:00:00.000Z')];
   assert.equal(kindEnabled({ projectId: PROJECT, comments, since: RELEASE }).kind, true);
   // Tester state says no project, Linear says a project without a polish task: no kind.
-  const plain = [record({ id: 'r1', createdAt: '2026-12-04T00:00:00.000Z', tasks: [T1, T2] }), start('r1', '2026-12-04T01:00:00.000Z')];
+  const p1 = record({ id: 'r1', createdAt: '2026-12-04T00:00:00.000Z', tasks: [T1, T2] });
+  const plain = [p1, start(p1, '2026-12-04T01:00:00.000Z')];
   assert.equal(kindEnabled({ projectId: PROJECT, comments: plain, since: RELEASE }).kind, false);
   assert.equal(kindEnabled({ projectId: PROJECT, comments: [comments[0]], since: RELEASE }).code, 'no-start');
   assert.equal(kindEnabled({ projectId: null, startedAt: '2026-12-03T10:00:00.000Z', since: RELEASE }).kind, true);
@@ -143,7 +156,7 @@ test('polish-gate CLI checks a project dump with its issues', t => {
   fs.writeFileSync(path.join(dir, 'issues.json'), JSON.stringify({ issues: issues() }));
   const config = path.join(dir, 'config.json');
   const run = (since, command = 'check') => {
-    fs.writeFileSync(config, JSON.stringify(since ? { polishGate: { since } } : {}));
+    fs.writeFileSync(config, JSON.stringify({ qa: QA, ...(since ? { polishGate: { since } } : {}) }));
     return spawnSync(process.execPath, [path.resolve('scripts/polish-gate.mjs'), command, '--dump', dir, '--config', config], { encoding: 'utf8' });
   };
   const missing = run(RELEASE);
@@ -155,4 +168,59 @@ test('polish-gate CLI checks a project dump with its issues', t => {
   const noDump = spawnSync(process.execPath, [path.resolve('scripts/polish-gate.mjs'), 'check', '--config', config], { encoding: 'utf8' });
   assert.equal(noDump.status, 1);
   assert.equal(JSON.parse(run(RELEASE, 'kind').stdout).code, 'no-start');
+});
+
+// MONO-529 finding 7: a product without a connected tester never gets the polish task (nothing could close it) and its
+// host writes no kind; with a recipe the rule stands.
+test('MONO-529 finding 7: the polish task is required only with a connected tester', t => {
+  const after = [record({ id: 'r1', createdAt: '2026-12-04T00:00:00.000Z', tasks: [T1, T2] })];
+  assert.deepEqual([checkPolishPackage({ comments: after, since: RELEASE, tester: false }).code, packageRules({ comments: after, since: RELEASE, tester: false }).rules],
+    ['no-tester', 'old']);
+  assert.equal(checkPolishPackage({ comments: after, since: RELEASE, tester: false }).ok, true);
+  assert.equal(checkPolishPackage({ comments: after, since: RELEASE }).code, 'polish-missing');
+  const r1 = record({ id: 'r1', createdAt: '2026-12-04T00:00:00.000Z', tasks: [T1, T2, POLISH] });
+  assert.deepEqual(kindEnabled({ projectId: PROJECT, comments: [r1, start(r1, '2026-12-04T01:00:00.000Z')], since: RELEASE, tester: false }), { kind: false, code: 'no-tester' });
+  // The CLI reads the connection from the product config.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'polish-gate-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'comments-1.json'), JSON.stringify({ comments: after.map(comment => ({ ...comment, updatedAt: comment.createdAt })), hasNextPage: false }));
+  fs.writeFileSync(path.join(dir, 'comments-1.request.json'), '{}');
+  const configFile = path.join(os.tmpdir(), `polish-gate-config7-${process.pid}.json`); t.after(() => fs.rmSync(configFile, { force: true }));
+  const run = config => { fs.writeFileSync(configFile, JSON.stringify(config));
+    return spawnSync(process.execPath, [path.resolve('scripts/polish-gate.mjs'), 'check', '--dump', dir, '--config', configFile], { encoding: 'utf8' }); };
+  const none = run({ polishGate: { since: RELEASE } });
+  assert.deepEqual([none.status, JSON.parse(none.stdout).code], [0, 'no-tester']);
+  const connected = run({ qa: QA, polishGate: { since: RELEASE } });
+  assert.deepEqual([connected.status, JSON.parse(connected.stdout).code], [1, 'polish-missing']);
+});
+
+// MONO-529 finding 14: an incomplete start never switches kind on, and the package check needs every task in the read.
+test('MONO-529 finding 14: kind needs a complete start; the polish check needs every task of the package', t => {
+  const r1 = record({ id: 'r1', createdAt: '2026-12-04T00:00:00.000Z', tasks: [T1, T2, POLISH] });
+  const at = '2026-12-04T01:00:00.000Z', kind = startComment => kindEnabled({ projectId: PROJECT, comments: [r1, startComment], since: RELEASE });
+  assert.equal(kind(start(r1, at)).kind, true);
+  // The bare header the review used, and each missing or wrong part.
+  const bare = { id: 'start-bare', createdAt: at, body: ['```text', 'mono-package: start record=r1', '```'].join('\n') };
+  assert.deepEqual(kind(bare), { kind: false, code: 'start-incomplete', record: 'r1' });
+  assert.equal(kind(start(r1, at, { approval: null })).code, 'start-incomplete');
+  assert.equal(kind(start(r1, at, { approval: 'approval_status=rejected' })).code, 'start-incomplete');
+  assert.equal(kind(start(r1, at, { issues: 'T1:P-1,T2:P-2' })).code, 'start-incomplete');
+  assert.equal(kind(start(r1, at, { issues: 'T1:P-1,T2:P-1,T3:P-3' })).code, 'start-incomplete');
+  const wrongHash = start(r1, at); wrongHash.body = wrongHash.body.replace(/sha256=[0-9a-f]{64}/, `sha256=${'b'.repeat(64)}`);
+  assert.equal(kind(wrongHash).code, 'start-incomplete');
+  // The CLI refuses it with exit 1.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'polish-gate-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'comments-1.json'), JSON.stringify({ comments: [bare, r1].map(comment => ({ ...comment, updatedAt: comment.createdAt })), hasNextPage: false }));
+  fs.writeFileSync(path.join(dir, 'comments-1.request.json'), '{}');
+  const config = path.join(os.tmpdir(), `polish-gate-config-${process.pid}.json`); t.after(() => fs.rmSync(config, { force: true }));
+  fs.writeFileSync(config, JSON.stringify({ qa: QA, polishGate: { since: RELEASE } }));
+  const cli = spawnSync(process.execPath, [path.resolve('scripts/polish-gate.mjs'), 'kind', '--dump', dir, '--config', config], { encoding: 'utf8' });
+  assert.deepEqual([cli.status, JSON.parse(cli.stdout || 'null')?.code, cli.stderr], [1, 'start-incomplete', '']);
+  // T1 and T2 plus polish recorded; the read holds only the polish issue: the check fails, it never passes on a gap.
+  const onlyPolish = [{ identifier: 'P-3', labels: ['Доводка'], statusType: 'unstarted', blockedBy: [] }];
+  assert.deepEqual(checkPolishPackage({ comments: [r1], since: RELEASE, issues: onlyPolish }), { ok: false, code: 'tasks-missing', rules: 'new',
+    record: 'r1', implementation: 2, polish: 'T3', read: 0 });
+  assert.equal(checkPolishPackage({ comments: [r1], since: RELEASE, issues: issues().filter(row => row.identifier !== 'P-1') }).code, 'tasks-missing');
+  assert.equal(checkPolishPackage({ comments: [r1], since: RELEASE, issues: issues() }).ok, true);
 });

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const text = value => typeof value === 'string' && value.trim().length > 0;
@@ -46,4 +47,14 @@ export function readQaRecipeFile(file) {
   const recipe = fs.readFileSync(file, 'utf8');
   if (!recipe.trim()) throw new Error('qa: recipe file is empty');
   return recipe;
+}
+
+// Where the product's recipe comes from: its config `qa` block, or its explicit record in references/qa-recipes.md;
+// null when the tester is not connected. Here (not in qa-gate.mjs) so polish-gate.mjs can read it without a cycle.
+export const QA_REGISTRY = fileURLToPath(new URL('../references/qa-recipes.md', import.meta.url));
+export function qaRecipeSource(config) {
+  if (Object.hasOwn(config, 'qa')) { validateQaConfig(config.qa, config); return 'config'; }
+  const name = config.projectName;
+  return typeof name === 'string' && name.trim() && !/[\r\n<>]/.test(name)
+    && fs.readFileSync(QA_REGISTRY, 'utf8').split('\n').includes(`<!-- mono-qa product: ${name} -->`) ? 'registry' : null;
 }

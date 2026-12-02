@@ -1,26 +1,19 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { validateQaCertificate, qaLists } from './qa-certificate.mjs';
-import { validateQaConfig } from './qa-recipe.mjs';
+import { qaRecipeSource, QA_REGISTRY as registry } from './qa-recipe.mjs';
 import { openPassReason, newRulesBuild } from './qa-progress.mjs';
 import { atomicJson } from './runtime.mjs';
 import { withStateMutex } from './qa-mutex.mjs';
 import { POLISH_LABEL } from './polish-gate.mjs';
 
-const registry = fileURLToPath(new URL('../references/qa-recipes.md', import.meta.url));
 const sha = value => /^[a-f0-9]{40}$/.test(value ?? '');
 const need = (ok, message) => { if (!ok) throw new Error(`QA: ${message}`); };
 const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const kinded = items => Array.isArray(items) && items.some(item => item?.kind !== undefined);
 
-export function qaRecipeSource(config) {
-  if (Object.hasOwn(config, 'qa')) { validateQaConfig(config.qa, config); return 'config'; }
-  const name = config.projectName;
-  return typeof name === 'string' && name.trim() && !/[\r\n<>]/.test(name)
-    && fs.readFileSync(registry, 'utf8').split('\n').includes(`<!-- mono-qa product: ${name} -->`) ? 'registry' : null;
-}
+export { qaRecipeSource };
 
 const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]`
   : value !== null && typeof value === 'object'

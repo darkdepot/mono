@@ -1213,3 +1213,24 @@ test('MONO-529 finding 5: ledger and polish input match remarks by finding, not 
   assert.deepEqual(polishRemarks(f.root, [{ issue: f.issue, head: f.head }]).map(remark => remark.id),
     [`${f.issue}:SC-L04`, `${f.issue}:task:${f.head}:R1`, `${f.issue}:project:${f.head}:R1`]);
 });
+
+// MONO-529 finding 7: with `qa.beforeMerge: false` the polish PR merges without the tester (like every task of that
+// product); its explicit closure is close-polish on the main SHA that holds it, with both main-final passes. The
+// project never closes on the merge alone: the gate gives no closesProject and no polish proof without a tester.
+test('MONO-529 finding 7: beforeMerge:false merges the polish PR ungated and closes it on main by its main-final passes', t => {
+  const f = fixture(t), p = polishProject(f), pr = 'e'.repeat(40);
+  const config = { ...f.config, qa: { ...f.config.qa, beforeMerge: false } };
+  f.state.projects.project.issues[3].head = pr; f.state.tasks[p.polish].head = pr; f.saveState();
+  const merge = qaDeliveryState({ root: f.root, config, issue: p.polish, head: pr, shipCertificate: 'unused' });
+  assert.deepEqual(merge, { state: 'not-connected', reason: 'тестировщик по запросу' });
+  // The PR merged; the host points the polish row at the main SHA that holds it and runs both passes there.
+  Object.assign(f.state.projects.project.issues[3], { head: p.main, mergedAt: '2026-12-05T00:00:00Z' }); f.state.tasks[p.polish].head = p.main; f.saveState();
+  const input = { root: f.root, config, issue: p.polish, head: p.main };
+  assert.equal(closePolish(input).state, 'waiting');
+  mainFinal(f.save('task', p.polish, p.main));
+  assert.equal(closePolish(input).state, 'waiting');
+  mainFinal(f.save('project', p.polish, p.main, p.build));
+  const closed = closePolish({ ...input, at: '2026-12-06T00:00:00.000Z' });
+  assert.deepEqual([closed.state, closed.closing], ['closed', 'мобильный выпуск решает владелец']);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.root, 'qa/state.json'))).projects.project.issues[3].closedWithoutChanges, true);
+});

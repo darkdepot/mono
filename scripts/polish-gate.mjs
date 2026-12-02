@@ -3,10 +3,12 @@
 // One rule decides both questions: does `mono:check handoff` require the polish task, and does the host
 // write `kind` into a task's expectations. Packages first recorded before the release moment keep the old
 // rules until a repair adds the polish task; nothing here guesses from dates of other records.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { approvalBlocks, readCommentDump, POLISH_RULES_DEFAULT_SINCE } from './idea-gate.mjs';
 import { isMain } from './runtime.mjs';
+import { qaRecipeSource } from './qa-recipe.mjs';
 
 export const POLISH_LABEL = 'Доводка';
 export const POLISH_REASON = 'доводка';
@@ -64,7 +66,9 @@ function recordBody(body) {
   // A task line outside the template is not guessed: without parsed lines an old package stays old, a new one lacks polish.
   if (new Set(tasks.map(task => task.id)).size !== tasks.length) fail('bad-record');
   const design = section('Входы').find(line => /^- Дизайн:/.test(line));
-  return { tasks, mockup: Boolean(design) && !/^- Дизайн:\s*нет(?!\p{L})/u.test(design) };
+  // The record's fingerprint as record.md defines it: the fence lines, each with LF; a start binds it by sha256.
+  const hash = crypto.createHash('sha256').update(fences[0].content.replace(/\r$/gm, '') + '\n').digest('hex');
+  return { tasks, hash, mockup: Boolean(design) && !/^- Дизайн:\s*нет(?!\p{L})/u.test(design) };
 }
 
 // Every `mono-package: recorded` comment of the project, by comment id.
@@ -93,7 +97,9 @@ function chainOf(records, current) {
 
 // The rules of a package: `old` without a record (legacy package), without a mockup, or first recorded before the
 // release moment and never repaired with a polish task; `new` otherwise. `current` defaults to the latest record.
-export function packageRules({ comments, since, current }) {
+// MONO-529 (finding 7): a product without a connected tester (`tester: false`: no `qa` recipe in its config and no
+// registry record) never gets the polish task: nothing could close it.
+export function packageRules({ comments, since, current, tester = true }) {
   const records = packageRecords(comments);
   if (!records.size) return { rules: 'old', code: 'legacy-package', record: null };
   const latest = [...records.values()].sort((a, b) => instant(b.createdAt) - instant(a.createdAt));
@@ -108,16 +114,16 @@ export function packageRules({ comments, since, current }) {
   const repaired = Number.isFinite(sinceMs) && chain.some(entry => hasPolish(entry) && instant(entry.createdAt) >= sinceMs);
   const after = Number.isFinite(sinceMs) && firstAt >= sinceMs;
   // Before the release sets the moment (null) nothing switches on, a polish task in a package included.
-  const rules = Number.isFinite(sinceMs) && record.mockup && (after || repaired) ? 'new' : 'old';
-  const code = !Number.isFinite(sinceMs) ? 'not-released' : !record.mockup ? 'no-mockup' : repaired ? 'polish-in-package'
+  const rules = Number.isFinite(sinceMs) && tester && record.mockup && (after || repaired) ? 'new' : 'old';
+  const code = !Number.isFinite(sinceMs) ? 'not-released' : !tester ? 'no-tester' : !record.mockup ? 'no-mockup' : repaired ? 'polish-in-package'
     : after ? 'recorded-after-release' : 'recorded-before-release';
   return { rules, code, record: record.id, version: record.version, first: first.id, firstCreatedAt: first.createdAt, tasks: record.tasks };
 }
 
 // `mono:check handoff` for the polish task. `issues` is the fresh Linear read of the project's issues
 // ({identifier, labels:[name], statusType, blockedBy:[identifier]}); on the new rules it is required.
-export function checkPolishPackage({ comments, since, issues }) {
-  const rules = packageRules({ comments, since });
+export function checkPolishPackage({ comments, since, issues, tester = true }) {
+  const rules = packageRules({ comments, since, tester });
   const result = (ok, code, extra = {}) => ({ ok, code, rules: rules.rules, record: rules.record, ...extra });
   if (rules.rules === 'old') return result(true, rules.code);
   const polish = rules.tasks.filter(task => task.reason === POLISH_REASON);
@@ -133,6 +139,9 @@ export function checkPolishPackage({ comments, since, issues }) {
     const labelled = live.filter(issue => issue.labels.includes(POLISH_LABEL));
     if (labelled.length !== 1) return result(false, labelled.length ? 'polish-duplicate' : 'polish-label-missing', extra);
     const others = live.filter(issue => issue !== labelled[0]);
+    // MONO-529 (finding 14): the read covers every task of the package; a dump without one cannot prove the polish
+    // task waits for it.
+    if (others.length < implementation.length) return result(false, 'tasks-missing', { ...extra, read: others.length });
     if (!others.every(issue => labelled[0].blockedBy.includes(issue.identifier))) return result(false, 'polish-not-blocked', extra);
     extra.issue = labelled[0].identifier;
   }
@@ -142,9 +151,27 @@ export function checkPolishPackage({ comments, since, issues }) {
 // Does the host write `kind` into this task's expectations? Project membership comes from the fresh Linear read of
 // the task (`projectId`), never from the tester state. A project task: the effective start names a package version
 // with the polish task. A task without a project: its start was approved at or after the release moment.
-export function kindEnabled({ projectId, comments = [], startedAt, since }) {
+// MONO-529 (finding 14): only a complete start record counts: project, record, the record's sha256, the issue of every
+// task of that record, by owner or orchestrator, and exactly one approval_status=approved in its block. An incomplete
+// one is refused (`start-incomplete`), never read as a start.
+const KEY = /^[A-Z][A-Z0-9]*-\d+$/;
+function completeStart(comment, fields, record) {
+  const block = approvalBlocks(comment.body, true).filter(entry => entry.fenced && entry.info === 'text')
+    .find(entry => entry.content.split(/\r?\n/).some(line => line.trim().startsWith('mono-package: start ')));
+  const lines = block.content.split(/\r?\n/).map(line => line.trim());
+  const approvals = lines.filter(line => line.startsWith('approval_status'));
+  const pairs = (fields.issues ?? '').split(',').map(pair => pair.split(':'));
+  const tasks = pairs.map(([task]) => task), keys = pairs.map(([, key]) => key);
+  return typeof fields.project === 'string' && fields.project.trim().length > 0 && fields.sha256 === record.hash
+    && ['owner', 'orchestrator'].includes(fields.by) && approvals.length === 1 && approvals[0] === 'approval_status=approved'
+    && pairs.every(pair => pair.length === 2 && /^T\d+$/.test(pair[0]) && KEY.test(pair[1]))
+    && new Set(tasks).size === tasks.length && new Set(keys).size === keys.length
+    && tasks.length === record.tasks.length && record.tasks.every(task => tasks.includes(task.id));
+}
+export function kindEnabled({ projectId, comments = [], startedAt, since, tester = true }) {
   const sinceMs = since == null ? NaN : instant(since);
   if (!Number.isFinite(sinceMs)) return { kind: false, code: 'not-released' };
+  if (!tester) return { kind: false, code: 'no-tester' };
   if (!projectId) {
     const at = instant(startedAt);
     return { kind: Number.isFinite(sinceMs) && Number.isFinite(at) && at >= sinceMs, code: 'issue-only' };
@@ -154,6 +181,7 @@ export function kindEnabled({ projectId, comments = [], startedAt, since }) {
   if (!starts.length) return { kind: false, code: 'no-start' };
   const records = packageRecords(comments), record = records.get(starts[0].fields.record);
   if (!record) return { kind: false, code: 'start-without-record' };
+  if (!completeStart(starts[0].comment, starts[0].fields, record)) return { kind: false, code: 'start-incomplete', record: record.id };
   // A class 3 repair recorded after the start replaces it: no kind until the new version is started.
   const startAt = instant(starts[0].comment.createdAt);
   if ([...records.values()].some(later => later.version > record.version && later.class === '3' && instant(later.createdAt) > startAt))
@@ -176,12 +204,14 @@ if (isMain(import.meta.url)) {
       + 'check: comments-N.json pages of the project (as idea-gate route) and optional issues.json (identifier, labels, statusType, blockedBy).\n'
       + 'kind: --dump of the project of the freshly read task; a task without a project passes --started with its start approval time.');
     if (command === 'check' && !args.dump) throw new Error('check needs --dump');
-    const since = polishSince(readJson(args.config));
+    const config = readJson(args.config), since = polishSince(config);
+    // MONO-529 (finding 7): the polish task needs a connected tester (a `qa` recipe or a registry record).
+    const tester = Boolean(qaRecipeSource(config));
     const comments = args.dump ? readCommentDump(args.dump) : [];
     const result = command === 'check'
-      ? checkPolishPackage({ comments, since, issues: args.dump && fs.existsSync(path.join(args.dump, 'issues.json')) ? issueRows(readJson(path.join(args.dump, 'issues.json'))) : undefined })
-      : kindEnabled({ projectId: args.dump ? 'project' : null, comments, startedAt: args.started, since });
+      ? checkPolishPackage({ comments, since, tester, issues: args.dump && fs.existsSync(path.join(args.dump, 'issues.json')) ? issueRows(readJson(path.join(args.dump, 'issues.json'))) : undefined })
+      : kindEnabled({ projectId: args.dump ? 'project' : null, comments, startedAt: args.started, since, tester });
     console.log(JSON.stringify(result));
-    process.exitCode = command === 'check' && !result.ok ? 1 : 0;
+    process.exitCode = (command === 'check' && !result.ok) || result.code === 'start-incomplete' ? 1 : 0;
   } catch (error) { console.error(`polish-gate: ${error.code ?? error.message}`); process.exitCode = 1; }
 }
