@@ -7,7 +7,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawn, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { atomicJson, canonical, readJson, reclaimLock, lockTreeDead, processTable, processStart, processStartEpoch, syncDir, isMain } from "../runtime.mjs";
+import { atomicJson, canonical, readJson, reclaimLock, lockTreeDead, processTable, processStart, processStartEpoch, readProcessAttemptReference, syncDir, isMain } from "../runtime.mjs";
 import { commandFlags, allowedFlags, confirmedShip, retireFiles } from "./command-state.mjs";
 import { collectorStop } from "./collector.mjs";
 import { collectorLock, hostRunsInProgress, stopHostGroup } from "../review-rounds.mjs";
@@ -91,17 +91,26 @@ export function checkMode(options, entry) {
 // the recorded group confirms it; a live pid with another start identity is not ours (our group is gone, its id can
 // only be reused once it is empty); a dead leader with a live group, or a leader outside the recorded group, cannot
 // be confirmed.
+// Start identity: the UTC epoch when both sides have it (a different TZ never looks like pid reuse), else the ps text.
+const sameIdentity = (row, record) => Number.isFinite(record.procStartEpoch) && Number.isFinite(row.procStartEpoch)
+  ? row.procStartEpoch === record.procStartEpoch : sameStart(row.procStart, record.procStart);
+// Every recorded group is led by its recorded pid (all of them are spawned detached).
 export function groupState(record, table) {
   const live = table.filter(row => !row.state.startsWith("Z"));
   const leader = live.find(row => row.pid === record.pid);
   if (leader) {
-    if (!record.procStart) return "unconfirmed";
-    if (!sameStart(leader.procStart, record.procStart)) return "stopped";
+    if (!record.procStart || record.pid !== record.group) return "unconfirmed";
+    if (!sameIdentity(leader, record)) return "stopped";
     return leader.group === record.group ? "live" : "unconfirmed";
   }
   return live.some(row => row.group === record.group) ? "unconfirmed" : "stopped";
 }
-const gateRecord = (name, gate) => ({ name, pid: gate.pid, procStart: gate.procStart ?? null, group: gate.processGroup ?? gate.pid });
+// A record known only from the worker-writable reports/ (a collector lock without its host-owned record, the gate of a
+// reconciliation run) is confirmed only when the live process's arguments name the given path of this root or attempt.
+const referenced = (record, table) => !record.reference ||
+  readProcessAttemptReference(table.find(row => row.pid === record.pid) ?? {}, record.reference) === "matched";
+const gateRecord = (name, gate, reference) => ({ name, pid: gate.pid, procStart: gate.procStart ?? null, procStartEpoch: gate.procStartEpoch ?? null,
+  group: gate.processGroup ?? gate.pid, ...(reference ? { reference } : {}) });
 // Host-owned records first (registry, consumed/KEY-aN/collections/), then the collector lock in reports/.
 function attemptProcesses(root, issue, attempt, entry) {
   const found = [], seen = new Set();
@@ -110,15 +119,21 @@ function attemptProcesses(root, issue, attempt, entry) {
     if (!seen.has(id)) { seen.add(id); found.push(record); }
   };
   if (Number.isSafeInteger(entry.pid) && entry.pid > 0)
-    add({ name: "worker", pid: entry.pid, procStart: entry.procStart ?? null, group: entry.processGroup ?? entry.pid });
-  const holder = collectorHolder(root, issue, attempt);
-  if (holder) add({ name: "collector", collector: true, pid: holder.pid, procStart: holder.procStart ?? null, group: holder.processGroup ?? holder.pid });
-  if (holder?.gate) add(gateRecord("gate", holder.gate));
+    add({ name: "worker", pid: entry.pid, procStart: entry.procStart ?? null, procStartEpoch: entry.procStartEpoch ?? null, group: entry.processGroup ?? entry.pid });
   for (const file of jsonFiles(path.join(root, "consumed", `${issue}-a${attempt}`, "collections"))) {
     const started = readJson(file), id = path.basename(file, ".json");
     if (started.gate) add(gateRecord(`gate ${id}`, started.gate));
-    for (const reviewer of started.reviewers ?? []) add({ name: `reviewer ${id} ${reviewer.pid}`, pid: reviewer.pid, procStart: reviewer.procStart ?? null, group: reviewer.group ?? reviewer.pid });
+    for (const reviewer of started.reviewers ?? []) add({ name: `reviewer ${id} ${reviewer.pid}`, pid: reviewer.pid, procStart: reviewer.procStart ?? null,
+      procStartEpoch: reviewer.procStartEpoch ?? null, group: reviewer.group ?? reviewer.pid });
   }
+  // The collector publishes its identity in the attempt directory when it becomes ready; its lock lives in reports/.
+  const hostFile = path.join(root, "consumed", `${issue}-a${attempt}`, "collector.json");
+  const host = fs.existsSync(hostFile) ? readJson(hostFile) : null, holder = collectorHolder(root, issue, attempt);
+  const collector = (record, reference) => add({ name: "collector", collector: true, pid: record.pid, procStart: record.procStart ?? null,
+    procStartEpoch: record.procStartEpoch ?? null, group: record.processGroup ?? record.pid, ...(reference ? { reference } : {}) });
+  if (host) collector(host);
+  if (holder && !(host && holder.pid === host.pid && holder.procStart === host.procStart)) collector(holder, [root]);
+  if (holder?.gate) add(gateRecord("gate", holder.gate, [path.join(root, "reports", `${issue}-collector-a${attempt}-request.json`)]));
   return found;
 }
 function hostRuns(root, issue, attempt) {
@@ -166,13 +181,16 @@ export async function stopAttempt(root, issue, attempt, entry) {
     for (const record of live) {
       if (record.host ? !Number.isSafeInteger(record.group) || record.group <= 0 || !record.procStart :
         !Number.isSafeInteger(record.pid) || record.pid <= 0 || !Number.isSafeInteger(record.group) || record.group <= 0) refuse(`${record.name}: identity unavailable`);
-      if (state(record, rows) === "unconfirmed") refuse(`${record.name} ${record.pid ?? record.group}: identity not confirmed${named()}`);
+      if (state(record, rows) === "unconfirmed" || !referenced(record, rows)) refuse(`${record.name} ${record.pid ?? record.group}: identity not confirmed${named()}`);
     }
     for (const record of live) {
       let done;
       if (record.host) done = !(await stopHostGroup(record.group, record.procStart));
       else {
-        if (record.collector) try { collectorStop({ root, issue, attempt }, "SIGKILL"); } catch (error) { refuse(`collector: ${error.message}${named()}`); }
+        // A collector that died since the scan is stopped; its lock stays for the planned move (no reclaim).
+        if (record.collector && groupState(record, table()) === "live")
+          try { collectorStop({ root, issue, attempt }, "SIGKILL", { reclaimStale: false }); }
+          catch (error) { if (groupState(record, table()) !== "stopped") refuse(`collector: ${error.message}${named()}`); }
         done = await stopGroup(record, record.collector ? ["SIGKILL"] : undefined);
       }
       if (first) { first = false; crashPoint("after-first-stop"); }
@@ -187,7 +205,9 @@ const rank = record => record.collector ? 0 : record.name.startsWith("gate") ? 1
 // Like stopHostGroup: no live member, or a live leader with another start identity, means the run's group ended.
 function hostState(record, rows) {
   const members = rows.filter(row => !row.state.startsWith("Z") && row.group === record.group), leader = members.find(row => row.pid === record.group);
-  return !members.length || (leader && !sameStart(leader.procStart, record.procStart)) ? "stopped" : "live";
+  if (!members.length) return "stopped";
+  if (!record.procStart) return "unconfirmed";
+  return leader && !sameStart(leader.procStart, record.procStart) ? "stopped" : "live";
 }
 
 // ---- moves -----------------------------------------------------------------------------------------------
@@ -222,28 +242,32 @@ function composeMoves(root, issue, attempt, entry) {
   }
   return { moves, left };
 }
-// Replay after a crash: a finished move leaves only the target. A source still present beside its target is removed
-// only when it is the same bytes (a copy across volumes interrupted before its source was removed); anything else at
-// that path is newer work and stays.
-function moveOne({ from, to, digest }) {
-  if (present(to)) {
-    if (present(from) && digest && fileDigest(from) === digest && fileDigest(to) === digest) fs.rmSync(from, { force: true });
-    return;
-  }
-  if (!present(from)) throw new NotComplete(`planned file vanished: ${from}`);
-  if (digest && fileDigest(from) !== digest) throw new NotComplete(`planned file changed since the plan: ${from}`);
-  fs.mkdirSync(path.dirname(to), { recursive: true });
-  try { fs.renameSync(from, to); }
-  catch (error) {
-    if (error.code !== "EXDEV") throw error;
-    // Another volume (the worktree's mailbox): copy beside the target, then rename into place, then remove the source.
+// A move never removes what sits at its source path after the move started: across volumes the source is first
+// renamed to a staging name of this attempt on its own volume, copied from there, and only the staging copy is removed.
+// Replay after a crash: a target in place means the move is done (a leftover staging copy is removed); anything found
+// again at the source path is newer work, stays and is named. Returns whether the source path is now free.
+const staging = (from, attempt) => path.join(path.dirname(from), `.${path.basename(from)}.retired-a${attempt}`);
+function moveOne({ from, to, digest }, attempt) {
+  const staged = staging(from, attempt);
+  if (!present(to)) {
+    if (!present(staged)) {
+      if (!present(from)) throw new NotComplete(`planned file vanished: ${from}`);
+      if (digest && fileDigest(from) !== digest) throw new NotComplete(`planned file changed since the plan: ${from}`);
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      try { fs.renameSync(from, to); syncDir(path.dirname(to)); return true; }
+      catch (error) { if (error.code !== "EXDEV") throw error; }
+      fs.renameSync(from, staged);
+    }
+    // Another volume (the worktree's mailbox): copy beside the target, then rename into place.
+    fs.mkdirSync(path.dirname(to), { recursive: true });
     const temp = `${to}.${process.pid}.tmp`;
     fs.rmSync(temp, { recursive: true, force: true });
-    fs.cpSync(from, temp, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
+    fs.cpSync(staged, temp, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
     fs.renameSync(temp, to);
-    fs.rmSync(from, { recursive: true, force: true });
+    syncDir(path.dirname(to));
   }
-  syncDir(path.dirname(to));
+  fs.rmSync(staged, { recursive: true, force: true });
+  return !present(from);
 }
 // ---- journal ---------------------------------------------------------------------------------------------
 function journal(root, value) {
@@ -267,7 +291,10 @@ function reclaimRetireLock(file) {
   const marker = `${file}.reclaim`;
   if (present(marker)) {
     let owner = null; try { owner = readJson(marker); } catch {}
-    if (owner && Number.isSafeInteger(owner.pid) && !sameStart(processStart(owner.pid), owner.procStart)) fs.rmSync(marker, { force: true });
+    // A reclaimer writes its marker within milliseconds: an unreadable one that old was left by a killed reclaimer.
+    const abandoned = owner ? Number.isSafeInteger(owner.pid) && !sameStart(processStart(owner.pid), owner.procStart)
+      : Date.now() - fs.lstatSync(marker).mtimeMs > 10_000;
+    if (abandoned) fs.rmSync(marker, { force: true });
   }
   if (!fs.existsSync(file)) return;
   let holder = null; try { holder = readJson(file); } catch {}
@@ -280,6 +307,8 @@ async function holdLock(file, action) {
   try { processGroup = processTable().find(row => row.pid === process.pid)?.group ?? null; } catch {}
   const holder = { pid: process.pid, procStart: processStart(process.pid), procStartEpoch: processStartEpoch(process.pid), processGroup,
     lockId: crypto.randomUUID(), createdAt: new Date().toISOString(), retire: true };
+  // Only a lock a later run can prove dead is published: a start identity and a process group of its own.
+  if (!holder.procStart || processGroup !== process.pid) throw new Error("retire process identity or own process group unavailable");
   const temp = `${file}.${holder.lockId}.tmp`;
   fs.writeFileSync(temp, JSON.stringify(holder), { mode: 0o600 });
   try { fs.linkSync(temp, file); }
@@ -299,34 +328,44 @@ async function underLocks(root, action, index = 0) {
 async function finish(options, plan) {
   const { root, issue, attempt } = options, files = retireFiles(root, issue, attempt);
   if (!fs.existsSync(path.join(files.archive, "entry.json"))) atomicJson(path.join(files.archive, "entry.json"), plan.entry);
-  plan.moves.forEach((move, index) => { moveOne(move); if (index === 0) crashPoint("after-first-move"); });
-  const receipt = fs.existsSync(files.receipt) ? readJson(files.receipt) : {
+  const kept = [];
+  plan.moves.forEach((move, index) => {
+    if (!moveOne(move, attempt)) kept.push(path.relative(path.dirname(path.dirname(move.from)), move.from));
+    if (index === 0) crashPoint("after-first-move");
+  });
+  const receipt = {
     issue, attempt, mode: plan.mode, retiredAt: new Date().toISOString(), stopped: plan.stopped,
-    moved: plan.moves.map(move => path.relative(files.archive, move.to)), left: plan.left, deployHead: plan.verdict.head,
-    deployRun: plan.verdict.run, rolledBack: plan.verdict.rolledBack, repair: plan.repair,
+    moved: plan.moves.map(move => path.relative(files.archive, move.to)), left: [...plan.left, ...kept.map(name => `${name} (newer than the move)`)],
+    deployHead: plan.verdict.head, deployRun: plan.verdict.run, rolledBack: plan.verdict.rolledBack, repair: plan.repair,
     links: { ...(plan.closeout ? { closeout: plan.closeout } : {}) }
   };
-  if (!fs.existsSync(files.receipt)) atomicJson(files.receipt, receipt);
-  journal(root, { issue, attempt, mode: receipt.mode, deployHead: receipt.deployHead, repair: receipt.repair });
+  atomicJson(files.receipt, receipt);
   crashPoint("after-receipt");
-  const registryFile = path.join(root, "workers.json"), registry = readJson(registryFile);
+  return finalize(options, receipt);
+}
+// After the receipt: the ledger line, the plan completed, then the registry entry of this attempt removed last.
+// Resume and deploy refuse a retired attempt, so the entry left by a crash here is never used again.
+function finalize(options, receipt) {
+  const { root, issue, attempt } = options, files = retireFiles(root, issue, attempt);
+  journal(root, { issue, attempt, mode: receipt.mode, deployHead: receipt.deployHead, repair: receipt.repair });
+  const plan = fs.existsSync(files.plan) ? readJson(files.plan) : null;
+  if (plan && !plan.completedAt) atomicJson(files.plan, { ...plan, completedAt: new Date().toISOString() });
+  const registryFile = path.join(root, "workers.json"), registry = fs.existsSync(registryFile) ? readJson(registryFile) : {};
   if (registry[issue]?.attempt === attempt) { delete registry[issue]; atomicJson(registryFile, registry); }
-  atomicJson(files.plan, { ...plan, completedAt: new Date().toISOString() });
   return summary(receipt);
 }
 export async function retire(options) {
   const { root, issue, attempt } = options, files = retireFiles(root, issue, attempt);
   return underLocks(root, async () => {
+    // A written receipt means every move is done: only the ledger, the plan and this attempt's entry are finished.
+    if (fs.existsSync(files.receipt)) return finalize(options, readJson(files.receipt));
     const plan = fs.existsSync(files.plan) ? readJson(files.plan) : null;
     if (plan && !plan.completedAt) {
       if (plan.issue !== issue || plan.attempt !== attempt) refuse("retire plan names another attempt");
       return finish(options, plan); // The mode was checked before the plan; it is not checked again.
     }
     const entry = (fs.existsSync(path.join(root, "workers.json")) ? readJson(path.join(root, "workers.json")) : {})[issue];
-    if (entry?.attempt !== attempt) {
-      if (fs.existsSync(files.receipt)) return summary(readJson(files.receipt));
-      return `retire: ${issue} a${attempt} is not in the registry; nothing changed`;
-    }
+    if (entry?.attempt !== attempt) return `retire: ${issue} a${attempt} is not in the registry; nothing changed`;
     if (entry.stage !== "mono-deliver") refuse(`registry entry of ${issue} is not a delivery attempt`);
     const verdict = checkMode(options, entry);
     const stopped = await stopAttempt(root, issue, attempt, entry);

@@ -3,8 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn } from "node:child_process";
-import { atomicJson, canonical, digest, readJson, isMain, withLock, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, REVIEW_PRODUCER } from "../runtime.mjs";
-import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins } from "./command-state.mjs";
+import { atomicJson, canonical, digest, readJson, isMain, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, REVIEW_PRODUCER } from "../runtime.mjs";
+import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, retireFiles } from "./command-state.mjs";
 import { readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, hostRunMarker, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile } from "../review-rounds.mjs";
 
 const lockPath = ({ root, issue, attempt }) => collectorLock(root, issue, attempt);
@@ -311,10 +311,10 @@ export function collectorStatus(options) {
 }
 // MONO-542: retire stops the collector with SIGKILL, so the collector's own cleanup never changes reports/
 // before the retire plan exists.
-export function collectorStop(options, signal = "SIGTERM") {
+export function collectorStop(options, signal = "SIGTERM", { reclaimStale = true } = {}) {
   const status = collectorStatus(options);
   if (status.status === "stopped") return status;
-  if (status.status === "stale") { reclaimLock(lockPath(options)); return { status: "stopped" }; }
+  if (status.status === "stale") { if (reclaimStale) reclaimLock(lockPath(options)); return { status: "stopped" }; }
   if (!status.procStart || processStart(status.pid) !== status.procStart) throw new Error("collector incarnation not verified; refusing signal");
   process.kill(status.pid, signal);
   return { status: "stopping", pid: status.pid };
@@ -333,7 +333,16 @@ if (isMain(import.meta.url)) {
         await withLock(lockPath(options), async () => {
           const holder = readJson(lockPath(options));
           if (!holder.procStart || holder.processGroup !== process.pid) throw new Error("collector isolated process incarnation unavailable");
-          atomicJson(lockPath(options), { ...holder, ready: true });
+          // MONO-542: readiness is published under launch.lock, which retire holds from its scan to the entry removal:
+          // a collector is either seen and stopped by retire, or starts after it and finds no entry or a retire plan.
+          withLockSync(path.join(options.root, "launch.lock"), () => {
+            registryEntry(options.root, options.issue, options.attempt);
+            if (fs.existsSync(retireFiles(options.root, options.issue, options.attempt).plan)) throw new Error("request not registry-correlated: attempt is being retired");
+            // The host-owned copy of this identity is what retire trusts; the lock in reports/ is the worker mailbox.
+            atomicJson(path.join(options.root, "consumed", `${options.issue}-a${options.attempt}`, "collector.json"),
+              { pid: holder.pid, procStart: holder.procStart, procStartEpoch: holder.procStartEpoch ?? null, processGroup: holder.processGroup });
+            atomicJson(lockPath(options), { ...holder, ready: true });
+          }, { tries: 10, delayMs: 50 });
           log(options, "started");
           while (!stopping) {
             try { await collectOnce(options); }

@@ -17,6 +17,8 @@ const alive = pid => { try { process.kill(pid, 0); return true; } catch { return
 // A killed child of this test process stays a zombie until the event loop reaps it.
 const gone = async pid => { for (let i = 0; i < 60 && alive(pid); i++) await sleep(50); return !alive(pid); };
 const FAKE = 4999990, FAKE_START = "Mon Jan  1 00:00:00 2024";
+// A collector is confirmed only by a command that names its attempt, as the real one does.
+const collectorArgs = ["collector.mjs", "start", "--root", "ROOT", "--issue", ISSUE, "--attempt", "1", "--foreground"];
 
 function fixture(t) {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-retire-"));
@@ -42,8 +44,8 @@ const format = args[args.indexOf("-axo") + 1];
 if (args.includes("-axo")) console.log(format === "pid=,ppid=,pgid=,stat=,lstart=" ? "${FAKE} 1 ${FAKE} S ${FAKE_START}" : format === "pid=,lstart=" ? "${FAKE} ${FAKE_START}" : "${FAKE} fake");
 `);
   fs.chmodSync(path.join(bin, "ps"), 0o755);
-  const start = (file = "sleeper.mjs") => {
-    const child = spawn(process.execPath, [path.join(scratch, file)], { detached: true, stdio: "ignore" });
+  const start = (file = "sleeper.mjs", args = []) => {
+    const child = spawn(process.execPath, [path.join(scratch, file), ...args], { detached: true, stdio: "ignore" });
     child.unref();
     return { pid: child.pid, procStart: processStart(child.pid), processGroup: child.pid };
   };
@@ -170,7 +172,7 @@ test("AE3 identity not confirmed refuses before any signal; a dead leader with a
 
 test("AE3 collector with an active check: gate killed, a reviewer that outlives the wait gives code 2 and nothing changes; the retry finishes", { skip }, async t => {
   const f = fixture(t);
-  const collector = f.start(), gate = f.start();
+  const collector = f.start("sleeper.mjs", collectorArgs.map(arg => arg === "ROOT" ? f.root : arg)), gate = f.start();
   atomicJson(path.join(f.root, "reports", `${ISSUE}-collector-a1.lock`), { ...collector, ready: true, lockId: "fixture", gate });
   const started = path.join(f.root, "consumed", `${ISSUE}-a1`, "collections", "preflight-collect:x:1.json");
   atomicJson(started, { collectionId: "preflight-collect:x:1", launches: 1, gate, reviewers: [{ pid: FAKE, procStart: FAKE_START, group: FAKE }] });
@@ -187,11 +189,19 @@ test("AE3 collector with an active check: gate killed, a reviewer that outlives 
   assert.equal(done.status, 0, done.stdout + done.stderr);
   assert.ok(await gone(f.worker.pid));
   assert.ok(fs.existsSync(path.join(files(f).archive, "reports", `${ISSUE}-collector-a1.lock`)));
-  assert.deepEqual(readJson(files(f).receipt).stopped.sort(), ["collector", "gate", `reviewer preflight-collect:x:1 ${FAKE}`, "worker"].sort());
+  assert.deepEqual(readJson(files(f).receipt).stopped.sort(), ["collector", "gate preflight-collect:x:1", `reviewer preflight-collect:x:1 ${FAKE}`, "worker"].sort());
+});
+
+test("AE3 a collector lock naming a process whose command is not this attempt's collector refuses before any signal", { skip }, async t => {
+  const f = fixture(t), other = f.start();
+  atomicJson(path.join(f.root, "reports", `${ISSUE}-collector-a1.lock`), { ...other, ready: true, lockId: "planted" });
+  const before = f.snapshot(), result = f.run();
+  assert.equal(result.status, 2); assert.match(result.stdout, /collector \d+: identity not confirmed/u);
+  assert.ok(alive(other.pid)); assert.ok(alive(f.worker.pid)); assertUnchanged(f, before);
 });
 
 test("AE3 a dead collector with a live gate: the gate is stopped and the retire finishes", { skip }, async t => {
-  const f = fixture(t), collector = f.start(), gate = f.start();
+  const f = fixture(t), collector = f.start("sleeper.mjs", collectorArgs.map(arg => arg === "ROOT" ? f.root : arg)), gate = f.start("sleeper.mjs", [path.join(f.root, "reports", `${ISSUE}-collector-a1-request.json`)]);
   atomicJson(path.join(f.root, "reports", `${ISSUE}-collector-a1.lock`), { ...collector, ready: true, lockId: "fixture", gate });
   process.kill(-collector.pid, "SIGKILL");
   assert.ok(await gone(collector.pid));
@@ -211,6 +221,7 @@ test("AE3 a replay never removes a newer file written at a moved path; a dead re
   const done = f.run();
   assert.equal(done.status, 0, done.stdout + done.stderr);
   assert.equal(fs.readFileSync(moved.from, "utf8"), "written by the next attempt\n");
+  assert.ok(readJson(files(f).receipt).left.some(name => name.includes(path.basename(moved.from)) && /newer than the move/u.test(name)));
   assert.ok(readJson(files(f).plan).completedAt);
   assert.equal(readJson(path.join(f.root, "workers.json"))[ISSUE], undefined);
 });

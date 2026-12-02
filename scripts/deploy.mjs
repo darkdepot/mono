@@ -4,7 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { atomicJson, canonical, digest, readJson, flags, isMain, withLock, shipBotChecks } from './runtime.mjs';
+import { atomicJson, canonical, digest, readJson, flags, isMain, withLock, withLockSync, shipBotChecks } from './runtime.mjs';
 import { validateDeployConfig, affected } from './deploy-config.mjs';
 import { validateShipCertificate } from './ship-certificate.mjs';
 import { readShipSnapshot, isReviewBot, isBotCheck } from './gate.mjs';
@@ -331,11 +331,14 @@ export async function runDeploy(command, request, clock = {}) {
           if (request.afk && run.targets.some(target => target.recipe.kind === 'vercel' && !browserReady(target))) return { state: 'waiting-morning', outcome: null, reason: 'browser with Vercel login not ready' };
           return qaRefusal(snapshot);
         }, () => {
-          // An attempt registered or retired while the gates ran is checked again right before the merge.
-          requireCurrentAttempt(request);
-          bindRepairs();
-          persist(); // Immutable pre-merge rollback target is read back before gh writes.
-          cli('gh', ['pr', 'merge', String(binding.pr), '--repo', request.repo, '--squash', '--match-head-commit', request.head]);
+          // MONO-542: the attempt is checked again right before the merge, under launch.lock (which every attempt
+          // registration holds) through `gh pr merge`, so no first attempt registers between the check and the merge.
+          withLockSync(path.join(request.root, 'launch.lock'), () => {
+            requireCurrentAttempt(request);
+            bindRepairs();
+            persist(); // Immutable pre-merge rollback target is read back before gh writes.
+            cli('gh', ['pr', 'merge', String(binding.pr), '--repo', request.repo, '--squash', '--match-head-commit', request.head]);
+          });
           // MONO-529 (review 3): the merge advances the state revision, so a refresh read before it is refused.
           if (qaRecipeSource(config)) try { advanceHostState(request.root, { issue: request.issue, head: request.head }); } catch { /* the merge happened; the next refresh reads it */ }
           return null;
