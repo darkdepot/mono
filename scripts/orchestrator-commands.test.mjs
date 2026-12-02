@@ -1508,6 +1508,23 @@ if(isMain(import.meta.url)){ fs.writeFileSync(${JSON.stringify(path.join(worktre
       } finally { write(gate, original); fs.rmSync(backup, { force: true }); fs.rmSync(path.join(worktree, "cache/new.bin"), { force: true }); git(worktree, "reset", "-q", "--hard", a1Head); }
       mainAt(m1);
     });
+    await t.test("AE2 ignored files inside a directory that replaced a file keep the merge and are not deleted", () => {
+      mainAt(base0); fs.rmSync(path.join(repo, ".agents/notes.txt")); write(path.join(repo, ".agents/notes.txt/inner.txt"), "now a directory\n");
+      write(path.join(repo, ".gitignore"), ".worktrees/\ncache/\n*.log\n"); git(repo, "add", "-A"); git(repo, "commit", "-qm", "main turns a file into a directory"); git(repo, "push", "-q", "-f", "origin", "main");
+      const gate = path.join(runtime, "gate.mjs"), original = fs.readFileSync(gate, "utf8"), backup = path.join(runtime, "gate-original.mjs"), log = path.join(worktree, ".agents/notes.txt/new.log");
+      write(backup, original);
+      write(gate, `import fs from "node:fs"; import {isMain} from "./runtime.mjs"; export * from "./gate-original.mjs";
+if(isMain(import.meta.url)){ fs.writeFileSync(${JSON.stringify(log)},"local log\\n"); console.log("gate start: fail: fixture"); process.exit(1); }
+`);
+      try {
+        const result = run(process.execPath, options); assert.notEqual(result.status, 0);
+        assert.match(result.stderr, /launch merge rollback not done: ignored files appeared in \.agents\/notes\.txt/u);
+        assert.equal(git(worktree, "rev-parse", "HEAD^1"), a1Head); assert.equal(fs.readFileSync(log, "utf8"), "local log\n"); assert.deepEqual(readJson(attemptsFile), { [issue]: 1 });
+      } finally {
+        write(gate, original); fs.rmSync(backup, { force: true }); fs.rmSync(path.join(worktree, ".agents/notes.txt"), { recursive: true, force: true });
+        git(worktree, "reset", "-q", "--hard", a1Head); mainAt(m1);
+      }
+    });
     await t.test("AE2 late refusal after the merge and pre-application of an .agents file main also changed", () => {
       mainCommit({ ".agents/notes.txt": "main notes v2\n", "b.txt": "b from main\n" }, "main edits the .agents file");
       const approved = "approved notes\n", log = path.join(root, `logs/${issue}-mono-deliver-a2.jsonl`);

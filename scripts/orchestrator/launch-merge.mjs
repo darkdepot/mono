@@ -152,6 +152,10 @@ export function rollbackLaunchMerge(worktree, state, branch) {
   // A directory there is the merge's own (main turned the file into a directory); anything else came back.
   const reappeared = removed.filter(name => { try { return !fs.lstatSync(path.join(worktree, name)).isDirectory(); } catch { return false; } });
   if (reappeared.length) return kept(`files the merge removed exist again: ${reappeared.join(", ")}`);
+  // Where a file became a directory, ignored files inside it would go with the reset: keep the merge, delete nothing.
+  const filled = removed.filter(name => { try { return fs.lstatSync(path.join(worktree, name)).isDirectory(); } catch { return false; } })
+    .find(name => nulList(raw(worktree, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", name)).length);
+  if (filled) return `launch merge rollback not done: ignored files appeared in ${filled}; branch at ${state.commit.slice(0, 12)}, original head ${state.originalHead.slice(0, 12)}`;
   // --keep refuses instead of overwriting a change made after the check above.
   const reset = run(worktree, ["reset", "--quiet", "--keep", state.originalHead]);
   if (reset.status !== 0) return kept(`git reset refused: ${(reset.stderr || "").trim()}`);

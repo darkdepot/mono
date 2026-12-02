@@ -1016,7 +1016,8 @@ A refusal after the merge and before the attempt is recorded undoes pre-applicat
 already from the merged main), then the merge (`git reset --keep`), while the task branch is checked out at the
 launch merge, the tree is clean and no file the merge removed exists again; ignored files that the merge made
 visible (main dropped their rule) do not count and stay byte for byte, any other change keeps the merge and the
-refusal says «launch merge kept» with the reason. The new head is a new
+refusal says «launch merge kept» with the reason.
+Ignored files that appeared in a directory the merge put in place of a file keep the merge too: nothing is deleted. The new head is a new
 version: the attempt has its own pins, and verdicts of the earlier attempt never admit it.
 
 ### Retiring an attempt

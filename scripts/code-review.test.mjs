@@ -773,7 +773,7 @@ test('MONO-543: attempt 2 after the launch merge carries attempt 1\'s record ont
  const runner=echo(),second=await runReviewRound({...f.request,risk:'risky',base:main,head,stageRecord:carried},runner);
  assert.ok(second.round,JSON.stringify(second.failures));const [c]=seen(runner);
  assert.deepEqual([second.round.number,second.round.scope,c.files],[1,'fixes-and-open-findings',['a.mjs']]);
- assert.deepEqual(changedRows(c.diff),['-export const a0 = 100;','+export const a0 = 0;'],'the undone guard, nothing of main');
+ assert.deepEqual(changedRows(c.diff),['-export const a0 = 100;','+export const a0 = 0;','-export const a9 = 9;','+export const a9 = 900;'],'back on the new base: the whole difference from the reviewed head');
 });
 test('MONO-543: the same edit made by the task and by main is not an undone edit',async t=>{
  const f=deltaFixture(t),first=await runReviewRound(f.request,echo({findings:[sample]}));
@@ -789,7 +789,18 @@ test('MONO-543: a guard the task drops is reported even when main added the same
  const head=f.commit('a.mjs',mainText,'drop the task guard');
  const runner=echo(),second=await runReviewRound({...f.request,base:main,head,stageRecord:first},runner);
  assert.ok(second.round,JSON.stringify(second.failures));const [c]=seen(runner);assert.deepEqual(c.files,['a.mjs']);
- assert.match(c.diff,/earlier task edits undone[^\n]*\n-guard\(\);\n/u);
+ assert.match(c.diff,/^-guard\(\);$/mu,'back on the new base: the difference from the reviewed head shows the dropped guard');
+});
+test('MONO-543: a moved line the task moves back onto main\'s version is reviewed (no line counting)',async t=>{
+ const f=deltaFixture(t),withGuard=f.lines('a').replace('a2 = 2;\n','a2 = 2;\nguard();\n');f.git('checkout','-q',f.base);
+ const base=f.commit('a.mjs',withGuard,'base with a guard'),branch='task-move';f.git('checkout','-q','-b',branch);
+ const moved=f.commit('a.mjs',f.lines('a').replace('a7 = 7;\n','a7 = 7;\nguard();\n'),'task moves the guard');
+ const first=await runReviewRound({...f.request,base,head:moved},echo({findings:[sample]}));
+ f.git('checkout','-q','-b','main-move',base);const mainText=withGuard.replace('a9 = 9','a9 = 900'),main=f.commit('a.mjs',mainText,'main changes a far line');
+ f.git('checkout','-q',branch);f.git('merge','-q','--no-edit','main-move');const head=f.commit('a.mjs',mainText,'task moves the guard back');
+ const runner=echo(),second=await runReviewRound({...f.request,base:main,head,stageRecord:first},runner);
+ assert.ok(second.round,JSON.stringify(second.failures));const [c]=seen(runner);assert.deepEqual(c.files,['a.mjs']);
+ assert.match(c.diff,/^\+guard\(\);$/mu);assert.match(c.diff,/^-guard\(\);$/mu,'the move back is shown');
 });
 test('MONO-543: a binary file both changed is listed, the round still reviews the text files',async t=>{
  const f=deltaFixture(t);fs.writeFileSync(path.join(f.worktree,'img.bin'),Buffer.from([0xff,0xfe,0,1]));f.git('add','.');f.git('commit','-qm','task binary');

@@ -1066,9 +1066,14 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     const shared = new Set(narrow && previousBase && previousBase !== base ? delta.filter(file => blob(previousBase, file) !== blob(base, file) &&
       (baseFiles.includes(file) || blob(previous, file) !== blob(previousBase, file))) : []);
     const fixes = narrow ? pinnedDiff(worktree, previous, head, delta.filter(file => !whole.has(file) && !shared.has(file))) : full;
-    const sharedParts = [...shared].map(file => sharedPart(file, full.parts.find(part => part.file === file), undoneEdits(file))).filter(Boolean);
+    // A shared file back on the new base's content: line counts can miss a moved line the task undid, so it reads the
+    // whole difference from the last reviewed head instead.
+    const backOnBase = [...shared].filter(file => blob(head, file) === blob(base, file));
+    const sinceReviewed = pinnedDiff(worktree, previous, head, backOnBase);
+    const sharedParts = [...shared].map(file => backOnBase.includes(file) ? sinceReviewed.parts.find(part => part.file === file) ?? null
+      : sharedPart(file, full.parts.find(part => part.file === file), undoneEdits(file))).filter(Boolean);
     const scoped = narrow ? { parts: scopeFiles.flatMap(file => [...fixes.parts, ...sharedParts, ...full.parts.filter(part => whole.has(part.file) && !shared.has(part.file))].filter(part => part.file === file)),
-      binary: [...fixes.binary, ...full.binary.filter(file => whole.has(file) || shared.has(file))] } : full;
+      binary: [...fixes.binary, ...sinceReviewed.binary, ...full.binary.filter(file => whole.has(file) || shared.has(file))] } : full;
     binaryFiles.push(...new Set([...full.binary, ...scoped.binary]));
     const binary = new Set(binaryFiles), files = scopeFiles.filter(file => !binary.has(file));
     const view = result => result.parts.filter(part => !binary.has(part.file)).map(part => part.diff).join('');
