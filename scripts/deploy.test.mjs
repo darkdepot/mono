@@ -38,7 +38,9 @@ const conn=nodes=>({nodes,pageInfo:{hasNextPage:false,endCursor:null}});
 if(name==='gh') {
  if(a[0]==='pr' && a[1]==='merge') { if(a.includes('--auto') || !a.includes('--squash') || a.at(-1)!==s.head) fail('unsafe merge');
   if(s.probeMutex){ try{ require('node:child_process').execFileSync(process.execPath,[s.probeScript,JSON.stringify(s.probeMutex)],{stdio:'ignore'}); s.probe='free'; }catch{ s.probe='held'; } }
-  if(s.mergeFail){ s.mergeFail=false; fail('merge refused'); } s.merged=true; send({}); }
+  if(s.mergeFail){ s.mergeFail=false; fail('merge refused'); }
+  if(s.mergeNoop){ s.mergeNoop=false; send({}); }
+  if(s.mergeLost){ s.mergeLost=false; s.merged=true; fail('connection reset'); } s.merged=true; send({}); }
  const endpoint=a.find(x=>x.startsWith('repos/'));
  if(a[1]==='graphql') {
   if(s.advanceOnSnapshot&&!s.advanced){s.clock+=600001;s.advanced=true;}
@@ -62,6 +64,7 @@ if(name==='gh') {
  if(endpoint?.includes('/git/tags/')) send({object:{type:'commit',sha:s.tagObjects[endpoint.split('/').at(-1)]}});
  if(endpoint?.includes('/compare/')) { const pair=endpoint.split('/compare/')[1]; send(s.comparisons[pair]||{status:pair.split('...')[0]===pair.split('...')[1]?'identical':'behind',files:[]}); }
  if(endpoint?.includes('/check-runs')) { if(s.checkDelay) s.clock+=s.checkDelay; if(s.merged&&s.landingPending>0&&s.landingPending--) send({total_count:1,check_runs:[{id:1,name:'validate',head_sha:s.main,status:'in_progress',conclusion:null}]}); send({total_count:1,check_runs:[{id:1,name:'validate',head_sha:s.main,status:'completed',conclusion:s.landingRed?'failure':'success',completed_at:new Date(s.clock).toISOString()}]}); }
+ if(endpoint?.endsWith('/pulls/1')&&s.merged&&s.probeOnConfirm&&!s.confirmProbe){ try{ require('node:child_process').execFileSync(process.execPath,[s.probeScript,JSON.stringify(s.probeOnConfirm)],{stdio:'ignore'}); s.confirmProbe='free'; }catch{ s.confirmProbe='held'; } }
  if(endpoint?.endsWith('/pulls/1')) send({number:1,changed_files:Object.hasOwn(s,'changedFiles')?s.changedFiles:s.files.length,user:{login:'owner'},head:{sha:s.head},base:{ref:'main',repo:{full_name:'test/product'}},state:s.merged?'closed':'open',merged:s.merged,mergeable_state:(s.mergeState||'CLEAN').toLowerCase(),merged_at:s.merged?new Date(s.clock- (s.mergeAge||0)).toISOString():null,merge_commit_sha:s.merge});
  fail('unexpected gh '+JSON.stringify(a));
 }
@@ -1227,4 +1230,142 @@ test('AE4 rolled back pack release: closeout refuses without --repair and retire
   r = retire(f, 1, 'closeout', ['--repair', 'MONO-424']);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.deepEqual(readJson(path.join(f.root, 'consumed/MONO-423-a1/retired.json')).rolledBack.map(row => row.kind), ['pack']);
+});
+
+// MONO-529 review 3 (P1 1): only a confirmed merge advances qa/state.json, and it always does. A failed write of the
+// state (one rename refused) does not report the merge and keeps the run from closing; the next merge call advances
+// it. A lost merge answer is repaired by the call through the already merged PR. A merge command that answered but
+// never merged writes no mergedAt.
+test('MONO-529 review 3: a confirmed merge advances the state revision on every path, an unconfirmed one never', async t => {
+  const stateFile = f => path.join(f.root, 'qa/state.json'), state = f => JSON.parse(fs.readFileSync(stateFile(f)));
+  // Write failure: one refused rename of qa/state.json.
+  const f = fixture(t); qaGate(f, 'MONO-423', H, { green: true });
+  let refuse = 1; const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (from, to) => { if (refuse && String(to).endsWith(path.join('qa', 'state.json'))) { refuse--; throw Object.assign(new Error('EIO: i/o error, rename'), { code: 'EIO' }); } return rename(from, to); });
+  await assert.rejects(f.call('merge'), /merge confirmed, qa\/state.json not advanced \(EIO/);
+  assert.deepEqual([f.read().merged, state(f).revision], [true, undefined]);
+  await assert.rejects(f.call('outcome'), /merge not recorded in qa\/state.json; repeat merge/);
+  assert.equal((await f.call('merge')).state, 'merged');
+  assert.equal(state(f).revision, 1);
+  assert.equal((await f.call('merge')).state, 'merged');
+  assert.equal(state(f).revision, 1, 'advanced once per merge');
+  // Lost merge answer: the PR merged, gh failed; the retry through the merged PR advances the state.
+  const g = fixture(t); qaGate(g, 'MONO-423', H, { green: true });
+  g.mutate(s => { s.mergeLost = true; });
+  await assert.rejects(g.call('merge'), /connection reset/);
+  assert.deepEqual([g.read().merged, state(g).revision], [true, undefined]);
+  assert.equal((await g.call('merge')).state, 'merged');
+  assert.equal(state(g).revision, 1);
+  // A merge command that answered without merging: no mergedAt and no revision until GitHub confirms the merge.
+  const h = fixture(t); fs.mkdirSync(path.join(h.root, 'qa'), { recursive: true });
+  fs.writeFileSync(stateFile(h), JSON.stringify({ tasks: { 'MONO-423': { head: H, project: 'p' } },
+    projects: { p: { issues: [{ issue: 'MONO-423', head: H, statusType: 'started', mergedAt: null, labels: [] }] } } }));
+  h.mutate(s => { s.mergeNoop = true; });
+  await assert.rejects(h.call('merge'), /merge not confirmed/);
+  assert.deepEqual([state(h).projects.p.issues[0].mergedAt, state(h).revision], [null, undefined]);
+  h.mutate(s => { s.merged = true; });
+  assert.equal((await h.call('merge')).state, 'merged');
+  assert.deepEqual([state(h).projects.p.issues[0].mergedAt, state(h).revision], [new Date(T).toISOString(), 1]);
+});
+
+// MONO-529 review 3 (P1 7, old path): with `beforeMerge: false` the closeout gets the rows of each finished pass. A green
+// task pass with a successor reaches the outcome while the project pass of the same build has no report yet.
+test('MONO-529 review 3: an ungated outcome keeps the finished task rows while the project pass waits', async t => {
+  const f = fixture(t), gate = qaGate(f, 'MONO-423', H, { green: true }), dir = path.dirname(gate);
+  const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.qa.beforeMerge = false; fs.writeFileSync(f.config, JSON.stringify(cfg));
+  const report = path.join(dir, 'task-report.json');
+  const qaCert = JSON.parse(JSON.parse(fs.readFileSync(report)).certificate.replace(/^mono-qa certificate\n/, ''));
+  qaCert.bugs = [{ id: 'S1', class: 'successor', why: 'copy', summary: 'label typo' }];
+  fs.writeFileSync(report, JSON.stringify({ certificate: 'mono-qa certificate\n' + JSON.stringify(qaCert) }));
+  // This task is the project's last build; its project pass is saved but not reported.
+  fs.writeFileSync(path.join(f.root, 'qa/state.json'), JSON.stringify({ tasks: { 'MONO-423': { head: H, project: 'p' }, 'MONO-500': { head: OLD, project: 'p' } },
+    projects: { p: { issues: [{ issue: 'MONO-423', head: H, statusType: 'started', mergedAt: null, labels: [] },
+      { issue: 'MONO-500', head: OLD, statusType: 'completed', mergedAt: '2026-11-01T00:00:00Z', labels: [] }] } } }));
+  fs.writeFileSync(path.join(dir, 'project-expected.json'), JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(dir, 'task-expected.json'))), scope: 'project' }));
+  assert.equal((await f.call('merge')).state, 'merged');
+  const saved = JSON.parse(fs.readFileSync(gate));
+  assert.deepEqual([saved.tester.state, saved.tester.finished, saved.tester.scopes],
+    ['waiting', false, { task: { state: 'passed', finished: true }, project: { state: 'waiting', finished: false } }]);
+  await f.call('prove');
+  const out = await f.call('outcome');
+  assert.deepEqual([out.qa.tester, out.qa.scopes, out.qa.lists.separate.map(row => `${row.scope}:${row.bug}`), out.qa.lists.standGap.map(row => row.item)],
+    ['waiting', { task: 'passed', project: 'waiting' }, ['task:S1'], ['L-EMPTY']]);
+});
+
+// MONO-529 review 3 round 1 (Codex, P1): an ungated merge whose state write failed still closes, but its owed advance
+// (run qaRevision null) holds every later gated merge on that root until its own merge call is repeated.
+test('MONO-529 review 3: an owed state advance of an ungated merge holds the next gated merge', async t => {
+  const f = fixture(t), state = () => JSON.parse(fs.readFileSync(path.join(f.root, 'qa/state.json')));
+  let refuse = 2; /* the confirmation under the lock and the tail each try once */ const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (from, to) => { if (refuse && String(to).endsWith(path.join('qa', 'state.json'))) { refuse--; throw Object.assign(new Error('EIO: i/o error, rename'), { code: 'EIO' }); } return rename(from, to); });
+  assert.equal((await f.call('merge')).state, 'merged', 'an ungated merge never stops on qa/');
+  assert.equal(f.savedRun().qaRevision, null);
+  await f.call('prove'); assert.equal((await f.call('outcome')).state, 'closed');
+  // The next task is gated and green, but the earlier merge is not in qa/state.json yet.
+  const toHead = (head, issue, merged) => {
+    f.request.head = head; f.request.issue = issue; f.request.certificate = cert(head, issue);
+    f.mutate(s => { s.head = head; s.merged = merged; s.checks[0].checkSuite.commit.oid = head;
+      s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${head}`, created_at: new Date(s.clock).toISOString() }]; });
+  };
+  toHead(F, 'MONO-424', false); qaGate(f, 'MONO-424', F, { green: true });
+  const held = await f.call('merge');
+  assert.deepEqual([held.state, f.read().merged], ['blocked', false]);
+  assert.match(held.reason, /merge of MONO-423 \(a{40}\) is not recorded in qa\/state.json; repeat its deploy merge/);
+  // Repeating the earlier merge call records it; the gated merge then goes ahead.
+  const revision = state().revision ?? 0;
+  toHead(H, 'MONO-423', true);
+  assert.equal((await f.call('merge')).state, 'merged');
+  assert.equal(state().revision, revision + 1);
+  toHead(F, 'MONO-424', false);
+  assert.equal((await f.call('merge')).state, 'merged');
+});
+
+// MONO-529 review 3 round 2 (Codex): repaying an owed state advance is all a repeated merge call of a recorded merge
+// does, so a rollback since (only its repair Issue may merge) never blocks it; a recipe removed after a lost merge answer
+// still lets the retry advance an existing state; an invalid gated recipe keeps its structured refusal.
+test('MONO-529 review 3: an owed advance is repaid past a rollback, without a recipe, and an invalid recipe still refuses as before', async t => {
+  const f = fixture(t), state = g => JSON.parse(fs.readFileSync(path.join(g.root, 'qa/state.json')));
+  let refuse = 2; /* the confirmation under the lock and the tail each try once */ const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (from, to) => { if (refuse && String(to).endsWith(path.join('qa', 'state.json'))) { refuse--; throw Object.assign(new Error('EIO: i/o error, rename'), { code: 'EIO' }); } return rename(from, to); });
+  await f.badNew(); assert.equal(f.savedRun().qaRevision, null);
+  await f.call('rollback', { repairIssue: 'MONO-424' }); await f.call('outcome');
+  assert.equal((await f.call('merge')).state, 'merged', 'the rollback does not block repaying the debt');
+  assert.deepEqual([typeof f.savedRun().qaRevision, state(f).revision], ['number', 1]);
+  // Lost merge answer, then the QA recipe is removed: the existing state is still advanced.
+  const g = fixture(t); qaGate(g, 'MONO-423', H, { green: true });
+  g.mutate(s => { s.mergeLost = true; });
+  await assert.rejects(g.call('merge'), /connection reset/);
+  const cfg = JSON.parse(fs.readFileSync(g.config)); delete cfg.qa; fs.writeFileSync(g.config, JSON.stringify(cfg));
+  assert.equal((await g.call('merge')).state, 'merged');
+  assert.equal(state(g).revision, 1);
+  // A gated product with an invalid recipe gets the blocked answer it got before.
+  const h = fixture(t); const bad = JSON.parse(fs.readFileSync(h.config)); bad.qa.beforeMerge = true; delete bad.qa.start; fs.writeFileSync(h.config, JSON.stringify(bad));
+  const refused = await h.call('merge');
+  assert.deepEqual([refused.state, refused.qa], ['blocked', 'failed']); assert.match(refused.reason, /start is required/);
+});
+
+// MONO-529 Greptile on #405: repaying an owed state advance skips the QA and rollback checks but still does the landing
+// work of the merge (the main check here), before it answers merged.
+test('MONO-529 Greptile: repaying an owed advance still runs the landing check', async t => {
+  const f = fixture(t, [{ kind: 'pack' }]); qaGate(f, 'MONO-423', H, { green: true });
+  const cfg = JSON.parse(fs.readFileSync(f.config)); cfg.landing = { validation: { check: 'validate', timeoutSec: 1 } }; fs.writeFileSync(f.config, JSON.stringify(cfg));
+  let refuse = 1; const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (from, to) => { if (refuse && String(to).endsWith(path.join('qa', 'state.json'))) { refuse--; throw Object.assign(new Error('EIO: i/o error, rename'), { code: 'EIO' }); } return rename(from, to); });
+  await assert.rejects(f.call('merge'), /qa\/state.json not advanced/);
+  assert.deepEqual([f.read().merged, f.savedRun().qaRevision, f.savedRun().landing ?? null], [true, null, null]);
+  assert.equal((await f.call('merge')).state, 'merged');
+  assert.equal(typeof f.savedRun().qaRevision, 'number');
+  assert.equal(f.savedRun().landing.sha, M, 'the main check of the merge commit ran on the repaying call');
+});
+
+// MONO-529 Greptile on #405: GitHub's merge fact and the state advance come before the state mutex is released, so a
+// host state write tried while Deploy confirms the merge waits and cannot land a snapshot older than the advance.
+test('MONO-529 Greptile: the merge is confirmed and the state advanced under the state mutex', async t => {
+  const f = fixture(t); qaGate(f, 'MONO-423', H, { green: true });
+  const stateFile = path.join(f.root, 'qa/state.json'), stale = path.join(f.root, 'stale.json');
+  fs.copyFileSync(stateFile, stale);
+  f.mutate(s => { s.probeScript = probeScript; s.probeOnConfirm = { kind: 'state-write', root: f.root, source: stale, target: stateFile }; });
+  assert.equal((await f.call('merge')).state, 'merged');
+  assert.equal(f.read().confirmProbe, 'held', 'the state write tried during the confirmation was refused');
+  assert.equal(JSON.parse(fs.readFileSync(stateFile)).revision, 1);
 });

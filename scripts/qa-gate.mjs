@@ -74,10 +74,14 @@ export function visualAfterPolish(root, rows, issue, closedNow = []) {
   return open;
 }
 // `state` is a snapshot of qa/state.json the caller read under the state mutex (Deploy); without it the file is read.
-export function qaDeliveryState({ root, config, issue, head, shipCertificate, mode = 'ship', state: snapshot }) {
+// MONO-529 (review 3, P1 7): `scopes: true` (Deploy's read of an ungated merge) reads the task and project passes each on
+// its own and returns `scopes` ({ task, project }: state passed, failed, waiting or none, and finished): a scope with no
+// expectations saved or still waiting never hides the finished rows of the other. The aggregate answer stays as without it.
+export function qaDeliveryState({ root, config, issue, head, shipCertificate, mode = 'ship', state: snapshot, scopes: each = false }) {
   let connected = false, polish, taskPolish = false, closesProject = false, last = false;
   // MONO-520 (U7): the four lists are read before the verdict and returned in every connected state.
   const lists = { passed: [], holding: [], polish: [], standGap: [], separate: [] };
+  const scopes = {}, scopeErrors = [];
   try {
     const recipeSource = qaRecipeSource(config);
     if (!recipeSource) return { state: 'not-connected', reason: 'тестировщик не подключён' };
@@ -135,11 +139,17 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
         need(typeof final === 'string', 'final issue required');
         need(eligible.every(row => sha(row.head) || (row.mergedAt === null && row.head == null)), 'project build head missing');
         const missingPr = eligible.find(row => row.head == null);
-        if (missingPr) return { state: 'waiting', reason: `QA: waiting for PR of ${missingPr.issue}`, connected, lists };
-        const target = implementation.find(row => row.issue === final);
-        need(target && sha(target.head), 'final issue/head missing');
-        need(state.tasks?.[final]?.head === target.head && state.tasks[final].project === task.project, 'final task state mismatch');
-        final = target;
+        if (missingPr && !each) return { state: 'waiting', reason: `QA: waiting for PR of ${missingPr.issue}`, connected, lists };
+        // Per scope the project waits for that PR while the task pass is still read.
+        if (missingPr) {
+          scopeErrors.push(Object.assign(new Error(`QA: waiting for PR of ${missingPr.issue}`), { code: 'ENOENT' }));
+          scopes.project = { state: 'waiting', finished: false }; final = null;
+        } else {
+          const target = implementation.find(row => row.issue === final);
+          need(target && sha(target.head), 'final issue/head missing');
+          need(state.tasks?.[final]?.head === target.head && state.tasks[final].project === task.project, 'final task state mismatch');
+          final = target;
+        }
       } else final = null;
     }
     need(mode === 'ship' || polish, 'main-final checks only the polish task');
@@ -177,6 +187,7 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       if (row?.closedWithoutChanges === true && mode === 'ship') {
         const gate = closedGate(root, row);
         for (const [name, rows] of Object.entries(gate.lists ?? {})) if (lists[name]) lists[name].push(...rows.filter(entry => entry.scope === scope));
+        if (each) scopes[scope] = { state: 'passed', finished: true };
         return;
       }
       const dir = path.join(root, 'qa', target.issue, target.head);
@@ -208,26 +219,40 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
         { taskDir: path.join(root, 'qa', target.issue) });
       for (const [name, rows] of Object.entries(qaLists(cert, undefined, { kinded: newRules }))) lists[name].push(...rows.map(row => ({ ...row, scope })));
       need(cert.gateEligible, `${scope} certificate cannot open gates`);
-      need(cert.verdict === 'passed', `${scope} QA ${cert.verdict}`);
+      // A settled red verdict is a finished observation of that scope (its rows are already in the lists).
+      if (cert.verdict !== 'passed') throw Object.assign(new Error(`QA: ${scope} QA ${cert.verdict}`), { code: 'QA_VERDICT', verdict: cert.verdict });
+      if (each) scopes[scope] = { state: 'passed', finished: true };
       successors.push(...cert.successors.map(bug => ({ ...bug, scope })));
       closedRemarks.push(...(cert.remarks ?? []).filter(entry => entry.outcome === 'closed').map(entry => entry.id));
     };
     // MONO-503: successor bugs never hold merge; the orchestrator files each one as a new issue.
     const successors = [], closedRemarks = [];
-    check('task', { issue, head }, mode === 'ship' ? { shipCertificate } : {});
+    const observe = (scope, ...args) => {
+      if (!each) return check(scope, ...args);
+      try { check(scope, ...args); }
+      catch (error) {
+        const waiting = ['ENOENT', 'QA_PASS_OPEN'].includes(error.code), none = waiting && /-expected\.json$/.test(error.path ?? '');
+        // A settled verdict keeps its name (failed, unverified, …).
+        scopes[scope] = { state: none ? 'none' : waiting ? 'waiting' : error.verdict ?? 'failed', finished: none || error.code === 'QA_VERDICT' };
+        scopeErrors.push(error);
+      }
+    };
+    observe('task', { issue, head }, mode === 'ship' ? { shipCertificate } : {});
     // main-final is only for a task the host put on the new rules (expectations with kind).
     need(mode === 'ship' || taskPolish, 'main-final needs the polish pass with kind items');
     if (final) {
-      check('project', final, { project: task.project, build,
+      observe('project', final, { project: task.project, build,
         ...(final.issue === issue && mode === 'ship' ? { shipCertificate } : {}) });
     }
+    // The aggregate answer is the first scope that did not pass, as a read that stops there would give.
+    if (scopeErrors.length) throw scopeErrors[0];
     // MONO-529 (review 3): a visual finding left in lists.polish (either scope) keeps the project open; the host sends
     // those rows to a held-chain fix like a defect of the project pass.
     // A task merged after the polish task with its own visual rows keeps it open as well.
     const closes = closesProject || (taskPolish && project && last);
     const later = closes ? visualAfterPolish(root, project.issues, issue, closedRemarks) : [];
     const open = lists.polish.length || later.length;
-    return { state: 'passed', reason: final ? 'task and project QA passed' : 'task QA passed',
+    return { state: 'passed', reason: final ? 'task and project QA passed' : 'task QA passed', ...(each ? { scopes } : {}),
       ...(successors.length ? { successors } : {}), lists, ...(taskPolish ? { polish: task.project === null ? 'issue' : 'project' } : {}),
       ...(closedRemarks.length ? { closedRemarks } : {}),
       ...(closes && !open ? { closesProject: true } : {}),
@@ -239,7 +264,7 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
     const waitingOn = error.code === 'QA_PASS_OPEN' ? 'pass' : /-expected\.json$/.test(error.path ?? '') ? 'expectations' : 'other';
     return { state: waiting ? 'waiting' : 'failed',
       reason: error.message.startsWith('QA: ') ? error.message : `QA: ${error.message}`, connected, ...(connected ? { lists } : {}),
-      ...(waiting ? { waitingOn } : {}), ...(polish ? { polish: true } : {}) };
+      ...(waiting ? { waitingOn } : {}), ...(polish ? { polish: true } : {}), ...(each && connected ? { scopes } : {}) };
   }
 }
 
@@ -347,8 +372,10 @@ export function advanceHostState(root, { issue, head, at = new Date().toISOStrin
     const file = path.join(root, 'qa/state.json');
     let state = null; try { state = read(file); } catch {}
     if (!state || typeof state !== 'object' || Array.isArray(state)) state = { tasks: {}, projects: {} };
+    // A row still naming an earlier head of that task gets the merged one: the state never keeps it unmerged.
     for (const project of Object.values(state.projects ?? {})) for (const row of Array.isArray(project?.issues) ? project.issues : [])
-      if (row?.issue === issue && row.head === head && row.mergedAt === null) row.mergedAt = at;
+      if (row?.issue === issue && row.mergedAt === null) Object.assign(row, { head, mergedAt: at });
+    if (state.tasks?.[issue] && typeof state.tasks[issue] === 'object') state.tasks[issue].head = head;
     return swapState(root, state, currentRevision(file)).revision;
   });
 }

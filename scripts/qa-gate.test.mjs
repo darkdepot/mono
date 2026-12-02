@@ -1659,3 +1659,83 @@ test('MONO-529 review 2: finding identity from the remark id; another item is an
   assert.deepEqual(polishRemarks(f.root, [{ issue: a, head: ha }]).map(remark => [remark.id, remark.item]),
     [[`${a}:${id}`, 'L2'], [`${a}:task:${ha}:B1`, 'L1']]);
 });
+
+// MONO-529 review 3 (P1 7, old path): Deploy's read of an ungated merge (`scopes: true`) reads the task and project
+// passes each on its own. A project pass not yet reported keeps the finished task rows; a task without expectations
+// still lets the settled project pass bring its rows; a settled red verdict is a finished observation. The aggregate
+// answer is the one a read without the option gives.
+test('MONO-529 review 3: per-scope tester outcome keeps the finished rows of each scope', t => {
+  const f = fixture(t); f.state.tasks[f.issue].project = 'project';
+  const project = f.state.projects.project = { issues: [
+    { issue: f.issue, head: f.head, statusType: 'started', mergedAt: null, labels: [] },
+    { issue: 'EXAMPLE-2', head: 'c'.repeat(40), statusType: 'completed', mergedAt: '2026-10-01T00:00:00Z', labels: [] }] };
+  f.saveState();
+  const successor = (saved, id) => { saved.cert.bugs = [{ id, class: 'successor', why: 'copy', summary: `${id} label typo` }]; saved.flush(); return saved; };
+  const task = successor(f.save('task'), 'S1');
+  const proj = successor(f.save('project', f.issue, f.head, project.issues.map(({ issue, head }) => ({ issue, head }))), 'S2');
+  const read = () => qaDeliveryState({ ...f.input, scopes: true });
+  const bugs = result => result.lists.separate.map(row => `${row.scope}:${row.bug}`);
+  assert.deepEqual([read().state, read().scopes, bugs(read())],
+    ['passed', { task: { state: 'passed', finished: true }, project: { state: 'passed', finished: true } }, ['task:S1', 'project:S2']]);
+  // The project pass has no report yet: the task rows stay, the project is waiting; the aggregate is unchanged.
+  fs.rmSync(path.join(proj.dir, 'project-report.json'));
+  const waiting = read();
+  assert.deepEqual([waiting.state, waiting.waitingOn, waiting.scopes.task, waiting.scopes.project, bugs(waiting)],
+    ['waiting', 'other', { state: 'passed', finished: true }, { state: 'waiting', finished: false }, ['task:S1']]);
+  const { scopes: _scopes, ...same } = waiting;
+  assert.deepEqual(qaDeliveryState(f.input), same, 'the aggregate answer is the one without the option');
+  proj.flush();
+  // No task expectations saved: none for the task, and the settled project pass still brings its successor.
+  fs.rmSync(path.join(task.dir, 'task-expected.json'));
+  const none = read();
+  assert.deepEqual([none.state, none.waitingOn, none.scopes.task, none.scopes.project.state, bugs(none)],
+    ['waiting', 'expectations', { state: 'none', finished: true }, 'passed', ['project:S2']]);
+  assert.equal(Object.hasOwn(qaDeliveryState(f.input), 'scopes'), false, 'without the option nothing changes');
+  task.flush();
+  // A settled red task verdict is finished; the project pass is read on its own.
+  task.cert.verdict = 'failed'; task.cert.items[0].outcome = 'failed'; task.cert.items[0].reason = 'wrong total'; task.flush();
+  const red = read();
+  assert.deepEqual([red.state, red.scopes.task, red.scopes.project.state, bugs(red)],
+    ['failed', { state: 'failed', finished: true }, 'passed', ['task:S1', 'project:S2']]);
+});
+
+// MONO-529 review 3 round 1 (Codex): per scope, a project waiting for the PR of a held task still lets the task pass
+// bring its rows; a settled verdict keeps its own name (unverified is not reported as failed).
+test('MONO-529 review 3: per scope a held chain waiting for a PR keeps the task rows; verdicts keep their name', t => {
+  const f = fixture(t); f.state.tasks[f.issue].project = 'project';
+  const project = f.state.projects.project = { heldIssues: [f.issue, 'EXAMPLE-3'], issues: [
+    { issue: f.issue, head: f.head, statusType: 'started', mergedAt: null, labels: [] },
+    { issue: 'EXAMPLE-3', head: null, statusType: 'unstarted', mergedAt: null, labels: [] }] };
+  f.saveState();
+  const task = f.save('task'); task.cert.bugs = [{ id: 'S1', class: 'successor', why: 'copy', summary: 'label typo' }]; task.flush();
+  const plain = qaDeliveryState(f.input), each = qaDeliveryState({ ...f.input, scopes: true });
+  assert.deepEqual(plain, { state: 'waiting', reason: 'QA: waiting for PR of EXAMPLE-3', connected: true,
+    lists: { passed: [], holding: [], polish: [], standGap: [], separate: [] } }, 'without the option nothing changes');
+  assert.deepEqual([each.state, each.reason, each.scopes, each.lists.separate.map(row => row.bug)],
+    ['waiting', 'QA: waiting for PR of EXAMPLE-3', { project: { state: 'waiting', finished: false }, task: { state: 'passed', finished: true } }, ['S1']]);
+  // The project's last build, no task expectations, a settled unverified project pass.
+  project.heldIssues = []; project.issues.pop(); f.saveState();
+  fs.rmSync(path.join(task.dir, 'task-expected.json'));
+  const proj = f.save('project', f.issue, f.head, [{ issue: f.issue, head: f.head }]);
+  proj.cert.verdict = 'unverified'; proj.cert.items[0].outcome = 'unverified'; proj.cert.items[0].reason = 'stand down'; proj.flush();
+  const unverified = qaDeliveryState({ ...f.input, scopes: true });
+  assert.deepEqual([unverified.state, unverified.scopes], ['waiting', { task: { state: 'none', finished: true }, project: { state: 'unverified', finished: true } }]);
+});
+
+// MONO-529 review 3 round 2 (Codex): the state still names an earlier head of the merged task; the advance marks the
+// row merged at the merged head, so the next task is never read as the last unmerged one without its project pass.
+test('MONO-529 review 3: a merge advance marks a row that still names an earlier head of the task', t => {
+  const f = fixture(t), old = 'd'.repeat(40), next = 'e'.repeat(40);
+  f.state.tasks[f.issue] = { head: old, project: 'project' }; f.state.tasks['EXAMPLE-2'] = { head: next, project: 'project' };
+  f.state.projects.project = { issues: [
+    { issue: f.issue, head: old, statusType: 'started', mergedAt: null, labels: [] },
+    { issue: 'EXAMPLE-2', head: next, statusType: 'started', mergedAt: null, labels: [] }] };
+  f.saveState();
+  advanceHostState(f.root, { issue: f.issue, head: f.head, at: '2026-12-05T00:00:00Z' });
+  const saved = JSON.parse(fs.readFileSync(path.join(f.root, 'qa/state.json')));
+  assert.deepEqual([saved.tasks[f.issue].head, saved.projects.project.issues[0].head, saved.projects.project.issues[0].mergedAt, saved.projects.project.issues[1].mergedAt],
+    [f.head, f.head, '2026-12-05T00:00:00Z', null]);
+  // The next task is now the last unmerged one: its gate needs the project pass.
+  f.save('task', 'EXAMPLE-2', next);
+  assert.equal(qaDeliveryState({ ...f.input, issue: 'EXAMPLE-2', head: next, shipCertificate: `mono-ship green certificate\nShip: green\nIssue(s): EXAMPLE-2\nHead SHA: ${next}\nPR: #1` }).state, 'waiting');
+});

@@ -55,11 +55,15 @@ const gateFile = (root, issue, head) => path.join(root, 'qa', issue, head, 'gate
 // MONO-520 (U7): the four QA lists of the merged build reach the outcome; only the passed gate.json of that head counts.
 // MONO-529 (review 3): an ungated merge (not-connected) brings the lists of the tester pass that ran to a verdict on
 // that head (passed or failed, or none saved); a pass still open brings none.
+// MONO-529 (review 3, P1 7): per scope (`tester.scopes`) a finished task or project pass brings its rows even while the
+// other scope waits or has none saved; the lists hold only rows of finished scopes.
 function qaOutcome(root, run) {
   let gate = null; try { gate = JSON.parse(fs.readFileSync(gateFile(root, run.issue, run.head), 'utf8')); } catch {}
-  const ungated = gate?.state === 'not-connected' && ['passed', 'failed', 'none'].includes(gate.tester?.state);
+  const scopes = gate?.tester?.scopes, finished = scopes ? Object.values(scopes).some(scope => scope?.finished === true && scope.state !== 'none') : false;
+  const ungated = gate?.state === 'not-connected' && (['passed', 'failed', 'none'].includes(gate.tester?.state) || finished);
   return (gate?.state === 'passed' || ungated) && gate.issue === run.issue && gate.head === run.head && gate.lists ? { qa: { state: gate.state, lists: gate.lists,
-    ...(ungated ? { tester: gate.tester.state } : {}), ...(gate.projectOpen ? { projectOpen: gate.projectOpen } : {}),
+    ...(ungated ? { tester: gate.tester.state, ...(scopes ? { scopes: Object.fromEntries(Object.entries(scopes).map(([name, scope]) => [name, scope.state])) } : {}) } : {}),
+    ...(gate.projectOpen ? { projectOpen: gate.projectOpen } : {}),
     // MONO-522 (U8): the polish task of a project closes it even without a proven mobile release, with this line.
     ...(gate.polish ? { polish: gate.polish } : {}), ...(gate.closesProject ? { closing: MOBILE_RELEASE_LINE } : {}) } } : {};
 }
@@ -177,6 +181,37 @@ export async function runDeploy(command, request, clock = {}) {
       // A head superseded before it merged (MONO-529) that comes back as the PR head starts a fresh run.
       if (run?.supersededBy && !run.merge) run = null;
       if (run) need(run.pr === binding.pr, 'run belongs to another PR');
+      // MONO-529 (review 3, P1 1): only a confirmed merge advances qa/state.json (its row gets GitHub's merge time), on every
+      // path: a lost merge answer or a failed write is repaired by the next merge call. A merge that owes it (qaRevision
+      // null) holds every gated merge on this root; with the gate on it is not reported and its run does not close.
+      const qaSource = () => { try { return qaRecipeSource(config); } catch { return null; } };
+      const gated = () => Boolean(qaSource()) && config.qa?.beforeMerge !== false;
+      const recordQaMerge = merged => {
+        if (run.qaRevision === undefined && (qaSource() || fs.existsSync(path.join(request.root, 'qa/state.json')))) run.qaRevision = null;
+        persist();
+        if (run.qaRevision === null) try { run.qaRevision = advanceHostState(request.root, { issue: request.issue, head: request.head, at: merged.merged_at }); persist(); }
+        catch (error) { if (gated()) throw new Error(`deploy: merge confirmed, qa/state.json not advanced (${error.message}); repeat merge`); }
+      };
+      // GitHub's merge fact, then the state advance; right after `gh pr merge` this runs under the same state mutex.
+      const confirmMerge = () => {
+        const merged = gh(`repos/${request.repo}/pulls/${binding.pr}`);
+        need(merged.merged && merged.head.sha === request.head && SHA.test(merged.merge_commit_sha) && Number.isFinite(stamp(merged.merged_at)), 'merge not confirmed');
+        run.merge = merged.merge_commit_sha; run.mergedAt = stamp(merged.merged_at);
+        recordQaMerge(merged);
+      };
+      // The landing work after a confirmed merge (pack install record, main check) is done on every path to success.
+      const finish = async () => {
+        confirmMerge();
+        if (run.targets.some(target => target.recipe.kind === 'pack') && config.landing) {
+          const registryFile = path.join(request.root, 'workers.json');
+          const entry = fs.existsSync(registryFile) ? readJson(registryFile)[request.issue] : null;
+          if (entry?.attempt) cli(process.execPath, [path.join(scripts, 'orchestrator/landing-drain.mjs'), 'record', '--root', request.root, '--issue', request.issue, '--attempt', String(entry.attempt), '--pr', String(binding.pr), '--repo', request.repo, '--config', request.config]);
+        }
+        if (config.landing?.validation) { run.landing = await landingCheck({ root: request.root, repo: request.repo, sha: run.merge, config: request.config }); persist(); }
+        return { state: run.landing && run.landing.code !== 0 ? 'waiting-validation' : 'merged', head: run.head, merge: run.merge, landing: run.landing, targets: run.targets.map(target => target.index) };
+      };
+      // Repaying that debt skips the QA read, rollback and repair checks, never the landing work.
+      if (run?.merge && run.qaRevision === null && pr.merged) return finish();
       let files, fileError;
       try { files = pages(`repos/${request.repo}/pulls/${binding.pr}/files`); }
       catch (error) { fileError = error.message; }
@@ -191,6 +226,11 @@ export async function runDeploy(command, request, clock = {}) {
       // MONO-520 (U7): QA runs before the repair binding and before any run record, so a refusal leaves
       // neither an open run nor a bound repair; its four lists go to qa/<KEY>/<head>/gate.json either way.
       const qaRefusal = snapshot => {
+        // A merge whose qa/state.json advance is still owed (open or closed run) leaves every snapshot stale.
+        const owed = !pr.merged && gated()
+          && filesIn(path.dirname(runFile)).map(file => readJson(file)).find(row => row.head !== request.head && row.merge && row.qaRevision === null);
+        if (owed) return { state: 'blocked', outcome: null, qa: 'waiting', reason: `QA: merge of ${owed.issue} (${owed.head}) is not recorded in qa/state.json; repeat its deploy merge`,
+          lines: ['Не вливаю: прошлое вливание не записано в состояние тестировщика.'] };
         let qa;
         try { qa = requireQaPassed({ root: request.root, config, issue: request.issue, head: request.head, shipCertificate: request.certificate,
           ...(snapshot ? { state: snapshot } : {}) }); }
@@ -213,11 +253,11 @@ export async function runDeploy(command, request, clock = {}) {
           // stops the read before an open project pass. A pass open or a report not yet published is not finished.
           if (qaRecipeSource(config)) try {
             const seen = qaDeliveryState({ root: request.root, config: { ...config, qa: { ...config.qa, beforeMerge: true } }, issue: request.issue,
-              head: request.head, shipCertificate: request.certificate, ...(snapshot ? { state: snapshot } : {}) });
+              head: request.head, shipCertificate: request.certificate, scopes: true, ...(snapshot ? { state: snapshot } : {}) });
             const tester = seen.state === 'waiting' ? (seen.waitingOn === 'expectations' ? 'none' : 'waiting') : seen.state;
             qa = { ...qa, lists: seen.lists ?? null, ...(seen.projectOpen ? { projectOpen: seen.projectOpen } : {}),
               ...(seen.closedRemarks ? { closedRemarks: seen.closedRemarks } : {}),
-              tester: { state: tester, reason: seen.reason, finished: tester === 'passed' || tester === 'none' } };
+              tester: { state: tester, reason: seen.reason, finished: tester === 'passed' || tester === 'none', ...(seen.scopes ? { scopes: seen.scopes } : {}) } };
             record();
           } catch { /* the polish input then asks for it */ }
         } else if (qa.lists || fs.existsSync(file)) record();
@@ -339,22 +379,12 @@ export async function runDeploy(command, request, clock = {}) {
             persist(); // Immutable pre-merge rollback target is read back before gh writes.
             cli('gh', ['pr', 'merge', String(binding.pr), '--repo', request.repo, '--squash', '--match-head-commit', request.head]);
           });
-          // MONO-529 (review 3): the merge advances the state revision, so a refresh read before it is refused.
-          if (qaRecipeSource(config)) try { advanceHostState(request.root, { issue: request.issue, head: request.head }); } catch { /* the merge happened; the next refresh reads it */ }
+          confirmMerge(); // before the state mutex is released: no snapshot read in between can predate the advance
           return null;
         });
         if (late) return late;
       }
-      const merged = gh(`repos/${request.repo}/pulls/${binding.pr}`);
-      need(merged.merged && merged.head.sha === request.head && SHA.test(merged.merge_commit_sha) && Number.isFinite(stamp(merged.merged_at)), 'merge not confirmed');
-      run.merge = merged.merge_commit_sha; run.mergedAt = stamp(merged.merged_at); persist();
-      if (run.targets.some(target => target.recipe.kind === 'pack') && config.landing) {
-        const registryFile = path.join(request.root, 'workers.json');
-        const entry = fs.existsSync(registryFile) ? readJson(registryFile)[request.issue] : null;
-        if (entry?.attempt) cli(process.execPath, [path.join(scripts, 'orchestrator/landing-drain.mjs'), 'record', '--root', request.root, '--issue', request.issue, '--attempt', String(entry.attempt), '--pr', String(binding.pr), '--repo', request.repo, '--config', request.config]);
-      }
-      if (config.landing?.validation) { run.landing = await landingCheck({ root: request.root, repo: request.repo, sha: run.merge, config: request.config }); persist(); }
-      return { state: run.landing && run.landing.code !== 0 ? 'waiting-validation' : 'merged', head: run.head, merge: run.merge, landing: run.landing, targets: run.targets.map(target => target.index) };
+      return finish();
     }
     need(run?.merge, 'merged run required');
     const target = run.targets.find(row => row.index === Number(request.target));
@@ -604,6 +634,7 @@ export async function runDeploy(command, request, clock = {}) {
       } catch (error) { return stopped(error.message, target); }
     }
     if (command === 'outcome') {
+      need(run.qaRevision !== null || config.qa?.beforeMerge === false, 'merge not recorded in qa/state.json; repeat merge');
       if (run.stop) return stopped(run.stop.reason, run.targets.find(t => t.key === run.stop.target), run.stop.browser);
       const order = ['откатили', 'выкатка упала, прод на старой версии', 'выкатили, не проверено', 'влито, ждёт выпуска', 'выкатили и проверили'];
       const rows = [];
