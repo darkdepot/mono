@@ -1772,10 +1772,10 @@ test('MONO-529 review 4: a kind-less certificate with a legacy remarks string pa
 // closed and superseded runs are not listed, and the rows never change the exit code.
 test('MONO-529 review 4: rollback-check lists the separate rows of merges without a closeout', t => {
   const f = fixture(t), runs = path.join(f.root, 'landing/deploy'); fs.mkdirSync(runs, { recursive: true });
-  const other = 'c'.repeat(40), third = 'e'.repeat(40);
+  const other = 'c'.repeat(40), third = 'e'.repeat(40), OLDER = '1'.repeat(40);
   const gate = (issue, head, separate) => { const dir = path.join(f.root, 'qa', issue, head); fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'gate.json'), JSON.stringify({ issue, head, state: 'not-connected', lists: { passed: [], holding: [], polish: [], standGap: [], separate } })); };
-  gate(f.issue, f.head, [{ scope: 'task', item: 'B1', bug: 'B1', summary: 'label typo', head: f.head },
+  gate(f.issue, f.head, [{ scope: 'task', item: 'B1', bug: 'B1', summary: 'label typo', head: OLDER, pass: 2, evidence: ['shot.png'] },
     { scope: 'task', item: 'X1', head: f.head, link: 'https://linear.app/example/issue/EX-9' }]);
   gate('EXAMPLE-2', other, [{ scope: 'project', item: 'B2', bug: 'B2', head: other }]);
   gate('EXAMPLE-3', third, [{ scope: 'task', item: 'B3', bug: 'B3', head: third }]);
@@ -1784,8 +1784,11 @@ test('MONO-529 review 4: rollback-check lists the separate rows of merges withou
   fs.writeFileSync(path.join(runs, `${third}.json`), JSON.stringify({ issue: 'EXAMPLE-3', head: third }));
   const out = spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'rollback-check', '--root', f.root], { encoding: 'utf8' });
   assert.equal(out.status, 0, out.stderr);
-  assert.deepEqual(JSON.parse(out.stdout).separate.map(row => [row.issue, row.scope, row.bug, row.link]),
-    [[f.issue, 'task', 'B1', null], [f.issue, 'task', null, 'https://linear.app/example/issue/EX-9']]);
+  const rows = JSON.parse(out.stdout).separate;
+  assert.deepEqual(rows.map(row => [row.issue, row.scope, row.bug ?? null, row.link ?? null, row.deployHead]),
+    [[f.issue, 'task', 'B1', null, f.head], [f.issue, 'task', null, 'https://linear.app/example/issue/EX-9', f.head]]);
+  // The row keeps the build where the successor was found, its pass and its evidence (Greptile on #407).
+  assert.deepEqual([rows[0].head, rows[0].pass, rows[0].evidence], [OLDER, 2, ['shot.png']]);
 });
 
 // MONO-529 review 4 (Codex on part 5): what a merged head's record already gave the closeout is never taken back by a
@@ -1820,4 +1823,12 @@ test('MONO-529 review 4: rollback-check fails on a gate.json it cannot read', t 
   fs.writeFileSync(path.join(dir, 'gate.json'), '{"issue":');
   const out = spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'rollback-check', '--root', f.root], { encoding: 'utf8' });
   assert.equal(out.status, 1);
+});
+
+// Greptile on #407: an unfinished record keeps the host state of the merge as the basis of later reads.
+test('MONO-529 review 4: an unfinished confirmed record keeps its merge basis', () => {
+  const head = 'a'.repeat(40), issue = 'EXAMPLE-1', basis = { tasks: { [issue]: { head, project: 'p' } }, projects: { p: { issues: [] } } };
+  const prev = { issue, head, state: 'not-connected', lists: null, tester: { state: 'waiting', finished: false, basis } };
+  const next = { issue, head, state: 'not-connected', lists: null, tester: { state: 'waiting', finished: false, basis: { tasks: {}, projects: {} } } };
+  assert.equal(keepConfirmedGate(prev, next).tester.basis, basis);
 });

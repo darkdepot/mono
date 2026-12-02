@@ -71,7 +71,7 @@ export function rollbackCheck(root) {
     // A gate.json that exists but cannot be read fails the check, like an unreadable folder.
     let gate = null; try { gate = readJson(path.join(qa, run.issue, run.head, 'gate.json')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
     for (const row of Array.isArray(gate?.lists?.separate) ? gate.lists.separate : [])
-      separate.push({ issue: run.issue, head: run.head, scope: row.scope ?? null, item: row.item ?? null, bug: row.bug ?? null, summary: row.summary ?? null, link: row.link ?? null });
+      separate.push({ ...row, issue: run.issue, deployHead: run.head });
   }
   return { held, remarks, separate };
 }

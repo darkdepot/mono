@@ -1501,3 +1501,17 @@ test('MONO-529 review 4: a late project report reaches the outcome after a refre
   assert.equal((await g.call('merge')).state, 'merged');
   assert.equal(fs.readFileSync(other, 'utf8'), before.slice(0, 10), 'the unreadable record is left for the host to repair');
 });
+
+// Greptile on #407: with both reports still missing at the merge, a refresh and a repeated merge keep the host state
+// of the merge as the basis, so the late project report still reaches the outcome.
+test('MONO-529 review 4: a repeated merge before any report keeps the merge basis for the late project report', async t => {
+  const f = fixture(t), gate = qaGate(f, 'MONO-423', H, { green: true }); ungatedConfig(f); projectBuild(f, gate);
+  const dir = path.dirname(gate), files = ['task-report.json', 'project-report.json'].map(name => path.join(dir, name));
+  const saved = files.map(file => fs.readFileSync(file)); files.forEach(file => fs.rmSync(file));
+  assert.equal((await f.call('merge')).state, 'merged');
+  addIssue(f);
+  assert.equal((await f.call('merge')).state, 'merged');
+  files.forEach((file, index) => fs.writeFileSync(file, saved[index]));
+  await f.call('prove');
+  assert.deepEqual(separateOf((await f.call('outcome')).qa.lists.separate), ['project:B2']);
+});

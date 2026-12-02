@@ -410,7 +410,9 @@ export function finishedGate(gate) {
 // and a finished record never becomes unfinished. An unfinished earlier record is replaced as before.
 const rowKey = row => JSON.stringify([row?.scope ?? null, row?.bug ?? null, row?.item ?? null, row?.head ?? null, row?.pass ?? null, row?.remark ?? null]);
 export function keepConfirmedGate(prev, next) {
-  if (!finishedGate(prev) || prev.issue !== next.issue || prev.head !== next.head) return next;
+  if (prev?.issue !== next.issue || prev.head !== next.head) return next;
+  // The host state of the merge stays the basis of every later read, finished or not (Greptile on #407).
+  if (!finishedGate(prev)) return prev.tester?.basis && next.tester ? { ...next, tester: { ...next.tester, basis: prev.tester.basis } } : next;
   const lists = {};
   for (const name of new Set([...Object.keys(prev.lists), ...Object.keys(next.lists ?? {})])) {
     const rows = Array.isArray(prev.lists[name]) ? [...prev.lists[name]] : [], seen = new Set(rows.map(rowKey));
