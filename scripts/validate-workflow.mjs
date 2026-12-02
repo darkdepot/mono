@@ -1441,6 +1441,7 @@ function validateIssueOwnerFixtures() {
       expectRefused("approval without owner words", verify(approval("no-words", owner, owner, { words: false }), configPath));
       expectRefused("approval comment carrying the marker", verify(approval("with-marker", owner, owner, { extra: `\nmono-issue-only marker\nMarker version: 1` }), configPath), "marker");
     }
+    expectVerified("multi-line owner words", verify(approval("multi-line", owner, owner, { answer: "Да.\nЗапускай." }), noLane));
     expectVerified("owner words quoting by=orchestrator", verify(approval("quoted", owner, owner, { answer: "да, и не by=orchestrator" }), noLane));
 
     // 4. End to end without issueOnlyLane: Idea routes one-PR work to mono:issue

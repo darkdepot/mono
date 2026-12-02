@@ -35,7 +35,8 @@ const MARKER_LINE_RE = /^ {0,3}(?:mono|linear)-issue-only marker[ \t]*$/;
 const MARKER_VERSION = 1;
 const ISSUE_ONLY_LABEL = "issue-only";
 const OWNER_LINE_RE = /^ {0,3}Owner principal:[ \t]*(.*?)[ \t]*$/;
-const OWNER_WORDS_RE = /^ {0,3}Владелец: ответил «.+»[ \t]*$/;
+// The owner's verbatim reply may span lines: from the opening « to a » ending a line.
+const OWNER_WORDS_RE = /^ {0,3}Владелец: ответил «[^]+?»[ \t]*$/m;
 const ORCHESTRATOR_APPROVAL_RE = /\bby=orchestrator\b/;
 const RISK_CLASSES = ["tiny", "standard", "deep", "risky"];
 // Phase-1 eligibility envelope for the issue-only lane. deep/risky stays
@@ -700,14 +701,16 @@ function verifyOwner(args) {
   const author = typeof comment?.author?.id === "string" ? comment.author.id.trim() : "";
   if (!body || !author) violation("owner mismatch: approval comment needs body and author.id");
   const lines = [];
-  let ownerWords = false, orchestrator = false;
-  // Attribution is read from the raw body (fences and HTML comments included);
-  // only the quoted owner-words line is exempt.
-  for (const raw of body.split(/\r?\n/)) {
-    if (!OWNER_WORDS_RE.test(raw) && ORCHESTRATOR_APPROVAL_RE.test(raw)) orchestrator = true;
-  }
-  for (const { text, inFence } of contentTokens(body)) {
-    if (!inFence && OWNER_WORDS_RE.test(text)) ownerWords = true;
+  // The quoted owner words (possibly several lines) are cut out first: they are
+  // the owner's text, never attribution or an owner line. They count only when
+  // their first line is outside a fence.
+  const words = OWNER_WORDS_RE.exec(body);
+  const wordsLine = words ? body.slice(0, words.index).split(/\r?\n/).length - 1 : -1;
+  const ownerWords = words !== null && [...contentTokens(body)].some(({ index, inFence }) => index === wordsLine && !inFence);
+  const rest = words ? body.slice(0, words.index) + body.slice(words.index + words[0].length) : body;
+  // Attribution is read from the raw rest (fences and HTML comments included).
+  const orchestrator = ORCHESTRATOR_APPROVAL_RE.test(rest);
+  for (const { text, inFence } of contentTokens(rest)) {
     if (inFence) continue;
     const match = OWNER_LINE_RE.exec(text);
     if (match) lines.push(match[1]);
