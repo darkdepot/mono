@@ -51,8 +51,7 @@ Create-then-approve intake alone writes markers: create a non-startable Issue,
 record verified owner approval of the full-contract fingerprint, authenticate
 comment author against ownerPrincipal, read back, write marker and issue-only
 label. Intake never activates delivery; mono:implement owns its check and move.
-Before showing the Issue to the owner, validate the reread live body with a draft
-five-field marker through the resolver; its review-gate names exactly one class.
+Pre-show draft-marker check: skills/issue run.
 
 Resolver is pure: structure, freshness, eligibility and provenance-agreement,
 not identity authentication. The caller supplies trusted --label issue-only and

@@ -13,7 +13,7 @@ URL come from pre-merge run record, never Vercel's lastRollbackTarget.
 Script runs quick check by production domain only. Inspect command source: browser
 checks SAME pages/signs plus Issue scenario at own URLs. check adds target, id,
 url, kind quick|scenario, result green|red|unavailable, attempt 1|2, surface
-browser|domain. Unavailable needs reason/who; closeout names date. Only recorded
+browser|domain. Unavailable needs reason/who. Only recorded
 IDs/addresses and current domain accepted. No browser: unavailable without
 browserAvailable:true; real-data-only obstacle with browser: set it true. No curl.
 Own URL behind login (e.g. Cloudflare Access): unavailable with blockedBy:"auth";

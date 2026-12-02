@@ -46,7 +46,7 @@ gh api repos/<owner>/<repo>/pulls/<n>/reviews --jq '.[] | select(.state=="PENDIN
 
 Installed gate.mjs ship --request <json> decides green: stable head, sealed preflight,
 pre-ship review/readiness, docs, CI, bot, no open threads/drafts/change requests/
-unaddressed remarks, quiet pause, merge state. Pending or unknown is never green;
+unaddressed remarks, quiet pause, merge state. Rules 403/404: unavailable. Other
 reads retry to the evidence deadline, then park.
 
 Linear gets the full certificate with replies/successors and exactly one
@@ -58,5 +58,5 @@ unfinished bot checks and later bot remarks, never CI or owner remarks.
 Conflicts, product/UX/scope decisions, unrelated dirty files or another writer's
 head change: needs-human; Deploy owns merge approval. Missing tools/auth/context:
 blocked. CI/read deadlines: timed-out/evidence-limit. Bot silence alone never
-parks a new attempt. Write results/decisions/certificate yourself (dispatched:
+parks a new attempt. Write Russian results/decisions/certificate yourself (dispatched:
 worker-contract Linear Writes).

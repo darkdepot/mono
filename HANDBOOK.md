@@ -901,7 +901,8 @@ sealed head/merge-base preflight, passed pre-ship review and readiness, docs run
 unchanged or authorized unavailable, CI green or accepted terminal non-blocking, bot
 replied, timed out or absent, no unresolved threads, own drafts, change requests or
 unaddressed remarks, and a finished quiet pause. Merge state must be MERGEABLE/CLEAN,
-or UNSTABLE only for accepted failures; UNKNOWN and empty rollups are awaited. A
+or UNSTABLE only for accepted failures; UNKNOWN and empty rollups are awaited.
+A bot check still running after the bot outcome is settled does not block. A
 rules API 403/404 is unavailable, not success; other reads retry to the evidence
 deadline and their expiry parks.
 

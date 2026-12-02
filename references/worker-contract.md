@@ -178,13 +178,15 @@ dirty tree too; unreadable: nonzero refusal, path/reason; reports/logs in delive
 confirmed: done:true plus the execution-quality confirm rule.
 not_built:[{what,reason}]; not_verified:[{what,why,risk}], one per unverified
 criterion, what=criterion. unverified/done:true built/untested; done:false unfinished;
-broken never becomes unverified. Pinned `screenCheck`: confirmed only by a host
-report on the same head. Tiny text-only summary: exactly
-3 lines (result / exception / Preflight handoff). Details: implement.
+broken never becomes unverified. Screen without browser: summary «экран в браузере
+не проверен»; pinned `screenCheck`: why «сверка экранов на хосте», confirmed only by a
+host report on the same head. Tiny text-only: exactly 3 summary lines (result /
+verbatim «поведение не меняется» with reason and check boundary / Preflight
+handoff), evidence excluded.
 Issue comment: summary → «Не проверено» → «Найдена поломка» → evidence
 (criteria, significant-state table before edits, exclusions, decisions).
-implemented-needs-preflight: all done:true/no broken (else blocked, state saved);
-publication rejects incomplete success.
+implemented-needs-preflight: all done:true/no broken; otherwise or on no progress:
+blocked, save state.
 
 Empty criteria only for pre-capture refusals: capture refusal (missing/ambiguous/
 unsupported-language section): blocked; start refusal: blocked|needs-human.

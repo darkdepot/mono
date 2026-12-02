@@ -24,7 +24,7 @@ One behavior proof → smallest satisfying change → repeat; refactor after gre
 
 ## Architecture Lens
 
-Deep/risky: module = interface/implementation; interface = caller invariants/order/errors/config; the interface is the test surface; seam = interface location; adapter = implementation. Apply the deletion test: removal should redistribute meaningful complexity; reject pass-through/shallow modules. One adapter is hypothetical, two prove a seam.
+Deep/risky: module = interface/implementation; interface = caller invariants/order/errors/config; the interface is the test surface; seam = interface location; adapter = implementation. Apply the deletion test: removal should redistribute meaningful complexity; reject pass-through/shallow modules. One adapter is hypothetical, two evidence a real seam.
 
 ## Implementation Proof
 
