@@ -935,7 +935,7 @@ unknown version, missing/extra/duplicate fields, unparseable machine lines,
 invalid or mismatched risk, an empty oracle, incomplete self-contained
 scope/behavior or non-goals, mismatched Acceptance IDs and forbidden route-record
 fields; `stale marker` covers a stale body; `invalid config` a malformed lane (a
-non-object lane or non-boolean `enabled`). Installation: [install](references/install.md).
+non-object lane or an empty `ownerPrincipal`; `enabled` is ignored). Installation: [install](references/install.md).
 
 Use `mono:handoff` for [Project-first repair](references/repair-machine.md#classification-table): classify the exact proposed change, obtain report-only review, apply the class-specific worker, snapshot, approval and lifecycle effects, then check readiness. Risk growth or ambiguity raises the class. Review never repairs; `mono:check` never mutates. Accepted pre-ship drift belongs to `mono:ship`.
 
@@ -1199,7 +1199,7 @@ A worked example, this repository's own acceptance window:
    recorded owner mandate, as a separate commit before the start gate, and lands that
    Issue. Every other byte of the config is unchanged.
 2. **Check.** `node scripts/project-config.mjs --repo /path/to/product --check`
-   passes on the merged tip, and the accepted pair for `worker-claude` is on record.
+   passes on the merged tip; no pair record is needed, the launch checks model availability.
 3. **Deliver.** The next Issue dispatched from that base runs on the managed Claude
    Code worker: its acknowledgement stops the worker, the orchestrator applies the
    lifecycle move and resumes the same session, each review round waits in the foreground
