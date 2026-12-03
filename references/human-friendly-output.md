@@ -2,6 +2,8 @@
 
 For statuses/finals, Linear comments/decisions.
 
+Pre-publish: recast owner quotes, swearing, judgments, caps, emotion in business terms.
+
 ## Outcome First
 
 Lead: durable result/readiness/decision/unblock, no phase/command transcript.
@@ -30,7 +32,7 @@ Translate:
 - green: docs/review/checks stable, deploy-ready; ship neither merged nor deployed.
 - deployed: merge/deploy/evidence/Linear closeout complete.
 - implemented-needs-preflight: code done, preflight before PR.
-- scope-drift-needs-handoff: material drift needs Linear sync; drift-candidate: possible drift needs formal pre-ship review/check.
+- scope-drift-needs-handoff: material drift needs Linear sync; drift-candidate: possible drift needs pre-ship review/check.
 - needs-human: name approval/feedback/product/UX/business/scope/access decision, never raw status.
 - timed-out: waiting expired; name pending state and safety known/unknown.
 
@@ -57,11 +59,11 @@ Give options/consequences and supported recommendation, not bare directives.
 
 ## Fresh-Agent Handoff Option
 
-Offer fresh context for long/near-compaction/discovery-heavy sessions, multiple/parallel slices or context concerns/benefit; explain small clean-context speed versus fresh-context safety; subagents only if product/style survive separation. AFK rules win.
+Offer fresh context for long/near-compaction/discovery-heavy/multi-slice sessions: clean-context speed vs fresh-context safety; subagents only if product/style survive. AFK rules win.
 
 ## Blocked / Timed-Out Shape
 
-Name unfinished/unperformed work, durable links/state, exact stop/pending state, boundary/smallest unblock. Never imply complete.
+Name unfinished work, durable links/state, exact stop/pending state, boundary/smallest unblock. Never imply complete.
 
 ## Risk And Gate Glossary
 
