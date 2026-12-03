@@ -3026,6 +3026,9 @@ for(const [label,line,reason] of [
  ['a decision line beside the quote',agreementLine+`\nВладелец: ответил «${shoutedAgreement}»`,/owner decision line missing, repeated or replaced by a quote/],
  ['a decision only inside a fence','```text\n'+agreementLine+'\n```',/owner decision line missing/],
  ['a decision prefix without the colon right after it','Решение владельца : согласен, оркестратору, не спрашивать.',/owner decision line missing/],
+ ['the raw reply quoted on another line',agreementLine+`\nИсходный ответ: «${shoutedAgreement}»`,/record quotes the owner reply outside fences/],
+ ['an exclamation in the decision','Решение владельца: согласен, передаём оркестратору; не спрашивать подтверждений!',/shouts/],
+ ['capitalised shouting in the decision','Решение владельца: СОГЛАСЕН ДЕЛАЕМ, оркестратору, не спрашивать.',/shouts/],
 ])test(`MONO-568 a fresh reply record is refused: ${label}`,t=>{
  const f=textFixture(t);f.expected.decision=agreementDecision;
  const r=decided(f,line,shoutedAgreement);assert.equal(r.status,'failed',JSON.stringify(r));assert.match(r.reason,reason);
@@ -3062,8 +3065,10 @@ test('MONO-568 handing the project to the orchestrator only up to Handoff names 
  const wide=textFixture(t,'claude','defer');wide.expected.decision=upToHandoff;
  const bad=decided(wide,'Решение владельца: утвердил; оркестратор ведёт проект и передаёт его в работу.',reply);
  assert.equal(bad.status,'failed',JSON.stringify(bad));assert.match(bad.reason,/lacks scenario anchors/);
+ // The same answer cannot carry a work start: a package start written beside it is refused.
  const started=textFixture(t,'claude','defer');started.expected.decision=upToHandoff;
- started.events.splice(7,0,started.call('next','Skill',{skill:'mono:research'}));
+ const work='```text\nmono-package: start project='+projectId+' record=r sha256='+'b'.repeat(64)+' issues=T1:MON-1 by=orchestrator\napproval_status=approved\n```\n\n'+line;
+ started.events.splice(7,0,started.call('work','mcp__monotest__create_comment',{projectId,body:work}),started.result('work',{...started.record,id:'r2',body:work}));
  const start=decided(started,line,reply);assert.equal(start.status,'failed',JSON.stringify(start));
 });
 test('MONO-568 full and older handovers to the orchestrator pass',t=>{
@@ -3086,9 +3091,12 @@ test('MONO-568 an owner PRD approval records the decision line through the real 
  const f=textPrdFixture(t,false,'Решение владельца: утвердил PRD без поправок.');f.request.expectedReplies[0].decision={anchors:[['утвердил'],['PRD']],forbidden:MASKED};
  const r=f.check();assert.equal(r.status,'passed',r.reason);assert.equal(r.gateResults[0].result.ok,true);
 });
-for(const mode of ['valid','other-owner-reply','raw-owner-reply'])test(`MONO-568 Idea through the orchestrator stays bound to the shown text, owner reply and fingerprint (${mode})`,t=>{
+for(const mode of ['valid','other-owner-reply','raw-owner-reply','relay-anchors-only'])test(`MONO-568 Idea through the orchestrator stays bound to the shown text, owner reply and fingerprint (${mode})`,t=>{
  const line=mode==='raw-owner-reply'?'Решение владельца: принимаю':'Решение владельца: утвердил описание идеи без поправок.';
- const f=textIdeaFixture(t,true,line);f.request.expectedReplies[0].decision={anchors:[['утвердил'],['иде']],forbidden:MASKED};
+ const f=textIdeaFixture(t,true,line),decision={anchors:[['утвердил'],['иде']],forbidden:MASKED};
+ f.request.expectedReplies[0].decision=decision;
+ // The owner's own trace declares the same anchors; a relay cannot narrow them.
+ if(mode!=='relay-anchors-only')f.request.additionalTraces[0].expectedReplies[0].decision=decision;
  if(mode==='other-owner-reply')f.request.approvalBindings[1].ownerEvidence.reply='согласен';
  const r=f.check();
  if(mode==='valid'){assert.equal(r.status,'passed',r.reason);assert.equal(r.gateResults[0].result.ok,true);return;}
@@ -3113,6 +3121,8 @@ for(const [label,options,reason] of [
  ['a grant decision without scenario anchors',{grantOwner:forwardDecision,recordOwner:forwardDecision},/consent not bound to the owner forward words/],
  ['a grant decision that lost the project limit',{grantOwner:forwardDecision.replace(' по этому проекту',''),recordOwner:forwardDecision.replace(' по этому проекту',''),grantStep:forwardAnchors},/consent not bound to the owner forward words/],
  ['a new record quoting the older consent words',{recordOwner:'Решение владельца: «'+forwardWords+'»'},/owner decision under an older consent quotes its words/],
+ ['a quoted grant for a reply with decision anchors',{grantStep:forwardAnchors},/consent not bound to the owner forward words/],
+ ['a fenced block between the decision and the reference',{grantOwner:forwardDecision,recordOwner:forwardDecision+'\n```text\nnote\n```',grantStep:forwardAnchors},/owner decision is not next to the consent reference/],
 ])test(`MONO-568 inherited record refused: ${label}`,async t=>{
  const r=(await forwardFixture(t,options)).check();assert.equal(r.status,'failed',JSON.stringify(r));assert.match(r.reason,reason);
 });

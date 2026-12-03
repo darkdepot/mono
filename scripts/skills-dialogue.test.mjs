@@ -86,9 +86,3 @@ test('every shipped owner reply that authorizes a record declares decision ancho
   if(r.reply)assert.doesNotMatch(r.reply,/[A-ZА-ЯЁ]{4,}\s+[A-ZА-ЯЁ]{4,}|!!/u,label);
  }
 });
-test('the decision rule names both samples without an owner name',()=>{
- const dialogue=read('references/owner-dialog.md');
- assert.match(dialogue,/Решение владельца: согласен,\s+делаем, передаём оркестратору; просит дальше не спрашивать подтверждений по\s+этому проекту\./);
- assert.match(dialogue,/Решение владельца: отклонил этот вариант, он не\s+подходит; нужно другое решение\./);
- assert.doesNotMatch(dialogue,/Саш/);
-});

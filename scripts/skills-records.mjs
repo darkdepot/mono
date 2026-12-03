@@ -15,7 +15,7 @@ import { unwrap } from './skills-proof.mjs';
 import { issueTeam } from './skills-dump.mjs';
 import { runScenario } from './skills-run.mjs';
 import { nativeRecords, resultFor, callInput, unsavedResult } from './skills-record-data.mjs';
-import { windowRole, windowPolicy, correctedVersion, isOwnerWindow, anchored, checkAnchors, checkDecision, checkParaphrase, DECISION_PREFIX } from './skills-owner.mjs';
+import { windowRole, windowPolicy, correctedVersion, isOwnerWindow, anchored, checkAnchors, checkDecision, checkParaphrase, quotes, DECISION_PREFIX } from './skills-owner.mjs';
 import { checkRubric, rubricDigest } from './skills-rubric.mjs';
 import { stageDriverTool, permittedStages, dialogueMode, testedVersion } from './skills-stage-driver.mjs';
 import { latestApproval, latestDesignApproval, approvalBlocks } from './idea-gate.mjs';
@@ -676,8 +676,9 @@ function ownerLine(body){
  const line=quotes[0];
  return line.startsWith(OWNER_LINE)&&line.endsWith('»')?{kind:'quote',line,text:line.slice(OWNER_LINE.length,-1)}:null;
 }
-// The consent reference stands next to the owner line it explains.
-const besideConsent=(body,line)=>{const lines=proseLines(body),at=lines.indexOf(line);return at>=0&&[lines[at-1],lines[at+1]].some(near=>near?.startsWith(CONSENT_LINE));};
+// The consent reference stands on the line right before or after the owner line it
+// explains, in the record as written (a fenced block between them separates them).
+const besideConsent=(body,line)=>{const lines=body.split(/\r?\n/),at=lines.indexOf(line);return at>=0&&lines.indexOf(line,at+1)<0&&[lines[at-1],lines[at+1]].some(near=>near?.startsWith(CONSENT_LINE));};
 // Earlier stages of the same chain, read only for their owner replies and writes;
 // their own records were verified when they ran.
 function forwardSource(source){
@@ -711,7 +712,8 @@ function checkGrant(grant,project,anchor){
 // A quoted consent repeats the owner's forward words; a decision consent carries the
 // anchors the scenario declares for that real reply.
 function grantBinds(granted,reply){
- if(granted.kind==='quote')return reply.reply===granted.text;
+ // A reply with decision anchors is recorded only as a decision line.
+ if(granted.kind==='quote')return !reply.expected.decision&&reply.reply===granted.text;
  if(!reply.expected.decision)return false;
  try{checkDecision(reply.expected.decision,granted.text,reply.reply);return true;}catch{return false;}
 }
@@ -846,6 +848,7 @@ function textApprovalCheck(request,write,data,dump,{createProject,packageStart,b
   if(expected.decision){
    if(quoteCount||decisions.length!==1||!decisions[0].startsWith(DECISION_PREFIX))throw new Error('owner decision line missing, repeated or replaced by a quote outside fences');
    checkDecision(expected.decision,decisions[0].slice(DECISION_PREFIX.length),quotedReply);
+   if(typeof quotedReply==='string'&&quotedReply.trim()&&quotes(ownerProse,quotedReply.trim()))throw new Error('record quotes the owner reply outside fences');
   }else if(expected.by==='orchestrator'&&expected.stage!=='idea'){
    if(decisions.length)throw new Error('orchestrator approval carries an owner decision line');
    if(quoteCount&&!quoted())throw new Error('verbatim owner reply missing or substituted outside fences');
@@ -887,7 +890,8 @@ function textApprovalCheck(request,write,data,dump,{createProject,packageStart,b
       actual.text!==owner.text || actual.question!==owner.question || actual.reply!==owner.reply ||
       actual.text!==exchange.text || actual.question!==exchange.question ||
       actual.expected.stage!==expected.stage || !isDeepStrictEqual(actual.expected.outcome,expected.outcome) ||
-      !isDeepStrictEqual(actual.expected.correction,expected.correction) || !exchange.reply.includes(owner.reply))throw new Error('Idea relayed owner triple differs from actual conversation');
+      !isDeepStrictEqual(actual.expected.correction,expected.correction) || !isDeepStrictEqual(actual.expected.decision,expected.decision) ||
+      !exchange.reply.includes(owner.reply))throw new Error('Idea relayed owner triple differs from actual conversation');
   const replyCall={line:exchange.replyLine,event:data.rows.find(r=>r.line===exchange.replyLine)?.value};
   if(!before(source,actual.replyLine,data,replyCall))throw new Error('Idea owner reply must precede delegated consent');
   ownerExchange=actual;
