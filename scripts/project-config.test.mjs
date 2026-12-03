@@ -373,10 +373,12 @@ test('MONO-564 placeholder check: free text with <own id> passes; a whole genera
   for (const value of [{ ...config, qa, linearTeam: '<set team name>' }, { ...config, qa, languages: { ...config.languages, linear: ' <set language> ' } }]) {
     const result = check(value);
     assert.equal(result.status, 1);
-    assert.match(result.stderr, /Project config contains unresolved <\.\.\.> placeholder/);
+    assert.match(result.stderr, /^- Project config contains unresolved <\.\.\.> placeholder$/m);
   }
-  const inSentence = check({ ...config, qa, linearTeam: 'Team, not <set team name> anymore' });
-  assert.equal(inSentence.status, 0, inSentence.stderr);
+  for (const linearTeam of ['Team, not <set team name> anymore', '<own id>']) {
+    const result = check({ ...config, qa, linearTeam });
+    assert.equal(result.status, 0, `${linearTeam}: ${result.stderr}`);
+  }
 });
 test('qa recipe CLI validates modes, assigned port, copy identity, data and action restrictions', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-config-'));
