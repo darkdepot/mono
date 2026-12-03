@@ -67,9 +67,11 @@ const plainLines = body => {
     if (open) { fence = open[1]; continue; }
     if (/^ {0,3}>/u.test(line)) continue;
     if (/^ {0,3}<!--/u.test(line)) {
-      const end = raw.findIndex((candidate, at) => at >= index && candidate.indexOf("-->", at === index ? line.indexOf("<!--") + 4 : 0) >= 0);
+      const from = at => (at === index ? line.indexOf("<!--") + 4 : 0);
+      const end = raw.findIndex((candidate, at) => at >= index && candidate.indexOf("-->", from(at)) >= 0);
       if (end >= 0) {
-        const after = raw[end].slice(raw[end].lastIndexOf("-->") + 3);
+        // Everything after the first close is visible text, read as written.
+        const after = raw[end].slice(raw[end].indexOf("-->", from(end)) + 3);
         if (after.trim()) lines.push(after.trimStart());
         index = end;
         continue;

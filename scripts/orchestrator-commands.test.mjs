@@ -2028,6 +2028,7 @@ test("issue-only start reads the owner decision line beside the owner words line
       ["later decision line in an HTML comment", [comment(decided),
         comment("Заметка.\n<!--\nРешение владельца: отложить.\n-->", { id: "note-fixture", at: later })]],
       ["later empty decision prefix", [comment(decided), comment("Решение владельца:", { id: "note-fixture", at: later })]],
+      ["decision line after a quoted comment opener", [comment(`Задача без проекта утверждена.\nОтпечаток: ${fingerprint}\nOwner principal: owner-fixture\n> <!--\n\nРешение владельца: согласен запустить сейчас.\nСтарт: сейчас`)]],
       ["later decision prefix split by an inline comment", [comment(decided),
         comment("Решение владельца<!-- x -->: отложить.", { id: "note-fixture", at: later })]],
     ];
@@ -2058,6 +2059,7 @@ test("issue-only start reads the owner decision line beside the owner words line
         ["after a comment opener in a quote", "> <!--\n\nРешение владельца: не запускать."],
         ["after an unclosed comment", "<!--\nРешение владельца: не запускать."],
         ["after a comment on the same line", "<!-- x --> Решение владельца: не запускать."],
+        ["between comments on the same line", "<!-- hidden --> Решение владельца: не запускать. <!-- note -->"],
         ["after a tilde fence with a false closer", "~~~\n~~~example\n~~~\nРешение владельца: не запускать."],
       ].map(([label, body]) => [`later refusal ${label}`, [comment(decided), comment(body, { id: "refusal-fixture", at: later })],
         /latest decision \(comment refusal-fixture\) is not one «Старт: сейчас»/u]),

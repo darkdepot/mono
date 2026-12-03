@@ -719,12 +719,16 @@ function verifyOwner(args) {
   const rest = words ? body.slice(0, words.index) + body.slice(words.index + words[0].length) : body;
   // Attribution is read from the raw rest (fences and HTML comments included).
   const orchestrator = ORCHESTRATOR_APPROVAL_RE.test(rest);
-  // The decision prefix must stand in the source too: a comment inside it is no colon right after «владельца».
+  // The decision line is read with quoted lines blanked (a quote opens no comment or fence outside it), and its prefix
+  // must stand in the source too: a comment inside it is no colon right after «владельца».
   const restLines = rest.split(/\r?\n/);
+  const unquoted = restLines.map(line => (/^ {0,3}>/.test(line) ? "" : line)).join("\n");
   let decision = false;
-  for (const { text, inFence, index } of contentTokens(rest)) {
+  for (const { text, inFence, index } of contentTokens(unquoted)) {
+    if (!inFence && OWNER_DECISION_RE.test(text) && OWNER_DECISION_RE.test(restLines[index])) decision = true;
+  }
+  for (const { text, inFence } of contentTokens(rest)) {
     if (inFence) continue;
-    if (OWNER_DECISION_RE.test(text) && OWNER_DECISION_RE.test(restLines[index])) decision = true;
     const match = OWNER_LINE_RE.exec(text);
     if (match) lines.push(match[1]);
   }
