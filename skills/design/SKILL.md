@@ -22,6 +22,7 @@ description: >-
 Прочитай, когда:
 - `<корень>/references/settings-check.md`: на входе с человеком;
 - `<корень>/references/brief.md`: перед записью брифа;
+- `<корень>/references/writing.md`: перед текстом для людей в Linear или на GitHub;
 - `<корень>/references/owner-dialog.md`: до показа итога, для любого владельца;
 - `references/memory.md`: перед чтением и изменением памяти;
 - `references/drawing.md`: до первого рисования, смены инструмента и каждого показа;

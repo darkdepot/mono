@@ -34,6 +34,7 @@ Read when — load the file only when its condition is true for this run:
 - `references/orchestration-delivery.md` — before the watcher starts, while `workers.json` holds an entry or a worker report or capsule is unreconciled, and before QA, merge or deploy of a shipped Issue.
 - `templates/orchestrator-dispatch.md` — when a worker dispatch is prepared.
 - `templates/orchestrator-brief.md` — before writing a status, wave report or decision brief.
+- `references/writing.md` — before writing text for people in Linear or on GitHub: a comment, record, Issue body or update.
 - `templates/orchestrator-report.md` — when a worker report, phase capsule or registry entry is read, validated or written.
 - `references/lifecycle.md` — when a Linear lifecycle move is sequenced or a start move from a gate acknowledgement is applied.
 - `references/readiness-gates.md` — when a risk class or a stage readiness gate has to be decided for a wave.
