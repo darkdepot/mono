@@ -67,7 +67,7 @@ Linear пишешь сам. Нет права отвечать в обсужде
 
 ## Итог
 
-Над сертификатом строки по ship-output. Блок прежней формы:
+В Linear над свёрнутым блоком первая строка ship-output:
 
 ```text
 mono-ship green certificate

@@ -82,4 +82,4 @@ Blocked/needs-human/scope-drift-needs-handoff/timed-out: short Russian Issue (Id
 
 ## Machine Blocks In Linear Comments
 
-Certificate/closeout: 1–2 sentences in the comment language (Russian by default), outcome/next, then the unchanged English machine core with verbatim markers/fields/statuses.
+Certificate/closeout: first line in the comment language: outcome, owner need or none. Last: `>>> **Для агента**`, the verbatim English core in a `text` fence, `>>>`.

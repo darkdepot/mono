@@ -1119,11 +1119,24 @@ test('AE3 managed Issue: no workerAttempt, a retired attempt and a foreign certi
   await assert.rejects(f.call('merge', { workerAttempt: 2, certificate: botCert }), /certificate differs from the confirmed Ship of attempt 2/);
   await assert.rejects(f.call('merge', { workerAttempt: 3 }), /not the registered attempt 2/);
   await assert.rejects(f.call('merge', { workerAttempt: 2, certificate: `${cert(H)}\n` }), /certificate differs/);
+  // MONO-559: a copy from the folded Linear comment is compared by its core: a1's still refuses, a2's merges.
+  const fold = core => `PR готов к вливанию. От владельца ничего не нужно.\n\n>>> **Для агента**\n\`\`\`text\n${core}\n\`\`\`\n>>>`;
+  await assert.rejects(f.call('merge', { workerAttempt: 2, certificate: fold(botCert) }), /certificate differs/);
   assert.equal(merges(f), 0); assert.equal(f.read().merged, false);
-  assert.equal((await f.call('merge', { workerAttempt: 2 })).state, 'merged');
+  assert.equal((await f.call('merge', { workerAttempt: 2, certificate: fold(cert(H)) })).state, 'merged');
   assert.equal(merges(f), 1);
   // A repeat after the merge (waiting-validation, backfill) is not gated.
   assert.equal((await f.call('merge')).state, 'merged');
+});
+
+test('MONO-559 a Ship report stored folded merges by its core; a folded record with a second certificate never does', async t => {
+  const f = fixture(t), lead = 'PR готов к вливанию. От владельца ничего не нужно.\n\n>>> **Для агента**\n```text\n';
+  const folded = `${lead}${cert(H)}\n\`\`\`\n>>>`, other = cert(H).replace('/pull/1', '/pull/2');
+  manage(f, 1, { certificate: folded });
+  await assert.rejects(f.call('merge', { workerAttempt: 1, certificate: `${folded}\n${other}` }), /one green ship certificate required/);
+  assert.equal(merges(f), 0); assert.equal(f.read().merged, false);
+  assert.equal((await f.call('merge', { workerAttempt: 1, certificate: cert(H) })).state, 'merged');
+  assert.equal(merges(f), 1);
 });
 
 test('AE3 a first attempt registered while the merge gates run is checked again right before the merge', async t => {

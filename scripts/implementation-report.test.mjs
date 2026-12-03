@@ -417,3 +417,31 @@ test('approved-list deliberate removal of English support makes the English regr
     assert.doesNotMatch(result.stdout + result.stderr, /ERR_MODULE_NOT_FOUND|SyntaxError/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('implementation comment opens with the outcome for people and folds the machine fields last (MONO-559)', () => {
+  const report = JSON.parse(fs.readFileSync('scripts/fixtures/short-code-report.json', 'utf8'));
+  const body = implementationComment(report).payload.body, lines = body.split('\n'), fold = lines.indexOf('>>> **Для агента**');
+  assert.equal(lines[0], 'Строка справки исправлена. Передаю на проверку перед PR. От владельца ничего не нужно.');
+  assert.ok(fold > 0 && lines.at(-1) === '>>>' && lines[fold + 1] === '```text' && lines.at(-2) === '```');
+  for (const field of ['phase_result=', 'head=', 'worktree=']) {
+    assert.equal(lines.slice(0, fold).some(line => line.includes(field)), false, `${field} stays out of the human zone`);
+    assert.ok(lines.slice(fold).some(line => line.includes(field)), `${field} sits in the fold`);
+  }
+  assert.match(body, /\nНе проверено\n[\s\S]*\nНайдена поломка\n[\s\S]*\nДоказательства\n- Справка называет действующую команду: confirmed\./);
+  const asked = implementationComment({ ...report, phase_result: 'needs-human', question: 'Какой текст оставить?',
+    capsule: { ...report.capsule, decisions: ['Сверка ```diff``` и ````md````'] } }).payload.body.split('\n');
+  assert.match(asked[0], /От владельца: нужен ответ на вопрос ниже\.$/);
+  assert.equal(asked[1], 'Вопрос: Какой текст оставить?');
+  assert.equal(asked[asked.indexOf('>>> **Для агента**') + 1], '`````text', 'the fence outgrows every backtick run in the machine lines');
+  assert.equal(asked.at(-2), '`````');
+  const own = implementationComment({ ...report, summary: 'Готово. От владельца ничего.' }).payload.body;
+  assert.equal(own.split('\n')[0], 'Готово. От владельца ничего.');
+  const later = implementationComment({ ...report, summary: 'Готово.\nОт владельца ничего.' }).payload.body;
+  assert.equal(later.split('\n')[0], 'Готово. От владельца ничего не нужно.', 'only the first line counts as the owner line');
+  const technical = implementationComment({ ...report, phase_result: 'blocked', question: 'Какой таймаут взять?',
+    tests: { run: 'node --test scripts/x.test.mjs', result: 'зелёные' } }).payload.body.split('\n');
+  assert.match(technical[0], / Нужен ответ на вопрос ниже\.$/, 'a technical question is not put to the owner');
+  const agentFold = technical.indexOf('>>> **Для агента**');
+  assert.ok(technical.indexOf('Проверки: node --test scripts/x.test.mjs') > agentFold, 'the check command sits in the fold');
+  assert.ok(technical.indexOf('Результат проверок: зелёные') < agentFold);
+});
