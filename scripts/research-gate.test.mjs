@@ -194,6 +194,9 @@ test('research-draft finds the advice at the bottom of new documents and in the 
   const bottom = draftFixture('good-advice-bottom.md'), old = draftFixture('good.md');
   assert.deepEqual(lintResearchDraft(bottom, { project: draftProject }).findings, []);
   assert.deepEqual(lintResearchDraft(old, { project: draftProject }).findings, []);
+  const readBack = bottom.replace(/^- /gm, '* ').replace(/\[/g, '\\[').replace(/\]/g, '\\]').replace(/\*\*/g, '\\*\\*');
+  for (const text of [readBack, bottom.replace(/\n/g, '\r\n')])
+    assert.deepEqual(lintResearchDraft(text, { project: draftProject }).findings, []);
   for (const text of [bottom, old]) {
     const none = text.replace('**Совет: делать.**', 'Делать.');
     assert.notEqual(none, text);
