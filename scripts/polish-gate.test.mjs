@@ -26,6 +26,12 @@ const start = (rec, createdAt, { approval = 'approval_status=approved', issues: 
   return { id: `start-${rec.id}`, createdAt, body: ['```text',
     `mono-package: start project=${PROJECT} record=${rec.id} sha256=${parsed.hash} issues=${pairs} research=${PROJECT} by=owner`, ...(approval ? [approval] : []), '```'].join('\n') };
 };
+// MONO-558: the two-zone form puts a human sentence first and the leading text fence into the trailing fold.
+const folded = row => {
+  const end = row.body.indexOf('\n```', 4) + 4;
+  return { ...row, body: 'Запись пакета для человека. От владельца ничего не нужно.' + row.body.slice(end).replace(/\n*$/, '') +
+    '\n\n>>> **Для агента**\n' + row.body.slice(0, end) + '\n>>>' };
+};
 // A connected tester: the product config has a qa recipe.
 const QA = { mode: 'terminal', install: [], start: 'node --version', ready: { command: 'git rev-parse HEAD', identity: 'copy SHA' },
   data: { source: 'local-fixtures', description: 'scratch' }, forbiddenActions: ['external writes'] };
@@ -264,4 +270,15 @@ test('MONO-529 review 3: offset record times, the header sha256 and a start with
   const config = path.join(dir, 'config.json'); fs.writeFileSync(config, JSON.stringify({ qa: QA, polishGate: { since: RELEASE } }));
   const cli = spawnSync(process.execPath, [path.resolve('scripts/polish-gate.mjs'), 'kind', '--dump', dir, '--config', config], { encoding: 'utf8' });
   assert.deepEqual([cli.status, JSON.parse(cli.stdout).code], [1, 'start-without-record']);
+});
+
+test('MONO-558: a folded package record and start read the same as the older order', () => {
+  const plain = record({ id: 'r1', createdAt: '2026-12-04T00:00:00.000Z', tasks: [T1, T2, POLISH] });
+  const fold = folded(plain);
+  assert.ok(fold.body.startsWith('Запись пакета') && fold.body.endsWith('```\n>>>'));
+  assert.deepEqual(packageRecords([fold]).get('r1'), packageRecords([plain]).get('r1'));
+  for (const comments of [[fold, folded(start(plain, '2026-12-04T01:00:00.000Z'))], [fold, start(plain, '2026-12-04T01:00:00.000Z')]]) {
+    assert.equal(kindEnabled({ projectId: PROJECT, comments, since: RELEASE }).kind, true);
+    assert.equal(checkPolishPackage({ comments, since: RELEASE, issues: issues() }).code, 'pass');
+  }
 });

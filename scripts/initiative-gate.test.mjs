@@ -59,6 +59,18 @@ test('initiative owner approval binds read-back bodies, ignoring entity updatedA
   check('pass');
 }));
 
+// MONO-558: the two-zone form (human sentence first, the text fence folded last) passes the same check.
+test('MONO-558: a folded initiative approval passes; a changed brief under it is still stale', () => fixture(({ change, check }) => {
+  change('comments-1.json', p => {
+    const body = p.comments[0].body, end = body.indexOf('\n```', 4) + 4;
+    p.comments[0].body = 'Инициатива утверждена, дальше проекты карты. От владельца ничего не нужно.\n\nРешение владельца: согласен с картой.' +
+      body.slice(end) + '\n\n>>> **Для агента**\n' + body.slice(0, end) + '\n>>>';
+  });
+  assert.equal(check('pass').recordId, 'c6879994-01d9-45f1-891d-08f17eeea6ee');
+  change('initiative.json', d => { d.description += '\nЕщё строка.'; });
+  check('stale-brief');
+}));
+
 test('initiative fixture bytes retain the anonymized raw responses and their manifest', () => {
   for (const line of fs.readFileSync(new URL('MANIFEST.sha256', samples), 'utf8').trim().split('\n')) {
     const [expected, name] = line.split('  ');
