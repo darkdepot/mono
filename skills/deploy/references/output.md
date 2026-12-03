@@ -63,8 +63,9 @@
 
 ## Closeout
 
-Close Issue at confirmed merge; comment outcome, version ID/address, each check,
-unverified reason/checker/date, rollback/repair and project update; read back.
+Close Issue at confirmed merge; comment outcome/owner need first, each check,
+unverified reason/checker/date, rollback/repair, project update, then folded
+version ID/address; read back.
 QA `blocked`: no merge, its `lists` go to the Issue, `holding` first. Merge
 `tester`: add its line. Outcome
 `qa.lists`: comment all four; `standGap` adds «Влито с пометкой: <что>».

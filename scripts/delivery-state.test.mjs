@@ -273,3 +273,13 @@ test('ship-green-certificate: publication and landing share issue/head/PR valida
     assert.deepEqual(landedShip(root, entry), { repo: 'owner/repo', pr: 162, head, branch: 'main' }, 'a refused round is terminal and never blocks landing forever');
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test('ship certificate reads the same fields in the folded two-zone record and the older bare block (MONO-559)', async () => {
+  const { validateShipCertificate } = await import('./ship-certificate.mjs');
+  const head = 'a'.repeat(40), block = `mono-ship green certificate\nShip: green\nIssue(s): MONO-559\nHead SHA: ${head}\nPR: https://github.com/owner/repo/pull/7\nБот: молчал\nNext: mono:deploy`;
+  const folded = `PR готов к вливанию: ревью и проверки зелёные. От владельца ничего не нужно.\n\n>>> **Для агента**\n\`\`\`text\n${block}\n\`\`\`\n>>>`;
+  const expected = { repo: 'owner/repo', pr: 7, head, bot: 'молчал' };
+  for (const certificate of [block, folded]) assert.deepEqual(validateShipCertificate({ issue: 'MONO-559', head, certificate }), expected);
+  assert.throws(() => validateShipCertificate({ issue: 'MONO-559', head, certificate: `${folded}\n${block}` }), /one green ship certificate/);
+  assert.throws(() => validateShipCertificate({ issue: 'MONO-559', head, certificate: folded.replace('Ship: green', 'Ship: red') }), /mismatch/);
+});

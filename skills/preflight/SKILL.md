@@ -55,7 +55,7 @@ Statuses: ready, blocked, drift-candidate, needs-human. Ship judges unconfirmed
 drift; package expansion needs handoff/atomic repair. Apply lane freeze/exit and
 Tiny Output; acting user leads new follow-ups, existing owners remain.
 
-Certificate:
+Certificate (folded):
 
 ```text
 mono-preflight certificate

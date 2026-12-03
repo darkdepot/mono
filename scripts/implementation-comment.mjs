@@ -3,28 +3,43 @@ import { canonical, digest } from './runtime.mjs';
 // The worker posts this body itself through Linear MCP and reads it back.
 import { preCaptureStop } from './delivery-criteria.mjs';
 
+// MONO-559: two zones. The first line says what happened and whether the owner is needed; the
+// human sections follow; the machine fields (phase_result=, head=, worktree=, commands, start,
+// decisions, files) sit last in the folded agent block, inside a text fence longer than any run
+// of backticks they carry. Nothing parses this body; the saved report stays the evidence.
+const AGENT_FOLD = '>>> **Для агента**';
+
+function ownerNeed(report) {
+  if (report.question) return 'От владельца: нужен ответ на вопрос ниже.';
+  if (report.phase_result === 'needs-human') return 'От владельца: нужно решение, причина ниже.';
+  return /От владельца/.test(report.summary) ? '' : 'От владельца ничего не нужно.';
+}
+
 export function implementationComment(report) {
   const refusal = preCaptureStop(report);
-  const lines = [report.summary, '', 'Не проверено',
+  const [first, ...rest] = report.summary.split('\n'), owner = ownerNeed(report);
+  const human = [owner ? `${first} ${owner}` : first, ...rest,
+    ...(report.question ? [`Вопрос: ${report.question}`] : []),
+    ...(report.recommendation ? [`Рекомендация: ${report.recommendation}`] : []), '', 'Не проверено',
     ...report.not_verified.map(x => `- ${x.what}: ${x.why}. Риск: ${x.risk}`), '', 'Найдена поломка',
     ...report.criteria.filter(x => x.outcome === 'broken').map(x => `- ${x.criterion}: ${x.result}`), '', 'Доказательства',
-    `phase_result=${report.phase_result}; reason=${report.reason ?? 'none'}`,
     ...(refusal ? [`Остановка до захвата: ${refusal.reason}`,
-      `Команда: ${report.pre_capture_stop.command}; exit=${report.pre_capture_stop.exit}`,
       `Ожидаемый формат: ${refusal.expected_format.join(' → ')}`,
       ...(refusal.missing_labels.length ? [`Недостающие метки: ${refusal.missing_labels.join(', ')}`] : [])] : []),
-    ...report.criteria.map(x => `- ${x.criterion}: done=${x.done}, ${x.outcome}. ${x.proof}. ${x.result}. head=${x.head}; worktree=${x.worktree_fingerprint}`),
+    ...report.criteria.map(x => `- ${x.criterion}: ${x.outcome}. ${x.proof}. ${x.result}`),
     ...(report.verification_items ?? []).map(x => `- ${x.item}: ${x.status}. ${x.evidence}`),
     ...(report.text ? ['', report.text] : []),
     ...(report.tests ? ['', `Проверки: ${report.tests.run}`, `Результат: ${report.tests.result}`] : []),
+    ...(report.notes ? [report.notes] : []), '', 'Не строил',
+    ...report.not_built.map(x => `- ${x.what}: ${x.reason}`)];
+  const machine = [`phase_result=${report.phase_result}; reason=${report.reason ?? 'none'}`,
+    ...(refusal ? [`Команда: ${report.pre_capture_stop.command}; exit=${report.pre_capture_stop.exit}`] : []),
+    ...report.criteria.map(x => `- ${x.criterion}: done=${x.done}, ${x.outcome}. head=${x.head}; worktree=${x.worktree_fingerprint}`),
     ...(report.changed_files?.length ? [`Файлы: ${report.changed_files.join(', ')}`] : []),
-    ...(report.notes ? [report.notes] : []),
-    '', 'Старт', `${report.issue}, попытка ${report.attempt}; ${report.branch ?? 'ветка из диспатча'}; head=${report.head}`,
-    ...report.capsule.decisions.map(x => `- ${typeof x === 'string' ? x : canonical(x)}`), '', 'Не строил',
-    ...report.not_built.map(x => `- ${x.what}: ${x.reason}`),
-    ...(report.question ? ['', `Вопрос: ${report.question}`] : []),
-    ...(report.recommendation ? [`Рекомендация: ${report.recommendation}`] : [])];
-  const body = lines.join('\n');
+    `Старт: ${report.issue}, попытка ${report.attempt}; ${report.branch ?? 'ветка из диспатча'}; head=${report.head}`,
+    ...report.capsule.decisions.map(x => `- ${typeof x === 'string' ? x : canonical(x)}`)].join('\n');
+  const fence = '`'.repeat(Math.max(3, ...[...machine.matchAll(/`+/g)].map(match => match[0].length + 1)));
+  const body = [...human, '', AGENT_FOLD, `${fence}text`, machine, fence, '>>>'].join('\n');
   return { id: `implementation-report:${digest(body)}`, operation: 'comment', target: report.issue, payload: { body } };
 }
 
