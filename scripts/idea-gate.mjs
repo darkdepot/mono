@@ -424,7 +424,10 @@ export function lintNotes(notes, repo = repositoryRoot()) {
 }
 
 // The first line a person sees in the Idea approval record and the folded block that carries its machine line.
-const IDEA_LEAD = 'Описание идеи утверждено и записано в проект. От владельца ничего не нужно.';
+// It follows the product's Linear language, so the stage can publish the generated file unchanged.
+const IDEA_LEAD = { ru: 'Описание идеи утверждено и записано в проект. От владельца ничего не нужно.',
+  en: 'The idea description is approved and recorded in the project. Nothing is needed from the owner.' };
+const ideaLead = config => IDEA_LEAD[{ English: 'en', en: 'en' }[config.languages?.linear] ?? 'ru'];
 const AGENT_FOLD = '>>> **Для агента**';
 // The owner's visible lines of an Idea record: «Решение владельца: …» first, then optional «Поправка: …» and
 // «Ведёт оркестратор: …». Nothing here may open a fence or a fold, or pose as a machine or brief line.
@@ -456,7 +459,7 @@ function recordIdea(options, config) {
     const fence = '`'.repeat(Math.max(3, ...runs.map(length => length + 1)));
     // MONO-558: two zones. The human sentence and the owner's lines come first, the approved
     // snapshot and the brief stay visible, the machine line sits last in the folded agent block.
-    comment = `${IDEA_LEAD}\n\n${decision}${fence}mono-idea-snapshot\n${draft}\n${fence}\n\nБриф: ${options['--brief']}\n\n` +
+    comment = `${ideaLead(config)}\n\n${decision}${fence}mono-idea-snapshot\n${draft}\n${fence}\n\nБриф: ${options['--brief']}\n\n` +
       `${AGENT_FOLD}\n\`\`\`text\nmono-idea: approved project=${options['--project']} sha256=${fingerprint}\n\`\`\`\n>>>`;
     // The brief link is outside the unchanged approval fingerprint.
     approvedRecord({ id: 'record', body: comment }, options['--project'], headings);

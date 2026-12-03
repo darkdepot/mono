@@ -217,6 +217,7 @@ for (const host of ['claude-code', 'codex']) {
     for (const n of [2, 3]) for (const suffix of ['.json', '.request.json']) fs.unlinkSync(path.join(root, `dump/comments-${n}${suffix}`));
     verify(s.verify, 'pass');
     assert.match(s.body, /^## What\n/);
+    assert.ok(s.comment.startsWith('The idea description is approved and recorded in the project. Nothing is needed from the owner.\n\n'));
     // An unrelated later record must never stand in for the expected one.
     single.comments[1].body = noNotes;
     single.comments[0].body = 'Unrelated comment';
