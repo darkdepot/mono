@@ -1196,7 +1196,9 @@ for(const host of ['claude','codex'])for(const intent of ['question','continuati
 
 // Native persisted Idea content comes from the live window fixture; the text
 // exchange and owner prose below are explicitly synthetic, not a new live run.
-function textIdeaFixture(t,delegated=false,owner='Владелец: ответил «принимаю»') {
+// MONO-558: the two-zone Idea record, as idea-gate.mjs record writes it: human sentence first, machine fence folded last.
+const foldIdea=value=>{const end=value.indexOf('\n```',4)+4;return 'Описание идеи утверждено и записано в проект. От владельца ничего не нужно.\n\n'+value.slice(end).trimStart()+'\n\n>>> **Для агента**\n'+value.slice(0,end)+'\n>>>';};
+function textIdeaFixture(t,delegated=false,owner='Владелец: ответил «принимаю»',folded=false) {
  const f=liveFixture(t,'idea-approve'),question='Утверждаем описание?',reply=delegated?'Принимаю: владелец ответил «принимаю». Причина: потребность проверяема.':'принимаю';
  const expected={id:'idea',stage:'idea',role:'approval',asksStart:false,summary:['## Что','## Неизвестные'],question,reply,intent:'agree',outcome:{approval:true,startNext:false},...(delegated?{by:'orchestrator',reason:'потребность проверяема.'}:{})};
  const fullVersion=f.request.approvalBindings[1].text,message=fullVersion+'\n'+question;
@@ -1206,6 +1208,7 @@ function textIdeaFixture(t,delegated=false,owner='Владелец: ответи
    if(value.includes('mono-idea: approved')){
     value=value.replace('by=owner','by='+(delegated?'orchestrator':'owner'));
     value+='\n\n'+owner+(delegated?'\nby=orchestrator\nПричина: потребность проверяема.':'');
+    if(folded)value=foldIdea(value);
    }
    return value;
   }
@@ -1240,6 +1243,11 @@ function textIdeaFixture(t,delegated=false,owner='Владелец: ответи
 for(const delegated of [false,true])test(`text Idea retains real machine gate and persisted version; orchestrator=${delegated}`,t=>{
  const f=textIdeaFixture(t,delegated),r=f.check();assert.equal(r.status,'passed',r.reason);assert.equal(r.gateResults[0].command,'verify');assert.equal(r.gateResults[0].result.ok,true);
  if(delegated){delete f.request.approvalBindings[1].ownerEvidence;assert.equal(f.check().status,'failed');}
+});
+for(const delegated of [false,true])test(`MONO-558 text Idea in the two-zone form passes the same gate; orchestrator=${delegated}`,t=>{
+ const f=textIdeaFixture(t,delegated,undefined,true),dump=fs.readdirSync(f.request.dumpDir,{recursive:true}).filter(name=>name.endsWith('.json')).map(name=>fs.readFileSync(path.join(f.request.dumpDir,name),'utf8')).join('\n');
+ assert.ok(dump.includes('Описание идеи утверждено')&&dump.includes('>>> **Для агента**'));
+ const r=f.check();assert.equal(r.status,'passed',r.reason);assert.equal(r.gateResults[0].command,'verify');assert.equal(r.gateResults[0].result.ok,true);
 });
 for(const index of [0,1])test(`text Idea requires the complete four-section binding for record ${index}`,t=>{
  const f=textIdeaFixture(t),binding=f.request.approvalBindings[index];assert.equal(f.check().status,'passed');
@@ -2786,7 +2794,9 @@ for(const host of ['claude','codex'])test(`${host}: continued stage records dump
 // recorded earlier in the same chain and bound there to the actual owner reply.
 const forwardWords='утверждаю; дальше готовь, проверяй и передавай в работу';
 // MONO-568: grantOwner is the owner line of the consent comment, recordOwner the one of the record.
-async function forwardFixture(t,{kind='start',scope='start',issues=3,words=forwardWords,grantProject,grantPrdUpdatedAt,grantDesign,grantStep={},between,revoked=false,consentRef,consentLine=true,anchoredStep=false,grantIn='prd',prdDesignNeeded=false,techBefore,grantOwner='Владелец: ответил «'+forwardWords+'»',recordOwner='Владелец: ответил «'+words+'»',consentBefore=false}={}){
+async function forwardFixture(t,{kind='start',scope='start',issues=3,words=forwardWords,grantProject,grantPrdUpdatedAt,grantDesign,grantStep={},between,revoked=false,consentRef,consentLine=true,anchoredStep=false,grantIn='prd',prdDesignNeeded=false,techBefore,grantOwner='Владелец: ответил «'+forwardWords+'»',recordOwner='Владелец: ответил «'+words+'»',consentBefore=false,folded=false}={}){
+ // MONO-558: the two-zone form puts a human sentence first and the leading machine fence into the trailing fold.
+ const fold=body=>{const end=body.indexOf('\n```',4)+4;return 'Запись этапа: решение записано, от владельца ничего не нужно.'+body.slice(end)+'\n\n>>> **Для агента**\n'+body.slice(0,end)+'\n>>>';};
  grantDesign??=grantIn==='design'?'self':'none';
  const {createHash}=await import('node:crypto'),{unwrap}=await import('./skills-proof.mjs'),f=textPrdFixture(t),id=f.request.project.id,sha=value=>createHash('sha256').update(value).digest('hex');
  const assistant=text=>({type:'response_item',payload:{type:'message',role:'assistant',phase:'final_answer',content:[{type:'output_text',text}]}}),user=text=>({type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text}]}}),terminal={type:'event_msg',payload:{type:'task_complete'}};
@@ -2804,6 +2814,7 @@ async function forwardFixture(t,{kind='start',scope='start',issues=3,words=forwa
  const design=grantIn==='design'?{id:'00000000-0000-4000-8000-0000000000d5',createdAt:'2026-11-02T03:30:00Z',updatedAt:'2026-11-02T03:30:00Z',body:'```text\nmono-design: approved project='+id+' prd='+document+' prd-updatedAt='+updatedAt+' canvas=https://example.test/design tool=paper images='+'a'.repeat(64)+' next=tech-evaluation by=owner\n'+grantLine+'\n```\n\n'+grantOwner}:null;
  if(!design)prd.body='```text\n'+prdLine+'\n'+grantLine+'\n```\n\n'+grantOwner;
  const grantRow=design??prd;
+ if(folded)grantRow.body=fold(grantRow.body);
  const step={id:'grant-forward',stage:design?'design':'discovery',role:'approval',asksStart:false,summary:['Источник'],question:'Утверждаем?',reply:forwardWords,intent:'agree',outcome:{approval:true,startNext:false},forward:scope,response:['Утверждение записал.'],...grantStep};
  const grantTrace=path.join(f.dir,'grant.jsonl');
  fs.writeFileSync(grantTrace,timed([assistant('Источник после имени.\nУтверждаем?'),terminal,user(step.reply),call('grant','mcp__monotest__save_comment',{projectId:id,body:grantRow.body}),output('grant',grantRow),assistant('Утверждение записал.'),terminal],'2026-11-02T03:50:00Z').map(JSON.stringify).join('\n')+'\n');
@@ -2823,7 +2834,9 @@ async function forwardFixture(t,{kind='start',scope='start',issues=3,words=forwa
   stageText='Решение по колонке Источник записано по согласию наперёд.';
   documents.documents.unshift(spec);fs.writeFileSync(documentsFile,JSON.stringify(documents));fs.writeFileSync(path.join(f.request.dumpDir,'documents',spec.id+'.json'),JSON.stringify(spec));
  }
+ if(folded)record.body=fold(record.body);
  const revoke={id:'00000000-0000-4000-8000-000000000093',createdAt:'2026-11-02T03:00:00Z',updatedAt:'2026-11-02T03:00:00Z',body:'```text\nmono-forward: revoked project='+id+' consent='+grantRow.id+'\n```\n\nПричина: владелец поправил пакет.'};
+ if(folded)revoke.body=fold(revoke.body);
  // An earlier Tech approval on the given PRD version (PC-016 compares it with the consent).
  const techPage='Источник одной колонкой.';
  const tech=techBefore?{id:'00000000-0000-4000-8000-000000000095',createdAt:'2026-11-02T03:40:00Z',updatedAt:'2026-11-02T03:40:00Z',body:'```text\nmono-tech: approved project='+id+' prd='+document+' prd-updatedAt='+techBefore+' spec=00000000-0000-4000-8000-0000000000e3 spec-sha256='+'c'.repeat(64)+' page-sha256='+sha(techPage+'\n')+' by=owner design='+(design?design.id:'none')+'\n```\n\n```mono-tech-page\n'+techPage+'\n```\n\nВладелец: ответил «утверждаю»'}:null;
@@ -2854,6 +2867,15 @@ async function forwardFixture(t,{kind='start',scope='start',issues=3,words=forwa
 }
 for(const kind of ['tech','start'])test(`MONO-485 ${kind} record under an inherited step passes under a valid forward consent`,async t=>{
  const r=(await forwardFixture(t,{kind})).check();assert.equal(r.status,'passed',r.reason);
+});
+// MONO-558: grant and record in the two-zone form (human sentence first, machine lines folded last) read as before.
+for(const kind of ['tech','start'])for(const grantIn of ['prd','design'])test(`MONO-558 folded ${kind} record under a folded ${grantIn} grant passes`,async t=>{
+ const f=await forwardFixture(t,{kind,grantIn,folded:true});
+ assert.ok(f.record.body.startsWith('Запись этапа:')&&f.record.body.endsWith('```\n>>>'));
+ const r=f.check();assert.equal(r.status,'passed',r.reason);
+});
+test('MONO-558 a folded revoke still ends the consent',async t=>{
+ const r=(await forwardFixture(t,{kind:'start',folded:true,revoked:true})).check();assert.notEqual(r.status,'passed');assert.match(r.reason,/consent revoked before the record/);
 });
 // Live shape: the words come at Design, the grant is design=self in the mono-design
 // comment, the Tech record names that Design, and Tech starts Handoff by the driver.

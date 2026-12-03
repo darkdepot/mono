@@ -113,7 +113,10 @@ until its own Idea stage: an item line and optional «Зависит от» line
 Idea then handles it as a Project without the three sections: preserve the
 whole replaced body in the Brief’s «Отброшено», then write the three sections
 and Brief under the ordinary approval rules. Before replacing the body, preserve the
-replaced text verbatim in the Brief’s «Отброшено», with its source and reason.
+whole replaced text in the Brief’s «Отброшено», with its source and reason: verbatim
+except harsh passages (`references/owner-dialog.md`), each replaced by a bracketed
+paraphrase with the same meaning. Idea's read-back compares the archive with that
+copy, not with the original body; archive entries already written stay unchanged.
 The approval comment retains the approved snapshot and a Brief link instead of notes. The approved
 Project stays in Idea until the owner starts Research, or the orchestrator starts
 it for a delegated Project (PC-019); Idea approval always remains with the owner.

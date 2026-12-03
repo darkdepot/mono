@@ -34,6 +34,27 @@ test('tech approval binds raw documents and the approved page, not spec updatedA
   check('pass');
 }));
 
+// MONO-558: the new two-zone record puts the page on view before the folded record line; older records keep it after.
+const twoZones = body => {
+  const record = body.slice(0, body.indexOf('\n```\n') + 4), page = body.slice(body.indexOf('```mono-tech-page'));
+  return `Техническое решение утверждено. Дальше нарезка, от владельца ничего не нужно.\n\nРешение владельца: согласен со страницей.\n\n${page}\n\n>>> **Для агента**\n${record}\n>>>`;
+};
+test('MONO-558: the page before or after the record line passes; a swapped page under the old hash fails', () => fixture(({ change, check }) => {
+  change('comments-1.json', p => { p.comments[0].body = twoZones(p.comments[0].body); p.comments[1].body = `PRD утверждён.\n\n>>> **Для агента**\n${p.comments[1].body}\n>>>`; });
+  assert.equal(check('pass').recordId, 'tech-record');
+  change('comments-1.json', p => { p.comments[0].body = p.comments[0].body.replace('Строим: одно', 'Строим: другое'); });
+  check('bad-record');
+}));
+test('MONO-558: a second page in the record fails in either order', () => {
+  for (const order of [body => twoZones(body), body => body]) fixture(({ change, check }) => {
+    change('comments-1.json', p => {
+      const body = order(p.comments[0].body), page = body.slice(body.indexOf('```mono-tech-page'), body.indexOf('```', body.indexOf('```mono-tech-page') + 3) + 3);
+      p.comments[0].body = body + '\n\n' + page;
+    });
+    check('bad-record');
+  });
+});
+
 test('changed PRD or latest PRD approval invalidates tech approval', () => fixture(({ read, write, change, check }) => {
   const prd = read('prd.json');
   change('prd.json', d => { d.updatedAt = '2026-10-21T04:00:00.000Z'; });

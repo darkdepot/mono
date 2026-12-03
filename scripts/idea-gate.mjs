@@ -423,6 +423,23 @@ export function lintNotes(notes, repo = repositoryRoot()) {
   return warnings;
 }
 
+// The first line a person sees in the Idea approval record and the folded block that carries its machine line.
+// It follows the product's Linear language, so the stage can publish the generated file unchanged.
+const IDEA_LEAD = { ru: 'Описание идеи утверждено и записано в проект. От владельца ничего не нужно.',
+  en: 'The idea description is approved and recorded in the project. Nothing is needed from the owner.' };
+// Russian by default (no language set) and for Russian; English for English and any other language.
+const ideaLead = config => IDEA_LEAD[[undefined, 'Russian', 'ru'].includes(config.languages?.linear) ? 'ru' : 'en'];
+const AGENT_FOLD = '>>> **Для агента**';
+// The owner's visible lines of an Idea record: «Решение владельца: …» first, then optional «Поправка: …» and
+// «Ведёт оркестратор: …». Nothing here may open a fence or a fold, or pose as a machine or brief line.
+function ownerLines(text) {
+  const lines = text.replace(/\r\n/g, '\n').replace(/\n+$/, '').split('\n');
+  if (!/^Решение владельца: \S/.test(lines[0]) || lines.slice(1).some(line => line.startsWith('Решение владельца')) ||
+      lines.some(line => /^ {0,3}(?:`{3,}|~{3,})/.test(line) || /^\s*(?:>>>|mono-|Бриф:)/.test(line) || line.includes('Владелец: ответил ')))
+    fail('read-failed');
+  return lines.join('\n');
+}
+
 function recordIdea(options, config) {
   if (!options['--draft'] || !options['--out'] || !options['--config']) fail('read-failed');
   const draft = fs.readFileSync(options['--draft'], 'utf8'), headings = configuredHeadings(config);
@@ -437,11 +454,14 @@ function recordIdea(options, config) {
   if (options['--project']) {
     const brief = options['--brief'];
     if (!uuid(options['--project']) || !/^https:\/\/[^\s<>()`]+$/u.test(brief ?? '') || !new URL(brief).hostname) fail('read-failed');
+    // Without --decision (a session still on the older record steps) the owner's lines are not in the file.
+    const decision = options['--decision'] ? `${ownerLines(fs.readFileSync(options['--decision'], 'utf8'))}\n\n` : '';
     const runs = [...draft.matchAll(/`+/g)].map(match => match[0].length);
     const fence = '`'.repeat(Math.max(3, ...runs.map(length => length + 1)));
-    comment = `\`\`\`text\nmono-idea: approved project=${options['--project']} sha256=${fingerprint}\n\`\`\`\n\n` +
-      `${fence}mono-idea-snapshot\n${draft}\n${fence}\n\nБриф: ${options['--brief']}`;
-    comment = comment.replace(/[\r\n]+$/, '');
+    // MONO-558: two zones. The human sentence and the owner's lines come first, the approved
+    // snapshot and the brief stay visible, the machine line sits last in the folded agent block.
+    comment = `${ideaLead(config)}\n\n${decision}${fence}mono-idea-snapshot\n${draft}\n${fence}\n\nБриф: ${options['--brief']}\n\n` +
+      `${AGENT_FOLD}\n\`\`\`text\nmono-idea: approved project=${options['--project']} sha256=${fingerprint}\n\`\`\`\n>>>`;
     // The brief link is outside the unchanged approval fingerprint.
     approvedRecord({ id: 'record', body: comment }, options['--project'], headings);
   }
@@ -600,8 +620,9 @@ function approvalChain(root, config) {
           !uuid(t.spec) || !Number.isFinite(date(t['prd-updatedAt'])) ||
           !/^[a-f0-9]{64}$/.test(t['spec-sha256']) || !/^[a-f0-9]{64}$/.test(t['page-sha256']) ||
           (t.design !== undefined && t.design !== 'none' && !/^[A-Za-z0-9-]+$/.test(t.design)) ||
+          // MONO-558: the page stands before (new two-zone form) or after (older records) the record
+          // line; the one page and its hash bind it, so a swapped page under the old hash still fails.
           pages.length !== 1 || !pages[0].content.trim() ||
-          tech.fenced.indexOf(pages[0]) < tech.fenced.indexOf(tech.record) ||
           sha256(pages[0].content + '\n') !== t['page-sha256']) fail('bad-record');
     }
     return { projectId, prd, design, tech };
@@ -775,7 +796,7 @@ function authoringMain(argv) {
   const command = argv.shift(), options = {};
   let result;
   try {
-    const allowed = { record: ['--project', '--draft', '--brief', '--brief-draft', '--config', '--out'],
+    const allowed = { record: ['--project', '--draft', '--brief', '--brief-draft', '--decision', '--config', '--out'],
       verify: ['--project', '--dump', '--expect', '--config'], helper: ['--host', '--config'] }[command];
     while (argv.length) {
       const key = argv.shift();

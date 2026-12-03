@@ -58,6 +58,12 @@ their scope in the decision line. Older quoted records stay valid; machine lines
 relay of the real reply to Idea and `mono:issue`, and the other three contracts do not
 change. The bounded Project fingerprint changes with this rule.
 
+MONO-569 explicitly changes PC-013: the replaced body goes to the Brief's «Отброшено»
+whole and verbatim except harsh passages (`references/owner-dialog.md`), each replaced
+by a bracketed paraphrase with the same meaning; Idea's read-back compares the archive
+with that copy. Archive entries already written stay unchanged; machine lines and the
+other three contracts do not change. The bounded Project fingerprint changes with this rule.
+
 | Contract source | Rule ID | Named consumers |
 | --- | --- | --- |
 | `references/contracts/project.md#PC-001` | `PC-001` | `mono:initiative`, `mono:idea`, `mono:research`, `mono:handoff`, `mono:check`, `mono:review`, `scripts/lint-mono-artifacts.mjs` |

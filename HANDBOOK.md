@@ -172,6 +172,15 @@ Handoff: Bash без фона с тем же таймаутом; проверя�
 наперёд и одобрения задачи без проекта это одна строка вне заборов «Решение
 владельца: …», в остальных текстах обычная фраза; при поправке ещё «Поправка: …».
 Прежние записи с «Владелец: ответил «…»» действительны для всех проверок.
+Записи Idea, PRD, Design, Tech Evaluation, пакета, старта, согласия наперёд и
+инициативы идут в две зоны: первая строка для человека (что утверждено, нужно ли
+что-то от владельца), на виду строки решения, снимок идеи, страница техлида или
+пакет, последним свёрнутый блок `>>> **Для агента**` … `>>>` с машинными строками в
+заборе `text`. Текст машинных строк прежний; разборщики ищут их по всему
+комментарию, старые записи с машинной строкой первой действительны.
+Перед публикацией писатель сам перечитывает текст и пересказывает по-деловому
+цитаты владельца, мат, оценки, капс и эмоции; работа не ждёт (`owner-dialog.md`,
+самопроверка писателя). Исполнителю это одно предложение в `human-friendly-output.md`.
 Стенд этапов требует строку решения у ответа с полем `decision` (якоря сценария),
 старую цитату у ответа без него; под согласием наперёд запись повторяет строку
 решения согласия байт в байт рядом со ссылкой. Idea хранит показанное в `shown.md`, согласованное в `approved.md`;
@@ -206,8 +215,8 @@ Idea называет найденную связь с инициативой и
 подтверждения. Нет инициативы — прежний путь.
 
 Проект карты с двумя строками без брифа проходит обычный Idea без трёх разделов:
-прежнее тело записывается целиком в «Отброшено» брифа Linear и читается обратно
-перед заменой. Подтверждённая привязка выполняется и при возврате без записи Idea,
+прежнее тело записывается целиком в «Отброшено» брифа Linear (резкие места
+пересказом в квадратных скобках) и читается обратно перед заменой. Подтверждённая привязка выполняется и при возврате без записи Idea,
 когда прежнее тело остаётся. Контекст условный:
 [справка Idea](skills/idea/references/initiative.md); обязательное чтение до
 20 480 байт. Idea не перенаправляет разговор в Initiative автоматически;
@@ -304,6 +313,8 @@ Discovery без второй остановки.
 первого утверждения другая версия PRD всегда требует нового показа. Второе
 исключение: правка ровно отложенного пункта через Discovery.
 Формат и порядок записи: [запись техлида](skills/tech-evaluation/references/spec.md).
+Проверка записи техлида принимает страницу до и после строки `mono-tech`, но ровно
+одну и с прежним `page-sha256`: подменённая страница при прежнем отпечатке отклоняется.
 Явная правка контрактов Tech Spec и проекта по решению владельца 21.10.2026;
 их SHA-256 обновлены, доставка снимка задач не меняется.
 
@@ -331,7 +342,9 @@ Discovery без второй остановки.
 референсы, 2–3 направления разной раскладки, сценарии и состояния; правка на месте — одно решение и показ.
 Проверка по картинке до показа. Замечания — полными ветками Paper или
 сообщениями в сессии Wonder и Figma; общее правило, правило продукта или разовая правка.
-Память вкуса пишет дизайнер только с согласия владельца. Общий порядок отделён
+Память вкуса пишет дизайнер только с согласия владельца; новое правило звучит
+по-деловому, без цитаты резких слов; формулировки прежних правил не переписываются,
+вес по согласию растёт как раньше. Общий порядок отделён
 от условно читаемых справок [Paper](skills/design/references/paper.md),
 [Wonder](skills/design/references/wonder.md) и [Figma](skills/design/references/figma.md). PRD меняет Discovery одним касанием с утверждением макета.
 
@@ -410,7 +423,8 @@ Deploy поставляет доказательство доставки, но 
 по умолчанию до 1024 (`maxDimension` больше); `canvas` — ссылка на страницу задачи с
 `node-id`. Порядок страниц, «✓» и сборка главного файла в Figma ждут первой живой задачи.
 UI-задача получает строку дизайна и пути к памяти/картинкам, применимые правила
-обоих слоёв текстом в снимке контекста. Задачи без макета, включая без проекта,
+обоих слоёв текстом в снимке контекста; правило с резким источником Handoff и
+mono:issue пересказывают по-деловому с тем же смыслом, «верно / неверно» и весом. Задачи без макета, включая без проекта,
 применяют правила. Диспатч кладёт PNG конкретной записи в снимок задачи вне
 рабочего дерева и коммита; исполнитель читает оттуда. Live QA Deploy в браузере
 сверяет изменённые экраны с этими PNG и вкусом; расхождения исправляются обычным
@@ -650,9 +664,9 @@ raw idea → recorded owner approval → Project in Idea → owner or delegated 
 
 1. **Capture.** `mono:idea` shows the complete four-section description, position and contextual question as its final message. The owner agrees in words. Only the named small correction is added; record and verify before any authorized Research start. Orchestrated Idea requires the exact shown text, question and verbatim owner reply.
 2. **Research.** `mono:research` checks Idea and reads the project Brief before moving to Discovery, gathers facts, then adds up to three sourced findings to the Brief without approval. It reads back the document and stage log, verifies and closes its task before the final result. It asks only about starting Discovery, never about approving the Research document.
-3. **Discover.** `mono:discovery` starts from the project Brief and studies the product and Research, asks unknown meaning questions one at a time in text, compares outcomes and prepares the PRD before its final summary, position and question. Record the corrected document version, design route and exact reply before closing and checking the stage.
+3. **Discover.** `mono:discovery` starts from the project Brief and studies the product and Research, asks unknown meaning questions one at a time in text, compares outcomes and prepares the PRD before its final summary, position and question. Record the corrected document version, design route and the owner's decision line («Решение владельца: …», a business paraphrase) before closing and checking the stage.
 4. **Design.** `mono:design` reads the project Brief and uses product memory and exemplars and shows checked mockup images before its final text summary, position and approval question. An image correction needs a new show. Record immutable PNGs, verify and return to the parent; Design does not start the next stage.
-5. **Evaluate.** `mono:tech-evaluation` reads the project Brief and checks the solution and shows its page, position and contextual question as its final message. Approval records the corrected Tech Spec and exact owner words; Handoff starts only when authorized.
+5. **Evaluate.** `mono:tech-evaluation` reads the project Brief and checks the solution and shows its page, position and contextual question as its final message. Approval records the corrected Tech Spec and the owner's decision line; Handoff starts only when authorized.
 6. **Package.** `mono:handoff` reconciles the Brief with approved inputs before recording, reviews and records the package and execution Issues, checks each and sets Ready before its final summary, position and start question. Work starts only on agreement to that question or explicit owner words; delegation needs an explicit request.
 7. **Start.** `mono:implement` verifies pack identity, the approved package, start authorization, and the five-field context seam. For an orchestrated lifecycle move, the worker emits a gate acknowledgement before the orchestrator applies and reads back the move. In codex-cli `handshake: wait`, it waits in place for verified consumption and checks delivery on those read-backs; `resume` (default) retains exit and same-thread resume. Expiry parks `write-unconfirmed`. Product `stallSec`/`ackWaitSec` and watcher startup validation keep the wait within the existing monitoring window.
 8. **Implement and prepare.** `mono:deliver` sequences `mono:implement`, `mono:preflight`, and `mono:ship` in one context. Implement exactly one approved Issue. Record every verification item verbatim, perform targeted checks, commit, and pass the collection's review round (`clean` or `clean-with-successors`; one round on the fast path, then the worker's full verification on the final head; at most two on any path) and verification. Record the ready certificate. `profile: short` is limited to tiny/standard, `critical: null`, `afk: true` and `openDecisions: 0`: targeted checks, commit and orchestrator collection remain mandatory. The worker writes its own Linear comments and statuses and reads each back; the collector started with the attempt runs each review round from the worker's round request without an orchestrator turn. Start facts live in the code report; the Russian ready-certificate comment retains its machine block. Review runs only in the external collection on a committed head, for every transport; managed Claude Code's ready certificate also names its stop/resume startup. Preserve phase ownership.
@@ -719,7 +733,8 @@ A returned Project with unchanged What / Why / Target outcome keeps its body,
 package and status: show all four sections, deriving Unknowns from description
 and scout facts, then record and verify. If the owner corrects those three
 sections, a Project without an approved package writes the approved body and
-preserves the replaced text verbatim in the Brief’s «Отброшено»; Idea never moves status. With an
+preserves the whole replaced text in the Brief’s «Отброшено», verbatim except harsh
+passages paraphrased in square brackets (PC-013); Idea never moves status. With an
 approved package, stop before recording and route the correction through
 `mono:handoff` artifact repair, then return to Idea recording and verification.
 Without the three sections, run the normal stage with the owner. Idea creates or
@@ -730,19 +745,24 @@ the document identified by its project-bound `mono-brief` block, including on re
 
 `idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR` готовит
 `body.md`: три раздела Idea с заголовками второго уровня. С `--project UUID`
-обязательна `--brief URL`: команда создаёт `comment.md` с прежней строкой
-утверждения, точным четырёхраздельным снимком и строкой «Бриф: <ссылка>» вместо
-блока заметок. Отпечаток и проверка записи Idea не меняются: старая запись с
-заметками проходит `verify` и `check --mode fresh`. Комментарий без завершающих
-переводов строки; лишний `##` или текст вне четырёх разделов дают
-`unsupported-format` до записи файлов.
+обязательна `--brief URL`, этап всегда передаёт и `--decision FILE` (строка решения
+владельца, поправка, отметка делегирования): команда создаёт `comment.md` в две зоны. Сверху фраза для
+человека и строки решения, на виду точный четырёхраздельный снимок и строка
+«Бриф: <ссылка>» вместо блока заметок, последним свёрнутый блок
+`>>> **Для агента**` … `>>>` с прежней строкой утверждения в заборе `text`.
+Этап публикует файл без правок. Отпечаток и проверка записи Idea не меняются:
+старая запись с машинной строкой первой и с заметками проходит `verify` и
+`check --mode fresh`. Комментарий без завершающих переводов строки; лишний `##`
+или текст вне четырёх разделов дают `unsupported-format` до записи файлов.
 
 Idea после проекта и до комментария создаёт или обновляет документ
 «Бриф: <проект>» по [справке брифа](references/brief.md), читаемой только по условию.
 Пять разделов: «Суть сейчас» на один экран, «Как это видит владелец», «Решения и
 повороты», «Что знаем», «Отброшено»; пустые опускаются. Поиск по последнему блоку
-`mono-brief` с UUID проекта, один документ на проект. Заменяемое тело дословно
-уходит в «Отброшено» внутри забора длиннее всех серий обратных кавычек в нём.
+`mono-brief` с UUID проекта, один документ на проект. Заменяемое тело целиком
+уходит в «Отброшено» внутри забора длиннее всех серий обратных кавычек в нём;
+резкое место заменяет пересказ в квадратных скобках, обратное чтение сверяет архив
+с этой копией. Прежние архивные записи не переписываются.
 После публикации комментария Idea сразу добавляет его ссылку к своей строке
 решения и читает бриф обратно; сбои переиспользуют документ и комментарий.
 Research, Discovery, Design, Tech Evaluation и Handoff читают бриф на входе.

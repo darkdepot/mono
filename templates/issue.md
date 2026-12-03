@@ -55,7 +55,9 @@ Rules:
   immutable PNG-version paths under `~/.mono-agent-workflow/design/`. Copy
   applicable owner/product taste rules as text into `Снимок контекста` (including
   reason, correct/incorrect examples, source and weight), even without mockups or
-  a Project. Explicitly say when no rules exist; unavailable existing rules block
+  a Project. A rule whose source is harsh is copied as a business paraphrase with
+  the same meaning, examples and weight (`references/owner-dialog.md`); memory files
+  stay unchanged. Explicitly say when no rules exist; unavailable existing rules block
   preparation. Dispatch delivers approved PNGs in the task snapshot, outside the
   worktree, without a commit; a worker reads those copies and the textual rules.
 - Do not copy PRD or Tech Spec wholesale into the Issue. Pull only the context needed for one PR.
