@@ -1770,7 +1770,10 @@ is; with a new-shape file the choice goes into the main file
 lock; commit it the product's usual way). The choices file overlays the main file
 for stages and the config check. Deprecated fields are accepted with one
 `Warning:` line each; `models.pairingAccepted` and `issueOnlyLane.enabled` are
-accepted quietly. To compare the effective settings two pack versions give
+accepted quietly. A top-level section the pack does not know (one list in
+`scripts/settings.mjs`) gets one line per file, `Warning: unknown field QA (did
+you mean qa?)`, naming the choices file when it sits there; the check still
+passes and the reading ignores the section. To compare the effective settings two pack versions give
 product files (read only): `node scripts/settings-compare.mjs --old-ref v0.58.0
 <config files>`.
 
@@ -1781,7 +1784,9 @@ value, what a `gpt-latest` / `claude-latest` alias resolves to, and «следу
 паком» or «закреплено продуктом»; a role has a mark for its family and for its
 model, a pinned name equal to the pack's model says «равна стандарту», a name from
 the defaults' list of older names says «пак выпускает Y». Deprecated fields and
-older model names come in their own «Устаревшее» block. `--json` gives each value
+older model names come in their own «Устаревшее» block, unknown top-level
+sections in «Неизвестные разделы» (`unknown` in `--json`: field, `config` or
+`choices`, suggestion or `null`). `--json` gives each value
 as `value` (the product's field, `null` when absent), `resolved` and `source`
 (`pack` or `product`). `--to <pack folder>` or `--to-ref <tag>` adds «сменится с X
 на Y» to values that follow the pack, only when that pack version has the defaults

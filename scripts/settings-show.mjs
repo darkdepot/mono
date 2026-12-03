@@ -133,7 +133,7 @@ export function settingsView({ file, worktree, config, choices, packRoot = OWN_R
       legacyModels.push({ role, host, model: view.model.resolved, packModel: view.model.standard });
   return {
     file: file ?? (worktree ? path.join(worktree, CONFIG_FILE) : null), pack: { root: packRoot, version: version(packRoot) },
-    shape: settings.shape, roles, values, deprecated: settings.deprecated, legacyModels, errors, comparison,
+    shape: settings.shape, roles, values, deprecated: settings.deprecated, unknown: settings.unknown, legacyModels, errors, comparison,
   };
 }
 
@@ -195,6 +195,10 @@ export function renderText(view) {
     lines.push('', 'Устаревшее:');
     for (const entry of view.deprecated) lines.push(`${entry.field}: ${DEPRECATED_KINDS[entry.kind] ?? entry.kind}`);
     for (const entry of view.legacyModels) lines.push(`${ROLE_LABELS[entry.role] ?? entry.role}: модель ${entry.model}, пак выпускает ${entry.packModel}`);
+  }
+  if (view.unknown.length) {
+    lines.push('', 'Неизвестные разделы:');
+    for (const entry of view.unknown) lines.push(`${entry.field}: ${entry.file === 'choices' ? 'в файле выборов' : 'в файле настроек'}, пак его не читает${entry.suggestion ? `; может быть, ${entry.suggestion}?` : ''}`);
   }
   if (view.errors.length) lines.push('', 'Ошибки настроек:', ...view.errors);
   if (view.comparison?.errors?.length) lines.push('', `Ошибки настроек в паке ${view.comparison.version ?? view.comparison.to}:`, ...view.comparison.errors);

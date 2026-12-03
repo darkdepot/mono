@@ -78,6 +78,42 @@ test('ship and review feedback are deprecated: any value warns once and passes',
     }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+// MONO-566: an unknown top-level section of either file warns with a close known name and never fails the check;
+// known sections (deprecated ones included) give no such line.
+test('unknown top-level sections warn with a suggestion, per file, and pass', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-unknown-sections-'));
+  const base = { schemaVersion: 1, projectName: 'Fixture', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } };
+  const check = (config, choices) => {
+    fs.rmSync(path.join(root, '.agents'), { recursive: true, force: true });
+    fs.mkdirSync(path.join(root, '.agents'));
+    fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify(config));
+    if (choices) fs.writeFileSync(path.join(root, '.agents/mono-workflow.choices.json'), JSON.stringify(choices));
+    return spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+  };
+  const unknownLines = result => result.stdout.split('\n').filter(line => line.startsWith('Warning: unknown field'));
+  try {
+    let result = check({ ...base, QA: { steps: ['npm test'] }, dsign: {}, foo: 1 });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(unknownLines(result), ['Warning: unknown field QA (did you mean qa?)', 'Warning: unknown field dsign (did you mean design?)', 'Warning: unknown field foo']);
+    assert.match(result.stdout, /check passed/);
+    result = check({ ...base, qaAuth: 'test-account', discoveryGate: {} });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(unknownLines(result), []);
+    // landWorkflow keeps its own error and gets no second "unknown" line.
+    result = check({ ...base, landWorkflow: 'x' });
+    assert.equal(result.status, 1);
+    assert.deepEqual(unknownLines(result), []);
+    // A deprecated section only gets its deprecation line.
+    result = check({ ...base, deployApproval: { required: true } });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(result.stdout.split('\n').filter(line => line.startsWith('Warning:')), ['Warning: deployApproval is deprecated']);
+    // The choices file is named; a section unknown in both files gives one line per file.
+    result = check({ ...base, foo: 1 }, { foo: 2, desing: { tool: 'paper' } });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(unknownLines(result), ['Warning: unknown field foo', 'Warning: unknown field foo in .agents/mono-workflow.choices.json',
+      'Warning: unknown field desing in .agents/mono-workflow.choices.json (did you mean design?)']);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
 // MONO-545 (U2): the old review helper flag is a deprecated field: accepted with one warning line, never a failure.
 test('old review helper prerequisite is optional and an existing value is accepted with a warning', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-helper-flag-config-'));
