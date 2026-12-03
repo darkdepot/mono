@@ -604,3 +604,17 @@ test('MONO-558: the record starts with the human sentence and owner lines, the m
     assert.equal(fs.existsSync(refused), false);
   }
 }));
+
+test('MONO-558: the Idea record lead follows the Linear language; an unknown language opens in English', () => sandbox(root => {
+  write(root, 'draft.md', ideaDraft);
+  for (const [linear, lead] of [[undefined, 'Описание идеи'], ['Russian', 'Описание идеи'], ['English', 'The idea description'], ['German', 'The idea description']]) {
+    write(root, 'config.json', linear ? { languages: { linear }, ideaGate: { headings: { what: 'Что', why: 'Зачем', outcome: 'Образ результата', unknowns: 'Неизвестные' } } } : {});
+    const out = path.join(root, `out-${linear}`);
+    const run = cli(['record', '--draft', path.join(root, 'draft.md'), '--config', path.join(root, 'config.json'), '--project', projectId, '--brief', briefUrl, '--out', out]);
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    const comment = fs.readFileSync(path.join(out, 'comment.md'), 'utf8');
+    assert.ok(comment.startsWith(lead), `${linear}: ${comment.split('\n')[0]}`);
+    const project = { id: projectId, createdAt: '2026-10-17T00:00:00Z', status: 'Idea', language: 'ru', body: fs.readFileSync(path.join(out, 'body.md'), 'utf8') };
+    assert.equal(checkIdea({ mode: 'fresh', project, records: { complete: true, comments: [{ id: 'r', createdAt: '2026-10-17T01:00:00Z', body: comment }] } }).code, 'pass');
+  }
+}));

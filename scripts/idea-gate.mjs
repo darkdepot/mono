@@ -427,7 +427,8 @@ export function lintNotes(notes, repo = repositoryRoot()) {
 // It follows the product's Linear language, so the stage can publish the generated file unchanged.
 const IDEA_LEAD = { ru: 'Описание идеи утверждено и записано в проект. От владельца ничего не нужно.',
   en: 'The idea description is approved and recorded in the project. Nothing is needed from the owner.' };
-const ideaLead = config => IDEA_LEAD[{ English: 'en', en: 'en' }[config.languages?.linear] ?? 'ru'];
+// Russian by default (no language set) and for Russian; English for English and any other language.
+const ideaLead = config => IDEA_LEAD[[undefined, 'Russian', 'ru'].includes(config.languages?.linear) ? 'ru' : 'en'];
 const AGENT_FOLD = '>>> **Для агента**';
 // The owner's visible lines of an Idea record: «Решение владельца: …» first, then optional «Поправка: …» and
 // «Ведёт оркестратор: …». Nothing here may open a fence or a fold, or pose as a machine or brief line.
