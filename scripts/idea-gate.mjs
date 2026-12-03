@@ -878,9 +878,12 @@ export function lintResearchDraft(markdown, { language = 'ru', project } = {}) {
   const summary = section(0).filter(entry => !evidence.test(entry.text));
   measures.summary = countWords(summary.map(entry => entry.text).join(' '));
   if (measures.summary > RESEARCH_DRAFT_LIMITS.summary) add('summary-words', { value: measures.summary, limit: RESEARCH_DRAFT_LIMITS.summary });
-  if (!summary.some(entry => entry.text.includes(`**${marker.advice}:`))) add('advice-missing', { line: headings[0].line });
   const sources = headings.filter(entry => entry.text.trimEnd() === `## ${marker.sources}`);
   const source = sources.length === 1 && sources[0] === headings.at(-1) ? sources[0] : null;
+  // The advice line sits at the bottom, in the part for the next stage; older documents
+  // carry it in the summary. Either place counts, from the summary down to the sources.
+  if (!lines.slice(headings[0].index, source?.index ?? lines.length).some(entry => entry.text.includes(`**${marker.advice}:`)))
+    add('advice-missing', { line: headings[0].line });
   if (!source) add('sources-section');
   const body = source ? lines.slice(0, source.index) : lines;
   const cited = new Set();

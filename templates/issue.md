@@ -2,9 +2,11 @@
 
 Use the configured Linear language (Russian by default) for the Issue description.
 
-Required sections:
+Required sections (the three behavior sections only for bug or performance work):
 
 ```markdown
+# Коротко
+
 # Прочитать сначала
 
 # Цель PR
@@ -43,6 +45,7 @@ Required sections:
 Rules:
 
 - Issue is a one-PR execution contract.
+- `Коротко` comes first: two or three sentences on what changes and why, in words, without requirement codes, paths or links. In English Issues the section is `# Summary`.
 - Include `Прочитать сначала` references for Project, PRD, Tech Spec when it exists, and relevant repo docs; for a package-record package also Research and the package record (a link to its comment). A legacy package keeps its approved set and previous tracing. Use the entity formats in [references/linear-links.md](../references/linear-links.md).
 - Add PRD and Tech Spec as Linear resources/links when the connector supports it.
 - Write document links with their exact titles, per `references/linear-links.md`.
@@ -61,8 +64,8 @@ Rules:
 - `Зависимости` should identify the parent/source package, `Blocked by`, and whether the Issue can start immediately.
 - `Связи` in an issue-only Issue must carry the theme-project line, in one of exactly two forms: `Тематический проект: <точное имя проекта в Linear>` when the work continues the theme of a project — an already completed project counts — or `Тематический проект: нет — <почему>` when it continues none. The name is everything after the first `: ` to the end of the line. The line is plain text: no chip, no link, and no Project relation, so the issue-only lane's own rules are unchanged by it. `Тематический проект:` is a machine, language-independent token like `Project update:` — it is written exactly this way whatever the configured language is, while the value after it is written in the Linear language. Exactly one such line belongs in the section: a second one makes the field malformed, and closeout refuses to guess between them.
 - `Ключевые контракты` should name stable behavior, types, config shapes, endpoints, invariants, or domain contracts that matter for implementation. Do not use it as a brittle file-by-file edit script.
-- `Текущее поведение`, `Желаемое поведение`, and `Шаги воспроизведения` are required for bug or performance Issues. For other work, keep them only when useful or mark them `Не относится` when a full template is being rendered. If reproduction is not possible yet, say that explicitly and describe the smallest useful feedback loop to build.
-- Include concrete validation, acceptance criteria starting `Готово, когда:`, and non-goals.
+- `Текущее поведение`, `Желаемое поведение`, and `Шаги воспроизведения` are required for bug or performance Issues. Other Issues omit these sections instead of marking them `Не относится`. If reproduction is not possible yet, say that explicitly and describe the smallest useful feedback loop to build.
+- Include concrete validation and acceptance criteria starting `Готово, когда:`. `Что не входит` is required in every Issue and is never empty.
 - In English Issues the section is `# Acceptance criteria` and the list starts with `Done when:`.
 - Acceptance criteria should be checkable by another implementation agent without reading the whole discovery conversation.
 - Do not attach PRD or Tech Spec docs to the Issue.
