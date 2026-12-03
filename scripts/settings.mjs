@@ -261,7 +261,9 @@ export function readSettings({ file, worktree, base, config, choices, overlay = 
   effective.qa = { beforeMerge: typeof merged.qa?.beforeMerge === 'boolean' ? merged.qa.beforeMerge : defaults.qa?.beforeMerge !== false,
     seats: raw.qa?.seats ?? defaults.qa?.seats ?? 1 };
   try { effective.qa.recipe = qaRecipeSource(merged); } catch (error) { effective.qa.recipe = null; errors.push(`qa: ${error.message}`); }
-  section('design', () => { sources['design.tool'] = source('design.tool'); return { tool: getPath(merged, 'design.tool') ?? 'paper' }; });
+  // MONO-531 (U8): no pack default for the mockup tool; unset means the Design stage asks once and records the answer.
+  // A pack whose defaults lack `design.askOnce` (before MONO-531) defaulted to Paper, so a comparison shows that.
+  section('design', () => { sources['design.tool'] = source('design.tool'); return { tool: getPath(merged, 'design.tool') ?? (defaults.design?.askOnce === true ? null : 'paper') }; });
   section('rules', () => {
     for (const [key, field] of [['ideaSince', 'ideaGate.since'], ['researchSince', 'researchGate.since'], ['polishSince', 'polishGate.since']])
       sources[`rules.${key}`] = source(field);
@@ -326,6 +328,7 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
     const options = {}, sets = {};
     while (argv.length) {
       const key = argv.shift(), value = argv.shift();
+      if (key === '--if-unset') { options['if-unset'] = true; if (value !== undefined) argv.unshift(value); continue; }
       if (!key?.startsWith('--') || value === undefined) throw new Error(`invalid argument ${key}`);
       if (key === '--set') {
         const at = value.indexOf('=');
@@ -339,10 +342,16 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
       console.log(JSON.stringify(roleRoute(options.role, merged, { host: options.host ?? 'codex' })));
     } else if (command === 'choose') {
       if (!options.repo) throw new Error('choose requires --repo DIR --set FIELD=VALUE');
-      console.log(writeChoice(path.resolve(options.repo), sets));
+      // MONO-531 (U8): --if-unset writes nothing when a field already has a value (main file or choices); the
+      // refusal names that value, so a second Design session keeps the first answer instead of replacing it.
+      const unless = options['if-unset'] ? merged => {
+        const taken = Object.keys(sets).filter(field => has(merged, field) && getPath(merged, field) !== null);
+        return taken.length ? `already set: ${taken.map(field => `${field}=${JSON.stringify(getPath(merged, field))}`).join(', ')}` : null;
+      } : undefined;
+      console.log(writeChoice(path.resolve(options.repo), sets, { unless }));
     } else {
-      console.log('Usage: settings.mjs role --role ROLE [--host claude-code|codex] [--config FILE]\n       settings.mjs choose --repo DIR --set FIELD=VALUE [--set ...]\n       (compare old and new effective settings: settings-compare.mjs)');
+      console.log('Usage: settings.mjs role --role ROLE [--host claude-code|codex] [--config FILE]\n       settings.mjs choose --repo DIR --set FIELD=VALUE [--set ...] [--if-unset]\n       (compare old and new effective settings: settings-compare.mjs)');
       if (command !== '--help') process.exitCode = 2;
     }
-  } catch (error) { console.error(error.message); process.exitCode = 1; }
+  } catch (error) { console.error(error.message); process.exitCode = error.code === 'CHOICE_REFUSED' ? 3 : 1; }
 }

@@ -1,6 +1,7 @@
 {
   "schemaVersion": 1,
   "fullSet": true,
+  "design": { "askOnce": true },
   "models": {
     "families": { "gpt": "codex", "claude": "claude" },
     "aliases": { "gpt-latest": "gpt", "claude-latest": "claude" },

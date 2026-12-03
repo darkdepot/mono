@@ -86,7 +86,7 @@ function passThroughErrors(settings) {
   const design = merged.design;
   if (design !== undefined && !object(design)) errors.add('design: design must be an object');
   else if (design !== undefined && 'tool' in design && !DESIGN_TOOLS.includes(design.tool))
-    errors.add(`design: design.tool must be one of: ${DESIGN_TOOLS.join(', ')} (omitted defaults to paper)`);
+    errors.add(`design: design.tool must be one of: ${DESIGN_TOOLS.join(', ')} (omitted: the Design stage asks once)`);
   return [...errors];
 }
 // The QA recipe source as the other pack would find it: the product's own recipe, or that pack's registry.
@@ -171,6 +171,8 @@ function roleLine(view) {
   ].join(', ') + providerText(view.provider);
 }
 function valueText(row) {
+  // MONO-531 (U8): the pack has no default mockup tool; the Design stage asks once and records the answer.
+  if (row.key === 'design.tool' && row.resolved === null) return `${row.label}: не выбран, этап Design спросит один раз${changeText(row.change)}`;
   const resolved = row.key === 'qa.beforeMerge' ? (row.resolved ? 'включён' : 'выключен')
     : row.key === 'qa.recipe' ? ({ config: 'в настройках продукта', registry: 'в реестре пака' }[row.resolved] ?? 'нет')
       : row.key.startsWith('rules.') && row.resolved === null ? 'не включено' : plain(row.resolved);

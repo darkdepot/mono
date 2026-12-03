@@ -54,8 +54,11 @@ test('enabled design binds PRD approval and immutable PNG version using shell di
   check('tech','pass');
 }));
 
-for (const tool of ['paper', 'wonder']) test(`canvas approval with tool=${tool} keeps design and route valid`, () => fixture(({ change, check }) => {
-  change('comments-1.json', p => { p.comments[1].body = p.comments[1].body.replace('paper=https://app.paper.design/file/demo', `canvas=https://example.test/design tool=${tool}`); });
+// MONO-531: the Figma canvas is the probe's link shape (design URL, file name, `node-id` with a dash); synthetic key.
+for (const [tool, canvas] of [['paper', 'https://example.test/design'], ['wonder', 'https://example.test/design'],
+  ['figma', 'https://www.figma.com/design/FixtureKey0000000000000/Fixture-design?node-id=0-1']])
+  test(`canvas approval with tool=${tool} keeps design and route valid`, () => fixture(({ change, check }) => {
+  change('comments-1.json', p => { p.comments[1].body = p.comments[1].body.replace('paper=https://app.paper.design/file/demo', `canvas=${canvas} tool=${tool}`); });
   assert.equal(check('design', 'pass').recordId, '44444444-4444-4444-4444-444444444444');
   assert.deepEqual(check('route', 'pass').requiredRecords, ['design', 'tech']);
   check('tech', 'pass');
@@ -69,6 +72,10 @@ for (const fields of [
   'canvas=https://example.test/new tool=sketch',
   'canvas=http://example.test/new tool=wonder',
   'canvas=https://example.test/new tool=paper tool=wonder',
+  'canvas=https://example.test/design tool=figma',
+  'canvas=https://www.figma.com/design/FixtureKey0000000000000/Fixture-design tool=figma',
+  'canvas=https://www.figma.com/design/FixtureKey0000000000000/Fixture-design?node-id=invalid&node-id=0-1 tool=figma',
+  'canvas=https://www.figma.com/design/FixtureKey0000000000000/../../files?node-id=0-1 tool=figma',
 ]) test(`newest malformed design never falls back: ${fields}`, () => fixture(({ change, check }) => {
   change('comments-1.json', p => {
     const latest = structuredClone(p.comments[1]);

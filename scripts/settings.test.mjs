@@ -189,7 +189,7 @@ test('a choice goes to the choices file while the main file is old, to the main 
     assert.equal(settings.effective.design.tool, 'figma');
     assert.deepEqual(settings.effective.reviewBots, []);
     assert.equal(settings.effective.models.codex['worker-default'].model, model('worker-default', 'gpt'));
-    assert.deepEqual(readSettings({ file: main, overlay: false }).effective.design, { tool: 'paper' });
+    assert.deepEqual(readSettings({ file: main, overlay: false }).effective.design, { tool: null });
     // The config check covers main and choices together.
     assert.equal(spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', repo, '--check'], { encoding: 'utf8' }).status, 0);
     // A new-shape main file takes the choice itself.
@@ -229,7 +229,7 @@ test('a Design record with tool=figma passes the design gate and the worker desi
     const comments = path.join(dump, 'comments-1.json');
     const text = fs.readFileSync(comments, 'utf8');
     assert.match(text, /paper=https:\/\/app\.paper\.design\/file\/demo/);
-    fs.writeFileSync(comments, text.replace('paper=https://app.paper.design/file/demo', 'canvas=https://www.figma.com/design/fixture tool=figma'));
+    fs.writeFileSync(comments, text.replace('paper=https://app.paper.design/file/demo', 'canvas=https://www.figma.com/design/FixtureKey0000000000000/Fixture-design?node-id=0-1 tool=figma'));
     const directory = path.join(root, '.mono-agent-workflow/design/demo-product');
     fs.mkdirSync(directory, { recursive: true });
     fs.writeFileSync(path.join(directory, 'memory.md'), `Репозиторий: ${repo}\n`);
