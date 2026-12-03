@@ -2025,6 +2025,9 @@ test("issue-only start reads the owner decision line beside the owner words line
         comment("Заметка: Решение владельца: отложить.", { id: "note-fixture", at: later })]],
       ["later decision line in a fence or a quote", [comment(decided),
         comment("```text\nРешение владельца: отложить.\n```\n> Решение владельца: отложить.", { id: "note-fixture", at: later })]],
+      ["later decision line in an HTML comment", [comment(decided),
+        comment("Заметка.\n<!--\nРешение владельца: отложить.\n-->", { id: "note-fixture", at: later })]],
+      ["later empty decision prefix", [comment(decided), comment("Решение владельца:", { id: "note-fixture", at: later })]],
     ];
     for (const [label, comments] of allowed) assert.deepEqual(check(comments), { owner: "owner-fixture", approval: "approval-fixture" }, label);
     const refused = [
@@ -2044,6 +2047,11 @@ test("issue-only start reads the owner decision line beside the owner words line
       ["decision line only in a fence", [comment(approval("```text\nРешение владельца: согласен запустить сейчас.\n```"))], /no owner decision line/u],
       ["decision line only in a quote", [comment(approval("> Решение владельца: согласен запустить сейчас."))], /no owner decision line/u],
       ["space before the colon", [comment(approval("Решение владельца : согласен запустить сейчас."))], /no owner decision line/u],
+      ["HTML comment before the colon", [comment(approval("Решение владельца<!-- x -->: согласен запустить сейчас."))], /no owner decision line/u],
+      // A fence opener inside an HTML comment does not hide the visible refusal after the comment.
+      ["later refusal after a fence opener in an HTML comment", [comment(decided),
+        comment("<!--\n```\n-->\nРешение владельца: не запускать.\nOwner principal: owner-fixture", { id: "refusal-fixture", at: later })],
+        /latest decision \(comment refusal-fixture\) is not one «Старт: сейчас»/u],
     ];
     for (const [label, comments, reason] of refused) assert.throws(() => check(comments), reason, label);
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }

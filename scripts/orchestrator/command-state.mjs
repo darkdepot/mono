@@ -50,9 +50,21 @@ export function dispatchIdea(directory, config, issue, lane = null) {
 // one owner (so the saved approval's owner); the latest decision must carry the snapshot's fingerprint and exactly one
 // `Старт: сейчас`; the latest marker must approve that fingerprint. Otherwise the task does not start. Markers are read
 // by the resolver itself (resolve-issue-context.mjs --marker-approval: both marker names, standalone, outside fences).
+// MONO-567: HTML comments outside fences are hidden too (as in the resolver), so a fence opener inside a comment cannot
+// hide the visible lines after it, and a line inside a comment is no decision.
 const plainLines = body => {
-  const lines = []; let fence = null;
-  for (const line of body.split(/\r?\n/u)) {
+  const lines = []; let fence = null, comment = false;
+  for (const raw of body.split(/\r?\n/u)) {
+    let line = raw;
+    if (!fence) {
+      let visible = "", rest = raw;
+      while (rest) {
+        if (comment) { const close = rest.indexOf("-->"); if (close < 0) break; comment = false; rest = rest.slice(close + 3); continue; }
+        const open = rest.indexOf("<!--"); if (open < 0) { visible += rest; break; }
+        visible += rest.slice(0, open); comment = true; rest = rest.slice(open + 4);
+      }
+      line = visible;
+    }
     const open = /^ {0,3}(`{3,}|~{3,})/u.exec(line);
     if (fence) { if (open && open[1][0] === fence[0] && open[1].length >= fence.length) fence = null; continue; }
     if (open) { fence = open[1]; continue; }
@@ -60,7 +72,7 @@ const plainLines = body => {
   }
   return lines;
 };
-const DECISION_LINE = /^ {0,3}(?:Решение владельца:|Владелец: ответил «|Owner principal:|Старт:)/u;
+const DECISION_LINE = /^ {0,3}(?:Решение владельца:[ \t]*\S|Владелец: ответил «|Owner principal:|Старт:)/u;
 const RESOLVER = () => fileURLToPath(new URL("../resolve-issue-context.mjs", import.meta.url));
 // A broken marker block is a marker that approves nothing (fail closed).
 function markerOf(body, directory) {
