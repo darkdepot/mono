@@ -811,8 +811,8 @@ function authoringMain(argv) {
 // after read-back; never part of the research gate, so old documents keep passing.
 export const RESEARCH_DRAFT_LIMITS = { lead: 25, summary: 150, body: 1000, paragraph: 80, heading: 12, source: 45 };
 const RESEARCH_DRAFT_MARKERS = {
-  ru: { from: 'Откуда', fact: 'Ф', advice: 'Совет', sources: 'Источники' },
-  en: { from: 'From', fact: 'F', advice: 'Advice', sources: 'Sources' },
+  ru: { from: 'Откуда', fact: 'Ф', advice: 'Совет', sources: 'Источники', next: 'Для Discovery' },
+  en: { from: 'From', fact: 'F', advice: 'Advice', sources: 'Sources', next: 'For Discovery' },
 };
 // Linear read-back turns a project or issue link into a chip carrying its full name;
 // like a link, a chip is not reader prose and counts as no words.
@@ -880,10 +880,13 @@ export function lintResearchDraft(markdown, { language = 'ru', project } = {}) {
   if (measures.summary > RESEARCH_DRAFT_LIMITS.summary) add('summary-words', { value: measures.summary, limit: RESEARCH_DRAFT_LIMITS.summary });
   const sources = headings.filter(entry => entry.text.trimEnd() === `## ${marker.sources}`);
   const source = sources.length === 1 && sources[0] === headings.at(-1) ? sources[0] : null;
-  // The advice line sits at the bottom, in the part for the next stage; older documents
-  // carry it in the summary. Either place counts, from the summary down to the sources.
-  if (!lines.slice(headings[0].index, source?.index ?? lines.length).some(entry => entry.text.includes(`**${marker.advice}:`)))
-    add('advice-missing', { line: headings[0].line });
+  // The advice line ends the part for the next stage; older documents carry it in the
+  // summary. Only these two places count, and a new-place advice must say something.
+  const adviceMark = `**${marker.advice}:`;
+  const nextIndex = headings.findIndex(entry => entry.text.trimEnd() === `## ${marker.next}`);
+  const adviceBelow = nextIndex > 0 && section(nextIndex).some(({ text }) => text.includes(adviceMark) &&
+    text.slice(text.indexOf(adviceMark) + adviceMark.length).replace(/\*\*/g, '').trim());
+  if (!summary.some(entry => entry.text.includes(adviceMark)) && !adviceBelow) add('advice-missing', { line: headings[0].line });
   if (!source) add('sources-section');
   const body = source ? lines.slice(0, source.index) : lines;
   const cited = new Set();

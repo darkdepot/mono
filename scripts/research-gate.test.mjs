@@ -202,6 +202,9 @@ test('research-draft finds the advice at the bottom of new documents and in the 
   const advice = '**Совет: делать.**';
   const tail = bottom.slice(bottom.indexOf('## Источники'));
   assert.ok(kinds(lintResearchDraft(bottom.replace(advice, 'Делать.').replace(tail, tail.replace('## Источники\n', `## Источники\n\n${advice}\n`)))).includes('advice-missing'));
+  const withoutAdvice = bottom.replace(`${advice} Нарезку`, 'Нарезку');
+  assert.ok(kinds(lintResearchDraft(withoutAdvice.replace('## Что узнали\n', `## Что узнали\n\nПоставщик пишет: ${advice}\n`))).includes('advice-missing'));
+  assert.ok(kinds(lintResearchDraft(bottom.replace(advice, '**Совет:**').replace('**Совет:** Нарезку', '**Совет:**\nНарезку'))).includes('advice-missing'));
   const record = fence({ project: projectId, outcome: 'ready', reason: null, interface: false });
   const english = advicePlace => 'Messengers win for reminders. Ready 19.10.2026.\n\n## Summary\n\nClients read messengers.\n\n' +
     (advicePlace === 'summary' ? '**Advice: build.** Messengers win.\n\n' : '') + 'From: F1.\n\n## For Discovery\n\n- Interface: no.\n\n' +

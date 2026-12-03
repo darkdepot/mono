@@ -1,20 +1,20 @@
 # Tech Spec Template
 
 Use Russian for Linear Tech Spec content and headings; code names, paths,
-commands, labels and UI copy stay native, in backticks only where needed.
+commands, labels, UI copy stay native, in backticks only where needed.
 
 Only sections carrying a decision; no empty headings or PRD retelling;
 up to 15 KB. Failures, release and rollback only when relevant.
 
 ```markdown
 ## Кратко
-<решение словами, без файлов и кодов; почему проще>
+<решение, почему проще, что не меняется; без файлов и кодов>
 
 ## Решения
 - U1. <до 5 фраз: что исполнитель не угадает; контракт, граница, проверка>. Покрывает R1
 
 ## Прикидка для Handoff
-<около скольких PR, что первым, где риск; режет Handoff>
+<сколько PR, что первым, где риск; режет Handoff>
 
 ## Связи
 <PRD и источники решения>
