@@ -6,7 +6,8 @@ failed deploy, rollback, Stop, unreadable domain, no targets or no block.
 
 One Issue/result, no duplicate chip. Bold outcome title ≤10 words; body 1–2
 sentences ≤35 words; Issue link last. No process/IDs/dates/PRs/forecasts/links.
-Health On track. Compose with owner line; read back. Publication failure
+Health On track. Compose with owner line; `scripts/prose-check.mjs --kind update`,
+one fix, a remaining hint to the session report, not the update; read back. Publication failure
 disclosed, never changes the verdict.
 
 Project-first: own Project; only shipment of last open Issue, or polish

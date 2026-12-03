@@ -17,6 +17,11 @@ Publication mechanics — when the update is posted, how project completion is
 decided, what the closeout records — live in `skills/deploy/references/project-update.md`. This
 file governs the text only.
 
+Before publishing, every writer runs `scripts/prose-check.mjs --kind update` on
+the draft, fixes once with the facts unchanged and publishes; nothing waits on
+it. A hint that remains goes to the session report, never into the update: the
+form above is strict.
+
 Two forms, and only two. «Выкладка» reports a result that shipped, and it is the
 form of every `mono:deploy` closeout. «Состояние» reports where a project stands
 when nothing shipped in this pass; it belongs to the orchestrator and has its

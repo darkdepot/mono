@@ -191,6 +191,18 @@ Preflight и Ship и комментарий закрытия выкладки т
 Перед публикацией писатель сам перечитывает текст и пересказывает по-деловому
 цитаты владельца, мат, оценки, капс и эмоции; работа не ждёт (`owner-dialog.md`,
 самопроверка писателя). Исполнителю это одно предложение в `human-friendly-output.md`.
+Подсказку о тексте даёт `scripts/prose-check.mjs` (`writing.md`, «Перед публикацией»).
+Человеческую часть до сборки итогового тела проверяют Idea, Research, Discovery,
+Tech Evaluation, Design, Handoff, mono:issue, выкладка, апдейты проекта, Ship
+(`--file` до `ship-pr.mjs body`) и исполнитель (summary до `delivery-state.mjs comment`).
+Скрипт подсказывает о превью уведомления, предложениях длиннее 30 слов, кодах,
+хэшах и путях в части для людей, пустых разделах, резкой речи и канцелярите и
+всегда завершается с кодом 0. Замечание о резкой речи называет строку и вид, но
+не фразу; ни одна проверка готовности и `ship-pr.mjs` его не читают. Писатель
+правит один раз только свой новый текст со сверкой фактов и публикует; оставшееся
+замечание идёт строкой в блок «Для агента», а у апдейта проекта и у записи, которую
+собирает скрипт или сверяют байт в байт, в отчёт сессии. Список мата хранится в
+скрипте со сдвигом на одну кодовую точку, тесты собирают слова так же.
 Стенд этапов требует строку решения у ответа с полем `decision` (якоря сценария),
 старую цитату у ответа без него; под согласием наперёд запись повторяет строку
 решения согласия байт в байт рядом со ссылкой. Idea хранит показанное в `shown.md`, согласованное в `approved.md`;
@@ -2001,8 +2013,7 @@ The release task assembles
 the records with `changelog-assemble.mjs`, then prepares the version section.
 A pack PR the orchestrator opens or edits outside Ship (a release, a control-plane
 change) takes the same title and language as a Ship PR: its author text goes
-through the pack's prose check once (advice only; skipped until the pack ships
-it) and is published with `ship-pr.mjs body`, not edited by hand.
+through `scripts/prose-check.mjs --kind pr` once (advice only) and is published with `ship-pr.mjs body`, not edited by hand.
 See [assembly and recovery](references/landing.md#changelog-assembly) for the
 command, preview and retry behavior. Mono also enables `landing.validation` with
 `check: "validate"` and `timeoutSec: 1800`: merge and check the exact merge commit.
@@ -2277,6 +2288,8 @@ Linear, ограничения пробы, требования к хосту и
 Проверка сертификата: `node scripts/qa-certificate.mjs <report.json> <expected.json>`;
 [отдельный шаблон](templates/qa-output.md) описывает task/project, короткий и
 given-version сертификаты. Ожидания связывают id, точный текст и источник; scenario нельзя исключить или заменить no-behavior.
+
+Text hints: `node --test scripts/prose-check.test.mjs` covers every hint on masked examples and the exit code 0.
 
 Run before completing a change (independent steps run in parallel; `MONO_VERIFY_JOBS=1` runs one step at a time):
 
