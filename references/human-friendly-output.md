@@ -2,6 +2,8 @@
 
 For statuses/finals, Linear comments/decisions.
 
+Формы этапов: `references/writing.md`.
+
 ## Outcome First
 
 Lead: durable result/readiness/decision/unblock, no phase/command transcript.
@@ -25,8 +27,7 @@ Translate:
 
 - PASS: inspected/no blocking drift; name limits. FAIL: hard contract/artifact/stage violation.
 - BLOCKED: external state prevents inspection/mutation; smallest unblock.
-- ready: review complete/no blockers; advisory-ready: advisory permits continuation.
-- needs-fixes: fixes/decisions first; blocked: artifacts/tools/permissions/context missing.
+- ready/advisory-ready/needs-fixes/blocked: Gate Outcomes in `references/readiness-gates.md`; blocked also covers missing tools.
 - green: docs/review/checks stable, deploy-ready; ship neither merged nor deployed.
 - deployed: merge/deploy/evidence/Linear closeout complete.
 - implemented-needs-preflight: code done, preflight before PR.
@@ -64,8 +65,6 @@ Offer fresh context for long/near-compaction/discovery-heavy sessions, multiple/
 Name unfinished/unperformed work, durable links/state, exact stop/pending state, boundary/smallest unblock. Never imply complete.
 
 ## Risk And Gate Glossary
-
-Render:
 
 - tiny: «крошечный: правка в одну строку, ритуалы по минимуму»; standard: «обычный».
 - deep: «глубокий: затрагивает много поверхностей»; risky: «рискованный: деньги/данные/прод».

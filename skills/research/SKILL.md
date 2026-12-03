@@ -23,6 +23,7 @@ description: >-
 Прочитай, когда:
 - `<корень>/references/settings-check.md`: на входе с человеком;
 - `<корень>/references/brief.md`: перед записью брифа;
+- `<корень>/references/writing.md`: перед текстом для людей в Linear или на GitHub;
 - `references/plan.md`: перед постановкой плана;
 - `<корень>/references/contracts/project.md`: перед сменой статуса;
 - `references/examples.md`: после запуска разведчиков, до первого итога;

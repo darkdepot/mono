@@ -26,6 +26,7 @@ description: >-
 - `references/decisions.md`: перед ответом владельца или повторным входом;
 - `<корень>/references/artifact-rules.md`: нужно решить место записи или владельца артефакта;
 - `<корень>/references/human-friendly-output.md`: перед служебным комментарием;
+- `<корень>/references/writing.md`: перед текстом для людей в Linear или на GitHub;
 - `references/polish.md`: доводка после вливания задачи с открытыми замечаниями вида;
 - `<корень>/skills/idea/SKILL.md`: запрос уходит в Idea;
 - `<корень>/skills/implement/SKILL.md`: только после подтверждённой записи старта в сессии владельца; до неё не читай.
