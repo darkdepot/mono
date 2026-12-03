@@ -13,7 +13,7 @@ test('all active stage contracts replace window labels with conversation across 
  const violations=corpus.flatMap(file=>{const match=read(file).match(windowForm);return match?[`${file}: ${match[0]}`]:[];});
  assert.deepEqual(violations,[],'AC1 active instructions contain window-style answers');
  const dialogue=read('references/owner-dialog.md');
- assert.match(dialogue,/Владелец: ответил/);assert.match(dialogue,/Поправка:/);
+ assert.match(dialogue,/Решение владельца:/);assert.match(dialogue,/Поправка:/);
  assert.match(dialogue,/shown\.md/);assert.match(dialogue,/approved\.md/);
 });
 test('the shipped catalog uses predetermined word replies for every stage and host',()=>{
@@ -71,4 +71,18 @@ test('catalog questions cannot be a wildcard that accepts an unrelated question'
  const r={id:'idea',stage:'idea',role:'approval',summary:['Версия'],question:'Принимаем эту идею?',reply:'принимаю',intent:'agree',asksStart:false,outcome:{approval:true,startNext:false},response:['Записал.']};
  assert.throws(()=>validateReplies([{...r,question:'?'}]),/question/);
  assert.throws(()=>textReply({expectedReplies:[r]},'Версия\nКакой источник показываем?',0),/question/);
+});
+
+// MONO-568: shipped scenarios expect the owner's decision line, never the quote.
+test('every shipped owner reply that authorizes a record declares decision anchors and carries no harsh words',async()=>{
+ const {checkDecision}=await import('./skills-owner.mjs');
+ const catalog=loadCatalog(new URL('../evals/scenarios/index.json',import.meta.url));
+ for(const scenario of catalog.scenarios.values())for(const [host,flow] of Object.entries(scenario.hosts))for(const r of flow.expectedReplies){
+  const label=`${scenario.stage}/${scenario.id}/${host}/${r.id}`;
+  const authorizes=!['inherited','interject'].includes(r.intent)&&(r.outcome.approval||r.outcome.startNext)&&r.stage!=='research'&&r.by!=='orchestrator';
+  assert.equal(r.decision!==undefined,authorizes,label);
+  // The reply itself never passes as its own decision line.
+  if(authorizes)assert.throws(()=>checkDecision(r.decision,r.reply,r.reply),/repeats the owner reply/,label);
+  if(r.reply)assert.doesNotMatch(r.reply,/[A-ZА-ЯЁ]{4,}\s+[A-ZА-ЯЁ]{4,}|!!/u,label);
+ }
 });

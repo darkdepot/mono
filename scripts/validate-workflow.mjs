@@ -771,7 +771,7 @@ function validateArtifactContractParity() {
       contractPath: "references/contracts/project.md",
       ledgerSourcePath: "references/contracts/project.md",
       templatePath: "templates/project.md",
-      contractFingerprint: "2f8bc410055edb62812939b50bf5794c27555cc2cd6f5c6d6f344e125e7cbb3a",
+      contractFingerprint: "e7848cb1051ddc48ff4453aff150ecb74c644f77f22ce8bd6561a7cf718a7c14",
       contractConsumers: [
         "skills/initiative/SKILL.md",
         "skills/idea/SKILL.md",

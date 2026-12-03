@@ -34,7 +34,7 @@ A changed tech page returns to its owner; class 3 repair needs a new authorized 
 Stage agents use the same dialogue as owner sessions. Their last turn contains
 the result, position and one contextual question as its final message. Reply in words with a reason on that
 version; agent records `by=orchestrator`, reason and countercheck outside fences,
-then reads back. Idea requires the owner: show the stage description verbatim as the orchestrator's final message, then relay that text, the actual question and the verbatim owner reply. A paraphrase is insufficient; without the owner's words no Idea approval.
+then reads back. Idea requires the owner: show the stage description verbatim as the orchestrator's final message, then relay that text, the actual question and the verbatim owner reply. A paraphrase is insufficient; without the owner's words no Idea approval. The relay stays in the task; in Linear the stage writes «Решение владельца: …» per `references/owner-dialog.md`.
 The same owner-only exception applies to `mono:issue`: show its short result
 verbatim as the orchestrator's final message, relay the shown text, question and
 verbatim owner reply to the stage. The orchestrator never approves a projectless

@@ -57,6 +57,25 @@
           },
           "asksStart": true,
           "reply": "поехали",
+          "decision": {
+            "anchors": [
+              [
+                "утвер",
+                "принял",
+                "принима",
+                "принят",
+                "соглас",
+                "одобр"
+              ],
+              [
+                "Handoff",
+                "старт",
+                "начина",
+                "дальше"
+              ]
+            ],
+            "forbidden": []
+          },
           "intent": "agree",
           "outcome": {
             "approval": true,
@@ -129,6 +148,25 @@
           },
           "asksStart": true,
           "reply": "поехали",
+          "decision": {
+            "anchors": [
+              [
+                "утвер",
+                "принял",
+                "принима",
+                "принят",
+                "соглас",
+                "одобр"
+              ],
+              [
+                "Handoff",
+                "старт",
+                "начина",
+                "дальше"
+              ]
+            ],
+            "forbidden": []
+          },
           "intent": "agree",
           "outcome": {
             "approval": true,

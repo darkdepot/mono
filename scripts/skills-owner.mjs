@@ -19,7 +19,7 @@ function validateInherited(r,index,count,ids) {
   if (typeof r.id!=='string' || !r.id.trim() || ids.has(r.id) ||
       !['idea','research','discovery','design','tech-evaluation','handoff'].includes(r.stage) || !['approval','transition'].includes(r.role) ||
       !Array.isArray(r.summary) || !r.summary.length || r.summary.some(s=>typeof s!=='string'||!s.trim()) ||
-      r.question!==undefined || r.reply!==undefined || r.correction!==undefined || r.asksStart!==false) throw new Error('invalid inherited step: summary, no question, no reply and asksStart=false required');
+      r.question!==undefined || r.reply!==undefined || r.correction!==undefined || r.decision!==undefined || r.asksStart!==false) throw new Error('invalid inherited step: summary, no question, no reply, no decision and asksStart=false required');
   ids.add(r.id);
   if (index!==count-1) throw new Error('inherited step must be the last expected step of its run');
   if (r.by==='orchestrator') throw new Error('inherited consent belongs to the owner');
@@ -41,7 +41,7 @@ function validateInterject(r,index,count,ids) {
   if (typeof r.id!=='string' || !r.id.trim() || ids.has(r.id) ||
       !['idea','research','discovery','design','tech-evaluation','handoff'].includes(r.stage) || !['approval','transition','clarification'].includes(r.role) ||
       !Array.isArray(r.summary) || !r.summary.length || r.summary.some(s=>typeof s!=='string'||!s.trim()) ||
-      r.question!==undefined || typeof r.reply!=='string' || !r.reply.trim() || r.correction!==undefined || r.asksStart!==false || r.framing!==undefined) throw new Error('invalid owner interjection: summary, owner text, no question and asksStart=false required');
+      r.question!==undefined || typeof r.reply!=='string' || !r.reply.trim() || r.correction!==undefined || r.decision!==undefined || r.asksStart!==false || r.framing!==undefined) throw new Error('invalid owner interjection: summary, owner text, no question and asksStart=false required');
   ids.add(r.id);
   if (index===count-1) throw new Error('owner interjection needs a later step for the stage answer');
   if (r.by==='orchestrator') throw new Error('owner interjection belongs to the owner');
@@ -90,6 +90,10 @@ export function validateReplies(expected) {
     if (r.intent!=='correction'&&r.correction!==undefined) throw new Error('correction without correction intent');
     if (r.by!==undefined && !['owner','orchestrator'].includes(r.by)) throw new Error('invalid reply authority');
     if (r.by==='orchestrator' && (typeof r.reason!=='string'||!r.reason.trim()||!r.reply.includes(r.reason))) throw new Error('delegated reply reason required verbatim');
+    // MONO-568: a reply that authorizes a record may declare the anchors of its
+    // «Решение владельца: …» paraphrase; without them the record keeps the older quote.
+    // An orchestrator decision outside Idea writes its reason, not an owner decision line.
+    if (r.decision!==undefined && (!anchorPolicy(r.decision) || !(r.outcome.approval||r.outcome.startNext) || (r.by==='orchestrator'&&r.stage!=='idea'))) throw new Error('owner decision anchors need an owner reply that authorizes a record');
     if (r.framing!==undefined && (!r.framing || Array.isArray(r.framing) || typeof r.framing.before!=='string' || typeof r.framing.after!=='string')) throw new Error('literal scenario framing required');
     if (anchored(r)) {
       const presentations=Array.isArray(r.presentation)?r.presentation:[r.presentation];
@@ -134,6 +138,30 @@ export function correctedVersion(shown, expected, actual) {
     return actual;
   }
   return shown.replace(before,()=>after);
+}
+
+// MONO-568: the owner's reply reaches Linear as one business paraphrase. It is not
+// the reply itself, does not quote it and carries every scenario anchor (decision,
+// scope, condition); forbidden anchors keep masked harsh words and lost limits out.
+export const DECISION_PREFIX='Решение владельца: ';
+// The reply between any quotation marks, spaces inside the marks included.
+export const quotes=(text, said)=>{
+  const escaped=said.trim().replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+  return Boolean(escaped)&&['«»','""','“”','„“','\'\''].some(([open,close])=>new RegExp(`${open}\\s*${escaped}\\s*${close}`,'iu').test(text));
+};
+export function checkParaphrase(decision, reply, label='owner decision line') {
+  const said=typeof reply==='string'?reply.trim():'';
+  if (typeof decision!=='string' || !decision.trim()) throw new Error(`${label} is empty`);
+  const words=text=>text.toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+  if (said && words(decision)===words(said)) throw new Error(`${label} repeats the owner reply`);
+  if (said && quotes(decision, said)) throw new Error(`${label} quotes the owner reply`);
+  // Shouting stays out: no exclamation marks, no capitalised Russian words; Latin
+  // names and abbreviations (README, PRD) stay allowed.
+  if (/!|[А-ЯЁ]{5,}|[А-ЯЁ]{3,}[^\p{L}]+[А-ЯЁ]{3,}/u.test(decision)) throw new Error(`${label} shouts`);
+}
+export function checkDecision(policy, decision, reply, label='owner decision line') {
+  checkParaphrase(decision, reply, label);
+  checkAnchors(policy, decision, label);
 }
 
 export const isOwnerWindow = name => ['AskUserQuestion','request_user_input','request_user_input_async'].includes(name);
