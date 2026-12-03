@@ -88,3 +88,22 @@ for (const [name, mutate, stage] of [
   change(mutate);
   for(const command of ['route', 'tech', 'design']) assert.equal(check(command, 'bad-record').stage, stage);
 }));
+
+// MONO-558: PRD, Design and Tech records in the two-zone form (human sentence first, text fence folded last).
+test('MONO-558: folded PRD, Design and Tech records keep the same route', () => fixture(({ change, check }) => {
+  const fold = body => {
+    const end = body.indexOf('\n```', 4) + 4;
+    return 'Решение записано, от владельца ничего не нужно.\n\nРешение владельца: согласен.' + body.slice(end) +
+      '\n\n>>> **Для агента**\n' + body.slice(0, end) + '\n>>>';
+  };
+  const design = '```text\nmono-design: approved project=11111111-1111-1111-1111-111111111111 prd=22222222-2222-2222-2222-222222222222 ' +
+    `prd-updatedAt=2026-10-21T01:00:00.000Z canvas=https://example.test/design tool=paper images=${'a'.repeat(64)} next=tech-evaluation by=owner\n` + '```\n\nЭкраны: 1.png';
+  change(p => {
+    p.comments[1].body = fold(p.comments[1].body.replace('by=owner next=tech-evaluation', 'by=owner design=needed next=design'));
+    p.comments[0].body = fold(p.comments[0].body);
+    p.comments.splice(1, 0, { id: 'design', createdAt: '2026-10-21T02:00:00.000Z', updatedAt: '2026-10-21T02:00:00.000Z', body: fold(design) });
+  });
+  const route = check('route', 'pass');
+  assert.deepEqual(route.requiredRecords, ['design', 'tech']);
+  assert.deepEqual(route.records, { prd: 'prd-record', design: 'design', tech: 'tech-record' });
+}));

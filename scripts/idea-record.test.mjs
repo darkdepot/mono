@@ -14,7 +14,17 @@ test('Research cutoff starts on the first full UTC day after release 0.33.0', ()
 
 const projectId = '59c079b6-fc26-40a6-ba19-9467674fa637';
 const otherId = '11111111-1111-1111-1111-111111111111';
-const cli = args => spawnSync(process.execPath, ['scripts/idea-gate.mjs', ...args], { encoding: 'utf8' });
+// MONO-558: a record with a project needs the owner's visible lines; calls that do not test them get one.
+const decisionFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-idea-decision-')), 'decision.md');
+fs.writeFileSync(decisionFile, 'Решение владельца: согласен с описанием идеи.\n');
+const withDecision = args => args[0] === 'record' && args.includes('--project') && !args.includes('--decision') ? [...args, '--decision', decisionFile] : args;
+const cli = args => spawnSync(process.execPath, ['scripts/idea-gate.mjs', ...withDecision(args)], { encoding: 'utf8' });
+// The record as it was written before MONO-558: machine line first, snapshot, then an optional tail.
+function legacy(comment, tail = '') {
+  const marker = comment.match(/^mono-idea: approved .*$/m)[0];
+  const start = comment.search(/^`{3,}mono-idea-snapshot$/m), end = comment.indexOf('\n\nБриф:');
+  return `\`\`\`text\n${marker}\n\`\`\`\n\n${comment.slice(start, end)}${tail}`;
+}
 const json = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 function sandbox(run) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-idea-record-'));
@@ -85,7 +95,9 @@ for (const host of ['claude-code', 'codex']) {
     const s = setup(root, host);
     assert.equal((s.body.match(/^## /gm) ?? []).length, 3);
     assert.ok(s.comment.includes(s.draft));
-    assert.ok(s.comment.endsWith(`Бриф: ${briefUrl}`));
+    assert.ok(s.comment.startsWith('Описание идеи утверждено и записано в проект. От владельца ничего не нужно.\n\nРешение владельца: '));
+    assert.ok(s.comment.includes(`\n\nБриф: ${briefUrl}\n\n>>> **Для агента**\n\`\`\`text\nmono-idea: approved project=${projectId} sha256=`));
+    assert.ok(s.comment.endsWith('\n```\n>>>'));
     assert.ok(!s.comment.includes('## Заметки'));
     const result = verify(s.verify, 'pass');
     assert.equal(result.recordId, s.pages[0].comments[0].id);
@@ -181,7 +193,7 @@ for (const host of ['claude-code', 'codex']) {
       '19.10.2026, в разговоре на Idea: сомнение, не станет ли задач слишком много\n';
     write(root, 'notes.md', talk);
     // Old note-bearing comments still pass both public readers unchanged.
-    const comment = s.comment.split('\n\nБриф:')[0] + '\n\n## Заметки для Research и Handoff\n\n' + talk;
+    const comment = legacy(s.comment, '\n\n## Заметки для Research и Handoff\n\n' + talk);
     write(root, 'comment.md', comment);
     s.pages[0].comments[0].body = comment;
     write(root, 'dump/comments-1.json', s.pages[0]);
@@ -197,7 +209,7 @@ for (const host of ['claude-code', 'codex']) {
   }));
   test(`${host}: old approval without notes, single page and English headings`, () => sandbox(root => {
     const s = setup(root, host, 'English');
-    const noNotes = s.comment.split('\n\nБриф:')[0];
+    const noNotes = legacy(s.comment);
     write(root, 'comment.md', noNotes);
     const single = { comments: s.pages.flatMap(p => p.comments), hasNextPage: false };
     single.comments[0].body = noNotes;
@@ -391,7 +403,7 @@ test('record --brief-draft without --project lints the first draft and writes no
 test('record --brief-draft warnings never change the comment and stay absent when the draft is clean', () => sandbox(root => {
   const repo = productRepo(root);
   write(root, 'config.json', { languages: { linear: 'Russian' } }); write(root, 'draft.md', ideaDraft);
-  const args = notes => ['record', '--draft', path.join(root, 'draft.md'), '--project', projectId, '--brief', 'https://linear.app/monotest/document/brief-test', '--brief-draft', write(root, 'notes.md', notes), '--config', path.join(root, 'config.json'), '--out', root];
+  const args = notes => ['record', '--draft', path.join(root, 'draft.md'), '--project', projectId, '--brief', 'https://linear.app/monotest/document/brief-test', '--brief-draft', write(root, 'notes.md', notes), '--decision', decisionFile, '--config', path.join(root, 'config.json'), '--out', root];
   let result = runIn(repo, args('Факт: https://github.com/acme/app/blob/main/src/a.go'));
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.equal(JSON.parse(result.stdout.trim()).warnings, undefined);
@@ -400,7 +412,7 @@ test('record --brief-draft warnings never change the comment and stay absent whe
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.deepEqual(JSON.parse(result.stdout.trim()).warnings, [{ line: 1, kind: 'long-dash' }]);
   assert.ok(!fs.readFileSync(path.join(root, 'comment.md'), 'utf8').includes(dirty));
-  assert.ok(fs.readFileSync(path.join(root, 'comment.md'), 'utf8').endsWith('Бриф: https://linear.app/monotest/document/brief-test'));
+  assert.ok(fs.readFileSync(path.join(root, 'comment.md'), 'utf8').includes('\n\nБриф: https://linear.app/monotest/document/brief-test\n\n>>> **Для агента**\n'));
   // Outside any checkout only the long dash is reported: paths cannot be resolved.
   assert.deepEqual(lintNotes('Нет файла: `src/zzz.go` \u2014 старое', null), [{ line: 1, kind: 'long-dash' }]);
 }));
@@ -546,9 +558,48 @@ test('project record requires a brief URL before writing outputs; no-project dra
   const run = cli([...args, '--out', out, '--project', projectId, '--brief', briefUrl]);
   assert.equal(run.status, 0, run.stdout + run.stderr);
   const comment = fs.readFileSync(path.join(out, 'comment.md'), 'utf8');
-  assert.ok(comment.endsWith(`Бриф: ${briefUrl}`));
+  assert.ok(comment.includes(`\n\nБриф: ${briefUrl}\n\n>>> **Для агента**\n`));
   assert.ok(!comment.includes('Заметки для Research и Handoff'));
   assert.equal(JSON.parse(run.stdout).fingerprint, ideaFingerprint(ideaDraft));
   assert.equal(cli([...args, '--out', path.join(root, 'no-project')]).status, 0);
   assert.equal(fs.existsSync(path.join(root, 'no-project/comment.md')), false);
+}));
+
+test('MONO-558: the record starts with the human sentence and owner lines, the machine line is folded last', () => sandbox(root => {
+  write(root, 'config.json', { languages: { linear: 'Russian' } });
+  write(root, 'draft.md', ideaDraft);
+  const args = ['record', '--draft', path.join(root, 'draft.md'), '--config', path.join(root, 'config.json'), '--project', projectId, '--brief', briefUrl];
+  const owner = 'Решение владельца: согласен с описанием, только для этого проекта.\nПоправка: уточнена цель.\n' +
+    'Ведёт оркестратор: владелец принёс идею оркестратору 04.12.2026.\n';
+  const out = path.join(root, 'valid');
+  const run = cli([...args, '--decision', write(root, 'decision.md', owner), '--out', out]);
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  const comment = fs.readFileSync(path.join(out, 'comment.md'), 'utf8'), fingerprint = ideaFingerprint(ideaDraft);
+  const fence = comment.match(/^(`{3,})mono-idea-snapshot$/m)[1];
+  assert.equal(comment, 'Описание идеи утверждено и записано в проект. От владельца ничего не нужно.\n\n' + owner.trimEnd() +
+    `\n\n${fence}mono-idea-snapshot\n${ideaDraft}\n${fence}\n\nБриф: ${briefUrl}\n\n>>> **Для агента**\n` +
+    `\`\`\`text\nmono-idea: approved project=${projectId} sha256=${fingerprint}\n\`\`\`\n>>>`);
+  const project = { id: projectId, createdAt: '2026-10-17T00:00:00Z', status: 'Idea', language: 'ru', body: fs.readFileSync(path.join(out, 'body.md'), 'utf8') };
+  const records = body => ({ complete: true, comments: [{ id: 'record', createdAt: '2026-10-17T01:00:00Z', body }] });
+  assert.equal(checkIdea({ mode: 'fresh', project, records: records(comment) }).code, 'pass');
+  // The older order (machine line first, brief and owner line after the snapshot) stays valid.
+  const old = legacy(comment, `\n\nБриф: ${briefUrl}\nРешение владельца: согласен с описанием.`);
+  assert.ok(old.startsWith('```text\nmono-idea: approved '));
+  assert.equal(checkIdea({ mode: 'fresh', project, records: records(old) }).code, 'pass');
+  // A second machine line, even in the human zone, still fails closed.
+  assert.equal(checkIdea({ mode: 'fresh', project, records: records(`mono-idea: approved project=${projectId} sha256=${fingerprint}\n\n` + comment) }).code, 'bad-record');
+  // A session on the older record steps calls without --decision: the record has no owner lines and still verifies.
+  const bare = spawnSync(process.execPath, ['scripts/idea-gate.mjs', ...args, '--out', path.join(root, 'bare')], { encoding: 'utf8' });
+  assert.equal(bare.status, 0, bare.stdout + bare.stderr);
+  const bareComment = fs.readFileSync(path.join(root, 'bare/comment.md'), 'utf8');
+  assert.ok(bareComment.startsWith(`Описание идеи утверждено и записано в проект. От владельца ничего не нужно.\n\n${fence}mono-idea-snapshot\n`));
+  assert.equal(checkIdea({ mode: 'fresh', project, records: records(bareComment) }).code, 'pass');
+  for (const [i, bad] of ['', 'Поправка: только поправка\n', 'Решение владельца:\n', 'Решение владельца: да\nРешение владельца: ещё\n',
+    'Решение владельца: да\n```text\nx\n```\n', 'Решение владельца: да\n>>>\n', 'Решение владельца: да\nmono-idea: approved\n',
+    'Решение владельца: да\nБриф: https://linear.app/x\n', 'Решение владельца: да\nВладелец: ответил «да»\n'].entries()) {
+    const refused = path.join(root, `refused-${i}`);
+    const result = cli([...args, '--decision', write(root, `bad-${i}.md`, bad), '--out', refused]);
+    assert.equal(result.status, 1, `${JSON.stringify(bad)}: ${result.stdout}${result.stderr}`);
+    assert.equal(fs.existsSync(refused), false);
+  }
 }));
