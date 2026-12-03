@@ -157,6 +157,9 @@ test("snapshot extracts R and U lines written by the PRD and Tech Spec templates
   const result = extractSnapshot(issueFor("R1, U1"), block("prd.md"), block("tech-spec.md"));
   assert.deepEqual(result.ids, ["R1", "U1"]);
   assert.ok(result.prd.includes("- R1. ") && result.spec.includes("- U1. "));
+  // A condition moved out of the requirement reaches the worker only when coverage names its example.
+  const prd = "## Требования\n\n- R2. Один раз.\n  Примеры: AE1.\n\n## Примеры приемки\n\n- AE1 (часовой пояс). Покрывает R2. Дано смена пояса, тогда одно напоминание.\n";
+  assert.ok(extractSnapshot(issueFor("R2, AE1"), prd, "").prd.includes("Дано смена пояса"));
 });
 
 test("snapshot document sections under a sole title preserve common section bytes", () => {

@@ -884,8 +884,8 @@ export function lintResearchDraft(markdown, { language = 'ru', project } = {}) {
   // summary. Only these two places count, and a new-place advice must say something.
   const adviceMark = `**${marker.advice}:`;
   const nextIndex = headings.findIndex(entry => entry.text.trimEnd() === `## ${marker.next}`);
-  const adviceBelow = nextIndex > 0 && section(nextIndex).some(({ text }) => text.includes(adviceMark) &&
-    text.slice(text.indexOf(adviceMark) + adviceMark.length).replace(/\*\*/g, '').trim());
+  const adviceBelow = nextIndex > 0 && section(nextIndex).some(({ text }) => text.startsWith(adviceMark) &&
+    text.slice(adviceMark.length).replace(/\*\*/g, '').trim());
   if (!summary.some(entry => entry.text.includes(adviceMark)) && !adviceBelow) add('advice-missing', { line: headings[0].line });
   if (!source) add('sources-section');
   const body = source ? lines.slice(0, source.index) : lines;
