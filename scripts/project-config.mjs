@@ -203,8 +203,17 @@ function configFromRepo(repo, projectName) {
   return defaultConfig(projectName);
 }
 
+// MONO-564: the closed list of placeholders a config generator wrote (the old markdown generator); only a whole
+// trimmed field value counts, so free text such as "--run-id <own id>" passes. A new entry comes with its generator.
+const GENERATOR_PLACEHOLDERS = new Set([
+  "<set team name>",
+  "<set language>",
+  "<set consumer ship workflow>",
+  "<optional review feedback workflow>",
+]);
+
 function hasPlaceholder(value) {
-  if (typeof value === "string") return /<[^>\n]+>/.test(value);
+  if (typeof value === "string") return GENERATOR_PLACEHOLDERS.has(value.trim());
   if (Array.isArray(value)) return value.some((entry) => hasPlaceholder(entry));
   if (value && typeof value === "object") return Object.values(value).some((entry) => hasPlaceholder(entry));
   return false;

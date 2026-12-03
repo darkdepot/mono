@@ -299,11 +299,11 @@ test('U17: a file rewritten by this release with a later design.tool figma and a
 });
 
 test('a file that already fails the config check shows that line; the rewrite does not add a failure', async t => {
-  const f = fixture(t, oldShape({ issueOnlyLane: { enabled: true, ownerPrincipal: '<own id>' } }));
+  const f = fixture(t, oldShape({ issueOnlyLane: { enabled: true, ownerPrincipal: '<set team name>' } }));
   const result = await settingsCheck(f.options);
   assert.match(result.text, /файл и сейчас не проходит проверку \(Project config contains unresolved <\.\.\.> placeholder\)/);
   await settingsApply({ ...f.options, consent: result.consent, rewrite: true });
-  assert.deepEqual(f.read().issueOnlyLane, { ownerPrincipal: '<own id>' });
+  assert.deepEqual(f.read().issueOnlyLane, { ownerPrincipal: '<set team name>' });
 });
 
 test('the command never stops a stage entry and prints nothing for a new-shape file without offers', t => {
