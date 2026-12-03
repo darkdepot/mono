@@ -1408,8 +1408,8 @@ for(const delegated of [false,true])test(`text PRD binds updatedAt and native re
  if(delegated){f.request.expectedReplies[0].by='owner';assert.equal(f.check().status,'failed');}
 });
 
-for(const fields of ['paper=https://example.test/design','canvas=https://example.test/design tool=paper','canvas=https://example.test/design tool=wonder','canvas=https://example.test/design tool=figma','canvas=https://example.test/design tool=sketch','paper=https://example.test/old canvas=https://example.test/design tool=paper'])test(`design version binding shares the approval reader: ${fields}`,t=>{
- const f=textPrdFixture(t),valid=!fields.includes('sketch')&&!fields.includes('/old');
+for(const fields of ['paper=https://example.test/design','canvas=https://example.test/design tool=paper','canvas=https://example.test/design tool=wonder','canvas=https://www.figma.com/design/FixtureKey0000000000000/Fixture-design?node-id=0-1 tool=figma','canvas=https://example.test/design tool=figma','canvas=https://example.test/design tool=sketch','paper=https://example.test/old canvas=https://example.test/design tool=paper'])test(`design version binding shares the approval reader: ${fields}`,t=>{
+ const f=textPrdFixture(t),valid=!fields.includes('sketch')&&!fields.includes('/old')&&!fields.includes('example.test/design tool=figma');
  const transform=value=>{
   if(typeof value==='string'){
    try{return JSON.stringify(transform(JSON.parse(value)));}catch{}

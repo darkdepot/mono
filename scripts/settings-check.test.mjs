@@ -293,7 +293,7 @@ test('U17: a file rewritten by this release with a later design.tool figma and a
   assert.deepEqual(settings.errors, []);
   assert.equal(settings.effective.design.tool, 'figma');
   const legacy = JSON.parse(fs.readFileSync(new URL('./fixtures/design-gate/valid/comments-1.json', import.meta.url))).comments[1];
-  const figma = { ...legacy, body: legacy.body.replace('paper=', 'canvas=').replace(' images=', ' tool=figma images=') };
+  const figma = { ...legacy, body: legacy.body.replace('paper=https://app.paper.design/file/demo', 'canvas=https://www.figma.com/design/FixtureKey0000000000000/Fixture-design?node-id=0-1').replace(' images=', ' tool=figma images=') };
   assert.equal(latestDesignApproval([figma]).fields.tool, 'figma');
   assert.equal(rewriteOffer(await settingsCheck(f.options)), undefined);
 });

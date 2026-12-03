@@ -262,7 +262,8 @@ export function readSettings({ file, worktree, base, config, choices, overlay = 
     seats: raw.qa?.seats ?? defaults.qa?.seats ?? 1 };
   try { effective.qa.recipe = qaRecipeSource(merged); } catch (error) { effective.qa.recipe = null; errors.push(`qa: ${error.message}`); }
   // MONO-531 (U8): no pack default for the mockup tool; unset means the Design stage asks once and records the answer.
-  section('design', () => { sources['design.tool'] = source('design.tool'); return { tool: getPath(merged, 'design.tool') ?? null }; });
+  // A pack whose defaults lack `design.askOnce` (before MONO-531) defaulted to Paper, so a comparison shows that.
+  section('design', () => { sources['design.tool'] = source('design.tool'); return { tool: getPath(merged, 'design.tool') ?? (defaults.design?.askOnce === true ? null : 'paper') }; });
   section('rules', () => {
     for (const [key, field] of [['ideaSince', 'ideaGate.since'], ['researchSince', 'researchGate.since'], ['polishSince', 'polishGate.since']])
       sources[`rules.${key}`] = source(field);

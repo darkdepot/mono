@@ -94,3 +94,17 @@ test('AE4: an attempt launched before the choice keeps its pins; the main file a
   assert.equal(readSettings({ worktree: repo, base: after }).effective.design.tool, 'paper');
   assert.equal(readSettings({ worktree: repo, base: before }).effective.design.tool, null, 'the base before the choice has none');
 });
+
+test('a comparison with a pack before MONO-531 shows its Paper default for an unset product', t => {
+  const repo = product(t, newShape), older = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-design-tool-pack-'));
+  t.after(() => fs.rmSync(older, { recursive: true, force: true }));
+  for (const name of ['scripts', 'references']) fs.cpSync(path.join(OWN, name), path.join(older, name), { recursive: true });
+  const file = path.join(older, 'scripts/settings-defaults.json'), { design, ...rest } = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(design, { askOnce: true });
+  fs.writeFileSync(file, JSON.stringify(rest, null, 2));
+  const r = spawnSync(process.execPath, [path.join(OWN, 'scripts/settings-show.mjs'), '--repo', repo, '--to', older, '--json'], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const row = JSON.parse(r.stdout).values.find(entry => entry.key === 'design.tool');
+  assert.equal(row.resolved, null);
+  assert.deepEqual(row.change, { from: null, to: 'paper' });
+});

@@ -551,6 +551,8 @@ export function latestDesignApproval(comments) {
   if (!uuid(d.project) || !uuid(d.prd) || !Number.isFinite(date(d['prd-updatedAt'])) ||
       !/^[a-f0-9]{64}$/.test(d.images) || !['tech-evaluation', 'handoff'].includes(d.next) ||
       !/^https:\/\/[^\s]+$/.test(d.canvas) || !['paper', 'wonder', 'figma'].includes(d.tool)) fail('bad-record');
+  // MONO-531: a Figma canvas names the approved page: a design-file link with its node id (`node-id=0-1`).
+  if (d.tool === 'figma' && !/^https:\/\/(www\.)?figma\.com\/design\/[A-Za-z0-9]+(\/[^\s?#]*)?\?([^\s#]*&)?node-id=\d+-\d+(&[^\s#]*)?$/.test(d.canvas)) fail('bad-record');
   return approval;
 }
 
