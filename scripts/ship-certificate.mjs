@@ -1,3 +1,14 @@
+// MONO-559: a Ship certificate copied from its Linear comment arrives folded: a human lead, the line
+// `>>> **Для агента**`, a text fence holding the block, `>>>`. The core runs from the marker line to the
+// closing fence; an unfolded certificate (the older form, or a report's core) comes back unchanged.
+export function shipCertificateCore(certificate) {
+  if (typeof certificate !== "string" || !certificate.split("\n").includes(">>> **Для агента**")) return certificate;
+  const lines = certificate.split("\n"), start = lines.findIndex(line => line.startsWith("mono-ship green certificate"));
+  if (start < 0) return certificate;
+  const end = lines.findIndex((line, index) => index > start && (/^`{3,}\s*$/.test(line) || line === ">>>"));
+  return lines.slice(start, end < 0 ? undefined : end).join("\n");
+}
+
 // Shared publication/landing validation; confirmation is a separate barrier.
 export function validateShipCertificate(report, repo) {
   const certificate = report.certificate;

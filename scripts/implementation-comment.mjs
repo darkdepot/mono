@@ -9,15 +9,17 @@ import { preCaptureStop } from './delivery-criteria.mjs';
 // of backticks they carry. Nothing parses this body; the saved report stays the evidence.
 const AGENT_FOLD = '>>> **Для агента**';
 
-function ownerNeed(report) {
-  if (report.question) return 'От владельца: нужен ответ на вопрос ниже.';
-  if (report.phase_result === 'needs-human') return 'От владельца: нужно решение, причина ниже.';
-  return /От владельца/.test(report.summary) ? '' : 'От владельца ничего не нужно.';
+// A technical question goes to the orchestrator, so only needs-human names the owner.
+function ownerNeed(report, first) {
+  if (report.phase_result === 'needs-human')
+    return report.question ? 'От владельца: нужен ответ на вопрос ниже.' : 'От владельца: нужно решение, причина ниже.';
+  if (report.question) return 'Нужен ответ на вопрос ниже.';
+  return /От владельца/.test(first) ? '' : 'От владельца ничего не нужно.';
 }
 
 export function implementationComment(report) {
   const refusal = preCaptureStop(report);
-  const [first, ...rest] = report.summary.split('\n'), owner = ownerNeed(report);
+  const [first, ...rest] = report.summary.split('\n'), owner = ownerNeed(report, first);
   const human = [owner ? `${first} ${owner}` : first, ...rest,
     ...(report.question ? [`Вопрос: ${report.question}`] : []),
     ...(report.recommendation ? [`Рекомендация: ${report.recommendation}`] : []), '', 'Не проверено',
@@ -29,12 +31,13 @@ export function implementationComment(report) {
     ...report.criteria.map(x => `- ${x.criterion}: ${x.outcome}. ${x.proof}. ${x.result}`),
     ...(report.verification_items ?? []).map(x => `- ${x.item}: ${x.status}. ${x.evidence}`),
     ...(report.text ? ['', report.text] : []),
-    ...(report.tests ? ['', `Проверки: ${report.tests.run}`, `Результат: ${report.tests.result}`] : []),
+    ...(report.tests ? ['', `Результат проверок: ${report.tests.result}`] : []),
     ...(report.notes ? [report.notes] : []), '', 'Не строил',
     ...report.not_built.map(x => `- ${x.what}: ${x.reason}`)];
   const machine = [`phase_result=${report.phase_result}; reason=${report.reason ?? 'none'}`,
     ...(refusal ? [`Команда: ${report.pre_capture_stop.command}; exit=${report.pre_capture_stop.exit}`] : []),
     ...report.criteria.map(x => `- ${x.criterion}: done=${x.done}, ${x.outcome}. head=${x.head}; worktree=${x.worktree_fingerprint}`),
+    ...(report.tests ? [`Проверки: ${report.tests.run}`] : []),
     ...(report.changed_files?.length ? [`Файлы: ${report.changed_files.join(', ')}`] : []),
     `Старт: ${report.issue}, попытка ${report.attempt}; ${report.branch ?? 'ветка из диспатча'}; head=${report.head}`,
     ...report.capsule.decisions.map(x => `- ${typeof x === 'string' ? x : canonical(x)}`)].join('\n');

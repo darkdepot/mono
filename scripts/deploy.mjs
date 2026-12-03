@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, canonical, digest, readJson, flags, isMain, withLock, withLockSync, shipBotChecks } from './runtime.mjs';
 import { validateDeployConfig, affected } from './deploy-config.mjs';
-import { validateShipCertificate } from './ship-certificate.mjs';
+import { shipCertificateCore, validateShipCertificate } from './ship-certificate.mjs';
 import { readShipSnapshot, isReviewBot, isBotCheck } from './gate.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
 import { requireQaPassed, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, testerMode } from './qa-gate.mjs';
@@ -124,6 +124,8 @@ export async function runDeploy(command, request, clock = {}) {
   const now = clock.now ?? Date.now;
   const sleep = clock.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
   need(['merge', 'prove', 'local', 'check', 'rollback', 'return', 'outcome'].includes(command), 'unknown command');
+  // MONO-559: a certificate copied from the folded Linear comment is compared and stored as its core.
+  if (typeof request.certificate === 'string') request = { ...request, certificate: shipCertificateCore(request.certificate) };
   need(path.isAbsolute(request.root ?? '') && path.isAbsolute(request.config ?? '') && path.isAbsolute(request.worktree ?? ''), 'absolute root/config/worktree required');
   need(/^[\w.-]+\/[\w.-]+$/.test(request.repo ?? '') && SHA.test(request.head ?? '') && /^[A-Z][A-Z0-9]*-\d+$/.test(request.issue ?? ''), 'repo, head and issue required');
   // MONO-532 (U9): the tester switch and a recipe the pack wrote come from the choices file too; the rest is the main file's.

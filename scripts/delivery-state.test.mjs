@@ -282,4 +282,8 @@ test('ship certificate reads the same fields in the folded two-zone record and t
   for (const certificate of [block, folded]) assert.deepEqual(validateShipCertificate({ issue: 'MONO-559', head, certificate }), expected);
   assert.throws(() => validateShipCertificate({ issue: 'MONO-559', head, certificate: `${folded}\n${block}` }), /one green ship certificate/);
   assert.throws(() => validateShipCertificate({ issue: 'MONO-559', head, certificate: folded.replace('Ship: green', 'Ship: red') }), /mismatch/);
+  const { shipCertificateCore } = await import('./ship-certificate.mjs');
+  assert.equal(shipCertificateCore(folded), block, 'deploy compares the folded Linear copy by its core');
+  assert.equal(shipCertificateCore(block), block);
+  assert.equal(shipCertificateCore(`${block}\n`), `${block}\n`, 'an unfolded certificate stays byte for byte');
 });

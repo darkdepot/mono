@@ -436,4 +436,12 @@ test('implementation comment opens with the outcome for people and folds the mac
   assert.equal(asked.at(-2), '`````');
   const own = implementationComment({ ...report, summary: 'Готово. От владельца ничего.' }).payload.body;
   assert.equal(own.split('\n')[0], 'Готово. От владельца ничего.');
+  const later = implementationComment({ ...report, summary: 'Готово.\nОт владельца ничего.' }).payload.body;
+  assert.equal(later.split('\n')[0], 'Готово. От владельца ничего не нужно.', 'only the first line counts as the owner line');
+  const technical = implementationComment({ ...report, phase_result: 'blocked', question: 'Какой таймаут взять?',
+    tests: { run: 'node --test scripts/x.test.mjs', result: 'зелёные' } }).payload.body.split('\n');
+  assert.match(technical[0], / Нужен ответ на вопрос ниже\.$/, 'a technical question is not put to the owner');
+  const agentFold = technical.indexOf('>>> **Для агента**');
+  assert.ok(technical.indexOf('Проверки: node --test scripts/x.test.mjs') > agentFold, 'the check command sits in the fold');
+  assert.ok(technical.indexOf('Результат проверок: зелёные') < agentFold);
 });
