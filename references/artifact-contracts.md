@@ -36,7 +36,7 @@ preserves replaced text. The bounded Project fingerprint changes with these rule
 the Idea approval fingerprint and reader do not change.
 
 MONO-446 / U5 explicitly changes PC-016 and PC-019: beside «веди сам», the narrow
-mode «веди до Handoff» (owner words verbatim plus the outside-fence mark
+mode «веди до Handoff» (the owner's handover, recorded as MONO-568 below, plus the outside-fence mark
 «Ведёт оркестратор до Handoff: <дата>. Старт работ за владельцем.») delegates the
 stages up to Handoff but not work start, which stays `by=owner`. The bounded Project
 fingerprint changes with these rules; record formats and scripts do not change.
@@ -48,6 +48,15 @@ checked by reading Linear (no revoke, same PRD and Design versions, the consent
 words). The `mono-package: start` machine form, `by=owner`
 and the dispatch scripts do not change; forgery resistance is not a goal. The bounded
 Project fingerprint changes with this rule.
+
+MONO-568 explicitly changes PC-016 and PC-019: the owner's reply reaches Linear as one
+outside-fence line «Решение владельца: …», a business paraphrase with every limit and
+condition (`references/owner-dialog.md`). A start under a forward consent repeats the
+consent's decision line byte for byte next to the reference; under an older quoted
+consent it repeats the quote or carries its own decision line. Handover comments name
+their scope in the decision line. Older quoted records stay valid; machine lines, the
+relay of the real reply to Idea and `mono:issue`, and the other three contracts do not
+change. The bounded Project fingerprint changes with this rule.
 
 | Contract source | Rule ID | Named consumers |
 | --- | --- | --- |
