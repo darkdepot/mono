@@ -290,6 +290,12 @@ Rules:
   deploy scripts, infra config, docs address sweeps — and every such change
   is ALWAYS recorded in the ledger as a control-plane exception naming the
   mandate. Feature code NEVER qualifies; it always routes through workers.
+- A pack PR this session opens or edits outside Ship (release, control-plane
+  change) follows `templates/pr-body.md`: title of one change, at most 70
+  characters with the key, title and body in `languages.linear`. Run the
+  author text through the text check (`scripts/prose-check.mjs`, advice only,
+  once the pack has it), fix it once, and publish it with
+  `scripts/ship-pr.mjs body`, never a hand-edited description.
 - Delivery workers write and read back their own Issue reports, comments and
   statuses; this session writes only their start moves and «Изменение задачи».
   Stage sessions write and read back their own artifacts.

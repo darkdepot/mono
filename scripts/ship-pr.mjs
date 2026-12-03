@@ -9,6 +9,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, canonical, digest, readJson, flags, isMain, attemptModelConfig } from './runtime.mjs';
 import { readShipSnapshot } from './gate.mjs';
+import { CONFIG_FILE } from './settings.mjs';
 import { runRemarkCheck, remarkDigest } from './code-review.mjs';
 
 // Every body Ship publishes on a PR carries this marker, in every phase, attempt and manual run.
@@ -115,8 +116,28 @@ export function composeBody({ author, head, current = '', publishedAt = new Date
   const rest = botBlocks(current).join('\n\n');
   return `${SHIP_MARKER}\n<!-- mono:ship body head=${head ?? 'none'} published=${publishedAt} -->\n${author.trim()}\n${BODY_END}${rest ? `\n\n${rest}` : ''}\n`;
 }
-export function draftBody({ issue, issueUrl, title, head = null }) {
-  return composeBody({ author: `${title}\n\nЗадача: [${issue}](${issueUrl})`, head });
+// MONO-562 (U7): the lines Ship writes itself are in the product's Linear language (languages.linear),
+// Russian when the config is missing or names another language.
+const WORDS = {
+  ru: { checks: 'Проверки', of: 'из', passed: 'прошли', issue: 'Задача', deferred: 'перенесено',
+    states: { skipped: 'пропущено', neutral: 'нейтрально', failed: 'упало', running: 'идёт' } },
+  en: { checks: 'Checks', of: 'of', passed: 'passed', issue: 'Issue', deferred: 'deferred',
+    states: { skipped: 'skipped', neutral: 'neutral', failed: 'failed', running: 'running' } },
+};
+export function prLanguage(worktree) {
+  let linear;
+  try { linear = readJson(path.join(worktree, CONFIG_FILE)).languages?.linear; } catch {}
+  return /^(?:English|en)$/i.test(String(linear ?? '').trim()) ? 'en' : 'ru';
+}
+// U7: the PR title carries the issue key once and fits 70 characters with it; a longer one is reported, never refused.
+export const TITLE_LIMIT = 70;
+export function prTitle(title, issue) {
+  const text = String(title).trim(), full = text.endsWith(`(${issue})`) || text.startsWith(`${issue}:`) ? text : `${text} (${issue})`;
+  const length = [...full].length;
+  return { title: full, length, warning: length > TITLE_LIMIT ? `PR title is ${length} characters with the key; keep it to ${TITLE_LIMIT}, one change` : null };
+}
+export function draftBody({ issue, issueUrl, title, head = null, language = 'ru' }) {
+  return composeBody({ author: `${title}\n\n${WORDS[language].issue}: [${issue}](${issueUrl})`, head });
 }
 // U5: the «Проверки» line comes from the head's check evidence. Only finished, successful checks
 // are «прошли»; skipped, neutral, failed, running and carried-over ones are named as such.
@@ -125,26 +146,35 @@ const CHECK_STATE = check => {
   if (check.status !== 'COMPLETED') return 'running';
   return { SUCCESS: 'passed', SKIPPED: 'skipped', NEUTRAL: 'neutral' }[check.conclusion] ?? 'failed';
 };
-const CHECK_WORDS = { skipped: 'пропущено', neutral: 'нейтрально', failed: 'упало', running: 'идёт' };
-export function checksLine({ checks = [], head, deferred = [] }) {
+export function checksLine({ checks = [], head, deferred = [], language = 'ru' }) {
+  const words = WORDS[language];
   const onHead = checks.filter(check => check.head === head), groups = { passed: [], skipped: [], neutral: [], failed: [], running: [] };
   for (const check of onHead) groups[CHECK_STATE(check)].push(check.__typename === 'StatusContext' ? check.context : check.name);
-  const parts = Object.entries(CHECK_WORDS).filter(([key]) => groups[key].length).map(([key, word]) => `${word}: ${groups[key].join(', ')}`);
+  const parts = Object.entries(words.states).filter(([key]) => groups[key].length).map(([key, word]) => `${word}: ${groups[key].join(', ')}`);
   // Items are separated by commas, so separators inside an item become slashes and the line reads back the same.
-  if (deferred.length) parts.push(`перенесено: ${deferred.map(item => item.replace(/\s*[,;·]\s*/g, ' / ').trim()).join(', ')}`);
-  return `Проверки: ${groups.passed.length} из ${onHead.length + deferred.length} прошли${parts.length ? `; ${parts.join('; ')}` : ''}`;
+  if (deferred.length) parts.push(`${words.deferred}: ${deferred.map(item => item.replace(/\s*[,;·]\s*/g, ' / ').trim()).join(', ')}`);
+  return `${words.checks}: ${groups.passed.length} ${words.of} ${onHead.length + deferred.length} ${words.passed}${parts.length ? `; ${parts.join('; ')}` : ''}`;
 }
-const CHECKS_LINE = /^[ \t]*(?:[-*+>][ \t]*)*Проверки:.*$/gm;
+// Ship writes the checks line itself from the head's checks; an author's line in either language is dropped.
+const CHECKS_LINE = /^[ \t]*(?:[-*+>][ \t]*)*(?:Проверки|Checks):.*$/gm;
+// The author part of `body`: the author's text, then the checks line and the issue key, in the product's Linear language.
+export function bodyAuthor({ text, checks = [], head, deferred = [], issue, language = 'ru' }) {
+  const line = checksLine({ checks, head, deferred, language });
+  return { line, author: `${String(text).replace(CHECKS_LINE, '').trim()}\n\n${line} · ${WORDS[language].issue}: ${issue}` };
+}
 // U1: push and open the draft once; a second entry finds the open PR of the branch.
 export function openDraft({ worktree, repo, remote, branch, base, title, issue, issueUrl, protection = null }) {
   const head = git(worktree, 'rev-parse', 'HEAD');
   requireThat(/^[A-Z][A-Z0-9]*-[1-9][0-9]*$/.test(issue ?? '') && /^https:\/\//.test(issueUrl ?? '') && title?.trim(), 'issue key, issue URL and title required');
+  const named = prTitle(title, issue);
   const secrets = push({ worktree, repo, remote, branch, protection });
   const open = ghJson('pr', 'list', '--repo', repo, '--head', branch, '--state', 'open', '--json', 'number,url,isDraft');
   requireThat(Array.isArray(open) && open.length <= 1, 'more than one open PR for the branch');
-  if (open.length) return { ...open[0], created: false, secrets };
-  const url = gh('pr', 'create', '--repo', repo, '--base', base, '--head', branch, '--draft', '--title', `${title} (${issue})`, '--body', draftBody({ issue, issueUrl, title, head }));
-  return { url, number: Number(url.split('/').pop()), isDraft: true, created: true, secrets };
+  const warning = named.warning ? { titleWarning: named.warning } : {};
+  if (open.length) return { ...open[0], created: false, secrets, ...warning };
+  const url = gh('pr', 'create', '--repo', repo, '--base', base, '--head', branch, '--draft', '--title', named.title,
+    '--body', draftBody({ issue, issueUrl, title, head, language: prLanguage(worktree) }));
+  return { url, number: Number(url.split('/').pop()), isDraft: true, created: true, secrets, ...warning };
 }
 
 const BOT = login => /\[bot\]$|greptile|devin/i.test(login ?? '');
@@ -232,7 +262,7 @@ const usage = `Usage: ship-pr.mjs <command> [flags]
   open    --worktree W --repo R --remote origin --branch B --base main --title T --issue KEY --issue-url URL   push and open the draft (once)
   push    --worktree W --repo R --remote origin --branch B                                                  check secrets, then push a round's fix
   remarks --repo R --pr N [--out FILE]                                                                     open remarks on the head (bot, CI, owner) as JSON
-  body    --repo R --pr N --head SHA --issue KEY --file AUTHOR.md [--deferred "a;b"]                      rewrite the author part (templates/pr-body.md) and the «Проверки» line
+  body    --repo R --pr N --head SHA --issue KEY --file AUTHOR.md [--deferred "a;b"] [--worktree W]       rewrite the author part (templates/pr-body.md) and the checks line in languages.linear of W (default: cwd)
   check   --worktree W --base SHA --head SHA --state-file S --remarks FILE [--pins PINS.json]            read-only pass: remarks settled without a code change (decision, evidence); --pins: the attempt's checker
   ready   --repo R --pr N --head SHA --state-file S --preflight REQUEST                                 leave draft: clean receipt, no failed CI, remarks settled
   undo    --repo R --pr N                                                                                  back to draft (gh pr ready --undo)
@@ -256,10 +286,9 @@ async function main(argv) {
   if (command === 'body') {
     const pr = ghJson('api', `repos/${args.repo}/pulls/${args.pr}`), snapshot = readShipSnapshot(args.repo, Number(args.pr));
     requireThat(snapshot.head === args.head, `PR head moved: ${snapshot.head}`);
-    // Ship writes the «Проверки» line itself from the head's checks; the author's text must not carry one.
-    const author = fs.readFileSync(args.file, 'utf8').replace(CHECKS_LINE, '').trim();
-    const line = checksLine({ checks: snapshot.checks, head: args.head, deferred: (args.deferred ?? '').split(';').map(item => item.trim()).filter(Boolean) });
-    const body = composeBody({ author: `${author}\n\n${line} · Задача: ${args.issue}`, head: args.head, current: pr.body ?? '' });
+    const { line, author } = bodyAuthor({ text: fs.readFileSync(args.file, 'utf8'), checks: snapshot.checks, head: args.head, issue: args.issue,
+      deferred: (args.deferred ?? '').split(';').map(item => item.trim()).filter(Boolean), language: prLanguage(path.resolve(args.worktree ?? '.')) });
+    const body = composeBody({ author, head: args.head, current: pr.body ?? '' });
     const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ship-pr-body-')), 'body.md');
     fs.writeFileSync(file, body);
     gh('pr', 'edit', String(args.pr), '--repo', args.repo, '--body-file', file);
