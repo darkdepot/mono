@@ -138,8 +138,10 @@ export function productRoot(worktree, cwd = process.cwd()) {
 // U7: the PR title carries the issue key once and fits 70 characters with it; a longer one is reported, never refused.
 export const TITLE_LIMIT = 70;
 export function prTitle(title, issue) {
-  const text = String(title).trim(), key = new RegExp(`(?<![A-Za-z0-9-])${issue}(?![A-Za-z0-9])`);
-  const full = key.test(text) ? text : `${text} (${issue})`;
+  const text = String(title).trim(), key = String(issue);
+  // The key counts only as a whole word of letters, digits and hyphens; no pattern is built from it.
+  const named = (text.match(/[A-Za-z0-9-]+/g) ?? []).includes(key);
+  const full = named ? text : `${text} (${key})`;
   const length = [...full].length;
   return { title: full, length, warning: length > TITLE_LIMIT ? `PR title is ${length} characters with the key; keep it to ${TITLE_LIMIT}, one change` : null };
 }

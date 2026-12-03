@@ -213,6 +213,8 @@ test('MONO-562: the PR title carries the key once; over 70 characters it is repo
   assert.equal(prTitle('[PLANT-57] Fix reminders', 'PLANT-57').title, '[PLANT-57] Fix reminders', 'a key anywhere counts');
   assert.equal(prTitle('Fix PLANT-570 reminders', 'PLANT-57').title, 'Fix PLANT-570 reminders (PLANT-57)', 'another key is not this one');
   assert.equal(prTitle('Fix PLANT-57A import', 'PLANT-57').title, 'Fix PLANT-57A import (PLANT-57)', 'a longer word is not the key');
+  assert.equal(prTitle('Fix A.B+1 import', 'A.B+1').title, 'Fix A.B+1 import (A.B+1)', 'a key is compared as text, never as a pattern');
+  assert.equal(prTitle('Fix AXB-1 import', 'A.B-1').title, 'Fix AXB-1 import (A.B-1)', 'metacharacters in a key match nothing else');
   assert.equal(prTitle('x'.repeat(59), 'PLANT-57').warning, null, '70 with the key is fine');
   assert.match(prTitle('x'.repeat(60), 'PLANT-57').warning, /71 characters.*70/);
 });
