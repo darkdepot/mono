@@ -293,8 +293,8 @@ Rules:
 - A pack PR this session opens or edits outside Ship (release, control-plane
   change) follows `templates/pr-body.md`: title of one change, at most 70
   characters with the key, title and body in `languages.linear`. Run the
-  author text through the pack's prose check (advice only; skipped until the
-  pack ships it), fix it once, and publish it with
+  author text through `scripts/prose-check.mjs --kind pr` (advice only), fix
+  it once, and publish it with
   `scripts/ship-pr.mjs body`, never a hand-edited description.
 - Delivery workers write and read back their own Issue reports, comments and
   statuses; this session writes only their start moves and «Изменение задачи».
@@ -341,6 +341,11 @@ Rules:
   wave slice codes, SHAs, build numbers, review rounds — never reach a Linear
   update. One update is one project and one result: a sweep over several
   shipped Issues is split into one update per Issue.
+- Before publishing text for people (a comment, record, Issue body, PR body
+  or update), run `scripts/prose-check.mjs` on its human part as
+  `references/writing.md` «Перед публикацией» says: hints only, one fix with the
+  facts unchanged, then publish. A hint left on a project update goes to the
+  session report, never into the update.
 
 Session verdicts:
 

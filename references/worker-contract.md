@@ -165,7 +165,8 @@ head/merge-base receipt before judgment; no string substitutes.
 
 ## Implementation exit evidence
 
-Code exits (blocked/needs-human too): criteria, summary (2–3 product-language lines),
+Code exits (blocked/needs-human too): criteria, summary (2–3 product-language lines,
+`prose-check.mjs` before the generator),
 not_built/not_verified arrays (possibly empty); phase_result string.
 After admission capture-criteria freezes «Готово, когда:» (snapshot/start-read) into
 <root>/reports/<KEY>-criteria-a<N>.json, never report fields.
