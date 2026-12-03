@@ -77,7 +77,7 @@ FAIL, его PASS для этого входа не требуется. Отде
    внутри значений; ниже список PNG, ссылка на согласие и причина повторного входа:
 
 ```text
-mono-design: approved project=<uuid> prd=<uuid PRD> prd-updatedAt=<ISO> canvas=<https-ссылка> tool=paper|wonder images=<sha256> next=tech-evaluation|handoff by=owner|orchestrator
+mono-design: approved project=<uuid> prd=<uuid PRD> prd-updatedAt=<ISO> canvas=<https-ссылка> tool=paper|wonder|figma images=<sha256> next=tech-evaluation|handoff by=owner|orchestrator
 ```
 
 Владелец, утверждая макет, прямо сказал готовить дальше и передавать в работу:
@@ -93,7 +93,7 @@ mono-design: approved project=<uuid> prd=<uuid PRD> prd-updatedAt=<ISO> canvas=<
 Отдельной записи «дизайн не требуется» нет.
 
 `canvas` — ссылка на страницу задачи в инструменте, где утверждён макет;
-для Wonder пиши `tool=wonder`, для Paper — `tool=paper`. Старый вид с
+для Wonder пиши `tool=wonder`, для Paper — `tool=paper`, для Figma — `tool=figma`. Старый вид с
 `paper=<https-ссылка>` без `canvas`/`tool` читается как `canvas` с `tool=paper`.
 Смесь двух видов, неполная пара `canvas`/`tool` и неизвестный `tool` дают
 `bad-record`. Новую запись всегда пиши с `canvas` и `tool`.

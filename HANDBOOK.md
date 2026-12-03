@@ -126,7 +126,7 @@ PRD без `next=`: Handoff проверяет действующую техоц
 
 Оркестратор собирает определения этапа и разведчиков в `~/.claude/agents/`
 под текущий хост: только точные имена файловых, терминальных, вспомогательных,
-Linear, дизайн-Paper/Wonder и поисковых инструментов. Никаких звёздочек по серверу.
+Linear, дизайн-Paper/Wonder/Figma и поисковых инструментов. Никаких звёздочек по серверу.
 [Шаблон](templates/stage-agent.md) вне `agents/`, рядом
 [хук](templates/stage-helper-hook.mjs) PreToolUse `Agent|Task`, допускающий только
 имена разведчиков этапа. Определения/путь хука сверяются при старте и перед запуском; изменение требует новой сессии.
@@ -312,15 +312,19 @@ Discovery без второй остановки.
 проверяет `design`/`tech`. Неверные поля и сочетания — `bad-record`, не отсутствие.
 
 Дизайнер с памятью: подтверждённые эталоны в два кольца, правила владельца и
-продукта, экраны с прода. Design работает в Paper и Wonder: слово владельца
-для задачи → `design.tool` продукта → `paper` по умолчанию. Нужный инструмент
-не подключён — стоп с причиной и предложение второго словами; без молчаливой замены. Фича проходит
+продукта, экраны с прода. Design работает в Paper, Wonder и Figma: журнал задачи →
+слово владельца для задачи → `design.tool` продукта; умолчания нет. Пусто и не названо —
+один вопрос «Paper, Wonder или Figma» с советом; ответ или названный в первой задаче
+инструмент записывается общим помощником (`settings.mjs choose --if-unset`, при старом
+файле в файл выборов), следующая задача открывается в нём без вопроса. В делегированном
+проекте отвечает оркестратор с причиной. Нужный инструмент
+не подключён — стоп с причиной и предложение другого словами; без молчаливой замены. Фича проходит
 референсы, 2–3 направления разной раскладки, сценарии и состояния; правка на месте — одно решение и показ.
 Проверка по картинке до показа. Замечания — полными ветками Paper или
-сообщениями в сессии Wonder; общее правило, правило продукта или разовая правка.
+сообщениями в сессии Wonder и Figma; общее правило, правило продукта или разовая правка.
 Память вкуса пишет дизайнер только с согласия владельца. Общий порядок отделён
-от условно читаемых справок [Paper](skills/design/references/paper.md) и
-[Wonder](skills/design/references/wonder.md). PRD меняет Discovery одним касанием с утверждением макета.
+от условно читаемых справок [Paper](skills/design/references/paper.md),
+[Wonder](skills/design/references/wonder.md) и [Figma](skills/design/references/figma.md). PRD меняет Discovery одним касанием с утверждением макета.
 
 Владелец после Discovery соглашается с показанным PRD и стартом Design: свежая сессия дизайнера получает
 задание с PRD, исследованием, памятью и размером. В делегированном проекте эти этапы идут агентами оркестратора;
@@ -357,8 +361,8 @@ Discovery без второй остановки.
 «Утверждено» нет. Перенос узлов для разовой уборки старых страниц ещё не проверен:
 проба при первой работе дизайна с Paper.
 
-Главный файл один на продукт, отдельно от песочниц: создаётся в `design.tool`
-(без настройки Paper) и остаётся там до слова владельца о переносе по снимкам
+Главный файл один на продукт, отдельно от песочниц: создаётся в `design.tool`,
+выбранном по правилу выше, и остаётся там до слова владельца о переносе по снимкам
 по разделам. Страница — весь раздел с экранами и состояниями, как на проде;
 ссылка, дата, версия и проверенный коммит основной ветки живут в памяти продукта.
 Задача в любом инструменте берёт опоры со снимков страниц. До рисунка отсутствующая
@@ -383,7 +387,7 @@ Discovery без второй остановки.
 по-прежнему только дизайнером с согласия. Синхронизация принадлежит Design;
 Deploy поставляет доказательство доставки, но главный файл не обновляет.
 
-Утверждение связывает `canvas` (HTTPS-ссылку на макет), `tool=paper|wonder`,
+Утверждение связывает `canvas` (HTTPS-ссылку на макет), `tool=paper|wonder|figma`,
 неизменяемую папку PNG и версию PRD. Старое `paper=` без новых полей читается
 как `canvas` с `tool=paper`. Смесь видов, неполная пара `canvas`/`tool` и
 неизвестный инструмент дают `bad-record`; повреждённая последняя запись
@@ -392,7 +396,10 @@ Deploy поставляет доказательство доставки, но 
 и заливкой корня. Агент сравнивает отрисовку со снимком Wonder: расхождение
 блокирует утверждение. Большие экраны по секциям. Встроенный чат ведёт этап
 только при видимых Mono и Linear; до живой пробы основной путь — сессия этапа.
-Целый экран, Codex и чат ждут первой задачи после выпуска.
+Целый экран, Codex и чат ждут первой задачи после выпуска. В Figma снимок даёт
+`get_screenshot`: короткоживущая ссылка PNG сразу скачивается `curl`, длинная сторона
+по умолчанию до 1024 (`maxDimension` больше); `canvas` — ссылка на страницу задачи с
+`node-id`. Порядок страниц, «✓» и сборка главного файла в Figma ждут первой живой задачи.
 UI-задача получает строку дизайна и пути к памяти/картинкам, применимые правила
 обоих слоёв текстом в снимке контекста. Задачи без макета, включая без проекта,
 применяют правила. Диспатч кладёт PNG конкретной записи в снимок задачи вне
@@ -1513,7 +1520,7 @@ from this summary.
 
 ## Plugin Installation
 
-For Design, connect the selected Paper or Wonder tools in the stage session;
+For Design, connect the selected Paper, Wonder or Figma tools in the stage session;
 see [Design tool setup](references/install.md#design-tools-mono-319). Rebuild
 stage-agent allowlists and start fresh sessions after changes.
 
@@ -1823,11 +1830,15 @@ reopen the question. A stage agent launched by the orchestrator and a delivery
 worker do not run it; the orchestrator carries the text to the owner and never
 answers it. Other computers are not polled.
 
-Optional `design.tool` selects `paper`, `wonder` or `figma`; omitted `design` or `tool`
-means `paper`. For example: `"design": {"tool": "wonder"}`. The config checker
-rejects unsupported tools with a `design.tool` error. Design approval records
-use `canvas=<https>` and `tool=paper|wonder|figma`; the PNG archive stays unchanged.
-A Design stage without a Figma reference says Figma needs a newer pack.
+Optional `design.tool` selects `paper`, `wonder` or `figma`. There is no pack
+default: with `design` or `tool` omitted, the Design stage asks once «Paper, Wonder
+or Figma» with its advice and records the answer (or the tool the owner named in
+that first task) with `settings.mjs choose --repo <product> --set design.tool=<tool>
+--if-unset`; exit 3 means another session already chose. For example:
+`"design": {"tool": "wonder"}`. The config checker rejects unsupported tools with a
+`design.tool` error. Design approval records use `canvas=<https>` and
+`tool=paper|wonder|figma`; the PNG archive stays unchanged. A Design stage of a
+release before MONO-531 says Figma needs a newer pack.
 
 Optional `qa` defines the independent tester's copy recipe and enables the
 current-head QA merge gate after green ship. `workflows.qa` remains
@@ -2056,7 +2067,7 @@ this pack uses `/mono:ship` and `/mono:review`. Independent QA is `/mono:qa`, ne
 | [mono:idea](skills/idea/SKILL.md) | Idea intake with optional initiative context and recorded owner approval; Research starts by owner or delegated orchestrator |
 | [mono:research](skills/research/SKILL.md) | Facts before a solution, Research document and next-step advice without owner questions |
 | [mono:discovery](skills/discovery/SKILL.md) | Solution found with the owner in conversation, explicit choice and version-approved PRD; same stage for owner or delegated orchestrator |
-| [mono:design](skills/design/SKILL.md) | Designer stage after PRD routing, consented taste memory and immutable Paper/Wonder PNG approval; orchestrator chooses with reasons |
+| [mono:design](skills/design/SKILL.md) | Designer stage after PRD routing, consented taste memory and immutable Paper/Wonder/Figma PNG approval; orchestrator chooses with reasons |
 | [mono:tech-evaluation](skills/tech-evaluation/SKILL.md) | One checked technical solution, one version-approved plain-language page, then a short Tech Spec; same stage for owner or delegated orchestrator |
 | [mono:issue](skills/issue/SKILL.md) | Одна задача без проекта: короткий итог, согласие со стартом или на потом, отзыв и восстановление; доводка вида после вливания такой задачи |
 | [mono:handoff](skills/handoff/SKILL.md) | Team lead: reconciles approved inputs, slices (one Issue by default, plus the last polish Issue of a mockup package on the polish rules), one reviewed package record, Ready; work starts by owner or delegated orchestrator; repair by the record |
@@ -2233,6 +2244,9 @@ incomplete fields and a damaged latest record through the shared reader and the
 `design`/`route` commands. Run them with
 `node --test scripts/idea-gate.test.mjs scripts/design-gate.test.mjs scripts/skills-records.test.mjs scripts/project-config.test.mjs`;
 config cases accept Wonder and omitted defaults and reject unsupported tools.
+`node --test scripts/design-tool.test.mjs` covers the ask-once choice: unset asks,
+a set tool does not, the first named tool is recorded, an old main file keeps its
+bytes and an attempt pinned before the choice still verifies (AE4).
 Paper guard regressions use a real stdio relay fixture for two allowed test files,
 missing/foreign IDs and forbidden actions: `node --test scripts/skills-catalog.test.mjs`.
 All post-Idea scenarios require the project-bound Brief, including a seeded Brief

@@ -269,7 +269,7 @@ export function validateConfig(config, failures) {
     if (!design || typeof design !== "object" || Array.isArray(design)) {
       failures.push("Project config design must be an object");
     } else if ("tool" in design && !["paper", "wonder", "figma"].includes(design.tool)) {
-      failures.push("Project config design.tool must be one of: paper, wonder, figma (omitted defaults to paper)");
+      failures.push("Project config design.tool must be one of: paper, wonder, figma (omitted: the Design stage asks once)");
     }
   }
   if ("issueOnlyLane" in config) {
