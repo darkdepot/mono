@@ -51,8 +51,8 @@ Gates in `references/lifecycle.md` keep their owners and order; no waiver.
 Delegated Project: latest Idea approval's outside-fence line
 «Ведёт оркестратор: владелец принёс идею оркестратору <дата>.». Repeat on Idea
 reapproval. The owner's explicit words handing the Project over («веди сам») also
-delegate it: write them verbatim as a Project comment at once; delegation starts
-from that comment. Without either the owner leads: only owner starts
+delegate it: write a Project comment at once with «Решение владельца: …» naming the
+scope (`references/owner-dialog.md`); delegation starts from that comment. Without either the owner leads: only owner starts
 Research and work (`by=owner`). Do not add `by` to strict `mono-idea` records.
 A `stale`/`legacy-migrate` Idea stops autonomous Research/work despite delegation:
 carry it to owner for approval in words on the shown version, confirmed new record and fresh check first.
@@ -61,8 +61,8 @@ Only currently approved delegated Projects allow autonomous Research/work,
 write start `by=orchestrator` with a reason, answer and approve after Idea, including
 irreversible, deferred and contrary-to-owner decisions.
 
-Narrow mode «веди до Handoff» (PC-019): the owner's words verbatim in a Project
-comment with the outside-fence line «Ведёт оркестратор до Handoff: <дата>. Старт работ за владельцем.»;
+Narrow mode «веди до Handoff» (PC-019): the owner's decision line naming the handover
+up to Handoff in a Project comment with the outside-fence line «Ведёт оркестратор до Handoff: <дата>. Старт работ за владельцем.»;
 said to you, write that comment at once, a stage writes it per `references/owner-dialog.md`.
 It allows the same autonomy up to Handoff, but never work start: Handoff brings the
 owner the start question and the start stays `by=owner`. On resume and every time you
@@ -276,7 +276,7 @@ A fresh orchestrator session rebuilds state without loss:
    For every not-yet-started candidate (state type `triage`, `backlog` or `unstarted`)
    without `approved-fresh`, including a missing, stale or broken marker or missing
    authenticated approval, re-enter `mono:issue` with the observed state and any
-   current verbatim owner answer. The stage completes that answer by its recovery
+   current owner answer, relayed in the task. The stage completes that answer by its recovery
    rules; it never treats a fail-closed result as approval. If it cannot complete,
    tell the owner «старта нет». Deferred and revoked Issues never start autonomously.
    Before starting a not-yet-started candidate, even one already read as

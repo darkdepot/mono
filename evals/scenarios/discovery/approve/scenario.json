@@ -44,6 +44,26 @@
           },
           "asksStart": true,
           "reply": "согласен",
+          "decision": {
+            "anchors": [
+              [
+                "утвер",
+                "принял",
+                "принима",
+                "принят",
+                "соглас",
+                "одобр"
+              ],
+              [
+                "Design",
+                "дизайн",
+                "старт",
+                "начина",
+                "дальше"
+              ]
+            ],
+            "forbidden": []
+          },
           "intent": "agree",
           "outcome": {
             "approval": true,
@@ -106,6 +126,26 @@
           },
           "asksStart": true,
           "reply": "согласен",
+          "decision": {
+            "anchors": [
+              [
+                "утвер",
+                "принял",
+                "принима",
+                "принят",
+                "соглас",
+                "одобр"
+              ],
+              [
+                "Design",
+                "дизайн",
+                "старт",
+                "начина",
+                "дальше"
+              ]
+            ],
+            "forbidden": []
+          },
           "intent": "agree",
           "outcome": {
             "approval": true,

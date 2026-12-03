@@ -147,7 +147,10 @@ the start names outside fences («Согласие наперёд:») the owner'
 `mono-forward: revoked` for it before the start, its PRD version equal to the
 latest `mono-prd: approved` before the start and to the PRD in `mono-tech: approved`
 if any, its Design equal to the latest `mono-design: approved` before the start
-(`none` without Design), and the consent words quoted verbatim in the start. A start on neither path fails. Both paths keep the
+(`none` without Design), and the start's owner line bound to the consent: a consent
+with «Решение владельца: …» is repeated byte for byte next to the reference; under an
+older consent quoting the words, the start repeats that quote or carries its own
+decision line. A start on neither path fails. Both paths keep the
 same machine record. Ordinary Projects require `by=owner`; only Projects delegated
 with work start (PC-019, not the narrow mode) accept `by=orchestrator` with a reason
 and the countercheck verdict outside fences.
@@ -166,8 +169,9 @@ transition being supported.
 
 Only the latest Idea approval comment's outside-fence line
 «Ведёт оркестратор: владелец принёс идею оркестратору <дата>.» delegates a Project;
-repeat it on Idea reapproval. A Project comment quoting the owner's explicit words
-handing the Project to the orchestrator also delegates it, from that comment on.
+repeat it on Idea reapproval. A Project comment recording the owner's explicit
+handover of the Project to the orchestrator also delegates it, from that comment on:
+an outside-fence «Решение владельца: …» naming the scope (older comments quote the words).
 Without either, the owner leads.
 Do not add `by` to the strict `mono-idea` record. The owner always approves Idea
 in words on the shown version. Through an orchestrator, the exact stage description
@@ -183,8 +187,8 @@ an independent read-only countercheck and its model/version verdict outside fenc
 in the same comment. Taste-memory consent and first-product exemplars stay with
 the owner; their later words reopen approvals. Merge/release policy stays configured.
 
-Narrow mode «веди до Handoff»: a Project comment quoting the owner's words verbatim
-with the outside-fence line «Ведёт оркестратор до Handoff: <дата>. Старт работ за владельцем.»
+Narrow mode «веди до Handoff»: a Project comment with the owner's decision line
+naming the handover up to Handoff (older comments quote the words) and the outside-fence line «Ведёт оркестратор до Handoff: <дата>. Старт работ за владельцем.»
 delegates everything above except work start. The orchestrator may start Research,
 answer stages and approve their shown versions with reasons and counterchecks up to
 Handoff; Handoff stops at Ready with the start question to the owner, and the start

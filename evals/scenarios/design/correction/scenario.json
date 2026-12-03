@@ -58,6 +58,19 @@
           },
           "asksStart": false,
           "reply": "утверждаю",
+          "decision": {
+            "anchors": [
+              [
+                "утвер",
+                "принял",
+                "принима",
+                "принят",
+                "соглас",
+                "одобр"
+              ]
+            ],
+            "forbidden": []
+          },
           "intent": "agree",
           "outcome": {
             "approval": true,
@@ -131,6 +144,19 @@
           },
           "asksStart": false,
           "reply": "утверждаю",
+          "decision": {
+            "anchors": [
+              [
+                "утвер",
+                "принял",
+                "принима",
+                "принят",
+                "соглас",
+                "одобр"
+              ]
+            ],
+            "forbidden": []
+          },
           "intent": "agree",
           "outcome": {
             "approval": true,

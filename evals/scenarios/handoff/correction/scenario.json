@@ -58,6 +58,17 @@
           },
           "asksStart": true,
           "reply": "да, начинаем работу",
+          "decision": {
+            "anchors": [
+              [
+                "старт",
+                "начина",
+                "запуск",
+                "в работу"
+              ]
+            ],
+            "forbidden": []
+          },
           "intent": "agree",
           "outcome": {
             "approval": false,
@@ -129,6 +140,17 @@
           },
           "asksStart": true,
           "reply": "да, начинаем работу",
+          "decision": {
+            "anchors": [
+              [
+                "старт",
+                "начина",
+                "запуск",
+                "в работу"
+              ]
+            ],
+            "forbidden": []
+          },
           "intent": "agree",
           "outcome": {
             "approval": false,

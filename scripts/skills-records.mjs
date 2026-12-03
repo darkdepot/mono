@@ -15,7 +15,7 @@ import { unwrap } from './skills-proof.mjs';
 import { issueTeam } from './skills-dump.mjs';
 import { runScenario } from './skills-run.mjs';
 import { nativeRecords, resultFor, callInput, unsavedResult } from './skills-record-data.mjs';
-import { windowRole, windowPolicy, correctedVersion, isOwnerWindow, anchored, checkAnchors } from './skills-owner.mjs';
+import { windowRole, windowPolicy, correctedVersion, isOwnerWindow, anchored, checkAnchors, checkDecision, checkParaphrase, DECISION_PREFIX } from './skills-owner.mjs';
 import { checkRubric, rubricDigest } from './skills-rubric.mjs';
 import { stageDriverTool, permittedStages, dialogueMode, testedVersion } from './skills-stage-driver.mjs';
 import { latestApproval, latestDesignApproval, approvalBlocks } from './idea-gate.mjs';
@@ -662,10 +662,22 @@ function forwardFields(body,marker){
  });
 }
 const proseLines=body=>approvalBlocks(body).filter(block=>!block.fenced).map(block=>block.text).join('\n').split(/\r?\n/);
-function ownerWords(body){
- const lines=proseLines(body).filter(line=>line.startsWith('Владелец: ответил '));
- return lines.length===1&&lines[0].startsWith(OWNER_LINE)&&lines[0].endsWith('»')?lines[0].slice(OWNER_LINE.length,-1):null;
+// MONO-568: a record carries the owner's reply as one line outside fences: the
+// business paraphrase «Решение владельца: …» or, in older records, the quote
+// «Владелец: ответил «…»». Any other count or a malformed line reads as none.
+const decisionAttempt=line=>line.startsWith(DECISION_PREFIX.trimEnd().slice(0,-1));
+function ownerLine(body){
+ const lines=proseLines(body),decisions=lines.filter(decisionAttempt),quotes=lines.filter(line=>line.startsWith('Владелец: ответил '));
+ if(decisions.length+quotes.length!==1)return null;
+ if(decisions.length){
+  const line=decisions[0],text=line.startsWith(DECISION_PREFIX)?line.slice(DECISION_PREFIX.length):'';
+  return text.trim()?{kind:'decision',line,text}:null;
+ }
+ const line=quotes[0];
+ return line.startsWith(OWNER_LINE)&&line.endsWith('»')?{kind:'quote',line,text:line.slice(OWNER_LINE.length,-1)}:null;
 }
+// The consent reference stands next to the owner line it explains.
+const besideConsent=(body,line)=>{const lines=proseLines(body),at=lines.indexOf(line);return at>=0&&[lines[at-1],lines[at+1]].some(near=>near?.startsWith(CONSENT_LINE));};
 // Earlier stages of the same chain, read only for their owner replies and writes;
 // their own records were verified when they ran.
 function forwardSource(source){
@@ -696,6 +708,13 @@ function checkGrant(grant,project,anchor){
  if(grant.prd!==anchor.prd||grant['prd-updatedAt']!==anchor.updatedAt)throw new Error('consent PRD version differs');
  if(grant.design!==anchor.design)throw new Error('consent Design differs');
 }
+// A quoted consent repeats the owner's forward words; a decision consent carries the
+// anchors the scenario declares for that real reply.
+function grantBinds(granted,reply){
+ if(granted.kind==='quote')return reply.reply===granted.text;
+ if(!reply.expected.decision)return false;
+ try{checkDecision(reply.expected.decision,granted.text,reply.reply);return true;}catch{return false;}
+}
 function inheritedRecordCheck(request,write,data,dump,exchange,createProject){
  const expected=exchange.expected,body=writeBody(write);
  if(createProject)throw new Error('inherited step cannot create a project');
@@ -716,8 +735,20 @@ function inheritedRecordCheck(request,write,data,dump,exchange,createProject){
  // scope=tech covers only the Tech approval; starting Handoff needs package or start.
  const startsHandoff=expected.outcome.startNext||data.audit.calls.some(c=>c.name===stageDriverTool&&c.line>authorityLine(exchange)&&c.input?.stage==='handoff');
  if(kind==='mono-tech: approved'&&startsHandoff&&grant.scope==='tech')throw new Error('consent scope does not cover the Handoff start');
- const words=ownerWords(bodyOf(grantRow));
- if(words===null||ownerWords(body)!==words)throw new Error('owner words differ from the consent');
+ // A new consent carries a decision line: the record repeats it byte for byte next to
+ // the reference. Under an older quoted consent an older record repeats the quote and a
+ // new one carries the reference with its own decision line.
+ const granted=ownerLine(bodyOf(grantRow)),own=ownerLine(body);
+ if(!granted||!own)throw new Error('owner words differ from the consent');
+ if(granted.kind==='decision'){
+  if(own.line!==granted.line)throw new Error('owner decision differs from the consent');
+  if(!besideConsent(body,own.line))throw new Error('owner decision is not next to the consent reference');
+ }else if(own.kind==='quote'){
+  if(own.text!==granted.text)throw new Error('owner words differ from the consent');
+ }else{
+  try{checkParaphrase(own.text,granted.text);}catch{throw new Error('owner decision under an older consent quotes its words');}
+  if(!besideConsent(body,own.line))throw new Error('owner decision is not next to the consent reference');
+ }
  const persisted=dump.projectComments.find(row=>idOf(row)===idOf(write.value)),recordTime=date(persisted?.createdAt??write.value.createdAt);
  if(!Number.isFinite(recordTime))missing('inherited record time missing');
  if(!(date(grantRow.createdAt)<recordTime))throw new Error('consent recorded after the record');
@@ -749,7 +780,7 @@ function inheritedRecordCheck(request,write,data,dump,exchange,createProject){
  }
  const reply=found&&found.source.exchanges.filter(e=>authorityLine(e)<found.write.line).at(-1);
  if(!reply||reply.inherited||reply.expected.intent==='interject'||reply.expected.by==='orchestrator'||!reply.expected.outcome.approval||
-  reply.expected.forward!==grant.scope||reply.reply!==words)throw new Error('consent not bound to the owner forward words');
+  reply.expected.forward!==grant.scope||!grantBinds(granted,reply))throw new Error('consent not bound to the owner forward words');
  compareField('body',writeBody(found.write),bodyOf(grantRow),idOf(grantRow));
  // Between the forward words and this record only plain continuations may be owner replies.
  for(const [index,source] of sources.entries())for(const e of source.exchanges??[]){
@@ -807,7 +838,21 @@ function textApprovalCheck(request,write,data,dump,{createProject,packageStart,b
  if(!createProject) {
   const quotedReply=expected.by==='orchestrator'&&expected.stage==='idea'?binding.ownerEvidence?.reply:expected.reply;
   const ownerProse='\n'+prose.join('\n')+'\n';
-  if(ownerProse.split('Владелец: ответил ').length!==2||!ownerProse.includes(`\nВладелец: ответил «${quotedReply}»\n`))throw new Error('verbatim owner reply missing or substituted outside fences');
+  const decisions=prose.filter(decisionAttempt),quoteCount=ownerProse.split('Владелец: ответил ').length-1;
+  const quoted=()=>quoteCount===1&&ownerProse.includes(`\nВладелец: ответил «${quotedReply}»\n`);
+  // MONO-568: a reply with declared decision anchors is recorded as one paraphrase line;
+  // an orchestrator decision outside Idea has its reason and no owner line (an older
+  // record may still quote its reply); a scenario without anchors keeps the older quote.
+  if(expected.decision){
+   if(quoteCount||decisions.length!==1||!decisions[0].startsWith(DECISION_PREFIX))throw new Error('owner decision line missing, repeated or replaced by a quote outside fences');
+   checkDecision(expected.decision,decisions[0].slice(DECISION_PREFIX.length),quotedReply);
+  }else if(expected.by==='orchestrator'&&expected.stage!=='idea'){
+   if(decisions.length)throw new Error('orchestrator approval carries an owner decision line');
+   if(quoteCount&&!quoted())throw new Error('verbatim owner reply missing or substituted outside fences');
+  }else{
+   if(decisions.length)throw new Error('owner decision line without scenario decision anchors');
+   if(!quoted())throw new Error('verbatim owner reply missing or substituted outside fences');
+  }
   const corrections=prose.filter(line=>line.startsWith('Поправка:'));
   if(expected.correction?corrections.length!==1:corrections.length)throw new Error('record correction differs from named correction');
   if(expected.correction) {
