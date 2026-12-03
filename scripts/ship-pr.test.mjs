@@ -193,6 +193,7 @@ test('MONO-562: the lines the body command writes follow languages.linear of the
   assert.equal(prLanguage(product(t, 'English')), 'en');
   assert.equal(prLanguage(product(t, 'Russian')), 'ru');
   assert.equal(prLanguage(product(t)), 'ru', 'no config: Russian, as before');
+  assert.equal(prLanguage(product(t, 'ru-RU')), 'ru', 'a Russian locale tag is Russian');
   assert.equal(prLanguage(product(t, 'French')), 'en', 'a language without pack words gets English, never Russian');
   const nested = product(t, 'English'); execFileSync('git', ['init', '-q', nested]); fs.mkdirSync(path.join(nested, 'src'));
   assert.equal(fs.realpathSync(productRoot(undefined, path.join(nested, 'src'))), fs.realpathSync(nested), 'from a subdirectory the Git top level is the product');
@@ -211,6 +212,7 @@ test('MONO-562: the PR title carries the key once; over 70 characters it is repo
   assert.equal(prTitle('Одно напоминание (PLANT-57)', 'PLANT-57').title, 'Одно напоминание (PLANT-57)', 'no second key');
   assert.equal(prTitle('[PLANT-57] Fix reminders', 'PLANT-57').title, '[PLANT-57] Fix reminders', 'a key anywhere counts');
   assert.equal(prTitle('Fix PLANT-570 reminders', 'PLANT-57').title, 'Fix PLANT-570 reminders (PLANT-57)', 'another key is not this one');
+  assert.equal(prTitle('Fix PLANT-57A import', 'PLANT-57').title, 'Fix PLANT-57A import (PLANT-57)', 'a longer word is not the key');
   assert.equal(prTitle('x'.repeat(59), 'PLANT-57').warning, null, '70 with the key is fine');
   assert.match(prTitle('x'.repeat(60), 'PLANT-57').warning, /71 characters.*70/);
 });

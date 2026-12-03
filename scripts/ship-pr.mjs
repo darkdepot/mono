@@ -128,7 +128,7 @@ export function prLanguage(worktree) {
   let linear;
   try { linear = readJson(path.join(worktree, CONFIG_FILE)).languages?.linear; } catch {}
   const name = String(linear ?? '').trim();
-  return !name || /^(?:Russian|ru|русский)$/i.test(name) ? 'ru' : 'en';
+  return !name || /^(?:Russian|русский|ru(?:[-_][A-Za-z]+)?)$/i.test(name) ? 'ru' : 'en';
 }
 // The product's root: the --worktree flag, else the Git top level of the current directory.
 export function productRoot(worktree, cwd = process.cwd()) {
@@ -138,7 +138,7 @@ export function productRoot(worktree, cwd = process.cwd()) {
 // U7: the PR title carries the issue key once and fits 70 characters with it; a longer one is reported, never refused.
 export const TITLE_LIMIT = 70;
 export function prTitle(title, issue) {
-  const text = String(title).trim(), key = new RegExp(`(?<![A-Za-z0-9-])${issue}(?![0-9])`);
+  const text = String(title).trim(), key = new RegExp(`(?<![A-Za-z0-9-])${issue}(?![A-Za-z0-9])`);
   const full = key.test(text) ? text : `${text} (${issue})`;
   const length = [...full].length;
   return { title: full, length, warning: length > TITLE_LIMIT ? `PR title is ${length} characters with the key; keep it to ${TITLE_LIMIT}, one change` : null };
