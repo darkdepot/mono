@@ -31,17 +31,25 @@ test('the script always exits 0, also on a bad file and an unknown kind', () => 
   for (const args of [['--file', path.join(dir, 'missing.md')], ['--kind', 'poem', '--file', file]]) {
     assert.equal(spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' }).status, 0, args.join(' '));
   }
-  const stdin = spawnSync(process.execPath, [script, '--json'], { input: 'Готово, от владельца ничего.', encoding: 'utf8' });
-  assert.equal(stdin.status, 0); assert.deepEqual(JSON.parse(stdin.stdout).hints, []);
+  const stdin = spawnSync(process.execPath, [script, '--json', '--kind', 'poem'], { input: 'Готово, от владельца ничего.', encoding: 'utf8' });
+  assert.equal(stdin.status, 0); const json = JSON.parse(stdin.stdout); assert.deepEqual(json.hints, []); assert.match(json.note, /poem/);
   const out = []; assert.equal(main(['--file', file], { log: line => out.push(line) }), 0); assert.match(out.join('\n'), /строка 1/);
 });
 
 test('long sentences: over 30 words per sentence, a line break ends a sentence', () => {
   const long = Array.from({ length: 31 }, (_, i) => `слово${i}`).join(' ') + '.';
   assert.deepEqual(check(`Коротко.\n${long}`).filter(h => h.rule === 'long-sentence').map(h => h.line), [2]);
-  const lines = Array.from({ length: 3 }, () => Array.from({ length: 20 }, () => 'слово').join(' ')).join('\n');
-  assert.ok(!rules(lines).includes('long-sentence'), 'separate lines are separate sentences');
-  assert.ok(!rules('Модель gpt-6.2-astra на версии 2026-12-02T00:39:37.412Z проверила 0.60.0.').includes('long-sentence'));
+  const twenty = Array.from({ length: 20 }, () => 'слово').join(' ');
+  assert.ok(!rules(`${twenty}.\n${twenty}.\n- ${twenty}\n- ${twenty}`).includes('long-sentence'), 'a line ending in a stop and a list item end the sentence');
+  assert.ok(!rules(`**${twenty}**\n${twenty}.`).includes('long-sentence'), 'a bold title is its own line');
+  assert.deepEqual(check(`Готово.\n${twenty}\n${twenty}.`).filter(h => h.rule === 'long-sentence').map(h => h.line), [2], 'a soft-wrapped sentence counts from its first line');
+  // From the run: versions, dates and model names count as one word each (28 whitespace words here).
+  const versions = 'Модель model-x-1.2 на версии 2026-12-02T00:39:37.412Z проверила выпуск 0.60.0 и сверила его с 0.59.1, 0.58.0 и 0.57.2, а затем подтвердила выпуск 0.61.0 на тех же данных без единого замечания к коду.';
+  assert.ok(versions.split(/\s+/).length <= 30 && versions.match(/[\p{L}\p{N}]+/gu).length > 30, 'fits only when counted by whitespace');
+  assert.ok(!rules(versions).includes('long-sentence'));
+  // From the run: a list of file names is an enumeration, not a sentence.
+  const list = 'Файлы: ' + Array.from({ length: 20 }, (_, i) => `file-${i}`).join(', ') + ', one more, last one.';
+  assert.ok(!rules(list).includes('long-sentence'));
 });
 
 test('codes, hashes and paths in the human part; the agent block, fences and anchors are skipped', () => {
@@ -53,6 +61,16 @@ test('codes, hashes and paths in the human part; the agent block, fences and anc
   assert.ok(rules('- R2. Напоминание приходит один раз.', { kind: 'update' }).includes('service-marks'), 'an update has no anchors');
   assert.ok(!rules('Сумма 1 250 000, версия 0.60.0, слова cafe и added, дата 03.12.2026.').includes('service-marks'));
   assert.ok(!rules('<details>\n<summary>Техника</summary>\n\nscripts/gate.mjs, 3f2a1c9\n</details>\nГотово.', { kind: 'pr' }).includes('service-marks'));
+  // A backticked mention of a tag is text: what follows is still checked.
+  assert.ok(rules('Техника идёт под `<details>`.\nСверено на 9f8e7d6c5b4a.').includes('service-marks'));
+  // Prose after the folded agent block is checked again.
+  assert.deepEqual(check('Готово.\n\n>>> **Для агента**\n9f8e7d6c5b4a\n>>>\n\nСверено на 9f8e7d6c5b4a.').filter(h => h.rule === 'service-marks').map(h => h.line), [7]);
+  // From the run: issue-only marker fields stand outside fences by their own rule (synthetic values).
+  const marker = 'Пакет переведён в issue-only.\n\nmono-issue-only marker\nMarker version: 1\nScope fingerprint: ' + 'ab12'.repeat(16) + '\nApproval: ' + 'ab12'.repeat(16) + ' (approved by owner 2026-01-01)\nOwner principal: 0a1b2c3d-0000-4000-8000-000000000000';
+  assert.ok(!rules(marker).includes('service-marks'));
+  // A labelled coverage list at a line end and the PR reply's fix commit are allowed by the guide.
+  assert.ok(!rules('- U3. Гайд письма для этапов. Покрывает R6, AE2, Н2.', { kind: 'document' }).includes('service-marks'));
+  assert.ok(!rules('Проверка теперь идёт до счёта лимита. Исправлено в 3f2a1c9.').includes('service-marks'));
 });
 
 test('empty sections and «Не относится» sections', () => {
@@ -63,7 +81,7 @@ test('empty sections and «Не относится» sections', () => {
 
 test('harsh speech: a standalone swear word, not a stem inside an ordinary word (masked х**)', () => {
   for (const word of Object.values(SWEAR)) assert.ok(swearWord(word), `masked ${word[0]}**`);
-  for (const word of ['употреблять', 'хлебать', 'рубля', 'сукно', 'бляха', 'колебать', 'оскорблять', 'требуют', 'служебную', 'хулиган', 'херес', 'небо', 'ребята'])
+  for (const word of ['употреблять', 'хлебать', 'рубля', 'сукно', 'бляха', 'колебать', 'оскорблять', 'требуют', 'служебную', 'хулиган', 'херес', 'небо', 'ребята', 'Себу', 'себум', 'себе', 'спидометр'])
     assert.equal(swearWord(word), false, word);
   const harsh = check(`Готово.\nНу ${SWEAR.stem}, опять сломалось.`).find(h => h.rule === 'harsh');
   assert.equal(harsh.line, 2); assert.match(harsh.message, /мат/);
@@ -72,14 +90,15 @@ test('harsh speech: a standalone swear word, not a stem inside an ordinary word 
 });
 
 test('harsh speech: two capitals words, «!!», «??» and a verbatim owner quote; abbreviations and names stay quiet', () => {
-  for (const text of ['ДА ДЕЛАЙТЕ уже это.', 'STOP DOING this.', 'Готово!!', 'Почему так??', 'Владелец: ответил «да, запускай»']) {
+  for (const text of ['ДА ДЕЛАЙТЕ уже это.', 'НЕ НАДО так.', 'STOP DOING THIS now.', 'Готово!!', 'Почему так??', 'Владелец: ответил «согласен, можно»']) {
     const hint = check(text).find(h => h.rule === 'harsh');
     assert.ok(hint, text);
   }
-  const quote = check('Владелец: ответил «да, запускай»').find(h => h.rule === 'harsh');
-  assert.doesNotMatch(quote.message, /запускай/);
+  const quote = check('Владелец: ответил «согласен, можно»').find(h => h.rule === 'harsh');
+  assert.doesNotMatch(quote.message, /согласен/);
+  for (const text of ['Готово!!', 'Почему так??']) assert.doesNotMatch(check(text).find(h => h.rule === 'harsh').message, /!!|\?\?/, 'the marks are named, not echoed');
   // From the run on Linear comments: an identifier with an underscore beside a file name (masked as a synthetic name).
-  for (const text of ['UPGRADING 0.58.0 соответствует дереву (RETRY_LIMIT 2).', 'PR и CI зелёные, QA MCP API на месте.', 'ЖКХ НДС ИНН в отчёте.',
+  for (const text of ['Порог MAX_ITEMS равен 5, файл UPGRADING сверен.', 'PR и CI зелёные, QA MCP API на месте.', 'Ключ ASCII UUID в поле.', 'Сначала DO IT, потом проверка.', 'ЖКХ НДС ИНН в отчёте.',
     'README HANDBOOK CHANGELOG обновлены.', 'Решение владельца: согласен, делаем.', 'Код `a ?? b` в строке.\n```\nx!!\n```'])
     assert.ok(!rules(text).includes('harsh'), text);
 });
@@ -87,6 +106,64 @@ test('harsh speech: two capitals words, «!!», «??» and a verbatim owner quot
 test('officialese is one signal per text, from three turns', () => {
   assert.ok(rules('Данный модуль является частью и осуществляет отправку в рамках расписания.').includes('officialese'));
   assert.ok(!rules('Модуль отправляет напоминания по расписанию.').includes('officialese'));
+  assert.ok(!rules('Данные пришли, данных хватает, по данным всё сходится.').includes('officialese'), 'the noun «данные»');
+  assert.ok(!rules('Вместо «является», «в рамках» и «данный» пиши простые слова.').includes('officialese'), 'quoted words are mentions');
+});
+
+test('every «Стало» example of the writing guide gets no hint', () => {
+  const KIND = { 'Описание проекта': 'document', 'Бриф': 'document', 'Исследование': 'document', 'PRD': 'document', 'Tech Spec': 'document',
+    'Описание задачи': 'issue', 'Комментарий в задаче': 'comment', 'Запись этапа': 'comment', 'Ответ в обсуждении PR': 'comment',
+    'Апдейт проекта': 'update', 'PR': 'pr', 'Слова владельца': 'comment' };
+  const lines = fs.readFileSync(new URL('../references/writing.md', import.meta.url), 'utf8').split('\n');
+  let section = null, checked = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const heading = /^#{2,3} (.+)$/.exec(lines[i]); if (heading) section = heading[1];
+    const open = /^(`{3,})/.exec(lines[i]);
+    if (!open) continue;
+    let j = i + 1; const body = [];
+    while (j < lines.length && lines[j] !== open[1]) body.push(lines[j++]);
+    if (lines[i - 2] === 'Стало:' && KIND[section]) { assert.deepEqual(check(body.join('\n'), { kind: KIND[section] }), [], section); checked++; }
+    i = j;
+  }
+  assert.ok(checked >= 12, `checked ${checked}`);
+});
+
+test('markup: comments, fences, folds and code spans hide only themselves; line numbers stay true', () => {
+  const text = 'Готово.\n<!-- note\n```\n-->\nСверено на 9f8e7d6c5b4a.\nКод ``a ?? b`` в строке.';
+  assert.deepEqual(check(text).map(h => [h.rule, h.line]), [['service-marks', 5]]);
+  const opening = check('<!-- скрыто\nещё -->\n\nPR #57 опубликован, всё готово.').find(h => h.rule === 'opening');
+  assert.equal(opening.line, 4); assert.match(opening.message, /номер PR/);
+  assert.match(check('Отчёт готов: https://example.org/a').find(h => h.rule === 'opening').message, /ссылка/);
+  assert.ok(!rules('Отчёт в [задаче](https://example.org) готов.').includes('opening'), 'a named link reads as words');
+});
+
+test('paths: a root file, an absolute or home path; product names ending in .js are not paths', () => {
+  for (const text of ['Обновил README.md.', 'Конфиг в /tmp/config.json.', 'Лежит в ~/work/app.json.'])
+    assert.ok(rules(`Итог.\n${text}`).includes('service-marks'), text);
+  assert.ok(!rules('Итог.\nСайт на Node.js и Next.js.').includes('service-marks'));
+  assert.ok(rules('Итог.\nОткуда: scripts/gate.mjs на 9f8e7d6c5b4a.', { kind: 'update' }).includes('service-marks'), 'a label exempts only its codes');
+});
+
+test('empty sections: a comment placeholder is empty, a list «Не относится» is a «Не относится» section', () => {
+  assert.deepEqual(check('# А\n<!-- заполнить позже -->\n# Б\n- Не относится.\n# В\nТекст.', { kind: 'issue' }).filter(h => h.rule === 'empty-section').map(h => h.line), [1, 3]);
+});
+
+test('officialese counts within one paragraph', () => {
+  assert.ok(!rules('Модуль является частью.\n\nОн работает в рамках плана.\n\nДанный план готов.').includes('officialese'));
+});
+
+test('round two: fences, headings, code-only lines, traceability and leaks', () => {
+  assert.deepEqual(check('Готово.\n```\nкод\n````\nСверено на 9f8e7d6c5b4a.').map(h => [h.rule, h.line]), [['service-marks', 5]], 'a longer run closes the fence');
+  assert.ok(rules('Готово.\n## НЕ НАДО так').includes('harsh'), 'a heading is visible text');
+  assert.ok(!rules('# Где менять\n\n- `scripts/a.mjs`', { kind: 'issue' }).includes('empty-section'), 'a code-only line is content');
+  assert.ok(!rules('# Покрытие\n\nR6, R10, AE2; U3, U5.', { kind: 'issue' }).includes('service-marks'), 'a traceability line of codes');
+  assert.ok(rules('**Готово**\n\nЗавершили. Исправлено в 3f2a1c9.', { kind: 'update' }).includes('service-marks'), 'an update has no fix-commit exception');
+  assert.ok(rules('Итог.\nКонфиг в /config.json.').includes('service-marks'));
+  assert.ok(!rules('Знаки «!!» и «??» названы как пример.').includes('harsh'), 'quoted marks are a mention');
+  assert.ok(!rules('Готово <!-- 9f8e7d6c5b4a --> и [итог](https://x.org/?head=ab12345cd).').includes('opening'), 'hidden parts are not the preview');
+  const leak = check(`Итог.\nФайл ${SWEAR.english}.js готов.`);
+  assert.ok(leak.some(h => h.rule === 'service-marks'));
+  for (const h of leak) assert.ok(!h.message.toLowerCase().includes(SWEAR.english), 'no hint prints a harsh word');
 });
 
 test('humanLines blanks machine parts but keeps line numbers', () => {

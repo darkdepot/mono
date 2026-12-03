@@ -40,7 +40,7 @@ Linear: находки, документы и задачи GitHub её не за
 3. `mono:review pre-ship` по допуску; нерешённое или блокирующее → needs-human.
 4. Принятый дрейф в Linear до выхода из черновика, записи прочитаны обратно.
 5. `mono:check pre-ship`: только готовность, без ремонта.
-6. Описание: `--file` через `prose-check.mjs --kind pr`, затем `scripts/ship-pr.mjs body`
+6. Описание: `--file` через `prose-check.mjs --kind pr` → `scripts/ship-pr.mjs body`
    после каждого круга, перед `ready` и зелёным. Каждое из `remarks`: исправлено в чистом круге или решено без
    кода `check` (в botRemarks evidence). Затем `ready`; бот молчит: один
    `mention` (не при `botChecks: []`). In Review после `ready`.

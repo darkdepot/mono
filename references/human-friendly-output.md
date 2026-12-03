@@ -12,9 +12,9 @@ Lead: durable result/readiness/decision/unblock, no phase/command transcript.
 
 Statuses/period/wave/decisions need no board/glossary. Name user-visible change; hide slice codes/internal labels; replace jargon («ядро», «охват», «журнал», «контрольная сверка», «стенд», «матрица приёмки», «вольются», «прогнать») with user actions. Single-Issue line: one trailing parenthesized key; groups: none.
 
-Works/in-production requires latest live proof. Human pass: «проверил вживую на проде»; automatic-only `verify:prod PASS`: «проверка после выкладки прошла»; neither: «выложено, вживую не гонял». No placeholders (`<ISSUE-KEY>`, `~N`, `3xx`): spell unknown numbers, omit unknown keys; include units/meaning. PR/SHA/build/worker/cost/context only in `Техника (можно не читать):` or machine blocks.
+Works/in-production requires latest live proof. Human pass: «проверил вживую на проде»; automatic-only `verify:prod PASS`: «проверка после выкладки прошла»; neither: «выложено, вживую не гонял». No placeholders (`<ISSUE-KEY>`, `~N`, `3xx`): spell unknown numbers, omit unknown keys; include units/meaning. PR/SHA/build/worker/cost/context only in `Техника (можно не читать):` or machine blocks; helper paths/exit codes only in machine blocks.
 
-Pre-publish: paraphrase owner quotes, swearing, judgments, caps, emotion.
+Pre-publish: `scripts/prose-check.mjs` advises: one fix, no stop; paraphrase owner quotes, swearing, judgments, caps, emotion.
 
 Render:
 
@@ -56,11 +56,11 @@ After first stage, an unchanged boundary may be a latest-certificate delta. Mate
 
 ## Human Decision Prompts
 
-Give options/consequences and supported recommendation, not bare directives.
+Options, consequences, supported recommendation; no bare directives.
 
 ## Fresh-Agent Handoff Option
 
-Offer fresh context for long/near-compaction/discovery-heavy/multi-slice/context-concern sessions: clean-context speed vs fresh-context safety; subagents only if product/style survive. AFK rules win.
+Offer fresh context for long/near-compaction/discovery-heavy/multi-slice/context-concern sessions: speed vs fresh-context safety; subagents only if product/style survive. AFK rules win.
 
 ## Blocked / Timed-Out Shape
 
@@ -74,7 +74,7 @@ Name unfinished work, durable links/state, exact stop/pending state, boundary/sm
 
 ## Tooling Glossary
 
-Greptile: «внешний авто-ревьюер PR»; head SHA: «точная версия кода, которую проверяли»; merge state: «можно ли влить без конфликтов»; CI: «автоматические проверки на сервере». Helper paths/exit codes only in Linear machine blocks.
+Greptile: «внешний авто-ревьюер PR»; head SHA: «точная версия кода, которую проверяли»; merge state: «можно ли влить без конфликтов»; CI: «автоматические проверки на сервере».
 
 ## Linear Exit Comments
 
