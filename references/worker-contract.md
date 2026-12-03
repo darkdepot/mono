@@ -68,7 +68,7 @@ Denied mailbox: same uncommitted JSON fallback.
 
 ## Claude PR probe
 
-Claude Code 2.1.316/pack 0.42.0, `scripts/fixtures/claude-pr-replies/`.
+`scripts/fixtures/claude-pr-replies/`.
 PR writes one bare `gh api`/Bash call; compound `permission_denied`: retry bare.
 Only bare denial: stop «нет права публиковать ответы»; no green.
 

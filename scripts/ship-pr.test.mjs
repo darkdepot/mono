@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, collectRemarks, readyBlockers, mentionNeeded, requestRemark, u6File } from './ship-pr.mjs';
+import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, u6File } from './ship-pr.mjs';
 import { prRemarkFindings, remarkDigest } from './code-review.mjs';
 
 const head = 'a'.repeat(40), older = 'b'.repeat(40);
@@ -193,6 +193,9 @@ test('MONO-562: the lines the body command writes follow languages.linear of the
   assert.equal(prLanguage(product(t, 'English')), 'en');
   assert.equal(prLanguage(product(t, 'Russian')), 'ru');
   assert.equal(prLanguage(product(t)), 'ru', 'no config: Russian, as before');
+  assert.equal(prLanguage(product(t, 'French')), 'en', 'a language without pack words gets English, never Russian');
+  const nested = product(t, 'English'); execFileSync('git', ['init', '-q', nested]); fs.mkdirSync(path.join(nested, 'src'));
+  assert.equal(fs.realpathSync(productRoot(undefined, path.join(nested, 'src'))), fs.realpathSync(nested), 'from a subdirectory the Git top level is the product');
   const checks = [passedCheck('validate'), passedCheck('lint', 'FAILURE')];
   const en = bodyAuthor({ text: 'Reminders arrive once.\n\nChecks: all green\n', checks, head, deferred: ['live run'], issue: 'PLANT-57', language: prLanguage(product(t, 'English')) });
   assert.equal(en.line, 'Checks: 1 of 3 passed; failed: lint; deferred: live run');
@@ -206,6 +209,8 @@ test('MONO-562: the lines the body command writes follow languages.linear of the
 test('MONO-562: the PR title carries the key once; over 70 characters it is reported, not refused', () => {
   assert.deepEqual(prTitle('Одно напоминание о поливе вместо двух', 'PLANT-57'), { title: 'Одно напоминание о поливе вместо двух (PLANT-57)', length: 48, warning: null });
   assert.equal(prTitle('Одно напоминание (PLANT-57)', 'PLANT-57').title, 'Одно напоминание (PLANT-57)', 'no second key');
+  assert.equal(prTitle('[PLANT-57] Fix reminders', 'PLANT-57').title, '[PLANT-57] Fix reminders', 'a key anywhere counts');
+  assert.equal(prTitle('Fix PLANT-570 reminders', 'PLANT-57').title, 'Fix PLANT-570 reminders (PLANT-57)', 'another key is not this one');
   assert.equal(prTitle('x'.repeat(59), 'PLANT-57').warning, null, '70 with the key is fine');
   assert.match(prTitle('x'.repeat(60), 'PLANT-57').warning, /71 characters.*70/);
 });

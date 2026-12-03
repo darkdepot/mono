@@ -116,8 +116,8 @@ export function composeBody({ author, head, current = '', publishedAt = new Date
   const rest = botBlocks(current).join('\n\n');
   return `${SHIP_MARKER}\n<!-- mono:ship body head=${head ?? 'none'} published=${publishedAt} -->\n${author.trim()}\n${BODY_END}${rest ? `\n\n${rest}` : ''}\n`;
 }
-// MONO-562 (U7): the lines Ship writes itself are in the product's Linear language (languages.linear),
-// Russian when the config is missing or names another language.
+// MONO-562 (U7): the lines Ship writes itself are in the product's Linear language (languages.linear):
+// Russian when it is Russian or not set, English for English and for any language the pack has no words for.
 const WORDS = {
   ru: { checks: 'Проверки', of: 'из', passed: 'прошли', issue: 'Задача', deferred: 'перенесено',
     states: { skipped: 'пропущено', neutral: 'нейтрально', failed: 'упало', running: 'идёт' } },
@@ -127,12 +127,19 @@ const WORDS = {
 export function prLanguage(worktree) {
   let linear;
   try { linear = readJson(path.join(worktree, CONFIG_FILE)).languages?.linear; } catch {}
-  return /^(?:English|en)$/i.test(String(linear ?? '').trim()) ? 'en' : 'ru';
+  const name = String(linear ?? '').trim();
+  return !name || /^(?:Russian|ru|русский)$/i.test(name) ? 'ru' : 'en';
+}
+// The product's root: the --worktree flag, else the Git top level of the current directory.
+export function productRoot(worktree, cwd = process.cwd()) {
+  if (worktree) return path.resolve(worktree);
+  try { return git(cwd, 'rev-parse', '--show-toplevel'); } catch { return cwd; }
 }
 // U7: the PR title carries the issue key once and fits 70 characters with it; a longer one is reported, never refused.
 export const TITLE_LIMIT = 70;
 export function prTitle(title, issue) {
-  const text = String(title).trim(), full = text.endsWith(`(${issue})`) || text.startsWith(`${issue}:`) ? text : `${text} (${issue})`;
+  const text = String(title).trim(), key = new RegExp(`(?<![A-Za-z0-9-])${issue}(?![0-9])`);
+  const full = key.test(text) ? text : `${text} (${issue})`;
   const length = [...full].length;
   return { title: full, length, warning: length > TITLE_LIMIT ? `PR title is ${length} characters with the key; keep it to ${TITLE_LIMIT}, one change` : null };
 }
@@ -262,7 +269,7 @@ const usage = `Usage: ship-pr.mjs <command> [flags]
   open    --worktree W --repo R --remote origin --branch B --base main --title T --issue KEY --issue-url URL   push and open the draft (once)
   push    --worktree W --repo R --remote origin --branch B                                                  check secrets, then push a round's fix
   remarks --repo R --pr N [--out FILE]                                                                     open remarks on the head (bot, CI, owner) as JSON
-  body    --repo R --pr N --head SHA --issue KEY --file AUTHOR.md [--deferred "a;b"] [--worktree W]       rewrite the author part (templates/pr-body.md) and the checks line in languages.linear of W (default: cwd)
+  body    --repo R --pr N --head SHA --issue KEY --file AUTHOR.md [--deferred "a;b"] [--worktree W]       rewrite the author part (templates/pr-body.md) and the checks line in languages.linear of W (default: the Git top level)
   check   --worktree W --base SHA --head SHA --state-file S --remarks FILE [--pins PINS.json]            read-only pass: remarks settled without a code change (decision, evidence); --pins: the attempt's checker
   ready   --repo R --pr N --head SHA --state-file S --preflight REQUEST                                 leave draft: clean receipt, no failed CI, remarks settled
   undo    --repo R --pr N                                                                                  back to draft (gh pr ready --undo)
@@ -287,7 +294,7 @@ async function main(argv) {
     const pr = ghJson('api', `repos/${args.repo}/pulls/${args.pr}`), snapshot = readShipSnapshot(args.repo, Number(args.pr));
     requireThat(snapshot.head === args.head, `PR head moved: ${snapshot.head}`);
     const { line, author } = bodyAuthor({ text: fs.readFileSync(args.file, 'utf8'), checks: snapshot.checks, head: args.head, issue: args.issue,
-      deferred: (args.deferred ?? '').split(';').map(item => item.trim()).filter(Boolean), language: prLanguage(path.resolve(args.worktree ?? '.')) });
+      deferred: (args.deferred ?? '').split(';').map(item => item.trim()).filter(Boolean), language: prLanguage(productRoot(args.worktree)) });
     const body = composeBody({ author, head: args.head, current: pr.body ?? '' });
     const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ship-pr-body-')), 'body.md');
     fs.writeFileSync(file, body);
