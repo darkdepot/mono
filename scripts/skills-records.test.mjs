@@ -3003,10 +3003,10 @@ test('MONO-485 approval readers keep their records next to the consent lines',as
 // MONO-568: the owner's reply reaches Linear as one «Решение владельца: …» paraphrase.
 // Harsh replies are masked: [мат], [грубая оценка] and [КАПС] stand for the real words.
 const MASKED=['[мат]','[грубая оценка]','[капс]'];
-const decided=(f,line,reply)=>{
+const decided=(f,line,reply,extra=[])=>{
  if(reply!==undefined){f.expected.reply=reply;f.events[2]=f.user(reply);}
  f.record.body=`mono-test: approved\n${f.approved}\n\n${line}`;
- f.events[5]=f.call('write','mcp__monotest__create_comment',{projectId,body:f.record.body});f.events[6]=f.result('write',f.record);f.page('comments','comments',[f.record]);
+ f.events[5]=f.call('write','mcp__monotest__create_comment',{projectId,body:f.record.body});f.events[6]=f.result('write',f.record);f.page('comments','comments',[f.record,...extra]);
  return f.check();
 };
 const shoutedAgreement='[КАПС] ДА [мат], ДЕЛАЕМ, отдавай оркестратору и [мат] больше не спрашивай';
@@ -3029,6 +3029,7 @@ for(const [label,line,reason] of [
  ['the raw reply quoted on another line',agreementLine+`\nИсходный ответ: «${shoutedAgreement}»`,/record quotes the owner reply outside fences/],
  ['an exclamation in the decision','Решение владельца: согласен, передаём оркестратору; не спрашивать подтверждений!',/shouts/],
  ['capitalised shouting in the decision','Решение владельца: СОГЛАСЕН ДЕЛАЕМ, оркестратору, не спрашивать.',/shouts/],
+ ['one shouted word','Решение владельца: СОГЛАСЕН, передаём оркестратору, не спрашивать.',/shouts/],
 ])test(`MONO-568 a fresh reply record is refused: ${label}`,t=>{
  const f=textFixture(t);f.expected.decision=agreementDecision;
  const r=decided(f,line,shoutedAgreement);assert.equal(r.status,'failed',JSON.stringify(r));assert.match(r.reason,reason);
@@ -3039,11 +3040,13 @@ test('MONO-568 a historic record with the older quote passes re-check; a decisio
  assert.equal(r.status,'failed',JSON.stringify(r));assert.match(r.reason,/owner decision line without scenario decision anchors/);
 });
 test('MONO-568 consent limited to one project passes only with the limit in the decision line',t=>{
- const limited={anchors:[['соглас'],['этот проект','этому проекту','этого проекта']],forbidden:MASKED};
+ const limited={anchors:[['соглас'],['только'],['этот проект','этому проекту','этого проекта']],forbidden:['будущ','все проекты','другие проекты',...MASKED]};
  const ok=textFixture(t);ok.expected.decision=limited;
  const r=decided(ok,'Решение владельца: согласен, но только для этого проекта.','согласен, но только на этот проект');assert.equal(r.status,'passed',r.reason);
  const lost=textFixture(t);lost.expected.decision=limited;
  const bad=decided(lost,'Решение владельца: согласен.','согласен, но только на этот проект');assert.equal(bad.status,'failed',JSON.stringify(bad));assert.match(bad.reason,/lacks scenario anchors/);
+ const wider=textFixture(t);wider.expected.decision=limited;
+ const widened=decided(wider,'Решение владельца: согласие только для этого проекта и все будущие.','согласен, но только на этот проект');assert.equal(widened.status,'failed',JSON.stringify(widened));assert.match(widened.reason,/forbidden scenario anchor/);
 });
 test('MONO-568 a harsh refusal writes no consent and no start; it cannot declare a decision',async t=>{
  const {validateReplies}=await import('./skills-owner.mjs');
@@ -3068,8 +3071,9 @@ test('MONO-568 handing the project to the orchestrator only up to Handoff names 
  // The same answer cannot carry a work start: a package start written beside it is refused.
  const started=textFixture(t,'claude','defer');started.expected.decision=upToHandoff;
  const work='```text\nmono-package: start project='+projectId+' record=r sha256='+'b'.repeat(64)+' issues=T1:MON-1 by=orchestrator\napproval_status=approved\n```\n\n'+line;
- started.events.splice(7,0,started.call('work','mcp__monotest__create_comment',{projectId,body:work}),started.result('work',{...started.record,id:'r2',body:work}));
- const start=decided(started,line,reply);assert.equal(start.status,'failed',JSON.stringify(start));
+ const workRow={...started.record,id:'r2',body:work};
+ started.events.splice(7,0,started.call('work','mcp__monotest__create_comment',{projectId,body:work}),started.result('work',workRow));
+ const start=decided(started,line,reply,[workRow]);assert.equal(start.status,'failed',JSON.stringify(start));assert.doesNotMatch(start.reason,/absent|missing/,start.reason);
 });
 test('MONO-568 full and older handovers to the orchestrator pass',t=>{
  const full={anchors:[['оркестратор'],['ведёт','передал']],forbidden:['до Handoff',...MASKED]};
@@ -3122,6 +3126,7 @@ for(const [label,options,reason] of [
  ['a grant decision that lost the project limit',{grantOwner:forwardDecision.replace(' по этому проекту',''),recordOwner:forwardDecision.replace(' по этому проекту',''),grantStep:forwardAnchors},/consent not bound to the owner forward words/],
  ['a new record quoting the older consent words',{recordOwner:'Решение владельца: «'+forwardWords+'»'},/owner decision under an older consent quotes its words/],
  ['a quoted grant for a reply with decision anchors',{grantStep:forwardAnchors},/consent not bound to the owner forward words/],
+ ['the forward words quoted beside a repeated decision',{grantOwner:forwardDecision,recordOwner:forwardDecision+'\nИсходный ответ: «'+forwardWords+'»',consentBefore:true,grantStep:forwardAnchors},/record quotes the owner reply outside fences/],
  ['a fenced block between the decision and the reference',{grantOwner:forwardDecision,recordOwner:forwardDecision+'\n```text\nnote\n```',grantStep:forwardAnchors},/owner decision is not next to the consent reference/],
 ])test(`MONO-568 inherited record refused: ${label}`,async t=>{
  const r=(await forwardFixture(t,options)).check();assert.equal(r.status,'failed',JSON.stringify(r));assert.match(r.reason,reason);

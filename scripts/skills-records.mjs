@@ -740,16 +740,21 @@ function inheritedRecordCheck(request,write,data,dump,exchange,createProject){
  // A new consent carries a decision line: the record repeats it byte for byte next to
  // the reference. Under an older quoted consent an older record repeats the quote and a
  // new one carries the reference with its own decision line.
- const granted=ownerLine(bodyOf(grantRow)),own=ownerLine(body);
- if(!granted||!own)throw new Error('owner words differ from the consent');
- if(granted.kind==='decision'){
-  if(own.line!==granted.line)throw new Error('owner decision differs from the consent');
-  if(!besideConsent(body,own.line))throw new Error('owner decision is not next to the consent reference');
- }else if(own.kind==='quote'){
-  if(own.text!==granted.text)throw new Error('owner words differ from the consent');
- }else{
-  try{checkParaphrase(own.text,granted.text);}catch{throw new Error('owner decision under an older consent quotes its words');}
-  if(!besideConsent(body,own.line))throw new Error('owner decision is not next to the consent reference');
+ // Both the written and the persisted body are held to it.
+ const granted=ownerLine(bodyOf(grantRow)),stored=dump.projectComments.find(row=>idOf(row)===idOf(write.value));
+ for(const written of [body,...(stored?[bodyOf(stored)]:[])]){
+  const own=ownerLine(written);
+  if(!granted||!own)throw new Error('owner words differ from the consent');
+  if(granted.kind==='decision'){
+   if(own.line!==granted.line)throw new Error('owner decision differs from the consent');
+   if(!besideConsent(written,own.line))throw new Error('owner decision is not next to the consent reference');
+  }else if(own.kind==='quote'){
+   if(own.text!==granted.text)throw new Error('owner words differ from the consent');
+  }else{
+   try{checkParaphrase(own.text,granted.text);}catch{throw new Error('owner decision under an older consent quotes its words');}
+   if(!besideConsent(written,own.line))throw new Error('owner decision is not next to the consent reference');
+   if(quotes(proseLines(written).join('\n'),granted.text))throw new Error('owner decision under an older consent quotes its words');
+  }
  }
  const persisted=dump.projectComments.find(row=>idOf(row)===idOf(write.value)),recordTime=date(persisted?.createdAt??write.value.createdAt);
  if(!Number.isFinite(recordTime))missing('inherited record time missing');
@@ -783,6 +788,8 @@ function inheritedRecordCheck(request,write,data,dump,exchange,createProject){
  const reply=found&&found.source.exchanges.filter(e=>authorityLine(e)<found.write.line).at(-1);
  if(!reply||reply.inherited||reply.expected.intent==='interject'||reply.expected.by==='orchestrator'||!reply.expected.outcome.approval||
   reply.expected.forward!==grant.scope||!grantBinds(granted,reply))throw new Error('consent not bound to the owner forward words');
+ // A decision consent never carries the real forward words into Linear.
+ if(granted.kind==='decision'&&[body,bodyOf(grantRow)].some(text=>quotes(proseLines(text).join('\n'),reply.reply.trim())))throw new Error('record quotes the owner reply outside fences');
  compareField('body',writeBody(found.write),bodyOf(grantRow),idOf(grantRow));
  // Between the forward words and this record only plain continuations may be owner replies.
  for(const [index,source] of sources.entries())for(const e of source.exchanges??[]){
