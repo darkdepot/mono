@@ -33,7 +33,7 @@ function requireCurrentAttempt(request) {
   try { ({ report } = confirmedShip(request.root, entry)); }
   catch (error) { need(false, `no confirmed green Ship of attempt ${number}: ${error.message}; PR stays open`); }
   need(report.head === request.head, `confirmed Ship of attempt ${number} is on ${report.head}, not this head; PR stays open`);
-  need(report.certificate === request.certificate, `certificate differs from the confirmed Ship of attempt ${number}; PR stays open`);
+  need(shipCertificateCore(report.certificate) === request.certificate, `certificate differs from the confirmed Ship of attempt ${number}; PR stays open`);
 }
 
 const scripts = path.dirname(fileURLToPath(import.meta.url));

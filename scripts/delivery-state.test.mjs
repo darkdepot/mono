@@ -285,5 +285,6 @@ test('ship certificate reads the same fields in the folded two-zone record and t
   const { shipCertificateCore } = await import('./ship-certificate.mjs');
   assert.equal(shipCertificateCore(folded), block, 'deploy compares the folded Linear copy by its core');
   assert.equal(shipCertificateCore(block), block);
+  assert.equal(shipCertificateCore(`${folded}\n${block}`), `${folded}\n${block}`, 'two markers stay whole for the ambiguity refusal');
   assert.equal(shipCertificateCore(`${block}\n`), `${block}\n`, 'an unfolded certificate stays byte for byte');
 });
