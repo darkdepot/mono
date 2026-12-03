@@ -127,7 +127,7 @@ function sentences(lines) {
   const out = [];
   let buffer = '', start = 0;
   const flush = () => {
-    for (const part of buffer.split(/(?<=[.!?…])\s+(?=[^\p{Ll}])|;\s+/u)) if (words(part).length) out.push({ line: start, text: part });
+    for (const part of buffer.split(/(?<=[.!?…])\s+(?=[^\p{Ll}])/u)) if (words(part).length) out.push({ line: start, text: part });
     buffer = '';
   };
   lines.forEach((entry, index) => {
@@ -186,10 +186,10 @@ export function check(text, { kind = 'comment' } = {}) {
     if (count > LONG) add('long-sentence', s.line, `предложение из ${count} слов (больше ${LONG}); раздели на короткие`);
   }
 
-  // 3. Codes, hashes, paths in the human part.
+  // 3. Codes, hashes, paths in the human part, headings included.
   lines.forEach((entry, index) => {
-    const trimmed = entry.text.trim();
-    if (entry.kind !== 'text' || !trimmed) return;
+    const trimmed = entry.text.trim().replace(/^#{1,6}\s+/, '');
+    if ((entry.kind !== 'text' && entry.kind !== 'heading') || !trimmed) return;
     // A document line made only of codes is its required traceability (coverage, contracts).
     if (doc && TRACE_LINE.test(trimmed)) return;
     let body = doc && ANCHOR.test(trimmed) ? trimmed.replace(ANCHOR, ' ') : trimmed;

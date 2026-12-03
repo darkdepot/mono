@@ -126,6 +126,7 @@ test('every «Стало» example of the writing guide gets no hint', () => {
     i = j;
   }
   assert.ok(checked >= 12, `checked ${checked}`);
+  assert.deepEqual(check(lines.join('\n'), { kind: 'document' }), [], 'the guide itself');
 });
 
 test('markup: comments, fences, folds and code spans hide only themselves; line numbers stay true', () => {
@@ -155,6 +156,10 @@ test('officialese counts within one paragraph', () => {
 test('round two: fences, headings, code-only lines, traceability and leaks', () => {
   assert.deepEqual(check('Готово.\n```\nкод\n````\nСверено на 9f8e7d6c5b4a.').map(h => [h.rule, h.line]), [['service-marks', 5]], 'a longer run closes the fence');
   assert.ok(rules('Готово.\n## НЕ НАДО так').includes('harsh'), 'a heading is visible text');
+  assert.ok(rules('Готово.\n## Изменён scripts/gate.mjs на 9f8e7d6c5b4a').includes('service-marks'), 'a heading shows its marks');
+  assert.ok(!rules('# Требования\n\n## R2. Одно напоминание', { kind: 'document' }).includes('service-marks'), 'a document heading anchor');
+  const twenty = Array.from({ length: 20 }, () => 'слово').join(' ');
+  assert.ok(rules(`${twenty}; ${twenty}.`).includes('long-sentence'), 'a semicolon does not end a sentence');
   assert.ok(!rules('# Где менять\n\n- `scripts/a.mjs`', { kind: 'issue' }).includes('empty-section'), 'a code-only line is content');
   assert.ok(!rules('# Покрытие\n\nR6, R10, AE2; U3, U5.', { kind: 'issue' }).includes('service-marks'), 'a traceability line of codes');
   assert.ok(rules('**Готово**\n\nЗавершили. Исправлено в 3f2a1c9.', { kind: 'update' }).includes('service-marks'), 'an update has no fix-commit exception');
