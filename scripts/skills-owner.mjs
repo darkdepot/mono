@@ -144,15 +144,20 @@ export function correctedVersion(shown, expected, actual) {
 // the reply itself, does not quote it and carries every scenario anchor (decision,
 // scope, condition); forbidden anchors keep masked harsh words and lost limits out.
 export const DECISION_PREFIX='Решение владельца: ';
-export const quotes=(text, said)=>['«»','""','“”','„“','\'\''].some(([open,close])=>text.toLocaleLowerCase().includes((open+said+close).toLocaleLowerCase()));
+// The reply between any quotation marks, spaces inside the marks included.
+export const quotes=(text, said)=>{
+  const escaped=said.trim().replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+  return Boolean(escaped)&&['«»','""','“”','„“','\'\''].some(([open,close])=>new RegExp(`${open}\\s*${escaped}\\s*${close}`,'iu').test(text));
+};
 export function checkParaphrase(decision, reply, label='owner decision line') {
   const said=typeof reply==='string'?reply.trim():'';
   if (typeof decision!=='string' || !decision.trim()) throw new Error(`${label} is empty`);
   const words=text=>text.toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim();
   if (said && words(decision)===words(said)) throw new Error(`${label} repeats the owner reply`);
   if (said && quotes(decision, said)) throw new Error(`${label} quotes the owner reply`);
-  // Shouting stays out: no exclamation marks, no capitalised words.
-  if (/!|\p{Lu}{5,}|\p{Lu}{4,}[^\p{L}]+\p{Lu}{4,}/u.test(decision)) throw new Error(`${label} shouts`);
+  // Shouting stays out: no exclamation marks, no capitalised Russian words; Latin
+  // names and abbreviations (README, PRD) stay allowed.
+  if (/!|[А-ЯЁ]{5,}|[А-ЯЁ]{3,}[^\p{L}]+[А-ЯЁ]{3,}/u.test(decision)) throw new Error(`${label} shouts`);
 }
 export function checkDecision(policy, decision, reply, label='owner decision line') {
   checkParaphrase(decision, reply, label);

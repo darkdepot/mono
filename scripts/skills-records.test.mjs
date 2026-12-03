@@ -3030,6 +3030,7 @@ for(const [label,line,reason] of [
  ['an exclamation in the decision','Решение владельца: согласен, передаём оркестратору; не спрашивать подтверждений!',/shouts/],
  ['capitalised shouting in the decision','Решение владельца: СОГЛАСЕН ДЕЛАЕМ, оркестратору, не спрашивать.',/shouts/],
  ['one shouted word','Решение владельца: СОГЛАСЕН, передаём оркестратору, не спрашивать.',/shouts/],
+ ['the reply inside spaced quotes',`Решение владельца: согласен, оркестратору, не спрашивать; ответ: « ${shoutedAgreement} »`,/quotes the owner reply/],
 ])test(`MONO-568 a fresh reply record is refused: ${label}`,t=>{
  const f=textFixture(t);f.expected.decision=agreementDecision;
  const r=decided(f,line,shoutedAgreement);assert.equal(r.status,'failed',JSON.stringify(r));assert.match(r.reason,reason);
@@ -3145,4 +3146,10 @@ test('MONO-568 approval readers accept every old/new combination of consent and 
    assert.equal(dispatchIdea(dir,config,'MONO-999').ok,true,owner);
   }finally{fs.rmSync(dir,{recursive:true,force:true});}
  }
+});
+test('MONO-568 Latin names and abbreviations are not shouting; spaced quotes still quote',async()=>{
+ const {checkParaphrase,quotes}=await import('./skills-owner.mjs');
+ assert.doesNotThrow(()=>checkParaphrase('утвердил изменение README и PRD без других правок','утверждаю'));
+ assert.throws(()=>checkParaphrase('утвердил макет; исходный ответ: « утверждаю »','утверждаю'),/quotes the owner reply/);
+ assert.equal(quotes('ответ: (утверждаю)','утверждаю'),false);
 });
