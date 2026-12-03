@@ -14,6 +14,8 @@ Statuses/period/wave/decisions need no board/glossary. Name user-visible change;
 
 Works/in-production requires latest live proof. Human pass: «проверил вживую на проде»; automatic-only `verify:prod PASS`: «проверка после выкладки прошла»; neither: «выложено, вживую не гонял». No placeholders (`<ISSUE-KEY>`, `~N`, `3xx`): spell unknown numbers, omit unknown keys; include units/meaning. PR/SHA/build/worker/cost/context only in `Техника (можно не читать):` or machine blocks.
 
+Pre-publish: paraphrase owner quotes, swearing, judgments, caps, emotion.
+
 Render:
 
 - mono:implement: «пишется код»; mono:preflight: «локальная проверка перед PR».
@@ -31,7 +33,7 @@ Translate:
 - green: docs/review/checks stable, deploy-ready; ship neither merged nor deployed.
 - deployed: merge/deploy/evidence/Linear closeout complete.
 - implemented-needs-preflight: code done, preflight before PR.
-- scope-drift-needs-handoff: material drift needs Linear sync; drift-candidate: possible drift needs formal pre-ship review/check.
+- scope-drift-needs-handoff: material drift needs Linear sync; drift-candidate: possible drift needs pre-ship review/check.
 - needs-human: name approval/feedback/product/UX/business/scope/access decision, never raw status.
 - timed-out: waiting expired; name pending state and safety known/unknown.
 
@@ -50,7 +52,7 @@ Uninspected = unknown, never pass.
 
 ## Boundary Delta Rule
 
-After first stage, unchanged chat boundary may be a latest-certificate delta. Material changes, ship/deploy/durable certificates need full boundary.
+After first stage, an unchanged boundary may be a latest-certificate delta. Material changes, ship/deploy/durable certificates need full boundary.
 
 ## Human Decision Prompts
 
@@ -58,11 +60,11 @@ Give options/consequences and supported recommendation, not bare directives.
 
 ## Fresh-Agent Handoff Option
 
-Offer fresh context for long/near-compaction/discovery-heavy sessions, multiple/parallel slices or context concerns/benefit; explain small clean-context speed versus fresh-context safety; subagents only if product/style survive separation. AFK rules win.
+Offer fresh context for long/near-compaction/discovery-heavy/multi-slice/context-concern sessions: clean-context speed vs fresh-context safety; subagents only if product/style survive. AFK rules win.
 
 ## Blocked / Timed-Out Shape
 
-Name unfinished/unperformed work, durable links/state, exact stop/pending state, boundary/smallest unblock. Never imply complete.
+Name unfinished work, durable links/state, exact stop/pending state, boundary/smallest unblock. Never imply complete.
 
 ## Risk And Gate Glossary
 
