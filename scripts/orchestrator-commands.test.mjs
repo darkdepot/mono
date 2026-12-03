@@ -151,6 +151,17 @@ test("snapshot document sections retain duplicate and missing refusals", () => {
   assert.throws(() => extractSnapshot(body.replace("# Покрытие PRD/Spec\nR1, U1\n", ""), "", ""), /missing or duplicate section: Покрытие PRD\/Spec/u);
 });
 
+test("snapshot extracts R and U lines written by the PRD and Tech Spec templates", () => {
+  // MONO-561: the template example lines are what stages copy; they must stay extractable.
+  const block = name => /```markdown\n([\s\S]*?)\n```/u.exec(fs.readFileSync(new URL(`../templates/${name}`, import.meta.url), "utf8"))[1];
+  const result = extractSnapshot(issueFor("R1, U1"), block("prd.md"), block("tech-spec.md"));
+  assert.deepEqual(result.ids, ["R1", "U1"]);
+  assert.ok(result.prd.includes("- R1. ") && result.spec.includes("- U1. "));
+  // A condition moved out of the requirement reaches the worker only when coverage names its example.
+  const prd = "## Требования\n\n- R2. Один раз.\n  Примеры: AE1.\n\n## Примеры приемки\n\n- AE1 (часовой пояс). Покрывает R2. Дано смена пояса, тогда одно напоминание.\n";
+  assert.ok(extractSnapshot(issueFor("R2, AE1"), prd, "").prd.includes("Дано смена пояса"));
+});
+
 test("snapshot document sections under a sole title preserve common section bytes", () => {
   const prd = "# PRD: Пример\n## Кратко\nОбщее описание.\n## Требования\n- R1. Требование.\n## Допущения\n### Кратко\nВложенное описание.\n";
   const spec = "# Tech Spec: Пример\n## Кратко\nОбщее решение.\n## Решения\n- U1. Реализация.\n## Детали\n### Кратко\nВложенное решение.\n";

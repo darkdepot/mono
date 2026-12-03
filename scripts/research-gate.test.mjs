@@ -190,6 +190,35 @@ test('research-draft reports the 0.34.0 live document problems by kind', () => {
   assert.equal(result.ok, false);
 });
 
+test('research-draft finds the advice at the bottom of new documents and in the summary of old ones', () => {
+  const bottom = draftFixture('good-advice-bottom.md'), old = draftFixture('good.md');
+  assert.deepEqual(lintResearchDraft(bottom, { project: draftProject }).findings, []);
+  assert.deepEqual(lintResearchDraft(old, { project: draftProject }).findings, []);
+  // Linear's read-back escapes Markdown punctuation, backslashes included, in one pass.
+  const readBack = bottom.replace(/^- /gm, '* ').replace(/[\\[\]*]/g, '\\$&');
+  for (const text of [readBack, bottom.replace(/\n/g, '\r\n')])
+    assert.deepEqual(lintResearchDraft(text, { project: draftProject }).findings, []);
+  for (const text of [bottom, old]) {
+    const none = text.replace('**Совет: делать.**', 'Делать.');
+    assert.notEqual(none, text);
+    assert.ok(kinds(lintResearchDraft(none)).includes('advice-missing'));
+  }
+  const advice = '**Совет: делать.**';
+  const tail = bottom.slice(bottom.indexOf('## Источники'));
+  assert.ok(kinds(lintResearchDraft(bottom.replace(advice, 'Делать.').replace(tail, tail.replace('## Источники\n', `## Источники\n\n${advice}\n`)))).includes('advice-missing'));
+  const withoutAdvice = bottom.replace(`${advice} Нарезку`, 'Нарезку');
+  assert.ok(kinds(lintResearchDraft(withoutAdvice.replace('## Что узнали\n', `## Что узнали\n\nПоставщик пишет: ${advice}\n`))).includes('advice-missing'));
+  assert.ok(kinds(lintResearchDraft(bottom.replace(advice, '**Совет:**').replace('**Совет:** Нарезку', '**Совет:**\nНарезку'))).includes('advice-missing'));
+  assert.ok(kinds(lintResearchDraft(bottom.replace(advice, `> Поставщик пишет: ${advice}`))).includes('advice-missing'));
+  const record = fence({ project: projectId, outcome: 'ready', reason: null, interface: false });
+  const english = advicePlace => 'Messengers win for reminders. Ready 19.10.2026.\n\n## Summary\n\nClients read messengers.\n\n' +
+    (advicePlace === 'summary' ? '**Advice: build.** Messengers win.\n\n' : '') + 'From: F1.\n\n## For Discovery\n\n- Interface: no.\n\n' +
+    (advicePlace === 'bottom' ? '**Advice: build.** Messengers win.\n\n' : '') + 'From: F1.\n\n## Sources\n\n- F1. Survey: messengers win. https://example.com, 01.10.2026.\n\n' + record;
+  assert.deepEqual(lintResearchDraft(english('bottom'), { language: 'en' }).findings, []);
+  assert.deepEqual(lintResearchDraft(english('summary'), { language: 'en' }).findings, []);
+  assert.ok(kinds(lintResearchDraft(english('none'), { language: 'en' })).includes('advice-missing'));
+});
+
 test('research-draft enforces dash, table, nested list, headings and source limits', () => {
   const good = draftFixture('good.md');
   const cases = {
