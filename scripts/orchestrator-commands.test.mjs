@@ -13,7 +13,7 @@ import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs
 import { applyPreapply, preapplyManifest } from "./orchestrator/preapply.mjs";
 import { digest, readJson, atomicJson, withLock, canonical, REVIEW_PRODUCER } from "./runtime.mjs";
 import { publishPhase } from "./delivery-state.mjs";
-import { effectivePins, admitCollection, collectionPinsBinding, checkCollectionRequest, pinnedShipPolicy } from "./orchestrator/command-state.mjs";
+import { effectivePins, admitCollection, collectionPinsBinding, checkCollectionRequest, pinnedShipPolicy, verifyIssueOnlyOwner } from "./orchestrator/command-state.mjs";
 import { acceptAck } from "./orchestrator/accept.mjs";
 import { readLedger, recordResult, roundRequestName, writeScreenCheck, writeScreenItems, writeScreenFindings } from "./review-rounds.mjs";
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
@@ -685,6 +685,10 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
       ["later stop", ["--owner-comments", ownerComments(laneComments("stop"), [approved,
         { id: "stop-fixture", createdAt: later, author: { id: "owner-fixture" }, body: "Владелец: ответил «стоп»\nOwner principal: owner-fixture" }])],
         /latest decision \(comment stop-fixture\) is not one «Старт: сейчас»/u],
+      // MONO-567: a later refusal in the owner decision line stops the start just the same.
+      ["later refusal by decision line", ["--owner-comments", ownerComments(laneComments("decision-stop"), [approved,
+        { id: "decision-stop-fixture", createdAt: later, author: { id: "owner-fixture" }, body: "Решение владельца: отложить старт.\nOwner principal: owner-fixture" }])],
+        /latest decision \(comment decision-stop-fixture\) is not one «Старт: сейчас»/u],
       // A quoted earlier approval in a fence does not count; the decision outside it is a deferral.
       ["quoted approval over a deferral", ["--owner-comments", ownerComments(laneComments("quoted"), [approved,
         { ...ownerApprovalComment("owner-fixture", later, "quoted-fixture", fingerprint, "потом"), body: `\`\`\`\n${approved.body}\n\`\`\`\nВладелец: ответил «позже»\nСтарт: потом\nOwner principal: owner-fixture` }])],
@@ -707,8 +711,10 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
       assert.equal(fs.existsSync(path.join(laneRoot, "attempts.json")), false, label); assert.deepEqual(readJson(path.join(laneRoot, "workers.json")), {}, label);
       assert.equal(fs.existsSync(path.join(repo, ".worktrees/MONO-998")), false, `${label}: refused before worktree preparation`);
     }
-    // A fenced example of a marker is not a marker and does not block the approved start.
-    laneOptions.push("--owner-comments", ownerComments(laneComments("owner"), [approved,
+    // A fenced example of a marker is not a marker and does not block the approved start. MONO-567: the approval carries
+    // the owner decision line instead of the owner words, and a later plain note about the owner changes nothing.
+    laneOptions.push("--owner-comments", ownerComments(laneComments("owner"), [{ ...approved, body: approved.body.replace("Владелец: ответил «да»", "Решение владельца: согласен запустить сейчас.") },
+      { id: "note-fixture", createdAt: later, author: { id: "owner-fixture" }, body: "Владелец согласен подождать с отчётом." },
       { id: "example-fixture", createdAt: later, author: { id: "stranger-fixture" }, body: "Пример:\n```\nmono-issue-only marker\nApproval: superseded\n```" }]));
     // AC4 config compatibility: obsolete defaults are ignored even when unreadable.
     const laneConfigFile = laneOptions[laneOptions.indexOf("--config") + 1], laneConfig = readJson(laneConfigFile);
@@ -1989,5 +1995,56 @@ test('ship-bot-policy: immutable attempt pins accept an empty bot list', () => {
     const binding = { file, digest: createHash('sha256').update(fs.readFileSync(file)).digest('hex') };
     atomicJson(path.join(root, 'workers.json'), { [issue]: { issue, worktree: scratch, attempt: 1, stage: 'mono-deliver', packVersion: 'test', surfaceRevision: 5, pins: binding } });
     assert.deepEqual(pinnedShipPolicy({ ...pins, pins: binding, head, collect: false, collectionId: `preflight-collect:${head}:1` }), { botChecks: [], botUnavailable: null });
+  } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+});
+
+// MONO-567: the issue-only start reads the owner decision line («Решение владельца: …») beside the older owner words
+// line; every other admission condition stays (author, Owner principal, fingerprint, marker, «Старт: сейчас»).
+test("issue-only start reads the owner decision line beside the owner words line", () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-decision-line-"));
+  try {
+    const fingerprint = "a".repeat(64), early = "2026-12-02T10:00:00.000Z", later = "2026-12-02T11:00:00.000Z";
+    const config = path.join(scratch, "config.json");
+    write(config, { schemaVersion: 1, issueOnlyLane: { ownerPrincipal: "owner-fixture" } });
+    const lane = { fingerprint, ownerApproval: { id: "approval-fixture" } };
+    const comment = (body, { id = "approval-fixture", at = early, author = "owner-fixture" } = {}) => ({ id, createdAt: at, author: { id: author }, body });
+    const approval = (decision, { tail = "Owner principal: owner-fixture", start = "сейчас" } = {}) =>
+      `Задача без проекта утверждена.\nОтпечаток: ${fingerprint}\n${decision}\nСтарт: ${start}${tail ? `\n${tail}` : ""}`;
+    let files = 0;
+    const check = comments => verifyIssueOnlyOwner(lane, ownerComments(path.join(scratch, `comments-${files++}.json`), comments), config);
+    const decided = approval("Решение владельца: согласен запустить сейчас.");
+    const allowed = [
+      ["decision line", [comment(decided)]],
+      ["old single-line words", [comment(approval("Владелец: ответил «да»"))]],
+      ["old multi-line words", [comment(approval("Владелец: ответил «Да.\nЗапускай.»"))]],
+      ["old approval without Owner principal from the configured author", [comment(approval("Владелец: ответил «да»", { tail: "" }))]],
+      ["decision line without Owner principal from the configured author", [comment(approval("Решение владельца: согласен запустить сейчас.", { tail: "" }))]],
+      ["later note paraphrasing without the prefix", [comment(decided),
+        comment("Владелец согласен подождать до следующей недели.", { id: "note-fixture", at: later })]],
+      ["later note with the prefix mid-line", [comment(decided),
+        comment("Заметка: Решение владельца: отложить.", { id: "note-fixture", at: later })]],
+      ["later decision line in a fence or a quote", [comment(decided),
+        comment("```text\nРешение владельца: отложить.\n```\n> Решение владельца: отложить.", { id: "note-fixture", at: later })]],
+    ];
+    for (const [label, comments] of allowed) assert.deepEqual(check(comments), { owner: "owner-fixture", approval: "approval-fixture" }, label);
+    const refused = [
+      ["later refusal by decision line", [comment(decided),
+        comment("Решение владельца: отложить старт до следующей недели.\nOwner principal: owner-fixture", { id: "refusal-fixture", at: later })],
+        /latest decision \(comment refusal-fixture\) is not one «Старт: сейчас»/u],
+      ["later refusal by decision line without Owner principal", [comment(decided),
+        comment("Решение владельца: не запускать.", { id: "refusal-fixture", at: later })],
+        /latest decision \(comment refusal-fixture\) is not one «Старт: сейчас»/u],
+      ["later deferral by decision line", [comment(decided),
+        comment(approval("Решение владельца: запустить позже.", { start: "потом" }), { id: "refusal-fixture", at: later })],
+        /latest decision \(comment refusal-fixture\) is not one «Старт: сейчас»/u],
+      ["foreign author with its own owner line", [comment(decided.replace("owner-fixture", "stranger-fixture"), { author: "stranger-fixture" })],
+        /recorded owner stranger-fixture is not issueOnlyLane\.ownerPrincipal owner-fixture/u],
+      ["foreign author naming the owner", [comment(decided, { author: "stranger-fixture" })], /author stranger-fixture is not the recorded owner owner-fixture/u],
+      ["by=orchestrator", [comment(`${decided}\n\`\`\`text\nmono-issue: approve by=orchestrator\n\`\`\``)], /the orchestrator does not approve/u],
+      ["decision line only in a fence", [comment(approval("```text\nРешение владельца: согласен запустить сейчас.\n```"))], /no owner decision line/u],
+      ["decision line only in a quote", [comment(approval("> Решение владельца: согласен запустить сейчас."))], /no owner decision line/u],
+      ["space before the colon", [comment(approval("Решение владельца : согласен запустить сейчас."))], /no owner decision line/u],
+    ];
+    for (const [label, comments, reason] of refused) assert.throws(() => check(comments), reason, label);
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 });

@@ -44,8 +44,8 @@ export function dispatchIdea(directory, config, issue, lane = null) {
 
 // MONO-548 (orchestrator addition): an issue-only start re-checks the owner's approval on a fresh read of the Issue's
 // comments (list_comments: {comments:[...]} or the list), never on the saved snapshot. Only text outside code fences and
-// quotes counts. A decision is the saved approval or any comment with an owner words line («Владелец: ответил»), an
-// `Owner principal:` line or a `Старт:` line (a stop or a deferral is one too); the marker is not. The saved approval must
+// quotes counts. A decision is the saved approval or any comment with an owner decision line («Решение владельца:»,
+// MONO-567), the older owner words line («Владелец: ответил»), an `Owner principal:` line or a `Старт:` line (a stop or a deferral is one too); the marker is not. The saved approval must
 // still be there; every decision must pass resolve-issue-context.mjs --verify-owner against the product config and name
 // one owner (so the saved approval's owner); the latest decision must carry the snapshot's fingerprint and exactly one
 // `Старт: сейчас`; the latest marker must approve that fingerprint. Otherwise the task does not start. Markers are read
@@ -60,7 +60,7 @@ const plainLines = body => {
   }
   return lines;
 };
-const DECISION_LINE = /^ {0,3}(?:Владелец: ответил «|Owner principal:|Старт:)/u;
+const DECISION_LINE = /^ {0,3}(?:Решение владельца:|Владелец: ответил «|Owner principal:|Старт:)/u;
 const RESOLVER = () => fileURLToPath(new URL("../resolve-issue-context.mjs", import.meta.url));
 // A broken marker block is a marker that approves nothing (fail closed).
 function markerOf(body, directory) {

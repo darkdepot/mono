@@ -1380,6 +1380,7 @@ function validateIssueOwnerFixtures() {
   };
   const issuePath = path.join(fixtureDir, "issue.md");
   const fingerprint = run("--issue", issuePath, "--emit-fingerprint").stdout.trim();
+  // words: true writes the older owner words line, "decision" the owner decision line (MONO-567), false neither.
   const approval = (name, author, ownerLine, { words = true, answer = "да, запускай", extra = "" } = {}) => writeJson(`comment-${name}`, {
     id: `comment-${name}`,
     author: { id: author, name: "fixture" },
@@ -1387,7 +1388,7 @@ function validateIssueOwnerFixtures() {
       "Задача без проекта утверждена владельцем.",
       "",
       `Отпечаток: ${fingerprint}`,
-      ...(words ? [`Владелец: ответил «${answer}»`] : []),
+      ...(words === "decision" ? [`Решение владельца: ${answer}`] : words ? [`Владелец: ответил «${answer}»`] : []),
       "Старт: сейчас",
       ...(ownerLine === undefined ? [] : [`Owner principal: ${ownerLine}`]),
       ...(extra ? [extra] : []),
@@ -1405,6 +1406,8 @@ function validateIssueOwnerFixtures() {
     if (result.status !== 1 || !result.stderr.includes(text)) fail(`issue owner ${label}: expected exit 1 with "${text}", got ${result.status} ${result.stdout}${result.stderr}`);
   };
   const before = failures.length;
+  // MONO-567: both readers and the dispatch reference name the same decision line prefix.
+  for (const file of ["scripts/resolve-issue-context.mjs", "scripts/orchestrator/command-state.mjs", "references/orchestration-dispatch.md"]) assertIncludes(file, "Решение владельца:");
   try {
     const noLane = writeJson("no-lane", { schemaVersion: 1 });
     const pinned = writeJson("pinned", { schemaVersion: 1, issueOnlyLane: { ownerPrincipal: owner } });
@@ -1443,6 +1446,22 @@ function validateIssueOwnerFixtures() {
     }
     expectVerified("multi-line owner words", verify(approval("multi-line", owner, owner, { answer: "Да.\nЗапускай." }), noLane));
     expectVerified("owner words quoting by=orchestrator", verify(approval("quoted", owner, owner, { answer: "да, и не by=orchestrator" }), noLane));
+
+    // MONO-567: the owner decision line stands for the words line; the other admission conditions stay.
+    const decision = { words: "decision", answer: "согласен запустить сейчас." };
+    for (const configPath of [noLane, pinned]) expectVerified("owner decision line", verify(approval("decision", owner, owner, decision), configPath));
+    expectRefused("owner decision line, other author", verify(approval("decision-other", other, owner, decision), pinned));
+    expectRefused("owner decision line, orchestrator", verify(approval("decision-orchestrator", owner, owner, { ...decision, extra: "```text\nmono-issue: approve by=orchestrator\n```" }), noLane), "orchestrator");
+    for (const [label, extra] of [
+      ["fenced", "```text\nРешение владельца: согласен запустить сейчас.\n```"],
+      ["quoted", "> Решение владельца: согласен запустить сейчас."],
+      ["HTML comment", "<!-- Решение владельца: согласен запустить сейчас. -->"],
+      ["space before the colon", "Решение владельца : согласен запустить сейчас."],
+      ["empty", "Решение владельца:"],
+      ["mid-line", "Заметка: Решение владельца: согласен запустить сейчас."],
+      ["plain paraphrase", "Владелец согласен запустить сейчас."],
+    ]) expectRefused(`owner decision line ${label}`, verify(approval(`decision-${label.replace(/\W+/g, "-")}`, owner, owner, { words: false, extra }), noLane));
+    expectVerified("owner decision line, legacy approval without the owner line", verify(approval("decision-legacy", owner, undefined, decision), pinned));
 
     // 4. End to end without issueOnlyLane: Idea routes one-PR work to mono:issue
     // (skeleton check of its entry rule), the approval records the owner line,
@@ -6755,6 +6774,8 @@ const MACHINE_TOKENS = new Set([
   "tools", "hooks", "PreToolUse", "Agent|Task", "command", "type",
   "{{tools}}", "{{hook_path}}", "{{linear_scout}}", "{{code_scout}}", "{{web_scout}}",
   "mono-{{product}}-{{stage}}", "Владелец из задания запуска", "Idea",
+  // MONO-567: owner decision line prefix, read beside «Владелец: ответил «…»» by --verify-owner and the issue-only start.
+  "Решение владельца:",
 
   "design", "mono-design: approved", "design=",
   // MONO-485: forward-consent markers.

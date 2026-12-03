@@ -37,6 +37,10 @@ const ISSUE_ONLY_LABEL = "issue-only";
 const OWNER_LINE_RE = /^ {0,3}Owner principal:[ \t]*(.*?)[ \t]*$/;
 // The owner's verbatim reply may span lines: from the opening « to a » ending a line.
 const OWNER_WORDS_RE = /^ {0,3}Владелец: ответил «[^]+?»[ \t]*$/m;
+// MONO-567: the owner's decision as a business paraphrase stands for the words line
+// (which stays valid): one non-empty line from its start, outside fences, quotes and
+// HTML comments, the colon right after «владельца».
+const OWNER_DECISION_RE = /^ {0,3}Решение владельца:[ \t]*\S/u;
 const ORCHESTRATOR_APPROVAL_RE = /\bby=orchestrator\b/;
 const RISK_CLASSES = ["tiny", "standard", "deep", "risky"];
 // Phase-1 eligibility envelope for the issue-only lane. deep/risky stays
@@ -688,7 +692,8 @@ function ownerPrincipal(args) {
 
 // Verify one Linear approval comment. The `Owner principal:` line (outside
 // fences) must name the comment author; with a configured principal both must
-// equal it, and a new-format approval carries the owner-words line. An approval
+// equal it, and a new-format approval carries the owner decision line
+// («Решение владельца: …») or the older owner-words line. An approval
 // without the line (written before it existed) is accepted only from the
 // configured principal; its words stay the caller's check as before. An
 // orchestrator attribution (`by=orchestrator`, fenced machine records included,
@@ -714,8 +719,10 @@ function verifyOwner(args) {
   const rest = words ? body.slice(0, words.index) + body.slice(words.index + words[0].length) : body;
   // Attribution is read from the raw rest (fences and HTML comments included).
   const orchestrator = ORCHESTRATOR_APPROVAL_RE.test(rest);
+  let decision = false;
   for (const { text, inFence } of contentTokens(rest)) {
     if (inFence) continue;
+    if (OWNER_DECISION_RE.test(text)) decision = true;
     const match = OWNER_LINE_RE.exec(text);
     if (match) lines.push(match[1]);
   }
@@ -725,7 +732,7 @@ function verifyOwner(args) {
   const configured = configuredOwner(args.config);
   const recorded = lines[0];
   if (recorded !== undefined) {
-    if (!ownerWords) violation("owner mismatch: no owner words line «Владелец: ответил «…»»");
+    if (!ownerWords && !decision) violation("owner mismatch: no owner decision line «Решение владельца: …» or owner words line «Владелец: ответил «…»»");
     if (!recorded) violation("owner mismatch: empty Owner principal line");
     if (author !== recorded) violation(`owner mismatch: author ${author} is not the recorded owner ${recorded}`);
     if (configured && recorded !== configured) {
