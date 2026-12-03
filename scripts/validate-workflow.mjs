@@ -1184,7 +1184,7 @@ function validateProjectConfigBehavior() {
       fail("project-config --clean must remove the previous-brand JSON config after migration");
     }
 
-    config.projectName = "<set project>";
+    config.linearTeam = "<set team name>";
     fs.writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
     expectCommandFailure(
       "project-config --check placeholder fixture",

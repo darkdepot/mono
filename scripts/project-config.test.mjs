@@ -355,6 +355,29 @@ test('preapply mandate CLI accepts absent/empty/comment URL and rejects malforme
   } finally { fs.rmSync(root, {recursive:true, force:true}); }
 });
 
+test('MONO-564 placeholder check: free text with <own id> passes; a whole generator placeholder still fails', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-placeholder-config-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, '.agents'));
+  const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+  const qa = { mode: 'mobile', install: [], start: 'stand up --port $QA_PORT', ready: { command: 'stand ready', identity: 'run id and udid' },
+    data: { source: 'synthetic', description: 'Synthetic stand data' },
+    forbiddenActions: ['No real data writes', 'Stop only your own stand: pnpm mobile:stand down --run-id <own id>'] };
+  const check = value => {
+    fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify(value));
+    return spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+  };
+  const free = check({ ...config, qa, workflows: { ...config.workflows, documentation: 'Write docs for <feature> in docs/' } });
+  assert.equal(free.status, 0, free.stderr);
+  assert.doesNotMatch(free.stderr, /placeholder/);
+  for (const value of [{ ...config, qa, linearTeam: '<set team name>' }, { ...config, qa, languages: { ...config.languages, linear: ' <set language> ' } }]) {
+    const result = check(value);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Project config contains unresolved <\.\.\.> placeholder/);
+  }
+  const inSentence = check({ ...config, qa, linearTeam: 'Team, not <set team name> anymore' });
+  assert.equal(inSentence.status, 0, inSentence.stderr);
+});
 test('qa recipe CLI validates modes, assigned port, copy identity, data and action restrictions', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-config-'));
   try {
