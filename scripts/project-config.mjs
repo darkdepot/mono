@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { deliveryConfig, validateModels, validateLanding, isMain } from "./runtime.mjs";
-import { CHOICES_FILE, deprecatedFields, overlayChoices, unknownSections } from "./settings.mjs";
+import { CHOICES_FILE, deprecatedFields, overlayChoices, sectionLabel, unknownSections } from "./settings.mjs";
 import { settingsView, renderText } from "./settings-show.mjs";
 import { preapplyMandate } from "./orchestrator/preapply.mjs";
 import { validateIdeaGate, validateResearchGate } from "./idea-gate.mjs";
@@ -444,7 +444,7 @@ function checkProject(repo) {
     }
     // MONO-566: an unknown top-level section of either file warns (with a close known name), never fails.
     for (const { field, file, suggestion } of unknownSections(config, choices)) {
-      warnings.push(`Warning: unknown field ${field}${file === "choices" ? ` in ${CHOICES_FILE}` : ""}${suggestion ? ` (did you mean ${suggestion}?)` : ""}`);
+      warnings.push(`Warning: unknown field ${sectionLabel(field)}${file === "choices" ? ` in ${CHOICES_FILE}` : ""}${suggestion ? ` (did you mean ${suggestion}?)` : ""}`);
     }
   }
   for (const warning of warnings) console.log(warning);

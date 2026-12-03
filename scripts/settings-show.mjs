@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { ROLE_ENGINES } from './runtime.mjs';
 import { validateIdeaGate, validateResearchGate } from './idea-gate.mjs';
 import { validatePolishGate } from './polish-gate.mjs';
-import { CONFIG_FILE, hasPackDefaults, packDefaults, readSettings } from './settings.mjs';
+import { CONFIG_FILE, hasPackDefaults, packDefaults, readSettings, sectionLabel } from './settings.mjs';
 import { hasQaRecipe } from './qa-recipe.mjs';
 import { extractRef } from './settings-compare.mjs';
 
@@ -198,7 +198,7 @@ export function renderText(view) {
   }
   if (view.unknown.length) {
     lines.push('', 'Неизвестные разделы:');
-    for (const entry of view.unknown) lines.push(`${entry.field}: ${entry.file === 'choices' ? 'в файле выборов' : 'в файле настроек'}, пак его не читает${entry.suggestion ? `; может быть, ${entry.suggestion}?` : ''}`);
+    for (const entry of view.unknown) lines.push(`${sectionLabel(entry.field)}: ${entry.file === 'choices' ? 'в файле выборов' : 'в файле настроек'}, пак его не читает${entry.suggestion ? `; может быть, ${entry.suggestion}?` : ''}`);
   }
   if (view.errors.length) lines.push('', 'Ошибки настроек:', ...view.errors);
   if (view.comparison?.errors?.length) lines.push('', `Ошибки настроек в паке ${view.comparison.version ?? view.comparison.to}:`, ...view.comparison.errors);

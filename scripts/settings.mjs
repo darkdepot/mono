@@ -154,6 +154,8 @@ export function suggestSection(name, known = KNOWN_SECTIONS) {
   }
   return best;
 }
+// A field name for one output line: a name with a control character (a line break) is shown quoted.
+export const sectionLabel = field => /[\u0000-\u001f\u007f]/.test(field) ? JSON.stringify(field) : field;
 // Unknown top-level sections of the main file (`config`) and of the choices file (`choices`), each file on its own.
 export function unknownSections(config, choices = null, defaults = packDefaults()) {
   const known = [...KNOWN_SECTIONS];

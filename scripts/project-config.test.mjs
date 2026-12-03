@@ -96,6 +96,11 @@ test('unknown top-level sections warn with a suggestion, per file, and pass', ()
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(unknownLines(result), ['Warning: unknown field QA (did you mean qa?)', 'Warning: unknown field dsign (did you mean design?)', 'Warning: unknown field foo']);
     assert.match(result.stdout, /check passed/);
+    // A tie goes to the first known name; under 4 characters only a case match suggests; a line break stays on one line.
+    result = check({ ...base, deplgn: {}, qaa: 1, qaaa: 1, Qa: 1, 'a\nb': 1 });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(unknownLines(result), ['Warning: unknown field deplgn (did you mean deploy?)', 'Warning: unknown field qaa',
+      'Warning: unknown field qaaa (did you mean qa?)', 'Warning: unknown field Qa (did you mean qa?)', 'Warning: unknown field "a\\nb"']);
     result = check({ ...base, qaAuth: 'test-account', discoveryGate: {} });
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(unknownLines(result), []);
