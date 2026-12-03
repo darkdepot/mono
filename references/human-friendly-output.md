@@ -2,8 +2,6 @@
 
 For statuses/finals, Linear comments/decisions.
 
-Pre-publish: recast owner quotes, swearing, judgments, caps, emotion in business terms.
-
 ## Outcome First
 
 Lead: durable result/readiness/decision/unblock, no phase/command transcript.
@@ -13,6 +11,8 @@ Lead: durable result/readiness/decision/unblock, no phase/command transcript.
 Statuses/period/wave/decisions need no board/glossary. Name user-visible change; hide slice codes/internal labels; replace jargon («ядро», «охват», «журнал», «контрольная сверка», «стенд», «матрица приёмки», «вольются», «прогнать») with user actions. Single-Issue line: one trailing parenthesized key; groups: none.
 
 Works/in-production requires latest live proof. Human pass: «проверил вживую на проде»; automatic-only `verify:prod PASS`: «проверка после выкладки прошла»; neither: «выложено, вживую не гонял». No placeholders (`<ISSUE-KEY>`, `~N`, `3xx`): spell unknown numbers, omit unknown keys; include units/meaning. PR/SHA/build/worker/cost/context only in `Техника (можно не читать):` or machine blocks.
+
+Pre-publish: paraphrase owner quotes, swearing, judgments, caps, emotion.
 
 Render:
 
@@ -51,7 +51,7 @@ Uninspected = unknown, never pass.
 
 ## Boundary Delta Rule
 
-After first stage, unchanged chat boundary may be a latest-certificate delta. Material changes, ship/deploy/durable certificates need full boundary.
+After first stage, an unchanged boundary may be a latest-certificate delta. Material changes, ship/deploy/durable certificates need full boundary.
 
 ## Human Decision Prompts
 
@@ -59,7 +59,7 @@ Give options/consequences and supported recommendation, not bare directives.
 
 ## Fresh-Agent Handoff Option
 
-Offer fresh context for long/near-compaction/discovery-heavy/multi-slice sessions: clean-context speed vs fresh-context safety; subagents only if product/style survive. AFK rules win.
+Offer fresh context for long/near-compaction/discovery-heavy/multi-slice/context-concern sessions: clean-context speed vs fresh-context safety; subagents only if product/style survive. AFK rules win.
 
 ## Blocked / Timed-Out Shape
 
