@@ -2028,6 +2028,8 @@ test("issue-only start reads the owner decision line beside the owner words line
       ["later decision line in an HTML comment", [comment(decided),
         comment("Заметка.\n<!--\nРешение владельца: отложить.\n-->", { id: "note-fixture", at: later })]],
       ["later empty decision prefix", [comment(decided), comment("Решение владельца:", { id: "note-fixture", at: later })]],
+      ["later decision prefix split by an inline comment", [comment(decided),
+        comment("Решение владельца<!-- x -->: отложить.", { id: "note-fixture", at: later })]],
     ];
     for (const [label, comments] of allowed) assert.deepEqual(check(comments), { owner: "owner-fixture", approval: "approval-fixture" }, label);
     const refused = [
@@ -2052,6 +2054,15 @@ test("issue-only start reads the owner decision line beside the owner words line
       ["later refusal after a fence opener in an HTML comment", [comment(decided),
         comment("<!--\n```\n-->\nРешение владельца: не запускать.\nOwner principal: owner-fixture", { id: "refusal-fixture", at: later })],
         /latest decision \(comment refusal-fixture\) is not one «Старт: сейчас»/u],
+      ...[
+        ["after a comment opener in a quote", "> <!--\n\nРешение владельца: не запускать."],
+        ["after an unclosed comment", "<!--\nРешение владельца: не запускать."],
+        ["after a comment on the same line", "<!-- x --> Решение владельца: не запускать."],
+        ["after a tilde fence with a false closer", "~~~\n~~~example\n~~~\nРешение владельца: не запускать."],
+      ].map(([label, body]) => [`later refusal ${label}`, [comment(decided), comment(body, { id: "refusal-fixture", at: later })],
+        /latest decision \(comment refusal-fixture\) is not one «Старт: сейчас»/u]),
+      ["start line split by an inline comment", [comment(approval("Решение владельца: согласен запустить.", { start: "с<!-- x -->ейчас" }))],
+        /latest decision \(comment approval-fixture\) is not one «Старт: сейчас»/u],
     ];
     for (const [label, comments, reason] of refused) assert.throws(() => check(comments), reason, label);
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }

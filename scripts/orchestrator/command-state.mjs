@@ -50,25 +50,32 @@ export function dispatchIdea(directory, config, issue, lane = null) {
 // one owner (so the saved approval's owner); the latest decision must carry the snapshot's fingerprint and exactly one
 // `Старт: сейчас`; the latest marker must approve that fingerprint. Otherwise the task does not start. Markers are read
 // by the resolver itself (resolve-issue-context.mjs --marker-approval: both marker names, standalone, outside fences).
-// MONO-567: HTML comments outside fences are hidden too (as in the resolver), so a fence opener inside a comment cannot
-// hide the visible lines after it, and a line inside a comment is no decision.
+// MONO-567: an HTML comment block (a line starting `<!--`, outside fences and quotes) hides its lines only when it
+// closes, so a fence opener inside it cannot hide the visible lines after it; text after its `-->` stays visible.
+// Other lines are read as written: an inline comment never joins text into a decision or a start line. A closing fence
+// carries no info string, as in CommonMark.
 const plainLines = body => {
-  const lines = []; let fence = null, comment = false;
-  for (const raw of body.split(/\r?\n/u)) {
-    let line = raw;
-    if (!fence) {
-      let visible = "", rest = raw;
-      while (rest) {
-        if (comment) { const close = rest.indexOf("-->"); if (close < 0) break; comment = false; rest = rest.slice(close + 3); continue; }
-        const open = rest.indexOf("<!--"); if (open < 0) { visible += rest; break; }
-        visible += rest.slice(0, open); comment = true; rest = rest.slice(open + 4);
-      }
-      line = visible;
+  const raw = body.split(/\r?\n/u), lines = []; let fence = null;
+  for (let index = 0; index < raw.length; index += 1) {
+    const line = raw[index];
+    if (fence) {
+      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/u.exec(line);
+      if (close && close[1][0] === fence[0] && close[1].length >= fence.length) fence = null;
+      continue;
     }
     const open = /^ {0,3}(`{3,}|~{3,})/u.exec(line);
-    if (fence) { if (open && open[1][0] === fence[0] && open[1].length >= fence.length) fence = null; continue; }
     if (open) { fence = open[1]; continue; }
-    if (!/^ {0,3}>/u.test(line)) lines.push(line);
+    if (/^ {0,3}>/u.test(line)) continue;
+    if (/^ {0,3}<!--/u.test(line)) {
+      const end = raw.findIndex((candidate, at) => at >= index && candidate.indexOf("-->", at === index ? line.indexOf("<!--") + 4 : 0) >= 0);
+      if (end >= 0) {
+        const after = raw[end].slice(raw[end].lastIndexOf("-->") + 3);
+        if (after.trim()) lines.push(after.trimStart());
+        index = end;
+        continue;
+      }
+    }
+    lines.push(line);
   }
   return lines;
 };
