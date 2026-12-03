@@ -40,7 +40,7 @@ comments/certificates, worker snapshot/Linear Writes rules.
    [role:code-review-checker](references/model-policy.md#roles) rechecks only
    P0/P1 of a risky task. No in-worker review or substitute.
 4. Commit, run the pinned verification, send `workerVerification` (none if `hostVerification`);
-   first request: `scripts/ship-pr.mjs open` (draft, once). Later: `push`,
+   first request: `scripts/ship-pr.mjs open` (draft, once; title: templates/pr-body.md). Later: `push`,
    then `remarks`; all fixed this attempt go in the request's `prRemarks`. Run the pinned
    gate.mjs preflight collect:false, publish its returned request, wait, rerun.
 5. Behavior change: live-run the main scenario before the first round. Follow

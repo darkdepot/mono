@@ -1,8 +1,5 @@
 # Ship Feedback Loop
 
-`mono:ship` stabilizes the draft PR from the approved package, current-head
-preflight, PR, docs/feedback and Linear snapshot; deploy owns merge, delivery and closeout.
-
 ## Review Bot Configuration Check
 
 Check re-review-on-push/re-request; fix config or record its absence, without a review round.
