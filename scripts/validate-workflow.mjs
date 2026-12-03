@@ -1556,6 +1556,12 @@ function validateIssueOnlyLaneBehavior() {
       [
         "# Fixture Issue",
         "",
+        // MONO-561: the template opens with «Коротко» and a non-bug Issue has no
+        // current/desired/reproduction sections; every fixture below runs on that shape.
+        "## Коротко",
+        "",
+        "Резолвер читает задачу без проекта. Исполнитель получает проверку из её разделов.",
+        "",
         "## Что сделать",
         "",
         "- SCOPE_SENTINEL build the resolver seam",
