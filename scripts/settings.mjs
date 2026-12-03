@@ -126,6 +126,47 @@ export function deprecatedFields(config, defaults = packDefaults()) {
     for (const field of defaults.deprecatedFields[kind]) if (has(config, field)) found.push({ field, kind });
   return found;
 }
+// MONO-566: the one list of top-level sections a product settings file may carry (the choices file overlays the
+// main one, so both share it). Deprecated fields stay known through their own list. A section not here is reported
+// as a warning with a close known name, never a failure; reading the settings ignores it as before.
+export const KNOWN_SECTIONS = Object.freeze(['schemaVersion', 'projectName', 'linearTeam', 'languages', 'artifactRoots',
+  'workflows', 'orchestration', 'models', 'qa', 'landing', 'deploy', 'design', 'issueOnlyLane', 'ideaGate', 'researchGate',
+  'discoveryGate', 'polishGate', 'qaAuth', 'prerequisites', 'deployApproval', 'landWorkflow']);
+function editDistance(left, right) {
+  let row = Array.from({ length: right.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= left.length; i += 1) {
+    const next = [i];
+    for (let j = 1; j <= right.length; j += 1)
+      next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (left[i - 1] === right[j - 1] ? 0 : 1));
+    row = next;
+  }
+  return row[right.length];
+}
+// The known name the unknown one most likely meant: the same name in another case, or (from 4 characters) one at
+// edit distance 2 or less; the closest wins, a tie goes to the first in the list. Null without one.
+export function suggestSection(name, known = KNOWN_SECTIONS) {
+  const lower = name.toLowerCase();
+  let best = null, bestDistance = Infinity;
+  for (const candidate of known) {
+    const distance = editDistance(lower, candidate.toLowerCase());
+    if (distance === 0) return candidate;
+    if (name.length >= 4 && distance <= 2 && distance < bestDistance) { best = candidate; bestDistance = distance; }
+  }
+  return best;
+}
+// A field name for one output line: a name with a control character (a line break) is shown quoted.
+export const sectionLabel = field => /[\u0000-\u001f\u007f]/.test(field) ? JSON.stringify(field) : field;
+// Unknown top-level sections of the main file (`config`) and of the choices file (`choices`), each file on its own.
+export function unknownSections(config, choices = null, defaults = packDefaults()) {
+  const known = [...KNOWN_SECTIONS];
+  for (const kind of Object.values(defaults.deprecatedFields ?? {}))
+    for (const field of kind) if (!known.includes(field.split('.')[0])) known.push(field.split('.')[0]);
+  const found = [];
+  for (const [file, value] of [['config', config], ['choices', choices]])
+    if (object(value)) for (const field of Object.keys(value))
+      if (!known.includes(field)) found.push({ field, file, suggestion: suggestSection(field, known) });
+  return found;
+}
 // S1: the old shape carries a deprecated field other than the human-text ones; the pack then writes its own
 // choices to the choices file and leaves the main file as it is.
 export function isOldShape(config, defaults = packDefaults()) {
@@ -274,7 +315,7 @@ export function readSettings({ file, worktree, base, config, choices, overlay = 
     };
   });
   return { raw, choices: chosen, merged, effective, sources, aliases, deprecated: deprecatedFields(raw, defaults),
-    shape: isOldShape(raw, defaults) ? 'old' : 'new', errors };
+    unknown: unknownSections(raw, chosen, defaults), shape: isOldShape(raw, defaults) ? 'old' : 'new', errors };
 }
 
 // The replacement keeps an existing file's permissions; a new file gets the umask's.

@@ -84,6 +84,32 @@ test('the Mono shape shows the С2 lines, deprecated fields in their own block, 
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+// MONO-566: unknown top-level sections of either file in their own block and in `unknown` of --json.
+test('unknown sections are shown with the file and a close known name; none gives an empty list', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-show-unknown-'));
+  try {
+    const base = { schemaVersion: 1, projectName: 'Fixture', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } };
+    const file = scratchFile(dir, { ...base, QA: { steps: ['npm test'] }, foo: 1, deployApproval: { required: true } });
+    fs.writeFileSync(path.join(dir, '.agents', 'mono-workflow.choices.json'), JSON.stringify({ dsign: {} }));
+    const json = show('--repo', dir, '--json');
+    assert.equal(json.status, 0, json.stderr);
+    assert.deepEqual(JSON.parse(json.stdout).unknown, [
+      { field: 'QA', file: 'config', suggestion: 'qa' }, { field: 'foo', file: 'config', suggestion: null },
+      { field: 'dsign', file: 'choices', suggestion: 'design' }]);
+    const text = show('--repo', dir);
+    assert.equal(text.status, 0, text.stderr);
+    const block = text.stdout.split('\nНеизвестные разделы:\n')[1];
+    assert.ok(block, text.stdout);
+    assert.deepEqual(block.split('\n').slice(0, 3), ['QA: в файле настроек, пак его не читает; может быть, qa?',
+      'foo: в файле настроек, пак его не читает', 'dsign: в файле выборов, пак его не читает; может быть, design?']);
+    // The unknown section changes nothing in the reading: the tester recipe still follows the pack.
+    assert.ok(text.stdout.includes('Рецепт тестировщика: нет, следует за паком'), text.stdout);
+    fs.writeFileSync(file, JSON.stringify(base));
+    fs.rmSync(path.join(dir, '.agents', 'mono-workflow.choices.json'));
+    assert.deepEqual(JSON.parse(show('--repo', dir, '--json').stdout).unknown, []);
+    assert.ok(!show('--repo', dir).stdout.includes('Неизвестные разделы'));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
 test('an alias shows what it resolves to; an older model name is marked with the model the pack releases', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-show-alias-'));
   try {
