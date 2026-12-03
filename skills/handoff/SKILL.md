@@ -21,6 +21,7 @@ PRD и Tech Spec не меняй.
 Прочитай, когда:
 - `<корень>/references/settings-check.md`: на входе с человеком;
 - `<корень>/references/brief.md`: перед записью брифа;
+- `<корень>/references/writing.md`: перед текстом для людей в Linear или на GitHub;
 - `<корень>/references/owner-dialog.md`: до показа итога, для любого владельца;
 - `references/find-in-code.md`: перед разведчиком;
 - `<корень>/references/contracts/prd.md`: перед сверкой;

@@ -22,6 +22,7 @@ description: >-
 Прочитай, когда:
 - `<корень>/references/settings-check.md`: на входе с человеком;
 - `<корень>/references/brief.md`: перед записью брифа;
+- `<корень>/references/writing.md`: перед текстом для людей в Linear или на GitHub;
 - `references/exits.md`: совет Research не просто «делать», исход «фактов не хватило», закрыть или отложить;
 - `references/helpers.md`: перед разведчиком, второй моделью или строителем;
 - `<корень>/references/owner-dialog.md`: до показа итога, для любого владельца;

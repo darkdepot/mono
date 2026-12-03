@@ -23,6 +23,7 @@ Linear и проекты карты в Idea, каждый с готовой по
 Прочитай, когда:
 - `<корень>/references/owner-dialog.md`: до первого показа итога владельцу;
 - `references/linear.md`: до первого чтения или записи в Linear;
+- `<корень>/references/writing.md`: перед текстом для людей в Linear или на GitHub;
 - `<корень>/references/contracts/project.md`: перед созданием проектов карты.
 
 ## Как ты думаешь

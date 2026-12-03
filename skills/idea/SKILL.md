@@ -20,6 +20,7 @@ description: >-
 - `<корень>/references/settings-check.md`: на входе с человеком;
 - `references/initiative.md`: проект связан с инициативой или разведка нашла похожий пункт её карты;
 - `<корень>/references/brief.md`: перед подготовкой и записью брифа;
+- `<корень>/references/writing.md`: перед текстом для людей в Linear или на GitHub;
 - `references/record.md`: пока ищут разведчики, не позже описания на утверждение; сразу, если проект уже есть в Linear;
 - `<корень>/references/contracts/project.md`: вместе с `references/record.md`;
 - `<корень>/references/owner-dialog.md`: до показа итога, для любого владельца;
