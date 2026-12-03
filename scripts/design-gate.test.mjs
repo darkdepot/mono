@@ -74,6 +74,8 @@ for (const fields of [
   'canvas=https://example.test/new tool=paper tool=wonder',
   'canvas=https://example.test/design tool=figma',
   'canvas=https://www.figma.com/design/FixtureKey0000000000000/Fixture-design tool=figma',
+  'canvas=https://www.figma.com/design/FixtureKey0000000000000/Fixture-design?node-id=invalid&node-id=0-1 tool=figma',
+  'canvas=https://www.figma.com/design/FixtureKey0000000000000/../../files?node-id=0-1 tool=figma',
 ]) test(`newest malformed design never falls back: ${fields}`, () => fixture(({ change, check }) => {
   change('comments-1.json', p => {
     const latest = structuredClone(p.comments[1]);

@@ -7,7 +7,7 @@ to the session that runs `mono:design`; verify the selected tool is visible afte
 starting a fresh session. Owner words for this task override product `design.tool`.
 With no `design.tool` and no tool named, Design asks once «Paper, Wonder or Figma»
 with its advice and records the answer (or the tool named in that first task)
-through `scripts/settings.mjs choose --set design.tool=<tool> --if-unset`: into the
+through `node <pack>/scripts/settings.mjs choose --repo <product> --set design.tool=<tool> --if-unset`: into the
 choices file while the main file has the old shape, otherwise into the main file.
 The product commits it its usual way. Missing selected tool stops with a reason
 and a spoken offer of an alternative. Rebuild stage-agent exact allowlists for the

@@ -537,6 +537,14 @@ export function latestApproval(comments, marker, required, optional = []) {
   return { comment, fields, fenced, record };
 }
 
+function figmaPage(text) {
+  let url;
+  try { url = new URL(text); } catch { return false; }
+  const ids = url.searchParams.getAll('node-id');
+  return url.protocol === 'https:' && ['www.figma.com', 'figma.com'].includes(url.hostname) && url.href.startsWith(`${url.origin}/design/`) &&
+    text.startsWith(`${url.origin}${url.pathname}`) && /^\/design\/[A-Za-z0-9]+(\/[^/]+)?$/.test(url.pathname) && ids.length === 1 && /^\d+-\d+$/.test(ids[0]);
+}
+
 export function latestDesignApproval(comments) {
   const approval = latestApproval(comments, 'mono-design: approved',
     ['project', 'prd', 'prd-updatedAt', 'images', 'next', 'by'], ['paper', 'canvas', 'tool']);
@@ -551,8 +559,8 @@ export function latestDesignApproval(comments) {
   if (!uuid(d.project) || !uuid(d.prd) || !Number.isFinite(date(d['prd-updatedAt'])) ||
       !/^[a-f0-9]{64}$/.test(d.images) || !['tech-evaluation', 'handoff'].includes(d.next) ||
       !/^https:\/\/[^\s]+$/.test(d.canvas) || !['paper', 'wonder', 'figma'].includes(d.tool)) fail('bad-record');
-  // MONO-531: a Figma canvas names the approved page: a design-file link with its node id (`node-id=0-1`).
-  if (d.tool === 'figma' && !/^https:\/\/(www\.)?figma\.com\/design\/[A-Za-z0-9]+(\/[^\s?#]*)?\?([^\s#]*&)?node-id=\d+-\d+(&[^\s#]*)?$/.test(d.canvas)) fail('bad-record');
+  // MONO-531: a Figma canvas names the approved page: a design-file link with exactly one node id (`node-id=0-1`).
+  if (d.tool === 'figma' && !figmaPage(d.canvas)) fail('bad-record');
   return approval;
 }
 
