@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolveRole, roleDefaults, requiredPairings } from "./runtime.mjs";
+import { packDefaults } from "./settings.mjs";
 import { checkPlugin, resolveSkillPath } from "./validate-plugin.mjs";
 import { measureReadBudget, readingPaths, READ_BUDGET_MAX_BYTES, DELIVERY_SKILLS } from "./read-budget.mjs";
 import { RUSSIAN_STAGES, isRussianStage } from "./russian-stages.mjs";
@@ -5518,25 +5519,18 @@ const MODEL_POLICY_PATH = "references/model-policy.md";
 // MONO-545 (U2): the role models and efforts live in the pack's defaults file; the policy table mirrors it and this
 // check holds the two equal, so the table stays the readable reference and the file the one source.
 const SETTINGS_DEFAULTS_PATH = "scripts/settings-defaults.json";
-const HOST_ROLES = ["idea-helper", "scout"];
+const MODEL_ROLES = Object.keys(packDefaults(root).models.roles);
 function defaultsPolicyCells(defaults, role) {
   const entry = defaults.models.roles[role];
   if (role === "orchestrator") return { model: entry.claude.model, effort: "n/a" };
   if (role === "autoreview") return { model: entry.claude.model, effort: Object.entries(entry.claude.effortByRisk).map(([risk, effort]) => `${risk}: ${effort}`).join("; ") };
-  if (HOST_ROLES.includes(role)) {
+  if (entry.hostFamily === "same") {
     const [claude, gpt] = [entry.claude, entry.gpt];
     return { model: `claude-code: ${claude.model}; codex: ${gpt.model}`,
       effort: claude.effort === gpt.effort ? claude.effort : `claude-code: ${claude.effort}; codex: ${gpt.effort}` };
   }
-  // A single-family role has exactly one family; a second one would be a default the table does not show.
-  const families = Object.values(entry);
-  if (families.length !== 1) return { model: `${families.length} families`, effort: "" };
-  return { model: families[0].model, effort: families[0].effort };
+  return entry[entry.defaultFamily];
 }
-const MODEL_ROLES = [
-  "orchestrator", "second-voice", "second-voice-alt", "worker-default",
-  "worker-complex", "worker-claude", "autoreview", "idea-helper", "scout", "qa", "code-review", "code-review-checker",
-];
 const MODEL_ENUM_ALLOWLIST = new Set([
   "claude-code-desktop", "claude-5", "gpt-worker", "gpt-5",
 ]);
@@ -5601,7 +5595,7 @@ function modelTable(section, columns) {
   return rows;
 }
 
-function policyRoles(text) {
+function policyRoles(text, defaults) {
   const rows = modelTable(modelSection(text, "Roles"), ["role", "model id", "reasoning effort", "applies to", "decided by"]);
   const roles = new Map();
   for (const [roleCell, modelCell, effortCell, appliesTo, decidedBy] of rows) {
@@ -5609,9 +5603,10 @@ function policyRoles(text) {
     const model = modelCell.replaceAll("`", "");
     const effort = effortCell.replaceAll("`", "");
     if (roles.has(role)) throw new Error(`duplicate role ${role}`);
-    if (!MODEL_ROLES.includes(role)) throw new Error(`unknown role ${role}`);
-    const hosts = ["idea-helper", "scout"].includes(role) ? /^claude-code: ([^;\s]+); codex: ([^;\s]+)$/.exec(model) : null;
-    if (role === "orchestrator" ? model !== "session-selected" : ["idea-helper", "scout"].includes(role)
+    if (!Object.hasOwn(defaults.models.roles, role)) throw new Error(`unknown role ${role}`);
+    const followsHost = defaults.models.roles[role].hostFamily === "same";
+    const hosts = followsHost ? /^claude-code: ([^;\s]+); codex: ([^;\s]+)$/.exec(model) : null;
+    if (role === "orchestrator" ? model !== "session-selected" : followsHost
       ? !hosts || !(role === "scout" ? hosts[1] === "sonnet" : isModelId(hosts[1])) || !isModelId(hosts[2]) : !isModelId(model)) throw new Error(`invalid model id for ${role}`);
     if (role === "orchestrator" ? effort !== "n/a" : role === "autoreview"
       ? effort !== LEGACY_REVIEW_EFFORT
@@ -5619,7 +5614,7 @@ function policyRoles(text) {
       : !MODEL_EFFORTS.includes(effort)) throw new Error(`invalid effort source for ${role}`);
     roles.set(role, { model, effort, appliesTo, decidedBy, ...(hosts ? { hosts: { "claude-code": hosts[1], codex: hosts[2] } } : {}) });
   }
-  if (roles.size !== MODEL_ROLES.length) throw new Error("policy must define all required roles");
+  if (roles.size !== Object.keys(defaults.models.roles).length) throw new Error("policy must define all required roles");
   return roles;
 }
 
@@ -5700,8 +5695,11 @@ function renderModelRegistryExample(sample, intended, transport) {
 function checkModelPolicy(base) {
   const errors = [];
   const body = (file) => fs.readFileSync(path.join(base, file), "utf8");
-  let roles;
-  try { roles = policyRoles(body(MODEL_POLICY_PATH)); }
+  let roles, defaults;
+  try {
+    defaults = packDefaults(base);
+    roles = policyRoles(body(MODEL_POLICY_PATH), defaults);
+  }
   catch (error) { return [`${MODEL_POLICY_PATH}: ${error.message}`]; }
   for (const section of ["Reviewer and producer", "Product overrides", "Audience profile", "Application boundary", "Orchestrator self-check", "Launch evidence"]) {
     if (!modelSection(body(MODEL_POLICY_PATH), section).trim()) errors.push(`${MODEL_POLICY_PATH}: missing policy section ${section}`);
@@ -5714,9 +5712,6 @@ function checkModelPolicy(base) {
     }
   }
   try {
-    const defaults = JSON.parse(body(SETTINGS_DEFAULTS_PATH));
-    const extra = Object.keys(defaults.models.roles).filter((role) => !roles.has(role));
-    if (extra.length) errors.push(`${SETTINGS_DEFAULTS_PATH}: roles missing from ${MODEL_POLICY_PATH}: ${extra.join(", ")}`);
     for (const [role, entry] of roles) {
       const cells = defaultsPolicyCells(defaults, role);
       if (cells.model !== entry.model || cells.effort !== entry.effort) errors.push(`${MODEL_POLICY_PATH}: role ${role} differs from ${SETTINGS_DEFAULTS_PATH}`);
@@ -5846,12 +5841,12 @@ function validateModelPolicyFixtures() {
         const role = rowKey(line), entry = defaults.models.roles[role];
         if (!entry || !MODEL_ROLES.includes(role)) continue;
         const [model, effort] = line.split("|").slice(2, 4).map((cell) => cell.trim().replaceAll("`", ""));
-        if (HOST_ROLES.includes(role)) {
+        if (entry.hostFamily === "same") {
           const models = model.includes(":") ? split(model) : {}, efforts = effort.includes(":") ? split(effort) : { "claude-code": effort, codex: effort };
           Object.assign(entry.claude, { model: models["claude-code"] ?? model, effort: efforts["claude-code"] });
           Object.assign(entry.gpt, { model: models.codex ?? model, effort: efforts.codex });
         } else if (role === "autoreview") Object.assign(entry.claude, { model, effortByRisk: split(effort) });
-        else Object.assign(Object.values(entry)[0], { model, effort: role === "orchestrator" ? null : effort });
+        else Object.assign(entry[entry.defaultFamily], { model, effort: role === "orchestrator" ? null : effort });
       }
       fs.writeFileSync(file(SETTINGS_DEFAULTS_PATH), `${JSON.stringify(defaults, null, 2)}\n`);
     }
@@ -5877,7 +5872,7 @@ function validateModelPolicyFixtures() {
     }
     // Build ids, not a second inventory of current or historic model names.
     const fabricated = (family, variant) => [family, "987", `fixture${variant}`].join("-");
-    const roles = policyRoles(originalPolicy);
+    const roles = policyRoles(originalPolicy, packDefaults(scratch));
     const marker = (role) => `[role:${role}]`;
     const link = (role) => `[role:${role}](references/model-policy.md#roles)`;
     check();
@@ -5934,7 +5929,12 @@ function validateModelPolicyFixtures() {
     }
     negativeEarly("table without defaults file", () => change(MODEL_POLICY_PATH, (text) => cell(text, "worker-default", 1, fabricated("gpt", "c")), { sync: false }),
       `${MODEL_POLICY_PATH}: role worker-default differs from ${SETTINGS_DEFAULTS_PATH}`);
-    negativeEarly("defaults file without table", () => change(SETTINGS_DEFAULTS_PATH, (text) => text.replace(`"effort": "xhigh"`, `"effort": "max"`)),
+    negativeEarly("defaults file without table", () => change(SETTINGS_DEFAULTS_PATH, (text) => {
+      const settings = JSON.parse(text);
+      const worker = settings.models.roles["worker-complex"];
+      worker[worker.defaultFamily].effort = "max";
+      return `${JSON.stringify(settings, null, 2)}\n`;
+    }),
       `${MODEL_POLICY_PATH}: role worker-complex differs from ${SETTINGS_DEFAULTS_PATH}`);
     negativeEarly("scout front matter", () => change("agents/code-scout.md", (text) => text.replace(/^effort: .+$/m, "effort: low")),
       `agents/code-scout.md: scout model/effort differs from ${SETTINGS_DEFAULTS_PATH}`);
@@ -6017,7 +6017,7 @@ function validateModelPolicyFixtures() {
     const nextEffort = MODEL_EFFORTS.find((effort) => effort !== roles.get("second-voice").effort);
     change(MODEL_POLICY_PATH, (text) => cell(cell(cell(text, "second-voice", 1, nextVoiceModel), "second-voice", 2, nextEffort), "autoreview", 1, nextReviewModel));
     check();
-    const changedRoles = policyRoles(fs.readFileSync(file(MODEL_POLICY_PATH), "utf8"));
+    const changedRoles = policyRoles(fs.readFileSync(file(MODEL_POLICY_PATH), "utf8"), packDefaults(scratch));
     const orchestration = fs.readFileSync(file("references/orchestration-stages.md"), "utf8");
     const voiceTemplate = modelCommand(modelSection(orchestration, "Claude orchestrator"), "codex exec");
     const voiceCommand = voiceTemplate.replaceAll("<second-voice-model>", changedRoles.get("second-voice").model)
@@ -6039,7 +6039,7 @@ function validateModelPolicyFixtures() {
     const current = { transport: "codex-cli", model_policy: intended, model_launch: launch };
     const serialized = JSON.stringify(current);
     change(MODEL_POLICY_PATH, (text) => cell(text, "worker-default", 1, fabricated("gpt", "newlaunch")));
-    const newIntended = { ...intended, model: policyRoles(fs.readFileSync(file(MODEL_POLICY_PATH), "utf8")).get("worker-default").model };
+    const newIntended = { ...intended, model: policyRoles(fs.readFileSync(file(MODEL_POLICY_PATH), "utf8"), packDefaults(scratch)).get("worker-default").model };
     const newRecord = { ...current, model_policy: newIntended, model_launch: { ...launch, model_parameter: newIntended.model } };
     if (modelRecordErrors(current).length || modelRecordErrors(newRecord).length || JSON.stringify(current) !== serialized || newRecord.model_policy.model === current.model_policy.model) fail("AE8 new launch/retained pins boundary");
     for (const transport of ["fallback", "claude-code-desktop"]) {

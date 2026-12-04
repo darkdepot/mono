@@ -14,7 +14,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, isMain, processTable, readJson, stateRoot, withLockSync } from './runtime.mjs';
 import { CHOICES_FILE, CONFIG_FILE, SETTINGS_DEFAULTS_FILE, SETTINGS_LOCK_OPTIONS, deprecatedFields, isOldShape, overlayChoices,
-  packDefaults, productId, readSettings, roleRoute, settingsLockFile, writeChoice, writeFileAtomic } from './settings.mjs';
+  modelChoiceRole, packDefaults, productId, readSettings, roleRoute, settingsLockFile, writeChoice, writeFileAtomic } from './settings.mjs';
 import { claudeProfiles, cwdOf, installRecord, installed, pluginCopies } from './pack-install.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
@@ -209,7 +209,8 @@ const bare = route => { const { fingerprint, ...rest } = route; return rest; };
 export function legacyOffers(config, packRoot = OWN_ROOT) {
   const defaults = packDefaults(packRoot), offers = [];
   for (const [role, route] of Object.entries(config?.models?.roles ?? {})) {
-    if (role === 'autoreview' || !object(route) || typeof route.model !== 'string' || Object.hasOwn(defaults.models.aliases, route.model)) continue;
+    if (role === 'autoreview' || defaults.models.roles[role]?.legacyFor || role.startsWith('stage-') ||
+        !object(route) || typeof route.model !== 'string' || Object.hasOwn(defaults.models.aliases, route.model)) continue;
     for (const host of HOSTS) {
       let resolved;
       try { resolved = roleRoute(role, config, { host, packRoot }); } catch { continue; }
@@ -256,11 +257,16 @@ export function rewritePlan(main, choices, packRoot = OWN_ROOT) {
   const kept = ['artifactRoots', 'workflows.documentation'].filter(field => has(after, field));
   const standard = [];
   for (const [role, route] of Object.entries(after.models?.roles ?? {})) {
-    if (!object(route) || typeof route.model !== 'string' || Object.hasOwn(defaults.models.aliases, route.model)) continue;
+    if (defaults.models.roles[role]?.legacyFor || role.startsWith('stage-') ||
+        !object(route) || typeof route.model !== 'string' || Object.hasOwn(defaults.models.aliases, route.model)) continue;
     const without = structuredClone(after);
     delete without.models.roles[role].model;
     try {
-      if (HOSTS.every(host => JSON.stringify(bare(roleRoute(role, after, { host, packRoot }))) === JSON.stringify(bare(roleRoute(role, without, { host, packRoot })))))
+      if (HOSTS.every(host => {
+        const inherited = roleRoute(role, without, { host, packRoot });
+        return modelChoiceRole(defaults.models, without.models.roles, role, inherited.engine) === role &&
+          JSON.stringify(bare(roleRoute(role, after, { host, packRoot }))) === JSON.stringify(bare(inherited));
+      }))
         standard.push({ role, model: route.model });
     } catch { /* a role that does not resolve is not offered */ }
   }

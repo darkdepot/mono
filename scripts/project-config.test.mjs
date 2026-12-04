@@ -250,12 +250,11 @@ test('models schema rejects unknown roles, engines, efforts, transports and secr
   assert.doesNotThrow(() => runtime.validateModels({}));
   for (const field of ['apiKey', 'token', 'secret', 'credentialEnv']) assert.throws(() => runtime.validateModels({ models: { roles: {}, [field]: 'forbidden-field' } }), /credential|fields/);
 
-  for (const roles of [[], { unknown: reviewer() }, { orchestrator: reviewer() }, { 'second-voice-alt': reviewer() },
+  for (const roles of [[], { unknown: reviewer() }, { orchestrator: reviewer() }, { 'second-voice-alt': { engine: 'codex', model: 'example' } },
     { autoreview: { ...reviewer(), engine: null } }, { autoreview: { ...reviewer(), model: null } }, { autoreview: { ...reviewer(), engine: '', transport: 'claude' } }, { autoreview: { ...reviewer(), engine: 'amp' } }, { autoreview: { ...reviewer(), effort: 'high' } },
     { autoreview: { ...reviewer(), effortByRisk: { ...reviewer().effortByRisk, tiny: 'unknown' } } },
-    { 'worker-default': { engine: 'claude', model: 'example', effort: 'high' } },
     { 'worker-claude': { engine: 'codex', model: 'example', effort: 'high' } },
-    { 'second-voice': { engine: 'claude', model: 'example', effort: 'high' } },
+    { 'second-voice': { engine: 'claude', model: 'example', effort: 'high', provider: reviewer().provider } },
     { autoreview: { ...reviewer(), apiKey: 'forbidden-field' } },
     { autoreview: { ...reviewer(), provider: { ...reviewer().provider, key: 'forbidden-field' } } },
     { autoreview: { ...reviewer(), provider: { ...reviewer().provider, credentialEnv: 'not a variable' } } },
@@ -269,7 +268,7 @@ test('pairing records are accepted quietly and decide nothing', () => {
   const config = { models: { roles: { autoreview: reviewer() } } };
   assert.doesNotThrow(() => runtime.validateModels(config));
   const withRecords = accepted(structuredClone(config));
-  for (const role of Object.keys(runtime.ROLE_ENGINES))
+  for (const role of Object.keys(runtime.roleDefaults()))
     assert.deepEqual(bare(runtime.resolveRole(role, withRecords)), bare(runtime.resolveRole(role, config)), role);
   for (const mutate of [
     c => c.models.roles.autoreview.model += '-changed',
@@ -462,5 +461,5 @@ test('qa role inherits pack policy and permits compatible product override', () 
   assert.equal(route.engine, 'claude'); assert.equal(route.model, runtime.roleDefaults(process.cwd()).qa.model); assert.equal(route.effort, 'high');
   const override = runtime.resolveRole('qa', { models: { roles: { qa: { model: 'claude-example', effort: 'medium' } } } });
   assert.equal(override.model, 'claude-example'); assert.equal(override.effort, 'medium');
-  assert.throws(() => runtime.resolveRole('qa', { models: { roles: { qa: { engine: 'codex' } } } }), /unsupported engine/);
+  assert.throws(() => runtime.resolveRole('qa', { models: { roles: { qa: { engine: 'pi' } } } }), /unsupported engine/);
 });

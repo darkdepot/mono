@@ -28,7 +28,8 @@ export async function effectiveSummary(pack, raw, file = null) {
   const models = {}, efforts = {}, pairings = {};
   for (const host of HOSTS) {
     models[host] = {}; efforts[host] = {};
-    for (const role of Object.keys(runtime.ROLE_ENGINES)) {
+    const defaults = runtime.roleDefaults(pack, host);
+    for (const role of Object.keys(defaults)) {
       const route = attempt(() => runtime.resolveRole(role, config, { packRoot: pack, host }));
       if (route.error) { models[host][role] = route; efforts[host][role] = route; continue; }
       const { effort, effortByRisk, fingerprint: merged, ...rest } = route;

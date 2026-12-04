@@ -1853,6 +1853,13 @@ side has a settings error (an invalid recipe, rule date or design tool included)
 `--show` never runs with `--write` or `--clean`; `--print` still prints the file
 as it is.
 
+The settings view names the six stage roles from Idea through Handoff. Each
+shows the pack's Claude model and high effort by default. The defaults file
+also holds a GPT route for each stage for the later rollout. Second Voice
+defaults to GPT in Claude Code and Claude in Codex. Use `worker-default` and
+`second-voice` for new choices. Old role names can still supply the Claude model.
+[Model policy](references/model-policy.md#roles) lists the defaults and launch boundaries.
+
 An old-shape file is rewritten only with the owner's «да»
 ([settings check](references/settings-check.md)). Orchestrator session start and
 the entry of every stage with a person (Idea, Research, Discovery, Design, Tech

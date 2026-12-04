@@ -165,7 +165,8 @@ Resolve from the immutable BASE config with the installed runtime before launch:
 node <installed-runtime>/runtime.mjs --role second-voice --worktree <repo> --base <base-commit>
 ```
 
-Use `modelRoutes.roles["second-voice"]` model/effort in a fresh Codex thread:
+Require `modelRoutes.roles["second-voice"].engine` to be `codex` for this recipe.
+Use its model/effort in a fresh Codex thread:
 
 ```bash
 codex exec --json -c 'model="<second-voice-model>"' -c 'model_reasoning_effort="<second-voice-effort>"' "$(cat <review-prompt-file>)" < /dev/null

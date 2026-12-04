@@ -50,6 +50,9 @@ test('the Mono shape shows the С2 lines, deprecated fields in their own block, 
     const file = scratchFile(dir, monoShape());
     const text = show('--repo', dir);
     assert.equal(text.status, 0, text.stderr);
+    for (const stage of ['Idea', 'Research', 'Discovery', 'Design', 'Tech Evaluation', 'Handoff']) {
+      assert.ok(text.stdout.includes(`Этап ${stage}: ${model('stage-idea', 'claude')}, глубина high, следует за паком`));
+    }
     assert.ok(text.stdout.includes(`Ревьюер кода: ${model('code-review', 'gpt')}, глубина ${effort('code-review', 'gpt')}, следует за паком`), text.stdout);
     assert.ok(text.stdout.includes(`Основной исполнитель: семья GPT закреплена продуктом, модель ${model('worker-default', 'gpt')} закреплена продуктом (равна стандарту)`), text.stdout);
     assert.ok(text.stdout.includes('Тестировщик перед вливанием: выключен, закреплено продуктом'), text.stdout);

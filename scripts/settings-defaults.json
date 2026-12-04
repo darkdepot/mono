@@ -6,28 +6,91 @@
     "families": { "gpt": "codex", "claude": "claude" },
     "aliases": { "gpt-latest": "gpt", "claude-latest": "claude" },
     "roles": {
-      "orchestrator": { "claude": { "model": "session-selected", "effort": null } },
-      "second-voice": { "gpt": { "model": "gpt-6.2-astra", "effort": "high" } },
-      "second-voice-alt": { "claude": { "model": "claude-opus-5-5", "effort": "high" } },
-      "worker-default": { "gpt": { "model": "gpt-6.2-sol", "effort": "high" } },
-      "worker-complex": { "gpt": { "model": "gpt-6.2-sol", "effort": "xhigh" } },
-      "worker-claude": { "claude": { "model": "claude-opus-5-5", "effort": "high" } },
+      "orchestrator": { "defaultFamily": "claude", "claude": { "model": "session-selected", "effort": null } },
+      "second-voice": {
+        "defaultFamily": "gpt",
+        "hostFamily": "other",
+        "claude": { "model": "claude-opus-5-5", "effort": "high" },
+        "gpt": { "model": "gpt-6.2-astra", "effort": "high" }
+      },
+      "second-voice-alt": {
+        "defaultFamily": "claude",
+        "legacyFor": "second-voice",
+        "claude": { "model": "claude-opus-5-5", "effort": "high" }
+      },
+      "worker-default": {
+        "defaultFamily": "gpt",
+        "claude": { "model": "claude-opus-5-5", "effort": "high" },
+        "gpt": { "model": "gpt-6.2-sol", "effort": "high" }
+      },
+      "worker-complex": {
+        "defaultFamily": "gpt",
+        "claude": { "model": "claude-opus-5-5", "effort": "xhigh" },
+        "gpt": { "model": "gpt-6.2-sol", "effort": "xhigh" }
+      },
+      "worker-claude": {
+        "defaultFamily": "claude",
+        "legacyFor": "worker-default",
+        "claude": { "model": "claude-opus-5-5", "effort": "high" }
+      },
       "idea-helper": {
+        "defaultFamily": "claude",
+        "hostFamily": "same",
         "claude": { "model": "claude-opus-5-5", "effort": "high" },
         "gpt": { "model": "gpt-6.2-sol", "effort": "high" }
       },
       "scout": {
+        "defaultFamily": "claude",
+        "hostFamily": "same",
         "claude": { "model": "sonnet", "effort": "medium" },
         "gpt": { "model": "gpt-6-luna", "effort": "high" }
       },
-      "qa": { "claude": { "model": "claude-opus-5-5", "effort": "high" } },
-      "code-review": { "gpt": { "model": "gpt-6.1-sol", "effort": "high" } },
-      "code-review-checker": { "claude": { "model": "claude-opus-5-5", "effort": "high" } },
+      "qa": {
+        "defaultFamily": "claude",
+        "claude": { "model": "claude-opus-5-5", "effort": "high" },
+        "gpt": { "model": "gpt-6.2-sol", "effort": "high" }
+      },
+      "code-review": {
+        "defaultFamily": "gpt",
+        "claude": { "model": "claude-opus-5-5", "effort": "high" },
+        "gpt": { "model": "gpt-6.1-sol", "effort": "high" }
+      },
+      "code-review-checker": {
+        "defaultFamily": "claude",
+        "claude": { "model": "claude-opus-5-5", "effort": "high" },
+        "gpt": { "model": "gpt-6.1-sol", "effort": "high" }
+      },
       "autoreview": {
+        "defaultFamily": "claude",
+        "extraEngines": ["kimi", "pi", "codex"],
         "claude": {
           "model": "claude-opus-5-5",
-          "effortByRisk": { "tiny": "low", "standard": "medium", "deep": "high", "risky": "high", "riskyCritical": "xhigh" }
+          "effortByRisk": {"tiny": "low", "standard": "medium", "deep": "high", "risky": "high", "riskyCritical": "xhigh"}
         }
+      },
+      "stage-idea": { "defaultFamily": "claude",
+        "claude": { "model": "claude-opus-5-5", "effort": "high" },
+        "gpt": { "model": "gpt-6.2-sol", "effort": "high" }
+      },
+      "stage-research": { "defaultFamily": "claude",
+        "claude": { "model": "claude-opus-5-5", "effort": "high" },
+        "gpt": { "model": "gpt-6.2-sol", "effort": "high" }
+      },
+      "stage-discovery": { "defaultFamily": "claude",
+        "claude": { "model": "claude-opus-5-5", "effort": "high" },
+        "gpt": { "model": "gpt-6.2-sol", "effort": "high" }
+      },
+      "stage-design": { "defaultFamily": "claude",
+        "claude": { "model": "claude-opus-5-5", "effort": "high" },
+        "gpt": { "model": "gpt-6.2-sol", "effort": "high" }
+      },
+      "stage-tech-evaluation": { "defaultFamily": "claude",
+        "claude": { "model": "claude-opus-5-5", "effort": "high" },
+        "gpt": { "model": "gpt-6.2-sol", "effort": "high" }
+      },
+      "stage-handoff": { "defaultFamily": "claude",
+        "claude": { "model": "claude-opus-5-5", "effort": "high" },
+        "gpt": { "model": "gpt-6.2-sol", "effort": "high" }
       }
     },
     "hostFamilies": { "claude-code": "claude", "codex": "gpt" },
