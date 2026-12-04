@@ -392,11 +392,12 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
       } : undefined;
       // MONO-572: a delivery worker that cannot deliver on this computer is refused when it is chosen, not at launch.
       // Imported here only: worker-transport.mjs reaches runtime.mjs, which imports this module.
-      if (Object.hasOwn(sets, 'orchestration.transport') && sets['orchestration.transport'] !== null) {
-        // A transport without a managed worker (claude-code-desktop, fallback) is reported by settings-check.mjs instead.
+      const chosen = Object.hasOwn(sets, 'orchestration.transport') ? sets['orchestration.transport'] : sets.orchestration?.transport;
+      if (chosen !== undefined && chosen !== null) {
+        // A documented transport without a managed worker (claude-code-desktop, fallback) is reported by settings-check.mjs.
         const { deliveryReadiness, workerTransport } = await import('./worker-transport.mjs');
-        const ready = deliveryReadiness(sets['orchestration.transport'], { cwd: path.resolve(options.repo) });
-        if (workerTransport(sets['orchestration.transport']) && !ready.ok) throw Object.assign(new Error(`choice: ${ready.reason}`), { code: 'CHOICE_REFUSED' });
+        const ready = deliveryReadiness(chosen, { cwd: path.resolve(options.repo) });
+        if ((workerTransport(chosen) || !['claude-code-desktop', 'fallback'].includes(chosen)) && !ready.ok) throw Object.assign(new Error(`choice: ${ready.reason}`), { code: 'CHOICE_REFUSED' });
       }
       console.log(writeChoice(path.resolve(options.repo), sets, { unless }));
     } else {

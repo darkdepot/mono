@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
 import { copyPluginFixture, writeWatcherFixture } from "./plugin-fixture.mjs";
 import { workerTransport } from "./worker-transport.mjs";
-import { requiredPairings } from "./runtime.mjs";
+import { requiredPairings, resolvedLocation } from "./runtime.mjs";
 import { LINEAR_TOOLS, OTHER_LINEAR_TOOLS } from "./transports/claude-linear.mjs";
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
@@ -237,7 +237,12 @@ for (const resume of [false, true]) test(`Claude managed permissions on ${resume
         [`Read(/${request.packRoot}/**)`, `Read(/${request.skillsRoot}/**)`]);
     });
     await t.test("keeps credential source reads denied", () => {
-      assert.deepEqual(policy.sandbox.filesystem.denyRead, entry.githubCredentialPaths);
+      for (const value of entry.githubCredentialPaths) assert.ok(policy.sandbox.filesystem.denyRead.includes(value), value);
+      // MONO-572: Claude's own config and the private MCP file are unreadable to the worker's tools too.
+      for (const value of [path.join(os.homedir(), ".claude.json"), path.join(root, "managed-settings", `${request.issue}-a${entry.attempt}.mcp.json`)]) {
+        assert.ok(policy.sandbox.filesystem.denyRead.includes(resolvedLocation(value)), value);
+        assert.ok(policy.permissions.deny.includes(`Read(/${resolvedLocation(value)})`), value);
+      }
       for (const value of entry.githubCredentialPaths) {
         assert.ok(policy.permissions.deny.includes(`Read(/${value})`));
         assert.ok(policy.permissions.deny.includes(`Read(/${value}/**)`));
@@ -708,6 +713,7 @@ test("Claude worker on the user's linear server: strict private MCP file, connec
     assert.equal(value("--mcp-config"), entry.mcpConfigFile);
     assert.deepEqual(JSON.parse(fs.readFileSync(entry.mcpConfigFile, "utf8")), { mcpServers: { linear: definition } });
     assert.equal(fs.statSync(entry.mcpConfigFile).mode & 0o777, 0o600);
+    assert.ok(JSON.parse(fs.readFileSync(entry.settingsFile)).sandbox.filesystem.denyRead.includes(entry.mcpConfigFile), "the worker's tools cannot read it");
     assert.equal(JSON.stringify(registry()).includes("Bearer fixture"), false, "the server definition stays out of the registry");
     assert.equal(observed.args.join(" ").includes("Bearer fixture"), false, "and out of argv");
     assert.ok(observed.envKeys.includes("CLAUDE_CODE_DISABLE_CLAUDE_AI_MCP"));

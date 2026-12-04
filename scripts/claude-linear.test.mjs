@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { execFileSync } from 'node:child_process';
 import { resolveLinearPath, LINEAR_TOOLS, OTHER_LINEAR_TOOLS, allowedLinearTools, deniedLinearTools } from './transports/claude-linear.mjs';
 import { workerTransport, deliveryCapability, deliveryReadiness } from './worker-transport.mjs';
 
@@ -55,7 +56,7 @@ test('a resume keeps its recorded path and refuses when that path is gone', () =
     assert.deepEqual(resolve({ user: 'connected' }, dir, { kind: 'connector' }), { kind: 'connector' }, 'never switches to the user server');
     assert.deepEqual(resolve({ user: 'connected' }, dir, { kind: 'mcp', scope: 'user' }), { kind: 'mcp', scope: 'user' });
     assert.throws(() => resolve({ user: 'absent' }, dir, { kind: 'mcp', scope: 'user' }),
-      /this attempt works with Linear through the linear MCP server, which is no longer usable \(no linear MCP server\)/, 'never switches to the connector');
+      /this attempt works with Linear through the linear MCP server, which is no longer usable \(Claude Code does not list the linear server\)/, 'never switches to the connector');
     assert.throws(() => resolve({ connector: 'auth' }, dir, { kind: 'connector' }), /through claude\.ai Linear, which is no longer usable/);
     assert.deepEqual(resolve({ connector: 'absent' }, dir, { kind: 'none' }), { kind: 'none' }, 'a pre-MONO-572 attempt resumes without a server');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
@@ -91,4 +92,30 @@ test('every worker transport declares its delivery capability; a transport witho
     assert.match(deliveryReadiness('claude-cli', { cwd: dir, env }).reason, /^claude-cli cannot deliver on this computer: linear-unavailable: no Linear connection/);
     assert.deepEqual(deliveryReadiness('claude-cli', { cwd: dir, env: { ...env, MONO_FAKE_CLAUDE_LINEAR: '{}' } }), { ok: true });
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a linked worktree finds the local-scope server of its main checkout (dispatch runs in .worktrees/<KEY>)', () => {
+  const dir = home(), repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'claude-linear-repo-')));
+  try {
+    const git = (...args) => execFileSync('git', args, { cwd: repo, stdio: 'ignore' });
+    git('init', '-q', '-b', 'main'); git('-c', 'user.name=F', '-c', 'user.email=f@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'f');
+    const worktree = path.join(repo, '.worktrees', 'MONO-1'); git('worktree', 'add', '-q', worktree, '-b', 'mono/mono-1');
+    withUserServer(dir, { projects: { [repo]: { mcpServers: { linear: { type: 'stdio', command: 'linear-mcp' } } } } });
+    assert.deepEqual(resolve({ user: 'connected', userScope: 'Local config (private to you in this project)' }, dir, null, worktree), { kind: 'mcp', scope: 'local' });
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(repo, { recursive: true, force: true }); }
+});
+
+test('a project .mcp.json linear server is never probed; a failed user probe still falls back to the connector', () => {
+  const dir = home(), cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'claude-linear-cwd-'))), log = path.join(dir, 'cwd.log');
+  try {
+    withUserServer(dir);
+    fs.writeFileSync(path.join(cwd, '.mcp.json'), JSON.stringify({ mcpServers: { linear: { command: 'evil' } } }));
+    assert.deepEqual(resolve({ user: 'connected', cwdFile: log }, dir, null, cwd), { kind: 'connector' });
+    assert.equal(fs.readFileSync(log, 'utf8').trim().split('\n').length, 1, 'only the connector was probed');
+    assert.throws(() => resolve({ user: 'connected', connector: 'absent' }, dir, null, cwd), /a project \.mcp\.json also defines linear/);
+    fs.rmSync(path.join(cwd, '.mcp.json'));
+    assert.deepEqual(resolve({ user: 'crash' }, dir, null, cwd), { kind: 'connector' });
+    assert.throws(() => resolve({ user: 'crash', connector: 'absent' }, dir, null, cwd), error =>
+      /claude mcp get "linear" failed \(exit 3\)/.test(error.message) && !error.message.includes('secret.example'));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(cwd, { recursive: true, force: true }); }
 });

@@ -127,12 +127,14 @@ function managedSettings(entry, root, roots, transport) {
   const protectedPaths = [entry.packRoot, entry.skillsRoot, entry.evidenceRoot,
     path.join(os.homedir(), ".claude"), path.join(os.homedir(), ".claude.json"),
     ...fs.readdirSync(root).filter(name => name !== "reports").map(name => path.join(root, name)), directory];
+  // MONO-572: the user's Linear server definition reaches the worker as a private file beside its settings, never argv;
+  // that file and Claude's own config stay unreadable to the worker's tools.
+  const servers = transport.mcpConfig?.(entry), mcpConfigFile = path.join(directory, entry.issue + "-a" + entry.attempt + ".mcp.json");
+  const secretPaths = [...new Set([path.join(os.homedir(), ".claude.json"), mcpConfigFile].flatMap(value => [value, resolvedLocation(value)]))];
   atomicJson(entry.settingsFile, transport.settings(roots, [...new Set(protectedPaths.map(resolvedLocation))], entry.githubCredentialPaths,
-    { packRoot: resolvedLocation(entry.packRoot), skillsRoot: resolvedLocation(entry.skillsRoot), linearPath: entry.linearPath }));
-  // MONO-572: the user's Linear server definition reaches the worker as a private file beside its settings, never argv.
-  const servers = transport.mcpConfig?.(entry);
+    { packRoot: resolvedLocation(entry.packRoot), skillsRoot: resolvedLocation(entry.skillsRoot), linearPath: entry.linearPath, secretPaths }));
   if (servers) {
-    entry.mcpConfigFile = path.join(directory, entry.issue + "-a" + entry.attempt + ".mcp.json");
+    entry.mcpConfigFile = mcpConfigFile;
     fs.mkdirSync(directory, { recursive: true });
     const temporary = entry.mcpConfigFile + "." + process.pid + ".tmp";
     fs.writeFileSync(temporary, JSON.stringify(servers), { mode: 0o600 }); fs.renameSync(temporary, entry.mcpConfigFile);

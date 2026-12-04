@@ -374,7 +374,8 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
   }
   result.text = render(result, repo, root);
   // MONO-572: the selected delivery worker must be able to deliver on this computer (its Linear write path included).
-  const transport = merged.orchestration?.transport ?? 'codex-cli';
+  // The main file, as dispatch reads it from BASE.
+  const transport = input.main.orchestration?.transport ?? 'codex-cli';
   const delivery = (host?.delivery ?? deliveryReadiness)(transport, { cwd: repo, env });
   result.delivery = { transport, ...delivery };
   if (!delivery.ok) result.text = [`Исполнитель задач ${transport} (orchestration.transport) не сможет вести задачи на этом компьютере: ${delivery.reason}. ` +

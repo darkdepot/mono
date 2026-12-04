@@ -46,7 +46,8 @@ export function linearServer(linearPath) {
 export const allowedLinearTools = linearPath => linearServer(linearPath) ? LINEAR_TOOLS.map(tool => linearServer(linearPath).prefix + tool) : [];
 export const deniedLinearTools = linearPath => linearServer(linearPath) ? OTHER_LINEAR_TOOLS.map(tool => linearServer(linearPath).prefix + tool) : [];
 
-// `claude mcp get NAME`: exit 1 and «No MCP server named» when absent; otherwise Scope and Status lines.
+// `claude mcp get NAME`: exit 1 and «No MCP server named» when absent; otherwise Scope and Status lines. A failure is
+// classified, never quoted: a diagnostic could carry a server URL or header.
 function getServer(bin, name, env, cwd) {
   let stdout;
   try { stdout = execFileSync(bin, ["mcp", "get", name], { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: PROBE_TIMEOUT_MS }); }
@@ -54,21 +55,48 @@ function getServer(bin, name, env, cwd) {
     const text = `${error.stdout ?? ""}\n${error.stderr ?? ""}`;
     if (error.status === 1 && /No MCP server named/.test(text)) return { present: false };
     if (error.code === "ENOENT") return { error: "Claude Code is not installed (claude not found); install Claude Code and retry" };
-    return { error: `claude mcp get ${JSON.stringify(name)} failed: ${String(error.stderr || error.message).trim().split("\n")[0]}` };
+    if (error.code === "ETIMEDOUT" || error.signal) return { error: `claude mcp get ${JSON.stringify(name)} did not answer within ${PROBE_TIMEOUT_MS / 1000} seconds` };
+    return { error: `claude mcp get ${JSON.stringify(name)} failed (exit ${error.status ?? "unknown"})` };
   }
   const line = label => stdout.split("\n").map(item => item.trim()).find(item => item.startsWith(label + ":"))?.slice(label.length + 1).trim() ?? "";
   const scope = line("Scope"), status = line("Status");
   return { present: true, scope, status, connected: /^✔?\s*Connected\b/.test(status), unauthorized: /Needs authentication/i.test(status) };
 }
 
-// The `linear` server definition as Claude Code keeps it: ~/.claude.json, user scope at the top, local scope under the
-// project path. It goes to the worker through a 0600 file, never through argv or workers.json.
-export function userServerConfig({ cwd = process.cwd(), home = os.homedir(), scope } = {}) {
+// The project paths Claude Code may key a local-scope server by: the worktree, its real path, its Git top level and,
+// for a linked worktree (dispatch runs in <repo>/.worktrees/<KEY>), the main checkout.
+function projectPlaces(cwd) {
+  const places = new Set([cwd]);
+  try { places.add(fs.realpathSync(cwd)); } catch {}
+  const git = args => { try { return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 }).trim(); } catch { return ""; } };
+  const top = git(["rev-parse", "--show-toplevel"]), common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+  if (top) places.add(top);
+  if (common && path.basename(common) === ".git") places.add(path.dirname(common));
+  for (const place of [...places]) { try { places.add(fs.realpathSync(place)); } catch {} }
+  return [...places];
+}
+// The `linear` server definition as Claude Code keeps it in ~/.claude.json: local scope (under the project path) wins
+// over user scope (top level), as in Claude Code. It goes to the worker through a 0600 file, never argv or workers.json.
+export function userServerDefinition({ cwd = process.cwd(), home = os.homedir() } = {}) {
   let config; try { config = JSON.parse(fs.readFileSync(path.join(home, ".claude.json"), "utf8")); } catch { return null; }
-  if (scope === "user") return config?.mcpServers?.[USER_SERVER] ?? null;
-  const places = new Set([cwd]); try { places.add(fs.realpathSync(cwd)); } catch {}
-  for (const place of places) { const server = config?.projects?.[place]?.mcpServers?.[USER_SERVER]; if (server) return server; }
-  return null;
+  for (const place of projectPlaces(cwd)) {
+    const server = config?.projects?.[place]?.mcpServers?.[USER_SERVER];
+    if (server) return { scope: "local", server };
+  }
+  const server = config?.mcpServers?.[USER_SERVER];
+  return server ? { scope: "user", server } : null;
+}
+export function userServerConfig({ cwd = process.cwd(), home = os.homedir(), scope } = {}) {
+  const found = userServerDefinition({ cwd, home });
+  return found && found.scope === scope ? found.server : null;
+}
+// A repository .mcp.json server named `linear` would shadow a user-scope one in `claude mcp get`, and the probe would
+// health-check (start) it outside any sandbox; such a server is never probed.
+function projectShadow(cwd) {
+  for (const place of projectPlaces(cwd)) {
+    try { if (JSON.parse(fs.readFileSync(path.join(place, ".mcp.json"), "utf8"))?.mcpServers?.[USER_SERVER]) return true; } catch {}
+  }
+  return false;
 }
 const scopeOf = text => /^User config/i.test(text) ? "user" : /^Local config/i.test(text) ? "local" : null;
 
@@ -80,35 +108,51 @@ function probeEnvironment(env) {
   return probe;
 }
 
+// The user's server: its definition read first, then `claude mcp get linear` only for a user or local definition that
+// no project server shadows. usable: connected in the scope of the definition.
+function userState(bin, probeEnv, cwd, home) {
+  const definition = userServerDefinition({ cwd, home });
+  if (!definition) return { usable: false, absent: true };
+  if (definition.scope === "user" && projectShadow(cwd))
+    return { usable: false, reason: `a project .mcp.json also defines ${USER_SERVER}; Mono does not start project servers` };
+  const probed = getServer(bin, USER_SERVER, probeEnv, cwd);
+  if (probed.error) return { usable: false, reason: probed.error, error: true };
+  if (!probed.present) return { usable: false, reason: `Claude Code does not list the ${USER_SERVER} server` };
+  if (scopeOf(probed.scope) !== definition.scope)
+    return { usable: false, reason: `the ${USER_SERVER} server Claude Code uses is in ${probed.scope || "an unknown scope"} (user or local only)` };
+  if (!probed.connected) return { usable: false, unauthorized: probed.unauthorized, reason: `the ${USER_SERVER} server reports ${probed.status || "no status"}` };
+  return { usable: true, scope: definition.scope };
+}
+function connectorState(bin, probeEnv, cwd) {
+  const probed = getServer(bin, CONNECTOR_NAME, probeEnv, cwd);
+  if (probed.error) return { usable: false, reason: probed.error, error: true };
+  if (!probed.present) return { usable: false, absent: true };
+  if (!probed.connected) return { usable: false, unauthorized: probed.unauthorized, reason: `${CONNECTOR_NAME} reports ${probed.status || "no status"}` };
+  return { usable: true };
+}
+
 // The Linear path for a launch or resume, probed as the worker would run (cwd = its worktree, the worker's closed
 // environment). `recorded` (the path a running attempt launched with) is kept: a resume never switches paths and
-// refuses when its own path is gone. Throws "linear-unavailable: ...".
+// refuses when its own path is gone. A fresh launch tries the user's server, then the connector. Throws
+// "linear-unavailable: ...".
 export function resolveLinearPath({ env = process.env, recorded = null, cwd = process.cwd() } = {}) {
   if (recorded?.kind === "none") return { kind: "none" };
   const bin = env.MONO_CLAUDE_PROBE_BIN || "claude", probeEnv = probeEnvironment(env), home = env.HOME || os.homedir();
-  const user = recorded?.kind === "connector" ? null : getServer(bin, USER_SERVER, probeEnv, cwd);
-  if (user?.error) throw new Error(`linear-unavailable: cannot read the Claude Linear setup: ${user.error}`);
-  const userScope = user?.present ? scopeOf(user.scope) : null;
-  const userUsable = Boolean(user?.connected && userScope && userServerConfig({ cwd, home, scope: userScope }));
-  const connector = recorded ? (recorded.kind === "connector" ? getServer(bin, CONNECTOR_NAME, probeEnv, cwd) : null)
-    : userUsable ? null : getServer(bin, CONNECTOR_NAME, probeEnv, cwd);
-  if (connector?.error) throw new Error(`linear-unavailable: cannot read the Claude Linear setup: ${connector.error}`);
-  const why = () => [recorded?.kind === "mcp" && user && !user.present && `no ${USER_SERVER} MCP server`, user?.present && !userScope && `the ${USER_SERVER} server is in ${user.scope || "an unknown scope"} (user or local only)`,
-    user?.present && userScope && !user.connected && `the ${USER_SERVER} server reports ${user.status || "no status"}`,
-    user?.present && userScope && user.connected && !userUsable && `the ${USER_SERVER} server definition is not in ~/.claude.json`,
-    connector?.present && !connector.connected && `${CONNECTOR_NAME} reports ${connector.status || "no status"}`].filter(Boolean);
   if (recorded) {
-    if (recorded.kind === "mcp" && userUsable && userScope === recorded.scope) return { kind: "mcp", scope: userScope };
-    if (recorded.kind === "connector" && connector?.connected) return { kind: "connector" };
-    const reasons = why();
+    const state = recorded.kind === "connector" ? connectorState(bin, probeEnv, cwd) : userState(bin, probeEnv, cwd, home);
+    if (state.usable && (recorded.kind === "connector" || state.scope === recorded.scope)) return recorded.kind === "connector" ? { kind: "connector" } : { kind: "mcp", scope: state.scope };
+    const reason = state.reason ?? (state.absent ? `no ${recorded.kind === "connector" ? CONNECTOR_NAME : `${USER_SERVER} MCP server`}` : `now in ${state.scope} scope`);
     throw new Error(`linear-unavailable: this attempt works with Linear through ${recorded.kind === "connector" ? CONNECTOR_NAME : `the ${USER_SERVER} MCP server`}, ` +
-      `which is no longer usable${reasons.length ? ` (${reasons.join("; ")})` : ""}; restore it and resume, or start a new attempt`);
+      `which is no longer usable (${reason}); restore it and resume, or start a new attempt`);
   }
-  if (userUsable) return { kind: "mcp", scope: userScope };
-  if (connector?.connected) return { kind: "connector" };
-  const reasons = why();
-  if (connector?.unauthorized || user?.unauthorized)
-    throw new Error(`linear-unavailable: Linear not authorized in Claude Code (${reasons.join("; ")}); log in with claude mcp or in claude.ai connector settings`);
-  throw new Error(`linear-unavailable: no Linear connection in Claude Code: neither a connected ${USER_SERVER} MCP server nor the ${CONNECTOR_NAME} connector` +
-    (reasons.length ? ` (${reasons.join("; ")})` : ""));
+  const user = userState(bin, probeEnv, cwd, home);
+  if (user.usable) return { kind: "mcp", scope: user.scope };
+  const connector = connectorState(bin, probeEnv, cwd);
+  if (connector.usable) return { kind: "connector" };
+  const reasons = [user.reason, connector.reason].filter(Boolean);
+  const tail = reasons.length ? ` (${reasons.join("; ")})` : "";
+  if ((user.error || user.absent) && connector.error) throw new Error(`linear-unavailable: cannot read the Claude Linear setup: ${reasons.join("; ")}`);
+  if (user.unauthorized || connector.unauthorized)
+    throw new Error(`linear-unavailable: Linear not authorized in Claude Code${tail}; log in with claude mcp or in claude.ai connector settings`);
+  throw new Error(`linear-unavailable: no Linear connection in Claude Code: neither a connected ${USER_SERVER} MCP server nor the ${CONNECTOR_NAME} connector${tail}`);
 }

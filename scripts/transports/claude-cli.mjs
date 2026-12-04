@@ -130,11 +130,14 @@ function prepare(route, { cwd, timeoutSec, tempDir, roots, githubConfigDir, prev
   return { githubToken, githubConfigDir, credentialPaths, auth: { requested: "subscription", observed: auth.authMethod, positive: true } };
 }
 
-function settings(roots, protectedPaths, credentialPaths, { packRoot, skillsRoot, linearPath } = {}) {
+function settings(roots, protectedPaths, credentialPaths, { packRoot, skillsRoot, linearPath, secretPaths = [] } = {}) {
   if (!Array.isArray(credentialPaths) || !credentialPaths.length)
     throw new Error("GitHub credential source protections missing; prepare subscription launch again");
   const readRoots = [...new Set([packRoot, skillsRoot].filter(Boolean))];
-  validateGrants([...roots, ...protectedPaths, ...credentialPaths, ...readRoots]);
+  // MONO-572: Claude's own config (~/.claude.json, MCP server definitions) and the worker's private MCP file are read
+  // by Claude itself, never by the worker's tools: their reads are denied like the GitHub credential sources.
+  const readDenied = [...new Set([...credentialPaths, ...secretPaths])];
+  validateGrants([...roots, ...protectedPaths, ...readDenied, ...readRoots]);
   // Edit rules govern every built-in file writer, including Write and NotebookEdit.
   const absolute = value => "/" + value.replace(/[\\*?[\]]/g, "\\$&");
   const pattern = value => absolute(value) + "/**";
@@ -150,12 +153,12 @@ function settings(roots, protectedPaths, credentialPaths, { packRoot, skillsRoot
       allow: [...roots.map(root => "Edit(" + pattern(root) + ")"), "Bash(gh api:*)",
         ...readRoots.map(root => "Read(" + pattern(root) + ")"), ...allowedLinearTools(linearPath)],
       deny: ["WebFetch", "WebSearch", ...deniedLinearTools(linearPath), ...denied.map(root => "Edit(" + pattern(root) + ")"),
-        ...credentialPaths.flatMap(value => ["Read(" + absolute(value) + ")", "Read(" + pattern(value) + ")",
+        ...readDenied.flatMap(value => ["Read(" + absolute(value) + ")", "Read(" + pattern(value) + ")",
           "Edit(" + absolute(value) + ")"])],
     },
     sandbox: {
       enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false,
-      filesystem: { allowWrite: roots, denyWrite: denied, denyRead: credentialPaths },
+      filesystem: { allowWrite: roots, denyWrite: denied, denyRead: readDenied },
       network: { allowedDomains: githubDomains,
         strictAllowlist: true, allowAllUnixSockets: false, allowUnixSockets: [], allowLocalBinding: false,
         allowMachLookup: ["com.apple.trustd", "com.apple.trustd.agent"] },
