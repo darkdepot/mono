@@ -239,7 +239,7 @@ for (const resume of [false, true]) test(`Claude managed permissions on ${resume
     await t.test("keeps credential source reads denied", () => {
       for (const value of entry.githubCredentialPaths) assert.ok(policy.sandbox.filesystem.denyRead.includes(value), value);
       // MONO-572: Claude's own config and the private MCP file are unreadable to the worker's tools too.
-      for (const value of [path.join(os.homedir(), ".claude.json"), path.join(root, "managed-settings", `${request.issue}-a${entry.attempt}.mcp.json`)]) {
+      for (const value of [path.join(os.homedir(), ".claude.json"), path.join(os.homedir(), ".claude/backups"), path.join(root, "managed-settings")]) {
         assert.ok(policy.sandbox.filesystem.denyRead.includes(resolvedLocation(value)), value);
         assert.ok(policy.permissions.deny.includes(`Read(/${resolvedLocation(value)})`), value);
       }
@@ -706,14 +706,15 @@ test("Claude worker on the user's linear server: strict private MCP file, connec
     write(path.join(scratch, "home/.claude.json"), { mcpServers: { linear: definition, other: { type: "stdio", command: "other" } } });
     await start("success");
     let entry = registry()[request.issue];
-    assert.deepEqual(entry.linearPath, { kind: "mcp", scope: "user" });
+    assert.deepEqual({ ...entry.linearPath, digest: undefined }, { kind: "mcp", scope: "user", digest: undefined });
+    assert.match(entry.linearPath.digest, /^[0-9a-f]{64}$/);
     const observed = JSON.parse(fs.readFileSync(path.join(request.worktree, "observed.json")));
     const value = key => observed.args[observed.args.indexOf(key) + 1];
     assert.ok(observed.args.includes("--strict-mcp-config"));
     assert.equal(value("--mcp-config"), entry.mcpConfigFile);
     assert.deepEqual(JSON.parse(fs.readFileSync(entry.mcpConfigFile, "utf8")), { mcpServers: { linear: definition } });
     assert.equal(fs.statSync(entry.mcpConfigFile).mode & 0o777, 0o600);
-    assert.ok(JSON.parse(fs.readFileSync(entry.settingsFile)).sandbox.filesystem.denyRead.includes(entry.mcpConfigFile), "the worker's tools cannot read it");
+    assert.ok(JSON.parse(fs.readFileSync(entry.settingsFile)).sandbox.filesystem.denyRead.includes(path.dirname(entry.mcpConfigFile)), "the worker's tools cannot read it");
     assert.equal(JSON.stringify(registry()).includes("Bearer fixture"), false, "the server definition stays out of the registry");
     assert.equal(observed.args.join(" ").includes("Bearer fixture"), false, "and out of argv");
     assert.ok(observed.envKeys.includes("CLAUDE_CODE_DISABLE_CLAUDE_AI_MCP"));
@@ -728,7 +729,7 @@ test("Claude worker on the user's linear server: strict private MCP file, connec
     const resumeFile = path.join(root, "resume.md"); write(resumeFile, '{"mode":"success"}');
     await runtime.resumeWorker({ root, issue: request.issue, resumeFile });
     entry = registry()[request.issue];
-    assert.deepEqual(entry.linearPath, { kind: "mcp", scope: "user" });
+    assert.equal(entry.linearPath.kind, "mcp"); assert.equal(entry.linearPath.scope, "user");
     while (true) { try { process.kill(entry.pid, 0); } catch { break; } await new Promise(resolve => setTimeout(resolve, 20)); }
     write(path.join(scratch, "bin/linear.json"), { user: "absent" });
     await assert.rejects(runtime.resumeWorker({ root, issue: request.issue, resumeFile }), /linear-unavailable: this attempt works with Linear through the linear MCP server/);

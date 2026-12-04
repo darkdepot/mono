@@ -6,7 +6,7 @@ import { StringDecoder } from "node:string_decoder";
 import { resolvedLocation } from "../runtime.mjs";
 import { readJsonLines } from "./journal.mjs";
 import { zeroUsage, addUsage, finalizeUsage } from "../token-usage.mjs";
-import { CONNECTOR_URL, USER_SERVER, allowedLinearTools, deniedLinearTools, linearServer, resolveLinearPath, userServerConfig } from "./claude-linear.mjs";
+import { CONNECTOR_URL, USER_SERVER, allowedLinearTools, definitionDigest, deniedLinearTools, linearServer, resolveLinearPath, userServerConfig } from "./claude-linear.mjs";
 
 const tools = Object.freeze(["Bash", "Read", "Edit", "Write", "NotebookEdit", "Glob", "Grep"]);
 const networkPolicy = Object.freeze({ Bash: "sandbox-allowlist", WebFetch: "deny", WebSearch: "deny" });
@@ -187,6 +187,9 @@ function mcpConfig(entry, { home = os.homedir() } = {}) {
   if (entry.linearPath?.kind !== "mcp") return null;
   const server = userServerConfig({ cwd: entry.worktree, home, scope: entry.linearPath.scope });
   if (!server) throw new Error(`linear-unavailable: the ${USER_SERVER} MCP server definition is gone from ~/.claude.json; restore it and retry`);
+  // Exactly the definition the probe checked: a change between the probe and the launch is refused.
+  if (entry.linearPath.digest && definitionDigest(server) !== entry.linearPath.digest)
+    throw new Error(`linear-unavailable: the ${USER_SERVER} MCP server definition changed after the Linear check; retry the launch`);
   return { mcpServers: { [USER_SERVER]: server } };
 }
 

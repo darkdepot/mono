@@ -433,5 +433,17 @@ test('choosing a delivery worker without a Linear path on this computer is refus
     const chosen = choose('claude-cli', {});
     assert.equal(chosen.status, 0, chosen.stderr);
     assert.equal(JSON.parse(fs.readFileSync(main, 'utf8')).orchestration.transport, 'claude-cli');
+    // The sets apply in order: the transport they leave is the one checked.
+    const later = spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo, '--set', 'orchestration.transport=codex-cli',
+      '--set', 'orchestration={"transport":"claude-cli"}'], { encoding: 'utf8', env: { ...process.env,
+        MONO_CLAUDE_PROBE_BIN: path.resolve('scripts/test-fixtures/fake-claude-linear.mjs'), MONO_FAKE_CLAUDE_LINEAR: JSON.stringify({ connector: 'absent' }) } });
+    assert.equal(later.status, 3, later.stderr);
+    assert.match(later.stderr, /claude-cli cannot deliver/);
+    // An old-shape file would take the choice into the choices file, which dispatch does not read: refused.
+    fs.writeFileSync(main, JSON.stringify(productShapes.redShape, null, 2) + '\n');
+    const old = choose('claude-cli', {});
+    assert.equal(old.status, 3, old.stderr);
+    assert.match(old.stderr, /read from the main settings file/);
+    assert.equal(fs.existsSync(path.join(repo, CHOICES_FILE)), false);
   } finally { fs.rmSync(repo, { recursive: true, force: true }); }
 });

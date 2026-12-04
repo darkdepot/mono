@@ -130,7 +130,9 @@ function managedSettings(entry, root, roots, transport) {
   // MONO-572: the user's Linear server definition reaches the worker as a private file beside its settings, never argv;
   // that file and Claude's own config stay unreadable to the worker's tools.
   const servers = transport.mcpConfig?.(entry), mcpConfigFile = path.join(directory, entry.issue + "-a" + entry.attempt + ".mcp.json");
-  const secretPaths = [...new Set([path.join(os.homedir(), ".claude.json"), mcpConfigFile].flatMap(value => [value, resolvedLocation(value)]))];
+  // The whole managed-settings folder (every attempt's MCP file and temporaries), Claude's config and its backups.
+  const secretPaths = [...new Set([path.join(os.homedir(), ".claude.json"), path.join(os.homedir(), ".claude", "backups"), directory]
+    .flatMap(value => [value, resolvedLocation(value)]))];
   atomicJson(entry.settingsFile, transport.settings(roots, [...new Set(protectedPaths.map(resolvedLocation))], entry.githubCredentialPaths,
     { packRoot: resolvedLocation(entry.packRoot), skillsRoot: resolvedLocation(entry.skillsRoot), linearPath: entry.linearPath, secretPaths }));
   if (servers) {

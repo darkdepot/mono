@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 
 // MONO-572: which Linear a claude-cli worker reads and writes through, decided before the attempt is registered
@@ -68,7 +69,9 @@ function getServer(bin, name, env, cwd) {
 function projectPlaces(cwd) {
   const places = new Set([cwd]);
   try { places.add(fs.realpathSync(cwd)); } catch {}
-  const git = args => { try { return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 }).trim(); } catch { return ""; } };
+  // A closed environment: an inherited GIT_DIR or GIT_WORK_TREE cannot redirect the lookup.
+  const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: os.homedir(), GIT_CONFIG_NOSYSTEM: "1" };
+  const git = args => { try { return execFileSync("git", args, { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 }).trim(); } catch { return ""; } };
   const top = git(["rev-parse", "--show-toplevel"]), common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
   if (top) places.add(top);
   if (common && path.basename(common) === ".git") places.add(path.dirname(common));
@@ -90,11 +93,17 @@ export function userServerConfig({ cwd = process.cwd(), home = os.homedir(), sco
   const found = userServerDefinition({ cwd, home });
   return found && found.scope === scope ? found.server : null;
 }
-// A repository .mcp.json server named `linear` would shadow a user-scope one in `claude mcp get`, and the probe would
-// health-check (start) it outside any sandbox; such a server is never probed.
+// The digest of a server definition: the launch hands over exactly the definition the probe saw (MONO-572 review).
+export const definitionDigest = server => crypto.createHash("sha256").update(JSON.stringify(server)).digest("hex");
+// A .mcp.json server named `linear` in the worktree or any ancestor (Claude Code searches upwards) would shadow a
+// user-scope one in `claude mcp get`, and the probe would health-check (start) it outside any sandbox; such a server
+// is never probed.
 function projectShadow(cwd) {
-  for (const place of projectPlaces(cwd)) {
-    try { if (JSON.parse(fs.readFileSync(path.join(place, ".mcp.json"), "utf8"))?.mcpServers?.[USER_SERVER]) return true; } catch {}
+  for (const start of projectPlaces(cwd)) {
+    for (let place = start; ; place = path.dirname(place)) {
+      try { if (JSON.parse(fs.readFileSync(path.join(place, ".mcp.json"), "utf8"))?.mcpServers?.[USER_SERVER]) return true; } catch {}
+      if (path.dirname(place) === place) break;
+    }
   }
   return false;
 }
@@ -113,7 +122,7 @@ function probeEnvironment(env) {
 function userState(bin, probeEnv, cwd, home) {
   const definition = userServerDefinition({ cwd, home });
   if (!definition) return { usable: false, absent: true };
-  if (definition.scope === "user" && projectShadow(cwd))
+  if (projectShadow(cwd))
     return { usable: false, reason: `a project .mcp.json also defines ${USER_SERVER}; Mono does not start project servers` };
   const probed = getServer(bin, USER_SERVER, probeEnv, cwd);
   if (probed.error) return { usable: false, reason: probed.error, error: true };
@@ -121,7 +130,7 @@ function userState(bin, probeEnv, cwd, home) {
   if (scopeOf(probed.scope) !== definition.scope)
     return { usable: false, reason: `the ${USER_SERVER} server Claude Code uses is in ${probed.scope || "an unknown scope"} (user or local only)` };
   if (!probed.connected) return { usable: false, unauthorized: probed.unauthorized, reason: `the ${USER_SERVER} server reports ${probed.status || "no status"}` };
-  return { usable: true, scope: definition.scope };
+  return { usable: true, scope: definition.scope, digest: definitionDigest(definition.server) };
 }
 function connectorState(bin, probeEnv, cwd) {
   const probed = getServer(bin, CONNECTOR_NAME, probeEnv, cwd);
@@ -140,13 +149,14 @@ export function resolveLinearPath({ env = process.env, recorded = null, cwd = pr
   const bin = env.MONO_CLAUDE_PROBE_BIN || "claude", probeEnv = probeEnvironment(env), home = env.HOME || os.homedir();
   if (recorded) {
     const state = recorded.kind === "connector" ? connectorState(bin, probeEnv, cwd) : userState(bin, probeEnv, cwd, home);
-    if (state.usable && (recorded.kind === "connector" || state.scope === recorded.scope)) return recorded.kind === "connector" ? { kind: "connector" } : { kind: "mcp", scope: state.scope };
+    if (state.usable && (recorded.kind === "connector" || state.scope === recorded.scope))
+      return recorded.kind === "connector" ? { kind: "connector" } : { kind: "mcp", scope: state.scope, digest: state.digest };
     const reason = state.reason ?? (state.absent ? `no ${recorded.kind === "connector" ? CONNECTOR_NAME : `${USER_SERVER} MCP server`}` : `now in ${state.scope} scope`);
     throw new Error(`linear-unavailable: this attempt works with Linear through ${recorded.kind === "connector" ? CONNECTOR_NAME : `the ${USER_SERVER} MCP server`}, ` +
       `which is no longer usable (${reason}); restore it and resume, or start a new attempt`);
   }
   const user = userState(bin, probeEnv, cwd, home);
-  if (user.usable) return { kind: "mcp", scope: user.scope };
+  if (user.usable) return { kind: "mcp", scope: user.scope, digest: user.digest };
   const connector = connectorState(bin, probeEnv, cwd);
   if (connector.usable) return { kind: "connector" };
   const reasons = [user.reason, connector.reason].filter(Boolean);

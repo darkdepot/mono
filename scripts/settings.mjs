@@ -392,12 +392,22 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
       } : undefined;
       // MONO-572: a delivery worker that cannot deliver on this computer is refused when it is chosen, not at launch.
       // Imported here only: worker-transport.mjs reaches runtime.mjs, which imports this module.
-      const chosen = Object.hasOwn(sets, 'orchestration.transport') ? sets['orchestration.transport'] : sets.orchestration?.transport;
-      if (chosen !== undefined && chosen !== null) {
+      // The sets apply in order, so the transport they leave is checked; clearing it leaves the codex-cli default.
+      let touched = false, chosen;
+      for (const [field, value] of Object.entries(sets)) {
+        if (field === 'orchestration.transport') { touched = true; chosen = value; }
+        else if (field === 'orchestration') { touched = true; chosen = value?.transport; }
+      }
+      if (touched) {
+        // Dispatch reads the transport from the main file: a choice that would land in the choices file is refused.
+        const main = path.join(path.resolve(options.repo), CONFIG_FILE);
+        if (fs.existsSync(main) && (isOldShape(readJson(main)) || fs.existsSync(path.join(path.resolve(options.repo), CHOICES_FILE))))
+          throw Object.assign(new Error('choice: orchestration.transport is read from the main settings file; rewrite the file to the new shape first (settings-check.mjs)'), { code: 'CHOICE_REFUSED' });
+        const transport = chosen ?? 'codex-cli';
         // A documented transport without a managed worker (claude-code-desktop, fallback) is reported by settings-check.mjs.
         const { deliveryReadiness, workerTransport } = await import('./worker-transport.mjs');
-        const ready = deliveryReadiness(chosen, { cwd: path.resolve(options.repo) });
-        if ((workerTransport(chosen) || !['claude-code-desktop', 'fallback'].includes(chosen)) && !ready.ok) throw Object.assign(new Error(`choice: ${ready.reason}`), { code: 'CHOICE_REFUSED' });
+        const ready = deliveryReadiness(transport, { cwd: path.resolve(options.repo) });
+        if ((workerTransport(transport) || !['claude-code-desktop', 'fallback'].includes(transport)) && !ready.ok) throw Object.assign(new Error(`choice: ${ready.reason}`), { code: 'CHOICE_REFUSED' });
       }
       console.log(writeChoice(path.resolve(options.repo), sets, { unless }));
     } else {
