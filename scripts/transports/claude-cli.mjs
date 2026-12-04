@@ -6,6 +6,7 @@ import { StringDecoder } from "node:string_decoder";
 import { resolvedLocation } from "../runtime.mjs";
 import { readJsonLines } from "./journal.mjs";
 import { zeroUsage, addUsage, finalizeUsage } from "../token-usage.mjs";
+import { CONNECTOR_URL, USER_SERVER, allowedLinearTools, deniedLinearTools, linearServer, resolveLinearPath, userServerConfig } from "./claude-linear.mjs";
 
 const tools = Object.freeze(["Bash", "Read", "Edit", "Write", "NotebookEdit", "Glob", "Grep"]);
 const networkPolicy = Object.freeze({ Bash: "sandbox-allowlist", WebFetch: "deny", WebSearch: "deny" });
@@ -42,7 +43,7 @@ function assertStopped(entry) {
   throw new Error("Claude worker process group is still live; stop the previous worker and its commands before resume");
 }
 
-function environment(route, source = process.env, { githubToken, githubConfigDir, timeoutSec = 6300, tempDir } = {}) {
+function environment(route, source = process.env, { githubToken, githubConfigDir, timeoutSec = 6300, tempDir, linearPath } = {}) {
   validateRoute(route);
   const env = Object.fromEntries(environmentKeys.filter(key => typeof source[key] === "string").map(key => [key, source[key]]));
   env.USER ||= os.userInfo().username;
@@ -53,7 +54,11 @@ function environment(route, source = process.env, { githubToken, githubConfigDir
   env.BASH_MAX_TIMEOUT_MS = String((timeoutSec + 600) * 1000);
   env.BASH_DEFAULT_TIMEOUT_MS = env.BASH_MAX_TIMEOUT_MS;
   env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
-  env.CLAUDE_CODE_DISABLE_CLAUDE_AI_MCP = "1";
+  // MONO-572: claude.ai connectors stay off unless the worker's Linear is the claude.ai Linear connector. Server
+  // connections finish before the first turn and their tools are listed directly, so the startup check sees them.
+  if (linearPath?.kind !== "connector") env.CLAUDE_CODE_DISABLE_CLAUDE_AI_MCP = "1";
+  env.MCP_CONNECTION_NONBLOCKING = "false";
+  env.ENABLE_TOOL_SEARCH = "false";
   if (githubToken) env.GH_TOKEN = githubToken;
   if (githubConfigDir) env.GH_CONFIG_DIR = githubConfigDir;
   return env;
@@ -125,7 +130,7 @@ function prepare(route, { cwd, timeoutSec, tempDir, roots, githubConfigDir, prev
   return { githubToken, githubConfigDir, credentialPaths, auth: { requested: "subscription", observed: auth.authMethod, positive: true } };
 }
 
-function settings(roots, protectedPaths, credentialPaths, { packRoot, skillsRoot } = {}) {
+function settings(roots, protectedPaths, credentialPaths, { packRoot, skillsRoot, linearPath } = {}) {
   if (!Array.isArray(credentialPaths) || !credentialPaths.length)
     throw new Error("GitHub credential source protections missing; prepare subscription launch again");
   const readRoots = [...new Set([packRoot, skillsRoot].filter(Boolean))];
@@ -143,8 +148,8 @@ function settings(roots, protectedPaths, credentialPaths, { packRoot, skillsRoot
       defaultMode: "dontAsk",
       disableBypassPermissionsMode: "disable",
       allow: [...roots.map(root => "Edit(" + pattern(root) + ")"), "Bash(gh api:*)",
-        ...readRoots.map(root => "Read(" + pattern(root) + ")")],
-      deny: ["WebFetch", "WebSearch", ...denied.map(root => "Edit(" + pattern(root) + ")"),
+        ...readRoots.map(root => "Read(" + pattern(root) + ")"), ...allowedLinearTools(linearPath)],
+      deny: ["WebFetch", "WebSearch", ...deniedLinearTools(linearPath), ...denied.map(root => "Edit(" + pattern(root) + ")"),
         ...credentialPaths.flatMap(value => ["Read(" + absolute(value) + ")", "Read(" + pattern(value) + ")",
           "Edit(" + absolute(value) + ")"])],
     },
@@ -156,10 +161,30 @@ function settings(roots, protectedPaths, credentialPaths, { packRoot, skillsRoot
         allowMachLookup: ["com.apple.trustd", "com.apple.trustd.agent"] },
     },
     disableAllHooks: true,
-    disableClaudeAiConnectors: true,
+    disableClaudeAiConnectors: linearPath?.kind !== "connector",
     enableAllProjectMcpServers: false,
+    // MONO-572: only the worker's Linear server may connect; an empty list blocks every server.
+    allowedMcpServers: linearPath?.kind === "connector" ? [{ serverUrl: CONNECTOR_URL }]
+      : linearPath?.kind === "mcp" ? [{ serverName: USER_SERVER }] : [],
     enabledPlugins: {},
   };
+}
+
+// The connector path cannot use --strict-mcp-config (it drops claude.ai connectors); allowedMcpServers closes it instead.
+function mcpArgs(entry) {
+  if (entry.linearPath?.kind === "connector") return [];
+  if (entry.linearPath?.kind === "mcp") {
+    if (!path.isAbsolute(entry.mcpConfigFile ?? "")) throw new Error("Claude Linear server configuration file missing; launch again");
+    return ["--strict-mcp-config", "--mcp-config", entry.mcpConfigFile];
+  }
+  return ["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}'];
+}
+// The strict --mcp-config of the mcp path: the user's `linear` server alone, as Claude Code keeps it.
+function mcpConfig(entry, { home = os.homedir() } = {}) {
+  if (entry.linearPath?.kind !== "mcp") return null;
+  const server = userServerConfig({ cwd: entry.worktree, home, scope: entry.linearPath.scope });
+  if (!server) throw new Error(`linear-unavailable: the ${USER_SERVER} MCP server definition is gone from ~/.claude.json; restore it and retry`);
+  return { mcpServers: { [USER_SERVER]: server } };
 }
 
 function invocation(entry, { prompt, resume }) {
@@ -167,7 +192,7 @@ function invocation(entry, { prompt, resume }) {
     resume ? "--resume" : "--session-id", entry.thread_id,
     "--model", entry.model_launch.model_parameter, "--effort", entry.model_launch.effort_parameter,
     "--permission-mode", "dontAsk", "--settings", entry.settingsFile, "--setting-sources", "",
-    "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--no-chrome",
+    ...mcpArgs(entry), "--no-chrome",
     "--tools", tools.join(","), "--disallowedTools", "WebFetch,WebSearch"];
   return { command: "claude", args, stdin: prompt };
 }
@@ -191,11 +216,23 @@ function startupEvent(event, entry, state) {
     if (identity.model !== entry.model_launch.model_parameter) throw new Error("Claude startup model differs from requested model; repair the model route and retry");
     if (identity.permissionMode !== "dontAsk") throw new Error("Claude startup permission mode not dontAsk; inspect managed settings");
     if (identity.apiKeySource !== "none") throw new Error("Claude startup is not the confirmed subscription route; run claude auth login");
-    if (!Array.isArray(identity.mcp_servers) || identity.mcp_servers.length)
+    // MONO-572: exactly the worker's Linear server, connected, and exactly the allowed Linear tools.
+    const server = linearServer(entry.linearPath);
+    if (!Array.isArray(identity.mcp_servers) || !Array.isArray(identity.tools))
+      throw new Error("Claude startup identity has no server or tool list; inspect retained logs");
+    if (!server && identity.mcp_servers.length)
       throw new Error("Claude startup connectors are not empty; inspect strict MCP configuration");
-    if (!Array.isArray(identity.tools) || tools.some(tool => !identity.tools.includes(tool)) || identity.tools.some(tool => !tools.includes(tool) ||
+    if (server && (identity.mcp_servers.length !== 1 || identity.mcp_servers[0]?.name !== server.name || identity.mcp_servers[0]?.status !== "connected"))
+      throw new Error(`Claude startup connectors (MCP servers) are not exactly ${server.name} connected (observed ${JSON.stringify(identity.mcp_servers.map(item => `${item?.name}:${item?.status}`))}); ` +
+        "inspect the Linear connection and the managed allowedMcpServers");
+    const builtIn = identity.tools.filter(tool => !String(tool).startsWith("mcp__")), mcp = identity.tools.filter(tool => String(tool).startsWith("mcp__"));
+    if (tools.some(tool => !builtIn.includes(tool)) || builtIn.some(tool => !tools.includes(tool) ||
         (Object.hasOwn(networkPolicy, tool) && networkPolicy[tool] !== "sandbox-allowlist")))
       throw new Error("Claude startup tool has no permitted network policy; inspect the managed tool list");
+    const allowed = allowedLinearTools(entry.linearPath), extra = mcp.filter(tool => !allowed.includes(tool)), missing = allowed.filter(tool => !mcp.includes(tool));
+    if (extra.length || missing.length)
+      throw new Error(`Claude startup Linear tools differ from the allowed set (${[extra.length && `not allowed: ${extra.join(", ")}`,
+        missing.length && `missing: ${missing.join(", ")}`].filter(Boolean).join("; ")}); a new Linear tool goes to OTHER_LINEAR_TOOLS in scripts/transports/claude-linear.mjs`);
   }
   if (event?.type === "result" && event.is_error === true)
     throw new Error("Claude startup response failed; inspect retained logs and run claude auth login if login failed");
@@ -352,6 +389,8 @@ function commandOutput(event) {
 
 export const claudeCli = Object.freeze({
   transport: "claude-cli", workerRoles: Object.freeze(["worker-claude"]), complexRole: null,
+  // MONO-572: the worker writes and reads back its own Issue records through one Linear server (claude-linear.mjs).
+  linearWrites: true, resolveLinearPath, legacyLinearPath: Object.freeze({ kind: "none" }), mcpConfig,
   handshakeModes: Object.freeze(["resume"]), correlatesReports: true, logLiveness: true,
   deliveryDifferences: Object.freeze(["Start acknowledgement stops the worker; the orchestrator applies/read-backs moves and resumes the same session.",
     "Pre-PR review uses external collection on committed heads only; no in-worker review pass."]),

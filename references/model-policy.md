@@ -21,7 +21,7 @@ Link `role:<role>` to `#roles`; report values. Source:
 | `code-review-checker` | `claude-opus-5-5` | `high` | Finding checker. | Owner. |
 | `autoreview` | `claude-opus-5-5` | tiny: `low`; standard: `medium`; deep: `high`; risky: `high`; riskyCritical: `xhigh` | Legacy pins/configs; never runs. | Owner. |
 
-`idea-helper`/`scout`: `resolveRole` takes actual `host: "claude-code"|"codex"` (default codex). `models.roles.<role>` overrides; omissions inherit. Stages use `scout`;
+`idea-helper`/`scout`: `resolveRole` takes actual `host: "claude-code"|"codex"` (default codex). Stages use `scout`;
 `idea-helper` stays for configs; Claude scouts require the short alias.
 
 ## Reviewer and producer
@@ -38,7 +38,7 @@ model, effort|effortByRisk, provider); omissions inherit, unknown fields/secrets
 or `gpt-latest`|`claude-latest` (the pack's model for that role; pins get the name).
 `orchestrator` and `second-voice-alt` cannot be overridden; Second Voice requires
 native Codex. Workers: codex-cli → worker-default|worker-complex; claude-cli →
-worker-claude (native subscription).
+worker-claude (native subscription, own Linear server).
 
 Before registration: Codex model/effort in `codex debug models --bundled`, Claude
 in `models.claudeModels`; refusal spends no attempt. Claude Code refusing it at

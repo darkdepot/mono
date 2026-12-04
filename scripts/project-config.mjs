@@ -12,6 +12,7 @@ import { validatePolishGate } from "./polish-gate.mjs";
 
 import { validateQaConfig } from "./qa-recipe.mjs";
 import { validateDeployConfig } from './deploy-config.mjs';
+import { deliveryCapability, workerTransport } from "./worker-transport.mjs";
 
 const CONFIG_RELATIVE_PATH = ".agents/mono-workflow.config.json";
 const LEGACY_CONFIG_RELATIVE_PATH = ".agents/mono-workflow.config.md";
@@ -311,6 +312,9 @@ export function validateConfig(config, failures) {
       if ("transport" in orchestration && orchestration.transport !== null && !allowedTransports.includes(orchestration.transport)) {
         failures.push(`Project config orchestration.transport must be one of: ${allowedTransports.join(", ")}`);
       }
+      // MONO-572: a managed worker transport that declares it cannot deliver is refused when the settings are saved.
+      if (workerTransport(orchestration.transport) && !deliveryCapability(orchestration.transport).ok)
+        failures.push(`Project config orchestration.transport: ${deliveryCapability(orchestration.transport).reason}`);
       if (
         "maxParallelWorkers" in orchestration &&
         orchestration.maxParallelWorkers !== null &&

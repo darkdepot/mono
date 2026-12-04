@@ -17,3 +17,20 @@ export function workerLog(filename) {
   if (!transport) throw new Error(`unsupported worker journal transport: ${name}`);
   return { ...parsed, transport };
 }
+
+// MONO-572: what a transport the owner can select needs to deliver an Issue. Every managed worker transport declares
+// linearWrites (its worker writes and reads back its own Issue records) and, when that depends on the host, a
+// resolveLinearPath probe. Transports without a managed worker (claude-code-desktop, fallback) cannot be dispatched.
+// The static answer is deterministic (config validation); the host answer probes this machine (settings check, choose).
+export function deliveryCapability(name) {
+  const transport = workerTransport(name);
+  if (!transport) return { ok: false, reason: `${name} has no managed delivery worker; dispatch.mjs launches codex-cli or claude-cli` };
+  if (transport.linearWrites !== true) return { ok: false, reason: `${name} delivery workers have no Linear MCP to write and read back their own comments and statuses` };
+  return { ok: true };
+}
+export function deliveryReadiness(name, { cwd = process.cwd(), env = process.env } = {}) {
+  const capability = deliveryCapability(name);
+  if (!capability.ok) return capability;
+  try { workerTransport(name).resolveLinearPath?.({ cwd, env }); return { ok: true }; }
+  catch (error) { return { ok: false, reason: `${name} cannot deliver on this computer: ${error.message}` }; }
+}

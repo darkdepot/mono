@@ -415,3 +415,23 @@ test('MONO-528 qa.seats: the product value, else the pack default 1; a pack defa
   fs.writeFileSync(path.join(older, 'scripts/settings-defaults.json'), JSON.stringify(rest));
   assert.equal(readSettings({ config: { projectName: 'Fixture' }, overlay: false, packRoot: older }).effective.qa.seats, 1);
 });
+
+// MONO-572: choosing a delivery worker that cannot deliver on this computer is refused when the choice is saved.
+test('choosing a delivery worker without a Linear path on this computer is refused, with the file unchanged', () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-transport-'));
+  try {
+    fs.mkdirSync(path.join(repo, '.agents'));
+    const main = path.join(repo, CONFIG_FILE);
+    fs.writeFileSync(main, JSON.stringify({ schemaVersion: 1, projectName: 'Fixture', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } }));
+    const bytes = fs.readFileSync(main);
+    const choose = (value, linear) => spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo, '--set', `orchestration.transport=${value}`],
+      { encoding: 'utf8', env: { ...process.env, MONO_CLAUDE_PROBE_BIN: path.resolve('scripts/test-fixtures/fake-claude-linear.mjs'), MONO_FAKE_CLAUDE_LINEAR: JSON.stringify(linear) } });
+    const refused = choose('claude-cli', { connector: 'absent' });
+    assert.equal(refused.status, 3, refused.stderr);
+    assert.match(refused.stderr, /^choice: claude-cli cannot deliver on this computer: linear-unavailable: no Linear connection in Claude Code/);
+    assert.deepEqual(fs.readFileSync(main), bytes);
+    const chosen = choose('claude-cli', {});
+    assert.equal(chosen.status, 0, chosen.stderr);
+    assert.equal(JSON.parse(fs.readFileSync(main, 'utf8')).orchestration.transport, 'claude-cli');
+  } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+});
