@@ -1,0 +1,30 @@
+{
+  "toolPatterns": [
+    "(?:^|_)(?:send|deliver|forward|reply|post|publish|schedule|draft_and_send)_(?:message|mail|email|dm|sms|text|chat|file|notification|invite|invitation|whatsapp|telegram)(?:_|$)",
+    "(?:^|_)(?:messages?|emails?|invitations?)_(?:send|reply|forward|create_invite)(?:_|$)",
+    "(?:^|_)(?:invite_(?:user|users|attendee|attendees|member|members|guest|guests)|add_attendees?|chat_post_message|incoming_webhook|trigger_webhook)(?:_|$)",
+    "(?:^|_)(?:calendar|calendly|outlook|gcal)[a-z0-9_]*_(?:create|update|patch|insert|book|schedule)_(?:calendar_)?(?:event|meeting|appointment)(?:_|$)",
+    "(?:^|_)(?:pay|send_money|transfer_money|send_funds|transfer_funds|withdraw_funds|make_payment|execute_payment|confirm_payment)(?:_|$)",
+    "(?:^|_)(?:create|send|execute|confirm|capture|submit|initiate|approve|release|schedule|process)_(?:payment|payment_intent|payout|transfer|refund|charge|withdrawal|invoice|bank_transfer|payment_link)(?:_|$)",
+    "(?:^|_)(?:payments?|payment_intents?|payouts?|transfers?|charges?|withdrawals?|invoices?)_(?:create|send|execute|confirm|capture|submit|initiate|approve|release|process)(?:_|$)"
+  ],
+  "appPatterns": [
+    "(?:^|_)(?:gmail|google_mail|outlook|slack|teams|discord|telegram|whatsapp|signal|messenger|mailgun|sendgrid|twilio)(?:_|$)",
+    "(?:^|_)(?:google_calendar|apple_calendar|calendar|calendly|stripe|paypal|wise|square|adyen|revolut|venmo|bybit|binance|coinbase)(?:_|$)"
+  ],
+  "domains": [
+    "api.mailgun.net", "api.sendgrid.com", "api.telegram.org", "api.twilio.com",
+    "business.whatsapp.com", "discord.com", "gmail.googleapis.com", "graph.facebook.com",
+    "graph.microsoft.com", "hooks.slack.com", "slack.com", "smtp.gmail.com",
+    "api.calendly.com", "calendar.google.com", "calendar.googleapis.com", "www.googleapis.com",
+    "api.adyen.com", "api.binance.com", "api.bybit.com", "api.coinbase.com", "api.paypal.com",
+    "api.paypalobjects.com", "api.revolut.com", "api.squareup.com", "api.stripe.com",
+    "api.venmo.com", "api.wise.com", "payments.revolut.com"
+  ],
+  "bridgeDefaults": [
+    { "service": "waha", "port": 3000 },
+    { "service": "wppconnect", "port": 21465 },
+    { "service": "evolution-api", "port": 8080 },
+    { "service": "signal-cli-rest-api", "port": 8080 }
+  ]
+}

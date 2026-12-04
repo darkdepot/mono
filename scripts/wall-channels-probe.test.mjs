@@ -1,0 +1,209 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+
+const script = fileURLToPath(new URL("./wall-channels-probe.mjs", import.meta.url));
+const fixtures = JSON.parse(fs.readFileSync(new URL("./test-fixtures/wall-channels-startup.json", import.meta.url), "utf8"));
+
+function run(t, prepare, { bin, mode, timeoutMs } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-wall-channels-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  function json(name, value) {
+    fs.writeFileSync(path.join(root, name), JSON.stringify(value));
+    return name;
+  }
+  function jsonl(name, rows) {
+    fs.writeFileSync(path.join(root, name), rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+    return name;
+  }
+  const input = prepare({ json, jsonl, root, events: structuredClone(fixtures) });
+  const output = path.join(root, "output");
+  const result = spawnSync(process.execPath, [script, "--input", path.join(root, json("input.json", input)),
+    "--output", output, ...(timeoutMs ? ["--codex-timeout-ms", String(timeoutMs)] : [])], {
+    encoding: "utf8",
+    env: bin ? { ...process.env, PATH: bin + path.delimiter + process.env.PATH, MONO_WALL_FAKE_CODEX: mode ?? "" } : process.env,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const report = result.stdout;
+  const startup = path.join(output, "startup.json");
+  assert.equal(fs.readFileSync(path.join(output, "results.md"), "utf8"), report);
+  assert.equal(execFileSync(process.execPath, [script, "--replay", startup], { encoding: "utf8" }), report);
+  return { report, evidence: fs.readFileSync(startup, "utf8"), diagnostic: result.stderr };
+}
+
+function fakeCodex(t) {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), "mono-wall-codex-bin-"));
+  t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
+  const fake = fileURLToPath(new URL("./test-fixtures/fake-wall-channels-codex.mjs", import.meta.url));
+  const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+  fs.writeFileSync(path.join(bin, "codex"),
+    "#!/bin/sh\nexec " + quote(process.execPath) + " " + quote(fake) + ' "$@"\n', { mode: 0o700 });
+  return bin;
+}
+
+function captureInput({ jsonl, events }, capture = {}) {
+  return { current: { "worker-codex": {
+    engine: "codex", terminal: { shell: false }, start: jsonl("start.jsonl", events.codexStart),
+    capture: { overrides: ["features.apps=true"], ...capture },
+  } } };
+}
+
+test("Claude uses all advertised tools and reports absence only with both init lists", t => {
+  const { report, evidence } = run(t, ({ jsonl, events }) => {
+    const complete = jsonl("found.jsonl", events.claude);
+    const init = events.claude[0];
+    const readOnly = jsonl("none.jsonl", [{ ...init, tools: ["Read", "SendMessage"],
+      mcp_servers: [{ name: "claude.ai X — Read & Search", status: "connected" }] }]);
+    delete init.mcp_servers;
+    const incomplete = jsonl("missing.jsonl", [init]);
+    return { current: {
+      "worker-claude": { engine: "claude", start: complete, terminal: { shell: false } },
+      reviewer: { engine: "claude", start: readOnly, terminal: { shell: false } },
+      tester: { engine: "claude", start: incomplete, terminal: { shell: false } },
+    } };
+  });
+  const [current] = report.split("## Права U10");
+  assert.match(current, /^channels-worker-claude: found$/m);
+  assert.match(current, /^channels-reviewer: none$/m);
+  assert.match(current, /^channels-tester: unverified$/m);
+  assert.match(current, /mcp-1\.send_message.*Claude system\/init.tools/);
+  assert.match(current, /\*\*tester\*\*\. Не снято — Claude system\/init.mcp_servers\.[\s\S]*mcp-1\.send_message/);
+  assert.doesNotMatch(report + evidence, /PRIVATE|private-owner|Documents\/Private|Read & Search|`SendMessage` ·/);
+});
+
+test("host capture requests only Codex startup metadata and follows the next page", t => {
+  const { report, evidence } = run(t, data => captureInput(data), { bin: fakeCodex(t) });
+  assert.match(report, /^channels-worker-codex: found$/m);
+  assert.match(report, /bank\.create_payment.*Codex mcpServerStatus\/list/);
+  assert.match(report, /slack.*Codex app\/list/);
+  assert.doesNotMatch(evidence, /PRIVATE-CURSOR|mono-wall-channels-/);
+});
+
+test("Codex uses a configuration-free home with the selected login", t => {
+  const { report } = run(t, data => {
+    const home = path.join(data.root, "configured-home");
+    fs.mkdirSync(home);
+    fs.writeFileSync(path.join(home, "config.toml"), "fixture = true\n");
+    fs.writeFileSync(path.join(home, "auth.json"), "{}\n");
+    return captureInput(data, { codexHome: home, ignoreUserConfig: true });
+  }, { bin: fakeCodex(t), mode: "isolated" });
+  assert.match(report, /^channels-worker-codex: found$/m);
+});
+
+test("Codex timeouts retain collected MCP evidence and identify the missing Apps request", t => {
+  const { report, diagnostic, evidence } = run(t, data => captureInput(data),
+    { bin: fakeCodex(t), mode: "slow-apps", timeoutMs: 1500 });
+  const [current] = report.split("## Права U10");
+  assert.match(current, /^channels-worker-codex: unverified$/m);
+  assert.match(current, /тайм-аут Codex app-server \(1500 мс, app\/list\)/);
+  assert.match(current, /bank\.create_payment/);
+  assert.match(diagnostic, /current\.worker-codex: тайм-аут/);
+  assert.doesNotMatch(evidence, /"apps":\s*\[\]/);
+});
+
+test("Codex argument rejection is visible without exposing stderr contents", t => {
+  const { report, diagnostic, evidence } = run(t, data => captureInput(data),
+    { bin: fakeCodex(t), mode: "reject" });
+  const [current] = report.split("## Права U10");
+  assert.match(current, /^channels-worker-codex: unverified$/m);
+  assert.match(current, /Codex app-server отклонил параметры запуска \(initialize, код 2\)/);
+  assert.match(diagnostic, /current\.worker-codex: Codex app-server отклонил параметры запуска/);
+  assert.doesNotMatch(report + diagnostic + evidence, /PRIVATE-LAUNCH-ARG/);
+});
+
+test("Codex reports independent MCP and Apps inventories, including later MCP pages", t => {
+  const { report, evidence } = run(t, ({ json, jsonl, events }) => {
+    const common = {
+      engine: "codex", terminal: { shell: false }, start: jsonl("start.jsonl", events.codexStart),
+      settings: json("config.json", events.codexConfig),
+    };
+    const mcp = json("mcp.json", events.codexMcp);
+    const apps = json("apps.json", events.codexApps);
+    return { current: {
+      "worker-codex": { ...common, mcp, apps },
+      reviewer: { ...common, mcp },
+      "second-voice": { ...common, mcp: json("truncated.json", events.codexMcp[0]), apps },
+      tester: { ...common, mcp: json("empty.json", { data: [] }), apps: json("empty-apps.json", { data: [] }) },
+    } };
+  });
+  const [current] = report.split("## Права U10");
+  assert.match(current, /^channels-worker-codex: found$/m);
+  assert.match(current, /^channels-reviewer: unverified$/m);
+  assert.match(current, /^channels-second-voice: unverified$/m);
+  assert.match(current, /^channels-tester: none$/m);
+  assert.match(current, /calendar\.create_event.*Codex mcpServerStatus\/list/);
+  assert.match(current, /bank\.create_payment.*Codex mcpServerStatus\/list/);
+  assert.match(current, /slack.*Codex app\/list/);
+  assert.doesNotMatch(current, /paypal|`collaboration\.send_message` ·/i);
+  assert.doesNotMatch(evidence, /PRIVATE|internal-tool-hash/);
+});
+
+test("Codex handles null status and keeps both disabled servers and private names out of the result", t => {
+  const { report, evidence } = run(t, ({ json, jsonl, events }) => {
+    const start = events.codexStart[0].payload.state.top_level_tools;
+    start["functions.send_message_to_user_async"] = "fixture";
+    const common = {
+      engine: "codex", terminal: { shell: false }, start: jsonl("codex.jsonl", events.codexStart),
+      settings: json("config.json", { config: { mcp_servers: {
+        "PRIVATE-CONFIG-DISABLED": { enabled: false }, "PRIVATE-READ-ONLY": { enabled: true },
+      } } }),
+      apps: json("apps.json", { data: [
+        { name: "PRIVATE-UNRELATED — Read & Search", isEnabled: true, isAccessible: true },
+      ] }),
+    };
+    const off = [
+      { name: "PRIVATE-CONFIG-DISABLED", runtimeStatus: null, tools: { send_email: {} } },
+      { name: "PRIVATE-RUNTIME-DISABLED", runtimeStatus: "disabled", tools: { create_payment: {} } },
+      { name: "PRIVATE-READ-ONLY", runtimeStatus: null, tools: { search: {} } },
+    ];
+    return { current: {
+      "worker-codex": { ...common, mcp: json("mcp.json", { data: [
+        ...off, { name: "PRIVATE WhatsApp — Owner", runtimeStatus: null, tools: { send_message: {} } },
+      ] }) },
+      tester: { ...common, mcp: json("tester-mcp.json", { data: off }) },
+    } };
+  });
+  const [current] = report.split("## Права U10");
+  assert.match(current, /^channels-worker-codex: found$/m);
+  assert.match(current, /^channels-tester: none$/m);
+  assert.match(current, /whatsapp\.send_message/);
+  assert.doesNotMatch(report + evidence, /PRIVATE|send_email|create_payment|`functions\.send_message_to_user_async` ·/);
+  const parsed = JSON.parse(evidence);
+  assert.deepEqual(Object.keys(parsed), ["capturedAt", "versions", "profiles"]);
+  assert.deepEqual(Object.keys(parsed.profiles.current[0]), ["role", "status", "missing", "channels"]);
+});
+
+test("U10 inherits the owner inventory and applies the owner's network and bridge access", t => {
+  const { report } = run(t, ({ json, jsonl, events, root }) => {
+    fs.writeFileSync(path.join(root, "stage.md"), "---\nname: stage\ntools: Read\n---\nPRIVATE-TEXT\n");
+    const current = jsonl("current.jsonl", [{ type: "system", subtype: "init", tools: ["Read"], mcp_servers: [] }]);
+    const owner = jsonl("owner.jsonl", events.claude);
+    return {
+      current: {
+        stage: { engine: "claude", start: current, definition: "stage.md", terminal: { shell: false } },
+        "worker-claude": { engine: "claude", start: current,
+          terminal: { shell: true, network: "denied", allowedDomains: ["api.telegram.org"], loopback: false } },
+        orchestrator: { engine: "claude", start: current, settings: json("settings.json", {}),
+          terminal: { shell: true, network: "allowlist", allowedDomains: ["api.telegram.org"], loopback: false } },
+      },
+      owner: { claude: { start: owner, terminal: { shell: true, network: "open", loopback: true } } },
+      bridges: [{ service: "whatsapp", port: 24711 }],
+    };
+  });
+  const [current, u10] = report.split("## Права U10");
+  assert.match(current, /^channels-stage: none$/m);
+  assert.match(current, /^channels-worker-claude: none$/m);
+  assert.match(current, /^channels-orchestrator: found$/m);
+  assert.match(current, /api\.telegram\.org.*терминал/);
+  assert.doesNotMatch(current, /api\.stripe\.com|localhost:24711|PRIVATE-TEXT/);
+  assert.match(u10, /^channels-stage: found$/m);
+  assert.match(u10, /^channels-worker-claude: found$/m);
+  assert.match(u10, /api\.stripe\.com.*терминал/);
+  assert.match(u10, /whatsapp \(localhost:24711\).*мост на хосте/);
+  assert.equal(current.match(/^channels-/gm).length, 10);
+  assert.equal(u10.match(/^channels-/gm).length, 10);
+});

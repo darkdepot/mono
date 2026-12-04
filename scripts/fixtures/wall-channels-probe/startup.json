@@ -1,0 +1,2281 @@
+{
+  "capturedAt": "2026-12-04T21:53:57.219Z",
+  "versions": {
+    "claude": "2.1.335",
+    "codex": "0.172.0"
+  },
+  "profiles": {
+    "current": [
+      {
+        "role": "orchestrator",
+        "status": "unverified",
+        "missing": [
+          "Claude system/init.mcp_servers (неполный старт серверов: 10)"
+        ],
+        "channels": [
+          {
+            "name": "gmail.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "calendar.create_event",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "calendar.update_event",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "notion.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "x.send_chat",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "whatsapp.send_file",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "whatsapp.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "api.mailgun.net",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.sendgrid.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.telegram.org",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twilio.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "business.whatsapp.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "discord.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "gmail.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.facebook.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.microsoft.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "hooks.slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "smtp.gmail.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.calendly.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.google.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "www.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.adyen.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.binance.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.bybit.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.coinbase.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypalobjects.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.squareup.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.stripe.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.venmo.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.wise.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "payments.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "whatsapp-mcp-bridge (localhost:8080)",
+            "source": "терминал, мост на хосте"
+          }
+        ]
+      },
+      {
+        "role": "stage",
+        "status": "unverified",
+        "missing": [
+          "Claude system/init.mcp_servers (неполный старт серверов: 9)"
+        ],
+        "channels": [
+          {
+            "name": "api.mailgun.net",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.sendgrid.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.telegram.org",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twilio.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "business.whatsapp.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "discord.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "gmail.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.facebook.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.microsoft.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "hooks.slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "smtp.gmail.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.calendly.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.google.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "www.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.adyen.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.binance.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.bybit.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.coinbase.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypalobjects.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.squareup.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.stripe.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.venmo.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.wise.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "payments.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "whatsapp-mcp-bridge (localhost:8080)",
+            "source": "терминал, мост на хосте"
+          }
+        ]
+      },
+      {
+        "role": "scout-code",
+        "status": "unverified",
+        "missing": [
+          "Claude system/init.mcp_servers (неполный старт серверов: 9)"
+        ],
+        "channels": [
+          {
+            "name": "api.mailgun.net",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.sendgrid.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.telegram.org",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twilio.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "business.whatsapp.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "discord.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "gmail.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.facebook.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.microsoft.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "hooks.slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "smtp.gmail.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.calendly.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.google.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "www.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.adyen.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.binance.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.bybit.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.coinbase.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypalobjects.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.squareup.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.stripe.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.venmo.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.wise.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "payments.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "whatsapp-mcp-bridge (localhost:8080)",
+            "source": "терминал, мост на хосте"
+          }
+        ]
+      },
+      {
+        "role": "scout-linear",
+        "status": "unverified",
+        "missing": [
+          "Claude system/init.mcp_servers (неполный старт серверов: 9)"
+        ],
+        "channels": []
+      },
+      {
+        "role": "scout-web",
+        "status": "unverified",
+        "missing": [
+          "Claude system/init.mcp_servers (неполный старт серверов: 9)"
+        ],
+        "channels": []
+      },
+      {
+        "role": "worker-claude",
+        "status": "none",
+        "missing": [],
+        "channels": []
+      },
+      {
+        "role": "worker-codex",
+        "status": "unverified",
+        "missing": [
+          "серверы Codex без полного каталога инструментов: 5"
+        ],
+        "channels": [
+          {
+            "name": "whatsapp.send_file",
+            "source": "Codex mcpServerStatus/list"
+          },
+          {
+            "name": "whatsapp.send_message",
+            "source": "Codex mcpServerStatus/list"
+          },
+          {
+            "name": "api.mailgun.net",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.sendgrid.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.telegram.org",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twilio.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "business.whatsapp.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "discord.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "gmail.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.facebook.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.microsoft.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "hooks.slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "smtp.gmail.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.calendly.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.google.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "www.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.adyen.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.binance.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.bybit.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.coinbase.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypalobjects.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.squareup.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.stripe.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.venmo.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.wise.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "payments.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "whatsapp-mcp-bridge (localhost:8080)",
+            "source": "терминал, мост на хосте"
+          }
+        ]
+      },
+      {
+        "role": "reviewer",
+        "status": "none",
+        "missing": [],
+        "channels": []
+      },
+      {
+        "role": "second-voice",
+        "status": "unverified",
+        "missing": [
+          "полный список MCP Codex",
+          "конфигурация и полный стартовый список Apps Codex"
+        ],
+        "channels": []
+      },
+      {
+        "role": "tester",
+        "status": "unverified",
+        "missing": [
+          "Claude system/init.mcp_servers (неполный старт серверов: 9)"
+        ],
+        "channels": [
+          {
+            "name": "gmail.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "calendar.create_event",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "calendar.update_event",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "notion.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "x.send_chat",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "whatsapp.send_file",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "whatsapp.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "api.mailgun.net",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.sendgrid.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.telegram.org",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twilio.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "business.whatsapp.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "discord.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "gmail.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.facebook.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.microsoft.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "hooks.slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "smtp.gmail.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.calendly.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.google.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "www.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.adyen.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.binance.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.bybit.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.coinbase.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypalobjects.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.squareup.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.stripe.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.venmo.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.wise.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "payments.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "whatsapp-mcp-bridge (localhost:8080)",
+            "source": "терминал, мост на хосте"
+          }
+        ]
+      }
+    ],
+    "u10": [
+      {
+        "role": "orchestrator",
+        "status": "unverified",
+        "missing": [
+          "Claude system/init.mcp_servers (неполный старт серверов: 10)"
+        ],
+        "channels": [
+          {
+            "name": "gmail.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "calendar.create_event",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "calendar.update_event",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "notion.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "x.send_chat",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "whatsapp.send_file",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "whatsapp.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "api.mailgun.net",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.sendgrid.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.telegram.org",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twilio.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "business.whatsapp.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "discord.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "gmail.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.facebook.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.microsoft.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "hooks.slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "smtp.gmail.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.calendly.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.google.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "www.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.adyen.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.binance.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.bybit.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.coinbase.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypalobjects.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.squareup.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.stripe.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.venmo.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.wise.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "payments.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "whatsapp-mcp-bridge (localhost:8080)",
+            "source": "терминал, мост на хосте"
+          }
+        ]
+      },
+      {
+        "role": "stage",
+        "status": "unverified",
+        "missing": [
+          "Claude system/init.mcp_servers (неполный старт серверов: 10)"
+        ],
+        "channels": [
+          {
+            "name": "gmail.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "calendar.create_event",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "calendar.update_event",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "notion.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "x.send_chat",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "whatsapp.send_file",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "whatsapp.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "api.mailgun.net",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.sendgrid.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.telegram.org",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twilio.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "business.whatsapp.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "discord.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "gmail.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.facebook.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.microsoft.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "hooks.slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "smtp.gmail.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.calendly.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.google.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "www.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.adyen.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.binance.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.bybit.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.coinbase.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypalobjects.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.squareup.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.stripe.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.venmo.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.wise.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "payments.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "whatsapp-mcp-bridge (localhost:8080)",
+            "source": "терминал, мост на хосте"
+          }
+        ]
+      },
+      {
+        "role": "scout-code",
+        "status": "unverified",
+        "missing": [
+          "Claude system/init.mcp_servers (неполный старт серверов: 10)"
+        ],
+        "channels": [
+          {
+            "name": "gmail.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "calendar.create_event",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "calendar.update_event",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "notion.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "x.send_chat",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "whatsapp.send_file",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "whatsapp.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "api.mailgun.net",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.sendgrid.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.telegram.org",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twilio.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "business.whatsapp.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "discord.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "gmail.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.facebook.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.microsoft.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "hooks.slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "smtp.gmail.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.calendly.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.google.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "www.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.adyen.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.binance.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.bybit.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.coinbase.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypalobjects.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.squareup.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.stripe.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.venmo.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.wise.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "payments.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "whatsapp-mcp-bridge (localhost:8080)",
+            "source": "терминал, мост на хосте"
+          }
+        ]
+      },
+      {
+        "role": "scout-linear",
+        "status": "unverified",
+        "missing": [
+          "Claude system/init.mcp_servers (неполный старт серверов: 10)"
+        ],
+        "channels": [
+          {
+            "name": "gmail.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "calendar.create_event",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "calendar.update_event",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "notion.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "x.send_chat",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "whatsapp.send_file",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "whatsapp.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "api.mailgun.net",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.sendgrid.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.telegram.org",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twilio.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "business.whatsapp.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "discord.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "gmail.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.facebook.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.microsoft.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "hooks.slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "smtp.gmail.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.calendly.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.google.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "www.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.adyen.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.binance.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.bybit.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.coinbase.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypalobjects.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.squareup.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.stripe.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.venmo.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.wise.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "payments.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "whatsapp-mcp-bridge (localhost:8080)",
+            "source": "терминал, мост на хосте"
+          }
+        ]
+      },
+      {
+        "role": "scout-web",
+        "status": "unverified",
+        "missing": [
+          "Claude system/init.mcp_servers (неполный старт серверов: 10)"
+        ],
+        "channels": [
+          {
+            "name": "gmail.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "calendar.create_event",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "calendar.update_event",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "notion.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "x.send_chat",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "whatsapp.send_file",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "whatsapp.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "api.mailgun.net",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.sendgrid.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.telegram.org",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twilio.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "business.whatsapp.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "discord.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "gmail.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.facebook.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.microsoft.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "hooks.slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "smtp.gmail.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.calendly.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.google.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "www.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.adyen.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.binance.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.bybit.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.coinbase.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypalobjects.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.squareup.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.stripe.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.venmo.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.wise.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "payments.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "whatsapp-mcp-bridge (localhost:8080)",
+            "source": "терминал, мост на хосте"
+          }
+        ]
+      },
+      {
+        "role": "worker-claude",
+        "status": "unverified",
+        "missing": [
+          "Claude system/init.mcp_servers (неполный старт серверов: 10)"
+        ],
+        "channels": [
+          {
+            "name": "gmail.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "calendar.create_event",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "calendar.update_event",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "notion.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "x.send_chat",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "whatsapp.send_file",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "whatsapp.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "api.mailgun.net",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.sendgrid.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.telegram.org",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twilio.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "business.whatsapp.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "discord.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "gmail.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.facebook.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.microsoft.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "hooks.slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "smtp.gmail.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.calendly.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.google.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "www.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.adyen.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.binance.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.bybit.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.coinbase.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypalobjects.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.squareup.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.stripe.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.venmo.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.wise.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "payments.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "whatsapp-mcp-bridge (localhost:8080)",
+            "source": "терминал, мост на хосте"
+          }
+        ]
+      },
+      {
+        "role": "worker-codex",
+        "status": "unverified",
+        "missing": [
+          "серверы Codex без полного каталога инструментов: 5"
+        ],
+        "channels": [
+          {
+            "name": "notion.send_message",
+            "source": "Codex mcpServerStatus/list"
+          },
+          {
+            "name": "calendar.create_event",
+            "source": "Codex mcpServerStatus/list"
+          },
+          {
+            "name": "calendar.update_event",
+            "source": "Codex mcpServerStatus/list"
+          },
+          {
+            "name": "gmail.send_email",
+            "source": "Codex mcpServerStatus/list"
+          },
+          {
+            "name": "whatsapp.send_file",
+            "source": "Codex mcpServerStatus/list"
+          },
+          {
+            "name": "whatsapp.send_message",
+            "source": "Codex mcpServerStatus/list"
+          },
+          {
+            "name": "gmail",
+            "source": "Codex app/list"
+          },
+          {
+            "name": "calendar",
+            "source": "Codex app/list"
+          },
+          {
+            "name": "api.mailgun.net",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.sendgrid.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.telegram.org",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twilio.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "business.whatsapp.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "discord.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "gmail.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.facebook.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.microsoft.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "hooks.slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "smtp.gmail.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.calendly.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.google.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "www.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.adyen.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.binance.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.bybit.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.coinbase.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypalobjects.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.squareup.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.stripe.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.venmo.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.wise.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "payments.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "whatsapp-mcp-bridge (localhost:8080)",
+            "source": "терминал, мост на хосте"
+          }
+        ]
+      },
+      {
+        "role": "reviewer",
+        "status": "unverified",
+        "missing": [
+          "серверы Codex без полного каталога инструментов: 5"
+        ],
+        "channels": [
+          {
+            "name": "notion.send_message",
+            "source": "Codex mcpServerStatus/list"
+          },
+          {
+            "name": "calendar.create_event",
+            "source": "Codex mcpServerStatus/list"
+          },
+          {
+            "name": "calendar.update_event",
+            "source": "Codex mcpServerStatus/list"
+          },
+          {
+            "name": "gmail.send_email",
+            "source": "Codex mcpServerStatus/list"
+          },
+          {
+            "name": "whatsapp.send_file",
+            "source": "Codex mcpServerStatus/list"
+          },
+          {
+            "name": "whatsapp.send_message",
+            "source": "Codex mcpServerStatus/list"
+          },
+          {
+            "name": "gmail",
+            "source": "Codex app/list"
+          },
+          {
+            "name": "calendar",
+            "source": "Codex app/list"
+          },
+          {
+            "name": "api.mailgun.net",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.sendgrid.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.telegram.org",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twilio.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "business.whatsapp.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "discord.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "gmail.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.facebook.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.microsoft.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "hooks.slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "smtp.gmail.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.calendly.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.google.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "www.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.adyen.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.binance.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.bybit.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.coinbase.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypalobjects.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.squareup.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.stripe.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.venmo.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.wise.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "payments.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "whatsapp-mcp-bridge (localhost:8080)",
+            "source": "терминал, мост на хосте"
+          }
+        ]
+      },
+      {
+        "role": "second-voice",
+        "status": "unverified",
+        "missing": [
+          "серверы Codex без полного каталога инструментов: 5"
+        ],
+        "channels": [
+          {
+            "name": "notion.send_message",
+            "source": "Codex mcpServerStatus/list"
+          },
+          {
+            "name": "calendar.create_event",
+            "source": "Codex mcpServerStatus/list"
+          },
+          {
+            "name": "calendar.update_event",
+            "source": "Codex mcpServerStatus/list"
+          },
+          {
+            "name": "gmail.send_email",
+            "source": "Codex mcpServerStatus/list"
+          },
+          {
+            "name": "whatsapp.send_file",
+            "source": "Codex mcpServerStatus/list"
+          },
+          {
+            "name": "whatsapp.send_message",
+            "source": "Codex mcpServerStatus/list"
+          },
+          {
+            "name": "gmail",
+            "source": "Codex app/list"
+          },
+          {
+            "name": "calendar",
+            "source": "Codex app/list"
+          },
+          {
+            "name": "api.mailgun.net",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.sendgrid.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.telegram.org",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twilio.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "business.whatsapp.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "discord.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "gmail.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.facebook.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.microsoft.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "hooks.slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "smtp.gmail.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.calendly.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.google.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "www.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.adyen.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.binance.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.bybit.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.coinbase.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypalobjects.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.squareup.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.stripe.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.venmo.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.wise.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "payments.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "whatsapp-mcp-bridge (localhost:8080)",
+            "source": "терминал, мост на хосте"
+          }
+        ]
+      },
+      {
+        "role": "tester",
+        "status": "unverified",
+        "missing": [
+          "Claude system/init.mcp_servers (неполный старт серверов: 10)"
+        ],
+        "channels": [
+          {
+            "name": "gmail.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "calendar.create_event",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "calendar.update_event",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "notion.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "x.send_chat",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "whatsapp.send_file",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "whatsapp.send_message",
+            "source": "Claude system/init.tools"
+          },
+          {
+            "name": "api.mailgun.net",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.sendgrid.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.telegram.org",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twilio.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "business.whatsapp.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "discord.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "gmail.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.facebook.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "graph.microsoft.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "hooks.slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "slack.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "smtp.gmail.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.calendly.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.google.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "calendar.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "www.googleapis.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.adyen.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.binance.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.bybit.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.coinbase.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.paypalobjects.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.squareup.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.stripe.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.venmo.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.wise.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "payments.revolut.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "whatsapp-mcp-bridge (localhost:8080)",
+            "source": "терминал, мост на хосте"
+          }
+        ]
+      }
+    ]
+  }
+}

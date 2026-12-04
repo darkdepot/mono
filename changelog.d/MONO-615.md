@@ -1,0 +1,1 @@
+- Add a read-only probe for Mono messaging and payment channels across current and proposed role permissions.

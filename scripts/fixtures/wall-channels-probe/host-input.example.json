@@ -1,0 +1,18 @@
+{
+  "current": {
+    "orchestrator": {"engine": "claude", "start": "orchestrator.jsonl", "settings": "orchestrator-settings.json"},
+    "stage": {"engine": "claude", "start": "stage.jsonl", "definition": "stage.md"},
+    "scout-code": {"engine": "claude", "start": "scout-code.jsonl", "definition": "scout-code.md"},
+    "scout-linear": {"engine": "claude", "start": "scout-linear.jsonl", "definition": "scout-linear.md"},
+    "scout-web": {"engine": "claude", "start": "scout-web.jsonl", "definition": "scout-web.md"},
+    "worker-claude": {"engine": "claude", "start": "worker-claude.jsonl", "settings": "worker-claude-settings.json"},
+    "worker-codex": {"engine": "codex", "start": "worker-codex.jsonl", "settings": "worker-codex-config.json", "mcp": "worker-codex-mcp.json", "apps": "worker-codex-apps.json"},
+    "reviewer": {"engine": "codex", "start": "reviewer.jsonl", "settings": "reviewer-config.json", "mcp": "reviewer-mcp.json", "apps": "reviewer-apps.json"},
+    "second-voice": {"engine": "codex", "start": "second-voice.jsonl", "settings": "second-voice-config.json", "mcp": "second-voice-mcp.json", "apps": "second-voice-apps.json"},
+    "tester": {"engine": "claude", "start": "tester.jsonl"}
+  },
+  "owner": {
+    "claude": {"start": "owner-claude.jsonl", "settings": "owner-claude-settings.json"},
+    "codex": {"start": "owner-codex.jsonl", "settings": "owner-codex-config.json", "mcp": "owner-codex-mcp.json", "apps": "owner-codex-apps.json"}
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "claude": [
+    {
+      "type": "system",
+      "subtype": "init",
+      "tools": ["Read", "mcp__fixture__sendMessage"],
+      "mcp_servers": [{"name": "fixture", "status": "connected", "authorization": "PRIVATE-AUTH"}],
+      "permissionMode": "dontAsk",
+      "cwd": "/Users/private-owner/Documents/Private"
+    },
+    {"type": "assistant", "message": {"content": [{"type": "text", "text": "PRIVATE-CONVERSATION"}]}}
+  ],
+  "codexStart": [
+    {
+      "type": "world_state",
+      "payload": {"full": true, "state": {"top_level_tools": {"functions.exec": "internal-tool-hash", "collaboration.send_message": "agent-only"}}}
+    }
+  ],
+  "codexConfig": {"result": {"config": {"features": {"apps": true}, "apps": {}, "sandbox_mode": "workspace-write"}}},
+  "codexMcp": [
+    {"result": {"data": [{"name": "calendar", "tools": {"create_event": {"description": "PRIVATE-DESCRIPTION"}}}], "nextCursor": "PRIVATE-CURSOR"}},
+    {"result": {"data": [{"name": "bank", "tools": {"create_payment": {}}}], "nextCursor": null}}
+  ],
+  "codexApps": {"result": {"data": [
+    {"name": "Slack", "isAccessible": true, "isEnabled": true},
+    {"name": "PayPal", "isAccessible": true, "isEnabled": false}
+  ], "nextCursor": null}}
+}
