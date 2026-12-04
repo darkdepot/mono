@@ -49,8 +49,9 @@ function validateSandboxWrites(roots) {
   const claudeHome = resolvedLocation(path.join(os.homedir(), ".claude"));
   const denied = [...deniedFallbacks(roots), claudeHome];
   for (const root of roots) {
+    // Only the exact spelling of a fallback lifts its denial; another spelling of it stays denied.
     const blocker = denied.find(directory => inside(fold(root), fold(directory)) ||
-      (directory === claudeHome && fold(root) === fold(directory)));
+      (fold(root) === fold(directory) && (directory === claudeHome || root !== directory)));
     if (blocker) throw new Error(`Claude worker sandbox cannot write ${root}: it lies in ${blocker}, where the sandbox denies every write; ` +
       "move the worktree and writable roots outside it and retry");
   }
@@ -126,6 +127,10 @@ function githubConfiguration(roots, tempDir, credentialPaths, existing) {
 
 function prepare(route, { cwd, timeoutSec, tempDir, roots, githubConfigDir, previousCredentialPaths = [] }) {
   const credentialPaths = [...new Set([...previousCredentialPaths, ...githubCredentialPaths(process.env, cwd)])];
+  // MONO-577: the GitHub credential sources are write-denied too; a grant in one could never be written.
+  const shielded = roots.find(root => credentialPaths.some(value => root === value || inside(root, value)));
+  if (shielded) throw new Error(`Claude worker sandbox cannot write ${shielded}: it lies in a GitHub credential source the sandbox protects; ` +
+    "move the worktree and writable roots outside it and retry");
   githubConfigDir = githubConfiguration(roots, tempDir, credentialPaths, githubConfigDir);
   const env = environment(route, process.env, { timeoutSec, tempDir });
   // Claude appends this directory and implicitly permits sandbox writes there.

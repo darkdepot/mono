@@ -401,8 +401,20 @@ test("Claude refuses a write grant inside a place its sandbox always denies (MON
     /sandbox cannot write/);
   assert.throws(() => adapter.validateSandboxWrites([claudeHome]), /sandbox cannot write/);
   // Case-insensitive file systems reach the denied place under another spelling.
-  if (["darwin", "win32"].includes(process.platform))
+  if (["darwin", "win32"].includes(process.platform)) {
     assert.throws(() => adapter.validateSandboxWrites([path.join(temporary.toUpperCase(), "repo")]), /sandbox cannot write/);
+    // Only the exact spelling of a fallback lifts its denial in the generated sandbox.
+    assert.throws(() => adapter.validateSandboxWrites([temporary.toUpperCase()]), /sandbox cannot write/);
+  }
+});
+
+test("Claude launch refuses a worktree inside a GitHub credential source before registration (MONO-577)", async () => {
+  await fixture(async ({ scratch, request, start, registry, root }) => {
+    process.env.GH_CONFIG_DIR = scratch;
+    await assert.rejects(start("success"), /cannot write .*: it lies in a GitHub credential source/);
+    assert.deepEqual(registry(), {});
+    assert.equal(JSON.parse(fs.readFileSync(path.join(root, "launch-refusals", request.issue + "-a1.json"), "utf8")).attempt_registered, false);
+  });
 });
 
 test("Claude launch refuses a worktree inside the Claude temporary folder before registration (MONO-577)", async () => {
@@ -686,7 +698,8 @@ test("Claude resume refuses a live writer and changed pinned grants", async () =
 test("Claude refuses a GitHub configuration directory overlapping stored sources before registration", async () => {
   await fixture(async ({ start, repo, registry, root }) => {
     process.env.GH_CONFIG_DIR = repo;
-    await assert.rejects(start("success"), /GitHub private configuration directory unavailable.*repair the attempt configuration path/);
+    // MONO-577: the worktree inside a credential source is refused first, naming the unwritable grant.
+    await assert.rejects(start("success"), /it lies in a GitHub credential source|GitHub private configuration directory unavailable.*repair the attempt configuration path/);
     assert.deepEqual(registry(), {});
     assert.equal(JSON.parse(fs.readFileSync(path.join(root, "launch-refusals/MONO-999-a1.json"))).attempt_registered, false);
   });
