@@ -114,7 +114,17 @@ with the read-back. A request for start-handshake `wait` is refused.
 The review round follows worker-contract. Run the pack's plain
 `node '<pack-root>/scripts/delivery-state.mjs' wait-round --request '<round request>'`
 invocation in the foreground. Never background it or replace it with
-sleep/polling; a refused command is reported through the existing stop protocol.
+sleep/polling; a refused command follows the retry rule below.
+
+Bash runs in Claude Code's dontAsk mode. The tool result already carries the exit
+code: never append `echo "exit=$?"` or another exit-code echo to a command. A
+`permission_denied` is a call-form problem, not a missing right: retry once with
+only the command the work needs, copied verbatim and run alone, with everything
+appended or chained to it removed (`node check.mjs; echo "exit=$?"` becomes
+`node check.mjs`; a command that was already plain is retried as is). Only a
+second denial of that plain command stops through report-before-stop; the report
+quotes that exact command, never «all commands». A denied read the work does not
+need is skipped.
 
 The review round runs only in external collection on a committed head. Fix open
 findings, commit, write the returned request as the round request and wait for its result;

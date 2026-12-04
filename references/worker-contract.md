@@ -7,7 +7,7 @@
 Dispatch Issue/branch/worktree only; no branch changes/sub-workers/session
 management/other-Issue edits/orchestrator state (workers.json/ledger.md/
 control.json/dispatch/consumed/logs/other reports). Read-only: own
-consumed/<KEY>-gate-ack-a<N>.json and pinned own snapshot/design.json and
+consumed/<KEY>-gate-ack-a<N>.json, pinned own snapshot/design.json,
 snapshot/design/*.png. No secrets/.orchestrator commits/questions: mailbox recommendation, stop.
 Other registry/dispatch reads: gates only. Report before stops except passed pause
 ack. Sequenced stops park; standalone keeps statuses/certificates.
@@ -69,8 +69,8 @@ Denied mailbox: same uncommitted JSON fallback.
 ## Claude PR probe
 
 Claude Code 2.1.316/pack 0.42.0, `scripts/fixtures/claude-pr-replies/`.
-PR writes one bare `gh api`/Bash call; compound `permission_denied`: retry bare.
-Only bare denial: stop «нет права публиковать ответы»; no green.
+Denied Bash: retry just the needed command verbatim; again: stop, named.
+PR write: bare `gh api`; denied again: stop «нет права публиковать ответы»; no green.
 
 ## Context seam
 
@@ -167,7 +167,7 @@ head/merge-base receipt before judgment; no string substitutes.
 
 Code exits (blocked/needs-human too): criteria, summary (2–3 product-language lines, prose-check
 before generation),
-not_built/not_verified arrays (possibly empty); phase_result string.
+not_built/not_verified arrays, even empty; phase_result string.
 After admission capture-criteria freezes «Готово, когда:» (snapshot/start-read) into
 <root>/reports/<KEY>-criteria-a<N>.json, never report fields.
 Immutable: compare items before writes; no omission/addition/rewording/reorder;
@@ -224,7 +224,7 @@ denied: <worktree>/.orchestrator/<ISSUE-KEY>-mono-deliver.json. English JSON.
 
 Parked reasons: blocked, needs-decision, needs-human, drift-candidate, timed-out,
 scope-drift-needs-handoff, write-unconfirmed, evidence-limit (предел доказательств).
-Decisions: exact question/recommendation. Orchestrator writes a park only for a dead worker.
+Decisions: exact question/recommendation. Orchestrator writes parks only for dead workers.
 
 Issue «Как проверить»: verbatim/in order in verification_items;
 pass | deferred | not-run, no unrun pass; deferred owner and judgment/state. Repeat pins; standalone dispatched status, sequenced intermediate.

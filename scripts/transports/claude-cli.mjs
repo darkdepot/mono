@@ -29,6 +29,34 @@ function temporaryDirectory(roots) {
   return candidates[0];
 }
 
+// Places Claude Code falls back to for its own temporary files. The worker sandbox denies writes there unless a
+// granted root covers the whole place, so a grant inside one is unwritable (MONO-577).
+function sandboxFallbacks() {
+  return [path.join("/tmp", temporaryName()), path.join(os.tmpdir(), temporaryName()),
+    "/tmp/claude", "/private/tmp/claude", path.join(os.homedir(), ".npm/_logs"),
+    path.join(os.homedir(), ".claude/debug")].map(resolvedLocation);
+}
+const inside = (value, directory) => value.startsWith(directory + path.sep);
+function deniedFallbacks(roots) {
+  return sandboxFallbacks().filter(directory => !roots.some(root => directory === root || inside(directory, root)));
+}
+
+// MONO-577: before the attempt is registered, refuse a write grant the worker sandbox would deny on every write:
+// one inside a denied fallback, or in Claude's own folder, which launch always protects. A case-insensitive file
+// system (macOS, Windows) reaches a denied place under another spelling, so the comparison folds case there.
+function validateSandboxWrites(roots) {
+  const fold = value => process.platform === "darwin" || process.platform === "win32" ? value.toLowerCase() : value;
+  const claudeHome = resolvedLocation(path.join(os.homedir(), ".claude"));
+  const denied = [...deniedFallbacks(roots), claudeHome];
+  for (const root of roots) {
+    // Only the exact spelling of a fallback lifts its denial; another spelling of it stays denied.
+    const blocker = denied.find(directory => inside(fold(root), fold(directory)) ||
+      (fold(root) === fold(directory) && (directory === claudeHome || root !== directory)));
+    if (blocker) throw new Error(`Claude worker sandbox cannot write ${root}: it lies in ${blocker}, where the sandbox denies every write; ` +
+      "move the worktree and writable roots outside it and retry");
+  }
+}
+
 function validateRoute(route) {
   if (route?.engine !== "claude" || route.provider?.id !== "anthropic" ||
       route.provider.endpoint !== null || route.credentialEnv !== null)
@@ -99,6 +127,10 @@ function githubConfiguration(roots, tempDir, credentialPaths, existing) {
 
 function prepare(route, { cwd, timeoutSec, tempDir, roots, githubConfigDir, previousCredentialPaths = [] }) {
   const credentialPaths = [...new Set([...previousCredentialPaths, ...githubCredentialPaths(process.env, cwd)])];
+  // MONO-577: the GitHub credential sources are write-denied too; a grant in one could never be written.
+  const shielded = roots.find(root => credentialPaths.some(value => root === value || inside(root, value)));
+  if (shielded) throw new Error(`Claude worker sandbox cannot write ${shielded}: it lies in a GitHub credential source the sandbox protects; ` +
+    "move the worktree and writable roots outside it and retry");
   githubConfigDir = githubConfiguration(roots, tempDir, credentialPaths, githubConfigDir);
   const env = environment(route, process.env, { timeoutSec, tempDir });
   // Claude appends this directory and implicitly permits sandbox writes there.
@@ -141,11 +173,7 @@ function settings(roots, protectedPaths, credentialPaths, { packRoot, skillsRoot
   // Edit rules govern every built-in file writer, including Write and NotebookEdit.
   const absolute = value => "/" + value.replace(/[\\*?[\]]/g, "\\$&");
   const pattern = value => absolute(value) + "/**";
-  const fallbacks = [path.join("/tmp", temporaryName()), path.join(os.tmpdir(), temporaryName()),
-    "/tmp/claude", "/private/tmp/claude", path.join(os.homedir(), ".npm/_logs"),
-    path.join(os.homedir(), ".claude/debug")].map(resolvedLocation);
-  const denied = [...new Set([...protectedPaths, ...credentialPaths, ...fallbacks.filter(directory =>
-    !roots.some(root => directory === root || directory.startsWith(root + path.sep)))])];
+  const denied = [...new Set([...protectedPaths, ...credentialPaths, ...deniedFallbacks(roots)])];
   return {
     permissions: {
       defaultMode: "dontAsk",
@@ -407,5 +435,5 @@ export const claudeCli = Object.freeze({
     : startIdentity(event) ? { model: event.model, effort: "unavailable: effort is requested, not observed", source } : null,
   journalRunner: "scripts/transports/claude-runner.mjs",
   startupTimeoutMs: 120_000,
-  validateRoute, assertStopped, validateGrants, temporaryDirectory, githubCredentialPaths, environment, prepare, settings, invocation, startIdentity, startupEvent,
+  validateRoute, assertStopped, validateGrants, validateSandboxWrites, temporaryDirectory, githubCredentialPaths, environment, prepare, settings, invocation, startIdentity, startupEvent,
 });
