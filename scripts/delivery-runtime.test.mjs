@@ -1133,7 +1133,11 @@ test('launch pins resolve BASE config and refuse unsupported transport before la
     assert.throws(()=>verifyModelPins({worktree:root,modelRoutes:{...pins,configDigest:'changed'},risk:'risky',critical:null},base),/fingerprint/);
     assert.throws(()=>verifyModelPins({worktree:root,modelRoutes:pins,risk:'deep',critical:'signal'},base),/unresolved final risk route/);
     assert.throws(()=>verifyModelPins({worktree:root,modelRoutes:pins,risk:'riskyCritical',critical:null},base),/unresolved final risk route/);
-    const voice=resolveModelRoutes(root,base,'second-voice');assert.equal(voice.roles['second-voice'].engine,'codex');
+    const voice = resolveModelRoutes(root, base, 'second-voice');
+    assert.equal(voice.roles['second-voice'].engine, 'codex');
+    assert.doesNotThrow(() => verifyModelPins({ worktree: root, modelRoutes: voice, risk: 'risky', critical: null }, base));
+    const codexVoice = resolveModelRoutes(root, base, 'second-voice', { host: 'codex' });
+    assert.equal(codexVoice.roles['second-voice'].engine, 'claude');
     for (const transport of ['fallback', 'claude-code-desktop']) {
       write(path.join(root,'.agents/mono-workflow.config.json'),{...config,orchestration:{transport}});
       pass(run('git',['add','.'],root,env));pass(run('git',['commit','-m',`base transport ${transport}`],root,env));

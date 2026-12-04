@@ -706,7 +706,9 @@ export function validateModels(config, { packRoot, skillsRoot, host, reviewerRol
 }
 // The fingerprint binds the route to the product's main file (`configDigest`, U9), not to the choices overlay.
 export function resolveRole(role, config = {}, { configDigest, ...options } = {}) {
-  const roles = validateModels(config, { ...options, ...(['code-review', 'code-review-checker'].includes(role) ? { reviewerRole: 'code-review' } : {}) });
+  // The hostless Second Voice resolver is the original launch-pin entry point.
+  const host = options.host ?? (role === 'second-voice' ? 'claude-code' : 'codex');
+  const roles = validateModels(config, { ...options, host, ...(['code-review', 'code-review-checker'].includes(role) ? { reviewerRole: 'code-review' } : {}) });
   need(Object.hasOwn(roles, role), `unknown role ${role}`);
   const route = roles[role];
   return { ...route, fingerprint: digest({ route, configDigest: configDigest ?? digest(config) }) };
