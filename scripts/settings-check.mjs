@@ -231,6 +231,12 @@ function routesFor(config, host, packRoot, checkPair = false) {
     ...(checkPair ? { reviewerRole: 'code-review' } : {}) });
 }
 
+function checkModelShape(config, packRoot) {
+  if (config.models === undefined) return;
+  const shape = object(config.models?.roles) ? { models: { ...config.models, roles: {} } } : config;
+  routesFor(shape, 'codex', packRoot);
+}
+
 // A startup check of one role still honors the legacy model name used by that role.
 function routeFor(role, config, host, packRoot, defaults, checkPair = REVIEW_ROUND_ROLES.includes(role)) {
   if (!Object.hasOwn(defaults.roles, role)) throw new Error(`models: unknown role ${role}`);
@@ -268,10 +274,7 @@ async function checkChangedModels(before, after, options) {
   const previous = before.models?.roles ?? {}, next = after.models?.roles ?? {};
   try {
     // Validate the enclosing model settings separately; malformed legacy routes outside the edit stay visible at startup.
-    if (after.models !== undefined) {
-      const shape = object(after.models?.roles) ? { models: { ...after.models, roles: {} } } : after;
-      routesFor(shape, 'codex', packRoot);
-    }
+    checkModelShape(after, packRoot);
     const edits = [...new Set([...Object.keys(previous), ...Object.keys(next)])].filter(role => !isDeepStrictEqual(previous[role], next[role]));
     const affected = new Set(edits.flatMap(role => [role, defaults.roles[role]?.legacyFor].filter(Boolean)));
     for (const host of HOSTS) {
@@ -305,6 +308,8 @@ function callableRoles(config, sessionHost, defaults) {
 }
 
 async function startupModels(config, { sessionHost, roles, packRoot, ...options }) {
+  try { checkModelShape(config, packRoot); }
+  catch (error) { return { errors: [error.message], warnings: [] }; }
   const defaults = packDefaults(packRoot).models, routes = [], errors = new Set(), warnings = new Set();
   for (const role of new Set(roles ?? callableRoles(config, sessionHost, defaults))) {
     try {
@@ -682,12 +687,12 @@ export async function settingsApply({ repo, consent, rewrite = false, follow = [
     const values = Object.fromEntries(latest.map(role => [`models.roles.${role}.model`, alias(role)]));
     const saved = await checkedSettingsWrite(input, async () => {
       const { file, current, before, after } = choicePlan(input, values, { packRoot });
+      const warnings = await checkChangedModels(before, after, options);
       // An alias goes into a new-shape main file only while every reader understands it.
       if (file === input.mainFile) {
         const readers = state();
         if (!readers.ok) throw waitError('записать', readers);
       }
-      const warnings = await checkChangedModels(before, after, options);
       return () => { writeFileAtomic(file, current); return { file, latest, warnings }; };
     });
     if (!saved) throw refusedChange('файл настроек изменился после показа: покажи заново');
@@ -704,10 +709,10 @@ export async function settingsApply({ repo, consent, rewrite = false, follow = [
   for (const role of latest) for (const host of HOSTS) roleRoute(role, plan.after, { host, packRoot });
   const output = serialize(plan.after);
   const saved = await checkedSettingsWrite(input, async () => {
+    const warnings = await checkChangedModels(plan.merged, plan.after, options);
     const readers = state();
     if (!readers.ok) throw waitError('переписать', readers);
     checkStageReaders(input.main, plan.after, { ...options, config: input.main });
-    const warnings = await checkChangedModels(plan.merged, plan.after, options);
     return () => {
       if (input.choicesBytes !== null) atomicJson(journal, { consent, repo, output: sha(output), choices: sha(input.choicesBytes), at: new Date().toISOString() });
       writeFileAtomic(input.mainFile, plan.after);

@@ -769,3 +769,25 @@ test('MONO-581 review: startup and saves probe the default profile for Claude wo
   assert.match(read.errors.join('\n'), /code-review-checker.*войди в Claude/);
   assert.equal(calls.length, 2, 'default and custom login each probed once');
 });
+
+test('MONO-581 ship: apply checks reader compatibility after the slow probes', async t => {
+  for (const rewrite of [false, true]) {
+    const config = { models: { roles: { 'worker-default': { model: defaults.models.legacyNames['worker-default'].gpt[0] } } } };
+    const f = fixture(t, rewrite ? oldShape(config) : config);
+    const before = f.bytes(), shown = await settingsCheck(f.options);
+    f.host.modelProbes.login = async () => {
+      f.world.installs[0].installPath = f.oldPack;
+      return true;
+    };
+    await assert.rejects(settingsApply({ ...f.options, consent: shown.consent, rewrite, latest: ['worker-default'] }), { code: 'WAIT' });
+    assert.equal(f.bytes(), before);
+    assert.equal(fs.existsSync(path.join(f.repo, CHOICES_FILE)), false);
+  }
+});
+
+test('MONO-581 ship: a scoped startup check still reports an invalid models section', async t => {
+  const f = fixture(t, { models: { roles: {}, pairingAccepted: {} } });
+  settingsRefuse({ ...f.options, offers: ['rewrite'] });
+  const result = await settingsCheck({ ...f.options, roles: ['qa'] });
+  assert.deepEqual(result.errors, ['models: pairingAccepted must be an array']);
+});
