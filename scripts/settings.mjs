@@ -9,7 +9,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { ROLE_ENGINES, validateModels, validateLanding, withLockSync } from './runtime.mjs';
+import { validateModels, validateLanding, withLockSync } from './runtime.mjs';
 import { qaRecipeSource } from './qa-recipe.mjs';
 
 export const SETTINGS_DEFAULTS_FILE = 'scripts/settings-defaults.json';
@@ -189,7 +189,11 @@ export function overlayChoices(main, choices) {
 }
 
 const familyOfEngine = (defaults, engine) => Object.entries(defaults.models.families).find(([, value]) => value === engine)?.[0] ?? null;
-const TRANSPORT_ENGINES = { 'codex-cli': 'codex', 'claude-cli': 'claude', 'claude-code-desktop': 'claude', fallback: 'claude', codex: 'codex', claude: 'claude', kimi: 'kimi', pi: 'pi' };
+export const TRANSPORT_ENGINES = { 'codex-cli': 'codex', 'claude-cli': 'claude', 'claude-code-desktop': 'claude', fallback: 'claude', codex: 'codex', claude: 'claude', kimi: 'kimi', pi: 'pi' };
+export function legacyModelChoice(models, overrides, role) {
+  const legacy = Object.keys(models.roles).find(name => models.roles[name].legacyFor === role);
+  if (legacy && Object.hasOwn(overrides ?? {}, legacy)) return overrides[legacy];
+}
 // U3: `gpt-latest` / `claude-latest` follow the pack's model for that role and family. The alias names the family
 // (pinned by the product); an explicit engine of another family is a config error; without one the alias sets it.
 export function resolveAliases(config, packRoot = OWN_ROOT) {
@@ -204,7 +208,7 @@ export function resolveAliases(config, packRoot = OWN_ROOT) {
     const named = route.transport !== undefined ? TRANSPORT_ENGINES[route.transport] : route.engine;
     if (named !== undefined && named !== engine) throw new Error(`models: ${role}: ${route.model} names the ${family} family; engine ${named} is another family`);
     const pack = defaults.models.roles[role]?.[family];
-    if (!pack || !(ROLE_ENGINES[role] ?? []).includes(engine)) throw new Error(`models: ${role}: the pack has no ${family} model for this role`);
+    if (!pack) throw new Error(`models: ${role}: the pack has no ${family} model for this role`);
     aliases.push({ role, alias: route.model, family, model: pack.model });
     route.model = pack.model;
     if (route.transport === undefined) route.engine = engine;
@@ -272,15 +276,17 @@ export function readSettings({ file, worktree, base, config, choices, overlay = 
       // Each role as resolveRole checks it (the review round roles with their family rule); one refused role
       // is an error of its own and leaves the other routes.
       const routes = {};
-      for (const role of Object.keys(ROLE_ENGINES)) {
+      for (const role of Object.keys(defaults.models.roles)) {
         try { routes[role] = roleRoute(role, result.config, { host, packRoot }); }
         catch (error) { routes[role] = { error: error.message }; errors.push(`models: ${host} ${role}: ${error.message.replace(/^models: /, '')}`); }
       }
       out[host] = routes;
       for (const role of Object.keys(routes)) for (const field of ['engine', 'model', 'effort']) {
         const alias = aliases.find(entry => entry.role === role);
+        const legacy = field === 'model' && routes[role].engine === 'claude' && legacyModelChoice(defaults.models, merged.models?.roles, role);
         sources[`models.${host}.${role}.${field}`] = alias && field !== 'effort'
           ? (field === 'engine' ? 'product' : 'pack')
+          : legacy?.model !== undefined ? 'product'
           : field === 'engine' && has(merged, `models.roles.${role}.transport`) ? 'product'
             : source(`models.roles.${role}.${field === 'effort' && role === 'autoreview' ? 'effortByRisk' : field}`);
       }
@@ -384,6 +390,17 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
       console.log(JSON.stringify(roleRoute(options.role, merged, { host: options.host ?? 'codex' })));
     } else if (command === 'choose') {
       if (!options.repo) throw new Error('choose requires --repo DIR --set FIELD=VALUE');
+      const roles = packDefaults().models.roles;
+      for (const [field, value] of Object.entries(sets)) {
+        const touched = field === 'models' ? Object.keys(value?.roles ?? {})
+          : field === 'models.roles' ? Object.keys(value ?? {})
+            : field.startsWith('models.roles.') ? [field.split('.')[2]] : [];
+        for (const role of touched) {
+          if (roles[role]?.legacyFor) throw Object.assign(new Error(`choice: ${role} is a legacy role; use ${roles[role].legacyFor}`), { code: 'CHOICE_REFUSED' });
+          // Stage routes are read-only until the settings release adds its save checks.
+          if (Object.hasOwn(roles, role) && role.startsWith('stage-')) throw Object.assign(new Error(`choice: stage role choices are not released yet (${role})`), { code: 'CHOICE_REFUSED' });
+        }
+      }
       // MONO-531 (U8): --if-unset writes nothing when a field already has a value (main file or choices); the
       // refusal names that value, so a second Design session keeps the first answer instead of replacing it.
       const unless = options['if-unset'] ? merged => {

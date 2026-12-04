@@ -50,6 +50,9 @@ test('the Mono shape shows the С2 lines, deprecated fields in their own block, 
     const file = scratchFile(dir, monoShape());
     const text = show('--repo', dir);
     assert.equal(text.status, 0, text.stderr);
+    for (const stage of ['Idea', 'Research', 'Discovery', 'Design', 'Tech Evaluation', 'Handoff']) {
+      assert.ok(text.stdout.includes(`Этап ${stage}: ${model('stage-idea', 'claude')}, глубина high, следует за паком`));
+    }
     assert.ok(text.stdout.includes(`Ревьюер кода: ${model('code-review', 'gpt')}, глубина ${effort('code-review', 'gpt')}, следует за паком`), text.stdout);
     assert.ok(text.stdout.includes(`Основной исполнитель: семья GPT закреплена продуктом, модель ${model('worker-default', 'gpt')} закреплена продуктом (равна стандарту)`), text.stdout);
     assert.ok(text.stdout.includes('Тестировщик перед вливанием: выключен, закреплено продуктом'), text.stdout);
@@ -70,6 +73,10 @@ test('the Mono shape shows the С2 lines, deprecated fields in their own block, 
     const json = show('--config', file, '--json');
     assert.equal(json.status, 0, json.stderr);
     const view = JSON.parse(json.stdout);
+    for (const host of ['claude-code', 'codex']) {
+      assert.equal(view.roles['stage-idea'][host].family.resolved, 'claude');
+      assert.equal(view.roles['stage-idea'][host].family.source, 'pack');
+    }
     const worker = view.roles['worker-default'].codex;
     assert.deepEqual(worker.family, { value: 'codex', resolved: 'gpt', engine: 'codex', source: 'product' });
     assert.deepEqual(worker.model, { value: model('worker-default', 'gpt'), resolved: model('worker-default', 'gpt'), source: 'product', standard: model('worker-default', 'gpt') });

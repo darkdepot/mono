@@ -209,7 +209,8 @@ const bare = route => { const { fingerprint, ...rest } = route; return rest; };
 export function legacyOffers(config, packRoot = OWN_ROOT) {
   const defaults = packDefaults(packRoot), offers = [];
   for (const [role, route] of Object.entries(config?.models?.roles ?? {})) {
-    if (role === 'autoreview' || !object(route) || typeof route.model !== 'string' || Object.hasOwn(defaults.models.aliases, route.model)) continue;
+    if (role === 'autoreview' || defaults.models.roles[role]?.legacyFor || role.startsWith('stage-') ||
+        !object(route) || typeof route.model !== 'string' || Object.hasOwn(defaults.models.aliases, route.model)) continue;
     for (const host of HOSTS) {
       let resolved;
       try { resolved = roleRoute(role, config, { host, packRoot }); } catch { continue; }
@@ -256,7 +257,8 @@ export function rewritePlan(main, choices, packRoot = OWN_ROOT) {
   const kept = ['artifactRoots', 'workflows.documentation'].filter(field => has(after, field));
   const standard = [];
   for (const [role, route] of Object.entries(after.models?.roles ?? {})) {
-    if (!object(route) || typeof route.model !== 'string' || Object.hasOwn(defaults.models.aliases, route.model)) continue;
+    if (defaults.models.roles[role]?.legacyFor || role.startsWith('stage-') ||
+        !object(route) || typeof route.model !== 'string' || Object.hasOwn(defaults.models.aliases, route.model)) continue;
     const without = structuredClone(after);
     delete without.models.roles[role].model;
     try {

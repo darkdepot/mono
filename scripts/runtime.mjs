@@ -4,7 +4,7 @@ import os from "node:os";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
-import { packDefaults, hasPackDefaults, readBaseConfig, resolveAliases, overlayChoices, CHOICES_FILE, shipBotChecks as settingsShipBotChecks, deliveryConfig as settingsDeliveryConfig } from "./settings.mjs";
+import { packDefaults, hasPackDefaults, readBaseConfig, resolveAliases, legacyModelChoice, overlayChoices, CHOICES_FILE, TRANSPORT_ENGINES, shipBotChecks as settingsShipBotChecks, deliveryConfig as settingsDeliveryConfig } from "./settings.mjs";
 
 export const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 export const SURFACE_REVISION = 6;
@@ -503,12 +503,6 @@ export function positive(value, fallback, name) {
 export function shipBotChecks(config = {}) { return settingsShipBotChecks(config); }
 export function deliveryConfig(source) { return settingsDeliveryConfig(source); }
 
-export const ROLE_ENGINES = {
-  orchestrator: ['claude'], 'second-voice': ['codex'], 'second-voice-alt': ['claude'],
-  'worker-default': ['codex'], 'worker-complex': ['codex'], 'worker-claude': ['claude'],
-  'code-review': ['codex', 'claude'], 'code-review-checker': ['claude', 'codex'],
-  autoreview: ['claude', 'kimi', 'pi', 'codex'], 'idea-helper': ['codex', 'claude'], scout: ['codex', 'claude'], qa: ['claude'],
-};
 export const RISK_KEYS = ['tiny', 'standard', 'deep', 'risky', 'riskyCritical'];
 const NATIVE_PROVIDERS = { claude: 'anthropic', codex: 'openai', kimi: 'moonshot', pi: 'openai' };
 const EFFORTS = {
@@ -524,66 +518,59 @@ function fields(value, allowed, label) {
 function token(value, label) {
   need(typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._/:\[\]-]{0,199}$/.test(value) && !/^sk[-_]/i.test(value), `${label} must be a non-secret identifier`);
 }
-// Role defaults for a host from the pack's defaults file (U2); `skillsRoot` is the pack folder.
-export function roleDefaults(skillsRoot, host = 'codex') {
-  need(['claude-code', 'codex'].includes(host), 'unsupported idea-helper host');
+// Older attempt packs may have only the policy table. Read its routes as that pack did.
+function policyTableModels(directory) {
+  const policy = fs.readFileSync(path.join(directory, 'model-policy.md'), 'utf8');
+  const roles = {};
+  for (const row of policy.split('\n').filter(line => line.startsWith('| `'))) {
+    const [role, model, effort] = row.split('|').slice(1, 4).map(cell => cell.trim().replaceAll('`', ''));
+    const hosts = /^claude-code: ([^;\s]+); codex: ([^;\s]+)$/.exec(model);
+    if (hosts) {
+      const efforts = role === 'scout' ? /^claude-code: (medium); codex: (high)$/.exec(effort) : [null, effort, effort];
+      need(efforts, 'policy scout requires claude-code medium and codex high efforts');
+      roles[role] = { claude: { model: hosts[1], effort: efforts[1] }, gpt: { model: hosts[2], effort: efforts[2] } };
+    } else {
+      const family = model.startsWith('gpt-') ? 'gpt' : 'claude';
+      const entry = role === 'autoreview' ? { model, effortByRisk: Object.fromEntries(effort.split(';').map(part => part.split(':').map(word => word.trim()))) }
+        : { model, effort: role === 'orchestrator' ? null : effort };
+      roles[role] = { [family]: entry };
+    }
+  }
+  return { families: { gpt: 'codex', claude: 'claude' }, hostFamilies: { 'claude-code': 'claude', codex: 'gpt' }, roles };
+}
+function modelPolicy(skillsRoot) {
   const layout = packLayout(skillsRoot);
-  if (!hasPackDefaults(layout.root)) return policyTableDefaults(layout.policyDirectory, host);
-  const settings = packDefaults(layout.root), defaults = {};
-  for (const [role, engines] of Object.entries(ROLE_ENGINES)) {
-    const family = ['idea-helper', 'scout'].includes(role) ? settings.models.hostFamilies[host]
-      : Object.keys(settings.models.families).find(name => settings.models.families[name] === engines[0]);
-    const entry = settings.models.roles[role]?.[family], engine = settings.models.families[family];
-    need(object(entry) && engine === (['idea-helper', 'scout'].includes(role) ? (host === 'claude-code' ? 'claude' : 'codex') : engines[0]) &&
-      typeof entry.model === 'string' && entry.model, `policy role unavailable: ${role}`);
+  return hasPackDefaults(layout.root) ? packDefaults(layout.root).models : policyTableModels(layout.policyDirectory);
+}
+function defaultRoutes(models, host) {
+  need(Object.hasOwn(models.hostFamilies, host), 'unsupported idea-helper host');
+  const hostFamily = models.hostFamilies[host], defaults = {};
+  for (const [role, spec] of Object.entries(models.roles)) {
+    const families = Object.keys(models.families).filter(family => Object.hasOwn(spec, family));
+    // Before defaultFamily, the only roles with two pack models followed the host.
+    const selection = spec.hostFamily ?? (spec.defaultFamily === undefined && families.length === 2 ? 'same' : null);
+    const family = selection === 'same' ? hostFamily
+      : selection === 'other' ? families.find(name => name !== hostFamily)
+        : spec.defaultFamily ?? families[0];
+    const entry = spec[family], engine = models.families[family];
+    need(object(entry) && EFFORTS[engine] && typeof entry.model === 'string' && entry.model, `policy role unavailable: ${role}`);
+    const provider = { id: NATIVE_PROVIDERS[engine], endpoint: null };
     if (role === 'autoreview') {
-      // Legacy reviewer: only old launch pins and product configs name it, so its route stays resolvable byte for byte.
+      // Keep the old reviewer route and its serialized field order for old launch pins.
       const effortByRisk = entry.effortByRisk;
       need(object(effortByRisk) && Object.keys(effortByRisk).length === RISK_KEYS.length &&
-        RISK_KEYS.every(risk => EFFORTS.claude.includes(effortByRisk[risk])), 'policy autoreview route invalid');
-      defaults[role] = { engine, model: entry.model, provider: { id: NATIVE_PROVIDERS[engine], endpoint: null }, credentialEnv: null,
+        RISK_KEYS.every(risk => EFFORTS[engine].includes(effortByRisk[risk])), 'policy autoreview route invalid');
+      defaults[role] = { engine, model: entry.model, provider, credentialEnv: null,
         effortByRisk: Object.fromEntries(RISK_KEYS.map(risk => [risk, effortByRisk[risk]])) };
-      continue;
+    } else {
+      need(role === 'orchestrator' ? entry.effort === null : EFFORTS[engine].includes(entry.effort), `policy effort unavailable: ${role}`);
+      defaults[role] = { engine, model: entry.model, effort: entry.effort, provider, credentialEnv: null };
     }
-    need(role === 'orchestrator' ? entry.effort === null : EFFORTS[engine].includes(entry.effort), `policy effort unavailable: ${role}`);
-    defaults[role] = { engine, model: entry.model, effort: role === 'orchestrator' ? null : entry.effort,
-      provider: { id: NATIVE_PROVIDERS[engine], endpoint: null }, credentialEnv: null };
   }
   return defaults;
 }
-// A pack folder from before MONO-545 has no defaults file: its routes come from its policy table, as that pack read them.
-function policyTableDefaults(directory, host) {
-  const policy = fs.readFileSync(path.join(directory, 'model-policy.md'), 'utf8');
-  const defaults = {};
-  for (const [role, engines] of Object.entries(ROLE_ENGINES)) {
-    const row = policy.split('\n').find(line => line.startsWith(`| \`${role}\` |`));
-    const cells = row?.split('|').slice(1, 4).map(cell => cell.trim().replaceAll('`', ''));
-    need(cells?.length === 3, `policy role unavailable: ${role}`);
-    let engine = engines[0], model = cells[1], effort = cells[2];
-    if (['idea-helper', 'scout'].includes(role)) {
-      const hosts = /^claude-code: ([^;\s]+); codex: ([^;\s]+)$/.exec(model);
-      need(hosts, `policy ${role} requires claude-code and codex models`);
-      engine = host === 'claude-code' ? 'claude' : 'codex';
-      model = hosts[host === 'claude-code' ? 1 : 2];
-      if (role === 'scout') {
-        const efforts = /^claude-code: (medium); codex: (high)$/.exec(effort);
-        need(efforts, 'policy scout requires claude-code medium and codex high efforts');
-        effort = efforts[host === 'claude-code' ? 1 : 2];
-      }
-    }
-    defaults[role] = { engine, model, effort: role === 'orchestrator' ? null : effort,
-      provider: { id: NATIVE_PROVIDERS[engine], endpoint: null }, credentialEnv: null };
-  }
-  // Legacy reviewer: only old launch pins and product configs name it, so its route stays resolvable byte for byte.
-  const effortByRisk = {};
-  for (const part of defaults.autoreview.effort.split(';')) {
-    const [risk, effort] = part.split(':').map(value => value.trim());
-    need(RISK_KEYS.includes(risk) && !Object.hasOwn(effortByRisk, risk) && EFFORTS.claude.includes(effort), `policy autoreview route invalid: ${part.trim()}`);
-    effortByRisk[risk] = effort;
-  }
-  for (const risk of RISK_KEYS) need(effortByRisk[risk], `policy risk unavailable: ${risk}`);
-  delete defaults.autoreview.effort; defaults.autoreview.effortByRisk = effortByRisk;
-  return defaults;
+export function roleDefaults(skillsRoot, host = 'codex') {
+  return defaultRoutes(modelPolicy(skillsRoot), host);
 }
 function providerFor(value, engine, role) {
   fields(value, ['id', 'endpoint', 'credentialEnv'], `${role}.provider`);
@@ -629,24 +616,41 @@ function withAliases(config, skillsRoot) {
   need(hasPackDefaults(root), 'a model alias needs a pack with scripts/settings-defaults.json; name the model or update the pack');
   return resolveAliases(config, root).config;
 }
-function modelState(config, skillsRoot, host) {
+function modelState(config, skillsRoot, host = 'codex') {
   need(object(config), 'config must be an object');
   config = withAliases(config, skillsRoot);
-  const defaults = roleDefaults(skillsRoot, host), roles = structuredClone(defaults);
+  const models = modelPolicy(skillsRoot);
+  const defaults = defaultRoutes(models, host), roles = structuredClone(defaults);
   if (config.models === undefined) return { defaults, roles, records: [] };
   checkCredentialFields(config.models, 'models');
   fields(config.models, ['roles', 'pairingAccepted'], 'models');
-  fields(config.models.roles, Object.keys(ROLE_ENGINES), 'roles');
-  for (const [role, override] of Object.entries(config.models.roles)) {
-    need(!['orchestrator', 'second-voice-alt'].includes(role), `role ${role} cannot be overridden`);
+  fields(config.models.roles, Object.keys(models.roles), 'roles');
+  const overrides = config.models.roles;
+  for (const [role, override] of Object.entries(overrides)) {
+    need(role !== 'orchestrator' && (role !== 'second-voice-alt' || models.roles[role].legacyFor), `role ${role} cannot be overridden`);
     fields(override, ['engine', 'transport', 'model', 'effort', 'effortByRisk', 'provider'], role);
     need(Object.values(override).every(value => value !== null), `${role}: null override field`);
     need(!(Object.hasOwn(override, 'engine') && Object.hasOwn(override, 'transport')), `${role}: choose engine or transport`);
-    const transportEngine = { 'codex-cli': 'codex', 'claude-cli': 'claude', 'claude-code-desktop': 'claude', fallback: 'claude', codex: 'codex', claude: 'claude', kimi: 'kimi', pi: 'pi' };
-    const engine = override.transport === undefined ? override.engine ?? defaults[role].engine : transportEngine[override.transport];
-    need(ROLE_ENGINES[role].includes(engine), `${role}: unsupported engine/transport`);
-    need(engine === defaults[role].engine || typeof override.model === 'string', `${role}: changing engine requires model`);
-    const model = override.model ?? defaults[role].model; token(model, `${role}.model`);
+  }
+  for (const [role, spec] of Object.entries(models.roles)) {
+    const override = overrides[role] ?? {};
+    // A named Second Voice without an engine was historically a GPT override on either host.
+    const implicitEngine = spec.hostFamily === 'other' && (override.model !== undefined || override.provider !== undefined)
+      ? models.families[spec.defaultFamily] : defaults[role].engine;
+    const engine = override.transport === undefined ? override.engine ?? implicitEngine : TRANSPORT_ENGINES[override.transport];
+    const family = Object.keys(models.families).find(name => models.families[name] === engine);
+    const pack = spec[family];
+    // Before family defaults were introduced, review roles accepted an explicit model of the other family.
+    const legacyEngines = spec.defaultFamily !== undefined ? [] : role === 'autoreview' ? ['kimi', 'pi', 'codex']
+      : ['code-review', 'code-review-checker'].includes(role) ? Object.values(models.families) : [];
+    need(pack || (spec.extraEngines ?? legacyEngines).includes(engine), `${role}: unsupported engine/transport`);
+    if (!Object.hasOwn(overrides, role) && family !== 'claude') continue;
+    const legacyModel = family === 'claude' ? legacyModelChoice(models, overrides, role)?.model : undefined;
+    if (!Object.hasOwn(overrides, role) && legacyModel === undefined) continue;
+    need((spec.defaultFamily !== undefined && pack) || engine === defaults[role].engine || typeof override.model === 'string',
+      `${role}: changing engine requires model`);
+    const model = override.model ?? legacyModel ?? pack?.model ?? defaults[role].model;
+    token(model, `${role}.model`);
     const route = { engine, model };
     if (role === 'autoreview') {
       need(override.effort === undefined, `${role}: use effortByRisk`);
@@ -656,7 +660,7 @@ function modelState(config, skillsRoot, host) {
       route.effortByRisk = { ...efforts };
     } else {
       need(override.effortByRisk === undefined, `${role}: effortByRisk is reviewer-only`);
-      route.effort = override.effort ?? defaults[role].effort;
+      route.effort = override.effort ?? pack?.effort ?? defaults[role].effort;
       need(EFFORTS[engine].includes(route.effort), `${role}: unsupported effort`);
     }
     const native = NATIVE_PROVIDERS[engine];
@@ -665,7 +669,8 @@ function modelState(config, skillsRoot, host) {
       need(!route.model.includes('/') || route.model.startsWith(route.provider.id + '/'), `${role}: pi model/provider mismatch`);
       if (!route.model.includes('/')) route.model = route.provider.id + '/' + route.model;
     }
-    if (role === 'second-voice') need(route.provider.id === 'openai' && route.provider.endpoint === null, `${role}: cross-vendor rule requires native Codex for the Claude orchestrator`);
+    if (role === 'second-voice') need(route.provider.id === native && route.provider.endpoint === null,
+      `${role}: requires a native ${engine} route`);
     roles[role] = route;
   }
   const records = config.models.pairingAccepted ?? [];
@@ -683,8 +688,7 @@ export function requiredPairings(config, { packRoot, skillsRoot, host, reviewerR
   need(['autoreview', 'code-review'].includes(reviewerRole), 'unsupported reviewer pairing role');
   return changedPairs(modelState(config, packRoot ?? skillsRoot, host), reviewerRole);
 }
-// MONO-548 (U4): pairingAccepted records are accepted quietly and decide nothing. The family rules stay: Second Voice
-// is native Codex (modelState), and the code reviewer and its P0/P1 checker are native and of different families.
+// MONO-548 (U4): pairingAccepted records decide nothing. The review pair still uses native, distinct families.
 export const engineFamily = engine => ({ codex: 'gpt', claude: 'claude' })[engine] ?? null;
 function reviewFamilies(roles) {
   const routes = ['code-review', 'code-review-checker'].map(role => roles[role]);
@@ -732,7 +736,7 @@ export function resolveModelRoutes(worktree, base, role, { legacyReviewer = fals
 if (isMain(import.meta.url)) {
   try {
     const args = flags(process.argv.slice(2));
-    if (args.help) console.log('Usage: runtime.mjs --role <launch-role> --worktree <repo> --base <commit> [--skills-root <root>] (print modelRoutes; no launch)');
-    else console.log(JSON.stringify(resolveModelRoutes(args.worktree, args.base, args.role, { skillsRoot: args['skills-root'] }), null, 2));
+    if (args.help) console.log('Usage: runtime.mjs --role <launch-role> --worktree <repo> --base <commit> [--skills-root <root>] [--host claude-code|codex] (print modelRoutes; no launch)');
+    else console.log(JSON.stringify(resolveModelRoutes(args.worktree, args.base, args.role, { skillsRoot: args['skills-root'], host: args.host }), null, 2));
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }

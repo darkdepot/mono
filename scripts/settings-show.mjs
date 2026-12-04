@@ -8,10 +8,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ROLE_ENGINES } from './runtime.mjs';
 import { validateIdeaGate, validateResearchGate } from './idea-gate.mjs';
 import { validatePolishGate } from './polish-gate.mjs';
-import { CONFIG_FILE, hasPackDefaults, packDefaults, readSettings, sectionLabel } from './settings.mjs';
+import { CONFIG_FILE, hasPackDefaults, legacyModelChoice, packDefaults, readSettings, sectionLabel } from './settings.mjs';
 import { hasQaRecipe } from './qa-recipe.mjs';
 import { extractRef } from './settings-compare.mjs';
 
@@ -23,6 +22,8 @@ export const ROLE_LABELS = {
   'worker-default': 'Основной исполнитель', 'worker-complex': 'Сложный исполнитель', 'worker-claude': 'Исполнитель Claude',
   'code-review': 'Ревьюер кода', 'code-review-checker': 'Проверяющий находок ревью', autoreview: 'Прежний ревьюер (не запускается)',
   'idea-helper': 'Помощник идей', scout: 'Разведчик', qa: 'Тестировщик (модель)',
+  'stage-idea': 'Этап Idea', 'stage-research': 'Этап Research', 'stage-discovery': 'Этап Discovery',
+  'stage-design': 'Этап Design', 'stage-tech-evaluation': 'Этап Tech Evaluation', 'stage-handoff': 'Этап Handoff',
 };
 const FAMILY_LABELS = { gpt: 'GPT', claude: 'Claude' };
 const DEPRECATED_KINDS = { warn: 'устарело, предупреждение при проверке', silent: 'устарело, принимается молча', humanText: 'текст человека, перенесите его' };
@@ -41,15 +42,16 @@ function roleView(role, host, settings, defaults) {
   const alias = settings.aliases.find(entry => entry.role === role);
   const source = field => settings.sources[`models.${host}.${role}.${field}`] ?? 'pack';
   const standard = defaults.models.roles[role]?.[family]?.model ?? null;
-  const legacy = (defaults.models.legacyNames?.[role]?.[family] ?? []).includes(route.model);
+  const olderName = (defaults.models.legacyNames?.[role]?.[family] ?? []).includes(route.model);
+  const inherited = family === 'claude' ? legacyModelChoice(defaults.models, settings.merged.models?.roles, role)?.model : undefined;
   const effortKey = role === 'autoreview' ? 'effortByRisk' : 'effort';
   // The provider is shown only by the credential variable's name, never a value.
   const provider = { value: override.provider ?? null, resolved: { ...route.provider, credentialEnv: route.credentialEnv ?? null },
     source: Object.hasOwn(override, 'provider') ? 'product' : 'pack' };
   return {
     family: { value: override.transport ?? override.engine ?? alias?.alias ?? null, resolved: family, engine: route.engine, source: source('engine') },
-    model: { value: override.model ?? null, resolved: route.model, source: source('model'), standard,
-      ...(alias ? { alias: alias.alias } : {}), ...(legacy ? { legacy: true } : {}) },
+    model: { value: override.model ?? inherited ?? null, resolved: route.model, source: source('model'), standard,
+      ...(alias ? { alias: alias.alias } : {}), ...(olderName ? { legacy: true } : {}) },
     effort: { value: override[effortKey] ?? null, resolved: route[effortKey] ?? null, source: source('effort') },
     provider,
   };
@@ -112,7 +114,7 @@ export function settingsView({ file, worktree, config, choices, packRoot = OWN_R
   const next = comparison?.available ? settingsView({ file, worktree, config, choices, packRoot: to }) : null;
   if (next) comparison.errors = next.errors;
   const roles = {};
-  for (const role of Object.keys(ROLE_ENGINES)) {
+  for (const role of Object.keys(defaults.models.roles)) {
     roles[role] = {};
     for (const host of HOSTS) {
       const view = roleView(role, host, settings, defaults);

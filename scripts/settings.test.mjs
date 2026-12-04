@@ -9,6 +9,7 @@ import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import * as runtime from './runtime.mjs';
 import { packDefaults, readSettings, deprecatedFields, isOldShape, writeChoice, resolveAliases, CHOICES_FILE, CONFIG_FILE } from './settings.mjs';
+import { legacyOffers } from './settings-check.mjs';
 import { copyDesignSnapshot } from './orchestrator/design-snapshot.mjs';
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname;
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname;
@@ -63,12 +64,141 @@ const productShapes = {
 };
 for (const name of ['zeniShape', 'monoShape']) productShapes[name].models.pairingAccepted = pairings(productShapes[name]);
 
+test('MONO-580 keeps the byte representation of existing Mono routes, fingerprints and attempt pins', t => {
+  const baseline = JSON.parse(fs.readFileSync(new URL('./test-fixtures/mono-580-model-routes.json', import.meta.url)));
+  const source = file => JSON.parse(execFileSync('git', ['show', `${baseline.source}:${file}`], {
+    cwd: new URL('..', import.meta.url), encoding: 'utf8',
+  }));
+  const config = source(CONFIG_FILE);
+  const oldWorker = source('scripts/settings-defaults.json').models.roles['worker-claude'].claude.model;
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-580-routes-'));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', ...args], { cwd: repo, encoding: 'utf8' }).trim();
+  const sha = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  git('init', '-q');
+  fs.mkdirSync(path.join(repo, '.agents'));
+  for (const [name, overrides] of Object.entries({
+    mono: {},
+    legacyWorker: { 'worker-claude': { transport: 'claude-cli', model: oldWorker, effort: 'medium' } },
+    kimi: { autoreview: { engine: 'kimi', model: 'example-kimi', effortByRisk: Object.fromEntries(runtime.RISK_KEYS.map(risk => [risk, 'on'])) } },
+    pi: { autoreview: { engine: 'pi', model: 'example-pi', effortByRisk: Object.fromEntries(runtime.RISK_KEYS.map(risk => [risk, 'high'])) } },
+  })) {
+    const main = { ...config, models: { ...config.models, roles: { ...config.models.roles, ...overrides } } };
+    fs.writeFileSync(path.join(repo, CONFIG_FILE), JSON.stringify(main));
+    git('add', '.');
+    git('commit', '-qm', name);
+    const base = git('rev-parse', 'HEAD');
+    const routes = ['codex', 'claude-code'].map(host => baseline.roles.map(role => runtime.resolveRole(role, main, { host })));
+    const pins = [];
+    for (const choices of [false, true]) for (const legacyReviewer of [false, true]) {
+      for (const role of ['worker-default', 'worker-complex', 'worker-claude', 'second-voice']) {
+        const pin = runtime.resolveModelRoutes(repo, base, role, { choices, legacyReviewer });
+        assert.equal(pin.base, base);
+        pins.push({ ...pin, base: '<fixture commit>' });
+      }
+    }
+    assert.equal(sha(routes), baseline.hashes[name].routes, `${name} routes`);
+    assert.equal(sha(pins), baseline.hashes[name].pins, `${name} pins`);
+  }
+});
+
+const stages = ['idea', 'research', 'discovery', 'design', 'tech-evaluation', 'handoff'].map(stage => `stage-${stage}`);
+test('MONO-580 resolves each selectable role on both U14 families and keeps the orchestrator on Claude', () => {
+  const opus = ['claude', 'opus', '5', '5'].join('-');
+  const astra = ['gpt', '6.2', 'astra'].join('-');
+  const sol = ['gpt', '6.2', 'sol'].join('-');
+  const review = ['gpt', '6.1', 'sol'].join('-');
+  const luna = ['gpt', '6', 'luna'].join('-');
+  const expected = {
+    'second-voice': [opus, astra, 'high', 'high'],
+    'worker-default': [opus, sol, 'high', 'high'],
+    'worker-complex': [opus, sol, 'xhigh', 'xhigh'],
+    'idea-helper': [opus, sol, 'high', 'high'],
+    scout: ['sonnet', luna, 'medium', 'high'],
+    qa: [opus, sol, 'high', 'high'],
+    'code-review': [opus, review, 'high', 'high'],
+    'code-review-checker': [opus, review, 'high', 'high'],
+    ...Object.fromEntries(stages.map(role => [role, [opus, sol, 'high', 'high']])),
+  };
+  const selectable = Object.keys(defaults.models.roles).filter(role =>
+    !defaults.models.roles[role].legacyFor && !['orchestrator', 'autoreview'].includes(role));
+  assert.deepEqual(selectable.sort(), Object.keys(expected).sort());
+  for (const [role, [claude, gpt, claudeEffort, gptEffort]] of Object.entries(expected)) {
+    for (const [family, engine, model, effort] of [['claude', 'claude', claude, claudeEffort], ['gpt', 'codex', gpt, gptEffort]]) {
+      const roles = { [role]: { model: `${family}-latest` } };
+      const opposite = family === 'claude' ? 'gpt-latest' : 'claude-latest';
+      if (role === 'code-review') roles['code-review-checker'] = { model: opposite };
+      if (role === 'code-review-checker') roles['code-review'] = { model: opposite };
+      for (const host of ['claude-code', 'codex']) {
+        const config = { models: { roles } };
+        const route = runtime.resolveRole(role, config, { host });
+        assert.deepEqual([route.engine, route.model, route.effort], [engine, model, effort], `${role} on ${host}`);
+        const named = { models: { roles: { ...roles, [role]: { engine, model } } } };
+        const explicit = runtime.resolveRole(role, named, { host });
+        assert.deepEqual([explicit.engine, explicit.model, explicit.effort], [engine, model, effort], `${role} explicit on ${host}`);
+      }
+    }
+  }
+  for (const host of ['claude-code', 'codex']) {
+    for (const role of stages) {
+      const { engine, model, effort } = runtime.resolveRole(role, {}, { host });
+      assert.deepEqual([engine, model, effort], ['claude', opus, 'high']);
+    }
+    assert.equal(runtime.resolveRole('orchestrator', {}, { host }).engine, 'claude');
+    for (const override of [{ model: 'gpt-latest' }, { engine: 'codex', model: sol }]) {
+      assert.throws(() => runtime.resolveRole('orchestrator', { models: { roles: { orchestrator: override } } }, { host }), /orchestrator/);
+    }
+  }
+});
+
+test('legacy choices supply Claude models while Second Voice defaults to the opposite family of each host', () => {
+  const config = { models: { roles: {
+    'worker-claude': { model: defaults.models.legacyNames['worker-claude'].claude[0], effort: 'medium' },
+    'second-voice-alt': { model: defaults.models.legacyNames['second-voice-alt'].claude[0] },
+  } } };
+  const roles = config.models.roles;
+  assert.deepEqual(legacyOffers(config), []);
+  const voice = host => runtime.resolveRole('second-voice', config, { host });
+  assert.equal(voice('claude-code').engine, 'codex');
+  assert.equal(voice('claude-code').model, model('second-voice', 'gpt'));
+  assert.equal(voice('codex').engine, 'claude');
+  assert.equal(voice('codex').model, roles['second-voice-alt'].model);
+  assert.equal(runtime.resolveRole('worker-default', config).engine, 'codex');
+  assert.equal(runtime.resolveRole('worker-claude', config).effort, 'medium');
+  roles['worker-default'] = { engine: 'claude' };
+  assert.equal(runtime.resolveRole('worker-default', config).model, roles['worker-claude'].model);
+  roles['worker-default'].model = 'claude-latest';
+  assert.equal(runtime.resolveRole('worker-default', config).model, model('worker-default', 'claude'));
+  roles['second-voice'] = { model: model('second-voice', 'gpt') };
+  assert.equal(voice('codex').engine, 'codex');
+});
+
+test('choose leaves product settings intact for legacy role names and unreleased stage choices', t => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-580-choices-'));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(repo, '.agents'));
+  const main = JSON.stringify(productShapes.monoShape);
+  fs.writeFileSync(path.join(repo, CONFIG_FILE), main);
+  for (const assignment of [
+    'models.roles.worker-claude.model=claude-latest',
+    'models.roles={"second-voice-alt":{"model":"claude-latest"}}',
+    'models.roles.stage-idea.model=gpt-latest',
+    'models={"roles":{"stage-handoff":{"model":"gpt-latest"}}}',
+  ]) {
+    const result = spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo, '--set', assignment], { encoding: 'utf8' });
+    assert.equal(result.status, 3, result.stderr);
+    assert.match(result.stderr, /legacy role|stage role choices/);
+    assert.equal(fs.readFileSync(path.join(repo, CONFIG_FILE), 'utf8'), main);
+    assert.equal(fs.existsSync(path.join(repo, CHOICES_FILE)), false);
+  }
+});
+
 test('the reader gives the four product shapes the same result as the existing exports', () => {
   for (const [name, config] of Object.entries(productShapes)) {
     const settings = readSettings({ config, overlay: false });
     assert.deepEqual(settings.errors, [], name);
     assert.equal(settings.shape, 'old', name);
-    for (const host of ['claude-code', 'codex']) for (const role of Object.keys(runtime.ROLE_ENGINES)) {
+    for (const host of ['claude-code', 'codex']) for (const role of Object.keys(defaults.models.roles)) {
       const { fingerprint, ...route } = runtime.resolveRole(role, config, { host });
       assert.deepEqual(settings.effective.models[host][role], route, `${name} ${host} ${role}`);
     }
@@ -124,7 +254,7 @@ test('aliases follow the pack model of the role and family; the family is the pr
   assert.equal(settings.sources['models.codex.worker-default.model'], 'pack');
   assert.equal(settings.sources['models.codex.worker-default.effort'], 'pack');
   assert.throws(() => resolveAliases({ models: { roles: { 'worker-default': { engine: 'claude', model: 'gpt-latest' } } } }), /another family/);
-  assert.throws(() => resolveAliases({ models: { roles: { 'worker-default': { model: 'claude-latest' } } } }), /no claude model/);
+  assert.throws(() => resolveAliases({ models: { roles: { 'orchestrator': { model: 'gpt-latest' } } } }), /no gpt model/);
 });
 
 test('deprecated fields warn once each through the config check; pairing records and the lane switch stay quiet', () => {
@@ -336,10 +466,10 @@ test('the config check and the launch agree on aliases (MONO-548): the alias pas
     fs.writeFileSync(file, JSON.stringify({ ...minimal, models: { roles: { 'worker-default': { model: named } } } }));
     assert.equal(check().status, 0);
     assert.equal(runtime.resolveRole('worker-default', JSON.parse(fs.readFileSync(file, 'utf8'))).model, named);
-    // claude-latest on a GPT-only role names the wrong family and fails the check.
-    fs.writeFileSync(file, JSON.stringify({ ...minimal, models: { roles: { 'worker-default': { model: 'claude-latest' } } } }));
+    // The orchestrator has no GPT route.
+    fs.writeFileSync(file, JSON.stringify({ ...minimal, models: { roles: { orchestrator: { model: 'gpt-latest' } } } }));
     const refused = check();
-    assert.equal(refused.status, 1); assert.match(refused.stderr, /worker-default/);
+    assert.equal(refused.status, 1); assert.match(refused.stderr, /orchestrator/);
   } finally { fs.rmSync(repo, { recursive: true, force: true }); }
 });
 
