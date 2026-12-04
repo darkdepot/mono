@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { atomicJson, canonical, digest, readJson, flags, isMain, attemptModelConfig } from './runtime.mjs';
+import { atomicJson, canonical, digest, readJson, flags, isMain, attemptModelConfig, shipBotMode } from './runtime.mjs';
 import { ignoresGreptileCheck, readShipSnapshot, shipPolicyAtBase } from './gate.mjs';
 import { pinnedShipPolicy } from './orchestrator/command-state.mjs';
 import { CONFIG_FILE } from './settings.mjs';
@@ -260,7 +260,8 @@ export function readyBlockers({ head, remarks, sent = [], check = null }) {
   return blockers;
 }
 // U4: one mention of the bot per head when it has not reported on that head yet.
-const greptileMentionDisabled = (mode, mention) => mode === 'none' && /@greptileai(?![\w-])/i.test(mention);
+const mentionsGreptile = mention => /@greptileai(?![\w-])/i.test(mention);
+const greptileMentionDisabled = (mode, mention) => mode === 'none' && mentionsGreptile(mention);
 export function mentionNeeded({ snapshot, issueComments = [], shipBotMode, mention = '@greptileai' }) {
   if (greptileMentionDisabled(shipBotMode, mention)) return false;
   const head = snapshot.head;
@@ -274,6 +275,26 @@ function policyForRemarks(request, head) {
   requireThat(request.collect === false && request.head === head, 'preflight request must be collect:false for this head');
   return pinnedShipPolicy(request) ?? shipPolicyAtBase(request.worktree, head, request.baseRef, request.modelRoutes?.base);
 }
+function standaloneBotMode(repo, snapshot) {
+  const sha = value => /^[a-f0-9]{40}$/.test(value ?? '');
+  requireThat(sha(snapshot.baseRefOid) && sha(snapshot.head), 'PR base and head are required');
+  // The current GitHub base tip may be ahead of any local clone. Pin the
+  // comparison to the two commits observed on the PR and read that merge base.
+  const { merge_base_commit } = ghJson('api', '--method', 'GET',
+    `repos/${repo}/compare/${snapshot.baseRefOid}...${snapshot.head}?per_page=1`);
+  const base = merge_base_commit?.sha;
+  requireThat(sha(base), 'PR merge base unavailable');
+  let file;
+  try { file = ghJson('api', '--method', 'GET', `repos/${repo}/contents/${CONFIG_FILE}?ref=${base}`); }
+  catch (error) {
+    if (/\(HTTP 404\)/.test(error.stderr ?? '')) return null;
+    throw error;
+  }
+  requireThat(file?.type === 'file' && file.encoding === 'base64' && typeof file.content === 'string', 'base product settings unavailable');
+  const config = JSON.parse(Buffer.from(file.content, 'base64').toString('utf8'));
+  requireThat(config && typeof config === 'object' && !Array.isArray(config), 'base product settings must be an object');
+  return shipBotMode(config);
+}
 
 const usage = `Usage: ship-pr.mjs <command> [flags]
   open    --worktree W --repo R --remote origin --branch B --base main --title T --issue KEY --issue-url URL   push and open the draft (once)
@@ -283,7 +304,7 @@ const usage = `Usage: ship-pr.mjs <command> [flags]
   check   --worktree W --base SHA --head SHA --state-file S --remarks FILE [--pins PINS.json]            read-only pass: remarks settled without a code change (decision, evidence); --pins: the attempt's checker
   ready   --repo R --pr N --head SHA --state-file S --preflight REQUEST                                 leave draft: clean receipt, no failed CI, remarks settled
   undo    --repo R --pr N                                                                                  back to draft (gh pr ready --undo)
-  mention --repo R --pr N [--mention @greptileai] [--worktree W] [--preflight REQUEST]                     ask the bot once for this head
+  mention --repo R --pr N [--mention @greptileai] [--preflight REQUEST]                                     ask the bot once for this head
 Every published body carries ${SHIP_MARKER}. Exit 1 prints the reason; nothing is merged.`;
 async function main(argv) {
   const [command, ...rest] = argv, args = flags(rest);
@@ -358,9 +379,11 @@ async function main(argv) {
     if (greptileMentionDisabled(pinned?.shipBotMode, mention)) return console.log(JSON.stringify({ mentioned: false }));
     const { snapshot, issueComments } = snapshotFor();
     if (request) requireThat(request.head === snapshot.head, 'preflight request must be for this head');
-    const policy = pinned ?? shipPolicyAtBase(request?.worktree ?? productRoot(args.worktree),
-      snapshot.head, request?.baseRef ?? snapshot.baseRefOid, request?.modelRoutes?.base);
-    if (!mentionNeeded({ snapshot, issueComments, shipBotMode: policy.shipBotMode, mention })) return console.log(JSON.stringify({ mentioned: false }));
+    if (!mentionNeeded({ snapshot, issueComments })) return console.log(JSON.stringify({ mentioned: false }));
+    if (mentionsGreptile(mention)) {
+      const mode = request ? (pinned ?? policyForRemarks(request, snapshot.head)).shipBotMode : standaloneBotMode(args.repo, snapshot);
+      if (mode === 'none') return console.log(JSON.stringify({ mentioned: false }));
+    }
     gh('pr', 'comment', String(args.pr), '--repo', args.repo, '--body', `${SHIP_MARKER}\n${mention} review ${snapshot.head}`);
     return console.log(JSON.stringify({ mentioned: true, head: snapshot.head }));
   }

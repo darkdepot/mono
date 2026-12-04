@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, u6File } from './ship-pr.mjs';
 import { prRemarkFindings, remarkDigest } from './code-review.mjs';
 
@@ -236,4 +236,43 @@ test('draft remarks skip only optional Greptile CI in mode none', () => {
   assert.deepEqual(blockers(snapshot({ checks }), policy), ['failed CI on head: CI check failed: validate', 'failed CI on head: CI check failed: Devin Review']);
   for (const [found, shipPolicy] of [[snapshot({ checks, requiredChecks: ['Greptile Review'] }), policy], [snapshot({ checks }), {}]])
     assert.match(blockers(found, shipPolicy)[0], /failed CI.*Greptile Review/);
+});
+
+test('standalone mention uses the verified PR merge base even without a local clone', t => {
+  const work = product(t);
+  const baseTip = 'b'.repeat(40), mergeBase = 'c'.repeat(40), repoName = 'test/product';
+  fs.writeFileSync(path.join(work, 'gh'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const send = value => console.log(JSON.stringify(value));
+const empty = { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } };
+const head = ${JSON.stringify(head)}, baseRefOid = ${JSON.stringify(baseTip)}, base = ${JSON.stringify(mergeBase)};
+if (args[1] === 'graphql') send({ data: { repository: {
+  object: { committedDate: '2026-12-05T00:00:00Z', statusCheckRollup: { contexts: empty } },
+  pullRequest: { headRefOid: head, baseRefOid, baseRefName: 'main', state: 'OPEN',
+    mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE', baseRef: { branchProtectionRule: null }, reviewThreads: empty },
+} } });
+else if (args.includes('user')) send({ login: 'tester' });
+else if (args.includes('repos/test/product/compare/' + baseRefOid + '...' + head + '?per_page=1')) send({ merge_base_commit: { sha: base } });
+else if (args.includes('repos/test/product/contents/.agents/mono-workflow.config.json?ref=' + base)) {
+  const config = process.env.MONO_TEST_GREPTILE_DISABLED ? { orchestration: { ship: { greptile: { mode: 'none' } } } } : {};
+  send({ type: 'file', encoding: 'base64', content: Buffer.from(JSON.stringify(config)).toString('base64') });
+} else if (args[0] === 'pr' && args[1] === 'comment') fs.writeFileSync('published.txt', args.at(-1));
+else if (args.some(arg => arg.startsWith('repos/test/product/compare/') || arg.includes('/contents/'))) process.exit(92);
+else if (args.includes('--slurp')) send([[]]);
+else if (args.includes('repos/test/product/rules/branches/main')) send([]);
+else if (args.includes('repos/test/product/pulls/1')) send({ body: '' });
+else process.exit(93);
+`, { mode: 0o755 });
+  const run = disabled => spawnSync(process.execPath, [new URL('./ship-pr.mjs', import.meta.url).pathname, 'mention',
+    '--repo', repoName, '--pr', '1'], { cwd:work, encoding:'utf8',
+    env:{...process.env, PATH:`${work}${path.delimiter}${process.env.PATH}`, MONO_TEST_GREPTILE_DISABLED:disabled ? '1' : ''} });
+  const disabled = run(true);
+  assert.equal(disabled.status, 0, disabled.stdout + disabled.stderr);
+  assert.deepEqual(JSON.parse(disabled.stdout), { mentioned: false });
+  const comment = path.join(work, 'published.txt');
+  assert.equal(fs.existsSync(comment), false);
+  const legacy = run(false);
+  assert.equal(legacy.status, 0, legacy.stdout + legacy.stderr);
+  assert.match(fs.readFileSync(comment, 'utf8'), /@greptileai review /);
 });
