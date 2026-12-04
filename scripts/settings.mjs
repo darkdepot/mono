@@ -363,7 +363,8 @@ function parseValue(text) {
   try { return JSON.parse(text); } catch { return text; }
 }
 // runtime.mjs imports this module, so its isMain is not ready at this module's top level.
-if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {
+// The command runs after this module is evaluated: the delivery check imports modules that import this one (MONO-572).
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) setImmediate(async () => {
   const [command, ...argv] = process.argv.slice(2);
   try {
     const options = {}, sets = {};
@@ -389,10 +390,29 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
         const taken = Object.keys(sets).filter(field => has(merged, field) && getPath(merged, field) !== null);
         return taken.length ? `already set: ${taken.map(field => `${field}=${JSON.stringify(getPath(merged, field))}`).join(', ')}` : null;
       } : undefined;
+      // MONO-572: a delivery worker that cannot deliver on this computer is refused when it is chosen, not at launch.
+      // Imported here only: worker-transport.mjs reaches runtime.mjs, which imports this module.
+      // The sets apply in order, so the transport they leave is checked; clearing it leaves the codex-cli default.
+      let touched = false, chosen;
+      for (const [field, value] of Object.entries(sets)) {
+        if (field === 'orchestration.transport') { touched = true; chosen = value; }
+        else if (field === 'orchestration') { touched = true; chosen = value?.transport; }
+      }
+      if (touched) {
+        // Dispatch reads the transport from the main file: a choice that would land in the choices file is refused.
+        const main = path.join(path.resolve(options.repo), CONFIG_FILE);
+        if (fs.existsSync(main) && (isOldShape(readJson(main)) || fs.existsSync(path.join(path.resolve(options.repo), CHOICES_FILE))))
+          throw Object.assign(new Error('choice: orchestration.transport is read from the main settings file; rewrite the file to the new shape first (settings-check.mjs)'), { code: 'CHOICE_REFUSED' });
+        const transport = chosen ?? 'codex-cli';
+        // A documented transport without a managed worker (claude-code-desktop, fallback) is reported by settings-check.mjs.
+        const { deliveryReadiness, workerTransport } = await import('./worker-transport.mjs');
+        const ready = deliveryReadiness(transport, { cwd: path.resolve(options.repo) });
+        if ((workerTransport(transport) || !['claude-code-desktop', 'fallback'].includes(transport)) && !ready.ok) throw Object.assign(new Error(`choice: ${ready.reason}`), { code: 'CHOICE_REFUSED' });
+      }
       console.log(writeChoice(path.resolve(options.repo), sets, { unless }));
     } else {
       console.log('Usage: settings.mjs role --role ROLE [--host claude-code|codex] [--config FILE]\n       settings.mjs choose --repo DIR --set FIELD=VALUE [--set ...] [--if-unset]\n       (compare old and new effective settings: settings-compare.mjs)');
       if (command !== '--help') process.exitCode = 2;
     }
   } catch (error) { console.error(error.message); process.exitCode = error.code === 'CHOICE_REFUSED' ? 3 : 1; }
-}
+});

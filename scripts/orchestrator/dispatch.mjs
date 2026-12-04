@@ -11,7 +11,7 @@ import { copyDesignSnapshot } from "./design-snapshot.mjs";
 import { copyChainSnapshot } from './chain-snapshot.mjs';
 import { preapplyManifest, preapplyMandate, applyPreapply } from "./preapply.mjs";
 import { fetchMain, requireAuthor, prepareWorktree, mergeBaseOnLaunch, rollbackLaunchMerge, launchTreeChanges, removeCreatedWorktree, onBranch } from "./launch-merge.mjs";
-import { workerTransport } from "../worker-transport.mjs";
+import { deliveryCapability, workerTransport } from "../worker-transport.mjs";
 import { spawnWorker, approachChange } from "./launch.mjs";
 import { enableLoginProbe } from "../login-preflight.mjs";
 import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot } from '../idea-gate.mjs';
@@ -129,7 +129,8 @@ async function prepareDispatch(args, cleanup = {}) {
   if (!transport?.workerRoles.includes(role)) throw new Error("unsupported managed worker role/transport on BASE");
   if (role === transport.complexRole && !reason?.trim()) throw new Error("complex worker requires --reason");
   if (!transport.handshakeModes.includes(handshake)) throw new Error(transport.transport + " requires handshake " + transport.handshakeModes.join(" or "));
-  if (transport.linearWrites !== true) throw new Error(transport.transport + " delivery workers have no Linear MCP to write and read back their own comments and statuses; set orchestration.transport to codex-cli on BASE");
+  const capability = deliveryCapability(transport.transport); // MONO-572: the transport's declared delivery capability
+  if (!capability.ok) throw new Error(capability.reason + "; set orchestration.transport to codex-cli on BASE");
   requireAuthor(fs.existsSync(worktree) ? worktree : repo); // MONO-543: before the first change, even when no commit follows
   const createdWorktree = prepareWorktree(repo, worktree, branch, base);
   cleanup.run = () => {

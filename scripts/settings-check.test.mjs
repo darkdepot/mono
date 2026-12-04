@@ -57,6 +57,8 @@ function fixture(t, config = oldShape()) {
     installed: () => world.installs, profiles: () => [], copies: () => [], processes: () => world.processes,
     cwdOf: pid => { if (!world.cwd[pid]) throw new Error('gone'); return world.cwd[pid]; },
     attemptState: (root, entry) => ({ state: world.attempts[entry.issue] ?? 'active' }),
+    // MONO-572: the delivery probe of this computer; fixtures decide it, the real CLIs are never asked.
+    delivery: (transport, options) => { world.deliveryAsked = { transport, cwd: options.cwd }; return world.delivery ?? { ok: true }; },
   };
   const options = { repo, home, env, host, root: path.join(state, 'orchestrator', 'fixture-product') };
   return { tmp, repo, home, state, env, world, host, oldPack, options, read: () => JSON.parse(fs.readFileSync(path.join(repo, CONFIG_FILE), 'utf8')),
@@ -308,7 +310,8 @@ test('a file that already fails the config check shows that line; the rewrite do
 
 test('the command never stops a stage entry and prints nothing for a new-shape file without offers', t => {
   const f = fixture(t, { schemaVersion: 1, projectName: 'Fixture Product', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } });
-  const env = { ...process.env, ...f.env, HOME: f.home };
+  // MONO-572: the delivery probe asks the fixture Codex (a logged-in linear server), never the real CLI.
+  const env = { ...process.env, ...f.env, HOME: f.home, MONO_CODEX_PROBE_BIN: path.join(OWN, 'scripts/test-fixtures/fake-codex-linear.mjs') };
   const run = () => spawnSync(process.execPath, [path.join(OWN, 'scripts/settings-check.mjs'), '--repo', f.repo], { encoding: 'utf8', env });
   let result = run();
   assert.equal(result.status, 0, result.stderr);
@@ -408,4 +411,18 @@ test('pack-install reports the Codex install record time as the install moment',
   const { installed } = await import('./pack-install.mjs');
   const rows = installed({ kind: 'codex', place: tmp }, { ...process.env, PATH: `${bin}:${process.env.PATH}` });
   assert.deepEqual(rows, [{ version: '9.9.9', installPath: folder, gitCommitSha: 'a'.repeat(40), lastUpdated: moment.toISOString() }]);
+});
+
+// MONO-572: a delivery worker that cannot deliver on this computer is named at the settings check, not at launch.
+test('settings check reports a delivery worker that cannot deliver here', async t => {
+  const f = fixture(t, { ...oldShape(), orchestration: { transport: 'claude-cli' } });
+  f.world.delivery = { ok: false, reason: 'claude-cli cannot deliver on this computer: linear-unavailable: no Linear connection in Claude Code' };
+  const result = await settingsCheck(f.options);
+  assert.deepEqual(f.world.deliveryAsked, { transport: 'claude-cli', cwd: f.repo });
+  assert.equal(result.delivery.ok, false);
+  assert.match(result.text.split('\n')[0], /^Исполнитель задач claude-cli \(orchestration\.transport\) не сможет вести задачи на этом компьютере: .*no Linear connection/);
+  f.world.delivery = null;
+  const ready = await settingsCheck(f.options);
+  assert.deepEqual(ready.delivery, { transport: 'claude-cli', ok: true });
+  assert.doesNotMatch(ready.text, /Исполнитель задач/);
 });

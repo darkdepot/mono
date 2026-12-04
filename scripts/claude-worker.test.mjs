@@ -9,7 +9,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
 import { copyPluginFixture, writeWatcherFixture } from "./plugin-fixture.mjs";
 import { workerTransport } from "./worker-transport.mjs";
-import { requiredPairings } from "./runtime.mjs";
+import { requiredPairings, resolvedLocation } from "./runtime.mjs";
+import { LINEAR_TOOLS, OTHER_LINEAR_TOOLS } from "./transports/claude-linear.mjs";
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
 const write = (file, value) => {
@@ -79,6 +80,16 @@ test("Claude adapter pins stdin, session, model, effort, and closed tool sources
 const cliStub = String.raw`#!/usr/bin/env node
 const fs = require("fs"), path = require("path");
 const args = process.argv.slice(2), value = key => args.includes(key) ? args[args.indexOf(key) + 1] : null;
+if (args[0] === "mcp" && args[1] === "get") {
+  // MONO-572 Linear path probe: linear.json in the stub folder, default a connected claude.ai Linear connector only.
+  const file = path.join(__dirname, "linear.json");
+  const spec = { user: "absent", connector: "connected", ...(fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {}) };
+  const state = args[2] === "linear" ? spec.user : args[2] === "claude.ai Linear" ? spec.connector : "absent";
+  if (state === "absent") { console.error("No MCP server named " + JSON.stringify(args[2])); process.exit(1); }
+  console.log(args[2] + ":\n  Scope: " + (args[2] === "linear" ? "User config (available in all your projects)" : "claude.ai config") +
+    "\n  Status: " + (state === "connected" ? "✔ Connected" : "! Needs authentication"));
+  process.exit(0);
+}
 if (args.includes("auth")) {
   const auth = JSON.parse(fs.readFileSync(path.join(__dirname, "auth.json")));
   console.log(JSON.stringify(auth)); process.exit(auth.loggedIn ? 0 : 1);
@@ -103,6 +114,14 @@ process.stdin.on("end", () => {
   if (mode === "wrong-model") init.model = "other-model";
   if (mode === "wrong-session") init.session_id = "other-session";
   if (mode === "unknown-tool") init.tools.push("NewNetworkTool");
+  // The managed settings decide the Linear server and its tools, as Claude does: allowed ones listed, denied ones removed.
+  const settings = JSON.parse(fs.readFileSync(value("--settings"), "utf8"));
+  const linear = settings.allowedMcpServers?.[0]?.serverUrl ? "claude.ai Linear" : settings.allowedMcpServers?.[0]?.serverName ?? null;
+  if (linear) init.mcp_servers.push({name:linear,status:"connected"});
+  init.tools.push(...settings.permissions.allow.filter(tool => tool.startsWith("mcp__")));
+  if (mode === "new-linear-tool") init.tools.push("mcp__claude_ai_Linear__brand_new_tool");
+  if (mode === "foreign-mcp-tool") init.tools.push("mcp__fixture__tool");
+  if (mode === "missing-linear-tool") init.tools = init.tools.filter(tool => tool !== "mcp__claude_ai_Linear__save_issue");
   if (mode === "connector") init.mcp_servers.push({name:"fixture"});
   if (mode === "wrong-mode") init.permissionMode = "bypassPermissions";
   if (mode === "api-key") init.apiKeySource = "environment";
@@ -133,7 +152,7 @@ process.stdin.on("end", () => {
 });
 `;
 
-async function fixture(run, { auth, config, missingTool = false, shortWindow = false } = {}) {
+async function fixture(run, { auth, config, missingTool = false, shortWindow = false, linear } = {}) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cw-")));
   const repo = path.join(scratch, "repo"), root = path.join(scratch, "control"), pack = path.join(scratch, "pack"),
     skills = path.join(scratch, "skills"), bin = path.join(scratch, "bin"), temp = path.join(scratch, "temp");
@@ -165,6 +184,7 @@ async function fixture(run, { auth, config, missingTool = false, shortWindow = f
     write(path.join(root, "workers.json"), {});
     write(path.join(bin, "auth.json"), auth ?? { loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty", subscriptionType: "max" });
     if (!missingTool) { write(path.join(bin, "claude"), cliStub); fs.chmodSync(path.join(bin, "claude"), 0o700); }
+    if (linear) write(path.join(bin, "linear.json"), linear);
     write(path.join(bin, "gh"), '#!/usr/bin/env node\nprocess.stdout.write(process.env.FIXTURE_GH_INPUT);\n');
     fs.chmodSync(path.join(bin, "gh"), 0o700);
     // The synthetic credential exists only in process memory/environment.
@@ -219,7 +239,12 @@ for (const resume of [false, true]) test(`Claude managed permissions on ${resume
         [`Read(/${request.packRoot}/**)`, `Read(/${request.skillsRoot}/**)`]);
     });
     await t.test("keeps credential source reads denied", () => {
-      assert.deepEqual(policy.sandbox.filesystem.denyRead, entry.githubCredentialPaths);
+      for (const value of entry.githubCredentialPaths) assert.ok(policy.sandbox.filesystem.denyRead.includes(value), value);
+      // MONO-572: Claude's own config and the private MCP file are unreadable to the worker's tools too.
+      for (const value of [path.join(os.homedir(), ".claude.json"), path.join(os.homedir(), ".claude/backups"), path.join(root, "managed-settings")]) {
+        assert.ok(policy.sandbox.filesystem.denyRead.includes(resolvedLocation(value)), value);
+        assert.ok(policy.permissions.deny.includes(`Read(/${resolvedLocation(value)})`), value);
+      }
       for (const value of entry.githubCredentialPaths) {
         assert.ok(policy.permissions.deny.includes(`Read(/${value})`));
         assert.ok(policy.permissions.deny.includes(`Read(/${value}/**)`));
@@ -241,7 +266,21 @@ for (const resume of [false, true]) test(`Claude managed permissions on ${resume
       assert.deepEqual(policy.permissions.allow, [
         ...request.workerWritableRoots.map(value => `Edit(/${value}/**)`),
         "Bash(gh api:*)", `Read(/${request.packRoot}/**)`, `Read(/${request.skillsRoot}/**)`,
+        ...LINEAR_TOOLS.map(tool => "mcp__claude_ai_Linear__" + tool),
       ]);
+    });
+    await t.test("admits only the claude.ai Linear connector with exactly the allowed Linear tools (MONO-572)", () => {
+      assert.deepEqual(entry.linearPath, { kind: "connector" });
+      assert.deepEqual(policy.allowedMcpServers, [{ serverUrl: "https://mcp.linear.app/*" }]);
+      assert.equal(policy.disableClaudeAiConnectors, false);
+      assert.equal(policy.enableAllProjectMcpServers, false);
+      for (const tool of OTHER_LINEAR_TOOLS) assert.ok(policy.permissions.deny.includes("mcp__claude_ai_Linear__" + tool), tool);
+      assert.equal(LINEAR_TOOLS.some(tool => OTHER_LINEAR_TOOLS.includes(tool)), false);
+      const observed = JSON.parse(fs.readFileSync(path.join(request.worktree, "observed.json")));
+      assert.equal(observed.envKeys.includes("CLAUDE_CODE_DISABLE_CLAUDE_AI_MCP"), false, "the connector path keeps claude.ai connectors loadable");
+      assert.equal(observed.args.includes("--strict-mcp-config"), false, "strict MCP config would drop the connector");
+      assert.equal(observed.args.includes("--mcp-config"), false);
+      assert.equal(entry.startup.identity.mcp_servers.length, 1);
     });
   });
 });
@@ -404,7 +443,8 @@ test("Claude startup refuses missing identity, response, login, wrong identity, 
   for (const [mode, reason] of [
     ["wrong-model", /model/], ["wrong-session", /session/], ["no-identity", /identity/], ["no-response", /response/],
     ["login-error", /auth login/], ["unknown-tool", /policy/], ["connector", /connector/], ["wrong-mode", /permission/],
-    ["api-key", /subscription/], ["late-response", /response/],
+    ["api-key", /subscription/], ["late-response", /response/], ["foreign-mcp-tool", /MCP tools outside the worker's Linear server: mcp__fixture__tool/],
+    ["missing-linear-tool", /Linear tools missing: mcp__claude_ai_Linear__save_issue/],
   ]) await t.test(mode, () => fixture(async ({ start, registry, root }) => {
     await assert.rejects(start(mode), reason);
     const entry = registry()["MONO-999"];
@@ -462,6 +502,9 @@ test("Claude pre-registration refusals preserve the attempt budget", async t => 
     ["wrong-role", {}, request => request.role = "worker-default", /role/],
     ["wait-handshake", {}, request => request.handshake = "wait", /resume/],
     ["grant-mismatch", {}, request => request.workerWritableRoots.pop(), /grants/],
+    // MONO-572: without a usable Linear in Claude Code the launch refuses before the attempt counts.
+    ["no-linear", { linear: { connector: "absent" } }, () => {}, /linear-unavailable: no Linear connection in Claude Code/],
+    ["linear-logged-out", { linear: { connector: "auth" } }, () => {}, /linear-unavailable: Linear not authorized/],
     // MONO-548 (U5): a Claude name outside the pack's list is refused before registration; pair records are not needed.
     ["unknown-claude-model", { config: { orchestration: { transport: "claude-cli" },
       models: { roles: { "worker-claude": { model: "unaccepted-model" } } } } }, () => {},
@@ -513,7 +556,7 @@ test("Claude startup grants bind the immutable pins file, including symlink targ
   });
 });
 
-test("installed dispatch refuses Claude delivery: its worker has no Linear MCP for its own writes", async () => {
+test("installed dispatch prepares Claude delivery: its worker writes its own Issue records through Linear (MONO-572)", async () => {
   await fixture(async ({ scratch, repo, root, pack, request, registry, git }) => {
     const config = JSON.parse(fs.readFileSync(request.config));
     config.projectName = "Fixture";
@@ -531,13 +574,16 @@ test("installed dispatch refuses Claude delivery: its worker has no Linear MCP f
     for (const name of ["approval.md", "project-brief.md", "prd.md", "tech-spec.md"]) write(path.join(snapshot, name), "Approved fixture.");
     ideaDispatchFixture(snapshot);
     const extras = path.join(scratch, "extras.json"); write(extras, request.writable_roots);
+    git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.invalid");
     const result = spawnSync(process.execPath, [path.join(pack, "scripts/orchestrator/dispatch.mjs"),
       "--issue", request.issue, "--root", root, "--config", request.config, "--snapshot", snapshot,
       "--full-snapshot", "--skills-root", request.skillsRoot, "--worker-writable-roots", extras], { encoding: "utf8", timeout: 20_000 });
-    assert.notEqual(result.status, 0, result.stdout);
-    assert.match(result.stderr, /claude-cli delivery workers have no Linear MCP to write and read back their own comments and statuses/);
-    assert.equal(registry()["MONO-999"], undefined, "a refused dispatch registers no attempt");
-    assert.equal(fs.existsSync(path.join(root, "attempts.json")) ? JSON.parse(fs.readFileSync(path.join(root, "attempts.json"), "utf8"))["MONO-999"] : undefined, undefined);
+    assert.equal(result.status, 0, result.stderr);
+    const entry = registry()["MONO-999"];
+    assert.equal(entry.transport, "claude-cli");
+    assert.deepEqual(entry.linearPath, { kind: "connector" });
+    assert.equal(entry.startup.status, "ready");
+    assert.equal(JSON.parse(fs.readFileSync(path.join(root, "attempts.json"), "utf8"))["MONO-999"], 1);
   });
 });
 
@@ -652,5 +698,74 @@ for (const resume of [false, true]) test(`Claude transport propagates the manage
     assert.equal(hint.issue, entry.issue);
     assert.equal(hint.attempt, entry.attempt);
     assert.equal(hint.thread_id, entry.thread_id);
+  });
+});
+
+// MONO-572: the user's own `linear` server wins over the connector; it reaches the worker as the only server of a
+// private strict MCP file, with claude.ai connectors off.
+test("Claude worker on the user's linear server: strict private MCP file, connectors off, allowed tools only", async () => {
+  await fixture(async ({ scratch, start, registry, request, root, runtime }) => {
+    const definition = { type: "http", url: "https://mcp.linear.app/mcp", headers: { Authorization: "Bearer fixture" } };
+    write(path.join(scratch, "home/.claude.json"), { mcpServers: { linear: definition, other: { type: "stdio", command: "other" } } });
+    await start("success");
+    let entry = registry()[request.issue];
+    assert.deepEqual({ ...entry.linearPath, digest: undefined }, { kind: "mcp", scope: "user", digest: undefined });
+    assert.match(entry.linearPath.digest, /^[0-9a-f]{64}$/);
+    const observed = JSON.parse(fs.readFileSync(path.join(request.worktree, "observed.json")));
+    const value = key => observed.args[observed.args.indexOf(key) + 1];
+    assert.ok(observed.args.includes("--strict-mcp-config"));
+    assert.equal(value("--mcp-config"), entry.mcpConfigFile);
+    assert.deepEqual(JSON.parse(fs.readFileSync(entry.mcpConfigFile, "utf8")), { mcpServers: { linear: definition } });
+    assert.equal(fs.statSync(entry.mcpConfigFile).mode & 0o777, 0o600);
+    assert.ok(JSON.parse(fs.readFileSync(entry.settingsFile)).sandbox.filesystem.denyRead.includes(path.dirname(entry.mcpConfigFile)), "the worker's tools cannot read it");
+    assert.equal(JSON.stringify(registry()).includes("Bearer fixture"), false, "the server definition stays out of the registry");
+    assert.equal(observed.args.join(" ").includes("Bearer fixture"), false, "and out of argv");
+    assert.ok(observed.envKeys.includes("CLAUDE_CODE_DISABLE_CLAUDE_AI_MCP"));
+    const policy = JSON.parse(fs.readFileSync(entry.settingsFile));
+    assert.deepEqual(policy.allowedMcpServers, [{ serverName: "linear" }]);
+    assert.equal(policy.disableClaudeAiConnectors, true);
+    assert.deepEqual(policy.permissions.allow.filter(rule => rule.startsWith("mcp__")), LINEAR_TOOLS.map(tool => "mcp__linear__" + tool));
+    assert.ok(policy.permissions.deny.includes("mcp__linear__delete_comment"));
+    assert.deepEqual(entry.startup.identity.mcp_servers, [{ name: "linear", status: "connected" }]);
+    // A resume keeps the path; the server gone refuses before anything is relaunched.
+    while (true) { try { process.kill(entry.pid, 0); } catch { break; } await new Promise(resolve => setTimeout(resolve, 20)); }
+    const resumeFile = path.join(root, "resume.md"); write(resumeFile, '{"mode":"success"}');
+    await runtime.resumeWorker({ root, issue: request.issue, resumeFile });
+    entry = registry()[request.issue];
+    assert.equal(entry.linearPath.kind, "mcp"); assert.equal(entry.linearPath.scope, "user");
+    while (true) { try { process.kill(entry.pid, 0); } catch { break; } await new Promise(resolve => setTimeout(resolve, 20)); }
+    write(path.join(scratch, "bin/linear.json"), { user: "absent" });
+    await assert.rejects(runtime.resumeWorker({ root, issue: request.issue, resumeFile }), /linear-unavailable: this attempt works with Linear through the linear MCP server/);
+  }, { linear: { user: "connected" } });
+});
+
+test("Claude attempt launched before Linear access resumes without any server", async () => {
+  await fixture(async ({ start, registry, request, root, runtime }) => {
+    await start("success");
+    let entry = registry()[request.issue];
+    while (true) { try { process.kill(entry.pid, 0); } catch { break; } await new Promise(resolve => setTimeout(resolve, 20)); }
+    const all = registry(); delete all[request.issue].linearPath; write(path.join(root, "workers.json"), all);
+    const resumeFile = path.join(root, "resume.md"); write(resumeFile, '{"mode":"success"}');
+    await runtime.resumeWorker({ root, issue: request.issue, resumeFile });
+    entry = registry()[request.issue];
+    assert.deepEqual(entry.linearPath, { kind: "none" });
+    const observed = JSON.parse(fs.readFileSync(path.join(request.worktree, "observed.json")));
+    assert.equal(observed.args[observed.args.indexOf("--mcp-config") + 1], '{"mcpServers":{}}');
+    const policy = JSON.parse(fs.readFileSync(entry.settingsFile));
+    assert.deepEqual(policy.allowedMcpServers, []);
+    assert.equal(policy.permissions.allow.some(rule => rule.startsWith("mcp__")), false);
+  });
+});
+
+// Coordinator, MONO-572: a tool Linear adds later is listed but not allowed; it does not stop the start, dontAsk refuses it.
+test("Claude startup accepts a new Linear tool that is not allowed", async () => {
+  await fixture(async ({ start, registry, request }) => {
+    await start("new-linear-tool");
+    const entry = registry()[request.issue];
+    assert.equal(entry.startup.status, "ready");
+    assert.ok(entry.startup.identity.tools.includes("mcp__claude_ai_Linear__brand_new_tool"));
+    const policy = JSON.parse(fs.readFileSync(entry.settingsFile));
+    assert.equal(policy.permissions.defaultMode, "dontAsk");
+    assert.equal(policy.permissions.allow.includes("mcp__claude_ai_Linear__brand_new_tool"), false);
   });
 });

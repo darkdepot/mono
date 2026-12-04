@@ -160,7 +160,7 @@ codex plugin add mono@mono-marketplace
 | `linearTeam` | Команда Linear, где лежат проекты и задачи продукта |
 | `workflows` | Команды документации; Ship и ответы на ревью встроены |
 | `deploy.targets` | Утверждённые цели `vercel`, `local`, `pack`, `none`; старые настройки выкладки игнорируются |
-| `orchestration.transport` | Какой агент делает задачи: `codex-cli`; доставку на `claude-cli` диспатч пока отклоняет |
+| `orchestration.transport` | Какой агент делает задачи: `codex-cli` или `claude-cli`; Claude нужен свой сервер `linear` или коннектор «claude.ai Linear» |
 | `design.tool` | `paper`, `wonder` или `figma` для этапа Design; не задан — этап один раз спросит и запомнит ответ |
 | `qa` | Как независимый тестировщик запускает и проверяет продукт; `"qa": {"beforeMerge": false}` одной строкой выключает его перед вливанием, тогда он работает по запросу и перед выпуском |
 | `models.roles.<роль>.model` | Модель роли: имя закрепляет её за продуктом, `gpt-latest` или `claude-latest` следует за моделью пака; смена модели это правка файла, без записей в Linear |

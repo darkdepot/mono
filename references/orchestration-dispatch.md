@@ -629,8 +629,12 @@ in every generated dispatch and registry entry, with unknown values kept
 separate from the policy target:
 
 - `claude-cli`: managed launch and resume through installed spawn/resume scripts.
-  Delivery dispatch refuses it while its worker has no Linear MCP to write and
-  read back its own Issue records; deliver on `codex-cli`.
+  The worker writes and reads back its own Issue records through one Linear
+  server, chosen before attempt registration (MONO-572, `claude-linear.mjs`):
+  the user's connected `linear` server (user or local scope, handed over as a
+  private strict `--mcp-config` file) or else the connected «claude.ai Linear»
+  connector (managed `allowedMcpServers` admits only its URL, because strict MCP
+  drops connectors). Neither: refuse, no attempt spent; a resume keeps its path.
   The immutable BASE selects this transport and role; incompatible role, pairing,
   provider endpoint or credential reference refuses before attempt registration.
   Only native Anthropic subscription login is supported. Before each launch,
@@ -642,8 +646,10 @@ separate from the policy target:
   sources unreadable. Redact stdout/stderr before storing either stream.
   The CLI's own native session storage is owner-only and lies outside this journal-redaction boundary.
   Submit the task on stdin with print/stream-json, pinned session/model/effort.
-  Success requires matching init session/model, dontAsk, no key source or
-  connectors, only tools with an explicit policy, and a first successful assistant
+  Success requires matching init session/model, dontAsk, no key source, exactly
+  the chosen Linear server connected with every allowed Linear tool (read Issue,
+  comments, statuses; `save_comment`, `save_issue`; only these are allowed, known
+  others denied by name, a new one refused per call by dontAsk), only built-in tools with an explicit policy, and a first successful assistant
   response within 120 seconds. Retain refused attempts/logs and name the action.
   Record requested effort separately from observed model and subscription login.
   Generate managed-settings/<KEY>-a<N>.json inside orchestrator control from the
@@ -652,7 +658,7 @@ separate from the policy target:
   remain denied through symlinks. Require sandbox availability, forbid unsandboxed
   commands, allow only GitHub domains and the system certificate service, and deny
   WebFetch/WebSearch. Bind internal temp storage to a short granted root; refuse
-  long paths and deny ungranted system fallbacks. Strict empty MCP, no Chrome, closed built-in tools, no user,
+  long paths and deny ungranted system fallbacks. Only the Linear server, no Chrome, closed built-in tools, no user,
   project or local setting sources. The Bash timeout exceeds a review round.
   Resume regenerates settings from attempt pins, keeps the same session/model and
   refuses a live writer. Never adopt current project settings. Startup uses stop/resume:

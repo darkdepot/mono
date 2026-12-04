@@ -127,8 +127,20 @@ function managedSettings(entry, root, roots, transport) {
   const protectedPaths = [entry.packRoot, entry.skillsRoot, entry.evidenceRoot,
     path.join(os.homedir(), ".claude"), path.join(os.homedir(), ".claude.json"),
     ...fs.readdirSync(root).filter(name => name !== "reports").map(name => path.join(root, name)), directory];
+  // MONO-572: the user's Linear server definition reaches the worker as a private file beside its settings, never argv;
+  // that file and Claude's own config stay unreadable to the worker's tools.
+  const servers = transport.mcpConfig?.(entry), mcpConfigFile = path.join(directory, entry.issue + "-a" + entry.attempt + ".mcp.json");
+  // The whole managed-settings folder (every attempt's MCP file and temporaries), Claude's config and its backups.
+  const secretPaths = [...new Set([path.join(os.homedir(), ".claude.json"), path.join(os.homedir(), ".claude", "backups"), directory]
+    .flatMap(value => [value, resolvedLocation(value)]))];
   atomicJson(entry.settingsFile, transport.settings(roots, [...new Set(protectedPaths.map(resolvedLocation))], entry.githubCredentialPaths,
-    { packRoot: resolvedLocation(entry.packRoot), skillsRoot: resolvedLocation(entry.skillsRoot) }));
+    { packRoot: resolvedLocation(entry.packRoot), skillsRoot: resolvedLocation(entry.skillsRoot), linearPath: entry.linearPath, secretPaths }));
+  if (servers) {
+    entry.mcpConfigFile = mcpConfigFile;
+    fs.mkdirSync(directory, { recursive: true });
+    const temporary = entry.mcpConfigFile + "." + process.pid + ".tmp";
+    fs.writeFileSync(temporary, JSON.stringify(servers), { mode: 0o600 }); fs.renameSync(temporary, entry.mcpConfigFile);
+  }
 }
 function temporaryDirectory(transport, entry, roots) {
   return transport.temporaryDirectory?.(roots) ?? roots.find(root => root === resolvedLocation(os.tmpdir())) ?? entry.worktree;
@@ -159,7 +171,7 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
     const options = { cwd: entry.worktree, detached: true,
       stdio: piped ? ["pipe", "ignore", "ignore"] : ["ignore", stdout, stderr],
       env: { ...transport.environment(entry.modelRoutes?.roles[entry.model_policy.role], process.env,
-        { ...prepared, tempDir: temporaryDirectory(transport, entry, roots) }),
+        { ...prepared, tempDir: temporaryDirectory(transport, entry, roots), linearPath: entry.linearPath }),
         ...(piped ? { MONO_WORKER_JOURNAL_IDENTITY: JSON.stringify({ issue: entry.issue, attempt: entry.attempt, thread_id: entry.thread_id }) } : {}) } };
     guard(root, resume);
     requireWatcher(root);
@@ -476,7 +488,8 @@ export async function resumeWorker(request) {
       githubConfigDir: entry.githubConfigDir, previousCredentialPaths: entry.githubCredentialPaths });
     // MONO-509: a resume keeps the Linear path its attempt launched with and refuses when it is gone; an older entry
     // without one launched on the MCP path (with apps disabled) and stays there.
-    const linearPath = transport.resolveLinearPath?.({ recorded: entry.linearPath ?? { kind: "mcp" }, cwd: entry.worktree });
+    // MONO-572: a claude-cli attempt from before Linear access resumes without a server (legacyLinearPath).
+    const linearPath = transport.resolveLinearPath?.({ recorded: entry.linearPath ?? transport.legacyLinearPath ?? { kind: "mcp" }, cwd: entry.worktree });
     const updated = { ...entry, ...(linearPath ? { linearPath } : {}), loginTargets: logins.records, capsule: { ...entry.capsule, writable_roots: roots }, writable_roots: roots, workerWritableRoots: roots };
     if (prepared?.credentialPaths) updated.githubCredentialPaths = [...new Set([...(entry.githubCredentialPaths ?? []), ...prepared.credentialPaths])];
     const registry = readJson(path.join(request.root, "workers.json")); registry[request.issue] = updated;

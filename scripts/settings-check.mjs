@@ -20,6 +20,7 @@ import { attemptState } from './orchestrator/command-state.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
 import { validateConfig } from './project-config.mjs';
 import { ROLE_LABELS } from './settings-show.mjs';
+import { deliveryReadiness } from './worker-transport.mjs';
 
 const OWN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const HOSTS = ['claude-code', 'codex'];
@@ -372,6 +373,13 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
     result.offers.push({ kind: 'model', ...offer });
   }
   result.text = render(result, repo, root);
+  // MONO-572: the selected delivery worker must be able to deliver on this computer (its Linear write path included).
+  // The main file, as dispatch reads it from BASE.
+  const transport = input.main.orchestration?.transport ?? 'codex-cli';
+  const delivery = (host?.delivery ?? deliveryReadiness)(transport, { cwd: repo, env });
+  result.delivery = { transport, ...delivery };
+  if (!delivery.ok) result.text = [`Исполнитель задач ${transport} (orchestration.transport) не сможет вести задачи на этом компьютере: ${delivery.reason}. ` +
+    'Предлагаю подключить Linear для него или выбрать codex-cli.', result.text].filter(Boolean).join('\n');
   return result;
 }
 
