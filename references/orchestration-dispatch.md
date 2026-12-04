@@ -647,9 +647,9 @@ separate from the policy target:
   The CLI's own native session storage is owner-only and lies outside this journal-redaction boundary.
   Submit the task on stdin with print/stream-json, pinned session/model/effort.
   Success requires matching init session/model, dontAsk, no key source, exactly
-  the chosen Linear server connected with exactly the allowed Linear tools (read
-  Issue, comments, statuses; `save_comment`, `save_issue`; the rest denied by
-  name, an unknown new tool refuses), only built-in tools with an explicit policy, and a first successful assistant
+  the chosen Linear server connected with every allowed Linear tool (read Issue,
+  comments, statuses; `save_comment`, `save_issue`; only these are allowed, known
+  others denied by name, a new one refused per call by dontAsk), only built-in tools with an explicit policy, and a first successful assistant
   response within 120 seconds. Retain refused attempts/logs and name the action.
   Record requested effort separately from observed model and subscription login.
   Generate managed-settings/<KEY>-a<N>.json inside orchestrator control from the

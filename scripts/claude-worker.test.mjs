@@ -120,6 +120,8 @@ process.stdin.on("end", () => {
   if (linear) init.mcp_servers.push({name:linear,status:"connected"});
   init.tools.push(...settings.permissions.allow.filter(tool => tool.startsWith("mcp__")));
   if (mode === "new-linear-tool") init.tools.push("mcp__claude_ai_Linear__brand_new_tool");
+  if (mode === "foreign-mcp-tool") init.tools.push("mcp__fixture__tool");
+  if (mode === "missing-linear-tool") init.tools = init.tools.filter(tool => tool !== "mcp__claude_ai_Linear__save_issue");
   if (mode === "connector") init.mcp_servers.push({name:"fixture"});
   if (mode === "wrong-mode") init.permissionMode = "bypassPermissions";
   if (mode === "api-key") init.apiKeySource = "environment";
@@ -441,7 +443,8 @@ test("Claude startup refuses missing identity, response, login, wrong identity, 
   for (const [mode, reason] of [
     ["wrong-model", /model/], ["wrong-session", /session/], ["no-identity", /identity/], ["no-response", /response/],
     ["login-error", /auth login/], ["unknown-tool", /policy/], ["connector", /connector/], ["wrong-mode", /permission/],
-    ["api-key", /subscription/], ["late-response", /response/], ["new-linear-tool", /not allowed: mcp__claude_ai_Linear__brand_new_tool/],
+    ["api-key", /subscription/], ["late-response", /response/], ["foreign-mcp-tool", /MCP tools outside the worker's Linear server: mcp__fixture__tool/],
+    ["missing-linear-tool", /Linear tools missing: mcp__claude_ai_Linear__save_issue/],
   ]) await t.test(mode, () => fixture(async ({ start, registry, root }) => {
     await assert.rejects(start(mode), reason);
     const entry = registry()["MONO-999"];
@@ -751,5 +754,18 @@ test("Claude attempt launched before Linear access resumes without any server", 
     const policy = JSON.parse(fs.readFileSync(entry.settingsFile));
     assert.deepEqual(policy.allowedMcpServers, []);
     assert.equal(policy.permissions.allow.some(rule => rule.startsWith("mcp__")), false);
+  });
+});
+
+// Coordinator, MONO-572: a tool Linear adds later is listed but not allowed; it does not stop the start, dontAsk refuses it.
+test("Claude startup accepts a new Linear tool that is not allowed", async () => {
+  await fixture(async ({ start, registry, request }) => {
+    await start("new-linear-tool");
+    const entry = registry()[request.issue];
+    assert.equal(entry.startup.status, "ready");
+    assert.ok(entry.startup.identity.tools.includes("mcp__claude_ai_Linear__brand_new_tool"));
+    const policy = JSON.parse(fs.readFileSync(entry.settingsFile));
+    assert.equal(policy.permissions.defaultMode, "dontAsk");
+    assert.equal(policy.permissions.allow.includes("mcp__claude_ai_Linear__brand_new_tool"), false);
   });
 });

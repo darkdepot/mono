@@ -19,9 +19,9 @@ export const CONNECTOR_URL = "https://mcp.linear.app/*";
 export const USER_SERVER = "linear";
 // The worker reads its Issue, comments and statuses and writes only comments and the Issue (status, description).
 export const LINEAR_TOOLS = Object.freeze(["get_issue", "list_comments", "get_issue_status", "list_issue_statuses", "save_comment", "save_issue"]);
-// Every other tool of the Linear MCP server as listed by the connector on 04.12.2026. They are denied by name, which
-// also removes them from the worker's tool list; a tool Linear adds later is not on this list, so the startup check
-// refuses it by name until the list is extended (the tool set must equal the allowed set).
+// Every other tool of the Linear MCP server as listed by the connector on 04.12.2026, denied by name as an extra guard
+// (it also removes them from the worker's list). The guard that holds for a tool Linear adds later: only LINEAR_TOOLS
+// are allowed and dontAsk refuses every other call; the startup check does not refuse such a tool.
 export const OTHER_LINEAR_TOOLS = Object.freeze(["create_attachment", "create_attachment_from_upload", "create_initiative_label",
   "create_issue_label", "delete_attachment", "delete_comment", "delete_diff_comment", "delete_home_resource", "delete_status_update",
   "extract_images", "get_agent_skill", "get_attachment", "get_diff", "get_diff_threads", "get_document", "get_initiative",

@@ -235,10 +235,12 @@ function startupEvent(event, entry, state) {
     if (tools.some(tool => !builtIn.includes(tool)) || builtIn.some(tool => !tools.includes(tool) ||
         (Object.hasOwn(networkPolicy, tool) && networkPolicy[tool] !== "sandbox-allowlist")))
       throw new Error("Claude startup tool has no permitted network policy; inspect the managed tool list");
-    const allowed = allowedLinearTools(entry.linearPath), extra = mcp.filter(tool => !allowed.includes(tool)), missing = allowed.filter(tool => !mcp.includes(tool));
-    if (extra.length || missing.length)
-      throw new Error(`Claude startup Linear tools differ from the allowed set (${[extra.length && `not allowed: ${extra.join(", ")}`,
-        missing.length && `missing: ${missing.join(", ")}`].filter(Boolean).join("; ")}); a new Linear tool goes to OTHER_LINEAR_TOOLS in scripts/transports/claude-linear.mjs`);
+    // Every allowed Linear tool is present and every MCP tool belongs to that server. Another tool of the server (one
+    // Linear added after OTHER_LINEAR_TOOLS) may be listed: it is not allowed, so dontAsk refuses each call to it.
+    const allowed = allowedLinearTools(entry.linearPath), missing = allowed.filter(tool => !mcp.includes(tool));
+    const foreign = mcp.filter(tool => !server || !tool.startsWith(server.prefix));
+    if (foreign.length) throw new Error(`Claude startup has MCP tools outside the worker's Linear server: ${foreign.join(", ")}; inspect the managed allowedMcpServers`);
+    if (missing.length) throw new Error(`Claude startup Linear tools missing: ${missing.join(", ")}; the ${server.name} server must offer them`);
   }
   if (event?.type === "result" && event.is_error === true)
     throw new Error("Claude startup response failed; inspect retained logs and run claude auth login if login failed");
