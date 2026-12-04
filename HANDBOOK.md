@@ -1883,7 +1883,9 @@ model route using the two files' effective settings. The catalog and login
 probes run before the settings lock. The save checks that both files still
 match the probed inputs. A login probe that cannot confirm its result allows
 saving with a warning. The startup check shows the same model and login
-errors for callable roles. [Model choices](references/settings-check.md#model-choices)
+errors for callable roles. Until MONO-584, saving a worker model requires it
+to match the family of the configured worker transport.
+[Model choices](references/settings-check.md#model-choices)
 
 An old-shape file is rewritten only with the owner's «да»
 ([settings check](references/settings-check.md)). Orchestrator session start and

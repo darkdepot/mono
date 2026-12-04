@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { atomicJson, isMain, processTable, readJson, REVIEW_ROUND_ROLES, stateRoot, validateModels, withLockSync } from './runtime.mjs';
 import { CHOICES_FILE, CONFIG_FILE, GREPTILE_MODES, SETTINGS_DEFAULTS_FILE, SETTINGS_LOCK_OPTIONS, deprecatedFields, isOldShape, overlayChoices,
   choicePlan, modelChoiceRole, packDefaults, productId, readSettings, resolveAliases, roleRoute, sameSettingsBytes, settingsLockFile,
-  settingsSnapshot, shipBotMode, SETTINGS_HOSTS as HOSTS,
+  settingsSnapshot, shipBotMode, SETTINGS_HOSTS as HOSTS, TRANSPORT_ENGINES,
   writeFileAtomic, writeFileBytesAtomic } from './settings.mjs';
 import { greptileBranchOffer, readGreptileConfig } from './greptile-settings.mjs';
 import { claudeProfiles, cwdOf, installRecord, installed, pluginCopies } from './pack-install.mjs';
@@ -249,6 +249,14 @@ function routeFor(role, config, host, packRoot, defaults, checkPair = REVIEW_ROU
 }
 
 const SCOUT_KINDS = ['code', 'linear', 'web'];
+// MONO-584 will select the worker transport from the role's family.
+function workerFamilyCheck(role, route, errors, transport = 'codex-cli') {
+  if (!['worker-default', 'worker-complex'].includes(role) || !workerTransport(transport) ||
+      route.engine === TRANSPORT_ENGINES[transport]) return true;
+  errors.add(`${role} (${route.model}): исполнитель на этой семье при этом транспорте появится с MONO-584`);
+  return false;
+}
+
 function releaseCheck(role, route, override, models, errors, warnings) {
   if (route.engine !== models.families.gpt || !['model', 'engine', 'transport'].some(field => override?.[field] !== undefined)) return true;
   if (models.unreleasedGptRoles?.includes(role)) {
@@ -286,6 +294,7 @@ async function checkChangedModels(before, after, options) {
         try { prior = routeFor(role, before, host, packRoot, defaults, false); } catch { /* Allow correcting the invalid route. */ }
         const routeChanged = !isDeepStrictEqual(prior, route);
         if (!routeChanged && !edits.includes(role)) continue;
+        if (!workerFamilyCheck(role, route, errors, options.transport)) continue;
         if (!releaseCheck(role, route, next[role], defaults, errors, warnings)) continue;
         if (routeChanged && !changed.some(([name, other]) => name === role && isDeepStrictEqual(route, other))) changed.push([role, route]);
       }
@@ -311,13 +320,15 @@ async function startupModels(config, { sessionHost, roles, packRoot, ...options 
   try { checkModelShape(config, packRoot); }
   catch (error) { return { errors: [error.message], warnings: [] }; }
   const defaults = packDefaults(packRoot).models, routes = [], errors = new Set(), warnings = new Set();
+  const transport = config.orchestration?.transport;
   for (const role of new Set(roles ?? callableRoles(config, sessionHost, defaults))) {
     try {
       const route = routeFor(role, config, sessionHost, packRoot, defaults);
+      if (!workerFamilyCheck(role, route, errors, transport)) continue;
       if (role !== 'orchestrator' && releaseCheck(role, route, config.models?.roles?.[role], defaults, errors, warnings)) routes.push([role, route]);
     } catch (error) { errors.add(error.message.includes(role) ? error.message : `${role}: ${error.message}`); }
   }
-  return probeRoutes(routes, errors, warnings, { packRoot, ...options, transport: config.orchestration?.transport });
+  return probeRoutes(routes, errors, warnings, { packRoot, ...options, transport });
 }
 
 const familyOf = (defaults, engine) => Object.entries(defaults.models.families).find(([, value]) => value === engine)?.[0] ?? null;

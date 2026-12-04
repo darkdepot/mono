@@ -43,6 +43,8 @@ for `worker-default` and `second-voice` when no model is chosen on that route.
 `autoreview` still reads Claude, Codex, Kimi and Pi. Dispatch uses
 `worker-default` or `worker-complex` for codex-cli and `worker-claude` for
 claude-cli. Complex dispatch requires a reason.
+Until MONO-584, saving a changed `worker-default` or `worker-complex` route
+requires its family to match the configured worker transport.
 
 [Model checks](settings-check.md#model-choices) cover saves, startup and rollout.
 Registration checks the catalog before spending an attempt.

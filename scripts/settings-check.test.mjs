@@ -697,6 +697,26 @@ test('MONO-581: apply checks a changed alias, preserves a refusal and invalidate
   }
 });
 
+test('MONO-581: apply refuses a GPT worker alias against an explicit Claude transport', async t => {
+  const role = 'worker-default';
+  const f = fixture(t, { orchestration: { transport: 'claude-cli' },
+    models: { roles: { [role]: { model: defaults.models.legacyNames[role].gpt[0] } } } });
+  const choices = path.join(f.repo, CHOICES_FILE), priorChoices = '{"design":{"tool":"figma"}}\n';
+  fs.writeFileSync(choices, priorChoices);
+  const before = f.bytes(), { consent } = await settingsCheck({ ...f.options, roles: [] });
+  const reason = /worker-default .*исполнитель на этой семье при этом транспорте появится с MONO-584/;
+  await assert.rejects(settingsApply({ ...f.options, consent, latest: [role] }), reason);
+  assert.equal(f.bytes(), before);
+  assert.equal(fs.readFileSync(choices, 'utf8'), priorChoices);
+});
+
+test('MONO-581: startup reports a saved Claude worker model against the default Codex transport', async t => {
+  const f = fixture(t, { models: { roles: { 'worker-default': { model: 'claude-latest' } } } });
+  const { errors } = await settingsCheck({ ...f.options, roles: ['worker-default'] });
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /worker-default .*исполнитель на этой семье при этом транспорте появится с MONO-584/);
+});
+
 test('MONO-581 U11: unreleased GPT choices fail before probing; partial scout rollout warns about the remaining kinds', async t => {
   const f = fixture(t, {});
   const before = f.bytes(), expectNoProbe = () => assert.fail('unreleased role reached a model probe');
