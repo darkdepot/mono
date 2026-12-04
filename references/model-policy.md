@@ -1,6 +1,6 @@
 # Model Policy
 
-Link role references to `#roles`. Routes come from `scripts/settings-defaults.json`.
+Routes come from `scripts/settings-defaults.json`. Link roles to `#roles`.
 
 ## Roles
 
@@ -44,29 +44,9 @@ for `worker-default` and `second-voice` when no model is chosen on that route.
 `worker-default` or `worker-complex` for codex-cli and `worker-claude` for
 claude-cli. Complex dispatch requires a reason.
 
-Before registration, check the Codex bundled catalog or `models.claudeModels`.
-Refusal spends no attempt. Claude startup refusal records `cause=model`.
-
-## Model checks
-
-Saving a changed route and checking a callable role at session start use the
-installed Codex catalog (`codex debug models --bundled`) or the pack's
-`models.claudeModels` for model names and supported efforts. An executable
-that returns ENOENT is reported as missing. The read-only subscription probes
-reuse the existing CLI status commands:
-
-| Engine | Command | Subscription response |
-| --- | --- | --- |
-| Codex | `codex login status` | `Logged in using ChatGPT`, exit 0 (observed in 0.172.0). |
-| Claude | `claude --safe-mode --setting-sources '' auth status --json` | `loggedIn: true`, `authMethod: claude.ai`, exit 0 (observed in 2.1.335). |
-
-See the [settings check](settings-check.md#model-choices) for saving and startup diagnostics.
-
-`models.unreleasedGptRoles` lists roles whose explicit GPT choice is refused.
-The first release lists the six stage roles and `scout`. The scout continues
-to follow its host by default, including GPT in Codex. When scout GPT becomes
-selectable, the save warns about the kinds whose calls from Claude Code will
-stop. `models.claudeCodeGptScoutKinds` lists the released kinds and starts empty.
+[Model checks](settings-check.md#model-choices) cover saves, startup and rollout.
+Registration checks the catalog before spending an attempt.
+Claude refusal records `cause=model`.
 
 ## Audience profile
 

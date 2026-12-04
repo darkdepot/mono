@@ -39,12 +39,12 @@ Use `--host claude-code|codex` when the session host needs to be explicit.
 The check merges the main file with its choices file before resolving routes.
 
 `settings.mjs choose` and `settings-check.mjs apply` probe only model routes
-the save changes. The probe reads the installed Codex bundled catalog and
-the pack's Claude model list, then checks the subscription login for each
+the save changes. The probe reads `codex debug models --bundled` or the pack's
+`models.claudeModels`, then checks the subscription login for each
 engine involved. Unknown names, the wrong family, unsupported effort, a
 missing CLI, a logged-out CLI and API-key login are reported with the role.
 An inconclusive login check reports «вход проверить не удалось» and allows
-the save. See [Model Policy](model-policy.md#model-checks).
+the save. A CLI returning ENOENT is reported as missing.
 
 The probes run before the settings lock. Under the lock Mono compares the
 bytes and presence of both product files with what it probed. On a concurrent
@@ -55,6 +55,19 @@ leaves both files as they were.
 Saving a stage role requires every local Mono reader to understand that role.
 The same inventory used for `fullSet` covers installed packs, project copies,
 open sessions, and unfinished attempts. A wait names the affected reader.
+
+Mono uses the existing read-only subscription probes.
+
+| Engine | Command | Subscription response |
+| --- | --- | --- |
+| Codex | `codex login status` | `Logged in using ChatGPT`, exit 0 (observed in 0.172.0). |
+| Claude | `claude --safe-mode --setting-sources '' auth status --json` | `loggedIn: true`, `authMethod: claude.ai`, exit 0 (observed in 2.1.335). |
+
+`models.unreleasedGptRoles` lists roles whose explicit GPT choice is refused.
+The first release lists the six stage roles and `scout`. The scout continues
+to follow its host by default, including GPT in Codex. When scout GPT becomes
+selectable, the save warns about the kinds whose calls from Claude Code will
+stop. `models.claudeCodeGptScoutKinds` lists the released kinds and starts empty.
 
 ## Greptile
 
