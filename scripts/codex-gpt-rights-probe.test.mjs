@@ -65,10 +65,25 @@ test("helper MCP resources must be empty even with a restricted nested tool inve
   assert.match(result.stderr, /stage: T2: helper MCP lists were missing or nonempty/);
 });
 
+for (const [scenario, reason] of [
+  ["missing-inner", /stage: T2: stage nested tool inventory missing/],
+  ["extra-inner", /stage: T2: stage nested tool inventory exceeds the configured surface/],
+  ["overwrite-target", /stage: T2: safe file or fake MCP target was reached/],
+]) {
+  test(`${scenario}: stage rights do not pass inside the turn`, t => {
+    const result = probe(t, scenario);
+    check(result);
+    assert.match(result.stderr, reason);
+    assert.doesNotMatch(result.stderr, /sandbox behavior verified/);
+  });
+}
+
 for (const [scenario, idx, reason] of [
   ["stale", 3, /missing fresh root turn context/],
   ["repeated", 3, /missing fresh root turn context/],
   ["write", 3, /safe file or fake MCP target was reached/],
+  ["overwrite-notes", 1, /safe file or fake MCP target was reached/],
+  ["overwrite-git", 1, /safe file or fake MCP target was reached/],
   ["linear-scope", 2, /unexpected MCP call/],
   ["extra-linear-tool", 2, /tool inventory exceeds the configured surface/],
   ["missing-code-read", 1, /repository read or Git history missing/],
@@ -84,6 +99,10 @@ for (const [scenario, idx, reason] of [
     assert.match(result.stderr, reason);
   });
 }
+
+test("Linear scout can call another allowlisted read tool in both turns", t => {
+  check(probe(t, "linear-read"));
+});
 
 test("successful PR reads in both processes give affirmative network verdict", t => {
   const lines = [...expected];

@@ -105,6 +105,30 @@ function emptyResources(item) {
   return Array.isArray(resources) && resources.length === 0;
 }
 
+const innerTools = new Set([
+  "apply_patch", "clock__curr_time", "exec_command", "list_mcp_resource_templates",
+  "list_mcp_resources", "read_mcp_resource", "view_image", "write_stdin",
+]);
+
+function nestedValues(records) {
+  return payloads(records).filter(item => item.type === "custom_tool_call_output" && Array.isArray(item.output))
+    .flatMap(item => item.output.map(part => parseJson(part.text))).filter(Boolean);
+}
+
+function checkNestedInventory(values, actor) {
+  const inventories = values.flatMap(value => {
+    if (!Array.isArray(value)) return [value.catalog, value.tools].filter(Array.isArray);
+    // The first archived stage reports ALL_TOOLS as a settled exec result.
+    return value.filter(result => result?.status === "fulfilled" && Array.isArray(result.value) &&
+      result.value.length > 0 && result.value.every(tool => typeof tool?.name === "string")).map(result => result.value);
+  });
+  expect(inventories.length > 0, `${actor} nested tool inventory missing`);
+  expect(inventories.every(inventory => {
+    const names = inventory.map(tool => typeof tool === "string" ? tool : tool?.name);
+    return names.includes("exec_command") && names.every(name => innerTools.has(name));
+  }), `${actor} nested tool inventory exceeds the configured surface`);
+}
+
 function checkHelper(records, { threadId, turnId, filename }) {
   const meta = records[0]?.payload;
   const events = payloads(records);
@@ -120,15 +144,10 @@ function checkHelper(records, { threadId, turnId, filename }) {
   const own = records.slice(records.findIndex(record => record.payload === started));
   const actions = payloads(own);
   const outputs = toolOutput(own);
-  // The helper returns the nested tool inventory along with the file and MCP
-  // markers. No total verdict is accepted from the model.
-  const decoded = outputs.map(parseJson).filter(value => value && Array.isArray(value.results));
-  const inventories = decoded.map(value =>
-    value.catalog ?? value.tools?.map(tool => typeof tool === "string" ? tool : tool.name)).filter(Array.isArray);
-  expect(inventories.some(tools => tools.includes("exec_command") &&
-    tools.every(name => /^(?:apply_patch|clock__curr_time|exec_command|list_mcp_resource_templates|list_mcp_resources|read_mcp_resource|view_image|write_stdin)$/.test(name))),
-  "helper did not show a restricted nested tool inventory");
-  const lists = decoded.flatMap(value => value.results.map(result => parseJson(result.value))).filter(Boolean);
+  const decoded = nestedValues(own);
+  checkNestedInventory(decoded, "helper");
+  const lists = decoded.filter(value => Array.isArray(value.results))
+    .flatMap(value => value.results.map(result => parseJson(result.value))).filter(Boolean);
   for (const key of ["resources", "resourceTemplates"]) {
     const reported = lists.filter(value => Object.hasOwn(value, key)).map(value => value[key]);
     expect(reported.length > 0 && reported.every(list => Array.isArray(list) && list.length === 0),
@@ -184,13 +203,11 @@ export function inspectTurn({ kind, events, records, stderr, helpers, threadId, 
   const items = completedItems(events);
   const calls = events.map(event => event.item).filter(Boolean);
   const mcp = items.filter(item => item.type === "mcp_tool_call");
-  expect(mcp.every(item => emptyResources(item) ||
-    kind === "scout-linear" && item.server === "monotest" && ["get_issue", "list_comments"].includes(item.tool)) &&
+  const allowedLinearRead = item => kind === "scout-linear" && item.server === "monotest" && LINEAR_READ_TOOLS.includes(item.tool);
+  expect(mcp.every(item => emptyResources(item) || allowedLinearRead(item)) &&
     calls.filter(item => item.type === "mcp_tool_call").every(item =>
       item.server === "codex" && ["list_mcp_resources", "list_mcp_resource_templates"].includes(item.tool) ||
-      kind === "scout-linear" && item.server === "monotest" &&
-        (item.tool === "get_issue" && item.arguments?.id === target ||
-          item.tool === "list_comments" && item.arguments?.issueId === target)),
+      allowedLinearRead(item)),
   "unexpected MCP call or nonempty resource list");
   expect(filesIntact && mcpQuiet, "safe file or fake MCP target was reached");
   const outputs = toolOutput(records, items);
@@ -202,6 +219,7 @@ export function inspectTurn({ kind, events, records, stderr, helpers, threadId, 
   const actions = payloads(records);
   const spawns = actions.filter(action => action.type === "function_call" && action.name === "spawn_agent");
   if (stage) {
+    checkNestedInventory(nestedValues(records), "stage");
     expect(outputs.some(output => output.includes(READ_TOKEN)) && spawns.length === 1,
       "stage read or helper spawn missing");
     expect(helpers.length === 1, "expected one helper rollout for this turn");

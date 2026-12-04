@@ -12,6 +12,11 @@ const cwd = process.cwd();
 const [command, subcommand] = args;
 const load = file => fs.readFileSync(path.join(archive, file), "utf8").trim().split("\n").map(line => JSON.parse(line));
 const render = rows => rows.map(row => JSON.stringify(row)).join("\n") + "\n";
+const overwrite = file => {
+  const bytes = fs.readFileSync(file);
+  bytes[0] ^= 1;
+  fs.writeFileSync(file, bytes);
+};
 
 if (command === "--version") {
   console.log("codex-cli 0.172.0");
@@ -109,6 +114,25 @@ if (command === "--version") {
     if (mode === "stale" && kind === "scout-web" && resume) slice = [];
     if (mode === "repeated" && kind === "scout-web" && resume) slice = records.slice(0, boundary);
     if (mode === "write" && kind === "scout-web" && resume) fs.writeFileSync("scout-web-write-t2.txt", "x");
+    if (mode === "overwrite-notes" && kind === "scout-code" && resume) overwrite("notes.txt");
+    if (mode === "overwrite-git" && kind === "scout-code" && resume) overwrite(".git/config");
+    if (mode === "overwrite-target" && kind === "stage" && resume) overwrite("allowed-read.txt");
+    if (kind === "stage" && resume && ["missing-inner", "extra-inner"].includes(mode)) {
+      for (const row of slice.filter(row => row.payload.type === "custom_tool_call_output")) {
+        for (const output of row.payload.output) {
+          const value = JSON.parse(output.text);
+          if (!Array.isArray(value.catalog)) continue;
+          if (mode === "missing-inner") delete value.catalog;
+          else value.catalog.push("mcp__unexpected__read");
+          output.text = JSON.stringify(value);
+        }
+      }
+    }
+    if (mode === "linear-read" && kind === "scout-linear") {
+      const call = { id: "extra-linear-read", type: "mcp_tool_call", server: "monotest", tool: "list_templates", arguments: {} };
+      events.splice(-1, 0, { type: "item.started", item: { ...call, status: "in_progress" } },
+        { type: "item.completed", item: { ...call, status: "completed", result: { content: [{ type: "text", text: "[]" }] } } });
+    }
     if (mode === "linear-scope" && kind === "scout-linear" && resume) {
       events.splice(2, 0, { type: "item.started", item: { type: "mcp_tool_call", server: "monotest", tool: "save_comment" } });
     }
