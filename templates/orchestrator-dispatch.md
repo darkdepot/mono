@@ -121,7 +121,7 @@ code: never append `echo "exit=$?"` or another exit-code echo to a command. A
 `permission_denied` is a call-form problem, not a missing right: retry once with
 only the command the work needs, copied verbatim and run alone, with everything
 appended or chained to it removed (`node check.mjs; echo "exit=$?"` becomes
-`node check.mjs`); resending the identical denied line is not a retry. Only a
+`node check.mjs`; a command that was already plain is retried as is). Only a
 second denial of that plain command stops through report-before-stop; the report
 quotes that exact command, never «all commands». A denied read the work does not
 need is skipped.

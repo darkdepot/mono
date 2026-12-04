@@ -387,7 +387,7 @@ test("Claude refuses a write grant inside a place its sandbox always denies (MON
   const temporary = resolvedLocation(path.join("/tmp", "claude-" + process.getuid()));
   const worktree = path.join(temporary, "session", "repo");
   assert.throws(() => adapter.validateSandboxWrites([worktree, "/fixture/reports"]),
-    new RegExp(`cannot write ${worktree}: it lies inside ${temporary}`));
+    new RegExp(`cannot write ${worktree}: it lies in ${temporary}`));
   assert.throws(() => adapter.validateSandboxWrites([path.join(resolvedLocation("/tmp/claude"), "repo")]), /sandbox cannot write/);
   // The same derivation feeds the generated sandbox: the refused grant would sit under a denied write path.
   const policy = adapter.settings([worktree], [], ["/fixture/github"]);
@@ -395,19 +395,36 @@ test("Claude refuses a write grant inside a place its sandbox always denies (MON
   // A grant that covers the whole place lifts its denial, and ordinary paths pass.
   assert.doesNotThrow(() => adapter.validateSandboxWrites([temporary, worktree]));
   assert.doesNotThrow(() => adapter.validateSandboxWrites(["/fixture/work", resolvedLocation("/tmp/claude-work")]));
+  // Claude's own folder stays protected even when a grant names its debug fallback.
+  const claudeHome = resolvedLocation(path.join(os.homedir(), ".claude"));
+  assert.throws(() => adapter.validateSandboxWrites([path.join(claudeHome, "debug"), path.join(claudeHome, "debug", "repo")]),
+    /sandbox cannot write/);
+  assert.throws(() => adapter.validateSandboxWrites([claudeHome]), /sandbox cannot write/);
+  // Case-insensitive file systems reach the denied place under another spelling.
+  if (["darwin", "win32"].includes(process.platform))
+    assert.throws(() => adapter.validateSandboxWrites([path.join(temporary.toUpperCase(), "repo")]), /sandbox cannot write/);
 });
 
 test("Claude launch refuses a worktree inside the Claude temporary folder before registration (MONO-577)", async () => {
-  const base = path.join("/tmp", "claude-" + process.getuid());
-  fs.mkdirSync(base, { recursive: true });
-  await fixture(async ({ request, start, registry, root }) => {
-    await assert.rejects(start("success"), /Claude worker sandbox cannot write .*: it lies inside .*claude-\d+/);
-    assert.deepEqual(registry(), {});
-    assert.equal(fs.existsSync(path.join(root, "attempts.json")), false);
-    const refusal = JSON.parse(fs.readFileSync(path.join(root, "launch-refusals", request.issue + "-a1.json"), "utf8"));
-    assert.equal(refusal.attempt_registered, false);
-    assert.match(refusal.action, /move the worktree and writable roots outside it/);
-  }, { base });
+  // A fixture-owned TMPDIR moves Claude's temporary fallback here, so the real one is never touched.
+  const outer = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cw577-")));
+  const savedTemporary = process.env.TMPDIR;
+  const base = path.join(outer, "claude-" + process.getuid());
+  fs.mkdirSync(base);
+  process.env.TMPDIR = outer;
+  try {
+    await fixture(async ({ request, start, registry, root }) => {
+      await assert.rejects(start("success"), new RegExp(`Claude worker sandbox cannot write .*: it lies in ${base}`));
+      assert.deepEqual(registry(), {});
+      assert.equal(fs.existsSync(path.join(root, "attempts.json")), false);
+      const refusal = JSON.parse(fs.readFileSync(path.join(root, "launch-refusals", request.issue + "-a1.json"), "utf8"));
+      assert.equal(refusal.attempt_registered, false);
+      assert.match(refusal.action, /move the worktree and writable roots outside it/);
+    }, { base });
+  } finally {
+    if (savedTemporary === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = savedTemporary;
+    fs.rmSync(outer, { recursive: true, force: true });
+  }
 });
 
 test("Claude refuses write paths that the shell sandbox would interpret as globs", () => {

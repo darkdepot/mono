@@ -41,12 +41,17 @@ function deniedFallbacks(roots) {
   return sandboxFallbacks().filter(directory => !roots.some(root => directory === root || inside(directory, root)));
 }
 
-// MONO-577: before the attempt is registered, refuse a write grant the worker sandbox would deny on every write.
+// MONO-577: before the attempt is registered, refuse a write grant the worker sandbox would deny on every write:
+// one inside a denied fallback, or in Claude's own folder, which launch always protects. A case-insensitive file
+// system (macOS, Windows) reaches a denied place under another spelling, so the comparison folds case there.
 function validateSandboxWrites(roots) {
-  const denied = deniedFallbacks(roots);
+  const fold = value => process.platform === "darwin" || process.platform === "win32" ? value.toLowerCase() : value;
+  const claudeHome = resolvedLocation(path.join(os.homedir(), ".claude"));
+  const denied = [...deniedFallbacks(roots), claudeHome];
   for (const root of roots) {
-    const blocker = denied.find(directory => inside(root, directory));
-    if (blocker) throw new Error(`Claude worker sandbox cannot write ${root}: it lies inside ${blocker}, where the sandbox denies every write; ` +
+    const blocker = denied.find(directory => inside(fold(root), fold(directory)) ||
+      (directory === claudeHome && fold(root) === fold(directory)));
+    if (blocker) throw new Error(`Claude worker sandbox cannot write ${root}: it lies in ${blocker}, where the sandbox denies every write; ` +
       "move the worktree and writable roots outside it and retry");
   }
 }
