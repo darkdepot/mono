@@ -152,8 +152,8 @@ process.stdin.on("end", () => {
 });
 `;
 
-async function fixture(run, { auth, config, missingTool = false, shortWindow = false, linear } = {}) {
-  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cw-")));
+async function fixture(run, { auth, config, missingTool = false, shortWindow = false, linear, base = os.tmpdir() } = {}) {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(base, "cw-")));
   const repo = path.join(scratch, "repo"), root = path.join(scratch, "control"), pack = path.join(scratch, "pack"),
     skills = path.join(scratch, "skills"), bin = path.join(scratch, "bin"), temp = path.join(scratch, "temp");
   const savedEnv = { ...process.env };
@@ -380,6 +380,34 @@ test("Claude refuses long and multibyte temporary paths before an unpinned fallb
   assert.equal(Buffer.byteLength(path.join(boundary, name)), 44);
   assert.equal(adapter.temporaryDirectory([boundary]), boundary);
   assert.throws(() => adapter.temporaryDirectory([boundary + "x"]), /grant a short scratch path and retry/);
+});
+
+test("Claude refuses a write grant inside a place its sandbox always denies (MONO-577)", () => {
+  const adapter = workerTransport("claude-cli");
+  const temporary = resolvedLocation(path.join("/tmp", "claude-" + process.getuid()));
+  const worktree = path.join(temporary, "session", "repo");
+  assert.throws(() => adapter.validateSandboxWrites([worktree, "/fixture/reports"]),
+    new RegExp(`cannot write ${worktree}: it lies inside ${temporary}`));
+  assert.throws(() => adapter.validateSandboxWrites([path.join(resolvedLocation("/tmp/claude"), "repo")]), /sandbox cannot write/);
+  // The same derivation feeds the generated sandbox: the refused grant would sit under a denied write path.
+  const policy = adapter.settings([worktree], [], ["/fixture/github"]);
+  assert.ok(policy.sandbox.filesystem.denyWrite.includes(temporary));
+  // A grant that covers the whole place lifts its denial, and ordinary paths pass.
+  assert.doesNotThrow(() => adapter.validateSandboxWrites([temporary, worktree]));
+  assert.doesNotThrow(() => adapter.validateSandboxWrites(["/fixture/work", resolvedLocation("/tmp/claude-work")]));
+});
+
+test("Claude launch refuses a worktree inside the Claude temporary folder before registration (MONO-577)", async () => {
+  const base = path.join("/tmp", "claude-" + process.getuid());
+  fs.mkdirSync(base, { recursive: true });
+  await fixture(async ({ request, start, registry, root }) => {
+    await assert.rejects(start("success"), /Claude worker sandbox cannot write .*: it lies inside .*claude-\d+/);
+    assert.deepEqual(registry(), {});
+    assert.equal(fs.existsSync(path.join(root, "attempts.json")), false);
+    const refusal = JSON.parse(fs.readFileSync(path.join(root, "launch-refusals", request.issue + "-a1.json"), "utf8"));
+    assert.equal(refusal.attempt_registered, false);
+    assert.match(refusal.action, /move the worktree and writable roots outside it/);
+  }, { base });
 });
 
 test("Claude refuses write paths that the shell sandbox would interpret as globs", () => {

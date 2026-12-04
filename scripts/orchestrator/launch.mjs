@@ -368,6 +368,8 @@ export async function spawnWorker(request, preparation = {}) {
       }
       let prepared;
       try {
+        // MONO-577: a grant the worker sandbox always denies is refused before the temporary path is chosen.
+        transport.validateSandboxWrites?.(roots);
         prepared = transport.prepare?.(model_policy, { cwd: request.worktree,
           roots, tempDir: temporaryDirectory(transport, request, roots) });
       } catch (error) {

@@ -668,7 +668,10 @@ separate from the policy target:
   without an in-worker pass because nested sandboxes cannot run. Dispatch,
   model_launch.delivery_differences and the ready certificate disclose both facts.
   Never print credentials: native session transcripts retain command output
-  outside journal redaction. A refused shell command follows report-before-stop.
+  outside journal redaction. A refused shell command is retried once as the needed
+  command alone, verbatim, with anything appended or chained removed (never an
+  exit-code echo); only a second refusal of that command follows report-before-stop
+  and names it.
   Review rounds use the plain pack blocking `wait-round` command
   in the foreground under the raised Bash timeout ceiling. The seam proves an
   outstanding Bash call by session, Issue/attempt, current runner PID/procStart

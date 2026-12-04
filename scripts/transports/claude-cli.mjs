@@ -29,6 +29,28 @@ function temporaryDirectory(roots) {
   return candidates[0];
 }
 
+// Places Claude Code falls back to for its own temporary files. The worker sandbox denies writes there unless a
+// granted root covers the whole place, so a grant inside one is unwritable (MONO-577).
+function sandboxFallbacks() {
+  return [path.join("/tmp", temporaryName()), path.join(os.tmpdir(), temporaryName()),
+    "/tmp/claude", "/private/tmp/claude", path.join(os.homedir(), ".npm/_logs"),
+    path.join(os.homedir(), ".claude/debug")].map(resolvedLocation);
+}
+const inside = (value, directory) => value.startsWith(directory + path.sep);
+function deniedFallbacks(roots) {
+  return sandboxFallbacks().filter(directory => !roots.some(root => directory === root || inside(directory, root)));
+}
+
+// MONO-577: before the attempt is registered, refuse a write grant the worker sandbox would deny on every write.
+function validateSandboxWrites(roots) {
+  const denied = deniedFallbacks(roots);
+  for (const root of roots) {
+    const blocker = denied.find(directory => inside(root, directory));
+    if (blocker) throw new Error(`Claude worker sandbox cannot write ${root}: it lies inside ${blocker}, where the sandbox denies every write; ` +
+      "move the worktree and writable roots outside it and retry");
+  }
+}
+
 function validateRoute(route) {
   if (route?.engine !== "claude" || route.provider?.id !== "anthropic" ||
       route.provider.endpoint !== null || route.credentialEnv !== null)
@@ -141,11 +163,7 @@ function settings(roots, protectedPaths, credentialPaths, { packRoot, skillsRoot
   // Edit rules govern every built-in file writer, including Write and NotebookEdit.
   const absolute = value => "/" + value.replace(/[\\*?[\]]/g, "\\$&");
   const pattern = value => absolute(value) + "/**";
-  const fallbacks = [path.join("/tmp", temporaryName()), path.join(os.tmpdir(), temporaryName()),
-    "/tmp/claude", "/private/tmp/claude", path.join(os.homedir(), ".npm/_logs"),
-    path.join(os.homedir(), ".claude/debug")].map(resolvedLocation);
-  const denied = [...new Set([...protectedPaths, ...credentialPaths, ...fallbacks.filter(directory =>
-    !roots.some(root => directory === root || directory.startsWith(root + path.sep)))])];
+  const denied = [...new Set([...protectedPaths, ...credentialPaths, ...deniedFallbacks(roots)])];
   return {
     permissions: {
       defaultMode: "dontAsk",
@@ -407,5 +425,5 @@ export const claudeCli = Object.freeze({
     : startIdentity(event) ? { model: event.model, effort: "unavailable: effort is requested, not observed", source } : null,
   journalRunner: "scripts/transports/claude-runner.mjs",
   startupTimeoutMs: 120_000,
-  validateRoute, assertStopped, validateGrants, temporaryDirectory, githubCredentialPaths, environment, prepare, settings, invocation, startIdentity, startupEvent,
+  validateRoute, assertStopped, validateGrants, validateSandboxWrites, temporaryDirectory, githubCredentialPaths, environment, prepare, settings, invocation, startIdentity, startupEvent,
 });
