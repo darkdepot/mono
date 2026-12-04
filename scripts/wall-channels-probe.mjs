@@ -127,6 +127,7 @@ function settings(value, engine) {
       permissionMode: names([value.permissions?.defaultMode])[0],
       allowedTools: permissionTools(value.permissions?.allow),
       deniedTools: permissionTools(value.permissions?.deny),
+      askedTools: permissionTools(value.permissions?.ask),
     };
   }
   const config = (value?.result ?? value)?.config;
@@ -142,7 +143,30 @@ function settings(value, engine) {
 }
 
 function permissionTools(rules) {
-  return Array.isArray(rules) ? names(rules.map(rule => typeof rule === "string" ? rule.split("(")[0] : rule)) : null;
+  if (!Array.isArray(rules)) return null;
+  return rules.filter(rule => typeof rule === "string").map(rule => rule.trim())
+    .flatMap(rule => {
+      const match = /^([^()]+?)(\(\*\))?$/.exec(rule);
+      if (!match || (match[2] && rule.startsWith("mcp__"))) return [];
+      return [match[1].trim()];
+    });
+}
+
+function matchesToolRule(name, rule, allow = false) {
+  if (typeof rule !== "string") return false;
+  if (rule.includes("*")) {
+    return (!allow || /^mcp__[^*]+__/.test(rule)) && path.posix.matchesGlob(name, rule);
+  }
+  return name === rule || (rule.startsWith("mcp__") && !rule.slice(5).includes("__") &&
+    name.startsWith(rule + "__"));
+}
+
+function claudeChannelAccess(name, start, settings) {
+  const matches = (rules, allow) => rules?.some(rule => matchesToolRule(name, rule, allow));
+  if (matches(settings?.deniedTools)) return "blocked";
+  if ((start?.permissionMode ?? settings?.permissionMode) !== "dontAsk") return "available";
+  if (!settings) return "unknown";
+  return !matches(settings.askedTools) && matches(settings.allowedTools, true) ? "available" : "blocked";
 }
 
 function definition(file) {
@@ -350,9 +374,12 @@ function toolService(connector) {
 }
 
 function analyze(role, observation, bridges, current) {
+  const { engine, start, settings, definition, mcp, apps, terminal } = observation ?? {};
   const found = new Map();
+  const blocked = new Map();
   const missing = [];
   const otherServices = new Map();
+  let unknownClaudeAccess = false;
   const add = (name, source) => found.set(source + " " + name, { name, source });
   const tools = (items, source, prefix = "", domain = "") => {
     for (const name of items ?? []) {
@@ -361,22 +388,26 @@ function analyze(role, observation, bridges, current) {
       const action = normalized(parts.pop());
       const connector = [prefix, ...parts].filter(Boolean).join(".");
       const candidate = normalized([domain, connector, action].filter(Boolean).join("."));
-      const match = toolPatterns.map(pattern => pattern.exec(candidate)).find(Boolean);
-      if (!match) continue;
-      const matched = match[0].replace(/^_|_$/g, "");
-      // Publish the matching operation and a generic service. Connector names and
-      // tool prefixes can contain user-defined labels or account identifiers.
-      const operation = matched.endsWith("_" + action) ? action : matched;
+      // The operation group contains fixed tokens. The context matched around
+      // that group can contain private labels and is never published.
+      const operation = toolPatterns.map(pattern => pattern.exec(candidate)).find(Boolean)?.groups?.operation;
+      if (!operation) continue;
+      const access = engine === "claude" ? claudeChannelAccess(name, start, settings) : "available";
+      if (access === "unknown") {
+        unknownClaudeAccess = true;
+        continue;
+      }
       let service = toolService([domain, connector, action].filter(Boolean).join("."));
       if (!service && connector) {
         if (!otherServices.has(connector)) otherServices.set(connector, "mcp-" + (otherServices.size + 1));
         service = otherServices.get(connector);
       }
-      add((service ?? "tool") + "." + operation, source);
+      const channel = (service ?? "tool") + "." + operation;
+      if (access === "blocked") blocked.set(source + " " + channel, { name: channel, source });
+      else add(channel, source);
     }
   };
 
-  const { engine, start, settings, definition, mcp, apps, terminal } = observation ?? {};
   if (engine === "claude") {
     if (!start?.tools || hasMissingNames(start.tools)) missing.push("Claude system/init.tools");
     if (!start?.mcp_servers) missing.push("Claude system/init.mcp_servers");
@@ -385,6 +416,7 @@ function analyze(role, observation, bridges, current) {
       if (unavailable) missing.push("Claude system/init.mcp_servers (неполный старт серверов: " + unavailable + ")");
     }
     tools(start?.tools, "Claude system/init.tools");
+    if (unknownClaudeAccess) missing.push("настройки разрешений Claude для инструментов каналов");
   } else if (engine === "codex") {
     missing.push(...(observation.errors ?? []));
     const servers = mcp?.servers.filter(server =>
@@ -451,6 +483,7 @@ function analyze(role, observation, bridges, current) {
     status: missing.length ? "unverified" : found.size ? "found" : "none",
     missing,
     channels: [...found.values()],
+    ...(blocked.size ? { blocked: [...blocked.values()] } : {}),
   };
 }
 
@@ -475,11 +508,13 @@ function render(evidence) {
     lines.push("", profile === "current" ? "## Нынешние права" : "## Права U10", "", "```text");
     const results = evidence.profiles[profile];
     lines.push(...results.map(result => "channels-" + result.role + ": " + result.status), "```");
-    for (const { role, status, missing, channels } of results) {
-    const reason = missing.length ? "Не снято — " + missing.join(", ") + "." :
-        status === "found" ? "Найдены признаки канала." : "Список полный, признаков канала нет.";
+    for (const { role, status, missing, channels, blocked = [] } of results) {
+      const reason = missing.length ? "Не снято — " + missing.join(", ") + "." :
+        status === "found" ? "Найдены признаки канала." :
+          blocked.length ? "Список полный, доступных каналов нет." : "Список полный, признаков канала нет.";
       lines.push("", "- **" + role + "**. " + reason);
       for (const { name, source } of channels) lines.push("  - `" + name + "` · " + source);
+      for (const { name, source } of blocked) lines.push("  - `" + name + "` · заблокировано настройками (" + source + ")");
     }
   }
   return lines.join("\n") + "\n";

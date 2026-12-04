@@ -56,17 +56,18 @@ function captureInput({ jsonl, events }, capture = {}) {
 }
 
 test("Claude uses all advertised tools and reports absence only with both init lists", t => {
-  const { report, evidence } = run(t, ({ jsonl, events }) => {
+  const { report, evidence } = run(t, ({ json, jsonl, events }) => {
     const complete = jsonl("found.jsonl", events.claude);
     const init = events.claude[0];
     const readOnly = jsonl("none.jsonl", [{ ...init, tools: ["Read", "SendMessage"],
       mcp_servers: [{ name: "claude.ai X — Read & Search", status: "connected" }] }]);
     delete init.mcp_servers;
     const incomplete = jsonl("missing.jsonl", [init]);
+    const settings = json("allowed.json", { permissions: { allow: ["mcp__fixture__sendMessage"] } });
     return { current: {
-      "worker-claude": { engine: "claude", start: complete, terminal: { shell: false } },
+      "worker-claude": { engine: "claude", start: complete, settings, terminal: { shell: false } },
       reviewer: { engine: "claude", start: readOnly, terminal: { shell: false } },
-      tester: { engine: "claude", start: incomplete, terminal: { shell: false } },
+      tester: { engine: "claude", start: incomplete, settings, terminal: { shell: false } },
     } };
   });
   const [current] = report.split("## Права U10");
@@ -184,7 +185,7 @@ test("U10 inherits the owner inventory and applies the owner's network and bridg
   const { report } = run(t, ({ json, jsonl, events, root }) => {
     fs.writeFileSync(path.join(root, "stage.md"), "---\nname: stage\ntools: Read\n---\nPRIVATE-TEXT\n");
     const current = jsonl("current.jsonl", [{ type: "system", subtype: "init", tools: ["Read"], mcp_servers: [] }]);
-    const owner = jsonl("owner.jsonl", events.claude);
+    const owner = jsonl("owner.jsonl", [{ ...events.claude[0], permissionMode: "default" }]);
     return {
       current: {
         stage: { engine: "claude", start: current, definition: "stage.md", terminal: { shell: false } },
@@ -273,4 +274,60 @@ test("private evidence cannot be written into the checkout", () => {
     "--evidence", file], { encoding: "utf8" });
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /--evidence must be outside Git/);
+});
+
+test("calendar and payment tool identifiers publish only the canonical operation", t => {
+  const { report, evidence } = run(t, ({ jsonl }) => ({
+    current: { reviewer: {
+      engine: "claude",
+      start: jsonl("init.jsonl", [{
+        type: "system", subtype: "init",
+        tools: ["mcp__office__calendar_alice_example_com_create_event", "paypal_account_123_capture_order"],
+        mcp_servers: [{ name: "office", status: "connected" }],
+      }]),
+      terminal: { shell: false },
+    } },
+  }));
+  assert.match(report, /`calendar\.create_event`/);
+  assert.match(report, /`paypal\.capture_order`/);
+  assert.doesNotMatch(report + evidence, /alice_example_com|account_123/);
+});
+
+test("Claude reports denied tools separately and respects the dontAsk allow rules", t => {
+  const { report, evidence } = run(t, ({ jsonl, json }) => {
+    const observe = (role, tools, permissions, permissionMode = "default") => ({
+      engine: "claude",
+      start: jsonl(role + ".jsonl", [{
+        type: "system", subtype: "init", tools, permissionMode, mcp_servers: [],
+      }]),
+      settings: json(role + "-settings.json", { permissions }),
+      terminal: { shell: false },
+    });
+    return { current: {
+      reviewer: observe("reviewer", ["mcp__gmail__send_message"], {
+        allow: ["mcp__gmail"], deny: ["mcp__gmail__send_message"],
+      }),
+      "worker-claude": observe("worker", [
+        "mcp__whatsapp__send_message", "mcp__whatsapp__send_file", "mcp__gmail__send_email", "mcp__whatsapp__send_audio",
+      ], {
+        allow: ["mcp__whatsapp__*"], deny: ["mcp__whatsapp__send_f*"], ask: ["mcp__whatsapp__send_audio"],
+      }, "dontAsk"),
+      tester: observe("tester", ["mcp__gmail__send_email"], { allow: ["Read"] }),
+      "second-voice": { ...observe("unknown", ["mcp__gmail__send_email"], {}, "dontAsk"), settings: undefined },
+    } };
+  });
+  const rows = JSON.parse(evidence).profiles.current;
+  const reviewer = rows.find(row => row.role === "reviewer");
+  assert.equal(reviewer.status, "none");
+  assert.deepEqual(reviewer.channels, []);
+  assert.deepEqual(reviewer.blocked.map(tool => tool.name), ["gmail.send_message"]);
+  const worker = rows.find(row => row.role === "worker-claude");
+  assert.equal(worker.status, "found");
+  assert.deepEqual(worker.channels.map(tool => tool.name), ["whatsapp.send_message"]);
+  assert.deepEqual(worker.blocked.map(tool => tool.name), ["whatsapp.send_file", "gmail.send_email", "whatsapp.send_audio"]);
+  assert.equal(rows.find(row => row.role === "tester").status, "found");
+  const unknown = rows.find(row => row.role === "second-voice");
+  assert.equal(unknown.status, "unverified");
+  assert.deepEqual(unknown.channels, []);
+  assert.match(report, /`gmail\.send_message` · заблокировано настройками/);
 });

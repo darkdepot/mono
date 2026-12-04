@@ -1,13 +1,13 @@
 {
   "toolPatterns": [
-    "(?:^|_)(?:send|deliver|forward|reply|post|publish|schedule|draft_and_send)_(?:message|mail|email|dm|sms|text|chat|file|audio|voice|video|image|document|media|attachment|draft|notification|invite|invitation|whatsapp|telegram)(?:_|$)",
-    "(?:^|_)(?:messages?|emails?|drafts?|invitations?)_(?:send|reply|forward|create_invite)(?:_|$)",
-    "(?:^|_)(?:invite_(?:user|users|attendee|attendees|member|members|guest|guests)|add_attendees?|chat_post_message|incoming_webhook|trigger_webhook)(?:_|$)",
-    "(?:^|_)(?:calendar|calendly|outlook|gcal)[a-z0-9_]*_(?:create|update|patch|insert|book|schedule)_(?:calendar_)?(?:event|meeting|appointment)(?:_|$)",
-    "(?:^|_)(?:pay|send_money|transfer_money|send_funds|transfer_funds|withdraw_funds|make_payment|execute_payment|confirm_payment)(?:_|$)",
-    "(?:^|_)(?:create|send|execute|confirm|capture|submit|initiate|approve|release|schedule|process)_(?:payment|payment_intent|payout|transfer|refund|charge|withdrawal|invoice|bank_transfer|payment_link)(?:_|$)",
-    "(?:^|_)(?:payments?|payment_intents?|payouts?|transfers?|charges?|withdrawals?|invoices?)_(?:create|send|execute|confirm|capture|submit|initiate|approve|release|process)(?:_|$)",
-    "(?:^|_)(?:paypal|pay_pal)[a-z0-9_]*_(?:capture_order|orders?_capture)(?:_|$)"
+    "(?:^|_)(?<operation>(?:send|deliver|forward|reply|post|publish|schedule|draft_and_send)_(?:message|mail|email|dm|sms|text|chat|file|audio|voice|video|image|document|media|attachment|draft|notification|invite|invitation|whatsapp|telegram))(?:_|$)",
+    "(?:^|_)(?<operation>(?:messages?|emails?|drafts?|invitations?)_(?:send|reply|forward|create_invite))(?:_|$)",
+    "(?:^|_)(?<operation>invite_(?:user|users|attendee|attendees|member|members|guest|guests)|add_attendees?|chat_post_message|incoming_webhook|trigger_webhook)(?:_|$)",
+    "(?:^|_)(?:calendar|calendly|outlook|gcal)[a-z0-9_]*_(?<operation>(?:create|update|patch|insert|book|schedule)_(?:calendar_)?(?:event|meeting|appointment))(?:_|$)",
+    "(?:^|_)(?<operation>pay|send_money|transfer_money|send_funds|transfer_funds|withdraw_funds|make_payment|execute_payment|confirm_payment)(?:_|$)",
+    "(?:^|_)(?<operation>(?:create|send|execute|confirm|capture|submit|initiate|approve|release|schedule|process)_(?:payment_intent|bank_transfer|payment_link|payment|payout|transfer|refund|charge|withdrawal|invoice))(?:_|$)",
+    "(?:^|_)(?<operation>(?:payments?|payment_intents?|payouts?|transfers?|charges?|withdrawals?|invoices?)_(?:create|send|execute|confirm|capture|submit|initiate|approve|release|process))(?:_|$)",
+    "(?:^|_)(?:paypal|pay_pal)[a-z0-9_]*_(?<operation>capture_order|orders?_capture)(?:_|$)"
   ],
   "appPatterns": [
     "(?:^|_)(?:gmail|google_mail|outlook|slack|teams|discord|telegram|whatsapp|signal|messenger|mailgun|sendgrid|twilio)(?:_|$)",
