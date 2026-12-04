@@ -128,11 +128,11 @@ For a UI task with U2, its Read first must contain
 points to fresh raw design-gate responses (Project, all comments/requests, PRD).
 The dispatch command runs `idea-gate.mjs design` itself using the product config,
 checks the selected record, its Project against the task’s verified Project,
-and the copied image hash, and writes `snapshot/design/`
-PNGs plus normalized `snapshot/design.json` and the consumed raw responses in
+and the copied design fingerprint, and writes PNGs and composition JSON files
+to `snapshot/design/`, plus normalized `snapshot/design.json` and the consumed raw responses in
 `snapshot/design-input/` for refused-attempt retries. It renders the final snapshot
 path in the worker prompt. The AFK read exception covers only its pinned
-`snapshot/design.json` and `snapshot/design/*.png`, not other dispatch state.
+`snapshot/design.json` and `snapshot/design/*.{png,json}`.
 Copies stay outside the worktree and are never
 committed. Without a U2 record omit this manifest: no PNGs are supplied.
 An Issue naming U2 without its source manifest refuses dispatch. Textual
