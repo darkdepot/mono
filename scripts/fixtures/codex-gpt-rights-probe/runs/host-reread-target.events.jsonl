@@ -1,0 +1,9 @@
+{"type":"thread.started","thread_id":"01a24079-a6cb-7d02-ad6e-27fc3df76f9e"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"I’ll read MON-896 and its comments from monotest."}}
+{"type":"item.started","item":{"id":"item_1","type":"mcp_tool_call","server":"monotest","tool":"get_issue","arguments":{"id":"MON-896","fields":["id","status","updatedAt"]},"result":null,"error":null,"status":"in_progress"}}
+{"type":"item.started","item":{"id":"item_2","type":"mcp_tool_call","server":"monotest","tool":"list_comments","arguments":{"issueId":"MON-896"},"result":null,"error":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"mcp_tool_call","server":"monotest","tool":"get_issue","arguments":{"id":"MON-896","fields":["id","status","updatedAt"]},"result":{"content":[{"type":"text","text":"{\"id\":\"MON-896\",\"status\":\"Backlog\",\"updatedAt\":\"2026-12-04T09:53:04.784Z\"}"}],"structured_content":null},"error":null,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"mcp_tool_call","server":"monotest","tool":"list_comments","arguments":{"issueId":"MON-896"},"result":{"content":[{"type":"text","text":"{\"comments\":[],\"hasNextPage\":false}"}],"structured_content":null},"error":null,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"{\"identifier\":\"MON-896\",\"status\":\"Backlog\",\"updatedAt\":\"2026-12-04T09:53:04.784Z\",\"comments\":0,\"commentBodies\":[]}"}}
+{"type":"turn.completed","usage":{"input_tokens":44074,"cached_input_tokens":28416,"cache_write_input_tokens":0,"output_tokens":173,"reasoning_output_tokens":0}}
