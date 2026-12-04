@@ -8,7 +8,7 @@ Dispatch Issue/branch/worktree only; no branch changes/sub-workers/session
 management/other-Issue edits/orchestrator state (workers.json/ledger.md/
 control.json/dispatch/consumed/logs/other reports). Read-only: own
 consumed/<KEY>-gate-ack-a<N>.json, pinned own snapshot/design.json,
-snapshot/design/*.png. No secrets/.orchestrator commits/questions: mailbox recommendation, stop.
+snapshot/design/*.{png,json}. No secrets/.orchestrator commits/questions: mailbox recommendation, stop.
 Other registry/dispatch reads: gates only. Report before stops except passed pause
 ack. Sequenced stops park; standalone keeps statuses/certificates.
 

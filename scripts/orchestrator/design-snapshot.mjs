@@ -1,12 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { designArtifactNames, designArtifactFingerprint } from '../design-artifacts.mjs';
 import { atomicJson, readJson } from '../runtime.mjs';
 import { section } from './snapshot.mjs';
-
-const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 
 export function copyDesignSnapshot(source, target, issue, body, config, projectId) {
   const readFirst = section(body, 'Прочитать сначала');
@@ -31,13 +29,12 @@ export function copyDesignSnapshot(source, target, issue, body, config, projectI
   const polishOf = projectId == null && /^[A-Z][A-Z0-9]*-\d+$/.test(input.polishOf ?? '') && input.polishOf !== issue;
   if (!polishOf && (!projectId || checked.projectId !== projectId))
     throw new Error('UI task and design record belong to different Projects');
-  const names = fs.readdirSync(checked.directory).filter(name => name.endsWith('.png'))
-    .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  const names = designArtifactNames(checked.directory);
   const prepared = fs.mkdtempSync(path.join(target, 'design-'));
   try {
     for (const name of names) fs.copyFileSync(path.join(checked.directory, name), path.join(prepared, name));
-    const images = hash(names.map(name => `${hash(fs.readFileSync(path.join(prepared, name)))}  ${name}\n`).join(''));
-    if (images !== input.images) throw new Error('UI task approved images changed or do not match its version');
+    const images = designArtifactFingerprint(prepared, names);
+    if (images !== input.images) throw new Error('UI task approved design files changed or do not match its version');
     const result = { issue, recordId: checked.recordId, projectId: checked.projectId, images, ...(polishOf ? { polishOf: input.polishOf } : {}),
       dump: 'design-input', directory: 'design', files: names };
     const savedDump = path.join(target, result.dump);

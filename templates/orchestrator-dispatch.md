@@ -73,7 +73,7 @@ collection number). Readiness cites the receipt's host verification.
 Use this pinned preflight request; replace HEAD in head/collectionId with the
 committed SHA and increment the collection number on retry. Gate-side reads of
 registry/dispatch are allowed. Worker reads there are limited to its pinned
-snapshot/design.json and snapshot/design/*.png; other dispatch state stays closed.
+snapshot/design.json and snapshot/design/*.{png,json}; other dispatch state stays closed.
 Run preflight with collect:false. Exit 2 is pending, not pass: write
 `{"issue","attempt","request":<returned publishRequest>}` to the round request
 file, run `{{wait_round}}` in the foreground, then rerun collect:false. Never
@@ -149,7 +149,7 @@ attempt snapshot): {{chain_context}}
 
 Design input: {{design_context}}
 
-Read approved PNGs from that snapshot directory before UI code; apply the textual
+Read approved PNGs and any associated JSON from that snapshot directory before UI code; apply the textual
 owner/product taste rules from the Issue context. Never copy or commit PNGs into
 the worktree. Live screen comparison is Deploy in a browser session.
 

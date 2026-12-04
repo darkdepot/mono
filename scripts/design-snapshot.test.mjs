@@ -5,13 +5,14 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { copyDesignSnapshot } from './orchestrator/design-snapshot.mjs';
 import { screenCheckPinned } from './orchestrator/dispatch.mjs';
+import { compositionFixture, legacyImages } from './test-fixtures/design-gate.mjs';
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
 const project = '11111111-1111-1111-1111-111111111111';
 const recordId = '44444444-4444-4444-4444-444444444444';
-const images = '0e66fc587d5356f31cdfea5131276c0d91a3fb207004689e65920d7c964e5b73';
-function fixture(run) {
+const images = legacyImages;
+function fixture(run, withComposition = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-design-snapshot-'));
   const previousHome = process.env.HOME;
   process.env.HOME = root;
@@ -22,16 +23,19 @@ function fixture(run) {
   const directory = path.join(root, '.mono-agent-workflow/design/demo-product');
   fs.mkdirSync(directory, { recursive: true });
   fs.writeFileSync(path.join(directory, 'memory.md'), `Репозиторий: ${repo}\n`);
-  fs.cpSync(path.join(dump, 'approved'), path.join(directory, 'approved', project), { recursive: true });
+  const approved = path.join(directory, 'approved', project);
+  fs.cpSync(path.join(dump, 'approved'), approved, { recursive: true });
+  const composition = withComposition ? compositionFixture(approved, dump) : null;
+  const approvedImages = composition?.images ?? images;
   fs.mkdirSync(path.join(repo, '.agents'), { recursive: true });
   const config = path.join(repo, '.agents/mono-workflow.config.json');
   fs.writeFileSync(config, JSON.stringify({ projectName: 'Demo Product' }));
-  const manifest = { issue: 'MONO-999', recordId, images, dump: 'design-input' };
+  const manifest = { issue: 'MONO-999', recordId, images: approvedImages, dump: 'design-input' };
   fs.writeFileSync(path.join(source, 'design.json'), JSON.stringify(manifest));
-  const body = `# Прочитать сначала\nДизайн: запись mono-design ${recordId}, images ${images}\n\n# Снимок контекста\nПравило: иконки одного набора.\n`;
+  const body = `# Прочитать сначала\nДизайн: запись mono-design ${recordId}, images ${approvedImages}\n\n# Снимок контекста\nПравило: иконки одного набора.\n`;
   const copy = (from = source, to = target, expectedProject = project) =>
     copyDesignSnapshot(from, to, 'MONO-999', body, config, expectedProject);
-  try { run({ source, target, config, body, manifest, copy }); }
+  try { run({ source, target, config, body, manifest, copy, composition }); }
   finally {
     if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
     fs.rmSync(root, { recursive: true, force: true });
@@ -50,6 +54,20 @@ test('dispatch copies the exact approved U2 version into the task snapshot', () 
   const retry = path.join(f.target, '..', 'retry'); fs.mkdirSync(retry);
   assert.deepEqual(f.copy(f.target, retry), result);
 }));
+
+test('dispatch copies and lists the approved PNGs and JSON compositions byte for byte, including on retry', () => fixture(f => {
+  const files = ['01-settings-default.json', '01-settings-default.png', '02-settings-empty.json', '02-settings-empty.png'];
+  const result = f.copy();
+  assert.equal(result.images, f.composition.images);
+  assert.deepEqual(result.files, files);
+  assert.deepEqual(fs.readdirSync(path.join(f.target, 'design')).sort(), files);
+  for (const name of files)
+    assert.deepEqual(fs.readFileSync(path.join(f.target, 'design', name)), fs.readFileSync(path.join(f.composition.version, name)));
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.target, 'design.json'))), result);
+  const retry = path.join(f.target, '..', 'retry');
+  fs.mkdirSync(retry);
+  assert.deepEqual(f.copy(f.target, retry), result);
+}, true));
 
 test('a task without a design record receives no PNGs or manifest', () => fixture(f => {
   fs.rmSync(path.join(f.source, 'design.json'));
