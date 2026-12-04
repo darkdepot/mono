@@ -1,7 +1,6 @@
 # Model Policy
 
-Resolve routes before launch and link role references to `#roles`. Both
-families and role defaults come from `scripts/settings-defaults.json`.
+Link role references to `#roles`. Routes come from `scripts/settings-defaults.json`.
 
 ## Roles
 
@@ -30,16 +29,14 @@ families and role defaults come from `scripts/settings-defaults.json`.
 
 ## Reviewer and producer
 
-The review pair uses native subscriptions from different families.
-Same-family worker/reviewer is allowed and reported (`sameFamilyReview`).
-`models.pairingAccepted` decides nothing.
+`models.pairingAccepted` decides nothing. `code-review`, `code-review-checker`:
+native, different families, checked before launch. Same-family worker/reviewer:
+allowed, reported (`sameFamilyReview`).
 
 ## Product overrides
 
 `models.roles` accepts names or `gpt-latest` and `claude-latest`. Exact routes
 can specify engine or transport, effort and provider. Omitted fields inherit.
-The settings view shows stage defaults. Stage choices and launches wait for
-the settings and launch changes.
 
 Old `worker-claude` and `second-voice-alt` model values supply the Claude model
 for `worker-default` and `second-voice` when no model is chosen on that route.
@@ -48,17 +45,19 @@ for `worker-default` and `second-voice` when no model is chosen on that route.
 claude-cli. Complex dispatch requires a reason.
 
 Before registration, check the Codex bundled catalog or `models.claudeModels`.
-A refusal spends no attempt. Claude startup refusal records `cause=model`.
+Refusal spends no attempt. Claude startup refusal records `cause=model`.
 
 ## Audience profile
 
-`workerAudience` controls redundancy.
+`workerAudience`: redundancy only; suitability unmeasured.
 
 ## Application boundary
 
-Resolve from immutable BASE with its choices. Pin `modelRoutes{base,configDigest,roles}`
-(launch role and the review pair, or legacy `autoreview`). Resume and review
-keep the attempt's pins and pack. [Pack compatibility](install.md#compatibility).
+`resolveRole(role, config)`: defaults → override. Launch from immutable BASE (with
+its choices file); pin `modelRoutes{base,configDigest,roles}` (launch role, `code-review`,
+`code-review-checker`; legacy `autoreview` pins valid) in dispatch/request/registry.
+Resume and review keep pins and the attempt's `packRoot`; edits reach new launches only.
+[Pack compatibility](install.md#compatibility).
 
 ## Orchestrator self-check
 

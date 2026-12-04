@@ -4,7 +4,7 @@ import os from "node:os";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
-import { packDefaults, hasPackDefaults, readBaseConfig, resolveAliases, legacyModelChoice, overlayChoices, CHOICES_FILE, TRANSPORT_ENGINES, shipBotChecks as settingsShipBotChecks, deliveryConfig as settingsDeliveryConfig } from "./settings.mjs";
+import { packDefaults, hasPackDefaults, readBaseConfig, resolveAliases, modelChoiceRole, overlayChoices, CHOICES_FILE, TRANSPORT_ENGINES, shipBotChecks as settingsShipBotChecks, deliveryConfig as settingsDeliveryConfig } from "./settings.mjs";
 
 export const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 export const SURFACE_REVISION = 6;
@@ -521,8 +521,10 @@ function token(value, label) {
 // Older attempt packs may have only the policy table. Read its routes as that pack did.
 function policyTableModels(directory) {
   const policy = fs.readFileSync(path.join(directory, 'model-policy.md'), 'utf8');
+  const table = policy.split(/^## Roles\s*$/m)[1]?.split(/^## /m)[0];
+  need(table, 'policy role table unavailable');
   const roles = {};
-  for (const row of policy.split('\n').filter(line => line.startsWith('| `'))) {
+  for (const row of table.split('\n').filter(line => line.startsWith('| `'))) {
     const [role, model, effort] = row.split('|').slice(1, 4).map(cell => cell.trim().replaceAll('`', ''));
     const hosts = /^claude-code: ([^;\s]+); codex: ([^;\s]+)$/.exec(model);
     if (hosts) {
@@ -645,11 +647,11 @@ function modelState(config, skillsRoot, host = 'codex') {
       : ['code-review', 'code-review-checker'].includes(role) ? Object.values(models.families) : [];
     need(pack || (spec.extraEngines ?? legacyEngines).includes(engine), `${role}: unsupported engine/transport`);
     if (!Object.hasOwn(overrides, role) && family !== 'claude') continue;
-    const legacyModel = family === 'claude' ? legacyModelChoice(models, overrides, role)?.model : undefined;
-    if (!Object.hasOwn(overrides, role) && legacyModel === undefined) continue;
+    const modelRole = modelChoiceRole(models, overrides, role, engine);
+    if (!Object.hasOwn(overrides, role) && modelRole === role) continue;
     need((spec.defaultFamily !== undefined && pack) || engine === defaults[role].engine || typeof override.model === 'string',
       `${role}: changing engine requires model`);
-    const model = override.model ?? legacyModel ?? pack?.model ?? defaults[role].model;
+    const model = overrides[modelRole]?.model ?? pack?.model ?? defaults[role].model;
     token(model, `${role}.model`);
     const route = { engine, model };
     if (role === 'autoreview') {

@@ -73,10 +73,6 @@ test('the Mono shape shows the С2 lines, deprecated fields in their own block, 
     const json = show('--config', file, '--json');
     assert.equal(json.status, 0, json.stderr);
     const view = JSON.parse(json.stdout);
-    for (const host of ['claude-code', 'codex']) {
-      assert.equal(view.roles['stage-idea'][host].family.resolved, 'claude');
-      assert.equal(view.roles['stage-idea'][host].family.source, 'pack');
-    }
     const worker = view.roles['worker-default'].codex;
     assert.deepEqual(worker.family, { value: 'codex', resolved: 'gpt', engine: 'codex', source: 'product' });
     assert.deepEqual(worker.model, { value: model('worker-default', 'gpt'), resolved: model('worker-default', 'gpt'), source: 'product', standard: model('worker-default', 'gpt') });

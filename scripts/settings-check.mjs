@@ -14,7 +14,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, isMain, processTable, readJson, stateRoot, withLockSync } from './runtime.mjs';
 import { CHOICES_FILE, CONFIG_FILE, SETTINGS_DEFAULTS_FILE, SETTINGS_LOCK_OPTIONS, deprecatedFields, isOldShape, overlayChoices,
-  packDefaults, productId, readSettings, roleRoute, settingsLockFile, writeChoice, writeFileAtomic } from './settings.mjs';
+  modelChoiceRole, packDefaults, productId, readSettings, roleRoute, settingsLockFile, writeChoice, writeFileAtomic } from './settings.mjs';
 import { claudeProfiles, cwdOf, installRecord, installed, pluginCopies } from './pack-install.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
@@ -262,7 +262,11 @@ export function rewritePlan(main, choices, packRoot = OWN_ROOT) {
     const without = structuredClone(after);
     delete without.models.roles[role].model;
     try {
-      if (HOSTS.every(host => JSON.stringify(bare(roleRoute(role, after, { host, packRoot }))) === JSON.stringify(bare(roleRoute(role, without, { host, packRoot })))))
+      if (HOSTS.every(host => {
+        const inherited = roleRoute(role, without, { host, packRoot });
+        return modelChoiceRole(defaults.models, without.models.roles, role, inherited.engine) === role &&
+          JSON.stringify(bare(roleRoute(role, after, { host, packRoot }))) === JSON.stringify(bare(inherited));
+      }))
         standard.push({ role, model: route.model });
     } catch { /* a role that does not resolve is not offered */ }
   }

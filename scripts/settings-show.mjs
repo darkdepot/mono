@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateIdeaGate, validateResearchGate } from './idea-gate.mjs';
 import { validatePolishGate } from './polish-gate.mjs';
-import { CONFIG_FILE, hasPackDefaults, legacyModelChoice, packDefaults, readSettings, sectionLabel } from './settings.mjs';
+import { CONFIG_FILE, hasPackDefaults, modelChoiceRole, packDefaults, readSettings, sectionLabel } from './settings.mjs';
 import { hasQaRecipe } from './qa-recipe.mjs';
 import { extractRef } from './settings-compare.mjs';
 
@@ -39,18 +39,18 @@ function roleView(role, host, settings, defaults) {
   if (route.error) return { error: route.error };
   const override = object(settings.merged.models?.roles?.[role]) ? settings.merged.models.roles[role] : {};
   const family = Object.entries(defaults.models.families).find(([, engine]) => engine === route.engine)?.[0] ?? route.engine;
-  const alias = settings.aliases.find(entry => entry.role === role);
+  const choiceRole = modelChoiceRole(defaults.models, settings.merged.models?.roles, role, route.engine);
+  const alias = settings.aliases.find(entry => entry.role === choiceRole);
   const source = field => settings.sources[`models.${host}.${role}.${field}`] ?? 'pack';
   const standard = defaults.models.roles[role]?.[family]?.model ?? null;
   const olderName = (defaults.models.legacyNames?.[role]?.[family] ?? []).includes(route.model);
-  const inherited = family === 'claude' ? legacyModelChoice(defaults.models, settings.merged.models?.roles, role)?.model : undefined;
   const effortKey = role === 'autoreview' ? 'effortByRisk' : 'effort';
   // The provider is shown only by the credential variable's name, never a value.
   const provider = { value: override.provider ?? null, resolved: { ...route.provider, credentialEnv: route.credentialEnv ?? null },
     source: Object.hasOwn(override, 'provider') ? 'product' : 'pack' };
   return {
-    family: { value: override.transport ?? override.engine ?? alias?.alias ?? null, resolved: family, engine: route.engine, source: source('engine') },
-    model: { value: override.model ?? inherited ?? null, resolved: route.model, source: source('model'), standard,
+    family: { value: override.transport ?? override.engine ?? (choiceRole === role ? alias?.alias : null) ?? null, resolved: family, engine: route.engine, source: source('engine') },
+    model: { value: settings.merged.models?.roles?.[choiceRole]?.model ?? null, resolved: route.model, source: source('model'), standard,
       ...(alias ? { alias: alias.alias } : {}), ...(olderName ? { legacy: true } : {}) },
     effort: { value: override[effortKey] ?? null, resolved: route[effortKey] ?? null, source: source('effort') },
     provider,

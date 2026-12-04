@@ -190,9 +190,10 @@ export function overlayChoices(main, choices) {
 
 const familyOfEngine = (defaults, engine) => Object.entries(defaults.models.families).find(([, value]) => value === engine)?.[0] ?? null;
 export const TRANSPORT_ENGINES = { 'codex-cli': 'codex', 'claude-cli': 'claude', 'claude-code-desktop': 'claude', fallback: 'claude', codex: 'codex', claude: 'claude', kimi: 'kimi', pi: 'pi' };
-export function legacyModelChoice(models, overrides, role) {
+export function modelChoiceRole(models, overrides, role, engine) {
+  if (engine !== models.families.claude || overrides?.[role]?.model !== undefined) return role;
   const legacy = Object.keys(models.roles).find(name => models.roles[name].legacyFor === role);
-  if (legacy && Object.hasOwn(overrides ?? {}, legacy)) return overrides[legacy];
+  return legacy && overrides?.[legacy]?.model !== undefined ? legacy : role;
 }
 // U3: `gpt-latest` / `claude-latest` follow the pack's model for that role and family. The alias names the family
 // (pinned by the product); an explicit engine of another family is a config error; without one the alias sets it.
@@ -282,13 +283,12 @@ export function readSettings({ file, worktree, base, config, choices, overlay = 
       }
       out[host] = routes;
       for (const role of Object.keys(routes)) for (const field of ['engine', 'model', 'effort']) {
-        const alias = aliases.find(entry => entry.role === role);
-        const legacy = field === 'model' && routes[role].engine === 'claude' && legacyModelChoice(defaults.models, merged.models?.roles, role);
+        const choiceRole = field === 'model' ? modelChoiceRole(defaults.models, merged.models?.roles, role, routes[role].engine) : role;
+        const alias = aliases.find(entry => entry.role === choiceRole);
         sources[`models.${host}.${role}.${field}`] = alias && field !== 'effort'
           ? (field === 'engine' ? 'product' : 'pack')
-          : legacy?.model !== undefined ? 'product'
           : field === 'engine' && has(merged, `models.roles.${role}.transport`) ? 'product'
-            : source(`models.roles.${role}.${field === 'effort' && role === 'autoreview' ? 'effortByRisk' : field}`);
+            : source(`models.roles.${choiceRole}.${field === 'effort' && role === 'autoreview' ? 'effortByRisk' : field}`);
       }
     }
     return out;

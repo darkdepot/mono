@@ -128,7 +128,12 @@ export function verifyModelPins(request, base) {
     requireThat(git(request.worktree, 'merge-base', base, pins.base) === pins.base, 'model route base is not an ancestor of the review base');
     const reviewer = REVIEW_ROUND_ROLES.every(role => pins.roles?.[role]) || pins.roles?.autoreview;
     requireThat(pins.configDigest === configDigest && reviewer, 'model route config fingerprint mismatch');
-    for (const [role, route] of Object.entries(pins.roles)) requireThat(canonical(route) === canonical(resolveRole(role, config, { packRoot: request.packRoot, skillsRoot: request.skillsRoot, configDigest })), `model route fingerprint mismatch: ${role}`);
+    for (const [role, route] of Object.entries(pins.roles)) {
+      const options = { packRoot: request.packRoot, skillsRoot: request.skillsRoot, configDigest };
+      const matches = host => canonical(route) === canonical(resolveRole(role, config, { ...options, host }));
+      // Second Voice can be pinned on either host. The legacy envelope does not carry the host.
+      requireThat(matches() || (role === 'second-voice' && matches('codex')), `model route fingerprint mismatch: ${role}`);
+    }
   } else requireThat(config.models === undefined, 'modelRoutes launch pins required for product model overrides');
   requireThat(['tiny', 'standard', 'deep', 'risky'].includes(request.risk) && (!request.critical || request.risk === 'risky'), 'unresolved final risk route');
 }
