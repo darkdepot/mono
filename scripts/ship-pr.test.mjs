@@ -225,3 +225,15 @@ test('mention suppresses Greptile at the pinned none mode and keeps other bots',
   assert.equal(mentionNeeded({ ...context, mention: '@GreptileAI' }), false);
   assert.equal(mentionNeeded({ ...context, mention: '@devin' }), true);
 });
+
+test('draft remarks skip only optional Greptile CI in mode none', () => {
+  const checks = ['Greptile Review', 'validate', 'Devin Review'].map(name => passedCheck(name, 'FAILURE'));
+  const policy = { shipBotMode: 'none' };
+  const blockers = (found, shipPolicy) => {
+    const remarks = collectRemarks({ snapshot: found, policy: shipPolicy });
+    return readyBlockers({ head, remarks });
+  };
+  assert.deepEqual(blockers(snapshot({ checks }), policy), ['failed CI on head: CI check failed: validate', 'failed CI on head: CI check failed: Devin Review']);
+  for (const [found, shipPolicy] of [[snapshot({ checks, requiredChecks: ['Greptile Review'] }), policy], [snapshot({ checks }), {}]])
+    assert.match(blockers(found, shipPolicy)[0], /failed CI.*Greptile Review/);
+});

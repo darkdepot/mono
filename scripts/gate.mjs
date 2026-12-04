@@ -909,6 +909,8 @@ export const isReviewBot = (user, names = BOTS.recognized, checks = []) =>
     reviewBotLogin(check) === user?.login));
 export const isBotCheck = (name, snapshot, policy) => [...(policy.botChecks ?? []), ...BOTS.recognized].includes(name) &&
   ![...(snapshot.requiredChecks ?? []), ...(policy.requiredChecks ?? [])].includes(name);
+export const ignoresGreptileCheck = (name, snapshot, policy) =>
+  policy.shipBotMode === 'none' && name === GREPTILE_CHECK && isBotCheck(name, snapshot, policy);
 const greenCheck = check => check.__typename === 'CheckRun'
   ? check.status === 'COMPLETED' && check.conclusion === 'SUCCESS'
   : check.__typename === 'StatusContext' && check.state === 'SUCCESS';
@@ -977,8 +979,8 @@ export function evaluateShip(snapshot, judgment, policy = {}) {
   let acceptedFailure = false, excludedBotFailure = false;
   for (const check of s.checks) {
     const name = check.name ?? check.context;
-    const ignoredGreptile = policy.shipBotMode === 'none' && name === GREPTILE_CHECK;
-    if ((ignoredGreptile || policy.botOutcome || policy.botUnavailable?.trim()) && isBotCheck(name, s, policy)) {
+    if (ignoresGreptileCheck(name, s, policy) ||
+        ((policy.botOutcome || policy.botUnavailable?.trim()) && isBotCheck(name, s, policy))) {
       excludedBotFailure ||= !greenCheck(check); continue;
     }
     requireThat(check.head === s.head, `check ${name} belongs to an old head`);

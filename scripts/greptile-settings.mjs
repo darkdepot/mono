@@ -38,7 +38,7 @@ function readBranchRules(repo, github = (args, options) => execFileSync('gh', ar
   const branch = defaultBranchRef?.name;
   if (!/^[\w.-]+\/[\w.-]+$/.test(nameWithOwner ?? '') || typeof branch !== 'string' || !branch.trim())
     throw new Error('репозиторий GitHub или основная ветка не найдены');
-  const ref = branch.split('/').map(encodeURIComponent).join('/');
+  const ref = encodeURIComponent(branch);
   const classic = classicProtection(read, `repos/${nameWithOwner}/branches/${ref}/protection`);
   // GitHub resolves active repository and inherited rulesets for this branch.
   const pages = read('api', '--method', 'GET', `repos/${nameWithOwner}/rules/branches/${ref}`, '--paginate', '--slurp');

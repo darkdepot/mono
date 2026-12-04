@@ -437,24 +437,33 @@ function greptileProduct(t) {
     JSON.stringify({ ...defaults, greptileModes: modes }));
   setModes(['none', 'own', 'on-demand']);
   f.world.installs[0].installPath = packRoot;
-  const branch = { classic: liveRules.classic, rules: structuredClone(liveRules.effectiveRules), calls: [] };
+  const branch = { name: liveRules.branch, classic: liveRules.classic, rules: structuredClone(liveRules.effectiveRules), calls: [] };
   f.host.github = (args, options) => {
     assert.equal(options.cwd, f.repo);
     branch.calls.push(args);
-    if (args[0] === 'repo') return JSON.stringify({ nameWithOwner: liveRules.repo, defaultBranchRef: { name: liveRules.branch } });
+    if (args[0] === 'repo') return JSON.stringify({ nameWithOwner: liveRules.repo, defaultBranchRef: { name: branch.name } });
     assert.deepEqual(args.slice(0, 3), ['api', '--method', 'GET']);
-    if (args[3] === 'repos/darkdepot/mono/branches/main/protection') {
+    const ref = encodeURIComponent(branch.name);
+    if (args[3] === `repos/darkdepot/mono/branches/${ref}/protection`) {
       const stdout = JSON.stringify(branch.classic);
       if (branch.classic.status) throw Object.assign(new Error('classic request failed'), { status: 1, stdout, stderr: `gh: ${branch.classic.message} (HTTP ${branch.classic.status})` });
       return stdout;
     }
-    assert.equal(args[3], 'repos/darkdepot/mono/rules/branches/main');
+    assert.equal(args[3], `repos/darkdepot/mono/rules/branches/${ref}`);
     assert.deepEqual(args.slice(4), ['--paginate', '--slurp']);
     if (branch.unreadable) throw Object.assign(new Error('rules endpoint denied'), { status: 1, stderr: 'gh: Forbidden (HTTP 403)' });
     return JSON.stringify([branch.rules]);
   };
   return { ...f, packRoot, setModes, branch, options: { ...f.options, packRoot } };
 }
+test('Greptile checks both protection endpoints on a default branch containing a slash', async t => {
+  const f = greptileProduct(t);
+  f.branch.name = 'release/main';
+  const shown = await settingsCheck(f.options);
+  assert.ok(greptileOffer(shown)?.branchConsent);
+  assert.ok(f.branch.calls.some(args => args[3] === 'repos/darkdepot/mono/branches/release%2Fmain/protection'));
+  assert.ok(f.branch.calls.some(args => args[3] === 'repos/darkdepot/mono/rules/branches/release%2Fmain'));
+});
 const greptileOffer = result => result.offers.find(offer => offer.kind === 'greptile');
 const none = { mode: 'none' };
 const own = { mode: 'own', audience: 'external', securityReview: 'declined' };

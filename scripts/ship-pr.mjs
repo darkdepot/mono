@@ -8,7 +8,7 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, canonical, digest, readJson, flags, isMain, attemptModelConfig } from './runtime.mjs';
-import { readShipSnapshot, shipPolicyAtBase } from './gate.mjs';
+import { ignoresGreptileCheck, readShipSnapshot, shipPolicyAtBase } from './gate.mjs';
 import { pinnedShipPolicy } from './orchestrator/command-state.mjs';
 import { CONFIG_FILE } from './settings.mjs';
 import { runRemarkCheck, remarkDigest } from './code-review.mjs';
@@ -197,7 +197,7 @@ const firstLine = body => clip(String(body ?? '').replace(/<[^>]+>/g, ' ').split
 const remarkId = value => String(value).replace(/[^A-Za-z0-9_.:/-]/g, '-').slice(0, 200);
 // U3/U8: every open remark on the current head, with a stable id and a digest of its text.
 // snapshot: readShipSnapshot; reviewComments: REST pulls/N/comments; issueComments: REST issues/N/comments.
-export function collectRemarks({ snapshot, reviewComments = [], issueComments = [], pr = null }) {
+export function collectRemarks({ snapshot, reviewComments = [], issueComments = [], pr = null, policy = {} }) {
   const head = snapshot.head, remarks = [];
   const byNode = new Map(reviewComments.map(comment => [comment.node_id, comment]));
   // Ship's own publications (the draft description included) are recognised by the marker; the owner's
@@ -230,6 +230,7 @@ export function collectRemarks({ snapshot, reviewComments = [], issueComments = 
     body: clip(comment.body, 4000), urgent: false, head, digest: digest({ body: comment.body, updatedAt: comment.updated_at ?? null }) });
   for (const check of snapshot.checks ?? []) {
     const name = check.__typename === 'StatusContext' ? check.context : check.name;
+    if (ignoresGreptileCheck(name, snapshot, policy)) continue;
     const failed = check.__typename === 'StatusContext' ? ['FAILURE', 'ERROR'].includes(check.state) : check.status === 'COMPLETED' && FAILED_RUNS.includes(check.conclusion);
     if (failed && check.head === head) remarks.push({ id: remarkId(`ci:${name}`), source: 'ci', file: '(pr)', line: 1, title: `CI check failed: ${name}`,
       body: clip(`${name}: ${check.conclusion ?? check.state}${check.targetUrl ? ` ${check.targetUrl}` : ''}`, 4000), urgent: false, head,
@@ -269,11 +270,15 @@ export function mentionNeeded({ snapshot, issueComments = [], shipBotMode, menti
   return !botOnHead && !mentioned;
 }
 export const u6File = (stateFile, head) => `${stateFile}.u6-${head}.json`;
+function policyForRemarks(request, head) {
+  requireThat(request.collect === false && request.head === head, 'preflight request must be collect:false for this head');
+  return pinnedShipPolicy(request) ?? shipPolicyAtBase(request.worktree, head, request.baseRef, request.modelRoutes?.base);
+}
 
 const usage = `Usage: ship-pr.mjs <command> [flags]
   open    --worktree W --repo R --remote origin --branch B --base main --title T --issue KEY --issue-url URL   push and open the draft (once)
   push    --worktree W --repo R --remote origin --branch B                                                  check secrets, then push a round's fix
-  remarks --repo R --pr N [--out FILE]                                                                     open remarks on the head (bot, CI, owner) as JSON
+  remarks --repo R --pr N [--preflight REQUEST] [--out FILE]                                                open remarks on the head (bot, CI, owner) as JSON
   body    --repo R --pr N --head SHA --issue KEY --file AUTHOR.md [--deferred "a;b"] [--worktree W]       rewrite the author part (templates/pr-body.md) and the checks line in languages.linear of W (default: the Git top level)
   check   --worktree W --base SHA --head SHA --state-file S --remarks FILE [--pins PINS.json]            read-only pass: remarks settled without a code change (decision, evidence); --pins: the attempt's checker
   ready   --repo R --pr N --head SHA --state-file S --preflight REQUEST                                 leave draft: clean receipt, no failed CI, remarks settled
@@ -291,7 +296,9 @@ async function main(argv) {
     base: args.base ?? 'main', title: args.title, issue: args.issue, issueUrl: args['issue-url'] })));
   if (command === 'push') return console.log(JSON.stringify(push({ worktree: args.worktree, repo: args.repo, remote: args.remote ?? 'origin', branch: args.branch, protection: null })));
   if (command === 'remarks') {
-    const remarks = collectRemarks(snapshotFor());
+    const found = snapshotFor();
+    const policy = args.preflight ? policyForRemarks(readJson(args.preflight), found.snapshot.head) : {};
+    const remarks = collectRemarks({ ...found, policy });
     if (args.out) atomicJson(args.out, remarks);
     return console.log(JSON.stringify(remarks, null, 2));
   }
@@ -336,7 +343,8 @@ async function main(argv) {
     const pinnedChecker = request.modelRoutes?.roles?.['code-review-checker']?.fingerprint;
     if (check && pinnedChecker) requireThat(check.checker === pinnedChecker,
       'stays draft: the remark check ran another checker than this attempt pinned; rerun ship-pr.mjs check with --pins <this attempt pins>');
-    const blockers = readyBlockers({ head: args.head, remarks: collectRemarks(found), sent: request.prRemarks ?? [], check });
+    const policy = policyForRemarks(request, snapshot.head);
+    const blockers = readyBlockers({ head: args.head, remarks: collectRemarks({ ...found, policy }), sent: request.prRemarks ?? [], check });
     requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
     gh('pr', 'ready', String(args.pr), '--repo', args.repo);
     return console.log(JSON.stringify({ ready: true, head: args.head }));

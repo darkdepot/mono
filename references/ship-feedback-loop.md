@@ -6,7 +6,8 @@ Check re-review-on-push/re-request; fix config or record its absence, without a 
 `orchestration.ship.botChecks` pins the check names. The pinned
 `orchestration.ship.greptile.mode` controls Greptile's wait and mention. With
 `none`, Ship skips Greptile. Workers cannot override pins. Keep bot checks
-outside branch-required CI.
+outside branch-required CI. Run `ship-pr.mjs remarks` with the current
+`--preflight` request so the remarks and draft exit use the same bot policy.
 
 ## Loop
 
