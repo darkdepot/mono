@@ -160,7 +160,11 @@ logged in. The round runs [role:code-review](model-policy.md#roles), and
 Transport `claude-cli` additionally requires the Claude Code CLI installed on the
 machine and a completed native Anthropic subscription login, positively confirmed
 before each launch; provider keys and address overrides are refused and CLI versions
-are not checked. A missing tool or login refuses the launch with the required action.
+are not checked. The worker writes its own Issue records through Linear, so Claude
+Code also needs a connected `linear` MCP server in user or local scope or else the
+connected «claude.ai Linear» connector; without either, choosing the transport is
+refused and the launch refuses before the attempt counts. A missing tool or login
+refuses the launch with the required action.
 Codex remains required under every transport because review collection runs in its
 sandbox.
 
