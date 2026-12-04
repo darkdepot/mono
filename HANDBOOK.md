@@ -1024,12 +1024,18 @@ rules API 403/404 is unavailable, not success; other reads retry to the evidence
 deadline and their expiry parks.
 
 Configure PR bots with `orchestration.ship.botChecks`: unique names, default
-`["Greptile Review"]`, or `[]` for no bot. Dispatch pins the immutable-base policy;
-workers cannot override it. New attempts wait thirty minutes from first fully green
+`["Greptile Review"]`, or `[]` for no bot when the product has yet to choose
+a Greptile mode. Dispatch pins those names and the optional
+`orchestration.ship.greptile.mode` from the immutable base. With `none`, Ship
+skips the Greptile wait and `ship-pr.mjs mention` skips the Greptile call.
+`own` includes Greptile in the usual bot wait. Both modes keep the other
+configured bots in the wait. Required CI still follows the repository's branch
+rules. Workers cannot override the pinned policy.
+New attempts wait thirty minutes from first fully green
 mandatory CI; red/pending CI never opens the bot clock. Task-level Ship state
 `reports/<Issue>-a<attempt>-ship-bot.json` stores `startedAt` and outcome across
 restarts, corrected heads, task changes and new gate state files. Silence becomes
-`молчал` without a park; [] gives `нет`. Timely reply gives `ответил`:
+`молчал` without a park. An empty wait list gives `нет`. Timely reply gives `ответил`:
 fix P1 in the PR, fix P2 or publish a reply, retain `botRemarks`; later heads do not
 wait again. General evidence/quiet clocks still govern other Ship conditions.
 
@@ -1802,7 +1808,7 @@ recognised review bots, the tester switch `qa.beforeMerge` (on), rule dates,
 deprecated fields). Every script reads
 settings through one reader, `scripts/settings.mjs`: the raw file, the effective
 values, the source of each value (`pack` or `product`) and the deprecated fields.
-`baseModelConfig`, `deliveryConfig`, `shipBotChecks` and the QA host check read
+`baseModelConfig`, `deliveryConfig`, `shipBotChecks`, `shipBotMode` and the QA host check read
 the raw main file; the tester gates then lay the `qa` of the choices file over it
 (`readGateConfig`: the switch and a recipe the pack wrote; simulator seats stay
 the main file's). A role `model` is a name, pinned by the product (also when it
@@ -1896,6 +1902,14 @@ rewrite|model:<role>` remembers a «нет» per product and pack release in
 reopen the question. A stage agent launched by the orchestrator and a delivery
 worker do not run it; the orchestrator carries the text to the owner and never
 answers it. Other computers are not polled.
+
+The Greptile question uses the same reader inventory. The running pack and
+every reader must advertise all three modes via `greptileModes` even to show
+the item. Once the owner answers, the check records the choice in the main
+settings file and stops asking. An on-demand answer also edits
+`.greptile/config.json` after a second read of GitHub's default-branch rules.
+Commit these files through the product's normal PR flow. See the
+[Greptile settings check](references/settings-check.md#greptile) for the answers and commands.
 
 Optional `design.tool` selects `paper`, `wonder` or `figma`. There is no pack
 default: with `design` or `tool` omitted, the Design stage asks once «Paper, Wonder

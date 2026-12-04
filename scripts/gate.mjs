@@ -5,7 +5,7 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import os from "node:os";
 import { execFileSync, spawnSync, spawn } from "node:child_process";
-import { atomicJson, canonical, digest, readJson, flags, identity, isMain, processStart, deliveryConfig, shipBotChecks, withLock, resolvedLocation, validateEvidenceGrants, resolveRole, baseModelConfig, attemptModelConfig, validateLanding, ownFragment, changedPaths, packLayout, REVIEW_PRODUCER, REVIEW_ROUND_ROLES } from "./runtime.mjs";
+import { atomicJson, canonical, digest, readJson, flags, identity, isMain, processStart, deliveryConfig, shipBotChecks, shipBotMode, withLock, resolvedLocation, validateEvidenceGrants, resolveRole, baseModelConfig, attemptModelConfig, validateLanding, ownFragment, changedPaths, packLayout, REVIEW_PRODUCER, REVIEW_ROUND_ROLES } from "./runtime.mjs";
 import { checkCollectionRequest, pinnedShipPolicy, verifyIdeaArtifact, effectivePins, collectionPinsBinding, sha256File, taskChanges, reviewRetries } from "./orchestrator/command-state.mjs";
 
 import { runReviewRound, prRemarkFindings, STRICT_DANGER, ROUND_LIMIT } from './code-review.mjs';
@@ -17,6 +17,7 @@ export { reviewEnvironment } from "./model-environment.mjs";
 import { packDefaults } from './settings.mjs';
 // MONO-548: the built-in review bots come from the pack's defaults file: required for Ship and recognized.
 const BOTS = packDefaults().reviewBots;
+const GREPTILE_CHECK = 'Greptile Review';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const safeGitArgs = ["--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.pager=cat", "-c", "advice.graftFileDeprecated=false"];
@@ -902,7 +903,7 @@ const reviewBotLogin = check => {
   return login ? (login.endsWith('[bot]') ? login : `${login}[bot]`) : null;
 };
 export const isReviewBot = (user, names = BOTS.recognized, checks = []) =>
-  (names.includes('Greptile Review') && ['greptile-apps[bot]', 'greptile[bot]'].includes(user?.login)) ||
+  (names.includes(GREPTILE_CHECK) && ['greptile-apps[bot]', 'greptile[bot]'].includes(user?.login)) ||
   (names.includes('Devin Review') && ['devin-ai-integration[bot]', 'devin-ai[bot]'].includes(user?.login)) ||
   (user?.login !== 'github-actions[bot]' && checks.some(check => names.includes(check.name ?? check.context) &&
     reviewBotLogin(check) === user?.login));
@@ -911,11 +912,17 @@ export const isBotCheck = (name, snapshot, policy) => [...(policy.botChecks ?? [
 const greenCheck = check => check.__typename === 'CheckRun'
   ? check.status === 'COMPLETED' && check.conclusion === 'SUCCESS'
   : check.__typename === 'StatusContext' && check.state === 'SUCCESS';
+function expectedBotChecks(policy) {
+  const names = policy.botChecks ?? BOTS.ship;
+  if (policy.shipBotMode === 'none') return names.filter(name => name !== GREPTILE_CHECK);
+  if (policy.shipBotMode === 'own' && !names.includes(GREPTILE_CHECK)) return [...names, GREPTILE_CHECK];
+  return names;
+}
 export function advanceBotWait(previous, snapshot, policy, now) {
   requireThat(!previous || ((previous.startedAt === null || (Number.isFinite(previous.startedAt) && previous.startedAt <= now)) &&
     [null, 'ответил', 'молчал', 'нет'].includes(previous.outcome)), 'invalid bot clock');
   const state = previous ? { ...previous } : { startedAt: null, outcome: null };
-  const names = policy.botChecks ?? BOTS.ship;
+  const names = expectedBotChecks(policy);
   if (!names.length) return { ...state, outcome: 'нет' };
   if (state.outcome) return state;
   const required = [...new Set([...(snapshot.requiredChecks ?? []), ...(policy.requiredChecks ?? [])])];
@@ -970,7 +977,8 @@ export function evaluateShip(snapshot, judgment, policy = {}) {
   let acceptedFailure = false, excludedBotFailure = false;
   for (const check of s.checks) {
     const name = check.name ?? check.context;
-    if ((policy.botOutcome || policy.botUnavailable?.trim()) && isBotCheck(name, s, policy)) {
+    const ignoredGreptile = policy.shipBotMode === 'none' && name === GREPTILE_CHECK;
+    if ((ignoredGreptile || policy.botOutcome || policy.botUnavailable?.trim()) && isBotCheck(name, s, policy)) {
       excludedBotFailure ||= !greenCheck(check); continue;
     }
     requireThat(check.head === s.head, `check ${name} belongs to an old head`);
@@ -992,7 +1000,7 @@ export function evaluateShip(snapshot, judgment, policy = {}) {
     if (!s.checks.some(c => (c.name ?? c.context) === name) || pendingChecks.has(name)) pending(`required check ${name} absent or pending`);
     else requireThat(successful.has(name), `required check ${name} not successful`);
   }
-  if (!policy.botOutcome && !policy.botUnavailable?.trim()) for (const name of policy.botChecks ?? BOTS.ship) {
+  if (!policy.botOutcome && !policy.botUnavailable?.trim()) for (const name of expectedBotChecks(policy)) {
     if (!s.checks.some(c => (c.name ?? c.context) === name) || pendingChecks.has(name)) pending(`bot ${name} pending on head`);
     else requireThat(botSuccessful.has(name), `bot ${name} not completed on head`);
   }
@@ -1037,16 +1045,21 @@ export function advanceEvidence(previous, snapshot, now) {
 export function validateShipBotPolicy(policy = {}, trusted) {
   requireThat(!Object.hasOwn(policy, "botOutcome"), "worker botOutcome cannot bypass the bot clock");
   if (Object.hasOwn(policy, "botChecks")) requireThat(canonical(policy.botChecks) === canonical(trusted.botChecks), "worker botChecks differs from required bot policy");
+  if (Object.hasOwn(policy, "shipBotMode")) requireThat(policy.shipBotMode === (trusted.shipBotMode ?? null), "worker shipBotMode differs from required bot policy");
   if (policy.botUnavailable != null && policy.botUnavailable !== "")
     requireThat(policy.botUnavailable === trusted.botUnavailable, "worker botUnavailable requires the current attempt orchestrator decision");
   return { ...policy, ...trusted };
 }
+export function shipPolicyAtBase(worktree, head, baseRef, base = null) {
+  const config = baseModelConfig(worktree, base ?? git(worktree, "merge-base", head, baseRef));
+  const mode = shipBotMode(config);
+  return { botChecks: shipBotChecks(config), botUnavailable: null, ...(mode === null ? {} : { shipBotMode: mode }) };
+}
 export async function shipGate(request) {
   const config = deliveryConfig(request.config);
   requireThat(request.preflight?.collect === false, "ship requires preflight collect:false request");
-  const trusted = pinnedShipPolicy(request.preflight) ?? {
-    botChecks: shipBotChecks(baseModelConfig(request.preflight.worktree, request.preflight.modelRoutes?.base ??
-      git(request.preflight.worktree, "merge-base", request.preflight.head, request.preflight.baseRef))), botUnavailable: null };
+  const { worktree, head, baseRef, modelRoutes } = request.preflight;
+  const trusted = pinnedShipPolicy(request.preflight) ?? shipPolicyAtBase(worktree, head, baseRef, modelRoutes?.base);
   const policy = validateShipBotPolicy(request.policy, trusted);
   requireThat(path.isAbsolute(request.stateFile ?? ""), "absolute evidence state file required");
   const scope = { repo: request.repo, number: request.number, attempt: request.attempt };

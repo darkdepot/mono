@@ -218,3 +218,10 @@ test('MONO-562: the PR title carries the key once; over 70 characters it is repo
   assert.equal(prTitle('x'.repeat(59), 'PLANT-57').warning, null, '70 with the key is fine');
   assert.match(prTitle('x'.repeat(60), 'PLANT-57').warning, /71 characters.*70/);
 });
+
+test('mention suppresses Greptile at the pinned none mode and keeps other bots', () => {
+  const context = { snapshot: snapshot(), shipBotMode: 'none' };
+  assert.equal(mentionNeeded(context), false);
+  assert.equal(mentionNeeded({ ...context, mention: '@GreptileAI' }), false);
+  assert.equal(mentionNeeded({ ...context, mention: '@devin' }), true);
+});

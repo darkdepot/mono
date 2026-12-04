@@ -445,7 +445,7 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     git("init", "-b", "main");
     const origin = path.join(scratch, "origin.git"); pass(run("git", ["init", "--bare", origin])); git("remote", "add", "origin", origin);
     const config = path.join(repo, ".agents/mono-workflow.config.json");
-    write(config, { projectName: "Fixture", ideaGate: { since: '2026-10-17' }, researchGate: { since: '2026-10-19' }, orchestration: { transport: "codex-cli", dispatch: { product: "fixture", evidenceRoot: path.join(scratch, "evidence"), openDecisions: 0,
+    write(config, { projectName: "Fixture", ideaGate: { since: '2026-10-17' }, researchGate: { since: '2026-10-19' }, orchestration: { transport: "codex-cli", ship: { greptile: { mode: 'none' } }, dispatch: { product: "fixture", evidenceRoot: path.join(scratch, "evidence"), openDecisions: 0,
       verification: { command: "node", args: ["scripts/verify.mjs"] }, lifecycle_moves: [{ entity: "issue", key: "MONO-999", from: "Backlog", to: "In Progress" }] } } });
     write(path.join(repo, ".gitignore"), ".worktrees/\n.orchestrator/\n"); git("add", "."); git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture"); git("push", "origin", "main");
     const snapshot = path.join(scratch, "snapshot"), writable = path.join(scratch, "writable.json"); write(writable, [temp]);
@@ -771,6 +771,7 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     assert.equal(readJson(path.join(launched.snapshot, 'idea/selected-record.json')).id, 'idea-1');
     assert.equal(readJson(launched.gateFile).worktree, worktree); assert.deepEqual(readJson(launched.spawnFile).gates, entry.gates);
     assert.deepEqual(readJson(launched.pins.file).shipBotChecks, ["Greptile Review"]);
+    assert.equal(launchedPins.shipBotMode, "none");
     assert.ok(fs.readFileSync(launched.dispatchFile, "utf8").includes("Keep {{field_name}} literal.")); assert.match(fs.readFileSync(path.join(root, "ledger.md"), "utf8"), /\d{4}-\d\d-\d\dT.*Z DISPATCHED MONO-999/u);
     const rendered = fs.readFileSync(launched.dispatchFile, "utf8");
     await t.test("dispatch-project-seam: project approval is separate from the five-field lane contract", () => {
@@ -2007,6 +2008,26 @@ test('ship-bot-policy: immutable attempt pins accept an empty bot list', () => {
     atomicJson(path.join(root, 'workers.json'), { [issue]: { issue, worktree: scratch, attempt: 1, stage: 'mono-deliver', packVersion: 'test', surfaceRevision: 5, pins: binding } });
     assert.deepEqual(pinnedShipPolicy({ ...pins, pins: binding, head, collect: false, collectionId: `preflight-collect:${head}:1` }), { botChecks: [], botUnavailable: null });
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+});
+
+test('Greptile none in immutable Ship pins suppresses the mention command', t => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ship-greptile-'));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const root = path.join(scratch, 'root'), issue = 'MONO-162', head = 'a'.repeat(40);
+  const file = path.join(root, 'dispatch', `${issue}-a1`, 'pins.json');
+  const pins = { root, worktree: scratch, workerWritableRoots: [scratch], shipBotChecks: ['Greptile Review'], shipBotMode: 'none' };
+  atomicJson(file, pins);
+  const binding = { file, digest: createHash('sha256').update(fs.readFileSync(file)).digest('hex') };
+  atomicJson(path.join(root, 'workers.json'), { [issue]: { issue, worktree: scratch, attempt: 1, stage: 'mono-deliver', packVersion: 'test', surfaceRevision: 5, pins: binding } });
+  const request = { ...pins, pins: binding, head, collect: false, collectionId: `preflight-collect:${head}:1` };
+  assert.deepEqual(pinnedShipPolicy(request), { botChecks: ['Greptile Review'], botUnavailable: null, shipBotMode: 'none' });
+  const requestFile = path.join(scratch, 'preflight.json');
+  write(requestFile, request);
+  fs.writeFileSync(path.join(scratch, 'gh'), '#!/bin/sh\nexit 97\n', { mode: 0o755 });
+  const cli = spawnSync(process.execPath, [path.join(checkout, 'scripts/ship-pr.mjs'), 'mention', '--repo', 'test/product',
+    '--pr', '1', '--preflight', requestFile], { encoding: 'utf8', env: { ...process.env, PATH: `${scratch}${path.delimiter}${process.env.PATH}` } });
+  assert.equal(cli.status, 0, cli.stdout + cli.stderr);
+  assert.deepEqual(JSON.parse(cli.stdout), { mentioned: false });
 });
 
 // MONO-567: the issue-only start reads the owner decision line («Решение владельца: …») beside the older owner words

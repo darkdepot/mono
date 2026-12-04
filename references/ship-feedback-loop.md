@@ -3,8 +3,10 @@
 ## Review Bot Configuration Check
 
 Check re-review-on-push/re-request; fix config or record its absence, without a review round.
-`orchestration.ship.botChecks` pins check names (`[]`: no bot); workers cannot
-override pins. Bots must not be branch-required CI.
+`orchestration.ship.botChecks` pins the check names. The pinned
+`orchestration.ship.greptile.mode` controls Greptile's wait and mention. With
+`none`, Ship skips Greptile. Workers cannot override pins. Keep bot checks
+outside branch-required CI.
 
 ## Loop
 
@@ -12,7 +14,8 @@ override pins. Bots must not be branch-required CI.
 2. Run gate.mjs ship while polling CI and feedback. Its task-level bot clock starts
    at the first fully green mandatory CI (red/pending never opens it), recovering
    earlier green heads of this attempt. Thirty minutes later silence becomes
-   «молчал», without park. Restarts, fixes and new state files never reset it. With []: «нет».
+   «молчал», without park. Restarts, fixes and new state files never reset it.
+   An empty wait list gives «нет».
 3. Timely reply per skills/ship step 8; decisions in judgment.botRemarks, threads
    closed by published replies. Later heads need CI/proof,
    never another bot wait; outcome stays «ответил».

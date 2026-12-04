@@ -7255,7 +7255,8 @@ const MACHINE_TOKENS = new Set([
   "Что решаем:",
   "Что уже доказано:",
   // MONO-549 (U16, S12): the settings check every entry with a person runs, its reference and the full-set marker.
-  "scripts/settings-check.mjs", "references/settings-check.md", "scripts/settings-check.test.mjs", "\"fullSet\": true"
+  "scripts/settings-check.mjs", "references/settings-check.md", "scripts/settings-check.test.mjs", "\"fullSet\": true",
+  "greptileModes", "orchestration.ship.greptile", "--greptile", "--branch-consent", "autoReview: []"
 ]);
 
 // Document skeleton and existing machine shapes; agent-only rules stay in text and review.
@@ -7360,6 +7361,9 @@ function validateDocumentSkeleton() {
 function validateSettingsCheckEntries() {
   assertIncludes("references/settings-check.md", "scripts/settings-check.mjs");
   assertIncludes("scripts/settings-defaults.json", "\"fullSet\": true");
+  assertIncludes("scripts/settings-defaults.json", "greptileModes");
+  for (const token of ["orchestration.ship.greptile", "--greptile", "--branch-consent", "autoReview: []"])
+    assertIncludes("references/settings-check.md", token);
   assertIncludes("scripts/verify.mjs", "scripts/settings-check.test.mjs");
   for (const skill of ["orchestrate", "idea", "research", "discovery", "design", "tech-evaluation", "handoff", "issue"])
     assertIncludes(`skills/${skill}/SKILL.md`, "references/settings-check.md");

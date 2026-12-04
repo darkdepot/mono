@@ -501,6 +501,7 @@ export function positive(value, fallback, name) {
 // MONO-545 (U1): settings come through the one reader (scripts/settings.mjs) over the pack's defaults file; these
 // names and signatures stay for their callers, and their output is unchanged.
 export function shipBotChecks(config = {}) { return settingsShipBotChecks(config); }
+export { shipBotMode } from "./settings.mjs";
 export function deliveryConfig(source) { return settingsDeliveryConfig(source); }
 
 export const RISK_KEYS = ['tiny', 'standard', 'deep', 'risky', 'riskyCritical'];

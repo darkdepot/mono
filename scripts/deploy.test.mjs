@@ -630,6 +630,17 @@ test('empty configured bot list still ignores a late known review bot after the 
   await f.call('merge'); assert.equal(f.read().merged, true);
 });
 
+test('Deploy accepts Бот: нет from a product with Greptile mode none', async t => {
+  const f = fixture(t, [{ kind: 'pack' }]);
+  f.request.certificate += '\nБот: нет';
+  const config = readJson(f.config);
+  config.orchestration = { ship: { greptile: { mode: 'none' } } };
+  fs.writeFileSync(f.config, JSON.stringify(config));
+  f.mutate(s => s.checks.push({ __typename: 'CheckRun', name: 'Greptile Review', status: 'IN_PROGRESS', checkSuite: { commit: { oid: H } } }));
+  await f.call('merge');
+  assert.equal(f.read().merged, true);
+});
+
 const guarded = (f, timeoutSec = 3600) => { const c = JSON.parse(fs.readFileSync(f.config)); c.landing = { validation: { check: 'validate', timeoutSec } }; fs.writeFileSync(f.config, JSON.stringify(c)); };
 test('merge waits for the main check inside one call, outside deploy.lock', async t => {
   const f = fixture(t, [{ kind: 'pack' }]); guarded(f); f.mutate(s => s.landingPending = 3); const pauses = [];

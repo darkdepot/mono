@@ -2,7 +2,7 @@
 // MONO-545 (U1, U2, U3, U9): the one reader of a product's settings. The pack's defaults live in one file
 // (scripts/settings-defaults.json); the product file keeps only its explicit choices. The reader returns the raw
 // file, the effective settings, where each value comes from (`pack` or `product`) and the deprecated fields it holds.
-// Launch pins and gates keep reading the raw main file (baseModelConfig, deliveryConfig, shipBotChecks in runtime.mjs
+// Launch pins and gates keep reading the raw main file (baseModelConfig, deliveryConfig, shipBotChecks, shipBotMode in runtime.mjs
 // go through here unchanged), so pins and fingerprints stay as they were.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -74,6 +74,23 @@ export function shipBotChecks(config = {}, packRoot = OWN_ROOT) {
   if (!Array.isArray(checks) || checks.some(name => typeof name !== 'string' || !name.trim() || name !== name.trim()) ||
       new Set(checks).size !== checks.length) throw new Error('orchestration.ship.botChecks must be a list of unique bot names');
   return [...checks];
+}
+
+export const GREPTILE_MODES = Object.freeze(['none', 'own', 'on-demand']);
+export function shipBotMode(config = {}) {
+  const greptile = config.orchestration?.ship?.greptile;
+  if (greptile === undefined) return null;
+  const field = 'orchestration.ship.greptile';
+  if (!object(greptile)) throw new Error(`${field} must be an object`);
+  if (!GREPTILE_MODES.includes(greptile.mode)) throw new Error(`${field}.mode must be none, own or on-demand`);
+  const fields = greptile.mode === 'none' ? ['mode'] : ['mode', 'audience', 'securityReview'];
+  if (Object.keys(greptile).some(key => !fields.includes(key)))
+    throw new Error(`${field} in mode ${greptile.mode} may only contain ${fields.join(', ')}`);
+  if (greptile.mode !== 'none') {
+    if (!['external', 'internal'].includes(greptile.audience)) throw new Error(`${field}.audience must be external or internal`);
+    if (!['on', 'declined'].includes(greptile.securityReview)) throw new Error(`${field}.securityReview must be on or declined`);
+  }
+  return greptile.mode;
 }
 
 // The product file (or another settings file) at an immutable commit; `missing` is returned when it is absent.
@@ -326,15 +343,20 @@ export function readSettings({ file, worktree, base, config, choices, overlay = 
 
 // The replacement keeps an existing file's permissions; a new file gets the umask's.
 export function writeFileAtomic(file, value) {
+  writeFileBytesAtomic(file, JSON.stringify(value, null, 2) + '\n');
+}
+export function writeFileBytesAtomic(file, bytes) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const mode = fs.existsSync(file) ? fs.statSync(file).mode & 0o777 : null;
   const temp = `${file}.${crypto.randomUUID()}.tmp`;
   const fd = fs.openSync(temp, 'wx', mode ?? 0o666);
   try {
-    if (mode !== null) fs.fchmodSync(fd, mode);
-    fs.writeFileSync(fd, JSON.stringify(value, null, 2) + '\n'); fs.fsyncSync(fd);
-  } finally { fs.closeSync(fd); }
-  fs.renameSync(temp, file);
+    try {
+      if (mode !== null) fs.fchmodSync(fd, mode);
+      fs.writeFileSync(fd, bytes); fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
+    fs.renameSync(temp, file);
+  } catch (error) { fs.rmSync(temp, { force: true }); throw error; }
 }
 // U9: the one helper for a choice the pack writes itself (design tool, tester switch, recipe, a model). With the main
 // file in the old shape the choice goes to the choices file and the main file stays byte for byte; otherwise into
