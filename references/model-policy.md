@@ -7,18 +7,18 @@ families and role defaults come from `scripts/settings-defaults.json`.
 
 | Role | Model id | Reasoning effort | Applies to | Decided by |
 | --- | --- | --- | --- | --- |
-| `orchestrator` | `session-selected` | n/a | Claude Code session | Owner. |
+| `orchestrator` | `session-selected` | n/a | Unconstrained model/effort. | Owner. |
 | `second-voice` | `gpt-6.2-astra` | `high` | Second Voice | Owner. |
 | `second-voice-alt` | `claude-opus-5-5` | `high` | Legacy Claude voice | Owner. |
 | `worker-default` | `gpt-6.2-sol` | `high` | Worker | Owner. |
 | `worker-complex` | `gpt-6.2-sol` | `xhigh` | Complex worker | Owner. |
 | `worker-claude` | `claude-opus-5-5` | `high` | Legacy Claude worker | Owner. |
-| `idea-helper` | claude-code: `claude-opus-5-5`; codex: `gpt-6.2-sol` | `high` | Read-only idea facts | Owner. |
-| `scout` | claude-code: `sonnet`; codex: `gpt-6-luna` | claude-code: `medium`; codex: `high` | Read-only scouts | Owner. |
-| `qa` | `claude-opus-5-5` | `high` | QA | Owner. |
-| `code-review` | `gpt-6.1-sol` | `high` | Reviewer | Owner. |
-| `code-review-checker` | `claude-opus-5-5` | `high` | Finding checker | Owner. |
-| `autoreview` | `claude-opus-5-5` | tiny: `low`; standard: `medium`; deep: `high`; risky: `high`; riskyCritical: `xhigh` | Legacy pins | Owner. |
+| `idea-helper` | claude-code: `claude-opus-5-5`; codex: `gpt-6.2-sol` | `high` | Read-only idea facts. | Owner. |
+| `scout` | claude-code: `sonnet`; codex: `gpt-6-luna` | claude-code: `medium`; codex: `high` | Read-only scouts. | Owner. |
+| `qa` | `claude-opus-5-5` | `high` | Independent QA; overridable. | Owner. |
+| `code-review` | `gpt-6.1-sol` | `high` | Round reviewer. | Owner. |
+| `code-review-checker` | `claude-opus-5-5` | `high` | Finding checker. | Owner. |
+| `autoreview` | `claude-opus-5-5` | tiny: `low`; standard: `medium`; deep: `high`; risky: `high`; riskyCritical: `xhigh` | Legacy pins/configs; never runs. | Owner. |
 | `stage-idea` | `claude-opus-5-5` | `high` | Idea | Owner. |
 | `stage-research` | `claude-opus-5-5` | `high` | Research | Owner. |
 | `stage-discovery` | `claude-opus-5-5` | `high` | Discovery | Owner. |
@@ -77,7 +77,7 @@ before release.
 
 | Transport | Model | Effort | Served model |
 | --- | --- | --- | --- |
-| `codex-cli` | Pinned id | Pinned effort | Unknown |
-| `claude-cli` | Pinned id | Explicit, unobserved | Init and first response |
-| `fallback` | Alias, record assumption | Runtime default | Unknown |
-| `claude-code-desktop` | Owner selects | Unverified | Unverified |
+| `codex-cli` | Pinned id. | Pinned effort. | Unknown. |
+| `claude-cli` | Pin id; match startup. | Explicit, unobserved. | Init + first response; check subscription login separately. |
+| `fallback` | Alias; record alias/id assumption. | Runtime default. | Unknown. |
+| `claude-code-desktop` | Owner selects. | Unverified. | Unverified. |

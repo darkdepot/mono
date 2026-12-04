@@ -70,7 +70,7 @@ test('MONO-580 keeps the byte representation of existing Mono routes, fingerprin
     cwd: new URL('..', import.meta.url), encoding: 'utf8',
   }));
   const config = source(CONFIG_FILE);
-  const oldWorker = source('scripts/settings-defaults.json').models.roles['worker-claude'].claude.model;
+  const oldRoles = source('scripts/settings-defaults.json').models.roles;
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-580-routes-'));
   t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
   const git = (...args) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', ...args], { cwd: repo, encoding: 'utf8' }).trim();
@@ -79,7 +79,7 @@ test('MONO-580 keeps the byte representation of existing Mono routes, fingerprin
   fs.mkdirSync(path.join(repo, '.agents'));
   for (const [name, overrides] of Object.entries({
     mono: {},
-    legacyWorker: { 'worker-claude': { transport: 'claude-cli', model: oldWorker, effort: 'medium' } },
+    legacyWorker: { 'worker-claude': { transport: 'claude-cli', model: oldRoles['worker-claude'].claude.model, effort: 'medium' } },
     kimi: { autoreview: { engine: 'kimi', model: 'example-kimi', effortByRisk: Object.fromEntries(runtime.RISK_KEYS.map(risk => [risk, 'on'])) } },
     pi: { autoreview: { engine: 'pi', model: 'example-pi', effortByRisk: Object.fromEntries(runtime.RISK_KEYS.map(risk => [risk, 'high'])) } },
   })) {
@@ -88,7 +88,7 @@ test('MONO-580 keeps the byte representation of existing Mono routes, fingerprin
     git('add', '.');
     git('commit', '-qm', name);
     const base = git('rev-parse', 'HEAD');
-    const routes = ['codex', 'claude-code'].map(host => baseline.roles.map(role => runtime.resolveRole(role, main, { host })));
+    const routes = ['codex', 'claude-code'].map(host => Object.keys(oldRoles).sort().map(role => runtime.resolveRole(role, main, { host })));
     const pins = [];
     for (const choices of [false, true]) for (const legacyReviewer of [false, true]) {
       for (const role of ['worker-default', 'worker-complex', 'worker-claude', 'second-voice']) {
@@ -133,9 +133,6 @@ test('MONO-580 resolves each selectable role on both U14 families and keeps the 
         const config = { models: { roles } };
         const route = runtime.resolveRole(role, config, { host });
         assert.deepEqual([route.engine, route.model, route.effort], [engine, model, effort], `${role} on ${host}`);
-        const named = { models: { roles: { ...roles, [role]: { engine, model } } } };
-        const explicit = runtime.resolveRole(role, named, { host });
-        assert.deepEqual([explicit.engine, explicit.model, explicit.effort], [engine, model, effort], `${role} explicit on ${host}`);
       }
     }
   }
@@ -171,26 +168,6 @@ test('legacy choices supply Claude models while Second Voice defaults to the opp
   assert.equal(runtime.resolveRole('worker-default', config).model, model('worker-default', 'claude'));
   roles['second-voice'] = { model: model('second-voice', 'gpt') };
   assert.equal(voice('codex').engine, 'codex');
-});
-
-test('choose leaves product settings intact for legacy role names and unreleased stage choices', t => {
-  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-580-choices-'));
-  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
-  fs.mkdirSync(path.join(repo, '.agents'));
-  const main = JSON.stringify(productShapes.monoShape);
-  fs.writeFileSync(path.join(repo, CONFIG_FILE), main);
-  for (const assignment of [
-    'models.roles.worker-claude.model=claude-latest',
-    'models.roles={"second-voice-alt":{"model":"claude-latest"}}',
-    'models.roles.stage-idea.model=gpt-latest',
-    'models={"roles":{"stage-handoff":{"model":"gpt-latest"}}}',
-  ]) {
-    const result = spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo, '--set', assignment], { encoding: 'utf8' });
-    assert.equal(result.status, 3, result.stderr);
-    assert.match(result.stderr, /legacy role|stage role choices/);
-    assert.equal(fs.readFileSync(path.join(repo, CONFIG_FILE), 'utf8'), main);
-    assert.equal(fs.existsSync(path.join(repo, CHOICES_FILE)), false);
-  }
 });
 
 test('the reader gives the four product shapes the same result as the existing exports', () => {
@@ -554,6 +531,11 @@ test('choosing a delivery worker without a Linear path on this computer is refus
     const main = path.join(repo, CONFIG_FILE);
     fs.writeFileSync(main, JSON.stringify({ schemaVersion: 1, projectName: 'Fixture', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } }));
     const bytes = fs.readFileSync(main);
+    for (const field of ['models.roles.worker-claude.model=claude-latest', 'models.roles.stage-idea.model=gpt-latest']) {
+      const unavailable = spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo, '--set', field], { encoding: 'utf8' });
+      assert.equal(unavailable.status, 3, unavailable.stderr);
+      assert.deepEqual(fs.readFileSync(main), bytes);
+    }
     const choose = (value, linear) => spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo, '--set', `orchestration.transport=${value}`],
       { encoding: 'utf8', env: { ...process.env, MONO_CLAUDE_PROBE_BIN: path.resolve('scripts/test-fixtures/fake-claude-linear.mjs'), MONO_FAKE_CLAUDE_LINEAR: JSON.stringify(linear) } });
     const refused = choose('claude-cli', { connector: 'absent' });

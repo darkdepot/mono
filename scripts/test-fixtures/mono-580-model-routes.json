@@ -1,34 +1,20 @@
 {
   "source": "a6cb7a1d3b57bffc3d54484ae3a9d1c8eab9f098",
-  "roles": [
-    "orchestrator",
-    "second-voice",
-    "second-voice-alt",
-    "worker-default",
-    "worker-complex",
-    "worker-claude",
-    "code-review",
-    "code-review-checker",
-    "autoreview",
-    "idea-helper",
-    "scout",
-    "qa"
-  ],
   "hashes": {
     "mono": {
-      "routes": "af340c062be4c1bf572272f990b6200a41aabf80385ca43882f63f332f1da2c0",
+      "routes": "30efa5ec683f6f15a46a2bd09a39721d276bf4730a53d5ce561d341064284e36",
       "pins": "4e9f56d41a798a98f2a3c2576cbe4756ecb42f7475a5ae41c3de22ccab664dbf"
     },
     "legacyWorker": {
-      "routes": "8f381863408aa2303795180c9330bc93b43c414bf9f5e1e93e55726cffe15935",
+      "routes": "5246c13fe66649cf6da17656df7ce81fc7cc6899e197464ce273085669738c36",
       "pins": "5ad79a68e763bca0960dc51524571ae2daffa132e55e992f054bc3964f3f549c"
     },
     "kimi": {
-      "routes": "1addd61f89f70bf291960236d9109625a71c8624c64356eeffe1b615370c798b",
+      "routes": "a0f59d99c2fd5709dbb283ea96e473aabf630adb7f90099c7c9e41e7b08f986e",
       "pins": "b1ac3bdfad929512e1a102d6b52621d00c2a9bcfba834e43ada905ef01248bef"
     },
     "pi": {
-      "routes": "207a3211ff3c974d7dbb01c3df8d488118281edcbbf1a0da066aaae63099f095",
+      "routes": "db38fcdcb5450bbddaeeabd17417ffc8baba6e91e08f5a08a9d396a6d8bc7b2c",
       "pins": "1f28ba6a51ad8d656c4ae8dac77ed75c53981e688812e439e9d66c18cb017fa2"
     }
   }

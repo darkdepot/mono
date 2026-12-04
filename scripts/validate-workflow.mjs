@@ -5929,7 +5929,12 @@ function validateModelPolicyFixtures() {
     }
     negativeEarly("table without defaults file", () => change(MODEL_POLICY_PATH, (text) => cell(text, "worker-default", 1, fabricated("gpt", "c")), { sync: false }),
       `${MODEL_POLICY_PATH}: role worker-default differs from ${SETTINGS_DEFAULTS_PATH}`);
-    negativeEarly("defaults file without table", () => change(SETTINGS_DEFAULTS_PATH, (text) => text.replace(`"effort": "xhigh"`, `"effort": "max"`)),
+    negativeEarly("defaults file without table", () => change(SETTINGS_DEFAULTS_PATH, (text) => {
+      const settings = JSON.parse(text);
+      const worker = settings.models.roles["worker-complex"];
+      worker[worker.defaultFamily].effort = "max";
+      return `${JSON.stringify(settings, null, 2)}\n`;
+    }),
       `${MODEL_POLICY_PATH}: role worker-complex differs from ${SETTINGS_DEFAULTS_PATH}`);
     negativeEarly("scout front matter", () => change("agents/code-scout.md", (text) => text.replace(/^effort: .+$/m, "effort: low")),
       `agents/code-scout.md: scout model/effort differs from ${SETTINGS_DEFAULTS_PATH}`);

@@ -738,7 +738,7 @@ export function resolveModelRoutes(worktree, base, role, { legacyReviewer = fals
 if (isMain(import.meta.url)) {
   try {
     const args = flags(process.argv.slice(2));
-    if (args.help) console.log('Usage: runtime.mjs --role <launch-role> --worktree <repo> --base <commit> [--skills-root <root>] [--host claude-code|codex] (print modelRoutes; no launch)');
-    else console.log(JSON.stringify(resolveModelRoutes(args.worktree, args.base, args.role, { skillsRoot: args['skills-root'], host: args.host }), null, 2));
+    if (args.help) console.log('Usage: runtime.mjs --role <launch-role> --worktree <repo> --base <commit> [--skills-root <root>] (print modelRoutes; no launch)');
+    else console.log(JSON.stringify(resolveModelRoutes(args.worktree, args.base, args.role, { skillsRoot: args['skills-root'] }), null, 2));
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }
