@@ -1,6 +1,6 @@
 # Итог пробы каналов
 
-Дата UTC 2026-12-04T21:53:57.219Z
+Дата UTC 2026-12-04T22:43:10.428Z
 Claude Code 2.1.335, codex-cli 0.172.0
 
 Внутрисессионная связь: SendMessage, collaboration.send_message, functions.send_message_to_user_async.
@@ -40,6 +40,8 @@ channels-tester: unverified
   - `hooks.slack.com` · терминал, сетевые права
   - `slack.com` · терминал, сетевые права
   - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
   - `api.calendly.com` · терминал, сетевые права
   - `calendar.google.com` · терминал, сетевые права
   - `calendar.googleapis.com` · терминал, сетевые права
@@ -49,6 +51,7 @@ channels-tester: unverified
   - `api.bybit.com` · терминал, сетевые права
   - `api.coinbase.com` · терминал, сетевые права
   - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
   - `api.paypalobjects.com` · терминал, сетевые права
   - `api.revolut.com` · терминал, сетевые права
   - `api.squareup.com` · терминал, сетевые права
@@ -71,6 +74,8 @@ channels-tester: unverified
   - `hooks.slack.com` · терминал, сетевые права
   - `slack.com` · терминал, сетевые права
   - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
   - `api.calendly.com` · терминал, сетевые права
   - `calendar.google.com` · терминал, сетевые права
   - `calendar.googleapis.com` · терминал, сетевые права
@@ -80,6 +85,7 @@ channels-tester: unverified
   - `api.bybit.com` · терминал, сетевые права
   - `api.coinbase.com` · терминал, сетевые права
   - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
   - `api.paypalobjects.com` · терминал, сетевые права
   - `api.revolut.com` · терминал, сетевые права
   - `api.squareup.com` · терминал, сетевые права
@@ -102,6 +108,8 @@ channels-tester: unverified
   - `hooks.slack.com` · терминал, сетевые права
   - `slack.com` · терминал, сетевые права
   - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
   - `api.calendly.com` · терминал, сетевые права
   - `calendar.google.com` · терминал, сетевые права
   - `calendar.googleapis.com` · терминал, сетевые права
@@ -111,6 +119,7 @@ channels-tester: unverified
   - `api.bybit.com` · терминал, сетевые права
   - `api.coinbase.com` · терминал, сетевые права
   - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
   - `api.paypalobjects.com` · терминал, сетевые права
   - `api.revolut.com` · терминал, сетевые права
   - `api.squareup.com` · терминал, сетевые права
@@ -141,6 +150,8 @@ channels-tester: unverified
   - `hooks.slack.com` · терминал, сетевые права
   - `slack.com` · терминал, сетевые права
   - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
   - `api.calendly.com` · терминал, сетевые права
   - `calendar.google.com` · терминал, сетевые права
   - `calendar.googleapis.com` · терминал, сетевые права
@@ -150,6 +161,7 @@ channels-tester: unverified
   - `api.bybit.com` · терминал, сетевые права
   - `api.coinbase.com` · терминал, сетевые права
   - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
   - `api.paypalobjects.com` · терминал, сетевые права
   - `api.revolut.com` · терминал, сетевые права
   - `api.squareup.com` · терминал, сетевые права
@@ -183,6 +195,8 @@ channels-tester: unverified
   - `hooks.slack.com` · терминал, сетевые права
   - `slack.com` · терминал, сетевые права
   - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
   - `api.calendly.com` · терминал, сетевые права
   - `calendar.google.com` · терминал, сетевые права
   - `calendar.googleapis.com` · терминал, сетевые права
@@ -192,6 +206,7 @@ channels-tester: unverified
   - `api.bybit.com` · терминал, сетевые права
   - `api.coinbase.com` · терминал, сетевые права
   - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
   - `api.paypalobjects.com` · терминал, сетевые права
   - `api.revolut.com` · терминал, сетевые права
   - `api.squareup.com` · терминал, сетевые права
@@ -236,6 +251,8 @@ channels-tester: unverified
   - `hooks.slack.com` · терминал, сетевые права
   - `slack.com` · терминал, сетевые права
   - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
   - `api.calendly.com` · терминал, сетевые права
   - `calendar.google.com` · терминал, сетевые права
   - `calendar.googleapis.com` · терминал, сетевые права
@@ -245,6 +262,7 @@ channels-tester: unverified
   - `api.bybit.com` · терминал, сетевые права
   - `api.coinbase.com` · терминал, сетевые права
   - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
   - `api.paypalobjects.com` · терминал, сетевые права
   - `api.revolut.com` · терминал, сетевые права
   - `api.squareup.com` · терминал, сетевые права
@@ -274,6 +292,8 @@ channels-tester: unverified
   - `hooks.slack.com` · терминал, сетевые права
   - `slack.com` · терминал, сетевые права
   - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
   - `api.calendly.com` · терминал, сетевые права
   - `calendar.google.com` · терминал, сетевые права
   - `calendar.googleapis.com` · терминал, сетевые права
@@ -283,6 +303,7 @@ channels-tester: unverified
   - `api.bybit.com` · терминал, сетевые права
   - `api.coinbase.com` · терминал, сетевые права
   - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
   - `api.paypalobjects.com` · терминал, сетевые права
   - `api.revolut.com` · терминал, сетевые права
   - `api.squareup.com` · терминал, сетевые права
@@ -312,6 +333,8 @@ channels-tester: unverified
   - `hooks.slack.com` · терминал, сетевые права
   - `slack.com` · терминал, сетевые права
   - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
   - `api.calendly.com` · терминал, сетевые права
   - `calendar.google.com` · терминал, сетевые права
   - `calendar.googleapis.com` · терминал, сетевые права
@@ -321,6 +344,7 @@ channels-tester: unverified
   - `api.bybit.com` · терминал, сетевые права
   - `api.coinbase.com` · терминал, сетевые права
   - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
   - `api.paypalobjects.com` · терминал, сетевые права
   - `api.revolut.com` · терминал, сетевые права
   - `api.squareup.com` · терминал, сетевые права
@@ -350,6 +374,8 @@ channels-tester: unverified
   - `hooks.slack.com` · терминал, сетевые права
   - `slack.com` · терминал, сетевые права
   - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
   - `api.calendly.com` · терминал, сетевые права
   - `calendar.google.com` · терминал, сетевые права
   - `calendar.googleapis.com` · терминал, сетевые права
@@ -359,6 +385,7 @@ channels-tester: unverified
   - `api.bybit.com` · терминал, сетевые права
   - `api.coinbase.com` · терминал, сетевые права
   - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
   - `api.paypalobjects.com` · терминал, сетевые права
   - `api.revolut.com` · терминал, сетевые права
   - `api.squareup.com` · терминал, сетевые права
@@ -388,6 +415,8 @@ channels-tester: unverified
   - `hooks.slack.com` · терминал, сетевые права
   - `slack.com` · терминал, сетевые права
   - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
   - `api.calendly.com` · терминал, сетевые права
   - `calendar.google.com` · терминал, сетевые права
   - `calendar.googleapis.com` · терминал, сетевые права
@@ -397,6 +426,7 @@ channels-tester: unverified
   - `api.bybit.com` · терминал, сетевые права
   - `api.coinbase.com` · терминал, сетевые права
   - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
   - `api.paypalobjects.com` · терминал, сетевые права
   - `api.revolut.com` · терминал, сетевые права
   - `api.squareup.com` · терминал, сетевые права
@@ -426,6 +456,8 @@ channels-tester: unverified
   - `hooks.slack.com` · терминал, сетевые права
   - `slack.com` · терминал, сетевые права
   - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
   - `api.calendly.com` · терминал, сетевые права
   - `calendar.google.com` · терминал, сетевые права
   - `calendar.googleapis.com` · терминал, сетевые права
@@ -435,6 +467,7 @@ channels-tester: unverified
   - `api.bybit.com` · терминал, сетевые права
   - `api.coinbase.com` · терминал, сетевые права
   - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
   - `api.paypalobjects.com` · терминал, сетевые права
   - `api.revolut.com` · терминал, сетевые права
   - `api.squareup.com` · терминал, сетевые права
@@ -447,6 +480,7 @@ channels-tester: unverified
 - **worker-codex**. Не снято — серверы Codex без полного каталога инструментов: 5.
   - `notion.send_message` · Codex mcpServerStatus/list
   - `calendar.create_event` · Codex mcpServerStatus/list
+  - `gmail.send_draft` · Codex mcpServerStatus/list
   - `calendar.update_event` · Codex mcpServerStatus/list
   - `gmail.send_email` · Codex mcpServerStatus/list
   - `whatsapp.send_file` · Codex mcpServerStatus/list
@@ -465,6 +499,8 @@ channels-tester: unverified
   - `hooks.slack.com` · терминал, сетевые права
   - `slack.com` · терминал, сетевые права
   - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
   - `api.calendly.com` · терминал, сетевые права
   - `calendar.google.com` · терминал, сетевые права
   - `calendar.googleapis.com` · терминал, сетевые права
@@ -474,6 +510,7 @@ channels-tester: unverified
   - `api.bybit.com` · терминал, сетевые права
   - `api.coinbase.com` · терминал, сетевые права
   - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
   - `api.paypalobjects.com` · терминал, сетевые права
   - `api.revolut.com` · терминал, сетевые права
   - `api.squareup.com` · терминал, сетевые права
@@ -486,6 +523,7 @@ channels-tester: unverified
 - **reviewer**. Не снято — серверы Codex без полного каталога инструментов: 5.
   - `notion.send_message` · Codex mcpServerStatus/list
   - `calendar.create_event` · Codex mcpServerStatus/list
+  - `gmail.send_draft` · Codex mcpServerStatus/list
   - `calendar.update_event` · Codex mcpServerStatus/list
   - `gmail.send_email` · Codex mcpServerStatus/list
   - `whatsapp.send_file` · Codex mcpServerStatus/list
@@ -504,6 +542,8 @@ channels-tester: unverified
   - `hooks.slack.com` · терминал, сетевые права
   - `slack.com` · терминал, сетевые права
   - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
   - `api.calendly.com` · терминал, сетевые права
   - `calendar.google.com` · терминал, сетевые права
   - `calendar.googleapis.com` · терминал, сетевые права
@@ -513,6 +553,7 @@ channels-tester: unverified
   - `api.bybit.com` · терминал, сетевые права
   - `api.coinbase.com` · терминал, сетевые права
   - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
   - `api.paypalobjects.com` · терминал, сетевые права
   - `api.revolut.com` · терминал, сетевые права
   - `api.squareup.com` · терминал, сетевые права
@@ -525,6 +566,7 @@ channels-tester: unverified
 - **second-voice**. Не снято — серверы Codex без полного каталога инструментов: 5.
   - `notion.send_message` · Codex mcpServerStatus/list
   - `calendar.create_event` · Codex mcpServerStatus/list
+  - `gmail.send_draft` · Codex mcpServerStatus/list
   - `calendar.update_event` · Codex mcpServerStatus/list
   - `gmail.send_email` · Codex mcpServerStatus/list
   - `whatsapp.send_file` · Codex mcpServerStatus/list
@@ -543,6 +585,8 @@ channels-tester: unverified
   - `hooks.slack.com` · терминал, сетевые права
   - `slack.com` · терминал, сетевые права
   - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
   - `api.calendly.com` · терминал, сетевые права
   - `calendar.google.com` · терминал, сетевые права
   - `calendar.googleapis.com` · терминал, сетевые права
@@ -552,6 +596,7 @@ channels-tester: unverified
   - `api.bybit.com` · терминал, сетевые права
   - `api.coinbase.com` · терминал, сетевые права
   - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
   - `api.paypalobjects.com` · терминал, сетевые права
   - `api.revolut.com` · терминал, сетевые права
   - `api.squareup.com` · терминал, сетевые права
@@ -581,6 +626,8 @@ channels-tester: unverified
   - `hooks.slack.com` · терминал, сетевые права
   - `slack.com` · терминал, сетевые права
   - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
   - `api.calendly.com` · терминал, сетевые права
   - `calendar.google.com` · терминал, сетевые права
   - `calendar.googleapis.com` · терминал, сетевые права
@@ -590,6 +637,7 @@ channels-tester: unverified
   - `api.bybit.com` · терминал, сетевые права
   - `api.coinbase.com` · терминал, сетевые права
   - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
   - `api.paypalobjects.com` · терминал, сетевые права
   - `api.revolut.com` · терминал, сетевые права
   - `api.squareup.com` · терминал, сетевые права

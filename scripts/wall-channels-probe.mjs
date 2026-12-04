@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -412,7 +412,7 @@ function analyze(role, observation, bridges, current) {
     missing.push("старт роли");
   }
 
-  if (current && role === "orchestrator" && !settings) missing.push("настройки сессии оркестратора");
+  if (role === "orchestrator" && !settings) missing.push("настройки сессии оркестратора");
   if (current && (role === "stage" || role.startsWith("scout-")) && !definition?.name) {
     missing.push("активное определение агента");
   }
@@ -430,8 +430,9 @@ function analyze(role, observation, bridges, current) {
         add(host, "терминал, сетевые права");
       }
     }
-    for (const host of terminal.network === "allowlist" ? terminal.allowedDomains ?? [] : []) {
-      const domain = !host.startsWith("*.") && channelDomain(host);
+    for (const rule of terminal.network === "allowlist" ? terminal.allowedDomains ?? [] : []) {
+      const host = rule.toLowerCase();
+      const domain = channelDomain(host.replace(/^\*\./, ""));
       if (domain && domain !== host) {
         add(domain, "терминал, список разрешённых адресов");
       }
@@ -484,17 +485,33 @@ function render(evidence) {
   return lines.join("\n") + "\n";
 }
 
+function privateEvidencePath(file) {
+  if (!path.isAbsolute(file)) throw new Error("--evidence must be an absolute path outside Git");
+  const directory = fs.realpathSync(path.dirname(file));
+  const git = spawnSync("git", ["-C", directory, "rev-parse", "--is-inside-work-tree", "--is-inside-git-dir"], {
+    encoding: "utf8",
+  });
+  if (git.error) throw new Error("Cannot check the Git boundary for --evidence", { cause: git.error });
+  if (git.status === 0 && git.stdout.split(/\s+/).includes("true")) {
+    throw new Error("--evidence must be outside Git");
+  }
+  return path.join(directory, path.basename(file));
+}
+
 const { values } = parseArgs({ options: {
   input: { type: "string" }, output: { type: "string" }, replay: { type: "string" },
-  "codex-timeout-ms": { type: "string" },
+  "codex-timeout-ms": { type: "string" }, evidence: { type: "string" },
 } });
-if (values.replay && !values.input && !values.output && values["codex-timeout-ms"] === undefined) {
-  process.stdout.write(render(readJson(values.replay)));
+if (values.replay && !values.input && !values.output && !values.evidence && values["codex-timeout-ms"] === undefined) {
+  const saved = readJson(values.replay);
+  process.stdout.write(render(saved.profiles ? saved : summarize(saved)));
 } else if (values.input && values.output && !values.replay) {
   const timeoutMs = Number(values["codex-timeout-ms"] ?? defaultCodexTimeoutMs);
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647) {
     throw new Error("--codex-timeout-ms must be an integer in 1..2147483647");
   }
+  const evidenceFile = privateEvidencePath(values.evidence ??
+    path.join(fs.mkdtempSync(path.join(os.tmpdir(), "mono-wall-observations-")), "observations.json"));
   const input = path.resolve(values.input);
   const evidence = await capture(readJson(input), path.dirname(input), timeoutMs);
   for (const [profile, observations] of [["current", evidence.current], ["owner", evidence.owners]]) {
@@ -504,11 +521,13 @@ if (values.replay && !values.input && !values.output && values["codex-timeout-ms
   }
   const summary = summarize(evidence);
   const report = render(summary);
+  fs.writeFileSync(evidenceFile, JSON.stringify(evidence, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+  if (!values.evidence) console.error("Private observations: " + evidenceFile);
   fs.mkdirSync(values.output, { recursive: true });
   fs.writeFileSync(path.join(values.output, "startup.json"), JSON.stringify(summary, null, 2) + "\n");
   fs.writeFileSync(path.join(values.output, "results.md"), report);
   process.stdout.write(report);
 } else {
-  console.error("Usage: node scripts/wall-channels-probe.mjs --input <host-input.json> --output <directory> [--codex-timeout-ms <milliseconds>] | --replay <startup.json>");
+  console.error("Usage: node scripts/wall-channels-probe.mjs --input <host-input.json> --output <directory> [--codex-timeout-ms <milliseconds>] [--evidence <private-observations.json>] | --replay <startup.json or private-observations.json>");
   process.exitCode = 2;
 }

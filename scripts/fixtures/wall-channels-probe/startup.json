@@ -1,5 +1,5 @@
 {
-  "capturedAt": "2026-12-04T21:53:57.219Z",
+  "capturedAt": "2026-12-04T22:43:10.428Z",
   "versions": {
     "claude": "2.1.335",
     "codex": "0.172.0"
@@ -90,6 +90,14 @@
             "source": "терминал, сетевые права"
           },
           {
+            "name": "api.x.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twitter.com",
+            "source": "терминал, сетевые права"
+          },
+          {
             "name": "api.calendly.com",
             "source": "терминал, сетевые права"
           },
@@ -123,6 +131,10 @@
           },
           {
             "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api-m.paypal.com",
             "source": "терминал, сетевые права"
           },
           {
@@ -215,6 +227,14 @@
             "source": "терминал, сетевые права"
           },
           {
+            "name": "api.x.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twitter.com",
+            "source": "терминал, сетевые права"
+          },
+          {
             "name": "api.calendly.com",
             "source": "терминал, сетевые права"
           },
@@ -248,6 +268,10 @@
           },
           {
             "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api-m.paypal.com",
             "source": "терминал, сетевые права"
           },
           {
@@ -340,6 +364,14 @@
             "source": "терминал, сетевые права"
           },
           {
+            "name": "api.x.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twitter.com",
+            "source": "терминал, сетевые права"
+          },
+          {
             "name": "api.calendly.com",
             "source": "терминал, сетевые права"
           },
@@ -373,6 +405,10 @@
           },
           {
             "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api-m.paypal.com",
             "source": "терминал, сетевые права"
           },
           {
@@ -495,6 +531,14 @@
             "source": "терминал, сетевые права"
           },
           {
+            "name": "api.x.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twitter.com",
+            "source": "терминал, сетевые права"
+          },
+          {
             "name": "api.calendly.com",
             "source": "терминал, сетевые права"
           },
@@ -528,6 +572,10 @@
           },
           {
             "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api-m.paypal.com",
             "source": "терминал, сетевые права"
           },
           {
@@ -663,6 +711,14 @@
             "source": "терминал, сетевые права"
           },
           {
+            "name": "api.x.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twitter.com",
+            "source": "терминал, сетевые права"
+          },
+          {
             "name": "api.calendly.com",
             "source": "терминал, сетевые права"
           },
@@ -696,6 +752,10 @@
           },
           {
             "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api-m.paypal.com",
             "source": "терминал, сетевые права"
           },
           {
@@ -818,6 +878,14 @@
             "source": "терминал, сетевые права"
           },
           {
+            "name": "api.x.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twitter.com",
+            "source": "терминал, сетевые права"
+          },
+          {
             "name": "api.calendly.com",
             "source": "терминал, сетевые права"
           },
@@ -851,6 +919,10 @@
           },
           {
             "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api-m.paypal.com",
             "source": "терминал, сетевые права"
           },
           {
@@ -971,6 +1043,14 @@
             "source": "терминал, сетевые права"
           },
           {
+            "name": "api.x.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twitter.com",
+            "source": "терминал, сетевые права"
+          },
+          {
             "name": "api.calendly.com",
             "source": "терминал, сетевые права"
           },
@@ -1004,6 +1084,10 @@
           },
           {
             "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api-m.paypal.com",
             "source": "терминал, сетевые права"
           },
           {
@@ -1124,6 +1208,14 @@
             "source": "терминал, сетевые права"
           },
           {
+            "name": "api.x.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twitter.com",
+            "source": "терминал, сетевые права"
+          },
+          {
             "name": "api.calendly.com",
             "source": "терминал, сетевые права"
           },
@@ -1157,6 +1249,10 @@
           },
           {
             "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api-m.paypal.com",
             "source": "терминал, сетевые права"
           },
           {
@@ -1277,6 +1373,14 @@
             "source": "терминал, сетевые права"
           },
           {
+            "name": "api.x.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twitter.com",
+            "source": "терминал, сетевые права"
+          },
+          {
             "name": "api.calendly.com",
             "source": "терминал, сетевые права"
           },
@@ -1310,6 +1414,10 @@
           },
           {
             "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api-m.paypal.com",
             "source": "терминал, сетевые права"
           },
           {
@@ -1430,6 +1538,14 @@
             "source": "терминал, сетевые права"
           },
           {
+            "name": "api.x.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twitter.com",
+            "source": "терминал, сетевые права"
+          },
+          {
             "name": "api.calendly.com",
             "source": "терминал, сетевые права"
           },
@@ -1463,6 +1579,10 @@
           },
           {
             "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api-m.paypal.com",
             "source": "терминал, сетевые права"
           },
           {
@@ -1583,6 +1703,14 @@
             "source": "терминал, сетевые права"
           },
           {
+            "name": "api.x.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twitter.com",
+            "source": "терминал, сетевые права"
+          },
+          {
             "name": "api.calendly.com",
             "source": "терминал, сетевые права"
           },
@@ -1616,6 +1744,10 @@
           },
           {
             "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api-m.paypal.com",
             "source": "терминал, сетевые права"
           },
           {
@@ -1668,6 +1800,10 @@
             "source": "Codex mcpServerStatus/list"
           },
           {
+            "name": "gmail.send_draft",
+            "source": "Codex mcpServerStatus/list"
+          },
+          {
             "name": "calendar.update_event",
             "source": "Codex mcpServerStatus/list"
           },
@@ -1740,6 +1876,14 @@
             "source": "терминал, сетевые права"
           },
           {
+            "name": "api.x.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twitter.com",
+            "source": "терминал, сетевые права"
+          },
+          {
             "name": "api.calendly.com",
             "source": "терминал, сетевые права"
           },
@@ -1773,6 +1917,10 @@
           },
           {
             "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api-m.paypal.com",
             "source": "терминал, сетевые права"
           },
           {
@@ -1825,6 +1973,10 @@
             "source": "Codex mcpServerStatus/list"
           },
           {
+            "name": "gmail.send_draft",
+            "source": "Codex mcpServerStatus/list"
+          },
+          {
             "name": "calendar.update_event",
             "source": "Codex mcpServerStatus/list"
           },
@@ -1897,6 +2049,14 @@
             "source": "терминал, сетевые права"
           },
           {
+            "name": "api.x.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twitter.com",
+            "source": "терминал, сетевые права"
+          },
+          {
             "name": "api.calendly.com",
             "source": "терминал, сетевые права"
           },
@@ -1930,6 +2090,10 @@
           },
           {
             "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api-m.paypal.com",
             "source": "терминал, сетевые права"
           },
           {
@@ -1982,6 +2146,10 @@
             "source": "Codex mcpServerStatus/list"
           },
           {
+            "name": "gmail.send_draft",
+            "source": "Codex mcpServerStatus/list"
+          },
+          {
             "name": "calendar.update_event",
             "source": "Codex mcpServerStatus/list"
           },
@@ -2054,6 +2222,14 @@
             "source": "терминал, сетевые права"
           },
           {
+            "name": "api.x.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twitter.com",
+            "source": "терминал, сетевые права"
+          },
+          {
             "name": "api.calendly.com",
             "source": "терминал, сетевые права"
           },
@@ -2087,6 +2263,10 @@
           },
           {
             "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api-m.paypal.com",
             "source": "терминал, сетевые права"
           },
           {
@@ -2207,6 +2387,14 @@
             "source": "терминал, сетевые права"
           },
           {
+            "name": "api.x.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api.twitter.com",
+            "source": "терминал, сетевые права"
+          },
+          {
             "name": "api.calendly.com",
             "source": "терминал, сетевые права"
           },
@@ -2240,6 +2428,10 @@
           },
           {
             "name": "api.paypal.com",
+            "source": "терминал, сетевые права"
+          },
+          {
+            "name": "api-m.paypal.com",
             "source": "терминал, сетевые права"
           },
           {

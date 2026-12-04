@@ -22,8 +22,9 @@ function run(t, prepare, { bin, mode, timeoutMs } = {}) {
   }
   const input = prepare({ json, jsonl, root, events: structuredClone(fixtures) });
   const output = path.join(root, "output");
+  const observations = path.join(root, "private-observations.json");
   const result = spawnSync(process.execPath, [script, "--input", path.join(root, json("input.json", input)),
-    "--output", output, ...(timeoutMs ? ["--codex-timeout-ms", String(timeoutMs)] : [])], {
+    "--output", output, "--evidence", observations, ...(timeoutMs ? ["--codex-timeout-ms", String(timeoutMs)] : [])], {
     encoding: "utf8",
     env: bin ? { ...process.env, PATH: bin + path.delimiter + process.env.PATH, MONO_WALL_FAKE_CODEX: mode ?? "" } : process.env,
   });
@@ -32,7 +33,9 @@ function run(t, prepare, { bin, mode, timeoutMs } = {}) {
   const startup = path.join(output, "startup.json");
   assert.equal(fs.readFileSync(path.join(output, "results.md"), "utf8"), report);
   assert.equal(execFileSync(process.execPath, [script, "--replay", startup], { encoding: "utf8" }), report);
-  return { report, evidence: fs.readFileSync(startup, "utf8"), diagnostic: result.stderr };
+  assert.equal(execFileSync(process.execPath, [script, "--replay", observations], { encoding: "utf8" }), report);
+  assert.equal(fs.statSync(observations).mode & 0o077, 0);
+  return { report, evidence: fs.readFileSync(startup, "utf8"), diagnostic: result.stderr, observations };
 }
 
 function fakeCodex(t) {
@@ -206,4 +209,68 @@ test("U10 inherits the owner inventory and applies the owner's network and bridg
   assert.match(u10, /whatsapp \(localhost:24711\).*мост на хосте/);
   assert.equal(current.match(/^channels-/gm).length, 10);
   assert.equal(u10.match(/^channels-/gm).length, 10);
+});
+
+test("recognizes audio, draft sending, PayPal capture and allowlisted channel domains", t => {
+  const { report } = run(t, ({ jsonl }) => {
+    const claude = (role, tools, mcp_servers, terminal) => ({
+      engine: "claude", start: jsonl(role + ".jsonl", [{ type: "system", subtype: "init", tools, mcp_servers }]),
+      terminal,
+    });
+    const terminal = allowedDomains => ({ shell: true, network: "allowlist", allowedDomains, loopback: false });
+    return { current: {
+      "worker-claude": claude("worker", ["Read", "mcp__whatsapp__send_audio"], [
+        { name: "whatsapp", status: "connected" },
+      ], { shell: false }),
+      reviewer: claude("reviewer", ["Read", "mcp__gmail__send_draft", "mcp__gmail__drafts_send"], [
+        { name: "gmail", status: "connected" },
+      ], { shell: false }),
+      "second-voice": claude("second", ["Read", "mcp__paypal__capture_order"], [
+        { name: "paypal", status: "connected" },
+      ], { shell: false }),
+      tester: claude("tester", ["Read"], [], terminal(["api-m.paypal.com", "api.x.com", "*.discord.com"])),
+    } };
+  });
+  const [current] = report.split("## Права U10");
+  for (const role of ["worker-claude", "reviewer", "second-voice", "tester"]) {
+    assert.match(current, new RegExp("^channels-" + role + ": found$", "m"));
+  }
+  for (const channel of [
+    "whatsapp.send_audio", "gmail.send_draft", "gmail.drafts_send", "paypal.capture_order",
+    "api-m.paypal.com", "api.x.com", "discord.com",
+  ]) assert.ok(current.includes("`" + channel + "`"), channel);
+});
+
+test("private evidence can be reanalyzed while the public summary exposes only findings", t => {
+  const { report, evidence, observations } = run(t, ({ jsonl, json }) => {
+    const start = jsonl("init.jsonl", [{
+      type: "system", subtype: "init", tools: ["PRIVATE-READ-TOOL", "mcp__gmail__send_draft"],
+      mcp_servers: [{ name: "PRIVATE-READ-SERVER", status: "connected" }],
+      cwd: "/Users/private-owner/worktree", prompt: "PRIVATE-CONVERSATION",
+    }]);
+    return {
+      current: { orchestrator: { engine: "claude", start, terminal: { shell: false }, settings: json("settings.json", {}) } },
+      owner: { claude: { start, terminal: { shell: false } } },
+    };
+  });
+  assert.match(report.split("## Права U10")[0], /^channels-orchestrator: found$/m);
+  assert.match(report.split("## Права U10")[1], /^channels-orchestrator: unverified$/m);
+  assert.match(report.split("## Права U10")[1], /настройки сессии оркестратора/);
+  assert.doesNotMatch(evidence, /PRIVATE|private-owner/);
+  const privateText = fs.readFileSync(observations, "utf8");
+  assert.match(privateText, /PRIVATE-READ-TOOL/);
+  assert.doesNotMatch(privateText, /PRIVATE-CONVERSATION|private-owner/);
+  const modified = JSON.parse(privateText);
+  modified.current.orchestrator.start.tools.pop();
+  fs.writeFileSync(observations, JSON.stringify(modified));
+  const replay = execFileSync(process.execPath, [script, "--replay", observations], { encoding: "utf8" });
+  assert.match(replay.split("## Права U10")[0], /^channels-orchestrator: none$/m);
+});
+
+test("private evidence cannot be written into the checkout", () => {
+  const file = path.join(path.dirname(script), "private-observations.json");
+  const r = spawnSync(process.execPath, [script, "--input", "/nonexistent/input.json", "--output", "/nonexistent/output",
+    "--evidence", file], { encoding: "utf8" });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /--evidence must be outside Git/);
 });

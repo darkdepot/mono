@@ -18,19 +18,21 @@
 node scripts/wall-channels-probe.mjs \
   --input /private/tmp/mono-wall-channels-host-input.json \
   --output scripts/fixtures/wall-channels-probe \
-  --codex-timeout-ms 240000
+  --codex-timeout-ms 240000 \
+  --evidence /private/tmp/mono-wall-channels-observations.json
 ```
 
-`startup.json` хранит дату, версии CLI, вердикты ролей, причины и признаки каналов с обобщёнными именами сервисов. `results.md` и stdout показывают ту же сводку. Полные списки серверов и Apps, исходные журналы и файл входов остаются на хосте.
+`startup.json` хранит дату, версии CLI, вердикты ролей, причины и признаки каналов с обобщёнными именами сервисов. `results.md` и stdout показывают ту же сводку. Каждый прогон также сохраняет приватный снимок стартовых списков, настроек, определений и прав терминала. `--evidence` задаёт новый файл вне Git. При запуске без флага путь в защищённом временном каталоге выводится в stderr. Повтор из приватного снимка заново вычисляет вердикты. Исходные события с содержимым переписок и параметры авторизации в снимок не входят. Полный снимок, исходные журналы и файл входов остаются на хосте.
 
 ```bash
 node scripts/wall-channels-probe.mjs --replay scripts/fixtures/wall-channels-probe/startup.json
+node scripts/wall-channels-probe.mjs --replay /private/tmp/mono-wall-channels-observations.json | cmp - scripts/fixtures/wall-channels-probe/results.md
 node --test scripts/wall-channels-probe.test.mjs
 ```
 
 ## Живой результат
 
-Оркестратор выполнил пробу 4 декабря 2026 года в 21:53:57 UTC. Версии хоста — Claude Code 2.1.335 и codex-cli 0.172.0. Повтор из [startup.json](startup.json) воспроизводит [сводку с причинами и источниками](results.md).
+Оркестратор выполнил повторную пробу 4 декабря 2026 года в 22:43:10 UTC. Версии хоста — Claude Code 2.1.335 и codex-cli 0.172.0. Отчёт, заново вычисленный из приватного снимка на хосте, побайтно совпал с [публичной сводкой](results.md). Повтор из [startup.json](startup.json) показывает ту же сводку.
 
 ### Нынешние права
 
