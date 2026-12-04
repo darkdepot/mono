@@ -735,3 +735,37 @@ test('MONO-581 U12: a stage role waits for every installed reader, even one alre
   await select();
   assert.deepEqual(f.read().models.roles['stage-research'], { model: 'sonnet' });
 });
+
+test('MONO-581 review: keep the review pairing rule and allow saving an unrelated valid role', async t => {
+  const f = fixture(t, { models: { roles: { 'worker-default': { effort: 'invalid' } } } });
+  await chooseQa(f);
+  const before = f.bytes();
+  const values = { 'models.roles.code-review.model': 'claude-latest' };
+  await assert.rejects(settingsChoose({ ...f.options, values }), /code-review and code-review-checker must be of different families/);
+  assert.equal(f.bytes(), before);
+  writeChoice(f.repo, values);
+  const check = await settingsCheck({ ...f.options, roles: ['code-review'] });
+  assert.match(check.errors.join('\n'), /code-review and code-review-checker must be of different families/);
+  await settingsChoose({ ...f.options, values: { 'models.roles.code-review-checker.model': 'gpt-latest' } });
+  assert.deepEqual((await settingsCheck({ ...f.options, roles: ['code-review', 'code-review-checker'] })).errors, []);
+});
+
+test('MONO-581 review: startup and saves probe the default profile for Claude workers and their remark checker', async t => {
+  const f = fixture(t, { orchestration: { transport: 'claude-cli' } });
+  f.env.CLAUDE_CONFIG_DIR = path.join(f.tmp, 'signed-in');
+  const calls = [];
+  f.host.modelProbes.login = async (engine, env) => {
+    calls.push([engine, env.CLAUDE_CONFIG_DIR]);
+    return Boolean(env.CLAUDE_CONFIG_DIR);
+  };
+  const before = f.bytes();
+  const values = { 'models.roles.code-review-checker.effort': 'medium' };
+  await assert.rejects(settingsChoose({ ...f.options, values }), /code-review-checker.*войди в Claude/);
+  assert.equal(f.bytes(), before);
+  assert.deepEqual(calls, [['claude', f.env.CLAUDE_CONFIG_DIR], ['claude', undefined]]);
+  calls.length = 0;
+  const read = await settingsCheck({ ...f.options, roles: ['worker-claude', 'code-review-checker'] });
+  assert.match(read.errors.join('\n'), /worker-claude.*войди в Claude/);
+  assert.match(read.errors.join('\n'), /code-review-checker.*войди в Claude/);
+  assert.equal(calls.length, 2, 'default and custom login each probed once');
+});

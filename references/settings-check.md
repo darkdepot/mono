@@ -41,7 +41,10 @@ The check merges the main file with its choices file before resolving routes.
 `settings.mjs choose` and `settings-check.mjs apply` probe only model routes
 the save changes. The probe reads `codex debug models --bundled` or the pack's
 `models.claudeModels`, then checks the subscription login for each
-engine involved. Unknown names, the wrong family, unsupported effort, a
+profile used by the changed routes. A Claude CLI worker and the process that
+checks its PR remarks use the default profiles. Review route changes also
+check the existing constraints for the reviewer and checker as a pair.
+Unknown names, the wrong family, unsupported effort, a
 missing CLI, a logged-out CLI and API-key login are reported with the role.
 An inconclusive login check reports «вход проверить не удалось» and allows
 the save. A CLI returning ENOENT is reported as missing.

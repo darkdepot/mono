@@ -13,7 +13,7 @@ import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { atomicJson, isMain, processTable, readJson, stateRoot, validateModels, withLockSync } from './runtime.mjs';
+import { atomicJson, isMain, processTable, readJson, REVIEW_ROUND_ROLES, stateRoot, validateModels, withLockSync } from './runtime.mjs';
 import { CHOICES_FILE, CONFIG_FILE, GREPTILE_MODES, SETTINGS_DEFAULTS_FILE, SETTINGS_LOCK_OPTIONS, deprecatedFields, isOldShape, overlayChoices,
   choicePlan, modelChoiceRole, packDefaults, productId, readSettings, resolveAliases, roleRoute, sameSettingsBytes, settingsLockFile,
   settingsSnapshot, shipBotMode, SETTINGS_HOSTS as HOSTS,
@@ -90,14 +90,18 @@ function productWorktrees(repo) {
 const shellWord = value => /^[A-Za-z0-9_./:=,@+-]+$/.test(value) ? value : `'${String(value).replaceAll("'", `'\\''`)}'`;
 
 // The two inputs a consent binds (S8) and the pack release that shows the plan.
+const settingsPackDigest = (root, version = packVersion(root)) =>
+  sha(`${version}\n${fs.readFileSync(path.join(root, SETTINGS_DEFAULTS_FILE), 'utf8')}`).slice(0, 12);
 function inputs(repo, packRoot) {
   const input = settingsSnapshot(repo);
   const { mainBytes, choicesBytes } = input;
   const version = packVersion(packRoot);
-  const pack = sha(`${version}\n${fs.readFileSync(path.join(packRoot, SETTINGS_DEFAULTS_FILE), 'utf8')}`).slice(0, 12);
-  return { ...input,
+  const pack = settingsPackDigest(packRoot, version);
+  return { ...input, pack, packRoot,
     version, consent: `${sha(mainBytes).slice(0, 12)}.${choicesBytes === null ? 'none' : sha(choicesBytes).slice(0, 12)}.${pack}` };
 }
+const sameSettingsInput = input =>
+  sameSettingsBytes(input) && (!input.pack || input.pack === settingsPackDigest(input.packRoot));
 
 // U10: who reads the product file. Every installation of the plugin (Claude profiles of this home, CLAUDE_CONFIG_DIR,
 // the profiles the installer remembers for the product and those of the attempts' pack folders; the Codex home), every
@@ -222,17 +226,20 @@ function checkStageReaders(before, after, options) {
   if (!readers.ok) throw waitError(`записать ${roles.join(', ')}`, readers);
 }
 
-function routesFor(config, host, packRoot) {
-  return validateModels(resolveAliases(config, packRoot).config, { host, packRoot });
+function routesFor(config, host, packRoot, checkPair = false) {
+  return validateModels(resolveAliases(config, packRoot).config, { host, packRoot,
+    ...(checkPair ? { reviewerRole: 'code-review' } : {}) });
 }
 
 // A startup check of one role still honors the legacy model name used by that role.
-function routeFor(role, config, host, packRoot, defaults) {
+function routeFor(role, config, host, packRoot, defaults, checkPair = REVIEW_ROUND_ROLES.includes(role)) {
   if (!Object.hasOwn(defaults.roles, role)) throw new Error(`models: unknown role ${role}`);
   const overrides = config.models?.roles;
-  if (!object(overrides)) return routesFor(config, host, packRoot)[role];
-  const scoped = Object.fromEntries(Object.entries(overrides).filter(([name]) => name === role || defaults.roles[name]?.legacyFor === role));
-  return routesFor({ models: { roles: scoped } }, host, packRoot)[role];
+  if (!object(overrides)) return routesFor(config, host, packRoot, checkPair)[role];
+  const names = checkPair ? REVIEW_ROUND_ROLES : [role];
+  const scoped = Object.fromEntries(Object.entries(overrides)
+    .filter(([name]) => names.includes(name) || names.includes(defaults.roles[name]?.legacyFor)));
+  return routesFor({ models: { roles: scoped } }, host, packRoot, checkPair)[role];
 }
 
 const SCOUT_KINDS = ['code', 'linear', 'web'];
@@ -249,8 +256,8 @@ function releaseCheck(role, route, override, models, errors, warnings) {
   return true;
 }
 
-async function probeRoutes(routes, errors, warnings, { packRoot, env, host }) {
-  const checks = await checkSettingsModels(routes, { packRoot, env, ...host?.modelProbes });
+async function probeRoutes(routes, errors, warnings, { packRoot, env, host, transport }) {
+  const checks = await checkSettingsModels(routes, { packRoot, env, transport, ...host?.modelProbes });
   return { errors: [...new Set([...errors, ...checks.errors])], warnings: [...new Set([...warnings, ...checks.warnings])] };
 }
 
@@ -258,22 +265,25 @@ async function checkChangedModels(before, after, options) {
   if (isDeepStrictEqual(before.models, after.models)) return [];
   const { packRoot } = options, defaults = packDefaults(packRoot).models;
   const errors = new Set(), warnings = new Set(), changed = [];
+  const previous = before.models?.roles ?? {}, next = after.models?.roles ?? {};
   try {
+    // Validate the enclosing model settings separately; malformed legacy routes outside the edit stay visible at startup.
+    if (after.models !== undefined) {
+      const shape = object(after.models?.roles) ? { models: { ...after.models, roles: {} } } : after;
+      routesFor(shape, 'codex', packRoot);
+    }
+    const edits = [...new Set([...Object.keys(previous), ...Object.keys(next)])].filter(role => !isDeepStrictEqual(previous[role], next[role]));
+    const affected = new Set(edits.flatMap(role => [role, defaults.roles[role]?.legacyFor].filter(Boolean)));
     for (const host of HOSTS) {
-      const next = routesFor(after, host, packRoot);
-      let previous;
-      try { previous = routesFor(before, host, packRoot); } catch { /* Isolate an invalid previous override below. */ }
-      for (const [role, route] of Object.entries(next)) {
+      for (const role of affected) {
         // The settings rewrite removes the retired reviewer. No route will run as a result of that removal.
-        if (role === 'autoreview' && after.models?.roles?.[role] === undefined) continue;
-        let prior = previous?.[role];
-        if (!previous) {
-          try { prior = routeFor(role, before, host, packRoot, defaults); } catch { /* Allow correcting the invalid route. */ }
-        }
-        const override = after.models?.roles?.[role];
+        if (next[role] === undefined && (role === 'autoreview' || !Object.hasOwn(defaults.roles, role))) continue;
+        const route = routeFor(role, after, host, packRoot, defaults);
+        let prior;
+        try { prior = routeFor(role, before, host, packRoot, defaults, false); } catch { /* Allow correcting the invalid route. */ }
         const routeChanged = !isDeepStrictEqual(prior, route);
-        if (!routeChanged && isDeepStrictEqual(override, before.models?.roles?.[role])) continue;
-        if (!releaseCheck(role, route, override, defaults, errors, warnings)) continue;
+        if (!routeChanged && !edits.includes(role)) continue;
+        if (!releaseCheck(role, route, next[role], defaults, errors, warnings)) continue;
         if (routeChanged && !changed.some(([name, other]) => name === role && isDeepStrictEqual(route, other))) changed.push([role, route]);
       }
     }
@@ -302,7 +312,7 @@ async function startupModels(config, { sessionHost, roles, packRoot, ...options 
       if (role !== 'orchestrator' && releaseCheck(role, route, config.models?.roles?.[role], defaults, errors, warnings)) routes.push([role, route]);
     } catch (error) { errors.add(error.message.includes(role) ? error.message : `${role}: ${error.message}`); }
   }
-  return probeRoutes(routes, errors, warnings, { packRoot, ...options });
+  return probeRoutes(routes, errors, warnings, { packRoot, ...options, transport: config.orchestration?.transport });
 }
 
 const familyOf = (defaults, engine) => Object.entries(defaults.models.families).find(([, value]) => value === engine)?.[0] ?? null;
@@ -556,7 +566,7 @@ async function checkedSettingsWrite(input, prepare) {
   const lock = settingsLockFile(input.mainFile);
   reclaimDeadLock(lock);
   return withLockSync(lock, () => {
-    if (!sameSettingsBytes(input)) return null;
+    if (!sameSettingsInput(input)) return null;
     if (refusal) throw refusal;
     return write();
   }, SETTINGS_LOCK_OPTIONS);
@@ -578,7 +588,8 @@ export async function settingsChoose({ repo, values, unless, packRoot = OWN_ROOT
           if (!ready.ok) throw choiceRefusal(ready.reason);
         }
       }
-      const warnings = await checkChangedModels(before, after, options);
+      const transport = (file === input.mainFile ? current : input.main).orchestration?.transport;
+      const warnings = await checkChangedModels(before, after, { ...options, transport });
       const targetBefore = file === input.mainFile ? input.main : input.choices ?? {};
       checkStageReaders(targetBefore, current, { ...options, config: input.main });
       return () => { writeFileAtomic(file, current); return { file, warnings }; };
@@ -652,7 +663,7 @@ export async function settingsApply({ repo, consent, rewrite = false, follow = [
         sha(input.choicesBytes) === record.choices) {
       reclaimDeadLock(lockFile);
       return withLockSync(lockFile, () => {
-        if (!sameSettingsBytes(input)) throw refusedChange('файл настроек изменился во время записи: покажи «было / станет» заново');
+        if (!sameSettingsInput(input)) throw refusedChange('файл настроек изменился во время записи: покажи «было / станет» заново');
         fs.rmSync(input.choicesFile);
         fs.rmSync(journal, { force: true });
         return { file: input.mainFile, resumed: true, removedChoices: true };
@@ -666,7 +677,7 @@ export async function settingsApply({ repo, consent, rewrite = false, follow = [
   const offers = legacyOffers(overlayChoices(input.main, input.choices), packRoot);
   for (const role of latest) if (!offers.some(offer => offer.role === role)) throw new Error(`no older-model offer for ${role}`);
   const alias = role => offers.find(offer => offer.role === role).alias;
-  const options = { repo, packRoot, home, env, root, host };
+  const options = { repo, packRoot, home, env, root, host, transport: input.main.orchestration?.transport };
   if (!rewrite) {
     const values = Object.fromEntries(latest.map(role => [`models.roles.${role}.model`, alias(role)]));
     const saved = await checkedSettingsWrite(input, async () => {

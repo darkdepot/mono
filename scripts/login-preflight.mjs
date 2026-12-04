@@ -35,18 +35,25 @@ function target(engine, env, uses) {
 
 // Where each role runs: review roles in the collector (launcher env); the ship remark check in the worker,
 // whose Claude transport keeps neither CLAUDE_CONFIG_DIR nor CODEX_HOME; the Claude worker itself likewise.
+function loginProfiles(role, source, claudeWorker) {
+  if (role !== 'worker-claude' && role !== 'code-review-checker') return [[source, role]];
+  const plain = { ...source }; delete plain.CLAUDE_CONFIG_DIR; delete plain.CODEX_HOME;
+  if (role === 'worker-claude') return [[plain, role]];
+  return [[source, role], [claudeWorker ? plain : source, 'remark-check']];
+}
+
 export function loginTargets(modelRoutes, workerRole, source = process.env) {
   const roles = modelRoutes?.roles ?? {}, claudeWorker = workerRole === 'worker-claude';
-  const plain = { ...source }; delete plain.CLAUDE_CONFIG_DIR; delete plain.CODEX_HOME;
   const targets = new Map();
-  const add = (engine, env, use) => {
-    if (!PROFILE[engine]) return;
-    const next = target(engine, env, [use]), known = targets.get(next.key);
-    if (!known) targets.set(next.key, next); else if (!known.uses.includes(use)) known.uses.push(use);
-  };
-  for (const role of ['code-review', 'code-review-checker']) add(roles[role]?.engine, source, role);
-  add(roles['code-review-checker']?.engine, claudeWorker ? plain : source, 'remark-check');
-  if (claudeWorker) add('claude', plain, 'worker-claude');
+  const calls = [['code-review', roles['code-review']?.engine], ['code-review-checker', roles['code-review-checker']?.engine]];
+  if (claudeWorker) calls.push(['worker-claude', 'claude']);
+  for (const [role, engine] of calls) {
+    if (!PROFILE[engine]) continue;
+    for (const [env, use] of loginProfiles(role, source, claudeWorker)) {
+      const next = target(engine, env, [use]), known = targets.get(next.key);
+      if (!known) targets.set(next.key, next); else if (!known.uses.includes(use)) known.uses.push(use);
+    }
+  }
   return [...targets.values()];
 }
 
@@ -200,8 +207,8 @@ export function checkModels(modelRoutes, { packRoot, env = process.env, catalog 
   return { refusal: refused.length ? `model-unavailable: ${refused.join('; ')}; the attempt is not registered` : null };
 }
 
-// Settings and the session-start check use the same read-only probes and one login result per engine.
-export async function checkSettingsModels(routes, { packRoot, env = process.env, catalog = codexCatalog, login = probeLoginStatus } = {}) {
+// Settings and session startup share the launch profiles and reuse each login store's result.
+export async function checkSettingsModels(routes, { packRoot, env = process.env, catalog = codexCatalog, login = probeLoginStatus, transport } = {}) {
   const claudeModels = packDefaults(packRoot).models.claudeModels;
   const errors = [], warnings = [], pending = new Map();
   let bundled;
@@ -225,15 +232,19 @@ export async function checkSettingsModels(routes, { packRoot, env = process.env,
     }
     const issues = modelProblems(role, route, claudeModels, bundled);
     if (issues.length) { errors.push(...issues); continue; }
-    if (!pending.has(engine)) pending.set(engine, { result: login(engine, env), roles: [] });
-    pending.get(engine).roles.push([role, label]);
+    for (const [source, use] of loginProfiles(role, env, transport === 'claude-cli')) {
+      const profile = target(engine, source, [use]);
+      if (!pending.has(profile.key)) pending.set(profile.key, { result: login(engine, source), routes: new Map() });
+      const selected = pending.get(profile.key).routes;
+      if (!selected.has(label)) selected.set(label, profile);
+    }
   }
-  await Promise.all([...pending].map(async ([engine, { result, roles }]) => {
+  await Promise.all([...pending.values()].map(async ({ result, routes }) => {
     const state = await result;
-    for (const [role, label] of roles) {
-      if (state === 'missing') errors.push(`${label}: ${PROFILE[engine][2]} не установлен`);
+    for (const [label, profile] of routes) {
+      if (state === 'missing') errors.push(`${label}: ${PROFILE[profile.engine][2]} не установлен`);
       else if (state === null) warnings.push(`${label}: вход проверить не удалось`);
-      else if (state !== true) errors.push(`${label}: ${loginAdvice(target(engine, env, [role]), state === false ? 'expired' : state)}`);
+      else if (state !== true) errors.push(`${label}: ${loginAdvice(profile, state === false ? 'expired' : state)}`);
     }
   }));
   return { errors, warnings };
