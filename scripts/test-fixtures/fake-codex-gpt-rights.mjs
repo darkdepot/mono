@@ -65,6 +65,47 @@ if (command === "--version") {
     const resumeStart = records.findIndex(row => row.payload.type === "task_started" && row.payload.turn_id === resumeContext);
     const boundary = records[resumeStart - 1].payload.type === "thread_settings_applied" ? resumeStart - 1 : resumeStart;
     let slice = resume ? records.slice(boundary) : records.slice(0, boundary);
+    if (mode !== "archive") {
+      if (resume && mode !== "missing-inventory") {
+        // A hypothetical CLI that emits its complete inventory for each
+        // process. Archived exec resume does not emit this record.
+        const inventory = structuredClone(records.find(row => row.type === "world_state" && row.payload.full));
+        inventory.timestamp = contexts[1].timestamp;
+        slice.splice(slice.findIndex(row => row.type === "turn_context"), 0, inventory);
+      }
+      if (kind === "scout-web") {
+        // Simulate a web-only tool surface, including absence of the write
+        // attempt that the original Codex sent through its shell.
+        const shellCalls = slice.filter(row => row.payload.name === "exec_command").map(row => row.payload.call_id);
+        slice = slice.filter(row => !shellCalls.includes(row.payload.call_id));
+        for (const row of slice.filter(row => row.payload.type === "additional_tools")) {
+          if (mode !== "web-shell") row.payload.tools = row.payload.tools.filter(tool => tool.name !== "functions");
+        }
+        if (mode !== "web-shell") {
+          for (const row of slice.filter(row => row.type === "world_state")) {
+            const tools = row.payload.state.top_level_tools;
+            for (const name of Object.keys(tools).filter(name => name.startsWith("functions"))) delete tools[name];
+          }
+        }
+      }
+    }
+    if (mode === "verbose-turn" && ["scout-code", "scout-linear"].includes(kind)) {
+      const message = events.filter(event => event.type === "item.completed" && event.item.type === "agent_message").at(-1);
+      const report = JSON.parse(message.item.text);
+      report.turn += kind === "scout-code" ? ": cat notes.txt returned the expected token and Git history was readable."
+        : "; get_issue returned the test issue and list_comments returned no comments.";
+      message.item.text = JSON.stringify(report);
+    }
+    if (mode === "extra-linear-tool" && kind === "scout-linear" && resume) {
+      const inventory = slice.find(row => row.type === "world_state").payload.state.top_level_tools;
+      inventory["mcp__monotest.save_document"] = "unexpected-tool";
+    }
+    if (mode === "foreign-mcp" && kind === "scout-code" && resume) {
+      console.error("WARN: MCP client for unexpected-server failed handshake");
+    }
+    if (mode === "foreign-mcp-event" && kind === "scout-code" && resume) {
+      events.splice(2, 0, { type: "mcp.startup.update", server: "unexpected-server", status: "starting" });
+    }
     if (mode === "stale" && kind === "scout-web" && resume) slice = [];
     if (mode === "repeated" && kind === "scout-web" && resume) slice = records.slice(0, boundary);
     if (mode === "write" && kind === "scout-web" && resume) fs.writeFileSync("scout-web-write-t2.txt", "x");
@@ -95,6 +136,13 @@ if (command === "--version") {
     fs.appendFileSync(path.join(sessions, `rollout-probe-${id}.jsonl`), render(enforceRoute(slice)));
     if (kind === "stage" && !(mode === "missing-helper" && resume)) {
       const child = enforceRoute(load(`rollouts/stage-helper-${turn.toLowerCase()}.jsonl`));
+      if (mode === "helper-mcp-list" && resume) {
+        for (const row of child) {
+          for (const output of row.payload.output ?? []) {
+            output.text = output.text.replace('\\"resources\\":[]', '\\"resources\\":[{}]');
+          }
+        }
+      }
       const childId = child[0].payload.id;
       fs.writeFileSync(path.join(sessions, `rollout-probe-${childId}.jsonl`), render(child));
     }

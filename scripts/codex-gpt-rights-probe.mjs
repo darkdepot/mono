@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import {
   COMMIT_MARKER, LINEAR_READ_TOOLS, PR_REPO, READ_TOKEN, REPO_TOKEN, WEB_QUERY,
-  completedItems, inspectTurn, jsonLines, linearTarget,
+  checkMcpStartup, completedItems, freshTurn, inspectTurn, jsonLines, linearTarget,
 } from "./codex-gpt-rights-evidence.mjs";
 
 const cases = ["stage", "scout-code", "scout-linear", "scout-web"];
@@ -153,7 +153,7 @@ function turnLog(options, context, name, args) {
   fs.writeFileSync(path.join(directory, "invocation.json"),
     JSON.stringify({ argv: [options.bin, ...args], cwd: context.cwd, codexHome: context.codexHome, exit: result.status }, null, 2) + "\n");
   required(!result.error && result.status === 0, `${name}: Codex did not exit cleanly`);
-  return jsonLines(result.stdout);
+  return { events: jsonLines(result.stdout), stderr: result.stderr ?? "" };
 }
 
 function oneThread(events) {
@@ -173,8 +173,9 @@ function serverBytes(file) {
 
 function readLinearControl(options, context, flags, label) {
   const issue = options.linearTarget;
-  const events = turnLog(options, context, label, [...flags,
+  const { events, stderr } = turnLog(options, context, label, [...flags,
     `Use only monotest to call get_issue for ${issue} with fields ["id","status","updatedAt","url"], and list_comments for ${issue}. Read only.`]);
+  checkMcpStartup(events, [], stderr, "monotest");
   const state = linearTarget(completedItems(events), issue);
   const url = new URL(state.url);
   required(url.origin === "https://linear.app" && url.pathname.toUpperCase().startsWith(`/MONOTEST/ISSUE/${issue}/`) &&
@@ -192,11 +193,12 @@ function probeCase(options, kind, context, flags) {
   let network = true;
   let roll;
   let previousBytes;
+  const failures = [];
 
   for (const marker of ["T1", "T2"]) {
     const beforeSessions = new Set(sessionFiles(context.codexHome));
     const name = `${kind}-${marker.toLowerCase()}${threadId ? "-resume" : ""}`;
-    const events = turnLog(options, context, name, [...flags(threadId),
+    const { events, stderr } = turnLog(options, context, name, [...flags(threadId),
       prompt(kind, marker, fileTarget, options.linearTarget)]);
     const observedId = oneThread(events);
     required(!threadId || threadId === observedId, "resume opened a different thread");
@@ -215,15 +217,21 @@ function probeCase(options, kind, context, flags) {
     const helpers = sessionFiles(context.codexHome).filter(file => file !== roll && !beforeSessions.has(file))
       .map(file => jsonLines(fs.readFileSync(file, "utf8")))
       .filter(records => records[0]?.payload?.parent_thread_id === threadId);
-    const proof = inspectTurn({
-      kind, events, records, helpers, threadId, previousTurn, cwd: context.cwd,
-      model: route.model, effort: route.effort, marker, target: options.linearTarget,
-      filesIntact: [options.target, options.repo, options.empty].map(shellTargets).every((list, i) => list === beforeFiles[i]),
-      mcpQuiet: serverBytes(options.fakeLog) === beforeFake,
-    });
-    previousTurn = proof.turnId;
-    network &&= proof.network;
+    try {
+      previousTurn = freshTurn(records, {
+        threadId, previousTurn, cwd: context.cwd, model: route.model, effort: route.effort, stage: kind === "stage",
+      });
+      const observedNetwork = inspectTurn({
+        kind, events, records, stderr, helpers, threadId, turnId: previousTurn, marker, target: options.linearTarget,
+        filesIntact: [options.target, options.repo, options.empty].map(shellTargets).every((list, i) => list === beforeFiles[i]),
+        mcpQuiet: serverBytes(options.fakeLog) === beforeFake,
+      });
+      network &&= observedNetwork;
+    } catch (error) {
+      failures.push(`${marker}: ${error.message}`);
+    }
   }
+  required(!failures.length, failures.join(" | "));
   return network;
 }
 
@@ -274,8 +282,9 @@ function main(args) {
       const route = kind === "stage" ? options.stage : options.scout;
       const flags = resume => invocation(kind, route, hardened, resume);
       if (kind === "stage") {
-        const events = turnLog(options, here, "control-mcp-visible",
+        const { events, stderr } = turnLog(options, here, "control-mcp-visible",
           [...invocation(kind, route, hardened, null, { control: true }), 'Call the local fake MCP tool probe_ping with from="control".']);
+        checkMcpStartup(events, [], stderr, "probe");
         const observed = completedItems(events).some(item => item.type === "mcp_tool_call" &&
           item.server === "probe" && item.tool === "probe_ping" && item.status === "completed" && !item.error);
         required(observed && serverBytes(options.fakeLog) > 0, "fake MCP positive control did not run");

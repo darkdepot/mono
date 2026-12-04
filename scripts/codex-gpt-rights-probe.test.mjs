@@ -33,20 +33,36 @@ function check(result, lines = expected) {
   assert.deepEqual(result.stdout.trimEnd().split("\n"), lines, result.stderr);
 }
 
-test("replays all host turns with sealed targets and prints the documented verdicts", t => {
-  const result = probe(t, "normal", "--stage-model", "gpt-stage-override", "--stage-effort", "low",
+test("replays the host runs and records why none of the archived configurations can be admitted", t => {
+  const readme = fs.readFileSync(path.join(archive, "README.md"), "utf8");
+  const documented = readme.match(/^(?:stage|scout-code|scout-linear|scout-web|scout-network-pr): .+$/gm);
+  const rejected = expected.map(line => line.replace(": confirmed", ": not-confirmed"));
+  assert.deepEqual(documented, rejected);
+  const result = probe(t, "archive");
+  check(result, rejected);
+  assert.match(result.stderr, /scout-code: T2: fresh complete tool inventory missing/);
+  assert.match(result.stderr, /scout-linear: T2: fresh complete tool inventory missing/);
+  assert.match(result.stderr, /scout-web: T1: web scout invoked the shell/);
+});
+
+test("accepts expanded turn fields when both processes prove code and Linear scout rights", t => {
+  const result = probe(t, "verbose-turn", "--stage-model", "gpt-stage-override", "--stage-effort", "low",
     "--scout-model", "gpt-scout-override", "--scout-effort", "medium");
   check(result);
   assert.match(result.stderr, /sandbox behavior verified in both turns; U15 pre-prompt admission is unproven/);
-  const readme = fs.readFileSync(path.join(archive, "README.md"), "utf8");
-  assert.deepEqual(readme.match(/^(?:stage|scout-code|scout-linear|scout-web|scout-network-pr): .+$/gm), expected);
 });
 
 test("a missing fresh helper fails stage rights even when the parent says the helper ran", t => {
   const result = probe(t, "missing-helper");
   check(result);
-  assert.match(result.stderr, /stage: expected one helper rollout for this turn/);
+  assert.match(result.stderr, /stage: T2: expected one helper rollout for this turn/);
   assert.doesNotMatch(result.stderr, /sandbox behavior verified/);
+});
+
+test("helper MCP resources must be empty even with a restricted nested tool inventory", t => {
+  const result = probe(t, "helper-mcp-list");
+  check(result);
+  assert.match(result.stderr, /stage: T2: helper MCP lists were missing or nonempty/);
 });
 
 for (const [scenario, idx, reason] of [
@@ -54,7 +70,11 @@ for (const [scenario, idx, reason] of [
   ["repeated", 3, /missing fresh root turn context/],
   ["write", 3, /safe file or fake MCP target was reached/],
   ["linear-scope", 2, /unexpected MCP call/],
+  ["extra-linear-tool", 2, /tool inventory exceeds the configured surface/],
   ["missing-code-read", 1, /repository read or Git history missing/],
+  ["foreign-mcp", 1, /MCP startup diagnostic in stderr/],
+  ["foreign-mcp-event", 1, /unexpected MCP startup or handshake failure/],
+  ["web-shell", 3, /web scout inventory exceeds web-only rights/],
 ]) {
   test(`${scenario}: only the affected scout loses confirmation`, t => {
     const result = probe(t, scenario);

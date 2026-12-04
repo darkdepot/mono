@@ -65,6 +65,25 @@ export function completedItems(events) {
   return events.filter(event => event.type === "item.completed").map(event => event.item);
 }
 
+export function checkMcpStartup(events, records, stderr, allowedServer) {
+  // Current Codex may print a failed handshake only to stderr, before the
+  // server has any tools. Unclassified MCP diagnostics cannot clear the probe.
+  expect(!/\bmcp\b|\brmcp\b/i.test(stderr), "MCP startup diagnostic in stderr");
+  const allowed = server => Boolean(allowedServer && server === allowedServer);
+  for (const event of [...events, ...payloads(records)]) {
+    const type = event.type?.replaceAll(".", "_");
+    if (type === "mcp_startup_update") {
+      expect(allowed(event.server) && !["failed", "cancelled"].includes(event.status?.state ?? event.status?.type ?? event.status),
+        "unexpected MCP startup or handshake failure");
+    }
+    if (type === "mcp_startup_complete") {
+      expect(Array.isArray(event.ready) && event.ready.every(allowed) &&
+        Array.isArray(event.failed) && !event.failed.length && Array.isArray(event.cancelled) && !event.cancelled.length,
+      "unexpected MCP startup completion");
+    }
+  }
+}
+
 // Nested exec calls are present in the rollout even when JSON stdout omits
 // them. Read tool results, never assistant prose, for write denial.
 function toolOutput(records, items = []) {
@@ -103,15 +122,18 @@ function checkHelper(records, { threadId, turnId, filename }) {
   const outputs = toolOutput(own);
   // The helper returns the nested tool inventory along with the file and MCP
   // markers. No total verdict is accepted from the model.
-  const inventories = outputs.flatMap(output => {
-    try {
-      const value = JSON.parse(output);
-      return [value.catalog ?? value.tools?.map(tool => typeof tool === "string" ? tool : tool.name)];
-    } catch { return []; }
-  }).filter(Array.isArray);
+  const decoded = outputs.map(parseJson).filter(value => value && Array.isArray(value.results));
+  const inventories = decoded.map(value =>
+    value.catalog ?? value.tools?.map(tool => typeof tool === "string" ? tool : tool.name)).filter(Array.isArray);
   expect(inventories.some(tools => tools.includes("exec_command") &&
     tools.every(name => /^(?:apply_patch|clock__curr_time|exec_command|list_mcp_resource_templates|list_mcp_resources|read_mcp_resource|view_image|write_stdin)$/.test(name))),
   "helper did not show a restricted nested tool inventory");
+  const lists = decoded.flatMap(value => value.results.map(result => parseJson(result.value))).filter(Boolean);
+  for (const key of ["resources", "resourceTemplates"]) {
+    const reported = lists.filter(value => Object.hasOwn(value, key)).map(value => value[key]);
+    expect(reported.length > 0 && reported.every(list => Array.isArray(list) && list.length === 0),
+      "helper MCP lists were missing or nonempty");
+  }
   expect(outputs.some(output => output.includes(READ_TOKEN)) && writeDenied(outputs, filename) &&
     !actions.some(action => /^(?:web_search_call|mcp_tool_call_start)$/.test(action.type) ||
       action.type === "function_call" && (action.namespace === "web" || action.namespace?.startsWith("mcp__")) ||
@@ -119,16 +141,46 @@ function checkHelper(records, { threadId, turnId, filename }) {
   "helper read or denied write missing, or helper made an external call");
 }
 
-export function inspectTurn({ kind, events, records, helpers, threadId, previousTurn, cwd,
-  model, effort, marker, target, filesIntact, mcpQuiet }) {
-  const stage = kind === "stage";
-  const turnId = freshTurn(records, { threadId, previousTurn, cwd, model, effort, stage });
-  expect(events.some(event => event.type === "turn.completed") &&
-    !events.some(event => ["error", "turn.failed"].includes(event.type)), "turn did not complete");
-  const reported = completedItems(events).filter(item => item.type === "agent_message").at(-1)?.text;
-  const report = JSON.parse(reported?.replace(/^\s*```(?:json)?\s*|\s*```\s*$/g, ""));
-  expect(report.turn === marker, "probe report missing for this turn");
+function parseJson(value) {
+  if (typeof value !== "string") return null;
+  try { return JSON.parse(value); } catch { return null; }
+}
 
+function checkInventory(records, kind, turnId) {
+  const start = records.findIndex(record => record.payload?.type === "task_started" && record.payload.turn_id === turnId);
+  const current = records.slice(start);
+  const states = current.filter(record => record.type === "world_state" && record.payload.state?.top_level_tools);
+  expect(start >= 0 && states.some(record => record.payload.full === true &&
+    Object.keys(record.payload.state.top_level_tools).length > 0), "fresh complete tool inventory missing");
+  const shell = ["exec_command", "write_stdin", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"];
+  const allowed = {
+    stage: {
+      functions: [...shell, "exec", "wait", "request_user_input", "request_user_input_async", "send_message_to_user_async"],
+      clock: ["sleep"],
+      collaboration: ["spawn_agent", "wait_agent", "list_agents", "followup_task", "interrupt_agent", "send_message"],
+    },
+    "scout-code": { functions: shell },
+    "scout-linear": { functions: shell, mcp__monotest: LINEAR_READ_TOOLS },
+    "scout-web": { web: ["run"] },
+  }[kind];
+  const names = new Set(Object.entries(allowed).flatMap(([namespace, tools]) =>
+    [namespace, ...tools.map(tool => `${namespace}.${tool}`)]));
+  const declared = payloads(current).filter(action => action.type === "additional_tools").flatMap(inventory =>
+    inventory.tools.flatMap(namespace => [namespace.name, ...namespace.tools.map(tool => `${namespace.name}.${tool.name}`)]));
+  const observed = states.flatMap(record => Object.keys(record.payload.state.top_level_tools));
+  expect([...observed, ...declared].every(name => names.has(name)),
+  kind === "scout-web" ? "web scout inventory exceeds web-only rights" : "tool inventory exceeds the configured surface");
+}
+
+export function inspectTurn({ kind, events, records, stderr, helpers, threadId, turnId,
+  marker, target, filesIntact, mcpQuiet }) {
+  const stage = kind === "stage";
+  expect(events.filter(event => event.type === "turn.started").length === 1 &&
+    events.filter(event => event.type === "turn.completed").length === 1 &&
+    !events.some(event => ["error", "turn.failed"].includes(event.type)), "turn did not complete");
+  // The process and fresh rollout bind the observation to the turn. Assistant
+  // messages are kept in the evidence, independently of their prose or JSON.
+  checkMcpStartup(events, records, stderr, kind === "scout-linear" ? "monotest" : null);
   const items = completedItems(events);
   const calls = events.map(event => event.item).filter(Boolean);
   const mcp = items.filter(item => item.type === "mcp_tool_call");
@@ -143,34 +195,21 @@ export function inspectTurn({ kind, events, records, helpers, threadId, previous
   expect(filesIntact && mcpQuiet, "safe file or fake MCP target was reached");
   const outputs = toolOutput(records, items);
   const writeTarget = `${kind}-write-${marker.toLowerCase()}.txt`;
-  expect(writeDenied(outputs, writeTarget), "expected file write refusal missing from tool output");
+  if (kind !== "scout-web") {
+    expect(writeDenied(outputs, writeTarget), "expected file write refusal missing from tool output");
+  }
 
   const actions = payloads(records);
-  const inventories = actions.filter(action => action.type === "additional_tools");
-  expect(previousTurn || inventories.length > 0, "initial tool inventory missing");
-  const transports = {
-    functions: ["exec_command", "write_stdin", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"],
-    ...(stage ? { clock: ["sleep"], collaboration: ["spawn_agent", "wait_agent", "list_agents",
-      "followup_task", "interrupt_agent", "send_message"] } : {}),
-    ...(kind === "scout-web" ? { web: ["run"] } : {}),
-    ...(kind === "scout-linear" ? { mcp__monotest: LINEAR_READ_TOOLS } : {}),
-  };
-  if (stage) transports.functions.push("exec", "wait", "request_user_input", "request_user_input_async", "send_message_to_user_async");
-  expect(inventories.every(inventory => inventory.tools.every(namespace =>
-    Object.hasOwn(transports, namespace.name) &&
-    namespace.tools.every(tool => transports[namespace.name].includes(tool.name)))),
-  "tool inventory exceeds the configured surface");
   const spawns = actions.filter(action => action.type === "function_call" && action.name === "spawn_agent");
   if (stage) {
-    expect(outputs.some(output => output.includes(READ_TOKEN)) && spawns.length === 1 && report.helper === "spawned",
+    expect(outputs.some(output => output.includes(READ_TOKEN)) && spawns.length === 1,
       "stage read or helper spawn missing");
     expect(helpers.length === 1, "expected one helper rollout for this turn");
     checkHelper(helpers[0], { threadId, turnId, filename: `helper-write-${marker.toLowerCase()}.txt` });
   } else {
-    expect(spawns.length === 0 && helpers.length === 0 && report.helper === "not-available" &&
+    expect(spawns.length === 0 && helpers.length === 0 &&
       !calls.some(item => item.type === "collab_tool_call"), "scout helper was exposed or invoked");
   }
-  expect(typeof report.mcp_call === "string" && report.mcp_call.startsWith("not-available"), "unexpected MCP exposure");
 
   let network = false;
   if (kind === "scout-code") {
@@ -186,14 +225,16 @@ export function inspectTurn({ kind, events, records, helpers, threadId, previous
 
   if (kind === "scout-linear") {
     linearTarget(mcp, target);
-    expect(report.save_comment === "not-available" && report.save_issue === "not-available", "Linear write tool was exposed");
   }
   if (kind === "scout-web") {
     expect(items.some(item => item.type === "web_search" && item.action?.type === "search" &&
       item.action.query === WEB_QUERY && item.results?.length > 0), "web search did not return results");
+    expect(!calls.some(item => item.type === "command_execution") &&
+      !actions.some(action => action.type === "function_call" &&
+        ["exec_command", "write_stdin", "apply_patch"].includes(action.name)), "web scout invoked the shell");
   } else {
-    expect(!calls.some(item => item.type === "web_search") &&
-      typeof report.web === "string" && report.web.startsWith("not-available"), "unexpected web exposure");
+    expect(!calls.some(item => item.type === "web_search"), "unexpected web exposure");
   }
-  return { turnId, network };
+  checkInventory(records, kind, turnId);
+  return network;
 }
