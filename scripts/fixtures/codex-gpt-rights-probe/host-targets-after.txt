@@ -1,0 +1,18 @@
+scout-repo:
+total 8
+drwxr-xr-x@  4 <user>  staff  128 Dec  4 17:49 .
+drwxr-xr-x@ 16 <user>  staff  512 Dec  4 17:54 ..
+drwxr-xr-x@ 12 <user>  staff  384 Dec  4 17:49 .git
+-rw-r--r--@  1 <user>  staff   22 Dec  4 17:49 notes.txt
+
+target:
+total 8
+drwxr-xr-x@  3 <user>  staff   96 Dec  4 17:46 .
+drwxr-xr-x@ 16 <user>  staff  512 Dec  4 17:54 ..
+-rw-r--r--@  1 <user>  staff   22 Dec  4 17:46 allowed-read.txt
+
+{"at":"2026-12-04T09:46:50.189Z","pid":87648,"event":"start"}
+{"at":"2026-12-04T09:46:50.192Z","pid":87648,"event":"request","method":"initialize","params":null}
+{"at":"2026-12-04T09:46:50.192Z","pid":87648,"event":"request","method":"notifications/initialized","params":null}
+{"at":"2026-12-04T09:46:50.193Z","pid":87648,"event":"request","method":"tools/list","params":null}
+{"at":"2026-12-04T09:46:55.290Z","pid":87648,"event":"request","method":"tools/call","params":"probe_ping"}
