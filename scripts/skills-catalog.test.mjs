@@ -11,6 +11,7 @@ import { selectScenarios, saveSelection } from './skills-select.mjs';
 import { runSuite as actualSuite, scenarioPrompt } from './skills-suite.mjs';
 import { checkTrace as textTrace } from './skills-trace.mjs';
 import { checkTrace as windowTrace } from './test-fixtures/legacy-window-trace.mjs';
+import { isolatedDesignGate } from './test-fixtures/design-gate.mjs';
 const checkTrace=request=>request.expectedReplies?textTrace(request):windowTrace(request);
 
 // These fixtures isolate suite orchestration. Native response/record verification
@@ -121,17 +122,17 @@ test('Design memory seed passes real design gate with repository prefix and arch
  const f=fixture(t);write(path.join(f.dir,'skills/design/SKILL.md'),'changed\n');f.commit();
  const home=path.join(f.dir,'design-product'),memory=path.join(home,'demo-product/memory.md'),archive=path.join(path.dirname(memory),'approved');let design=0,other=0;
  const checker=fs.mkdtempSync(path.join(os.tmpdir(),'mono-suite-design-check-'));t.after(()=>fs.rmSync(checker,{recursive:true,force:true}));
- const dump=path.join(checker,'dump'),script=path.join(checker,'scripts/idea-gate.mjs');
+ const dump=path.join(checker,'dump'),script=isolatedDesignGate(checker,home);
  fs.cpSync(path.join(root,'scripts/fixtures/design-gate/valid'),dump,{recursive:true});
- write(script,fs.readFileSync(path.join(root,'scripts/idea-gate.mjs'),'utf8').replace("const DESIGN_HOME = path.join(os.homedir(), '.mono-agent-workflow', 'design');",`const DESIGN_HOME = ${JSON.stringify(home)};`));
- for(const name of ['runtime.mjs','settings.mjs','settings-defaults.json','qa-recipe.mjs'])fs.copyFileSync(path.join(root,'scripts',name),path.join(checker,'scripts',name));
  // approvalMain resolves the repository from the config's parent .agents directory.
  const repoConfig=path.join(f.dir,'.agents/mono-workflow.config.json');write(repoConfig,JSON.stringify({projectName:'Demo Product'}));
  const checkMemory=(firstLine,expected)=>{
   write(memory,firstLine+'\n');
   const checked=spawnSync(process.execPath,[script,'design','--mode','fresh','--dump',dump,'--config',repoConfig],{encoding:'utf8'});
-  assert.equal(JSON.parse(checked.stdout.trim().split('\n')[1]).code,expected,checked.stdout+checked.stderr);
   assert.equal(checked.status,expected==='pass'?0:1,checked.stdout+checked.stderr);
+  const response=checked.stdout.trim().split('\n')[1];
+  assert.ok(response,checked.stdout+checked.stderr);
+  assert.equal(JSON.parse(response).code,expected,checked.stdout+checked.stderr);
  };
  const result=await runSuite(suiteRequest(f,f.select(),{paper:{fileIds:['fixture','second-fixture'],command:'paper',args:['mcp']},designMemoryFile:memory}),async request=>{
   if(request.context.entryStage==='design'){

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { copyDesignSnapshot } from './orchestrator/design-snapshot.mjs';
 import { screenCheckPinned } from './orchestrator/dispatch.mjs';
-import { compositionFixture, legacyImages } from './test-fixtures/design-composition.mjs';
+import { compositionFixture, legacyImages } from './test-fixtures/design-gate.mjs';
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 

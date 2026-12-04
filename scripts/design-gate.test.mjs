@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { compositionFixture, legacyImages } from './test-fixtures/design-composition.mjs';
+import { compositionFixture, isolatedDesignGate, legacyImages } from './test-fixtures/design-gate.mjs';
 
 const project = '11111111-1111-1111-1111-111111111111';
 function fixture(run) {
@@ -18,14 +18,7 @@ function fixture(run) {
   fs.mkdirSync(path.join(repo, '.agents'), { recursive: true });
   const config = path.join(repo, '.agents', 'mono-workflow.config.json');
   fs.writeFileSync(config, JSON.stringify({ projectName:'Demo Product' }));
-  // Isolate the home directory while exercising the shipped route switch.
-  // A pack-shaped copy: the gate reads its rule dates through the settings reader beside it (MONO-545).
-  const script = path.join(root, 'scripts', 'idea-gate.mjs');
-  fs.mkdirSync(path.dirname(script));
-  fs.writeFileSync(script, fs.readFileSync(new URL('./idea-gate.mjs', import.meta.url), 'utf8')
-    .replace("const DESIGN_HOME = path.join(os.homedir(), '.mono-agent-workflow', 'design');", `const DESIGN_HOME = ${JSON.stringify(home)};`));
-  for (const name of ['runtime.mjs', 'settings.mjs', 'settings-defaults.json', 'qa-recipe.mjs', 'design-artifacts.mjs'])
-    fs.copyFileSync(new URL(`./${name}`, import.meta.url), path.join(root, 'scripts', name));
+  const script = isolatedDesignGate(root, home);
   const change = (name, mutate) => {
     const file = path.join(dump, name), value = JSON.parse(fs.readFileSync(file));
     mutate(value); fs.writeFileSync(file, JSON.stringify(value));
