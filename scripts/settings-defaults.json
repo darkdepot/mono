@@ -95,6 +95,10 @@
       }
     },
     "hostFamilies": { "claude-code": "claude", "codex": "gpt" },
+    "unreleasedGptRoles": [
+      "stage-idea", "stage-research", "stage-discovery", "stage-design", "stage-tech-evaluation", "stage-handoff", "scout"
+    ],
+    "claudeCodeGptScoutKinds": [],
     "claudeModels": {
       "claude-opus-5-5": ["low", "medium", "high", "xhigh", "max"],
       "claude-opus-5": ["low", "medium", "high", "xhigh", "max"],

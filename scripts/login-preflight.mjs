@@ -51,18 +51,24 @@ export function loginTargets(modelRoutes, workerRole, source = process.env) {
 }
 
 // true subscription login, 'api-key' logged in by an API key, false logged out, null unknown.
-export function probeLogin(engine, source) {
+export async function probeLogin(engine, source) {
+  const status = await probeLoginStatus(engine, source);
+  return status === 'missing' ? null : status;
+}
+
+// Settings distinguish a missing executable from an inconclusive login check.
+export function probeLoginStatus(engine, source, { timeoutMs = PROBE_TIMEOUT_MS } = {}) {
   return new Promise(resolve => {
     const env = Object.fromEntries(PROBE_ENV.filter(name => source[name] !== undefined).map(name => [name, source[name]]));
     if (source.MONO_LOGIN_PROBE_BIN && source.MONO_FAKE_LOGIN) env.MONO_FAKE_LOGIN = source.MONO_FAKE_LOGIN;
     let child, stdout = '', stderr = '', done = false;
     const finish = value => { if (!done) { done = true; clearTimeout(timer); resolve(value); } };
     try { child = spawn(source.MONO_LOGIN_PROBE_BIN || engine, PROBE_ARGS[engine], { cwd: os.tmpdir(), env, stdio: ['ignore', 'pipe', 'pipe'] }); }
-    catch { resolve(null); return; }
-    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} finish(null); }, PROBE_TIMEOUT_MS);
+    catch (error) { resolve(error.code === 'ENOENT' ? 'missing' : null); return; }
+    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} finish(null); }, timeoutMs);
     child.stdout.on('data', data => { if (stdout.length < 64 * 1024) stdout += data; });
     child.stderr.on('data', data => { if (stderr.length < 64 * 1024) stderr += data; });
-    child.once('error', () => finish(null));
+    child.once('error', error => finish(error.code === 'ENOENT' ? 'missing' : null));
     child.once('close', code => {
       if (engine === 'codex') {
         const lines = `${stdout}\n${stderr}`.split(/\r?\n/).map(line => line.trim());
@@ -74,7 +80,7 @@ export function probeLogin(engine, source) {
       // The status is indented JSON on stdout; stderr diagnostics never decide it.
       let auth; try { auth = JSON.parse(stdout.trim()); } catch { return finish(/not logged in/i.test(stdout) ? false : null); }
       if (auth?.loggedIn === false) return finish(false);
-      if (auth?.loggedIn !== true) return finish(null);
+      if (auth?.loggedIn !== true || code !== 0) return finish(null);
       finish(auth.authMethod === 'claude.ai' ? true : 'api-key');
     });
   });
@@ -156,6 +162,7 @@ export function codexCatalog(env = process.env) {
   const probeEnv = Object.fromEntries(PROBE_ENV.filter(name => env[name] !== undefined).map(name => [name, env[name]]));
   const result = spawnSync(env.MONO_MODEL_CATALOG_BIN || 'codex', ['debug', 'models', '--bundled'], { cwd: os.tmpdir(), env: probeEnv,
     stdio: ['ignore', 'pipe', 'pipe'], timeout: PROBE_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8' });
+  if (result.error?.code === 'ENOENT') return { unavailable: true, missing: true };
   if (result.error?.code === 'ETIMEDOUT') return { unknown: true };
   let catalog = null;
   try { catalog = result.status === 0 ? JSON.parse(result.stdout) : null; } catch {}
@@ -163,29 +170,71 @@ export function codexCatalog(env = process.env) {
 }
 const native = route => route?.provider?.endpoint === null && route.credentialEnv === null &&
   ((route.engine === 'codex' && route.provider.id === 'openai') || (route.engine === 'claude' && route.provider.id === 'anthropic'));
+const efforts = route => route.effortByRisk ? [...new Set(Object.values(route.effortByRisk))] : [route.effort];
+const catalogUnavailable = 'каталог моделей установленного Codex недоступен (codex debug models --bundled): обнови Codex';
+
+function modelProblems(role, route, claudeModels, codex) {
+  if (route.engine === 'claude') {
+    if (!Object.hasOwn(claudeModels, route.model)) return [`модель ${route.model} (${role}) неизвестна этой версии пака: проверь имя или обнови пак`];
+    return efforts(route).filter(effort => !claudeModels[route.model].includes(effort))
+      .map(effort => `глубина ${effort} модели ${route.model} (${role}) неизвестна этой версии пака: проверь имя или обнови пак`);
+  }
+  if (!codex?.models) return [];
+  const entry = codex.models.find(model => model?.slug === route.model);
+  const levels = (entry?.supported_reasoning_levels ?? []).map(level => level?.effort);
+  return (entry ? efforts(route).filter(effort => !levels.includes(effort)) : [null])
+    .map(effort => `модели ${route.model}${effort ? ` с глубиной ${effort}` : ''} (${role}) нет в каталоге установленного Codex: обнови Codex или закрепи прежнюю модель в models.roles.${role}.model`);
+}
+
 export function checkModels(modelRoutes, { packRoot, env = process.env, catalog = codexCatalog } = {}) {
   const routes = Object.entries(modelRoutes?.roles ?? {}).filter(([, route]) => native(route));
-  const efforts = route => route.effortByRisk ? [...new Set(Object.values(route.effortByRisk))] : [route.effort];
-  const refused = [];
   const claude = routes.filter(([, route]) => route.engine === 'claude');
-  if (claude.length) {
-    const known = packDefaults(packRoot).models.claudeModels ?? {};
-    for (const [role, route] of claude) {
-      if (!Object.hasOwn(known, route.model)) refused.push(`модель ${route.model} (${role}) неизвестна этой версии пака: проверь имя или обнови пак`);
-      else for (const effort of efforts(route)) if (!known[route.model].includes(effort))
-        refused.push(`глубина ${effort} модели ${route.model} (${role}) неизвестна этой версии пака: проверь имя или обнови пак`);
-    }
-  }
   const codex = routes.filter(([, route]) => route.engine === 'codex');
+  const known = claude.length ? packDefaults(packRoot).models.claudeModels ?? {} : {};
+  const refused = claude.flatMap(([role, route]) => modelProblems(role, route, known));
   if (codex.length && (env.MONO_MODEL_CATALOG_BIN || (probeEnabled && !env.MONO_LOGIN_PROBE_BIN))) {
     const found = catalog(env);
-    if (found.unavailable) refused.push('каталог моделей установленного Codex недоступен (codex debug models --bundled): обнови Codex');
-    else if (!found.unknown) for (const [role, route] of codex) {
-      const entry = found.models.find(model => model?.slug === route.model);
-      const levels = (entry?.supported_reasoning_levels ?? []).map(level => level?.effort);
-      for (const effort of entry ? efforts(route).filter(effort => !levels.includes(effort)) : [null])
-        refused.push(`модели ${route.model}${effort ? ` с глубиной ${effort}` : ''} (${role}) нет в каталоге установленного Codex: обнови Codex или закрепи прежнюю модель в models.roles.${role}.model`);
-    }
+    if (found.unavailable) refused.push(catalogUnavailable);
+    else for (const [role, route] of codex) refused.push(...modelProblems(role, route, known, found));
   }
   return { refusal: refused.length ? `model-unavailable: ${refused.join('; ')}; the attempt is not registered` : null };
+}
+
+// Settings and the session-start check use the same read-only probes and one login result per engine.
+export async function checkSettingsModels(routes, { packRoot, env = process.env, catalog = codexCatalog, login = probeLoginStatus } = {}) {
+  const claudeModels = packDefaults(packRoot).models.claudeModels;
+  const errors = [], warnings = [], pending = new Map();
+  let bundled;
+  for (const [role, route] of routes) {
+    if (!['claude', 'codex'].includes(route.engine)) continue; // Legacy reviewer engines keep their existing routes.
+    const engine = route.engine, name = PROFILE[engine][2], label = `${role} (${route.model})`;
+    if ((engine === 'claude' && /^gpt-/u.test(route.model)) ||
+        (engine === 'codex' && (Object.hasOwn(claudeModels, route.model) || /^claude-/u.test(route.model)))) {
+      errors.push(`${label}: модель другой семьи, выбран ${name}`);
+      continue;
+    }
+    if (!native(route)) {
+      errors.push(`${label}: нужен вход по подписке, не по API-ключу`);
+      continue;
+    }
+    if (engine === 'codex') {
+      bundled ??= catalog(env);
+      if (bundled.missing) { errors.push(`${label}: ${name} не установлен`); continue; }
+      if (bundled.unavailable) { errors.push(`${label}: ${catalogUnavailable}`); continue; }
+      if (bundled.unknown) warnings.push(`${label}: каталог моделей проверить не удалось`);
+    }
+    const issues = modelProblems(role, route, claudeModels, bundled);
+    if (issues.length) { errors.push(...issues); continue; }
+    if (!pending.has(engine)) pending.set(engine, { result: login(engine, env), roles: [] });
+    pending.get(engine).roles.push([role, label]);
+  }
+  await Promise.all([...pending].map(async ([engine, { result, roles }]) => {
+    const state = await result;
+    for (const [role, label] of roles) {
+      if (state === 'missing') errors.push(`${label}: ${PROFILE[engine][2]} не установлен`);
+      else if (state === null) warnings.push(`${label}: вход проверить не удалось`);
+      else if (state !== true) errors.push(`${label}: ${loginAdvice(target(engine, env, [role]), state === false ? 'expired' : state)}`);
+    }
+  }));
+  return { errors, warnings };
 }

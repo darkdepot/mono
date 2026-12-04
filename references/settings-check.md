@@ -1,6 +1,6 @@
 # Settings check
 
-The settings check offers updates for old file shapes and model pins, and
+The settings check diagnoses model routes, offers updates for old file shapes and model pins, and
 collects the product's Greptile choice when the installed packs support it.
 The check only reads. Run it at orchestrator session start (and every resume) and at the
 entry of each stage while a person is in the conversation, before your first
@@ -8,8 +8,8 @@ question:
 
 `node <pack-root>/scripts/settings-check.mjs --repo <product checkout>`
 
-- Empty output: say nothing. A line `Проверка настроек …`: tell the owner in
-  one line; the stage goes on either way.
+- Empty output: say nothing. Tell the owner about lines beginning with
+  `Проверка настроек`. The stage goes on.
 - Otherwise show the owner the text above «Для агента» as printed, and get an
   answer on each item. The owner alone answers: a stage agent, a worker and the
   orchestrator never answer for them, delegated work included.
@@ -30,6 +30,31 @@ question:
 - A stage agent launched by the orchestrator, and a delivery worker, do not run
   the check: the orchestrator runs it at its session start and carries the text
   to the owner.
+
+## Model choices
+
+The startup check reports model and login problems for the roles the session
+can call. A caller that knows its roles can pass `--roles ROLE,...`.
+Use `--host claude-code|codex` when the session host needs to be explicit.
+The check merges the main file with its choices file before resolving routes.
+
+`settings.mjs choose` and `settings-check.mjs apply` probe only model routes
+the save changes. The probe reads the installed Codex bundled catalog and
+the pack's Claude model list, then checks the subscription login for each
+engine involved. Unknown names, the wrong family, unsupported effort, a
+missing CLI, a logged-out CLI and API-key login are reported with the role.
+An inconclusive login check reports «вход проверить не удалось» and allows
+the save. See [Model Policy](model-policy.md#model-checks).
+
+The probes run before the settings lock. Under the lock Mono compares the
+bytes and presence of both product files with what it probed. On a concurrent
+edit, `choose` computes and checks the new result. `apply` needs fresh consent
+when either file changed since the owner saw it. A refused model choice
+leaves both files as they were.
+
+Saving a stage role requires every local Mono reader to understand that role.
+The same inventory used for `fullSet` covers installed packs, project copies,
+open sessions, and unfinished attempts. A wait names the affected reader.
 
 ## Greptile
 

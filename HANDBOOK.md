@@ -1861,17 +1861,27 @@ as it is.
 
 The settings view names the six stage roles from Idea through Handoff. Each
 shows the pack's Claude model and high effort by default. The defaults file
-also holds a GPT route for each stage for the later rollout. Second Voice
+also holds a GPT route for each stage for the later rollout. The save checks
+that every local Mono reader understands a stage role before writing its
+choice. The first release refuses explicit GPT choices for stages and scouts.
+Second Voice
 defaults to GPT in Claude Code and Claude in Codex. Use `worker-default` and
 `second-voice` for new choices. Old role names can still supply the Claude model.
 [Model policy](references/model-policy.md#roles) lists the defaults and launch boundaries.
+
+`settings.mjs choose` and `settings-check.mjs apply` validate each changed
+model route using the two files' effective settings. The catalog and login
+probes run before the settings lock. The save checks that both files still
+match the probed inputs. A login probe that cannot confirm its result allows
+saving with a warning. The startup check shows the same model and login
+errors for callable roles. [Model choices](references/settings-check.md#model-choices)
 
 An old-shape file is rewritten only with the owner's «да»
 ([settings check](references/settings-check.md)). Orchestrator session start and
 the entry of every stage with a person (Idea, Research, Discovery, Design, Tech
 Evaluation, Handoff, an issue without a project, development in the owner's
-session) run `node scripts/settings-check.mjs --repo <product>`; it writes
-nothing and prints «было / станет»: the listed deprecated fields and the pair
+session) run `node scripts/settings-check.mjs --repo <product>` for diagnostics
+and the proposed changes, «было / станет». The listed deprecated fields and the pair
 records go, the choices file is merged into the main file and removed (only what the pack
 writes there itself: `design.tool`, `qa`, a role's `model`; anything else is moved by hand first), empty
 `artifactRoots` and empty `workflows.documentation|deploy|qa` go; non-empty

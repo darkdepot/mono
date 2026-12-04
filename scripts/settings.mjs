@@ -16,7 +16,7 @@ export const SETTINGS_DEFAULTS_FILE = 'scripts/settings-defaults.json';
 export const CONFIG_FILE = '.agents/mono-workflow.config.json';
 export const CHOICES_FILE = '.agents/mono-workflow.choices.json';
 const OWN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const HOSTS = ['claude-code', 'codex'];
+export const SETTINGS_HOSTS = ['claude-code', 'codex'];
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 
@@ -290,7 +290,7 @@ export function readSettings({ file, worktree, base, config, choices, overlay = 
     const result = resolveAliases(merged, packRoot);
     aliases = result.aliases;
     const out = {};
-    for (const host of HOSTS) {
+    for (const host of SETTINGS_HOSTS) {
       // Each role as resolveRole checks it (the review round roles with their family rule); one refused role
       // is an error of its own and leaves the other routes.
       const routes = {};
@@ -371,19 +371,43 @@ export const SETTINGS_LOCK_OPTIONS = { tries: 100, delayMs: 20 };
 export function settingsLockFile(mainFile) {
   return path.basename(mainFile) === path.basename(CONFIG_FILE) ? path.join(path.dirname(mainFile), 'mono-workflow.settings.lock') : null;
 }
-export function writeChoice(repo, values, { unless } = {}) {
+function settingsBytes(file) {
+  try { return fs.readFileSync(file); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+export function settingsSnapshot(repo) {
+  const mainFile = path.join(repo, CONFIG_FILE), choicesFile = path.join(repo, CHOICES_FILE);
+  const mainBytes = settingsBytes(mainFile), choicesBytes = settingsBytes(choicesFile);
+  if (mainBytes === null) throw new Error(`choice: ${CONFIG_FILE} missing; create it with project-config.mjs --write`);
+  const main = JSON.parse(mainBytes), choices = choicesBytes === null ? null : JSON.parse(choicesBytes);
+  if (!object(main)) throw new Error(`${CONFIG_FILE} is not a JSON object`);
+  if (choicesBytes !== null && !object(choices)) throw new Error(`${CHOICES_FILE} is not a JSON object; fix it by hand first`);
+  return { mainFile, choicesFile, mainBytes, choicesBytes, main, choices };
+}
+export function sameSettingsBytes({ mainFile, choicesFile, mainBytes, choicesBytes }) {
+  const same = (expected, actual) => expected === null ? actual === null : actual !== null && expected.equals(actual);
+  return same(mainBytes, settingsBytes(mainFile)) && same(choicesBytes, settingsBytes(choicesFile));
+}
+export function choicePlan(input, values, { unless, packRoot } = {}) {
   if (!object(values) || !Object.keys(values).length) throw new Error('choice: nothing to write');
   for (const field of Object.keys(values)) fieldPath(field);
-  const main = path.join(repo, CONFIG_FILE), choices = path.join(repo, CHOICES_FILE);
+  const { main, choices, mainFile, choicesFile } = input;
+  const intoChoices = isOldShape(main, packDefaults(packRoot)) || choices !== null;
+  const before = overlayChoices(main, choices);
+  const refused = unless?.(before);
+  if (refused) throw Object.assign(new Error(`choice: ${refused}`), { code: 'CHOICE_REFUSED' });
+  const current = structuredClone(intoChoices ? choices ?? {} : main);
+  for (const [field, value] of Object.entries(values)) setPath(current, field, value);
+  return { file: intoChoices ? choicesFile : mainFile, current, before,
+    after: intoChoices ? overlayChoices(main, current) : current };
+}
+export function writeChoice(repo, values, { unless } = {}) {
+  const main = path.join(repo, CONFIG_FILE);
   if (!fs.existsSync(main)) throw new Error(`choice: ${CONFIG_FILE} missing; create it with project-config.mjs --write`);
   return withLockSync(settingsLockFile(main), () => {
-    const config = readJson(main), target = isOldShape(config) || fs.existsSync(choices) ? choices : main;
-    const current = target === main ? config : fs.existsSync(choices) ? readJson(choices) : {};
-    const refused = unless?.(overlayChoices(config, target === main ? null : current));
-    if (refused) throw Object.assign(new Error(`choice: ${refused}`), { code: 'CHOICE_REFUSED' });
-    for (const [field, value] of Object.entries(values)) setPath(current, field, value);
-    writeFileAtomic(target, current);
-    return target;
+    const { file, current } = choicePlan(settingsSnapshot(repo), values, { unless });
+    writeFileAtomic(file, current);
+    return file;
   }, SETTINGS_LOCK_OPTIONS);
 }
 
@@ -407,7 +431,7 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
       } else options[key.slice(2)] = value;
     }
     if (command === 'role') {
-      if (!options.role || !HOSTS.includes(options.host ?? 'codex')) throw new Error('role requires --role ROLE [--host claude-code|codex] [--config FILE]');
+      if (!options.role || !SETTINGS_HOSTS.includes(options.host ?? 'codex')) throw new Error('role requires --role ROLE [--host claude-code|codex] [--config FILE]');
       const merged = options.config ? readSettings({ file: path.resolve(options.config) }).merged : {};
       console.log(JSON.stringify(roleRoute(options.role, merged, { host: options.host ?? 'codex' })));
     } else if (command === 'choose') {
@@ -419,8 +443,6 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
             : field.startsWith('models.roles.') ? [field.split('.')[2]] : [];
         for (const role of touched) {
           if (roles[role]?.legacyFor) throw Object.assign(new Error(`choice: ${role} is a legacy role; use ${roles[role].legacyFor}`), { code: 'CHOICE_REFUSED' });
-          // Stage routes are read-only until the settings release adds its save checks.
-          if (Object.hasOwn(roles, role) && role.startsWith('stage-')) throw Object.assign(new Error(`choice: stage role choices are not released yet (${role})`), { code: 'CHOICE_REFUSED' });
         }
       }
       // MONO-531 (U8): --if-unset writes nothing when a field already has a value (main file or choices); the
@@ -429,29 +451,13 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
         const taken = Object.keys(sets).filter(field => has(merged, field) && getPath(merged, field) !== null);
         return taken.length ? `already set: ${taken.map(field => `${field}=${JSON.stringify(getPath(merged, field))}`).join(', ')}` : null;
       } : undefined;
-      // MONO-572: a delivery worker that cannot deliver on this computer is refused when it is chosen, not at launch.
-      // Imported here only: worker-transport.mjs reaches runtime.mjs, which imports this module.
-      // The sets apply in order, so the transport they leave is checked; clearing it leaves the codex-cli default.
-      let touched = false, chosen;
-      for (const [field, value] of Object.entries(sets)) {
-        if (field === 'orchestration.transport') { touched = true; chosen = value; }
-        else if (field === 'orchestration') { touched = true; chosen = value?.transport; }
-      }
-      if (touched) {
-        // Dispatch reads the transport from the main file: a choice that would land in the choices file is refused.
-        const main = path.join(path.resolve(options.repo), CONFIG_FILE);
-        if (fs.existsSync(main) && (isOldShape(readJson(main)) || fs.existsSync(path.join(path.resolve(options.repo), CHOICES_FILE))))
-          throw Object.assign(new Error('choice: orchestration.transport is read from the main settings file; rewrite the file to the new shape first (settings-check.mjs)'), { code: 'CHOICE_REFUSED' });
-        const transport = chosen ?? 'codex-cli';
-        // A documented transport without a managed worker (claude-code-desktop, fallback) is reported by settings-check.mjs.
-        const { deliveryReadiness, workerTransport } = await import('./worker-transport.mjs');
-        const ready = deliveryReadiness(transport, { cwd: path.resolve(options.repo) });
-        if ((workerTransport(transport) || !['claude-code-desktop', 'fallback'].includes(transport)) && !ready.ok) throw Object.assign(new Error(`choice: ${ready.reason}`), { code: 'CHOICE_REFUSED' });
-      }
-      console.log(writeChoice(path.resolve(options.repo), sets, { unless }));
+      const { settingsChoose } = await import('./settings-check.mjs');
+      const { file, warnings } = await settingsChoose({ repo: options.repo, values: sets, unless });
+      for (const warning of warnings) console.error(`Проверка настроек: ${warning}`);
+      console.log(file);
     } else {
       console.log('Usage: settings.mjs role --role ROLE [--host claude-code|codex] [--config FILE]\n       settings.mjs choose --repo DIR --set FIELD=VALUE [--set ...] [--if-unset]\n       (compare old and new effective settings: settings-compare.mjs)');
       if (command !== '--help') process.exitCode = 2;
     }
-  } catch (error) { console.error(error.message); process.exitCode = error.code === 'CHOICE_REFUSED' ? 3 : 1; }
+  } catch (error) { console.error(error.message); process.exitCode = error.code === 'CHOICE_REFUSED' ? 3 : error.code === 'WAIT' ? 4 : 1; }
 });
