@@ -110,6 +110,18 @@ for(const [file,stage] of [['references/contracts/project.md','idea'],['referenc
  const f=fixture(t);write(path.join(f.dir,file),'changed contract\n');f.commit();assert(f.select().affected.includes(stage));
 });
 
+test('a change confined to the design artifact validator selects Design scenarios', t => {
+  const f = fixture(t);
+  const file = 'scripts/design-artifacts.mjs';
+  write(path.join(f.dir, file), '// Artifact validation changed.\n');
+  const head = f.commit();
+  const selection = selectScenarios({ indexFile: path.join(source, 'index.json'), worktree: f.dir, base: f.base, head });
+  assert.deepEqual(selection.changed, [file]);
+  assert.equal(selection.status, 'selected');
+  assert.deepEqual(selection.affected, ['design']);
+  assert(selection.units.some(unit => unit.target === 'design/approve'));
+});
+
 for(const file of ['references/unmapped.md','templates/qa-output.md','skills/qa/SKILL.md'])test(`unmapped ${file} is uncovered, never a zero-item pass`,async t=>{
  const f=fixture(t);write(path.join(f.dir,file),'changed\n');f.commit();const selection=f.select();
  assert.equal(selection.status,'uncovered');assert.deepEqual(selection.uncovered,[file]);
