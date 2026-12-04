@@ -69,10 +69,8 @@ others need a confirmed cross-family role. Unknown family never waives review.
 
 Policy/launch/served identity differ; Codex cannot prove served model.
 
-The [GPT rights probe](../scripts/fixtures/codex-gpt-rights-probe/README.md) records
-client-observed rights for U14's stage route and the configured default GPT
-[role:scout](model-policy.md#roles). Rerun the probe on the host before release
-and require fresh evidence from the process receiving each launch's task.
+Rerun the [GPT rights probe](../scripts/fixtures/codex-gpt-rights-probe/README.md)
+before release.
 
 | Transport | Model | Effort | Served model |
 | --- | --- | --- | --- |
