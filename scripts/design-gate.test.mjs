@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { compositionFixture, legacyImages } from './test-fixtures/design-composition.mjs';
 
 const project = '11111111-1111-1111-1111-111111111111';
 function fixture(run) {
@@ -23,7 +24,7 @@ function fixture(run) {
   fs.mkdirSync(path.dirname(script));
   fs.writeFileSync(script, fs.readFileSync(new URL('./idea-gate.mjs', import.meta.url), 'utf8')
     .replace("const DESIGN_HOME = path.join(os.homedir(), '.mono-agent-workflow', 'design');", `const DESIGN_HOME = ${JSON.stringify(home)};`));
-  for (const name of ['runtime.mjs', 'settings.mjs', 'settings-defaults.json', 'qa-recipe.mjs'])
+  for (const name of ['runtime.mjs', 'settings.mjs', 'settings-defaults.json', 'qa-recipe.mjs', 'design-artifacts.mjs'])
     fs.copyFileSync(new URL(`./${name}`, import.meta.url), path.join(root, 'scripts', name));
   const change = (name, mutate) => {
     const file = path.join(dump, name), value = JSON.parse(fs.readFileSync(file));
@@ -48,10 +49,28 @@ test('enabled design binds PRD approval and immutable PNG version using shell di
   const shell = spawnSync('/bin/sh', ['-c', 'LC_ALL=C ls *.png | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256'],
     { cwd:path.join(product, 'approved', project, version), encoding:'utf8' });
   assert.equal(shell.status, 0, shell.stderr);
-  assert.equal(shell.stdout.trim().split(' ')[0].slice(0,12), version);
+  assert.equal(shell.stdout.trim().split(' ')[0], legacyImages);
   assert.equal(check('design','pass').recordId, '44444444-4444-4444-4444-444444444444');
   assert.deepEqual(check('route','pass').requiredRecords, ['design','tech']);
   check('tech','pass');
+}));
+
+test('design binds the approval to PNGs and compositions and detects changed JSON bytes', () => fixture(({ product, dump, check }) => {
+  const { version } = compositionFixture(path.join(product, 'approved', project), dump);
+  assert.equal(check('design', 'pass').directory, version);
+  const composition = path.join(version, '01-settings-default.json');
+  fs.writeFileSync(composition, fs.readFileSync(composition, 'utf8').replace('Save changes', 'Save'));
+  check('design', 'stale-images');
+}));
+
+test('design rejects a correctly hashed folder with a missing composition', () => fixture(({ product, dump, check }) => {
+  compositionFixture(path.join(product, 'approved', project), dump, { compositions: ['01-settings-default.png'] });
+  check('design', 'stale-images');
+}));
+
+test('design rejects paired files whose names omit the state', () => fixture(({ product, dump, check }) => {
+  compositionFixture(path.join(product, 'approved', project), dump, { pngs: ['01-settings.png'] });
+  check('design', 'stale-images');
 }));
 
 // MONO-531: the Figma canvas is the probe's link shape (design URL, file name, `node-id` with a dash); synthetic key.
