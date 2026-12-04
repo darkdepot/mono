@@ -3,7 +3,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
-import { deliveryConfig, validateModels, validateLanding, isMain } from "./runtime.mjs";
+import { deliveryConfig, shipBotMode, validateModels, validateLanding, isMain } from "./runtime.mjs";
 import { CHOICES_FILE, deprecatedFields, overlayChoices, sectionLabel, unknownSections } from "./settings.mjs";
 import { settingsView, renderText } from "./settings-show.mjs";
 import { preapplyMandate } from "./orchestrator/preapply.mjs";
@@ -334,6 +334,7 @@ export function validateConfig(config, failures) {
       }
       try { preapplyMandate(config); } catch (error) { failures.push(error.message); }
       try { deliveryConfig(config); } catch (error) { failures.push(`Project config orchestration.delivery: ${error.message}`); }
+      try { shipBotMode(config); } catch (error) { failures.push(`Project config ${error.message}`); }
     }
   }
   // Deprecated fields only warn (MONO-545): their old text is not scanned for placeholders.

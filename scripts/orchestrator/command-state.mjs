@@ -379,7 +379,8 @@ export function pinnedShipPolicy(request) {
   const entry = registryEntry(root, entries[0].issue, entries[0].attempt), pins = effectivePins(entry);
   const config = pins.shipBotChecks === undefined ? (pins.base ? baseModelConfig(request.worktree, pins.base) : {}) :
     { orchestration: { ship: { botChecks: pins.shipBotChecks } } };
-  return { botChecks: shipBotChecks(config), botUnavailable: null };
+  return { botChecks: shipBotChecks(config), botUnavailable: null,
+    ...(pins.shipBotMode === undefined ? {} : { shipBotMode: pins.shipBotMode }) };
 }
 function collectionExecuted(pins,collectionId) {
   const history=path.join(pins.evidenceRoot,'history');

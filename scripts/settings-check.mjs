@@ -4,8 +4,8 @@
 // model name, and prints what to propose: «было / станет» for the rewrite and a separate item for each older model.
 // Nothing is written by `check`. `apply` writes only after the person's «да», only what was shown (the consent binds
 // the bytes of the main file and of the choices file and the pack version), only while every reader of the file is
-// confirmed to read the new shape (U10), and only when the effective settings stay the same. `refuse` remembers a «нет»
-// per product and pack release in the state root, so the question does not come back before the next release.
+// confirmed to read the new shape (U10), and only when a rewrite preserves the effective settings. `refuse` remembers
+// rewrite/model refusals for this release. Every Greptile answer, including «нет», goes into the main product file.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -13,8 +13,10 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, isMain, processTable, readJson, stateRoot, withLockSync } from './runtime.mjs';
-import { CHOICES_FILE, CONFIG_FILE, SETTINGS_DEFAULTS_FILE, SETTINGS_LOCK_OPTIONS, deprecatedFields, isOldShape, overlayChoices,
-  modelChoiceRole, packDefaults, productId, readSettings, roleRoute, settingsLockFile, writeChoice, writeFileAtomic } from './settings.mjs';
+import { CHOICES_FILE, CONFIG_FILE, GREPTILE_MODES, SETTINGS_DEFAULTS_FILE, SETTINGS_LOCK_OPTIONS, deprecatedFields, isOldShape, overlayChoices,
+  modelChoiceRole, packDefaults, productId, readSettings, roleRoute, settingsLockFile, shipBotMode, writeChoice,
+  writeFileAtomic, writeFileBytesAtomic } from './settings.mjs';
+import { greptileBranchOffer, readGreptileConfig } from './greptile-settings.mjs';
 import { claudeProfiles, cwdOf, installRecord, installed, pluginCopies } from './pack-install.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
@@ -63,6 +65,13 @@ export function packVersion(root = OWN_ROOT) {
 export function hasFullSet(folder) {
   try { return readJson(path.join(folder, SETTINGS_DEFAULTS_FILE))?.[FULL_SET_MARKER] === true; } catch { return false; }
 }
+function supportsGreptile(folder) {
+  try {
+    const defaults = packDefaults(folder);
+    return defaults[FULL_SET_MARKER] === true && Array.isArray(defaults.greptileModes) &&
+      GREPTILE_MODES.every(mode => defaults.greptileModes.includes(mode));
+  } catch { return false; }
+}
 
 // The worktrees of the product checkout (none when it is not a repository).
 function productWorktrees(repo) {
@@ -101,13 +110,14 @@ function inputs(repo, packRoot) {
 // session); a session that started earlier, or whose start, folder or install moment is unknown, is waited for. The
 // one session running this check (the nearest Claude or Codex ancestor) is confirmed by its own pack root. Incomplete
 // evidence (an unreadable inventory, a process without a command) is a wait, never a pass. Other computers are not polled.
-export function readersState({ repo, config, home = os.homedir(), env = process.env, root = null, host = {} } = {}) {
+export function readersState({ repo, config, home = os.homedir(), env = process.env, root = null, host = {},
+  supports = hasFullSet, incompatible = 'читает только старый вид файла' } = {}) {
   const h = { processes: processTable, cwdOf, installed, profiles: claudeProfiles, copies: pluginCopies, attemptState, ...host };
   const waits = [], readers = [];
   const wait = text => { if (!waits.includes(text)) waits.push(text); };
   const check = (folder, what, version, at) => {
     if (!folder || !path.isAbsolute(folder) || !fs.existsSync(folder)) return wait(`${what}: папка пака недоступна (${folder ?? 'не указана'})`);
-    if (!hasFullSet(folder)) return wait(`${what}: пак ${version ?? 'неизвестной версии'} читает только старый вид файла; обнови его до этой версии`);
+    if (!supports(folder)) return wait(`${what}: пак ${version ?? 'неизвестной версии'} ${incompatible}; обнови его до этой версии`);
     // Only the moment the installer recorded counts; a file time can be older than a session that loaded the old pack.
     readers.push({ what, folder, version: version ?? null, at: Date.parse(at ?? '') || 0 });
   };
@@ -143,7 +153,7 @@ export function readersState({ repo, config, home = os.homedir(), env = process.
     try { state = h.attemptState(registryRoot, entry, config).state; } catch { state = 'active'; }
     if (state === 'landed') continue;
     const name = `${entry?.issue ?? key} a${entry?.attempt ?? '?'}`;
-    if (typeof entry?.packRoot !== 'string' || !fs.existsSync(entry.packRoot) || !hasFullSet(entry.packRoot))
+    if (typeof entry?.packRoot !== 'string' || !fs.existsSync(entry.packRoot) || !supports(entry.packRoot))
       wait(`незавершённая попытка ${name} на паке ${entry?.packVersion ?? 'неизвестной версии'}: дождаться её вливания или остановки`);
   }
   // (a) installations of the plugin.
@@ -200,6 +210,7 @@ export function readersState({ repo, config, home = os.homedir(), env = process.
   }
   return { ok: waits.length === 0, waits, readers, root: registryRoot };
 }
+const greptileReaders = options => readersState({ ...options, supports: supportsGreptile, incompatible: 'не поддерживает все три режима Greptile' });
 
 const familyOf = (defaults, engine) => Object.entries(defaults.models.families).find(([, value]) => value === engine)?.[0] ?? null;
 const bare = route => { const { fingerprint, ...rest } = route; return rest; };
@@ -316,6 +327,7 @@ const node = `node ${shellWord(path.join(OWN_ROOT, 'scripts', 'settings-check.mj
 function render(result, repo, root) {
   const lines = [], name = result.projectName ?? result.product, rewrite = result.offers.find(offer => offer.kind === 'rewrite');
   const models = result.offers.filter(offer => offer.kind === 'model');
+  const greptile = result.offers.find(offer => offer.kind === 'greptile');
   const repoArg = `${shellWord(repo)}${root ? ` --root ${shellWord(root)}` : ''}`;
   if (rewrite?.waiting) {
     lines.push(`Настройки ${name} старого вида, всё работает. Предложу обновить файл, когда его будут читать только версии пака, которые понимают новый вид. Чего дождаться:`);
@@ -335,9 +347,17 @@ function render(result, repo, root) {
     if (rewrite.failing.length) lines.push(`- файл и сейчас не проходит проверку (${rewrite.failing.join('; ')}); перепись этого не меняет;`);
   }
   for (const offer of models) lines.push(`${rewrite && !rewrite.waiting ? '- отдельно: ' : `${models.length > 1 || rewrite ? '- ' : ''}`}роль «${roleLabel(offer.role)}» закреплена как ${offer.model}, пак для этой роли выпускает ${offer.packModel}; предлагаю перейти на ${offer.alias} (следует за паком). Без «да» по этому пункту остаётся как есть.${offer.waiting ? ` Записать можно будет после: ${result.waits.join('; ')}.` : ''}`);
-  if (!lines.length) return '';
   if (models.length && !rewrite) lines.unshift(`Модели ${name}: пак выпустил модели новее закреплённых.`);
   if (rewrite && !rewrite.waiting) lines.push('Модели, глубина, сроки, тестировщик и бот после обновления те же. Если пак стоит ещё на других компьютерах, сначала обнови его там. Обновить?');
+  if (greptile) {
+    lines.push(`Пользуетесь Greptile в ${name}? Ответ «нет» сохраню в настройках продукта, и Ship перестанет ждать Greptile.`);
+    lines.push(greptile.branchConsent
+      ? 'Если пользуетесь, предлагаю ревью только по вызову. Базовый прогон стоит один кредит Greptile, повтор расходует ещё один. Можно оставить свою настройку.'
+      : `Если пользуетесь, можно оставить свою настройку. Режим «только по вызову» сейчас недоступен: ${greptile.reason}.`);
+    lines.push('Кому открыт сервис? Если он открыт внешним пользователям, настоятельно рекомендую включить Security Review в настройках репозитория в Greptile. Для внутреннего или закрытого сервиса рисков меньше, поэтому это рекомендация по желанию. Решение о Security Review любое, оно не влияет на выпуск.');
+    lines.push('Если файл читают на других компьютерах, сначала убедитесь, что там установлен пак с поддержкой всех трёх режимов.');
+  }
+  if (!lines.length) return '';
   const ready = models.filter(offer => !offer.waiting);
   lines.push('', 'Для агента (владельцу не показывай): покажи текст выше владельцу как есть; ответ на каждый пункт даёт только он, ты за него не отвечаешь, оркестратор тоже.');
   if (rewrite && !rewrite.waiting)
@@ -345,6 +365,15 @@ function render(result, repo, root) {
   if (ready.length) lines.push(`- «да» на модель без обновления файла: ${node} apply --repo ${repoArg} --consent ${result.consent} --latest ${ready.map(offer => offer.role).join(',')} (только роли с «да»)`);
   if ((rewrite && !rewrite.waiting) || ready.length)
     lines.push(`- «нет»: ${node} refuse --repo ${repoArg} ${[...(rewrite && !rewrite.waiting ? ['--offer rewrite'] : []), ...ready.map(offer => `--offer model:${offer.role}`)].join(' ')} (только отклонённые пункты); вопрос вернётся со следующим выпуском пака`);
+  if (greptile) {
+    const apply = `${node} apply --repo ${repoArg} --consent ${result.consent}`;
+    const details = '--audience <external|internal> --security-review <on|declined>';
+    lines.push(`- «нет» Greptile: ${apply} --greptile none`);
+    lines.push(`- «оставить свою»: ${apply} --greptile own ${details}`);
+    if (greptile.branchConsent)
+      lines.push(`- «по вызову»: ${apply} --greptile on-demand ${details} --branch-consent ${greptile.branchConsent}`);
+    lines.push('- Впиши ответы владельца про аудиторию и Security Review. Сделай обычный PR продукта с записанным выбором. Если владелец ответил и на другие пункты, после записи заново проверь настройки перед их применением.');
+  }
   lines.push('- apply сверяет файлы заново: изменились после показа — покажи заново; без ответа владельца ничего не запускай.');
   return lines.join('\n');
 }
@@ -377,6 +406,11 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
     const intoMain = result.shape === 'new' && !result.choicesFile;
     if (intoMain && !confirm().ok) { result.waits = readers.waits; offer.waiting = true; }
     result.offers.push({ kind: 'model', ...offer });
+  }
+  if (input.main.orchestration?.ship?.greptile === undefined && supportsGreptile(packRoot) &&
+      greptileReaders({ repo, config: input.main, home, env, root, host }).ok) {
+    const { branchConsent, reason } = greptileBranchOffer(repo, host?.github);
+    result.offers.push({ kind: 'greptile', branchConsent, reason });
   }
   result.text = render(result, repo, root);
   // MONO-572: the selected delivery worker must be able to deliver on this computer (its Linear write path included).
@@ -417,11 +451,62 @@ function reclaimDeadLock(lockFile) {
   }, SETTINGS_LOCK_OPTIONS);
 }
 
+function applyGreptile({ repo, input, consent, greptile, branchConsent, packRoot, home, env, root, host }) {
+  if (!supportsGreptile(packRoot)) throw waitError('записать выбор Greptile', { waits: ['пак с поддержкой всех трёх режимов Greptile'] });
+  if (input.consent !== consent || input.main.orchestration?.ship?.greptile !== undefined)
+    throw refusedChange('файл настроек изменился после показа: покажи вопрос про Greptile заново');
+  const next = structuredClone(input.main);
+  next.orchestration ??= {};
+  if (!object(next.orchestration)) throw new Error('orchestration должна быть объектом');
+  next.orchestration.ship ??= {};
+  if (!object(next.orchestration.ship)) throw new Error('orchestration.ship должна быть объектом');
+  next.orchestration.ship.greptile = greptile;
+  const mode = shipBotMode(next);
+  if (mode === null) throw new Error('нужен ответ про Greptile');
+  if ((mode === 'on-demand') !== Boolean(branchConsent))
+    throw new Error('выбор «по вызову» требует --branch-consent из показанного вопроса');
+  const lockFile = settingsLockFile(input.mainFile);
+  reclaimDeadLock(lockFile);
+  return withLockSync(lockFile, () => {
+    const readers = greptileReaders({ repo, config: input.main, home, env, root, host });
+    if (!readers.ok) throw waitError('записать выбор Greptile', readers);
+    const offer = mode === 'on-demand' ? greptileBranchOffer(repo, host?.github) : null;
+    if (offer && offer.branchConsent !== branchConsent)
+      throw refusedChange(`покажи вопрос про Greptile заново: ${offer.reason ?? 'правила ветки или .greptile/config.json изменились'}`);
+    if (inputs(repo, packRoot).consent !== consent)
+      throw refusedChange('файл настроек изменился после показа: покажи вопрос про Greptile заново');
+    if (!offer) {
+      writeFileAtomic(input.mainFile, next);
+      return { file: input.mainFile, greptile };
+    }
+
+    const { current } = offer;
+    if (readGreptileConfig(repo).bytes !== current.bytes)
+      throw refusedChange('.greptile/config.json изменился во время записи: покажи вопрос заново');
+    const output = { ...current.config, autoReview: [] };
+    writeFileAtomic(current.file, output);
+    try { writeFileAtomic(input.mainFile, next); }
+    catch (error) {
+      // Leave an editor's later write alone. Otherwise restore the original bytes.
+      if (readGreptileConfig(repo).bytes === serialize(output)) {
+        if (current.bytes === null) fs.unlinkSync(current.file);
+        else writeFileBytesAtomic(current.file, current.bytes);
+      }
+      throw error;
+    }
+    return { file: input.mainFile, greptile, greptileFile: current.file };
+  }, SETTINGS_LOCK_OPTIONS);
+}
+
 // After the person's «да»: `rewrite` (the shown plan), `follow` (roles equal to the standard that follow the pack from
 // now on), `latest` (roles with an older model that move to the family's alias). Each list needs its own «да». The
 // reader check runs again inside the settings lock, right before the write.
-export async function settingsApply({ repo, consent, rewrite = false, follow = [], latest = [], packRoot = OWN_ROOT, home, env = process.env, root = null, host } = {}) {
+export async function settingsApply({ repo, consent, rewrite = false, follow = [], latest = [], greptile, branchConsent, packRoot = OWN_ROOT, home, env = process.env, root = null, host } = {}) {
   repo = path.resolve(repo);
+  if (greptile !== undefined) {
+    if (rewrite || follow.length || latest.length) throw new Error('--greptile applies one answer separately');
+    return applyGreptile({ repo, input: inputs(repo, packRoot), consent, greptile, branchConsent, packRoot, home, env, root, host });
+  }
   if (!rewrite && !latest.length) throw new Error('nothing to apply: --rewrite and/or --latest ROLE');
   if (follow.length && !rewrite) throw new Error('--follow goes with --rewrite');
   const input = inputs(repo, packRoot), lockFile = settingsLockFile(input.mainFile), journal = journalFile(env, repo);
@@ -509,7 +594,7 @@ if (isMain(import.meta.url)) {
       const arg = argv.shift();
       if (arg === '--json') options.json = true;
       else if (arg === '--rewrite') options.rewrite = true;
-      else if (['--repo', '--consent', '--root', '--offer', '--follow', '--latest'].includes(arg)) {
+      else if (['--repo', '--consent', '--root', '--offer', '--follow', '--latest', '--greptile', '--audience', '--security-review', '--branch-consent'].includes(arg)) {
         const value = argv.shift();
         if (!value || value.startsWith('--')) throw new Error(`${arg} needs a value`);
         if (arg === '--offer') options.offers.push(value);
@@ -517,8 +602,10 @@ if (isMain(import.meta.url)) {
         else options[arg.slice(2)] = value;
       } else throw new Error(`unknown argument ${arg}`);
     }
+    if (['greptile', 'audience', 'security-review', 'branch-consent'].some(key => options[key] !== undefined) &&
+        (command !== 'apply' || options.greptile === undefined)) throw new Error('Greptile options require apply --greptile MODE');
     if (!options.repo || !['check', 'apply', 'refuse'].includes(command)) {
-      console.log('Usage: settings-check.mjs [check] --repo DIR [--root STATE] [--json]\n       settings-check.mjs apply --repo DIR --consent TOKEN [--rewrite] [--follow ROLE,...] [--latest ROLE,...]\n       settings-check.mjs refuse --repo DIR --offer rewrite|model:ROLE [--offer ...]');
+      console.log('Usage: settings-check.mjs [check] --repo DIR [--root STATE] [--json]\n       settings-check.mjs apply --repo DIR --consent TOKEN [--rewrite] [--follow ROLE,...] [--latest ROLE,...]\n       settings-check.mjs apply --repo DIR --consent TOKEN --greptile MODE [--audience AUDIENCE --security-review ANSWER] [--branch-consent TOKEN]\n       settings-check.mjs refuse --repo DIR --offer rewrite|model:ROLE [--offer ...]');
       process.exitCode = 2;
     } else if (command === 'check') {
       // The check never stops a stage entry: a failure is one line and exit 0.
@@ -531,8 +618,11 @@ if (isMain(import.meta.url)) {
         }
       } catch (error) { console.log(`Проверка настроек не удалась: ${error.message}`); }
     } else if (command === 'apply') {
+      const greptile = options.greptile === undefined ? undefined : { mode: options.greptile,
+        ...(options.audience === undefined ? {} : { audience: options.audience }),
+        ...(options['security-review'] === undefined ? {} : { securityReview: options['security-review'] }) };
       const result = await settingsApply({ repo: options.repo, consent: options.consent, rewrite: options.rewrite, follow: options.follow, latest: options.latest,
-        root: options.root ? path.resolve(options.root) : null });
+        greptile, branchConsent: options['branch-consent'], root: options.root ? path.resolve(options.root) : null });
       console.log(JSON.stringify(result));
     } else console.log(JSON.stringify(settingsRefuse({ repo: options.repo, offers: options.offers })));
   } catch (error) {

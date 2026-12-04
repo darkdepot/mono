@@ -1,0 +1,206 @@
+{
+  "repo": "darkdepot/mono",
+  "branch": "main",
+  "captureDate": "2026-12-04",
+  "classicStatus": 404,
+  "classic": {
+    "message": "Branch not protected",
+    "documentation_url": "https://docs.github.com/rest/branches/branch-protection#get-branch-protection",
+    "status": "404"
+  },
+  "rulesets": [
+    {
+      "id": 25207551,
+      "name": "main protection",
+      "target": "branch",
+      "source_type": "Repository",
+      "source": "darkdepot/mono",
+      "enforcement": "active",
+      "node_id": "RRS_lACqUmVwb3NpdG9yec5J_ZlQzgGAov8",
+      "_links": {
+        "self": {
+          "href": "https://api.github.com/repos/darkdepot/mono/rulesets/25207551"
+        },
+        "html": {
+          "href": "https://github.com/darkdepot/mono/rules/25207551"
+        }
+      },
+      "created_at": "2026-10-16T08:13:14.009+08:00",
+      "updated_at": "2026-10-16T08:13:14.148+08:00"
+    },
+    {
+      "id": 25207553,
+      "name": "release tags admin-only creation",
+      "target": "tag",
+      "source_type": "Repository",
+      "source": "darkdepot/mono",
+      "enforcement": "active",
+      "node_id": "RRS_lACqUmVwb3NpdG9yec5J_ZlQzgGAowE",
+      "_links": {
+        "self": {
+          "href": "https://api.github.com/repos/darkdepot/mono/rulesets/25207553"
+        },
+        "html": {
+          "href": "https://github.com/darkdepot/mono/rules/25207553"
+        }
+      },
+      "created_at": "2026-10-16T08:13:15.879+08:00",
+      "updated_at": "2026-10-16T08:13:15.907+08:00"
+    },
+    {
+      "id": 25207552,
+      "name": "release tags immutable",
+      "target": "tag",
+      "source_type": "Repository",
+      "source": "darkdepot/mono",
+      "enforcement": "active",
+      "node_id": "RRS_lACqUmVwb3NpdG9yec5J_ZlQzgGAowA",
+      "_links": {
+        "self": {
+          "href": "https://api.github.com/repos/darkdepot/mono/rulesets/25207552"
+        },
+        "html": {
+          "href": "https://github.com/darkdepot/mono/rules/25207552"
+        }
+      },
+      "created_at": "2026-10-16T08:13:15.067+08:00",
+      "updated_at": "2026-10-16T08:13:15.117+08:00"
+    }
+  ],
+  "activeRuleset": {
+    "id": 25207551,
+    "name": "main protection",
+    "target": "branch",
+    "source_type": "Repository",
+    "source": "darkdepot/mono",
+    "enforcement": "active",
+    "conditions": {
+      "ref_name": {
+        "exclude": [],
+        "include": [
+          "~DEFAULT_BRANCH"
+        ]
+      }
+    },
+    "rules": [
+      {
+        "type": "deletion"
+      },
+      {
+        "type": "non_fast_forward"
+      },
+      {
+        "type": "required_linear_history"
+      },
+      {
+        "type": "pull_request",
+        "parameters": {
+          "required_approving_review_count": 0,
+          "dismiss_stale_reviews_on_push": false,
+          "required_reviewers": [],
+          "require_code_owner_review": false,
+          "dismissal_restriction": {
+            "enabled": false,
+            "allowed_actors": []
+          },
+          "require_last_push_approval": false,
+          "required_review_thread_resolution": false,
+          "require_extra_approval_for_unattributed_changes": true,
+          "allowed_merge_methods": [
+            "squash"
+          ]
+        }
+      },
+      {
+        "type": "required_status_checks",
+        "parameters": {
+          "strict_required_status_checks_policy": false,
+          "do_not_enforce_on_create": false,
+          "required_status_checks": [
+            {
+              "context": "validate",
+              "integration_id": 15368
+            }
+          ]
+        }
+      }
+    ],
+    "node_id": "RRS_lACqUmVwb3NpdG9yec5J_ZlQzgGAov8",
+    "created_at": "2026-10-16T08:13:14.009+08:00",
+    "updated_at": "2026-10-16T08:13:14.148+08:00",
+    "bypass_actors": [
+      {
+        "actor_id": 5,
+        "actor_type": "RepositoryRole",
+        "bypass_mode": "pull_request"
+      }
+    ],
+    "current_user_can_bypass": "pull_requests_only",
+    "_links": {
+      "self": {
+        "href": "https://api.github.com/repos/darkdepot/mono/rulesets/25207551"
+      },
+      "html": {
+        "href": "https://github.com/darkdepot/mono/rules/25207551"
+      }
+    }
+  },
+  "effectiveRules": [
+    {
+      "type": "deletion",
+      "ruleset_source_type": "Repository",
+      "ruleset_source": "darkdepot/mono",
+      "ruleset_id": 25207551
+    },
+    {
+      "type": "non_fast_forward",
+      "ruleset_source_type": "Repository",
+      "ruleset_source": "darkdepot/mono",
+      "ruleset_id": 25207551
+    },
+    {
+      "type": "required_linear_history",
+      "ruleset_source_type": "Repository",
+      "ruleset_source": "darkdepot/mono",
+      "ruleset_id": 25207551
+    },
+    {
+      "type": "pull_request",
+      "parameters": {
+        "required_approving_review_count": 0,
+        "dismiss_stale_reviews_on_push": false,
+        "required_reviewers": [],
+        "require_code_owner_review": false,
+        "dismissal_restriction": {
+          "enabled": false,
+          "allowed_actors": []
+        },
+        "require_last_push_approval": false,
+        "required_review_thread_resolution": false,
+        "require_extra_approval_for_unattributed_changes": true,
+        "allowed_merge_methods": [
+          "squash"
+        ]
+      },
+      "ruleset_source_type": "Repository",
+      "ruleset_source": "darkdepot/mono",
+      "ruleset_id": 25207551
+    },
+    {
+      "type": "required_status_checks",
+      "parameters": {
+        "strict_required_status_checks_policy": false,
+        "do_not_enforce_on_create": false,
+        "required_status_checks": [
+          {
+            "context": "validate",
+            "integration_id": 15368
+          }
+        ]
+      },
+      "ruleset_source_type": "Repository",
+      "ruleset_source": "darkdepot/mono",
+      "ruleset_id": 25207551
+    }
+  ]
+}

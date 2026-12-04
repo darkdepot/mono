@@ -426,3 +426,140 @@ test('settings check reports a delivery worker that cannot deliver here', async 
   assert.deepEqual(ready.delivery, { transport: 'claude-cli', ok: true });
   assert.doesNotMatch(ready.text, /Исполнитель задач/);
 });
+
+const liveRules = JSON.parse(fs.readFileSync(new URL('./fixtures/greptile-branch-rules-mono.json', import.meta.url)));
+function greptileProduct(t) {
+  const f = fixture(t, { schemaVersion: 1, projectName: 'Fixture Product', linearTeam: 'FP', languages: { linear: 'Russian', repo: 'English' } });
+  const packRoot = path.join(f.tmp, 'full-greptile-pack');
+  fs.mkdirSync(path.join(packRoot, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(packRoot, 'VERSION'), '0.99.0\n');
+  const setModes = modes => fs.writeFileSync(path.join(packRoot, 'scripts/settings-defaults.json'),
+    JSON.stringify({ ...defaults, greptileModes: modes }));
+  setModes(['none', 'own', 'on-demand']);
+  f.world.installs[0].installPath = packRoot;
+  const branch = { name: liveRules.branch, classic: liveRules.classic, rules: structuredClone(liveRules.effectiveRules), calls: [] };
+  f.host.github = (args, options) => {
+    assert.equal(options.cwd, f.repo);
+    branch.calls.push(args);
+    if (args[0] === 'repo') return JSON.stringify({ nameWithOwner: liveRules.repo, defaultBranchRef: { name: branch.name } });
+    assert.deepEqual(args.slice(0, 3), ['api', '--method', 'GET']);
+    const ref = encodeURIComponent(branch.name);
+    if (args[3] === `repos/darkdepot/mono/branches/${ref}/protection`) {
+      const stdout = JSON.stringify(branch.classic);
+      if (branch.classic.status) throw Object.assign(new Error('classic request failed'), { status: 1, stdout, stderr: `gh: ${branch.classic.message} (HTTP ${branch.classic.status})` });
+      return stdout;
+    }
+    assert.equal(args[3], `repos/darkdepot/mono/rules/branches/${ref}`);
+    assert.deepEqual(args.slice(4), ['--paginate', '--slurp']);
+    if (branch.unreadable) throw Object.assign(new Error('rules endpoint denied'), { status: 1, stderr: 'gh: Forbidden (HTTP 403)' });
+    return JSON.stringify([branch.rules]);
+  };
+  return { ...f, packRoot, setModes, branch, options: { ...f.options, packRoot } };
+}
+test('Greptile checks both protection endpoints on a default branch containing a slash', async t => {
+  const f = greptileProduct(t);
+  f.branch.name = 'release/main';
+  const shown = await settingsCheck(f.options);
+  assert.ok(greptileOffer(shown)?.branchConsent);
+  assert.ok(f.branch.calls.some(args => args[3] === 'repos/darkdepot/mono/branches/release%2Fmain/protection'));
+  assert.ok(f.branch.calls.some(args => args[3] === 'repos/darkdepot/mono/rules/branches/release%2Fmain'));
+});
+const greptileOffer = result => result.offers.find(offer => offer.kind === 'greptile');
+const none = { mode: 'none' };
+const own = { mode: 'own', audience: 'external', securityReview: 'declined' };
+const demand = { mode: 'on-demand', audience: 'internal', securityReview: 'on' };
+
+test('Greptile offer checks the running pack and every reader, including unfinished attempts, before show and apply', async t => {
+  const f = greptileProduct(t), bytes = f.bytes();
+  assert.deepEqual(defaults.greptileModes, ['none', 'own']);
+  const shown = await settingsCheck(f.options);
+  assert.ok(greptileOffer(shown));
+  f.world.installs[0].installPath = OWN; // one incomplete reader alongside the full running pack
+  assert.equal(greptileOffer(await settingsCheck(f.options)), undefined);
+  await assert.rejects(settingsApply({ ...f.options, consent: shown.consent, greptile: none }), { code: 'WAIT' });
+  f.world.installs[0].installPath = f.packRoot;
+  fs.mkdirSync(f.options.root, { recursive: true });
+  fs.writeFileSync(path.join(f.options.root, 'workers.json'), JSON.stringify({
+    'FIX-1': { issue: 'FIX-1', attempt: 1, packRoot: OWN, packVersion: 'partial' },
+  }));
+  assert.equal(greptileOffer(await settingsCheck(f.options)), undefined);
+  await assert.rejects(settingsApply({ ...f.options, consent: shown.consent, greptile: none }), { code: 'WAIT' });
+  f.world.attempts['FIX-1'] = 'landed';
+  f.setModes(['none', 'own']);
+  const partial = await settingsCheck(f.options);
+  assert.equal(greptileOffer(partial), undefined);
+  await assert.rejects(settingsApply({ ...f.options, consent: partial.consent, greptile: none }), { code: 'WAIT' });
+  assert.equal(f.bytes(), bytes);
+});
+
+test('Greptile none persists in the main file despite an existing choices file and a new release', async t => {
+  const f = greptileProduct(t);
+  const choices = path.join(f.repo, CHOICES_FILE), choicesBytes = '{ "design": { "tool": "none" } }\n';
+  fs.writeFileSync(choices, choicesBytes);
+  const shown = await settingsCheck(f.options);
+  assert.ok(greptileOffer(shown));
+  assert.match(shown.text, /--greptile none/);
+  await settingsApply({ ...f.options, consent: shown.consent, greptile: none });
+  assert.deepEqual(f.read().orchestration.ship.greptile, none);
+  assert.equal(fs.readFileSync(choices, 'utf8'), choicesBytes);
+  assert.equal(fs.existsSync(path.join(f.state, REFUSALS_FILE)), false);
+  assert.equal(fs.existsSync(path.join(f.repo, '.greptile')), false);
+  fs.writeFileSync(path.join(f.packRoot, 'VERSION'), '0.99.1\n');
+  assert.equal(greptileOffer(await settingsCheck(f.options)), undefined);
+});
+
+test('Greptile own records the audience and security choice when branch rules are unavailable', async t => {
+  const f = greptileProduct(t);
+  f.branch.unreadable = true;
+  const shown = await settingsCheck(f.options);
+  assert.match(shown.text, /открыт внешним пользователям.*настоятельно/i);
+  assert.match(shown.text, /внутренн.*меньше/i);
+  assert.match(shown.text, /Security Review/);
+  assert.match(shown.text, /правила.*не удалось прочитать|не удалось прочитать.*правила/i);
+  assert.doesNotMatch(shown.text, /--greptile on-demand/);
+  await settingsApply({ ...f.options, consent: shown.consent, greptile: own });
+  assert.deepEqual(f.read().orchestration.ship.greptile, own);
+  assert.equal(fs.existsSync(path.join(f.repo, '.greptile')), false);
+});
+
+test('Greptile on-demand applies with the live branch-rule shape and changes only autoReview in Greptile settings', async t => {
+  const f = greptileProduct(t), file = path.join(f.repo, '.greptile', 'config.json');
+  const greptileBefore = { autoReview: { opened: true }, rules: [{ path: 'scripts/', message: 'Keep' }], enabled: true };
+  fs.mkdirSync(path.dirname(file));
+  fs.writeFileSync(file, JSON.stringify(greptileBefore));
+  const shown = await settingsCheck(f.options), branchConsent = greptileOffer(shown)?.branchConsent;
+  assert.ok(branchConsent);
+  assert.match(shown.text, /--greptile on-demand/);
+  await settingsApply({ ...f.options, consent: shown.consent, greptile: demand, branchConsent });
+  assert.deepEqual(f.read().orchestration.ship.greptile, demand);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), { ...greptileBefore, autoReview: [] });
+  assert.equal(f.branch.calls.filter(args => args[3]?.endsWith('/protection')).length, 2);
+  assert.equal(f.branch.calls.filter(args => args[3]?.includes('/rules/branches/')).length, 2);
+});
+
+test('Greptile on-demand rejects required checks, unreadable rules and changes between show and apply', async t => {
+  const f = greptileProduct(t), bytes = f.bytes(), file = path.join(f.repo, '.greptile', 'config.json');
+  const shown = await settingsCheck(f.options), branchConsent = greptileOffer(shown)?.branchConsent;
+  assert.ok(branchConsent);
+  const apply = () => settingsApply({ ...f.options, consent: shown.consent, greptile: demand, branchConsent });
+  const assertUntouched = () => { assert.equal(f.bytes(), bytes); assert.equal(fs.existsSync(file), false); };
+  const classic = { url: 'https://api.github.com/repos/darkdepot/mono/branches/main/protection',
+    required_status_checks: { contexts: [], checks: [{ context: 'Greptile Review', app_id: 41 }] } };
+  f.branch.classic = classic;
+  const deniedClassic = await settingsCheck(f.options);
+  assert.match(deniedClassic.text, /обязательн.*Greptile Review/);
+  assert.doesNotMatch(deniedClassic.text, /--greptile on-demand/);
+  await assert.rejects(apply(), { code: 'SHOW_AGAIN' });
+  assertUntouched();
+  f.branch.classic = liveRules.classic;
+  f.branch.rules.at(-1).parameters.required_status_checks.push({ context: 'Greptile Review', integration_id: 41 });
+  assert.match((await settingsCheck(f.options)).text, /обязательн.*Greptile Review/);
+  await assert.rejects(apply(), { code: 'SHOW_AGAIN' });
+  assertUntouched();
+  f.branch.rules = [...liveRules.effectiveRules, { type: 'creation', ruleset_id: 99 }];
+  await assert.rejects(apply(), { code: 'SHOW_AGAIN' });
+  assertUntouched();
+  f.branch.unreadable = true;
+  await assert.rejects(apply(), { code: 'SHOW_AGAIN' });
+  assertUntouched();
+});

@@ -1,8 +1,8 @@
 # Settings check
 
-The product's settings file may be of the old shape, or pin a role to an older
-model name. One command notices both and prints what to propose; it writes
-nothing. Run it at orchestrator session start (and every resume) and at the
+The settings check offers updates for old file shapes and model pins, and
+collects the product's Greptile choice when the installed packs support it.
+The check only reads. Run it at orchestrator session start (and every resume) and at the
 entry of each stage while a person is in the conversation, before your first
 question:
 
@@ -30,3 +30,30 @@ question:
 - A stage agent launched by the orchestrator, and a delivery worker, do not run
   the check: the orchestrator runs it at its session start and carries the text
   to the owner.
+
+## Greptile
+
+The Greptile item can appear while `orchestration.ship.greptile` is absent from
+`.agents/mono-workflow.config.json`. Showing it and running `apply --greptile`
+require the running pack and every local reader to list `none`, `own` and
+`on-demand` in `greptileModes` in `scripts/settings-defaults.json`. The first
+release of the setting supports `none` and `own`, so the item remains hidden
+until the release that supports all three.
+
+- For «нет», use `apply --greptile none` with the displayed consent. It writes
+  `{"mode":"none"}` to the main file, which ends the question across releases.
+- For «оставить свою», use `apply --greptile own`. For «по вызову», use
+  `apply --greptile on-demand` with the displayed `--branch-consent`.
+  Both answers include `--audience external|internal` and
+  `--security-review on|declined`. Ask for these choices if the product uses
+  Greptile. The owner controls Security Review in the repository settings in
+  Greptile. Mono records the answer and treats it as advisory.
+- The check reads classic branch protection and effective rulesets for the
+  default branch. A required Greptile check or unreadable rules hide the
+  on-demand option and show the reason. Before applying on-demand, the
+  command rereads the rules and checks the displayed token. Changed rules or a
+  changed `.greptile/config.json` give exit 3 and require showing the question again.
+- An on-demand answer also sets `autoReview: []` in `.greptile/config.json`
+  and preserves its other keys. The answering session commits the settings
+  through an ordinary product PR. Both files take effect from the default
+  branch when the PR merges.

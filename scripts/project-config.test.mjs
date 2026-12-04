@@ -463,3 +463,24 @@ test('qa role inherits pack policy and permits compatible product override', () 
   assert.equal(override.model, 'claude-example'); assert.equal(override.effort, 'medium');
   assert.throws(() => runtime.resolveRole('qa', { models: { roles: { qa: { engine: 'pi' } } } }), /unsupported engine/);
 });
+
+test('project config validates the Greptile choice and its mode-specific fields', async () => {
+  const { validateConfig } = await import('./project-config.mjs');
+  const base = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+  const check = greptile => {
+    const failures = [];
+    validateConfig({ ...base, orchestration: { ...base.orchestration, ship: { greptile } } }, failures);
+    return failures.filter(message => message.includes('greptile'));
+  };
+  for (const value of [
+    { mode: 'none' },
+    { mode: 'own', audience: 'external', securityReview: 'declined' },
+    { mode: 'on-demand', audience: 'internal', securityReview: 'on' },
+  ]) assert.deepEqual(check(value), []);
+  for (const value of [
+    null, {}, { mode: 'automatic' }, { mode: 'none', audience: 'external' },
+    { mode: 'none', securityReview: 'on' }, { mode: 'own' },
+    { mode: 'own', audience: 'public', securityReview: 'on' },
+    { mode: 'on-demand', audience: 'internal', securityReview: true },
+  ]) assert.ok(check(value).length, JSON.stringify(value));
+});

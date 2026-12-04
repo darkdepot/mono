@@ -41,9 +41,9 @@ Linear: находки, документы и задачи GitHub её не за
 4. Принятый дрейф в Linear до выхода из черновика, записи прочитаны обратно.
 5. `mono:check pre-ship`: только готовность, без ремонта.
 6. Описание: `--file` через `prose-check.mjs --kind pr` → `scripts/ship-pr.mjs body`
-   после каждого круга, перед `ready` и зелёным. Каждое из `remarks`: исправлено в чистом круге или решено без
+   после каждого круга, перед `ready` и зелёным. Укажи для `remarks` тот же `--preflight`. Каждое замечание исправлено в чистом круге или решено без
    кода `check` (в botRemarks evidence). Затем `ready`; бот молчит: один
-   `mention` (не при `botChecks: []`). In Review после `ready`.
+   `mention` с тем же `--preflight` (пропусти при `botChecks: []` без выбора Greptile, при `greptile.mode: none` Greptile не вызывается). In Review после `ready`.
 7. Documentation workflow после выхода из черновика; нет процесса: недоступен с причиной.
 8. P1 бота, принятый P2, красный CI: ship-fix здесь, без `undo` и стоянки:
    правка, проверка, push, круг review-admission с ними в `prRemarks`, ответ

@@ -1552,3 +1552,35 @@ test('bot replies before the attempt boundary never count, on any source', async
   s.reviews[0].submitted_at = late;
   assert.equal(advanceBotWait(null, s, policy, now).outcome, 'ответил');
 });
+
+test('Greptile none skips the bot clock and check while preserving Devin and required CI', async () => {
+  const { advanceBotWait } = await import('./gate.mjs');
+  const s = sample(), now = 1_000_000, policy = { shipBotMode: 'none' };
+  s.checks[2].conclusion = 'FAILURE';
+  assert.deepEqual(advanceBotWait(null, s, policy, now), { startedAt: null, outcome: 'нет' });
+  s.mergeStateStatus = 'UNSTABLE';
+  assert.equal(evaluateShip(s, judgment(), policy), 'all ship conditions satisfied');
+  assert.throws(() => evaluateShip({ ...s, requiredChecks: ['Greptile Review'] }, judgment(), policy), /Greptile Review/);
+
+  s.checks[1].state = 'PENDING';
+  const withDevin = { ...policy, botChecks: ['Greptile Review', 'Devin Review'] };
+  assert.deepEqual(advanceBotWait(null, s, withDevin, now), { startedAt: now, outcome: null });
+  assert.throws(() => evaluateShip(s, judgment(), withDevin), /bot Devin Review pending/);
+  s.checks[1].state = 'SUCCESS';
+  assert.equal(advanceBotWait(null, s, withDevin, now).outcome, 'ответил');
+});
+
+test('Greptile own waits even when the explicit bot list only names Devin', async () => {
+  const { advanceBotWait } = await import('./gate.mjs');
+  const s = sample();
+  s.checks.pop();
+  const policy = { shipBotMode: 'own', botChecks: ['Devin Review'] };
+  assert.equal(advanceBotWait(null, s, policy, 1_000_000).outcome, null);
+  assert.throws(() => evaluateShip(s, judgment(), policy), /bot Greptile Review pending/);
+});
+
+test('Ship policy cannot inject a change to the pinned Greptile mode', async () => {
+  const { validateShipBotPolicy } = await import('./gate.mjs');
+  assert.throws(() => validateShipBotPolicy({ shipBotMode: 'none' }, { botChecks: [] }), /shipBotMode/);
+  assert.throws(() => validateShipBotPolicy({ shipBotMode: 'own' }, { botChecks: [], shipBotMode: 'none' }), /shipBotMode/);
+});
