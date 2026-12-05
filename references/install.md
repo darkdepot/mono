@@ -53,6 +53,11 @@ update will overwrite or delete, pause launches in the affected products and run
 worker holds it. An incompatible release instead needs [Quiescence](#quiescence)
 in every product.
 
+For orchestrated Greptile in on-demand mode, install `flock` from util-linux
+on Linux or make `python3` with `fcntl` available on macOS before launch. This
+also applies to products that kept their own Greptile settings and disabled
+automatic review. The start gate checks that the tool can lock a directory.
+
 0. Claude Code source ref, in each profile: read the `mono-marketplace` source in
    `settings.json` (`extraKnownMarketplaces`) and `plugins/known_marketplaces.json`.
    A `ref` left by the installer keeps the old release: set it to `v<VERSION>` in

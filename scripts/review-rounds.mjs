@@ -6,6 +6,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { atomicJson, canonical, digest, readJson, lockTreeDead, syncDir, processTable, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
+import { greptileModeAtBase, readBaseConfig } from "./settings.mjs";
 import { addRemarks } from "./qa-remarks.mjs";
 
 export const TERMINAL = ["done", "refused", "failed"];
@@ -152,21 +153,40 @@ except BlockingIOError:
 export function withHostRunLock(root, action, { exclusive = false } = {}) {
   const fd = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
   try {
-    const mode = exclusive ? "LOCK_EX" : "LOCK_SH";
-    const lock = spawnSync("python3", ["-I", "-S", "-c", directoryFlock, mode], {
+    const linux = process.platform === "linux";
+    const command = linux ? "flock" : "python3";
+    const args = linux ? [exclusive ? "-x" : "-s", "-n", "-E", "75", "3"]
+      : ["-I", "-S", "-c", directoryFlock, exclusive ? "LOCK_EX" : "LOCK_SH"];
+    const lock = spawnSync(command, args, {
       stdio: ["ignore", "ignore", "pipe", fd], encoding: "utf8", timeout: 5000,
     });
     if (lock.status === 75) throw new HostRunBusy(exclusive
       ? "host verification launch waits for Ship's Greptile decision; request this head again after it ends"
       : "Greptile decision waits for host verification to settle");
-    if (lock.status !== 0) throw new Error(`host verification lock unavailable: ${lock.error?.message ?? (lock.stderr.trim() || lock.signal)}`);
+    if (lock.status !== 0) throw new Error(`on-demand Greptile requires ${linux ? "util-linux flock" : "python3 with fcntl"} for the host verification lock: ${lock.error?.message ?? (lock.stderr.trim() || lock.signal)}`);
     return action();
   } finally { fs.closeSync(fd); }
 }
 
+function dispatchPinPaths(root) {
+  const dispatch = path.join(root, "dispatch");
+  return (fs.existsSync(dispatch) ? fs.readdirSync(dispatch) : []).map(name => path.join(dispatch, name, "pins.json"));
+}
+
+export const needsGreptileDecision = pins => greptileModeAtBase(pins.shipBotMode,
+  () => readBaseConfig(pins.worktree, pins.base, ".greptile/config.json")) === "on-demand";
+
+function hostRunNeedsShipLock(root) {
+  return dispatchPinPaths(root).some(file => {
+    if (!fs.existsSync(file)) return false;
+    try { return needsGreptileDecision(readJson(file)); }
+    catch { return true; }
+  });
+}
+
 export function openHostRun(evidenceRoot, collectionId, pinsFile, options) {
   const marker = hostRunMarker(evidenceRoot, collectionId), root = hostRunRoot(pinsFile);
-  return withLockSync(path.join(root, "launch.lock"), () => withHostRunLock(root, () => {
+  const openMarker = () => {
     settleRetiredHostRunsSync(root);
     const open = hostRunsInProgress(root);
     if (open.length) throw new HostRunBusy(`host verification ${path.basename(open[0], ".running")} is running or unrecovered in this orchestrator root; ` +
@@ -174,7 +194,10 @@ export function openHostRun(evidenceRoot, collectionId, pinsFile, options) {
     fs.mkdirSync(path.dirname(marker), { recursive: true });
     atomicJson(marker, { collectionId, pinsFile, group: null, startedAt: new Date().toISOString(), snapshot: evidenceSnapshot(evidenceRoot, pinsFile) });
     return marker;
-  }, { exclusive: true }), options);
+  };
+  // The launch lock keeps an undispatched reader from starting before an unguarded marker becomes visible.
+  return withLockSync(path.join(root, "launch.lock"), () => hostRunNeedsShipLock(root)
+    ? withHostRunLock(root, openMarker, { exclusive: true }) : openMarker(), options);
 }
 // A marker is recovered by its attempt's collector (recoverHostRun once its gate is dead). An attempt no longer in the
 // registry has no collector left: the next opening settles its marker here, under launch.lock. Only a marker that names
@@ -203,9 +226,9 @@ export function settleRetiredHostRunsSync(root) {
 }
 // The host-run markers of every attempt of the root (each attempt's pinned evidence root).
 export function hostRunsInProgress(root) {
-  const dispatch = path.join(root, "dispatch"), roots = new Set(), markers = [];
-  for (const name of fs.existsSync(dispatch) ? fs.readdirSync(dispatch) : []) {
-    try { const evidenceRoot = readJson(path.join(dispatch, name, "pins.json")).evidenceRoot; if (typeof evidenceRoot === "string" && path.isAbsolute(evidenceRoot)) roots.add(evidenceRoot); } catch {}
+  const roots = new Set(), markers = [];
+  for (const pinsFile of dispatchPinPaths(root)) {
+    try { const evidenceRoot = readJson(pinsFile).evidenceRoot; if (typeof evidenceRoot === "string" && path.isAbsolute(evidenceRoot)) roots.add(evidenceRoot); } catch {}
   }
   for (const evidenceRoot of roots) {
     const directory = path.join(evidenceRoot, "verification");

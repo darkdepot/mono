@@ -728,8 +728,11 @@ publication ID and GitHub author ID in `evidenceRoot`. The host verification
 snapshot protects these files. Ship reads the decision under the lock that
 serializes the start of host verification. It checks again under that lock at
 draft exit and at publication of the call. The lock uses a read-only descriptor
-on the orchestrator root and `python3` for the Unix file lock. Worker requests
-cannot supply this decision. An orchestrated worker cannot use `ship-pr.mjs decide` or `mention`.
+on the orchestrator root. The start gate checks the locking tool for pinned
+on-demand attempts: `flock` from util-linux on Linux and `python3` with `fcntl`
+on macOS. Host verification takes the shared lock into account only when a pin
+in the product's dispatch requires an on-demand decision. Worker requests cannot
+supply this decision. An orchestrated worker cannot use `ship-pr.mjs decide` or `mention`.
 
 Use [Quiescence](install.md#quiescence) when first installing this change over a
 pack whose host verification does not share the lock. A host verification from

@@ -12,7 +12,7 @@ import { runReviewRound, prRemarkFindings, STRICT_DANGER, ROUND_LIMIT } from './
 import { greptileCertificateLines } from './ship-certificate.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { withHostSlot } from './host-slots.mjs';
-import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, reviewGroupStore } from './review-rounds.mjs';
+import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, reviewGroupStore, needsGreptileDecision, withHostRunLock } from './review-rounds.mjs';
 
 export { reviewEnvironment } from "./model-environment.mjs";
 import { packDefaults, readBaseConfig } from './settings.mjs';
@@ -87,6 +87,7 @@ export const requireCleanTree = cwd => requireThat(git(cwd, "status", "--porcela
 
 export function startGate(request, { beforeSpawn = false } = {}) {
   requireThat(identity(request), "missing pack identity");
+  let pins;
   if (request.attempt !== undefined) {
     requireThat(path.isAbsolute(request.root ?? '') && /^[A-Z][A-Z0-9]*-\d+$/.test(request.issue) &&
       Number.isInteger(request.attempt) && request.attempt > 0, 'invalid startup dispatch binding');
@@ -95,7 +96,6 @@ export function startGate(request, { beforeSpawn = false } = {}) {
     const registry = readJson(path.join(request.root, 'workers.json')), entry = registry[request.issue];
     const attemptsFile = path.join(request.root, 'attempts.json');
     const used = fs.existsSync(attemptsFile) ? readJson(attemptsFile)[request.issue] ?? 0 : 0;
-    let pins;
     if (beforeSpawn) {
       requireThat(used + 1 === request.attempt && (!entry || entry.attempt < request.attempt), 'stale dispatch attempt');
       pins = readJson(file);
@@ -117,6 +117,7 @@ export function startGate(request, { beforeSpawn = false } = {}) {
   const base = git(request.worktree, "rev-parse", "--verify", `${request.base}^{commit}`);
   requireThat(git(request.worktree, "merge-base", "HEAD", base) === base, "branch does not contain dispatched base");
   requireCleanTree(request.worktree);
+  if (pins && needsGreptileDecision(pins)) withHostRunLock(request.worktree, () => {});
   return "pack identity, branch base and clean tree verified";
 }
 

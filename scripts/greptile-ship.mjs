@@ -5,6 +5,8 @@ import { atomicJson, digest, readJson, withLock } from './runtime.mjs';
 import { ghJson, readPrIssueComments, SHIP_MARKER } from './pr-publications.mjs';
 import { HostRunBusy, hostRunsInProgress, withHostRunLock } from './review-rounds.mjs';
 
+export { greptileModeAtBase } from './settings.mjs';
+
 export const GREPTILE_CHECK = 'Greptile Review';
 export const GREPTILE_WINDOW_MS = 30 * 60_000;
 const SHA = /^[a-f0-9]{40}$/;
@@ -23,13 +25,6 @@ export const greptileAppCheck = check => {
   const app = check.checkSuite?.app ?? check.app;
   return check.__typename !== 'StatusContext' && (/^(greptile-apps|greptile)$/.test(app?.slug ?? '') || app?.id === 867647);
 };
-export function greptileModeAtBase(mode, readConfig) {
-  if (mode !== 'own') return mode;
-  const config = readConfig();
-  need(config && typeof config === 'object' && !Array.isArray(config), 'base Greptile settings must be a JSON object');
-  return Array.isArray(config.autoReview) && config.autoReview.length === 0 ? 'on-demand' : mode;
-}
-
 export function greptileDecisionInput(action, reason) {
   need(action === 'call' || action === 'skip', 'Greptile decision must be call or skip');
   need(typeof reason === 'string' && reason.trim(), 'Greptile decision requires a nonempty reason');

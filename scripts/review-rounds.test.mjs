@@ -14,6 +14,31 @@ const scripts = path.dirname(fileURLToPath(import.meta.url));
 const head = "c".repeat(40);
 const request = (root, n = 1, extra = {}) => ({ collectionId: `preflight-collect:${head}:${n}`, head, root, collect: false, ...extra });
 
+test("host verification needs a directory lock tool only when a pinned attempt can read Greptile decisions", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-host-lock-tool-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const evidenceRoot = path.join(root, "evidence"), pinsFile = path.join(root, "dispatch/MONO-1-a1/pins.json");
+  fs.mkdirSync(path.dirname(pinsFile), { recursive: true });
+  const collectionId = `preflight-collect:${head}:1`;
+  const run = () => spawnSync(process.execPath, ["--input-type=module", "--eval", `
+    import { openHostRun } from ${JSON.stringify(new URL("./review-rounds.mjs", import.meta.url).href)};
+    openHostRun(...${JSON.stringify([evidenceRoot, collectionId, pinsFile])});
+  `], {
+    encoding: "utf8", env: { ...process.env, PATH: "" },
+  });
+  fs.writeFileSync(pinsFile, JSON.stringify({ evidenceRoot, shipBotMode: "none" }));
+  const legacy = run();
+  assert.equal(legacy.status, 0, legacy.stderr);
+  const marker = hostRunMarker(evidenceRoot, collectionId);
+  assert.ok(fs.existsSync(marker));
+  fs.unlinkSync(marker);
+  fs.writeFileSync(pinsFile, JSON.stringify({ evidenceRoot, shipBotMode: "on-demand" }));
+  const onDemand = run();
+  assert.equal(onDemand.status, 1);
+  assert.match(onDemand.stderr, /on-demand Greptile requires (python3|util-linux flock)/);
+  assert.equal(fs.existsSync(marker), false);
+});
+
 test("round-admission-monotonic: a new round waits for the previous result and an admitted collectionId never takes another request", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-rounds-"));
   try {
