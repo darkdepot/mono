@@ -727,7 +727,8 @@ function publicSnapshot(evidence, report) {
   if (render(summarize(snapshot)) !== report) {
     throw new Error("Redaction changed the report. Public observations were not written.");
   }
-  return JSON.stringify(snapshot, null, 2) + "\n";
+  // Keep the generated fixture readable and small enough for the review diff.
+  return JSON.stringify(snapshot, null, 1) + "\n";
 }
 
 function privateEvidencePath(file) {
