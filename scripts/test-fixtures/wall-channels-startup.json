@@ -13,7 +13,7 @@
   "codexStart": [
     {
       "type": "world_state",
-      "payload": {"full": true, "state": {"top_level_tools": {"functions.exec": "internal-tool-hash", "collaboration.send_message": "agent-only"}}}
+      "payload": {"full": true, "state": {"top_level_tools": {"functions.apply_patch": "internal-tool-hash", "collaboration.send_message": "agent-only"}}}
     }
   ],
   "codexConfig": {"result": {"config": {"features": {"apps": true}, "apps": {}, "sandbox_mode": "workspace-write"}}},

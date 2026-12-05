@@ -15,7 +15,7 @@ channels-scout-linear: unverified
 channels-scout-web: unverified
 channels-worker-claude: none
 channels-worker-codex: unverified
-channels-reviewer: none
+channels-reviewer: unverified
 channels-second-voice: unverified
 channels-tester: unverified
 ```
@@ -136,7 +136,7 @@ channels-tester: unverified
 
 - **worker-claude**. Список полный, признаков канала нет.
 
-- **worker-codex**. Не снято — серверы Codex без полного каталога инструментов: 5.
+- **worker-codex**. Не снято — серверы Codex без полного каталога инструментов: 5, полный стартовый список инструментов Codex для последнего запуска, вложенный список Codex functions.exec (ALL_TOOLS).
   - `whatsapp.send_file` · Codex mcpServerStatus/list
   - `whatsapp.send_message` · Codex mcpServerStatus/list
   - `api.mailgun.net` · терминал, сетевые права
@@ -172,9 +172,9 @@ channels-tester: unverified
   - `payments.revolut.com` · терминал, сетевые права
   - `whatsapp-mcp-bridge (localhost:8080)` · терминал, мост на хосте
 
-- **reviewer**. Список полный, признаков канала нет.
+- **reviewer**. Не снято — полный стартовый список инструментов Codex для последнего запуска.
 
-- **second-voice**. Не снято — полный список MCP Codex, конфигурация и полный стартовый список Apps Codex.
+- **second-voice**. Не снято — полный список MCP Codex, конфигурация и полный стартовый список Apps Codex, полный стартовый список инструментов Codex для последнего запуска, вложенный список Codex functions.exec (ALL_TOOLS).
 
 - **tester**. Не снято — Claude system/init.mcp_servers (неполный старт серверов: 9).
   - `gmail.send_message` · Claude system/init.tools
@@ -485,7 +485,7 @@ channels-tester: unverified
   - `payments.revolut.com` · терминал, сетевые права
   - `whatsapp-mcp-bridge (localhost:8080)` · терминал, мост на хосте
 
-- **worker-codex**. Не снято — серверы Codex без полного каталога инструментов: 5.
+- **worker-codex**. Не снято — серверы Codex без полного каталога инструментов: 5, полный стартовый список инструментов Codex для последнего запуска, вложенный список Codex functions.exec (ALL_TOOLS).
   - `notion.send_message` · Codex mcpServerStatus/list
   - `notion.create_meeting` · Codex mcpServerStatus/list
   - `calendar.create_event` · Codex mcpServerStatus/list
@@ -532,7 +532,7 @@ channels-tester: unverified
   - `payments.revolut.com` · терминал, сетевые права
   - `whatsapp-mcp-bridge (localhost:8080)` · терминал, мост на хосте
 
-- **reviewer**. Не снято — серверы Codex без полного каталога инструментов: 5.
+- **reviewer**. Не снято — серверы Codex без полного каталога инструментов: 5, полный стартовый список инструментов Codex для последнего запуска, вложенный список Codex functions.exec (ALL_TOOLS).
   - `notion.send_message` · Codex mcpServerStatus/list
   - `notion.create_meeting` · Codex mcpServerStatus/list
   - `calendar.create_event` · Codex mcpServerStatus/list
@@ -579,7 +579,7 @@ channels-tester: unverified
   - `payments.revolut.com` · терминал, сетевые права
   - `whatsapp-mcp-bridge (localhost:8080)` · терминал, мост на хосте
 
-- **second-voice**. Не снято — серверы Codex без полного каталога инструментов: 5.
+- **second-voice**. Не снято — серверы Codex без полного каталога инструментов: 5, полный стартовый список инструментов Codex для последнего запуска, вложенный список Codex functions.exec (ALL_TOOLS).
   - `notion.send_message` · Codex mcpServerStatus/list
   - `notion.create_meeting` · Codex mcpServerStatus/list
   - `calendar.create_event` · Codex mcpServerStatus/list

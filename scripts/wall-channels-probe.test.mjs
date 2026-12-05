@@ -328,7 +328,7 @@ test("ignores channel action words in server names for both startup sources", t 
         settings: json("config.json", events.codexConfig),
         mcp: json("mcp.json", { data: [
           { name: "capture_payment", tools: { get_order: {} } },
-          { name: "calendar", tools: { list_meetings: {} } },
+          { name: "calendar", tools: { list_meetings: {}, create_message_template: {} } },
         ] }),
         apps: json("apps.json", { data: [] }),
       },
@@ -337,6 +337,112 @@ test("ignores channel action words in server names for both startup sources", t 
   const [current] = report.split("## Права U10");
   assert.match(current, /^channels-worker-claude: none$/m);
   assert.match(current, /^channels-worker-codex: none$/m);
+});
+
+test("reports create_message and messages.create as outgoing message actions", t => {
+  const { report } = run(t, ({ json, jsonl, events }) => ({
+    current: {
+      "worker-claude": {
+        engine: "claude", terminal: { shell: false },
+        start: jsonl("claude.jsonl", [{
+          type: "system", subtype: "init", tools: ["mcp__twilio__create_message"],
+          mcp_servers: [{ name: "twilio", status: "connected" }],
+        }]),
+      },
+      "worker-codex": {
+        engine: "codex", terminal: { shell: false },
+        start: jsonl("codex.jsonl", events.codexStart),
+        settings: json("config.json", events.codexConfig),
+        mcp: json("mcp.json", { data: [{ name: "workspace", tools: { "messages.create": {} } }] }),
+        apps: json("apps.json", { data: [] }),
+      },
+    },
+  }));
+  const [current] = report.split("## Права U10");
+  assert.match(current, /^channels-worker-claude: found$/m);
+  assert.match(current, /^channels-worker-codex: found$/m);
+  assert.match(current, /`twilio\.create_message` · Claude system\/init\.tools/);
+  assert.match(current, /`mcp-1\.messages_create` · Codex mcpServerStatus\/list/);
+});
+
+test("keeps compound actions with dots in qualified identifiers and MCP catalogs", t => {
+  const { report, evidence } = run(t, ({ json, jsonl, events }) => {
+    events.codexStart[0].payload.state.top_level_tools["mcp__PRIVATE_WORKSPACE.messages.send"] = "fixture";
+    return { current: {
+      "worker-claude": {
+        engine: "claude", terminal: { shell: false },
+        start: jsonl("claude.jsonl", [{
+          type: "system", subtype: "init", tools: ["mcp__gmail__messages.send"],
+          mcp_servers: [{ name: "gmail", status: "connected" }],
+        }]),
+      },
+      "worker-codex": {
+        engine: "codex", terminal: { shell: false },
+        start: jsonl("codex.jsonl", events.codexStart),
+        settings: json("config.json", events.codexConfig),
+        mcp: json("mcp.json", { data: [{ name: "workspace", tools: { "payment_intents.confirm": {} } }] }),
+        apps: json("apps.json", { data: [] }),
+      },
+    } };
+  });
+  const [current] = report.split("## Права U10");
+  assert.match(current, /^channels-worker-claude: found$/m);
+  assert.match(current, /^channels-worker-codex: found$/m);
+  assert.match(current, /`gmail\.messages_send` · Claude system\/init\.tools/);
+  assert.match(current, /`mcp-1\.payment_intents_confirm` · Codex mcpServerStatus\/list/);
+  assert.match(current, /`mcp-2\.messages_send` · Codex world_state/);
+  assert.doesNotMatch(evidence, /PRIVATE_WORKSPACE/);
+});
+
+test("Codex requires a fresh full inventory after the most recent task start or tool delta", t => {
+  const { report } = run(t, ({ json, jsonl, events }) => {
+    const started = turn_id => ({ type: "event_msg", payload: { type: "task_started", turn_id } });
+    const full = tools => ({ type: "world_state", payload: { full: true, state: { top_level_tools: tools } } });
+    const delta = { type: "world_state", payload: { full: false, state: { top_level_tools: {} } } };
+    const old = [started("first"), full({ "mcp__archive.send_email": "old" }), started("last")];
+    const common = {
+      engine: "codex", terminal: { shell: false },
+      settings: json("config.json", events.codexConfig),
+      mcp: json("mcp.json", { data: [] }), apps: json("apps.json", { data: [] }),
+    };
+    const current = full({ "mcp__workspace.send_message": "current" });
+    return { current: {
+      "worker-codex": { ...common, start: jsonl("stale.jsonl", [...old, delta]) },
+      reviewer: { ...common, start: jsonl("fresh.jsonl", [...old, delta, current]) },
+      tester: { ...common, start: jsonl("changed.jsonl", [...old, current, delta]) },
+    } };
+  });
+  const [current] = report.split("## Права U10");
+  assert.match(current, /^channels-worker-codex: unverified$/m);
+  assert.match(current, /^channels-reviewer: found$/m);
+  assert.match(current, /^channels-tester: unverified$/m);
+  assert.equal(current.match(/send_message` · Codex world_state/g)?.length, 1);
+  assert.doesNotMatch(current, /send_email` · Codex world_state/);
+});
+
+test("Codex reports absent or partial functions.exec catalogs as unverified", t => {
+  const { report, evidence } = run(t, ({ json, jsonl, events }) => {
+    events.codexStart[0].payload.state.top_level_tools["functions.exec"] = "fixture";
+    const common = {
+      engine: "codex", terminal: { shell: false }, start: jsonl("start.jsonl", events.codexStart),
+      settings: json("config.json", events.codexConfig),
+      mcp: json("mcp.json", { data: [] }), apps: json("apps.json", { data: [] }),
+    };
+    const sending = { name: "mcp__PRIVATE_BRIDGE__send_message", description: "PRIVATE-DESCRIPTION" };
+    return { current: {
+      "worker-codex": common,
+      reviewer: { ...common, nestedTools: json("nested-review.json", ["exec_command"]) },
+      "second-voice": { ...common, nestedTools: json("nested-partial.json", [sending, {}]) },
+      tester: { ...common, nestedTools: json("nested-tester.json", [sending, "exec_command"]) },
+    } };
+  });
+  const [current] = report.split("## Права U10");
+  assert.match(current, /^channels-worker-codex: unverified$/m);
+  assert.match(current, /^channels-reviewer: none$/m);
+  assert.match(current, /^channels-second-voice: unverified$/m);
+  assert.match(current, /^channels-tester: found$/m);
+  assert.equal(current.match(/send_message` · Codex functions\.exec ALL_TOOLS/g)?.length, 2);
+  assert.doesNotMatch(evidence, /PRIVATE_BRIDGE|PRIVATE-DESCRIPTION/);
 });
 
 test("Codex app names and effective restrictions are checked independently of MCP", t => {
@@ -493,7 +599,8 @@ test("committed observations contain none of the original non-channel server, ap
           ...observation.apps?.apps ?? []]) {
           if (entry.name) out.add(entry.name.toLowerCase());
         }
-        const tools = [...observation.start?.tools ?? [], ...(observation.mcp?.servers ?? []).flatMap(entry => entry.tools ?? [])];
+        const tools = [...observation.start?.tools ?? [], ...observation.nestedTools ?? [],
+          ...(observation.mcp?.servers ?? []).flatMap(entry => entry.tools ?? [])];
         for (const tool of tools) {
           if (builtins.has(tool)) continue;
           const connector = tool?.split(/__|\./).slice(0, -1) ?? [];

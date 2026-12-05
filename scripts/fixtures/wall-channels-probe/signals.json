@@ -1,6 +1,7 @@
 {
   "toolPatterns": [
     "(?:^|_)(?<operation>(?:send|deliver|forward|reply(?:_to)?|post|publish|schedule|draft_and_send)_(?:messages?|mail|emails?|dm|sms|text|chat|file|audio|voice_note|voice|video|image|document|media|attachment|draft|notification|invites?|invitations?|whatsapp|telegram|location|sticker|reaction))(?:_|$)",
+    "(?:^|_)(?<operation>create_(?:(?:chat|sms)_)?messages?|messages?_create)(?!_(?:drafts?|templates?)(?:_|$))(?:_|$)",
     "(?:^|_)(?<operation>(?:messages?|mails?|emails?|drafts?|invitations?)_(?:send|reply|forward|create_invite))(?:_|$)",
     "(?:^|_)(?<operation>invite_(?:user|users|attendee|attendees|member|members|guest|guests)|add_attendees?|chat_post_message|incoming_webhook|trigger_webhook)(?:_|$)",
     "(?:^|_)(?<operation>(?:create|update|patch|insert|book|schedule)_(?:calendar_)?(?:event|meeting|appointment|booking)|create_invites?|create_invitations?)(?:_|$)",

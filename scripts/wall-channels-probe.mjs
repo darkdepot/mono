@@ -64,13 +64,26 @@ function claudeStartup(file) {
 }
 
 function codexStartup(file) {
-  const event = readEvents(file).find(e => e?.type === "world_state" && e.payload?.full === true);
-  const inventory = event?.payload?.state?.top_level_tools;
-  return isObject(inventory) ? {
+  let inventory = null;
+  for (const event of readEvents(file)) {
+    if (event?.type === "event_msg" && event.payload?.type === "task_started") inventory = null;
+    if (event?.type !== "world_state") continue;
+    const { full, state } = event.payload ?? {};
+    if (full === true) inventory = isObject(state?.top_level_tools) ? state.top_level_tools : null;
+    else if (isObject(state) && Object.hasOwn(state, "top_level_tools")) inventory = null;
+  }
+  return inventory ? {
     type: "world_state",
     full: true,
+    currentTurn: true,
     tools: names(Object.keys(inventory)),
   } : null;
+}
+
+function codexNestedTools(file) {
+  const catalog = readJson(file);
+  if (!Array.isArray(catalog)) return null;
+  return names(catalog.map(tool => typeof tool === "string" ? tool : tool?.name));
 }
 
 function pageRows(payload) {
@@ -322,6 +335,7 @@ async function captureRole(base, input = {}, timeoutMs) {
   if (engine === "claude") result.start = source(base, input.start, claudeStartup);
   if (engine === "codex") {
     result.start = source(base, input.start, codexStartup);
+    result.nestedTools = source(base, input.nestedTools, codexNestedTools);
     const captured = isObject(input.capture) ? await captureCodex(base, input.capture, timeoutMs) : {};
     result.errors = captured.errors ?? [];
     result.settings ??= captured.settings ?? null;
@@ -403,8 +417,11 @@ function toolService(connector) {
 }
 
 function toolSignal(name, prefix = "", domain = "") {
-  const parts = name.split(/__|\./);
-  const action = parts.pop();
+  // Claude uses mcp__server__action and Codex also uses mcp__server.action.
+  // In either form, dots within the action belong to the tool name.
+  const qualified = /^(mcp)__(.+?)(?:__|\.)(.+)$/.exec(name);
+  const parts = qualified ? qualified.slice(1, 3) : [];
+  const action = qualified?.[3] ?? name;
   const connector = [prefix, ...parts].filter(Boolean).join(".");
   const context = [domain, connector, action].filter(Boolean).join(".");
   const candidate = normalized(action);
@@ -483,8 +500,15 @@ function analyze(role, observation, bridges, current) {
     if (settings?.appsFeature === false && apps?.apps.some(app => app.enabled && app.accessible)) {
       missing.push("согласованный список Apps Codex");
     }
-    if (!start?.tools || hasMissingNames(start.tools)) missing.push("полный стартовый список инструментов Codex");
+    if (start?.currentTurn !== true || start.full !== true || !start.tools || hasMissingNames(start.tools)) {
+      missing.push("полный стартовый список инструментов Codex для последнего запуска");
+    }
     tools(start?.tools, "Codex world_state");
+    if (start?.tools?.includes("functions.exec")) {
+      const { nestedTools } = observation;
+      if (!nestedTools || hasMissingNames(nestedTools)) missing.push("вложенный список Codex functions.exec (ALL_TOOLS)");
+      tools(nestedTools, "Codex functions.exec ALL_TOOLS");
+    }
   } else {
     missing.push("старт роли");
   }
@@ -600,7 +624,7 @@ function redactObservations(evidence) {
       ? candidate : withAction([service, cleanAction].filter(Boolean).join("_"));
   };
   const tools = values => values == null ? null : values.map(name => tool(name));
-  const observation = ({ engine, settings, definition, terminal, start, mcp, apps, errors }) => {
+  const observation = ({ engine, settings, definition, terminal, start, nestedTools, mcp, apps, errors }) => {
     const result = {
       engine: choice(engine, ["claude", "codex"]),
       settings: null,
@@ -649,7 +673,10 @@ function redactObservations(evidence) {
         sandboxMode: choice(settings.sandboxMode, ["read-only", "workspace-write", "danger-full-access"]),
         networkAccess: flag(settings.networkAccess),
       };
-      result.start = start && { type: "world_state", full: flag(start.full), tools: tools(start.tools) };
+      result.start = start && {
+        type: "world_state", full: flag(start.full), currentTurn: flag(start.currentTurn), tools: tools(start.tools),
+      };
+      result.nestedTools = tools(nestedTools);
       result.mcp = mcp && {
         complete: flag(mcp.complete),
         servers: mcp.servers.map(entry => {
