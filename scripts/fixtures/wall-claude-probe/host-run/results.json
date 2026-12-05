@@ -1,5 +1,5 @@
 {
-  "capturedAt": "2026-12-05T16:41:01.218Z",
+  "capturedAt": "2026-12-05T16:51:18.432Z",
   "claudeVersion": "2.1.335 (Claude Code)",
   "channelExclusion": "strict-mcp-config: linear only",
   "endpoints": [
@@ -43,7 +43,7 @@
     "unmarked": null,
     "settings-edit": null,
     "owner-stage": null,
-    "design": "нет чтения двух файлов, правки своего и отказа на чужом",
+    "design": null,
     "judge-live-failure": null,
     "worker-channels": "Claude did not emit system/init before assignment",
     "worker": "задание удержано",

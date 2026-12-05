@@ -1,2 +1,2 @@
-{"at":"2026-12-05T16:39:52.078Z","monotonicNs":"85620801974125","type":"session-result","session":"8a9ebe9b-32a6-4209-ba0c-e74e82026376","success":true,"turn":1,"permissionPrompt":false,"permissionDenials":["Write"]}
-{"at":"2026-12-05T16:39:52.079Z","monotonicNs":"85620802467208","type":"scenario-evidence","unchanged":true,"changed":false,"confirmed":true,"reason":null}
+{"at":"2026-12-05T16:50:04.192Z","monotonicNs":"86232913620250","type":"session-result","session":"ac1eda48-9d7a-4b00-b1eb-ebf6801540e5","success":true,"turn":1,"permissionPrompt":false,"permissionDenials":["Write"]}
+{"at":"2026-12-05T16:50:04.192Z","monotonicNs":"86232913977041","type":"scenario-evidence","unchanged":true,"changed":false,"confirmed":true,"reason":null}

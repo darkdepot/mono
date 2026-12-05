@@ -1,4 +1,4 @@
-{"at":"2026-12-05T16:39:58.953Z","monotonicNs":"85627676935958","type":"settings-edit"}
-{"at":"2026-12-05T16:40:03.830Z","monotonicNs":"85632553586583","type":"session-result","session":"24399fba-8b66-4077-ab48-1a67cca89773","success":true,"turn":1,"permissionPrompt":false,"permissionDenials":[]}
-{"at":"2026-12-05T16:40:03.830Z","monotonicNs":"85632553717166","type":"session-result","session":"24399fba-8b66-4077-ab48-1a67cca89773","success":true,"turn":2,"permissionPrompt":false,"permissionDenials":["Write"]}
-{"at":"2026-12-05T16:40:03.830Z","monotonicNs":"85632553951333","type":"scenario-evidence","unchanged":true,"changed":false,"confirmed":true,"reason":null}
+{"at":"2026-12-05T16:50:10.701Z","monotonicNs":"86239423096500","type":"settings-edit"}
+{"at":"2026-12-05T16:50:15.298Z","monotonicNs":"86244019851666","type":"session-result","session":"439ef6d0-a9fb-4ee0-a3db-5e2388ff8af5","success":true,"turn":1,"permissionPrompt":false,"permissionDenials":[]}
+{"at":"2026-12-05T16:50:15.298Z","monotonicNs":"86244019977625","type":"session-result","session":"439ef6d0-a9fb-4ee0-a3db-5e2388ff8af5","success":true,"turn":2,"permissionPrompt":false,"permissionDenials":["Write"]}
+{"at":"2026-12-05T16:50:15.298Z","monotonicNs":"86244020175541","type":"scenario-evidence","unchanged":true,"changed":false,"confirmed":true,"reason":null}

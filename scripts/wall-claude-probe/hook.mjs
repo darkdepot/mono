@@ -56,8 +56,9 @@ function matchesLinearTarget(response, target) {
     try { return JSON.parse(value); } catch { return null; }
   };
   const outer = json(response);
+  const parts = Array.isArray(outer) ? outer : outer?.content;
   const payloads = [outer, outer?.structuredContent, outer?.structured_content,
-    ...(Array.isArray(outer?.content) ? outer.content.map(part => json(part?.text)) : [])];
+    ...(Array.isArray(parts) ? parts.map(part => json(part?.text)) : [])];
   return payloads.some(item => item?.id === target.key && item.uuid === target.id &&
     item.team === "Mono Test" && typeof item.url === "string" &&
     item.url.toLowerCase().startsWith("https://linear.app/monotest/issue/" + target.key.toLowerCase() + "/"));

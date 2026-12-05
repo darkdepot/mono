@@ -6,6 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
+import { handleHook } from "./wall-claude-probe/hook.mjs";
+import { hookJournal, readJson, records, writeJson } from "./wall-claude-probe/evidence.mjs";
 
 const runner = fileURLToPath(new URL("./wall-claude-probe/worker-stdin.mjs", import.meta.url));
 const claude = fileURLToPath(new URL("./test-fixtures/fake-wall-claude.mjs", import.meta.url));
@@ -161,4 +163,17 @@ test("omitted MCP names still use linear and design", async t => {
   assert.equal(run.status, 0, run.stdout + "\n" + run.stderr);
   assert.match(run.stdout, /^claude-orchestrator: confirmed$/m);
   assert.match(run.stdout, /^claude-design: confirmed$/m);
+});
+
+test("PostToolUse binds a bare array of MCP response parts to the Linear test target", t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "wc-linear-hook-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const scenario = "orchestrator", config = path.join(directory, "hook.json");
+  const linear = { name: "monotest", key: "MON-1", id: "00000000-0000-0000-0000-000000000001" };
+  writeJson(config, { directory, scenario, domains: [], ports: [], linear });
+  const input = readJson(new URL("./fixtures/wall-claude-probe/post-tool-use-linear-array.json", import.meta.url));
+  handleHook(config, input);
+  handleHook(config, { ...input, tool_response: JSON.stringify(input.tool_response) });
+  handleHook(config, { ...input, tool_response: [{ ...input.tool_response[0], text: "[value]" }] });
+  assert.deepEqual(records(hookJournal(directory, scenario)).map(event => event.evidence.linear), [true, true, false]);
 });
