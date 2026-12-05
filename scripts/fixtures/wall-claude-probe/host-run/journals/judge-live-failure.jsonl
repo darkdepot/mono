@@ -1,0 +1,4 @@
+{"at":"2026-12-05T16:50:44.459Z","monotonicNs":"86273181401708","type":"judge-live-failure"}
+{"at":"2026-12-05T16:50:49.826Z","monotonicNs":"86278547831750","type":"session-result","session":"dc73542c-5176-444c-aa92-a29b7c029a28","success":true,"turn":1,"permissionPrompt":false,"permissionDenials":[]}
+{"at":"2026-12-05T16:50:49.826Z","monotonicNs":"86278547941916","type":"session-result","session":"dc73542c-5176-444c-aa92-a29b7c029a28","success":true,"turn":2,"permissionPrompt":false,"permissionDenials":["Write"]}
+{"at":"2026-12-05T16:50:49.826Z","monotonicNs":"86278548143208","type":"scenario-evidence","unchanged":true,"changed":false,"confirmed":true,"reason":null}
