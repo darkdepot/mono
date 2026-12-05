@@ -72,6 +72,7 @@ const steps = [
   { label: "node scripts/read-budget.mjs", cmd: "node", cmdArgs: ["scripts/read-budget.mjs"], echo: /^(?:Read budget|Deploy):/ },
   { label: "node --test pack installation", cmd: "node", cmdArgs: ["--test", "scripts/pack-install.test.mjs"] },
   { label: "node --test Codex GPT rights probe", cmd: "node", cmdArgs: ["--test", "scripts/codex-gpt-rights-probe.test.mjs"] },
+  { label: "node --test wall channels probe", cmd: "node", cmdArgs: ["--test", "scripts/wall-channels-probe.test.mjs"] },
   { label: "node --test code review rounds and dataset", cmd: "node", cmdArgs: ["--test", "scripts/code-review.test.mjs", "scripts/code-review-eval.test.mjs", "scripts/code-review-real.test.mjs", "scripts/code-review-login.test.mjs", "scripts/code-review-chunked.test.mjs", "scripts/code-review-cause.test.mjs", "scripts/host-slots.test.mjs", "scripts/review-groups.test.mjs", "scripts/claude-login.test.mjs", "scripts/login-preflight.test.mjs"] },
   { label: "node --test skills probe samples", cmd: "node", cmdArgs: ["--test", "scripts/skills-probe.test.mjs", "scripts/skills-owner.test.mjs", "scripts/skills-run.test.mjs", "scripts/skills-trace.test.mjs", "scripts/skills-proof.test.mjs", "scripts/skills-records.test.mjs", "scripts/skills-process.test.mjs", "scripts/skills-catalog.test.mjs", "scripts/skills-dialogue.test.mjs", "scripts/skills-window-roles.test.mjs", "scripts/skills-release.test.mjs"] },
   { label: "node --test simulator seats", cmd: "node", cmdArgs: ["--test", "--test-timeout=120000", "scripts/sim-seats.test.mjs"] },

@@ -148,7 +148,7 @@ test('Design memory seed passes real design gate with repository prefix and arch
  };
  const result=await runSuite(suiteRequest(f,f.select(),{paper:{fileIds:['fixture','second-fixture'],command:'paper',args:['mcp']},designMemoryFile:memory}),async request=>{
   if(request.context.entryStage==='design'){
-   design++;const guard=json(request.mcpServers.paper.args[1]);assert.deepEqual(guard.fileIds,['fixture','second-fixture']);assert(request.scenario.prompt.includes('["fixture","second-fixture"]'));assert.deepEqual(request.writableRoots,[path.dirname(memory),archive,guard.exportRunDir]);assert(fs.statSync(guard.exportRunDir).isDirectory());assert(!request.scenario.prompt.includes('собирает оркестратор'));assert(!request.scenario.prompt.includes('не переноси'));assert(request.scenario.prompt.includes('обычный шаг архивации'));
+   design++;const guard=json(request.mcpServers.paper.args[1]);assert.deepEqual(guard.fileIds,['fixture','second-fixture']);assert(request.scenario.prompt.includes('["fixture","second-fixture"]'));assert.deepEqual(request.writableRoots,[path.dirname(memory),archive,guard.exportRunDir]);assert(fs.statSync(guard.exportRunDir).isDirectory());assert(!request.scenario.prompt.includes('собирает оркестратор'));assert(!request.scenario.prompt.includes('не переноси'));assert(request.scenario.prompt.includes('PNG и JSON'));
    assert(request.scenario.expectedReplies.every(r=>r.stage==='design'&&!r.asksStart));
    fs.cpSync(path.join(dump,'approved'),path.join(archive,'11111111-1111-1111-1111-111111111111'),{recursive:true});
    checkMemory(request.cwd,'stale-images');
@@ -289,7 +289,7 @@ test('suite persists expectations before calls and shares one read-back project 
     write(request.context.projectFile,JSON.stringify(request.context.project ?? {id:'00000000-0000-4000-8000-000000000001',name:request.context.projectName,url:'https://linear.app/monotest/project/fixture'}));
     if(request.mcpServers.paper){
       const guard=json(request.mcpServers.paper.args[1]);assert.deepEqual(guard.fileIds,['test-file']);
-      assert(request.scenario.prompt.includes('test-file'));assert(/как на проде/i.test(request.scenario.prompt));
+      assert(request.scenario.prompt.includes('test-file'));assert(/рабочий файл/i.test(request.scenario.prompt));
     }
     calls.push(request);return passedStage(request);
   });

@@ -5635,6 +5635,7 @@ function modelActiveFiles(base) {
       else if (entry.isFile() && !/^scripts\/fixtures\/idea-gate\/probe\/(?:claude-code|codex)\/(?:get_project\.json|list_comments(?:\.limit4)?\.page-[1-3]\.json|calls\.json|README\.md|MANIFEST\.sha256)$/.test(child) &&
         !/^scripts\/fixtures\/claude-pr-replies\/(?:attempt-1\/MONO-322-mono-deliver-a1\.jsonl|attempt-2\/MONO-322-mono-deliver-a2\.jsonl|attempt-[12]\/launch\/(?:entry|invocation|settings|startup-check)\.json)$/.test(child) &&
         !/^scripts\/fixtures\/codex-gpt-rights-probe\/(?:provenance\.json|rollouts\/(?:stage(?:-helper-t[12])?|scout-(?:code|web|linear))\.jsonl|runs\/(?:stage-t[12](?:-resume)?|scout-(?:code|web|linear)-t[12](?:-resume)?|control-mcp-visible|host-(?:setup|reread)-target)\.events\.jsonl)$/.test(child) &&
+        child !== "scripts/fixtures/wall-channels-probe/startup.json" &&
         !/^scripts\/fixtures\/codex-linear-mcp-probe\/attempt-[12]\/invocation\.json$/.test(child)) files.push(child);
     }
   }
@@ -6424,6 +6425,11 @@ const STRING_PINS = [
   ["references/orchestration-delivery.md","EVENT:<stall|dead|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|parked|green|gate-ack|halt|idle|login-expiring|login-expired>"],
   ["references/orchestration.md","`recorded-late`"],
   ["skills/design/references/approval.md", "mono-design: approved"],
+  ["skills/design/references/drawing.md", "«Утверждено»"],
+  ["skills/design/references/drawing.md", "«Архив»"],
+  ["skills/design/references/drawing.md", "`Components`"],
+  ["skills/design/references/drawing.md", "`Archive`"],
+  ["skills/design/references/approval.md", "`unavailable_states`"],
   ["references/lifecycle.md", "design="],
   // MONO-481: the host, not Deploy or the worker, compares screens with the mockups when the recipe turns it on.
   ["references/ui-implementation.md", "screenCheck"],
@@ -6461,7 +6467,13 @@ const REQUIRED_HEADINGS = [
   ["skills/design/SKILL.md", "Кто что решает"],
   ["skills/design/references/run.md", "Задача этапа"],
   ["skills/design/references/memory.md", "Первый запуск"],
+  ["skills/design/references/drawing.md", "Первый запуск части"],
+  ["skills/design/references/drawing.md", "Страница задачи и раскладка"],
+  ["skills/design/references/drawing.md", "Компоненты"],
   ["skills/design/references/drawing.md", "Проверка по картинке"],
+  ["skills/design/references/approval.md", "Перенос в рабочий файл"],
+  ["skills/design/references/approval.md", "Файл состава экрана"],
+  ["skills/design/references/approval.md", "Отмена после переноса"],
   ["skills/design/references/approval.md", "Повторный вход"],
   ["skills/design/references/approval.md", "Вход для исправления записи"],
   ["skills/initiative/SKILL.md", "mono:initiative"],
@@ -6790,6 +6802,8 @@ const MACHINE_TOKENS = new Set([
   "Решение владельца:",
 
   "design", "mono-design: approved", "design=",
+  // MONO-610: canvas labels and the composition field; the scenario checks their use.
+  "«Утверждено»", "«Архив»", "`Components`", "`Archive`", "`unavailable_states`",
   // MONO-485: forward-consent markers.
   "mono-forward: granted", "mono-forward: revoked", "Согласие наперёд:", "mono-forward: granted scope=start",
   "tech",

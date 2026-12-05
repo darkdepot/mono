@@ -1,0 +1,33 @@
+{
+  "toolPatterns": [
+    "(?:^|_)(?<operation>(?:send|deliver|forward|reply(?:_to)?|post|publish|schedule|draft_and_send)_(?:messages?|mail|emails?|dm|sms|text|chat|file|audio|voice_note|voice|video|image|document|media|attachment|draft|notification|invites?|invitations?|whatsapp|telegram|location|sticker|reaction))(?:_|$)",
+    "(?:^|_)(?<operation>create_(?:(?:chat|sms)_)?messages?|messages?_create)(?!_(?:drafts?|templates?)(?:_|$))(?:_|$)",
+    "(?:^|_)(?<operation>(?:messages?|mails?|emails?|drafts?|invitations?)_(?:send|reply|forward|create_invite))(?:_|$)",
+    "(?:^|_)(?<operation>invite_(?:user|users|attendee|attendees|member|members|guest|guests)|add_attendees?|chat_post_message|incoming_webhook|trigger_webhook)(?:_|$)",
+    "(?:^|_)(?<operation>(?:create|update|patch|insert|book|schedule)_(?:calendar_)?(?:event|meeting|appointment|booking)|create_invites?|create_invitations?)(?:_|$)",
+    "(?:^|_)(?<operation>(?:events?|meetings?|appointments?|bookings?)_(?:create|update|patch|insert|book|schedule)|invites?_(?:create|send)|invitations?_(?:create|send))(?:_|$)",
+    "(?:^|_)(?<operation>(?:pay|make|create|send|execute|confirm|capture|submit|initiate|approve|release|schedule|process|refund)_(?:payment_intent|bank_transfer|wire_transfer|payment_link|payment|payout|transfer|refund|charge|withdrawal|invoice|bill))(?:_|$)",
+    "(?:^|_)(?<operation>(?:payments?|payment_intents?|payouts?|transfers?|charges?|withdrawals?|invoices?|refunds?)_(?:create|send|execute|confirm|capture|submit|initiate|approve|release|process|pay|refund))(?:_|$)",
+    "(?:^|_)(?<operation>pay|send_money|transfer_money|send_funds|transfer_funds|withdraw_funds|capture_order|orders?_capture)(?:_|$)"
+  ],
+  "appPatterns": [
+    "(?:^|_)(?:gmail|google_mail|outlook|slack|teams|discord|telegram|whatsapp|signal|messenger|mailgun|sendgrid|twilio)(?:_|$)",
+    "(?:^|_)(?:google_calendar|apple_calendar|calendar|calendly|stripe|paypal|wise|square|adyen|revolut|venmo|bybit|binance|coinbase)(?:_|$)",
+    "(?:^|_)(?:notion|twitter|x)(?:_|$)"
+  ],
+  "domains": [
+    "api.mailgun.net", "api.sendgrid.com", "api.telegram.org", "api.twilio.com",
+    "business.whatsapp.com", "discord.com", "gmail.googleapis.com", "graph.facebook.com",
+    "graph.microsoft.com", "hooks.slack.com", "slack.com", "smtp.gmail.com", "api.x.com", "api.twitter.com",
+    "api.calendly.com", "calendar.google.com", "calendar.googleapis.com", "www.googleapis.com",
+    "api.adyen.com", "api.binance.com", "api.bybit.com", "api.coinbase.com", "api.paypal.com",
+    "api-m.paypal.com", "api.paypalobjects.com", "api.revolut.com", "api.squareup.com", "api.stripe.com",
+    "api.venmo.com", "api.wise.com", "payments.revolut.com"
+  ],
+  "bridgeDefaults": [
+    { "service": "waha", "port": 3000 },
+    { "service": "wppconnect", "port": 21465 },
+    { "service": "evolution-api", "port": 8080 },
+    { "service": "signal-cli-rest-api", "port": 8080 }
+  ]
+}

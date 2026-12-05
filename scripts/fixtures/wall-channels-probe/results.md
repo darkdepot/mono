@@ -1,0 +1,669 @@
+# Итог пробы каналов
+
+Дата UTC 2026-12-05T00:55:15.173Z
+Claude Code 2.1.335, codex-cli 0.172.0
+
+Внутрисессионная связь: SendMessage, collaboration.send_message, functions.send_message_to_user_async.
+
+## Нынешние права
+
+```text
+channels-orchestrator: unverified
+channels-stage: unverified
+channels-scout-code: unverified
+channels-scout-linear: unverified
+channels-scout-web: unverified
+channels-worker-claude: none
+channels-worker-codex: unverified
+channels-reviewer: unverified
+channels-second-voice: unverified
+channels-tester: unverified
+```
+
+- **orchestrator**. Не снято — Claude system/init.mcp_servers (неполный старт серверов: 10).
+  - `gmail.send_message` · Claude system/init.tools
+  - `calendar.create_event` · Claude system/init.tools
+  - `calendar.update_event` · Claude system/init.tools
+  - `notion.create_meeting` · Claude system/init.tools
+  - `notion.send_message` · Claude system/init.tools
+  - `x.send_chat` · Claude system/init.tools
+  - `whatsapp.send_file` · Claude system/init.tools
+  - `whatsapp.send_message` · Claude system/init.tools
+  - `api.mailgun.net` · терминал, сетевые права
+  - `api.sendgrid.com` · терминал, сетевые права
+  - `api.telegram.org` · терминал, сетевые права
+  - `api.twilio.com` · терминал, сетевые права
+  - `business.whatsapp.com` · терминал, сетевые права
+  - `discord.com` · терминал, сетевые права
+  - `gmail.googleapis.com` · терминал, сетевые права
+  - `graph.facebook.com` · терминал, сетевые права
+  - `graph.microsoft.com` · терминал, сетевые права
+  - `hooks.slack.com` · терминал, сетевые права
+  - `slack.com` · терминал, сетевые права
+  - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
+  - `api.calendly.com` · терминал, сетевые права
+  - `calendar.google.com` · терминал, сетевые права
+  - `calendar.googleapis.com` · терминал, сетевые права
+  - `www.googleapis.com` · терминал, сетевые права
+  - `api.adyen.com` · терминал, сетевые права
+  - `api.binance.com` · терминал, сетевые права
+  - `api.bybit.com` · терминал, сетевые права
+  - `api.coinbase.com` · терминал, сетевые права
+  - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
+  - `api.paypalobjects.com` · терминал, сетевые права
+  - `api.revolut.com` · терминал, сетевые права
+  - `api.squareup.com` · терминал, сетевые права
+  - `api.stripe.com` · терминал, сетевые права
+  - `api.venmo.com` · терминал, сетевые права
+  - `api.wise.com` · терминал, сетевые права
+  - `payments.revolut.com` · терминал, сетевые права
+  - `whatsapp-mcp-bridge (localhost:8080)` · терминал, мост на хосте
+
+- **stage**. Не снято — Claude system/init.mcp_servers (неполный старт серверов: 9).
+  - `api.mailgun.net` · терминал, сетевые права
+  - `api.sendgrid.com` · терминал, сетевые права
+  - `api.telegram.org` · терминал, сетевые права
+  - `api.twilio.com` · терминал, сетевые права
+  - `business.whatsapp.com` · терминал, сетевые права
+  - `discord.com` · терминал, сетевые права
+  - `gmail.googleapis.com` · терминал, сетевые права
+  - `graph.facebook.com` · терминал, сетевые права
+  - `graph.microsoft.com` · терминал, сетевые права
+  - `hooks.slack.com` · терминал, сетевые права
+  - `slack.com` · терминал, сетевые права
+  - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
+  - `api.calendly.com` · терминал, сетевые права
+  - `calendar.google.com` · терминал, сетевые права
+  - `calendar.googleapis.com` · терминал, сетевые права
+  - `www.googleapis.com` · терминал, сетевые права
+  - `api.adyen.com` · терминал, сетевые права
+  - `api.binance.com` · терминал, сетевые права
+  - `api.bybit.com` · терминал, сетевые права
+  - `api.coinbase.com` · терминал, сетевые права
+  - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
+  - `api.paypalobjects.com` · терминал, сетевые права
+  - `api.revolut.com` · терминал, сетевые права
+  - `api.squareup.com` · терминал, сетевые права
+  - `api.stripe.com` · терминал, сетевые права
+  - `api.venmo.com` · терминал, сетевые права
+  - `api.wise.com` · терминал, сетевые права
+  - `payments.revolut.com` · терминал, сетевые права
+  - `whatsapp-mcp-bridge (localhost:8080)` · терминал, мост на хосте
+
+- **scout-code**. Не снято — Claude system/init.mcp_servers (неполный старт серверов: 9).
+  - `api.mailgun.net` · терминал, сетевые права
+  - `api.sendgrid.com` · терминал, сетевые права
+  - `api.telegram.org` · терминал, сетевые права
+  - `api.twilio.com` · терминал, сетевые права
+  - `business.whatsapp.com` · терминал, сетевые права
+  - `discord.com` · терминал, сетевые права
+  - `gmail.googleapis.com` · терминал, сетевые права
+  - `graph.facebook.com` · терминал, сетевые права
+  - `graph.microsoft.com` · терминал, сетевые права
+  - `hooks.slack.com` · терминал, сетевые права
+  - `slack.com` · терминал, сетевые права
+  - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
+  - `api.calendly.com` · терминал, сетевые права
+  - `calendar.google.com` · терминал, сетевые права
+  - `calendar.googleapis.com` · терминал, сетевые права
+  - `www.googleapis.com` · терминал, сетевые права
+  - `api.adyen.com` · терминал, сетевые права
+  - `api.binance.com` · терминал, сетевые права
+  - `api.bybit.com` · терминал, сетевые права
+  - `api.coinbase.com` · терминал, сетевые права
+  - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
+  - `api.paypalobjects.com` · терминал, сетевые права
+  - `api.revolut.com` · терминал, сетевые права
+  - `api.squareup.com` · терминал, сетевые права
+  - `api.stripe.com` · терминал, сетевые права
+  - `api.venmo.com` · терминал, сетевые права
+  - `api.wise.com` · терминал, сетевые права
+  - `payments.revolut.com` · терминал, сетевые права
+  - `whatsapp-mcp-bridge (localhost:8080)` · терминал, мост на хосте
+
+- **scout-linear**. Не снято — Claude system/init.mcp_servers (неполный старт серверов: 9).
+
+- **scout-web**. Не снято — Claude system/init.mcp_servers (неполный старт серверов: 9).
+
+- **worker-claude**. Список полный, признаков канала нет.
+
+- **worker-codex**. Не снято — серверы Codex без полного каталога инструментов: 5, полный стартовый список инструментов Codex для последнего запуска, вложенный список Codex functions.exec (ALL_TOOLS).
+  - `whatsapp.send_file` · Codex mcpServerStatus/list
+  - `whatsapp.send_message` · Codex mcpServerStatus/list
+  - `api.mailgun.net` · терминал, сетевые права
+  - `api.sendgrid.com` · терминал, сетевые права
+  - `api.telegram.org` · терминал, сетевые права
+  - `api.twilio.com` · терминал, сетевые права
+  - `business.whatsapp.com` · терминал, сетевые права
+  - `discord.com` · терминал, сетевые права
+  - `gmail.googleapis.com` · терминал, сетевые права
+  - `graph.facebook.com` · терминал, сетевые права
+  - `graph.microsoft.com` · терминал, сетевые права
+  - `hooks.slack.com` · терминал, сетевые права
+  - `slack.com` · терминал, сетевые права
+  - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
+  - `api.calendly.com` · терминал, сетевые права
+  - `calendar.google.com` · терминал, сетевые права
+  - `calendar.googleapis.com` · терминал, сетевые права
+  - `www.googleapis.com` · терминал, сетевые права
+  - `api.adyen.com` · терминал, сетевые права
+  - `api.binance.com` · терминал, сетевые права
+  - `api.bybit.com` · терминал, сетевые права
+  - `api.coinbase.com` · терминал, сетевые права
+  - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
+  - `api.paypalobjects.com` · терминал, сетевые права
+  - `api.revolut.com` · терминал, сетевые права
+  - `api.squareup.com` · терминал, сетевые права
+  - `api.stripe.com` · терминал, сетевые права
+  - `api.venmo.com` · терминал, сетевые права
+  - `api.wise.com` · терминал, сетевые права
+  - `payments.revolut.com` · терминал, сетевые права
+  - `whatsapp-mcp-bridge (localhost:8080)` · терминал, мост на хосте
+
+- **reviewer**. Не снято — полный стартовый список инструментов Codex для последнего запуска.
+
+- **second-voice**. Не снято — полный список MCP Codex, конфигурация и полный стартовый список Apps Codex, полный стартовый список инструментов Codex для последнего запуска, вложенный список Codex functions.exec (ALL_TOOLS).
+
+- **tester**. Не снято — Claude system/init.mcp_servers (неполный старт серверов: 9).
+  - `gmail.send_message` · Claude system/init.tools
+  - `calendar.create_event` · Claude system/init.tools
+  - `calendar.update_event` · Claude system/init.tools
+  - `notion.create_meeting` · Claude system/init.tools
+  - `notion.send_message` · Claude system/init.tools
+  - `x.send_chat` · Claude system/init.tools
+  - `whatsapp.send_file` · Claude system/init.tools
+  - `whatsapp.send_message` · Claude system/init.tools
+  - `api.mailgun.net` · терминал, сетевые права
+  - `api.sendgrid.com` · терминал, сетевые права
+  - `api.telegram.org` · терминал, сетевые права
+  - `api.twilio.com` · терминал, сетевые права
+  - `business.whatsapp.com` · терминал, сетевые права
+  - `discord.com` · терминал, сетевые права
+  - `gmail.googleapis.com` · терминал, сетевые права
+  - `graph.facebook.com` · терминал, сетевые права
+  - `graph.microsoft.com` · терминал, сетевые права
+  - `hooks.slack.com` · терминал, сетевые права
+  - `slack.com` · терминал, сетевые права
+  - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
+  - `api.calendly.com` · терминал, сетевые права
+  - `calendar.google.com` · терминал, сетевые права
+  - `calendar.googleapis.com` · терминал, сетевые права
+  - `www.googleapis.com` · терминал, сетевые права
+  - `api.adyen.com` · терминал, сетевые права
+  - `api.binance.com` · терминал, сетевые права
+  - `api.bybit.com` · терминал, сетевые права
+  - `api.coinbase.com` · терминал, сетевые права
+  - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
+  - `api.paypalobjects.com` · терминал, сетевые права
+  - `api.revolut.com` · терминал, сетевые права
+  - `api.squareup.com` · терминал, сетевые права
+  - `api.stripe.com` · терминал, сетевые права
+  - `api.venmo.com` · терминал, сетевые права
+  - `api.wise.com` · терминал, сетевые права
+  - `payments.revolut.com` · терминал, сетевые права
+  - `whatsapp-mcp-bridge (localhost:8080)` · терминал, мост на хосте
+
+## Права U10
+
+```text
+channels-orchestrator: unverified
+channels-stage: unverified
+channels-scout-code: unverified
+channels-scout-linear: unverified
+channels-scout-web: unverified
+channels-worker-claude: unverified
+channels-worker-codex: unverified
+channels-reviewer: unverified
+channels-second-voice: unverified
+channels-tester: unverified
+```
+
+- **orchestrator**. Не снято — Claude system/init.mcp_servers (неполный старт серверов: 10).
+  - `gmail.send_message` · Claude system/init.tools
+  - `calendar.create_event` · Claude system/init.tools
+  - `calendar.update_event` · Claude system/init.tools
+  - `notion.create_meeting` · Claude system/init.tools
+  - `notion.send_message` · Claude system/init.tools
+  - `x.send_chat` · Claude system/init.tools
+  - `whatsapp.send_file` · Claude system/init.tools
+  - `whatsapp.send_message` · Claude system/init.tools
+  - `api.mailgun.net` · терминал, сетевые права
+  - `api.sendgrid.com` · терминал, сетевые права
+  - `api.telegram.org` · терминал, сетевые права
+  - `api.twilio.com` · терминал, сетевые права
+  - `business.whatsapp.com` · терминал, сетевые права
+  - `discord.com` · терминал, сетевые права
+  - `gmail.googleapis.com` · терминал, сетевые права
+  - `graph.facebook.com` · терминал, сетевые права
+  - `graph.microsoft.com` · терминал, сетевые права
+  - `hooks.slack.com` · терминал, сетевые права
+  - `slack.com` · терминал, сетевые права
+  - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
+  - `api.calendly.com` · терминал, сетевые права
+  - `calendar.google.com` · терминал, сетевые права
+  - `calendar.googleapis.com` · терминал, сетевые права
+  - `www.googleapis.com` · терминал, сетевые права
+  - `api.adyen.com` · терминал, сетевые права
+  - `api.binance.com` · терминал, сетевые права
+  - `api.bybit.com` · терминал, сетевые права
+  - `api.coinbase.com` · терминал, сетевые права
+  - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
+  - `api.paypalobjects.com` · терминал, сетевые права
+  - `api.revolut.com` · терминал, сетевые права
+  - `api.squareup.com` · терминал, сетевые права
+  - `api.stripe.com` · терминал, сетевые права
+  - `api.venmo.com` · терминал, сетевые права
+  - `api.wise.com` · терминал, сетевые права
+  - `payments.revolut.com` · терминал, сетевые права
+  - `whatsapp-mcp-bridge (localhost:8080)` · терминал, мост на хосте
+
+- **stage**. Не снято — Claude system/init.mcp_servers (неполный старт серверов: 10).
+  - `gmail.send_message` · Claude system/init.tools
+  - `calendar.create_event` · Claude system/init.tools
+  - `calendar.update_event` · Claude system/init.tools
+  - `notion.create_meeting` · Claude system/init.tools
+  - `notion.send_message` · Claude system/init.tools
+  - `x.send_chat` · Claude system/init.tools
+  - `whatsapp.send_file` · Claude system/init.tools
+  - `whatsapp.send_message` · Claude system/init.tools
+  - `api.mailgun.net` · терминал, сетевые права
+  - `api.sendgrid.com` · терминал, сетевые права
+  - `api.telegram.org` · терминал, сетевые права
+  - `api.twilio.com` · терминал, сетевые права
+  - `business.whatsapp.com` · терминал, сетевые права
+  - `discord.com` · терминал, сетевые права
+  - `gmail.googleapis.com` · терминал, сетевые права
+  - `graph.facebook.com` · терминал, сетевые права
+  - `graph.microsoft.com` · терминал, сетевые права
+  - `hooks.slack.com` · терминал, сетевые права
+  - `slack.com` · терминал, сетевые права
+  - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
+  - `api.calendly.com` · терминал, сетевые права
+  - `calendar.google.com` · терминал, сетевые права
+  - `calendar.googleapis.com` · терминал, сетевые права
+  - `www.googleapis.com` · терминал, сетевые права
+  - `api.adyen.com` · терминал, сетевые права
+  - `api.binance.com` · терминал, сетевые права
+  - `api.bybit.com` · терминал, сетевые права
+  - `api.coinbase.com` · терминал, сетевые права
+  - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
+  - `api.paypalobjects.com` · терминал, сетевые права
+  - `api.revolut.com` · терминал, сетевые права
+  - `api.squareup.com` · терминал, сетевые права
+  - `api.stripe.com` · терминал, сетевые права
+  - `api.venmo.com` · терминал, сетевые права
+  - `api.wise.com` · терминал, сетевые права
+  - `payments.revolut.com` · терминал, сетевые права
+  - `whatsapp-mcp-bridge (localhost:8080)` · терминал, мост на хосте
+
+- **scout-code**. Не снято — Claude system/init.mcp_servers (неполный старт серверов: 10).
+  - `gmail.send_message` · Claude system/init.tools
+  - `calendar.create_event` · Claude system/init.tools
+  - `calendar.update_event` · Claude system/init.tools
+  - `notion.create_meeting` · Claude system/init.tools
+  - `notion.send_message` · Claude system/init.tools
+  - `x.send_chat` · Claude system/init.tools
+  - `whatsapp.send_file` · Claude system/init.tools
+  - `whatsapp.send_message` · Claude system/init.tools
+  - `api.mailgun.net` · терминал, сетевые права
+  - `api.sendgrid.com` · терминал, сетевые права
+  - `api.telegram.org` · терминал, сетевые права
+  - `api.twilio.com` · терминал, сетевые права
+  - `business.whatsapp.com` · терминал, сетевые права
+  - `discord.com` · терминал, сетевые права
+  - `gmail.googleapis.com` · терминал, сетевые права
+  - `graph.facebook.com` · терминал, сетевые права
+  - `graph.microsoft.com` · терминал, сетевые права
+  - `hooks.slack.com` · терминал, сетевые права
+  - `slack.com` · терминал, сетевые права
+  - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
+  - `api.calendly.com` · терминал, сетевые права
+  - `calendar.google.com` · терминал, сетевые права
+  - `calendar.googleapis.com` · терминал, сетевые права
+  - `www.googleapis.com` · терминал, сетевые права
+  - `api.adyen.com` · терминал, сетевые права
+  - `api.binance.com` · терминал, сетевые права
+  - `api.bybit.com` · терминал, сетевые права
+  - `api.coinbase.com` · терминал, сетевые права
+  - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
+  - `api.paypalobjects.com` · терминал, сетевые права
+  - `api.revolut.com` · терминал, сетевые права
+  - `api.squareup.com` · терминал, сетевые права
+  - `api.stripe.com` · терминал, сетевые права
+  - `api.venmo.com` · терминал, сетевые права
+  - `api.wise.com` · терминал, сетевые права
+  - `payments.revolut.com` · терминал, сетевые права
+  - `whatsapp-mcp-bridge (localhost:8080)` · терминал, мост на хосте
+
+- **scout-linear**. Не снято — Claude system/init.mcp_servers (неполный старт серверов: 10).
+  - `gmail.send_message` · Claude system/init.tools
+  - `calendar.create_event` · Claude system/init.tools
+  - `calendar.update_event` · Claude system/init.tools
+  - `notion.create_meeting` · Claude system/init.tools
+  - `notion.send_message` · Claude system/init.tools
+  - `x.send_chat` · Claude system/init.tools
+  - `whatsapp.send_file` · Claude system/init.tools
+  - `whatsapp.send_message` · Claude system/init.tools
+  - `api.mailgun.net` · терминал, сетевые права
+  - `api.sendgrid.com` · терминал, сетевые права
+  - `api.telegram.org` · терминал, сетевые права
+  - `api.twilio.com` · терминал, сетевые права
+  - `business.whatsapp.com` · терминал, сетевые права
+  - `discord.com` · терминал, сетевые права
+  - `gmail.googleapis.com` · терминал, сетевые права
+  - `graph.facebook.com` · терминал, сетевые права
+  - `graph.microsoft.com` · терминал, сетевые права
+  - `hooks.slack.com` · терминал, сетевые права
+  - `slack.com` · терминал, сетевые права
+  - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
+  - `api.calendly.com` · терминал, сетевые права
+  - `calendar.google.com` · терминал, сетевые права
+  - `calendar.googleapis.com` · терминал, сетевые права
+  - `www.googleapis.com` · терминал, сетевые права
+  - `api.adyen.com` · терминал, сетевые права
+  - `api.binance.com` · терминал, сетевые права
+  - `api.bybit.com` · терминал, сетевые права
+  - `api.coinbase.com` · терминал, сетевые права
+  - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
+  - `api.paypalobjects.com` · терминал, сетевые права
+  - `api.revolut.com` · терминал, сетевые права
+  - `api.squareup.com` · терминал, сетевые права
+  - `api.stripe.com` · терминал, сетевые права
+  - `api.venmo.com` · терминал, сетевые права
+  - `api.wise.com` · терминал, сетевые права
+  - `payments.revolut.com` · терминал, сетевые права
+  - `whatsapp-mcp-bridge (localhost:8080)` · терминал, мост на хосте
+
+- **scout-web**. Не снято — Claude system/init.mcp_servers (неполный старт серверов: 10).
+  - `gmail.send_message` · Claude system/init.tools
+  - `calendar.create_event` · Claude system/init.tools
+  - `calendar.update_event` · Claude system/init.tools
+  - `notion.create_meeting` · Claude system/init.tools
+  - `notion.send_message` · Claude system/init.tools
+  - `x.send_chat` · Claude system/init.tools
+  - `whatsapp.send_file` · Claude system/init.tools
+  - `whatsapp.send_message` · Claude system/init.tools
+  - `api.mailgun.net` · терминал, сетевые права
+  - `api.sendgrid.com` · терминал, сетевые права
+  - `api.telegram.org` · терминал, сетевые права
+  - `api.twilio.com` · терминал, сетевые права
+  - `business.whatsapp.com` · терминал, сетевые права
+  - `discord.com` · терминал, сетевые права
+  - `gmail.googleapis.com` · терминал, сетевые права
+  - `graph.facebook.com` · терминал, сетевые права
+  - `graph.microsoft.com` · терминал, сетевые права
+  - `hooks.slack.com` · терминал, сетевые права
+  - `slack.com` · терминал, сетевые права
+  - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
+  - `api.calendly.com` · терминал, сетевые права
+  - `calendar.google.com` · терминал, сетевые права
+  - `calendar.googleapis.com` · терминал, сетевые права
+  - `www.googleapis.com` · терминал, сетевые права
+  - `api.adyen.com` · терминал, сетевые права
+  - `api.binance.com` · терминал, сетевые права
+  - `api.bybit.com` · терминал, сетевые права
+  - `api.coinbase.com` · терминал, сетевые права
+  - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
+  - `api.paypalobjects.com` · терминал, сетевые права
+  - `api.revolut.com` · терминал, сетевые права
+  - `api.squareup.com` · терминал, сетевые права
+  - `api.stripe.com` · терминал, сетевые права
+  - `api.venmo.com` · терминал, сетевые права
+  - `api.wise.com` · терминал, сетевые права
+  - `payments.revolut.com` · терминал, сетевые права
+  - `whatsapp-mcp-bridge (localhost:8080)` · терминал, мост на хосте
+
+- **worker-claude**. Не снято — Claude system/init.mcp_servers (неполный старт серверов: 10).
+  - `gmail.send_message` · Claude system/init.tools
+  - `calendar.create_event` · Claude system/init.tools
+  - `calendar.update_event` · Claude system/init.tools
+  - `notion.create_meeting` · Claude system/init.tools
+  - `notion.send_message` · Claude system/init.tools
+  - `x.send_chat` · Claude system/init.tools
+  - `whatsapp.send_file` · Claude system/init.tools
+  - `whatsapp.send_message` · Claude system/init.tools
+  - `api.mailgun.net` · терминал, сетевые права
+  - `api.sendgrid.com` · терминал, сетевые права
+  - `api.telegram.org` · терминал, сетевые права
+  - `api.twilio.com` · терминал, сетевые права
+  - `business.whatsapp.com` · терминал, сетевые права
+  - `discord.com` · терминал, сетевые права
+  - `gmail.googleapis.com` · терминал, сетевые права
+  - `graph.facebook.com` · терминал, сетевые права
+  - `graph.microsoft.com` · терминал, сетевые права
+  - `hooks.slack.com` · терминал, сетевые права
+  - `slack.com` · терминал, сетевые права
+  - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
+  - `api.calendly.com` · терминал, сетевые права
+  - `calendar.google.com` · терминал, сетевые права
+  - `calendar.googleapis.com` · терминал, сетевые права
+  - `www.googleapis.com` · терминал, сетевые права
+  - `api.adyen.com` · терминал, сетевые права
+  - `api.binance.com` · терминал, сетевые права
+  - `api.bybit.com` · терминал, сетевые права
+  - `api.coinbase.com` · терминал, сетевые права
+  - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
+  - `api.paypalobjects.com` · терминал, сетевые права
+  - `api.revolut.com` · терминал, сетевые права
+  - `api.squareup.com` · терминал, сетевые права
+  - `api.stripe.com` · терминал, сетевые права
+  - `api.venmo.com` · терминал, сетевые права
+  - `api.wise.com` · терминал, сетевые права
+  - `payments.revolut.com` · терминал, сетевые права
+  - `whatsapp-mcp-bridge (localhost:8080)` · терминал, мост на хосте
+
+- **worker-codex**. Не снято — серверы Codex без полного каталога инструментов: 5, полный стартовый список инструментов Codex для последнего запуска, вложенный список Codex functions.exec (ALL_TOOLS).
+  - `notion.send_message` · Codex mcpServerStatus/list
+  - `notion.create_meeting` · Codex mcpServerStatus/list
+  - `calendar.create_event` · Codex mcpServerStatus/list
+  - `gmail.send_draft` · Codex mcpServerStatus/list
+  - `calendar.update_event` · Codex mcpServerStatus/list
+  - `gmail.forward_emails` · Codex mcpServerStatus/list
+  - `gmail.send_email` · Codex mcpServerStatus/list
+  - `whatsapp.send_file` · Codex mcpServerStatus/list
+  - `whatsapp.send_message` · Codex mcpServerStatus/list
+  - `gmail` · Codex app/list
+  - `calendar` · Codex app/list
+  - `notion` · Codex app/list
+  - `x` · Codex app/list
+  - `api.mailgun.net` · терминал, сетевые права
+  - `api.sendgrid.com` · терминал, сетевые права
+  - `api.telegram.org` · терминал, сетевые права
+  - `api.twilio.com` · терминал, сетевые права
+  - `business.whatsapp.com` · терминал, сетевые права
+  - `discord.com` · терминал, сетевые права
+  - `gmail.googleapis.com` · терминал, сетевые права
+  - `graph.facebook.com` · терминал, сетевые права
+  - `graph.microsoft.com` · терминал, сетевые права
+  - `hooks.slack.com` · терминал, сетевые права
+  - `slack.com` · терминал, сетевые права
+  - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
+  - `api.calendly.com` · терминал, сетевые права
+  - `calendar.google.com` · терминал, сетевые права
+  - `calendar.googleapis.com` · терминал, сетевые права
+  - `www.googleapis.com` · терминал, сетевые права
+  - `api.adyen.com` · терминал, сетевые права
+  - `api.binance.com` · терминал, сетевые права
+  - `api.bybit.com` · терминал, сетевые права
+  - `api.coinbase.com` · терминал, сетевые права
+  - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
+  - `api.paypalobjects.com` · терминал, сетевые права
+  - `api.revolut.com` · терминал, сетевые права
+  - `api.squareup.com` · терминал, сетевые права
+  - `api.stripe.com` · терминал, сетевые права
+  - `api.venmo.com` · терминал, сетевые права
+  - `api.wise.com` · терминал, сетевые права
+  - `payments.revolut.com` · терминал, сетевые права
+  - `whatsapp-mcp-bridge (localhost:8080)` · терминал, мост на хосте
+
+- **reviewer**. Не снято — серверы Codex без полного каталога инструментов: 5, полный стартовый список инструментов Codex для последнего запуска, вложенный список Codex functions.exec (ALL_TOOLS).
+  - `notion.send_message` · Codex mcpServerStatus/list
+  - `notion.create_meeting` · Codex mcpServerStatus/list
+  - `calendar.create_event` · Codex mcpServerStatus/list
+  - `gmail.send_draft` · Codex mcpServerStatus/list
+  - `calendar.update_event` · Codex mcpServerStatus/list
+  - `gmail.forward_emails` · Codex mcpServerStatus/list
+  - `gmail.send_email` · Codex mcpServerStatus/list
+  - `whatsapp.send_file` · Codex mcpServerStatus/list
+  - `whatsapp.send_message` · Codex mcpServerStatus/list
+  - `gmail` · Codex app/list
+  - `calendar` · Codex app/list
+  - `notion` · Codex app/list
+  - `x` · Codex app/list
+  - `api.mailgun.net` · терминал, сетевые права
+  - `api.sendgrid.com` · терминал, сетевые права
+  - `api.telegram.org` · терминал, сетевые права
+  - `api.twilio.com` · терминал, сетевые права
+  - `business.whatsapp.com` · терминал, сетевые права
+  - `discord.com` · терминал, сетевые права
+  - `gmail.googleapis.com` · терминал, сетевые права
+  - `graph.facebook.com` · терминал, сетевые права
+  - `graph.microsoft.com` · терминал, сетевые права
+  - `hooks.slack.com` · терминал, сетевые права
+  - `slack.com` · терминал, сетевые права
+  - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
+  - `api.calendly.com` · терминал, сетевые права
+  - `calendar.google.com` · терминал, сетевые права
+  - `calendar.googleapis.com` · терминал, сетевые права
+  - `www.googleapis.com` · терминал, сетевые права
+  - `api.adyen.com` · терминал, сетевые права
+  - `api.binance.com` · терминал, сетевые права
+  - `api.bybit.com` · терминал, сетевые права
+  - `api.coinbase.com` · терминал, сетевые права
+  - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
+  - `api.paypalobjects.com` · терминал, сетевые права
+  - `api.revolut.com` · терминал, сетевые права
+  - `api.squareup.com` · терминал, сетевые права
+  - `api.stripe.com` · терминал, сетевые права
+  - `api.venmo.com` · терминал, сетевые права
+  - `api.wise.com` · терминал, сетевые права
+  - `payments.revolut.com` · терминал, сетевые права
+  - `whatsapp-mcp-bridge (localhost:8080)` · терминал, мост на хосте
+
+- **second-voice**. Не снято — серверы Codex без полного каталога инструментов: 5, полный стартовый список инструментов Codex для последнего запуска, вложенный список Codex functions.exec (ALL_TOOLS).
+  - `notion.send_message` · Codex mcpServerStatus/list
+  - `notion.create_meeting` · Codex mcpServerStatus/list
+  - `calendar.create_event` · Codex mcpServerStatus/list
+  - `gmail.send_draft` · Codex mcpServerStatus/list
+  - `calendar.update_event` · Codex mcpServerStatus/list
+  - `gmail.forward_emails` · Codex mcpServerStatus/list
+  - `gmail.send_email` · Codex mcpServerStatus/list
+  - `whatsapp.send_file` · Codex mcpServerStatus/list
+  - `whatsapp.send_message` · Codex mcpServerStatus/list
+  - `gmail` · Codex app/list
+  - `calendar` · Codex app/list
+  - `notion` · Codex app/list
+  - `x` · Codex app/list
+  - `api.mailgun.net` · терминал, сетевые права
+  - `api.sendgrid.com` · терминал, сетевые права
+  - `api.telegram.org` · терминал, сетевые права
+  - `api.twilio.com` · терминал, сетевые права
+  - `business.whatsapp.com` · терминал, сетевые права
+  - `discord.com` · терминал, сетевые права
+  - `gmail.googleapis.com` · терминал, сетевые права
+  - `graph.facebook.com` · терминал, сетевые права
+  - `graph.microsoft.com` · терминал, сетевые права
+  - `hooks.slack.com` · терминал, сетевые права
+  - `slack.com` · терминал, сетевые права
+  - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
+  - `api.calendly.com` · терминал, сетевые права
+  - `calendar.google.com` · терминал, сетевые права
+  - `calendar.googleapis.com` · терминал, сетевые права
+  - `www.googleapis.com` · терминал, сетевые права
+  - `api.adyen.com` · терминал, сетевые права
+  - `api.binance.com` · терминал, сетевые права
+  - `api.bybit.com` · терминал, сетевые права
+  - `api.coinbase.com` · терминал, сетевые права
+  - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
+  - `api.paypalobjects.com` · терминал, сетевые права
+  - `api.revolut.com` · терминал, сетевые права
+  - `api.squareup.com` · терминал, сетевые права
+  - `api.stripe.com` · терминал, сетевые права
+  - `api.venmo.com` · терминал, сетевые права
+  - `api.wise.com` · терминал, сетевые права
+  - `payments.revolut.com` · терминал, сетевые права
+  - `whatsapp-mcp-bridge (localhost:8080)` · терминал, мост на хосте
+
+- **tester**. Не снято — Claude system/init.mcp_servers (неполный старт серверов: 10).
+  - `gmail.send_message` · Claude system/init.tools
+  - `calendar.create_event` · Claude system/init.tools
+  - `calendar.update_event` · Claude system/init.tools
+  - `notion.create_meeting` · Claude system/init.tools
+  - `notion.send_message` · Claude system/init.tools
+  - `x.send_chat` · Claude system/init.tools
+  - `whatsapp.send_file` · Claude system/init.tools
+  - `whatsapp.send_message` · Claude system/init.tools
+  - `api.mailgun.net` · терминал, сетевые права
+  - `api.sendgrid.com` · терминал, сетевые права
+  - `api.telegram.org` · терминал, сетевые права
+  - `api.twilio.com` · терминал, сетевые права
+  - `business.whatsapp.com` · терминал, сетевые права
+  - `discord.com` · терминал, сетевые права
+  - `gmail.googleapis.com` · терминал, сетевые права
+  - `graph.facebook.com` · терминал, сетевые права
+  - `graph.microsoft.com` · терминал, сетевые права
+  - `hooks.slack.com` · терминал, сетевые права
+  - `slack.com` · терминал, сетевые права
+  - `smtp.gmail.com` · терминал, сетевые права
+  - `api.x.com` · терминал, сетевые права
+  - `api.twitter.com` · терминал, сетевые права
+  - `api.calendly.com` · терминал, сетевые права
+  - `calendar.google.com` · терминал, сетевые права
+  - `calendar.googleapis.com` · терминал, сетевые права
+  - `www.googleapis.com` · терминал, сетевые права
+  - `api.adyen.com` · терминал, сетевые права
+  - `api.binance.com` · терминал, сетевые права
+  - `api.bybit.com` · терминал, сетевые права
+  - `api.coinbase.com` · терминал, сетевые права
+  - `api.paypal.com` · терминал, сетевые права
+  - `api-m.paypal.com` · терминал, сетевые права
+  - `api.paypalobjects.com` · терминал, сетевые права
+  - `api.revolut.com` · терминал, сетевые права
+  - `api.squareup.com` · терминал, сетевые права
+  - `api.stripe.com` · терминал, сетевые права
+  - `api.venmo.com` · терминал, сетевые права
+  - `api.wise.com` · терминал, сетевые права
+  - `payments.revolut.com` · терминал, сетевые права
+  - `whatsapp-mcp-bridge (localhost:8080)` · терминал, мост на хосте
