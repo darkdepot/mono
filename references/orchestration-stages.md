@@ -56,7 +56,7 @@ question to the owner. Ready alone never starts delivery.
 Use `templates/stage-agent.md` and its adjacent `templates/stage-helper-hook.mjs`.
 The template is outside `agents/` so the plugin cannot register placeholders.
 Build stage and scout definitions under `~/.claude/agents/` using product/stage-specific
-names, never overriding owner-session `mono:*-scout`. Use only exact tool names
+names, distinct from owner-session scouts. Use only exact tool names
 from current host connections, no server wildcard. Default categories: files,
 terminal, helpers, Linear, Paper, Wonder and Figma for design, web search. No mail, finance, browser,
 screen, Desktop sessions or windows without owner action. Host-added tools (e.g.
@@ -80,14 +80,31 @@ matcher `Agent|Task`, invoking the hook with the allowed scout names. It reads
 to `<orchestrator-root>/hooks/` when building definitions and put its absolute path
 in the header; never use a versioned plugin-cache or session-temp operational path.
 
-At every orchestrator start and before each stage launch verify definitions, exact
-tool names against live host connections, no project definition override, scout
-names, hook bytes/path and current session visibility. New/edited definitions are
-visible only to a session started afterward: start a fresh orchestrator session
-before delegation. Missing, unverified or invisible definitions: do not launch;
-report the reason while other Projects proceed. Codex cannot select a restricted
-role/type for its subagent: delegated stages do not run there. Tell the owner:
-«Этапы делегированного проекта идут в Claude Code». Do not substitute broader rights.
+Fill the product, stage, scout names, tool list and hook placeholders. For each
+definition, render the model and effort from current product settings:
+`node <pack-root>/scripts/agent-launch.mjs render --host claude-code --role <role> --config <config> --definition <draft>`.
+Use `stage-<stage>` for the stage and `scout` for each scout built from `agents/`.
+Write the rendered bytes to the selected user definition only when they differ.
+
+Before every stage launch run:
+`node <pack-root>/scripts/agent-launch.mjs check --host claude-code --role stage-<stage> --config <config> --definition <file> --name <name> --session-started <ISO>`.
+Use the actual host session start and loaded definition. Check exact tool names
+against live host connections, hook bytes/path, scout names, current session
+visibility and definition precedence. Launch the exact Agent name with its own
+model and effort. If stale, rebuild and require a fresh orchestrator session
+before delegation. Missing or unverified input stops that launch with the reason
+while other Projects proceed. The stage checks every scout per
+`references/scout-launch.md`. Before accepting the stage turn, verify its own
+session record with `agent-launch.mjs verify --role stage-<stage> --host claude-code --config <config> --log <stage-log> --native`.
+The record must show the resolved model and effort. An interactive Agent uses
+its own transcript. For a print-mode startup probe with a neutral prompt, run
+`agent-launch.mjs stage-probe` with the same role, definition, name and session
+options as `check`, plus `--prompt <file> --log <new-jsonl>`. It explicitly passes
+the resolved `--effort` to `claude -p --agent`, reads the model from `init` and
+the response, and verifies effort in the transcript from the same launch.
+For later verification, use the saved stream with `verify --transcript <file>`.
+Codex cannot select a restricted role/type for its subagent. Tell the owner
+«Этапы делегированного проекта идут в Claude Code».
 
 Append every stage/orchestrator message immediately to
 `.claude/session-views/<этап>-<ключ проекта>-<круг>.md` in the product working

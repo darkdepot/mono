@@ -805,7 +805,7 @@ function authoringMain(argv) {
     if (command === 'record') return recordIdea(options, config);
     if (command === 'helper') {
       if (!['claude-code', 'codex'].includes(options['--host'])) fail('read-failed');
-      // The scout route through the settings reader (the product's choices and aliases), fingerprinted as resolveRole does.
+      // Preserve the inspect-only route and fingerprint. Launches use agent-launch.mjs check/scout.
       const route = roleRoute('scout', config, { host: options['--host'], packRoot: path.resolve(import.meta.dirname, '..') });
       console.log(JSON.stringify({ ...route, fingerprint: digest({ route, configDigest: digest(config) }) }));
       return;

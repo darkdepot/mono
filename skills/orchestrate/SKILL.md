@@ -134,10 +134,9 @@ Workflow states:
      and current host's exact tool names in fixed allowed categories. Copy
      `templates/stage-helper-hook.mjs` into `<orchestrator-root>/hooks/`; use its
      absolute path for PreToolUse `Agent|Task`, allowing only the named scouts.
-     At every start and before launch verify host connections, definitions, hook
-     and session visibility. Edited/new definitions require a new orchestrator
-     session; until then do not launch. Codex delegated stages do not run: tell owner
-     they run in Claude Code. No silent widening of tools or server wildcards.
+     Render and check each launch with `scripts/agent-launch.mjs` per that reference.
+     An outdated definition stops the launch until rebuilt and loaded in a fresh
+     orchestrator session. Verify each agent’s model in its own session record.
    - One Project chain at a time: stage agents ask the same questions and show the
      same result as to owner; answer in words with a reason on that version.
      Idea in your session: show the stage description verbatim as your final

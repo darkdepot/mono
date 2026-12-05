@@ -25,7 +25,7 @@ Routes come from `scripts/settings-defaults.json`. Link roles to `#roles`.
 | `stage-tech-evaluation` | `claude-opus-5-5` | `high` | Tech Evaluation | Owner. |
 | `stage-handoff` | `claude-opus-5-5` | `high` | Handoff | Owner. |
 
-`idea-helper` and `scout` follow the host. Claude scouts require the short alias.
+`idea-helper` and `scout` default to the host. See [stage and scout launches](scout-launch.md).
 
 ## Reviewer and producer
 

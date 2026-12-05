@@ -131,7 +131,13 @@ PRD без `next=`: Handoff проверяет действующую техоц
 Linear, дизайн-Paper/Wonder/Figma и поисковых инструментов. Никаких звёздочек по серверу.
 [Шаблон](templates/stage-agent.md) вне `agents/`, рядом
 [хук](templates/stage-helper-hook.mjs) PreToolUse `Agent|Task`, допускающий только
-имена разведчиков этапа. Определения/путь хука сверяются при старте и перед запуском; изменение требует новой сессии.
+имена разведчиков этапа. Сборка через `agent-launch.mjs render` берёт модель и усилие из настроек роли.
+Перед каждым запуском `agent-launch.mjs check` повторно сверяет модель, вход и
+определение. Устаревшее определение пересобирают и загружают в новой сессии.
+Путь и права хука сверяются при старте и перед запуском.
+У нативного Agent модель и усилие подтверждает его транскрипт. Стартовая проба
+через `claude -p` явно передаёт усилие, сверяет модель по `init` и читает
+усилие из записи той же сессии.
 Это ограничение вызовов, не изоляция. Делегированные этапы в Codex не запускаются. Разговор дописывается
 сразу в `.claude/session-views/<этап>-<ключ проекта>-<круг>.md` продукта,
 при необходимости исключённую через `.git/info/exclude`, со ссылкой в итоге.
@@ -685,7 +691,7 @@ Stages rebuilt under «Mono как продукт» and their shared host refere
 `references/owner-dialog.md` are written in Russian; machine tokens
 (commands, paths, keys and codes) stay English. Other skills remain English;
 Linear templates/examples stay Russian. Idea and Research use `scout`, resolved by
-`idea-gate helper` for `claude-code` or `codex`; `models.roles.scout` overrides
+`agent-launch.mjs check` for `claude-code` or `codex`. `models.roles.scout` overrides
 the host default from the [roles table](references/model-policy.md#roles).
 The `idea-helper` role is retained for now; removal is a separate task after 0.34.0.
 
@@ -831,13 +837,13 @@ UUID берётся из `uuid`, а не из человекочитаемого
 JSON с машинным кодом. Скрипт не обращается в Linear.
 Состав dump и команды также описаны в `node scripts/idea-gate.mjs --help`.
 
-`idea-gate.mjs helper --host claude-code|codex [--config CONFIG]` возвращает
-модель и усилие [role:scout](references/model-policy.md#roles); переопределение —
-`models.roles.scout`. Три агента плагина в `agents/` только читают Linear, код и интернет;
-В Codex встроенный субагент сам читает своё определение по абсолютному пути,
-пропуская шапку; ведущий этапа передаёт задание и контекст. Роль `idea-helper`
-пока сохранена; удаление отдельной задачей после 0.34.0. Добавляйте переопределение `scout` только
-после установки выпуска 0.32.1 во всех затронутых продуктах и хостах.
+`agent-launch.mjs check --role scout` проверяет перед вызовом модель и усилие
+[role:scout](references/model-policy.md#roles) из настроек продукта. Из Codex
+разведчик на GPT идёт встроенным субагентом, точная модель Claude идёт через
+`claude -p`. То же в сессии владельца Claude Code для полного имени модели Claude.
+GPT-разведчик под Claude Code до выпуска его вида получает отказ.
+[Порядок вызова](references/scout-launch.md) описывает списки инструментов,
+проверку записи запущенного помощника и причины отказа.
 
 `scripts/idea-gate.mjs` проверяет запись «да» по снимку без сети.
 `check --mode fresh --dump DIR --config CONFIG` читает сырые ответы Linear в той же

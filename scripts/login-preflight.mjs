@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { packDefaults } from './settings.mjs';
-import { ensureClaudeLogin, keychainService } from './claude-login.mjs';
+import { ensureClaudeLogin, inWorkerSandbox, keychainService } from './claude-login.mjs';
 
 const PROFILE = { claude: ['CLAUDE_CONFIG_DIR', '.claude', 'Claude', 'claude /login'], codex: ['CODEX_HOME', '.codex', 'Codex', 'codex login'] };
 const PROBE_ARGS = { claude: ['--safe-mode', '--setting-sources', '', 'auth', 'status', '--json'], codex: ['login', 'status'] };
@@ -208,7 +208,7 @@ export function checkModels(modelRoutes, { packRoot, env = process.env, catalog 
 }
 
 // Settings and session startup share the launch profiles and reuse each login store's result.
-export async function checkSettingsModels(routes, { packRoot, env = process.env, catalog = codexCatalog, login = probeLoginStatus, transport } = {}) {
+export async function checkSettingsModels(routes, { packRoot, env = process.env, catalog = codexCatalog, login = probeLoginStatus, transport, launchHost } = {}) {
   const claudeModels = packDefaults(packRoot).models.claudeModels;
   const errors = [], warnings = [], pending = new Map();
   let bundled;
@@ -243,6 +243,8 @@ export async function checkSettingsModels(routes, { packRoot, env = process.env,
     const state = await result;
     for (const [label, profile] of routes) {
       if (state === 'missing') errors.push(`${label}: ${PROFILE[profile.engine][2]} не установлен`);
+      else if (profile.engine === 'claude' && launchHost === 'codex' && inWorkerSandbox(env) && (state === false || state === null))
+        errors.push(`${label}: вход Claude не виден из песочницы Codex`);
       else if (state === null) warnings.push(`${label}: вход проверить не удалось`);
       else if (state !== true) errors.push(`${label}: ${loginAdvice(profile, state === false ? 'expired' : state)}`);
     }

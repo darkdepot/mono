@@ -1,8 +1,8 @@
 ---
 name: mono-{{product}}-{{stage}}
 description: Ведёт один этап Mono по заданию оркестратора и возвращает подтверждённую запись и выбранный переход.
-model: sonnet
-effort: medium
+model: {{model}}
+effort: {{effort}}
 tools: {{tools}}
 hooks: {"PreToolUse":[{"matcher":"Agent|Task","hooks":[{"type":"command","command":"node \"{{hook_path}}\" \"{{linear_scout}}\" \"{{code_scout}}\" \"{{web_scout}}\""}]}]}
 ---
@@ -17,6 +17,7 @@ hooks: {"PreToolUse":[{"matcher":"Agent|Task","hooks":[{"type":"command","comman
 словами, без молчаливой замены.
 Разведчики только {{linear_scout}}, {{code_scout}}, {{web_scout}} из задания;
 они имеют свои точные списки инструментов и работают только на чтение.
+Перед каждым вызовом примени `references/scout-launch.md` из корня пакета.
 
 Сборка оркестратором: {{tools}} это точные имена из текущего хоста, без звёздочек;
 категории: файлы, терминал, помощники, Linear, Paper, Wonder и Figma для дизайна, веб-поиск.
