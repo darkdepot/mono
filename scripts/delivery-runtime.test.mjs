@@ -618,6 +618,9 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     const entry = json(path.join(state, "workers.json"))[request.issue];
     assert.deepEqual(entry.capsule.writable_roots, entry.workerWritableRoots);
     assert.equal(entry.capsule.head, head);
+    assert.equal(entry.pins, null);
+    assert.deepEqual(entry.mcpServers, ["linear", "context7", "exa", "figma", "wonder", "paper", "node_repl", "codex_app"]);
+    assert.deepEqual(entry.disabledMcpServers, []);
     assert.equal(entry.modelRoutes.roles['worker-default'].model, entry.model);
     for (const role of ['code-review', 'code-review-checker']) assert.match(entry.modelRoutes.roles[role].fingerprint, /^[a-f0-9]{64}$/);
     assert.equal(entry.stage, "mono-deliver"); assert.equal(entry.attempt, 1);

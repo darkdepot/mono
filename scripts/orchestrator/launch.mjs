@@ -157,8 +157,18 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
     if (candidates.length === 1) gateAckDigest = digest(readJson(candidates[0]));
   }
   const transport = workerTransport(entry.transport) ?? workerTransport("codex-cli");
+  const invocationOptions = { reportsDir: path.join(root, "reports"), roots, prompt, resume };
+  const env = transport.environment(entry.modelRoutes?.roles[entry.model_policy.role], process.env,
+    { ...prepared, tempDir: temporaryDirectory(transport, entry, roots), linearPath: entry.linearPath });
+  let resolved;
+  try { resolved = transport.prepareInvocation?.(entry, invocationOptions, env); }
+  catch (error) {
+    if (!resume) recordLaunchRefusal(root, entry.issue, entry.attempt, error);
+    throw error;
+  }
+  if (resolved) Object.assign(entry, resolved.record);
   managedSettings(entry, root, roots, transport);
-  const invocation = transport.invocation(entry, { reportsDir: path.join(root, "reports"), roots, prompt, resume });
+  const invocation = resolved?.invocation ?? transport.invocation(entry, invocationOptions);
   guard(root, resume);
   const logOffset = fs.statSync(entry.log).size;
   const piped = invocation.stdin !== undefined;
@@ -170,8 +180,7 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
       entry.log.replace(/\.jsonl$/, ".stderr.log"), invocation.command, ...invocation.args] : invocation.args;
     const options = { cwd: entry.worktree, detached: true,
       stdio: piped ? ["pipe", "ignore", "ignore"] : ["ignore", stdout, stderr],
-      env: { ...transport.environment(entry.modelRoutes?.roles[entry.model_policy.role], process.env,
-        { ...prepared, tempDir: temporaryDirectory(transport, entry, roots), linearPath: entry.linearPath }),
+      env: { ...env,
         ...(piped ? { MONO_WORKER_JOURNAL_IDENTITY: JSON.stringify({ issue: entry.issue, attempt: entry.attempt, thread_id: entry.thread_id }) } : {}) } };
     guard(root, resume);
     requireWatcher(root);
@@ -311,6 +320,11 @@ export function checkSpawnAvailability(request) {
   }
   return { file, registry, attemptsFile, attempts, used, cap, uncounted };
 }
+function recordLaunchRefusal(root, issue, attempt, error) {
+  atomicJson(path.join(root, "launch-refusals", `${issue}-a${attempt}.json`),
+    { issue, status: "refused", action: error.message, attempt_registered: false });
+}
+
 export async function spawnWorker(request, preparation = {}) {
   checkRequest(request);
   const transport = selectedTransport(request);
@@ -318,8 +332,8 @@ export async function spawnWorker(request, preparation = {}) {
   const modelRoutes = resolveWorkerPins(request);
   // MONO-548: an issue-only attempt starts only after a fresh owner re-check, whichever entry point launches it
   // (dispatch, or spawn.mjs --request retrying a saved request with --owner-comments).
-  if (launch.pins) {
-    const pinned = readJson(launch.pins.file);
+  const pinned = launch.pins ? readJson(launch.pins.file) : null;
+  if (pinned) {
     if (pinned.packageKind === "issue-only")
       verifyIssueOnlyOwner(readJson(path.join(pinned.idea?.path ?? "", "issue-only.json")), request.ownerComments, request.config);
   } else {
@@ -359,11 +373,11 @@ export async function spawnWorker(request, preparation = {}) {
       try {
         if (logins.refusal) throw new Error(logins.refusal);
         if (models.refusal) throw new Error(models.refusal);
-        linearPath = transport.resolveLinearPath?.({ cwd: request.worktree });
+        // Codex resolves Linear from the same server list and environment it uses to prepare the invocation.
+        if (!transport.prepareInvocation) linearPath = transport.resolveLinearPath?.({ cwd: request.worktree });
       }
       catch (error) {
-        atomicJson(path.join(request.root, "launch-refusals", request.issue + "-a" + (used + 1) + ".json"),
-          { issue: request.issue, status: "refused", action: error.message, attempt_registered: false });
+        recordLaunchRefusal(request.root, request.issue, used + 1, error);
         throw error;
       }
       let prepared;
@@ -373,8 +387,7 @@ export async function spawnWorker(request, preparation = {}) {
         prepared = transport.prepare?.(model_policy, { cwd: request.worktree,
           roots, tempDir: temporaryDirectory(transport, request, roots) });
       } catch (error) {
-        atomicJson(path.join(request.root, "launch-refusals", request.issue + "-a" + (used + 1) + ".json"),
-          { issue: request.issue, status: "refused", action: error.message, attempt_registered: false });
+        recordLaunchRefusal(request.root, request.issue, used + 1, error);
         throw error;
       }
       const gates = request.gates ?? [];
@@ -401,6 +414,7 @@ export async function spawnWorker(request, preparation = {}) {
         capsule: { phase: "code", head: worktreeGit(request.worktree, ["HEAD"]),
           open_queue: [], decisions: [], writable_roots: roots } };
       if (linearPath) entry.linearPath = linearPath;
+      if (transport.prepareInvocation && pinned?.mcpServers !== undefined) entry.mcpServers = pinned.mcpServers;
       entry.loginTargets = logins.records;
       if (gates.length) entry.gates = gates;
       if (prepared?.credentialPaths) entry.githubCredentialPaths = prepared.credentialPaths;
@@ -412,6 +426,7 @@ export async function spawnWorker(request, preparation = {}) {
         registry[request.issue] = entry; atomicJson(file, registry);
         appendLog(log, { type: "mono.launch", timestamp: entry.spawned_at, issue: entry.issue, attempt, modelRoutes, model_policy, model_launch,
           model: entry.model, effort: entry.effort, ...(uncounted ? { uncounted } : {}), ...(request.approach ? { approach: request.approach } : {}),
+          ...(entry.mcpServers ? { mcpServers: entry.mcpServers, disabledMcpServers: entry.disabledMcpServers } : {}),
           ...(sameFamily ? { sameFamilyReview: sameFamily } : {}) });
       } }) }; }
       catch (error) { if (!registry[request.issue]) fs.unlinkSync(log); throw error; }
@@ -454,7 +469,8 @@ export async function resumeWorker(request) {
       try { process.kill(entry.pid, 0); throw new Error("worker process is still live; resume refused"); }
       catch (error) { if (error.code !== "ESRCH") throw error; }
     }
-    if (entry.pins && effectivePins(entry).release === true)
+    const pins = entry.pins ? effectivePins(entry) : null;
+    if (pins?.release === true)
       checkReleaseAvailability(request.root, readJson(path.join(request.root, "workers.json")), entry.issue);
     if (!entry.model_launch?.model_parameter || !entry.model_launch?.effort_parameter) throw new Error("missing launch pins; never backfill a resume from current policy");
     packLayout(entry.packRoot);
@@ -491,17 +507,20 @@ export async function resumeWorker(request) {
     // MONO-509: a resume keeps the Linear path its attempt launched with and refuses when it is gone; an older entry
     // without one launched on the MCP path (with apps disabled) and stays there.
     // MONO-572: a claude-cli attempt from before Linear access resumes without a server (legacyLinearPath).
-    const linearPath = transport.resolveLinearPath?.({ recorded: entry.linearPath ?? transport.legacyLinearPath ?? { kind: "mcp" }, cwd: entry.worktree });
+    const linearPath = transport.prepareInvocation ? null : transport.resolveLinearPath?.({
+      recorded: entry.linearPath ?? transport.legacyLinearPath ?? { kind: "mcp" }, cwd: entry.worktree });
     const updated = { ...entry, ...(linearPath ? { linearPath } : {}), loginTargets: logins.records, capsule: { ...entry.capsule, writable_roots: roots }, writable_roots: roots, workerWritableRoots: roots };
+    if (transport.prepareInvocation && pins?.mcpServers !== undefined) updated.mcpServers = pins.mcpServers;
     if (prepared?.credentialPaths) updated.githubCredentialPaths = [...new Set([...(entry.githubCredentialPaths ?? []), ...prepared.credentialPaths])];
-    const registry = readJson(path.join(request.root, "workers.json")); registry[request.issue] = updated;
-    atomicJson(path.join(request.root, "workers.json"), registry);
     let change = null, retry = null;
     return { entry: updated, retry: () => retry, ...await launchTransport(request.root, updated, prompt, true, prepared, { beforeSpawn() {
       // Recorded at delivery: the review round reads every delivered task change with the Issue.
       if (request.taskChange !== undefined) change = recordTaskChange(path.dirname(entry.pins.file), request.taskChange, prompt);
       // A review retry is recorded at delivery too; the gate reads it only against an environmental streak.
       if (request.reviewRetry) retry = recordReviewRetry(path.dirname(entry.pins.file));
+      const registryFile = path.join(request.root, "workers.json");
+      const registry = readJson(registryFile); registry[request.issue] = updated;
+      atomicJson(registryFile, registry);
     }, onRefusal() {
       if (change) dropTaskChange(path.dirname(entry.pins.file), change);
       if (retry) dropReviewRetry(path.dirname(entry.pins.file), retry);

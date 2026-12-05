@@ -21,6 +21,20 @@ function probe(bin, args, env, cwd) {
   } catch (error) { return { ok: false, error: String(error.stderr || error.message).trim().split("\n")[0] }; }
 }
 
+export function readCodexMcpServers({ bin, env, cwd, flags = [] }) {
+  const listed = probe(bin, [...flags, "mcp", "list", "--json"], env, cwd);
+  if (!listed.ok) throw new Error(`codex mcp list failed: ${listed.error}`);
+  let servers;
+  try { servers = JSON.parse(listed.stdout); }
+  catch { throw new Error("codex mcp list returned no JSON"); }
+  if (!Array.isArray(servers)) throw new Error("codex mcp list did not return a server list");
+  for (const server of servers) {
+    if (typeof server?.name !== "string" || typeof server.enabled !== "boolean")
+      throw new Error(`codex mcp list returned an invalid entry for server ${JSON.stringify(server?.name) ?? "(unnamed)"}`);
+  }
+  return servers;
+}
+
 // A minimal TOML reader for config.toml: dotted keys (quoted parts stay whole), strings, booleans, numbers, simple
 // arrays and inline tables, flattened to path → value. A value it cannot read is recorded under its path as UNREADABLE.
 const UNREADABLE = Symbol("unreadable");
@@ -103,11 +117,8 @@ function linearConnectors(codexHome) {
   }
   return found;
 }
-function mcpState(bin, env, cwd) {
-  const listed = probe(bin, ["mcp", "list", "--json"], env, cwd);
-  if (!listed.ok) return { error: `codex mcp list failed: ${listed.error}` };
-  let servers; try { servers = JSON.parse(listed.stdout); } catch { return { error: "codex mcp list returned no JSON" }; }
-  const server = Array.isArray(servers) ? servers.find(item => item?.name === "linear") : null;
+function mcpState(servers) {
+  const server = servers.find(item => item.name === "linear");
   if (!server) return { usable: false, absent: true, present: false };
   if (server.enabled === false) return { usable: false, present: true, disabled: `mcp_servers.linear is disabled${server.disabled_reason ? ` (${server.disabled_reason})` : ""}` };
   if (!AUTHORIZED.has(server.auth_status)) return { usable: false, present: true, unauthorized: String(server.auth_status ?? "unknown") };
@@ -147,12 +158,13 @@ function appState(bin, env, cwd, codexHome) {
 // The Linear write path for a launch or resume, probed as the worker would run (cwd = its worktree). `recorded` (the path
 // a running attempt launched with) is kept: a resume never switches paths and refuses when its own path is gone.
 // An app path notes whether a linear MCP server exists, so the worker turns it off. Throws "linear-unavailable: ...".
-export function resolveLinearPath({ env = process.env, recorded = null, cwd = process.cwd() } = {}) {
-  const bin = env.MONO_CODEX_PROBE_BIN || "codex";
+export function resolveLinearPath({ env = process.env, recorded = null, cwd = process.cwd(),
+  bin = env.MONO_CODEX_PROBE_BIN || "codex", servers } = {}) {
   const codexHome = env.CODEX_HOME ? path.resolve(cwd, env.CODEX_HOME) : path.join(os.homedir(), ".codex");
   const probeEnv = { ...env }; delete probeEnv.MONO_ATTEMPT; delete probeEnv.MONO_CODEX_PROBE_BIN;
-  const mcp = mcpState(bin, probeEnv, cwd);
-  if (mcp.error) throw new Error(`linear-unavailable: cannot read the Codex Linear setup: ${mcp.error}`);
+  try { servers ??= readCodexMcpServers({ bin, env: probeEnv, cwd }); }
+  catch (error) { throw new Error(`linear-unavailable: cannot read the Codex Linear setup: ${error.message}`); }
+  const mcp = mcpState(servers);
   // The app is looked at only when the MCP server cannot serve (or the attempt launched through the app).
   const app = (recorded ? recorded.kind === "app" : !mcp.usable) ? appState(bin, probeEnv, cwd, codexHome) : null;
   if (app?.error) throw new Error(`linear-unavailable: cannot read the Codex Linear setup: ${app.error}`);

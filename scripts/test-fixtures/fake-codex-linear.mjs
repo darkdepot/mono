@@ -5,11 +5,24 @@
 import fs from "node:fs";
 const spec = { mcp: "ok", apps: true, ...JSON.parse(process.env.MONO_FAKE_CODEX_LINEAR || "{}") };
 if (spec.cwdFile) fs.appendFileSync(spec.cwdFile, process.cwd() + "\n");
-const [command, sub] = process.argv.slice(2);
+const args = process.argv.slice(2);
+const [command, sub] = args.slice(-3);
 if (command === "mcp" && sub === "list") {
+  if (spec.callsFile) fs.appendFileSync(spec.callsFile, JSON.stringify({ args, cwd: process.cwd(), codexHome: process.env.CODEX_HOME }) + "\n");
+  if (spec.listError) { console.error(spec.listError); process.exit(1); }
+  if (spec.listOutput !== undefined) { console.log(spec.listOutput); process.exit(0); }
   const servers = spec.mcp === "absent" ? [] : [{ name: "linear", enabled: spec.mcp !== "disabled", disabled_reason: null,
     transport: { type: "streamable_http", url: "https://mcp.linear.app/mcp" }, auth_status: ["ok", "disabled"].includes(spec.mcp) ? "o_auth" : spec.mcp }];
+  servers.push(...(spec.servers ?? []));
+  for (const server of servers) {
+    if (spec.ignoreDisable === server.name) continue;
+    const prefix = `mcp_servers.${server.name}`;
+    const expected = server.transport.type === "stdio"
+      ? `${prefix}={command="false",enabled=false}`
+      : `${prefix}={url="http://127.0.0.1:9/",enabled=false}`;
+    if (args.includes(expected) || (server.name === "linear" && args.includes(`${prefix}.enabled=false`))) server.enabled = false;
+  }
   console.log(JSON.stringify(servers));
-} else if (command === "features" && sub === "list") {
+} else if (args[0] === "features" && args[1] === "list") {
   console.log(`apps                                     stable             ${spec.apps}`);
 } else { console.error(`fake codex: unexpected ${process.argv.slice(2).join(" ")}`); process.exit(2); }

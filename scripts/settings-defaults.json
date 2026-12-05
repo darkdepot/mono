@@ -126,6 +126,9 @@
     "ackWaitSec": 420,
     "hostVerification": false
   },
+  "codex": {
+    "mcpServers": ["linear", "context7", "exa", "figma", "wonder", "paper", "node_repl", "codex_app"]
+  },
   "qa": {
     "beforeMerge": true,
     "seats": 1

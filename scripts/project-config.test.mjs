@@ -7,6 +7,28 @@ import { spawnSync } from 'node:child_process';
 import * as runtime from './runtime.mjs';
 
 const risks = ['tiny', 'standard', 'deep', 'risky', 'riskyCritical'];
+test('Codex MCP settings accept an allowlist and reject invalid names and modes', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-mcp-config-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, '.agents'));
+  const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
+  for (const [mcpServers, reason] of [
+    [undefined, null],
+    [{ allow: ['Docs_2-search'] }, null],
+    [{ allow: [], mode: 'replace' }, null],
+    [{ allow: 'docs' }, /mcpServers\.allow.*list/],
+    [{ allow: [1] }, /mcpServers\.allow.*strings/],
+    ...['with.dot', 'with"quote', 'with space', 'with\nnewline', ''].map(name => [{ allow: [name] }, /mcpServers\.allow.*invalid name/]),
+    [{ allow: [], mode: 'unknown' }, /mcpServers\.mode.*extend.*replace/],
+  ]) {
+    config.orchestration.codex = { mcpServers };
+    fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify(config));
+    const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+    assert.equal(result.status, reason ? 1 : 0, `${JSON.stringify(mcpServers)}: ${result.stderr}`);
+    if (reason) assert.match(result.stderr, reason);
+  }
+});
+
 test('deploy config is opt-in, strict per target, and legacy approval is ignored', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-deploy-config-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

@@ -28,7 +28,7 @@ async function stopped(pid) {
   }
   throw new Error(`fixture process ${pid} did not exit`);
 }
-function fixture() {
+function fixture({ mcpServers } = {}) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-watcher-')));
   const root = path.join(scratch, 'root'), pack = path.join(scratch, 'pack'), repo = path.join(scratch, 'repo');
   const bin = path.join(scratch, 'bin'), snapshot = path.join(scratch, 'snapshot'), issue = 'MONO-999';
@@ -43,6 +43,7 @@ function fixture() {
   put(path.join(bin, 'ps'), `#!${process.execPath}\nconsole.log('fixture-start');\n`); fs.chmodSync(path.join(bin, 'ps'), 0o700);
   const policy = read(path.join(checkout, '.agents/mono-workflow.config.json'));
   policy.orchestration.transport = 'codex-cli';
+  if (mcpServers) policy.orchestration.codex = { mcpServers };
   policy.ideaGate = { since: '2026-10-17' };
   policy.orchestration.dispatch = { product: 'watcher-fixture', evidenceRoot: evidence, openDecisions: 0, lifecycle_moves: [], verification: { command: 'node', args: ['scripts/verify.mjs'] } };
   atomicJson(config, policy); put(path.join(repo, '.gitignore'), '.worktrees/\n.orchestrator/\n');
@@ -62,6 +63,92 @@ function fixture() {
   const cleanup = async () => { await retire(); fs.rmSync(scratch, { recursive: true, force: true }); };
   return { scratch, root, pack, repo, evidence, config, issue, run, call, dispatch, entry, retire, cleanup, env };
 }
+
+test('Codex MCP launch refuses before registering or spending an attempt', async () => {
+  const f = fixture();
+  const server = (name, type) => ({ name, enabled: true, transport: { type } });
+  try {
+    pulse(f.root);
+    for (const [spec, reason] of [
+      [{ listError: 'fixture config refused' }, /codex mcp list failed: fixture config refused/],
+      [{ listOutput: 'not json' }, /codex mcp list returned no JSON/],
+      [{ listOutput: '{}' }, /codex mcp list did not return a server list/],
+      [{ servers: [server('unknown-transport', 'future')] }, /unknown-transport.*unsupported transport.*future/],
+      [{ servers: [server('invalid.name', 'stdio')] }, /invalid server name: "invalid\.name"/],
+      [{ servers: [server('still-enabled', 'stdio')], ignoreDisable: 'still-enabled' }, /still-enabled.*still enabled/],
+    ]) {
+      f.env.MONO_FAKE_CODEX_LINEAR = JSON.stringify(spec);
+      const result = f.dispatch();
+      assert.notEqual(result.status, 0, result.stdout + result.stderr);
+      assert.match(result.stderr, reason);
+      const refusal = read(path.join(f.root, 'launch-refusals', `${f.issue}-a1.json`));
+      assert.match(refusal.action, reason);
+      assert.equal(refusal.attempt_registered, false);
+      assert.equal(fs.existsSync(path.join(f.root, 'attempts.json')), false);
+      assert.equal(f.entry(), undefined);
+    }
+  } finally { await f.cleanup(); }
+});
+
+test('Codex MCP launch pins BASE, resumes with that list, and backfills legacy attempts', async () => {
+  const f = fixture({ mcpServers: { mode: 'replace', allow: ['qa-tools'] } });
+  const servers = ['qa-tools', 'paper'].map(name => ({ name, enabled: true, transport: { type: 'stdio' } }));
+  const callsFile = path.join(f.scratch, 'mcp-list.jsonl');
+  const readCalls = () => fs.readFileSync(callsFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  const setServers = extra => {
+    f.env.MONO_FAKE_CODEX_LINEAR = JSON.stringify({ servers, callsFile, ...extra });
+    fs.writeFileSync(callsFile, '');
+  };
+  const editPolicy = config => {
+    const body = read(config);
+    body.orchestration.codex.mcpServers.allow = ['paper'];
+    atomicJson(config, body);
+  };
+  try {
+    editPolicy(f.config);
+    setServers();
+    f.env.CODEX_HOME = 'fixture-codex-home';
+    pulse(f.root); pass(f.dispatch());
+    const entry = f.entry(), pinned = read(entry.pins.file);
+    assert.deepEqual(pinned.mcpServers, ['linear', 'qa-tools']);
+    assert.deepEqual(entry.mcpServers, pinned.mcpServers);
+    assert.deepEqual(entry.disabledMcpServers, ['paper']);
+    assert.equal(readCalls().length, 2);
+    assert.ok(readCalls().every(call => call.cwd === entry.worktree && call.codexHome === f.env.CODEX_HOME));
+    await stopped(entry.pid);
+    editPolicy(path.join(entry.worktree, '.agents', 'mono-workflow.config.json'));
+    const resumeFile = path.join(f.scratch, 'resume.md'); put(resumeFile, 'Continue the same issue.');
+    const request = path.join(f.scratch, 'resume.json'); atomicJson(request, { root: f.root, issue: f.issue, resumeFile });
+    const resume = () => f.call('orchestrator/resume.mjs', '--request', request);
+
+    setServers({ ignoreDisable: 'paper' });
+    const refused = resume();
+    assert.notEqual(refused.status, 0);
+    assert.match(refused.stderr, /paper.*still enabled/);
+    assert.deepEqual(f.entry(), entry, 'refused resume leaves the registered attempt unchanged');
+
+    setServers();
+    pass(resume());
+    assert.deepEqual(f.entry().mcpServers, pinned.mcpServers);
+    assert.deepEqual(f.entry().disabledMcpServers, ['paper']);
+    assert.equal(readCalls().length, 2);
+    await stopped(f.entry().pid);
+
+    // Simulate the same registry and pins from a pack that did not record MCP access.
+    const legacy = f.entry();
+    delete pinned.mcpServers;
+    atomicJson(entry.pins.file, pinned);
+    legacy.pins.digest = createHash('sha256').update(fs.readFileSync(entry.pins.file)).digest('hex');
+    delete legacy.mcpServers;
+    delete legacy.disabledMcpServers;
+    atomicJson(path.join(f.root, 'workers.json'), { [f.issue]: legacy });
+    setServers();
+    pass(resume());
+    assert.deepEqual(f.entry().mcpServers, ['linear', 'context7', 'exa', 'figma', 'wonder', 'paper', 'node_repl', 'codex_app']);
+    assert.deepEqual(f.entry().disabledMcpServers, ['qa-tools']);
+    assert.equal(read(path.join(f.root, 'attempts.json'))[f.issue], 1);
+  } finally { await f.cleanup(); }
+});
 
 test('launch-watcher-required', async t => {
   const f = fixture();

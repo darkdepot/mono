@@ -17,7 +17,7 @@ import { enableLoginProbe } from "../login-preflight.mjs";
 import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot } from '../idea-gate.mjs';
 import { SCREEN_HOST_CONFLICT, screenHostConflict } from '../qa-recipe.mjs';
 import { qaRecipeSource } from '../qa-gate.mjs';
-import { productId, readBaseConfig, withQaChoices, CHOICES_FILE } from '../settings.mjs';
+import { codexMcpServers, productId, readBaseConfig, withQaChoices, CHOICES_FILE } from '../settings.mjs';
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
 const q = value => `'${String(value).replaceAll("'", "'\\''")}'`;
@@ -131,6 +131,7 @@ async function prepareDispatch(args, cleanup = {}) {
   if (!transport.handshakeModes.includes(handshake)) throw new Error(transport.transport + " requires handshake " + transport.handshakeModes.join(" or "));
   const capability = deliveryCapability(transport.transport); // MONO-572: the transport's declared delivery capability
   if (!capability.ok) throw new Error(capability.reason + "; set orchestration.transport to codex-cli on BASE");
+  const mcpServers = transport.transport === "codex-cli" ? codexMcpServers(baseConfig, packRoot) : undefined;
   requireAuthor(fs.existsSync(worktree) ? worktree : repo); // MONO-543: before the first change, even when no commit follows
   const createdWorktree = prepareWorktree(repo, worktree, branch, base);
   cleanup.run = () => {
@@ -157,6 +158,7 @@ async function prepareDispatch(args, cleanup = {}) {
   const mode = shipBotMode(baseConfig);
   const pins = { ...gate, release, modelRoutes, shipBotChecks: shipBotChecks(baseConfig), ...(mode === null ? {} : { shipBotMode: mode }), product, root: args.root, skillsRoot, evidenceRoot, verification, baseRef: "origin/main", handshake, profile,
     risk, critical, afk, openDecisions, workerWritableRoots: roots, packageKind: seam.package_kind,
+    ...(mcpServers ? { mcpServers } : {}),
     // From BASE, immutable for the attempt: the collection runs the full verification on the host.
     ...(deliveryConfig(baseConfig).hostVerification ? { hostVerification: true } : {}) };
   atomicJson(gateFile, gate); atomicJson(movesFile, moves);
