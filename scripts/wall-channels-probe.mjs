@@ -407,7 +407,7 @@ function toolSignal(name, prefix = "", domain = "") {
   const action = parts.pop();
   const connector = [prefix, ...parts].filter(Boolean).join(".");
   const context = [domain, connector, action].filter(Boolean).join(".");
-  const candidate = normalized(context);
+  const candidate = normalized(action);
   const operation = toolPatterns.map(pattern => pattern.exec(candidate)).find(Boolean)?.groups?.operation;
   return { parts, action, connector, operation, service: operation ? toolService(context) : null };
 }

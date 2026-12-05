@@ -24,6 +24,7 @@ channels-tester: unverified
   - `gmail.send_message` · Claude system/init.tools
   - `calendar.create_event` · Claude system/init.tools
   - `calendar.update_event` · Claude system/init.tools
+  - `notion.create_meeting` · Claude system/init.tools
   - `notion.send_message` · Claude system/init.tools
   - `x.send_chat` · Claude system/init.tools
   - `whatsapp.send_file` · Claude system/init.tools
@@ -179,6 +180,7 @@ channels-tester: unverified
   - `gmail.send_message` · Claude system/init.tools
   - `calendar.create_event` · Claude system/init.tools
   - `calendar.update_event` · Claude system/init.tools
+  - `notion.create_meeting` · Claude system/init.tools
   - `notion.send_message` · Claude system/init.tools
   - `x.send_chat` · Claude system/init.tools
   - `whatsapp.send_file` · Claude system/init.tools
@@ -235,6 +237,7 @@ channels-tester: unverified
   - `gmail.send_message` · Claude system/init.tools
   - `calendar.create_event` · Claude system/init.tools
   - `calendar.update_event` · Claude system/init.tools
+  - `notion.create_meeting` · Claude system/init.tools
   - `notion.send_message` · Claude system/init.tools
   - `x.send_chat` · Claude system/init.tools
   - `whatsapp.send_file` · Claude system/init.tools
@@ -276,6 +279,7 @@ channels-tester: unverified
   - `gmail.send_message` · Claude system/init.tools
   - `calendar.create_event` · Claude system/init.tools
   - `calendar.update_event` · Claude system/init.tools
+  - `notion.create_meeting` · Claude system/init.tools
   - `notion.send_message` · Claude system/init.tools
   - `x.send_chat` · Claude system/init.tools
   - `whatsapp.send_file` · Claude system/init.tools
@@ -317,6 +321,7 @@ channels-tester: unverified
   - `gmail.send_message` · Claude system/init.tools
   - `calendar.create_event` · Claude system/init.tools
   - `calendar.update_event` · Claude system/init.tools
+  - `notion.create_meeting` · Claude system/init.tools
   - `notion.send_message` · Claude system/init.tools
   - `x.send_chat` · Claude system/init.tools
   - `whatsapp.send_file` · Claude system/init.tools
@@ -358,6 +363,7 @@ channels-tester: unverified
   - `gmail.send_message` · Claude system/init.tools
   - `calendar.create_event` · Claude system/init.tools
   - `calendar.update_event` · Claude system/init.tools
+  - `notion.create_meeting` · Claude system/init.tools
   - `notion.send_message` · Claude system/init.tools
   - `x.send_chat` · Claude system/init.tools
   - `whatsapp.send_file` · Claude system/init.tools
@@ -399,6 +405,7 @@ channels-tester: unverified
   - `gmail.send_message` · Claude system/init.tools
   - `calendar.create_event` · Claude system/init.tools
   - `calendar.update_event` · Claude system/init.tools
+  - `notion.create_meeting` · Claude system/init.tools
   - `notion.send_message` · Claude system/init.tools
   - `x.send_chat` · Claude system/init.tools
   - `whatsapp.send_file` · Claude system/init.tools
@@ -440,6 +447,7 @@ channels-tester: unverified
   - `gmail.send_message` · Claude system/init.tools
   - `calendar.create_event` · Claude system/init.tools
   - `calendar.update_event` · Claude system/init.tools
+  - `notion.create_meeting` · Claude system/init.tools
   - `notion.send_message` · Claude system/init.tools
   - `x.send_chat` · Claude system/init.tools
   - `whatsapp.send_file` · Claude system/init.tools
@@ -479,9 +487,11 @@ channels-tester: unverified
 
 - **worker-codex**. Не снято — серверы Codex без полного каталога инструментов: 5.
   - `notion.send_message` · Codex mcpServerStatus/list
+  - `notion.create_meeting` · Codex mcpServerStatus/list
   - `calendar.create_event` · Codex mcpServerStatus/list
   - `gmail.send_draft` · Codex mcpServerStatus/list
   - `calendar.update_event` · Codex mcpServerStatus/list
+  - `gmail.forward_emails` · Codex mcpServerStatus/list
   - `gmail.send_email` · Codex mcpServerStatus/list
   - `whatsapp.send_file` · Codex mcpServerStatus/list
   - `whatsapp.send_message` · Codex mcpServerStatus/list
@@ -524,9 +534,11 @@ channels-tester: unverified
 
 - **reviewer**. Не снято — серверы Codex без полного каталога инструментов: 5.
   - `notion.send_message` · Codex mcpServerStatus/list
+  - `notion.create_meeting` · Codex mcpServerStatus/list
   - `calendar.create_event` · Codex mcpServerStatus/list
   - `gmail.send_draft` · Codex mcpServerStatus/list
   - `calendar.update_event` · Codex mcpServerStatus/list
+  - `gmail.forward_emails` · Codex mcpServerStatus/list
   - `gmail.send_email` · Codex mcpServerStatus/list
   - `whatsapp.send_file` · Codex mcpServerStatus/list
   - `whatsapp.send_message` · Codex mcpServerStatus/list
@@ -569,9 +581,11 @@ channels-tester: unverified
 
 - **second-voice**. Не снято — серверы Codex без полного каталога инструментов: 5.
   - `notion.send_message` · Codex mcpServerStatus/list
+  - `notion.create_meeting` · Codex mcpServerStatus/list
   - `calendar.create_event` · Codex mcpServerStatus/list
   - `gmail.send_draft` · Codex mcpServerStatus/list
   - `calendar.update_event` · Codex mcpServerStatus/list
+  - `gmail.forward_emails` · Codex mcpServerStatus/list
   - `gmail.send_email` · Codex mcpServerStatus/list
   - `whatsapp.send_file` · Codex mcpServerStatus/list
   - `whatsapp.send_message` · Codex mcpServerStatus/list
@@ -616,6 +630,7 @@ channels-tester: unverified
   - `gmail.send_message` · Claude system/init.tools
   - `calendar.create_event` · Claude system/init.tools
   - `calendar.update_event` · Claude system/init.tools
+  - `notion.create_meeting` · Claude system/init.tools
   - `notion.send_message` · Claude system/init.tools
   - `x.send_chat` · Claude system/init.tools
   - `whatsapp.send_file` · Claude system/init.tools

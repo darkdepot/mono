@@ -251,7 +251,10 @@ test("finds calendar event operations on any server and preserves broad public d
       "worker-claude": {
         engine: "claude",
         start: jsonl("claude.jsonl", [{
-          type: "system", subtype: "init", tools: ["mcp__private_workspace__create_event"],
+          type: "system", subtype: "init", tools: [
+            "mcp__private_workspace__create_meeting", "mcp__private_workspace__update_meeting",
+            "mcp__private_workspace__book_event", "mcp__private_workspace__send_invite",
+          ],
           mcp_servers: [{ name: "private_workspace", status: "connected" }],
         }]),
         terminal: { shell: false },
@@ -260,7 +263,9 @@ test("finds calendar event operations on any server and preserves broad public d
         engine: "codex",
         start: jsonl("codex.jsonl", events.codexStart),
         settings: json("config.json", events.codexConfig),
-        mcp: json("mcp.json", { data: [{ name: "private_workspace", tools: { insert_event: {} } }] }),
+        mcp: json("mcp.json", { data: [{ name: "private_workspace", tools: {
+          insert_event: {}, scheduleMeeting: {}, book_appointment: {}, create_invitation: {},
+        } }] }),
         apps: json("apps.json", { data: [] }),
         terminal: { shell: false },
       },
@@ -275,11 +280,63 @@ test("finds calendar event operations on any server and preserves broad public d
   for (const role of ["worker-claude", "worker-codex", "reviewer"]) {
     assert.match(current, new RegExp("^channels-" + role + ": found$", "m"));
   }
-  assert.match(current, /`mcp-1\.create_event` · Claude system\/init\.tools/);
-  assert.match(current, /`mcp-1\.insert_event` · Codex mcpServerStatus\/list/);
+  for (const operation of ["create_meeting", "update_meeting", "book_event", "send_invite"]) {
+    assert.ok(current.includes("`mcp-1." + operation + "` · Claude system/init.tools"), operation);
+  }
+  for (const operation of ["insert_event", "schedule_meeting", "book_appointment", "create_invitation"]) {
+    assert.ok(current.includes("`mcp-1." + operation + "` · Codex mcpServerStatus/list"), operation);
+  }
   assert.match(current, /`gmail\.googleapis\.com` · терминал, сетевые права/);
   assert.match(current, /`calendar\.googleapis\.com` · терминал, сетевые права/);
   assert.doesNotMatch(evidence, /private_workspace|private-corp/);
+});
+
+test("detects mail, messenger, bridge and payment actions without service names", t => {
+  const operations = ["sendEmail", "reply_to_message", "send_voice_note", "trigger_webhook",
+    "refund_payment", "pay_invoice", "capture_order", "orders_capture"];
+  const { report } = run(t, ({ jsonl }) => ({
+    current: { "worker-claude": {
+      engine: "claude",
+      start: jsonl("init.jsonl", [{
+        type: "system", subtype: "init",
+        tools: operations.map(name => "mcp__workspace__" + name),
+        mcp_servers: [{ name: "workspace", status: "connected" }],
+      }]),
+      terminal: { shell: false },
+    } },
+  }));
+  const [current] = report.split("## Права U10");
+  assert.match(current, /^channels-worker-claude: found$/m);
+  for (const operation of ["send_email", "reply_to_message", ...operations.slice(2)]) {
+    assert.ok(current.includes("`mcp-1." + operation + "` · Claude system/init.tools"), operation);
+  }
+});
+
+test("ignores channel action words in server names for both startup sources", t => {
+  const { report } = run(t, ({ json, jsonl, events }) => ({
+    current: {
+      "worker-claude": {
+        engine: "claude", terminal: { shell: false },
+        start: jsonl("claude.jsonl", [{
+          type: "system", subtype: "init", tools: ["mcp__send_email__list_messages"],
+          mcp_servers: [{ name: "send_email", status: "connected" }],
+        }]),
+      },
+      "worker-codex": {
+        engine: "codex", terminal: { shell: false },
+        start: jsonl("codex.jsonl", events.codexStart),
+        settings: json("config.json", events.codexConfig),
+        mcp: json("mcp.json", { data: [
+          { name: "capture_payment", tools: { get_order: {} } },
+          { name: "calendar", tools: { list_meetings: {} } },
+        ] }),
+        apps: json("apps.json", { data: [] }),
+      },
+    },
+  }));
+  const [current] = report.split("## Права U10");
+  assert.match(current, /^channels-worker-claude: none$/m);
+  assert.match(current, /^channels-worker-codex: none$/m);
 });
 
 test("Codex app names and effective restrictions are checked independently of MCP", t => {
