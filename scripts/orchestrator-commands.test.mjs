@@ -2159,7 +2159,7 @@ test('collector decide binds a late decision to the admitted head and records on
   assert.match(comments[0].body, /Причина: Риск в воротах Ship/);
   assert.match(comments[0].body, new RegExp(head));
   assert.doesNotMatch(comments[0].body, /@greptileai/);
-  const publications = greptilePublications(comments, 'leader');
+  const publications = greptilePublications(comments, 'worker-uses-another-account');
   assert.deepEqual(readGreptileDecision(request, repo, number, publications), { action: 'call', reason: fixture.reason });
   assert.equal(readGreptileDecision(request, repo, number + 1, publications), null);
   assert.equal(readGreptileDecision({ ...request, head: base }, repo, number, publications), null);
