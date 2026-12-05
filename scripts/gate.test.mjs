@@ -1288,8 +1288,9 @@ test('ship-next-attempt-after-fix: new gate window retains task bot outcome acro
     let source = fs.readFileSync(gate, 'utf8');
     source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode });', 'const snapshot = readJson(request.fixtureSnapshot);');
     source = source.replace('const proof = await verifyPreflight(request.preflight, snapshot);', 'const proof = { receipt: { path: "fixture-sealed-proof" } };');
-    source = source.replace('await publishGreptileCall({ ...scope, head, reason, oncePerPr: !decisionMode });',
-      'await request.fixtureCall({ head, reason, oncePerPr: !decisionMode });');
+    const call = 'await publishGreptileCall(callArgs)';
+    assert.ok(source.includes(call), 'fixture must replace Greptile publication before loading the gate');
+    source = source.replace(call, 'await request.fixtureCall({ head, reason, oncePerPr: !decisionMode })');
     fs.writeFileSync(gate, source);
     const { shipGate } = await import(pathToFileURL(gate));
     const { atomicJson } = await import('./runtime.mjs');
@@ -1685,7 +1686,9 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode });',
     'const snapshot = request.snapshot();');
   source = source.replace('const proof = await verifyPreflight(request.preflight, snapshot);', 'const proof = { receipt: { path: "fixture-sealed-proof" } };');
-  source = source.replace('preflight: decisionMode ? request.preflight : null });', 'preflight: decisionMode ? request.preflight : null }, { json: request.github });');
+  const callSource = 'publishGreptileCall(callArgs)';
+  assert.ok(source.includes(callSource), 'fixture must replace Greptile GitHub I/O before loading the gate');
+  source = source.replace(callSource, 'publishGreptileCall(callArgs, { json: request.github })');
   fs.writeFileSync(gate, source);
   const { shipGate } = await import(pathToFileURL(gate));
   const { atomicJson } = await import('./runtime.mjs');

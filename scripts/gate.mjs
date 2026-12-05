@@ -1146,8 +1146,9 @@ export async function shipGate(request) {
           previous = { ...previous, greptilePublishingHead: head, pendingReason: 'bot Greptile call awaiting read-back' };
           atomicJson(request.stateFile, previous);
         }
-        const call = await publishGreptileCall({ ...scope, head, reason, oncePerPr: !decisionMode,
-          preflight: decisionMode ? request.preflight : null });
+        const callArgs = { ...scope, head, reason, oncePerPr: !decisionMode,
+          preflight: decisionMode ? request.preflight : null };
+        const call = await publishGreptileCall(callArgs);
         // Preserve the new deadline even if publication occurred just before the evidence limit.
         if (decisionMode) {
           const callDeadline = call.at + GREPTILE_WINDOW_MS;
