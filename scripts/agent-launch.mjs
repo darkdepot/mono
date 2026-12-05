@@ -8,6 +8,7 @@ import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { checkSettingsModels } from './login-preflight.mjs';
 import { packDefaults, readSettings, roleRoute } from './settings.mjs';
 import { isMain, stderrInfraCause, streamFailureCause } from './runtime.mjs';
+import { codeScoutReads, codeScoutServer } from './scout-code-tools.mjs';
 
 const packRoot = path.resolve(import.meta.dirname, '..');
 const kinds = ['code', 'linear', 'web'];
@@ -130,6 +131,8 @@ function observedClaudeEffort(events, responses, transcript, route) {
   return observed;
 }
 
+const failedToolResult = item => item?.type === 'tool_result' && item.is_error === true;
+
 export function verifyAgentModel(events, route, { turn, native = false, transcript = [] } = {}) {
   if (route.engine === 'codex') {
     const contexts = events.filter(event => event.type === 'turn_context' && event.payload?.turn_id === turn);
@@ -141,6 +144,10 @@ export function verifyAgentModel(events, route, { turn, native = false, transcri
     return { model: context.model, effort: context.effort, turn };
   }
 
+  if (route.role === 'scout' && [...events, ...transcript].some(event =>
+    failedToolResult(event) || (Array.isArray(event?.message?.content) && event.message.content.some(failedToolResult)))) {
+    reject(route.role, route, 'инструмент Claude Code вернул ошибку');
+  }
   const inits = events.filter(event => event.type === 'system' && event.subtype === 'init');
   const init = inits[0];
   const responses = events.filter(event => event.type === 'assistant' && event.message?.model !== '<synthetic>');
@@ -161,22 +168,28 @@ const linearReads = ['get_issue', 'list_issues', 'list_comments', 'get_project',
   'get_document', 'list_documents', 'list_issue_statuses', 'get_issue_status',
   'get_initiative', 'list_initiatives', 'get_status_updates'];
 const exaReads = ['web_search_exa', 'web_fetch_exa'];
-const builtIns = { code: ['Read', 'Glob', 'Grep', 'Bash'], linear: [], web: ['WebSearch', 'WebFetch'] };
-const codeCommands = ['Bash(git log *)', 'Bash(gh pr list *)'];
+const builtIns = { code: ['Read', 'Glob', 'Grep'], linear: [], web: ['WebSearch', 'WebFetch'] };
 const subscriptionEnv = ['PATH', 'HOME', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'USER', 'LOGNAME',
   'SystemRoot', 'PATHEXT', 'CLAUDE_CONFIG_DIR'];
 const emptyMcpConfig = '{"mcpServers":{}}';
 
 function scoutPermissions(kind, configFile) {
-  const server = { code: null, linear: 'linear', web: 'exa' }[kind];
+  if (kind === 'code') {
+    if (configFile) throw new Error('кодовый разведчик использует только подключение чтения из пака');
+    const mcp = { mcpServers: {
+      [codeScoutServer]: { type: 'stdio', command: process.execPath, args: [path.join(import.meta.dirname, 'scout-code-tools.mjs')] },
+    } };
+    return { mcp, allowed: [...builtIns.code, ...codeScoutReads], server: codeScoutServer, reads: codeScoutReads };
+  }
+  const server = { linear: 'linear', web: 'exa' }[kind];
   let mcp = { mcpServers: {} };
   if (configFile) {
     mcp = JSON.parse(fs.readFileSync(configFile, 'utf8'));
     const names = Object.keys(mcp.mcpServers ?? {});
-    if (names.length !== 1 || names[0] !== server) throw new Error('нужен отдельный MCP-файл только для ' + (server ?? 'пустого списка'));
+    if (names.length !== 1 || names[0] !== server) throw new Error('нужен отдельный MCP-файл только для ' + server);
   } else if (kind === 'linear') throw new Error('нет отдельного MCP-файла с существующим подключением Linear');
   const reads = configFile ? (kind === 'linear' ? linearReads : exaReads).map(name => `mcp__${server}__${name}`) : [];
-  const allowed = [...builtIns[kind].filter(tool => tool !== 'Bash'), ...reads, ...(kind === 'code' ? codeCommands : [])];
+  const allowed = [...builtIns[kind], ...reads];
   return { mcp, allowed, server: configFile ? server : null, reads };
 }
 
@@ -188,10 +201,11 @@ export async function runClaudeScout(options) {
   try { permissions = scoutPermissions(kind, options['mcp-config']); }
   catch (error) { reject(route.role, route, error.message); }
   const source = definitionParts(fs.readFileSync(path.join(packRoot, 'agents', kind + '-scout.md'), 'utf8'));
+  const denied = source.fields.get('disallowedTools') + (kind === 'code' ? ', Bash' : '');
   const args = ['--model', route.model,
     '--setting-sources', '', '--strict-mcp-config', '--mcp-config', options['mcp-config'] ?? JSON.stringify(permissions.mcp),
     '--no-chrome', '--disable-slash-commands', '--permission-mode', 'dontAsk', '--tools', builtIns[kind].join(','),
-    '--disallowedTools', source.fields.get('disallowedTools'), '--allowedTools', ...permissions.allowed];
+    '--disallowedTools', denied, '--allowedTools', ...permissions.allowed];
   const task = options.task ? fs.readFileSync(options.task, 'utf8') : '';
   if (options.task && !task.trim()) reject(route.role, route, 'файл задания разведчика пуст');
   return runClaudePrint(route, options, args, [source.body, task].filter(Boolean).join('\n\n') + '\n\n', permissions);
@@ -271,8 +285,12 @@ function runClaudePrint(route, options, args, prefix = '', permissions = null) {
   if (init?.session_id !== id) reject(route.role, route, 'запись запуска Claude не подтвердила идентификатор сессии');
   if (permissions?.server) {
     const servers = init.mcp_servers;
+    const available = Array.isArray(init.tools) ? init.tools : [];
+    const expectedTools = permissions.server === codeScoutServer
+      ? permissions.reads.every(tool => available.includes(tool))
+      : permissions.reads.some(tool => available.includes(tool));
     if (!Array.isArray(servers) || servers.length !== 1 || servers[0]?.name !== permissions.server || servers[0]?.status !== 'connected' ||
-        !Array.isArray(init.tools) || !permissions.reads.some(tool => init.tools.includes(tool))) {
+        !expectedTools) {
       reject(route.role, route, `источник ${permissions.server} недоступен в записи запуска Claude`);
     }
   }

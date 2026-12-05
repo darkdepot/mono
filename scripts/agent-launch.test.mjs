@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { agentRoute, prepareAgentLaunch, renderAgentDefinition, verifyAgentModel } from './agent-launch.mjs';
+import { codeScoutReads, codeScoutServer } from './scout-code-tools.mjs';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
 
 const root = path.join(import.meta.dirname, '..');
@@ -246,15 +247,23 @@ const cwd = process.cwd();
 const directory = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'));
 fs.mkdirSync(directory, { recursive: true });
 const assistant = { type: 'assistant', uuid: 'reply', message: { model } };
+const toolResult = is_error => ({ type: 'user', session_id: session, message: {
+  content: [{ type: 'tool_result', tool_use_id: 'test-tool', is_error, content: 'fixture tool response' }],
+} });
 if (!input.includes('missing effort')) {
-  fs.writeFileSync(path.join(directory, session + '.jsonl'), JSON.stringify({ ...assistant, sessionId: session, effort }) + '\\n');
+  const rows = [{ ...assistant, sessionId: session, effort }];
+  if (input.includes('transcript tool error')) rows.push(toolResult(true));
+  fs.writeFileSync(path.join(directory, session + '.jsonl'), rows.map(row => JSON.stringify(row)).join('\\n') + '\\n');
 }
 const allowedTools = args.includes('--allowedTools') ? args.slice(args.indexOf('--allowedTools') + 1) : [];
 const linear = allowedTools.includes('mcp__linear__get_issue');
-const mcp_servers = linear ? [{ name: 'linear', status: input.includes('unavailable source') ? 'needs-auth' : 'connected' }] : [];
+const code = allowedTools.includes(${JSON.stringify(codeScoutReads[0])});
+const mcp_servers = linear ? [{ name: 'linear', status: input.includes('unavailable source') ? 'needs-auth' : 'connected' }]
+  : code ? [{ name: ${JSON.stringify(codeScoutServer)}, status: 'connected' }] : [];
 const tools = input.includes('missing source tools') ? [] : allowedTools;
 console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: session, model, cwd, mcp_servers, tools }));
 console.log(JSON.stringify({ ...assistant, session_id: session }));
+if (input.includes('stream tool result')) console.log(JSON.stringify(toolResult(input.includes('failed result'))));
 const permission_denials = input.includes('denied tool') ? [{ tool_name: 'Bash' }] : [];
 console.log(JSON.stringify({ type: 'result', is_error: false, result: 'scout finding', permission_denials }));
 `);
@@ -278,13 +287,54 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'scout fin
   assert.ok(launch.args.includes('--strict-mcp-config'));
   assert.equal(value('--model'), other);
   assert.equal(value('--effort'), 'low');
-  assert.equal(value('--tools'), 'Read,Glob,Grep,Bash');
-  assert.equal(value('--disallowedTools'), 'Write, Edit, NotebookEdit');
-  assert.deepEqual(JSON.parse(value('--mcp-config')), { mcpServers: {} });
+  assert.equal(value('--tools'), 'Read,Glob,Grep');
+  assert.equal(value('--disallowedTools'), 'Write, Edit, NotebookEdit, Bash');
+  const { mcpServers } = JSON.parse(value('--mcp-config'));
+  assert.deepEqual(Object.keys(mcpServers), [codeScoutServer]);
   assert.deepEqual(launch.args.slice(launch.args.indexOf('--allowedTools') + 1),
-    ['Read', 'Glob', 'Grep', 'Bash(git log *)', 'Bash(gh pr list *)']);
+    ['Read', 'Glob', 'Grep', ...codeScoutReads]);
   assert.equal(launch.key, undefined);
   assert.equal(launch.GH_CONFIG_DIR, env.GH_CONFIG_DIR);
+
+  const runGit = args => {
+    const git = spawnSync('git', args, { cwd: f.dir, encoding: 'utf8' });
+    assert.equal(git.status, 0, git.stderr);
+  };
+  runGit(['init', '-q']);
+  f.write('fixture.txt', 'Scoped history fixture');
+  runGit(['add', 'fixture.txt']);
+  runGit(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+    'commit', '-qm', 'Scoped history fixture']);
+  const fakeGh = f.write('gh', `#!${process.execPath}
+console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.GH_CONFIG_DIR }));
+`);
+  fs.chmodSync(fakeGh, 0o700);
+  const rpc = (id, method, params) => ({ jsonrpc: '2.0', id, method, params });
+  const call = (id, name, args) => rpc(id, 'tools/call', { name, arguments: args });
+  const outputTarget = path.join(f.dir, 'must-not-exist');
+  const { command, args } = mcpServers[codeScoutServer];
+  const gateway = spawnSync(command, args, {
+    cwd: f.dir, env, encoding: 'utf8',
+    input: [
+      rpc(1, 'initialize', { protocolVersion: '2025-11-25' }),
+      rpc(2, 'tools/list'),
+      call(3, 'Bash', { command: `git log --output=${outputTarget}` }),
+      call(4, 'git_history', { output: outputTarget }),
+      call(5, 'git_history', { paths: ['fixture.txt'] }),
+      call(6, 'pull_requests', { query: 'is:merged fixture' }),
+    ].map(line => JSON.stringify(line)).join('\n') + '\n',
+  });
+  assert.equal(gateway.status, 0, gateway.stderr);
+  const responses = gateway.stdout.trim().split('\n').map(line => JSON.parse(line).result);
+  assert.equal(responses[0].serverInfo.name, codeScoutServer);
+  assert.deepEqual(responses[1].tools.map(tool => tool.name), ['git_history', 'pull_requests']);
+  assert.equal(responses[2].isError, true);
+  assert.equal(responses[3].isError, true);
+  assert.equal(fs.existsSync(outputTarget), false);
+  assert.match(responses[4].content[0].text, /Scoped history fixture/);
+  const ghRead = JSON.parse(responses[5].content[0].text);
+  assert.equal(ghRead.profile, env.GH_CONFIG_DIR);
+  assert.deepEqual(ghRead.args, ['pr', 'list', '--state=all', '--limit=20', '--search=is:merged fixture', '--json=number,title,state,url']);
 
   const linear = f.write('linear.json', { mcpServers: { linear: { type: 'http', url: 'https://example.invalid/mcp' } } });
   const connection = ['--mcp-config', linear];
@@ -304,6 +354,18 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'scout fin
   assert.equal(linearLaunch.GH_CONFIG_DIR, undefined);
   assert.equal(linearLaunch.ENABLE_TOOL_SEARCH, 'false');
   assert.equal(linearLaunch.MCP_CONNECTION_NONBLOCKING, 'false');
+
+  f.write('prompt.md', 'stream tool result');
+  const successfulTool = run('linear', claudeHost, 'successful-tool.jsonl', connection);
+  assert.equal(successfulTool.status, 0, successfulTool.stderr);
+  assert.equal(JSON.parse(successfulTool.stdout).result, 'scout finding');
+  for (const marker of ['stream tool result failed result', 'transcript tool error']) {
+    f.write('prompt.md', marker);
+    const failedTool = run('linear', claudeHost, marker + '.jsonl', connection);
+    assert.equal(failedTool.status, 1, failedTool.stderr);
+    assert.equal(failedTool.stdout, '');
+    assert.match(failedTool.stderr, /scout .*инструмент Claude Code вернул ошибку/);
+  }
 
   for (const promptText of ['unavailable source', 'missing source tools', 'denied tool']) {
     f.write('prompt.md', promptText);
