@@ -581,6 +581,8 @@ test("named collection fixtures through the gate CLI", async t => {
         git("branch", "review-base"); pins.baseRef = "review-base";
         // The strict path keeps up to two rounds; the fast path has one.
         if (fixture.mode === "review-rounds" || fixture.mode === "review-limit") pins.risk = "risky";
+        // This fixture exercises sealed receipt handling with no checks or review bots on the PR.
+        if (fixture.mode === "review-rounds") pins.shipBotChecks = [];
         pins.verification.args = ["-e", `const fs=require('node:fs');fs.mkdirSync('.orchestrator',{recursive:true});fs.writeFileSync('.orchestrator/verify-saw',fs.readFileSync(${JSON.stringify(path.join(bin, "review.log"))},'utf8'))`];
       }
       if (fixture.mode.startsWith("review-host")) {
@@ -1284,8 +1286,11 @@ test('ship-next-attempt-after-fix: new gate window retains task bot outcome acro
     const gate = path.join(scripts, 'gate.mjs');
     // Isolate GitHub and sealed-preflight I/O; run the actual window/state loop.
     let source = fs.readFileSync(gate, 'utf8');
-    source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, deadline, !bot?.outcome ? since : null);', 'const snapshot = readJson(request.fixtureSnapshot);');
+    source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode });', 'const snapshot = readJson(request.fixtureSnapshot);');
     source = source.replace('const proof = await verifyPreflight(request.preflight, snapshot);', 'const proof = { receipt: { path: "fixture-sealed-proof" } };');
+    const call = 'await publishGreptileCall(callArgs)';
+    assert.ok(source.includes(call), 'fixture must replace Greptile publication before loading the gate');
+    source = source.replace(call, 'await request.fixtureCall({ head, reason, oncePerPr: !decisionMode })');
     fs.writeFileSync(gate, source);
     const { shipGate } = await import(pathToFileURL(gate));
     const { atomicJson } = await import('./runtime.mjs');
@@ -1301,6 +1306,13 @@ test('ship-next-attempt-after-fix: new gate window retains task bot outcome acro
     const request = { preflight: { ...pins, pins: binding, head, collect: false, collectionId: `preflight-collect:${head}:1` },
       repo: 'owner/repo', number: 162, attempt: 1, config, watch: true,
       stateFile: path.join(scratch, 'ship-1.json'), judgmentFile: path.join(scratch, 'judgment.json'), fixtureSnapshot: path.join(scratch, 'github.json') };
+    const posts = [];
+    request.fixtureCall = call => {
+      posts.push(call);
+      const github = JSON.parse(fs.readFileSync(request.fixtureSnapshot, 'utf8'));
+      github.greptile = { decisions: [], calls: [{ head: call.head, at: Date.now() }], unmarked: 0 };
+      atomicJson(request.fixtureSnapshot, github);
+    };
     atomicJson(request.stateFile, { scope: { repo: request.repo, number: 162, attempt: 1 }, head, startedAt: Date.now() - 7201000, lastEventAt: Date.now() - 7201000 });
     for (const policy of [{ botChecks: [] }, { botChecks: ['Other Bot'] }, { botUnavailable: 'worker outage' }])
       await assert.rejects(shipGate({ ...request, policy }), /bot/);
@@ -1328,6 +1340,7 @@ test('ship-next-attempt-after-fix: new gate window retains task bot outcome acro
     assert.match(await shipGate(timed), /Бот: молчал/);
     assert.equal(JSON.parse(fs.readFileSync(timed.stateFile)).bot.outcome, 'молчал');
     assert.match(await shipGate(timed), /Бот: молчал/, 'restart does not reopen bot wait');
+    assert.deepEqual(posts, [{ head: nextHead, reason: 'Greptile пока не начал ревью', oncePerPr: true }]);
     const expired = JSON.parse(fs.readFileSync(timed.stateFile));
     expired.startedAt = Date.now() - 7_201_000; expired.pendingReason = 'bot Greptile Review pending on head';
     atomicJson(timed.stateFile, expired);
@@ -1583,4 +1596,202 @@ test('Ship policy cannot inject a change to the pinned Greptile mode', async () 
   const { validateShipBotPolicy } = await import('./gate.mjs');
   assert.throws(() => validateShipBotPolicy({ shipBotMode: 'none' }, { botChecks: [] }), /shipBotMode/);
   assert.throws(() => validateShipBotPolicy({ shipBotMode: 'own' }, { botChecks: [], shipBotMode: 'none' }), /shipBotMode/);
+});
+
+test('Greptile Apps security checks are bot checks even when their name is outside the configured list', async () => {
+  const { isBotCheck } = await import('./gate.mjs');
+  const samples = JSON.parse(fs.readFileSync(new URL('./fixtures/greptile-check-runs.json', import.meta.url)));
+  for (const { check } of Object.values(samples)) {
+    const review = { __typename: 'CheckRun', name: check.name, checkSuite: { app: check.app } };
+    assert.ok(isBotCheck(review.name, { checks: [review] }, { botChecks: [] }));
+  }
+  // No separate security check appeared on the sampled PRs. Vary the name on the observed app.
+  const name = 'Greptile Security Review';
+  const security = { __typename: 'CheckRun', name, checkSuite: { app: samples.mono.check.app } };
+  assert.ok(isBotCheck(name, { checks: [security] }, { botChecks: [] }));
+  assert.equal(isBotCheck(name, { checks: [{ ...security, checkSuite: { app: { slug: 'github-actions' } } }] }, { botChecks: [] }), false);
+});
+
+test('on-demand Greptile waits for an exact-head reply to the latest call and preserves earlier answers', async () => {
+  const { greptileCallWait, GREPTILE_WINDOW_MS } = await import('./greptile-ship.mjs');
+  const { whispr } = JSON.parse(fs.readFileSync(new URL('./fixtures/greptile-check-runs.json', import.meta.url)));
+  const { check, review } = whispr;
+  const at = Date.parse(whispr.call_at), before = at + 1_000, after = Date.parse(check.completed_at);
+  const replyCheck = { __typename: 'CheckRun', name: check.name, head: check.head_sha,
+    status: check.status.toUpperCase(), conclusion: check.conclusion.toUpperCase(),
+    startedAt: check.started_at, completedAt: check.completed_at, checkSuite: { app: check.app } };
+  const github = { checks: [{ ...replyCheck, name: 'Greptile Security Review', completedAt: new Date(before).toISOString() }],
+    botComments: [
+      { user: review.user, createdAt: new Date(before).toISOString(), body: 'Review summary without a SHA' },
+      { user: review.user, createdAt: whispr.disabled_at, body: 'Automatic reviews are disabled' },
+    ] };
+  const call = { head: check.head_sha, at }, first = { calls: [call] };
+  assert.equal(greptileCallWait(first, github, after).outcome, null);
+  assert.deepEqual(greptileCallWait(first, github, at + GREPTILE_WINDOW_MS), { deadline: at + GREPTILE_WINDOW_MS, outcome: 'молчал' });
+  assert.equal(greptileCallWait(first, { ...github, checks: [replyCheck] }, after).outcome, 'ответил');
+  assert.equal(greptileCallWait(first, { ...github, reviews: [review] }, after).outcome, 'ответил');
+  const inline = { user: review.user, commit_id: check.head_sha, body: 'Inline review', created_at: new Date(before).toISOString() };
+  assert.equal(greptileCallWait(first, { ...github, inlineComments: [inline] }, after).outcome, 'ответил');
+  for (const wrong of [
+    { ...inline, commit_id: 'c'.repeat(40) }, { ...inline, user: { login: 'github-actions[bot]' } },
+    { ...inline, created_at: new Date(at - 1000).toISOString() }, { ...inline, body: 'Automatic reviews are disabled' },
+  ]) assert.equal(greptileCallWait(first, { ...github, inlineComments: [wrong] }, after).outcome, null);
+  assert.equal(greptileCallWait(first, { checks: [{ ...replyCheck, checkSuite: { app: { slug: 'github-actions' } } }] }, after).outcome, null);
+  const next = { head: 'c'.repeat(40), at: after + 60_000 }, repeated = { calls: [call, next] };
+  const snapshot = { checks: [], ciHistory: [{ checks: [replyCheck] }] };
+  assert.equal(greptileCallWait(repeated, snapshot, next.at + GREPTILE_WINDOW_MS - 1).outcome, null);
+  assert.equal(greptileCallWait(repeated, snapshot, next.at + GREPTILE_WINDOW_MS).outcome, 'ответил');
+  assert.equal(greptileCallWait(repeated, { checks: [] }, next.at + GREPTILE_WINDOW_MS).outcome, 'молчал');
+  assert.equal(greptileCallWait(first, snapshot, next.at).outcome, 'ответил', 'skip on a new head creates no call');
+  assert.deepEqual(greptileCallWait({ calls: [] }, snapshot, next.at), { deadline: null, outcome: 'нет' });
+});
+
+test('Ship combines on-demand Greptile and Devin independently, and treats a red security check as advisory', async () => {
+  const { advanceBotWait } = await import('./gate.mjs');
+  const { combinedBotOutcome, greptileCallReason, greptileModeAtBase } = await import('./greptile-ship.mjs');
+  const policy = { shipBotMode: 'on-demand', botChecks: ['Devin Review'] };
+  const s = sample(), now = 1_000_000;
+  s.checks.pop();
+  s.checks.push({ __typename: 'CheckRun', name: 'Greptile Security Review', head, status: 'COMPLETED',
+    conclusion: 'FAILURE', checkSuite: { app: { slug: 'greptile-apps' } } });
+  s.mergeStateStatus = 'UNSTABLE';
+  assert.equal(evaluateShip(s, judgment(), policy), 'all ship conditions satisfied');
+  const publications = { calls: [] };
+  assert.equal(greptileCallReason({ snapshot: s, policy, publications, decision: { action: 'skip', reason: 'Тексты' } }), null);
+  assert.equal(combinedBotOutcome('нет', advanceBotWait(null, s, policy, now).outcome), 'ответил');
+  assert.equal(combinedBotOutcome('молчал', 'ответил'), 'молчал');
+  assert.equal(combinedBotOutcome('нет', 'нет'), 'нет');
+  assert.equal(combinedBotOutcome(null, 'ответил'), null);
+  const decision = { action: 'call', reason: 'Рискованный путь' };
+  for (const botChecks of [[], ['Devin Review']]) {
+    assert.equal(greptileCallReason({ snapshot: s, policy: { ...policy, botChecks }, publications, decision }), decision.reason);
+    assert.equal(greptileCallReason({ snapshot: { ...s, isDraft: true }, policy: { ...policy, botChecks }, publications, decision }), null);
+  }
+  assert.equal(greptileModeAtBase('own', () => ({ autoReview: [] })), 'on-demand');
+  assert.equal(greptileModeAtBase('own', () => ({ autoReview: ['opened'] })), 'own');
+  assert.equal(greptileModeAtBase('own', () => ({})), 'own');
+  for (const [botPolicy, expected] of [
+    [{ shipBotMode: 'own', botChecks: [] }, true], [{ botChecks: ['Greptile Review'] }, true],
+    [{ botChecks: [] }, false], [{ shipBotMode: 'none', botChecks: ['Devin Review', 'Greptile Review'] }, false],
+  ]) assert.equal(Boolean(greptileCallReason({ snapshot: s, policy: botPolicy, publications })), expected);
+});
+
+test('Ship gate publishes call only after decision and draft exit and reuses it after restart', async t => {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ship-greptile-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const scripts = path.join(scratch, 'scripts');
+  fs.cpSync(path.dirname(fileURLToPath(import.meta.url)), scripts, { recursive: true });
+  const gate = path.join(scripts, 'gate.mjs');
+  let source = fs.readFileSync(gate, 'utf8');
+  source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode });',
+    'const snapshot = request.snapshot();');
+  source = source.replace('const proof = await verifyPreflight(request.preflight, snapshot);', 'const proof = { receipt: { path: "fixture-sealed-proof" } };');
+  const callSource = 'publishGreptileCall(callArgs)';
+  assert.ok(source.includes(callSource), 'fixture must replace Greptile GitHub I/O before loading the gate');
+  source = source.replace(callSource, 'publishGreptileCall(callArgs, { json: request.github })');
+  fs.writeFileSync(gate, source);
+  const { shipGate } = await import(pathToFileURL(gate));
+  const { atomicJson } = await import('./runtime.mjs');
+  const { greptileDecisionBinding, publishGreptileDecision, greptilePublications } = await import('./greptile-ship.mjs');
+  const { openHostRun, settleHostRun } = await import('./review-rounds.mjs');
+  const root = path.join(scratch, 'host'), issue = 'MONO-596';
+  const file = path.join(root, 'dispatch', `${issue}-a1/pins.json`), evidenceRoot = path.join(scratch, 'evidence');
+  const repo = 'test/greptile-delivery', number = 596, viewer = 'authority';
+  const pins = { root, evidenceRoot, worktree: path.join(scratch, 'work'), workerWritableRoots: [path.join(scratch, 'work')],
+    shipBotMode: 'on-demand', shipBotChecks: [] };
+  atomicJson(file, pins);
+  const otherAttempt = path.join(root, 'dispatch', `${issue}-a2/pins.json`), otherRun = `preflight-collect:${'d'.repeat(40)}:1`;
+  atomicJson(otherAttempt, pins);
+  const crypto = await import('node:crypto');
+  const binding = { file, digest: crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') };
+  atomicJson(path.join(root, 'workers.json'), { [issue]: { issue, worktree: pins.worktree, stage: 'mono-deliver', attempt: 1,
+    packVersion: 'test', surfaceRevision: 6, pins: binding } });
+  const preflight = { ...pins, pins: binding, head, collect: false, collectionId: `preflight-collect:${head}:1` };
+  const stateFile = path.join(scratch, 'ship-state.json'), judgmentFile = path.join(scratch, 'judgment.json');
+  atomicJson(judgmentFile, judgment());
+  const comments = [], current = sample();
+  current.checks = current.checks.slice(0, 1);
+  current.isDraft = true;
+  current.mergeStateStatus = 'DRAFT';
+  let loseCallResponse = false, openHostDuringPublish = false;
+  const github = (...args) => {
+    if (args.includes('POST')) {
+      const comment = { id: comments.length + 1, user: { login: viewer, id: 42 }, body: args.at(-1).slice('body='.length),
+        created_at: new Date().toISOString() };
+      comments.push(comment);
+      if (loseCallResponse && comment.body.includes('mono:greptile call')) {
+        loseCallResponse = false;
+        throw new Error('lost GitHub POST response');
+      }
+      return comment;
+    }
+    if (args.includes('--slurp')) return [comments];
+    if (args.includes('user')) return { login: viewer, id: 42 };
+    if (openHostDuringPublish) {
+      openHostDuringPublish = false;
+      openHostRun(evidenceRoot, otherRun, otherAttempt);
+    }
+    return { state: 'open', draft: current.isDraft, head: { sha: current.head } };
+  };
+  const req = { preflight, repo, number, attempt: 1, stateFile, judgmentFile, github,
+    config: { orchestration: { delivery: { quietSec: 0.001, pollSec: 0.005, evidenceLimitSec: 60 } } },
+    snapshot: () => ({ ...current, greptile: greptilePublications(comments, viewer) }) };
+  const decide = (action, reason) => publishGreptileDecision({ repo, number, head: current.head, action, reason, evidenceRoot,
+    binding: greptileDecisionBinding(req.preflight, repo, number) }, { json: github });
+  await assert.rejects(shipGate(req), /ждёт решения ведущего/);
+  await decide('call', 'Изменение ворот');
+  await assert.rejects(shipGate(req), /merge state is not clean/);
+  assert.equal(comments.length, 1);
+  current.isDraft = false;
+  current.mergeStateStatus = 'CLEAN';
+  openHostDuringPublish = true;
+  await assert.rejects(shipGate(req), /waits for host verification/);
+  assert.equal(comments.length, 1, 'Ship did not publish after another host verification started');
+  settleHostRun(evidenceRoot, otherRun, otherAttempt);
+  loseCallResponse = true;
+  await assert.rejects(shipGate(req), /lost GitHub POST response/);
+  assert.match(comments[1].body, /@greptileai review .*\n\nПричина: Изменение ворот/);
+  const readState = () => JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  const interrupted = readState();
+  assert.equal(interrupted.greptilePublishingHead, head);
+  atomicJson(stateFile, { ...interrupted, startedAt: Date.now() - 120_000 });
+  const call = comments.pop();
+  await assert.rejects(shipGate(req), /evidence-limit/, 'a pending write alone does not extend the clock');
+  comments.push(call);
+  await assert.rejects(shipGate(req), /bot reply not seen/, 'a published call can recover after base evidence expired');
+  assert.equal(comments.length, 2);
+  const pending = readState();
+  assert.match(pending.pendingReason, /^bot /, 'even a poll without watch records bot waiting');
+  call.created_at = new Date(Date.now() - 35 * 60_000).toISOString();
+  const deadline = Date.parse(call.created_at) + 30 * 60_000;
+  atomicJson(stateFile, { ...pending, botDeadline: deadline + 1000, greptileWait: { deadline, outcome: null } });
+  current.inlineComments = [{ user: { login: 'greptile-apps[bot]' }, commit_id: head,
+    created_at: call.created_at, body: 'Inline review' }];
+  assert.match(await shipGate({ ...req, watch: true }), /Бот: ответил.*Вызовов Greptile: 1/);
+  const nextHead = 'b'.repeat(40);
+  current.head = nextHead;
+  current.checks = [{ ...current.checks[0], head: nextHead }];
+  req.preflight = { ...preflight, head: nextHead, collectionId: `preflight-collect:${nextHead}:1` };
+  req.stateFile = path.join(scratch, 'ship-next.json');
+  req.attempt = 2;
+  atomicJson(judgmentFile, { ...judgment(), head: nextHead });
+  await decide('call', 'Исправление P1');
+  await assert.rejects(shipGate(req), /call awaiting read-back/);
+  await assert.rejects(shipGate(req), /bot reply not seen/);
+  assert.equal(comments.length, 4);
+  comments[3].created_at = new Date(Date.now() - 30 * 60_000 - 1000).toISOString();
+  // Recreate the earlier call with an earlier response to preserve ordering in the expired retry.
+  comments[1].created_at = new Date(Date.now() - 31 * 60_000).toISOString();
+  current.inlineComments[0].created_at = comments[1].created_at;
+  assert.match(await shipGate({ ...req, watch: true }), /Бот: ответил.*Вызовов Greptile: 2/);
+  const lastHead = 'c'.repeat(40);
+  current.head = lastHead;
+  current.checks = [{ ...current.checks[0], head: lastHead }];
+  req.preflight = { ...preflight, head: lastHead, collectionId: `preflight-collect:${lastHead}:1` };
+  req.stateFile = path.join(scratch, 'ship-last.json');
+  req.attempt = 3;
+  atomicJson(judgmentFile, { ...judgment(), head: lastHead });
+  await decide('skip', 'Только тексты');
+  assert.match(await shipGate({ ...req, watch: true }), /Бот: ответил.*Вызовов Greptile: 2/);
+  assert.equal(comments.length, 5);
 });

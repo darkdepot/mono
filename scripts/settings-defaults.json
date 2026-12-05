@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "fullSet": true,
-  "greptileModes": ["none", "own"],
+  "greptileModes": ["none", "own", "on-demand"],
   "design": { "askOnce": true },
   "models": {
     "families": { "gpt": "codex", "claude": "claude" },

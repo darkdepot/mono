@@ -4,8 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, u6File } from './ship-pr.mjs';
+import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, requireGreptileDecision, u6File } from './ship-pr.mjs';
 import { prRemarkFindings, remarkDigest } from './code-review.mjs';
+import { greptilePublications } from './greptile-ship.mjs';
 
 const head = 'a'.repeat(40), older = 'b'.repeat(40);
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -238,8 +239,9 @@ test('draft remarks skip only optional Greptile CI in mode none', () => {
     assert.match(blockers(found, shipPolicy)[0], /failed CI.*Greptile Review/);
 });
 
-test('standalone mention uses the verified PR merge base even without a local clone', t => {
+test('manual Greptile commands use the PR merge base, reject workers, and publish at most once per head', t => {
   const work = product(t);
+  git(work, 'init', '-q');
   const baseTip = 'b'.repeat(40), mergeBase = 'c'.repeat(40), repoName = 'test/product';
   fs.writeFileSync(path.join(work, 'gh'), `#!${process.execPath}
 const fs = require('node:fs');
@@ -247,6 +249,8 @@ const args = process.argv.slice(2);
 const send = value => console.log(JSON.stringify(value));
 const empty = { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } };
 const head = ${JSON.stringify(head)}, baseRefOid = ${JSON.stringify(baseTip)}, base = ${JSON.stringify(mergeBase)};
+const mode = process.env.MONO_TEST_GREPTILE_MODE;
+const comments = () => fs.existsSync('published.json') ? JSON.parse(fs.readFileSync('published.json')) : [];
 if (args[1] === 'graphql') send({ data: { repository: {
   object: { committedDate: '2026-12-05T00:00:00Z', statusCheckRollup: { contexts: empty } },
   pullRequest: { headRefOid: head, baseRefOid, baseRefName: 'main', state: 'OPEN',
@@ -255,24 +259,62 @@ if (args[1] === 'graphql') send({ data: { repository: {
 else if (args.includes('user')) send({ login: 'tester' });
 else if (args.includes('repos/test/product/compare/' + baseRefOid + '...' + head + '?per_page=1')) send({ merge_base_commit: { sha: base } });
 else if (args.includes('repos/test/product/contents/.agents/mono-workflow.config.json?ref=' + base)) {
-  const config = process.env.MONO_TEST_GREPTILE_DISABLED ? { orchestration: { ship: { greptile: { mode: 'none' } } } } : {};
+  const config = mode ? { orchestration: { ship: { greptile: mode === 'none' ? { mode } : { mode, audience: 'internal', securityReview: 'declined' } } } } : {};
   send({ type: 'file', encoding: 'base64', content: Buffer.from(JSON.stringify(config)).toString('base64') });
-} else if (args[0] === 'pr' && args[1] === 'comment') fs.writeFileSync('published.txt', args.at(-1));
+} else if (args.includes('POST') && args.includes('repos/test/product/issues/1/comments')) {
+  const saved = comments(), body = args.at(-1).slice('body='.length);
+  saved.push({ id: saved.length + 1, body, created_at: '2026-12-05T00:00:00Z', user: { login: 'tester' } });
+  fs.writeFileSync('published.json', JSON.stringify(saved)); send(saved.at(-1));
+} else if (args.includes('--slurp') && args.includes('repos/test/product/issues/1/comments')) send([comments()]);
 else if (args.some(arg => arg.startsWith('repos/test/product/compare/') || arg.includes('/contents/'))) process.exit(92);
 else if (args.includes('--slurp')) send([[]]);
 else if (args.includes('repos/test/product/rules/branches/main')) send([]);
-else if (args.includes('repos/test/product/pulls/1')) send({ body: '' });
+else if (args.includes('repos/test/product/pulls/1')) send({ body: '', state: 'open', draft: false, head: { sha: head, ref: 'work' } });
 else process.exit(93);
 `, { mode: 0o755 });
-  const run = disabled => spawnSync(process.execPath, [new URL('./ship-pr.mjs', import.meta.url).pathname, 'mention',
-    '--repo', repoName, '--pr', '1'], { cwd:work, encoding:'utf8',
-    env:{...process.env, PATH:`${work}${path.delimiter}${process.env.PATH}`, MONO_TEST_GREPTILE_DISABLED:disabled ? '1' : ''} });
-  const disabled = run(true);
-  assert.equal(disabled.status, 0, disabled.stdout + disabled.stderr);
-  assert.deepEqual(JSON.parse(disabled.stdout), { mentioned: false });
-  const comment = path.join(work, 'published.txt');
+  const run = (mode, command = 'mention', extra = [], env = {}) => spawnSync(process.execPath,
+    [new URL('./ship-pr.mjs', import.meta.url).pathname, command, '--worktree', work, '--repo', repoName, '--pr', '1', ...extra],
+    { cwd: work, encoding: 'utf8', env: { ...process.env, PATH: `${work}${path.delimiter}${process.env.PATH}`,
+      MONO_WORKFLOW_STATE_ROOT: path.join(work, 'workflow'), MONO_WORKER_JOURNAL_IDENTITY: '', MONO_TEST_GREPTILE_MODE: mode, ...env } });
+  const decision = ['--head', head, '--decision', 'skip', '--reason', 'Только тексты'];
+  const comment = path.join(work, 'published.json');
+  assert.deepEqual(JSON.parse(run('none').stdout), { mentioned: false });
+  assert.match(run('on-demand').stdout, /manual mention refused/);
+  assert.match(run('on-demand', 'decide', [...decision.slice(0, -1), ' ']).stdout, /nonempty reason/);
   assert.equal(fs.existsSync(comment), false);
-  const legacy = run(false);
+  for (const [command, flags] of [['decide', decision], ['mention', []]])
+    assert.match(run('on-demand', command, flags, { MONO_WORKER_JOURNAL_IDENTITY: 'managed fixture' }).stdout, /orchestrated attempt/);
+  const registry = path.join(work, 'workflow/orchestrator/product/workers.json');
+  fs.mkdirSync(path.dirname(registry), { recursive: true });
+  fs.writeFileSync(registry, JSON.stringify({ child: { stage: 'mono-deliver', repo: repoName, pr: 1 } }));
+  for (const [command, flags] of [['decide', decision], ['mention', []]])
+    assert.match(run('on-demand', command, flags).stdout, /orchestrated attempt/);
+  fs.unlinkSync(registry);
+  const skipped = run('on-demand', 'decide', decision);
+  assert.equal(skipped.status, 0, skipped.stdout + skipped.stderr);
+  const saved = JSON.parse(fs.readFileSync(comment, 'utf8'));
+  assert.match(saved[0].body, new RegExp(head));
+  assert.match(saved[0].body, /Причина: Только тексты/);
+  assert.match(run('on-demand', 'decide', decision).stdout, /already published/);
+  const policy = { shipBotMode: 'on-demand' }, preflight = { head };
+  assert.throws(() => requireGreptileDecision(preflight, repoName, 1, snapshot(), policy), /ждёт решения ведущего/);
+  assert.throws(() => requireGreptileDecision(preflight, repoName, 1,
+    snapshot({ greptile: greptilePublications(saved, 'another actor') }), policy), /ждёт решения ведущего/);
+  assert.doesNotThrow(() => requireGreptileDecision(preflight, repoName, 1,
+    snapshot({ greptile: greptilePublications(saved, 'tester') }), policy));
+  fs.unlinkSync(comment);
+  const legacy = run('');
   assert.equal(legacy.status, 0, legacy.stdout + legacy.stderr);
-  assert.match(fs.readFileSync(comment, 'utf8'), /@greptileai review /);
+  assert.match(JSON.parse(fs.readFileSync(comment, 'utf8'))[0].body, /@greptileai review /);
+  assert.match(run('').stdout, /already called/);
+  assert.equal(JSON.parse(fs.readFileSync(comment, 'utf8')).length, 1);
+});
+
+test('draft exits past a red check from the Greptile app, while a matching CI name is still a blocker', () => {
+  const name = 'Greptile Security Review';
+  const app = { slug: 'greptile-apps' };
+  const greptile = { ...passedCheck(name, 'FAILURE'), checkSuite: { app } };
+  assert.deepEqual(collectRemarks({ snapshot: snapshot({ checks: [greptile] }) }), []);
+  const ci = { ...greptile, checkSuite: { app: { slug: 'github-actions' } } };
+  assert.match(readyBlockers({ head, remarks: collectRemarks({ snapshot: snapshot({ checks: [ci] }) }) })[0], /failed CI/);
 });

@@ -2010,7 +2010,7 @@ test('ship-bot-policy: immutable attempt pins accept an empty bot list', () => {
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 });
 
-test('Greptile none in immutable Ship pins suppresses the mention command', t => {
+test('Greptile none in immutable Ship pins preserves the mode and refuses worker mention', t => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ship-greptile-'));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
   const root = path.join(scratch, 'root'), issue = 'MONO-162', head = 'a'.repeat(40);
@@ -2026,8 +2026,8 @@ test('Greptile none in immutable Ship pins suppresses the mention command', t =>
   fs.writeFileSync(path.join(scratch, 'gh'), '#!/bin/sh\nexit 97\n', { mode: 0o755 });
   const cli = spawnSync(process.execPath, [path.join(checkout, 'scripts/ship-pr.mjs'), 'mention', '--repo', 'test/product',
     '--pr', '1', '--preflight', requestFile], { encoding: 'utf8', env: { ...process.env, PATH: `${scratch}${path.delimiter}${process.env.PATH}` } });
-  assert.equal(cli.status, 0, cli.stdout + cli.stderr);
-  assert.deepEqual(JSON.parse(cli.stdout), { mentioned: false });
+  assert.equal(cli.status, 1, cli.stdout + cli.stderr);
+  assert.match(cli.stdout, /orchestrated attempt/);
 });
 
 // MONO-567: the issue-only start reads the owner decision line («Решение владельца: …») beside the older owner words
@@ -2100,4 +2100,108 @@ test("issue-only start reads the owner decision line beside the owner words line
     ];
     for (const [label, comments, reason] of refused) assert.throws(() => check(comments), reason, label);
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+});
+
+test('collector decide binds a late decision to the admitted head and records only the published comment', async t => {
+  const { decideGreptile } = await import('./orchestrator/collector.mjs');
+  const { admitRound, hostRunMarker, openHostRun, settleHostRun } = await import('./review-rounds.mjs');
+  const { greptilePublications, readGreptileDecision } = await import('./greptile-ship.mjs');
+  const { requireGreptileDecision } = await import('./ship-pr.mjs');
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-decide-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const root = path.join(scratch, 'root'), evidenceRoot = path.join(scratch, 'evidence'), worktree = path.join(scratch, 'work');
+  const issue = 'MONO-596', attempt = 1, head = 'a'.repeat(40), base = 'b'.repeat(40), repo = 'test/product', number = 596;
+  const branch = 'mono/mono-596', file = path.join(root, 'dispatch', `${issue}-a1/pins.json`);
+  fs.mkdirSync(evidenceRoot);
+  execFileSync('git', ['init', '-q', worktree]);
+  execFileSync('git', ['remote', 'add', 'origin', `https://github.com/${repo}.git`], { cwd: worktree });
+  const pins = { root, base, branch, evidenceRoot, worktree, workerWritableRoots: [worktree],
+    shipBotChecks: [], shipBotMode: 'on-demand' };
+  atomicJson(file, pins);
+  const binding = { file, digest: createHash('sha256').update(fs.readFileSync(file)).digest('hex') };
+  const entry = { issue, attempt, worktree, branch, stage: 'mono-deliver', packVersion: 'test', surfaceRevision: 6, pins: binding };
+  atomicJson(path.join(root, 'workers.json'), { [issue]: entry });
+  const request = { ...pins, pins: binding, head, collect: false, collectionId: `preflight-collect:${head}:1` };
+  const fixture = { repo, number, root, issue, attempt, head, decision: 'call', reason: 'Риск в воротах Ship' };
+  const comments = [], pr = { state: 'open', draft: true, head: { sha: head, ref: branch, repo: { full_name: repo } }, base: { sha: base } };
+  const io = {
+    json: (...args) => {
+      if (args.includes('POST')) {
+        const comment = { id: 1, body: args.at(-1).slice('body='.length), user: { login: 'leader', id: 42 } };
+        comments.push(comment);
+        return comment;
+      }
+      if (args.includes('user')) return { login: 'leader', id: 42 };
+      if (args.includes('--slurp')) return [comments];
+      assert.equal(args.at(-1), `repos/${repo}/pulls/${number}`);
+      return pr;
+    },
+    verify: (actual, live) => {
+      assert.deepEqual(actual, request);
+      assert.deepEqual(live, { head, baseRefOid: base });
+      assert.equal(fs.existsSync(path.join(evidenceRoot, `${head}.json`)), false, 'only history is available');
+      assert.equal(readJson(path.join(evidenceRoot, 'history/clean.json')).receipt.head, head);
+    },
+  };
+  await assert.rejects(decideGreptile(fixture, io), /no clean review receipt/);
+  assert.throws(() => checkCollectionRequest({ ...request, greptileDecision: { action: 'call' } }), /greptileDecision/);
+  const round = admitRound(root, issue, attempt, request);
+  const receipt = path.join(evidenceRoot, 'history/clean.json');
+  atomicJson(receipt, { receipt: { head } });
+  recordResult(root, issue, attempt, round, { status: 'done', receipt });
+  await assert.rejects(decideGreptile({ ...fixture, reason: ' ' }, io), /nonempty reason/);
+  pr.head.ref = 'foreign-branch';
+  await assert.rejects(decideGreptile(fixture, io), /PR branch/);
+  pr.head.ref = branch;
+  assert.equal(comments.length, 0);
+  const marker = hostRunMarker(evidenceRoot, request.collectionId);
+  atomicJson(marker, { collectionId: request.collectionId });
+  await assert.rejects(decideGreptile(fixture, io), /waits for host verification/);
+  fs.unlinkSync(marker);
+  const published = await decideGreptile(fixture, io);
+  assert.equal(published.commentId, 1);
+  assert.equal(comments.length, 1);
+  assert.match(comments[0].body, /Причина: Риск в воротах Ship/);
+  assert.match(comments[0].body, new RegExp(head));
+  assert.doesNotMatch(comments[0].body, /@greptileai/);
+  const publications = greptilePublications(comments, 'worker-uses-another-account');
+  fs.chmodSync(root, 0o555);
+  try {
+    assert.deepEqual(readGreptileDecision(request, repo, number, publications), { action: 'call', reason: fixture.reason });
+  } finally { fs.chmodSync(root, 0o755); }
+  const otherAttempt = path.join(root, 'dispatch', `${issue}-a2/pins.json`);
+  atomicJson(otherAttempt, pins);
+  const otherRun = `preflight-collect:${base}:1`;
+  const originalRead = fs.readFileSync;
+  let triedToLaunch = false;
+  const intercept = t.mock.method(fs, 'readFileSync', (name, ...args) => {
+    if (!triedToLaunch && typeof name === 'string' && name.startsWith(evidenceRoot) && name.includes('.greptile-')) {
+      triedToLaunch = true;
+      assert.throws(() => openHostRun(evidenceRoot, otherRun, otherAttempt), { code: 'EHOSTRUN' });
+    }
+    return originalRead(name, ...args);
+  });
+  assert.deepEqual(readGreptileDecision(request, repo, number, publications), { action: 'call', reason: fixture.reason });
+  intercept.mock.restore();
+  assert.ok(triedToLaunch);
+
+  const policy = { shipBotMode: 'on-demand' }, snapshot = { greptile: publications };
+  const ready = t.mock.fn(() => {
+    assert.throws(() => openHostRun(evidenceRoot, otherRun, otherAttempt), { code: 'EHOSTRUN' });
+  });
+  requireGreptileDecision(request, repo, number, snapshot, policy);
+  openHostRun(evidenceRoot, otherRun, otherAttempt);
+  assert.throws(() => requireGreptileDecision(request, repo, number, snapshot, policy, ready), /waits for host verification/);
+  assert.equal(ready.mock.callCount(), 0);
+  settleHostRun(evidenceRoot, otherRun, otherAttempt);
+  requireGreptileDecision(request, repo, number, snapshot, policy, ready);
+  assert.equal(ready.mock.callCount(), 1);
+
+  const foreign = greptilePublications([{ ...comments[0], user: { login: 'another-author', id: 43 } }]);
+  assert.throws(() => readGreptileDecision(request, repo, number, foreign), /does not match host evidence/);
+  assert.equal(readGreptileDecision(request, repo, number + 1, publications), null);
+  assert.equal(readGreptileDecision({ ...request, head: base }, repo, number, publications), null);
+  assert.throws(() => readGreptileDecision(request, repo, number, greptilePublications([], 'leader')), /does not match host evidence/);
+  await assert.rejects(decideGreptile(fixture, io), /already recorded/);
+  assert.equal(comments.length, 1);
 });

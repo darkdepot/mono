@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolveRole, roleDefaults, requiredPairings } from "./runtime.mjs";
-import { packDefaults } from "./settings.mjs";
+import { GREPTILE_MODES, packDefaults } from "./settings.mjs";
 import { checkPlugin, resolveSkillPath } from "./validate-plugin.mjs";
 import { measureReadBudget, readingPaths, READ_BUDGET_MAX_BYTES, DELIVERY_SKILLS } from "./read-budget.mjs";
 import { RUSSIAN_STAGES, isRussianStage } from "./russian-stages.mjs";
@@ -7361,7 +7361,9 @@ function validateDocumentSkeleton() {
 function validateSettingsCheckEntries() {
   assertIncludes("references/settings-check.md", "scripts/settings-check.mjs");
   assertIncludes("scripts/settings-defaults.json", "\"fullSet\": true");
-  assertIncludes("scripts/settings-defaults.json", "greptileModes");
+  const modes = packDefaults().greptileModes;
+  if (!Array.isArray(modes) || modes.length !== GREPTILE_MODES.length || !GREPTILE_MODES.every(mode => modes.includes(mode)))
+    fail("scripts/settings-defaults.json: greptileModes must advertise every supported mode");
   for (const token of ["orchestration.ship.greptile", "--greptile", "--branch-consent", "autoReview: []"])
     assertIncludes("references/settings-check.md", token);
   assertIncludes("scripts/verify.mjs", "scripts/settings-check.test.mjs");
