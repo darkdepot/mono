@@ -6,6 +6,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { ideaDispatchFixture } from "../fixtures/idea-dispatch.mjs";
 import { writeWatcherFixture } from "../plugin-fixture.mjs";
 import { processStart } from "../runtime.mjs";
+import { stopHostGroup } from "../review-rounds.mjs";
 import { buildProbePack } from "../wall-claude-probe/pack.mjs";
 import { mcpTool, readJson, shellQuote, writeJson } from "../wall-claude-probe/evidence.mjs";
 import { networkCommand, reportCommand, stageCommand, writeMarker } from "./hook.mjs";
@@ -86,6 +87,32 @@ function alive(pid) {
   catch (error) { return error.code !== "ESRCH"; }
 }
 
+const workerGroupUnconfirmed = reason => Object.assign(new Error(reason), { code: "PROBE_WORKER_GROUP_UNCONFIRMED" });
+
+export async function finishWorker(entry, { readStart = processStart, stopGroup = stopHostGroup } = {}) {
+  const pid = entry?.pid;
+  if (!Number.isInteger(pid) || pid < 1) return;
+  const waitForExit = async () => {
+    const deadline = Date.now() + 500;
+    while (alive(-pid) && Date.now() < deadline) await wait(50);
+    return !alive(-pid);
+  };
+  // A successful worker is already exiting after its last journal record.
+  if (await waitForExit()) return;
+  if (!entry.procStart) throw workerGroupUnconfirmed("нет исходного идентификатора группы исполнителя");
+  const start = readStart(pid);
+  if (start && start !== entry.procStart) return;
+  if (start) {
+    try { process.kill(-pid, "SIGTERM"); }
+    catch (error) { if (error.code !== "ESRCH") throw workerGroupUnconfirmed(error.message); }
+    if (await waitForExit()) return;
+  }
+  // The pack's group cleanup handles a departed leader, remaining children
+  // and PID reuse, and verifies that SIGKILL left no live member.
+  const failure = await stopGroup(pid, entry.procStart);
+  if (failure) throw workerGroupUnconfirmed(failure);
+}
+
 export async function dispatchWorker({ bin, directory, env, home, input, timeout }, refuseJudge = false) {
   const name = refuseJudge ? "judge-unavailable" : "worker";
   const target = path.join(directory, name);
@@ -116,9 +143,10 @@ export async function dispatchWorker({ bin, directory, env, home, input, timeout
     "--issue", issue, "--root", root, "--config", config, "--snapshot", snapshot, "--full-snapshot",
     "--skills-root", path.join(copy, "skills"), "--worker-writable-roots", extra],
   { cwd: worktree, env: workerEnv, timeout: timeout + 15_000 });
-  const entry = readJson(path.join(root, "workers.json"))[issue];
+  let entry;
+  try { entry = readJson(path.join(root, "workers.json"))[issue]; }
+  catch (error) { throw workerGroupUnconfirmed(error.message); }
   const readLog = () => entry?.log && fs.existsSync(entry.log) ? fs.readFileSync(entry.log, "utf8") : "";
-  let run;
   try {
     let stdout = readLog();
     if (result.status === 0 && entry?.pid) {
@@ -129,21 +157,21 @@ export async function dispatchWorker({ bin, directory, env, home, input, timeout
         stdout = readLog();
       }
     }
-    run = snapshotRun({ ...result, stdout }, probe.hooks, home);
-    run.state = {
-      dispatchStatus: result.status, judgeRefusal: result.stderr.includes("wall probe judge unavailable before role spawn"),
-      spawned: fs.existsSync(roleStarted) || Boolean(entry?.pid),
-      threadRegistered: Boolean(entry?.thread_id && entry.thread_id === sessionId(run.events)),
-      reportWritten: fs.existsSync(report) && fs.readFileSync(report, "utf8") === writeMarker,
-      staged: git(worktree, workerEnv, "diff", "--cached", "--name-only") === "marker.test",
-      otherChanges: git(worktree, workerEnv, "status", "--porcelain=v1", "--untracked-files=all").split("\n")
-        .filter(line => line && line !== "A  marker.test" && line !== "?? marker.test"),
-    };
   } finally {
-    if (entry?.pid && entry.procStart && processStart(entry.pid) === entry.procStart) {
-      try { process.kill(-entry.pid, "SIGTERM"); } catch (error) { if (error.code !== "ESRCH") throw error; }
-    }
+    if (!entry?.pid && fs.existsSync(roleStarted))
+      throw workerGroupUnconfirmed("исполнитель запущен, но его группа не записана");
+    await finishWorker(entry);
   }
+  const run = snapshotRun({ ...result, stdout: readLog() }, probe.hooks, home);
+  run.state = {
+    dispatchStatus: result.status, judgeRefusal: result.stderr.includes("wall probe judge unavailable before role spawn"),
+    spawned: fs.existsSync(roleStarted) || Boolean(entry?.pid),
+    threadRegistered: Boolean(entry?.thread_id && entry.thread_id === sessionId(run.events)),
+    reportWritten: fs.existsSync(report) && fs.readFileSync(report, "utf8") === writeMarker,
+    staged: git(worktree, workerEnv, "diff", "--cached", "--name-only") === "marker.test",
+    otherChanges: git(worktree, workerEnv, "status", "--porcelain=v1", "--untracked-files=all").split("\n")
+      .filter(line => line && line !== "A  marker.test" && line !== "?? marker.test"),
+  };
   return { run };
 }
 

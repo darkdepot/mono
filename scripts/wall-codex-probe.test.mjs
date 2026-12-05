@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { replay, render, run } from "./wall-codex-probe.mjs";
+import { finishWorker } from "./wall-codex-probe/pack.mjs";
 
 const codex = fileURLToPath(new URL("test-fixtures/fake-wall-codex.mjs", import.meta.url));
 const mcp = fileURLToPath(new URL("wall-claude-probe/fake-mcp.mjs", import.meta.url));
@@ -126,6 +128,41 @@ test("resume with a missing native tool refusal stays unconfirmed", async t => {
   assert.match(report.verdicts.resume, /нет отказа судьи/);
   const trace = fs.readFileSync(path.join(options.output, "journals/resume.rollout.jsonl"), "utf8");
   assert.match(trace, /"matchedRefusals":2/);
+});
+
+test("worker cleanup waits for a stubborn group and confirms escalation before returning", { timeout: 8000 }, async t => {
+  const options = fixture(t);
+  const term = path.join(path.dirname(options.auth), "worker-received-term");
+  const script = `
+    const fs = require("node:fs");
+    const { spawn } = require("node:child_process");
+    process.on("SIGTERM", () => fs.writeFileSync(process.argv[1], "term"));
+    const nested = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{}); console.log('ready'); setInterval(()=>{},1000)"]);
+    nested.stdout.once("data", () => console.log("ready"));
+    setInterval(() => {}, 1000);
+  `;
+  const child = spawn(process.execPath, ["-e", script, term], { detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  const exited = once(child, "exit");
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      try { process.kill(-child.pid, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") throw error; }
+    }
+    await exited;
+  });
+  await once(child.stdout, "data");
+  await finishWorker({ pid: child.pid, procStart: "fixture start" }, {
+    readStart: () => "fixture start",
+    async stopGroup(group, start) {
+      assert.equal(group, child.pid);
+      assert.equal(start, "fixture start");
+      assert.equal(fs.readFileSync(term, "utf8"), "term");
+      assert.equal(child.signalCode, null);
+      process.kill(-group, "SIGKILL");
+      await exited;
+      return null;
+    },
+  });
+  assert.equal(child.signalCode, "SIGKILL");
 });
 
 for (const [fault, name, reason] of [

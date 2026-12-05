@@ -183,6 +183,7 @@ export async function run({ input: inputFile, output, codex = "codex", auth, cre
   fs.mkdirSync(path.join(output, "journals"), { mode: 0o700 });
   const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wall-codex-")));
   const home = path.join(directory, "codex-home");
+  let preserveDirectory = false;
   try {
     prepareHome(home, config, authFile, credentials);
     Object.assign(env, { CODEX_HOME: home });
@@ -198,6 +199,10 @@ export async function run({ input: inputFile, output, codex = "codex", auth, cre
         else if (name === "reviewer") entry = await reviewSession({ ...options, authFile, route: defaults["code-review"].gpt });
         else entry = await directSession(name, options);
       } catch (error) {
+        if (error.code === "PROBE_WORKER_GROUP_UNCONFIRMED") {
+          preserveDirectory = true;
+          throw new Error(`Временный каталог сохранён: ${directory}. Завершение группы исполнителя не подтверждено: ${error.message}`);
+        }
         const safe = error.code && /^[A-Z0-9_]+$/.test(error.code) ? " (" + error.code + ")" : "";
         entry = { unavailable: "ошибка подготовки или чтения доказательств" + safe };
         process.stderr.write(`codex-${name}: ${entry.unavailable}\n`);
@@ -208,7 +213,7 @@ export async function run({ input: inputFile, output, codex = "codex", auth, cre
     writeJson(path.join(output, "results.json"), report);
     return replay(output);
   } finally {
-    fs.rmSync(directory, { recursive: true, force: true });
+    if (!preserveDirectory) fs.rmSync(directory, { recursive: true, force: true });
   }
 }
 
