@@ -32,7 +32,7 @@ function commentLink(url, issue) {
   return { workspace: match[1], id: match[3] };
 }
 
-function decision(request, change) {
+function decision(request, change, snapshot) {
   const { issue, attempt, entry, entrySha256, decisionUrl, commentsFile } = request;
   const link = commentLink(decisionUrl, issue);
   requireThat(commentLink(change.url, issue).workspace === link.workspace && decisionUrl !== change.url,
@@ -42,10 +42,16 @@ function decision(request, change) {
   const matches = comments.filter(comment => comment?.url === decisionUrl || comment?.id === link.id);
   const comment = matches[0];
   // Linear list_comments is scoped by issueId and may return an id without a URL.
-  // When the export includes a URL or Issue key, it must agree with the request.
+  // When the export includes a URL, Issue key or Issue ID, bind it to this attempt.
   requireThat(matches.length === 1 && comment.id === link.id && (comment.url == null || comment.url === decisionUrl) &&
     typeof comment.body === "string" && (comment.issueKey == null || comment.issueKey === issue) &&
     (read.issueKey == null || read.issueKey === issue), "decision comment missing or ambiguous in the fresh Issue comments");
+  const issueIds = [read.issueId, comment.issueId].filter(value => value != null);
+  if (issueIds.length) {
+    const context = JSON.parse(bytes(path.join(snapshot, "issue-context.json")));
+    requireThat(context.issueKey === issue && typeof context.issueId === "string" && context.issueId &&
+      issueIds.every(id => id === context.issueId), "decision comment missing or ambiguous in the fresh Issue comments: Issue ID differs");
+  }
   const lines = comment.body.split(/\r?\n/u).map(line => line.trim());
   const machine = `mono-task-change: editorial issue=${issue} attempt=${attempt} entry=${entry} url=${change.url} sha256=${entrySha256}`;
   requireThat(same(lines.filter(line => line.startsWith("mono-task-change:")), [machine]), "decision machine line does not match the task change");
@@ -103,6 +109,17 @@ async function pinnedPack(pins) {
     "pinned pack identity mismatch");
   return { reviewContext: gate.reviewContext, requireCleanTree: gate.requireCleanTree, validatePreflight: gate.validatePreflight,
     digest: runtime.digest, producer: runtime.REVIEW_PRODUCER, taskChanges: state.taskChanges, verifyIdeaArtifact: state.verifyIdeaArtifact };
+}
+
+function rollbackWithAppendedChanges(active, mark) {
+  const index = mark.change.number - 1;
+  const prefix = active.slice(0, index), added = active.slice(index);
+  if (!added.length || sha256(jsonBytes(prefix)) !== mark.remainingSha256 ||
+    !added.every(change => iso(change.recordedAt) && change.recordedAt >= mark.at &&
+      change.url !== mark.change.url && change.text.includes(change.url))) return null;
+  // Resume uses the length of the active list for numbering, so the first
+  // appended entry has occupied the unfinished mark's slot.
+  return [...prefix, mark.change, ...added.map(change => ({ ...change, number: change.number + 1 }))];
 }
 
 function readReceipts(pins, binding, digests, entry, producer) {
@@ -174,13 +191,15 @@ export async function markTaskChange(request) {
     const open = inFlight(readLedger(root, issue, attempt));
     requireThat(!open.length, `review round ${open[0]?.admission.collectionId} has no result yet`);
     const activeFile = path.join(directory, activeName), journalFile = path.join(directory, journalName);
+    const snapshot = pins.fullSnapshot?.directory ?? path.join(directory, "snapshot");
+    const issueContext = pins.idea?.path ?? snapshot;
     const journal = readJournal(journalFile), existing = journal.marks.get(decisionUrl);
     if (existing) requireThat(existing.mark.change.number === entry && existing.mark.entrySha256 === entrySha256,
       "request does not match the recorded editorial mark");
     if (existing?.end?.status === "void") throw new Error(`editorial mark is void: ${existing.end.reason}`);
     requireThat(!journal.pending || existing === journal.pending, "another editorial mark is pending");
     if (existing?.end?.status === "complete") {
-      requireThat(same(decision(request, existing.mark.change), existing.mark.decision), "decision changed after the editorial mark");
+      requireThat(same(decision(request, existing.mark.change, issueContext), existing.mark.decision), "decision changed after the editorial mark");
       return existing.mark.receipt;
     }
     const other = [...journal.marks.values()].find(({ mark, end }) => end?.status === "complete" &&
@@ -199,20 +218,25 @@ export async function markTaskChange(request) {
       throw error;
     };
 
-    let activeBefore, remaining, pack, reviewRequest, alreadyRemoved;
+    let activeBefore, remaining, pack, reviewRequest, alreadyRemoved, rollback;
     try {
       activeBefore = bytes(activeFile, true);
       alreadyRemoved = !!mark && activeBefore !== null && sha256(activeBefore) === mark.remainingSha256;
+      if (alreadyRemoved) rollback = [...JSON.parse(activeBefore), mark.change];
       const evidenceRoot = validateEvidenceGrants(pins.evidenceRoot, [root, pins.worktree, ...(pins.workerWritableRoots ?? [])]);
       requireThat(evidenceRoot === pins.evidenceRoot, "evidence root changed during resolution");
       pack = await pinnedPack(pins);
       if (pins.idea) pack.verifyIdeaArtifact(pins.idea, issue);
       const active = pack.taskChanges(directory);
       requireThat(!alreadyRemoved || active.length === entry - 1, "removed entry does not match the editorial mark");
+      if (mark && !alreadyRemoved) {
+        rollback = rollbackWithAppendedChanges(active, mark);
+        requireThat(!rollback, "a new task change was recorded after the unfinished editorial mark");
+      }
       const change = alreadyRemoved ? mark.change : active.at(-1);
       requireThat(change?.number === entry, "the task change is not the last active entry");
       requireThat(iso(change.recordedAt) && sha256(change.text) === entrySha256, "task change SHA-256 or recordedAt does not match");
-      const approved = decision(request, change);
+      const approved = decision(request, change, issueContext);
       if (mark) requireThat(same(change, mark.change) && same(approved, mark.decision), "task change or decision changed after the editorial mark");
       remaining = alreadyRemoved ? active : active.slice(0, -1);
 
@@ -223,7 +247,7 @@ export async function markTaskChange(request) {
       pack.requireCleanTree(worktree);
       reviewRequest = { worktree, baseRef: pins.baseRef, evidenceRoot, pins: binding, risk: pins.risk, critical: pins.critical };
       const context = pack.reviewContext(reviewRequest, pins);
-      const file = path.join(pins.fullSnapshot?.directory ?? path.join(directory, "snapshot"), `issue-${issue}.md`);
+      const file = path.join(snapshot, `issue-${issue}.md`);
       let contract = bytes(file);
       const digests = [pack.digest(contract)];
       for (const item of [...remaining, change]) {
@@ -242,8 +266,7 @@ export async function markTaskChange(request) {
       }
     } catch (error) {
       if (mark) {
-        if (alreadyRemoved && bytes(activeFile, true) === activeBefore)
-          atomicJson(activeFile, [...JSON.parse(activeBefore), mark.change]);
+        if (rollback && bytes(activeFile, true) === activeBefore) atomicJson(activeFile, rollback);
         voidMark(error);
       }
       throw error;

@@ -764,7 +764,8 @@ and the review round reads it with the Issue; a refused resume records nothing.
 
   Read `list_comments` for that Issue and save the fresh response
   (the comment array or `{comments: [...]}`). The comment ID must match the
-  decision link. Include `issueKey` if adding the export's query scope.
+  decision link. If the export includes `issueKey` or `issueId`, it must
+  match the pinned Issue.
   On the host, run `node <pack>/scripts/orchestrator/task-change.mjs mark --request <absolute-json>`.
   Supply `{root, issue, attempt, entry, entrySha256, decisionUrl, commentsFile}`,
   with absolute `root` and `commentsFile` paths. Hash the exact UTF-8 `text` of

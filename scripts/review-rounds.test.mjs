@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { admitRound, recordResult, readLedger, inFlight, waitForRound, requestDigest, roundRequestName, collectorLock, hostRunMarker, hostRunCheckout, evidenceSnapshot, evidenceTouched, recoverHostRun, writeScreenCheck, readScreenCheck, writeScreenItems, writeScreenFindings, readScreenItems, screenCheckHold } from "./review-rounds.mjs";
 import { readRemarks } from "./qa-remarks.mjs";
-import { processStart } from "./runtime.mjs";
+import { processStart, SURFACE_REVISION } from "./runtime.mjs";
 import { ideaAttemptFixture } from "./fixtures/idea-dispatch.mjs";
 
 const scripts = path.dirname(fileURLToPath(import.meta.url));
@@ -768,7 +768,8 @@ function editorialAttempt(t, { withEarlier = true } = {}) {
   git("commit", "-qm", "reviewed work");
   const head = git("rev-parse", "HEAD");
   const snapshot = path.join(attemptDir, "snapshot"), idea = ideaAttemptFixture(snapshot, issue);
-  const pins = { root, worktree, branch, baseRef, packRoot, packVersion: "0.63.0", surfaceRevision: 6, product: "editorial-fixture", idea,
+  const packVersion = fs.readFileSync(path.join(packRoot, "VERSION"), "utf8").trim();
+  const pins = { root, worktree, branch, baseRef, packRoot, packVersion, surfaceRevision: SURFACE_REVISION, product: "editorial-fixture", idea,
     skillsRoot: path.join(scratch, "skills"), evidenceRoot, workerWritableRoots: [worktree, path.join(root, "reports")],
     risk: "risky", critical: null, hostVerification: true, verification: { command: "node", args: ["scripts/verify.mjs"] } };
   put(pinsFile, pins);
@@ -902,6 +903,8 @@ test("MONO-629 mark: the only active change can be removed using a clean-with-su
   const f = editorialAttempt(t, { withEarlier: false });
   const { markTaskChange } = await import("./orchestrator/task-change.mjs");
   const { taskChanges } = await import("./orchestrator/command-state.mjs");
+  const { issueId } = f.read(path.join(f.pins.idea.path, "issue-context.json"));
+  f.put(f.commentsFile, { issueId, comments: [{ ...f.savedDecision, issueId }] });
   f.seal({ ...f.receipt, review: { ...f.receipt.review, outcome: "clean-with-successors" } });
   fs.rmSync(f.currentReceipt);
   assert.equal((await markTaskChange(f.mark)).contractDigest, legacyContract(f.issueText, []));
@@ -958,7 +961,8 @@ test("MONO-629 mark: a substitution at either write voids the mark and preserves
 
 test("MONO-629 mark: recovery after the active write checks the receipt again", async t => {
   const { markTaskChange } = await import("./orchestrator/task-change.mjs");
-  for (const changedHead of [false, true]) await t.test(changedHead ? "head changed" : "same head", async t => {
+  const { recordTaskChange, taskChanges } = await import("./orchestrator/command-state.mjs");
+  for (const interruptedBy of ["nothing", "new head", "resume"]) await t.test(interruptedBy, async t => {
     const f = editorialAttempt(t), rename = fs.renameSync;
     const mock = t.mock.method(fs, "renameSync", (from, to) => {
       if (to === f.editorialFile && fs.existsSync(to)) throw new Error("interrupted before completion");
@@ -967,10 +971,20 @@ test("MONO-629 mark: recovery after the active write checks the receipt again", 
     await assert.rejects(markTaskChange(f.mark), /interrupted before completion/);
     mock.mock.restore();
     assert.deepEqual(f.read(f.activeFile), [f.earlier]);
-    if (changedHead) {
+    if (interruptedBy === "new head") {
       f.git("commit", "-qm", "new code", "--allow-empty");
       await assert.rejects(markTaskChange(f.mark), /no clean receipt/);
       assert.deepEqual(f.read(f.activeFile), [f.earlier, f.change]);
+      assert.deepEqual(f.read(f.editorialFile).map(event => event.status), ["mark", "void"]);
+    } else if (interruptedBy === "resume") {
+      const url = f.change.url.replace("000000000001", "000000000003");
+      const added = recordTaskChange(f.attemptDir, url, `${url}\nНовое обязательство.`);
+      assert.equal(added.number, f.change.number, "resume reused the slot of the tentatively removed change");
+      await assert.rejects(markTaskChange(f.mark), /new task change was recorded/);
+      assert.deepEqual(taskChanges(f.attemptDir), [f.earlier, f.change, { ...added, number: 3 }]);
+      const saved = f.controls();
+      await assert.rejects(markTaskChange(f.mark), /editorial mark is void/);
+      assert.deepEqual(f.controls(), saved);
       assert.deepEqual(f.read(f.editorialFile).map(event => event.status), ["mark", "void"]);
     } else {
       assert.equal((await markTaskChange(f.mark)).runId, f.receipt.runId);
@@ -991,6 +1005,9 @@ test("MONO-629 mark: refusal leaves both control files byte for byte", async t =
     ["missing decision", f => f.put(f.commentsFile, []), /decision comment missing/],
     ["different issue", f => f.put(f.commentsFile, [{ ...f.savedDecision, url: f.savedDecision.url.replace("MONO-615", "MONO-580") }]), /decision comment missing/],
     ["different export scope", f => f.put(f.commentsFile, { issueKey: "MONO-580", comments: [f.savedDecision] }), /decision comment missing/],
+    ["different export Issue ID", f => f.put(f.commentsFile, { issueId: "0968da2c-35ce-4edc-8f8d-4c51c291e282",
+      comments: [{ id: f.savedDecision.id, body: f.savedDecision.body }] }), /decision comment missing/],
+    ["different comment Issue ID", f => f.put(f.commentsFile, [{ ...f.savedDecision, issueId: "0968da2c-35ce-4edc-8f8d-4c51c291e282" }]), /decision comment missing/],
     ["in receipt history", f => f.put(path.join(f.history, "earlier-head.json"), { receipt: { ...f.receipt, collectionId: "earlier-head", head: "0".repeat(40),
       review: { ...f.receipt.review, contractDigest: legacyContract(f.issueText, [f.earlier, f.change]) }, size: { taskChanges: 2 } } }), /already entered receipt/],
     ["in current receipt", f => f.put(f.currentReceipt, { receipt: { ...f.receipt,
