@@ -7,7 +7,9 @@ import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { atomicJson, canonical, digest, readJson, lockTreeDead, syncDir, processTable, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
 import { greptileModeAtBase, readBaseConfig } from "./settings.mjs";
-import { addRemarks } from "./qa-remarks.mjs";
+import { acceptedScreenRemarks, addRemarks, screenRoundStatus } from "./qa-remarks.mjs";
+import { compareScreens, readScreenDesign, screenCaptureDigest, screenHoldingDetails } from "./qa-screen.mjs";
+import { withTaskMutex } from "./qa-mutex.mjs";
 
 export const TERMINAL = ["done", "refused", "failed"];
 export const roundRequestName = (issue, attempt) => `${issue}-round-a${attempt}.json`;
@@ -351,6 +353,7 @@ export function writeScreenCheck(head, outcome, report, pins) {
   oneLine(report);
   // MONO-521 (U5): an attempt whose host saved a list of screen items for any head is checked by --findings only.
   if (attemptItemized(pins.file)) throw new Error("screen check: this attempt has a saved list of screen items; record the check with --findings");
+  if (approvedScreenDesign(pins)) throw new Error("screen check: approved design requires --findings with a screen comparison");
   const file = screenCheckFile(pins.file, head, true);
   noSymlink(file);
   atomicJson(file, { head, outcome, report, pins: { file: pins.file, digest: pins.digest }, attempt: attemptNumber(pins.file),
@@ -386,11 +389,23 @@ function attemptItemized(pinsFile) {
   return !!dir && fs.readdirSync(dir).some(name => /^(?:stale-[0-9TZ-]+-)?[a-f0-9]{40}\.items\.json$/.test(name));
 }
 // The outcome follows from the item results against the list; a stored outcome that does not is no result.
-function screenVerdict(list, results) {
+function screenVerdict(list, results, comparison) {
   const byId = new Map(results.map(result => [result.id, result]));
   const unfinished = list.items.filter(item => !FINAL.includes(byId.get(item.id)?.outcome)).map(item => item.id);
   const holding = list.items.filter(item => ["holds", "blocked"].includes(byId.get(item.id)?.outcome)).map(item => item.id);
-  return { outcome: holding.length ? "mismatches" : unfinished.length ? "continue" : "passed", unfinished, holding };
+  const blocked = holding.length > 0 || comparison?.holding.length > 0;
+  return { outcome: blocked ? "mismatches" : unfinished.length || comparison === null ? "continue" : "passed", unfinished, holding };
+}
+
+function approvedScreenDesign(pins) {
+  const manifest = path.join(path.dirname(pins.file), "snapshot", "design.json");
+  const saved = readRegular(manifest);
+  return saved?.recordId ? readScreenDesign(manifest, issueOf(pins.file)) : null;
+}
+const screenRoot = pins => path.dirname(path.dirname(path.dirname(pins.file)));
+function assessScreens(pins, design, input, head) {
+  const root = screenRoot(pins), issue = issueOf(pins.file);
+  return compareScreens(design, input, { head, accepted: acceptedScreenRemarks(root, issue), evidenceRoot: path.join(root, "qa", issue, head) });
 }
 
 function validScreenItems(items) {
@@ -535,10 +550,18 @@ function latestList(head, pins) {
 export function writeScreenFindings(head, findings, report, pins, { now = new Date().toISOString() } = {}) {
   pinsBinding(head, pins);
   oneLine(report);
+  const design = approvedScreenDesign(pins);
+  if (design) return withTaskMutex(screenRoot(pins), issueOf(pins.file), () => writeFindings(head, findings, report, pins, now, design));
+  return writeFindings(head, findings, report, pins, now, null);
+}
+
+function writeFindings(head, findings, report, pins, now, design) {
   const list = readScreenItems(head, pins);
   if (!list) throw new Error("screen check: no saved list of screen items for this head, attempt and mockup; save it with screen-items, or use --outcome");
   const byId = new Map(list.items.map(item => [item.id, item]));
   const entries = validFindings(findings, byId);
+  if (design && entries.some(entry => entry.outcome === "remark"))
+    throw new Error("screen check: put look findings in the screen comparison with visible or a named noise kind");
   const file = screenCheckFile(pins.file, head, true);
   noSymlink(file);
   const same = readScreenCheckFile(head, pins.file);
@@ -562,7 +585,14 @@ export function writeScreenFindings(head, findings, report, pins, { now = new Da
     results.set(item.id, result); fresh.push(result);
   }
   const ordered = list.items.map(item => results.get(item.id)).filter(Boolean);
-  const { outcome, unfinished, holding } = screenVerdict(list, ordered);
+  if (!design && findings.comparison !== undefined) throw new Error("screen check: comparison has no approved design");
+  if (same?.comparison && findings.comparison && canonical(same.comparison) !== canonical(findings.comparison))
+    throw new Error("screen check: the comparison is already recorded on this head");
+  const comparisonInput = same?.comparison ?? findings.comparison;
+  const comparison = design ? comparisonInput ? assessScreens(pins, design, comparisonInput, head) : null : undefined;
+  const captureDigest = comparison ? screenCaptureDigest(comparison) : null;
+  if (same?.comparison && same.captureDigest !== captureDigest) throw new Error("screen check: the recorded screen evidence changed");
+  const { outcome, unfinished, holding } = screenVerdict(list, ordered, comparison);
   // A drawn mode of an artboard with no finished item at all is named, so the report says what was not looked at.
   const missingModes = [...new Set(list.items.map(item => `${item.artboard} ${item.mode}`))]
     .filter(pair => !ordered.some(result => `${result.artboard} ${result.mode}` === pair && FINAL.includes(result.outcome)));
@@ -574,15 +604,17 @@ export function writeScreenFindings(head, findings, report, pins, { now = new Da
   } catch {}
   // Remarks reach the ledger before the result is visible: a crash in between leaves the check to repeat, never a
   // released round with a remark lost (the ledger keeps ids, so the repeat adds nothing twice).
-  const issue = /^([A-Z][A-Z0-9]*-\d+)-a\d+$/.exec(path.basename(path.dirname(pins.file)))[1];
-  const root = path.dirname(path.dirname(path.dirname(pins.file)));
+  const issue = issueOf(pins.file), root = screenRoot(pins);
+  const decisions = comparison ? screenRoundStatus(root, issue, head, comparison, { record: true }) : [];
   const added = addRemarks(root, issue, head, fresh.filter(result => result.outcome === "remark").map(result => ({ id: `SC-${result.id}`,
     source: "screen-check", item: result.id, artboard: result.artboard, mode: result.mode, kind: result.kind, expected: result.expectation,
     actual: result.actual, evidence: result.evidence })), now);
   atomicJson(file, { head, outcome, report, pins: { file: pins.file, digest: pins.digest }, attempt: attemptNumber(pins.file),
     design: screenDesignDigest(pins.file), items: list.digest, results: ordered, unfinished, holding, missingModes,
+    ...(comparisonInput ? { comparison: comparisonInput, captureDigest } : {}),
     request: same?.request ?? request, checks: [...(same?.checks ?? []), { recordedAt: now, report, findings: entries.length }], recordedAt: now });
-  return { file, outcome, unfinished, holding, missingModes, remarks: added };
+  return { file, outcome, unfinished, holding, missingModes, remarks: added,
+    ...(comparison ? { screenComparison: comparison, screenDecisions: decisions } : {}) };
 }
 // The collector's note that a round waits for the host's screen check, in the host-owned ledger (outside worker
 // grants); the watcher reports it as EVENT:screen-check until the collector removes it.
@@ -623,10 +655,15 @@ export function readScreenCheck(head, binding) {
       if (!Array.isArray(result.results) || result.items !== list.digest) return null;
       const ids = new Set(list.items.map(item => item.id));
       if (!result.results.every(entry => ids.has(entry?.id) && SCREEN_ITEM_OUTCOMES.includes(entry.outcome))) return null;
-      const verdict = screenVerdict(list, result.results);
+      const design = approvedScreenDesign(binding);
+      const comparison = design ? result.comparison ? assessScreens(binding, design, result.comparison, head) : null : undefined;
+      if (comparison && result.captureDigest !== screenCaptureDigest(comparison)) return null;
+      const verdict = screenVerdict(list, result.results, comparison);
+      if (design) return { ...result, ...verdict, screenComparison: comparison,
+        screenDecisions: comparison ? screenRoundStatus(screenRoot(binding), issueOf(binding.file), head, comparison) : [] };
       return verdict.outcome === result.outcome ? { ...result, ...verdict } : null;
     }
-    return !attemptItemized(binding.file) && result.results === undefined && SCREEN_OUTCOMES.includes(result.outcome) ? result : null;
+    return !attemptItemized(binding.file) && !approvedScreenDesign(binding) && result.results === undefined && SCREEN_OUTCOMES.includes(result.outcome) ? result : null;
   } catch { return null; }
 }
 const NO_RESULT = "screen check on the host has no result for this head yet; no round spent, request this head again after a few minutes";
@@ -638,10 +675,19 @@ export function screenCheckHold({ pins, binding, spent, head }) {
   if (result.outcome === "continue")
     return { state: "waiting", continuation: true, reason: `screen check on the host needs a continuation on this head (${(result.unfinished ?? []).length} items ` +
       "without a result); no round spent, request this head again after a few minutes" };
-  if (result.outcome === "mismatches")
-    return { state: "mismatches", reason: `screen check on the host found mismatches with the mockup on this head (report ${String(result.report ?? "").replace(/\s+/g, " ").slice(0, 500)}` +
-      `${result.holding?.length ? `; holding: ${result.holding.slice(0, 20).join(", ")}` : ""}); fix them from the task change and request the new head; no round spent` };
+  if (result.outcome === "mismatches") {
+    const capped = result.screenDecisions?.length > 0;
+    const report = String(result.report ?? "").replace(/\s+/g, " ").slice(0, 500);
+    const next = capped
+      ? `two screen refinement rounds spent for ${result.screenDecisions.map(row => row.screen).join(", ")}; await the orchestrator's outcome; no review round spent`
+      : "fix them from the task change and request the new head; no round spent";
+    return { state: "mismatches", reason: `${capped ? "needs-decision: " : ""}screen check on the host found mismatches with the mockup on this head (report ${report}${holdingSummary(result)}); ${next}` };
+  }
   return result.outcome === "passed" ? null : { state: "waiting", reason: NO_RESULT };
+}
+function holdingSummary(result) {
+  const rows = [...(result.holding ?? []), ...screenHoldingDetails(result.screenComparison?.holding ?? [])];
+  return rows.length ? `; holding: ${rows.slice(0, 20).join(", ")}` : "";
 }
 
 export function validRoundRequest(round) {

@@ -35,7 +35,7 @@ export function copyDesignSnapshot(source, target, issue, body, config, projectI
     for (const name of names) fs.copyFileSync(path.join(checked.directory, name), path.join(prepared, name));
     const images = designArtifactFingerprint(prepared, names);
     if (images !== input.images) throw new Error('UI task approved design files changed or do not match its version');
-    const result = { issue, recordId: checked.recordId, projectId: checked.projectId, images, ...(polishOf ? { polishOf: input.polishOf } : {}),
+    const result = { issue, recordId: checked.recordId, projectId: checked.projectId, images, tool: checked.tool, ...(polishOf ? { polishOf: input.polishOf } : {}),
       dump: 'design-input', directory: 'design', files: names };
     const savedDump = path.join(target, result.dump);
     fs.mkdirSync(savedDump);

@@ -8,6 +8,7 @@ import path from "node:path";
 import { atomicJson } from "./runtime.mjs";
 import { withTaskMutex } from "./qa-mutex.mjs";
 import { findingOf } from "./qa-certificate.mjs";
+import { SCREEN_NOISE, screenFindingKey } from "./qa-screen.mjs";
 
 const KEY = /^[A-Z][A-Z0-9]*-\d+$/;
 const SHA = /^[a-f0-9]{40}$/;
@@ -17,15 +18,17 @@ const need = (ok, message) => { if (!ok) throw new Error(`remarks: ${message}`);
 export const remarksFile = (root, issue) => path.join(root, "qa", issue, "remarks.json");
 
 // A missing ledger is empty; anything else unreadable is an error, never silently empty.
-export function readRemarks(root, issue) {
+function readLedger(root, issue) {
   need(KEY.test(issue ?? ""), "issue key required");
   const file = remarksFile(root, issue);
-  let stat; try { stat = fs.lstatSync(file); } catch (error) { if (error.code === "ENOENT") return []; throw error; }
+  let stat; try { stat = fs.lstatSync(file); } catch (error) { if (error.code === "ENOENT") return { issue, remarks: [] }; throw error; }
   need(stat.isFile() && !stat.isSymbolicLink(), `ledger must be a regular file: ${file}`);
   const ledger = JSON.parse(fs.readFileSync(file, "utf8"));
   need(ledger?.issue === issue && Array.isArray(ledger.remarks), `ledger of another task or without remarks: ${file}`);
-  return ledger.remarks;
+  return ledger;
 }
+export const readRemarks = (root, issue) => readLedger(root, issue).remarks;
+export const acceptedScreenRemarks = (root, issue) => readRemarks(root, issue).filter(row => row.status === "принято");
 
 // qa/<KEY>/ and qa/<KEY>/<head>/ as real folders (created when missing); a symlink is refused.
 function realFolder(root, parts) {
@@ -64,10 +67,66 @@ function keepEvidence(root, issue, head, id, files) {
   });
 }
 
-function writeRemarks(root, issue, remarks) {
+function writeLedger(root, issue, ledger) {
   const file = path.join(realFolder(root, ["qa", issue]), "remarks.json");
   try { need(!fs.lstatSync(file).isSymbolicLink(), `symlinked ledger: ${file}`); } catch (error) { if (error.code !== "ENOENT") throw error; }
-  atomicJson(file, { issue, remarks });
+  atomicJson(file, ledger);
+}
+
+export function acceptScreenRemark(root, issue, { screen, point, description, decision, reason, link }) {
+  need([screen, point, description, reason].every(text) && ["accept", "update-design"].includes(decision),
+    "screen, point, description, decision and reason are required");
+  need(decision !== "update-design" || /^https:\/\/\S+$/.test(link ?? ""), "updated working file needs the screen link");
+  return withTaskMutex(root, issue, () => {
+    const ledger = readLedger(root, issue);
+    const row = { screen, point, description, status: "принято", decision, reason, ...(link ? { link } : {}) };
+    const key = screenFindingKey(row);
+    const known = ledger.remarks.find(entry => entry.status === row.status && screenFindingKey(entry) === key);
+    if (known) return known;
+    ledger.remarks.push(row);
+    writeLedger(root, issue, ledger);
+    return row;
+  });
+}
+
+// A complete comparison after a holding check is a refinement round for that screen.
+// A continuation, another QA scope on the same build, or an older retried head spends nothing.
+const REFINEMENT_LIMIT = 2;
+export function screenRoundStatus(root, issue, head, comparison, { record = false } = {}) {
+  need(SHA.test(head ?? ""), "refinement rounds need a full head");
+  const update = () => {
+    const ledger = readLedger(root, issue);
+    const progress = new Map((ledger.screenRounds ?? []).map(row => [row.screen, row]));
+    const accepted = new Set(ledger.remarks.filter(row => row.status === "принято").map(screenFindingKey));
+    const blocked = new Map();
+    for (const row of comparison.holding) {
+      const keys = blocked.get(row.screen) ?? [];
+      keys.push(screenFindingKey(row));
+      blocked.set(row.screen, keys);
+    }
+    let changed = false;
+    for (const screen of new Set(comparison.screens.map(row => row.screen))) {
+      const holding = blocked.get(screen) ?? [];
+      const prior = progress.get(screen);
+      if (!prior && !holding.length) continue;
+      const seen = prior?.heads ?? [];
+      if (seen.includes(head) && seen.at(-1) !== head) continue;
+      const fresh = !seen.includes(head);
+      const pending = prior?.holding.some(key => !accepted.has(key)) === true;
+      const rounds = Math.min(REFINEMENT_LIMIT, (prior?.rounds ?? 0) + Number(fresh && pending));
+      if (fresh || JSON.stringify(holding) !== JSON.stringify(prior?.holding)) {
+        progress.set(screen, { screen, heads: fresh ? [...seen, head] : seen, rounds, holding });
+        changed = true;
+      }
+    }
+    if (record && changed) writeLedger(root, issue, { ...ledger, screenRounds: [...progress.values()] });
+    return [...blocked.keys()].flatMap(screen => {
+      const rounds = progress.get(screen)?.rounds ?? 0;
+      return rounds < REFINEMENT_LIMIT ? [] : [{ screen, rounds, outcomes: ["fix-code", "update-design", "accept"],
+        recommendation: "Исправить код по утверждённому экрану, если отличие не меняет согласованное решение." }];
+    });
+  };
+  return record ? withTaskMutex(root, issue, update) : update();
 }
 
 // Adds remarks found on `head`. An id already in the ledger is kept as first found (its build and evidence);
@@ -79,7 +138,7 @@ export function addRemarks(root, issue, head, entries, now = new Date().toISOStr
   return withTaskMutex(root, issue, () => addLocked(root, issue, head, entries, now));
 }
 function addLocked(root, issue, head, entries, now) {
-  const remarks = readRemarks(root, issue), added = [];
+  const ledger = readLedger(root, issue), { remarks } = ledger, added = [];
   let changed = false;
   for (let entry of entries) {
     need(text(entry?.id) && text(entry.source), "remark needs id and source");
@@ -88,7 +147,7 @@ function addLocked(root, issue, head, entries, now) {
     // later sighting, on another build or on the same one after a refreshed mockup, is a new finding: the open remark of
     // that item, or a new id <id>@<head12>[-n]. A repeat of a check adds nothing (it finds that open remark).
     if (known && (entry.bug === undefined || entry.bug === null) && known.outcome === "closed") {
-      const open = remarks.find(remark => (remark.id === entry.id || remark.id.startsWith(`${entry.id}@`)) && remark.outcome !== "closed");
+      const open = remarks.find(remark => (remark.id === entry.id || remark.id?.startsWith(`${entry.id}@`)) && remark.outcome !== "closed");
       if (open) known = open;
       else {
         const base = `${entry.id}@${head.slice(0, 12)}`;
@@ -108,7 +167,7 @@ function addLocked(root, issue, head, entries, now) {
       evidence: keepEvidence(root, issue, head, entry.id, entry.evidence), outcome: "open", foundAt: now });
     added.push(entry.id); changed = true;
   }
-  if (changed) writeRemarks(root, issue, remarks);
+  if (changed) writeLedger(root, issue, ledger);
   return added;
 }
 
@@ -119,7 +178,7 @@ export function applyRemarkOutcomes(root, issue, head, outcomes, now = new Date(
   return withTaskMutex(root, issue, () => applyLocked(root, issue, head, outcomes, now));
 }
 function applyLocked(root, issue, head, outcomes, now) {
-  const remarks = readRemarks(root, issue);
+  const ledger = readLedger(root, issue), { remarks } = ledger;
   let changed = false;
   for (const entry of outcomes ?? []) {
     const remark = remarks.find(known => known.id === entry.id);
@@ -131,7 +190,7 @@ function applyLocked(root, issue, head, outcomes, now) {
       ...(entry.evidence?.length ? { evidence: keepEvidence(root, issue, head, remark.id, entry.evidence) } : {}) }];
     changed = true;
   }
-  if (changed) writeRemarks(root, issue, remarks);
+  if (changed) writeLedger(root, issue, ledger);
 }
 
 // The id of a visual remark of a certificate: bug ids are unique only within one certificate, so the build and the
@@ -165,7 +224,7 @@ function transferLocked(root, issue, cert, expected) {
 // and «не проверено стендом» of gate.json of its merged build. Ids carry the source task (bug and remark ids are unique
 // only within one task), and one finding is listed once: a gate row naming a ledger remark, or the same item on the same
 // build, is the ledger entry. Stand gaps are marked so the pass may leave them out of reach again, with a reason.
-export function polishRemarks(root, sources) {
+export function polishRemarks(root, sources, { noiseOnly = false } = {}) {
   need(Array.isArray(sources) && sources.length > 0 && sources.every(source => KEY.test(source?.issue ?? "") && SHA.test(source?.head ?? "")),
     "sources need at least one source task with issue and merged head");
   const result = [], seen = new Set(), ledger = [];
@@ -187,7 +246,8 @@ export function polishRemarks(root, sources) {
       ...(known(row.bug) ? { bug: row.bug, scope: row.scope ?? "task", ...(known(row.pass) ? { pass: row.pass } : {}) } : {}), ...extra });
   };
   for (const { issue, head } of sources) {
-    for (const remark of readRemarks(root, issue)) if (remark.outcome === "open") add(issue, remark.id, remark, {}, true);
+    if (!noiseOnly) for (const remark of readRemarks(root, issue))
+      if (remark.outcome === "open") add(issue, remark.id, remark, {}, true);
     // MONO-529 (finding 10): every source build has its gate.json (Deploy writes it at merge, also for a PR merged
     // before Deploy saw it and for an ungated merge); a missing one stops the input instead of looking empty.
     const file = path.join(root, "qa", issue, head, "gate.json");
@@ -200,6 +260,11 @@ export function polishRemarks(root, sources) {
     // MONO-529 (review 3): an ungated merge is a finished source only with a finished tester outcome (a pass that
     // passed or failed with its rows, or none saved); an open pass or a record without the outcome is refused.
     need(gate.state !== "not-connected" || gate.tester?.finished === true, `gate.json of ${issue} on ${head} records an ungated merge without a finished tester outcome (${gate.tester?.state ?? "none recorded"}): finish or settle the pass on that build, run deploy.mjs merge for its PR again, then repeat`);
+    if (noiseOnly) {
+      for (const row of gate.lists?.screenNotes ?? []) if (SCREEN_NOISE.includes(row.kind))
+        add(issue, row.item, row, { screen: row.screen, point: row.point, kind: row.kind });
+      continue;
+    }
     // A row linked to a ledger remark keeps that id; other rows are unique per scope and build (bug ids repeat across reports).
     for (const row of gate.lists?.polish ?? []) add(issue, row.remark ?? `${row.scope ?? "task"}:${row.head ?? head}:${row.bug ?? row.item}`, row);
     // A row names its scope (task or project pass); the same item id in both scopes is two findings.

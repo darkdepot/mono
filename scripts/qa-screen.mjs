@@ -1,0 +1,219 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { designArtifactFingerprint, designArtifactNames } from './design-artifacts.mjs';
+import { readJson } from './runtime.mjs';
+
+const text = value => typeof value === 'string' && value.trim().length > 0;
+const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const need = (ok, message) => { if (!ok) throw new Error(`screen comparison: ${message}`); };
+const owns = (object, key) => Object.hasOwn(object, key);
+const shown = value => value === undefined ? 'отсутствует' : JSON.stringify(value);
+export const SCREEN_NOISE = ['antialiasing', 'font-1px'];
+export const screenFindingKey = ({ screen, point, description }) => JSON.stringify([screen, point, description]);
+
+export function readScreenDesign(manifest, issue) {
+  need(path.isAbsolute(manifest ?? '') && fs.lstatSync(manifest).isFile(), 'an absolute design.json file is required');
+  const design = readJson(manifest);
+  need(text(design?.recordId) && (issue === undefined || design.issue === issue)
+    && design.directory === 'design' && /^[a-f0-9]{64}$/.test(design.images ?? ''), 'design record/issue binding is missing');
+  const directory = path.join(path.dirname(manifest), design.directory);
+  need(fs.lstatSync(directory).isDirectory(), 'design must be a real directory');
+  const files = designArtifactNames(directory);
+  need(isDeepStrictEqual(files, design.files) && designArtifactFingerprint(directory, files) === design.images, 'approved design files changed');
+  const images = files.filter(name => name.endsWith('.png'));
+  const stems = new Set(images.map(name => name.slice(0, -4)));
+  need(files.every(name => !name.endsWith('.json') || stems.has(name.slice(0, -5))),
+    'approved composition has no matching PNG');
+  return { ...design, directory, imagesList: images, composition: files.length !== images.length };
+}
+
+function assertComposition(value, where, { paper = false } = {}) {
+  need(object(value) && text(value.screen) && text(value.state) && object(value.tokens), `${where} needs screen, state and tokens`);
+  need(value.unavailable_states === undefined || object(value.unavailable_states)
+    && Object.entries(value.unavailable_states).every(([state, reason]) => text(state) && text(reason)),
+  `${where} has invalid unavailable states`);
+  const visit = children => {
+    need(Array.isArray(children), `${where} needs ordered children`);
+    children.forEach((node, index) => {
+      need(object(node) && node.order === index + 1 && text(node.kind), `${where} has an invalid child at ${index + 1}`);
+      if (node.kind === 'group' || node.children !== undefined) visit(node.children);
+      if (node.kind === 'text') need(typeof node.text === 'string', `${where} has a text child without text`);
+      if (node.kind === 'instance') need(text(node.component) && object(node.props), `${where} has an instance without name or properties`);
+      if (paper) need(node.kind !== 'instance', `${where} cannot have a Paper instance`);
+    });
+  };
+  visit(value.children);
+}
+
+// Paper's ordered composition records visible text but has no component identity.
+function visibleText(children) {
+  return children.flatMap(node => [
+    ...(typeof node.text === 'string' ? [node.text] : []),
+    ...visibleText(node.children ?? []),
+  ]);
+}
+
+export function compareScreenComposition(expected, actual, { paper = false } = {}) {
+  assertComposition(expected, 'approved composition', { paper });
+  assertComposition(actual, 'build composition');
+  const differences = [];
+  const observedAsValue = new Set();
+  function compare(point, want, got, project = value => value) {
+    if (isDeepStrictEqual(want, project(got, want, point))) return;
+    if (object(want) && object(got)) {
+      for (const key of new Set([...Object.keys(want), ...Object.keys(got)]))
+        compare(`${point}/${key}`, owns(want, key) ? want[key] : undefined, owns(got, key) ? got[key] : undefined, project);
+      return;
+    }
+    differences.push({ point, description: `Ожидалось ${shown(want)}. Получено ${shown(got)}.`, kind: 'visible' });
+  }
+  const tokenName = (value, tokens) => typeof value === 'string' && owns(tokens, value) ? value : undefined;
+  function layoutFields(want, got, point) {
+    if (!object(want) || !object(got)) {
+      compare(point, want, got);
+      return;
+    }
+    for (const key of new Set([...Object.keys(want), ...Object.keys(got)])) {
+      if (key.endsWith('_token') && (owns(want, key.slice(0, -6)) || owns(got, key.slice(0, -6)))) continue;
+      const at = `${point}/${key}`, alias = `${key}_token`;
+      if (object(want[key]) && object(got[key])) {
+        layoutFields(want[key], got[key], at);
+        continue;
+      }
+      const expectedName = tokenName(want[key], expected.tokens);
+      const actualName = tokenName(got[key], actual.tokens);
+      const expectedRef = want[alias] ?? expectedName, actualRef = got[alias] ?? actualName;
+      const expectedValue = expectedName ? expected.tokens[expectedName] : want[key];
+      const actualValue = actualName ? actual.tokens[actualName] : got[key];
+      if (expectedRef && !actualRef && actualValue !== undefined) observedAsValue.add(expectedRef);
+      if (expectedRef && actualRef && expectedRef !== actualRef) {
+        differences.push({ point: at, kind: 'visible',
+          description: `Ожидалось ${shown(expectedRef)} (${shown(expectedValue)}). Получено ${shown(actualRef)} (${shown(actualValue)}).` });
+      } else if (!expectedName || expectedName !== actualName) compare(at, expectedValue, actualValue);
+    }
+  }
+  const fields = (node, observed, point) => layoutFields(node.layout, observed.layout, `${point}/layout`);
+  function order(want, got, point) {
+    compare(`${point}/count`, want.length, got.length);
+    want.slice(0, got.length).forEach((node, index) => {
+      const child = `${point}/${index + 1}`, observed = got[index];
+      compare(`${child}/kind`, node.kind, observed.kind);
+      compare(`${child}/text`, node.text, observed.text);
+      compare(`${child}/component`, node.component, observed.component);
+      // U7 stores the explicit mapping as "design (= code)" on component variants.
+      compare(`${child}/props`, node.props, observed.props, (value, expectedProp, property) => {
+        const mapped = typeof expectedProp === 'string' && !/\/(?:label|text|title)$/i.test(property)
+          ? / \(= ([^)]+)\)$/.exec(expectedProp)?.[1] : undefined;
+        return mapped !== undefined && mapped === value ? expectedProp : value;
+      });
+      fields(node, observed, child);
+      order(node.children ?? [], observed.children ?? [], child);
+    });
+  }
+  compare('screen', expected.screen, actual.screen);
+  compare('state', expected.state, actual.state);
+  if (!paper) fields(expected, actual, 'screen');
+  for (const [token, value] of Object.entries(expected.tokens)) {
+    if (owns(actual.tokens, token) || !observedAsValue.has(token))
+      compare(`tokens/${token}`, value, owns(actual.tokens, token) ? actual.tokens[token] : undefined);
+  }
+  for (const state of Object.keys(expected.unavailable_states ?? {}))
+    if (!text(actual.unavailable_states?.[state]))
+      differences.push({ point: `unavailable_states/${state}`, kind: 'visible', description: 'Сборка не подтвердила, что состояние недоступно.' });
+  if (paper) {
+    const want = visibleText(expected.children), got = visibleText(actual.children);
+    compare('texts/count', want.length, got.length);
+    want.slice(0, got.length).forEach((value, index) => compare(`texts/${index + 1}`, value, got[index]));
+  } else order(expected.children, actual.children, 'children');
+  return differences;
+}
+
+function evidence(file, root) {
+  need(path.isAbsolute(file ?? ''), 'evidence path must be absolute');
+  const stat = fs.lstatSync(file);
+  need(stat.isFile() && stat.size > 0, `evidence must be a nonempty regular file: ${file}`);
+  if (root !== undefined)
+    need(fs.realpathSync(file).startsWith(fs.realpathSync(root) + path.sep), `evidence must be inside the current build folder: ${file}`);
+  return file;
+}
+
+function readComposition(design, name) {
+  const approved = readJson(path.join(design.directory, name.replace(/\.png$/, '.json')));
+  need(approved.snapshot_png === name, `approved composition does not name ${name}`);
+  return approved;
+}
+
+export function compareScreens(design, input, { head, accepted = [], evidenceRoot } = {}) {
+  need(/^[a-f0-9]{40}$/.test(head ?? '') && input?.head === head && input.images === design.images,
+    'result must name the current head and approved image fingerprint');
+  need(Array.isArray(input.screens) && input.screens.length === design.imagesList.length, 'each approved PNG needs a comparison');
+  const approvedKeys = new Set(accepted.map(screenFindingKey)), byImage = new Map(input.screens.map(entry => [entry?.image, entry]));
+  const result = { screens: [], holding: [], noise: [], accepted: [], notes: [] };
+  for (const name of design.imagesList) {
+    const entry = byImage.get(name);
+    need(entry && text(entry.screen) && text(entry.state), `comparison needs screen and state for ${name}`);
+    const screenshot = evidence(entry.screenshot, evidenceRoot);
+    const approvedPng = path.join(design.directory, name);
+    need(fs.realpathSync(screenshot) !== fs.realpathSync(approvedPng), 'build screenshot must be captured separately');
+    const env = entry.environment;
+    need(object(env) && ['browser', 'simulator'].includes(env.platform)
+      && [env.engine, env.theme, env.frozenTime].every(text) && Number.isFinite(Date.parse(env.frozenTime))
+      && Array.isArray(env.fonts) && env.fonts.length && env.fonts.every(text)
+      && [env.width, env.height].every(size => Number.isInteger(size) && size > 0), `pin the capture environment for ${name}`);
+    need(Array.isArray(entry.differences), `record the visual comparison for ${name}, even when it matches`);
+    const comparison = { screen: entry.screen, state: entry.state, image: name, environment: env, evidence: [approvedPng, screenshot] };
+    const automated = [];
+    if (design.composition) {
+      const approved = readComposition(design, name);
+      need(entry.screen === approved.screen && entry.state === approved.state, `comparison label differs from approved composition for ${name}`);
+      const buildFile = evidence(entry.composition, evidenceRoot);
+      need(fs.realpathSync(buildFile) !== fs.realpathSync(path.join(design.directory, name.replace(/\.png$/, '.json'))),
+        'build composition must be extracted separately');
+      const paper = design.tool === 'paper' || approved.source?.paper_file !== undefined || approved.tool === 'paper';
+      automated.push(...compareScreenComposition(approved, readJson(buildFile), { paper }));
+      comparison.evidence.push(path.join(design.directory, name.replace(/\.png$/, '.json')), buildFile);
+    } else result.notes.push({ ...comparison, description: 'Старая папка без состава: сверка только по картинкам.' });
+    const visual = entry.differences;
+    for (const finding of visual) need(text(finding?.point) && text(finding.description)
+      && (finding.compositionPoint === undefined || finding.kind === 'visible' && text(finding.compositionPoint))
+      && (finding.kind === 'visible' || SCREEN_NOISE.includes(finding.kind)), `invalid visual finding for ${name}`);
+    const visible = new Map(), uniqueNoise = new Set();
+    for (const [origin, findings] of [['composition', automated], ['visual', visual]]) for (const finding of findings) {
+      const point = `${entry.state}/${finding.compositionPoint ?? finding.point}`;
+      const row = { ...comparison, point, kind: finding.kind, description: finding.description, origin };
+      if (SCREEN_NOISE.includes(row.kind)) {
+        const key = screenFindingKey(row);
+        if (!uniqueNoise.has(key)) result.noise.push(row);
+        uniqueNoise.add(key);
+      } else {
+        const group = visible.get(point) ?? { ...row, sources: [] };
+        if (!group.sources.some(source => source.origin === origin && source.description === row.description))
+          group.sources.push({ origin, point: finding.point, description: row.description });
+        visible.set(point, group);
+      }
+    }
+    for (const row of visible.values()) {
+      row.description = [...new Set(row.sources.map(source => source.description))].join(' ');
+      (approvedKeys.has(screenFindingKey(row)) ? result.accepted : result.holding).push(row);
+    }
+    result.screens.push(comparison);
+  }
+  return result;
+}
+
+export function screenHoldingDetails(rows) {
+  return rows.slice(0, 20).map(row => {
+    const [approved, build] = row.evidence;
+    return `${row.screen}/${row.point} [approved PNG ${JSON.stringify(approved)}, build PNG ${JSON.stringify(build)}]`;
+  });
+}
+
+// Acceptance can change the verdict on a previously captured result. The capture bytes cannot.
+export function screenCaptureDigest(comparison) {
+  const hash = createHash('sha256');
+  for (const screen of comparison.screens)
+    for (const file of screen.evidence) hash.update(createHash('sha256').update(fs.readFileSync(file)).digest());
+  return hash.digest('hex');
+}

@@ -7,7 +7,8 @@ import { openPassReason, newRulesBuild } from './qa-progress.mjs';
 import { atomicJson } from './runtime.mjs';
 import { withStateMutex, withTaskMutex } from './qa-mutex.mjs';
 import { POLISH_LABEL } from './polish-gate.mjs';
-import { polishRemarks } from './qa-remarks.mjs';
+import { acceptedScreenRemarks, polishRemarks, screenRoundStatus } from './qa-remarks.mjs';
+import { screenHoldingDetails } from './qa-screen.mjs';
 
 const sha = value => /^[a-f0-9]{40}$/.test(value ?? '');
 const need = (ok, message) => { if (!ok) throw new Error(`QA: ${message}`); };
@@ -237,6 +238,13 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       const saved = read(path.join(dir, `${scope}-expected.json`));
       const expected = { ...saved, ...overrides,
         issue: target.issue, head: target.head, scope, mode, recipeSource };
+      const boundDesigns = state.tasks?.[target.issue]?.screenDesigns;
+      if (boundDesigns !== undefined) {
+        need(Array.isArray(boundDesigns) && boundDesigns.length > 0 && Array.isArray(saved.screenDesigns)
+          && boundDesigns.every(entry => saved.screenDesigns.some(savedEntry => canonical(savedEntry) === canonical(entry)))
+          && (scope === 'project' || boundDesigns.length === saved.screenDesigns.length),
+        'QA expectations must include the approved screen designs in host state');
+      }
       // MONO-521 (U6): an open progress file holds the gate, even over an older report on this build. MONO-529: only
       // on the new rules (expectations with kind); without kind the gate reads the report as 0.58 did.
       // A project pass whose build's task expectations cannot be read honours a progress file (fail closed).
@@ -247,7 +255,8 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       const taskItems = scope === 'task' ? expected.expectedItems : target.issue === issue ? (taskPolish ? [{ kind: 'look' }] : [])
         : (() => { try { return read(path.join(dir, 'task-expected.json')).expectedItems; } catch { return []; } })();
       // A project pass the host saved with the polish duty keeps it (MONO-529); the field is new in 0.59.
-      expected.polish = (targetPolish && kinded(taskItems)) || (scope === 'project' && (carriedPolish(target) || saved?.polish === true));
+      expected.polish = (targetPolish && (kinded(taskItems) || saved.screenNoiseOnly === true))
+        || (scope === 'project' && (carriedPolish(target) || saved?.polish === true));
       if (scope === 'task' && target.issue === issue) taskPolish = expected.polish;
       // The saved fingerprint is verified against the live recipe, never replaced by it;
       // the certificate check then compares it with the prior pass.
@@ -258,12 +267,22 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       const reportBytes = fs.readFileSync(path.join(dir, `${scope}-report.json`));
       const closed = honourProgress && openPassReason(root, target.issue, target.head, scope, reportBytes);
       if (closed) throw Object.assign(new Error(`QA: ${closed}`), { code: 'QA_PASS_OPEN' });
-      const cert = validateQaCertificate(JSON.parse(reportBytes), expected,
-        { taskDir: path.join(root, 'qa', target.issue) });
-      for (const [name, rows] of Object.entries(qaLists(cert, undefined, { kinded: newRules }))) lists[name].push(...rows.map(row => ({ ...row, scope })));
+      const cert = validateQaCertificate(JSON.parse(reportBytes), expected, {
+        taskDir: path.join(root, 'qa', target.issue),
+        ...(expected.screenDesigns !== undefined ? { acceptedScreenRemarks: acceptedScreenRemarks(root, target.issue) } : {}),
+      });
+      for (const [name, rows] of Object.entries(qaLists(cert, undefined, { kinded: newRules })))
+        (lists[name] ??= []).push(...rows.map(row => ({ ...row, scope })));
       need(cert.gateEligible, `${scope} certificate cannot open gates`);
       // A settled red verdict is a finished observation of that scope (its rows are already in the lists).
-      if (cert.verdict !== 'passed') throw Object.assign(new Error(`QA: ${scope} QA ${cert.verdict}`), { code: 'QA_VERDICT', verdict: cert.verdict });
+      if (cert.verdict !== 'passed') {
+        const decisions = cert.screens ? screenRoundStatus(root, target.issue, target.head, cert.screens) : [];
+        if (decisions.length) (lists.screenDecisions ??= []).push(...decisions.map(row => ({ ...row, scope })));
+        const next = decisions.length ? '; two screen refinement rounds spent; await the orchestrator’s outcome' : '';
+        const holding = screenHoldingDetails(cert.screens?.holding ?? []);
+        const details = holding.length ? `; holding: ${holding.join(', ')}` : '';
+        throw Object.assign(new Error(`QA: ${scope} QA ${cert.verdict}${details}${next}`), { code: 'QA_VERDICT', verdict: cert.verdict });
+      }
       if (each) scopes[scope] = { state: 'passed', finished: true };
       successors.push(...cert.successors.map(bug => ({ ...bug, scope })));
       closedRemarks.push(...(cert.remarks ?? []).filter(entry => entry.outcome === 'closed').map(entry => entry.id));

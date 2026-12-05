@@ -7,7 +7,8 @@ import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { admitRound, recordResult, readLedger, inFlight, waitForRound, requestDigest, roundRequestName, collectorLock, hostRunMarker, hostRunCheckout, evidenceSnapshot, evidenceTouched, recoverHostRun, writeScreenCheck, readScreenCheck, writeScreenItems, writeScreenFindings, readScreenItems, screenCheckHold } from "./review-rounds.mjs";
-import { readRemarks } from "./qa-remarks.mjs";
+import { acceptScreenRemark, readRemarks } from "./qa-remarks.mjs";
+import { screenDesignFixture } from "./test-fixtures/qa-screen.mjs";
 import { processStart, SURFACE_REVISION } from "./runtime.mjs";
 import { ideaAttemptFixture } from "./fixtures/idea-dispatch.mjs";
 import { dispatchIdea, ideaBinding } from "./orchestrator/command-state.mjs";
@@ -487,6 +488,63 @@ function screenAttempt(prefix) {
 const sha = letter => letter.repeat(40);
 const screenFixture = name => JSON.parse(fs.readFileSync(path.join(scripts, "fixtures/screen-items", `${name}.json`), "utf8"));
 const holdOf = (f, letter) => screenCheckHold({ pins: { screenCheck: true }, binding: f.pins, spent: 0, head: sha(letter) });
+
+test("MONO-612 approved screens require a comparison; accepted findings and noise release the early gate", t => {
+  const f = screenAttempt("mono-screen-compare-"), issue = "MONO-999";
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+  fs.unlinkSync(path.join(path.dirname(f.pins.file), "snapshot/design/01-screen.png"));
+  const design = screenDesignFixture(path.join(path.dirname(f.pins.file), "snapshot"), issue);
+  const item = { id: "L", source: "design", kind: "look", artboard: "settings", mode: "default", expectation: "Settings matches the working file." };
+  const itemResult = f.findings([{ id: "L", outcome: "passed", evidence: ["settings.png"] }]);
+  const capture = (letter, findings) => design.capture(f.root, sha(letter), undefined, findings);
+  const padding = { point: "card/padding", description: "Card padding is 24px instead of 16px.", kind: "visible" };
+  const noise = { point: "font/baseline", description: "Font baseline shifts one pixel.", kind: "font-1px" };
+  function check(letter, findings) {
+    writeScreenItems(sha(letter), [item], f.pins, { recheck: ["L"] });
+    return writeScreenFindings(sha(letter), { items: itemResult, comparison: capture(letter, findings) }, "host report", f.pins);
+  }
+  assert.throws(() => writeScreenCheck(sha("a"), "passed", "claimed pass", f.pins), /approved design requires/);
+  writeScreenItems(sha("a"), [item], f.pins);
+  assert.equal(writeScreenFindings(sha("a"), itemResult, "no comparison", f.pins).outcome, "continue");
+  const held = writeScreenFindings(sha("a"), { items: [], comparison: capture("a", [padding, noise]) }, "host report", f.pins);
+  assert.equal(holdOf(f, "a").state, "mismatches");
+  for (const png of held.screenComparison.holding[0].evidence.slice(0, 2)) assert.ok(holdOf(f, "a").reason.includes(png));
+  assert.equal(held.screenComparison.noise[0].description, noise.description);
+
+  const row = held.screenComparison.holding[0];
+  acceptScreenRemark(f.root, issue, { ...row, decision: "accept", reason: "Accepted by the orchestrator." });
+  assert.equal(holdOf(f, "a"), null, "acceptance can release the held result without spending another revision");
+  const same = check("b", [padding, noise]);
+  assert.equal(same.outcome, "passed");
+  assert.equal(same.screenComparison.accepted.length, 1);
+  assert.equal(readRemarks(f.root, issue)[0].status, "принято");
+  assert.equal(readRemarks(f.root, issue)[0].head, undefined);
+  const other = check("c", [{ ...padding, description: "Card padding is 32px instead of 16px." }]);
+  assert.equal(other.outcome, "mismatches");
+  assert.equal(other.screenComparison.accepted.length, 0);
+  const built = path.join(f.root, "qa", issue, sha("c"), "build.json");
+  fs.writeFileSync(built, JSON.stringify({ ...JSON.parse(fs.readFileSync(built, "utf8")), state: "loading" }));
+  assert.equal(holdOf(f, "c").state, "waiting", "the gate refuses a changed build artifact");
+});
+
+test("MONO-612 the third holding screen comparison asks for an outcome without spending a review round", t => {
+  const f = screenAttempt("mono-screen-refinements-"), issue = "MONO-999";
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+  fs.unlinkSync(path.join(path.dirname(f.pins.file), "snapshot/design/01-screen.png"));
+  const design = screenDesignFixture(path.join(path.dirname(f.pins.file), "snapshot"), issue);
+  const item = { id: "L", source: "design", kind: "look", artboard: "settings", mode: "default", expectation: "Settings matches." };
+  for (const [index, letter] of ["a", "b", "c"].entries()) {
+    writeScreenItems(sha(letter), [item], f.pins, { recheck: ["L"] });
+    const comparison = design.capture(f.root, sha(letter), actual => { actual.layout.padding = '24px'; });
+    const result = writeScreenFindings(sha(letter), { items: f.findings([{ id: "L", outcome: "passed", evidence: ["screen.png"] }]), comparison },
+      "host report", f.pins);
+    assert.equal(result.outcome, "mismatches");
+    assert.equal(result.screenComparison.holding[0].origin, "composition");
+    assert.equal(result.screenDecisions.length, index === 2 ? 1 : 0);
+    assert.deepEqual(writeScreenFindings(sha(letter), { items: [], comparison }, "retry", f.pins).screenDecisions, result.screenDecisions);
+  }
+  assert.match(holdOf(f, "c").reason, /^needs-decision: .*two screen refinement rounds spent for Settings.*await the orchestrator.*no review round spent/);
+});
 
 for (const name of ["ae1", "ae2", "forms-881"]) test(`MONO-521 screen check by items: fixture ${name}`, () => {
   const fixture = screenFixture(name), f = screenAttempt(`mono-screen-${name}-`);
