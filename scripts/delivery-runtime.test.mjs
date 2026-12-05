@@ -97,7 +97,10 @@ test("clean installed runtime: tool evidence, spawn/resume, halt, attempts and d
     assert.ok(budget.files.some(file => file.path === "skills/deliver/SKILL.md"));
     assert.ok(budget.files.some(file => file.path === "references/worker-contract.md"));
     fs.mkdirSync(repo); pass(run("git", ["init", "-b", "delivery"], repo, env));
-    write(path.join(repo, "tracked.txt"), "tracked\n"); pass(run("git", ["add", "tracked.txt"], repo, env));
+    write(path.join(repo, "tracked.txt"), "tracked\n");
+    const fixtureSettings = ".agents/mono-workflow.config.json";
+    write(path.join(repo, fixtureSettings), { orchestration: { codex: { mcpServers: { mode: "replace", allow: ["product-docs"] } } } });
+    pass(run("git", ["add", "tracked.txt", fixtureSettings], repo, env));
     pass(run("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "fixture"], repo, env));
     const head = pass(run("git", ["rev-parse", "HEAD"], repo, env)).stdout.trim();
     const pins = packLayout(skills).identity();
@@ -619,7 +622,8 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     assert.deepEqual(entry.capsule.writable_roots, entry.workerWritableRoots);
     assert.equal(entry.capsule.head, head);
     assert.equal(entry.pins, null);
-    assert.deepEqual(entry.mcpServers, ["linear", "context7", "exa", "figma", "wonder", "paper", "node_repl", "codex_app"]);
+    assert.deepEqual(entry.mcpServers, ["linear", "context7", "exa", "figma", "wonder", "paper", "node_repl", "codex_app"],
+      "a direct start without pins uses pack defaults even when BASE sets a product list");
     assert.deepEqual(entry.disabledMcpServers, []);
     assert.equal(entry.modelRoutes.roles['worker-default'].model, entry.model);
     for (const role of ['code-review', 'code-review-checker']) assert.match(entry.modelRoutes.roles[role].fingerprint, /^[a-f0-9]{64}$/);
