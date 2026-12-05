@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { atomicJson, canonical, digest, readJson, lockTreeDead, syncDir, processTable, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
 import { addRemarks } from "./qa-remarks.mjs";
 
@@ -140,9 +141,32 @@ export function evidenceTouched(snapshot, evidenceRoot, pinsFile) {
 // At most one host run per orchestrator root: while another marker is open or unrecovered the run is refused
 // (EHOSTRUN) before its snapshot, so no snapshot ever holds another run's plant and no settlement can put one back.
 export class HostRunBusy extends Error { constructor(message) { super(message); this.code = "EHOSTRUN"; } }
+const directoryFlock = `import fcntl, sys
+try:
+    fcntl.flock(3, getattr(fcntl, sys.argv[1]) | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(75)`;
+
+// Share the host-run launch boundary with read-only workers. The child locks the inherited open file description;
+// closing the parent's descriptor releases it even if a GitHub command fails. Keep launch.lock for host writes.
+export function withHostRunLock(root, action, { exclusive = false } = {}) {
+  const fd = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+  try {
+    const mode = exclusive ? "LOCK_EX" : "LOCK_SH";
+    const lock = spawnSync("python3", ["-I", "-S", "-c", directoryFlock, mode], {
+      stdio: ["ignore", "ignore", "pipe", fd], encoding: "utf8", timeout: 5000,
+    });
+    if (lock.status === 75) throw new HostRunBusy(exclusive
+      ? "host verification launch waits for Ship's Greptile decision; request this head again after it ends"
+      : "Greptile decision waits for host verification to settle");
+    if (lock.status !== 0) throw new Error(`host verification lock unavailable: ${lock.error?.message ?? (lock.stderr.trim() || lock.signal)}`);
+    return action();
+  } finally { fs.closeSync(fd); }
+}
+
 export function openHostRun(evidenceRoot, collectionId, pinsFile, options) {
-  const marker = hostRunMarker(evidenceRoot, collectionId), root = path.dirname(path.dirname(path.dirname(pinsFile)));
-  return withLockSync(path.join(root, "launch.lock"), () => {
+  const marker = hostRunMarker(evidenceRoot, collectionId), root = hostRunRoot(pinsFile);
+  return withLockSync(path.join(root, "launch.lock"), () => withHostRunLock(root, () => {
     settleRetiredHostRunsSync(root);
     const open = hostRunsInProgress(root);
     if (open.length) throw new HostRunBusy(`host verification ${path.basename(open[0], ".running")} is running or unrecovered in this orchestrator root; ` +
@@ -150,7 +174,7 @@ export function openHostRun(evidenceRoot, collectionId, pinsFile, options) {
     fs.mkdirSync(path.dirname(marker), { recursive: true });
     atomicJson(marker, { collectionId, pinsFile, group: null, startedAt: new Date().toISOString(), snapshot: evidenceSnapshot(evidenceRoot, pinsFile) });
     return marker;
-  }, options);
+  }, { exclusive: true }), options);
 }
 // A marker is recovered by its attempt's collector (recoverHostRun once its gate is dead). An attempt no longer in the
 // registry has no collector left: the next opening settles its marker here, under launch.lock. Only a marker that names

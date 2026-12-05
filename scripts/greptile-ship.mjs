@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { atomicJson, digest, readJson, withLock } from './runtime.mjs';
 import { ghJson, readPrIssueComments, SHIP_MARKER } from './pr-publications.mjs';
-import { hostRunsInProgress } from './review-rounds.mjs';
+import { HostRunBusy, hostRunsInProgress, withHostRunLock } from './review-rounds.mjs';
 
 export const GREPTILE_CHECK = 'Greptile Review';
 export const GREPTILE_WINDOW_MS = 30 * 60_000;
@@ -78,26 +78,32 @@ function decisionFile(evidenceRoot, binding) {
   return path.join(evidenceRoot, `${head}.greptile-${digest(binding)}.json`);
 }
 
-export function readGreptileDecision(preflight, repo, number, publications) {
+export function withGreptileDecision(preflight, repo, number, publications, useDecision) {
   const binding = greptileDecisionBinding(preflight, repo, number);
   const scope = binding ? digest(binding) : 'manual';
   const candidates = publications.decisions.filter(item => item.scope === scope && item.head === preflight.head);
   if (!binding) {
     const manual = candidates.filter(item => item.byViewer);
     need(manual.length <= 1, 'ambiguous Greptile decision on this head');
-    return manual.length ? { action: manual[0].action, reason: manual[0].reason } : null;
+    return useDecision(manual.length ? { action: manual[0].action, reason: manual[0].reason } : null);
   }
   const root = path.dirname(path.dirname(path.dirname(preflight.pins.file)));
-  need(!hostRunsInProgress(root).length, 'Greptile decision waits for host verification to settle');
-  const file = decisionFile(preflight.evidenceRoot, binding);
-  if (!fs.existsSync(file)) return null;
-  need(fs.lstatSync(file).isFile(), 'Greptile decision must be a regular evidence file');
-  const saved = readJson(file);
-  const decision = greptileDecisionInput(saved.action, saved.reason);
-  const entry = candidates.find(item => item.comment.id === saved.commentId);
-  need(digest(saved.binding) === scope && entry?.comment.body === decisionBody({ ...decision, head: binding.head, scope }), 'Greptile decision publication does not match host evidence');
-  return decision;
+  return withHostRunLock(root, () => {
+    if (hostRunsInProgress(root).length) throw new HostRunBusy('Greptile decision waits for host verification to settle');
+    const file = decisionFile(preflight.evidenceRoot, binding);
+    if (!fs.existsSync(file)) return useDecision(null);
+    need(fs.lstatSync(file).isFile(), 'Greptile decision must be a regular evidence file');
+    const saved = readJson(file);
+    const decision = greptileDecisionInput(saved.action, saved.reason);
+    const comment = candidates.find(item => item.comment.id === saved.commentId)?.comment;
+    need(digest(saved.binding) === scope && Number.isSafeInteger(saved.commentAuthorId) && comment?.user?.id === saved.commentAuthorId &&
+      comment.body === decisionBody({ ...decision, head: binding.head, scope }), 'Greptile decision publication does not match host evidence');
+    return useDecision(decision);
+  });
 }
+
+export const readGreptileDecision = (preflight, repo, number, publications) =>
+  withGreptileDecision(preflight, repo, number, publications, decision => decision);
 
 function api(repo, number, head, { json = ghJson, beforeWrite } = {}) {
   need(REPO.test(repo ?? '') && Number.isSafeInteger(number) && number > 0 && SHA.test(head ?? ''), 'repo, PR and head required');
@@ -107,9 +113,10 @@ function api(repo, number, head, { json = ghJson, beforeWrite } = {}) {
     beforeWrite?.(current);
     return current;
   };
+  const viewer = () => json('api', 'user');
   return {
-    pr,
-    publications: prAuthor => greptilePublications(readPrIssueComments(repo, number, json), json('api', 'user').login, prAuthor),
+    pr, viewer,
+    publications: (prAuthor, login = viewer().login) => greptilePublications(readPrIssueComments(repo, number, json), login, prAuthor),
     post: body => json('api', '--method', 'POST', `repos/${repo}/issues/${number}/comments`, '-f', `body=${body}`),
   };
 }
@@ -129,7 +136,9 @@ export async function publishGreptileDecision({ repo, number, head, action, reas
   return publicationLock(repo, number, () => {
     const pr = github.pr();
     need(!file || !fs.existsSync(file), 'Greptile decision already recorded on this head');
-    const publications = github.publications(pr.user?.login);
+    const viewer = github.viewer();
+    need(!file || Number.isSafeInteger(viewer?.id) && viewer.id > 0, 'Greptile decision publication author unconfirmed');
+    const publications = github.publications(pr.user?.login, viewer.login);
     need(!publications.calls.some(call => call.head === head), 'Greptile already called on this head');
     const existing = publications.decisions.filter(item => item.head === head && item.scope === scope && (file || item.byViewer));
     need(existing.length === 0 || (file && existing.length === 1 && existing[0].byViewer && existing[0].comment.body === body),
@@ -138,7 +147,10 @@ export async function publishGreptileDecision({ repo, number, head, action, reas
     // If the host stopped after the POST, recover the same comment before writing evidence.
     const comment = existing[0]?.comment ?? github.post(body);
     need(Number.isSafeInteger(comment?.id) && comment.body === body, 'Greptile decision publication unconfirmed');
-    if (file) atomicJson(file, { ...decision, binding, commentId: comment.id });
+    if (file) {
+      need(comment.user?.id === viewer.id, 'Greptile decision publication author unconfirmed');
+      atomicJson(file, { ...decision, binding, commentId: comment.id, commentAuthorId: viewer.id });
+    }
     return { ...decision, head, commentId: comment.id, url: comment.html_url };
   });
 }
@@ -157,7 +169,7 @@ export function greptileActivity(snapshot) {
     (snapshot.inlineComments ?? []).some(comment => greptileAuthor(comment.user) && comment.commit_id === snapshot.head);
 }
 
-export async function publishGreptileCall({ repo, number, head, reason, oncePerPr = false }, io) {
+export async function publishGreptileCall({ repo, number, head, reason, oncePerPr = false, preflight = null }, io) {
   const github = api(repo, number, head, io);
   const body = callBody(head, reason);
   return publicationLock(repo, number, () => {
@@ -166,10 +178,17 @@ export async function publishGreptileCall({ repo, number, head, reason, oncePerP
     const existing = publications.calls.find(call => oncePerPr || call.head === head);
     if (existing) return { posted: false, at: existing.at };
     need(github.pr().draft === false, 'Greptile call requires leaving draft first');
-    const comment = github.post(body);
-    const at = Date.parse(comment?.created_at);
-    need(Number.isSafeInteger(comment?.id) && comment.body === body && Number.isFinite(at), 'Greptile call publication unconfirmed');
-    return { posted: true, at };
+    const post = () => {
+      const comment = github.post(body);
+      const at = Date.parse(comment?.created_at);
+      need(Number.isSafeInteger(comment?.id) && comment.body === body && Number.isFinite(at), 'Greptile call publication unconfirmed');
+      return { posted: true, at };
+    };
+    if (!preflight) return post();
+    return withGreptileDecision(preflight, repo, number, publications, decision => {
+      need(decision?.action === 'call' && decision.reason === reason, 'Greptile call requires the current leader decision');
+      return post();
+    });
   });
 }
 

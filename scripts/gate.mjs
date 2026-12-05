@@ -12,7 +12,7 @@ import { runReviewRound, prRemarkFindings, STRICT_DANGER, ROUND_LIMIT } from './
 import { greptileCertificateLines } from './ship-certificate.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { withHostSlot } from './host-slots.mjs';
-import { hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, reviewGroupStore } from './review-rounds.mjs';
+import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, reviewGroupStore } from './review-rounds.mjs';
 
 export { reviewEnvironment } from "./model-environment.mjs";
 import { packDefaults, readBaseConfig } from './settings.mjs';
@@ -1146,7 +1146,8 @@ export async function shipGate(request) {
           previous = { ...previous, greptilePublishingHead: head, pendingReason: 'bot Greptile call awaiting read-back' };
           atomicJson(request.stateFile, previous);
         }
-        const call = await publishGreptileCall({ ...scope, head, reason, oncePerPr: !decisionMode });
+        const call = await publishGreptileCall({ ...scope, head, reason, oncePerPr: !decisionMode,
+          preflight: decisionMode ? request.preflight : null });
         // Preserve the new deadline even if publication occurred just before the evidence limit.
         if (decisionMode) {
           const callDeadline = call.at + GREPTILE_WINDOW_MS;
@@ -1176,7 +1177,7 @@ export async function shipGate(request) {
       if (now - state.lastEventAt >= config.quietSec * 1000) return `current-head evidence complete and quiet period passed; Бот: ${outcome}; preflight receipt: ${proof.receipt.path}; ${greptileCertificateLines(publications).join('; ')}`;
       requireThat(request.watch === true, "current-head evidence quiet period pending");
     } catch (error) {
-      if (!(error instanceof ShipPending)) throw error;
+      if (!(error instanceof ShipPending || error instanceof HostRunBusy)) throw error;
       previous = { ...previous, lastEventAt: error.botWaiting ? previous.lastEventAt : Date.now(), pendingReason: error.message };
       atomicJson(request.stateFile, previous);
       if (request.watch !== true) throw error;

@@ -1040,8 +1040,9 @@ base. `none` skips Greptile. `own` keeps auto-review unless the base's
 
 On demand, the leader records `call` or `skip` with a reason after clean
 review on the current SHA. The orchestrator uses `collector.mjs decide`.
-A manual leader uses `ship-pr.mjs decide`. Ready requires the decision before
-draft exit. Ship posts one marked call with the reason and waits up to thirty
+A manual leader uses `ship-pr.mjs decide`. Ready rechecks the decision at draft
+exit under the host verification launch lock. Ship uses the same lock at call
+publication. Ship posts one marked call with the reason and waits up to thirty
 minutes from it for an exact-SHA response. The first code review uses `call`,
 a text-only PR uses `skip`, and a repeat on a new head needs a named risk.
 A subsequent skip preserves a previous response.

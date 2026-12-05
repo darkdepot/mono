@@ -14,7 +14,7 @@ import { runRemarkCheck, remarkDigest } from './code-review.mjs';
 
 import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER } from './pr-publications.mjs';
 import { GREPTILE_CHECK, greptileModeAtBase, checkName, greptileAppCheck, greptileActivity, greptileDecisionInput,
-  readGreptileDecision, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
+  withGreptileDecision, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
 
 export { pushesTo, readPrPublications, SHIP_MARKER };
 const requireThat = (condition, message) => { if (!condition) throw new Error(message); };
@@ -293,10 +293,12 @@ function manualOnly({ worktree, request, repo, number, pr }) {
   requireThat(!managed, 'orchestrated attempt: only the collector can decide and only the Ship gate can call Greptile');
 }
 
-export function requireGreptileDecision(request, repo, number, snapshot, policy) {
-  if (policy.shipBotMode !== 'on-demand') return;
-  requireThat(readGreptileDecision(request, repo, number, snapshot.greptile ?? { decisions: [] }),
-    'stays draft: ждёт решения ведущего о Greptile');
+export function requireGreptileDecision(request, repo, number, snapshot, policy, ready = () => {}) {
+  if (policy.shipBotMode !== 'on-demand') return ready();
+  return withGreptileDecision(request, repo, number, snapshot.greptile ?? { decisions: [] }, decision => {
+    requireThat(decision, 'stays draft: ждёт решения ведущего о Greptile');
+    return ready();
+  });
 }
 
 const usage = `Usage: ship-pr.mjs <command> [flags]
@@ -372,7 +374,8 @@ async function main(argv) {
     requireGreptileDecision(request, args.repo, Number(args.pr), snapshot, policy);
     const blockers = readyBlockers({ head: args.head, remarks: collectRemarks({ ...found, policy }), sent: request.prRemarks ?? [], check });
     requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
-    gh('pr', 'ready', String(args.pr), '--repo', args.repo);
+    requireGreptileDecision(request, args.repo, Number(args.pr), snapshot, policy,
+      () => gh('pr', 'ready', String(args.pr), '--repo', args.repo));
     return console.log(JSON.stringify({ ready: true, head: args.head }));
   }
   if (command === 'undo') { gh('pr', 'ready', String(args.pr), '--repo', args.repo, '--undo'); return console.log(JSON.stringify({ draft: true })); }

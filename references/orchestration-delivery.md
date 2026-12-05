@@ -723,10 +723,17 @@ In on-demand mode the orchestrator runs the host's
 `collector.mjs decide --root DIR --issue KEY --attempt N --repo OWNER/REPO
 --pr N --head SHA --decision call|skip --reason TEXT` after a clean receipt,
 including a receipt already in history. The collector verifies the attempt and
-PR head, publishes the marked decision with its reason, and stores the binding
-and publication ID in `evidenceRoot`. The host verification snapshot protects
-these files and decisions wait for that run to settle. Worker requests cannot
-supply this decision. An orchestrated worker cannot use `ship-pr.mjs decide` or `mention`.
+PR head, publishes the marked decision with its reason, and stores the binding,
+publication ID and GitHub author ID in `evidenceRoot`. The host verification
+snapshot protects these files. Ship reads the decision under the lock that
+serializes the start of host verification. It checks again under that lock at
+draft exit and at publication of the call. The lock uses a read-only descriptor
+on the orchestrator root and `python3` for the Unix file lock. Worker requests
+cannot supply this decision. An orchestrated worker cannot use `ship-pr.mjs decide` or `mention`.
+
+Use [Quiescence](install.md#quiescence) when first installing this change over a
+pack whose host verification does not share the lock. A host verification from
+such a pack can open while the new Ship holds the lock.
 
 The leader calls for code after clean review, skips text-only PRs, and calls
 again on a new reviewed head only for a named risk. Ready requires the decision.

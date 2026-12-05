@@ -2104,8 +2104,9 @@ test("issue-only start reads the owner decision line beside the owner words line
 
 test('collector decide binds a late decision to the admitted head and records only the published comment', async t => {
   const { decideGreptile } = await import('./orchestrator/collector.mjs');
-  const { admitRound, hostRunMarker } = await import('./review-rounds.mjs');
+  const { admitRound, hostRunMarker, openHostRun, settleHostRun } = await import('./review-rounds.mjs');
   const { greptilePublications, readGreptileDecision } = await import('./greptile-ship.mjs');
+  const { requireGreptileDecision } = await import('./ship-pr.mjs');
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-decide-')));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
   const root = path.join(scratch, 'root'), evidenceRoot = path.join(scratch, 'evidence'), worktree = path.join(scratch, 'work');
@@ -2126,11 +2127,11 @@ test('collector decide binds a late decision to the admitted head and records on
   const io = {
     json: (...args) => {
       if (args.includes('POST')) {
-        const comment = { id: 1, body: args.at(-1).slice('body='.length), user: { login: 'leader' } };
+        const comment = { id: 1, body: args.at(-1).slice('body='.length), user: { login: 'leader', id: 42 } };
         comments.push(comment);
         return comment;
       }
-      if (args.includes('user')) return { login: 'leader' };
+      if (args.includes('user')) return { login: 'leader', id: 42 };
       if (args.includes('--slurp')) return [comments];
       assert.equal(args.at(-1), `repos/${repo}/pulls/${number}`);
       return pr;
@@ -2164,10 +2165,40 @@ test('collector decide binds a late decision to the admitted head and records on
   assert.match(comments[0].body, new RegExp(head));
   assert.doesNotMatch(comments[0].body, /@greptileai/);
   const publications = greptilePublications(comments, 'worker-uses-another-account');
+  fs.chmodSync(root, 0o555);
+  try {
+    assert.deepEqual(readGreptileDecision(request, repo, number, publications), { action: 'call', reason: fixture.reason });
+  } finally { fs.chmodSync(root, 0o755); }
+  const otherAttempt = path.join(root, 'dispatch', `${issue}-a2/pins.json`);
+  atomicJson(otherAttempt, pins);
+  const otherRun = `preflight-collect:${base}:1`;
+  const originalRead = fs.readFileSync;
+  let triedToLaunch = false;
+  const intercept = t.mock.method(fs, 'readFileSync', (name, ...args) => {
+    if (!triedToLaunch && typeof name === 'string' && name.startsWith(evidenceRoot) && name.includes('.greptile-')) {
+      triedToLaunch = true;
+      assert.throws(() => openHostRun(evidenceRoot, otherRun, otherAttempt), { code: 'EHOSTRUN' });
+    }
+    return originalRead(name, ...args);
+  });
   assert.deepEqual(readGreptileDecision(request, repo, number, publications), { action: 'call', reason: fixture.reason });
-  atomicJson(marker, { collectionId: request.collectionId });
-  assert.throws(() => readGreptileDecision(request, repo, number, publications), /waits for host verification/);
-  fs.unlinkSync(marker);
+  intercept.mock.restore();
+  assert.ok(triedToLaunch);
+
+  const policy = { shipBotMode: 'on-demand' }, snapshot = { greptile: publications };
+  const ready = t.mock.fn(() => {
+    assert.throws(() => openHostRun(evidenceRoot, otherRun, otherAttempt), { code: 'EHOSTRUN' });
+  });
+  requireGreptileDecision(request, repo, number, snapshot, policy);
+  openHostRun(evidenceRoot, otherRun, otherAttempt);
+  assert.throws(() => requireGreptileDecision(request, repo, number, snapshot, policy, ready), /waits for host verification/);
+  assert.equal(ready.mock.callCount(), 0);
+  settleHostRun(evidenceRoot, otherRun, otherAttempt);
+  requireGreptileDecision(request, repo, number, snapshot, policy, ready);
+  assert.equal(ready.mock.callCount(), 1);
+
+  const foreign = greptilePublications([{ ...comments[0], user: { login: 'another-author', id: 43 } }]);
+  assert.throws(() => readGreptileDecision(request, repo, number, foreign), /does not match host evidence/);
   assert.equal(readGreptileDecision(request, repo, number + 1, publications), null);
   assert.equal(readGreptileDecision({ ...request, head: base }, repo, number, publications), null);
   assert.throws(() => readGreptileDecision(request, repo, number, greptilePublications([], 'leader')), /does not match host evidence/);

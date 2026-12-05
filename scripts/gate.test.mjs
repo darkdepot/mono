@@ -1685,17 +1685,20 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode });',
     'const snapshot = request.snapshot();');
   source = source.replace('const proof = await verifyPreflight(request.preflight, snapshot);', 'const proof = { receipt: { path: "fixture-sealed-proof" } };');
-  source = source.replace('oncePerPr: !decisionMode });', 'oncePerPr: !decisionMode }, { json: request.github });');
+  source = source.replace('preflight: decisionMode ? request.preflight : null });', 'preflight: decisionMode ? request.preflight : null }, { json: request.github });');
   fs.writeFileSync(gate, source);
   const { shipGate } = await import(pathToFileURL(gate));
   const { atomicJson } = await import('./runtime.mjs');
   const { greptileDecisionBinding, publishGreptileDecision, greptilePublications } = await import('./greptile-ship.mjs');
+  const { openHostRun, settleHostRun } = await import('./review-rounds.mjs');
   const root = path.join(scratch, 'host'), issue = 'MONO-596';
   const file = path.join(root, 'dispatch', `${issue}-a1/pins.json`), evidenceRoot = path.join(scratch, 'evidence');
   const repo = 'test/greptile-delivery', number = 596, viewer = 'authority';
   const pins = { root, evidenceRoot, worktree: path.join(scratch, 'work'), workerWritableRoots: [path.join(scratch, 'work')],
     shipBotMode: 'on-demand', shipBotChecks: [] };
   atomicJson(file, pins);
+  const otherAttempt = path.join(root, 'dispatch', `${issue}-a2/pins.json`), otherRun = `preflight-collect:${'d'.repeat(40)}:1`;
+  atomicJson(otherAttempt, pins);
   const crypto = await import('node:crypto');
   const binding = { file, digest: crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') };
   atomicJson(path.join(root, 'workers.json'), { [issue]: { issue, worktree: pins.worktree, stage: 'mono-deliver', attempt: 1,
@@ -1707,10 +1710,10 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   current.checks = current.checks.slice(0, 1);
   current.isDraft = true;
   current.mergeStateStatus = 'DRAFT';
-  let loseCallResponse = false;
+  let loseCallResponse = false, openHostDuringPublish = false;
   const github = (...args) => {
     if (args.includes('POST')) {
-      const comment = { id: comments.length + 1, user: { login: viewer }, body: args.at(-1).slice('body='.length),
+      const comment = { id: comments.length + 1, user: { login: viewer, id: 42 }, body: args.at(-1).slice('body='.length),
         created_at: new Date().toISOString() };
       comments.push(comment);
       if (loseCallResponse && comment.body.includes('mono:greptile call')) {
@@ -1720,7 +1723,11 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
       return comment;
     }
     if (args.includes('--slurp')) return [comments];
-    if (args.includes('user')) return { login: viewer };
+    if (args.includes('user')) return { login: viewer, id: 42 };
+    if (openHostDuringPublish) {
+      openHostDuringPublish = false;
+      openHostRun(evidenceRoot, otherRun, otherAttempt);
+    }
     return { state: 'open', draft: current.isDraft, head: { sha: current.head } };
   };
   const req = { preflight, repo, number, attempt: 1, stateFile, judgmentFile, github,
@@ -1734,6 +1741,10 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   assert.equal(comments.length, 1);
   current.isDraft = false;
   current.mergeStateStatus = 'CLEAN';
+  openHostDuringPublish = true;
+  await assert.rejects(shipGate(req), /waits for host verification/);
+  assert.equal(comments.length, 1, 'Ship did not publish after another host verification started');
+  settleHostRun(evidenceRoot, otherRun, otherAttempt);
   loseCallResponse = true;
   await assert.rejects(shipGate(req), /lost GitHub POST response/);
   assert.match(comments[1].body, /@greptileai review .*\n\nПричина: Изменение ворот/);

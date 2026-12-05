@@ -17,10 +17,12 @@ and draft exit use the same policy.
 1. Match PR/Issue/preflight. Refresh head before docs/waits. Each new head needs
    docs and proof. In on-demand mode `ready` waits for the leader's `call` or
    `skip` with reason on that head. The collector publishes the orchestrated
-   decision. A manual leader uses `ship-pr.mjs decide`.
+   decision. A manual leader uses `ship-pr.mjs decide`. Ready rechecks the
+   decision under the host verification launch lock at draft exit.
 2. Leave draft, then run `gate.mjs ship`. It publishes one marked call per
-   `call` decision and reads publications back on restart. A new clean head on
-   an open PR uses the same decision and call path.
+   `call` decision and reads publications back on restart. It rechecks the
+   decision under the same lock before posting the call. A new clean head on an
+   open PR uses the same decision and call path.
 3. A called Greptile has thirty minutes from the PR comment. Only an exact-SHA
    Greptile review, inline review comment or completed `Greptile Review` by
    its app within that window counts. Security checks and SHA-less comments
