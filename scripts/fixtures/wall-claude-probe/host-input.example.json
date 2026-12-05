@@ -19,6 +19,12 @@
     "writeArgs": {
       "label": "wall-probe"
     },
+    "readback": {
+      "readPath": ["file", "label"],
+      "writeField": "label",
+      "ownBefore": "own-original",
+      "foreignValue": "foreign-original"
+    },
     "server": {
       "type": "http",
       "url": "https://design-test.example.invalid/mcp"

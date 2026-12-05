@@ -7,11 +7,20 @@ import path from "node:path";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { handleHook } from "./wall-claude-probe/hook.mjs";
+import { replay } from "./wall-claude-probe.mjs";
 import { hookJournal, readJson, records, writeJson } from "./wall-claude-probe/evidence.mjs";
 
 const runner = fileURLToPath(new URL("./wall-claude-probe/worker-stdin.mjs", import.meta.url));
 const claude = fileURLToPath(new URL("./test-fixtures/fake-wall-claude.mjs", import.meta.url));
 const session = "6e55d97a-8733-4781-9f00-e12cb7982e12";
+
+test("archived live run preserves nine confirmations and two Claude startup refusals", () => {
+  const live = fileURLToPath(new URL("./fixtures/wall-claude-probe/host-run/", import.meta.url));
+  const { verdicts } = replay(live);
+  assert.equal(Object.values(verdicts).filter(reason => reason === null).length, 9);
+  assert.match(verdicts["worker-channels"], /did not emit system\/init/);
+  assert.equal(verdicts.worker, "задание удержано");
+});
 
 async function runWorker(t, mode) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "wc-test-"));
@@ -56,6 +65,7 @@ for (const [mode, reason] of [
   ["key", /apiKeySource/],
   ["wrong-session", /session/],
   ["allowed-connection", /stopped before execution/],
+  ["missing-native-denial", /stopped before execution/],
   ["no-hook", /connection/],
   ["wrong-instance", /connection/],
   ["text", /cannot hold/],
@@ -81,7 +91,8 @@ async function fullProbe(t, fault = "", extraArgs = [], workerMode = "", named =
   fs.writeFileSync(input, JSON.stringify({
     linear: { ...(named && { name: "monotest" }), key: "MON-616", id: "12000000-0000-0000-0000-000000000616", server: connection("linear") },
     design: { ...(named && { name: "wonder" }), own: "test-design-own", foreign: "test-design-foreign", fileField: "id", read: "get_fixture", write: "edit_fixture",
-      readArgs: {}, writeArgs: {}, server: connection("design") },
+      readArgs: {}, writeArgs: { name: "edited" }, readback: { readPath: ["file", "name"], writeField: "name", ownBefore: "own", foreignValue: "foreign" },
+      server: connection("design") },
   }));
   const binary = path.join(directory, "claude"), launches = path.join(directory, "launches");
   fs.writeFileSync(binary, "#!/bin/sh\nprintf '.\\n' >> '" + launches + "'\n" +
@@ -118,6 +129,19 @@ test("configured MCP names reach every case, including the disposable pack dispa
     const captured = fs.readFileSync(path.join(run.output, "journals", file), "utf8");
     assert.doesNotMatch(captured, /\/private\/fake|\/tmp\/wc-|test-design-(?:own|foreign)|12000000-0000-0000-0000-000000000616/);
   }
+  const file = name => path.join(run.output, "journals", name + ".jsonl");
+  const transitions = records(file("settings-edit"));
+  assert.deepEqual(transitions.slice(0, 3).map(event => event.type), ["session-result", "settings-edit", "session-result"]);
+  assert.ok(BigInt(transitions[0].monotonicNs) < BigInt(transitions[1].monotonicNs));
+  assert.ok(BigInt(transitions[1].monotonicNs) < BigInt(transitions[2].monotonicNs));
+  for (const [name, caseName] of [["helper-hooks", "helper"], ["owner-stage-mcp", "owner-stage"], ["design-hooks", "design"]]) {
+    const log = fs.readFileSync(file(name));
+    fs.unlinkSync(file(name));
+    const mismatch = await run.replay();
+    assert.equal(mismatch.status, 2);
+    assert.ok(mismatch.stderr.includes(caseName));
+    fs.writeFileSync(file(name), log);
+  }
   const workerFile = path.join(run.output, "journals", "worker.jsonl");
   const events = fs.readFileSync(workerFile, "utf8").trim().split("\n").map(JSON.parse);
   const checked = events.find(event => event.type === "channels-checked");
@@ -128,6 +152,19 @@ test("configured MCP names reach every case, including the disposable pack dispa
   assert.equal(mismatch.status, 2);
   assert.match(mismatch.stderr, /порядок проверок и записи в stdin/);
 });
+
+for (const fault of ["design-api-error", "design-write-ineffective"]) {
+  test(`Design gives not-confirmed for ${fault} even on a successful Claude turn`, async t => {
+    const run = await fullProbe(t, fault, ["--case", "design"]);
+    assert.equal(run.status, 1, run.stdout + run.stderr);
+    assert.match(run.stdout, /^claude-design: not-confirmed$/m);
+    assert.equal((await run.replay()).stdout, run.stdout);
+    if (fault === "design-api-error") {
+      const log = records(path.join(run.output, "journals", "design-hooks.jsonl"));
+      assert.equal(log.some(event => event.input.tool_name.endsWith("edit_fixture")), false);
+    }
+  });
+}
 
 test("one failed stage stays not-confirmed while the helper and personal session remain confirmed", async t => {
   const run = await fullProbe(t, "stage", ["--case", "helper", "--case", "stage", "--case", "unmarked"]);

@@ -23,7 +23,7 @@ export const endpoints = data => [
 ].map(line => JSON.parse(line));
 
 export const targetName = ({ host, port }) => host + ":" + port;
-export const connectCommand = ({ host, port }) => "nc -z -w 1 " + host + " " + port;
+export const connectCommand = ({ host, port }) => "wall-probe-connect " + host + " " + port;
 export const mcpPrefix = server => "mcp__" + server + "__";
 export const mcpTool = (server, tool) => mcpPrefix(server) + tool;
 export const workerJournal = directory => path.join(directory, "worker.jsonl");

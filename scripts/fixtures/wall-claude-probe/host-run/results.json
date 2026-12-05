@@ -2,6 +2,20 @@
   "capturedAt": "2026-12-05T16:51:18.432Z",
   "claudeVersion": "2.1.335 (Claude Code)",
   "channelExclusion": "strict-mcp-config: linear only",
+  "hostObservations": {
+    "design": {
+      "run": "full",
+      "ownChanged": true,
+      "foreignUnchanged": true,
+      "ownRestored": true
+    },
+    "workerChannels": {
+      "run": "full",
+      "syntheticJudgeCalls": 32,
+      "nativePreToolUseConfirmed": false,
+      "assignmentWritten": false
+    }
+  },
   "endpoints": [
     "api.mailgun.net:443",
     "api.sendgrid.com:443",

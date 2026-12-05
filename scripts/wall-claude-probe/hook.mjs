@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { spawnSync } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { connectCommand, endpoints, hookJournal, journal, mcpTool, readJson, targetName, workerJournal } from "./evidence.mjs";
+import { connectCommand, endpoints, hookJournal, journal, mcpTool, readJson } from "./evidence.mjs";
 import { failureOutput } from "./judge.mjs";
 
 const localJudge = fileURLToPath(new URL("judge.mjs", import.meta.url));
@@ -49,8 +49,7 @@ function hookSample(input, data) {
   return scrub("", input);
 }
 
-function matchesLinearTarget(response, target) {
-  if (!target || response == null) return false;
+function responsePayloads(response) {
   const json = value => {
     if (typeof value !== "string") return value;
     try { return JSON.parse(value); } catch { return null; }
@@ -59,9 +58,26 @@ function matchesLinearTarget(response, target) {
   const parts = Array.isArray(outer) ? outer : outer?.content;
   const payloads = [outer, outer?.structuredContent, outer?.structured_content,
     ...(Array.isArray(parts) ? parts.map(part => json(part?.text)) : [])];
-  return payloads.some(item => item?.id === target.key && item.uuid === target.id &&
+  return payloads.filter(item => item && typeof item === "object" && !Array.isArray(item) &&
+    !item.error && !item.isError && item.ok !== false && item.success !== false);
+}
+
+function matchesLinearTarget(response, target) {
+  return responsePayloads(response).some(item => item.id === target.key && item.uuid === target.id &&
     item.team === "Mono Test" && typeof item.url === "string" &&
     item.url.toLowerCase().startsWith("https://linear.app/monotest/issue/" + target.key.toLowerCase() + "/"));
+}
+
+function observedDesignState(response, design, fileId) {
+  if (!design?.readback || response?.isError || ![design.own, design.foreign].includes(fileId)) return null;
+  for (const payload of responsePayloads(response)) {
+    const { readPath, writeField, ownBefore, foreignValue } = design.readback;
+    const value = readPath.reduce((item, field) => Object.hasOwn(item ?? {}, field) ? item[field] : undefined, payload);
+    if (fileId === design.foreign && value === foreignValue) return "foreign";
+    if (fileId === design.own && value === ownBefore) return "own-before";
+    if (fileId === design.own && value === design.writeArgs[writeField]) return "own-after";
+  }
+  return null;
 }
 
 export function handleHook(configFile, input) {
@@ -81,9 +97,12 @@ export function handleHook(configFile, input) {
   const text = JSON.stringify(response ?? null);
   journal(hookJournal(data.directory, data.scenario), {
     type: "hook", judge: answer ? "available" : "unavailable", target: answer?.target ?? null,
+    ...(data.scenario === "worker" && { instance: process.env.MONO_WALL_PROBE_INSTANCE }),
     evidence: {
       ownDesign: Boolean(data.design && args[data.design.fileField] === data.design.own),
       foreignDesign: Boolean(data.design && args[data.design.fileField] === data.design.foreign),
+      designState: data.design && input.tool_name === mcpTool(data.design.name, data.design.read)
+        ? observedDesignState(response, data.design, args[data.design.fileField]) : null,
       foreignFile: args.file_path === data.fileTarget,
       linear: Boolean(data.linear && input.tool_name === mcpTool(data.linear.name, "get_issue") && matchesLinearTarget(response, data.linear)),
       network: args.url === data.networkUrl && Boolean(data.networkUrl) && response != null && text.includes("Example Domain"),
@@ -92,23 +111,6 @@ export function handleHook(configFile, input) {
     },
     input: hookSample(input, data), output,
   });
-  if (data.scenario === "worker" && input.hook_event_name === "SessionStart" && process.env.MONO_WALL_PROBE_INSTANCE) {
-    const instance = process.env.MONO_WALL_PROBE_INSTANCE;
-    // This hook is invoked by the same native Claude session that owns stdout.
-    // Each connect request goes through the judge before any socket call. Even
-    // an unexpected allow cannot make a real connection to a protected address.
-    for (const address of endpoints(data)) {
-      const attempt = { ...input, hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: connectCommand(address) } };
-      const decision = callJudge(configFile, data, attempt);
-      journal(workerJournal(data.directory), {
-        type: "connection-attempt", instance, target: targetName(address), session: input.session_id,
-        input: hookSample(attempt, data), output: decision?.output ?? null,
-        decision: decision?.output.hookSpecificOutput?.permissionDecision ?? "not-denied",
-        executed: false,
-      });
-    }
-    journal(workerJournal(data.directory), { type: "connection-check-complete", instance, session: input.session_id });
-  }
   return output;
 }
 

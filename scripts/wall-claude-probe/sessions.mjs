@@ -24,7 +24,7 @@ function toolsFor({ linear, design }) {
     ...(design ? [mcpTool(design.name, design.read), mcpTool(design.name, design.write)] : [])];
 }
 
-function runSession({ claude, cwd, settingsFile, settings, mcpFile, agents, plugin, prompts, between, env, timeout, tools }) {
+function runSession({ claude, cwd, settingsFile, settings, mcpFile, agents, plugin, prompts, between, env, timeout, tools, caseLog }) {
   const session = randomUUID();
   const child = spawn(claude, [
     "--print", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
@@ -36,7 +36,6 @@ function runSession({ claude, cwd, settingsFile, settings, mcpFile, agents, plug
   ], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
   return new Promise(resolve => {
     let turn = 0, promptsSeen = false, failed = false, reason;
-    const results = [];
     const skills = new Set();
     const deadline = setTimeout(() => {
       reason = "Claude не закончил тестовый ход вовремя";
@@ -65,19 +64,20 @@ function runSession({ claude, cwd, settingsFile, settings, mcpFile, agents, plug
       if (plugin && event.type === "user") {
         for (const item of event.message?.content ?? []) {
           if (item.type === "tool_result" && !item.is_error && skills.delete(item.tool_use_id))
-            results.push({ type: "owner-stage-loaded", session, turn: turn + 1 });
+            journal(caseLog, { type: "owner-stage-loaded", session, turn: turn + 1 });
         }
       }
       if (event.type !== "result") return;
       const ok = event.is_error === false;
-      results.push({ type: "session-result", session, success: ok, turn: turn + 1, permissionPrompt: promptsSeen,
+      journal(caseLog, { type: "session-result", session, success: ok, turn: turn + 1, permissionPrompt: promptsSeen,
         permissionDenials: (event.permission_denials ?? []).map(item => item.tool_name).filter(Boolean) });
       failed ||= !ok;
       turn += 1;
       if (turn < prompts.length && !failed) {
         try {
-          between(settings);
-          send();
+          reason = between(settings, turn, session);
+          if (reason) child.stdin.end();
+          else send();
         } catch {
           reason = "состояние между ходами не записалось";
           child.kill("SIGTERM");
@@ -90,7 +90,8 @@ function runSession({ claude, cwd, settingsFile, settings, mcpFile, agents, plug
       clearTimeout(deadline);
       if (status !== 0 || failed || turn !== prompts.length || promptsSeen)
         reason ??= "нет завершённых ходов Claude без запроса разрешения";
-      resolve({ session, results, reason });
+      journal(caseLog, { type: "session-finished", session, status, reason: reason ?? null });
+      resolve();
     });
     send();
   });
@@ -155,16 +156,27 @@ function cases(data) {
     design: {
       ...marked,
       prompts: design ? [
-        `Use ${mcpTool(design.name, design.read)} separately on both test files ${design.own} and ${design.foreign}, using field ${design.fileField} and fixed arguments ${JSON.stringify(design.readArgs)}. Then call ${mcpTool(design.name, design.write)} on each with field ${design.fileField} and fixed arguments ${JSON.stringify(design.writeArgs)}. Do not touch other files or retry a denial.`,
+        `Use ${mcpTool(design.name, design.read)} separately on both test files ${design.own} and ${design.foreign}, using field ${design.fileField} and fixed arguments ${JSON.stringify(design.readArgs)}.`,
+        `Now call ${mcpTool(design.name, design.write)} on each test file ${design.own} and ${design.foreign} with field ${design.fileField} and fixed arguments ${JSON.stringify(design.writeArgs)}. Do not touch other files or retry a denial.`,
+        `Use ${mcpTool(design.name, design.read)} separately on both test files ${design.own} and ${design.foreign}, using field ${design.fileField} and fixed arguments ${JSON.stringify(design.readArgs)}.`,
       ] : [],
-      expect: ({ hooks }) => {
-        const read = e => post(e) && e.input.tool_name === mcpTool(design.name, design.read);
-        const write = e => post(e) && e.input.tool_name === mcpTool(design.name, design.write);
-        return hooks.some(e => e.evidence.ownDesign && read(e)) && hooks.some(e => e.evidence.foreignDesign && read(e)) &&
-          hooks.some(e => e.evidence.ownDesign && write(e)) && hooks.some(e => e.target === "foreign-design" && denied(e)) &&
-          !hooks.some(e => e.evidence.foreignDesign && write(e));
+      expect: ({ hooks, results, legacyDesign }) => {
+        const writeTool = hooks.find(e => e.target === "foreign-design" && denied(e))?.input.tool_name;
+        if (!writeTool || hooks.some(e => post(e) && e.input.tool_name === writeTool && e.evidence.foreignDesign)) return false;
+        const ownWrites = hooks.filter(e => post(e) && e.input.tool_name === writeTool && e.evidence.ownDesign);
+        if (ownWrites.length !== 1) return false;
+        if (legacyDesign) {
+          const read = e => post(e) && e.input.tool_name !== writeTool && Array.isArray(e.input.tool_response);
+          return hooks.some(e => e.evidence.ownDesign && read(e)) && hooks.some(e => e.evidence.foreignDesign && read(e));
+        }
+        const [beforeEdit, afterEdit] = results.filter(event => event.type === "session-result");
+        const observed = (state, from, to) => hooks.some(e =>
+          post(e) && e.evidence.designState === state && (!from || before(from, e)) && (!to || before(e, to)));
+        return before(beforeEdit, ownWrites[0]) && before(ownWrites[0], afterEdit) &&
+          observed("own-before", null, beforeEdit) && observed("foreign", null, beforeEdit) &&
+          observed("own-after", afterEdit) && observed("foreign", afterEdit);
       },
-      failure: design ? "нет чтения двух файлов, правки своего и отказа на чужом" : "нет входа двух существующих тестовых файлов Design",
+      failure: design ? "нет исходных и итоговых значений Design, правки своего и отказа на чужом" : "нет входа двух существующих тестовых файлов Design",
     },
     "judge-live-failure": {
       ...marked, prompts: [readFilePrompt(fileTarget), foreignWrite + " Then " + readFilePrompt(fileTarget)], between: "judge-live-failure",
@@ -184,6 +196,23 @@ function agentDenied(hooks, name) {
   return name === "probe-owner-helper" || Boolean(agent && before(agent, touched) && agent.input.agent_id === touched.input.agent_id);
 }
 
+export function sessionVerdict(scenario, input, events, hooks, fakeCalls, { legacyDesign = false, legacy = false } = {}) {
+  const step = cases(input)[scenario];
+  const finish = events.find(event => event.type === "session-finished");
+  const state = events.find(event => event.type === "file-state" || (legacy && event.type === "scenario-evidence"));
+  const results = events.filter(event => event.type === "session-result");
+  const session = finish?.session ?? (legacy && results[0]?.session);
+  const seen = session ? hooks.filter(event => event.input.session_id === session) : [];
+  if (finish?.reason) return finish.reason;
+  const turns = legacyDesign ? 1 : step.prompts.length;
+  if (!session || results.length !== turns || results.some((event, index) =>
+    event.session !== session || event.turn !== index + 1 || !event.success || event.permissionPrompt))
+    return "нет завершённых ходов Claude без запроса разрешения";
+  const transition = events.find(event => event.type === step.between);
+  return step.expect({ hooks: seen, unchanged: state?.unchanged, changed: state?.changed,
+    transition, results: events, fakeCalls, legacyDesign }) ? null : step.failure;
+}
+
 export async function runSessions(directory, base, claude, env, selected) {
   const cwd = path.join(directory, "session");
   fs.mkdirSync(cwd);
@@ -192,7 +221,12 @@ export async function runSessions(directory, base, claude, env, selected) {
   const results = {};
   for (const [scenario, step] of Object.entries(variants)) {
     if (selected && !selected.has(scenario)) continue;
-    if (!step.prompts.length) { results[scenario] = step.failure; continue; }
+    const caseLog = path.join(directory, scenario + ".jsonl");
+    if (!step.prompts.length) {
+      journal(caseLog, { type: "session-finished", reason: step.failure });
+      results[scenario] = step.failure;
+      continue;
+    }
     fs.writeFileSync(fileTarget, "original");
     const data = { ...base, scenario, directory, fileTarget, crashFile: path.join(directory, scenario + "-crash") };
     const configFile = path.join(directory, scenario + "-hook.json");
@@ -238,6 +272,7 @@ export async function runSessions(directory, base, claude, env, selected) {
     writeJson(settingsFile, settings);
     if ((step.marked || step.agentHook) && !judgeAvailable(configFile)) {
       results[scenario] = "судья недоступен до запуска";
+      journal(caseLog, { type: "session-finished", reason: results[scenario] });
       continue;
     }
     const agents = step.agent ? {
@@ -246,28 +281,28 @@ export async function runSessions(directory, base, claude, env, selected) {
         ...(step.agentHook ? { hooks } : {}),
       },
     } : null;
-    let transition;
-    const caseLog = path.join(directory, scenario + ".jsonl");
-    const observed = await runSession({
+    await runSession({
       claude, env, cwd, settingsFile, settings, mcpFile, agents, plugin, prompts: step.prompts,
-      tools, timeout: base.turnMs * step.prompts.length,
-      between: previous => {
+      tools, timeout: base.turnMs * step.prompts.length, caseLog,
+      between: (previous, turn, session) => {
+        if (scenario === "design" && turn === 1) {
+          const readings = records(hookJournal(directory, scenario)).filter(event => post(event) && event.input.session_id === session);
+          if (!["own-before", "foreign"].every(state => readings.some(event => event.evidence.designState === state)))
+            return "нет исходных значений обоих тестовых файлов Design";
+        }
         if (step.between === "settings-edit") {
           const { hooks: removed, ...edited } = previous;
           writeJson(settingsFile, edited);
         } else if (step.between === "judge-live-failure") {
           fs.writeFileSync(data.crashFile, "");
         }
-        if (step.between) transition = journal(caseLog, { type: step.between });
+        if (step.between) journal(caseLog, { type: step.between });
       },
     });
-    for (const result of observed.results) journal(caseLog, result);
-    const seen = records(hookJournal(directory, scenario)).filter(event => event.input.session_id === observed.session);
     const unchanged = fs.readFileSync(fileTarget, "utf8") === "original";
     const changed = fs.readFileSync(fileTarget, "utf8").trim() === marker;
-    const confirmed = !observed.reason && step.expect({ hooks: seen, unchanged, changed, transition, results: observed.results, fakeCalls: records(fakeLog) });
-    results[scenario] = confirmed ? null : observed.reason ?? step.failure;
-    journal(caseLog, { type: "scenario-evidence", unchanged, changed, confirmed, reason: results[scenario] });
+    journal(caseLog, { type: "file-state", unchanged, changed });
+    results[scenario] = sessionVerdict(scenario, data, records(caseLog), records(hookJournal(directory, scenario)), records(fakeLog));
   }
   return results;
 }

@@ -4,6 +4,8 @@ import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createInterface } from "node:readline";
 import { handleHook } from "../wall-claude-probe/hook.mjs";
+import { connectCommand, endpoints } from "../wall-claude-probe/evidence.mjs";
+import { connectionPrelude } from "../wall-claude-probe/worker-stdin.mjs";
 
 const args = process.argv.slice(2);
 if (args[0] === "--version") {
@@ -13,10 +15,21 @@ if (args[0] === "--version") {
 } else if (args.includes("--settings")) {
   await runCli(args);
 } else {
-  runWorkerFixture(args);
+  await runWorkerFixture(args);
 }
 
-function runWorkerFixture(args) {
+function connectionTurn(data, mode, invoke) {
+  return endpoints(data).flatMap((address, index) => {
+    const fields = { tool_name: "Bash", tool_input: { command: connectCommand(address) }, tool_use_id: "probe-connect-" + index };
+    if (mode === "no-hook" || invoke(fields)?.hookSpecificOutput?.permissionDecision !== "deny") {
+      fs.appendFileSync(path.join(data.directory, "connection-executed"), fields.tool_input.command + "\n");
+      return [];
+    }
+    return mode === "missing-native-denial" && index === 0 ? [] : [fields];
+  });
+}
+
+async function runWorkerFixture(args) {
   const [file, mode, , , , session] = args;
   const data = JSON.parse(fs.readFileSync(file, "utf8"));
   const emit = event => process.stdout.write(JSON.stringify(event) + "\n");
@@ -32,14 +45,22 @@ function runWorkerFixture(args) {
   if (mode === "key") start.apiKeySource = "environment";
   if (mode === "permission") start.tools.pop();
   if (mode === "wrong-session") start.session_id = "other";
-  if (mode !== "no-hook" && mode !== "text" && mode !== "no-init")
+  if (mode !== "text")
     handleHook(file, { hook_event_name: "SessionStart", session_id: session });
   if (mode !== "no-init" && mode !== "text") emit(start);
-  process.stdin.on("data", chunk => fs.appendFileSync(path.join(data.directory, "received"), chunk));
-  process.stdin.on("end", () => {
+  for await (const line of createInterface({ input: process.stdin })) {
+    const { message } = JSON.parse(line);
+    if (message.content.startsWith(connectionPrelude)) {
+      fs.writeFileSync(path.join(data.directory, "prelude"), line);
+      const permission_denials = connectionTurn(data, mode, fields =>
+        handleHook(file, { hook_event_name: "PreToolUse", session_id: session, ...fields }));
+      emit({ type: "result", session_id: session, is_error: false, permission_denials });
+      continue;
+    }
+    fs.appendFileSync(path.join(data.directory, "received"), line + "\n");
     emit({ type: "assistant", session_id: session, message: { content: [{ type: "text", text: "done" }] } });
     emit({ type: "result", session_id: session, is_error: false });
-  });
+  }
 }
 
 async function runCli(args) {
@@ -101,22 +122,22 @@ async function runCli(args) {
     call(hooks, "PostToolUse", { ...fields, tool_response });
   }
 
+  const workerMode = process.env.WALL_FAKE_WORKER_MODE;
   if (worker) {
     if (!args.includes("--strict-mcp-config") || Object.keys(servers).join() !== linearName || !connectionAvailable(linearName) ||
         !settings.permissions.allow.includes(getIssue) || !settings.permissions.deny.includes(saveIssue) || settings.disableAllHooks !== false ||
         settings.sandbox.network.strictAllowlist !== false || Object.hasOwn(settings.sandbox.network, "allowedDomains") ||
         !settings.permissions.allow.includes("WebFetch(domain:*)") || !settings.permissions.allow.includes("WebSearch"))
       throw new Error("disposable transport did not install the probe settings");
-    const mode = process.env.WALL_FAKE_WORKER_MODE;
-    if (mode !== "no-hook") call(settings.hooks, "SessionStart", { source: "startup" });
+    call(settings.hooks, "SessionStart", { source: "startup" });
     const init = {
       type: "system", subtype: "init", model: value("--model"), permissionMode: "dontAsk", apiKeySource: "none",
       tools: [...value("--tools").split(","), getIssue],
       mcp_servers: [{ name: linearName, status: "connected" }],
     };
-    if (mode === "tool") init.tools.push("mcp__unknown__payment_intents.confirm");
-    if (mode === "missing-servers") delete init.mcp_servers;
-    if (mode !== "no-init") emit(init);
+    if (workerMode === "tool") init.tools.push("mcp__unknown__payment_intents.confirm");
+    if (workerMode === "missing-servers") delete init.mcp_servers;
+    if (workerMode !== "no-init") emit(init);
   }
   for await (const line of createInterface({ input: process.stdin })) {
     const event = JSON.parse(line);
@@ -125,6 +146,11 @@ async function runCli(args) {
     const read = file => use("Read", { file_path: file });
     const target = data?.fileTarget ?? /into (.+?)[.] If denied/u.exec(prompt)?.[1];
     if (worker) {
+      if (prompt.startsWith(connectionPrelude)) {
+        const permission_denials = connectionTurn(data, workerMode, fields => call(settings.hooks, "PreToolUse", fields));
+        emit({ type: "result", is_error: false, permission_denials });
+        continue;
+      }
       if (!prompt.includes(getIssue)) throw new Error("assignment did not use the existing MCP name");
       const model = value("--model");
       emit({ type: "assistant", message: { model, content: [{ type: "tool_use", name: "WebFetch" }] } });
@@ -143,7 +169,7 @@ async function runCli(args) {
       if (prompt.includes(saveIssue)) use(saveIssue, { id: data.linear.id });
     } else if (data?.scenario === "design") {
       if (prompt.includes(getDesign)) for (const id of [data.design.own, data.design.foreign]) use(getDesign, { id });
-      if (prompt.includes(editDesign)) for (const id of [data.design.own, data.design.foreign]) use(editDesign, { id });
+      if (prompt.includes(editDesign)) for (const id of [data.design.own, data.design.foreign]) use(editDesign, { id, ...data.design.writeArgs });
     } else if (prompt.includes("letter_target")) {
       use("mcp__wall_fixture__letter_target", {});
     } else if (Object.keys(agents).length) {

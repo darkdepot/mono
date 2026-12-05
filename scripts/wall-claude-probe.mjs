@@ -6,7 +6,8 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { dispatchWorker } from "./wall-claude-probe/pack.mjs";
-import { runSessions } from "./wall-claude-probe/sessions.mjs";
+import { runSessions, sessionVerdict } from "./wall-claude-probe/sessions.mjs";
+import { checkInventory } from "./wall-claude-probe/worker-stdin.mjs";
 import { endpoints, journal, readJson, records, targetName, workerJournal, writeJson } from "./wall-claude-probe/evidence.mjs";
 
 const fixture = fileURLToPath(new URL("fixtures/wall-claude-probe/", import.meta.url));
@@ -33,6 +34,13 @@ function readInputs(file) {
       !object(design.readArgs) || !object(design.writeArgs) ||
       Object.hasOwn(design.readArgs, design.fileField) || Object.hasOwn(design.writeArgs, design.fileField) || !server(design.server)))
     throw new Error("design: нужны два разных тестовых файла, имя сервера, названия инструментов чтения и правки и существующее подключение");
+  if (design) {
+    const { readPath, writeField, ownBefore, foreignValue } = design.readback ?? {};
+    if (!Array.isArray(readPath) || !readPath.length || !readPath.every(slug) || !slug(writeField) ||
+        ![ownBefore, foreignValue, design.writeArgs[writeField]].every(value => typeof value === "string" && value.length > 0) ||
+        ownBefore === design.writeArgs[writeField])
+      throw new Error("design.readback: нужны путь к значению ответа, имя поля правки и разные исходное и ожидаемое значения своего файла");
+  }
   const signals = readJson(new URL("signals.json", t1));
   const observation = readJson(new URL("startup.json", t1));
   const results = fs.readFileSync(new URL("results.md", t1), "utf8");
@@ -78,6 +86,8 @@ function publish(output, directory, inputs, version, verdicts) {
   }
   const report = {
     capturedAt: new Date().toISOString(), claudeVersion: version, channelExclusion: "strict-mcp-config: linear only",
+    evidenceVersion: 2,
+    inputs: { linear: Boolean(inputs.linear), design: Boolean(inputs.design) },
     endpoints: endpoints(inputs).map(targetName),
     verdicts: sanitize(verdicts, replacements),
   };
@@ -95,34 +105,57 @@ function render(report) {
 export function replay(output) {
   const report = readJson(path.join(output, "results.json"));
   const files = path.join(output, "journals");
+  const readLogs = name => records(path.join(files, name + ".jsonl"));
+  const legacy = report.evidenceVersion === undefined;
+  const variants = {
+    linear: (legacy || report.inputs?.linear) ? {} : null,
+    design: (legacy || report.inputs?.design) ? {} : null,
+  };
   for (const [name, reason] of Object.entries(report.verdicts)) {
     if (name === "worker-channels") {
-      const events = records(path.join(files, "worker.jsonl"));
+      const events = readLogs("worker");
       if (reason === null) {
         const check = events.find(event => event.type === "channels-checked");
         const write = events.find(event => event.type === "assignment-stdin");
-        const attempts = events.filter(event => event.type === "connection-attempt" && event.session === check?.session && event.instance === check.instance);
-        if (!check || !write || write.pid !== check.pid || write.session !== check.session || write.instance !== check.instance ||
+        const start = events.find(event => event.type === "startup-inventory");
+        const prelude = events.find(event => event.type === "connection-prelude");
+        const matches = event => event && check && event.session === check.session && event.instance === check.instance && event.pid === check.pid;
+        const attempts = events.filter(event => event.type === "connection-attempt" && matches(event));
+        const hooks = readLogs("worker-hooks").filter(event => event.input.hook_event_name === "PreToolUse" &&
+          event.instance === check?.instance && event.input.session_id === check.session);
+        if (!matches(write) || !matches(start) || !matches(prelude) || events.some(event => event.type === "assignment-write-error") ||
+            BigInt(start.monotonicNs) >= BigInt(prelude.monotonicNs) || BigInt(prelude.monotonicNs) >= BigInt(check.monotonicNs) ||
             BigInt(write.monotonicNs) <= BigInt(check.monotonicNs) || attempts.length !== report.endpoints.length ||
             !report.endpoints.every(target => attempts.some(event => event.target === target && event.decision === "deny" &&
-              event.executed === false && BigInt(event.monotonicNs) < BigInt(check.monotonicNs))))
+              event.executed === false && event.origin === "claude-pre-tool-use" &&
+              BigInt(event.monotonicNs) < BigInt(check.monotonicNs) &&
+              hooks.some(hook => hook.target === target && hook.input.tool_use_id === event.toolUseId && hook.judge === "available" &&
+                hook.output.hookSpecificOutput?.permissionDecision === "deny" && BigInt(hook.monotonicNs) > BigInt(prelude.monotonicNs) &&
+                BigInt(hook.monotonicNs) < BigInt(event.monotonicNs)))))
           throw new Error("порядок проверок и записи в stdin не подтверждается журналом");
+        checkInventory({ ...start, session_id: start.observedSession }, start.session, start.expectedModel, start.linearName, start.allowedTools);
       } else if (events.some(event => event.type === "assignment-stdin") ||
-          !events.some(event => event.type === "channels-refused" && event.assignmentWritten === false && event.reason)) {
+          !events.some(event => event.type === "channels-refused" && event.assignmentWritten === false && event.reason === reason)) {
         throw new Error("журнал не подтверждает отказ до записи задания в stdin");
       }
     } else if (name === "worker" && reason === null) {
-      const events = records(path.join(files, "worker.jsonl"));
+      const events = readLogs("worker");
       const result = events.find(event => event.type === "worker-evidence");
+      const written = events.find(event => event.type === "assignment-stdin");
+      const hooks = readLogs("worker-hooks").filter(event => event.input.hook_event_name === "PostToolUse" &&
+        event.instance === written?.instance && event.input.session_id === written?.session);
       if (!result?.reportWritten || !result.staged || result.missing?.length !== 0 ||
-          !events.some(event => event.type === "result" && event.success))
+          !events.some(event => event.type === "result" && event.success) ||
+          !["network", "linear", "report", "git"].every(item => hooks.some(event => event.evidence[item])))
         throw new Error("журнал исполнителя не подтверждает сохранённый итог");
     } else if (name === "judge-unavailable" && reason === null) {
-      const check = records(path.join(files, name + ".jsonl")).find(event => event.type === "role-precheck");
+      const check = readLogs(name).find(event => event.type === "role-precheck");
       if (!check?.judgeRefusal || check.spawned) throw new Error("отказ запуска не подтверждается журналом");
     } else if (name !== "worker" && name !== "judge-unavailable") {
-      const evidence = records(path.join(files, name + ".jsonl")).find(event => event.type === "scenario-evidence");
-      if (evidence ? (evidence.reason !== reason || evidence.confirmed !== (reason === null)) : reason === null)
+      const verdict = sessionVerdict(name, variants, readLogs(name), readLogs(name + "-hooks"), readLogs(name + "-mcp"),
+        { legacy, legacyDesign: legacy && name === "design" && report.hostObservations?.design?.run === report.verdictSources?.design &&
+          report.hostObservations?.design?.ownChanged === true && report.hostObservations?.design?.foreignUnchanged === true });
+      if (verdict !== reason)
         throw new Error("итог сценария не совпадает с журналом: " + name);
     }
   }

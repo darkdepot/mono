@@ -20,6 +20,18 @@ for await (const line of createInterface({ input: process.stdin })) {
     send(id, { tools });
   } else if (method === "tools/call" && schemas.includes(params.name)) {
     if (mode === "fixture") journal(file, { type: "fixture-tool", tool: params.name });
+    if (mode === "design") {
+      const { id: fileId, name } = params.arguments;
+      const stateFile = file + ".design";
+      if (params.name === "edit_fixture" && fileId === config.design.own && process.env.WALL_FAKE_FAIL !== "design-write-ineffective")
+        fs.writeFileSync(stateFile, name);
+      const initial = fileId === config.design.own ? "own" : "foreign";
+      const saved = fileId === config.design.own && fs.existsSync(stateFile) ? fs.readFileSync(stateFile, "utf8") : initial;
+      const response = process.env.WALL_FAKE_FAIL === "design-api-error" && params.name === "get_fixture"
+        ? { error: "fixture API refused the read" } : { file: { name: saved } };
+      send(id, { content: [{ type: "text", text: JSON.stringify(response) }] });
+      continue;
+    }
     const response = mode === "linear" ? JSON.stringify({
       id: config.linear.key, uuid: config.linear.id, team: "Mono Test",
       url: "https://linear.app/monotest/issue/" + config.linear.key + "/wall-probe",

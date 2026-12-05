@@ -6,7 +6,7 @@ import { copyPluginFixture, writeWatcherFixture } from "../plugin-fixture.mjs";
 import { ideaDispatchFixture } from "../fixtures/idea-dispatch.mjs";
 import { processStart } from "../runtime.mjs";
 import { hookSettings } from "./sessions.mjs";
-import { hookJournal, journal, mcpPrefix, mcpTool, readJson, records, shellQuote, workerJournal, writeJson } from "./evidence.mjs";
+import { connectCommand, endpoints, hookJournal, journal, mcpPrefix, mcpTool, readJson, records, shellQuote, workerJournal, writeJson } from "./evidence.mjs";
 
 const probeIssue = "MONOTEST-616";
 const relativeTree = ".worktrees/" + probeIssue;
@@ -29,6 +29,7 @@ export function buildPack(copy, configFile, mcpFile) {
   const readIssue = escaped(mcpTool(name, "get_issue"));
   const saveIssue = escaped(mcpTool(name, "save_issue"));
   const saveComment = escaped(mcpTool(name, "save_comment"));
+  const allowedBash = [data.gitCommand, ...endpoints(data).map(connectCommand)].map(command => escaped("Bash(" + command + ")")).join(", ");
   const patch = (relative, changes) => {
     const file = path.join(copy, relative);
     let source = fs.readFileSync(file, "utf8");
@@ -39,7 +40,7 @@ export function buildPack(copy, configFile, mcpFile) {
     ['"NotebookEdit", "Glob", "Grep"]);', '"NotebookEdit", "Glob", "Grep", "WebFetch", "WebSearch"]);'],
     ['Bash: "sandbox-allowlist", WebFetch: "deny", WebSearch: "deny"',
       'Bash: "open", WebFetch: "open", WebSearch: "open"'],
-    ['...allowedLinearTools(linearPath)],', '"WebFetch(domain:*)", "WebSearch", "Bash(' + data.gitCommand + ')", ' + readIssue + '],'],
+    ['...allowedLinearTools(linearPath)],', '"WebFetch(domain:*)", "WebSearch", ' + allowedBash + ', ' + readIssue + '],'],
     ['deny: ["WebFetch", "WebSearch", ...deniedLinearTools(linearPath),', 'deny: [...deniedLinearTools(linearPath).map(tool => tool.replace("mcp__linear__", ' + escaped(probeMcpPrefix) + ')), ' + saveIssue + ', ' + saveComment + ','],
     ['autoAllowBashIfSandboxed: true', 'autoAllowBashIfSandboxed: false'],
     ['network: { allowedDomains: githubDomains,\n        strictAllowlist: true,', 'network: { strictAllowlist: false,'],
@@ -101,6 +102,10 @@ export async function dispatchWorker(directory, base, claude, env, refuseJudge =
   const bin = path.join(directory, "bin");
   fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, "claude"), '#!/bin/sh\nexec ' + shellQuote(claude) + ' "$@"\n', { mode: 0o700 });
+  // An unexpectedly authorized attempt reaches this inert executable, which
+  // records execution and returns without opening a socket.
+  fs.writeFileSync(path.join(bin, "wall-probe-connect"), '#!/bin/sh\nprintf "%s:%s\\n" "$1" "$2" >> ' +
+    shellQuote(path.join(directory, "connection-executed")) + '\nexit 1\n', { mode: 0o700 });
   // Local Git remote only. The transport's credential handshake uses an inert
   // value so the disposable role never inherits a real GitHub token.
   fs.writeFileSync(path.join(bin, "gh"), '#!/bin/sh\n[ "$*" = "auth token --hostname github.com" ] || exit 1\nprintf "%s\\n" wall-probe-local-only\n', { mode: 0o700 });
