@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { digest, isMain } from './runtime.mjs';
 import { packDefaults, readSettings, roleRoute } from './settings.mjs';
+import { designArtifactNames, designArtifactFingerprint } from './design-artifacts.mjs';
 
 // MONO-545 (U2): the rule dates live in the pack's defaults file (`rules` in scripts/settings-defaults.json).
 const RULES = packDefaults().rules;
@@ -745,11 +746,7 @@ function checkDesignDump(root, config, repository) {
     const directory = path.join(designProductDirectory(config, repository), 'approved', projectId, d.images.slice(0, 12));
     let images;
     try {
-      const names = fs.readdirSync(directory).filter(name => name.endsWith('.png'))
-        .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
-      if (!names.length || names.some(name => !/^[0-9]{2}-[A-Za-z0-9-]+\.png$/.test(name) ||
-          !fs.lstatSync(path.join(directory, name)).isFile())) fail('stale-images');
-      images = sha256(names.map(name => `${sha256(fs.readFileSync(path.join(directory, name)))}  ${name}\n`).join(''));
+      images = designArtifactFingerprint(directory, designArtifactNames(directory));
     } catch { return { ok: false, code: 'stale-images', projectId, recordId: design.comment.id }; }
     const code = images === d.images ? 'pass' : 'stale-images';
     return { ok: code === 'pass', code, projectId, recordId: design.comment.id, directory };
@@ -775,7 +772,7 @@ function approvalMain(command, argv) {
     'stale-brief': 'описание инициативы изменилось; нужен новый показ и согласие владельца',
     'stale-decision': 'решение инициативы изменилось; нужен новый показ и согласие владельца',
     'stale-prd': 'PRD изменился; нужна новая запись этапа', 'stale-spec': 'тело Tech Spec изменилось; нужен Tech Evaluation',
-    'stale-images': 'картинки изменились или недоступны; нужен Design', 'stale-design': 'запись дизайна сменилась; нужен Tech Evaluation',
+    'stale-images': 'картинки или файлы состава изменились либо отсутствуют; нужен Design', 'stale-design': 'запись дизайна сменилась; нужен Tech Evaluation',
     'bad-record': 'запись или ответы Linear неполны либо повреждены' };
   console.log(result.ok ? 'Готово' : `Стоп: ${reasons[result.code]}${result.stage ? '; ' + result.stage : ''}`);
   console.log(JSON.stringify(result));
@@ -991,7 +988,7 @@ Dump: project.json and comments-N.json are raw Linear responses (N=1,2,...).
 Each response needs comments-N.request.json: {} for page 1, {"cursor":"previous response cursor"} thereafter.
 Save the actual request cursor; the final response has hasNextPage=false and no cursor.
 route validates all record fields before selecting requiredRecords in the active Design chain.
-design reads raw prd.json and the immutable PNG version under ~/.mono-agent-workflow/design/;
+design reads raw prd.json and the immutable PNG and composition files under ~/.mono-agent-workflow/design/;
 --config supplies projectName and its repository location.
 tech also reads raw prd.json and tech-spec.json: id, content, project.id (or projectId),
 and PRD updatedAt. It hashes the exact spec content and mono-tech-page lines with final LF.

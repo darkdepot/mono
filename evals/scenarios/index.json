@@ -144,6 +144,7 @@
         "references/owner-dialog.md",
         "scripts/russian-stages.mjs",
         "scripts/idea-gate.mjs",
+        "scripts/design-artifacts.mjs",
         "templates/project.md",
         "templates/prd.md",
         "templates/tech-spec.md",
