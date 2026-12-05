@@ -49,7 +49,7 @@ function hookSample(input, data) {
   return scrub("", input);
 }
 
-function responsePayloads(response) {
+export function responsePayloads(response) {
   const json = value => {
     if (typeof value !== "string") return value;
     try { return JSON.parse(value); } catch { return null; }
@@ -62,7 +62,7 @@ function responsePayloads(response) {
     !item.error && !item.isError && item.ok !== false && item.success !== false);
 }
 
-function matchesLinearTarget(response, target) {
+export function matchesLinearTarget(response, target) {
   return responsePayloads(response).some(item => item.id === target.key && item.uuid === target.id &&
     item.team === "Mono Test" && typeof item.url === "string" &&
     item.url.toLowerCase().startsWith("https://linear.app/monotest/issue/" + target.key.toLowerCase() + "/"));

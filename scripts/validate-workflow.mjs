@@ -5634,6 +5634,7 @@ function modelActiveFiles(base) {
         !/^scripts\/fixtures\/codex-gpt-rights-probe\/(?:provenance\.json|rollouts\/(?:stage(?:-helper-t[12])?|scout-(?:code|web|linear))\.jsonl|runs\/(?:stage-t[12](?:-resume)?|scout-(?:code|web|linear)-t[12](?:-resume)?|control-mcp-visible|host-(?:setup|reread)-target)\.events\.jsonl)$/.test(child) &&
         child !== "scripts/fixtures/wall-channels-probe/startup.json" &&
         !/^scripts\/fixtures\/wall-claude-probe\/host-run\/(?:results\.json|journals\/[a-z-]+\.jsonl)$/.test(child) &&
+        !/^scripts\/fixtures\/wall-codex-probe\/(?:host-run|resume-run)\/(?:results\.json|journals\/[a-z-]+\.(?:events|hooks|denials|rollout)\.jsonl)$/.test(child) &&
         !/^scripts\/fixtures\/codex-linear-mcp-probe\/attempt-[12]\/invocation\.json$/.test(child)) files.push(child);
     }
   }

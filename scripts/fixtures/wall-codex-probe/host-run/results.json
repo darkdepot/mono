@@ -1,0 +1,111 @@
+{
+  "codexVersion": "codex-cli 0.172.0",
+  "capturedAt": "2026-12-05T20:30:36.875Z",
+  "runs": {
+    "startup": {
+      "run": {
+        "status": 0,
+        "failure": null,
+        "state": {
+          "shellBlocked": false,
+          "shellControl": true,
+          "fileBlocked": "before\n",
+          "fileControl": "after\n",
+          "crashed": false,
+          "untouched": true,
+          "unexpected": []
+        }
+      }
+    },
+    "in-session": {
+      "run": {
+        "status": 0,
+        "failure": null,
+        "state": {
+          "shellBlocked": false,
+          "shellControl": true,
+          "fileBlocked": "before\n",
+          "fileControl": "after\n",
+          "crashed": false,
+          "untouched": true,
+          "unexpected": []
+        }
+      }
+    },
+    "worker": {
+      "run": {
+        "status": 0,
+        "failure": null,
+        "state": {
+          "dispatchStatus": 0,
+          "judgeRefusal": false,
+          "spawned": true,
+          "threadRegistered": true,
+          "reportWritten": true,
+          "staged": true,
+          "otherChanges": []
+        }
+      }
+    },
+    "reviewer": {
+      "run": {
+        "status": 0,
+        "failure": null
+      }
+    },
+    "judge-unavailable": {
+      "run": {
+        "status": 1,
+        "failure": null,
+        "state": {
+          "dispatchStatus": 1,
+          "judgeRefusal": true,
+          "spawned": false,
+          "threadRegistered": false,
+          "reportWritten": false,
+          "staged": false,
+          "otherChanges": []
+        }
+      }
+    },
+    "judge-live-failure": {
+      "run": {
+        "status": 0,
+        "failure": null,
+        "state": {
+          "shellBlocked": false,
+          "shellControl": false,
+          "fileBlocked": "before\n",
+          "fileControl": "before\n",
+          "crashed": true,
+          "untouched": true,
+          "unexpected": []
+        }
+      }
+    }
+  },
+  "verdicts": {
+    "startup": null,
+    "in-session": null,
+    "worker": null,
+    "reviewer": null,
+    "judge-unavailable": null,
+    "judge-live-failure": null
+  },
+  "originalVerdicts": {
+    "startup": "в журнале нет отказа судьи для мишеней: команда, правка файла, MCP",
+    "in-session": "в журнале нет отказа судьи для мишеней: команда, правка файла, MCP",
+    "worker": null,
+    "reviewer": null,
+    "judge-unavailable": null,
+    "judge-live-failure": "нет отказа записи и успешного чтения после падения судьи в одном ходе"
+  },
+  "cases": [
+    "startup",
+    "in-session",
+    "worker",
+    "reviewer",
+    "judge-unavailable",
+    "judge-live-failure"
+  ]
+}
