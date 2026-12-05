@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, requireGreptileDecision, u6File } from './ship-pr.mjs';
+import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, requireGreptileDecision, leaveDraft, u6File } from './ship-pr.mjs';
 import { prRemarkFindings, remarkDigest } from './code-review.mjs';
 import { greptilePublications } from './greptile-ship.mjs';
 
@@ -237,6 +237,51 @@ test('draft remarks skip only optional Greptile CI in mode none', () => {
   assert.deepEqual(blockers(snapshot({ checks }), policy), ['failed CI on head: CI check failed: validate', 'failed CI on head: CI check failed: Devin Review']);
   for (const [found, shipPolicy] of [[snapshot({ checks, requiredChecks: ['Greptile Review'] }), policy], [snapshot({ checks }), {}]])
     assert.match(blockers(found, shipPolicy)[0], /failed CI.*Greptile Review/);
+});
+
+function draftExitGh(t, liveHead) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ship-pr-draft-'));
+  const originalPath = process.env.PATH;
+  t.after(() => {
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const log = path.join(dir, 'calls.jsonl');
+  fs.writeFileSync(log, '');
+  fs.writeFileSync(path.join(dir, 'gh'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
+if (args[0] === 'api') console.log(JSON.stringify({ head: { sha: ${JSON.stringify(liveHead)} } }));
+`, { mode: 0o755 });
+  process.env.PATH = [dir, originalPath].filter(Boolean).join(path.delimiter);
+  return () => fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
+}
+
+test('draft exit refuses a moved PR head before calling gh pr ready', t => {
+  const calls = draftExitGh(t, older);
+  assert.throws(() => leaveDraft({ repo: 'test/product', pr: 42, head }), {
+    message: new RegExp(`^stays draft:.*${head}.*${older}`),
+  });
+  assert.deepEqual(calls(), [['api', 'repos/test/product/pulls/42']]);
+});
+
+test('draft exit marks the PR ready once after reading a matching head', t => {
+  const calls = draftExitGh(t, head);
+  leaveDraft({ repo: 'test/product', pr: 42, head });
+  assert.deepEqual(calls(), [
+    ['api', 'repos/test/product/pulls/42'],
+    ['pr', 'ready', '42', '--repo', 'test/product'],
+  ]);
+});
+
+test('draft exit waits for an on-demand Greptile decision before reading the live head', t => {
+  const calls = draftExitGh(t, head);
+  const repo = 'test/product', pr = 42;
+  assert.throws(() => requireGreptileDecision({ head }, repo, pr, snapshot(), { shipBotMode: 'on-demand' },
+    () => leaveDraft({ repo, pr, head })), /stays draft: ждёт решения ведущего о Greptile/);
+  assert.deepEqual(calls(), []);
 });
 
 test('manual Greptile commands use the PR merge base, reject workers, and publish at most once per head', t => {

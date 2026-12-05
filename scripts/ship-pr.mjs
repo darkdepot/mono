@@ -301,6 +301,12 @@ export function requireGreptileDecision(request, repo, number, snapshot, policy,
   });
 }
 
+export function leaveDraft({ repo, pr, head }) {
+  const liveHead = ghJson('api', `repos/${repo}/pulls/${pr}`)?.head?.sha;
+  requireThat(liveHead && liveHead === head, `stays draft: expected PR head ${head}, found ${liveHead ?? 'unavailable'}`);
+  gh('pr', 'ready', String(pr), '--repo', repo);
+}
+
 const usage = `Usage: ship-pr.mjs <command> [flags]
   open    --worktree W --repo R --remote origin --branch B --base main --title T --issue KEY --issue-url URL   push and open the draft (once)
   push    --worktree W --repo R --remote origin --branch B                                                  check secrets, then push a round's fix
@@ -375,7 +381,7 @@ async function main(argv) {
     const blockers = readyBlockers({ head: args.head, remarks: collectRemarks({ ...found, policy }), sent: request.prRemarks ?? [], check });
     requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
     requireGreptileDecision(request, args.repo, Number(args.pr), snapshot, policy,
-      () => gh('pr', 'ready', String(args.pr), '--repo', args.repo));
+      () => leaveDraft({ repo: args.repo, pr: args.pr, head: args.head }));
     return console.log(JSON.stringify({ ready: true, head: args.head }));
   }
   if (command === 'undo') { gh('pr', 'ready', String(args.pr), '--repo', args.repo, '--undo'); return console.log(JSON.stringify({ draft: true })); }
