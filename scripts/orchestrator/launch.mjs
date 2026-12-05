@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
-import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, deliveryConfig, canonical, resolvedLocation, validateEvidenceGrants, digest, resolveModelRoutes, baseModelConfig, engineFamily, processStart, processStartEpoch, packLayout, runtimePackRoot } from "../runtime.mjs";
+import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, deliveryConfig, canonical, resolvedLocation, validateEvidenceGrants, digest, resolveModelRoutes, baseModelConfig, attemptModelConfig, engineFamily, processStart, processStartEpoch, packLayout, runtimePackRoot } from "../runtime.mjs";
 import { startGate, issuePasses, progressStop, EXITS } from "../gate.mjs";
 import crypto from "node:crypto";
 import os from "node:os";
@@ -10,6 +10,7 @@ import { effectivePins, attemptState, recordTaskChange, dropTaskChange, recordRe
 import { ensureCollector } from "./collector.mjs";
 import { hostRunsInProgress, settleRetiredHostRunsSync, inFlight, readLedger } from "../review-rounds.mjs";
 import { checkLogins, checkModels } from "../login-preflight.mjs";
+import { codexMcpServers } from "../settings.mjs";
 
 function releasePin(request) {
   if (!request.pins) return false;
@@ -369,12 +370,18 @@ export async function spawnWorker(request, preparation = {}) {
       const roots = effectiveGrants(request, request.root);
       // MONO-509: the Linear write path is settled before anything of the attempt exists; a refusal spends nothing.
       // MONO-516: so are the CLI logins of the pinned roles, each in the profile it will run with.
-      let linearPath;
+      let linearPath, mcpServers;
       try {
         if (logins.refusal) throw new Error(logins.refusal);
         if (models.refusal) throw new Error(models.refusal);
         // Codex resolves Linear from the same server list and environment it uses to prepare the invocation.
-        if (!transport.prepareInvocation) linearPath = transport.resolveLinearPath?.({ cwd: request.worktree });
+        if (transport.prepareInvocation) {
+          mcpServers = pinned?.mcpServers;
+          if (mcpServers === undefined) {
+            const { config } = attemptModelConfig(request.worktree, request.base);
+            mcpServers = codexMcpServers(config, request.packRoot);
+          }
+        } else linearPath = transport.resolveLinearPath?.({ cwd: request.worktree });
       }
       catch (error) {
         recordLaunchRefusal(request.root, request.issue, used + 1, error);
@@ -414,7 +421,7 @@ export async function spawnWorker(request, preparation = {}) {
         capsule: { phase: "code", head: worktreeGit(request.worktree, ["HEAD"]),
           open_queue: [], decisions: [], writable_roots: roots } };
       if (linearPath) entry.linearPath = linearPath;
-      if (transport.prepareInvocation && pinned?.mcpServers !== undefined) entry.mcpServers = pinned.mcpServers;
+      if (mcpServers !== undefined) entry.mcpServers = mcpServers;
       entry.loginTargets = logins.records;
       if (gates.length) entry.gates = gates;
       if (prepared?.credentialPaths) entry.githubCredentialPaths = prepared.credentialPaths;

@@ -2045,7 +2045,7 @@ Codex delivery workers use a pack MCP allowlist for coding work: `linear`, `cont
 
 `mode: "extend"` is the default. `mode: "replace"` uses the product list plus `linear`. The Linear write path still selects the server or the built-in Linear app. Server names accept ASCII letters, digits, underscores and hyphens. Each dispatch pins the effective list from BASE, including any policy saved to the legacy choices file. Resumes reuse that list.
 
-Use dispatch to apply the product's list. A direct launch without dispatch pins uses the pack defaults even when the product has an override. Older attempts missing this pin also use the defaults when they resume. The launch record lists the effective allowlist and the servers Mono disabled. A failed server inventory or a server still enabled outside the list refuses launch before an attempt counts. The flags apply to that worker process only.
+A direct launch without dispatch pins resolves the same product settings from BASE and records the resulting list. A resumed attempt that predates the recorded allowlist uses the pack defaults and records them. The launch record lists the effective allowlist and the servers Mono disabled. Unreadable BASE settings, a failed server inventory or a server still enabled outside the list refuse launch before an attempt counts. The flags apply to that worker process only.
 
 Access to servers such as Vercel, Expo and Sentry requires an explicit product setting. If a worker stops because its Issue needs a server outside the list, the orchestrator adds that server to the product's `allow` and records the reason in the change. The updated list applies to a new attempt dispatched from a BASE with that setting.
 

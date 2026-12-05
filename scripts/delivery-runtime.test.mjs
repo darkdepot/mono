@@ -85,6 +85,7 @@ test("clean installed runtime: tool evidence, spawn/resume, halt, attempts and d
   const env = { ...process.env, HOME: path.join(root, "home"), PATH: `${bin}:${process.env.PATH}` };
   let livePid, passed = false;
   const oldPath = process.env.PATH;
+  const oldMcpProbe = process.env.MONO_FAKE_CODEX_LINEAR;
   try {
     copyPluginFixture(skills);
     const runtime = path.join(skills, "scripts");
@@ -608,6 +609,12 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     await assert.rejects(spawnWorker({ ...request, writable_roots: [root], workerWritableRoots: [root, repo, mailbox] }), /evidenceRoot must be outside/);
     await assert.rejects(spawnWorker({ ...request, workerWritableRoots: [repo] }), /effective write grants differ/);
     await assert.rejects(spawnWorker({ ...request, writable_roots: [state], workerWritableRoots: [repo, mailbox, state] }), /only reports may be worker-writable/);
+    await assert.rejects(spawnWorker({ ...request, base: "f".repeat(40) }), /not a tree object|invalid object/);
+    assert.deepEqual(json(path.join(state, "workers.json")), {});
+    assert.equal(fs.existsSync(path.join(state, "attempts.json")), false);
+    process.env.MONO_FAKE_CODEX_LINEAR = JSON.stringify({ servers: ["product-docs", "paper"].map(name => ({
+      name, enabled: true, transport: { type: "stdio" },
+    })) });
     const starting = spawnWorker(request);
     for (let i = 0; i < 100; i++) {
       livePid = json(path.join(state, "workers.json"))[request.issue]?.pid;
@@ -622,9 +629,8 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     assert.deepEqual(entry.capsule.writable_roots, entry.workerWritableRoots);
     assert.equal(entry.capsule.head, head);
     assert.equal(entry.pins, null);
-    assert.deepEqual(entry.mcpServers, ["linear", "context7", "exa", "figma", "wonder", "paper", "node_repl", "codex_app"],
-      "a direct start without pins uses pack defaults even when BASE sets a product list");
-    assert.deepEqual(entry.disabledMcpServers, []);
+    assert.deepEqual(entry.mcpServers, ["linear", "product-docs"], "a direct start without pins uses the product policy in BASE");
+    assert.deepEqual(entry.disabledMcpServers, ["paper"]);
     assert.equal(entry.modelRoutes.roles['worker-default'].model, entry.model);
     for (const role of ['code-review', 'code-review-checker']) assert.match(entry.modelRoutes.roles[role].fingerprint, /^[a-f0-9]{64}$/);
     assert.equal(entry.stage, "mono-deliver"); assert.equal(entry.attempt, 1);
@@ -632,9 +638,11 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     const argv = json(capture); assert.ok(argv.includes(`model=${JSON.stringify(entry.model)}`));
     assert.ok(argv.includes(`model_reasoning_effort=${JSON.stringify(entry.effort)}`));
     assert.ok(argv.includes('sandbox_workspace_write.network_access=true'));
-    const linearGrants = args => args.filter(arg => arg.startsWith('mcp_servers.'));
+    const linearGrants = args => args.filter(arg => arg.startsWith('mcp_servers.linear.'));
     assert.deepEqual(linearGrants(argv), ['mcp_servers.linear.tools.save_comment.approval_mode="approve"',
       'mcp_servers.linear.tools.save_issue.approval_mode="approve"'], 'the worker may write only its comments and statuses');
+    assert.deepEqual(argv.filter(arg => arg.startsWith("mcp_servers.") && !arg.startsWith("mcp_servers.linear.")),
+      ['mcp_servers.paper={command="false",enabled=false}'], "a direct launch keeps the product's added server and disables the excluded server");
     assert.ok(!argv.includes('--ignore-user-config'), 'the worker keeps the user Linear MCP login');
     assert.equal(argv[argv.indexOf('--disable') + 1], 'apps', 'built-in apps stay off so Linear goes through the linear server');
     assert.equal(argv[argv.indexOf('--add-dir') + 1], mailbox);
@@ -750,6 +758,8 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     passed = true;
   } finally {
     process.env.PATH = oldPath;
+    if (oldMcpProbe === undefined) delete process.env.MONO_FAKE_CODEX_LINEAR;
+    else process.env.MONO_FAKE_CODEX_LINEAR = oldMcpProbe;
     if (livePid) { try { process.kill(livePid, "SIGTERM"); } catch { /* already exited */ } }
     fs.rmSync(root, { recursive: true, force: true });
     // MONO-463: detached worker children never outlive the test.

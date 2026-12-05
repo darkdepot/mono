@@ -98,7 +98,7 @@ function invocation(entry, { reportsDir, roots, prompt, resume, flags = workerFl
 }
 
 function prepareInvocation(entry, options, env, bin = process.env.MONO_CODEX_PROBE_BIN || "codex") {
-  const mcpServers = entry.mcpServers === undefined ? codexMcpServers() : entry.mcpServers;
+  const mcpServers = options.resume && entry.mcpServers === undefined ? codexMcpServers() : entry.mcpServers;
   if (!Array.isArray(mcpServers) || !mcpServers.every(isMcpServerName) || !mcpServers.includes("linear"))
     throw new Error("invalid Codex MCP allowlist pin");
   const allowed = new Set(mcpServers), probe = { bin, env, cwd: entry.worktree };
