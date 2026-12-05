@@ -88,10 +88,12 @@ async function fullProbe(t, fault = "", extraArgs = [], workerMode = "", named =
     "WALL_FAKE_LINEAR=" + (named ? "monotest" : "linear") + " WALL_FAKE_DESIGN=" + (named ? "wonder" : "design") +
     " WALL_FAKE_FAIL=" + fault + " WALL_FAKE_WORKER_MODE=" + workerMode +
     " exec '" + process.execPath + "' '" + claude + "' \"$@\"\n", { mode: 0o700 });
+  fs.writeFileSync(path.join(directory, "codex"), "#!/bin/sh\nexit 42\n", { mode: 0o700 });
+  const env = { ...process.env, PATH: directory + path.delimiter + process.env.PATH };
   const script = fileURLToPath(new URL("./wall-claude-probe.mjs", import.meta.url));
   function invoke(args) {
     return new Promise(resolve => {
-      const command = spawn(process.execPath, [script, ...args], { stdio: ["ignore", "pipe", "pipe"] });
+      const command = spawn(process.execPath, [script, ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
       let stdout = "", stderr = "";
       command.stdout.on("data", bytes => { stdout += bytes; });
       command.stderr.on("data", bytes => { stderr += bytes; });

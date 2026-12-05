@@ -104,8 +104,16 @@ export async function dispatchWorker(directory, base, claude, env, refuseJudge =
   // Local Git remote only. The transport's credential handshake uses an inert
   // value so the disposable role never inherits a real GitHub token.
   fs.writeFileSync(path.join(bin, "gh"), '#!/bin/sh\n[ "$*" = "auth token --hostname github.com" ] || exit 1\nprintf "%s\\n" wall-probe-local-only\n', { mode: 0o700 });
+  // The disposable product checks model availability at dispatch, even with
+  // login probes off. Its Codex reviewer never runs during the Claude probe.
+  const catalog = path.join(bin, "model-catalog");
+  const reviewer = readJson(path.join(copy, "scripts/settings-defaults.json")).models.roles["code-review"].gpt;
+  const models = [{ slug: reviewer.model, supported_reasoning_levels: [{ effort: reviewer.effort }] }];
+  fs.writeFileSync(catalog, '#!/bin/sh\n[ "$*" = "debug models --bundled" ] || exit 1\nprintf "%s\\n" ' +
+    shellQuote(JSON.stringify({ models })) + '\n', { mode: 0o700 });
   const childEnv = { ...env, PATH: bin + path.delimiter + env.PATH, GIT_CONFIG_GLOBAL: "/dev/null",
-    GIT_CONFIG_NOSYSTEM: "1", GIT_ALLOW_PROTOCOL: "file", MONO_CLAUDE_LOGIN_CHECK: "off" };
+    GIT_CONFIG_NOSYSTEM: "1", GIT_ALLOW_PROTOCOL: "file", MONO_CLAUDE_LOGIN_CHECK: "off",
+    MONO_MODEL_CATALOG_BIN: catalog };
   const execGit = (cwd, ...args) => execFileSync("git", args, { cwd, env: childEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   const git = (...args) => execGit(repo, ...args);
   const config = path.join(repo, ".agents", "mono-workflow.config.json");
