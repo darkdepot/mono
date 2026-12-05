@@ -36,7 +36,52 @@ function tool(repo) {
   return JSON.parse(r.stdout).values.find(row => row.key === 'design.tool');
 }
 // What the Design stage writes: one answer, only while the setting is still empty.
-const choose = (repo, value) => spawnSync(process.execPath, [path.join(OWN, 'scripts/settings.mjs'), 'choose', '--repo', repo, '--set', `design.tool=${value}`, '--if-unset'], { encoding: 'utf8' });
+const chooseField = (repo, set, ...flags) => spawnSync(process.execPath, [path.join(OWN, 'scripts/settings.mjs'), 'choose', '--repo', repo, '--set', set, ...flags], { encoding: 'utf8' });
+const choose = (repo, value) => chooseField(repo, `design.tool=${value}`, '--if-unset');
+
+test('Design saves and reads a part, keeps the first choice, and can replace an exhausted sandbox', t => {
+  const repo = product(t, { ...oldShape, design: { tool: 'paper', parts: { web: { tool: 'wonder', path: './web', sandbox: 'https://example.test/first' }, mobile: { path: './mobile' } } } });
+  const main = path.join(repo, CONFIG_FILE), choices = path.join(repo, CHOICES_FILE);
+  const before = fs.readFileSync(main);
+  const link = 'https://example.test/main?file=web';
+  const save = chooseField(repo, `design.parts.web.main=${link}`, '--if-unset');
+  assert.equal(save.status, 0, save.stderr);
+  assert.equal(save.stdout.trim(), choices);
+  const saved = fs.readFileSync(choices);
+  assert.deepEqual(JSON.parse(saved), { design: { parts: { web: { main: link } } } });
+  const show = (...flags) => spawnSync(process.execPath, [path.join(OWN, 'scripts/settings-show.mjs'), '--repo', repo, ...flags], { encoding: 'utf8' });
+  const shown = show('--json');
+  assert.equal(shown.status, 0, shown.stderr);
+  const rows = Object.fromEntries(JSON.parse(shown.stdout).values.map(row => [row.key, row.resolved]));
+  assert.equal(rows['design.parts.web.main'], link);
+  assert.equal(rows['design.parts.web.tool'], 'wonder');
+  assert.equal(rows['design.parts.mobile.path'], './mobile');
+  assert.equal(rows['design.tool'], 'paper');
+  assert.ok(show().stdout.includes(link));
+
+  const late = chooseField(repo, 'design.parts.web.main=https://example.test/other', '--if-unset');
+  assert.equal(late.status, 3, late.stdout + late.stderr);
+  assert.deepEqual(fs.readFileSync(choices), saved);
+  const invalid = chooseField(repo, 'design.parts.web.sandbox=http://example.test/second');
+  assert.equal(invalid.status, 1, invalid.stdout + invalid.stderr);
+  assert.match(invalid.stderr, /design\.parts\.web\.sandbox.*HTTPS/);
+  assert.deepEqual(fs.readFileSync(choices), saved);
+
+  const replace = chooseField(repo, 'design.parts.web.sandbox=https://example.test/second');
+  assert.equal(replace.status, 0, replace.stderr);
+  assert.deepEqual(fs.readFileSync(main), before);
+  assert.deepEqual(JSON.parse(fs.readFileSync(choices)), { design: { parts: { web: { main: link, sandbox: 'https://example.test/second' } } } });
+});
+
+test('Design part fields go to the choices file on a new-shape product too', t => {
+  const repo = product(t, newShape), main = path.join(repo, CONFIG_FILE);
+  const before = fs.readFileSync(main);
+  const written = chooseField(repo, 'design.parts.web.main=https://example.test/main', '--if-unset');
+  assert.equal(written.status, 0, written.stderr);
+  assert.equal(written.stdout.trim(), path.join(repo, CHOICES_FILE));
+  assert.deepEqual(fs.readFileSync(main), before);
+  assert.equal(readSettings({ worktree: repo }).effective.design.parts.web.main, 'https://example.test/main');
+});
 
 test('no setting: Design asks once; the answer goes to the choices file of an old main file and the next task does not ask', t => {
   const repo = product(t, oldShape), main = path.join(repo, CONFIG_FILE), bytes = fs.readFileSync(main);

@@ -29,7 +29,6 @@ const FAMILY_LABELS = { gpt: 'GPT', claude: 'Claude' };
 const DEPRECATED_KINDS = { warn: 'устарело, предупреждение при проверке', silent: 'устарело, принимается молча', humanText: 'текст человека, перенесите его' };
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const getPath = (value, dotted) => dotted.split('.').reduce((at, key) => object(at) && Object.hasOwn(at, key) ? at[key] : undefined, value);
-const DESIGN_TOOLS = ['paper', 'wonder', 'figma'];
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 const version = root => { try { return fs.readFileSync(path.join(root, 'VERSION'), 'utf8').trim(); } catch { return null; } };
 
@@ -69,13 +68,23 @@ function valueRows(settings) {
   add('qa.beforeMerge', 'Тестировщик перед вливанием', 'qa.beforeMerge', effective.qa.beforeMerge, sources['qa.beforeMerge']);
   add('qa.recipe', 'Рецепт тестировщика', 'qa', effective.qa.recipe, hasQaRecipe(getPath(settings.merged, 'qa')) ? 'product' : 'pack');
   add('qa.seats', 'Места продукта на симуляторах', 'qa.seats', effective.qa.seats, sources['qa.seats']);
-  if (effective.design) add('design.tool', 'Инструмент макетов', 'design.tool', effective.design.tool, sources['design.tool']);
+  if (effective.design) {
+    add('design.tool', 'Инструмент макетов', 'design.tool', effective.design.tool, sources['design.tool']);
+    const labels = { path: 'путь к коду', tool: 'инструмент', main: 'рабочий файл', sandbox: 'песочница' };
+    for (const [part, fields] of Object.entries(effective.design.parts ?? {})) {
+      for (const [name, label] of Object.entries(labels)) {
+        if (!Object.hasOwn(fields, name)) continue;
+        const key = `design.parts.${part}.${name}`;
+        add(key, `Дизайн, ${part}, ${label}`, key, fields[name], 'product');
+      }
+    }
+  }
   for (const [key, field, stage] of [['ideaSince', 'ideaGate.since', 'Idea'], ['researchSince', 'researchGate.since', 'Research'], ['polishSince', 'polishGate.since', 'Polish']])
     if (effective.rules) add(`rules.${key}`, `Правило ${stage} действует с`, field, effective.rules[key], sources[`rules.${key}`]);
   return rows;
 }
 
-// Values the reader passes through unchecked: rule dates and the design tool. The product's own fields are checked
+// Rule dates the reader passes through unchecked. The product's own fields are checked
 // before the defaults fill in, as the config check reads them (an explicit null included); the effective rule dates
 // as the gates read them, where an unset Polish date of the pack stays allowed. An invalid one is an error.
 function passThroughErrors(settings) {
@@ -85,10 +94,6 @@ function passThroughErrors(settings) {
   if (rules) for (const [check, field, key] of [[validateIdeaGate, 'ideaGate', 'ideaSince'], [validateResearchGate, 'researchGate', 'researchSince'], [validatePolishGate, 'polishGate', 'polishSince']])
     if (!(key === 'polishSince' && rules[key] === null))
       try { check({ since: rules[key] }); } catch (error) { errors.add(`rules: ${error.message}`); }
-  const design = merged.design;
-  if (design !== undefined && !object(design)) errors.add('design: design must be an object');
-  else if (design !== undefined && 'tool' in design && !DESIGN_TOOLS.includes(design.tool))
-    errors.add(`design: design.tool must be one of: ${DESIGN_TOOLS.join(', ')} (omitted: the Design stage asks once)`);
   return [...errors];
 }
 // The QA recipe source as the other pack would find it: the product's own recipe, or that pack's registry.

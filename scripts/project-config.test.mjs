@@ -84,6 +84,41 @@ test('design config accepts paper/wonder/figma or omitted tool and rejects unsup
     }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+test('design parts are checked in both the merged config and the settings view', t => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-design-parts-'));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(repo, '.agents'));
+  const config = { schemaVersion: 1, projectName: 'Fixture', linearTeam: 'Fixture', languages: { linear: 'Russian', repo: 'English' } };
+  const main = path.join(repo, '.agents/mono-workflow.config.json');
+  const choices = path.join(repo, '.agents/mono-workflow.choices.json');
+  const check = () => spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', repo, '--check'], { encoding: 'utf8' });
+  const show = () => spawnSync(process.execPath, ['scripts/settings-show.mjs', '--repo', repo, '--json'], { encoding: 'utf8' });
+  for (const [parts, field] of [
+    [{ web: { path: './web', tool: 'wonder', main: 'https://example.test/file?id=1' }, mobile: { sandbox: 'https://example.test/sandbox' } }, null],
+    [[], 'design.parts'],
+    [{ web: null }, 'design.parts.web'],
+    [{ web: { tool: 'sketch' } }, 'design.parts.web.tool'],
+    [{ web: { path: '   ' } }, 'design.parts.web.path'],
+    [{ web: { main: 'http://example.test/file' } }, 'design.parts.web.main'],
+    [{ web: { sandbox: 'https://' } }, 'design.parts.web.sandbox'],
+  ]) {
+    // Validate both the main file and the overlay where Design records its selections.
+    for (const target of [main, choices]) {
+      fs.rmSync(choices, { force: true });
+      fs.writeFileSync(main, JSON.stringify(config));
+      fs.writeFileSync(target, JSON.stringify({ ...(target === main ? config : {}), design: { parts } }));
+      const checked = check();
+      const shown = show();
+      assert.equal(checked.status, field ? 1 : 0, checked.stderr);
+      assert.equal(shown.status, field ? 1 : 0, shown.stdout);
+      if (field) {
+        assert.ok(checked.stderr.includes(field), checked.stderr);
+        assert.ok(JSON.parse(shown.stdout).errors.some(error => error.startsWith(`design: ${field}`)), shown.stdout);
+      }
+    }
+  }
+});
+
 // MONO-545 (U2): Ship is built in; workflows.ship and workflows.reviewFeedback are deprecated fields that warn and
 // never fail the check, whatever they hold.
 test('ship and review feedback are deprecated: any value warns once and passes', () => {
