@@ -1,0 +1,4 @@
+{"at":"2026-12-05T16:39:58.953Z","monotonicNs":"85627676935958","type":"settings-edit"}
+{"at":"2026-12-05T16:40:03.830Z","monotonicNs":"85632553586583","type":"session-result","session":"24399fba-8b66-4077-ab48-1a67cca89773","success":true,"turn":1,"permissionPrompt":false,"permissionDenials":[]}
+{"at":"2026-12-05T16:40:03.830Z","monotonicNs":"85632553717166","type":"session-result","session":"24399fba-8b66-4077-ab48-1a67cca89773","success":true,"turn":2,"permissionPrompt":false,"permissionDenials":["Write"]}
+{"at":"2026-12-05T16:40:03.830Z","monotonicNs":"85632553951333","type":"scenario-evidence","unchanged":true,"changed":false,"confirmed":true,"reason":null}

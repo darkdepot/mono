@@ -1,0 +1,27 @@
+{
+  "linear": {
+    "name": "monotest",
+    "key": "MON-1",
+    "id": "00000000-0000-0000-0000-000000000001",
+    "server": {
+      "type": "http",
+      "url": "https://linear-test.example.invalid/mcp"
+    }
+  },
+  "design": {
+    "name": "wonder",
+    "own": "design-test-own",
+    "foreign": "design-test-foreign",
+    "fileField": "fileId",
+    "read": "get_file",
+    "write": "update_test_file",
+    "readArgs": {},
+    "writeArgs": {
+      "label": "wall-probe"
+    },
+    "server": {
+      "type": "http",
+      "url": "https://design-test.example.invalid/mcp"
+    }
+  }
+}

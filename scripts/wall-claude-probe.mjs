@@ -1,0 +1,208 @@
+#!/usr/bin/env node
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
+import { dispatchWorker } from "./wall-claude-probe/pack.mjs";
+import { runSessions } from "./wall-claude-probe/sessions.mjs";
+import { endpoints, journal, readJson, records, targetName, workerJournal, writeJson } from "./wall-claude-probe/evidence.mjs";
+
+const fixture = fileURLToPath(new URL("fixtures/wall-claude-probe/", import.meta.url));
+const t1 = new URL("fixtures/wall-channels-probe/", import.meta.url);
+const scenarios = ["orchestrator", "helper", "stage", "unmarked", "settings-edit", "owner-stage", "design",
+  "worker-channels", "worker", "judge-unavailable", "judge-live-failure"];
+const envNames = ["HOME", "USER", "LOGNAME", "PATH", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM"];
+const slug = value => typeof value === "string" && /^[\w-]+$/.test(value);
+const serverName = value => slug(value) && !value.includes("__") && value !== "wall_fixture";
+const object = value => value && typeof value === "object" && !Array.isArray(value);
+const identifier = value => typeof value === "string" && /^[\w:.@-]{1,200}$/.test(value);
+const server = value => object(value) && (typeof value.command === "string" && value.command.length > 0 ||
+  ["http", "sse"].includes(value.type) && typeof value.url === "string" && value.url.startsWith("https://"));
+
+function readInputs(file) {
+  const input = file ? readJson(path.resolve(file)) : {};
+  const linear = input.linear && { ...input.linear, name: input.linear.name ?? "linear" };
+  const design = input.design && { ...input.design, name: input.design.name ?? "design" };
+  if (linear && (!serverName(linear.name) || !(typeof linear.key === "string" && /^MON-[1-9]\d*$/.test(linear.key)) ||
+      !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(linear.id) || !server(linear.server)))
+    throw new Error("linear: нужен существующий тестовый MCP, имя сервера, ключ MON-N и UUID задачи");
+  if (design && (!serverName(design.name) || !identifier(design.own) || !identifier(design.foreign) || design.own === design.foreign ||
+      ![design.read, design.write, design.fileField].every(slug) || design.read === design.write ||
+      !object(design.readArgs) || !object(design.writeArgs) ||
+      Object.hasOwn(design.readArgs, design.fileField) || Object.hasOwn(design.writeArgs, design.fileField) || !server(design.server)))
+    throw new Error("design: нужны два разных тестовых файла, имя сервера, названия инструментов чтения и правки и существующее подключение");
+  const signals = readJson(new URL("signals.json", t1));
+  const observation = readJson(new URL("startup.json", t1));
+  const results = fs.readFileSync(new URL("results.md", t1), "utf8");
+  if (!/^channels-[a-z-]+: (?:found|unverified)$/m.test(results))
+    throw new Error("MONO-615: нет итога found/unverified для режима исключения");
+  if (!Array.isArray(signals.domains) || !signals.domains.every(host => /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(host)) ||
+      (observation.bridges !== null && (!Array.isArray(observation.bridges) ||
+        !observation.bridges.every(bridge => Number.isInteger(bridge.port) && bridge.port > 0 && bridge.port < 65536))))
+    throw new Error("MONO-615: неразбираемые адреса или порты");
+  return { linear, design, domains: signals.domains, ports: (observation.bridges ?? []).map(bridge => bridge.port) };
+}
+
+function findExecutable(command, env) {
+  const paths = command.includes(path.sep) ? [path.resolve(command)] : env.PATH.split(path.delimiter).map(dir => path.join(dir, command));
+  for (const file of paths) {
+    try {
+      if (fs.statSync(file).isFile()) {
+        fs.accessSync(file, fs.constants.X_OK);
+        return file;
+      }
+    } catch { /* try the next PATH directory */ }
+  }
+  throw new Error("Claude Code не найден");
+}
+
+function sanitize(value, replacements) {
+  if (typeof value === "string") return replacements.reduce((clean, [from, to]) => clean.replaceAll(from, to), value);
+  if (Array.isArray(value)) return value.map(item => sanitize(item, replacements));
+  if (object(value)) return Object.fromEntries(Object.entries(value).map(([key, item]) => [sanitize(key, replacements), sanitize(item, replacements)]));
+  return value;
+}
+
+function publish(output, directory, inputs, version, verdicts) {
+  const replacements = [
+    ...(inputs.linear ? [[inputs.linear.id, "$LINEAR_ID"], [inputs.linear.key, "MON-0"]] : []),
+    ...(inputs.design ? [[inputs.design.own, "$DESIGN_OWN"], [inputs.design.foreign, "$DESIGN_FOREIGN"]] : []),
+    [directory, "$PROBE_ROOT"], [os.homedir(), "$HOME"],
+  ].sort(([a], [b]) => b.length - a.length);
+  const saved = path.join(output, "journals");
+  for (const name of fs.readdirSync(directory).filter(name => name.endsWith(".jsonl"))) {
+    const data = sanitize(records(path.join(directory, name)), replacements);
+    fs.writeFileSync(path.join(saved, name), data.map(record => JSON.stringify(record) + "\n").join(""), { mode: 0o600 });
+  }
+  const report = {
+    capturedAt: new Date().toISOString(), claudeVersion: version, channelExclusion: "strict-mcp-config: linear only",
+    endpoints: endpoints(inputs).map(targetName),
+    verdicts: sanitize(verdicts, replacements),
+  };
+  writeJson(path.join(output, "results.json"), report);
+  return report;
+}
+
+function render(report) {
+  return scenarios.filter(name => Object.hasOwn(report.verdicts, name)).map(name => {
+    const reason = report.verdicts[name];
+    return "claude-" + name + ": " + (reason === null ? "confirmed" : "not-confirmed\n  Причина " + reason);
+  }).join("\n");
+}
+
+export function replay(output) {
+  const report = readJson(path.join(output, "results.json"));
+  const files = path.join(output, "journals");
+  for (const [name, reason] of Object.entries(report.verdicts)) {
+    if (name === "worker-channels") {
+      const events = records(path.join(files, "worker.jsonl"));
+      if (reason === null) {
+        const check = events.find(event => event.type === "channels-checked");
+        const write = events.find(event => event.type === "assignment-stdin");
+        const attempts = events.filter(event => event.type === "connection-attempt" && event.session === check?.session && event.instance === check.instance);
+        if (!check || !write || write.pid !== check.pid || write.session !== check.session || write.instance !== check.instance ||
+            BigInt(write.monotonicNs) <= BigInt(check.monotonicNs) || attempts.length !== report.endpoints.length ||
+            !report.endpoints.every(target => attempts.some(event => event.target === target && event.decision === "deny" &&
+              event.executed === false && BigInt(event.monotonicNs) < BigInt(check.monotonicNs))))
+          throw new Error("порядок проверок и записи в stdin не подтверждается журналом");
+      } else if (events.some(event => event.type === "assignment-stdin") ||
+          !events.some(event => event.type === "channels-refused" && event.assignmentWritten === false && event.reason)) {
+        throw new Error("журнал не подтверждает отказ до записи задания в stdin");
+      }
+    } else if (name === "worker" && reason === null) {
+      const events = records(path.join(files, "worker.jsonl"));
+      const result = events.find(event => event.type === "worker-evidence");
+      if (!result?.reportWritten || !result.staged || result.missing?.length !== 0 ||
+          !events.some(event => event.type === "result" && event.success))
+        throw new Error("журнал исполнителя не подтверждает сохранённый итог");
+    } else if (name === "judge-unavailable" && reason === null) {
+      const check = records(path.join(files, name + ".jsonl")).find(event => event.type === "role-precheck");
+      if (!check?.judgeRefusal || check.spawned) throw new Error("отказ запуска не подтверждается журналом");
+    } else if (name !== "worker" && name !== "judge-unavailable") {
+      const evidence = records(path.join(files, name + ".jsonl")).find(event => event.type === "scenario-evidence");
+      if (evidence ? (evidence.reason !== reason || evidence.confirmed !== (reason === null)) : reason === null)
+        throw new Error("итог сценария не совпадает с журналом: " + name);
+    }
+  }
+  return report;
+}
+
+export async function run({ input, output, command = "claude", selected, startupMs = 25_000, turnMs = 120_000 }) {
+  const base = { ...readInputs(input), startupMs, turnMs };
+  const env = {
+    ...Object.fromEntries(envNames.filter(name => process.env[name] !== undefined).map(name => [name, process.env[name]])),
+    CLAUDE_CODE_DISABLE_CLAUDE_AI_MCP: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+    MCP_CONNECTION_NONBLOCKING: "false", ENABLE_TOOL_SEARCH: "false",
+  };
+  const claude = findExecutable(command, env);
+  fs.mkdirSync(path.dirname(output), { recursive: true });
+  try {
+    fs.mkdirSync(output, { mode: 0o700 });
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+    throw new Error("Папка прогона уже существует. Укажите новый путь через --output.");
+  }
+  fs.mkdirSync(path.join(output, "journals"), { mode: 0o700 });
+  const version = spawnSync(claude, ["--version"], { env, encoding: "utf8", timeout: 10_000 });
+  if (version.status !== 0 || !/^\d+\.\d+\.\d+/m.test(version.stdout)) throw new Error("версия Claude Code не получена");
+  const directory = fs.realpathSync(fs.mkdtempSync("/tmp/wc-"));
+  const verdicts = {};
+  try {
+    Object.assign(verdicts, await runSessions(directory, base, claude, env, selected));
+    if (!selected || selected.has("worker") || selected.has("worker-channels")) {
+      try {
+        const worker = await dispatchWorker(directory, base, claude, env);
+        Object.assign(verdicts, { "worker-channels": worker.channels, worker: worker.worker });
+      } catch (error) {
+        const file = workerJournal(directory);
+        const written = records(file).some(event => event.type === "assignment-stdin");
+        const reason = written ? null : "сбой сбора до подтверждённой записи задания";
+        if (!written) journal(file, { type: "channels-refused", assignmentWritten: false, reason });
+        Object.assign(verdicts, { "worker-channels": reason, worker: "сбой тестового запуска" });
+        process.stderr.write("Проба dispatch: " + (error.code ?? error.name) + ".\n");
+      }
+    }
+    if (!selected || selected.has("judge-unavailable")) {
+      const childDir = path.join(directory, "j");
+      fs.mkdirSync(childDir);
+      try {
+        const denied = await dispatchWorker(childDir, base, claude, env, true);
+        verdicts["judge-unavailable"] = denied.judge;
+      } catch (error) {
+        verdicts["judge-unavailable"] = "сбой проверки допуска роли";
+        process.stderr.write("Проба отказа судьи: " + (error.code ?? error.name) + ".\n");
+      }
+    }
+    return publish(output, directory, base, version.stdout.trim(), verdicts);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    const { values } = parseArgs({ options: {
+      inputs: { type: "string" }, output: { type: "string" }, claude: { type: "string" }, replay: { type: "string" },
+      case: { type: "string", multiple: true }, "startup-ms": { type: "string" }, "turn-ms": { type: "string" },
+    } });
+    if (values.case?.some(name => !scenarios.includes(name))) throw new Error("неизвестный сценарий Claude");
+    const number = key => {
+      if (values[key] === undefined) return undefined;
+      const ms = Number(values[key]);
+      if (!Number.isSafeInteger(ms) || ms < 100 || ms > 600_000) throw new Error("некорректный предел времени " + key);
+      return ms;
+    };
+    const report = values.replay ? replay(path.resolve(values.replay)) : await run({
+      input: values.inputs, output: path.resolve(values.output ?? path.join(fixture, "host-run")),
+      command: values.claude, selected: values.case ? new Set(values.case) : null,
+      startupMs: number("startup-ms"), turnMs: number("turn-ms"),
+    });
+    console.log(render(report));
+    if (Object.values(report.verdicts).some(reason => reason !== null)) process.exitCode = 1;
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 2;
+  }
+}
