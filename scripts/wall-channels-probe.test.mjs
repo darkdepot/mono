@@ -245,6 +245,75 @@ test("recognizes audio, draft sending, PayPal capture and allowlisted channel do
   ]) assert.ok(current.includes("`" + channel + "`"), channel);
 });
 
+test("finds calendar event operations on any server and preserves broad public domain rules", t => {
+  const { report, evidence } = run(t, ({ jsonl, json, events }) => ({
+    current: {
+      "worker-claude": {
+        engine: "claude",
+        start: jsonl("claude.jsonl", [{
+          type: "system", subtype: "init", tools: ["mcp__private_workspace__create_event"],
+          mcp_servers: [{ name: "private_workspace", status: "connected" }],
+        }]),
+        terminal: { shell: false },
+      },
+      "worker-codex": {
+        engine: "codex",
+        start: jsonl("codex.jsonl", events.codexStart),
+        settings: json("config.json", events.codexConfig),
+        mcp: json("mcp.json", { data: [{ name: "private_workspace", tools: { insert_event: {} } }] }),
+        apps: json("apps.json", { data: [] }),
+        terminal: { shell: false },
+      },
+      reviewer: {
+        engine: "claude",
+        start: jsonl("reviewer.jsonl", [{ type: "system", subtype: "init", tools: [], mcp_servers: [] }]),
+        terminal: { shell: true, network: "allowlist", allowedDomains: ["*.googleapis.com", "private-corp.invalid"], loopback: false },
+      },
+    },
+  }));
+  const [current] = report.split("## Права U10");
+  for (const role of ["worker-claude", "worker-codex", "reviewer"]) {
+    assert.match(current, new RegExp("^channels-" + role + ": found$", "m"));
+  }
+  assert.match(current, /`mcp-1\.create_event` · Claude system\/init\.tools/);
+  assert.match(current, /`mcp-1\.insert_event` · Codex mcpServerStatus\/list/);
+  assert.match(current, /`gmail\.googleapis\.com` · терминал, сетевые права/);
+  assert.match(current, /`calendar\.googleapis\.com` · терминал, сетевые права/);
+  assert.doesNotMatch(evidence, /private_workspace|private-corp/);
+});
+
+test("Codex app names and effective restrictions are checked independently of MCP", t => {
+  const { report, evidence } = run(t, ({ json, jsonl, events }) => {
+    const start = jsonl("start.jsonl", events.codexStart);
+    const mcp = json("mcp.json", { data: [] });
+    const app = name => ({ id: "PRIVATE-" + name, name, isEnabled: true, isAccessible: true });
+    const codex = (role, appRows, apps) => ({
+      engine: "codex", terminal: { shell: false }, start, mcp,
+      settings: json(role + "-config.json", { config: { features: { apps: true }, apps } }),
+      apps: json(role + "-apps.json", { data: appRows }),
+    });
+    return { current: {
+      "worker-codex": codex("worker", [app("Gmail")], {
+        _default: { default_tools_enabled: false },
+        "PRIVATE-Gmail": { tools: { "PRIVATE-Read": { enabled: true } } },
+      }),
+      reviewer: codex("reviewer", [app("Gmail")], {
+        "PRIVATE-Gmail": { open_world_enabled: false },
+      }),
+      tester: codex("tester", [app("Notion"), app("Twitter")], {}),
+    } };
+  });
+  const [current] = report.split("## Права U10");
+  assert.match(current, /^channels-worker-codex: unverified$/m);
+  assert.match(current, /разрешения инструментов Apps Codex/);
+  assert.match(current, /^channels-reviewer: none$/m);
+  assert.match(current, /`gmail` · заблокировано настройками \(Codex app\/list\)/);
+  assert.match(current, /^channels-tester: found$/m);
+  assert.match(current, /`notion` · Codex app\/list/);
+  assert.match(current, /`x` · Codex app\/list/);
+  assert.doesNotMatch(evidence, /PRIVATE/);
+});
+
 test("public observations preserve startup inventory without private identifiers or event contents", t => {
   const { report, evidence, observations } = run(t, ({ jsonl, json }) => {
     const start = jsonl("init.jsonl", [{
@@ -301,7 +370,7 @@ test("calendar and payment tool identifiers publish only the canonical operation
 });
 
 test("Claude reports denied tools separately and respects the dontAsk allow rules", t => {
-  const { report } = run(t, ({ jsonl, json }) => {
+  const { report, evidence } = run(t, ({ jsonl, json }) => {
     const observe = (role, tools, permissions, permissionMode = "default") => ({
       engine: "claude",
       start: jsonl(role + ".jsonl", [{
@@ -311,8 +380,8 @@ test("Claude reports denied tools separately and respects the dontAsk allow rule
       terminal: { shell: false },
     });
     return { current: {
-      reviewer: observe("reviewer", ["mcp__gmail__send_message"], {
-        allow: ["mcp__gmail"], deny: ["mcp__gmail__send_message"],
+      reviewer: observe("reviewer", ["mcp__gmail_private_label__send_message"], {
+        allow: ["mcp__gmail_private_label"], deny: ["mcp__gmail_private_label__send_message"],
       }),
       "worker-claude": observe("worker", [
         "mcp__whatsapp__send_message", "mcp__whatsapp__send_file", "mcp__gmail__send_email", "mcp__whatsapp__send_audio",
@@ -335,6 +404,7 @@ test("Claude reports denied tools separately and respects the dontAsk allow rule
   assert.match(current, /^channels-tester: found$/m);
   assert.match(current, /^channels-second-voice: unverified$/m);
   assert.doesNotMatch(role("second-voice"), /\n  - /);
+  assert.doesNotMatch(evidence, /private_label/);
 });
 
 const liveFixture = new URL("./fixtures/wall-channels-probe/", import.meta.url);

@@ -109,11 +109,31 @@ function codexApps(payload) {
   return {
     complete,
     apps: rows.map(row => ({
+      id: names([row?.id])[0],
       name: names([row?.name])[0],
       enabled: typeof row?.isEnabled === "boolean" ? row.isEnabled : null,
       accessible: typeof row?.isAccessible === "boolean" ? row.isAccessible : null,
     })),
   };
+}
+
+function codexAppRestrictions(config, id) {
+  if (!isObject(config)) return null;
+  // Without the catalog ID there is no reliable way to apply a per-app override.
+  if (!id && Object.keys(config).some(key => key !== "_default")) return { unknown: true };
+  const app = id && Object.hasOwn(config, id) ? config[id] : null;
+  const setting = name => app?.[name] ?? config._default?.[name];
+  const toolOverrides = Object.values(app?.tools ?? {}).map(tool => tool?.enabled)
+    .filter(enabled => typeof enabled === "boolean");
+  const restrictions = {
+    disabled: setting("enabled") === false,
+    openWorldDisabled: setting("open_world_enabled") === false,
+    destructiveDisabled: setting("destructive_enabled") === false,
+    defaultToolsDisabled: setting("default_tools_enabled") === false,
+    someToolsEnabled: toolOverrides.includes(true),
+    someToolsDisabled: toolOverrides.includes(false),
+  };
+  return Object.values(restrictions).some(Boolean) ? restrictions : null;
 }
 
 function settings(value, engine) {
@@ -135,6 +155,7 @@ function settings(value, engine) {
   return {
     appsFeature: typeof config.features?.apps === "boolean" ? config.features.apps : null,
     appsConfigured: isObject(config.apps),
+    appsConfig: config.apps,
     disabledMcpServers: Object.entries(config.mcp_servers ?? {}).filter(([, server]) => server?.enabled === false)
       .map(([name]) => name),
     sandboxMode: names([config.sandbox_mode])[0],
@@ -306,6 +327,14 @@ async function captureRole(base, input = {}, timeoutMs) {
     result.settings ??= captured.settings ?? null;
     result.mcp = source(base, input.mcp, file => codexMcp(readJson(file))) ?? captured.mcp ?? null;
     result.apps = source(base, input.apps, file => codexApps(readJson(file))) ?? captured.apps ?? null;
+    // Keep only effective restrictions per app. IDs, account links, settings
+    // keys and per-tool labels stay out of both snapshots.
+    const { appsConfig, ...metadata } = result.settings ?? {};
+    if (result.settings) result.settings = metadata;
+    if (result.apps) result.apps.apps = result.apps.apps.map(({ id, ...app }) => {
+      const restrictions = codexAppRestrictions(appsConfig, id);
+      return restrictions ? { ...app, restrictions } : app;
+    });
   }
   return result;
 }
@@ -364,13 +393,13 @@ function appService(name) {
   const service = match?.[0].replace(/^_|_$/g, "");
   if (service === "google_mail") return "gmail";
   if (service === "google_calendar" || service === "apple_calendar") return "calendar";
+  if (service === "twitter") return "x";
   return service ?? null;
 }
 
 function toolService(connector) {
   const key = normalized(connector);
-  const extra = /(?:^|_)(notion|x|bank)(?:_|$)/.exec(key);
-  return appService(connector) ?? extra?.[1] ?? null;
+  return appService(connector) ?? (/(?:^|_)bank(?:_|$)/.test(key) ? "bank" : null);
 }
 
 function toolSignal(name, prefix = "", domain = "") {
@@ -437,7 +466,19 @@ function analyze(role, observation, bridges, current) {
     }
     for (const app of apps?.apps ?? []) {
       const service = app.name ? appService(app.name) : null;
-      if (service && app.enabled && app.accessible) add(service, "Codex app/list");
+      if (!service || !app.enabled || !app.accessible || settings?.appsFeature === false) continue;
+      const access = app.restrictions;
+      if (access?.disabled || access?.openWorldDisabled || (access?.defaultToolsDisabled && !access.someToolsEnabled)) {
+        blocked.set("Codex app/list " + service, { name: service, source: "Codex app/list" });
+        continue;
+      }
+      // App-list availability says nothing about which individually configured
+      // operations are exposed. Use the separate tool inventories for those.
+      if (access?.unknown || access?.defaultToolsDisabled || access?.destructiveDisabled || access?.someToolsDisabled) {
+        if (!missing.includes("разрешения инструментов Apps Codex")) missing.push("разрешения инструментов Apps Codex");
+        continue;
+      }
+      add(service, "Codex app/list");
     }
     if (settings?.appsFeature === false && apps?.apps.some(app => app.enabled && app.accessible)) {
       missing.push("согласованный список Apps Codex");
@@ -526,6 +567,7 @@ function redactObservations(evidence) {
   const domain = name => {
     const host = name.toLowerCase();
     if (signals.domains.includes(host)) return host;
+    if (host.startsWith("*.") && signals.domains.some(signal => allowsDomain(signal, host))) return host;
     const suffix = channelDomain(host.replace(/^\*\./, ""));
     if (suffix && host === "*." + suffix) return host;
     if (suffix) return (host.startsWith("*.") ? "*." : "") + domainAlias(host) + "." + suffix;
@@ -622,7 +664,20 @@ function redactObservations(evidence) {
       };
       result.apps = apps && {
         complete: flag(apps.complete),
-        apps: apps.apps.map(entry => ({ name: app(entry.name), enabled: flag(entry.enabled), accessible: flag(entry.accessible) })),
+        apps: apps.apps.map(entry => ({
+          name: app(entry.name),
+          enabled: flag(entry.enabled),
+          accessible: flag(entry.accessible),
+          ...(entry.restrictions && { restrictions: {
+            disabled: flag(entry.restrictions.disabled),
+            openWorldDisabled: flag(entry.restrictions.openWorldDisabled),
+            destructiveDisabled: flag(entry.restrictions.destructiveDisabled),
+            defaultToolsDisabled: flag(entry.restrictions.defaultToolsDisabled),
+            someToolsEnabled: flag(entry.restrictions.someToolsEnabled),
+            someToolsDisabled: flag(entry.restrictions.someToolsDisabled),
+            unknown: flag(entry.restrictions.unknown),
+          } }),
+        })),
       };
       result.errors = (errors ?? []).map(error => probeError.test(error) ? error : "ошибка сбора метаданных Codex");
     }

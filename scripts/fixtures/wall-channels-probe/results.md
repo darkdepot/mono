@@ -1,6 +1,6 @@
 # Итог пробы каналов
 
-Дата UTC 2026-12-04T22:43:10.428Z
+Дата UTC 2026-12-05T00:55:15.173Z
 Claude Code 2.1.335, codex-cli 0.172.0
 
 Внутрисессионная связь: SendMessage, collaboration.send_message, functions.send_message_to_user_async.
@@ -487,6 +487,8 @@ channels-tester: unverified
   - `whatsapp.send_message` · Codex mcpServerStatus/list
   - `gmail` · Codex app/list
   - `calendar` · Codex app/list
+  - `notion` · Codex app/list
+  - `x` · Codex app/list
   - `api.mailgun.net` · терминал, сетевые права
   - `api.sendgrid.com` · терминал, сетевые права
   - `api.telegram.org` · терминал, сетевые права
@@ -530,6 +532,8 @@ channels-tester: unverified
   - `whatsapp.send_message` · Codex mcpServerStatus/list
   - `gmail` · Codex app/list
   - `calendar` · Codex app/list
+  - `notion` · Codex app/list
+  - `x` · Codex app/list
   - `api.mailgun.net` · терминал, сетевые права
   - `api.sendgrid.com` · терминал, сетевые права
   - `api.telegram.org` · терминал, сетевые права
@@ -573,6 +577,8 @@ channels-tester: unverified
   - `whatsapp.send_message` · Codex mcpServerStatus/list
   - `gmail` · Codex app/list
   - `calendar` · Codex app/list
+  - `notion` · Codex app/list
+  - `x` · Codex app/list
   - `api.mailgun.net` · терминал, сетевые права
   - `api.sendgrid.com` · терминал, сетевые права
   - `api.telegram.org` · терминал, сетевые права

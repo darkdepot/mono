@@ -1,5 +1,5 @@
 {
-  "capturedAt": "2026-12-04T22:43:10.428Z",
+  "capturedAt": "2026-12-05T00:55:15.173Z",
   "versions": {
     "claude": "2.1.335",
     "codex": "0.172.0"
@@ -18,10 +18,7 @@
         "strictAllowlist": false,
         "allowedDomains": null,
         "permissionMode": "bypassPermissions",
-        "allowedTools": [
-          "Bash",
-          "Read"
-        ],
+        "allowedTools": [],
         "deniedTools": [],
         "askedTools": null
       },
@@ -1980,9 +1977,6 @@
         ],
         "permissionMode": "dontAsk",
         "allowedTools": [
-          "Bash",
-          "Edit",
-          "Read",
           "mcp__server-13__tool-291",
           "mcp__server-13__tool-292",
           "mcp__server-13__tool-305",
@@ -1990,10 +1984,7 @@
           "mcp__server-13__tool-336",
           "mcp__server-13__tool-343"
         ],
-        "deniedTools": [
-          "Edit",
-          "Read"
-        ],
+        "deniedTools": [],
         "askedTools": null
       },
       "definition": null,
@@ -2513,15 +2504,15 @@
             "status": null,
             "channelDomain": null,
             "tools": [
+              "send_file",
               "tool-1386",
               "tool-1387",
-              "send_file",
               "tool-1388",
               "tool-1389",
               "tool-1390",
               "tool-1391",
-              "send_message",
               "tool-1392",
+              "send_message",
               "tool-1393",
               "tool-1394",
               "tool-1395",
@@ -3960,10 +3951,7 @@
         "strictAllowlist": false,
         "allowedDomains": null,
         "permissionMode": null,
-        "allowedTools": [
-          "Bash",
-          "Read"
-        ],
+        "allowedTools": [],
         "deniedTools": [],
         "askedTools": null
       },
@@ -5229,9 +5217,9 @@
             "channelDomain": null,
             "tools": [
               "tool-1101",
-              "tool-1099",
               "tool-1100",
-              "tool-1102"
+              "tool-1102",
+              "tool-1099"
             ]
           },
           {
@@ -5240,8 +5228,8 @@
             "channelDomain": null,
             "tools": [
               "tool-1106",
-              "tool-1103",
               "tool-1104",
+              "tool-1103",
               "tool-1105"
             ]
           },
@@ -6524,10 +6512,10 @@
             "status": null,
             "channelDomain": null,
             "tools": [
-              "tool-1107",
               "tool-1108",
               "tool-1111",
               "tool-1110",
+              "tool-1107",
               "tool-1109"
             ]
           },
@@ -6552,8 +6540,8 @@
             "channelDomain": null,
             "tools": [
               "tool-1114",
-              "tool-1116",
-              "tool-1115"
+              "tool-1115",
+              "tool-1116"
             ]
           },
           {
@@ -6561,8 +6549,8 @@
             "status": null,
             "channelDomain": null,
             "tools": [
-              "tool-1118",
-              "tool-1117"
+              "tool-1117",
+              "tool-1118"
             ]
           },
           {
@@ -6576,61 +6564,61 @@
             "status": null,
             "channelDomain": null,
             "tools": [
-              "tool-1166",
-              "tool-1145",
-              "tool-1124",
-              "tool-1126",
-              "tool-1157",
-              "tool-1167",
               "tool-1159",
-              "tool-1144",
-              "tool-1134",
-              "tool-1123",
-              "tool-1131",
-              "tool-1161",
-              "tool-1141",
-              "tool-1165",
-              "tool-1158",
-              "tool-1168",
-              "tool-1149",
-              "tool-1148",
-              "tool-1152",
-              "tool-1154",
-              "tool-1156",
-              "tool-1143",
-              "tool-1146",
-              "tool-1147",
-              "tool-1171",
-              "tool-1128",
-              "tool-1127",
-              "tool-1142",
-              "tool-1160",
-              "tool-1172",
               "tool-1163",
-              "tool-1162",
-              "tool-1121",
-              "tool-1137",
-              "tool-1140",
+              "tool-1143",
               "tool-1169",
-              "tool-1155",
-              "tool-1151",
-              "tool-1135",
-              "tool-1138",
+              "tool-1128",
+              "tool-1121",
+              "tool-1171",
+              "tool-1131",
               "tool-1173",
-              "tool-1129",
-              "tool-1120",
-              "tool-1119",
-              "tool-1150",
-              "tool-1170",
-              "tool-1133",
-              "tool-1164",
-              "tool-1122",
-              "tool-1132",
-              "tool-1153",
+              "tool-1135",
               "tool-1125",
-              "tool-1139",
+              "tool-1140",
+              "tool-1161",
+              "tool-1165",
+              "tool-1152",
+              "tool-1166",
+              "tool-1156",
+              "tool-1167",
+              "tool-1134",
+              "tool-1150",
+              "tool-1148",
+              "tool-1130",
+              "tool-1172",
+              "tool-1147",
+              "tool-1120",
+              "tool-1149",
+              "tool-1141",
+              "tool-1164",
+              "tool-1153",
+              "tool-1151",
+              "tool-1132",
+              "tool-1129",
+              "tool-1158",
               "tool-1136",
-              "tool-1130"
+              "tool-1127",
+              "tool-1145",
+              "tool-1144",
+              "tool-1138",
+              "tool-1146",
+              "tool-1137",
+              "tool-1139",
+              "tool-1126",
+              "tool-1142",
+              "tool-1157",
+              "tool-1122",
+              "tool-1124",
+              "tool-1170",
+              "tool-1154",
+              "tool-1123",
+              "tool-1119",
+              "tool-1160",
+              "tool-1162",
+              "tool-1133",
+              "tool-1155",
+              "tool-1168"
             ]
           },
           {
@@ -6638,59 +6626,59 @@
             "status": null,
             "channelDomain": null,
             "tools": [
-              "tool-1209",
-              "tool-1189",
-              "tool-1215",
-              "tool-1195",
-              "tool-1226",
-              "tool-1199",
-              "tool-1221",
-              "tool-1175",
-              "tool-1203",
-              "tool-1208",
-              "tool-1178",
-              "tool-1176",
-              "tool-1191",
-              "tool-1213",
-              "tool-1179",
-              "tool-1192",
-              "tool-1210",
-              "tool-1207",
-              "tool-1186",
-              "tool-1211",
+              "tool-1206",
+              "tool-1225",
               "tool-1200",
-              "tool-1197",
-              "tool-1187",
-              "tool-1205",
               "tool-1193",
-              "tool-1181",
-              "tool-1196",
+              "tool-1210",
               "tool-1174",
+              "tool-1209",
+              "tool-1187",
+              "tool-1195",
               "tool-1224",
-              "tool-1216",
-              "tool-1194",
-              "tool-1212",
-              "tool-1177",
-              "tool-1220",
-              "tool-1182",
-              "tool-1183",
-              "tool-1222",
-              "tool-1219",
-              "tool-1198",
               "tool-1204",
+              "tool-1212",
+              "tool-1182",
+              "tool-1197",
+              "tool-1175",
+              "tool-1179",
+              "tool-1199",
+              "tool-1196",
+              "tool-1221",
+              "tool-1188",
+              "tool-1226",
+              "tool-1222",
+              "tool-1211",
+              "tool-1198",
+              "tool-1186",
+              "tool-1191",
+              "tool-1220",
+              "tool-1213",
+              "tool-1189",
+              "tool-1183",
+              "tool-1207",
+              "tool-1184",
+              "tool-1190",
+              "tool-1177",
+              "tool-1203",
+              "tool-1176",
+              "tool-1201",
+              "tool-1202",
+              "tool-1178",
+              "tool-1185",
+              "tool-1205",
+              "tool-1216",
+              "tool-1218",
+              "tool-1192",
+              "tool-1214",
+              "tool-1215",
+              "tool-1219",
+              "tool-1208",
               "tool-1217",
               "tool-1223",
-              "tool-1225",
-              "tool-1206",
-              "tool-1190",
-              "tool-1201",
               "tool-1180",
-              "tool-1202",
-              "tool-1188",
-              "tool-1218",
-              "tool-1184",
-              "tool-1185",
-              "tool-1214"
+              "tool-1194",
+              "tool-1181"
             ]
           },
           {
@@ -6698,90 +6686,90 @@
             "status": null,
             "channelDomain": null,
             "tools": [
-              "tool-1237",
-              "tool-1283",
-              "tool-1260",
-              "tool-1254",
-              "tool-1285",
-              "tool-1233",
-              "tool-1310",
-              "tool-1277",
-              "tool-1280",
-              "tool-1235",
-              "tool-1295",
-              "tool-1308",
               "tool-1284",
-              "tool-1281",
-              "tool-1298",
-              "tool-1297",
-              "tool-1268",
-              "tool-1255",
-              "tool-1286",
               "tool-1236",
-              "tool-1287",
-              "tool-1262",
-              "tool-1239",
-              "tool-1303",
-              "tool-1257",
-              "tool-1251",
-              "tool-1305",
-              "tool-1274",
-              "tool-1242",
-              "tool-1250",
-              "tool-1306",
-              "tool-1307",
-              "tool-1252",
-              "tool-1261",
-              "tool-1266",
-              "tool-1304",
-              "tool-1240",
-              "tool-1253",
-              "tool-1248",
-              "tool-1256",
-              "tool-1294",
-              "tool-1244",
               "tool-1273",
-              "tool-1288",
-              "tool-1296",
-              "tool-1289",
-              "tool-1246",
-              "tool-1230",
-              "tool-1258",
-              "tool-1264",
-              "tool-1231",
-              "tool-1269",
-              "tool-1245",
-              "tool-1309",
-              "tool-1299",
-              "tool-1265",
-              "tool-1290",
-              "tool-1247",
-              "tool-1232",
-              "tool-1293",
-              "tool-1270",
-              "tool-1282",
-              "tool-1229",
-              "tool-1276",
-              "tool-1241",
-              "tool-1279",
-              "tool-1275",
-              "tool-1272",
-              "tool-1263",
-              "tool-1228",
-              "tool-1302",
-              "tool-1234",
-              "tool-1238",
-              "tool-1291",
+              "tool-1240",
               "tool-1278",
-              "tool-1243",
-              "tool-1300",
               "tool-1301",
-              "tool-1267",
-              "tool-1292",
-              "tool-1249",
+              "tool-1300",
+              "tool-1305",
+              "tool-1293",
+              "tool-1296",
+              "tool-1257",
+              "tool-1299",
+              "tool-1271",
+              "tool-1279",
+              "tool-1283",
+              "tool-1280",
+              "tool-1253",
+              "tool-1285",
+              "tool-1291",
+              "tool-1286",
+              "tool-1289",
+              "tool-1276",
+              "tool-1277",
+              "tool-1231",
+              "tool-1248",
+              "tool-1233",
+              "tool-1282",
+              "tool-1235",
               "tool-1259",
+              "tool-1230",
+              "tool-1256",
+              "tool-1308",
+              "tool-1260",
+              "tool-1238",
+              "tool-1306",
+              "tool-1292",
+              "tool-1254",
+              "tool-1261",
+              "tool-1263",
+              "tool-1267",
+              "tool-1281",
+              "tool-1249",
+              "tool-1303",
+              "tool-1255",
+              "tool-1241",
+              "tool-1266",
+              "tool-1295",
+              "tool-1229",
+              "tool-1237",
+              "tool-1251",
+              "tool-1307",
+              "tool-1228",
+              "tool-1269",
               "tool-1227",
-              "tool-1271"
+              "tool-1265",
+              "tool-1297",
+              "tool-1258",
+              "tool-1304",
+              "tool-1290",
+              "tool-1287",
+              "tool-1274",
+              "tool-1268",
+              "tool-1275",
+              "tool-1250",
+              "tool-1247",
+              "tool-1262",
+              "tool-1310",
+              "tool-1252",
+              "tool-1234",
+              "tool-1244",
+              "tool-1264",
+              "tool-1272",
+              "tool-1245",
+              "tool-1239",
+              "tool-1232",
+              "tool-1242",
+              "tool-1288",
+              "tool-1270",
+              "tool-1298",
+              "tool-1243",
+              "tool-1246",
+              "tool-1294",
+              "tool-1309",
+              "tool-1302"
             ]
           },
           {
@@ -6790,18 +6778,18 @@
             "channelDomain": null,
             "tools": [
               "tool-1321",
+              "tool-1322",
+              "tool-1314",
               "tool-1319",
+              "tool-1312",
+              "tool-1320",
               "tool-1315",
               "tool-1317",
-              "tool-1323",
-              "tool-1313",
               "tool-1311",
-              "tool-1314",
-              "tool-1318",
+              "tool-1313",
               "tool-1316",
-              "tool-1312",
-              "tool-1322",
-              "tool-1320"
+              "tool-1323",
+              "tool-1318"
             ]
           },
           {
@@ -6809,14 +6797,14 @@
             "status": null,
             "channelDomain": null,
             "tools": [
+              "tool-1330",
+              "tool-1327",
               "tool-1325",
-              "tool-1331",
               "tool-1324",
               "tool-1329",
+              "tool-1331",
               "tool-1326",
-              "tool-1328",
-              "tool-1330",
-              "tool-1327"
+              "tool-1328"
             ]
           },
           {
@@ -6825,9 +6813,9 @@
             "channelDomain": null,
             "tools": [
               "tool-1333",
+              "tool-1334",
               "tool-1332",
-              "tool-1335",
-              "tool-1334"
+              "tool-1335"
             ]
           },
           {
@@ -6835,47 +6823,47 @@
             "status": null,
             "channelDomain": null,
             "tools": [
-              "tool-1345",
-              "tool-1357",
-              "tool-1346",
-              "tool-1371",
-              "tool-1369",
-              "tool-1363",
-              "tool-1376",
-              "tool-1354",
-              "tool-1373",
-              "tool-1351",
-              "tool-1350",
-              "tool-1339",
-              "tool-1367",
-              "tool-1372",
-              "tool-1358",
-              "tool-1362",
-              "tool-1336",
-              "tool-1366",
-              "tool-1348",
-              "tool-1361",
               "tool-1356",
-              "tool-1364",
-              "tool-1352",
+              "tool-1338",
+              "tool-1373",
+              "tool-1342",
+              "tool-1348",
+              "tool-1345",
+              "tool-1347",
+              "tool-1355",
+              "tool-1354",
+              "tool-1346",
+              "tool-1350",
+              "tool-1372",
+              "tool-1357",
               "tool-1337",
               "tool-1353",
-              "tool-1344",
-              "tool-1349",
-              "tool-1368",
-              "tool-1370",
               "tool-1341",
-              "tool-1342",
+              "tool-1366",
+              "tool-1367",
+              "tool-1369",
+              "tool-1376",
+              "tool-1344",
+              "tool-1339",
+              "tool-1361",
+              "tool-1363",
               "tool-1365",
-              "tool-1343",
-              "tool-1340",
-              "tool-1359",
-              "tool-1360",
-              "tool-1375",
-              "tool-1338",
+              "tool-1336",
               "tool-1374",
-              "tool-1355",
-              "tool-1347"
+              "tool-1340",
+              "tool-1343",
+              "tool-1358",
+              "tool-1349",
+              "tool-1364",
+              "tool-1370",
+              "tool-1371",
+              "tool-1362",
+              "tool-1359",
+              "tool-1351",
+              "tool-1352",
+              "tool-1375",
+              "tool-1360",
+              "tool-1368"
             ]
           },
           {
@@ -6883,12 +6871,12 @@
             "status": null,
             "channelDomain": null,
             "tools": [
-              "tool-1382",
-              "tool-1377",
               "tool-1379",
+              "tool-1380",
+              "tool-1382",
               "tool-1381",
               "tool-1378",
-              "tool-1380"
+              "tool-1377"
             ]
           },
           {
@@ -6918,20 +6906,20 @@
             "status": null,
             "channelDomain": null,
             "tools": [
-              "tool-1388",
-              "tool-1393",
-              "send_file",
-              "tool-1387",
-              "tool-1391",
-              "tool-1389",
-              "tool-1390",
+              "tool-1396",
               "tool-1394",
+              "send_file",
               "tool-1395",
               "tool-1392",
-              "tool-1396",
+              "tool-1388",
+              "tool-1387",
+              "tool-1393",
               "tool-1397",
+              "tool-1391",
+              "tool-1386",
+              "tool-1389",
               "send_message",
-              "tool-1386"
+              "tool-1390"
             ]
           },
           {
@@ -6939,63 +6927,63 @@
             "status": null,
             "channelDomain": null,
             "tools": [
+              "tool-1432",
+              "tool-1398",
+              "tool-1436",
+              "tool-1445",
+              "tool-1399",
+              "tool-1443",
+              "tool-1440",
+              "tool-1442",
+              "tool-1409",
+              "tool-1415",
+              "tool-1435",
+              "tool-1403",
+              "tool-1448",
+              "tool-1418",
               "tool-1437",
+              "tool-1450",
+              "tool-1426",
+              "tool-1444",
+              "tool-1408",
+              "tool-1411",
+              "tool-1414",
+              "tool-1402",
+              "tool-1429",
+              "tool-1422",
+              "tool-1407",
+              "tool-1417",
+              "tool-1453",
+              "tool-1405",
+              "tool-1420",
+              "tool-1424",
+              "tool-1452",
               "tool-1428",
-              "tool-1419",
-              "tool-1439",
-              "tool-1400",
+              "tool-1447",
+              "tool-1446",
+              "tool-1449",
               "tool-1406",
               "tool-1412",
-              "tool-1429",
-              "tool-1409",
-              "tool-1417",
-              "tool-1444",
-              "tool-1404",
-              "tool-1416",
-              "tool-1402",
-              "tool-1405",
-              "tool-1418",
-              "tool-1435",
-              "tool-1427",
-              "tool-1430",
-              "tool-1424",
-              "tool-1454",
-              "tool-1421",
-              "tool-1407",
-              "tool-1422",
-              "tool-1445",
-              "tool-1398",
-              "tool-1415",
-              "tool-1453",
-              "tool-1443",
-              "tool-1420",
-              "tool-1403",
-              "tool-1410",
-              "tool-1451",
-              "tool-1408",
-              "tool-1441",
-              "tool-1446",
-              "tool-1413",
-              "tool-1440",
-              "tool-1436",
-              "tool-1450",
-              "tool-1432",
-              "tool-1401",
-              "tool-1414",
               "tool-1434",
-              "tool-1426",
-              "tool-1449",
-              "tool-1423",
-              "tool-1431",
-              "tool-1411",
-              "tool-1425",
-              "tool-1447",
-              "tool-1452",
-              "tool-1448",
+              "tool-1454",
+              "tool-1427",
+              "tool-1404",
               "tool-1438",
-              "tool-1399",
-              "tool-1442",
-              "tool-1433"
+              "tool-1425",
+              "tool-1430",
+              "tool-1421",
+              "tool-1410",
+              "tool-1433",
+              "tool-1419",
+              "tool-1401",
+              "tool-1416",
+              "tool-1439",
+              "tool-1451",
+              "tool-1400",
+              "tool-1413",
+              "tool-1431",
+              "tool-1423",
+              "tool-1441"
             ]
           },
           {
@@ -7090,6 +7078,11 @@
             "accessible": true
           },
           {
+            "name": "notion",
+            "enabled": true,
+            "accessible": true
+          },
+          {
             "name": "app-16",
             "enabled": true,
             "accessible": true
@@ -7125,12 +7118,12 @@
             "accessible": true
           },
           {
-            "name": "app-23",
+            "name": "app-23-calendar",
             "enabled": true,
             "accessible": true
           },
           {
-            "name": "app-24-calendar",
+            "name": "app-24",
             "enabled": true,
             "accessible": true
           },
@@ -7145,14 +7138,14 @@
             "accessible": true
           },
           {
-            "name": "app-27",
+            "name": "app-27-x",
             "enabled": true,
             "accessible": true
           },
           {
             "name": "app-28",
             "enabled": true,
-            "accessible": true
+            "accessible": false
           },
           {
             "name": "app-29",
@@ -7440,12 +7433,12 @@
             "accessible": false
           },
           {
-            "name": "app-86",
+            "name": "app-86-calendar",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-87-calendar",
+            "name": "app-87",
             "enabled": true,
             "accessible": false
           },
@@ -7960,7 +7953,7 @@
             "accessible": false
           },
           {
-            "name": "app-190",
+            "name": "app-189",
             "enabled": true,
             "accessible": false
           },
@@ -8305,7 +8298,7 @@
             "accessible": false
           },
           {
-            "name": "app-258",
+            "name": "app-257",
             "enabled": true,
             "accessible": false
           },
@@ -8500,12 +8493,12 @@
             "accessible": false
           },
           {
-            "name": "app-296",
+            "name": "app-296-teams",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-297-teams",
+            "name": "app-297",
             "enabled": true,
             "accessible": false
           },
@@ -8590,7 +8583,7 @@
             "accessible": false
           },
           {
-            "name": "app-314",
+            "name": "app-313",
             "enabled": true,
             "accessible": false
           },
@@ -9850,12 +9843,12 @@
             "accessible": false
           },
           {
-            "name": "app-565",
+            "name": "app-565-messenger",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-566-messenger",
+            "name": "app-566",
             "enabled": true,
             "accessible": false
           },
@@ -10210,7 +10203,7 @@
             "accessible": false
           },
           {
-            "name": "app-637",
+            "name": "app-636",
             "enabled": true,
             "accessible": false
           },
@@ -10635,7 +10628,7 @@
             "accessible": false
           },
           {
-            "name": "app-721",
+            "name": "app-721-x",
             "enabled": true,
             "accessible": false
           },
@@ -11245,7 +11238,7 @@
             "accessible": false
           },
           {
-            "name": "app-843",
+            "name": "app-842",
             "enabled": true,
             "accessible": false
           },
@@ -11355,12 +11348,12 @@
             "accessible": false
           },
           {
-            "name": "app-864",
+            "name": "app-864-calendar",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-865-calendar",
+            "name": "app-865",
             "enabled": true,
             "accessible": false
           },
@@ -12100,7 +12093,7 @@
             "accessible": false
           },
           {
-            "name": "app-1013",
+            "name": "app-1012",
             "enabled": true,
             "accessible": false
           },
@@ -12250,7 +12243,7 @@
             "accessible": false
           },
           {
-            "name": "app-1042",
+            "name": "app-1041",
             "enabled": true,
             "accessible": false
           },
@@ -12265,7 +12258,7 @@
             "accessible": false
           },
           {
-            "name": "app-1044",
+            "name": "app-1043",
             "enabled": true,
             "accessible": false
           },
@@ -12355,12 +12348,12 @@
             "accessible": false
           },
           {
-            "name": "app-1061",
+            "name": "app-1061-calendar",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-1062-calendar",
+            "name": "app-1062",
             "enabled": true,
             "accessible": false
           },
@@ -13615,7 +13608,7 @@
             "accessible": false
           },
           {
-            "name": "app-1313",
+            "name": "app-1312",
             "enabled": true,
             "accessible": false
           },
@@ -13685,7 +13678,7 @@
             "accessible": false
           },
           {
-            "name": "app-1326",
+            "name": "app-1325",
             "enabled": true,
             "accessible": false
           },
@@ -14300,7 +14293,7 @@
             "accessible": false
           },
           {
-            "name": "app-1448",
+            "name": "app-1447",
             "enabled": true,
             "accessible": false
           },
@@ -14605,7 +14598,7 @@
             "accessible": false
           },
           {
-            "name": "app-1508",
+            "name": "app-1507",
             "enabled": true,
             "accessible": false
           },
@@ -14695,7 +14688,7 @@
             "accessible": false
           },
           {
-            "name": "app-1525",
+            "name": "app-1524",
             "enabled": true,
             "accessible": false
           },
@@ -15270,7 +15263,7 @@
             "accessible": false
           },
           {
-            "name": "app-1639",
+            "name": "app-1638",
             "enabled": true,
             "accessible": false
           },
@@ -15470,7 +15463,7 @@
             "accessible": false
           },
           {
-            "name": "app-1678",
+            "name": "app-1677",
             "enabled": true,
             "accessible": false
           },
@@ -15715,7 +15708,7 @@
             "accessible": false
           },
           {
-            "name": "app-1726",
+            "name": "app-1725",
             "enabled": true,
             "accessible": false
           },
@@ -16610,12 +16603,12 @@
             "accessible": false
           },
           {
-            "name": "app-1904",
+            "name": "app-1904-teams",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-1905-teams",
+            "name": "app-1905",
             "enabled": true,
             "accessible": false
           },
@@ -16685,12 +16678,12 @@
             "accessible": false
           },
           {
-            "name": "app-1919",
+            "name": "app-1919-wise",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-1920-wise",
+            "name": "app-1920",
             "enabled": true,
             "accessible": false
           },
@@ -17670,12 +17663,12 @@
             "accessible": false
           },
           {
-            "name": "app-2116",
+            "name": "binance",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "binance",
+            "name": "app-2116",
             "enabled": true,
             "accessible": false
           },
@@ -18220,7 +18213,7 @@
             "accessible": false
           },
           {
-            "name": "app-2225",
+            "name": "app-2224",
             "enabled": true,
             "accessible": false
           },
@@ -18500,12 +18493,12 @@
             "accessible": false
           },
           {
-            "name": "app-2280",
+            "name": "app-2280-wise",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-2281-wise",
+            "name": "app-2281",
             "enabled": true,
             "accessible": false
           },
@@ -18675,7 +18668,7 @@
             "accessible": false
           },
           {
-            "name": "app-2315",
+            "name": "app-2314",
             "enabled": true,
             "accessible": false
           },
@@ -19365,7 +19358,7 @@
             "accessible": false
           },
           {
-            "name": "app-2452",
+            "name": "app-2451",
             "enabled": true,
             "accessible": false
           },
@@ -19410,12 +19403,12 @@
             "accessible": false
           },
           {
-            "name": "app-2460",
+            "name": "app-2459",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-2460",
+            "name": "app-2459",
             "enabled": true,
             "accessible": false
           },
@@ -19495,7 +19488,7 @@
             "accessible": false
           },
           {
-            "name": "app-2475",
+            "name": "app-2474",
             "enabled": true,
             "accessible": false
           },
@@ -20160,7 +20153,7 @@
             "accessible": false
           },
           {
-            "name": "app-2607",
+            "name": "app-2606",
             "enabled": true,
             "accessible": false
           },
@@ -20335,22 +20328,22 @@
             "accessible": false
           },
           {
-            "name": "app-2641",
+            "name": "app-2641-signal",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-2642-signal",
+            "name": "app-2642",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-2643",
+            "name": "app-2643-wise",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-2644-wise",
+            "name": "app-2644",
             "enabled": true,
             "accessible": false
           },
@@ -20410,12 +20403,12 @@
             "accessible": false
           },
           {
-            "name": "app-2656",
+            "name": "bybit",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "bybit",
+            "name": "app-2656",
             "enabled": true,
             "accessible": false
           },
@@ -20545,12 +20538,12 @@
             "accessible": false
           },
           {
-            "name": "app-2682",
+            "name": "app-2682-signal",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-2683-signal",
+            "name": "app-2683",
             "enabled": true,
             "accessible": false
           },
@@ -21165,17 +21158,17 @@
             "accessible": false
           },
           {
-            "name": "app-2806",
+            "name": "app-2806-calendar",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-2807-calendar",
+            "name": "app-2807",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-2808",
+            "name": "app-2808-calendar",
             "enabled": true,
             "accessible": false
           },
@@ -21185,17 +21178,17 @@
             "accessible": false
           },
           {
-            "name": "app-2810-calendar",
-            "enabled": true,
-            "accessible": false
-          },
-          {
-            "name": "app-2811",
+            "name": "app-2810",
             "enabled": true,
             "accessible": false
           },
           {
             "name": "calendly",
+            "enabled": true,
+            "accessible": false
+          },
+          {
+            "name": "app-2811",
             "enabled": true,
             "accessible": false
           },
@@ -22710,12 +22703,12 @@
             "accessible": false
           },
           {
-            "name": "app-3114",
+            "name": "app-3114-calendar",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-3115-calendar",
+            "name": "app-3115",
             "enabled": true,
             "accessible": false
           },
@@ -23400,7 +23393,7 @@
             "accessible": false
           },
           {
-            "name": "app-3252",
+            "name": "app-3251",
             "enabled": true,
             "accessible": false
           },
@@ -24005,7 +23998,7 @@
             "accessible": false
           },
           {
-            "name": "app-3372",
+            "name": "app-3371",
             "enabled": true,
             "accessible": false
           },
@@ -24095,12 +24088,12 @@
             "accessible": false
           },
           {
-            "name": "app-3389",
+            "name": "app-3389-signal",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-3390-signal",
+            "name": "app-3390",
             "enabled": true,
             "accessible": false
           },
@@ -24210,7 +24203,7 @@
             "accessible": false
           },
           {
-            "name": "app-3412",
+            "name": "app-3411",
             "enabled": true,
             "accessible": false
           },
@@ -24285,12 +24278,12 @@
             "accessible": false
           },
           {
-            "name": "app-3426",
+            "name": "app-3426-wise",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-3427-wise",
+            "name": "app-3427",
             "enabled": true,
             "accessible": false
           },
@@ -24535,7 +24528,7 @@
             "accessible": false
           },
           {
-            "name": "app-3476",
+            "name": "app-3476-x",
             "enabled": true,
             "accessible": false
           },
@@ -24710,7 +24703,7 @@
             "accessible": false
           },
           {
-            "name": "app-3511",
+            "name": "app-3511-x",
             "enabled": true,
             "accessible": false
           },
@@ -24955,7 +24948,7 @@
             "accessible": false
           },
           {
-            "name": "app-3560",
+            "name": "app-3560-x",
             "enabled": true,
             "accessible": false
           },
@@ -25085,7 +25078,7 @@
             "accessible": false
           },
           {
-            "name": "app-3586",
+            "name": "app-3586-x",
             "enabled": true,
             "accessible": false
           },
@@ -25450,12 +25443,12 @@
             "accessible": false
           },
           {
-            "name": "app-3659",
+            "name": "coinbase",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "coinbase",
+            "name": "app-3659",
             "enabled": true,
             "accessible": false
           },
@@ -25590,12 +25583,12 @@
             "accessible": false
           },
           {
-            "name": "app-3686",
+            "name": "app-3685",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-3686",
+            "name": "app-3685",
             "enabled": true,
             "accessible": false
           },
@@ -25615,7 +25608,7 @@
             "accessible": false
           },
           {
-            "name": "app-3689",
+            "name": "app-3688",
             "enabled": true,
             "accessible": false
           },
@@ -25680,7 +25673,7 @@
             "accessible": false
           },
           {
-            "name": "app-3701",
+            "name": "app-3700",
             "enabled": true,
             "accessible": false
           },
@@ -26235,12 +26228,12 @@
             "accessible": false
           },
           {
-            "name": "app-3811",
+            "name": "app-3811-calendar",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-3812-calendar",
+            "name": "app-3812",
             "enabled": true,
             "accessible": false
           },
@@ -26460,7 +26453,7 @@
             "accessible": false
           },
           {
-            "name": "app-3856",
+            "name": "app-3855",
             "enabled": true,
             "accessible": false
           },
@@ -26720,12 +26713,12 @@
             "accessible": false
           },
           {
-            "name": "app-3907",
+            "name": "app-3906",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-3907",
+            "name": "app-3906",
             "enabled": true,
             "accessible": false
           },
@@ -26760,7 +26753,7 @@
             "accessible": false
           },
           {
-            "name": "app-3913",
+            "name": "app-3912",
             "enabled": true,
             "accessible": false
           },
@@ -27050,7 +27043,7 @@
             "accessible": false
           },
           {
-            "name": "app-3970",
+            "name": "app-3969",
             "enabled": true,
             "accessible": false
           },
@@ -27060,7 +27053,7 @@
             "accessible": false
           },
           {
-            "name": "app-3971",
+            "name": "app-3971-x",
             "enabled": true,
             "accessible": false
           },
@@ -27600,7 +27593,7 @@
             "accessible": false
           },
           {
-            "name": "app-4079",
+            "name": "app-4078",
             "enabled": true,
             "accessible": false
           },
@@ -27820,7 +27813,7 @@
             "accessible": false
           },
           {
-            "name": "app-4122",
+            "name": "app-4121",
             "enabled": true,
             "accessible": false
           },
@@ -27850,7 +27843,7 @@
             "accessible": false
           },
           {
-            "name": "app-4127",
+            "name": "app-4126",
             "enabled": true,
             "accessible": false
           },
@@ -27985,7 +27978,7 @@
             "accessible": false
           },
           {
-            "name": "app-4153",
+            "name": "app-4152",
             "enabled": true,
             "accessible": false
           },
@@ -28000,7 +27993,7 @@
             "accessible": false
           },
           {
-            "name": "app-4155",
+            "name": "app-4154",
             "enabled": true,
             "accessible": false
           },
@@ -28990,12 +28983,12 @@
             "accessible": false
           },
           {
-            "name": "app-4352",
+            "name": "app-4352-calendar",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-4353-calendar",
+            "name": "app-4353",
             "enabled": true,
             "accessible": false
           },
@@ -29215,12 +29208,12 @@
             "accessible": false
           },
           {
-            "name": "app-4397",
+            "name": "app-4397-wise",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-4398-wise",
+            "name": "app-4398",
             "enabled": true,
             "accessible": false
           },
@@ -29560,7 +29553,7 @@
             "accessible": false
           },
           {
-            "name": "app-4466",
+            "name": "app-4465",
             "enabled": true,
             "accessible": false
           },
@@ -30150,7 +30143,7 @@
             "accessible": false
           },
           {
-            "name": "app-4583",
+            "name": "app-4582",
             "enabled": true,
             "accessible": false
           },
@@ -30440,12 +30433,12 @@
             "accessible": false
           },
           {
-            "name": "app-4640",
+            "name": "app-4640-whatsapp",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-4641-whatsapp",
+            "name": "app-4641",
             "enabled": true,
             "accessible": false
           },
@@ -30950,7 +30943,7 @@
             "accessible": false
           },
           {
-            "name": "app-4742",
+            "name": "app-4742-x",
             "enabled": true,
             "accessible": false
           },
@@ -31245,7 +31238,7 @@
             "accessible": false
           },
           {
-            "name": "app-4801",
+            "name": "app-4801-outlook",
             "enabled": true,
             "accessible": false
           },
@@ -31255,17 +31248,17 @@
             "accessible": false
           },
           {
-            "name": "app-4803-outlook",
+            "name": "app-4803",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-4804",
+            "name": "app-4804-teams",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-4805-teams",
+            "name": "app-4805",
             "enabled": true,
             "accessible": false
           },
@@ -32255,22 +32248,17 @@
             "accessible": false
           },
           {
-            "name": "app-5003",
+            "name": "app-5003-calendar",
             "enabled": true,
             "accessible": false
           },
           {
-            "name": "app-5004-calendar",
+            "name": "app-5004",
             "enabled": true,
             "accessible": false
           },
           {
             "name": "app-5005",
-            "enabled": true,
-            "accessible": false
-          },
-          {
-            "name": "app-5006",
             "enabled": true,
             "accessible": false
           }
