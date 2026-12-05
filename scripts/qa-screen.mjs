@@ -50,12 +50,16 @@ function assertComposition(value, where, { paper = false } = {}) {
   visit(value.children);
 }
 
-// Paper's ordered composition records visible text but has no component identity.
+const TEXT_PROPS = ['label', 'text', 'title'];
+
+// Paper records visible text in order. An unexpanded build instance can carry it in its properties.
 function visibleText(children) {
-  return children.flatMap(node => [
-    ...(typeof node.text === 'string' ? [node.text] : []),
-    ...visibleText(node.children ?? []),
-  ]);
+  return children.flatMap(node => {
+    const nested = visibleText(node.children ?? []);
+    if (typeof node.text === 'string') return [node.text, ...nested];
+    if (node.kind !== 'instance' || nested.length) return nested;
+    return TEXT_PROPS.map(key => node.props[key]).filter(value => typeof value === 'string');
+  });
 }
 
 export function compareScreenComposition(expected, actual, { paper = false } = {}) {
@@ -63,61 +67,70 @@ export function compareScreenComposition(expected, actual, { paper = false } = {
   assertComposition(actual, 'build composition');
   const differences = [];
   const observedAsValue = new Set();
-  function compare(point, want, got, project = value => value) {
-    if (isDeepStrictEqual(want, project(got, want, point))) return;
+  function compare(point, want, got) {
+    if (isDeepStrictEqual(want, got)) return;
     if (object(want) && object(got)) {
       for (const key of new Set([...Object.keys(want), ...Object.keys(got)]))
-        compare(`${point}/${key}`, owns(want, key) ? want[key] : undefined, owns(got, key) ? got[key] : undefined, project);
+        compare(`${point}/${key}`, owns(want, key) ? want[key] : undefined, owns(got, key) ? got[key] : undefined);
       return;
     }
     differences.push({ point, description: `Ожидалось ${shown(want)}. Получено ${shown(got)}.`, kind: 'visible' });
   }
   const tokenName = (value, tokens) => typeof value === 'string' && owns(tokens, value) ? value : undefined;
-  function layoutFields(want, got, point) {
+  function tokenFields(want, got, point, layout) {
+    if (paper && layout && want === undefined) return;
     if (!object(want) || !object(got)) {
       compare(point, want, got);
       return;
     }
-    for (const key of new Set([...Object.keys(want), ...Object.keys(got)])) {
-      if (key.endsWith('_token') && (owns(want, key.slice(0, -6)) || owns(got, key.slice(0, -6)))) continue;
+    const keys = paper && layout ? Object.keys(want) : new Set([...Object.keys(want), ...Object.keys(got)]);
+    for (const key of keys) {
+      if (layout && key.endsWith('_token') && (owns(want, key.slice(0, -6)) || owns(got, key.slice(0, -6)))) continue;
       const at = `${point}/${key}`, alias = `${key}_token`;
       if (object(want[key]) && object(got[key])) {
-        layoutFields(want[key], got[key], at);
+        tokenFields(want[key], got[key], at, layout);
+        continue;
+      }
+      if (!layout && TEXT_PROPS.includes(key.toLowerCase())) {
+        compare(at, want[key], got[key]);
         continue;
       }
       const expectedName = tokenName(want[key], expected.tokens);
       const actualName = tokenName(got[key], actual.tokens);
-      const expectedRef = want[alias] ?? expectedName, actualRef = got[alias] ?? actualName;
+      const expectedRef = (layout ? want[alias] : undefined) ?? expectedName;
+      const actualRef = (layout ? got[alias] : undefined) ?? actualName;
       const expectedValue = expectedName ? expected.tokens[expectedName] : want[key];
       const actualValue = actualName ? actual.tokens[actualName] : got[key];
       if (expectedRef && !actualRef && actualValue !== undefined) observedAsValue.add(expectedRef);
       if (expectedRef && actualRef && expectedRef !== actualRef) {
         differences.push({ point: at, kind: 'visible',
           description: `Ожидалось ${shown(expectedRef)} (${shown(expectedValue)}). Получено ${shown(actualRef)} (${shown(actualValue)}).` });
-      } else if (!expectedName || expectedName !== actualName) compare(at, expectedValue, actualValue);
+      } else if (!expectedName || expectedName !== actualName) {
+        // U7 stores the explicit mapping as "design (= code)" on component variants.
+        const mapped = !layout && typeof expectedValue === 'string' ? / \(= ([^)]+)\)$/.exec(expectedValue)?.[1] : undefined;
+        if (mapped === undefined || mapped !== actualValue) compare(at, expectedValue, actualValue);
+      }
     }
   }
-  const fields = (node, observed, point) => layoutFields(node.layout, observed.layout, `${point}/layout`);
+  const fields = (node, observed, point) => tokenFields(node.layout, observed?.layout, `${point}/layout`, true);
   function order(want, got, point) {
-    compare(`${point}/count`, want.length, got.length);
-    want.slice(0, got.length).forEach((node, index) => {
+    if (!paper) compare(`${point}/count`, want.length, got.length);
+    const nodes = paper ? want : want.slice(0, got.length);
+    nodes.forEach((node, index) => {
       const child = `${point}/${index + 1}`, observed = got[index];
-      compare(`${child}/kind`, node.kind, observed.kind);
-      compare(`${child}/text`, node.text, observed.text);
-      compare(`${child}/component`, node.component, observed.component);
-      // U7 stores the explicit mapping as "design (= code)" on component variants.
-      compare(`${child}/props`, node.props, observed.props, (value, expectedProp, property) => {
-        const mapped = typeof expectedProp === 'string' && !/\/(?:label|text|title)$/i.test(property)
-          ? / \(= ([^)]+)\)$/.exec(expectedProp)?.[1] : undefined;
-        return mapped !== undefined && mapped === value ? expectedProp : value;
-      });
+      if (!paper) {
+        compare(`${child}/kind`, node.kind, observed.kind);
+        compare(`${child}/text`, node.text, observed.text);
+        compare(`${child}/component`, node.component, observed.component);
+        tokenFields(node.props, observed.props, `${child}/props`, false);
+      }
       fields(node, observed, child);
-      order(node.children ?? [], observed.children ?? [], child);
+      order(node.children ?? [], observed?.children ?? [], child);
     });
   }
   compare('screen', expected.screen, actual.screen);
   compare('state', expected.state, actual.state);
-  if (!paper) fields(expected, actual, 'screen');
+  fields(expected, actual, 'screen');
   for (const state of Object.keys(expected.unavailable_states ?? {}))
     if (!text(actual.unavailable_states?.[state]))
       differences.push({ point: `unavailable_states/${state}`, kind: 'visible', description: 'Сборка не подтвердила, что состояние недоступно.' });
@@ -125,7 +138,8 @@ export function compareScreenComposition(expected, actual, { paper = false } = {
     const want = visibleText(expected.children), got = visibleText(actual.children);
     compare('texts/count', want.length, got.length);
     want.slice(0, got.length).forEach((value, index) => compare(`texts/${index + 1}`, value, got[index]));
-  } else order(expected.children, actual.children, 'children');
+  }
+  order(expected.children, actual.children, 'children');
   for (const [token, value] of Object.entries(expected.tokens)) {
     if (owns(actual.tokens, token) || !observedAsValue.has(token))
       compare(`tokens/${token}`, value, owns(actual.tokens, token) ? actual.tokens[token] : undefined);
@@ -235,4 +249,12 @@ export function screenCaptureDigest(comparison) {
   for (const screen of comparison.screens)
     for (const file of screen.evidence) hash.update(createHash('sha256').update(fs.readFileSync(file)).digest());
   return hash.digest('hex');
+}
+
+export function buildScreenCaptureDigest(input, root) {
+  need(Array.isArray(input?.screens), 'a capture needs screens');
+  const screens = input.screens.filter(screen => screen?.standGap === undefined).map(screen => ({
+    evidence: [screen.screenshot, ...(screen.composition === undefined ? [] : [screen.composition])].map(file => evidence(file, root)),
+  }));
+  return screenCaptureDigest({ screens });
 }

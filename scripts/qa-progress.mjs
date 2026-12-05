@@ -12,6 +12,7 @@ import { atomicJson, digest } from "./runtime.mjs";
 import { qaRecipeDigest, qaRecipeSource } from "./qa-gate.mjs";
 import { reportCertificate, validateQaCertificate } from "./qa-certificate.mjs";
 import { acceptedScreenPassRemarks, screenPassIssues, screenPassRoundStatus, transferCertificateRemarks } from "./qa-remarks.mjs";
+import { buildScreenCaptureDigest } from "./qa-screen.mjs";
 import { detectSleep, readPmsetLog } from "./qa-sleep.mjs";
 import { withTaskMutex, withTaskMutexes } from "./qa-mutex.mjs";
 
@@ -106,8 +107,18 @@ export function publishPassFile({ root, issue, head, scope, part, value }) {
     const file = path.join(folder(root, issue, head), `${scope}-${part}.json`);
     const stat = fs.lstatSync(file, { throwIfNoEntry: false });
     need(!stat || (stat.isFile() && !stat.isSymbolicLink()), `${file} must be a regular file`);
-    const saved = part === "expected" && value.screenDesigns !== undefined
-      ? { ...value, screenAccepted: acceptedScreenPassRemarks(root, issue, scope, value.build, value.screenDesigns) } : value;
+    let saved = value;
+    if (part === "expected" && value.screenDesigns !== undefined) {
+      saved = { ...value, screenAccepted: acceptedScreenPassRemarks(root, issue, scope, value.build, value.screenDesigns) };
+    }
+    if (part === "report") {
+      const cert = reportCertificate(value);
+      if (Array.isArray(cert?.screenComparison)) {
+        const prior = readFile(file);
+        const previousDigests = prior?.certificate === value.certificate ? prior.screenCaptureDigests : undefined;
+        saved = { ...value, screenCaptureDigests: previousDigests ?? cert.screenComparison.map(input => buildScreenCaptureDigest(input, dir)) };
+      }
+    }
     atomicJson(file, saved);
     return { file };
   });

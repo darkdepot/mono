@@ -611,6 +611,8 @@ default stays off without an error, and an explicit `screenCheck: true` is refus
   visibility check only for the same head; otherwise the item stays
   `unverified` («сверка экранов на хосте»).
 - QA after Ship checks the current test merge against the same approved design.
+  Publish the report through `qa.mjs publish` to bind it to the bytes of the
+  build screenshots and compositions. Replacing those files invalidates the pass.
   A failed comparison appears in `lists.holding`; noise and accepted differences
   appear in `lists.screenNotes`.
 
@@ -634,7 +636,8 @@ requires `--link <screen URL>`. Use the point and description from the result.
 The lookup in `qa/<KEY>/remarks.json` uses those three fields and status
 «принято» across builds. A different description at that point still holds.
 When a polish snapshot names the original task in `polishOf`, both checks also
-read that task's accepted remarks.
+read that task's accepted remarks. In project QA the original task must be a
+member of the current build.
 During project QA and held-chain fixes use the task that supplied the screen
 snapshot as `KEY`. Verification and refinement on a later task's build update
 the screen history of that source task.

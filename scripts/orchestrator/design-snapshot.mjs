@@ -24,10 +24,9 @@ export function copyDesignSnapshot(source, target, issue, body, config, projectI
   const checked = JSON.parse(output.trim().split('\n').at(-1));
   if (!checked.ok || checked.code !== 'pass' || checked.recordId !== input.recordId)
     throw new Error('UI task design record is not the current approved record');
-  // MONO-522 (U8): the polish task without a project takes the screens of its source task's design record; the
-  // host names that source (`polishOf`) and the record and images are checked the same way, only the Project is not.
-  const polishOf = projectId == null && /^[A-Z][A-Z0-9]*-\d+$/.test(input.polishOf ?? '') && input.polishOf !== issue;
-  if (!polishOf && (!projectId || checked.projectId !== projectId))
+  // The host names the task that owns the approved design's journal. Project work still requires the same project.
+  const polishOf = /^[A-Z][A-Z0-9]*-\d+$/.test(input.polishOf ?? '') && input.polishOf !== issue;
+  if (projectId == null ? !polishOf : checked.projectId !== projectId)
     throw new Error('UI task and design record belong to different Projects');
   const names = designArtifactNames(checked.directory);
   const prepared = fs.mkdtempSync(path.join(target, 'design-'));

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateShipCertificate } from './ship-certificate.mjs';
 import { readQaRecipeFile } from './qa-recipe.mjs';
-import { compareScreens, readScreenDesign, SCREEN_NOISE, screenFindingKey, screenRemarkIssues, selectedScreenFiles } from './qa-screen.mjs';
+import { buildScreenCaptureDigest, compareScreens, readScreenDesign, SCREEN_NOISE, screenFindingKey, screenRemarkIssues, selectedScreenFiles } from './qa-screen.mjs';
 import { digest as contentDigest } from './runtime.mjs';
 
 const SOURCES = ['task', 'requirement', 'acceptance', 'design', 'heuristic', 'scenario'];
@@ -259,6 +259,9 @@ function certificateScreens(cert, expected, ctx) {
   const taskDir = ctx.taskDir ?? derivedTaskDir(expected);
   const folder = taskDir ? headFolder(taskDir, cert.head, 'current head folder missing') : expected.evidenceRoot;
   need(text(folder), 'screen comparison needs an evidence folder');
+  need(Array.isArray(ctx.screenCaptureDigests) && ctx.screenCaptureDigests.length === inputs.length
+    && cert.screenComparison.every((input, index) => ctx.screenCaptureDigests[index] === buildScreenCaptureDigest(input, folder)),
+  'current screen evidence differs from the published QA captures');
   const sourceIssues = new Set(cert.scope === 'task' ? [expected.issue] : expected.build.map(row => row.issue));
   const observations = [...cert.screenComparison];
   const seenVersions = new Set();
@@ -273,7 +276,7 @@ function certificateScreens(cert, expected, ctx) {
     const candidates = observations.filter(input => input?.images === design.images && (input.issue === undefined || input.issue === design.issue));
     need(candidates.length === 1, 'screen comparison must identify its approved version and source issue');
     observations.splice(observations.indexOf(candidates[0]), 1);
-    const remarkIssues = cert.scope === 'task' ? screenRemarkIssues(design) : [design.issue];
+    const remarkIssues = screenRemarkIssues(design).filter(key => cert.scope === 'task' || sourceIssues.has(key));
     const relevant = accepted.filter(row => remarkIssues.includes(row.issue ?? expected.issue));
     const files = selectedScreenFiles(design, entry.files, { explicit: cert.scope === 'task' });
     const matchingGaps = cert.scope === 'project' ? standGaps.filter(row => row.designIssue === design.issue) : standGaps;
@@ -392,7 +395,7 @@ function validate(report, expected, ctx) {
   remarkOutcomes(cert, remarks, expected.evidenceRoot, expected.polish === true);
   const passedBefore = ctx.top && cert.scope === 'task' && cert.mode === 'ship' && cert.recipeSource !== 'file'
     ? secondPass(expected, ctx, prior, !['release', 'acceptance'].includes(expected.purpose)) : { passed: [], successors: [] };
-  const screens = certificateScreens(cert, expected, ctx);
+  const screens = certificateScreens(cert, expected, { ...ctx, screenCaptureDigests: report.screenCaptureDigests });
   const successors = triage(cert, expected, prior, passedBefore, screens);
   const marked = cert.items.map(item => ({ ...item, ...marksOf(expectations.get(item.id)) }));
   return { ...cert, items: marked, gateEligible, successors, openRemarks: remarks,

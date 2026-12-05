@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { QA_MARKER, qaLists, validateQaCertificate } from './qa-certificate.mjs';
 import { screenDesignFixture } from './test-fixtures/qa-screen.mjs';
-import { compareScreenComposition } from './qa-screen.mjs';
+import { buildScreenCaptureDigest, compareScreenComposition } from './qa-screen.mjs';
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-certificate-'));
@@ -21,7 +21,8 @@ function fixture(t) {
   const expected = { scope: 'task', issue: 'EXAMPLE-1', head, base, kind: 'behavior', mode: 'ship', recipeSource: 'registry',
     evidenceRoot: root, expectedItems: [{ id: 'C1', source: 'task', expectation: 'Reject invalid input' }], taskCriteria: ['C1'], recipeFile,
     shipCertificate: `mono-ship green certificate\nShip: green\nIssue(s): EXAMPLE-1\nHead SHA: ${head}\nPR: #1` };
-  const check = (c = cert, e = expected) => validateQaCertificate({ certificate: QA_MARKER + '\n' + JSON.stringify(c) }, e);
+  const check = (c = cert, e = expected) => validateQaCertificate({ certificate: QA_MARKER + '\n' + JSON.stringify(c),
+    screenCaptureDigests: c.screenComparison?.map(input => buildScreenCaptureDigest(input, root)) }, e);
   return { cert, expected, check, root, proof };
 }
 
@@ -65,6 +66,16 @@ test('MONO-612 Paper checks visible text and tokens; old PNG-only approvals repo
       children: [{ order: 1, kind: 'text', text: 'Save changes' }] };
   })];
   assert.equal(f.check().verdict, 'passed');
+  f.cert.screenComparison = [paper.capture(f.root, f.cert.head, actual => {
+    actual.layout.padding = '16px';
+    actual.tokens = {};
+    actual.children[1] = { order: 2, kind: 'instance', component: 'Button', props: { label: 'Save changes' } };
+  })];
+  assert.equal(f.check().verdict, 'passed', 'the observed literal and unexpanded button label match');
+  f.cert.screenComparison = [paper.capture(f.root, f.cert.head, actual => { actual.layout.padding = '24px'; })];
+  f.cert.verdict = 'failed';
+  assert.deepEqual(f.check().screens.holding.map(row => row.point), ['default/screen/layout/padding']);
+  f.cert.verdict = 'passed';
   f.cert.screenComparison = [paper.capture(f.root, f.cert.head, actual => { actual.children[1].text = 'Save'; })];
   assert.throws(() => f.check(), /visible screen differences hold/);
 
@@ -98,6 +109,19 @@ test('MONO-612 compares a named layout token to a literal and reports a changed 
   build.tokens = { 'space/4': '16px', 'space/replacement': '16px' };
   build.children[1].layout.padding_inline = '16px';
   assert.deepEqual(compareScreenComposition(approved, build).map(row => row.point), ['screen/layout/padding']);
+});
+
+test('MONO-612 component property tokens match literals while visible text stays literal', t => {
+  const f = fixture(t), { approved } = screenDesignFixture(path.join(f.root, 'approved'), f.expected.issue);
+  approved.tokens['color/brand'] = '#ffffff';
+  Object.assign(approved.children[1].props, { color: 'color/brand', label: 'color/brand' });
+  const actual = structuredClone(approved);
+  Object.assign(actual.children[1].props, { color: '#ffffff', tone: 'primary' });
+  delete actual.tokens['color/brand'];
+  assert.deepEqual(compareScreenComposition(approved, actual), []);
+  Object.assign(actual.children[1].props, { color: '#000000', label: '#ffffff' });
+  assert.deepEqual(compareScreenComposition(approved, actual).map(row => row.point),
+    ['children/2/props/label', 'children/2/props/color']);
 });
 
 test('MONO-612 an unreachable approved image needs a current stand-gap item for that PNG', t => {
