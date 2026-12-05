@@ -19,8 +19,18 @@ function replaceOnce(source, original, replacement) {
   return source.slice(0, first) + replacement + source.slice(first + original.length);
 }
 
-export function buildPack(copy, configFile, mcpFile) {
+export function buildProbePack(copy) {
   copyPluginFixture(copy);
+  return (relative, changes) => {
+    const file = path.join(copy, relative);
+    let source = fs.readFileSync(file, "utf8");
+    for (const [anchor, value] of changes) source = replaceOnce(source, anchor, value);
+    fs.writeFileSync(file, source);
+  };
+}
+
+export function buildPack(copy, configFile, mcpFile) {
+  const patch = buildProbePack(copy);
   const hook = path.join(copy, "scripts/wall-claude-probe/hook.mjs");
   const configuration = hookSettings(hook, configFile, true);
   const data = readJson(configFile);
@@ -30,12 +40,6 @@ export function buildPack(copy, configFile, mcpFile) {
   const saveIssue = escaped(mcpTool(name, "save_issue"));
   const saveComment = escaped(mcpTool(name, "save_comment"));
   const allowedBash = [data.gitCommand, ...endpoints(data).map(connectCommand)].map(command => escaped("Bash(" + command + ")")).join(", ");
-  const patch = (relative, changes) => {
-    const file = path.join(copy, relative);
-    let source = fs.readFileSync(file, "utf8");
-    for (const [anchor, value] of changes) source = replaceOnce(source, anchor, value);
-    fs.writeFileSync(file, source);
-  };
   patch("scripts/transports/claude-cli.mjs", [
     ['"NotebookEdit", "Glob", "Grep"]);', '"NotebookEdit", "Glob", "Grep", "WebFetch", "WebSearch"]);'],
     ['Bash: "sandbox-allowlist", WebFetch: "deny", WebSearch: "deny"',
