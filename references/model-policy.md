@@ -1,6 +1,6 @@
 # Model Policy
 
-Link role references to `#roles`. Routes come from `scripts/settings-defaults.json`.
+Routes come from `scripts/settings-defaults.json`. Link roles to `#roles`.
 
 ## Roles
 
@@ -35,17 +35,17 @@ allowed, reported (`sameFamilyReview`).
 
 ## Product overrides
 
-`models.roles` accepts names or `gpt-latest` and `claude-latest`. Exact routes
-can specify engine or transport, effort and provider. Omitted fields inherit.
+`models.roles` accepts names, `gpt-latest` or `claude-latest`. Exact routes can
+set engine or transport, effort and provider. Omitted fields inherit.
 
-Old `worker-claude` and `second-voice-alt` model values supply the Claude model
-for `worker-default` and `second-voice` when no model is chosen on that route.
-`autoreview` still reads Claude, Codex, Kimi and Pi. Dispatch uses
-`worker-default` or `worker-complex` for codex-cli and `worker-claude` for
-claude-cli. Complex dispatch requires a reason.
+Legacy `worker-claude` and `second-voice-alt` supply the Claude model for
+`worker-default` and `second-voice` when no model is chosen. `autoreview` reads
+Claude, Codex, Kimi and Pi. Dispatch uses `worker-default` or `worker-complex`
+(reason required) for codex-cli and `worker-claude` for claude-cli.
+Until MONO-584, worker models must match the transport's family.
 
-Before registration, check the Codex bundled catalog or `models.claudeModels`.
-Refusal spends no attempt. Claude startup refusal records `cause=model`.
+[Model checks](settings-check.md#model-choices) cover saves, startup and rollout.
+Check the catalog before registration. Claude refusal records `cause=model`.
 
 ## Audience profile
 

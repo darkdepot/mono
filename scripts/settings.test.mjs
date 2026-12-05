@@ -569,3 +569,76 @@ test('choosing a delivery worker without a Linear path on this computer is refus
     assert.equal(fs.existsSync(path.join(repo, CHOICES_FILE)), false);
   } finally { fs.rmSync(repo, { recursive: true, force: true }); }
 });
+
+test('MONO-581 AE1: choose checks the QA model, program and subscription and preserves both files on refusal', t => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-ae1-'));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(repo, '.agents'));
+  const main = path.join(repo, CONFIG_FILE), choices = path.join(repo, CHOICES_FILE);
+  fs.writeFileSync(main, JSON.stringify(productShapes.redShape));
+  fs.writeFileSync(choices, '{"design":{"tool":"figma"}}\n');
+  const before = [fs.readFileSync(main), fs.readFileSync(choices)];
+  const catalog = path.join(repo, 'codex-catalog');
+  const qa = model('qa', 'gpt');
+  const known = { models: [{ slug: qa, supported_reasoning_levels: [{ effort: 'high' }] }] };
+  fs.writeFileSync(catalog, `#!${process.execPath}\nconsole.log(${JSON.stringify(JSON.stringify(known))});\n`, { mode: 0o755 });
+  const run = (route, env = {}) => spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo, '--set',
+    `models.roles.qa=${JSON.stringify({ engine: 'codex', model: qa, effort: 'high', ...route })}`],
+  { encoding: 'utf8', env: { ...process.env, MONO_MODEL_CATALOG_BIN: catalog, MONO_FAKE_LOGIN: '{}', ...env } });
+  const cases = [
+    [{ model: 'gpt-typo-qa' }, {}, /gpt-typo-qa \(qa\).*нет в каталоге/],
+    [{}, { MONO_FAKE_LOGIN: '{"codex":false}' }, /qa .*войди в Codex/],
+    [{}, { MONO_MODEL_CATALOG_BIN: path.join(repo, 'absent-codex') }, /qa .*Codex не установлен/],
+    [{}, { MONO_FAKE_LOGIN: '{"codex":"api-key"}' }, /qa .*нужен вход по подписке/],
+    [{ model: model('qa', 'claude') }, {}, /qa .*модель другой семьи/],
+    [{ engine: 'claude' }, {}, /qa .*модель другой семьи/],
+    [{ engine: 'claude', model: 'claude-unknown' }, {}, /claude-unknown \(qa\) неизвестна/],
+    [{ effort: 'medium' }, {}, /с глубиной medium \(qa\) нет в каталоге/],
+    [{ effort: 'wrong-effort' }, {}, /qa: unsupported effort/],
+  ];
+  for (const [route, env, reason] of cases) {
+    const result = run(route, env);
+    assert.equal(result.status, 3, result.stderr);
+    assert.match(result.stderr, reason);
+    assert.deepEqual([fs.readFileSync(main), fs.readFileSync(choices)], before);
+  }
+  const applied = run({});
+  assert.equal(applied.status, 0, applied.stderr);
+  assert.equal(applied.stdout.trim(), choices);
+  assert.equal(applied.stderr, '');
+  assert.deepEqual(fs.readFileSync(main), before[0]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(choices)).models.roles.qa, { engine: 'codex', model: qa, effort: 'high' });
+});
+
+test('MONO-581: choose refuses Claude worker models with the default Codex transport and saves matching models', t => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-worker-'));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(repo, '.agents'));
+  const main = path.join(repo, CONFIG_FILE), choices = path.join(repo, CHOICES_FILE);
+  fs.writeFileSync(main, JSON.stringify({ models: { roles: Object.fromEntries(
+    ['worker-default', 'worker-complex'].map(role => [role, { model: defaults.models.legacyNames[role].gpt[0] }]),
+  ) } }));
+  fs.writeFileSync(choices, '{"design":{"tool":"figma"},"orchestration":{"transport":"claude-cli"}}\n');
+  const before = [fs.readFileSync(main), fs.readFileSync(choices)];
+  const catalog = path.join(repo, 'codex-catalog');
+  const known = { models: ['worker-default', 'worker-complex'].map(role => ({
+    slug: model(role, 'gpt'), supported_reasoning_levels: [{ effort: 'high' }, { effort: 'xhigh' }],
+  })) };
+  fs.writeFileSync(catalog, `#!${process.execPath}\nconsole.log(${JSON.stringify(JSON.stringify(known))});\n`, { mode: 0o755 });
+  const choose = (role, alias) => spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo,
+    '--set', `models.roles.${role}.model=${alias}`],
+  { encoding: 'utf8', env: { ...process.env, MONO_MODEL_CATALOG_BIN: catalog, MONO_FAKE_LOGIN: '{}' } });
+  for (const role of ['worker-default', 'worker-complex']) {
+    const refused = choose(role, 'claude-latest');
+    assert.equal(refused.status, 3, refused.stderr);
+    assert.match(refused.stderr, new RegExp(`${role} .*исполнитель на этой семье при этом транспорте появится с MONO-584`));
+    assert.deepEqual([fs.readFileSync(main), fs.readFileSync(choices)], before);
+  }
+  for (const role of ['worker-default', 'worker-complex']) {
+    const saved = choose(role, 'gpt-latest');
+    assert.equal(saved.status, 0, saved.stderr);
+    assert.equal(saved.stdout.trim(), choices);
+    assert.equal(JSON.parse(fs.readFileSync(choices)).models.roles[role].model, 'gpt-latest');
+  }
+  assert.deepEqual(fs.readFileSync(main), before[0]);
+});
