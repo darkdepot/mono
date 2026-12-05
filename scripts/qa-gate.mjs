@@ -7,7 +7,7 @@ import { openPassReason, newRulesBuild } from './qa-progress.mjs';
 import { atomicJson } from './runtime.mjs';
 import { withStateMutex, withTaskMutex } from './qa-mutex.mjs';
 import { POLISH_LABEL } from './polish-gate.mjs';
-import { acceptedScreenRemarks, polishRemarks, screenRoundStatus } from './qa-remarks.mjs';
+import { acceptedScreenPassRemarks, polishRemarks, screenPassRoundStatus } from './qa-remarks.mjs';
 import { screenHoldingDetails } from './qa-screen.mjs';
 
 const sha = value => /^[a-f0-9]{40}$/.test(value ?? '');
@@ -238,9 +238,15 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       const saved = read(path.join(dir, `${scope}-expected.json`));
       const expected = { ...saved, ...overrides,
         issue: target.issue, head: target.head, scope, mode, recipeSource };
-      const boundDesigns = state.tasks?.[target.issue]?.screenDesigns;
-      if (boundDesigns !== undefined) {
-        need(Array.isArray(boundDesigns) && boundDesigns.length > 0 && Array.isArray(saved.screenDesigns)
+      const sourceIssues = scope === 'project' ? expected.build.map(member => member.issue) : [target.issue];
+      const boundDesigns = sourceIssues.flatMap(key => {
+        const designs = state.tasks?.[key]?.screenDesigns;
+        if (designs === undefined) return [];
+        need(Array.isArray(designs) && designs.length > 0, `invalid approved screen designs for ${key}`);
+        return designs;
+      });
+      if (boundDesigns.length) {
+        need(Array.isArray(saved.screenDesigns)
           && boundDesigns.every(entry => saved.screenDesigns.some(savedEntry => canonical(savedEntry) === canonical(entry)))
           && (scope === 'project' || boundDesigns.length === saved.screenDesigns.length),
         'QA expectations must include the approved screen designs in host state');
@@ -269,14 +275,14 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       if (closed) throw Object.assign(new Error(`QA: ${closed}`), { code: 'QA_PASS_OPEN' });
       const cert = validateQaCertificate(JSON.parse(reportBytes), expected, {
         taskDir: path.join(root, 'qa', target.issue),
-        ...(expected.screenDesigns !== undefined ? { acceptedScreenRemarks: acceptedScreenRemarks(root, target.issue) } : {}),
+        ...(expected.screenDesigns !== undefined ? { acceptedScreenRemarks: acceptedScreenPassRemarks(root, target.issue, scope, expected.build) } : {}),
       });
       for (const [name, rows] of Object.entries(qaLists(cert, undefined, { kinded: newRules })))
         (lists[name] ??= []).push(...rows.map(row => ({ ...row, scope })));
       need(cert.gateEligible, `${scope} certificate cannot open gates`);
       // A settled red verdict is a finished observation of that scope (its rows are already in the lists).
       if (cert.verdict !== 'passed') {
-        const decisions = cert.screens ? screenRoundStatus(root, target.issue, target.head, cert.screens) : [];
+        const decisions = cert.screens ? screenPassRoundStatus(root, target.head, cert.screens) : [];
         if (decisions.length) (lists.screenDecisions ??= []).push(...decisions.map(row => ({ ...row, scope })));
         const next = decisions.length ? '; two screen refinement rounds spent; await the orchestrator’s outcome' : '';
         const holding = screenHoldingDetails(cert.screens?.holding ?? []);

@@ -30,6 +30,18 @@ function readLedger(root, issue) {
 export const readRemarks = (root, issue) => readLedger(root, issue).remarks;
 export const acceptedScreenRemarks = (root, issue) => readRemarks(root, issue).filter(row => row.status === "принято");
 
+export function screenPassIssues(issue, scope, build = []) {
+  if (scope === "task") return [issue];
+  need(Array.isArray(build) && build.length > 0 && build.every(row => KEY.test(row?.issue ?? "")),
+    "project screen pass needs the member issue keys");
+  return [...new Set([issue, ...build.map(row => row.issue)])];
+}
+
+export function acceptedScreenPassRemarks(root, issue, scope, build) {
+  return screenPassIssues(issue, scope, build).flatMap(key => acceptedScreenRemarks(root, key).map(row =>
+    scope === "project" ? { ...row, issue: key } : row));
+}
+
 // qa/<KEY>/ and qa/<KEY>/<head>/ as real folders (created when missing); a symlink is refused.
 function realFolder(root, parts) {
   let dir = fs.realpathSync(root);
@@ -127,6 +139,14 @@ export function screenRoundStatus(root, issue, head, comparison, { record = fals
     });
   };
   return record ? withTaskMutex(root, issue, update) : update();
+}
+
+export function screenPassRoundStatus(root, head, comparison, options) {
+  const issues = new Set(comparison.screens.map(row => row.issue));
+  return [...issues].sort().flatMap(issue => screenRoundStatus(root, issue, head, {
+    screens: comparison.screens.filter(row => row.issue === issue),
+    holding: comparison.holding.filter(row => row.issue === issue),
+  }, options).map(row => ({ ...row, issue })));
 }
 
 // Adds remarks found on `head`. An id already in the ledger is kept as first found (its build and evidence);

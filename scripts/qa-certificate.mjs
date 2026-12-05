@@ -4,14 +4,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateShipCertificate } from './ship-certificate.mjs';
 import { readQaRecipeFile } from './qa-recipe.mjs';
-import { compareScreens, readScreenDesign, SCREEN_NOISE, screenFindingKey } from './qa-screen.mjs';
+import { compareScreens, readScreenDesign, SCREEN_NOISE, screenFindingKey, selectedScreenFiles } from './qa-screen.mjs';
 import { digest as contentDigest } from './runtime.mjs';
 
 const SOURCES = ['task', 'requirement', 'acceptance', 'design', 'heuristic', 'scenario'];
 // MONO-520 (U1): a mockup item names its artboard, mode and kind. Only the expectations carry them;
 // an item without `kind` keeps the rules it had before.
 const KINDS = ['look', 'action', 'value', 'state'];
-const MARKS = ['kind', 'artboard', 'mode'];
+const MARKS = ['kind', 'artboard', 'mode', 'image', 'designIssue'];
 // MONO-529: the marks bind only an item with `kind` on either side; kind-less items compare as in 0.58.
 const sameMarks = (a, b) => (a?.kind === undefined && b?.kind === undefined) || MARKS.every(key => (a?.[key] ?? null) === (b?.[key] ?? null));
 const REMARK_OUTCOMES = ['repeated', 'closed', 'not-rechecked'];
@@ -155,7 +155,7 @@ function triage(cert, expected, prior, before, screens) {
     need(bug.why !== 'visual' || (bug.class === 'successor' && !polish && (look || kinds.get(bug.item) === undefined)),
       `bug ${bug.id} with why visual must be a successor on a look item${polish ? ' outside the polish task' : ''}`);
     need(!look || polish || bug.class === 'blocking' || bug.why === 'visual', `successor ${bug.id} on look item ${bug.item} requires why visual`);
-    need(!look || polish || !['acceptance', 'regression'].includes(bug.why), `look item ${bug.item} cannot hold as ${bug.why}; it is a visual remark`);
+    need(!look || polish || screens || !['acceptance', 'regression'].includes(bug.why), `look item ${bug.item} cannot hold as ${bug.why}; it is a visual remark`);
     if (bug.class === 'blocking') {
       need(BLOCKING.includes(bug.why), `blocking bug ${bug.id} requires why: ${BLOCKING.join(', ')}`);
       need(!['acceptance', 'regression'].includes(bug.why) || items.get(bug.item)?.outcome === 'failed',
@@ -165,7 +165,9 @@ function triage(cert, expected, prior, before, screens) {
   const successorFor = id => bugs.some(bug => bug.class === 'successor' && bug.item === id);
   for (const item of cert.items) {
     // A failed look is always a visual remark, whatever its source; it is never in taskCriteria.
-    if (item.outcome === 'failed' && kinds.get(item.id) === 'look' && !polish) { need(successorFor(item.id), `failed look item ${item.id} requires a visual remark`); continue; }
+    if (item.outcome === 'failed' && kinds.get(item.id) === 'look' && !polish && !screens) { need(successorFor(item.id), `failed look item ${item.id} requires a visual remark`); continue; }
+    need(!screens || item.outcome !== 'failed' || kinds.get(item.id) !== 'look' || !successorFor(item.id),
+      `failed look item ${item.id} holds with the screen comparison`);
     if (item.outcome !== 'failed' || !successorFor(item.id)) continue;
     need(!PROTECTED.includes(item.source) && !expected.taskCriteria.includes(item.id), `failed acceptance item ${item.id} is a blocking bug`);
     // A baseline counts only for the same expectation: changed text under the same id is a new item.
@@ -250,21 +252,31 @@ function certificateScreens(cert, expected, ctx) {
   const accepted = expected.screenAccepted ?? [];
   need(Array.isArray(accepted) && accepted.every(row => row?.status === 'принято'), 'invalid accepted screen remarks');
   if (ctx.acceptedScreenRemarks) {
-    const saved = new Set(ctx.acceptedScreenRemarks.map(screenFindingKey));
-    need(accepted.every(row => saved.has(screenFindingKey(row))), 'accepted screen remark is missing from the ledger');
+    const key = row => JSON.stringify([row.issue ?? null, screenFindingKey(row)]);
+    const saved = new Set(ctx.acceptedScreenRemarks.map(key));
+    need(accepted.every(row => saved.has(key(row))), 'accepted screen remark is missing from the ledger');
   }
   const taskDir = ctx.taskDir ?? derivedTaskDir(expected);
   const folder = taskDir ? headFolder(taskDir, cert.head, 'current head folder missing') : expected.evidenceRoot;
   need(text(folder), 'screen comparison needs an evidence folder');
   const sourceIssues = new Set(cert.scope === 'task' ? [expected.issue] : expected.build.map(row => row.issue));
-  const inputsByVersion = new Map(cert.screenComparison.map(entry => [entry?.images, entry]));
+  const observations = [...cert.screenComparison];
+  const seenVersions = new Set();
   const results = { screens: [], holding: [], noise: [], accepted: [], notes: [] };
-  const seen = new Set();
+  const gaps = new Set(cert.items.filter(row => row.standGap === true && row.carriedFrom === undefined).map(row => row.id));
+  const standGaps = expected.expectedItems.filter(row => gaps.has(row.id));
   for (const entry of inputs) {
     const design = readScreenDesign(entry?.manifest);
-    need(sourceIssues.has(design.issue) && entry.images === design.images && !seen.has(design.images), 'approved screen design version/issue mismatch');
-    seen.add(design.images);
-    const result = compareScreens(design, inputsByVersion.get(design.images), { head: cert.head, accepted, evidenceRoot: folder });
+    const version = JSON.stringify([design.issue, design.images]);
+    need(sourceIssues.has(design.issue) && entry.images === design.images && !seenVersions.has(version), 'approved screen design version/issue mismatch');
+    seenVersions.add(version);
+    const candidates = observations.filter(input => input?.images === design.images && (input.issue === undefined || input.issue === design.issue));
+    need(candidates.length === 1, 'screen comparison must identify its approved version and source issue');
+    observations.splice(observations.indexOf(candidates[0]), 1);
+    const relevant = accepted.filter(row => (row.issue ?? expected.issue) === design.issue);
+    const files = selectedScreenFiles(design, entry.files, { explicit: cert.scope === 'task' });
+    const matchingGaps = cert.scope === 'project' ? standGaps.filter(row => row.designIssue === design.issue) : standGaps;
+    const result = compareScreens(design, candidates[0], { head: cert.head, accepted: relevant, files, standGaps: matchingGaps, evidenceRoot: folder });
     for (const key of Object.keys(results)) results[key].push(...result[key]);
   }
   return results;
@@ -426,7 +438,7 @@ export function qaLists(cert, remarks = cert?.openRemarks ?? [], { kinded: newRu
   const lists = { passed: [], holding: [], polish: [], standGap: [], separate: [] };
   if (!object(cert) || !Array.isArray(cert.items)) return lists;
   if (cert.screens) {
-    const screenRow = row => ({ ...row, item: `screen:${contentDigest([row.image, row.kind ?? null, screenFindingKey(row)])}`,
+    const screenRow = row => ({ ...row, item: `screen:${contentDigest([row.issue, row.image, row.kind ?? null, screenFindingKey(row)])}`,
       actual: row.description, head: cert.head });
     lists.holding.push(...cert.screens.holding.map(screenRow));
     lists.screenNotes = [...cert.screens.noise, ...cert.screens.notes, ...cert.screens.accepted.map(row => ({ ...row, status: 'принято' }))].map(screenRow);
@@ -446,7 +458,9 @@ export function qaLists(cert, remarks = cert?.openRemarks ?? [], { kinded: newRu
     if (item.outcome === 'passed') lists.passed.push(row(item));
     else if (item.outcome === 'unverified' && item.standGap === true) lists.standGap.push(row(item));
     else if (item.outcome === 'excluded') lists.separate.push(row(item, { link: item.successor }));
-    else if (!(item.outcome === 'failed' && covered(item.id))) {
+    else if (!(item.outcome === 'failed' && (covered(item.id)
+      || item.kind === 'look' && item.image && cert.screens?.holding.some(entry => entry.image === item.image
+        && (item.designIssue === undefined || entry.issue === item.designIssue))))) {
       const bug = bugs.find(entry => entry.class === 'blocking' && entry.item === item.id);
       lists.holding.push(row(item, bug ? { bug: bug.id, why: bug.why, summary: bug.summary } : {}));
     }

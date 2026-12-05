@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { atomicJson, canonical, digest, readJson, lockTreeDead, syncDir, processTable, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
 import { greptileModeAtBase, readBaseConfig } from "./settings.mjs";
 import { acceptedScreenRemarks, addRemarks, screenRoundStatus } from "./qa-remarks.mjs";
-import { compareScreens, readScreenDesign, screenCaptureDigest, screenHoldingDetails } from "./qa-screen.mjs";
+import { compareScreens, readScreenDesign, screenCaptureDigest, screenHoldingDetails, selectedScreenFiles } from "./qa-screen.mjs";
 import { withTaskMutex } from "./qa-mutex.mjs";
 
 export const TERMINAL = ["done", "refused", "failed"];
@@ -376,7 +376,9 @@ const CARRIED = ["passed", "remark", "stand-gap"];
 const SCREEN_KINDS = ["look", "action", "value", "state"];
 const itemsFile = (pinsFile, head, create = false) => { const dir = screenCheckDir(pinsFile, create); return dir && path.join(dir, `${head}.items.json`); };
 const nonEmpty = value => typeof value === "string" && value.trim().length > 0;
-const itemIdentity = item => digest({ id: item.id, source: item.source, kind: item.kind ?? null, artboard: item.artboard, mode: item.mode, expectation: item.expectation });
+const itemIdentity = item => digest({ id: item.id, source: item.source, kind: item.kind ?? null, artboard: item.artboard, mode: item.mode, expectation: item.expectation,
+  ...(item.image !== undefined ? { image: item.image } : {}) });
+const screenItemsDigest = (items, files) => digest(files === undefined ? items : { items, files });
 function readRegular(file) {
   const stat = file ? fs.lstatSync(file, { throwIfNoEntry: false }) : null;
   return stat?.isFile() && !stat.isSymbolicLink() ? readJson(file) : null;
@@ -403,9 +405,13 @@ function approvedScreenDesign(pins) {
   return saved?.recordId ? readScreenDesign(manifest, issueOf(pins.file)) : null;
 }
 const screenRoot = pins => path.dirname(path.dirname(path.dirname(pins.file)));
-function assessScreens(pins, design, input, head) {
+function assessScreens(pins, design, input, head, list, results) {
   const root = screenRoot(pins), issue = issueOf(pins.file);
-  return compareScreens(design, input, { head, accepted: acceptedScreenRemarks(root, issue), evidenceRoot: path.join(root, "qa", issue, head) });
+  const files = selectedScreenFiles(design, list.files, { explicit: true });
+  const gaps = new Set(results.filter(row => row.outcome === "stand-gap" && row.carriedFrom === undefined && nonEmpty(row.reason)
+    && row.evidence?.length > 0 && row.evidence.every(file => fs.statSync(file, { throwIfNoEntry: false })?.isFile())).map(row => row.id));
+  return compareScreens(design, input, { head, files, standGaps: list.items.filter(row => ["look", "state"].includes(row.kind) && gaps.has(row.id)),
+    accepted: acceptedScreenRemarks(root, issue), evidenceRoot: path.join(root, "qa", issue, head) });
 }
 
 function validScreenItems(items) {
@@ -419,7 +425,9 @@ function validScreenItems(items) {
     if (item.source === "design") { if (!SCREEN_KINDS.includes(item.kind)) throw new Error(`screen check: design item ${item.id} needs kind look, action, value or state`); }
     else if (item.source !== "task" || item.kind !== undefined) throw new Error(`screen check: item ${item.id} must be a design item with kind or a task item without kind`);
   }
-  return items.map(({ id, source, kind, artboard, mode, expectation }) => ({ id, source, ...(kind ? { kind } : {}), artboard, mode, expectation }));
+  return items.map(({ id, source, kind, artboard, mode, expectation, image }) => ({
+    id, source, ...(kind ? { kind } : {}), artboard, mode, expectation, ...(image !== undefined ? { image } : {}),
+  }));
 }
 
 // Saved before the first check of the head; once the head has a result its list is fixed. The list of a later head
@@ -427,9 +435,15 @@ function validScreenItems(items) {
 // held, blocked or unfinished there (all of them when that head was never checked) and every drawn mode of its list:
 // a shorter or rewritten list cannot drop what still holds. `recheck` names the items the fix touched: they never
 // carry over and need an outcome on this head.
-export function writeScreenItems(head, items, pins, { recheck = [] } = {}) {
+export function writeScreenItems(head, items, pins, { recheck = [], files } = {}) {
   pinsBinding(head, pins);
   const list = validScreenItems(items);
+  const design = approvedScreenDesign(pins);
+  if (design) {
+    files = selectedScreenFiles(design, files, { explicit: true });
+    if (list.some(item => item.image !== undefined && !files.includes(item.image)))
+      throw new Error("screen check: item image must name a selected PNG");
+  } else if (files !== undefined) throw new Error("screen check: selected files need an approved design");
   // MONO-529 (finding 9): a result that no longer counts for this attempt and mockup (the approved snapshot was
   // refreshed on the same head, or the pins changed) leaves the head without a usable list: it is set aside under a
   // name no reader matches, the list is saved anew and the check runs again. A result that still counts fixes the list.
@@ -439,6 +453,8 @@ export function writeScreenItems(head, items, pins, { recheck = [] } = {}) {
   if (!Array.isArray(recheck) || !recheck.every(id => ids.has(id))) throw new Error("screen check: recheck must name items of the list");
   const prior = latestList(head, pins);
   if (prior) {
+    if (files && prior.list.files?.some(file => !files.includes(file)))
+      throw new Error("screen check: the list drops selected PNGs from the previous head");
     const pairs = new Set(list.map(item => `${item.artboard} ${item.mode}`)), before = new Map(prior.list.items.map(item => [item.id, item]));
     const open = prior.result ? [...prior.result.holding, ...prior.result.unfinished] : prior.list.items.map(item => item.id);
     const dropped = open.filter(id => !ids.has(id) || itemIdentity(ids.get(id)) !== itemIdentity(before.get(id)));
@@ -464,7 +480,8 @@ export function writeScreenItems(head, items, pins, { recheck = [] } = {}) {
   const file = itemsFile(pins.file, head, true);
   noSymlink(file);
   atomicJson(file, { head, attempt: attemptNumber(pins.file), pins: { file: pins.file, digest: pins.digest }, design: screenDesignDigest(pins.file),
-    items: list, digest: digest(list), recheck: [...new Set(recheck)], previousHead: prior?.list.head ?? null, savedAt: new Date().toISOString() });
+    items: list, ...(files ? { files } : {}), digest: screenItemsDigest(list, files),
+    recheck: [...new Set(recheck)], previousHead: prior?.list.head ?? null, savedAt: new Date().toISOString() });
   return file;
 }
 // The latest result of this attempt by recordedAt among `<head>.json` and set-aside `stale-*-<head>.json` files, with its
@@ -500,7 +517,7 @@ export function readScreenItems(head, binding) {
   try {
     const list = readRegular(itemsFile(binding.file, head));
     return list?.head === head && list.pins?.file === binding.file && list.pins?.digest === binding.digest && list.attempt === attemptNumber(binding.file)
-      && list.design === screenDesignDigest(binding.file) && Array.isArray(list.items) && list.digest === digest(list.items) ? list : null;
+      && list.design === screenDesignDigest(binding.file) && Array.isArray(list.items) && list.digest === screenItemsDigest(list.items, list.files) ? list : null;
   } catch { return null; }
 }
 
@@ -573,7 +590,7 @@ function writeFindings(head, findings, report, pins, now, design) {
   const prior = !same && list.previousHead ? itemResult(list.previousHead, pins)?.result : null;
   for (const old of prior?.results ?? []) {
     const item = byId.get(old.id);
-    if (item && !(list.recheck ?? []).includes(old.id) && CARRIED.includes(old.outcome) && old.identity === itemIdentity(item))
+    if (item && !(list.recheck ?? []).includes(old.id) && CARRIED.includes(old.outcome) && (!design || old.outcome !== "stand-gap") && old.identity === itemIdentity(item))
       results.set(old.id, { ...old, carriedFrom: old.carriedFrom ?? prior.head });
   }
   const fresh = [];
@@ -589,7 +606,7 @@ function writeFindings(head, findings, report, pins, now, design) {
   if (same?.comparison && findings.comparison && canonical(same.comparison) !== canonical(findings.comparison))
     throw new Error("screen check: the comparison is already recorded on this head");
   const comparisonInput = same?.comparison ?? findings.comparison;
-  const comparison = design ? comparisonInput ? assessScreens(pins, design, comparisonInput, head) : null : undefined;
+  const comparison = design ? comparisonInput ? assessScreens(pins, design, comparisonInput, head, list, ordered) : null : undefined;
   const captureDigest = comparison ? screenCaptureDigest(comparison) : null;
   if (same?.comparison && same.captureDigest !== captureDigest) throw new Error("screen check: the recorded screen evidence changed");
   const { outcome, unfinished, holding } = screenVerdict(list, ordered, comparison);
@@ -656,7 +673,7 @@ export function readScreenCheck(head, binding) {
       const ids = new Set(list.items.map(item => item.id));
       if (!result.results.every(entry => ids.has(entry?.id) && SCREEN_ITEM_OUTCOMES.includes(entry.outcome))) return null;
       const design = approvedScreenDesign(binding);
-      const comparison = design ? result.comparison ? assessScreens(binding, design, result.comparison, head) : null : undefined;
+      const comparison = design ? result.comparison ? assessScreens(binding, design, result.comparison, head, list, result.results) : null : undefined;
       if (comparison && result.captureDigest !== screenCaptureDigest(comparison)) return null;
       const verdict = screenVerdict(list, result.results, comparison);
       if (design) return { ...result, ...verdict, screenComparison: comparison,

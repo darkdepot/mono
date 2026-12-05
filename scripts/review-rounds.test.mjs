@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { admitRound, recordResult, readLedger, inFlight, waitForRound, requestDigest, roundRequestName, collectorLock, hostRunMarker, hostRunCheckout, evidenceSnapshot, evidenceTouched, recoverHostRun, writeScreenCheck, readScreenCheck, writeScreenItems, writeScreenFindings, readScreenItems, screenCheckHold } from "./review-rounds.mjs";
 import { acceptScreenRemark, readRemarks } from "./qa-remarks.mjs";
 import { screenDesignFixture } from "./test-fixtures/qa-screen.mjs";
+import { designArtifactFingerprint } from "./design-artifacts.mjs";
 import { processStart, SURFACE_REVISION } from "./runtime.mjs";
 import { ideaAttemptFixture } from "./fixtures/idea-dispatch.mjs";
 import { dispatchIdea, ideaBinding } from "./orchestrator/command-state.mjs";
@@ -525,6 +526,31 @@ test("MONO-612 approved screens require a comparison; accepted findings and nois
   const built = path.join(f.root, "qa", issue, sha("c"), "build.json");
   fs.writeFileSync(built, JSON.stringify({ ...JSON.parse(fs.readFileSync(built, "utf8")), state: "loading" }));
   assert.equal(holdOf(f, "c").state, "waiting", "the gate refuses a changed build artifact");
+});
+
+test("MONO-612 an early task selects its PNGs from a project snapshot and keeps unreachable evidence tied to the selected image", t => {
+  const f = screenAttempt("mono-screen-task-scope-"), issue = "MONO-999";
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+  const snapshot = path.join(path.dirname(f.pins.file), "snapshot");
+  const directory = path.join(snapshot, "design");
+  fs.unlinkSync(path.join(directory, "01-screen.png"));
+  const design = screenDesignFixture(snapshot, issue);
+  const image = "01-settings-default.png", account = "02-account-default.png";
+  fs.writeFileSync(path.join(directory, account), "another approved screenshot");
+  fs.writeFileSync(path.join(directory, "02-account-default.json"), JSON.stringify({ ...design.approved, screen: "Account", snapshot_png: account }));
+  const manifest = JSON.parse(fs.readFileSync(design.manifest, "utf8"));
+  manifest.files = fs.readdirSync(directory).sort();
+  manifest.images = designArtifactFingerprint(directory, manifest.files);
+  fs.writeFileSync(design.manifest, JSON.stringify(manifest));
+  const item = { id: "L", source: "design", kind: "look", artboard: "settings", mode: "default", expectation: "Settings matches.", image };
+  assert.throws(() => writeScreenItems(sha("a"), [item], f.pins), /select the approved PNGs/);
+  writeScreenItems(sha("a"), [item], f.pins, { files: [image] });
+  const comparison = { head: sha("a"), images: manifest.images, screens: [{ image, screen: "Settings", state: "default", standGap: "L" }] };
+  assert.throws(() => writeScreenFindings(sha("a"), { items: [], comparison }, "report", f.pins), /needs a matching current result/);
+  const items = f.findings([{ id: "L", outcome: "stand-gap", reason: "This recipe cannot open the state.", evidence: ["recipe.txt"] }]);
+  assert.equal(writeScreenFindings(sha("a"), { items, comparison }, "report", f.pins).outcome, "passed");
+  assert.equal(holdOf(f, "a"), null, "the other approved screen is out of task scope");
+  assert.throws(() => writeScreenItems(sha("b"), [{ ...item, image: account }], f.pins, { files: [account] }), /drops selected PNGs/);
 });
 
 test("MONO-612 the third holding screen comparison asks for an outcome without spending a review round", t => {

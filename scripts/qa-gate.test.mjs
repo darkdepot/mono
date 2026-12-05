@@ -66,6 +66,11 @@ test('MONO-612 the current Ship QA gate blocks a visible difference and reports 
   f.saveState();
   assert.match(qaDeliveryState(f.input).reason, /include the approved screen designs/);
   saved.expected.screenDesigns = [input];
+  const look = { id: 'L1', source: 'design', kind: 'look', artboard: 'settings', mode: 'default', image: '01-settings-default.png',
+    expectation: 'The Settings screen matches.' };
+  saved.expected.expectedItems.push(look);
+  const seen = { ...look, outcome: 'failed', reason: 'The live padding differs.', evidence: [path.join(saved.dir, 'session.cast')] };
+  saved.cert.items.push(seen);
   const padding = { point: 'card/padding', compositionPoint: 'screen/layout/padding', description: 'Card padding is 24px instead of 16px.', kind: 'visible' };
   const noise = { point: 'heading/baseline', description: 'Font baseline shifts one pixel.', kind: 'font-1px' };
   saved.cert.screenComparison = [design.capture(f.root, f.head, build => { build.layout.padding = '24px'; }, [padding, noise])];
@@ -84,6 +89,7 @@ test('MONO-612 the current Ship QA gate blocks a visible difference and reports 
   acceptScreenRemark(f.root, f.issue, { ...red.lists.holding[0], decision: 'accept', reason: 'Approved difference.' });
   publishPassFile({ ...f.input, scope: 'task', part: 'expected', value: saved.expected });
   saved.cert.verdict = 'passed';
+  seen.outcome = 'passed';
   publishPassFile({ ...f.input, scope: 'task', part: 'report', value: { certificate: 'mono-qa certificate\n' + JSON.stringify(saved.cert) } });
   const green = requireQaPassed(f.input);
   assert.equal(green.state, 'passed');
@@ -135,6 +141,55 @@ test('MONO-612 settling final QA records a screen refinement and tells Deploy wh
     assert.equal(gate.state, 'failed');
     if (index === 2) assert.equal(gate.lists.screenDecisions[0].rounds, 2);
   }
+});
+
+test('MONO-612 project QA requires member designs and keeps screen decisions with the original task', t => {
+  const f = fixture(t), original = 'EXAMPLE-2', originalHead = 'e'.repeat(40);
+  const design = screenDesignFixture(path.join(f.root, 'approved'), original);
+  const binding = { manifest: design.manifest, images: design.images };
+  const originalRow = { issue: original, head: originalHead, statusType: 'completed', mergedAt: '2026-12-05T10:00:00Z', labels: [] };
+  f.state.tasks[original] = { head: originalHead, project: 'project', screenDesigns: [binding] };
+  const finding = { point: 'card/padding', kind: 'visible', description: 'Card padding is visibly larger.' };
+  let last;
+  for (const [index, issue] of [f.issue, 'EXAMPLE-3', 'EXAMPLE-4'].entries()) {
+    const head = ['a', 'c', 'd'][index].repeat(40);
+    f.state.tasks[issue] = { head, project: 'project' };
+    f.state.projects.project = { issues: [originalRow, { issue, head, statusType: 'started', mergedAt: null, labels: [] }] };
+    f.saveState();
+    const task = f.save('task', issue, head);
+    const build = [{ issue: original, head: originalHead }, { issue, head }];
+    const saved = f.save('project', issue, head, build);
+    const input = { ...f.input, issue, head, scope: 'project', shipCertificate: task.expected.shipCertificate };
+    assert.match(qaDeliveryState(input).reason, /include the approved screen designs/);
+    saved.expected.screenDesigns = [binding];
+    const capture = design.capture(f.root, head, undefined, [finding]);
+    for (const key of ['screenshot', 'composition']) {
+      const file = capture.screens[0][key];
+      const destination = path.join(saved.dir, path.basename(file));
+      fs.copyFileSync(file, destination);
+      capture.screens[0][key] = destination;
+    }
+    saved.cert.screenComparison = [capture];
+    saved.cert.verdict = 'failed';
+    const settle = () => {
+      publishPassFile({ ...input, part: 'expected', value: saved.expected });
+      saved.cert.pass = startPass(input).pass;
+      publishPassFile({ ...input, part: 'report', value: { certificate: 'mono-qa certificate\n' + JSON.stringify(saved.cert) } });
+      const result = settlePass(input);
+      assert.equal(result.action, 'closed', result.reason);
+      return qaDeliveryState(input);
+    };
+    const gate = settle();
+    assert.equal(gate.state, 'failed');
+    assert.equal(gate.lists.screenDecisions?.[0]?.rounds, index === 2 ? 2 : undefined);
+    if (index === 2) assert.equal(gate.lists.screenDecisions[0].issue, original);
+    last = { saved, gate, settle };
+  }
+  acceptScreenRemark(f.root, original, { ...last.gate.lists.holding[0], decision: 'accept', reason: 'Approved difference on the original task.' });
+  last.saved.cert.verdict = 'passed';
+  const resolved = last.settle();
+  assert.equal(resolved.state, 'passed');
+  assert.equal(resolved.lists.screenNotes[0].status, 'принято');
 });
 
 test('beforeMerge:false opens the merge gate without a certificate; absent or true keeps it', t => {

@@ -45,7 +45,7 @@ test('MONO-612 checks ordered screen composition on the QA head, including token
   });
   f.cert.verdict = 'failed';
   assert.deepEqual(f.check().screens.holding.map(row => row.point), [
-    'default/state', 'default/tokens/space/4', 'default/children/count', 'default/children/2/props/label', 'default/children/2/layout/padding_inline',
+    'default/state', 'default/children/count', 'default/children/2/props/label', 'default/children/2/layout/padding_inline', 'default/tokens/space/4',
   ]);
   capture(actual => {
     actual.children.reverse().forEach((node, index) => { node.order = index + 1; });
@@ -86,6 +86,10 @@ test('MONO-612 compares a named layout token to a literal and reports a changed 
   build.tokens = {};
   delete build.children[1].layout.padding_inline_token;
   assert.deepEqual(compareScreenComposition(approved, build), []);
+  approved.layout.padding = '16px';
+  approved.children[1].layout.padding_inline = 'space/4';
+  assert.deepEqual(compareScreenComposition(approved, build), [], 'a child alone can prove the literal value');
+  approved.layout.padding = 'space/4';
   build.layout.padding = '24px';
   build.children[1].layout.padding_inline = '24px';
   assert.deepEqual(compareScreenComposition(approved, build).map(row => row.point),
@@ -94,6 +98,20 @@ test('MONO-612 compares a named layout token to a literal and reports a changed 
   build.tokens = { 'space/4': '16px', 'space/replacement': '16px' };
   build.children[1].layout.padding_inline = '16px';
   assert.deepEqual(compareScreenComposition(approved, build).map(row => row.point), ['screen/layout/padding']);
+});
+
+test('MONO-612 an unreachable approved image needs a current stand-gap item for that PNG', t => {
+  const f = fixture(t), design = screenDesignFixture(path.join(f.root, 'approved'), f.expected.issue);
+  const image = '01-settings-default.png';
+  f.expected.screenDesigns = [{ manifest: design.manifest, images: design.images }];
+  const look = { id: 'L1', source: 'design', kind: 'look', artboard: 'settings', mode: 'default', image, expectation: 'Drawn Settings.' };
+  f.expected.expectedItems.push(look);
+  f.cert.items.push({ ...look, outcome: 'unverified', standGap: true, reason: 'Unavailable on this stand.', evidence: [f.proof] });
+  f.cert.screenComparison = [{ head: f.cert.head, images: design.images, screens: [{ image, screen: 'Settings', state: 'default', standGap: 'L1' }] }];
+  assert.equal(f.check().verdict, 'passed');
+  assert.equal(qaLists(f.check()).standGap[0].item, 'L1');
+  f.cert.screenComparison[0].screens[0].standGap = 'C1';
+  assert.throws(() => f.check(), /needs a matching current result/);
 });
 
 test('MONO-612 the narrowed polish pass reports repeated noise without treating it as visible', t => {

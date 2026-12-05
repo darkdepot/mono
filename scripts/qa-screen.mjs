@@ -115,10 +115,6 @@ export function compareScreenComposition(expected, actual, { paper = false } = {
   compare('screen', expected.screen, actual.screen);
   compare('state', expected.state, actual.state);
   if (!paper) fields(expected, actual, 'screen');
-  for (const [token, value] of Object.entries(expected.tokens)) {
-    if (owns(actual.tokens, token) || !observedAsValue.has(token))
-      compare(`tokens/${token}`, value, owns(actual.tokens, token) ? actual.tokens[token] : undefined);
-  }
   for (const state of Object.keys(expected.unavailable_states ?? {}))
     if (!text(actual.unavailable_states?.[state]))
       differences.push({ point: `unavailable_states/${state}`, kind: 'visible', description: 'Сборка не подтвердила, что состояние недоступно.' });
@@ -127,6 +123,10 @@ export function compareScreenComposition(expected, actual, { paper = false } = {
     compare('texts/count', want.length, got.length);
     want.slice(0, got.length).forEach((value, index) => compare(`texts/${index + 1}`, value, got[index]));
   } else order(expected.children, actual.children, 'children');
+  for (const [token, value] of Object.entries(expected.tokens)) {
+    if (owns(actual.tokens, token) || !observedAsValue.has(token))
+      compare(`tokens/${token}`, value, owns(actual.tokens, token) ? actual.tokens[token] : undefined);
+  }
   return differences;
 }
 
@@ -145,15 +145,33 @@ function readComposition(design, name) {
   return approved;
 }
 
-export function compareScreens(design, input, { head, accepted = [], evidenceRoot } = {}) {
+export function selectedScreenFiles(design, files, { explicit = false } = {}) {
+  if (files === undefined && (!explicit || design.imagesList.length === 1)) return design.imagesList;
+  need(Array.isArray(files) && files.length > 0 && new Set(files).size === files.length
+    && files.every(file => design.imagesList.includes(file)), 'select the approved PNGs for this task before comparing');
+  return design.imagesList.filter(file => files.includes(file));
+}
+
+export function compareScreens(design, input, { head, accepted = [], evidenceRoot, files, standGaps = [] } = {}) {
+  const selected = selectedScreenFiles(design, files);
   need(/^[a-f0-9]{40}$/.test(head ?? '') && input?.head === head && input.images === design.images,
     'result must name the current head and approved image fingerprint');
-  need(Array.isArray(input.screens) && input.screens.length === design.imagesList.length, 'each approved PNG needs a comparison');
+  need(Array.isArray(input.screens) && input.screens.length === selected.length, 'each selected PNG needs a comparison');
   const approvedKeys = new Set(accepted.map(screenFindingKey)), byImage = new Map(input.screens.map(entry => [entry?.image, entry]));
   const result = { screens: [], holding: [], noise: [], accepted: [], notes: [] };
-  for (const name of design.imagesList) {
+  for (const name of selected) {
     const entry = byImage.get(name);
     need(entry && text(entry.screen) && text(entry.state), `comparison needs screen and state for ${name}`);
+    const approved = design.composition ? readComposition(design, name) : null;
+    if (approved) need(entry.screen === approved.screen && entry.state === approved.state,
+      `comparison label differs from approved composition for ${name}`);
+    if (entry.standGap !== undefined) {
+      const established = standGaps.find(item => item.image === name && item.id === entry.standGap);
+      need(established, `stand-gap for ${name} needs a matching current result`);
+      need(entry.screenshot === undefined && entry.composition === undefined && entry.differences === undefined,
+        `stand-gap for ${name} cannot replace an observed comparison`);
+      continue;
+    }
     const screenshot = evidence(entry.screenshot, evidenceRoot);
     const approvedPng = path.join(design.directory, name);
     need(fs.realpathSync(screenshot) !== fs.realpathSync(approvedPng), 'build screenshot must be captured separately');
@@ -163,11 +181,9 @@ export function compareScreens(design, input, { head, accepted = [], evidenceRoo
       && Array.isArray(env.fonts) && env.fonts.length && env.fonts.every(text)
       && [env.width, env.height].every(size => Number.isInteger(size) && size > 0), `pin the capture environment for ${name}`);
     need(Array.isArray(entry.differences), `record the visual comparison for ${name}, even when it matches`);
-    const comparison = { screen: entry.screen, state: entry.state, image: name, environment: env, evidence: [approvedPng, screenshot] };
+    const comparison = { issue: design.issue, screen: entry.screen, state: entry.state, image: name, environment: env, evidence: [approvedPng, screenshot] };
     const automated = [];
-    if (design.composition) {
-      const approved = readComposition(design, name);
-      need(entry.screen === approved.screen && entry.state === approved.state, `comparison label differs from approved composition for ${name}`);
+    if (approved) {
       const buildFile = evidence(entry.composition, evidenceRoot);
       need(fs.realpathSync(buildFile) !== fs.realpathSync(path.join(design.directory, name.replace(/\.png$/, '.json'))),
         'build composition must be extracted separately');

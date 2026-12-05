@@ -37,7 +37,7 @@ export function recordScreenCheck({ pins, head, outcome, findings, report }) {
 }
 export const recordScreenItems = ({ pins, head, items }) => {
   const list = readJson(items);
-  return writeScreenItems(head, Array.isArray(list) ? list : list?.items, launchPins(pins), { recheck: list?.recheck ?? [] });
+  return writeScreenItems(head, Array.isArray(list) ? list : list?.items, launchPins(pins), { recheck: list?.recheck ?? [], files: list?.files });
 };
 
 // MONO-529 (finding 12): before a rollback to 0.58, which reads no progress file, every pass that would hold the 0.59

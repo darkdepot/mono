@@ -79,8 +79,9 @@ merge, landing record, and installation verification. Missing/unknown facts are
 blocking. Keep it outside every worker grant; never accept it from a worker.
 Each `tasks[KEY]` has the exact current `head` and explicit `project` (ID or null).
 For a task with approved screens, add `screenDesigns` to that row and save the
-same `{manifest, images}` entries in its task expectations. Project expectations
-also include the approved versions of the other screens in the tested build.
+same `{manifest, images, files}` entries in its task expectations. `files` selects
+the altered screen PNGs from a project-wide snapshot. Project expectations
+include the bindings of every member task in the tested build.
 Each `projects[ID].issues` row has `issue`, `head`, `statusType`, `labels` (names)
 and `mergedAt`: the freshly read GitHub PR `merged_at`, or explicit null for an
 unmerged PR. Missing merge progress blocks; Linear status never implies landing.
@@ -563,6 +564,8 @@ default stays off without an error, and an explicit `screenCheck: true` is refus
   on, task changes included, the collection no longer waits.
 - By items: approved snapshots with a design record require `--findings` with
   `items` and `comparison` per the [QA template](../templates/qa-output.md#сверка-экрана).
+  For a project-wide snapshot save the PNG names of this task as `files`
+  with `screen-items` before the first comparison.
   The verdict includes automatic composition differences and visible findings from
   the pictures. Only noise is a report line. Existing requests without a design
   record keep their previous input format. Before the first check
@@ -629,6 +632,9 @@ record the exact accepted screen, point and description using
 requires `--link <screen URL>`. Use the point and description from the result.
 The lookup in `qa/<KEY>/remarks.json` uses those three fields and status
 «принято» across builds. A different description at that point still holds.
+During project QA and held-chain fixes use the task that supplied the screen
+snapshot as `KEY`. Verification and refinement on a later task's build update
+the screen history of that source task.
 The immutable approved snapshot stays the reference. Re-read the early gate;
 for final QA republish expectations with the accepted journal and issue the
 current result. Read `screenDecisions` in the early result or the final gate
