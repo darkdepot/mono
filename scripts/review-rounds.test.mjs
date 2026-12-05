@@ -856,7 +856,7 @@ function editorialAttempt(t, { withEarlier = true, issueOnly = false } = {}) {
   const machine = `mono-task-change: editorial issue=${issue} attempt=${attempt} entry=${change.number} url=${change.url} sha256=${entrySha256}`;
   const body = `Без нового обязательства: уточнена формулировка.\nОбязательства: до и после одинаковы\n- Проверить основной путь.\n- Сохранить отчёт.\n\n\`\`\`text\n${machine}\n\`\`\``;
   const savedDecision = { id: decisionId, url: decisionUrl, body };
-  put(commentsFile, { comments: [{ id: decisionId, body }], hasNextPage: false });
+  put(commentsFile, { issueKey: issue, comments: [{ id: decisionId, body }], hasNextPage: false });
   const preflight = { root, worktree, baseRef, packRoot, product: pins.product, skillsRoot: pins.skillsRoot, evidenceRoot, idea,
     workerWritableRoots: pins.workerWritableRoots, verification: pins.verification, risk: pins.risk, critical: pins.critical,
     pins: binding, head, collectionId: `preflight-collect:${head}:2`, collect: false };
@@ -975,6 +975,17 @@ test("MONO-629 mark: the only active change can be removed using a clean-with-su
   assert.equal((await markTaskChange(f.mark)).contractDigest, legacyContract(f.issueText, []));
   assert.deepEqual(taskChanges(f.attemptDir), []);
   assert.equal(f.controls()[0], "[]\n");
+});
+
+test("MONO-629 mark: the receipt's contract digest decides even when its size was counted later", async t => {
+  const f = editorialAttempt(t);
+  const { markTaskChange } = await import("./orchestrator/task-change.mjs");
+  // The gate reviewed only the earlier entry. Resume added the last entry
+  // before the receipt counted the current entries for its size advisory.
+  f.seal({ ...f.receipt, size: { taskChanges: 2 } });
+  const receipt = await markTaskChange(f.mark);
+  assert.equal(receipt.contractDigest, legacyContract(f.issueText, [f.earlier]));
+  assert.deepEqual(f.read(f.activeFile), [f.earlier]);
 });
 
 test("MONO-629 mark: issue-only attempts bind fresh comments without a project issue-context", async t => {
@@ -1102,13 +1113,15 @@ test("MONO-629 mark: refusal leaves both control files byte for byte", async t =
     ["wrong SHA", f => f.put(f.commentsFile, [{ ...f.savedDecision, body: f.savedDecision.body.replace(f.mark.entrySha256, "0".repeat(64)) }]), /machine line/],
     ["missing comparison", f => f.put(f.commentsFile, [{ ...f.savedDecision, body: f.savedDecision.body.replace("Обязательства: до и после одинаковы\n", "") }]), /Обязательства/],
     ["missing decision", f => f.put(f.commentsFile, []), /decision comment missing/],
+    ["project export has no issue binding", f => f.put(f.commentsFile,
+      [{ id: f.savedDecision.id, body: f.savedDecision.body }]), /Issue binding required/],
     ["different issue", f => f.put(f.commentsFile, [{ ...f.savedDecision, url: f.savedDecision.url.replace("MONO-615", "MONO-580") }]), /decision comment missing/],
     ["different export scope", f => f.put(f.commentsFile, { issueKey: "MONO-580", comments: [f.savedDecision] }), /decision comment missing/],
     ["different export Issue ID", f => f.put(f.commentsFile, { issueId: "0968da2c-35ce-4edc-8f8d-4c51c291e282",
       comments: [{ id: f.savedDecision.id, body: f.savedDecision.body }] }), /decision comment missing/],
     ["different comment Issue ID", f => f.put(f.commentsFile, [{ ...f.savedDecision, issueId: "0968da2c-35ce-4edc-8f8d-4c51c291e282" }]), /decision comment missing/],
     ["in receipt history", f => f.put(path.join(f.history, "earlier-head.json"), { receipt: { ...f.receipt, collectionId: "earlier-head", head: "0".repeat(40),
-      review: { ...f.receipt.review, contractDigest: legacyContract(f.issueText, [f.earlier, f.change]) }, size: { taskChanges: 2 } } }), /already entered receipt/],
+      review: { ...f.receipt.review, contractDigest: legacyContract(f.issueText, [f.earlier, f.change]) }, size: { taskChanges: 1 } } }), /already entered receipt/],
     ["in current receipt", f => f.put(f.currentReceipt, { receipt: { ...f.receipt,
       review: { ...f.receipt.review, contractDigest: legacyContract(f.issueText, [f.earlier, f.change]) }, size: { taskChanges: 2 } } }), /already entered receipt/],
     ["receipt pins differ", f => f.seal({ ...f.receipt, pins: { ...f.receipt.pins, digest: "0".repeat(64) } }), /receipt pins digest mismatch/],

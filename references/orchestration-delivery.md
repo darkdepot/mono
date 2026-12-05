@@ -785,12 +785,12 @@ and the review round reads it with the Issue; a refused resume records nothing.
   ```
 
   Read `list_comments` for that Issue and save the fresh response
-  (the comment array or `{comments: [...]}`). The comment ID must match the
-  decision link. For a project attempt, any exported `issueKey` or `issueId`
-  must match the pinned Issue. For an issue-only attempt, save the fresh read with
-  `{issueId, issueKey, comments}` using the ID and key of the Issue you read.
-  An exported decision with its own `issueId` and canonical comment URL also
-  supplies this binding.
+  as `{issueId, issueKey, comments}` using the ID and key of the Issue you read.
+  The comment ID must match the decision link. The export must bind the comment
+  to the pinned Issue. A project attempt can use a matching Issue key, a
+  matching pinned Issue ID, or the canonical comment URL from the export.
+  An issue-only attempt needs the Issue ID and either the key or the exported
+  canonical comment URL.
   On the host, run `node <pack>/scripts/orchestrator/task-change.mjs mark --request <absolute-json>`.
   Supply `{root, issue, attempt, entry, entrySha256, decisionUrl, commentsFile}`,
   with absolute `root` and `commentsFile` paths. Hash the exact UTF-8 `text` of

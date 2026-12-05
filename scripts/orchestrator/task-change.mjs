@@ -42,20 +42,23 @@ function decision(request, change, snapshot) {
   const matches = comments.filter(comment => comment?.url === decisionUrl || comment?.id === link.id);
   const comment = matches[0];
   // Linear list_comments is scoped by issueId and may return an id without a URL.
-  // When the export includes a URL, Issue key or Issue ID, bind it to this attempt.
+  // The supplied decision URL locates the comment, but only the export can
+  // establish that the comment was read from this Issue.
   requireThat(matches.length === 1 && comment.id === link.id && (comment.url == null || comment.url === decisionUrl) &&
     typeof comment.body === "string" && (comment.issueKey == null || comment.issueKey === issue) &&
     (read.issueKey == null || read.issueKey === issue), "decision comment missing or ambiguous in the fresh Issue comments");
   const issueIds = [read.issueId, comment.issueId].filter(value => value != null);
+  const issueScope = read.issueKey === issue || comment.issueKey === issue || comment.url === decisionUrl;
+  requireThat(issueScope || issueIds.length, "decision comment missing or ambiguous in the fresh Issue comments: Issue binding required");
   const mismatch = "decision comment missing or ambiguous in the fresh Issue comments: Issue ID differs";
   if (bytes(path.join(snapshot, "issue-only.json"), true) !== null) {
     // The issue-only snapshot has no Linear UUID. The scoped export must
     // supply it and tie it to the registered Issue key or decision link.
     const issueId = issueIds[0];
     requireThat(typeof issueId === "string" && issueId.trim() && issueIds.every(id => id === issueId), mismatch);
-    requireThat(read.issueKey === issue || comment.issueKey === issue || comment.url === decisionUrl,
+    requireThat(issueScope,
       "decision comment missing or ambiguous in the fresh Issue comments: Issue key or decision link required");
-  } else if (issueIds.length) {
+  } else {
     const context = JSON.parse(bytes(path.join(snapshot, "issue-context.json")));
     requireThat(context.issueKey === issue && typeof context.issueId === "string" && context.issueId &&
       issueIds.every(id => id === context.issueId), mismatch);
@@ -146,9 +149,10 @@ function readReceipts(pins, binding, digests, entry, producer) {
       requireThat(same(receipt.pins, binding), `receipt pins digest mismatch: ${file}`);
       requireThat(receipt.producer === producer && typeof receipt.runId === "string" &&
         typeof receipt.collectionId === "string", `ambiguous attempt receipt: ${file}`);
+      // The gate captures the reviewed contract before running review. Its
+      // size advisory can count changes appended while review was in flight.
       const count = digests.indexOf(receipt.review?.contractDigest);
-      requireThat(count >= 0 && (receipt.size?.taskChanges === undefined || count === receipt.size.taskChanges),
-        `cannot reconstruct the contract of receipt ${file}`);
+      requireThat(count >= 0, `cannot reconstruct the contract of receipt ${file}`);
       requireThat(count < entry, `task change ${entry} already entered receipt ${file}`);
       const previous = receipts.get(receipt.collectionId);
       requireThat(!previous || same(previous, receipt), `conflicting receipts for ${receipt.collectionId}`);
@@ -316,7 +320,7 @@ if (isMain(import.meta.url)) {
     const args = commandFlags(command === "--help" ? [command, ...argv] : argv);
     allowedFlags(args, ["request"]);
     if (args.help) {
-      console.log("Usage: task-change.mjs mark --request <json>\nHost orchestrator only. Request: {root, issue, attempt, entry, entrySha256, decisionUrl, commentsFile} with absolute paths. Read back the decision in Linear and save the fresh list_comments result. For an issue-only attempt, save {issueId, issueKey, comments} or include the issueId and canonical URL on the exported decision. mark moves the last editorial change out of the review contract only when it restores a clean receipt on the current head and base. Then resume with the change text in the resume file and omit taskChange.");
+      console.log("Usage: task-change.mjs mark --request <json>\nHost orchestrator only. Request: {root, issue, attempt, entry, entrySha256, decisionUrl, commentsFile} with absolute paths. Read back the decision in Linear and save the fresh list_comments result as {issueId, issueKey, comments} using the Issue you read. mark moves the last editorial change out of the review contract only when it restores a clean receipt on the current head and base. Then resume with the change text in the resume file and omit taskChange.");
     } else {
       requireThat(command === "mark" && path.isAbsolute(args.request ?? ""), "use task-change.mjs mark --request <absolute json>");
       const result = await markTaskChange(readJson(args.request));
