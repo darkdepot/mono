@@ -3,7 +3,8 @@ import path from "node:path";
 import { reviewEnvironment } from "../model-environment.mjs";
 import { zeroUsage, addUsage, finalizeUsage } from "../token-usage.mjs";
 import { readJsonLines } from "./journal.mjs";
-import { LINEAR_APP_WRITE_TOOLS, resolveLinearPath } from "./codex-linear.mjs";
+import { LINEAR_APP_WRITE_TOOLS, readCodexMcpServers, resolveLinearPath } from "./codex-linear.mjs";
+import { codexMcpServers, isMcpServerName } from "../settings.mjs";
 
 const unavailable = reason => `unavailable: ${reason}`;
 
@@ -81,15 +82,44 @@ export function linearArgs(linearPath) {
   return ["--disable", "apps", ...LINEAR_WRITE_TOOLS.flatMap(tool => ["-c", `mcp_servers.linear.tools.${tool}.approval_mode="approve"`])];
 }
 
-function invocation(entry, { reportsDir, roots, prompt, resume }) {
+function workerFlags(entry, roots) {
   const model = entry.model_launch.model_parameter, effort = entry.model_launch.effort_parameter;
+  const linear = linearArgs(entry.linearPath), disable = linear[0] === "--disable" ? linear.splice(0, 2) : [];
+  return [...disable, "-c", `model=${JSON.stringify(model)}`, "-c", `model_reasoning_effort=${JSON.stringify(effort)}`,
+    "-c", 'sandbox_mode="workspace-write"', "-c", `sandbox_workspace_write.writable_roots=${JSON.stringify(roots)}`,
+    "-c", `sandbox_workspace_write.network_access=${entry.network_access === true}`, ...linear];
+}
+
+function invocation(entry, { reportsDir, roots, prompt, resume, flags = workerFlags(entry, roots) }) {
   const args = resume ? ["exec", "resume", entry.thread_id, "--json"] : ["exec", "--json", "--cd", entry.worktree];
   if (!resume) args.push("--add-dir", reportsDir);
-  const linear = linearArgs(entry.linearPath), disable = linear[0] === "--disable" ? linear.splice(0, 2) : [];
-  args.push(...disable, "-c", `model=${JSON.stringify(model)}`, "-c", `model_reasoning_effort=${JSON.stringify(effort)}`,
-    "-c", 'sandbox_mode="workspace-write"', "-c", `sandbox_workspace_write.writable_roots=${JSON.stringify(roots)}`,
-    "-c", `sandbox_workspace_write.network_access=${entry.network_access === true}`, ...linear, prompt);
+  args.push(...flags, prompt);
   return { command: "codex", args };
+}
+
+function prepareInvocation(entry, options, env, bin = process.env.MONO_CODEX_PROBE_BIN || "codex") {
+  const mcpServers = options.resume && entry.mcpServers === undefined ? codexMcpServers() : entry.mcpServers;
+  if (!Array.isArray(mcpServers) || !mcpServers.every(isMcpServerName) || !mcpServers.includes("linear"))
+    throw new Error("invalid Codex MCP allowlist pin");
+  const allowed = new Set(mcpServers), probe = { bin, env, cwd: entry.worktree };
+  const servers = readCodexMcpServers(probe);
+  const disabled = new Map();
+  for (const { name, enabled, transport } of servers) {
+    if (allowed.has(name)) continue;
+    if (!isMcpServerName(name)) throw new Error(`codex mcp list reported an invalid server name: ${JSON.stringify(name)}`);
+    const type = transport?.type;
+    if (type !== "stdio" && type !== "streamable_http")
+      throw new Error(`Codex MCP server ${name} has unsupported transport ${JSON.stringify(type) ?? "(missing)"}`);
+    if (enabled) disabled.set(name, type === "stdio" ? '{command="false",enabled=false}' : '{url="http://127.0.0.1:9/",enabled=false}');
+  }
+  const recorded = options.resume ? entry.linearPath ?? { kind: "mcp" } : null;
+  const linearPath = resolveLinearPath({ ...probe, servers, recorded });
+  const flags = workerFlags({ ...entry, linearPath }, options.roots);
+  for (const [name, config] of disabled) flags.push("-c", `mcp_servers.${name}=${config}`);
+  const remaining = readCodexMcpServers({ ...probe, flags }).find(server => server.enabled && !allowed.has(server.name));
+  if (remaining) throw new Error(`Codex MCP server ${JSON.stringify(remaining.name)} is still enabled after launch overrides`);
+  return { invocation: invocation(entry, { ...options, flags }),
+    record: { linearPath, mcpServers, disabledMcpServers: [...disabled.keys()] } };
 }
 
 function waitingCommand(entry, issue, attempt) {
@@ -231,6 +261,7 @@ export const codexCli = Object.freeze({
   logLiveness: true,
   environment,
   invocation,
+  prepareInvocation,
   resolveLinearPath,
   startIdentity,
   waitingCommand,

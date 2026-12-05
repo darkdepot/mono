@@ -68,6 +68,26 @@ export function deliveryConfig(source, packRoot = OWN_ROOT) {
   }
   return result;
 }
+
+export const isMcpServerName = name => typeof name === 'string' && /^[A-Za-z0-9_-]+$/u.test(name);
+
+export function codexMcpServers(config = {}, packRoot = OWN_ROOT) {
+  const codex = config.orchestration?.codex;
+  if (codex !== undefined && !object(codex)) throw new Error('orchestration.codex must be an object');
+  const policy = codex?.mcpServers, field = 'orchestration.codex.mcpServers';
+  const defaults = packDefaults(packRoot).codex.mcpServers;
+  if (policy === undefined) return defaults;
+  if (!object(policy)) throw new Error(`${field} must be an object`);
+  const { allow, mode = 'extend' } = policy;
+  if (!Array.isArray(allow) || allow.some(name => typeof name !== 'string')) throw new Error(`${field}.allow must be a list of strings`);
+  for (const name of allow) {
+    if (!isMcpServerName(name)) throw new Error(`${field}.allow has invalid name ${JSON.stringify(name)}; use letters A–Z, digits, _ or -`);
+  }
+  if (mode === 'extend') return [...new Set([...defaults, ...allow])];
+  if (mode === 'replace') return [...new Set(['linear', ...allow])];
+  throw new Error(`${field}.mode must be extend or replace`);
+}
+
 // Bots Ship waits for: the product's orchestration.ship.botChecks, otherwise the pack's.
 export function shipBotChecks(config = {}, packRoot = OWN_ROOT) {
   const checks = config.orchestration?.ship?.botChecks === undefined ? packDefaults(packRoot).reviewBots.ship : config.orchestration.ship.botChecks;

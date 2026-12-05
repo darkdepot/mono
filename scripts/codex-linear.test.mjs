@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { atomicJson } from './runtime.mjs';
 import { codexCli, linearArgs } from './transports/codex-cli.mjs';
+import { codexMcpServers } from './settings.mjs';
 import { resolveLinearPath, configParseDeath, configValues } from './transports/codex-linear.mjs';
 import { checkSpawnAvailability } from './orchestrator/launch.mjs';
 import { uncountedReason, attemptCapState } from './orchestrator/command-state.mjs';
@@ -31,6 +32,51 @@ function home({ tools = ['linear.save_comment', 'linear.save_issue', 'linear.get
 const resolve = (spec, codexHome, recorded, cwd) => resolveLinearPath({ recorded, cwd,
   env: { ...process.env, MONO_CODEX_PROBE_BIN: fake, MONO_FAKE_CODEX_LINEAR: JSON.stringify(spec), CODEX_HOME: codexHome } });
 const appPath = (extra = {}) => ({ kind: 'app', connectorId: APP, ...extra });
+
+test('the pack MCP list is the default, extend adds names, and replace keeps Linear', () => {
+  const defaults = ['linear', 'context7', 'exa', 'figma', 'wonder', 'paper', 'node_repl', 'codex_app'];
+  const configured = (allow, mode) => ({ orchestration: { codex: { mcpServers: { allow, mode } } } });
+  assert.deepEqual(codexMcpServers(), defaults);
+  assert.deepEqual(codexMcpServers(configured(['context7', 'product_docs'])), [...defaults, 'product_docs']);
+  assert.deepEqual(codexMcpServers(configured(['product_docs', 'linear', 'product_docs'], 'replace')), ['linear', 'product_docs']);
+  assert.deepEqual(codexMcpServers(configured(['other'], 'replace')), ['linear', 'other']);
+});
+
+test('Codex launch and resume probe the exact worker config and disable only enabled unlisted servers', t => {
+  const dir = home(), callsFile = path.join(dir, 'calls.jsonl');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const servers = [
+    { name: 'product-docs', enabled: true, transport: { type: 'stdio' } },
+    { name: 'local-extra', enabled: true, transport: { type: 'stdio' } },
+    { name: 'remote_extra', enabled: true, transport: { type: 'streamable_http' } },
+    { name: 'already-off', enabled: false, transport: { type: 'stdio' } },
+  ];
+  const entry = { worktree: dir, thread_id: 't', network_access: true,
+    mcpServers: ['linear', 'product-docs', 'missing'], model_launch: { model_parameter: 'm', effort_parameter: 'medium' } };
+  const overrides = [
+    'mcp_servers.local-extra={command="false",enabled=false}',
+    'mcp_servers.remote_extra={url="http://127.0.0.1:9/",enabled=false}',
+  ];
+  for (const resume of [false, true]) for (const linearPath of [{ kind: 'mcp' }, appPath()]) {
+    fs.writeFileSync(callsFile, '');
+    const env = { ...process.env, CODEX_HOME: '.', MONO_FAKE_CODEX_LINEAR: JSON.stringify({
+      mcp: linearPath.kind === 'mcp' ? 'ok' : 'not_logged_in', servers, callsFile,
+    }) };
+    const { invocation, record } = codexCli.prepareInvocation({ ...entry, ...(resume ? { linearPath } : {}) },
+      { reportsDir: '/r', roots: [dir], prompt: 'p', resume }, env, fake);
+    assert.deepEqual(record.mcpServers, entry.mcpServers);
+    assert.deepEqual(record.disabledMcpServers, ['local-extra', 'remote_extra']);
+    const config = invocation.args.slice(invocation.args.findIndex(arg => arg === '-c' || arg === '--disable'), -1);
+    const [first, second] = fs.readFileSync(callsFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual([first, second], [
+      { args: ['mcp', 'list', '--json'], cwd: fs.realpathSync(dir), codexHome: '.' },
+      { args: [...config, 'mcp', 'list', '--json'], cwd: fs.realpathSync(dir), codexHome: '.' },
+    ]);
+    assert.deepEqual(config.filter(arg => arg.startsWith('mcp_servers.')), [
+      ...(linearPath.kind === 'mcp' ? MCP_GRANTS : ['mcp_servers.linear.enabled=false']), ...overrides,
+    ]);
+  }
+});
 
 test('the MCP path keeps the MONO-449 grants with apps off; the app path keeps apps on, approves two tools, asks for the rest', () => {
   assert.deepEqual(linearArgs({ kind: 'mcp' }), ['--disable', 'apps', '-c', MCP_GRANTS[0], '-c', MCP_GRANTS[1]]);
