@@ -8,8 +8,8 @@ import { spawnSync } from "node:child_process";
 import { atomicJson, canonical, digest, readJson, lockTreeDead, syncDir, processTable, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
 import { greptileModeAtBase, readBaseConfig } from "./settings.mjs";
 import { acceptedScreenRemarks, addRemarks, screenRoundStatus } from "./qa-remarks.mjs";
-import { compareScreens, readScreenDesign, screenCaptureDigest, screenHoldingDetails, selectedScreenFiles } from "./qa-screen.mjs";
-import { withTaskMutex } from "./qa-mutex.mjs";
+import { compareScreens, readScreenDesign, screenCaptureDigest, screenHoldingDetails, screenRemarkIssues, selectedScreenFiles } from "./qa-screen.mjs";
+import { withTaskMutexes } from "./qa-mutex.mjs";
 
 export const TERMINAL = ["done", "refused", "failed"];
 export const roundRequestName = (issue, attempt) => `${issue}-round-a${attempt}.json`;
@@ -365,8 +365,8 @@ export function writeScreenCheck(head, outcome, report, pins) {
 // check of a head the host saves the list (the task's artboards x drawn modes x items, plus look fixes the task names
 // outright as `task` items) beside the result, bound to the head, the attempt and the mockup digest. Each check gives
 // every item one outcome:
-//   passed; holds (an action, value, state or named fix is broken); blocked (the screen sits behind a broken
-//   transition, holds at once); remark (a look differs: never holds, goes to qa/<KEY>/remarks.json); transient (the
+//   passed; holds (an action, value, state, named fix or approved look differs); blocked (the screen sits behind a broken
+//   transition, holds at once); remark (a legacy look differs, goes to qa/<KEY>/remarks.json); transient (the
 //   stand failed: unfinished); stand-gap (a look or state the recipe cannot reach: does not hold).
 // Any holds or blocked: mismatches. Otherwise any unfinished item (transient, or no outcome at all, a whole drawn
 // mode included): continue, and the round keeps waiting. Only a list with every item finished is passed.
@@ -394,7 +394,14 @@ function attemptItemized(pinsFile) {
 function screenVerdict(list, results, comparison) {
   const byId = new Map(results.map(result => [result.id, result]));
   const unfinished = list.items.filter(item => !FINAL.includes(byId.get(item.id)?.outcome)).map(item => item.id);
-  const holding = list.items.filter(item => ["holds", "blocked"].includes(byId.get(item.id)?.outcome)).map(item => item.id);
+  const holding = list.items.filter(item => {
+    const result = byId.get(item.id);
+    if (result?.outcome !== "holds") return result?.outcome === "blocked";
+    // An accepted comparison can resolve the item on this head without changing its recorded observation.
+    return item.kind !== "look" || !comparison?.accepted.some(row =>
+      (item.image ?? (list.files.length === 1 ? list.files[0] : undefined)) === row.image
+      && row.sources.some(source => source.description === result.actual));
+  }).map(item => item.id);
   const blocked = holding.length > 0 || comparison?.holding.length > 0;
   return { outcome: blocked ? "mismatches" : unfinished.length || comparison === null ? "continue" : "passed", unfinished, holding };
 }
@@ -405,13 +412,13 @@ function approvedScreenDesign(pins) {
   return saved?.recordId ? readScreenDesign(manifest, issueOf(pins.file)) : null;
 }
 const screenRoot = pins => path.dirname(path.dirname(path.dirname(pins.file)));
-function assessScreens(pins, design, input, head, list, results) {
+function assessScreens(pins, design, input, head, list, results, accepted) {
   const root = screenRoot(pins), issue = issueOf(pins.file);
   const files = selectedScreenFiles(design, list.files, { explicit: true });
   const gaps = new Set(results.filter(row => row.outcome === "stand-gap" && row.carriedFrom === undefined && nonEmpty(row.reason)
     && row.evidence?.length > 0 && row.evidence.every(file => fs.statSync(file, { throwIfNoEntry: false })?.isFile())).map(row => row.id));
   return compareScreens(design, input, { head, files, standGaps: list.items.filter(row => ["look", "state"].includes(row.kind) && gaps.has(row.id)),
-    accepted: acceptedScreenRemarks(root, issue), evidenceRoot: path.join(root, "qa", issue, head) });
+    accepted, evidenceRoot: path.join(root, "qa", issue, head) });
 }
 
 function validScreenItems(items) {
@@ -521,7 +528,7 @@ export function readScreenItems(head, binding) {
   } catch { return null; }
 }
 
-function validFindings(findings, byId) {
+function validFindings(findings, byId, design) {
   const entries = Array.isArray(findings) ? findings : findings?.items;
   if (!Array.isArray(entries)) throw new Error("screen check: findings need an items list");
   const seen = new Set();
@@ -531,9 +538,10 @@ function validFindings(findings, byId) {
     if (seen.has(entry.id)) throw new Error(`screen check: finding ${entry.id} is given twice`);
     seen.add(entry.id);
     if (!SCREEN_ITEM_OUTCOMES.includes(entry.outcome)) throw new Error(`screen check: finding ${entry.id} needs outcome ${SCREEN_ITEM_OUTCOMES.join(", ")}`);
-    // The saved kind decides what may not hold: a look differs only as a remark; only a look or state may be out of reach.
     if (entry.outcome === "remark" && item.kind !== "look") throw new Error(`screen check: ${entry.id} is not a look item; a difference there holds`);
-    if (entry.outcome === "holds" && item.kind === "look") throw new Error(`screen check: look item ${entry.id} never holds; it is a remark`);
+    if (design && entry.outcome === "remark")
+      throw new Error("screen check: put look findings in the screen comparison with visible or a named noise kind");
+    if (!design && entry.outcome === "holds" && item.kind === "look") throw new Error(`screen check: look item ${entry.id} never holds; it is a remark`);
     if (entry.outcome === "stand-gap" && !["look", "state"].includes(item.kind)) throw new Error(`screen check: stand-gap only on a look or state item (${entry.id})`);
     const evidence = entry.evidence ?? [];
     if (!Array.isArray(evidence) || !evidence.every(file => nonEmpty(file) && path.isAbsolute(file) && fs.statSync(file, { throwIfNoEntry: false })?.isFile()))
@@ -568,7 +576,7 @@ export function writeScreenFindings(head, findings, report, pins, { now = new Da
   pinsBinding(head, pins);
   oneLine(report);
   const design = approvedScreenDesign(pins);
-  if (design) return withTaskMutex(screenRoot(pins), issueOf(pins.file), () => writeFindings(head, findings, report, pins, now, design));
+  if (design) return withTaskMutexes(screenRoot(pins), screenRemarkIssues(design), () => writeFindings(head, findings, report, pins, now, design));
   return writeFindings(head, findings, report, pins, now, null);
 }
 
@@ -576,9 +584,7 @@ function writeFindings(head, findings, report, pins, now, design) {
   const list = readScreenItems(head, pins);
   if (!list) throw new Error("screen check: no saved list of screen items for this head, attempt and mockup; save it with screen-items, or use --outcome");
   const byId = new Map(list.items.map(item => [item.id, item]));
-  const entries = validFindings(findings, byId);
-  if (design && entries.some(entry => entry.outcome === "remark"))
-    throw new Error("screen check: put look findings in the screen comparison with visible or a named noise kind");
+  const entries = validFindings(findings, byId, design);
   const file = screenCheckFile(pins.file, head, true);
   noSymlink(file);
   const same = readScreenCheckFile(head, pins.file);
@@ -606,7 +612,9 @@ function writeFindings(head, findings, report, pins, now, design) {
   if (same?.comparison && findings.comparison && canonical(same.comparison) !== canonical(findings.comparison))
     throw new Error("screen check: the comparison is already recorded on this head");
   const comparisonInput = same?.comparison ?? findings.comparison;
-  const comparison = design ? comparisonInput ? assessScreens(pins, design, comparisonInput, head, list, ordered) : null : undefined;
+  const issue = issueOf(pins.file), root = screenRoot(pins);
+  const accepted = design && comparisonInput ? screenRemarkIssues(design).flatMap(key => acceptedScreenRemarks(root, key)) : [];
+  const comparison = design ? comparisonInput ? assessScreens(pins, design, comparisonInput, head, list, ordered, accepted) : null : undefined;
   const captureDigest = comparison ? screenCaptureDigest(comparison) : null;
   if (same?.comparison && same.captureDigest !== captureDigest) throw new Error("screen check: the recorded screen evidence changed");
   const { outcome, unfinished, holding } = screenVerdict(list, ordered, comparison);
@@ -621,8 +629,7 @@ function writeFindings(head, findings, report, pins, now, design) {
   } catch {}
   // Remarks reach the ledger before the result is visible: a crash in between leaves the check to repeat, never a
   // released round with a remark lost (the ledger keeps ids, so the repeat adds nothing twice).
-  const issue = issueOf(pins.file), root = screenRoot(pins);
-  const decisions = comparison ? screenRoundStatus(root, issue, head, comparison, { record: true }) : [];
+  const decisions = comparison ? screenRoundStatus(root, issue, head, comparison, { record: true, accepted }) : [];
   const added = addRemarks(root, issue, head, fresh.filter(result => result.outcome === "remark").map(result => ({ id: `SC-${result.id}`,
     source: "screen-check", item: result.id, artboard: result.artboard, mode: result.mode, kind: result.kind, expected: result.expectation,
     actual: result.actual, evidence: result.evidence })), now);
@@ -673,11 +680,13 @@ export function readScreenCheck(head, binding) {
       const ids = new Set(list.items.map(item => item.id));
       if (!result.results.every(entry => ids.has(entry?.id) && SCREEN_ITEM_OUTCOMES.includes(entry.outcome))) return null;
       const design = approvedScreenDesign(binding);
-      const comparison = design ? result.comparison ? assessScreens(binding, design, result.comparison, head, list, result.results) : null : undefined;
+      const root = screenRoot(binding), issue = issueOf(binding.file);
+      const accepted = design && result.comparison ? screenRemarkIssues(design).flatMap(key => acceptedScreenRemarks(root, key)) : [];
+      const comparison = design ? result.comparison ? assessScreens(binding, design, result.comparison, head, list, result.results, accepted) : null : undefined;
       if (comparison && result.captureDigest !== screenCaptureDigest(comparison)) return null;
       const verdict = screenVerdict(list, result.results, comparison);
       if (design) return { ...result, ...verdict, screenComparison: comparison,
-        screenDecisions: comparison ? screenRoundStatus(screenRoot(binding), issueOf(binding.file), head, comparison) : [] };
+        screenDecisions: comparison ? screenRoundStatus(root, issue, head, comparison, { accepted }) : [] };
       return verdict.outcome === result.outcome ? { ...result, ...verdict } : null;
     }
     return !attemptItemized(binding.file) && !approvedScreenDesign(binding) && result.results === undefined && SCREEN_OUTCOMES.includes(result.outcome) ? result : null;

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateShipCertificate } from './ship-certificate.mjs';
 import { readQaRecipeFile } from './qa-recipe.mjs';
-import { compareScreens, readScreenDesign, SCREEN_NOISE, screenFindingKey, selectedScreenFiles } from './qa-screen.mjs';
+import { compareScreens, readScreenDesign, SCREEN_NOISE, screenFindingKey, screenRemarkIssues, selectedScreenFiles } from './qa-screen.mjs';
 import { digest as contentDigest } from './runtime.mjs';
 
 const SOURCES = ['task', 'requirement', 'acceptance', 'design', 'heuristic', 'scenario'];
@@ -273,7 +273,8 @@ function certificateScreens(cert, expected, ctx) {
     const candidates = observations.filter(input => input?.images === design.images && (input.issue === undefined || input.issue === design.issue));
     need(candidates.length === 1, 'screen comparison must identify its approved version and source issue');
     observations.splice(observations.indexOf(candidates[0]), 1);
-    const relevant = accepted.filter(row => (row.issue ?? expected.issue) === design.issue);
+    const remarkIssues = cert.scope === 'task' ? screenRemarkIssues(design) : [design.issue];
+    const relevant = accepted.filter(row => remarkIssues.includes(row.issue ?? expected.issue));
     const files = selectedScreenFiles(design, entry.files, { explicit: cert.scope === 'task' });
     const matchingGaps = cert.scope === 'project' ? standGaps.filter(row => row.designIssue === design.issue) : standGaps;
     const result = compareScreens(design, candidates[0], { head: cert.head, accepted: relevant, files, standGaps: matchingGaps, evidenceRoot: folder });

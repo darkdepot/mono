@@ -12,12 +12,15 @@ const owns = (object, key) => Object.hasOwn(object, key);
 const shown = value => value === undefined ? 'отсутствует' : JSON.stringify(value);
 export const SCREEN_NOISE = ['antialiasing', 'font-1px'];
 export const screenFindingKey = ({ screen, point, description }) => JSON.stringify([screen, point, description]);
+export const screenRemarkIssues = ({ issue, polishOf }) => polishOf === undefined ? [issue] : [issue, polishOf];
 
 export function readScreenDesign(manifest, issue) {
   need(path.isAbsolute(manifest ?? '') && fs.lstatSync(manifest).isFile(), 'an absolute design.json file is required');
   const design = readJson(manifest);
   need(text(design?.recordId) && (issue === undefined || design.issue === issue)
     && design.directory === 'design' && /^[a-f0-9]{64}$/.test(design.images ?? ''), 'design record/issue binding is missing');
+  need(design.polishOf === undefined || /^[A-Z][A-Z0-9]*-\d+$/.test(design.polishOf) && design.polishOf !== design.issue,
+    'polish source must name another issue');
   const directory = path.join(path.dirname(manifest), design.directory);
   need(fs.lstatSync(directory).isDirectory(), 'design must be a real directory');
   const files = designArtifactNames(directory);

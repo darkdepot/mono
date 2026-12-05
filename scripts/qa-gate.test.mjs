@@ -104,6 +104,39 @@ test('MONO-612 the current Ship QA gate blocks a visible difference and reports 
   assert.deepEqual(polish.map(row => [row.kind, row.actual]), [['font-1px', noise.description]]);
 });
 
+test('MONO-612 final polish QA inherits only matching acceptance from its source task', t => {
+  const f = fixture(t), original = 'EXAMPLE-2', other = 'EXAMPLE-3';
+  const design = screenDesignFixture(path.join(f.root, 'approved'), f.issue);
+  fs.writeFileSync(design.manifest, JSON.stringify({ ...JSON.parse(fs.readFileSync(design.manifest, 'utf8')), polishOf: original }));
+  const binding = { manifest: design.manifest, images: design.images };
+  const padding = { point: 'card/padding', kind: 'visible', description: 'Card padding is 24px instead of 16px.' };
+  const newPadding = { ...padding, description: 'Card padding is 32px instead of 16px.' };
+  for (const [issue, finding] of [[original, padding], [other, newPadding]]) {
+    acceptScreenRemark(f.root, issue, { screen: 'Settings', point: 'default/card/padding', description: finding.description,
+      decision: 'accept', reason: 'Approved on that task.' });
+  }
+  for (const [head, finding, verdict] of [[f.head, padding, 'passed'], ['c'.repeat(40), newPadding, 'failed']]) {
+    const saved = f.save('task', f.issue, head);
+    const input = { ...f.input, head, scope: 'task', shipCertificate: saved.expected.shipCertificate };
+    f.state.tasks[f.issue] = { head, project: null, polish: true, screenDesigns: [binding] };
+    f.saveState();
+    Object.assign(saved.expected, { screenDesigns: [binding], polish: true, screenNoiseOnly: true, purpose: 'acceptance' });
+    Object.assign(saved.cert, { verdict, screenComparison: [design.capture(f.root, head, undefined, [finding])] });
+    const published = publishPassFile({ ...input, part: 'expected', value: saved.expected });
+    const { screenAccepted } = JSON.parse(fs.readFileSync(published.file, 'utf8'));
+    assert.deepEqual(screenAccepted.map(row => [row.issue, row.description]), [[original, padding.description]]);
+    saved.cert.pass = startPass(input).pass;
+    publishPassFile({ ...input, part: 'report', value: { certificate: 'mono-qa certificate\n' + JSON.stringify(saved.cert) } });
+    const settled = settlePass(input);
+    assert.equal(settled.action, 'closed', settled.reason);
+    const gate = qaDeliveryState(input);
+    assert.equal(gate.state, verdict, gate.reason);
+    if (verdict === 'passed') assert.equal(gate.lists.screenNotes[0].status, 'принято');
+    else assert.equal(gate.lists.holding[0].description, newPadding.description);
+  }
+  assert.deepEqual(readRemarks(f.root, f.issue), []);
+});
+
 test('MONO-612 refinement accounting of final QA keeps the two screens independent', t => {
   const f = fixture(t), sha = letter => letter.repeat(40);
   const screen = name => ({ screen: name });

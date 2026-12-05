@@ -275,7 +275,7 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       if (closed) throw Object.assign(new Error(`QA: ${closed}`), { code: 'QA_PASS_OPEN' });
       const cert = validateQaCertificate(JSON.parse(reportBytes), expected, {
         taskDir: path.join(root, 'qa', target.issue),
-        ...(expected.screenDesigns !== undefined ? { acceptedScreenRemarks: acceptedScreenPassRemarks(root, target.issue, scope, expected.build) } : {}),
+        ...(expected.screenDesigns !== undefined ? { acceptedScreenRemarks: acceptedScreenPassRemarks(root, target.issue, scope, expected.build, expected.screenDesigns) } : {}),
       });
       for (const [name, rows] of Object.entries(qaLists(cert, undefined, { kinded: newRules })))
         (lists[name] ??= []).push(...rows.map(row => ({ ...row, scope })));

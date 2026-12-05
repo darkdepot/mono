@@ -500,14 +500,16 @@ test("MONO-612 approved screens require a comparison; accepted findings and nois
   const capture = (letter, findings) => design.capture(f.root, sha(letter), undefined, findings);
   const padding = { point: "card/padding", description: "Card padding is 24px instead of 16px.", kind: "visible" };
   const noise = { point: "font/baseline", description: "Font baseline shifts one pixel.", kind: "font-1px" };
-  function check(letter, findings) {
+  const itemHold = actual => f.findings([{ id: "L", outcome: "holds", actual, evidence: ["settings.png"] }]);
+  function check(letter, findings, items = itemResult) {
     writeScreenItems(sha(letter), [item], f.pins, { recheck: ["L"] });
-    return writeScreenFindings(sha(letter), { items: itemResult, comparison: capture(letter, findings) }, "host report", f.pins);
+    return writeScreenFindings(sha(letter), { items, comparison: capture(letter, findings) }, "host report", f.pins);
   }
   assert.throws(() => writeScreenCheck(sha("a"), "passed", "claimed pass", f.pins), /approved design requires/);
   writeScreenItems(sha("a"), [item], f.pins);
-  assert.equal(writeScreenFindings(sha("a"), itemResult, "no comparison", f.pins).outcome, "continue");
-  const held = writeScreenFindings(sha("a"), { items: [], comparison: capture("a", [padding, noise]) }, "host report", f.pins);
+  assert.equal(writeScreenFindings(sha("a"), [], "no comparison", f.pins).outcome, "continue");
+  const held = writeScreenFindings(sha("a"), { items: itemHold(padding.description), comparison: capture("a", [padding, noise]) }, "host report", f.pins);
+  assert.deepEqual(held.holding, ["L"]);
   assert.equal(holdOf(f, "a").state, "mismatches");
   for (const png of held.screenComparison.holding[0].evidence.slice(0, 2)) assert.ok(holdOf(f, "a").reason.includes(png));
   assert.equal(held.screenComparison.noise[0].description, noise.description);
@@ -520,12 +522,34 @@ test("MONO-612 approved screens require a comparison; accepted findings and nois
   assert.equal(same.screenComparison.accepted.length, 1);
   assert.equal(readRemarks(f.root, issue)[0].status, "принято");
   assert.equal(readRemarks(f.root, issue)[0].head, undefined);
-  const other = check("c", [{ ...padding, description: "Card padding is 32px instead of 16px." }]);
+  const changed = { ...padding, description: "Card padding is 32px instead of 16px." };
+  const other = check("c", [changed], itemHold(changed.description));
   assert.equal(other.outcome, "mismatches");
   assert.equal(other.screenComparison.accepted.length, 0);
   const built = path.join(f.root, "qa", issue, sha("c"), "build.json");
   fs.writeFileSync(built, JSON.stringify({ ...JSON.parse(fs.readFileSync(built, "utf8")), state: "loading" }));
   assert.equal(holdOf(f, "c").state, "waiting", "the gate refuses a changed build artifact");
+});
+
+test("MONO-612 early polish reads the source task acceptance from its bound design", t => {
+  const f = screenAttempt("mono-screen-polish-"), issue = "MONO-999", original = "MONO-998";
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+  const snapshot = path.join(path.dirname(f.pins.file), "snapshot");
+  fs.unlinkSync(path.join(snapshot, "design/01-screen.png"));
+  const design = screenDesignFixture(snapshot, issue);
+  fs.writeFileSync(design.manifest, JSON.stringify({ ...JSON.parse(fs.readFileSync(design.manifest, "utf8")), polishOf: original }));
+  const padding = { point: "card/padding", kind: "visible", description: "Card padding is 24px instead of 16px." };
+  acceptScreenRemark(f.root, original, { screen: "Settings", point: "default/card/padding", description: padding.description,
+    decision: "accept", reason: "Approved on the original task." });
+  writeScreenItems(sha("a"), [{ id: "L", source: "design", kind: "look", artboard: "settings", mode: "default",
+    expectation: "Settings matches the working file." }], f.pins);
+  const items = f.findings([{ id: "L", outcome: "passed", evidence: ["settings.png"] }]);
+  const comparison = design.capture(f.root, sha("a"), undefined, [padding]);
+  const result = writeScreenFindings(sha("a"), { items, comparison }, "host report", f.pins);
+  assert.equal(result.outcome, "passed");
+  assert.equal(result.screenComparison.accepted[0].description, padding.description);
+  assert.equal(holdOf(f, "a"), null);
+  assert.deepEqual(readRemarks(f.root, issue), []);
 });
 
 test("MONO-612 an early task selects its PNGs from a project snapshot and keeps unreachable evidence tied to the selected image", t => {
@@ -562,7 +586,7 @@ test("MONO-612 the third holding screen comparison asks for an outcome without s
   for (const [index, letter] of ["a", "b", "c"].entries()) {
     writeScreenItems(sha(letter), [item], f.pins, { recheck: ["L"] });
     const comparison = design.capture(f.root, sha(letter), actual => { actual.layout.padding = '24px'; });
-    const result = writeScreenFindings(sha(letter), { items: f.findings([{ id: "L", outcome: "passed", evidence: ["screen.png"] }]), comparison },
+    const result = writeScreenFindings(sha(letter), { items: f.findings([{ id: "L", outcome: "holds", actual: "Card padding changed.", evidence: ["screen.png"] }]), comparison },
       "host report", f.pins);
     assert.equal(result.outcome, "mismatches");
     assert.equal(result.screenComparison.holding[0].origin, "composition");

@@ -98,14 +98,16 @@ export function publishPassFile({ root, issue, head, scope, part, value }) {
   need(SCOPES.includes(scope) && PARTS.includes(part), "scope task|project and part expected|report required");
   need(value !== null && typeof value === "object" && !Array.isArray(value), `${part} must be a JSON object`);
   need(part !== "report" || typeof value.certificate === "string", "a report carries its certificate string");
-  return locked(root, issue, () => {
+  const screenLocks = part === "expected" && value.screenDesigns !== undefined
+    ? screenPassIssues(issue, scope, value.build, value.screenDesigns) : [issue];
+  return withTaskMutexes(root, screenLocks, () => {
     const dir = folder(root, issue, head);
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(folder(root, issue, head), `${scope}-${part}.json`);
     const stat = fs.lstatSync(file, { throwIfNoEntry: false });
     need(!stat || (stat.isFile() && !stat.isSymbolicLink()), `${file} must be a regular file`);
     const saved = part === "expected" && value.screenDesigns !== undefined
-      ? { ...value, screenAccepted: acceptedScreenPassRemarks(root, issue, scope, value.build) } : value;
+      ? { ...value, screenAccepted: acceptedScreenPassRemarks(root, issue, scope, value.build, value.screenDesigns) } : value;
     atomicJson(file, saved);
     return { file };
   });
@@ -198,15 +200,15 @@ function pauseLocked({ root, issue, head, scope, pass, reason, now, journal }) {
 // the file. A report of another pass, a missing item or a changed key keeps the file open and the gate waiting.
 export function settlePass({ root, config, issue, head, scope, shipCertificate, now = new Date().toISOString() }) {
   const file = progressFile(root, issue, head, scope);
-  const saved = scope === "project" ? readFile(path.join(path.dirname(file), "project-expected.json")) : null;
-  const screenLocks = saved?.screenDesigns !== undefined ? screenPassIssues(issue, scope, saved.build) : [issue];
+  const saved = readFile(path.join(path.dirname(file), `${scope}-expected.json`));
+  const screenLocks = saved?.screenDesigns !== undefined ? screenPassIssues(issue, scope, saved.build, saved.screenDesigns) : [issue];
   return withTaskMutexes(root, screenLocks, () => settleLocked({ root, config, issue, head, scope, shipCertificate, now, screenLocks }));
 }
 function settleLocked({ root, config, issue, head, scope, shipCertificate, now, screenLocks }) {
   const { file, progress } = openProgress(root, issue, head, scope, "any");
   const expected = expectedOf(root, issue, head, scope);
-  if (expected.screenDesigns !== undefined && screenPassIssues(issue, scope, expected.build).some(key => !screenLocks.includes(key)))
-    return { action: "waiting", reason: "project screen sources changed while settling; retry with the current build" };
+  if (expected.screenDesigns !== undefined && screenPassIssues(issue, scope, expected.build, expected.screenDesigns).some(key => !screenLocks.includes(key)))
+    return { action: "waiting", reason: "screen sources changed while settling; retry with the current build" };
   if (!sameKey(progress.key, progressKey({ config, issue, head, scope, expected })))
     return { action: "waiting", reason: "the pass key changed since the pass started; start a full pass" };
   const reportFile = path.join(path.dirname(file), `${scope}-report.json`);
@@ -223,16 +225,20 @@ function settleLocked({ root, config, issue, head, scope, shipCertificate, now, 
   if (missing.length) return { action: "waiting", reason: `report of pass ${progress.pass} has no result for ${missing.join(", ")}` };
   // The certificate passes the validator the gate uses, on the gate's inputs, before anything is written: an invalid
   // report is never bound to the closed pass and its remark outcomes never reach remarks.json.
-  let validated;
+  let validated, accepted;
   try {
+    if (expected.screenDesigns !== undefined)
+      accepted = acceptedScreenPassRemarks(root, issue, scope, expected.build, expected.screenDesigns);
     validated = validateQaCertificate(JSON.parse(report), { ...expected, issue, head, scope, mode: expected.mode ?? "ship", recipeSource: qaRecipeSource(config),
       ...(shipCertificate ? { shipCertificate } : {}) }, { taskDir: path.join(root, "qa", issue),
-      ...(expected.screenDesigns !== undefined ? { acceptedScreenRemarks: acceptedScreenPassRemarks(root, issue, scope, expected.build) } : {}) });
+      acceptedScreenRemarks: accepted });
   } catch (error) { return { action: "waiting", reason: `report of pass ${progress.pass} is not a valid certificate: ${error.message}` }; }
   // Every result the pass recorded is the one its certificate states.
   const differs = Object.entries(progress.results ?? {}).filter(([id, entry]) => items.get(id)?.outcome !== entry.result).map(([id]) => id);
   if (differs.length) return { action: "waiting", reason: `report of pass ${progress.pass} states other results than the pass recorded for ${differs.join(", ")}` };
-  const screenDecisions = validated.screens ? screenPassRoundStatus(root, head, validated.screens, { record: true }) : null;
+  const screenDecisions = validated.screens ? screenPassRoundStatus(root, head, validated.screens, {
+    record: true, accepted: scope === "task" ? accepted : undefined,
+  }) : null;
   transferCertificateRemarks(root, issue, cert, expected);
   const marks = new Map(expected.expectedItems.map(item => [item.id, item]));
   const artboards = [...new Set((cert.items ?? []).filter(item => item.carriedFrom === undefined)

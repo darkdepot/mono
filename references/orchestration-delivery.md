@@ -579,8 +579,9 @@ default stays off without an error, and an explicit `screenCheck: true` is refus
   stale result and list aside (`stale-*`) and the head is checked anew; the new
   list keeps every item the stale result left held, blocked or unfinished. Then `qa.mjs
   screen-check --pins <pins> --head <SHA> --findings <file> --report <link>`:
-  each item `passed`, `holds`, `blocked` (behind a broken transition), `remark`
-  (a `look` only; never holds), `transient` (the stand failed) or `stand-gap`
+  each item `passed`, `holds` (including a visible defect on an approved
+  `look`), `blocked` (behind a broken transition), `remark` (legacy `look`
+  without an approved snapshot), `transient` (the stand failed) or `stand-gap`
   (a `look` or `state` the recipe cannot reach). Any `holds` or `blocked`:
   `mismatches` to the worker. Otherwise an item or a whole drawn mode without an
   outcome, or `transient`: `continue`, the round keeps waiting and the watcher
@@ -632,6 +633,8 @@ record the exact accepted screen, point and description using
 requires `--link <screen URL>`. Use the point and description from the result.
 The lookup in `qa/<KEY>/remarks.json` uses those three fields and status
 «принято» across builds. A different description at that point still holds.
+When a polish snapshot names the original task in `polishOf`, both checks also
+read that task's accepted remarks.
 During project QA and held-chain fixes use the task that supplied the screen
 snapshot as `KEY`. Verification and refinement on a later task's build update
 the screen history of that source task.
