@@ -729,3 +729,29 @@ test("MONO-529 Greptile: a held item keeps its kind and place in a refreshed lis
     writeScreenItems(sha("a"), [items[0], { ...items[1], expectation: "Save stores the entry, new mockup." }], f.pins);
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
+
+test('host verification restores, quarantines and refuses changes to Greptile decisions by reserved filename', t => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-host-greptile-'));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const evidence = path.join(scratch, 'evidence');
+  const pins = path.join(scratch, 'root/dispatch/MONO-1-a1/pins.json');
+  const name = (sha, scope) => `${sha.repeat(40)}.greptile-${scope.repeat(64)}.json`;
+  const existing = path.join(evidence, name('a', 'd'));
+  const removed = path.join(evidence, name('b', 'e'));
+  const planted = path.join(evidence, name('c', 'f'));
+  const irregular = path.join(evidence, name('d', 'a'));
+  fs.mkdirSync(evidence);
+  fs.writeFileSync(existing, '{"action":"call","commentId":1}\n');
+  fs.writeFileSync(removed, '{"action":"skip","commentId":2}\n');
+  const snapshot = evidenceSnapshot(evidence, pins);
+  fs.writeFileSync(existing, '{"action":"skip","commentId":3}\n');
+  fs.unlinkSync(removed);
+  fs.writeFileSync(planted, 'invalid JSON');
+  fs.symlinkSync(existing, irregular);
+  const report = evidenceTouched(snapshot, evidence, pins);
+  for (const file of [existing, removed, planted, irregular]) assert.ok(report.includes(path.basename(file)));
+  assert.equal(fs.readFileSync(existing, 'utf8'), '{"action":"call","commentId":1}\n');
+  assert.equal(fs.readFileSync(removed, 'utf8'), '{"action":"skip","commentId":2}\n');
+  assert.equal(fs.lstatSync(planted, { throwIfNoEntry: false }), undefined);
+  assert.equal(fs.lstatSync(irregular, { throwIfNoEntry: false }), undefined);
+});

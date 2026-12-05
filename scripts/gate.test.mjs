@@ -1286,7 +1286,7 @@ test('ship-next-attempt-after-fix: new gate window retains task bot outcome acro
     const gate = path.join(scripts, 'gate.mjs');
     // Isolate GitHub and sealed-preflight I/O; run the actual window/state loop.
     let source = fs.readFileSync(gate, 'utf8');
-    source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, deadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode });', 'const snapshot = readJson(request.fixtureSnapshot);');
+    source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode });', 'const snapshot = readJson(request.fixtureSnapshot);');
     source = source.replace('const proof = await verifyPreflight(request.preflight, snapshot);', 'const proof = { receipt: { path: "fixture-sealed-proof" } };');
     source = source.replace('await publishGreptileCall({ ...scope, head, reason, oncePerPr: !decisionMode });',
       'await request.fixtureCall({ head, reason, oncePerPr: !decisionMode });');
@@ -1682,7 +1682,7 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   fs.cpSync(path.dirname(fileURLToPath(import.meta.url)), scripts, { recursive: true });
   const gate = path.join(scripts, 'gate.mjs');
   let source = fs.readFileSync(gate, 'utf8');
-  source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, deadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode });',
+  source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode });',
     'const snapshot = request.snapshot();');
   source = source.replace('const proof = await verifyPreflight(request.preflight, snapshot);', 'const proof = { receipt: { path: "fixture-sealed-proof" } };');
   source = source.replace('oncePerPr: !decisionMode });', 'oncePerPr: !decisionMode }, { json: request.github });');
@@ -1707,11 +1707,16 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   current.checks = current.checks.slice(0, 1);
   current.isDraft = true;
   current.mergeStateStatus = 'DRAFT';
+  let loseCallResponse = false;
   const github = (...args) => {
     if (args.includes('POST')) {
       const comment = { id: comments.length + 1, user: { login: viewer }, body: args.at(-1).slice('body='.length),
         created_at: new Date().toISOString() };
       comments.push(comment);
+      if (loseCallResponse && comment.body.includes('mono:greptile call')) {
+        loseCallResponse = false;
+        throw new Error('lost GitHub POST response');
+      }
       return comment;
     }
     if (args.includes('--slurp')) return [comments];
@@ -1719,7 +1724,7 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
     return { state: 'open', draft: current.isDraft, head: { sha: current.head } };
   };
   const req = { preflight, repo, number, attempt: 1, stateFile, judgmentFile, github,
-    config: { orchestration: { delivery: { quietSec: 0.001, pollSec: 0.005 } } },
+    config: { orchestration: { delivery: { quietSec: 0.001, pollSec: 0.005, evidenceLimitSec: 60 } } },
     snapshot: () => ({ ...current, greptile: greptilePublications(comments, viewer) }) };
   const decide = (action, reason) => publishGreptileDecision({ repo, number, head: current.head, action, reason, evidenceRoot,
     binding: greptileDecisionBinding(req.preflight, repo, number) }, { json: github });
@@ -1729,12 +1734,25 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   assert.equal(comments.length, 1);
   current.isDraft = false;
   current.mergeStateStatus = 'CLEAN';
-  await assert.rejects(shipGate(req), /bot Greptile call awaiting read-back/);
+  loseCallResponse = true;
+  await assert.rejects(shipGate(req), /lost GitHub POST response/);
   assert.match(comments[1].body, /@greptileai review .*\n\nПричина: Изменение ворот/);
-  await assert.rejects(shipGate(req), /bot reply not seen/);
+  const readState = () => JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  const interrupted = readState();
+  assert.equal(interrupted.greptilePublishingHead, head);
+  atomicJson(stateFile, { ...interrupted, startedAt: Date.now() - 120_000 });
+  const call = comments.pop();
+  await assert.rejects(shipGate(req), /evidence-limit/, 'a pending write alone does not extend the clock');
+  comments.push(call);
+  await assert.rejects(shipGate(req), /bot reply not seen/, 'a published call can recover after base evidence expired');
   assert.equal(comments.length, 2);
+  const pending = readState();
+  assert.match(pending.pendingReason, /^bot /, 'even a poll without watch records bot waiting');
+  call.created_at = new Date(Date.now() - 35 * 60_000).toISOString();
+  const deadline = Date.parse(call.created_at) + 30 * 60_000;
+  atomicJson(stateFile, { ...pending, botDeadline: deadline + 1000, greptileWait: { deadline, outcome: null } });
   current.inlineComments = [{ user: { login: 'greptile-apps[bot]' }, commit_id: head,
-    created_at: comments[1].created_at, body: 'Inline review' }];
+    created_at: call.created_at, body: 'Inline review' }];
   assert.match(await shipGate({ ...req, watch: true }), /Бот: ответил.*Вызовов Greptile: 1/);
   const nextHead = 'b'.repeat(40);
   current.head = nextHead;

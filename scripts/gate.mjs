@@ -1110,35 +1110,49 @@ export async function shipGate(request) {
   // A restart after pure bot waiting still gets one bounded final read/quiet pause.
   const expiredBotWindow = bot?.startedAt != null && Date.now() >= bot.startedAt + GREPTILE_WINDOW_MS;
   const expiredCallWindow = previous.greptileWait?.deadline != null && Date.now() >= previous.greptileWait.deadline;
-  const recoveryDeadline = (expiredBotWindow || expiredCallWindow) && previous.pendingReason?.startsWith('bot ')
+  let recoveryDeadline = (expiredBotWindow || expiredCallWindow) && previous.pendingReason?.startsWith('bot ')
     ? Date.now() + config.quietSec * 1000 + 30_000 : 0;
   const botLimit = () => bot.startedAt + GREPTILE_WINDOW_MS + (config.quietSec + config.pollSec) * 1000;
   let botDeadline = Math.max(previous.botDeadline ?? 0, bot?.startedAt != null && !bot.outcome ? botLimit() : 0);
   const deadlineFor = () => Math.max(evidenceDeadline, recoveryDeadline, botDeadline);
-  let deadline = deadlineFor();
+  let deadline = deadlineFor(), checkedUnconfirmedCall = false;
   while (true) {
-    requireThat(Date.now() < deadline, "evidence-limit: предел доказательств");
+    const expired = Date.now() >= deadline;
+    const recoverUnconfirmedCall = expired && decisionMode && previous.greptilePublishingHead === head && !checkedUnconfirmedCall;
+    requireThat(!expired || recoverUnconfirmedCall, "evidence-limit: предел доказательств");
+    if (recoverUnconfirmedCall) checkedUnconfirmedCall = true;
+    const readDeadline = recoverUnconfirmedCall ? Date.now() + 30_000 : deadline;
     try {
       const since = request.preflight.pins?.file
         ? fs.statSync(path.join(path.dirname(request.preflight.pins.file), 'pins.json')).mtimeMs : 0;
-      const snapshot = readShipSnapshot(request.repo, request.number, deadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode });
+      const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode });
       requireThat(request.preflight?.collect === false, "ship requires preflight collect:false request");
       const proof = await verifyPreflight(request.preflight, snapshot);
       const judgment = readJson(request.judgmentFile);
       const now = Date.now();
       const publications = snapshot.greptile ?? { decisions: [], calls: [], unmarked: 0 };
       const decision = decisionMode ? readGreptileDecision(request.preflight, request.repo, request.number, publications) : null;
+      if (recoverUnconfirmedCall) {
+        const observed = publications.calls.findLast(call => call.head === head);
+        requireThat(observed && decision?.action === 'call', "evidence-limit: предел доказательств");
+        recoveryDeadline = now + config.quietSec * 1000 + 30_000;
+        deadline = deadlineFor();
+      }
       if (decisionMode && !decision) throw new ShipPending('ждёт решения ведущего о Greptile');
       const reason = greptileCallReason({ snapshot, policy, decision, publications, settled: bot?.outcome });
       if (reason) {
         requireThat(judgment?.head === head, "judgment missing or stale");
+        if (decisionMode) {
+          previous = { ...previous, greptilePublishingHead: head, pendingReason: 'bot Greptile call awaiting read-back' };
+          atomicJson(request.stateFile, previous);
+        }
         const call = await publishGreptileCall({ ...scope, head, reason, oncePerPr: !decisionMode });
         // Preserve the new deadline even if publication occurred just before the evidence limit.
         if (decisionMode) {
           const callDeadline = call.at + GREPTILE_WINDOW_MS;
           botDeadline = Math.max(botDeadline, callDeadline + (config.quietSec + config.pollSec) * 1000);
           deadline = deadlineFor();
-          previous = { ...previous, botDeadline, pendingReason: 'bot Greptile call awaiting read-back',
+          previous = { ...previous, greptilePublishingHead: null, botDeadline, pendingReason: 'bot Greptile call awaiting read-back',
             greptileWait: { deadline: callDeadline, outcome: null } };
           atomicJson(request.stateFile, previous);
         }
@@ -1162,9 +1176,10 @@ export async function shipGate(request) {
       if (now - state.lastEventAt >= config.quietSec * 1000) return `current-head evidence complete and quiet period passed; Бот: ${outcome}; preflight receipt: ${proof.receipt.path}; ${greptileCertificateLines(publications).join('; ')}`;
       requireThat(request.watch === true, "current-head evidence quiet period pending");
     } catch (error) {
-      if (!(error instanceof ShipPending) || request.watch !== true) throw error;
+      if (!(error instanceof ShipPending)) throw error;
       previous = { ...previous, lastEventAt: error.botWaiting ? previous.lastEventAt : Date.now(), pendingReason: error.message };
       atomicJson(request.stateFile, previous);
+      if (request.watch !== true) throw error;
     }
     await new Promise(resolve => setTimeout(resolve, Math.max(0, Math.min(config.pollSec * 1000, 30_000, deadline - Date.now()))));
   }

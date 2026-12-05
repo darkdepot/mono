@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { atomicJson, digest, readJson, withLock } from './runtime.mjs';
 import { ghJson, readPrIssueComments, SHIP_MARKER } from './pr-publications.mjs';
+import { hostRunsInProgress } from './review-rounds.mjs';
 
 export const GREPTILE_CHECK = 'Greptile Review';
 export const GREPTILE_WINDOW_MS = 30 * 60_000;
@@ -86,6 +87,8 @@ export function readGreptileDecision(preflight, repo, number, publications) {
     need(manual.length <= 1, 'ambiguous Greptile decision on this head');
     return manual.length ? { action: manual[0].action, reason: manual[0].reason } : null;
   }
+  const root = path.dirname(path.dirname(path.dirname(preflight.pins.file)));
+  need(!hostRunsInProgress(root).length, 'Greptile decision waits for host verification to settle');
   const file = decisionFile(preflight.evidenceRoot, binding);
   if (!fs.existsSync(file)) return null;
   need(fs.lstatSync(file).isFile(), 'Greptile decision must be a regular evidence file');

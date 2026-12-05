@@ -39,6 +39,8 @@ const issueOfAttempt = (receiptPins, pinsFile) => typeof receiptPins === "string
 // MONO-483: the attempt's host-owned control files beside the launch pins (task-changes.json, review-retries.json)
 // are judged too: the run has host rights, and a planted task change or review retry would steer the review gate.
 const CONTROL_FILES = ["task-changes.json", "review-retries.json"];
+// The filename reserves this host-owned record even if a run supplies invalid JSON or another binding.
+const GREPTILE_DECISION_FILE = /^[a-f0-9]{40}\.greptile-[a-f0-9]{64}\.json$/;
 // Control files whose entries a refused startup may void during the run: each is restored under its own lock.
 const VOIDABLE = { "review-retries.json": "review-retries.lock" };
 // MONO-482 review: the run's host rights reach every attempt of the root, so the control files of every attempt
@@ -63,11 +65,22 @@ export function evidenceSnapshot(evidenceRoot, pinsFile) {
     if (!fs.existsSync(directory)) continue;
     for (const name of fs.readdirSync(directory).filter(name => name.endsWith(".json"))) {
       const file = path.join(directory, name);
-      let bytes; try { if (!fs.lstatSync(file).isFile()) continue; bytes = fs.readFileSync(file); } catch { continue; }
-      let ours = false;
-      try { const pins = JSON.parse(bytes).receipt?.pins?.file; ours = attemptOf(pins, pinsFile) || (directory === path.join(evidenceRoot, "history") && issueOfAttempt(pins, pinsFile)); } catch {}
-      files.push([file, { hash: crypto.createHash("sha256").update(bytes).digest("hex"), ours, history: directory === path.join(evidenceRoot, "history"),
-        ...(ours ? { bytes: bytes.toString("base64") } : {}) }]);
+      const history = directory === path.join(evidenceRoot, "history");
+      const decision = !history && GREPTILE_DECISION_FILE.test(name);
+      let bytes;
+      try {
+        if (!fs.lstatSync(file).isFile()) {
+          if (decision) files.push([file, { hash: "irregular", ours: true, history, decision }]);
+          continue;
+        }
+        bytes = fs.readFileSync(file);
+      } catch { continue; }
+      let ours = decision;
+      if (!decision) {
+        try { const pins = JSON.parse(bytes).receipt?.pins?.file; ours = attemptOf(pins, pinsFile) || (history && issueOfAttempt(pins, pinsFile)); } catch {}
+      }
+      files.push([file, { hash: crypto.createHash("sha256").update(bytes).digest("hex"), ours, history,
+        ...(decision ? { decision } : {}), ...(ours ? { bytes: bytes.toString("base64") } : {}) }]);
     }
   }
   return files;
@@ -106,11 +119,11 @@ export function evidenceTouched(snapshot, evidenceRoot, pinsFile) {
   for (const [file, old] of before) {
     if (old.cache) continue;
     const now = after.get(file);
-    if (now?.hash === old.hash || (!old.history && !old.control && !now?.ours)) continue;
+    if (now?.hash === old.hash || (!old.history && !old.control && !old.decision && !now?.ours)) continue;
     touched.push(old.control ? controlLabel(file, pinsFile) : path.relative(evidenceRoot, file));
     if (old.control && VOIDABLE[path.basename(file)] && old.bytes !== undefined) restoreVoidable(file, old.bytes);
     else if (old.ours && old.bytes !== undefined) { fs.rmSync(file, { recursive: true, force: true }); fs.writeFileSync(file, Buffer.from(old.bytes, "base64"), { flag: "wx" }); }
-    else if (old.control) fs.rmSync(file, { recursive: true, force: true });
+    else if (old.control || old.decision) fs.rmSync(file, { recursive: true, force: true });
     else if (now?.ours) quarantineEvidence(evidenceRoot, file);
   }
   for (const [file, now] of after) {

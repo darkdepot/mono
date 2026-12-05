@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
 import { atomicJson, canonical, digest, readJson, isMain, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, REVIEW_PRODUCER } from "../runtime.mjs";
 import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, pinnedShipPolicy, retireFiles } from "./command-state.mjs";
-import { readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, hostRunMarker, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest } from "../review-rounds.mjs";
+import { readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, hostRunMarker, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest } from "../review-rounds.mjs";
 
 import { greptileDecisionBinding, greptileDecisionInput, publishGreptileDecision } from '../greptile-ship.mjs';
 import { ghJson, pushesTo } from '../pr-publications.mjs';
@@ -16,6 +16,7 @@ export async function decideGreptile(options, { json = ghJson, verify } = {}) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? '') || !Number.isSafeInteger(number) || number < 1 || !/^[a-f0-9]{40}$/.test(head ?? ''))
     throw new Error('collector decide requires --repo, --pr and --head');
   return withLock(path.join(root, 'launch.lock'), async () => {
+    if (hostRunsInProgress(root).length) throw new Error('Greptile decision waits for host verification to settle');
     const entry = registryEntry(root, issue, attempt), pins = effectivePins(entry);
     const origin = execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: entry.worktree, encoding: 'utf8' }).trim();
     if (!pushesTo(origin, repo)) throw new Error('PR repository differs from this attempt origin');

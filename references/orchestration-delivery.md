@@ -724,8 +724,9 @@ In on-demand mode the orchestrator runs the host's
 --pr N --head SHA --decision call|skip --reason TEXT` after a clean receipt,
 including a receipt already in history. The collector verifies the attempt and
 PR head, publishes the marked decision with its reason, and stores the binding
-and publication ID in `evidenceRoot`. Worker requests cannot supply this
-decision. An orchestrated worker cannot use `ship-pr.mjs decide` or `mention`.
+and publication ID in `evidenceRoot`. The host verification snapshot protects
+these files and decisions wait for that run to settle. Worker requests cannot
+supply this decision. An orchestrated worker cannot use `ship-pr.mjs decide` or `mention`.
 
 The leader calls for code after clean review, skips text-only PRs, and calls
 again on a new reviewed head only for a named risk. Ready requires the decision.
