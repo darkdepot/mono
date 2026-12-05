@@ -158,7 +158,9 @@ test('Claude evidence checks the live init fixture and refuses a mismatched assi
   assert.throws(() => verifyAgentModel([assistant], route), /scout .*не подтвердила модель/);
   assert.throws(() => verifyAgentModel([{ ...init, model: 'another-model' }, assistant], route), /scout .*another-model/);
   assert.throws(() => verifyAgentModel([init, { ...assistant, message: { model: 'another-model' } }], route), /scout .*не подтвердила модель/);
-  assert.throws(() => verifyAgentModel([init, reply], route), /усилие не подтверждено/);
+  assert.deepEqual(verifyAgentModel([init, reply], route), {
+    model: init.model, effort: null, session: init.session_id, evidence: 'init + assistant',
+  });
   assert.throws(() => verifyAgentModel([init, { ...assistant, effort: 'high' }], route), /записано high.*ожидалось medium/);
 });
 
@@ -174,12 +176,12 @@ test('Claude binds a transcript by session and assistant IDs and checks the link
   assert.throws(() => verifyAgentModel([init, reply], route, {
     transcript: [request, { ...stored, effort: 'high' }],
   }), /записано high.*ожидалось medium/);
-  assert.throws(() => verifyAgentModel([init, reply], route, {
+  assert.equal(verifyAgentModel([init, reply], route, {
     transcript: [request, { ...stored, sessionId: 'foreign' }],
-  }), /усилие не подтверждено/);
-  assert.throws(() => verifyAgentModel([init, reply], route, {
+  }).effort, null);
+  assert.equal(verifyAgentModel([init, reply], route, {
     transcript: [request, { ...stored, uuid: 'foreign' }],
-  }), /усилие не подтверждено/);
+  }).effort, null);
 });
 
 test('a failed Claude login probe from the Codex sandbox does not tell a logged-in owner to log in again', async t => {
@@ -225,7 +227,10 @@ if (args.includes('auth')) {
 }
 const value = arg => args[args.indexOf(arg) + 1];
 const input = fs.readFileSync(0, 'utf8');
-fs.writeFileSync(${JSON.stringify(observed)}, JSON.stringify({ args, input, key: process.env.ANTHROPIC_API_KEY }));
+const { GH_CONFIG_DIR, ENABLE_TOOL_SEARCH, MCP_CONNECTION_NONBLOCKING } = process.env;
+fs.writeFileSync(${JSON.stringify(observed)}, JSON.stringify({
+  args, input, key: process.env.ANTHROPIC_API_KEY, GH_CONFIG_DIR, ENABLE_TOOL_SEARCH, MCP_CONNECTION_NONBLOCKING,
+}));
 if (input.includes('stderr model refusal')) {
   console.error('[claude-code:unrecognized_model] unrelated-private-value');
   process.exit(1);
@@ -244,13 +249,19 @@ const assistant = { type: 'assistant', uuid: 'reply', message: { model } };
 if (!input.includes('missing effort')) {
   fs.writeFileSync(path.join(directory, session + '.jsonl'), JSON.stringify({ ...assistant, sessionId: session, effort }) + '\\n');
 }
-console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: session, model, cwd }));
+const allowedTools = args.includes('--allowedTools') ? args.slice(args.indexOf('--allowedTools') + 1) : [];
+const linear = allowedTools.includes('mcp__linear__get_issue');
+const mcp_servers = linear ? [{ name: 'linear', status: input.includes('unavailable source') ? 'needs-auth' : 'connected' }] : [];
+const tools = input.includes('missing source tools') ? [] : allowedTools;
+console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: session, model, cwd, mcp_servers, tools }));
 console.log(JSON.stringify({ ...assistant, session_id: session }));
-console.log(JSON.stringify({ type: 'result', is_error: false, result: 'scout finding' }));
+const permission_denials = input.includes('denied tool') ? [{ tool_name: 'Bash' }] : [];
+console.log(JSON.stringify({ type: 'result', is_error: false, result: 'scout finding', permission_denials }));
 `);
   fs.chmodSync(binary, 0o700);
   const env = { ...process.env, PATH: f.dir + path.delimiter + process.env.PATH,
-    CLAUDE_CONFIG_DIR: path.join(f.dir, 'test-claude'), ANTHROPIC_API_KEY: 'test-placeholder' };
+    CLAUDE_CONFIG_DIR: path.join(f.dir, 'test-claude'), ANTHROPIC_API_KEY: 'test-placeholder',
+    GH_CONFIG_DIR: path.join(f.dir, 'test-gh') };
   delete env.MONO_LOGIN_PROBE_BIN;
   const run = (kind, host, log, extra = []) => spawnSync(process.execPath, [launcher, 'scout',
     '--role', 'scout', '--kind', kind, '--host', host, '--config', file, '--prompt', prompt, '--log', path.join(f.dir, log), ...extra],
@@ -273,6 +284,7 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'scout fin
   assert.deepEqual(launch.args.slice(launch.args.indexOf('--allowedTools') + 1),
     ['Read', 'Glob', 'Grep', 'Bash(git log *)', 'Bash(gh pr list *)']);
   assert.equal(launch.key, undefined);
+  assert.equal(launch.GH_CONFIG_DIR, env.GH_CONFIG_DIR);
 
   const linear = f.write('linear.json', { mcpServers: { linear: { type: 'http', url: 'https://example.invalid/mcp' } } });
   const connection = ['--mcp-config', linear];
@@ -289,13 +301,25 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'scout fin
   assert.equal(linearLaunch.args[linearLaunch.args.indexOf('--tools') + 1], '');
   assert.match(linearLaunch.input, /Найди связанную инициативу и прочитай апдейты проекта\./);
   assert.ok(!linearLaunch.input.includes(task));
+  assert.equal(linearLaunch.GH_CONFIG_DIR, undefined);
+  assert.equal(linearLaunch.ENABLE_TOOL_SEARCH, 'false');
+  assert.equal(linearLaunch.MCP_CONNECTION_NONBLOCKING, 'false');
 
+  for (const promptText of ['unavailable source', 'missing source tools', 'denied tool']) {
+    f.write('prompt.md', promptText);
+    const refused = run('linear', claudeHost, promptText + '.jsonl', connection);
+    assert.equal(refused.status, 1, refused.stderr);
+    assert.equal(refused.stdout, '');
+    assert.match(refused.stderr, promptText === 'denied tool' ? /отказал в доступе к инструменту/ : /источник linear недоступен/);
+  }
+
+  const beforeBroad = fs.readFileSync(observed, 'utf8');
   f.write('linear.json', { mcpServers: { linear: {}, other: {} } });
   const broad = run('linear', claudeHost, 'broad.jsonl', connection);
   assert.equal(broad.status, 1);
   assert.match(broad.stderr, /scout .*только для linear/);
   assert.ok(!fs.existsSync(path.join(f.dir, 'broad.jsonl')));
-  assert.deepEqual(JSON.parse(fs.readFileSync(observed, 'utf8')), linearLaunch);
+  assert.equal(fs.readFileSync(observed, 'utf8'), beforeBroad);
 
   f.write('prompt.md', 'another model');
   const mismatch = run('web', claudeHost, 'web.jsonl');
@@ -325,9 +349,10 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'scout fin
   assert.match(wrongEffort.stderr, /записано high.*ожидалось low/);
   f.write('prompt.md', 'missing effort');
   const missingEffort = run('code', claudeHost, 'missing-effort.jsonl');
-  assert.equal(missingEffort.status, 1, missingEffort.stderr);
-  assert.equal(missingEffort.stdout, '');
-  assert.match(missingEffort.stderr, /усилие не подтверждено/);
+  assert.equal(missingEffort.status, 0, missingEffort.stderr);
+  assert.equal(JSON.parse(missingEffort.stdout).effort, null);
+  const missingEffortLaunch = JSON.parse(fs.readFileSync(observed, 'utf8'));
+  assert.equal(missingEffortLaunch.args[missingEffortLaunch.args.indexOf('--effort') + 1], 'low');
 
   const name = 'mono-fixture-research';
   const stageDefinition = f.write('stage.md', renderAgentDefinition(

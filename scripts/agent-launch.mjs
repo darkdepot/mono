@@ -106,8 +106,9 @@ function observedClaudeModel(observed, requested) {
 
 const sessionId = event => event?.session_id ?? event?.sessionId;
 
-function confirmClaudeEffort(events, responses, transcript, route) {
+function observedClaudeEffort(events, responses, transcript, route) {
   const checks = [...events, ...transcript];
+  let observed = route.effort;
   for (const response of responses) {
     const sameAgent = row => sessionId(row) === sessionId(response) && row.agentId === response.agentId;
     // stream-json can omit effort. Only the transcript's copy of this response
@@ -122,10 +123,11 @@ function confirmClaudeEffort(events, responses, transcript, route) {
       if (row.type === 'api-request' && refs.has(row.id) && sameAgent(row)) effort.push(row.params?.output_config?.effort);
     }
     const recorded = effort.filter(value => value != null);
-    if (!recorded.length) reject(route.role, route, 'усилие не подтверждено в записи сессии Claude');
+    if (!recorded.length) observed = null;
     const mismatch = recorded.find(value => value !== route.effort);
     if (mismatch !== undefined) reject(route.role, route, `усилие не совпадает (записано ${mismatch}, ожидалось ${route.effort})`);
   }
+  return observed;
 }
 
 export function verifyAgentModel(events, route, { turn, native = false, transcript = [] } = {}) {
@@ -151,8 +153,8 @@ export function verifyAgentModel(events, route, { turn, native = false, transcri
   if (invalidInit || mixedSessions || !observedClaudeModel(model, route.model) || !models.length || models.some(value => value !== model)) {
     reject(route.role, route, 'запись сессии Claude не подтвердила модель' + (model ? ` (записано ${model})` : ''));
   }
-  confirmClaudeEffort(events, responses, transcript, route);
-  return { model, effort: route.effort, session, evidence: init ? 'init + assistant' : 'assistant' };
+  const effort = observedClaudeEffort(events, responses, transcript, route);
+  return { model, effort, session, evidence: init ? 'init + assistant' : 'assistant' };
 }
 
 const linearReads = ['get_issue', 'list_issues', 'list_comments', 'get_project', 'list_projects',
@@ -175,7 +177,7 @@ function scoutPermissions(kind, configFile) {
   } else if (kind === 'linear') throw new Error('нет отдельного MCP-файла с существующим подключением Linear');
   const reads = configFile ? (kind === 'linear' ? linearReads : exaReads).map(name => `mcp__${server}__${name}`) : [];
   const allowed = [...builtIns[kind].filter(tool => tool !== 'Bash'), ...reads, ...(kind === 'code' ? codeCommands : [])];
-  return { mcp, allowed };
+  return { mcp, allowed, server: configFile ? server : null, reads };
 }
 
 export async function runClaudeScout(options) {
@@ -192,7 +194,7 @@ export async function runClaudeScout(options) {
     '--disallowedTools', source.fields.get('disallowedTools'), '--allowedTools', ...permissions.allowed];
   const task = options.task ? fs.readFileSync(options.task, 'utf8') : '';
   if (options.task && !task.trim()) reject(route.role, route, 'файл задания разведчика пуст');
-  return runClaudePrint(route, options, args, [source.body, task].filter(Boolean).join('\n\n') + '\n\n');
+  return runClaudePrint(route, options, args, [source.body, task].filter(Boolean).join('\n\n') + '\n\n', permissions);
 }
 
 async function runClaudeStageProbe(options) {
@@ -238,8 +240,14 @@ function claudePrintFailure(result, launchArgs) {
     result.status !== 0 ? `Claude Code вернул код ${result.status}` : 'Claude Code не вернул итог запуска';
 }
 
-function runClaudePrint(route, options, args, prefix = '') {
+function runClaudePrint(route, options, args, prefix = '', permissions = null) {
   const env = Object.fromEntries(subscriptionEnv.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]]));
+  if (permissions && options.kind === 'code' && process.env.GH_CONFIG_DIR) env.GH_CONFIG_DIR = process.env.GH_CONFIG_DIR;
+  if (permissions?.server) {
+    // The scout has no ToolSearch permission. Load its one connector at startup.
+    env.ENABLE_TOOL_SEARCH = 'false';
+    env.MCP_CONNECTION_NONBLOCKING = 'false';
+  }
   const prompt = fs.readFileSync(options.prompt, 'utf8');
   if (!prompt.trim()) reject(route.role, route, 'файл задания пуст');
   const log = fs.openSync(options.log, 'wx', 0o600);
@@ -261,6 +269,14 @@ function runClaudePrint(route, options, args, prefix = '') {
   }
   const init = events.find(event => event.type === 'system' && event.subtype === 'init');
   if (init?.session_id !== id) reject(route.role, route, 'запись запуска Claude не подтвердила идентификатор сессии');
+  if (permissions?.server) {
+    const servers = init.mcp_servers;
+    if (!Array.isArray(servers) || servers.length !== 1 || servers[0]?.name !== permissions.server || servers[0]?.status !== 'connected' ||
+        !Array.isArray(init.tools) || !permissions.reads.some(tool => init.tools.includes(tool))) {
+      reject(route.role, route, `источник ${permissions.server} недоступен в записи запуска Claude`);
+    }
+  }
+  if (permissions && end.permission_denials?.length) reject(route.role, route, 'Claude Code отказал в доступе к инструменту');
   let transcriptPath;
   let transcript;
   try {
