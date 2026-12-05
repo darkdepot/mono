@@ -2,10 +2,44 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { atomicJson, canonical, digest, readJson, isMain, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, REVIEW_PRODUCER } from "../runtime.mjs";
-import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, retireFiles } from "./command-state.mjs";
+import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, pinnedShipPolicy, retireFiles } from "./command-state.mjs";
 import { readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, hostRunMarker, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest } from "../review-rounds.mjs";
+
+import { verifyPreflight } from '../gate.mjs';
+import { pushesTo } from '../ship-pr.mjs';
+import { greptileDecisionBinding, greptileDecisionInput, publishGreptileDecision } from '../greptile-ship.mjs';
+import { ghJson } from '../pr-publications.mjs';
+
+export async function decideGreptile(options, { json = ghJson, verify = verifyPreflight } = {}) {
+  const { root, issue, attempt, repo, number, head } = options;
+  const decision = greptileDecisionInput(options.decision, options.reason);
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? '') || !Number.isSafeInteger(number) || number < 1 || !/^[a-f0-9]{40}$/.test(head ?? ''))
+    throw new Error('collector decide requires --repo, --pr and --head');
+  return withLock(path.join(root, 'launch.lock'), async () => {
+    const entry = registryEntry(root, issue, attempt), pins = effectivePins(entry);
+    const origin = execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: entry.worktree, encoding: 'utf8' }).trim();
+    if (!pushesTo(origin, repo)) throw new Error('PR repository differs from this attempt origin');
+    validateEvidenceGrants(pins.evidenceRoot, [pins.worktree, pins.root, ...pins.workerWritableRoots]);
+    const request = readLedger(root, issue, attempt).findLast(({ admission, result }) =>
+      admission.request.head === head && !admission.refusal && (!result || result.status === 'done'))?.admission.request;
+    if (!request) throw new Error('no clean review receipt for this PR head in this attempt');
+    const policy = pinnedShipPolicy(request);
+    if ((policy.effectiveGreptileMode ?? policy.shipBotMode) !== 'on-demand') throw new Error('decide requires Greptile on-demand');
+    const checkPr = (pr, base = pr.base?.sha) => {
+      if (pr.state !== 'open' || pr.head?.sha !== head || pr.head.ref !== pins.branch ||
+          pr.head.repo?.full_name?.toLowerCase() !== repo.toLowerCase() || pr.base?.sha !== base)
+        throw new Error('PR branch, head or base differs from this attempt');
+    };
+    const pr = json('api', `repos/${repo}/pulls/${number}`);
+    checkPr(pr);
+    // Verify the admitted request by collection ID, even if a later receipt replaced the mutable head file.
+    await verify(request, { head, baseRefOid: pr.base.sha });
+    return publishGreptileDecision({ repo, number, head, ...decision, evidenceRoot: pins.evidenceRoot,
+      binding: greptileDecisionBinding(request, repo, number) }, { json, beforeWrite: current => checkPr(current, pr.base.sha) });
+  });
+}
 
 const lockPath = ({ root, issue, attempt }) => collectorLock(root, issue, attempt);
 const logPath = ({ root, issue, attempt }) => path.join(root, "reports", `${issue}-collector-a${attempt}.log`);
@@ -324,8 +358,8 @@ export function collectorStop(options, signal = "SIGTERM", { reclaimStale = true
 if (isMain(import.meta.url)) {
   try {
     const [command, ...rest] = process.argv.slice(2), args = commandFlags(rest, ["foreground"]);
-    allowedFlags(args, ["root", "issue", "attempt", "foreground"]);
-    if (command === "--help" || args.help) console.log("Usage: collector.mjs start|stop|status --root DIR --issue KEY --attempt N\nOrchestrator side, outside worker sandboxes. Attempt launch and resume start it; start here only restarts a stopped collector. It waits for the worker's round request reports/KEY-round-aN.json, admits it into consumed/KEY-aN/rounds/ (a new collectionId only after every earlier round has a result; the same collectionId never with another request) and records one result per round: done, refused or failed. Recovery uses receipt history and dead isolated process trees; unknown/live locks refuse. It exits when the attempt leaves the registry.");
+    allowedFlags(args, ["root", "issue", "attempt", ...(command === "decide" ? ["repo", "pr", "head", "decision", "reason"] : ["foreground"])]);
+    if (command === "--help" || args.help) console.log("Usage: collector.mjs start|stop|status --root DIR --issue KEY --attempt N\n       collector.mjs decide --root DIR --issue KEY --attempt N --repo OWNER/REPO --pr N --head SHA --decision call|skip --reason TEXT\nOrchestrator side, outside worker sandboxes. Attempt launch and resume start it; start here only restarts a stopped collector. It waits for the worker's round request reports/KEY-round-aN.json, admits it into consumed/KEY-aN/rounds/ (a new collectionId only after every earlier round has a result; the same collectionId never with another request) and records one result per round: done, refused or failed. Recovery uses receipt history and dead isolated process trees; unknown/live locks refuse. It exits when the attempt leaves the registry.");
     else {
       const options = { root: args.root, issue: args.issue, attempt: Number(args.attempt) };
       if (command === "start" && args.foreground) {
@@ -360,6 +394,8 @@ if (isMain(import.meta.url)) {
       } else if (command === "start") console.log(JSON.stringify(await collectorStart(options)));
       else if (command === "stop") console.log(JSON.stringify(collectorStop(options)));
       else if (command === "status") console.log(JSON.stringify(collectorStatus(options)));
+      else if (command === "decide") console.log(JSON.stringify(await decideGreptile({ ...options, repo: args.repo, number: Number(args.pr),
+        head: args.head, decision: args.decision, reason: args.reason })));
       else throw new Error(`unknown command ${command}`);
     }
   } catch (error) { console.error(`collector: ${error.message}`); process.exitCode = 1; }

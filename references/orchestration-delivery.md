@@ -710,24 +710,35 @@ Receipts carry no signature: `evidenceRoot` sits outside every worker grant
 (launch, gate and collector check it), so its regular files under `history/` are
 the receipts; older signed envelopes still read. No command writes to Linear.
 
-Ship pins capture orchestration.ship.botChecks from the immutable base: unique
-names, default ["Greptile Review"], [] means no bot. Workers cannot override them.
-New attempts use the pinned Ship gate's persistent thirty-minute bot clock from
-first fully green mandatory CI; no reset on fixes/restart, no bot-timeout park.
-Timely P1 is fixed in the PR, P2 fixed or answered in botRemarks; no re-wait on later heads.
-The worker makes such a fix (and a failed-CI fix) as a ship fix in its own session:
-round per path, reply/resolve, next gate attempt. No amend, resume or task change
-from the orchestrator; Ship parks only for a decision or an unavailable environment.
-The certificate records Бот: ответил|молчал|нет; installed Deploy waives only bot
-checks/late bot remarks with that line. CI and owner remarks remain blockers.
-Bot checks must not be required by branch protection (Mono requires only validate).
-Products set [] only after installing this compatible release and restarting orchestration.
+### Greptile decisions
 
-Attempts from before the bot clock end before this release installs in quiescence;
-no bot-unavailability amendment exists. ROUND_LIMIT stays 3, REVIEW_PRODUCER,
-verification fields and the PR body marker stay.
-A ship-fix still names a new gate attempt/stateFile/head/proof and preserves old
-state; task bot clock in reports/<Issue>-a<attempt>-ship-bot.json survives all of them.
+Ship pins capture `orchestration.ship.botChecks` and the optional Greptile mode
+from the immutable base. For `own`, the base's `.greptile/config.json` decides
+whether `autoReview: []` requires an on-demand decision. `none` skips Greptile.
+Auto-review and legacy products that expect Greptile keep the existing wait
+from green mandatory CI and get one call from Ship if Greptile is silent. The
+other configured bots keep the green-CI clock.
+
+In on-demand mode the orchestrator runs the host's
+`collector.mjs decide --root DIR --issue KEY --attempt N --repo OWNER/REPO
+--pr N --head SHA --decision call|skip --reason TEXT` after a clean receipt,
+including a receipt already in history. The collector verifies the attempt and
+PR head, publishes the marked decision with its reason, and stores the binding
+and publication ID in `evidenceRoot`. Worker requests cannot supply this
+decision. An orchestrated worker cannot use `ship-pr.mjs decide` or `mention`.
+
+The leader calls for code after clean review, skips text-only PRs, and calls
+again on a new reviewed head only for a named risk. Ready requires the decision.
+Ship publishes the call after draft exit, waits thirty minutes from that
+publication, and reports the outcome and call count. A later skip preserves
+an earlier answer. Greptile's security check is advisory and cannot answer a call.
+
+Timely P1 is fixed in the PR. P2 is fixed or answered in `botRemarks`.
+The worker follows the same ship-fix path for failed CI, with a new gate
+attempt/stateFile/head/proof and preserved previous state. The automatic bot
+clock in `reports/<Issue>-a<attempt>-ship-bot.json` survives those changes.
+The certificate keeps `Бот: ответил|молчал|нет` for Deploy. Branch-required CI
+and owner remarks still apply.
 
 ### Late bot feedback
 

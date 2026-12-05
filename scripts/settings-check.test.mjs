@@ -483,16 +483,19 @@ const demand = { mode: 'on-demand', audience: 'internal', securityReview: 'on' }
 
 test('Greptile offer checks the running pack and every reader, including unfinished attempts, before show and apply', async t => {
   const f = greptileProduct(t), bytes = f.bytes();
-  assert.deepEqual(defaults.greptileModes, ['none', 'own']);
+  assert.ok(greptileOffer(await settingsCheck({ ...f.options, packRoot: OWN }))?.branchConsent, 'the shipped pack offers on-demand');
   const shown = await settingsCheck(f.options);
-  assert.ok(greptileOffer(shown));
-  f.world.installs[0].installPath = OWN; // one incomplete reader alongside the full running pack
+  const partialRoot = path.join(f.tmp, 'partial-greptile-pack');
+  fs.mkdirSync(path.join(partialRoot, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(partialRoot, 'VERSION'), '0.63.0\n');
+  fs.writeFileSync(path.join(partialRoot, 'scripts/settings-defaults.json'), JSON.stringify({ ...defaults, greptileModes: ['none', 'own'] }));
+  f.world.installs[0].installPath = partialRoot;
   assert.equal(greptileOffer(await settingsCheck(f.options)), undefined);
   await assert.rejects(settingsApply({ ...f.options, consent: shown.consent, greptile: none }), { code: 'WAIT' });
   f.world.installs[0].installPath = f.packRoot;
   fs.mkdirSync(f.options.root, { recursive: true });
   fs.writeFileSync(path.join(f.options.root, 'workers.json'), JSON.stringify({
-    'FIX-1': { issue: 'FIX-1', attempt: 1, packRoot: OWN, packVersion: 'partial' },
+    'FIX-1': { issue: 'FIX-1', attempt: 1, packRoot: partialRoot, packVersion: 'partial' },
   }));
   assert.equal(greptileOffer(await settingsCheck(f.options)), undefined);
   await assert.rejects(settingsApply({ ...f.options, consent: shown.consent, greptile: none }), { code: 'WAIT' });

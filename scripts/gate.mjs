@@ -9,15 +9,18 @@ import { atomicJson, canonical, digest, readJson, flags, identity, isMain, proce
 import { checkCollectionRequest, pinnedShipPolicy, verifyIdeaArtifact, effectivePins, collectionPinsBinding, sha256File, taskChanges, reviewRetries } from "./orchestrator/command-state.mjs";
 
 import { runReviewRound, prRemarkFindings, STRICT_DANGER, ROUND_LIMIT } from './code-review.mjs';
+import { greptileCertificateLines } from './ship-certificate.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { withHostSlot } from './host-slots.mjs';
 import { hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, reviewGroupStore } from './review-rounds.mjs';
 
 export { reviewEnvironment } from "./model-environment.mjs";
-import { packDefaults } from './settings.mjs';
+import { packDefaults, readBaseConfig } from './settings.mjs';
+import { readPrIssueComments } from './pr-publications.mjs';
+import { GREPTILE_CHECK, GREPTILE_WINDOW_MS, greptileAuthor, greptileAppCheck, greptileModeAtBase, checkName, greptilePublications,
+  readGreptileDecision, greptileCallReason, publishGreptileCall, greptileCallWait, combinedBotOutcome } from './greptile-ship.mjs';
 // MONO-548: the built-in review bots come from the pack's defaults file: required for Ship and recognized.
 const BOTS = packDefaults().reviewBots;
-const GREPTILE_CHECK = 'Greptile Review';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const safeGitArgs = ["--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.pager=cat", "-c", "advice.graftFileDeprecated=false"];
@@ -586,7 +589,8 @@ function attemptContext(request, pins, head, base) {
   const history = reviewHistory(receipts, { pins: request.pins, head, base, contractDigest, retries: reviewRetries(path.dirname(request.pins.file)), now, sources, ancestor });
   return { contract, contractDigest, history };
 }
-async function verifyPreflight(request, live = null, allowPending = false) {
+export async function verifyPreflight(request, live = null, allowPending = false) {
+  requireThat(!Object.hasOwn(request, 'greptileDecision'), 'worker Greptile decision requires collector decide');
   const pins = checkCollectionRequest(request);
   if (live) {
     requireThat(request.head === live.head, "preflight request does not match live PR head");
@@ -812,7 +816,7 @@ async function verifyPreflight(request, live = null, allowPending = false) {
   return { reason, receipt: { path: verifiedReceiptFile, runId: receipt.runId, digest: digest(receipt) } };
 }
 
-export function readShipSnapshot(repo, number, deadline = Infinity, botSince = null) {
+export function readShipSnapshot(repo, number, deadline = Infinity, botSince = null, { greptileCalls = false } = {}) {
   const gh = (...args) => {
     const remaining = deadline - Date.now();
     requireThat(remaining > 0, "evidence-limit: предел доказательств");
@@ -848,7 +852,7 @@ export function readShipSnapshot(repo, number, deadline = Infinity, botSince = n
   }
   requireThat(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) && Number.isInteger(number) && number > 0, "repo and PR required");
   const [owner, name] = repo.split("/"); const variables = { owner, name, number };
-  const pr = graphql('query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid createdAt state mergeStateStatus mergeable baseRefName baseRefOid baseRef{branchProtectionRule{requiredStatusCheckContexts}}}}}', variables).repository.pullRequest;
+  const pr = graphql('query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid createdAt state isDraft mergeStateStatus mergeable baseRefName baseRefOid baseRef{branchProtectionRule{requiredStatusCheckContexts}}}}}', variables).repository.pullRequest;
   requireThat(pr?.headRefOid, "PR not found");
   const head = pr.headRefOid;
   if (botSince === 0 && Number.isFinite(Date.parse(pr.createdAt))) botSince = Date.parse(pr.createdAt);
@@ -873,26 +877,31 @@ export function readShipSnapshot(repo, number, deadline = Infinity, botSince = n
   function checksFor(head) {
     let headStartedAt;
     const checks = pages('query($owner:String!,$name:String!,$head:GitObjectID!,$after:String){repository(owner:$owner,name:$name){object(oid:$head){... on Commit{committedDate statusCheckRollup{contexts(first:100,after:$after){nodes{__typename ... on CheckRun{name status conclusion startedAt completedAt checkSuite{commit{oid} app{slug}}} ... on StatusContext{context state createdAt targetUrl creator{__typename login}}} pageInfo{hasNextPage endCursor}}}}}}}',
-      { owner, name, head }, d => { headStartedAt = d.repository.object.committedDate; return d.repository.object.statusCheckRollup?.contexts ?? { nodes: [], pageInfo: { hasNextPage: false } }; })
+      { owner, name, head }, d => { headStartedAt = d.repository.object?.committedDate; return d.repository.object?.statusCheckRollup?.contexts ?? { nodes: [], pageInfo: { hasNextPage: false } }; })
       .map(check => ({ ...check, head: check.__typename === "CheckRun" ? check.checkSuite?.commit?.oid : head }));
     return { head, headStartedAt, checks };
   }
   const { checks, headStartedAt } = checksFor(head);
-  // Recover green heads already pushed during Preflight; launch pins are immutable.
-  const ciHistory = botSince === null ? [] : gh('api', '--paginate', '--slurp', `repos/${repo}/pulls/${number}/commits`).flat()
-    .filter(commit => commit.sha !== head).map(commit => checksFor(commit.sha));
+  const viewer = gh("api", "user").login;
+  const comments = readPrIssueComments(repo, number, gh);
+  const greptile = greptilePublications(comments, viewer);
+  // Include heads still in the PR and called heads that disappeared after a rebase.
+  const historyHeads = new Set(botSince === null ? [] : gh('api', '--paginate', '--slurp', `repos/${repo}/pulls/${number}/commits`).flat().map(commit => commit.sha));
+  if (greptileCalls) for (const call of greptile.calls) historyHeads.add(call.head);
+  historyHeads.delete(head);
+  const ciHistory = [...historyHeads].map(checksFor);
   const threads = pages('query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$after){nodes{id isResolved isOutdated} pageInfo{hasNextPage endCursor}}}}}', variables, d => d.repository.pullRequest.reviewThreads);
   for (const thread of threads) {
     thread.comments = pages('query($id:ID!,$after:String){node(id:$id){... on PullRequestReviewThread{comments(first:100,after:$after){nodes{id body publishedAt author{login} pullRequestReview{state}} pageInfo{hasNextPage endCursor}}}}}', { id: thread.id }, d => d.node.comments);
   }
-  const viewer = gh("api", "user").login;
   const reviews = gh("api", "--paginate", "--slurp", `repos/${repo}/pulls/${number}/reviews`).flat();
-  const comments = gh("api", "--paginate", "--slurp", `repos/${repo}/issues/${number}/comments`).flat();
+  const inlineComments = greptileCalls ? gh("api", "--paginate", "--slurp", `repos/${repo}/pulls/${number}/comments`).flat() : [];
   const botComments = [...comments, ...reviews].filter(comment => (comment.user?.type === "Bot" || isReviewBot(comment.user)) && comment.body?.trim())
     .map(comment => ({ id: comment.node_id, body: comment.body, user: comment.user, reviewBot: isReviewBot(comment.user), head: comment.commit_id, createdAt: comment.created_at ?? comment.submitted_at, updatedAt: comment.updated_at ?? comment.submitted_at }));
-  const final = graphql('query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid createdAt state mergeStateStatus mergeable baseRefName baseRefOid baseRef{branchProtectionRule{requiredStatusCheckContexts}}}}}', variables).repository.pullRequest;
+  const final = graphql('query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid createdAt state isDraft mergeStateStatus mergeable baseRefName baseRefOid baseRef{branchProtectionRule{requiredStatusCheckContexts}}}}}', variables).repository.pullRequest;
   requireThat(final.headRefOid === head && final.baseRefName === pr.baseRefName && final.baseRefOid === pr.baseRefOid && canonical(final.baseRef) === canonical(pr.baseRef), "head/base policy changed during GitHub read");
-  return { ...final, head, headStartedAt, ciHistory, botSince, rules: rulesEvidence, requiredChecks, checks, threads, viewer, reviews, botComments };
+  return { ...final, head, headStartedAt, ciHistory, botSince, rules: rulesEvidence, requiredChecks, checks, threads, viewer, reviews, botComments, greptile,
+    ...(greptileCalls ? { inlineComments } : {}) };
 }
 
 // CheckRun authors come from their app; a StatusContext (commit status) names its author in creator.
@@ -903,20 +912,30 @@ const reviewBotLogin = check => {
   return login ? (login.endsWith('[bot]') ? login : `${login}[bot]`) : null;
 };
 export const isReviewBot = (user, names = BOTS.recognized, checks = []) =>
-  (names.includes(GREPTILE_CHECK) && ['greptile-apps[bot]', 'greptile[bot]'].includes(user?.login)) ||
+  (names.includes(GREPTILE_CHECK) && greptileAuthor(user)) ||
   (names.includes('Devin Review') && ['devin-ai-integration[bot]', 'devin-ai[bot]'].includes(user?.login)) ||
   (user?.login !== 'github-actions[bot]' && checks.some(check => names.includes(check.name ?? check.context) &&
     reviewBotLogin(check) === user?.login));
-export const isBotCheck = (name, snapshot, policy) => [...(policy.botChecks ?? []), ...BOTS.recognized].includes(name) &&
-  ![...(snapshot.requiredChecks ?? []), ...(policy.requiredChecks ?? [])].includes(name);
+function solelyGreptile(name, snapshot) {
+  const matching = (snapshot.checks ?? []).filter(check => checkName(check) === name);
+  return matching.length > 0 && matching.every(greptileAppCheck);
+}
+
+function requiredShipChecks(snapshot, policy) {
+  return [...new Set([...(snapshot.requiredChecks ?? []), ...(policy.requiredChecks ?? [])])]
+    .filter(name => !solelyGreptile(name, snapshot));
+}
+
+export const isBotCheck = (name, snapshot, policy) => solelyGreptile(name, snapshot) ||
+  ([...(policy.botChecks ?? []), ...BOTS.recognized].includes(name) && !requiredShipChecks(snapshot, policy).includes(name));
 export const ignoresGreptileCheck = (name, snapshot, policy) =>
-  policy.shipBotMode === 'none' && name === GREPTILE_CHECK && isBotCheck(name, snapshot, policy);
+  solelyGreptile(name, snapshot) || (['none', 'on-demand'].includes(policy.shipBotMode) && name === GREPTILE_CHECK && isBotCheck(name, snapshot, policy));
 const greenCheck = check => check.__typename === 'CheckRun'
   ? check.status === 'COMPLETED' && check.conclusion === 'SUCCESS'
   : check.__typename === 'StatusContext' && check.state === 'SUCCESS';
 function expectedBotChecks(policy) {
   const names = policy.botChecks ?? BOTS.ship;
-  if (policy.shipBotMode === 'none') return names.filter(name => name !== GREPTILE_CHECK);
+  if (['none', 'on-demand'].includes(policy.shipBotMode)) return names.filter(name => name !== GREPTILE_CHECK);
   if (policy.shipBotMode === 'own' && !names.includes(GREPTILE_CHECK)) return [...names, GREPTILE_CHECK];
   return names;
 }
@@ -927,13 +946,13 @@ export function advanceBotWait(previous, snapshot, policy, now) {
   const names = expectedBotChecks(policy);
   if (!names.length) return { ...state, outcome: 'нет' };
   if (state.outcome) return state;
-  const required = [...new Set([...(snapshot.requiredChecks ?? []), ...(policy.requiredChecks ?? [])])];
+  const required = requiredShipChecks(snapshot, policy);
   const candidates = [snapshot, ...(snapshot.ciHistory ?? [])].filter(candidate => candidate === snapshot ||
     Date.parse(candidate.headStartedAt) >= (snapshot.botSince ?? 0) || candidate.checks.some(check =>
       Date.parse(check.completedAt ?? check.createdAt ?? check.startedAt) >= (snapshot.botSince ?? 0)));
   if (state.startedAt === null) {
     const greens = candidates.flatMap(candidate => {
-      const ci = candidate.checks.filter(check => !isBotCheck(check.name ?? check.context, snapshot, policy));
+      const ci = candidate.checks.filter(check => !isBotCheck(checkName(check), { ...snapshot, checks: candidate.checks }, policy));
       const mandatory = required.length ? candidate.checks.filter(check => required.includes(check.name ?? check.context)) : ci;
       if (!mandatory.length || !mandatory.every(check => check.head === candidate.head && greenCheck(check)) ||
         !required.every(name => mandatory.some(check => (check.name ?? check.context) === name))) return [];
@@ -979,7 +998,7 @@ export function evaluateShip(snapshot, judgment, policy = {}) {
   let acceptedFailure = false, excludedBotFailure = false;
   for (const check of s.checks) {
     const name = check.name ?? check.context;
-    if (ignoresGreptileCheck(name, s, policy) ||
+    if (greptileAppCheck(check) || ignoresGreptileCheck(name, s, policy) ||
         ((policy.botOutcome || policy.botUnavailable?.trim()) && isBotCheck(name, s, policy))) {
       excludedBotFailure ||= !greenCheck(check); continue;
     }
@@ -998,12 +1017,14 @@ export function evaluateShip(snapshot, judgment, policy = {}) {
     if (pass) successful.add(name);
     if (pass && (check.__typename === "StatusContext" || check.conclusion === "SUCCESS")) botSuccessful.add(name);
   }
-  for (const name of [...(s.requiredChecks ?? []), ...(policy.requiredChecks ?? [])]) {
+  for (const name of requiredShipChecks(s, policy)) {
     if (!s.checks.some(c => (c.name ?? c.context) === name) || pendingChecks.has(name)) pending(`required check ${name} absent or pending`);
     else requireThat(successful.has(name), `required check ${name} not successful`);
   }
   if (!policy.botOutcome && !policy.botUnavailable?.trim()) for (const name of expectedBotChecks(policy)) {
-    if (!s.checks.some(c => (c.name ?? c.context) === name) || pendingChecks.has(name)) pending(`bot ${name} pending on head`);
+    if (solelyGreptile(name, s)) {
+      if (!s.checks.some(check => checkName(check) === name && check.head === s.head && greenCheck(check))) pending(`bot ${name} pending on head`);
+    } else if (!s.checks.some(c => checkName(c) === name) || pendingChecks.has(name)) pending(`bot ${name} pending on head`);
     else requireThat(botSuccessful.has(name), `bot ${name} not completed on head`);
   }
   requireThat(s.viewer && Array.isArray(s.reviews), "own review state unavailable");
@@ -1045,6 +1066,7 @@ export function advanceEvidence(previous, snapshot, now) {
     lastEventAt: previous?.head === snapshot.head && previous.fingerprint === fingerprint ? previous.lastEventAt : now };
 }
 export function validateShipBotPolicy(policy = {}, trusted) {
+  requireThat(!Object.hasOwn(policy, "greptileDecision") && !Object.hasOwn(policy, "effectiveGreptileMode"), "worker Greptile decision and effective mode are gate-owned");
   requireThat(!Object.hasOwn(policy, "botOutcome"), "worker botOutcome cannot bypass the bot clock");
   if (Object.hasOwn(policy, "botChecks")) requireThat(canonical(policy.botChecks) === canonical(trusted.botChecks), "worker botChecks differs from required bot policy");
   if (Object.hasOwn(policy, "shipBotMode")) requireThat(policy.shipBotMode === (trusted.shipBotMode ?? null), "worker shipBotMode differs from required bot policy");
@@ -1053,16 +1075,21 @@ export function validateShipBotPolicy(policy = {}, trusted) {
   return { ...policy, ...trusted };
 }
 export function shipPolicyAtBase(worktree, head, baseRef, base = null) {
-  const config = baseModelConfig(worktree, base ?? git(worktree, "merge-base", head, baseRef));
+  base ??= git(worktree, "merge-base", head, baseRef);
+  const config = baseModelConfig(worktree, base);
   const mode = shipBotMode(config);
-  return { botChecks: shipBotChecks(config), botUnavailable: null, ...(mode === null ? {} : { shipBotMode: mode }) };
+  return { botChecks: shipBotChecks(config), botUnavailable: null, ...(mode === null ? {} : { shipBotMode: mode }),
+    ...(mode === 'own' ? { effectiveGreptileMode: greptileModeAtBase(mode, () => readBaseConfig(worktree, base, '.greptile/config.json')) } : {}) };
 }
 export async function shipGate(request) {
   const config = deliveryConfig(request.config);
   requireThat(request.preflight?.collect === false, "ship requires preflight collect:false request");
   const { worktree, head, baseRef, modelRoutes } = request.preflight;
   const trusted = pinnedShipPolicy(request.preflight) ?? shipPolicyAtBase(worktree, head, baseRef, modelRoutes?.base);
+  requireThat(!Object.hasOwn(request, 'greptileDecision'), 'worker Greptile decision requires collector decide');
   const policy = validateShipBotPolicy(request.policy, trusted);
+  if (trusted.effectiveGreptileMode) policy.shipBotMode = trusted.effectiveGreptileMode;
+  const decisionMode = policy.shipBotMode === 'on-demand';
   requireThat(path.isAbsolute(request.stateFile ?? ""), "absolute evidence state file required");
   const scope = { repo: request.repo, number: request.number, attempt: request.attempt };
   requireThat(Number.isInteger(scope.attempt) && scope.attempt > 0, "attempt required");
@@ -1081,9 +1108,11 @@ export async function shipGate(request) {
   requireThat(!bot || canonical(bot.scope) === canonical(botScope), 'bot state belongs to another PR/attempt');
   const evidenceDeadline = previous.startedAt + config.evidenceLimitSec * 1000;
   // A restart after pure bot waiting still gets one bounded final read/quiet pause.
-  const recoveryDeadline = bot?.startedAt != null && Date.now() >= bot.startedAt + 30 * 60_000 &&
-    previous.pendingReason?.startsWith('bot ') ? Date.now() + config.quietSec * 1000 + 30_000 : 0;
-  const botLimit = () => bot.startedAt + 30 * 60_000 + (config.quietSec + config.pollSec) * 1000;
+  const expiredBotWindow = bot?.startedAt != null && Date.now() >= bot.startedAt + GREPTILE_WINDOW_MS;
+  const expiredCallWindow = previous.greptileWait?.deadline != null && Date.now() >= previous.greptileWait.deadline;
+  const recoveryDeadline = (expiredBotWindow || expiredCallWindow) && previous.pendingReason?.startsWith('bot ')
+    ? Date.now() + config.quietSec * 1000 + 30_000 : 0;
+  const botLimit = () => bot.startedAt + GREPTILE_WINDOW_MS + (config.quietSec + config.pollSec) * 1000;
   let botDeadline = Math.max(previous.botDeadline ?? 0, bot?.startedAt != null && !bot.outcome ? botLimit() : 0);
   const deadlineFor = () => Math.max(evidenceDeadline, recoveryDeadline, botDeadline);
   let deadline = deadlineFor();
@@ -1092,22 +1121,45 @@ export async function shipGate(request) {
     try {
       const since = request.preflight.pins?.file
         ? fs.statSync(path.join(path.dirname(request.preflight.pins.file), 'pins.json')).mtimeMs : 0;
-      const snapshot = readShipSnapshot(request.repo, request.number, deadline, !bot?.outcome ? since : null);
+      const snapshot = readShipSnapshot(request.repo, request.number, deadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode });
       requireThat(request.preflight?.collect === false, "ship requires preflight collect:false request");
       const proof = await verifyPreflight(request.preflight, snapshot);
       const judgment = readJson(request.judgmentFile);
       const now = Date.now();
+      const publications = snapshot.greptile ?? { decisions: [], calls: [], unmarked: 0 };
+      const decision = decisionMode ? readGreptileDecision(request.preflight, request.repo, request.number, publications) : null;
+      if (decisionMode && !decision) throw new ShipPending('ждёт решения ведущего о Greptile');
+      const reason = greptileCallReason({ snapshot, policy, decision, publications, settled: bot?.outcome });
+      if (reason) {
+        requireThat(judgment?.head === head, "judgment missing or stale");
+        const call = await publishGreptileCall({ ...scope, head, reason, oncePerPr: !decisionMode });
+        // Preserve the new deadline even if publication occurred just before the evidence limit.
+        if (decisionMode) {
+          const callDeadline = call.at + GREPTILE_WINDOW_MS;
+          botDeadline = Math.max(botDeadline, callDeadline + (config.quietSec + config.pollSec) * 1000);
+          deadline = deadlineFor();
+          previous = { ...previous, botDeadline, pendingReason: 'bot Greptile call awaiting read-back',
+            greptileWait: { deadline: callDeadline, outcome: null } };
+          atomicJson(request.stateFile, previous);
+        }
+        throw Object.assign(new ShipPending('bot Greptile call awaiting read-back'), { botWaiting: true });
+      }
       bot = { ...advanceBotWait(bot, snapshot, policy, now), scope: botScope };
       atomicJson(botFile, bot);
       if (bot.startedAt != null && !bot.outcome) botDeadline = Math.max(botDeadline, botLimit());
+      const greptileWait = decisionMode ? greptileCallWait(publications, snapshot, now) : { deadline: null, outcome: 'нет' };
+      if (greptileWait.deadline != null && !greptileWait.outcome)
+        botDeadline = Math.max(botDeadline, greptileWait.deadline + (config.quietSec + config.pollSec) * 1000);
+      const outcome = combinedBotOutcome(bot.outcome, greptileWait.outcome);
       deadline = deadlineFor();
-      const state = { ...advanceEvidence(previous, { ...snapshot, preflightReceipt: proof.receipt, judgment, policy }, now), scope, preflightReceipt: proof.receipt, rules: snapshot.rules, bot, botDeadline };
+      const state = { ...advanceEvidence(previous, { ...snapshot, preflightReceipt: proof.receipt, judgment, policy, decision, outcome }, now),
+        scope, preflightReceipt: proof.receipt, rules: snapshot.rules, bot, botDeadline, greptileWait };
       atomicJson(request.stateFile, state); previous = state;
       requireThat(now < deadline, "evidence-limit: предел доказательств");
-      evaluateShip(snapshot, judgment, { ...policy, botOutcome: bot.outcome });
+      evaluateShip(snapshot, judgment, { ...policy, botOutcome: outcome });
       // A green bot check from before this attempt is not a reply: keep waiting until the window settles it.
-      if (!bot.outcome) throw Object.assign(new ShipPending('bot reply not seen in this attempt'), { botWaiting: true });
-      if (now - state.lastEventAt >= config.quietSec * 1000) return `current-head evidence complete and quiet period passed; Бот: ${bot.outcome}; preflight receipt: ${proof.receipt.path}`;
+      if (!outcome) throw Object.assign(new ShipPending('bot reply not seen in this attempt'), { botWaiting: true });
+      if (now - state.lastEventAt >= config.quietSec * 1000) return `current-head evidence complete and quiet period passed; Бот: ${outcome}; preflight receipt: ${proof.receipt.path}; ${greptileCertificateLines(publications).join('; ')}`;
       requireThat(request.watch === true, "current-head evidence quiet period pending");
     } catch (error) {
       if (!(error instanceof ShipPending) || request.watch !== true) throw error;
@@ -1150,7 +1202,8 @@ ship request: {preflight:<complete preflight collect:false request>, repo:"owner
   Refresh remote-tracking baseRef; bind receipts to head/merge-base, not the moving base tip.
   Ship uses the live PR base tip for merge-base; require that sealed proof before judgment and record its path.
   Required bots come from immutable attempt pins (orchestration.ship.botChecks, default Greptile Review).
-  Worker botChecks must match; botUnavailable stays null: the bot wait ends 30 minutes after the first green required CI.
+  Worker botChecks must match; botUnavailable stays null. The automatic wait ends 30 minutes after green required CI.
+  On demand, the leader's decision on the current head precedes draft exit; Ship starts the wait at its marked call.
   Other policy exceptions must come from the repository's accepted policy, never worker convenience.
   judgment: {head,preShipReview:"выполнено",readinessCheck:"пройдена",documentation:"выполнен на этой голове|без изменений|намеренно недоступен",documentationReason,closures:[{threadId,replyId}],botRemarks:[{id,commentDigest,outcome:"fixed|rejected|deferred|informational",evidence}]}
   Compute commentDigest with exported botRemarkDigest(comment) on each latest readShipSnapshot bot comment; re-inspect any edited comment.

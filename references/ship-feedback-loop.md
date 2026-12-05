@@ -3,23 +3,33 @@
 ## Review Bot Configuration Check
 
 Check re-review-on-push/re-request; fix config or record its absence, without a review round.
-`orchestration.ship.botChecks` pins the check names. The pinned
-`orchestration.ship.greptile.mode` controls Greptile's wait and mention. With
-`none`, Ship skips Greptile. Workers cannot override pins. Keep bot checks
-outside branch-required CI. Run `ship-pr.mjs remarks` with the current
-`--preflight` request so the remarks and draft exit use the same bot policy.
+`orchestration.ship.botChecks` pins the check names. The Greptile mode on the
+immutable attempt base controls its wait and call. `none` skips Greptile.
+`own` reads `.greptile/config.json` on that base. An empty `autoReview` uses the
+on-demand flow. With auto-review or with the legacy default, Ship can call
+Greptile once if the bot is silent. Legacy `botChecks: []` skips both actions.
+Other configured bots keep their rule. Keep bot checks outside branch-required
+CI. Run `ship-pr.mjs remarks` with the current `--preflight` request so remarks
+and draft exit use the same policy.
 
 ## Loop
 
-1. Match PR/Issue/preflight. Refresh head before docs/waits; each new head needs docs/proof.
-2. Run gate.mjs ship while polling CI and feedback. Its task-level bot clock starts
-   at the first fully green mandatory CI (red/pending never opens it), recovering
-   earlier green heads of this attempt. Thirty minutes later silence becomes
-   «молчал», without park. Restarts, fixes and new state files never reset it.
-   An empty wait list gives «нет».
-3. Timely reply per skills/ship step 8; decisions in judgment.botRemarks, threads
-   closed by published replies. Later heads need CI/proof,
-   never another bot wait; outcome stays «ответил».
+1. Match PR/Issue/preflight. Refresh head before docs/waits. Each new head needs
+   docs and proof. In on-demand mode `ready` waits for the leader's `call` or
+   `skip` with reason on that head. The collector publishes the orchestrated
+   decision. A manual leader uses `ship-pr.mjs decide`.
+2. Leave draft, then run `gate.mjs ship`. It publishes one marked call per
+   `call` decision and reads publications back on restart. A new clean head on
+   an open PR uses the same decision and call path.
+3. A called Greptile has thirty minutes from the PR comment. Only an exact-SHA
+   Greptile review, inline review comment or completed `Greptile Review` by
+   its app within that window counts. Security checks and SHA-less comments
+   do not answer. Once the latest call settles, any timely answer on the PR
+   gives «ответил». A later `skip` leaves earlier responses intact. Auto-review
+   and other expected bots keep their clock from the first fully green mandatory
+   CI of the attempt. Combine outcomes as «нет» if no bot was expected,
+   «молчал» if an expected bot was silent, and «ответил» otherwise.
+
 4. Previously settled findings get a published reference to the prior reply/commit,
    without a round. Never weaken tests.
 5. Finish the quiet period and gates; pending CI is never green.
@@ -32,7 +42,7 @@ quiet pause; CI/read failures still expire.
 
 A ship fix stays in the worker session and names the next gate attempt, new
 head/stateFile/proof; preserve old state and task attempt. No gate-attempt cap.
-Task bot state: reports/<Issue>-a<attempt>-ship-bot.json (standalone:
+Automatic and other-bot state: reports/<Issue>-a<attempt>-ship-bot.json (standalone:
 ship-bot-<owner>-<repo>-<PR>.json beside stateFile, kept). Never reset it or old evidence deadlines.
 
 ## Published Replies
@@ -51,8 +61,11 @@ unaddressed remarks, quiet pause, merge state. Rules 403/404: unavailable. Other
 reads retry to the evidence deadline, then park.
 
 Linear gets the full certificate with replies/successors and exactly one
-«Бот: ответил|молчал|нет» from the gate's bot outcome; Deploy uses it to ignore
-unfinished bot checks and later bot remarks, never CI or owner remarks.
+«Бот: ответил|молчал|нет» from the gate's bot outcome. Record «Вызовов Greptile:
+N, причины в PR» and the separate count of unmarked mentions when present.
+Deploy uses the machine line to waive bot checks and later bot remarks. The
+Greptile app identifies its checks, including security, for ready, Ship and Deploy.
+CI and owner remarks remain gates.
 
 ## Exits
 
