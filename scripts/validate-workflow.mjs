@@ -6420,6 +6420,11 @@ const STRING_PINS = [
   ["references/orchestration-delivery.md","EVENT:<stall|dead|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|parked|green|gate-ack|halt|idle|login-expiring|login-expired>"],
   ["references/orchestration.md","`recorded-late`"],
   ["skills/design/references/approval.md", "mono-design: approved"],
+  ["skills/design/references/drawing.md", "«Утверждено»"],
+  ["skills/design/references/drawing.md", "«Архив»"],
+  ["skills/design/references/drawing.md", "`Components`"],
+  ["skills/design/references/drawing.md", "`Archive`"],
+  ["skills/design/references/approval.md", "`unavailable_states`"],
   ["references/lifecycle.md", "design="],
   // MONO-481: the host, not Deploy or the worker, compares screens with the mockups when the recipe turns it on.
   ["references/ui-implementation.md", "screenCheck"],
@@ -6457,7 +6462,13 @@ const REQUIRED_HEADINGS = [
   ["skills/design/SKILL.md", "Кто что решает"],
   ["skills/design/references/run.md", "Задача этапа"],
   ["skills/design/references/memory.md", "Первый запуск"],
+  ["skills/design/references/drawing.md", "Первый запуск части"],
+  ["skills/design/references/drawing.md", "Страница задачи и раскладка"],
+  ["skills/design/references/drawing.md", "Компоненты"],
   ["skills/design/references/drawing.md", "Проверка по картинке"],
+  ["skills/design/references/approval.md", "Перенос в рабочий файл"],
+  ["skills/design/references/approval.md", "Файл состава экрана"],
+  ["skills/design/references/approval.md", "Отмена после переноса"],
   ["skills/design/references/approval.md", "Повторный вход"],
   ["skills/design/references/approval.md", "Вход для исправления записи"],
   ["skills/initiative/SKILL.md", "mono:initiative"],
@@ -6786,6 +6797,8 @@ const MACHINE_TOKENS = new Set([
   "Решение владельца:",
 
   "design", "mono-design: approved", "design=",
+  // MONO-610: canvas labels and the composition field; the scenario checks their use.
+  "«Утверждено»", "«Архив»", "`Components`", "`Archive`", "`unavailable_states`",
   // MONO-485: forward-consent markers.
   "mono-forward: granted", "mono-forward: revoked", "Согласие наперёд:", "mono-forward: granted scope=start",
   "tech",
