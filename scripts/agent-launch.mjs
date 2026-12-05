@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { checkSettingsModels } from './login-preflight.mjs';
 import { packDefaults, readSettings, roleRoute } from './settings.mjs';
-import { isMain, streamFailureCause } from './runtime.mjs';
+import { isMain, stderrInfraCause, streamFailureCause } from './runtime.mjs';
 
 const packRoot = path.resolve(import.meta.dirname, '..');
 const kinds = ['code', 'linear', 'web'];
@@ -156,7 +156,8 @@ export function verifyAgentModel(events, route, { turn, native = false, transcri
 }
 
 const linearReads = ['get_issue', 'list_issues', 'list_comments', 'get_project', 'list_projects',
-  'get_document', 'list_documents', 'list_issue_statuses', 'get_issue_status'];
+  'get_document', 'list_documents', 'list_issue_statuses', 'get_issue_status',
+  'get_initiative', 'list_initiatives', 'get_status_updates'];
 const exaReads = ['web_search_exa', 'web_fetch_exa'];
 const builtIns = { code: ['Read', 'Glob', 'Grep', 'Bash'], linear: [], web: ['WebSearch', 'WebFetch'] };
 const codeCommands = ['Bash(git log *)', 'Bash(gh pr list *)'];
@@ -189,7 +190,9 @@ export async function runClaudeScout(options) {
     '--setting-sources', '', '--strict-mcp-config', '--mcp-config', options['mcp-config'] ?? JSON.stringify(permissions.mcp),
     '--no-chrome', '--disable-slash-commands', '--permission-mode', 'dontAsk', '--tools', builtIns[kind].join(','),
     '--disallowedTools', source.fields.get('disallowedTools'), '--allowedTools', ...permissions.allowed];
-  return runClaudePrint(route, options, args, source.body + '\n\n');
+  const task = options.task ? fs.readFileSync(options.task, 'utf8') : '';
+  if (options.task && !task.trim()) reject(route.role, route, 'файл задания разведчика пуст');
+  return runClaudePrint(route, options, args, [source.body, task].filter(Boolean).join('\n\n') + '\n\n');
 }
 
 async function runClaudeStageProbe(options) {
@@ -217,6 +220,24 @@ function sessionTranscript(id, cwd, env) {
   }
 }
 
+const claudeErrors = {
+  model: 'выбранная модель недоступна в Claude Code',
+  capacity: 'модель Claude временно перегружена',
+  'rate-limit': 'достигнут лимит запросов Claude',
+  network: 'ошибка сети при запуске Claude',
+};
+
+function claudePrintFailure(result, launchArgs) {
+  const cause = streamFailureCause(result.stdout) ?? stderrInfraCause(result.stderr);
+  if (cause) return claudeErrors[cause];
+  // Only report an option we passed. Other stderr can contain private paths,
+  // tool output or authentication details.
+  const option = /^(?:error:\s*)?(?:unknown|unrecognized) (?:option|flag) ['"]?(--[a-z-]+)\b/imu.exec(result.stderr ?? '')?.[1];
+  if (launchArgs.includes(option)) return `Claude Code не поддерживает параметр ${option}`;
+  return result.error ? `ошибка запуска Claude Code (${result.error.code ?? 'неизвестная причина'})` :
+    result.status !== 0 ? `Claude Code вернул код ${result.status}` : 'Claude Code не вернул итог запуска';
+}
+
 function runClaudePrint(route, options, args, prefix = '') {
   const env = Object.fromEntries(subscriptionEnv.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]]));
   const prompt = fs.readFileSync(options.prompt, 'utf8');
@@ -232,8 +253,12 @@ function runClaudePrint(route, options, args, prefix = '') {
   } finally {
     fs.closeSync(log);
   }
-  if (result.status !== 0) reject(route.role, route, result.error?.message ?? streamFailureCause(result.stdout) ?? 'Claude Code вернул код ' + result.status);
+  if (result.status !== 0) reject(route.role, route, claudePrintFailure(result, printArgs));
   const events = parseLog(result.stdout);
+  const end = events.at(-1);
+  if (end?.type !== 'result' || end.is_error !== false || !end.result?.trim()) {
+    reject(route.role, route, claudePrintFailure(result, printArgs));
+  }
   const init = events.find(event => event.type === 'system' && event.subtype === 'init');
   if (init?.session_id !== id) reject(route.role, route, 'запись запуска Claude не подтвердила идентификатор сессии');
   let transcriptPath;
@@ -245,10 +270,6 @@ function runClaudePrint(route, options, args, prefix = '') {
     reject(route.role, route, `усилие не подтверждено: запись сессии Claude недоступна (${error.code ?? 'неверный формат'})`);
   }
   const proof = verifyAgentModel(events, route, { transcript });
-  const end = events.at(-1);
-  if (end?.type !== 'result' || end.is_error !== false || !end.result?.trim()) {
-    reject(route.role, route, streamFailureCause(result.stdout) ?? 'Claude Code не вернул итог запуска');
-  }
   return { ...proof, transcript: transcriptPath, result: end.result };
 }
 
@@ -256,7 +277,7 @@ const parseLog = text => text.split('\n').filter(line => line.trim()).map(line =
 
 async function main(argv) {
   const [command, ...args] = argv;
-  const flags = ['role', 'host', 'kind', 'config', 'definition', 'name', 'session-started', 'log', 'transcript', 'turn', 'prompt', 'mcp-config'];
+  const flags = ['role', 'host', 'kind', 'config', 'definition', 'name', 'session-started', 'log', 'transcript', 'turn', 'prompt', 'task', 'mcp-config'];
   const { values } = parseArgs({ args, options: { ...Object.fromEntries(flags.map(flag => [flag, { type: 'string' }])),
     delegated: { type: 'boolean' }, native: { type: 'boolean' } } });
   const options = { ...values, file: values.config };

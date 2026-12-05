@@ -226,6 +226,14 @@ if (args.includes('auth')) {
 const value = arg => args[args.indexOf(arg) + 1];
 const input = fs.readFileSync(0, 'utf8');
 fs.writeFileSync(${JSON.stringify(observed)}, JSON.stringify({ args, input, key: process.env.ANTHROPIC_API_KEY }));
+if (input.includes('stderr model refusal')) {
+  console.error('[claude-code:unrecognized_model] unrelated-private-value');
+  process.exit(1);
+}
+if (input.includes('stderr option refusal')) {
+  console.error("error: unknown option '--effort' unrelated-private-value");
+  process.exit(1);
+}
 const model = input.includes('another model') ? 'wrong-model' : args.includes('--agent') ? ${JSON.stringify(other)} : value('--model');
 const effort = input.includes('another effort') || !args.includes('--effort') ? 'high' : value('--effort');
 const session = value('--session-id');
@@ -268,13 +276,19 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'scout fin
 
   const linear = f.write('linear.json', { mcpServers: { linear: { type: 'http', url: 'https://example.invalid/mcp' } } });
   const connection = ['--mcp-config', linear];
-  const exactClaude = run('linear', claudeHost, 'linear.jsonl', connection);
+  const task = f.write('linear-task.md', 'Найди связанную инициативу и прочитай апдейты проекта.');
+  const exactClaude = run('linear', claudeHost, 'linear.jsonl', [...connection, '--task', task]);
   assert.equal(exactClaude.status, 0, exactClaude.stderr);
   const linearLaunch = JSON.parse(fs.readFileSync(observed, 'utf8'));
   assert.ok(linearLaunch.args.includes('mcp__linear__get_issue'));
   assert.ok(linearLaunch.args.includes('mcp__linear__list_comments'));
+  for (const name of ['get_initiative', 'list_initiatives', 'get_status_updates']) {
+    assert.ok(linearLaunch.args.includes('mcp__linear__' + name));
+  }
   assert.ok(!linearLaunch.args.includes('mcp__linear__save_issue'));
   assert.equal(linearLaunch.args[linearLaunch.args.indexOf('--tools') + 1], '');
+  assert.match(linearLaunch.input, /Найди связанную инициативу и прочитай апдейты проекта\./);
+  assert.ok(!linearLaunch.input.includes(task));
 
   f.write('linear.json', { mcpServers: { linear: {}, other: {} } });
   const broad = run('linear', claudeHost, 'broad.jsonl', connection);
@@ -291,6 +305,18 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'scout fin
   const web = JSON.parse(fs.readFileSync(observed, 'utf8'));
   assert.equal(web.args[web.args.indexOf('--tools') + 1], 'WebSearch,WebFetch');
   assert.equal(web.args[web.args.indexOf('--disallowedTools') + 1], 'Write, Edit, NotebookEdit, Bash');
+
+  for (const [kind, expected] of [
+    ['model', /выбранная модель недоступна в Claude Code/],
+    ['option', /Claude Code не поддерживает параметр --effort/],
+  ]) {
+    f.write('prompt.md', 'stderr ' + kind + ' refusal');
+    const refused = run('code', claudeHost, 'stderr-' + kind + '.jsonl');
+    assert.equal(refused.status, 1, refused.stderr);
+    assert.equal(refused.stdout, '');
+    assert.match(refused.stderr, expected);
+    assert.doesNotMatch(refused.stderr, /unrelated-private-value/);
+  }
 
   f.write('prompt.md', 'another effort');
   const wrongEffort = run('code', claudeHost, 'wrong-effort.jsonl');
