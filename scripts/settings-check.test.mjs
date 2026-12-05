@@ -711,10 +711,38 @@ test('MONO-581: apply refuses a GPT worker alias against an explicit Claude tran
 });
 
 test('MONO-581: startup reports a saved Claude worker model against the default Codex transport', async t => {
-  const f = fixture(t, { models: { roles: { 'worker-default': { model: 'claude-latest' } } } });
+  const f = fixture(t, { orchestration: { transport: null }, models: { roles: { 'worker-default': { model: 'claude-latest' } } } });
   const { errors } = await settingsCheck({ ...f.options, roles: ['worker-default'] });
   assert.equal(errors.length, 1);
   assert.match(errors[0], /worker-default .*исполнитель на этой семье при этом транспорте появится с MONO-584/);
+});
+
+test('MONO-581: choose treats a null transport as Codex and leaves both files intact on refusal', async t => {
+  const f = fixture(t, { orchestration: { transport: null } });
+  const choices = path.join(f.repo, CHOICES_FILE), priorChoices = '{"design":{"tool":"figma"}}\n';
+  fs.writeFileSync(choices, priorChoices);
+  const before = f.bytes();
+  await assert.rejects(settingsChoose({ ...f.options, values: { 'models.roles.worker-default.model': 'claude-latest' } }),
+    /worker-default .*исполнитель на этой семье при этом транспорте появится с MONO-584/);
+  assert.equal(f.bytes(), before);
+  assert.equal(fs.readFileSync(choices, 'utf8'), priorChoices);
+});
+
+test('MONO-581: startup reports a misspelled override even when checking another callable role', async t => {
+  const f = fixture(t, { models: { roles: { qaa: { model: 'gpt-latest' } } } });
+  const { errors } = await settingsCheck({ ...f.options, roles: ['qa'] });
+  assert.deepEqual(errors, ['models: unknown role qaa']);
+});
+
+test('MONO-581: rewrite moves a saved model, engine and effort without changing the route', async t => {
+  const f = fixture(t);
+  const { file } = await chooseQa(f);
+  assert.equal(file, path.join(f.repo, CHOICES_FILE));
+  const shown = await settingsCheck(f.options);
+  assert.equal(rewriteOffer(shown)?.waiting, false, shown.errors.join('\n'));
+  await settingsApply({ ...f.options, consent: shown.consent, rewrite: true });
+  assert.deepEqual(f.read().models.roles.qa, gptQa);
+  assert.equal(fs.existsSync(file), false);
 });
 
 test('MONO-581 U11: unreleased GPT choices fail before probing; partial scout rollout warns about the remaining kinds', async t => {

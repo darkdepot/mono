@@ -1893,9 +1893,10 @@ the entry of every stage with a person (Idea, Research, Discovery, Design, Tech
 Evaluation, Handoff, an issue without a project, development in the owner's
 session) run `node scripts/settings-check.mjs --repo <product>` for diagnostics
 and the proposed changes, «было / станет». The listed deprecated fields and the pair
-records go, the choices file is merged into the main file and removed (only what the pack
-writes there itself: `design.tool`, `qa`, a role's `model`; anything else is moved by hand first), empty
-`artifactRoots` and empty `workflows.documentation|deploy|qa` go; non-empty
+records go. Mono moves `design.tool`, `qa`, and each role's model and effort
+with its engine or transport into the main file before removing the choices
+file. Move other fields by hand before rewriting. Empty `artifactRoots` and
+empty `workflows.documentation|deploy|qa` go; non-empty
 artifact roots, documentation workflow and human text (`workflows.deploy`,
 `workflows.qa`) stay, the text with an offer to move it; roles written by a name
 equal to the pack's model on both hosts are a separate item and stay pinned

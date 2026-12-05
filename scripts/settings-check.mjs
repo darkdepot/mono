@@ -250,9 +250,10 @@ function routeFor(role, config, host, packRoot, defaults, checkPair = REVIEW_ROU
 
 const SCOUT_KINDS = ['code', 'linear', 'web'];
 // MONO-584 will select the worker transport from the role's family.
-function workerFamilyCheck(role, route, errors, transport = 'codex-cli') {
-  if (!['worker-default', 'worker-complex'].includes(role) || !workerTransport(transport) ||
-      route.engine === TRANSPORT_ENGINES[transport]) return true;
+function workerFamilyCheck(role, route, errors, transport) {
+  const selected = transport ?? 'codex-cli';
+  if (!['worker-default', 'worker-complex'].includes(role) || !workerTransport(selected) ||
+      route.engine === TRANSPORT_ENGINES[selected]) return true;
   errors.add(`${role} (${route.model}): исполнитель на этой семье при этом транспорте появится с MONO-584`);
   return false;
 }
@@ -321,6 +322,9 @@ async function startupModels(config, { sessionHost, roles, packRoot, ...options 
   catch (error) { return { errors: [error.message], warnings: [] }; }
   const defaults = packDefaults(packRoot).models, routes = [], errors = new Set(), warnings = new Set();
   const transport = config.orchestration?.transport;
+  for (const role of Object.keys(config.models?.roles ?? {})) {
+    if (!Object.hasOwn(defaults.roles, role)) errors.add(`models: unknown role ${role}`);
+  }
   for (const role of new Set(roles ?? callableRoles(config, sessionHost, defaults))) {
     try {
       const route = routeFor(role, config, sessionHost, packRoot, defaults);
@@ -358,8 +362,8 @@ export function legacyOffers(config, packRoot = OWN_ROOT) {
 // human text stays (with an offer to move it); non-empty artifact roots and the documentation workflow stay; empty
 // values that mean the same as absent go. Roles written by name and equal to the standard on every host are listed
 // separately and stay pinned.
-// What the pack writes into the choices file itself (U9): the design tool, the tester switch and recipe, a role's model.
-const CHOICE_FIELDS = [/^design\.tool$/, /^qa(\.|$)/, /^models\.roles\.[A-Za-z0-9_-]+\.model$/];
+// Choices written by the pack: design tool, QA settings, and model selections.
+const CHOICE_FIELDS = [/^design\.tool$/, /^qa(\.|$)/, /^models\.roles\.[A-Za-z0-9_-]+\.(model|engine|transport|effort)$/];
 function leaves(value, prefix = '') {
   return object(value) && Object.keys(value).length ? Object.entries(value).flatMap(([key, entry]) => leaves(entry, prefix ? `${prefix}.${key}` : key)) : [[prefix, value]];
 }

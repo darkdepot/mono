@@ -36,7 +36,8 @@ question:
 The startup check reports model and login problems for the roles the session
 can call. A caller that knows its roles can pass `--roles ROLE,...`.
 Use `--host claude-code|codex` when the session host needs to be explicit.
-The check merges the main file with its choices file before resolving routes.
+The check merges the main file with its choices file before resolving routes
+and reports unknown role names in either file.
 
 `settings.mjs choose` and `settings-check.mjs apply` probe only model routes
 the save changes. The probe reads `codex debug models --bundled` or the pack's
@@ -57,6 +58,8 @@ bytes and presence of both product files with what it probed. On a concurrent
 edit, `choose` computes and checks the new result. `apply` needs fresh consent
 when either file changed since the owner saw it. A refused model choice
 leaves both files as they were.
+An approved rewrite can move a saved model, engine or transport, and effort
+from the choices file into the main settings file.
 
 Saving a stage role requires every local Mono reader to understand that role.
 The same inventory used for `fullSet` covers installed packs, project copies,
