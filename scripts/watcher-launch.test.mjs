@@ -28,7 +28,7 @@ async function stopped(pid) {
   }
   throw new Error(`fixture process ${pid} did not exit`);
 }
-function fixture({ mcpServers } = {}) {
+function fixture({ mcpServers, mcpChoices } = {}) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-watcher-')));
   const root = path.join(scratch, 'root'), pack = path.join(scratch, 'pack'), repo = path.join(scratch, 'repo');
   const bin = path.join(scratch, 'bin'), snapshot = path.join(scratch, 'snapshot'), issue = 'MONO-999';
@@ -47,6 +47,8 @@ function fixture({ mcpServers } = {}) {
   policy.ideaGate = { since: '2026-10-17' };
   policy.orchestration.dispatch = { product: 'watcher-fixture', evidenceRoot: evidence, openDecisions: 0, lifecycle_moves: [], verification: { command: 'node', args: ['scripts/verify.mjs'] } };
   atomicJson(config, policy); put(path.join(repo, '.gitignore'), '.worktrees/\n.orchestrator/\n');
+  const choices = path.join(repo, '.agents', 'mono-workflow.choices.json');
+  if (mcpChoices) atomicJson(choices, { orchestration: { codex: { mcpServers: mcpChoices } } });
   pass(run('git', ['init', '-b', 'main']));
   pass(run('git', ['add', '.'])); pass(run('git', ['commit', '-m', 'base']));
   const origin = path.join(scratch, 'origin.git'); pass(run('git', ['init', '--bare', origin]));
@@ -61,7 +63,7 @@ function fixture({ mcpServers } = {}) {
   const entry = () => read(path.join(root, 'workers.json'))[issue];
   const retire = async () => { const e = entry(); if (e?.pid) await stopped(e.pid); atomicJson(path.join(root, 'workers.json'), {}); };
   const cleanup = async () => { await retire(); fs.rmSync(scratch, { recursive: true, force: true }); };
-  return { scratch, root, pack, repo, evidence, config, issue, run, call, dispatch, entry, retire, cleanup, env };
+  return { scratch, root, pack, repo, evidence, config, choices, issue, run, call, dispatch, entry, retire, cleanup, env };
 }
 
 test('Codex MCP launch refuses before registering or spending an attempt', async () => {
@@ -91,7 +93,7 @@ test('Codex MCP launch refuses before registering or spending an attempt', async
 });
 
 test('Codex MCP launch pins BASE, resumes with that list, and backfills legacy attempts', async () => {
-  const f = fixture({ mcpServers: { mode: 'replace', allow: ['qa-tools'] } });
+  const f = fixture({ mcpServers: { mode: 'replace', allow: ['main-docs'] }, mcpChoices: { allow: ['qa-tools'] } });
   const servers = ['qa-tools', 'paper'].map(name => ({ name, enabled: true, transport: { type: 'stdio' } }));
   const callsFile = path.join(f.scratch, 'mcp-list.jsonl');
   const readCalls = () => fs.readFileSync(callsFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
@@ -106,6 +108,7 @@ test('Codex MCP launch pins BASE, resumes with that list, and backfills legacy a
   };
   try {
     editPolicy(f.config);
+    editPolicy(f.choices);
     setServers();
     f.env.CODEX_HOME = 'fixture-codex-home';
     pulse(f.root); pass(f.dispatch());
@@ -117,6 +120,7 @@ test('Codex MCP launch pins BASE, resumes with that list, and backfills legacy a
     assert.ok(readCalls().every(call => call.cwd === entry.worktree && call.codexHome === f.env.CODEX_HOME));
     await stopped(entry.pid);
     editPolicy(path.join(entry.worktree, '.agents', 'mono-workflow.config.json'));
+    editPolicy(path.join(entry.worktree, '.agents', 'mono-workflow.choices.json'));
     const resumeFile = path.join(f.scratch, 'resume.md'); put(resumeFile, 'Continue the same issue.');
     const request = path.join(f.scratch, 'resume.json'); atomicJson(request, { root: f.root, issue: f.issue, resumeFile });
     const resume = () => f.call('orchestrator/resume.mjs', '--request', request);
