@@ -353,14 +353,14 @@ Discovery без второй остановки.
 проверяется командой `route` до любых послаблений, затем каждую нужную запись
 проверяет `design`/`tech`. Неверные поля и сочетания — `bad-record`, не отсутствие.
 
-Дизайнер с памятью: подтверждённые эталоны в два кольца, правила владельца и
-продукта, экраны с прода. Design работает в Paper, Wonder и Figma: журнал задачи →
-слово владельца для задачи → `design.tool` продукта; умолчания нет. Пусто и не названо —
-один вопрос «Paper, Wonder или Figma» с советом; ответ или названный в первой задаче
-инструмент записывается общим помощником (`settings.mjs choose --if-unset`, при старом
-файле в файл выборов), следующая задача открывается в нём без вопроса. В делегированном
-проекте отвечает оркестратор с причиной. Нужный инструмент
-не подключён — стоп с причиной и предложение другого словами; без молчаливой замены. Фича проходит
+Дизайнер использует подтверждённые эталоны, правила владельца и продукта
+и страницы рабочего файла затронутой части. В Paper, Wonder и Figma выбор
+идёт по журналу и слову владельца для задачи, затем по инструменту части
+и `design.tool` для новой части. Когда инструмент ещё не выбран, Design
+задаёт один вопрос с советом и сохраняет выбор общим помощником настроек.
+В делегированном проекте отвечает оркестратор с причиной. При недоступном
+инструменте Design называет причину и предлагает другой.
+Фича проходит
 референсы, 2–3 направления разной раскладки, сценарии и состояния; правка на месте — одно решение и показ.
 Проверка по картинке до показа. Замечания — полными ветками Paper или
 сообщениями в сессии Wonder и Figma; общее правило, правило продукта или разовая правка.
@@ -391,45 +391,30 @@ Discovery без второй остановки.
 конец хода агента возвращает результат оркестратору, отметки нет. Дизайн не
 запускает Tech Evaluation или Handoff и не спрашивает о старте следующего этапа.
 
-У продукта песочница в каждом используемом инструменте; прежний файл со
-страницами задач становится песочницей без уборки. Ссылки по инструментам этап
-пишет в память продукта служебными строками без отдельного согласия. Одна
-страница на задачу со всеми кругами. Смена словом в обе стороны: снимки текущей
-версии, перерисовка следующей на странице задачи в новой песочнице, в журнале
-что перенеслось и что нет; прежние версии сохраняются. После утверждения это
-новый круг и новое утверждение. В Paper страница задачи первая в списке; порядок задаётся полным списком
-одним вызовом и читается обратно. Отказ: свежий список и один повтор, затем
-честный итог, если страница не первая. Имя и иконка обновляются вместе, «✓»
-появляется при утверждении и снимается на новом круге. Новые версии с подписью
-сверху внутри страницы; утверждённые узлы и PNG неизменяемы, отдельной страницы
-«Утверждено» нет. Перенос узлов для разовой уборки старых страниц ещё не проверен:
-проба при первой работе дизайна с Paper.
+У каждой части рабочий файл и песочница в `design.parts`. Design читает их
+из эффективных настроек с учётом файла выборов. При первом входе со старой
+памятью агент переносит подтверждённые ссылки и убирает старые строки после
+обратного чтения настроек. В памяти остаются эталоны, вкус и журнал утверждений
+и сверок. [Перенос ссылок](skills/design/references/memory.md#однократный-перенос-старых-ссылок)
 
-Главный файл один на продукт, отдельно от песочниц: создаётся в `design.tool`,
-выбранном по правилу выше, и остаётся там до слова владельца о переносе по снимкам
-по разделам. Страница — весь раздел с экранами и состояниями, как на проде;
-ссылка, дата, версия и проверенный коммит основной ветки живут в памяти продукта.
-Задача в любом инструменте берёт опоры со снимков страниц. До рисунка отсутствующая
-страница уже выпущенного раздела собирается целиком: Wonder из кода проверенного выпуска, Paper по снимкам
-живого продукта той версии. Актуальность сверяется между коммитом раздела и
-проверенным коммитом выпуска из доказательства доставки; невыпущенные слияния
-не основание обновлять опору. Изменения экранов между этими границами или отметка
-«устарел» требуют обновить весь раздел до рисунка, включая соседние состояния.
-Раздел ещё не выпускался — только песочница задачи и служебная строка «нет
-выпущенной основы», без страницы и выдуманного коммита. Сверка только с выпущенными
-соседями, если они есть; итог — «раздел ещё не выпущен, сверять не с чем».
-Страницу заводит Design при следующем входе после первого подтверждённого выпуска.
+Одна страница на задачу со всеми кругами. При смене инструмента по просьбе
+владельца дизайнер снимает прежнюю версию, перерисовывает её в песочнице
+выбранного инструмента и сохраняет ссылку на страницу в журнале задачи.
+После утверждения это новый круг с новым утверждением. В Paper страница
+задачи первая; порядок задаётся полным списком с обратным чтением. Отказ:
+свежий список и один повтор. Имя и иконка обновляются вместе, «✓» появляется
+при утверждении и снимается на новом круге. Новые версии с подписью сверху
+внутри страницы; утверждённые узлы и PNG неизменяемы.
 
-До показа агент снимает страницу раздела и сверяет соседние экраны и состояния;
-расхождения входят в итог. Главный инструмент недоступен — «не сверено» с причиной,
-показ продолжается. Утверждение главный файл не меняет. При следующем входе после
-выпуска Design заменяет только затронутые экраны по живому продукту, записывает дату,
-версию и отличия от утверждённых PNG. Непроверенные соседние изменения не дают
-продвинуть проверенный коммит или снять старую отметку. Нет инструмента либо
-обновление не удалось — сообщение и «раздел устарел после выпуска <дата>»;
-итог выпуска сохраняется. Служебные строки пишутся без согласия, правила вкуса
-по-прежнему только дизайнером с согласия. Синхронизация принадлежит Design;
-Deploy поставляет доказательство доставки, но главный файл не обновляет.
+До рисунка Design сверяет страницы затронутого раздела с подтверждённым
+выпуском. Недостающий выпущенный раздел собирается целиком: Wonder из кода
+выпуска, Paper по снимкам живого продукта той версии. Следующий Design после
+выпуска обновляет затронутые экраны, сохраняя соседние состояния. Перед показом
+снимает страницу раздела и сверяет экраны и состояния. Итог сверки пишется
+в задачу этапа. Если рабочий файл недоступен, показ продолжается с отметкой
+«не сверено» и причиной. Для невыпущенного раздела опора ограничена выпущенными
+соседями. Утверждённая версия остаётся в песочнице до выпуска.
+[Вход Design](skills/design/references/run.md#часть-продукта-и-её-файлы)
 
 Утверждение связывает `canvas` (HTTPS-ссылку на макет), `tool=paper|wonder|figma`,
 неизменяемую папку PNG и JSON и версию PRD. `images` связывает оба вида файлов.
@@ -1898,7 +1883,7 @@ the entry of every stage with a person (Idea, Research, Discovery, Design, Tech
 Evaluation, Handoff, an issue without a project, development in the owner's
 session) run `node scripts/settings-check.mjs --repo <product>` for diagnostics
 and the proposed changes, «было / станет». The listed deprecated fields and the pair
-records go. Mono moves `design.tool`, `qa`, and each role's model and effort
+records go. Mono moves `design.tool`, `design.parts`, `qa`, and each role's model and effort
 with its engine or transport into the main file before removing the choices
 file. Move other fields by hand before rewriting. Empty `artifactRoots` and
 empty `workflows.documentation|deploy|qa` go; non-empty
@@ -1938,15 +1923,41 @@ settings file and stops asking. An on-demand answer also edits
 Commit these files through the product's normal PR flow. See the
 [Greptile settings check](references/settings-check.md#greptile) for the answers and commands.
 
-Optional `design.tool` selects `paper`, `wonder` or `figma`. There is no pack
-default: with `design` or `tool` omitted, the Design stage asks once «Paper, Wonder
-or Figma» with its advice and records the answer (or the tool the owner named in
-that first task) with `settings.mjs choose --repo <product> --set design.tool=<tool>
---if-unset`; exit 3 means another session already chose. For example:
-`"design": {"tool": "wonder"}`. The config checker rejects unsupported tools with a
-`design.tool` error. Design approval records use `canvas=<https>` and
-`tool=paper|wonder|figma`; the PNG archive stays unchanged. A Design stage of a
-release before MONO-531 says Figma needs a newer pack.
+Optional `design.parts` maps part keys such as `web` and `mobile` to the
+code folder (`path`), design tool (`tool`), working file (`main`) and
+sandbox (`sandbox`). Parts may be filled in one field at a time. Both the
+config check and settings display require a nonempty `path`, a tool from
+`paper`, `wonder` or `figma`, and HTTPS URLs for both file fields when supplied.
+`settings-show.mjs --json` exposes each configured field as a
+`design.parts.<part>.<field>` row. The `resolved` value includes saved choices.
+
+```json
+{
+  "design": {
+    "tool": "wonder",
+    "parts": {
+      "web": {
+        "path": "./web",
+        "tool": "wonder",
+        "main": "https://design.example/web",
+        "sandbox": "https://design.example/web-sandbox"
+      }
+    }
+  }
+}
+```
+
+Set a missing field with
+`settings.mjs choose --repo <product> --set 'design.parts.web.main=https://design.example/web' --if-unset`.
+Exit 3 means a value is already set. The same command without `--if-unset`
+replaces an exhausted sandbox. The helper writes part fields to the choices
+file. Read the field back with `settings-show.mjs`.
+
+Optional `design.tool` is the default tool for a new part. If the tool is
+unknown, Design asks once with advice and saves the product default with
+`settings.mjs choose --repo <product> --set design.tool=<tool> --if-unset`.
+Approval records use `canvas=<https>` and `tool=paper|wonder|figma`.
+A Design stage of a release before MONO-531 says Figma needs a newer pack.
 
 Optional `qa` defines the independent tester's copy recipe and enables the
 current-head QA merge gate after green ship. `workflows.qa` remains

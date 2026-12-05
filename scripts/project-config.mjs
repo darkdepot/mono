@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { deliveryConfig, shipBotMode, validateModels, validateLanding, isMain } from "./runtime.mjs";
-import { CHOICES_FILE, codexMcpServers, deprecatedFields, overlayChoices, sectionLabel, unknownSections } from "./settings.mjs";
+import { CHOICES_FILE, codexMcpServers, deprecatedFields, overlayChoices, sectionLabel, unknownSections, validateDesignConfig } from "./settings.mjs";
 import { settingsView, renderText } from "./settings-show.mjs";
 import { preapplyMandate } from "./orchestrator/preapply.mjs";
 import { validateIdeaGate, validateResearchGate } from "./idea-gate.mjs";
@@ -274,14 +274,7 @@ export function validateConfig(config, failures) {
   // prerequisites (the old review helper flag) is no longer required; an existing value is accepted silently.
   // Legacy workflows.deploy and deployApproval are accepted and ignored.
   if ('deploy' in config) try { validateDeployConfig(config.deploy); } catch (error) { failures.push(error.message); }
-  if ("design" in config) {
-    const design = config.design;
-    if (!design || typeof design !== "object" || Array.isArray(design)) {
-      failures.push("Project config design must be an object");
-    } else if ("tool" in design && !["paper", "wonder", "figma"].includes(design.tool)) {
-      failures.push("Project config design.tool must be one of: paper, wonder, figma (omitted: the Design stage asks once)");
-    }
-  }
+  try { validateDesignConfig(config.design); } catch (error) { failures.push(error.message); }
   if ("issueOnlyLane" in config) {
     const lane = config.issueOnlyLane;
     // The lane has no switch: `enabled` is accepted silently and ignored.

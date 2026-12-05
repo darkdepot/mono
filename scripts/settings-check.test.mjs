@@ -295,6 +295,20 @@ test('an unreadable refusal store offers nothing and keeps the store', async t =
   assert.equal(fs.readFileSync(path.join(f.state, REFUSALS_FILE), 'utf8'), '{ broken');
 });
 
+test('rewrite folds saved design parts into the main file without losing other part fields', async t => {
+  const web = { path: './web', tool: 'wonder', main: 'https://example.test/main', sandbox: 'https://example.test/sandbox' };
+  const f = fixture(t, oldShape({ design: { parts: { web: { path: web.path, tool: web.tool } } } }));
+  const { file } = await settingsChoose({ ...f.options, values: { 'design.parts.web.main': web.main, 'design.parts.web.sandbox': web.sandbox } });
+  assert.equal(file, path.join(f.repo, CHOICES_FILE));
+  const shown = await settingsCheck(f.options);
+  assert.equal(rewriteOffer(shown)?.waiting, false, shown.errors.join('\n'));
+  assert.match(shown.text, /design\.parts\.web\.main/);
+  await settingsApply({ ...f.options, consent: shown.consent, rewrite: true });
+  assert.equal(fs.existsSync(file), false);
+  assert.deepEqual(f.read().design.parts, { web });
+  assert.deepEqual(readSettings({ worktree: f.repo }).effective.design.parts, { web });
+});
+
 test('U17: a file rewritten by this release with a later design.tool figma and a Design record with tool=figma pass this release', async t => {
   const f = fixture(t);
   const shown = await settingsCheck(f.options);

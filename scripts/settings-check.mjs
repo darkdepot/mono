@@ -362,8 +362,9 @@ export function legacyOffers(config, packRoot = OWN_ROOT) {
 // human text stays (with an offer to move it); non-empty artifact roots and the documentation workflow stay; empty
 // values that mean the same as absent go. Roles written by name and equal to the standard on every host are listed
 // separately and stay pinned.
-// Choices written by the pack: design tool, QA settings, and model selections.
-const CHOICE_FIELDS = [/^design\.tool$/, /^qa(\.|$)/, /^models\.roles\.[A-Za-z0-9_-]+\.(model|engine|transport|effort)$/];
+// Choices written by the pack: design settings, QA settings, and model selections.
+const CHOICE_FIELDS = [/^design\.tool$/, /^design\.parts\.[A-Za-z0-9_-]+\.(path|tool|main|sandbox)$/,
+  /^qa(\.|$)/, /^models\.roles\.[A-Za-z0-9_-]+\.(model|engine|transport|effort)$/];
 function leaves(value, prefix = '') {
   return object(value) && Object.keys(value).length ? Object.entries(value).flatMap(([key, entry]) => leaves(entry, prefix ? `${prefix}.${key}` : key)) : [[prefix, value]];
 }

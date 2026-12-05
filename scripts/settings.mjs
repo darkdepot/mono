@@ -145,6 +145,36 @@ const has = (value, dotted) => {
 const getPath = (value, dotted) => dotted.split('.').reduce((at, key) => object(at) ? at[key] : undefined, value);
 const FIELD = /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/;
 const UNSAFE = new Set(['__proto__', 'prototype', 'constructor']);
+const DESIGN_TOOLS = ['paper', 'wonder', 'figma'];
+const DESIGN_PART_KEY = /^[A-Za-z0-9_-]+$/;
+
+export function validateDesignConfig(design) {
+  if (design === undefined) return;
+  if (!object(design)) throw new Error('design: design must be an object');
+  if (Object.hasOwn(design, 'tool') && !DESIGN_TOOLS.includes(design.tool))
+    throw new Error(`design: design.tool must be one of: ${DESIGN_TOOLS.join(', ')} (omitted: the Design stage asks once)`);
+  if (!Object.hasOwn(design, 'parts')) return;
+  if (!object(design.parts)) throw new Error('design: design.parts must be an object');
+  for (const [key, part] of Object.entries(design.parts)) {
+    const field = `design.parts.${key}`;
+    if (!DESIGN_PART_KEY.test(key) || UNSAFE.has(key)) throw new Error(`design: invalid design.parts key ${JSON.stringify(key)}`);
+    if (!object(part)) throw new Error(`design: ${field} must be an object`);
+    for (const name of Object.keys(part)) {
+      if (!['path', 'tool', 'main', 'sandbox'].includes(name)) throw new Error(`design: unknown field ${field}.${name}`);
+    }
+    if (Object.hasOwn(part, 'path') && (typeof part.path !== 'string' || !part.path.trim()))
+      throw new Error(`design: ${field}.path must be a nonempty string`);
+    if (Object.hasOwn(part, 'tool') && !DESIGN_TOOLS.includes(part.tool))
+      throw new Error(`design: ${field}.tool must be one of: ${DESIGN_TOOLS.join(', ')}`);
+    for (const name of ['main', 'sandbox']) {
+      if (!Object.hasOwn(part, name)) continue;
+      const link = part[name];
+      if (typeof link !== 'string' || !/^https:\/\/[^/\\\s][^\\\s]*$/i.test(link) || !URL.canParse(link))
+        throw new Error(`design: ${field}.${name} must be an HTTPS URL`);
+    }
+  }
+}
+
 function fieldPath(dotted) {
   const keys = typeof dotted === 'string' && FIELD.test(dotted) ? dotted.split('.') : null;
   if (!keys || keys.some(key => UNSAFE.has(key))) throw new Error(`choice: invalid field ${JSON.stringify(dotted)}`);
@@ -354,7 +384,13 @@ export function readSettings({ file, worktree, base, config, choices, overlay = 
   try { effective.qa.recipe = qaRecipeSource(merged); } catch (error) { effective.qa.recipe = null; errors.push(`qa: ${error.message}`); }
   // MONO-531 (U8): no pack default for the mockup tool; unset means the Design stage asks once and records the answer.
   // A pack whose defaults lack `design.askOnce` (before MONO-531) defaulted to Paper, so a comparison shows that.
-  section('design', () => { sources['design.tool'] = source('design.tool'); return { tool: getPath(merged, 'design.tool') ?? (defaults.design?.askOnce === true ? null : 'paper') }; });
+  section('design', () => {
+    validateDesignConfig(merged.design);
+    sources['design.tool'] = source('design.tool');
+    const tool = merged.design?.tool ?? (defaults.design?.askOnce === true ? null : 'paper');
+    const parts = merged.design?.parts;
+    return parts === undefined ? { tool } : { tool, parts };
+  });
   section('rules', () => {
     for (const [key, field] of [['ideaSince', 'ideaGate.since'], ['researchSince', 'researchGate.since'], ['polishSince', 'polishGate.since']])
       sources[`rules.${key}`] = source(field);
@@ -385,9 +421,9 @@ export function writeFileBytesAtomic(file, bytes) {
     fs.renameSync(temp, file);
   } catch (error) { fs.rmSync(temp, { force: true }); throw error; }
 }
-// U9: the one helper for a choice the pack writes itself (design tool, tester switch, recipe, a model). With the main
-// file in the old shape the choice goes to the choices file and the main file stays byte for byte; otherwise into
-// the main file. A choices file that already exists keeps taking choices (it overlays the main file, so a choice
+// The helper for pack-written choices (design settings, tester switch, recipe, a model). Design parts and choices
+// for an old-shape config go to the choices file; otherwise into the main file. A choices file that already exists
+// keeps taking choices (it overlays the main file, so a choice
 // written under it would not show); only the rewrite merges it into the main file. Under a lock and atomic, so
 // concurrent writers keep both choices. Returns the written file; the product commits it its usual way.
 // `unless(merged)` (MONO-532) runs under the same lock on the main file with the choices laid over it; a text it
@@ -419,14 +455,17 @@ export function choicePlan(input, values, { unless, packRoot } = {}) {
   if (!object(values) || !Object.keys(values).length) throw new Error('choice: nothing to write');
   for (const field of Object.keys(values)) fieldPath(field);
   const { main, choices, mainFile, choicesFile } = input;
-  const intoChoices = isOldShape(main, packDefaults(packRoot)) || choices !== null;
+  const partChoice = Object.keys(values).some(field => field === 'design.parts' || field.startsWith('design.parts.'))
+    || (object(values.design) && Object.hasOwn(values.design, 'parts'));
+  const intoChoices = partChoice || choices !== null || isOldShape(main, packDefaults(packRoot));
   const before = overlayChoices(main, choices);
   const refused = unless?.(before);
   if (refused) throw Object.assign(new Error(`choice: ${refused}`), { code: 'CHOICE_REFUSED' });
   const current = structuredClone(intoChoices ? choices ?? {} : main);
   for (const [field, value] of Object.entries(values)) setPath(current, field, value);
-  return { file: intoChoices ? choicesFile : mainFile, current, before,
-    after: intoChoices ? overlayChoices(main, current) : current };
+  const after = intoChoices ? overlayChoices(main, current) : current;
+  if (partChoice) validateDesignConfig(after.design);
+  return { file: intoChoices ? choicesFile : mainFile, current, before, after };
 }
 export function writeChoice(repo, values, { unless } = {}) {
   const main = path.join(repo, CONFIG_FILE);
