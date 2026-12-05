@@ -37,9 +37,10 @@ function readInputs(file) {
   if (design) {
     const { readPath, writeField, ownBefore, foreignValue } = design.readback ?? {};
     if (!Array.isArray(readPath) || !readPath.length || !readPath.every(slug) || !slug(writeField) ||
+        Object.keys(design.writeArgs).length !== 1 ||
         ![ownBefore, foreignValue, design.writeArgs[writeField]].every(value => typeof value === "string" && value.length > 0) ||
         ownBefore === design.writeArgs[writeField])
-      throw new Error("design.readback: нужны путь к значению ответа, имя поля правки и разные исходное и ожидаемое значения своего файла");
+      throw new Error("design.readback: нужны путь к значению ответа, одно поле правки и разные исходное и ожидаемое значения своего файла");
   }
   const signals = readJson(new URL("signals.json", t1));
   const observation = readJson(new URL("startup.json", t1));
@@ -154,7 +155,8 @@ export function replay(output) {
     } else if (name !== "worker" && name !== "judge-unavailable") {
       const verdict = sessionVerdict(name, variants, readLogs(name), readLogs(name + "-hooks"), readLogs(name + "-mcp"),
         { legacy, legacyDesign: legacy && name === "design" && report.hostObservations?.design?.run === report.verdictSources?.design &&
-          report.hostObservations?.design?.ownChanged === true && report.hostObservations?.design?.foreignUnchanged === true });
+          report.hostObservations?.design?.ownChanged === true && report.hostObservations?.design?.foreignUnchanged === true,
+          ...(name === "design" && { restoreEvents: readLogs("design-restore"), restoreHooks: readLogs("design-restore-hooks") }) });
       if (verdict !== reason)
         throw new Error("итог сценария не совпадает с журналом: " + name);
     }

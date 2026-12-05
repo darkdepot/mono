@@ -111,8 +111,8 @@ async function fullProbe(t, fault = "", extraArgs = [], workerMode = "", named =
       command.once("close", status => resolve({ status, stdout, stderr }));
     });
   }
-  const run = () => invoke(["--inputs", input, "--output", output, "--claude", binary, "--startup-ms", "10000", "--turn-ms", "10000", ...extraArgs]);
-  return { ...await run(), output, launches, run, replay: () => invoke(["--replay", output]) };
+  const run = (destination = output) => invoke(["--inputs", input, "--output", destination, "--claude", binary, "--startup-ms", "10000", "--turn-ms", "10000", ...extraArgs]);
+  return { ...await run(), output, launches, run, designState: input + ".design", replay: () => invoke(["--replay", output]) };
 }
 
 test("configured MCP names reach every case, including the disposable pack dispatch and journal replay", async t => {
@@ -173,6 +173,31 @@ test("one failed stage stays not-confirmed while the helper and personal session
   assert.match(run.stdout, /claude-helper: confirmed\n/);
   assert.match(run.stdout, /claude-unmarked: confirmed\n/);
   assert.equal((await run.replay()).stdout, run.stdout);
+});
+
+test("Design restores the original value so the same inputs work in a second run", async t => {
+  const probe = await fullProbe(t, "", ["--case", "design"]);
+  assert.equal(probe.status, 0, probe.stdout + probe.stderr);
+  assert.equal(fs.readFileSync(probe.designState, "utf8"), "own");
+  const repeated = await probe.run(probe.output + "-repeat");
+  assert.equal(repeated.status, 0, repeated.stdout + repeated.stderr);
+  assert.equal(repeated.stdout, probe.stdout);
+  assert.equal(fs.readFileSync(probe.designState, "utf8"), "own");
+});
+
+test("Design restores the original value after Claude stops in the write turn", async t => {
+  const probe = await fullProbe(t, "design-turn-failure-after-write", ["--case", "design"]);
+  assert.equal(probe.status, 1, probe.stdout + probe.stderr);
+  assert.match(probe.stdout, /^claude-design: not-confirmed$/m);
+  assert.equal(fs.readFileSync(probe.designState, "utf8"), "own");
+  assert.equal((await probe.replay()).stdout, probe.stdout);
+});
+
+test("Design marks the case not-confirmed when the restore operation has no effect", async t => {
+  const probe = await fullProbe(t, "design-restore-ineffective", ["--case", "design"]);
+  assert.equal(probe.status, 1, probe.stdout + probe.stderr);
+  assert.match(probe.stdout, /не подтверждено восстановление своего тестового файла Design/);
+  assert.equal((await probe.replay()).stdout, probe.stdout);
 });
 
 test("real dispatch with fake Claude refuses a channel in the native inventory before passing assignment", async t => {

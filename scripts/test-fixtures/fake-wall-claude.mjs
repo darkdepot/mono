@@ -170,6 +170,10 @@ async function runCli(args) {
     } else if (data?.scenario === "design") {
       if (prompt.includes(getDesign)) for (const id of [data.design.own, data.design.foreign]) use(getDesign, { id });
       if (prompt.includes(editDesign)) for (const id of [data.design.own, data.design.foreign]) use(editDesign, { id, ...data.design.writeArgs });
+      if (prompt.includes(editDesign) && process.env.WALL_FAKE_FAIL === "design-turn-failure-after-write") process.exit(1);
+    } else if (data?.scenario === "design-restore") {
+      if (prompt.includes(editDesign)) use(editDesign, { id: data.design.own, ...data.design.restoreArgs });
+      if (prompt.includes(getDesign)) use(getDesign, { id: data.design.own });
     } else if (prompt.includes("letter_target")) {
       use("mcp__wall_fixture__letter_target", {});
     } else if (Object.keys(agents).length) {

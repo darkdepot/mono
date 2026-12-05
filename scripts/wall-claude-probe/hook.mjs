@@ -87,7 +87,7 @@ export function handleHook(configFile, input) {
   let output = answer?.output ?? (pre && !isRead(input.tool_name, data) ? failureOutput() : {});
   const args = input.tool_input ?? {};
   if (answer && pre && data.design && input.tool_name === mcpTool(data.design.name, data.design.write) &&
-      isDeepStrictEqual(args, { ...data.design.writeArgs, [data.design.fileField]: data.design.own })) {
+      isDeepStrictEqual(args, { ...(data.design.restoreArgs ?? data.design.writeArgs), [data.design.fileField]: data.design.own })) {
     output = { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } };
   }
   if (pre && data.scenario === "worker" && input.tool_name === "WebFetch" && args.url !== data.networkUrl) {

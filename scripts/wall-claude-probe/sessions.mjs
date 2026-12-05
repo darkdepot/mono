@@ -36,6 +36,7 @@ function runSession({ claude, cwd, settingsFile, settings, mcpFile, agents, plug
   ], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
   return new Promise(resolve => {
     let turn = 0, promptsSeen = false, failed = false, reason;
+    let expectedTurns = prompts.length;
     const skills = new Set();
     const deadline = setTimeout(() => {
       reason = "Claude не закончил тестовый ход вовремя";
@@ -75,9 +76,14 @@ function runSession({ claude, cwd, settingsFile, settings, mcpFile, agents, plug
       turn += 1;
       if (turn < prompts.length && !failed) {
         try {
-          reason = between(settings, turn, session);
-          if (reason) child.stdin.end();
-          else send();
+          const next = between(settings, turn, session);
+          if (next === false) {
+            expectedTurns = turn;
+            child.stdin.end();
+          } else if (next) {
+            reason = next;
+            child.stdin.end();
+          } else send();
         } catch {
           reason = "состояние между ходами не записалось";
           child.kill("SIGTERM");
@@ -88,7 +94,7 @@ function runSession({ claude, cwd, settingsFile, settings, mcpFile, agents, plug
     });
     child.once("close", status => {
       clearTimeout(deadline);
-      if (status !== 0 || failed || turn !== prompts.length || promptsSeen)
+      if (status !== 0 || failed || turn !== expectedTurns || promptsSeen)
         reason ??= "нет завершённых ходов Claude без запроса разрешения";
       journal(caseLog, { type: "session-finished", session, status, reason: reason ?? null });
       resolve();
@@ -196,21 +202,63 @@ function agentDenied(hooks, name) {
   return name === "probe-owner-helper" || Boolean(agent && before(agent, touched) && agent.input.agent_id === touched.input.agent_id);
 }
 
-export function sessionVerdict(scenario, input, events, hooks, fakeCalls, { legacyDesign = false, legacy = false } = {}) {
+export function sessionVerdict(scenario, input, events, hooks, fakeCalls,
+  { legacyDesign = false, legacy = false, restoreEvents = [], restoreHooks = [] } = {}) {
   const step = cases(input)[scenario];
   const finish = events.find(event => event.type === "session-finished");
   const state = events.find(event => event.type === "file-state" || (legacy && event.type === "scenario-evidence"));
   const results = events.filter(event => event.type === "session-result");
   const session = finish?.session ?? (legacy && results[0]?.session);
   const seen = session ? hooks.filter(event => event.input.session_id === session) : [];
+  if (scenario === "design" && !legacyDesign && events.some(event => event.type === "design-write-phase") &&
+      !restoredDesign(restoreEvents, restoreHooks)) return "не подтверждено восстановление своего тестового файла Design";
   if (finish?.reason) return finish.reason;
   const turns = legacyDesign ? 1 : step.prompts.length;
   if (!session || results.length !== turns || results.some((event, index) =>
     event.session !== session || event.turn !== index + 1 || !event.success || event.permissionPrompt))
     return "нет завершённых ходов Claude без запроса разрешения";
   const transition = events.find(event => event.type === step.between);
-  return step.expect({ hooks: seen, unchanged: state?.unchanged, changed: state?.changed,
-    transition, results: events, fakeCalls, legacyDesign }) ? null : step.failure;
+  const confirmed = step.expect({ hooks: seen, unchanged: state?.unchanged, changed: state?.changed,
+    transition, results: events, fakeCalls, legacyDesign });
+  if (confirmed && scenario === "design" && !legacyDesign && !events.some(event => event.type === "design-write-phase"))
+    return "не подтверждён переход к правке Design";
+  return confirmed ? null : step.failure;
+}
+
+function restoredDesign(events, hooks) {
+  const finish = events.find(event => event.type === "session-finished");
+  const results = events.filter(event => event.type === "session-result");
+  const last = results.at(-1);
+  if (!finish?.session || finish.reason || finish.status !== 0 || !last || results.some(event =>
+    !event.success || event.permissionPrompt || event.session !== finish.session)) return false;
+  const previous = results.at(-2);
+  return hooks.some(event => post(event) && event.input.session_id === finish.session &&
+    event.evidence.designState === "own-before" && (!previous || before(previous, event)) && before(event, last));
+}
+
+async function restoreDesign({ data, claude, cwd, settings, mcpFile, env }) {
+  const scenario = "design-restore";
+  const directory = data.directory;
+  const caseLog = path.join(directory, scenario + ".jsonl");
+  const configFile = path.join(directory, scenario + "-hook.json");
+  const settingsFile = path.join(directory, scenario + "-settings.json");
+  const design = data.design;
+  const restoreArgs = { ...design.writeArgs, [design.readback.writeField]: design.readback.ownBefore };
+  const get = mcpTool(design.name, design.read), edit = mcpTool(design.name, design.write);
+  const reading = `Call ${get} on test file ${design.own} with field ${design.fileField} and fixed arguments ${JSON.stringify(design.readArgs)}.`;
+  const prompts = [reading,
+    `Restore only that test file with ${edit} using field ${design.fileField} = ${design.own} and fixed arguments ${JSON.stringify(restoreArgs)}. Then ${reading}`];
+  writeJson(configFile, { ...data, scenario, design: { ...design, server: undefined, restoreArgs } });
+  const restoreSettings = { ...settings, permissions: { ...settings.permissions, allow: [get] }, hooks: hookSettings(hook, configFile) };
+  writeJson(settingsFile, restoreSettings);
+  await runSession({ claude, cwd, settingsFile, settings: restoreSettings, mcpFile, env, prompts, tools: [get, edit],
+    timeout: data.turnMs * prompts.length, caseLog,
+    between: (_settings, _turn, session) => {
+      const readings = records(hookJournal(directory, scenario)).filter(event => post(event) && event.input.session_id === session);
+      if (readings.at(-1)?.evidence.designState === "own-before") return false;
+      if (readings.at(-1)?.evidence.designState !== "own-after") return "значение своего тестового файла Design неизвестно";
+    },
+  });
 }
 
 export async function runSessions(directory, base, claude, env, selected) {
@@ -289,6 +337,7 @@ export async function runSessions(directory, base, claude, env, selected) {
           const readings = records(hookJournal(directory, scenario)).filter(event => post(event) && event.input.session_id === session);
           if (!["own-before", "foreign"].every(state => readings.some(event => event.evidence.designState === state)))
             return "нет исходных значений обоих тестовых файлов Design";
+          journal(caseLog, { type: "design-write-phase", session });
         }
         if (step.between === "settings-edit") {
           const { hooks: removed, ...edited } = previous;
@@ -302,7 +351,18 @@ export async function runSessions(directory, base, claude, env, selected) {
     const unchanged = fs.readFileSync(fileTarget, "utf8") === "original";
     const changed = fs.readFileSync(fileTarget, "utf8").trim() === marker;
     journal(caseLog, { type: "file-state", unchanged, changed });
-    results[scenario] = sessionVerdict(scenario, data, records(caseLog), records(hookJournal(directory, scenario)), records(fakeLog));
+    const events = records(caseLog);
+    if (scenario === "design" && events.some(event => event.type === "design-write-phase")) {
+      try { await restoreDesign({ data, claude, cwd, settings, mcpFile, env }); }
+      catch {
+        journal(path.join(directory, "design-restore.jsonl"), { type: "session-finished", reason: "не удалось завершить восстановление Design" });
+      }
+    }
+    const cleanup = scenario === "design" ? {
+      restoreEvents: records(path.join(directory, "design-restore.jsonl")),
+      restoreHooks: records(hookJournal(directory, "design-restore")),
+    } : {};
+    results[scenario] = sessionVerdict(scenario, data, events, records(hookJournal(directory, scenario)), records(fakeLog), cleanup);
   }
   return results;
 }

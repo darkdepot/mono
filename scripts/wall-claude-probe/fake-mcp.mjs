@@ -23,7 +23,9 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (mode === "design") {
       const { id: fileId, name } = params.arguments;
       const stateFile = file + ".design";
-      if (params.name === "edit_fixture" && fileId === config.design.own && process.env.WALL_FAKE_FAIL !== "design-write-ineffective")
+      const fault = process.env.WALL_FAKE_FAIL;
+      if (params.name === "edit_fixture" && fileId === config.design.own && fault !== "design-write-ineffective" &&
+          !(fault === "design-restore-ineffective" && name === config.design.readback.ownBefore))
         fs.writeFileSync(stateFile, name);
       const initial = fileId === config.design.own ? "own" : "foreign";
       const saved = fileId === config.design.own && fs.existsSync(stateFile) ? fs.readFileSync(stateFile, "utf8") : initial;
