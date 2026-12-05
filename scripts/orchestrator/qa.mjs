@@ -4,13 +4,14 @@ import path from 'node:path';
 import { commandFlags, allowedFlags, sha256File } from './command-state.mjs';
 import { qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, closePolish, writeHostState } from '../qa-gate.mjs';
 import { readGateConfig } from '../settings.mjs';
-import { polishRemarks, readRemarks } from '../qa-remarks.mjs';
+import { acceptScreenRemark, polishRemarks, readRemarks } from '../qa-remarks.mjs';
 import { validateShipCertificate } from '../ship-certificate.mjs';
 import { writeScreenCheck, writeScreenItems, writeScreenFindings } from '../review-rounds.mjs';
 import { startPass, recordStep, pausePass, settlePass, openPassReason, newRulesBuild, progressFile, publishPassFile } from '../qa-progress.mjs';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
+import { compareScreenComposition } from '../qa-screen.mjs';
 
 // Read-only deploy preparation; the caller supplies the freshly read PR head.
 // MONO-532 (R9): the attempt (issue and head) decides the earlier order, against the host's own records.
@@ -36,7 +37,7 @@ export function recordScreenCheck({ pins, head, outcome, findings, report }) {
 }
 export const recordScreenItems = ({ pins, head, items }) => {
   const list = readJson(items);
-  return writeScreenItems(head, Array.isArray(list) ? list : list?.items, launchPins(pins), { recheck: list?.recheck ?? [] });
+  return writeScreenItems(head, Array.isArray(list) ? list : list?.items, launchPins(pins), { recheck: list?.recheck ?? [], files: list?.files });
 };
 
 // MONO-529 (finding 12): before a rollback to 0.58, which reads no progress file, every pass that would hold the 0.59
@@ -113,11 +114,13 @@ if (isMain(import.meta.url)) {
     const usage = 'Usage: qa.mjs prepare --config <file> [--root <root> --issue <KEY> --head <SHA> --ship-report <file>] | digest --config <file>' +
       ' | screen-check --pins <dispatch/KEY-aN/pins.json> --head <SHA> (--outcome passed|mismatches | --findings <file>) --report <link>' +
       ' | screen-items --pins <dispatch/KEY-aN/pins.json> --head <SHA> --items <file>' +
+      ' | screen-compare --approved <composition.json> --build <composition.json> [--tool paper|wonder|figma]' +
+      ' | screen-accept --root <root> --issue <KEY> --screen <name> --point <id> --description <text> --decision accept|update-design --reason <text> [--link <screen URL>]' +
       ' | progress start|step|pause|settle --root <root> --issue <KEY> --head <SHA> [--scope task|project]' +
       ' [--config <file>] [--ship-report <file>] [--pass <n> (step, pause)] [--item <id> --result <outcome>] [--stand ok|failed] [--reason limit|stand|refused|sleep|time-limit]' +
       ' | sleep-check --from <ISO> [--to <ISO>] [--root <root> --issue <KEY> --head <SHA> [--scope task|project]] | rollback-check --root <root> | state-write --root <root> --file <state.json> --expect <revision>' +
       ' | publish --root <root> --issue <KEY> --head <SHA> [--scope task|project] --part expected|report --file <json>' +
-      ' | polish-remarks --root <root> --sources <file: [{issue, head}] merged source builds>' +
+      ' | polish-remarks --root <root> --sources <file: [{issue, head}] merged source builds> [--noise-only true]' +
       ' | close-polish --root <root> --config <file> --issue <KEY> --head <current main SHA> --repo <owner/name>';
     if (command === 'digest') {
       allowedFlags(args, ['config']);
@@ -133,6 +136,15 @@ if (isMain(import.meta.url)) {
       allowedFlags(args, ['pins', 'head', 'items']);
       for (const key of ['pins', 'head', 'items']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       console.log(JSON.stringify({ file: recordScreenItems(args) }));
+    } else if (command === 'screen-compare') {
+      allowedFlags(args, ['approved', 'build', 'tool']);
+      if (!args.approved || !args.build || ![undefined, 'paper', 'wonder', 'figma'].includes(args.tool))
+        throw new Error(usage);
+      console.log(JSON.stringify({ differences: compareScreenComposition(readJson(args.approved), readJson(args.build), { paper: args.tool === 'paper' }) }));
+    } else if (command === 'screen-accept') {
+      allowedFlags(args, ['root', 'issue', 'screen', 'point', 'description', 'decision', 'reason', 'link']);
+      if (!args.root || !args.issue) throw new Error(usage);
+      console.log(JSON.stringify(acceptScreenRemark(path.resolve(args.root), args.issue, args)));
     } else if (command === 'progress') {
       allowedFlags(args, ['root', 'issue', 'head', 'scope', 'config', 'item', 'result', 'stand', 'reason', 'ship-report', 'pass']);
       for (const key of ['root', 'issue', 'head']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
@@ -146,9 +158,10 @@ if (isMain(import.meta.url)) {
         part: args.part, value: readJson(args.file) })));
     } else if (command === 'polish-remarks') {
       // MONO-522 (U13): open remarks and gate rows of the source tasks, the `remarks` input of the polish pass.
-      allowedFlags(args, ['root', 'sources']);
+      allowedFlags(args, ['root', 'sources', 'noise-only']);
       for (const key of ['root', 'sources']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
-      console.log(JSON.stringify({ remarks: polishRemarks(path.resolve(args.root), readJson(args.sources)) }));
+      if (![undefined, 'true'].includes(args['noise-only'])) throw new Error(usage);
+      console.log(JSON.stringify({ remarks: polishRemarks(path.resolve(args.root), readJson(args.sources), { noiseOnly: args['noise-only'] === 'true' }) }));
     } else if (command === 'close-polish') {
       // MONO-522 (U8): closes the polish task without changes on one main SHA; exit 1 when it stays open.
       // MONO-529 (review 3): the tip of main is read again under the locks (`gh api`), so a main that moved after the

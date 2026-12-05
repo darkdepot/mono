@@ -5,6 +5,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { QA_MARKER, qaLists, validateQaCertificate } from './qa-certificate.mjs';
+import { screenDesignFixture } from './test-fixtures/qa-screen.mjs';
+import { buildScreenCaptureDigest, compareScreenComposition } from './qa-screen.mjs';
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-certificate-'));
@@ -19,9 +21,133 @@ function fixture(t) {
   const expected = { scope: 'task', issue: 'EXAMPLE-1', head, base, kind: 'behavior', mode: 'ship', recipeSource: 'registry',
     evidenceRoot: root, expectedItems: [{ id: 'C1', source: 'task', expectation: 'Reject invalid input' }], taskCriteria: ['C1'], recipeFile,
     shipCertificate: `mono-ship green certificate\nShip: green\nIssue(s): EXAMPLE-1\nHead SHA: ${head}\nPR: #1` };
-  const check = (c = cert, e = expected) => validateQaCertificate({ certificate: QA_MARKER + '\n' + JSON.stringify(c) }, e);
+  const check = (c = cert, e = expected) => validateQaCertificate({ certificate: QA_MARKER + '\n' + JSON.stringify(c),
+    screenCaptureDigests: c.screenComparison?.map(input => buildScreenCaptureDigest(input, root)) }, e);
   return { cert, expected, check, root, proof };
 }
+
+test('MONO-612 checks ordered screen composition on the QA head, including token values and component properties', t => {
+  const f = fixture(t);
+  const design = screenDesignFixture(path.join(f.root, 'approved'), f.expected.issue);
+  f.expected.screenDesigns = [{ manifest: design.manifest, images: design.images }];
+  const capture = change => { f.cert.screenComparison = [design.capture(f.root, f.cert.head, change)]; };
+  assert.throws(() => f.check(), /each approved design needs/);
+  capture(actual => {
+    actual.tokens['local/inline'] = '16px';
+    actual.children[1].layout.padding_inline = 'local/inline';
+  });
+  assert.equal(f.check().verdict, 'passed', 'an approved literal matches a build token resolving to that value');
+  capture(actual => {
+    actual.state = 'loading';
+    actual.tokens['space/4'] = '24px';
+    actual.children[1].props.label = 'Save';
+    actual.children[1].layout.padding_inline = '8px';
+    actual.children.push({ order: 3, kind: 'text', text: 'Unexpected' });
+  });
+  f.cert.verdict = 'failed';
+  assert.deepEqual(f.check().screens.holding.map(row => row.point), [
+    'default/state', 'default/children/count', 'default/children/2/props/label', 'default/children/2/layout/padding_inline', 'default/tokens/space/4',
+  ]);
+  capture(actual => {
+    actual.children.reverse().forEach((node, index) => { node.order = index + 1; });
+    actual.children[0].component = 'Link';
+  });
+  assert.ok(f.check().screens.holding.some(row => row.point === 'default/children/1/kind'));
+  f.cert.screenComparison[0].head = 'c'.repeat(40);
+  assert.throws(() => f.check(), /current head/);
+});
+
+test('MONO-612 Paper checks visible text and tokens; old PNG-only approvals report the fallback and hold visual defects', t => {
+  const f = fixture(t);
+  const paper = screenDesignFixture(path.join(f.root, 'paper'), f.expected.issue, { tool: 'paper' });
+  f.expected.screenDesigns = [{ manifest: paper.manifest, images: paper.images }];
+  f.cert.screenComparison = [paper.capture(f.root, f.cert.head, actual => {
+    actual.children[1] = { order: 2, kind: 'instance', component: 'Button', props: {},
+      children: [{ order: 1, kind: 'text', text: 'Save changes' }] };
+  })];
+  assert.equal(f.check().verdict, 'passed');
+  f.cert.screenComparison = [paper.capture(f.root, f.cert.head, actual => {
+    actual.layout.padding = '16px';
+    actual.tokens = {};
+    actual.children[1] = { order: 2, kind: 'instance', component: 'Button', props: { label: 'Save changes' } };
+  })];
+  assert.equal(f.check().verdict, 'passed', 'the observed literal and unexpanded button label match');
+  f.cert.screenComparison = [paper.capture(f.root, f.cert.head, actual => { actual.layout.padding = '24px'; })];
+  f.cert.verdict = 'failed';
+  assert.deepEqual(f.check().screens.holding.map(row => row.point), ['default/screen/layout/padding']);
+  f.cert.verdict = 'passed';
+  f.cert.screenComparison = [paper.capture(f.root, f.cert.head, actual => { actual.children[1].text = 'Save'; })];
+  assert.throws(() => f.check(), /visible screen differences hold/);
+
+  const old = screenDesignFixture(path.join(f.root, 'old'), f.expected.issue, { legacy: true });
+  f.expected.screenDesigns = [{ manifest: old.manifest, images: old.images }];
+  f.cert.screenComparison = [old.capture(f.root, f.cert.head)];
+  assert.match(qaLists(f.check()).screenNotes[0].description, /только по картинкам/);
+  f.cert.screenComparison[0].screens[0].differences.push({ point: 'card/padding', kind: 'visible', description: 'Padding is visibly larger.' });
+  assert.throws(() => f.check(), /visible screen differences hold/);
+});
+
+test('MONO-612 compares a named layout token to a literal and reports a changed value once', t => {
+  const f = fixture(t);
+  const { approved } = screenDesignFixture(path.join(f.root, 'approved'), f.expected.issue);
+  approved.children[1].props.tone = 'primary';
+  approved.children[1].layout.padding_inline_token = 'space/4';
+  const build = structuredClone(approved);
+  build.layout.padding = '16px';
+  build.tokens = {};
+  delete build.children[1].layout.padding_inline_token;
+  assert.deepEqual(compareScreenComposition(approved, build), []);
+  approved.layout.padding = '16px';
+  approved.children[1].layout.padding_inline = 'space/4';
+  assert.deepEqual(compareScreenComposition(approved, build), [], 'a child alone can prove the literal value');
+  approved.layout.padding = 'space/4';
+  build.layout.padding = '24px';
+  build.children[1].layout.padding_inline = '24px';
+  assert.deepEqual(compareScreenComposition(approved, build).map(row => row.point),
+    ['screen/layout/padding', 'children/2/layout/padding_inline']);
+  build.layout.padding = 'space/replacement';
+  build.tokens = { 'space/4': '16px', 'space/replacement': '16px' };
+  build.children[1].layout.padding_inline = '16px';
+  assert.deepEqual(compareScreenComposition(approved, build).map(row => row.point), ['screen/layout/padding']);
+});
+
+test('MONO-612 component property tokens match literals while visible text stays literal', t => {
+  const f = fixture(t), { approved } = screenDesignFixture(path.join(f.root, 'approved'), f.expected.issue);
+  approved.tokens['color/brand'] = '#ffffff';
+  Object.assign(approved.children[1].props, { color: 'color/brand', label: 'color/brand' });
+  const actual = structuredClone(approved);
+  Object.assign(actual.children[1].props, { color: '#ffffff', tone: 'primary' });
+  delete actual.tokens['color/brand'];
+  assert.deepEqual(compareScreenComposition(approved, actual), []);
+  Object.assign(actual.children[1].props, { color: '#000000', label: '#ffffff' });
+  assert.deepEqual(compareScreenComposition(approved, actual).map(row => row.point),
+    ['children/2/props/label', 'children/2/props/color']);
+});
+
+test('MONO-612 an unreachable approved image needs a current stand-gap item for that PNG', t => {
+  const f = fixture(t), design = screenDesignFixture(path.join(f.root, 'approved'), f.expected.issue);
+  const image = '01-settings-default.png';
+  f.expected.screenDesigns = [{ manifest: design.manifest, images: design.images }];
+  const look = { id: 'L1', source: 'design', kind: 'look', artboard: 'settings', mode: 'default', image, expectation: 'Drawn Settings.' };
+  f.expected.expectedItems.push(look);
+  f.cert.items.push({ ...look, outcome: 'unverified', standGap: true, reason: 'Unavailable on this stand.', evidence: [f.proof] });
+  f.cert.screenComparison = [{ head: f.cert.head, images: design.images, screens: [{ image, screen: 'Settings', state: 'default', standGap: 'L1' }] }];
+  assert.equal(f.check().verdict, 'passed');
+  assert.equal(qaLists(f.check()).standGap[0].item, 'L1');
+  f.cert.screenComparison[0].screens[0].standGap = 'C1';
+  assert.throws(() => f.check(), /needs a matching current result/);
+});
+
+test('MONO-612 the narrowed polish pass reports repeated noise without treating it as visible', t => {
+  const f = fixture(t);
+  f.expected.polish = f.expected.screenNoiseOnly = true;
+  f.expected.remarks = [{ id: 'N1', screen: 'Settings', point: 'default/font', kind: 'font-1px' }];
+  f.cert.remarks = [{ id: 'N1', outcome: 'repeated', evidence: [f.proof] }];
+  const lists = qaLists(f.check());
+  assert.deepEqual([lists.holding.length, lists.polish.length, lists.screenNotes[0].kind], [0, 0, 'font-1px']);
+  f.expected.remarks[0].kind = 'look';
+  assert.throws(() => f.check(), /expects only reported screen noise/);
+});
 
 test('accepts task and project certificates; project composition is independently bound', t => {
   const { cert, expected, check } = fixture(t);

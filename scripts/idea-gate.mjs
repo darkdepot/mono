@@ -749,7 +749,7 @@ function checkDesignDump(root, config, repository) {
       images = designArtifactFingerprint(directory, designArtifactNames(directory));
     } catch { return { ok: false, code: 'stale-images', projectId, recordId: design.comment.id }; }
     const code = images === d.images ? 'pass' : 'stale-images';
-    return { ok: code === 'pass', code, projectId, recordId: design.comment.id, directory };
+    return { ok: code === 'pass', code, projectId, recordId: design.comment.id, directory, tool: d.tool };
   } catch { return { ok: false, code: 'bad-record', projectId, stage: 'mono:design' }; }
 }
 

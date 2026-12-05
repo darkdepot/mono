@@ -78,6 +78,10 @@ Project Issues in Linear and their current GitHub heads before preparation,
 merge, landing record, and installation verification. Missing/unknown facts are
 blocking. Keep it outside every worker grant; never accept it from a worker.
 Each `tasks[KEY]` has the exact current `head` and explicit `project` (ID or null).
+For a task with approved screens, add `screenDesigns` to that row and save the
+same `{manifest, images, files}` entries in its task expectations. `files` selects
+the altered screen PNGs from a project-wide snapshot. Project expectations
+include the bindings of every member task in the tested build.
 Each `projects[ID].issues` row has `issue`, `head`, `statusType`, `labels` (names)
 and `mergedAt`: the freshly read GitHub PR `merged_at`, or explicit null for an
 unmerged PR. Missing merge progress blocks; Linear status never implies landing.
@@ -121,13 +125,13 @@ is bound only then, so a head refused at any check binds nothing, and a binding 
 open run of a head of the same PR that never merged gives way to its next head. `outcome` adds `qa.lists` from the passed `gate.json` of the merged head, or of an
 ungated merge whose tester pass finished (`qa.tester`; the merge decision stays `not-connected`), per scope
 (`qa.scopes`: a finished task or project pass keeps its rows while the other waits or has none saved).
-Expectations with `kind` (mockup items) follow `templates/qa-output.md`: only
-`action`, `value`, `state` and `task` items hold; a failed `look` is a visual remark;
-`standGap` marks a look or state the recipe cannot reach. Without `kind` nothing changes.
+Expectations with `kind` (mockup items) follow `templates/qa-output.md`:
+`action`, `value`, `state` and `task` items hold. Visual differences for approved
+screens use `screenComparison`. In older passes a failed `look` is a visual
+remark. `standGap` marks a look or state the recipe cannot reach.
 
-Interrupted passes (host only; a pass the host started this way; only expectations
-with `kind`: without kind `progress start` refuses and the gate never reads a progress
-file, as in 0.58). Host steps of one task (progress of every build and scope, and
+Interrupted passes (host only; a pass the host started this way; expectations with
+`kind`, `screenDesigns` or `screenNoiseOnly`). Host steps of one task (progress of every build and scope, and
 `qa/<KEY>/remarks.json`) run under its mutex `qa/<KEY>/host-mutex.db` (SQLite `BEGIN
 IMMEDIATE`, released when the host dies). Before the first
 action run `qa.mjs progress start --root <root> --issue <KEY> --head <SHA> [--scope
@@ -209,6 +213,13 @@ Keep its QA expected ship certificate bound to that successor's issue/head.
 Do not repair product code in the tester session or silently waive a disputed item.
 
 ### Polish task
+
+For work using the screen comparison, the polish task covers reported noise.
+Build its input with `qa.mjs polish-remarks --root <root> --sources <file> --noise-only true`,
+and save `polish: true` and `screenNoiseOnly: true` in its expectations. A
+repeated noise finding stays in `lists.screenNotes`. The project QA still checks
+the approved screens of the build. Already-started polish passes with their own
+artboard expectations use the procedure below.
 
 New tester rules switch on per task (MONO-522). Before saving expectations decide
 `kind` with `node scripts/polish-gate.mjs kind --config <config> --dump <dump>`:
@@ -530,8 +541,9 @@ default stays off without an error, and an explicit `screenCheck: true` is refus
   from the watcher, repeated while the collector's note
   `consumed/KEY-aN/screen-check-request.json` stands (the collector log also
   says `screen check waiting: <head>`); stall and dead stay quiet meanwhile.
-- What: only the PNG items for the snapshot's artboards and the taste rules
-  from «Снимок контекста».
+- What: compare composition first, then the build screenshot beside the working
+  file PNG in the pinned capture environment. Apply the taste rules from
+  «Снимок контекста». Use the [QA recipe](qa-recipes.md#сверка-состава-и-вида-экрана).
 - Order: while the attempt's receipt history has no spent round, the collector
   keeps the round in flight without a gate launch until
   `consumed/KEY-aN/screen-check/<head>.json` exists for that head (the worker
@@ -542,7 +554,7 @@ default stays off without an error, and an explicit `screenCheck: true` is refus
   <dispatch/KEY-aN/pins.json> --head <SHA> --outcome passed|mismatches --report
   <link>` with the registered `<root>/dispatch/KEY-aN/pins.json` path. It binds
   the result to that file and digest, the attempt number and the digest of the
-  snapshot's approved design (`design.json` and PNGs); a symlink anywhere in the
+  snapshot's approved design (`design.json`, PNGs and paired JSON); a symlink anywhere in the
   path is refused. A result for another head, attempt or design does not count.
   The gate reads it fresh again after any host verification, right before the
   round, so a run that changes the approved design leaves the round waiting:
@@ -550,8 +562,13 @@ default stays off without an error, and an explicit `screenCheck: true` is refus
   with the report link; neither spends a round or runs the reviewer or host
   verification. `passed` lets the first round run. From the first spent round
   on, task changes included, the collection no longer waits.
-- By items (only for an attempt whose expectations carry `kind`; until the host
-  writes `kind`, every check uses `--outcome` as above). Before the first check
+- By items: approved snapshots with a design record require `--findings` with
+  `items` and `comparison` per the [QA template](../templates/qa-output.md#сверка-экрана).
+  For a project-wide snapshot save the PNG names of this task as `files`
+  with `screen-items` before the first comparison.
+  The verdict includes automatic composition differences and visible findings from
+  the pictures. Only noise is a report line. Existing requests without a design
+  record keep their previous input format. Before the first check
   of a head save the list with `qa.mjs screen-items --pins <pins> --head <SHA>
   --items <file>`: the task's artboards × drawn modes × `look`, `action`, `value`,
   `state` items, plus look fixes «Готово, когда» names outright as `task` items
@@ -562,8 +579,9 @@ default stays off without an error, and an explicit `screenCheck: true` is refus
   stale result and list aside (`stale-*`) and the head is checked anew; the new
   list keeps every item the stale result left held, blocked or unfinished. Then `qa.mjs
   screen-check --pins <pins> --head <SHA> --findings <file> --report <link>`:
-  each item `passed`, `holds`, `blocked` (behind a broken transition), `remark`
-  (a `look` only; never holds), `transient` (the stand failed) or `stand-gap`
+  each item `passed`, `holds` (including a visible defect on an approved
+  `look`), `blocked` (behind a broken transition), `remark` (legacy `look`
+  without an approved snapshot), `transient` (the stand failed) or `stand-gap`
   (a `look` or `state` the recipe cannot reach). Any `holds` or `blocked`:
   `mismatches` to the worker. Otherwise an item or a whole drawn mode without an
   outcome, or `transient`: `continue`, the round keeps waiting and the watcher
@@ -581,7 +599,8 @@ default stays off without an error, and an explicit `screenCheck: true` is refus
   «Изменение задачи» comment on the Issue and pass its link as `--report`: the
   live worker gets it in the gate line and fixes without a resume (a stopped
   worker is resumed with that `taskChange` as usual). The fixed head is checked
-  again before its first round. A
+  again before its first round. After two refinement rounds for a screen, the
+  gate reports the decision instead of asking for another fix. A
   `passed` result needs no write: the first round's gate line ends with
   «screen check on the host passed on this head (report <link>)».
 - Queue: a screen check on a simulator takes a seat of the machine's queue
@@ -591,7 +610,41 @@ default stays off without an error, and an explicit `screenCheck: true` is refus
 - Proof: the report names its head. The worker and Preflight count it as the
   visibility check only for the same head; otherwise the item stays
   `unverified` («сверка экранов на хосте»).
-- QA after Ship is unchanged and checks the full list again.
+- QA after Ship checks the current test merge against the same approved design.
+  Publish the report through `qa.mjs publish` to bind it to the bytes of the
+  build screenshots and compositions. Replacing those files invalidates the pass.
+  A failed comparison appears in `lists.holding`; noise and accepted differences
+  appear in `lists.screenNotes`.
+
+### Screen refinement decisions
+
+The first held comparison opens refinement for that screen. A fresh check of a
+new head after a held result counts one round per screen. Continuations and the
+early and final checks of the same head spend no additional round. These rounds
+are independent of code review. On the second unsuccessful round, keep the gate
+closed and have the orchestrator choose one outcome. In owner-led work, send the
+owner one question with the findings, choices and a recommendation. Include the
+owner when the decision changes the product.
+
+The outcomes are a code fix, a working-file update when the implementation is
+approved as better, and an allowed difference. If a code fix is chosen after the
+limit, record the choice before asking for the next head. For the other two,
+record the exact accepted screen, point and description using
+`qa.mjs screen-accept --root <root> --issue <KEY> --screen <name> --point <id>
+--description <text> --decision accept|update-design --reason <text>`. An update
+requires `--link <screen URL>`. Use the point and description from the result.
+The lookup in `qa/<KEY>/remarks.json` uses those three fields and status
+«принято» across builds. A different description at that point still holds.
+When a polish snapshot names the original task in `polishOf`, both checks also
+read that task's accepted remarks. In project QA the original task must be a
+member of the current build.
+During project QA and held-chain fixes use the task that supplied the screen
+snapshot as `KEY`. Verification and refinement on a later task's build update
+the screen history of that source task.
+The immutable approved snapshot stays the reference. Re-read the early gate;
+for final QA republish expectations with the accepted journal and issue the
+current result. Read `screenDecisions` in the early result or the final gate
+lists before routing another fix.
 
 ## Simulator seat rule
 
