@@ -35,20 +35,17 @@ allowed, reported (`sameFamilyReview`).
 
 ## Product overrides
 
-`models.roles` accepts names or `gpt-latest` and `claude-latest`. Exact routes
-can specify engine or transport, effort and provider. Omitted fields inherit.
+`models.roles` accepts names, `gpt-latest` or `claude-latest`. Exact routes can
+set engine or transport, effort and provider. Omitted fields inherit.
 
-Old `worker-claude` and `second-voice-alt` model values supply the Claude model
-for `worker-default` and `second-voice` when no model is chosen on that route.
-`autoreview` still reads Claude, Codex, Kimi and Pi. Dispatch uses
-`worker-default` or `worker-complex` for codex-cli and `worker-claude` for
-claude-cli. Complex dispatch requires a reason.
-Until MONO-584, saving a changed `worker-default` or `worker-complex` route
-requires its family to match the configured worker transport.
+Legacy `worker-claude` and `second-voice-alt` supply the Claude model for
+`worker-default` and `second-voice` when no model is chosen. `autoreview` reads
+Claude, Codex, Kimi and Pi. Dispatch uses `worker-default` or `worker-complex`
+(reason required) for codex-cli and `worker-claude` for claude-cli.
+Until MONO-584, worker models must match the transport's family.
 
 [Model checks](settings-check.md#model-choices) cover saves, startup and rollout.
-Registration checks the catalog before spending an attempt.
-Claude refusal records `cause=model`.
+Check the catalog before registration. Claude refusal records `cause=model`.
 
 ## Audience profile
 
