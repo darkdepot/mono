@@ -473,6 +473,79 @@ test("landing U7 fixed batch composition refuses changed records and close requi
   assert.deepEqual(JSON.parse(fs.readFileSync(f.pending)), [f.record]);
 });
 
+function assertJournalEntry(ledger, manual, event, value) {
+  const contents = fs.readFileSync(ledger);
+  assert.deepEqual(contents.subarray(0, manual.length), manual, "manual row is preserved byte for byte");
+  const marker = new RegExp(`^- \\S+ ${event} (.+)$`);
+  const entries = [];
+  for (const row of contents.toString("utf8").split("\n")) {
+    const match = marker.exec(row);
+    if (!match) continue;
+    try { entries.push(JSON.parse(match[1])); }
+    catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+  }
+  assert.deepEqual(entries, [value], "one structured row contains the saved value");
+  return contents;
+}
+
+for (const recovering of [false, true]) {
+  test(`MONO-628 record ${recovering ? "recovers a pending landing" : "records a new landing"} with a manual LANDED row`, t => {
+    const f = fixture(t), ledger = path.join(f.root, "ledger.md");
+    const manual = Buffer.from("- 2026-12-04T20:34:12Z LANDED MONO-595 merged by hand\n");
+    fs.writeFileSync(ledger, manual);
+    if (recovering) atomicJson(f.pending, [f.record]);
+    const pendingBefore = recovering ? fs.readFileSync(f.pending) : null;
+
+    const args = ["--issue", f.issue, "--attempt", "1", "--pr", "901"];
+    const first = f.run("record", args);
+    assert.equal(first.status, 0, first.stdout + first.stderr);
+    const pending = fs.readFileSync(f.pending);
+    const { record } = JSON.parse(first.stdout);
+    assert.deepEqual(JSON.parse(pending), [record]);
+    if (recovering) assert.deepEqual(pending, pendingBefore);
+    const afterFirst = assertJournalEntry(ledger, manual, "LANDED", record);
+
+    const replay = f.run("record", args);
+    assert.equal(replay.status, 0, replay.stdout + replay.stderr);
+    assert.deepEqual(fs.readFileSync(f.pending), pending);
+    assert.deepEqual(assertJournalEntry(ledger, manual, "LANDED", record), afterFirst);
+  });
+
+  test(`MONO-628 close ${recovering ? "recovers an archived batch" : "archives a new batch"} with a manual DRAIN-CLOSE row`, t => {
+    const f = fixture(t), ledger = path.join(f.root, "ledger.md");
+    atomicJson(f.pending, [f.record]);
+    atomicJson(path.join(f.root, "control.json"), { state: "active", halt: true });
+    const verify = f.run("verify", ["--install-sha", f.tip]);
+    assert.equal(verify.status, 0, verify.stdout + verify.stderr);
+
+    const archive = path.join(f.root, `landing/installed/${f.tip}.json`);
+    const evidence = "installed roots checked";
+    const batch = JSON.parse(fs.readFileSync(path.join(f.root, `landing/batch-${f.tip}.json`)));
+    const expected = { ...batch, evidence };
+    if (recovering) {
+      atomicJson(archive, expected);
+      atomicJson(f.pending, []);
+    }
+    const archiveBefore = recovering ? fs.readFileSync(archive) : null;
+    const manual = Buffer.from("- 2026-12-04T20:34:12Z DRAIN-CLOSE installed by hand\n");
+    fs.writeFileSync(ledger, manual);
+
+    const args = ["--install-sha", f.tip, "--evidence", evidence];
+    const first = f.run("close", args);
+    assert.equal(first.status, 0, first.stdout + first.stderr);
+    const installed = fs.readFileSync(archive);
+    assert.deepEqual(JSON.parse(installed), expected);
+    if (recovering) assert.deepEqual(installed, archiveBefore);
+    assert.deepEqual(JSON.parse(fs.readFileSync(f.pending)), []);
+    const afterFirst = assertJournalEntry(ledger, manual, "DRAIN-CLOSE", expected);
+
+    const replay = f.run("close", args);
+    assert.equal(replay.status, 0, replay.stdout + replay.stderr);
+    assert.deepEqual(fs.readFileSync(archive), installed);
+    assert.deepEqual(assertJournalEntry(ledger, manual, "DRAIN-CLOSE", expected), afterFirst);
+  });
+}
+
 test("landing U7 journal event words inside evidence cannot corrupt record replay", t => {
   const f = fixture(t); atomicJson(f.pending, [f.record]); atomicJson(path.join(f.root, "control.json"), { state: "active", halt: true });
   let r = f.run("verify", ["--install-sha", f.tip]); assert.equal(r.status, 0, r.stdout + r.stderr);

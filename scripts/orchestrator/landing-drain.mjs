@@ -48,7 +48,18 @@ function journal(root, event, value) {
     const file = path.join(root, "ledger.md");
     const rows = fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n") : [];
     const marker = new RegExp(`^- \\S+ ${event} (.+)$`);
-    if (rows.some(row => { const match = marker.exec(row); return match && canonical(JSON.parse(match[1])) === canonical(value); })) return;
+    if (rows.some(row => {
+        const match = marker.exec(row);
+        if (!match) return false;
+        let saved;
+        try {
+            saved = JSON.parse(match[1]);
+        } catch (error) {
+            if (error instanceof SyntaxError) return false;
+            throw error;
+        }
+        return canonical(saved) === canonical(value);
+    })) return;
     const stamp = execFileSync("date", ["-u", "+%Y-%m-%dT%H:%M:%SZ"], { encoding: "utf8" }).trim();
     const fd = fs.openSync(file, "a", 0o600);
     try { fs.writeSync(fd, `- ${stamp} ${event} ${JSON.stringify(value)}\n`); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
