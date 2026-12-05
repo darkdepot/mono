@@ -96,8 +96,13 @@ before delegation. Missing or unverified input stops that launch with the reason
 while other Projects proceed. The stage checks every scout per
 `references/scout-launch.md`. Before accepting the stage turn, verify its own
 session record with `agent-launch.mjs verify --role stage-<stage> --host claude-code --config <config> --log <stage-log> --native`.
-The record must show the resolved model. A startup probe uses `init` and the
-response, and an interactive Agent without `init` uses its own response record.
+The record must show the resolved model and effort. An interactive Agent uses
+its own transcript. For a print-mode startup probe with a neutral prompt, run
+`agent-launch.mjs stage-probe` with the same role, definition, name and session
+options as `check`, plus `--prompt <file> --log <new-jsonl>`. It explicitly passes
+the resolved `--effort` to `claude -p --agent`, reads the model from `init` and
+the response, and verifies effort in the transcript from the same launch.
+For later verification, use the saved stream with `verify --transcript <file>`.
 Codex cannot select a restricted role/type for its subagent. Tell the owner
 «Этапы делегированного проекта идут в Claude Code».
 

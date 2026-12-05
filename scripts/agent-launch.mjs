@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { checkSettingsModels } from './login-preflight.mjs';
 import { packDefaults, readSettings, roleRoute } from './settings.mjs';
@@ -89,7 +91,7 @@ function checkDefinition(options, route) {
 export async function prepareAgentLaunch(options, probes = {}) {
   const route = agentRoute(options);
   const mode = launchMode(options, route);
-  const checks = await checkSettingsModels([[options.role, route]], { packRoot, ...probes });
+  const checks = await checkSettingsModels([[options.role, route]], { packRoot, launchHost: options.host, ...probes });
   if (checks.errors.length) throw new Error(checks.errors.join('\n'));
   if (checks.warnings.length) throw new Error(checks.warnings.join('\n'));
   if (!isDeepStrictEqual(agentRoute(options), route)) reject(options.role, route, 'маршрут изменился во время проверки. Проверьте запуск заново');
@@ -102,7 +104,31 @@ function observedClaudeModel(observed, requested) {
     observed.startsWith(`claude-${requested}-`));
 }
 
-export function verifyAgentModel(events, route, { turn, native = false } = {}) {
+const sessionId = event => event?.session_id ?? event?.sessionId;
+
+function confirmClaudeEffort(events, responses, transcript, route) {
+  const checks = [...events, ...transcript];
+  for (const response of responses) {
+    const sameAgent = row => sessionId(row) === sessionId(response) && row.agentId === response.agentId;
+    // stream-json can omit effort. Only the transcript's copy of this response
+    // and its linked API request can attest what Claude recorded for it.
+    const copies = response.uuid ? transcript.filter(row =>
+      row.type === 'assistant' && row.uuid === response.uuid && sameAgent(row) &&
+      row.message?.model === response.message?.model) : [];
+    const rows = [response, ...copies];
+    const effort = rows.map(row => row.effort);
+    const refs = new Set(rows.map(row => row.requestRef).filter(Boolean));
+    for (const row of checks) {
+      if (row.type === 'api-request' && refs.has(row.id) && sameAgent(row)) effort.push(row.params?.output_config?.effort);
+    }
+    const recorded = effort.filter(value => value != null);
+    if (!recorded.length) reject(route.role, route, 'усилие не подтверждено в записи сессии Claude');
+    const mismatch = recorded.find(value => value !== route.effort);
+    if (mismatch !== undefined) reject(route.role, route, `усилие не совпадает (записано ${mismatch}, ожидалось ${route.effort})`);
+  }
+}
+
+export function verifyAgentModel(events, route, { turn, native = false, transcript = [] } = {}) {
   if (route.engine === 'codex') {
     const contexts = events.filter(event => event.type === 'turn_context' && event.payload?.turn_id === turn);
     const context = contexts[0]?.payload;
@@ -119,12 +145,14 @@ export function verifyAgentModel(events, route, { turn, native = false } = {}) {
   const models = responses.map(event => event.message?.model);
   // Interactive Agent transcripts can have assistant records without a print-mode init.
   const model = init?.model ?? models[0];
-  const invalidInit = (!native || inits.length > 0) && (inits.length !== 1 || !init.session_id ||
-    responses.some(event => event.session_id !== init.session_id));
-  if (invalidInit || !observedClaudeModel(model, route.model) || !models.length || models.some(value => value !== model)) {
+  const session = sessionId(init ?? responses[0]);
+  const invalidInit = (!native || inits.length > 0) && inits.length !== 1;
+  const mixedSessions = !session || responses.some(event => sessionId(event) !== session || event.agentId !== responses[0].agentId);
+  if (invalidInit || mixedSessions || !observedClaudeModel(model, route.model) || !models.length || models.some(value => value !== model)) {
     reject(route.role, route, 'запись сессии Claude не подтвердила модель' + (model ? ` (записано ${model})` : ''));
   }
-  return { model, session: init?.session_id, evidence: init ? 'init + assistant' : 'assistant' };
+  confirmClaudeEffort(events, responses, transcript, route);
+  return { model, effort: route.effort, session, evidence: init ? 'init + assistant' : 'assistant' };
 }
 
 const linearReads = ['get_issue', 'list_issues', 'list_comments', 'get_project', 'list_projects',
@@ -134,6 +162,7 @@ const builtIns = { code: ['Read', 'Glob', 'Grep', 'Bash'], linear: [], web: ['We
 const codeCommands = ['Bash(git log *)', 'Bash(gh pr list *)'];
 const subscriptionEnv = ['PATH', 'HOME', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'USER', 'LOGNAME',
   'SystemRoot', 'PATHEXT', 'CLAUDE_CONFIG_DIR'];
+const emptyMcpConfig = '{"mcpServers":{}}';
 
 function scoutPermissions(kind, configFile) {
   const server = { code: null, linear: 'linear', web: 'exa' }[kind];
@@ -156,17 +185,48 @@ export async function runClaudeScout(options) {
   try { permissions = scoutPermissions(kind, options['mcp-config']); }
   catch (error) { reject(route.role, route, error.message); }
   const source = definitionParts(fs.readFileSync(path.join(packRoot, 'agents', kind + '-scout.md'), 'utf8'));
-  const args = ['-p', '--verbose', '--output-format', 'stream-json', '--model', route.model, '--effort', route.effort,
+  const args = ['--model', route.model,
     '--setting-sources', '', '--strict-mcp-config', '--mcp-config', options['mcp-config'] ?? JSON.stringify(permissions.mcp),
     '--no-chrome', '--disable-slash-commands', '--permission-mode', 'dontAsk', '--tools', builtIns[kind].join(','),
     '--disallowedTools', source.fields.get('disallowedTools'), '--allowedTools', ...permissions.allowed];
+  return runClaudePrint(route, options, args, source.body + '\n\n');
+}
+
+async function runClaudeStageProbe(options) {
+  const route = await prepareAgentLaunch(options);
+  if (!route.role.startsWith('stage-')) reject(route.role, route, 'для пробы нужна роль этапа');
+  // This startup probe reads the definition's model but Claude print mode
+  // does not inherit its effort. The native Agent launch keeps its definition.
+  const args = ['--agent', options.name, '--strict-mcp-config', '--mcp-config', emptyMcpConfig,
+    '--permission-mode', 'dontAsk', '--no-chrome', '--tools', ''];
+  return runClaudePrint(route, options, args);
+}
+
+function sessionTranscript(id, cwd, env) {
+  const projects = path.join(env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'projects');
+  const slug = cwd.replace(/[^a-zA-Z0-9]/gu, '-');
+  const direct = path.join(projects, slug, id + '.jsonl');
+  if (fs.existsSync(direct)) return direct;
+  // Long project names are truncated and hashed by Claude Code. Match only
+  // the known prefix and our fresh session ID, without reading other logs.
+  if (slug.length <= 200 || !fs.existsSync(projects)) return undefined;
+  for (const dir of fs.readdirSync(projects, { withFileTypes: true })) {
+    if (!dir.isDirectory() || !dir.name.startsWith(slug.slice(0, 200))) continue;
+    const candidate = path.join(projects, dir.name, id + '.jsonl');
+    if (fs.existsSync(candidate)) return candidate;
+  }
+}
+
+function runClaudePrint(route, options, args, prefix = '') {
   const env = Object.fromEntries(subscriptionEnv.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]]));
   const prompt = fs.readFileSync(options.prompt, 'utf8');
   if (!prompt.trim()) reject(route.role, route, 'файл задания пуст');
   const log = fs.openSync(options.log, 'wx', 0o600);
+  const id = randomUUID();
+  const printArgs = ['-p', '--verbose', '--output-format', 'stream-json', '--session-id', id, '--effort', route.effort, ...args];
   let result;
   try {
-    result = spawnSync('claude', args, { env, input: source.body + '\n\n' + prompt, encoding: 'utf8',
+    result = spawnSync('claude', printArgs, { env, input: prefix + prompt, encoding: 'utf8',
       timeout: 300_000, maxBuffer: 16 * 1024 * 1024 });
     fs.writeFileSync(log, result.stdout ?? '');
   } finally {
@@ -174,19 +234,29 @@ export async function runClaudeScout(options) {
   }
   if (result.status !== 0) reject(route.role, route, result.error?.message ?? streamFailureCause(result.stdout) ?? 'Claude Code вернул код ' + result.status);
   const events = parseLog(result.stdout);
-  const proof = verifyAgentModel(events, route);
+  const init = events.find(event => event.type === 'system' && event.subtype === 'init');
+  if (init?.session_id !== id) reject(route.role, route, 'запись запуска Claude не подтвердила идентификатор сессии');
+  let transcriptPath;
+  let transcript;
+  try {
+    transcriptPath = sessionTranscript(id, init.cwd ?? process.cwd(), env);
+    if (transcriptPath) transcript = parseLog(fs.readFileSync(transcriptPath, 'utf8'));
+  } catch (error) {
+    reject(route.role, route, `усилие не подтверждено: запись сессии Claude недоступна (${error.code ?? 'неверный формат'})`);
+  }
+  const proof = verifyAgentModel(events, route, { transcript });
   const end = events.at(-1);
   if (end?.type !== 'result' || end.is_error !== false || !end.result?.trim()) {
-    reject(route.role, route, streamFailureCause(result.stdout) ?? 'Claude Code не вернул итог разведчика');
+    reject(route.role, route, streamFailureCause(result.stdout) ?? 'Claude Code не вернул итог запуска');
   }
-  return { ...proof, result: end.result };
+  return { ...proof, transcript: transcriptPath, result: end.result };
 }
 
 const parseLog = text => text.split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
 
 async function main(argv) {
   const [command, ...args] = argv;
-  const flags = ['role', 'host', 'kind', 'config', 'definition', 'name', 'session-started', 'log', 'turn', 'prompt', 'mcp-config'];
+  const flags = ['role', 'host', 'kind', 'config', 'definition', 'name', 'session-started', 'log', 'transcript', 'turn', 'prompt', 'mcp-config'];
   const { values } = parseArgs({ args, options: { ...Object.fromEntries(flags.map(flag => [flag, { type: 'string' }])),
     delegated: { type: 'boolean' }, native: { type: 'boolean' } } });
   const options = { ...values, file: values.config };
@@ -203,13 +273,17 @@ async function main(argv) {
     case 'scout':
       console.log(JSON.stringify(await runClaudeScout(options)));
       break;
+    case 'stage-probe':
+      console.log(JSON.stringify(await runClaudeStageProbe(options)));
+      break;
     case 'verify': {
       const route = { role: options.role, ...agentRoute(options) };
-      console.log(JSON.stringify(verifyAgentModel(parseLog(fs.readFileSync(options.log, 'utf8')), route, options)));
+      const transcript = options.transcript ? parseLog(fs.readFileSync(options.transcript, 'utf8')) : undefined;
+      console.log(JSON.stringify(verifyAgentModel(parseLog(fs.readFileSync(options.log, 'utf8')), route, { ...options, transcript })));
       break;
     }
     default:
-      throw new Error('Usage: agent-launch.mjs render|check|scout|verify --role <role> --host <host>');
+      throw new Error('Usage: agent-launch.mjs render|check|scout|stage-probe|verify --role <role> --host <host>');
   }
 }
 

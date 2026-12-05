@@ -150,13 +150,50 @@ test('Claude evidence checks the live init fixture and refuses a mismatched assi
   const fixture = path.join(root, 'scripts/fixtures/claude-pr-replies/attempt-1/MONO-322-mono-deliver-a1.jsonl');
   const events = fs.readFileSync(fixture, 'utf8').trim().split('\n').map(line => JSON.parse(line));
   const init = events.find(event => event.type === 'system' && event.subtype === 'init');
-  const assistant = events.find(event => event.type === 'assistant' && event.message?.model === init.model);
-  const route = { engine: 'claude', model: init.model, role: 'scout' };
+  const reply = events.find(event => event.type === 'assistant' && event.message?.model === init.model);
+  const assistant = { ...reply, effort: 'medium' };
+  const route = { engine: 'claude', model: init.model, effort: 'medium', role: 'scout' };
   assert.equal(verifyAgentModel([init, assistant], route).model, route.model);
   assert.equal(verifyAgentModel([assistant], route, { native: true }).evidence, 'assistant');
   assert.throws(() => verifyAgentModel([assistant], route), /scout .*не подтвердила модель/);
   assert.throws(() => verifyAgentModel([{ ...init, model: 'another-model' }, assistant], route), /scout .*another-model/);
   assert.throws(() => verifyAgentModel([init, { ...assistant, message: { model: 'another-model' } }], route), /scout .*не подтвердила модель/);
+  assert.throws(() => verifyAgentModel([init, reply], route), /усилие не подтверждено/);
+  assert.throws(() => verifyAgentModel([init, { ...assistant, effort: 'high' }], route), /записано high.*ожидалось medium/);
+});
+
+test('Claude binds a transcript by session and assistant IDs and checks the linked API request', () => {
+  const route = { engine: 'claude', model: other, effort: 'medium', role: 'stage-research' };
+  const init = { type: 'system', subtype: 'init', session_id: 'same', model: other };
+  const reply = { type: 'assistant', session_id: 'same', uuid: 'reply', message: { model: other } };
+  const stored = { type: 'assistant', sessionId: 'same', uuid: 'reply', message: { model: other }, requestRef: 'request' };
+  const request = { type: 'api-request', sessionId: 'same', id: 'request', params: { output_config: { effort: 'medium' } } };
+  const transcript = [request, stored];
+  assert.equal(verifyAgentModel([init, reply], route, { transcript }).effort, 'medium');
+  assert.equal(verifyAgentModel(transcript, route, { native: true }).effort, 'medium');
+  assert.throws(() => verifyAgentModel([init, reply], route, {
+    transcript: [request, { ...stored, effort: 'high' }],
+  }), /записано high.*ожидалось medium/);
+  assert.throws(() => verifyAgentModel([init, reply], route, {
+    transcript: [request, { ...stored, sessionId: 'foreign' }],
+  }), /усилие не подтверждено/);
+  assert.throws(() => verifyAgentModel([init, reply], route, {
+    transcript: [request, { ...stored, uuid: 'foreign' }],
+  }), /усилие не подтверждено/);
+});
+
+test('a failed Claude login probe from the Codex sandbox does not tell a logged-in owner to log in again', async t => {
+  const f = workspace(t);
+  const file = f.write(CONFIG_FILE, config({ scout: { engine: 'claude', model: other, effort: 'low' } }));
+  for (const state of [false, null]) {
+    await assert.rejects(prepareAgentLaunch({ ...scout, file }, {
+      env: { CODEX_SANDBOX: 'seatbelt' }, login: async () => state,
+    }), error => error.message.startsWith('scout (' + other + ')') &&
+      /вход Claude не виден из песочницы Codex/.test(error.message) && !/claude \/login/.test(error.message));
+  }
+  await assert.rejects(prepareAgentLaunch({ ...scout, file }, {
+    env: {}, login: async () => false,
+  }), /claude \/login/);
 });
 
 test('Codex evidence uses the specified scout turn and compares both recorded fields', () => {
@@ -172,12 +209,15 @@ test('Codex evidence uses the specified scout turn and compares both recorded fi
 
 test('scoped Claude starts once with the exact route and bounded tools, and withholds the result on a model change', t => {
   const f = workspace(t);
-  const file = f.write(CONFIG_FILE, config({ scout: { engine: 'claude', model: other, effort: 'low' } }));
+  const file = f.write(CONFIG_FILE, config({
+    scout: { engine: 'claude', model: other, effort: 'low' },
+    [stage.role]: { model: other, effort: 'medium' },
+  }));
   const prompt = f.write('prompt.md', 'Фикстура нейтрального запроса');
   const observed = path.join(f.dir, 'observed.json');
-  const nativeInit = { type: 'system', subtype: 'init', session_id: 'child', model: other };
   const binary = f.write('claude', `#!${process.execPath}
 const fs = require('node:fs');
+const path = require('node:path');
 const args = process.argv.slice(2);
 if (args.includes('auth')) {
   console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' }));
@@ -186,13 +226,23 @@ if (args.includes('auth')) {
 const value = arg => args[args.indexOf(arg) + 1];
 const input = fs.readFileSync(0, 'utf8');
 fs.writeFileSync(${JSON.stringify(observed)}, JSON.stringify({ args, input, key: process.env.ANTHROPIC_API_KEY }));
-const model = input.includes('another model') ? 'wrong-model' : value('--model');
-console.log(JSON.stringify({ ...${JSON.stringify(nativeInit)}, model }));
-console.log(JSON.stringify({ type: 'assistant', session_id: 'child', message: { model } }));
+const model = input.includes('another model') ? 'wrong-model' : args.includes('--agent') ? ${JSON.stringify(other)} : value('--model');
+const effort = input.includes('another effort') || !args.includes('--effort') ? 'high' : value('--effort');
+const session = value('--session-id');
+const cwd = process.cwd();
+const directory = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'));
+fs.mkdirSync(directory, { recursive: true });
+const assistant = { type: 'assistant', uuid: 'reply', message: { model } };
+if (!input.includes('missing effort')) {
+  fs.writeFileSync(path.join(directory, session + '.jsonl'), JSON.stringify({ ...assistant, sessionId: session, effort }) + '\\n');
+}
+console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: session, model, cwd }));
+console.log(JSON.stringify({ ...assistant, session_id: session }));
 console.log(JSON.stringify({ type: 'result', is_error: false, result: 'scout finding' }));
 `);
   fs.chmodSync(binary, 0o700);
-  const env = { ...process.env, PATH: f.dir + path.delimiter + process.env.PATH, ANTHROPIC_API_KEY: 'test-placeholder' };
+  const env = { ...process.env, PATH: f.dir + path.delimiter + process.env.PATH,
+    CLAUDE_CONFIG_DIR: path.join(f.dir, 'test-claude'), ANTHROPIC_API_KEY: 'test-placeholder' };
   delete env.MONO_LOGIN_PROBE_BIN;
   const run = (kind, host, log, extra = []) => spawnSync(process.execPath, [launcher, 'scout',
     '--role', 'scout', '--kind', kind, '--host', host, '--config', file, '--prompt', prompt, '--log', path.join(f.dir, log), ...extra],
@@ -201,6 +251,8 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'scout fin
   const code = run('code', 'codex', 'code.jsonl');
   assert.equal(code.status, 0, code.stderr);
   assert.equal(JSON.parse(code.stdout).result, 'scout finding');
+  assert.equal(JSON.parse(code.stdout).effort, 'low');
+  assert.ok(fs.existsSync(JSON.parse(code.stdout).transcript));
   const launch = JSON.parse(fs.readFileSync(observed, 'utf8'));
   const value = arg => launch.args[launch.args.indexOf(arg) + 1];
   assert.ok(launch.args.includes('-p'));
@@ -239,4 +291,36 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'scout fin
   const web = JSON.parse(fs.readFileSync(observed, 'utf8'));
   assert.equal(web.args[web.args.indexOf('--tools') + 1], 'WebSearch,WebFetch');
   assert.equal(web.args[web.args.indexOf('--disallowedTools') + 1], 'Write, Edit, NotebookEdit, Bash');
+
+  f.write('prompt.md', 'another effort');
+  const wrongEffort = run('code', claudeHost, 'wrong-effort.jsonl');
+  assert.equal(wrongEffort.status, 1, wrongEffort.stderr);
+  assert.equal(wrongEffort.stdout, '');
+  assert.match(wrongEffort.stderr, /записано high.*ожидалось low/);
+  f.write('prompt.md', 'missing effort');
+  const missingEffort = run('code', claudeHost, 'missing-effort.jsonl');
+  assert.equal(missingEffort.status, 1, missingEffort.stderr);
+  assert.equal(missingEffort.stdout, '');
+  assert.match(missingEffort.stderr, /усилие не подтверждено/);
+
+  const name = 'mono-fixture-research';
+  const stageDefinition = f.write('stage.md', renderAgentDefinition(
+    definition.replace('mono-{{product}}-{{stage}}', name), agentRoute({ ...stage, file })));
+  const started = new Date(Math.ceil(fs.statSync(stageDefinition).mtimeMs) + 1000).toISOString();
+  f.write('prompt.md', 'neutral stage probe');
+  const stream = path.join(f.dir, 'stage.jsonl');
+  const ranStage = spawnSync(process.execPath, [launcher, 'stage-probe', '--role', stage.role, '--host', claudeHost,
+    '--config', file, '--definition', stageDefinition, '--name', name, '--session-started', started,
+    '--prompt', prompt, '--log', stream], { env, encoding: 'utf8' });
+  assert.equal(ranStage.status, 0, ranStage.stderr);
+  const stageProof = JSON.parse(ranStage.stdout);
+  assert.equal(stageProof.effort, 'medium');
+  const stageLaunch = JSON.parse(fs.readFileSync(observed, 'utf8'));
+  assert.equal(stageLaunch.args[stageLaunch.args.indexOf('--agent') + 1], name);
+  assert.equal(stageLaunch.args[stageLaunch.args.indexOf('--effort') + 1], 'medium');
+  assert.ok(!stageLaunch.args.includes('--model'));
+  const verify = spawnSync(process.execPath, [launcher, 'verify', '--role', stage.role, '--host', claudeHost,
+    '--config', file, '--log', stream, '--transcript', stageProof.transcript], { encoding: 'utf8' });
+  assert.equal(verify.status, 0, verify.stderr);
+  assert.equal(JSON.parse(verify.stdout).effort, 'medium');
 });
