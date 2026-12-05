@@ -19,6 +19,8 @@ and draft exit use the same policy.
    `skip` with reason on that head. The collector publishes the orchestrated
    decision. A manual leader uses `ship-pr.mjs decide`. Ready rechecks the
    decision under the host verification launch lock at draft exit.
+   Immediately before `gh pr ready`, Ship reads the current PR head from GitHub
+   and keeps the PR in draft if it differs from `--head`.
 2. Leave draft, then run `gate.mjs ship`. It publishes one marked call per
    `call` decision and reads publications back on restart. It rechecks the
    decision under the same lock before posting the call. A new clean head on an
