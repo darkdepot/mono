@@ -1,8 +1,6 @@
 ---
 name: linear-scout
 description: Ищет в Linear по заданию этапа Mono и возвращает короткий итог со ссылками. Только чтение.
-model: sonnet
-effort: medium
 disallowedTools: Write, Edit, NotebookEdit
 ---
 

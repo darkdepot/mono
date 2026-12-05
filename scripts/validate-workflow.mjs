@@ -11,6 +11,7 @@ import { GREPTILE_MODES, packDefaults } from "./settings.mjs";
 import { checkPlugin, resolveSkillPath } from "./validate-plugin.mjs";
 import { measureReadBudget, readingPaths, READ_BUDGET_MAX_BYTES, DELIVERY_SKILLS } from "./read-budget.mjs";
 import { RUSSIAN_STAGES, isRussianStage } from "./russian-stages.mjs";
+import { renderAgentDefinition } from "./agent-launch.mjs";
 import { loadCatalog } from './skills-catalog.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -406,7 +407,8 @@ function pluginAgentFaults(text, name, stageTemplate = false) {
   if (keys.some(key => !allowed.includes(key)) || new Set(keys).size !== keys.length) return ["unknown, duplicate or malformed agent field"];
   const fields = parseFrontmatter(text), errors = [];
   if (fields.name !== name || !fields.description || fields.description.length < 20) errors.push("agent name/description invalid");
-  if (fields.model !== "sonnet" || fields.effort !== "medium") errors.push("agent model/effort invalid");
+  if (stageTemplate ? fields.model !== "{{model}}" || fields.effort !== "{{effort}}" :
+    fields.model !== undefined || fields.effort !== undefined) errors.push("agent model/effort must come from settings");
   const tools = fields.disallowedTools?.split(/,\s*/) ?? [];
   if (!stageTemplate && !["Write", "Edit", "NotebookEdit"].every(tool => tools.includes(tool))) errors.push("agent disallowedTools invalid");
   if (!text.slice(header[0].length).trim()) errors.push("agent body missing");
@@ -435,7 +437,7 @@ function stageVoiceFaults(text) {
 function stageTemplateFaults(text) {
   const faults = pluginAgentFaults(text, "mono-{{product}}-{{stage}}", true);
   const fields = parseFrontmatter(text);
-  for (const token of ["tools", "hooks", "PreToolUse", "Agent|Task", "command", "type", "{{tools}}",
+  for (const token of ["tools", "hooks", "PreToolUse", "Agent|Task", "command", "type", "{{tools}}", "{{model}}", "{{effort}}",
     "{{hook_path}}", "{{linear_scout}}", "{{code_scout}}", "{{web_scout}}", "mono-{{product}}-{{stage}}"]) requireMachineToken(token);
   if (fields?.tools !== "{{tools}}") faults.push("stage template exact tool placeholder missing");
   try {
@@ -459,6 +461,7 @@ function validateStageDelegation() {
   const file = "templates/stage-agent.md", text = read(file);
   for (const fault of stageTemplateFaults(text)) fail(`${file}: ${fault}`);
   for (const [label, altered] of [
+    ["fixed model", text.replace("{{model}}", "inherit")],
     ["missing allowlist", text.replace("tools: {{tools}}\n", "")],
     ["broad helper matcher", text.replace("Agent|Task", "Agent")],
     ["missing hook path", text.replace("{{hook_path}}", "relative-hook")],
@@ -545,8 +548,8 @@ function validatePluginAgents() {
       const altered = text.replace("---\n", `---\n${field}: forbidden\n`);
       if (!pluginAgentFaults(altered, name).length) fail(`${file}: forbidden-field fixture ${field} passed`);
     }
-    for (const [from, to] of [["effort: medium", "effort: high"], ["model: sonnet", "model: sonnet\nmodel: sonnet"]]) {
-      if (!pluginAgentFaults(text.replace(from, to), name).length) fail(`${file}: invalid-field fixture passed`);
+    for (const field of ["model", "effort"]) {
+      if (!pluginAgentFaults(text.replace("---\n", `---\n${field}: inherit\n`), name).length) fail(`${file}: fixed route fixture passed`);
     }
     for (const tool of ["Write", "Edit", "NotebookEdit"]) {
       const altered = text.replace(/^disallowedTools: (.+)$/m, (_, value) =>
@@ -5607,7 +5610,7 @@ function policyRoles(text, defaults) {
     const followsHost = defaults.models.roles[role].hostFamily === "same";
     const hosts = followsHost ? /^claude-code: ([^;\s]+); codex: ([^;\s]+)$/.exec(model) : null;
     if (role === "orchestrator" ? model !== "session-selected" : followsHost
-      ? !hosts || !(role === "scout" ? hosts[1] === "sonnet" : isModelId(hosts[1])) || !isModelId(hosts[2]) : !isModelId(model)) throw new Error(`invalid model id for ${role}`);
+      ? !hosts || !(Object.hasOwn(defaults.models.claudeModels, hosts[1]) || isModelId(hosts[1])) || !isModelId(hosts[2]) : !isModelId(model)) throw new Error(`invalid model id for ${role}`);
     if (role === "orchestrator" ? effort !== "n/a" : role === "autoreview"
       ? effort !== LEGACY_REVIEW_EFFORT
       : role === "scout" ? effort !== "claude-code: medium; codex: high"
@@ -5716,12 +5719,15 @@ function checkModelPolicy(base) {
       const cells = defaultsPolicyCells(defaults, role);
       if (cells.model !== entry.model || cells.effort !== entry.effort) errors.push(`${MODEL_POLICY_PATH}: role ${role} differs from ${SETTINGS_DEFAULTS_PATH}`);
     }
-    // Claude Code reads a scout's model and effort from the agent file's front matter: it equals the pack's scout default.
-    for (const name of fs.readdirSync(path.join(base, "agents")).filter((name) => name.endsWith(".md"))) {
-      const head = body(`agents/${name}`).split("---")[1] ?? "";
-      const field = (key) => new RegExp(`^${key}: (.+)$`, "m").exec(head)?.[1].trim();
-      if (field("model") !== defaults.models.roles.scout.claude.model || field("effort") !== defaults.models.roles.scout.claude.effort)
-        errors.push(`agents/${name}: scout model/effort differs from ${SETTINGS_DEFAULTS_PATH}`);
+    const agentTemplates = [
+      ...PLUGIN_SCOUTS.map(name => [`agents/${name}.md`, "scout"]),
+      ...Object.keys(defaults.models.roles).filter(role => role.startsWith("stage-")).map(role => ["templates/stage-agent.md", role]),
+    ];
+    for (const [file, role] of agentTemplates) {
+      const route = resolveRole(role, {}, { packRoot: base, host: "claude-code" });
+      const fields = parseFrontmatter(renderAgentDefinition(body(file), route));
+      if (fields.model !== defaults.models.roles[role].claude.model || fields.effort !== defaults.models.roles[role].claude.effort)
+        errors.push(`${file}: rendered ${role} model/effort differs from ${SETTINGS_DEFAULTS_PATH}`);
     }
   } catch (error) { errors.push(`${SETTINGS_DEFAULTS_PATH}: ${error.message}`); }
   for (const file of [...modelActiveFiles(base), "AGENTS.md"]) {
@@ -5936,8 +5942,6 @@ function validateModelPolicyFixtures() {
       return `${JSON.stringify(settings, null, 2)}\n`;
     }),
       `${MODEL_POLICY_PATH}: role worker-complex differs from ${SETTINGS_DEFAULTS_PATH}`);
-    negativeEarly("scout front matter", () => change("agents/code-scout.md", (text) => text.replace(/^effort: .+$/m, "effort: low")),
-      `agents/code-scout.md: scout model/effort differs from ${SETTINGS_DEFAULTS_PATH}`);
     function negative(label, mutate, expected) {
       const previousFailures = failures.length;
       try {
@@ -6780,7 +6784,7 @@ const MACHINE_TOKENS = new Set([
   // MONO-239: invocation flags, template fields/placeholders and dialogue skeleton.
   "--ignore-user-config", "--strict-mcp-config", "--disable apps", "-s read-only", "codex exec", "claude -p",
   "tools", "hooks", "PreToolUse", "Agent|Task", "command", "type",
-  "{{tools}}", "{{hook_path}}", "{{linear_scout}}", "{{code_scout}}", "{{web_scout}}",
+  "{{tools}}", "{{model}}", "{{effort}}", "{{hook_path}}", "{{linear_scout}}", "{{code_scout}}", "{{web_scout}}",
   "mono-{{product}}-{{stage}}", "Владелец из задания запуска", "Idea",
   // MONO-567: owner decision line prefix, read beside «Владелец: ответил «…»» by --verify-owner and the issue-only start.
   "Решение владельца:",

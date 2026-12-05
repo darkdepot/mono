@@ -1,8 +1,6 @@
 ---
 name: web-scout
 description: Ищет в интернете по заданию этапа Mono и возвращает короткий итог со ссылками, датами и цитатами. Только чтение.
-model: sonnet
-effort: medium
 disallowedTools: Write, Edit, NotebookEdit, Bash
 ---
 
