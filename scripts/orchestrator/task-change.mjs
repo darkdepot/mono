@@ -47,10 +47,18 @@ function decision(request, change, snapshot) {
     typeof comment.body === "string" && (comment.issueKey == null || comment.issueKey === issue) &&
     (read.issueKey == null || read.issueKey === issue), "decision comment missing or ambiguous in the fresh Issue comments");
   const issueIds = [read.issueId, comment.issueId].filter(value => value != null);
-  if (issueIds.length) {
+  const mismatch = "decision comment missing or ambiguous in the fresh Issue comments: Issue ID differs";
+  if (bytes(path.join(snapshot, "issue-only.json"), true) !== null) {
+    // The issue-only snapshot has no Linear UUID. The scoped export must
+    // supply it and tie it to the registered Issue key or decision link.
+    const issueId = issueIds[0];
+    requireThat(typeof issueId === "string" && issueId.trim() && issueIds.every(id => id === issueId), mismatch);
+    requireThat(read.issueKey === issue || comment.issueKey === issue || comment.url === decisionUrl,
+      "decision comment missing or ambiguous in the fresh Issue comments: Issue key or decision link required");
+  } else if (issueIds.length) {
     const context = JSON.parse(bytes(path.join(snapshot, "issue-context.json")));
     requireThat(context.issueKey === issue && typeof context.issueId === "string" && context.issueId &&
-      issueIds.every(id => id === context.issueId), "decision comment missing or ambiguous in the fresh Issue comments: Issue ID differs");
+      issueIds.every(id => id === context.issueId), mismatch);
   }
   const lines = comment.body.split(/\r?\n/u).map(line => line.trim());
   const machine = `mono-task-change: editorial issue=${issue} attempt=${attempt} entry=${entry} url=${change.url} sha256=${entrySha256}`;
@@ -114,9 +122,14 @@ async function pinnedPack(pins) {
 function rollbackWithAppendedChanges(active, mark) {
   const index = mark.change.number - 1;
   const prefix = active.slice(0, index), added = active.slice(index);
-  if (!added.length || sha256(jsonBytes(prefix)) !== mark.remainingSha256 ||
+  const first = added[0];
+  // Resume may reuse the old comment link and slot. The saved text hash
+  // identifies the original text; recordedAt distinguishes a later replay.
+  const originalPresent = first?.number === mark.change.number &&
+    sha256(first.text) === mark.entrySha256 && first.recordedAt === mark.change.recordedAt;
+  if (!first || originalPresent || sha256(jsonBytes(prefix)) !== mark.remainingSha256 ||
     !added.every(change => iso(change.recordedAt) && change.recordedAt >= mark.at &&
-      change.url !== mark.change.url && change.text.includes(change.url))) return null;
+      change.text.includes(change.url))) return null;
   // Resume uses the length of the active list for numbering, so the first
   // appended entry has occupied the unfinished mark's slot.
   return [...prefix, mark.change, ...added.map(change => ({ ...change, number: change.number + 1 }))];
@@ -303,7 +316,7 @@ if (isMain(import.meta.url)) {
     const args = commandFlags(command === "--help" ? [command, ...argv] : argv);
     allowedFlags(args, ["request"]);
     if (args.help) {
-      console.log("Usage: task-change.mjs mark --request <json>\nHost orchestrator only. Request: {root, issue, attempt, entry, entrySha256, decisionUrl, commentsFile} with absolute paths. Read back the decision in Linear and save the fresh list_comments result. mark moves the last editorial change out of the review contract only when it restores a clean receipt on the current head and base. Then resume with the change text in the resume file and omit taskChange.");
+      console.log("Usage: task-change.mjs mark --request <json>\nHost orchestrator only. Request: {root, issue, attempt, entry, entrySha256, decisionUrl, commentsFile} with absolute paths. Read back the decision in Linear and save the fresh list_comments result. For an issue-only attempt, save {issueId, issueKey, comments} or include the issueId and canonical URL on the exported decision. mark moves the last editorial change out of the review contract only when it restores a clean receipt on the current head and base. Then resume with the change text in the resume file and omit taskChange.");
     } else {
       requireThat(command === "mark" && path.isAbsolute(args.request ?? ""), "use task-change.mjs mark --request <absolute json>");
       const result = await markTaskChange(readJson(args.request));

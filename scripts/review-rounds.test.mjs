@@ -10,6 +10,7 @@ import { admitRound, recordResult, readLedger, inFlight, waitForRound, requestDi
 import { readRemarks } from "./qa-remarks.mjs";
 import { processStart, SURFACE_REVISION } from "./runtime.mjs";
 import { ideaAttemptFixture } from "./fixtures/idea-dispatch.mjs";
+import { dispatchIdea, ideaBinding } from "./orchestrator/command-state.mjs";
 
 const scripts = path.dirname(fileURLToPath(import.meta.url));
 const head = "c".repeat(40);
@@ -788,7 +789,19 @@ const legacyContract = (issueText, changes) => crypto.createHash("sha256").updat
   issueText + changes.map(change => `\n\n## Изменение задачи ${change.number} (${change.url})\n${change.text}`).join("")
 )).digest("hex");
 
-function editorialAttempt(t, { withEarlier = true } = {}) {
+function editorialIssueOnly(snapshot, issue, issueText, put) {
+  const config = {};
+  const lane = { marker: "fixture", label: "issue-only", config: "fixture enabled",
+    fingerprint: crypto.createHash("sha256").update(issueText).digest("hex"), ownerApproval: { id: "issue-only-approval" },
+    seam: { package_kind: "issue-only", lifecycle_state_entity: "issue", approval_status: "approved-fresh" } };
+  put(path.join(snapshot, "issue-only.json"), lane);
+  put(path.join(snapshot, "idea/gate-config.json"), config);
+  put(path.join(snapshot, "idea/selected-record.json"), null);
+  fs.writeFileSync(path.join(snapshot, "approval.md"), "Approved fixture fingerprint.");
+  return ideaBinding(snapshot, dispatchIdea(snapshot, config, issue, lane));
+}
+
+function editorialAttempt(t, { withEarlier = true, issueOnly = false } = {}) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-editorial-")));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
   const root = path.join(scratch, "orchestrator"), worktree = path.join(scratch, "repo");
@@ -818,7 +831,9 @@ function editorialAttempt(t, { withEarlier = true } = {}) {
   git("add", "input");
   git("commit", "-qm", "reviewed work");
   const head = git("rev-parse", "HEAD");
-  const snapshot = path.join(attemptDir, "snapshot"), idea = ideaAttemptFixture(snapshot, issue);
+  const issueText = "# Обязательство\nПроверить основной путь.\n";
+  const snapshot = path.join(attemptDir, "snapshot");
+  const idea = issueOnly ? editorialIssueOnly(snapshot, issue, issueText, put) : ideaAttemptFixture(snapshot, issue);
   const packVersion = fs.readFileSync(path.join(packRoot, "VERSION"), "utf8").trim();
   const pins = { root, worktree, branch, baseRef, packRoot, packVersion, surfaceRevision: SURFACE_REVISION, product: "editorial-fixture", idea,
     skillsRoot: path.join(scratch, "skills"), evidenceRoot, workerWritableRoots: [worktree, path.join(root, "reports")],
@@ -826,7 +841,6 @@ function editorialAttempt(t, { withEarlier = true } = {}) {
   put(pinsFile, pins);
   const binding = { file: pinsFile, digest: crypto.createHash("sha256").update(fs.readFileSync(pinsFile)).digest("hex") };
   put(path.join(root, "workers.json"), { [issue]: { ...pins, issue, attempt, stage: "mono-deliver", pins: binding } });
-  const issueText = "# Обязательство\nПроверить основной путь.\n";
   fs.writeFileSync(path.join(snapshot, `issue-${issue}.md`), issueText);
   const link = id => `https://linear.app/fixture/issue/${issue}/probe#comment-${id}`;
   const changeUrl = link("a5400eea-0000-4000-8000-000000000001");
@@ -963,6 +977,40 @@ test("MONO-629 mark: the only active change can be removed using a clean-with-su
   assert.equal(f.controls()[0], "[]\n");
 });
 
+test("MONO-629 mark: issue-only attempts bind fresh comments without a project issue-context", async t => {
+  const { markTaskChange } = await import("./orchestrator/task-change.mjs");
+  const issueId = "9f57fbd0-c7a4-472c-bb72-5cc253a742f9";
+  const otherId = "0968da2c-35ce-4edc-8f8d-4c51c291e282";
+  const exports = [
+    ["export ID and key", f => ({ issueId, issueKey: f.mark.issue,
+      comments: [{ id: f.savedDecision.id, body: f.savedDecision.body }] })],
+    ["decision ID and URL", f => [{ ...f.savedDecision, issueId }]],
+    ["different issue", f => ({ issueId: otherId, issueKey: "MONO-580",
+      comments: [{ id: f.savedDecision.id, body: f.savedDecision.body }] }), /decision comment missing/],
+    ["conflicting IDs", f => ({ issueId: otherId, issueKey: f.mark.issue,
+      comments: [{ ...f.savedDecision, issueId }] }), /Issue ID differs/],
+    ["unbound export", f => ({ issueId,
+      comments: [{ id: f.savedDecision.id, body: f.savedDecision.body }] }), /Issue key or decision link required/],
+    ["missing ID", f => [f.savedDecision], /Issue ID differs/],
+  ];
+  for (const [name, comments, error] of exports) await t.test(name, async t => {
+    const f = editorialAttempt(t, { withEarlier: false, issueOnly: true });
+    f.put(f.commentsFile, comments(f));
+    const before = f.controls();
+    if (error) {
+      await assert.rejects(markTaskChange(f.mark), error);
+      assert.deepEqual(f.controls(), before);
+    } else {
+      const receipt = await markTaskChange(f.mark);
+      assert.equal(receipt.contractDigest, legacyContract(f.issueText, []));
+      assert.deepEqual(f.read(f.activeFile), []);
+      const completed = f.controls();
+      assert.deepEqual(await markTaskChange(f.mark), receipt);
+      assert.deepEqual(f.controls(), completed);
+    }
+  });
+});
+
 test("MONO-629 mark: an interruption before the active write resumes or voids after the resume writer adds a change", async t => {
   const { markTaskChange } = await import("./orchestrator/task-change.mjs");
   const { recordTaskChange, taskChanges } = await import("./orchestrator/command-state.mjs");
@@ -1013,7 +1061,7 @@ test("MONO-629 mark: a substitution at either write voids the mark and preserves
 test("MONO-629 mark: recovery after the active write checks the receipt again", async t => {
   const { markTaskChange } = await import("./orchestrator/task-change.mjs");
   const { recordTaskChange, taskChanges } = await import("./orchestrator/command-state.mjs");
-  for (const interruptedBy of ["nothing", "new head", "resume"]) await t.test(interruptedBy, async t => {
+  for (const interruptedBy of ["nothing", "new head", "resume", "resume with the same link"]) await t.test(interruptedBy, async t => {
     const f = editorialAttempt(t), rename = fs.renameSync;
     const mock = t.mock.method(fs, "renameSync", (from, to) => {
       if (to === f.editorialFile && fs.existsSync(to)) throw new Error("interrupted before completion");
@@ -1027,8 +1075,8 @@ test("MONO-629 mark: recovery after the active write checks the receipt again", 
       await assert.rejects(markTaskChange(f.mark), /no clean receipt/);
       assert.deepEqual(f.read(f.activeFile), [f.earlier, f.change]);
       assert.deepEqual(f.read(f.editorialFile).map(event => event.status), ["mark", "void"]);
-    } else if (interruptedBy === "resume") {
-      const url = f.change.url.replace("000000000001", "000000000003");
+    } else if (interruptedBy.startsWith("resume")) {
+      const url = interruptedBy === "resume" ? f.change.url.replace("000000000001", "000000000003") : f.change.url;
       const added = recordTaskChange(f.attemptDir, url, `${url}\nНовое обязательство.`);
       assert.equal(added.number, f.change.number, "resume reused the slot of the tentatively removed change");
       await assert.rejects(markTaskChange(f.mark), /new task change was recorded/);
