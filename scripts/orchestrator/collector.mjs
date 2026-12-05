@@ -7,12 +7,10 @@ import { atomicJson, canonical, digest, readJson, isMain, withLock, withLockSync
 import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, pinnedShipPolicy, retireFiles } from "./command-state.mjs";
 import { readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, hostRunMarker, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest } from "../review-rounds.mjs";
 
-import { verifyPreflight } from '../gate.mjs';
-import { pushesTo } from '../ship-pr.mjs';
 import { greptileDecisionBinding, greptileDecisionInput, publishGreptileDecision } from '../greptile-ship.mjs';
-import { ghJson } from '../pr-publications.mjs';
+import { ghJson, pushesTo } from '../pr-publications.mjs';
 
-export async function decideGreptile(options, { json = ghJson, verify = verifyPreflight } = {}) {
+export async function decideGreptile(options, { json = ghJson, verify } = {}) {
   const { root, issue, attempt, repo, number, head } = options;
   const decision = greptileDecisionInput(options.decision, options.reason);
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? '') || !Number.isSafeInteger(number) || number < 1 || !/^[a-f0-9]{40}$/.test(head ?? ''))
@@ -35,7 +33,8 @@ export async function decideGreptile(options, { json = ghJson, verify = verifyPr
     const pr = json('api', `repos/${repo}/pulls/${number}`);
     checkPr(pr);
     // Verify the admitted request by collection ID, even if a later receipt replaced the mutable head file.
-    await verify(request, { head, baseRefOid: pr.base.sha });
+    const checkReceipt = verify ?? (await import('../gate.mjs')).verifyPreflight;
+    await checkReceipt(request, { head, baseRefOid: pr.base.sha });
     return publishGreptileDecision({ repo, number, head, ...decision, evidenceRoot: pins.evidenceRoot,
       binding: greptileDecisionBinding(request, repo, number) }, { json, beforeWrite: current => checkPr(current, pr.base.sha) });
   });

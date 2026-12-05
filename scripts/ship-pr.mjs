@@ -12,11 +12,11 @@ import { pinnedShipPolicy } from './orchestrator/command-state.mjs';
 import { CONFIG_FILE } from './settings.mjs';
 import { runRemarkCheck, remarkDigest } from './code-review.mjs';
 
-import { gh, ghJson, readPrPublications, SHIP_MARKER } from './pr-publications.mjs';
+import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER } from './pr-publications.mjs';
 import { GREPTILE_CHECK, greptileModeAtBase, checkName, greptileAppCheck, greptileActivity, greptileDecisionInput,
   readGreptileDecision, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
 
-export { readPrPublications, SHIP_MARKER };
+export { pushesTo, readPrPublications, SHIP_MARKER };
 const requireThat = (condition, message) => { if (!condition) throw new Error(message); };
 
 // Plain signs only: a private key header, cloud keys, GitHub and model tokens.
@@ -54,10 +54,6 @@ export function unpushedSecrets(worktree, remote) {
 }
 // Where GitHub push protection is on, GitHub is the check; elsewhere (or unreadable) Ship scans first.
 // GitHub protection counts only when the remote really pushes to that repository.
-export function pushesTo(url, repo) {
-  const match = /github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/.exec(String(url ?? '').trim());
-  return !!match && `${match[1]}/${match[2]}`.toLowerCase() === String(repo).toLowerCase();
-}
 export function checkSecrets({ worktree, repo, remote, protection = null }) {
   let pushUrl = null; try { pushUrl = git(worktree, 'remote', 'get-url', '--push', remote); } catch {}
   if (!pushesTo(pushUrl, repo)) protection = 'not this repository';

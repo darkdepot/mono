@@ -581,6 +581,8 @@ test("named collection fixtures through the gate CLI", async t => {
         git("branch", "review-base"); pins.baseRef = "review-base";
         // The strict path keeps up to two rounds; the fast path has one.
         if (fixture.mode === "review-rounds" || fixture.mode === "review-limit") pins.risk = "risky";
+        // This fixture exercises sealed receipt handling with no checks or review bots on the PR.
+        if (fixture.mode === "review-rounds") pins.shipBotChecks = [];
         pins.verification.args = ["-e", `const fs=require('node:fs');fs.mkdirSync('.orchestrator',{recursive:true});fs.writeFileSync('.orchestrator/verify-saw',fs.readFileSync(${JSON.stringify(path.join(bin, "review.log"))},'utf8'))`];
       }
       if (fixture.mode.startsWith("review-host")) {

@@ -3,6 +3,11 @@ import { execFileSync } from 'node:child_process';
 export const SHIP_MARKER = '<!-- mono:ship -->';
 const requireThat = (condition, message) => { if (!condition) throw new Error(message); };
 
+export function pushesTo(url, repo) {
+  const match = /github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/.exec(String(url ?? '').trim());
+  return !!match && `${match[1]}/${match[2]}`.toLowerCase() === String(repo).toLowerCase();
+}
+
 export function readPrIssueComments(repo, number, json = ghJson) {
   return json('api', '--paginate', '--slurp', `repos/${repo}/issues/${number}/comments`).flat();
 }
