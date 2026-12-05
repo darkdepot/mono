@@ -1065,10 +1065,19 @@ See [snapshot assembly](references/orchestration-dispatch.md#orchestrator-dispat
 is no report confirmation command and no `amend`. Launch pins stay immutable with
 their fingerprint (`effectivePins`, round binding); `pins.v<n>.json` and
 `pinsVersion` are gone, and a registry entry amended by an older pack is refused. A
-task change is an «Изменение задачи» comment on the Issue plus `resume.mjs` with
+new obligation is an «Изменение задачи» comment on the Issue plus `resume.mjs` with
 `taskChange` set to its link (the resume file repeats the comment's words and link): resume records the
 delivered text in `dispatch/KEY-aN/task-changes.json` and the review round reads it
-with the Issue. After an environmental `not-reviewed` streak, `resume.mjs` with
+with the Issue. For a new clarification without a new obligation, comment on
+the Issue with `Без нового обязательства: <причина>` and put the text in the
+resume file, with `taskChange` omitted. If the clarification was already
+recorded through `taskChange`, write and read back the decision comment with the
+machine line and the comparison of obligations. Export fresh Issue comments,
+then run `task-change.mjs mark` on the host before resuming with `taskChange`
+omitted. The command restores a clean receipt on the same head and base when
+the last active change was absent from every receipt of the attempt.
+See [delivery instructions](references/orchestration-delivery.md#monitoring-protocol).
+After an environmental `not-reviewed` streak, `resume.mjs` with
 `reviewRetry: true` (never with `taskChange`) records a retry in
 `dispatch/KEY-aN/review-retries.json` instead, dropped when the launch is refused;
 it lets the next collection on the same head run a round and changes neither the

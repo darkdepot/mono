@@ -765,12 +765,45 @@ known outstanding P1 Issues immediately; the PR worker does not own these writes
 
 Launch pins are immutable with their fingerprint (`effectivePins`, round binding);
 pins versions no longer exist and an amended registry entry from an older pack is
-refused. A task change: write the «Изменение задачи» comment on the Issue in
+refused. For a new obligation, write the «Изменение задачи» comment on the Issue in
 words, then resume the same session with `resume.mjs` request `{root, issue,
 resumeFile, taskChange: <comment link>}`; the resume file repeats the comment's
 words and its link, since reviewers cannot open Linear.
 Resume records the delivered text append-only in `dispatch/KEY-aN/task-changes.json`
 and the review round reads it with the Issue; a refused resume records nothing.
+
+- For a new clarification that adds no obligation, write a comment on the Issue
+  with `Без нового обязательства: <причина>`. Put the clarification and its link
+  in the resume file and omit `taskChange` from the resume request.
+- To mark a clarification already recorded by `taskChange`, write and read back
+  a decision comment on the same Issue. Include `Без нового обязательства: <причина>`,
+  then `Обязательства: до и после одинаковы` followed by the shared list of
+  obligations. Include this machine line on its own line:
+
+  ```text
+  mono-task-change: editorial issue=<KEY> attempt=<n> entry=<номер> url=<ссылка изменения> sha256=<sha256 текста записи>
+  ```
+
+  Read `list_comments` for that Issue and save the fresh response
+  as `{issueId, issueKey, comments}` using the ID and key of the Issue you read.
+  The comment ID must match the decision link. The export must bind the comment
+  to the pinned Issue. A project attempt can use a matching Issue key, a
+  matching pinned Issue ID, or the canonical comment URL from the export.
+  An issue-only attempt needs the Issue ID and either the key or the exported
+  canonical comment URL.
+  On the host, run `node <pack>/scripts/orchestrator/task-change.mjs mark --request <absolute-json>`.
+  Supply `{root, issue, attempt, entry, entrySha256, decisionUrl, commentsFile}`,
+  with absolute `root` and `commentsFile` paths. Hash the exact UTF-8 `text` of
+  the saved task change. The command requires the last active entry, no receipt
+  that reviewed it, and a clean receipt for the restored contract on the
+  current clean head and pinned base. A host verification in this root or an
+  unfinished round of this attempt blocks the operation. Repeat an interrupted
+  command with the same decision. Once it passes, put the clarification in the
+  resume file and omit `taskChange`. The journal
+  `dispatch/KEY-aN/task-changes-editorial.json` keeps the decision and its outcome.
+  Host collectors from the release introducing `mark` guard this file alongside
+  `task-changes.json`. Older gates continue reading the active file.
+
 After an environmental `not-reviewed` streak the request is `{root, issue,
 resumeFile, reviewRetry: true}` instead (never both): resume records
 `{number, recordedAt}` in `dispatch/KEY-aN/review-retries.json`, drops it when

@@ -8,7 +8,9 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { admitRound, recordResult, readLedger, inFlight, waitForRound, requestDigest, roundRequestName, collectorLock, hostRunMarker, hostRunCheckout, evidenceSnapshot, evidenceTouched, recoverHostRun, writeScreenCheck, readScreenCheck, writeScreenItems, writeScreenFindings, readScreenItems, screenCheckHold } from "./review-rounds.mjs";
 import { readRemarks } from "./qa-remarks.mjs";
-import { processStart } from "./runtime.mjs";
+import { processStart, SURFACE_REVISION } from "./runtime.mjs";
+import { ideaAttemptFixture } from "./fixtures/idea-dispatch.mjs";
+import { dispatchIdea, ideaBinding } from "./orchestrator/command-state.mjs";
 
 const scripts = path.dirname(fileURLToPath(import.meta.url));
 const head = "c".repeat(40);
@@ -779,4 +781,377 @@ test('host verification restores, quarantines and refuses changes to Greptile de
   assert.equal(fs.readFileSync(removed, 'utf8'), '{"action":"skip","commentId":2}\n');
   assert.equal(fs.lstatSync(planted, { throwIfNoEntry: false }), undefined);
   assert.equal(fs.lstatSync(irregular, { throwIfNoEntry: false }), undefined);
+});
+
+// MONO-629: the 0.63.0 contract is SHA-256 of the JSON string, with these exact
+// separators. Keep the expected digest independent of mark and the gate.
+const legacyContract = (issueText, changes) => crypto.createHash("sha256").update(JSON.stringify(
+  issueText + changes.map(change => `\n\n## Изменение задачи ${change.number} (${change.url})\n${change.text}`).join("")
+)).digest("hex");
+
+function editorialIssueOnly(snapshot, issue, issueText, put) {
+  const config = {};
+  const lane = { marker: "fixture", label: "issue-only", config: "fixture enabled",
+    fingerprint: crypto.createHash("sha256").update(issueText).digest("hex"), ownerApproval: { id: "issue-only-approval" },
+    seam: { package_kind: "issue-only", lifecycle_state_entity: "issue", approval_status: "approved-fresh" } };
+  put(path.join(snapshot, "issue-only.json"), lane);
+  put(path.join(snapshot, "idea/gate-config.json"), config);
+  put(path.join(snapshot, "idea/selected-record.json"), null);
+  fs.writeFileSync(path.join(snapshot, "approval.md"), "Approved fixture fingerprint.");
+  return ideaBinding(snapshot, dispatchIdea(snapshot, config, issue, lane));
+}
+
+function editorialAttempt(t, { withEarlier = true, issueOnly = false } = {}) {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mono-editorial-")));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const root = path.join(scratch, "orchestrator"), worktree = path.join(scratch, "repo");
+  const evidenceRoot = path.join(scratch, "evidence"), history = path.join(evidenceRoot, "history");
+  const issue = "MONO-615", attempt = 3, branch = "mono/mono-615", baseRef = "refs/heads/main";
+  const packRoot = path.dirname(scripts), attemptDir = path.join(root, "dispatch", `${issue}-a${attempt}`);
+  const pinsFile = path.join(attemptDir, "pins.json"), activeFile = path.join(attemptDir, "task-changes.json");
+  const editorialFile = path.join(attemptDir, "task-changes-editorial.json");
+  const commentsFile = path.join(scratch, "comments.json");
+  const put = (file, value) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(value, null, 2) + "\n");
+  };
+  const read = file => JSON.parse(fs.readFileSync(file, "utf8"));
+  const git = (...args) => {
+    const run = spawnSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+      "-c", "core.hooksPath=/dev/null", ...args], { cwd: worktree, encoding: "utf8" });
+    assert.equal(run.status, 0, run.stderr);
+    return run.stdout.trim();
+  };
+  fs.mkdirSync(worktree);
+  git("init", "-q", "-b", "main");
+  git("commit", "-qm", "base", "--allow-empty");
+  const base = git("rev-parse", "HEAD");
+  git("checkout", "-qb", branch);
+  fs.writeFileSync(path.join(worktree, "input"), "reviewed change\n");
+  git("add", "input");
+  git("commit", "-qm", "reviewed work");
+  const head = git("rev-parse", "HEAD");
+  const issueText = "# Обязательство\nПроверить основной путь.\n";
+  const snapshot = path.join(attemptDir, "snapshot");
+  const idea = issueOnly ? editorialIssueOnly(snapshot, issue, issueText, put) : ideaAttemptFixture(snapshot, issue);
+  const packVersion = fs.readFileSync(path.join(packRoot, "VERSION"), "utf8").trim();
+  const pins = { root, worktree, branch, baseRef, packRoot, packVersion, surfaceRevision: SURFACE_REVISION, product: "editorial-fixture", idea,
+    skillsRoot: path.join(scratch, "skills"), evidenceRoot, workerWritableRoots: [worktree, path.join(root, "reports")],
+    risk: "risky", critical: null, hostVerification: true, verification: { command: "node", args: ["scripts/verify.mjs"] } };
+  put(pinsFile, pins);
+  const binding = { file: pinsFile, digest: crypto.createHash("sha256").update(fs.readFileSync(pinsFile)).digest("hex") };
+  put(path.join(root, "workers.json"), { [issue]: { ...pins, issue, attempt, stage: "mono-deliver", pins: binding } });
+  fs.writeFileSync(path.join(snapshot, `issue-${issue}.md`), issueText);
+  const link = id => `https://linear.app/fixture/issue/${issue}/probe#comment-${id}`;
+  const changeUrl = link("a5400eea-0000-4000-8000-000000000001");
+  const earlierUrl = link("a5400eea-0000-4000-8000-000000000002");
+  const decisionId = "dec15100-0000-4000-8000-000000000001", decisionUrl = link(decisionId);
+  const recordedAt = "2026-12-05T02:45:00.000Z";
+  const earlier = { number: 1, url: earlierUrl, text: `${earlierUrl}\nСохранить отчёт.`, recordedAt };
+  const previous = withEarlier ? [earlier] : [];
+  const change = { number: previous.length + 1, url: changeUrl, text: `${changeUrl}\nУточнить формулировку отчёта.`, recordedAt };
+  const active = [...previous, change];
+  put(activeFile, active);
+  const entrySha256 = crypto.createHash("sha256").update(change.text).digest("hex");
+  const machine = `mono-task-change: editorial issue=${issue} attempt=${attempt} entry=${change.number} url=${change.url} sha256=${entrySha256}`;
+  const body = `Без нового обязательства: уточнена формулировка.\nОбязательства: до и после одинаковы\n- Проверить основной путь.\n- Сохранить отчёт.\n\n\`\`\`text\n${machine}\n\`\`\``;
+  const savedDecision = { id: decisionId, url: decisionUrl, body };
+  put(commentsFile, { issueKey: issue, comments: [{ id: decisionId, body }], hasNextPage: false });
+  const preflight = { root, worktree, baseRef, packRoot, product: pins.product, skillsRoot: pins.skillsRoot, evidenceRoot, idea,
+    workerWritableRoots: pins.workerWritableRoots, verification: pins.verification, risk: pins.risk, critical: pins.critical,
+    pins: binding, head, collectionId: `preflight-collect:${head}:2`, collect: false };
+  const { baseRef: _baseRef, verification, collect: _collect, ...receiptBinding } = preflight;
+  const receipt = { ...receiptBinding, workerWritableRoots: [...pins.workerWritableRoots].sort(),
+    producer: "gate-review-v3", runId: "review-two", recordedAt: "2026-12-05T02:41:59.000Z", base,
+    verification: { ...verification, host: true, exitCode: 0, head }, consistency: { passed: true, error: null },
+    review: { outcome: "clean", contractDigest: legacyContract(issueText, previous), round: 2, attemptLimit: 2, spent: true },
+    size: { taskChanges: previous.length } };
+  const currentReceipt = path.join(evidenceRoot, `${head}.json`), savedReceipt = path.join(history, "review-two.json");
+  const seal = value => { put(currentReceipt, { receipt: value }); put(savedReceipt, { receipt: value }); };
+  seal(receipt);
+  put(path.join(history, "review-one.json"), { receipt: { ...receipt, runId: "review-one",
+    collectionId: `preflight-collect:${head}:1`, review: { ...receipt.review, outcome: "not-converged", round: 1 } } });
+  const mark = { root, issue, attempt, entry: change.number, entrySha256, decisionUrl, commentsFile };
+  const controls = () => [activeFile, editorialFile].map(file => fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null);
+  return { scratch, root, worktree, evidenceRoot, history, attemptDir, pins, pinsFile, head, base, issueText, earlier, change,
+    activeFile, editorialFile, commentsFile, currentReceipt, savedReceipt, savedDecision, receipt, preflight, mark, git, put, read, seal, controls };
+}
+
+function editorialShip(f) {
+  const bin = path.join(f.scratch, "bin"), state = path.join(f.scratch, "github.json"), gh = path.join(bin, "gh");
+  fs.mkdirSync(bin);
+  fs.writeFileSync(gh, `#!${process.execPath}
+const fs = require("node:fs");
+const bits = process.argv.slice(2);
+const fixture = JSON.parse(fs.readFileSync(${JSON.stringify(state)}, "utf8"));
+const page = nodes => ({ nodes, pageInfo: { hasNextPage: false } });
+const query = bits.find(value => value.startsWith("query=")) ?? "";
+const pr = { baseRefName: "main", baseRefOid: fixture.base, headRefOid: fixture.head,
+  state: "OPEN", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN",
+  reviewThreads: page(fixture.reply ? [{ id: "thread", isResolved: true }] : []) };
+let data;
+if (query.includes("on PullRequestReviewThread")) {
+  data = { node: { comments: page([{ id: "question" }, fixture.reply]) } };
+} else if (query.includes("object(oid:")) {
+  data = { repository: { object: { statusCheckRollup: { contexts: page([
+    { __typename: "StatusContext", context: "CI", state: "SUCCESS" }
+  ]) } } } };
+} else if (query) data = { repository: { pullRequest: pr } };
+console.log(JSON.stringify(data ? { data } : bits.includes("user") ? { login: "fixture" } : []));
+`, { mode: 0o700 });
+  const requestFile = path.join(f.scratch, "ship-request.json"), config = path.join(f.scratch, "config.json");
+  const judgmentFile = path.join(f.scratch, "judgment.json"), stateFile = path.join(f.scratch, "ship-state.json");
+  const repo = "fixture/repo", number = 1;
+  f.put(config, { orchestration: { delivery: { quietSec: 0.001, pollSec: 0.005 } } });
+  f.put(path.join(f.root, "reports", "MONO-615-a3-ship-bot.json"), { scope: { repo, number }, startedAt: null, outcome: "молчал" });
+  const ship = ({ preflight = f.preflight, base = f.base, reply = null } = {}) => {
+    f.put(state, { head: preflight.head, base, reply });
+    f.put(judgmentFile, { head: preflight.head, preShipReview: "выполнено", readinessCheck: "пройдена",
+      documentation: "без изменений", closures: reply ? [{ threadId: "thread", replyId: reply.id }] : [], botRemarks: [] });
+    f.put(requestFile, { repo, number, attempt: 3, stateFile, judgmentFile, config, preflight, watch: true });
+    const result = spawnSync(process.execPath, [path.join(f.pins.packRoot, "scripts", "gate.mjs"), "ship", "--request", requestFile],
+      { encoding: "utf8", env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` }, timeout: 10_000 });
+    return { status: result.status, output: result.stdout + result.stderr, state: fs.existsSync(stateFile) ? f.read(stateFile) : null };
+  };
+  return ship;
+}
+
+test("MONO-629 Ship: a late editorial change blocks round 2 of 2 until mark restores the same receipt", async t => {
+  const f = editorialAttempt(t), ship = editorialShip(f);
+  const before = ship(), history = fs.readdirSync(f.history);
+  assert.equal(before.status, 1);
+  assert.match(before.output, /the task changed after this review round \(«Изменение задачи»\); request a new round on this head/);
+  const requestFile = path.join(f.scratch, "mark.json");
+  f.put(requestFile, f.mark);
+  const mark = spawnSync(process.execPath, [path.join(scripts, "orchestrator/task-change.mjs"), "mark", "--request", requestFile], { encoding: "utf8" });
+  assert.equal(mark.status, 0, mark.stdout + mark.stderr);
+  const after = ship();
+  assert.equal(after.status, 0, after.output);
+  assert.equal(after.state.preflightReceipt.runId, f.receipt.runId);
+  assert.deepEqual(fs.readdirSync(f.history), history, "no review round was created");
+
+  const { taskChanges } = await import("./orchestrator/command-state.mjs");
+  assert.deepEqual(taskChanges(f.attemptDir), [f.earlier]);
+  assert.equal(legacyContract(f.issueText, taskChanges(f.attemptDir)), f.receipt.review.contractDigest);
+  const { markTaskChange } = await import("./orchestrator/task-change.mjs");
+  const saved = f.controls();
+  assert.equal((await markTaskChange(f.mark)).runId, f.receipt.runId);
+  assert.deepEqual(f.controls(), saved);
+
+  const differentId = "dec15100-0000-4000-8000-000000000002", differentUrl = f.mark.decisionUrl.replace(f.savedDecision.id, differentId);
+  f.put(f.commentsFile, [{ ...f.savedDecision, id: differentId, url: differentUrl }]);
+  await assert.rejects(markTaskChange({ ...f.mark, decisionUrl: differentUrl }), /different editorial decision/);
+  assert.deepEqual(f.controls(), saved);
+
+  f.git("update-ref", f.pins.baseRef, f.head);
+  let stale = ship({ base: f.head });
+  assert.equal(stale.status, 1); assert.match(stale.output, /missing or stale review receipt\/head\/base/);
+  f.git("commit", "-qm", "new head", "--allow-empty");
+  const newHead = f.git("rev-parse", "HEAD");
+  stale = ship({ preflight: { ...f.preflight, head: newHead, collectionId: `preflight-collect:${newHead}:1` }, base: f.head });
+  assert.equal(stale.status, 1); assert.match(stale.output, /missing or stale review receipt\/head\/base/);
+});
+
+test("MONO-629 Ship: publishing a reply without code keeps the reviewed contract and receipt", t => {
+  const f = editorialAttempt(t), ship = editorialShip(f);
+  f.put(f.activeFile, [f.earlier]);
+  const first = ship();
+  assert.equal(first.status, 0, first.output);
+  const reply = { id: "reply", body: "Уточнение опубликовано.", publishedAt: "2026-12-05T03:00:00Z", author: { login: "fixture" } };
+  const after = ship({ reply });
+  assert.equal(after.status, 0, after.output);
+  assert.deepEqual(after.state.preflightReceipt, first.state.preflightReceipt);
+  assert.equal(fs.existsSync(f.editorialFile), false);
+});
+
+test("MONO-629 mark: the only active change can be removed using a clean-with-successors receipt in history", async t => {
+  const f = editorialAttempt(t, { withEarlier: false });
+  const { markTaskChange } = await import("./orchestrator/task-change.mjs");
+  const { taskChanges } = await import("./orchestrator/command-state.mjs");
+  const { issueId } = f.read(path.join(f.pins.idea.path, "issue-context.json"));
+  f.put(f.commentsFile, { issueId, comments: [{ ...f.savedDecision, issueId }] });
+  f.seal({ ...f.receipt, review: { ...f.receipt.review, outcome: "clean-with-successors" } });
+  fs.rmSync(f.currentReceipt);
+  assert.equal((await markTaskChange(f.mark)).contractDigest, legacyContract(f.issueText, []));
+  assert.deepEqual(taskChanges(f.attemptDir), []);
+  assert.equal(f.controls()[0], "[]\n");
+});
+
+test("MONO-629 mark: the receipt's contract digest decides even when its size was counted later", async t => {
+  const f = editorialAttempt(t);
+  const { markTaskChange } = await import("./orchestrator/task-change.mjs");
+  // The gate reviewed only the earlier entry. Resume added the last entry
+  // before the receipt counted the current entries for its size advisory.
+  f.seal({ ...f.receipt, size: { taskChanges: 2 } });
+  const receipt = await markTaskChange(f.mark);
+  assert.equal(receipt.contractDigest, legacyContract(f.issueText, [f.earlier]));
+  assert.deepEqual(f.read(f.activeFile), [f.earlier]);
+});
+
+test("MONO-629 mark: issue-only attempts bind fresh comments without a project issue-context", async t => {
+  const { markTaskChange } = await import("./orchestrator/task-change.mjs");
+  const issueId = "9f57fbd0-c7a4-472c-bb72-5cc253a742f9";
+  const otherId = "0968da2c-35ce-4edc-8f8d-4c51c291e282";
+  const exports = [
+    ["export ID and key", f => ({ issueId, issueKey: f.mark.issue,
+      comments: [{ id: f.savedDecision.id, body: f.savedDecision.body }] })],
+    ["decision ID and URL", f => [{ ...f.savedDecision, issueId }]],
+    ["different issue", f => ({ issueId: otherId, issueKey: "MONO-580",
+      comments: [{ id: f.savedDecision.id, body: f.savedDecision.body }] }), /decision comment missing/],
+    ["conflicting IDs", f => ({ issueId: otherId, issueKey: f.mark.issue,
+      comments: [{ ...f.savedDecision, issueId }] }), /Issue ID differs/],
+    ["unbound export", f => ({ issueId,
+      comments: [{ id: f.savedDecision.id, body: f.savedDecision.body }] }), /Issue key or decision link required/],
+    ["missing ID", f => [f.savedDecision], /Issue ID differs/],
+  ];
+  for (const [name, comments, error] of exports) await t.test(name, async t => {
+    const f = editorialAttempt(t, { withEarlier: false, issueOnly: true });
+    f.put(f.commentsFile, comments(f));
+    const before = f.controls();
+    if (error) {
+      await assert.rejects(markTaskChange(f.mark), error);
+      assert.deepEqual(f.controls(), before);
+    } else {
+      const receipt = await markTaskChange(f.mark);
+      assert.equal(receipt.contractDigest, legacyContract(f.issueText, []));
+      assert.deepEqual(f.read(f.activeFile), []);
+      const completed = f.controls();
+      assert.deepEqual(await markTaskChange(f.mark), receipt);
+      assert.deepEqual(f.controls(), completed);
+    }
+  });
+});
+
+test("MONO-629 mark: an interruption before the active write resumes or voids after the resume writer adds a change", async t => {
+  const { markTaskChange } = await import("./orchestrator/task-change.mjs");
+  const { recordTaskChange, taskChanges } = await import("./orchestrator/command-state.mjs");
+  for (const resumed of [false, true]) await t.test(resumed ? "resume added another change" : "same transfer", async t => {
+    const f = editorialAttempt(t), rename = fs.renameSync;
+    const interruption = t.mock.method(fs, "renameSync", (from, to) => {
+      if (to === f.activeFile) throw new Error("interrupted before the active write");
+      return rename(from, to);
+    });
+    await assert.rejects(markTaskChange(f.mark), /interrupted before the active write/);
+    interruption.mock.restore();
+    assert.deepEqual(f.read(f.editorialFile).map(event => event.status), ["mark"]);
+    assert.deepEqual(taskChanges(f.attemptDir), [f.earlier, f.change]);
+    if (resumed) {
+      const url = f.change.url.replace("000000000001", "000000000003");
+      const extra = recordTaskChange(f.attemptDir, url, `${url}\nНовое обязательство.`);
+      await assert.rejects(markTaskChange(f.mark), /not the last active entry/);
+      assert.deepEqual(taskChanges(f.attemptDir), [f.earlier, f.change, extra]);
+      assert.deepEqual(f.read(f.editorialFile).map(event => event.status), ["mark", "void"]);
+    } else {
+      assert.equal((await markTaskChange(f.mark)).runId, f.receipt.runId);
+      assert.deepEqual(taskChanges(f.attemptDir), [f.earlier]);
+      assert.deepEqual(f.read(f.editorialFile).map(event => event.status), ["mark", "complete"]);
+    }
+  });
+});
+
+test("MONO-629 mark: a substitution at either write voids the mark and preserves the substituted file", async t => {
+  const { markTaskChange } = await import("./orchestrator/task-change.mjs");
+  for (const point of ["after journal write", "after active write"]) await t.test(point, async t => {
+    const f = editorialAttempt(t), rename = fs.renameSync;
+    const substitute = [{ ...f.earlier, text: "Заменённый текст" }];
+    let swapped = false;
+    const mock = t.mock.method(fs, "renameSync", (from, to) => {
+      rename(from, to);
+      if (!swapped && to === (point === "after journal write" ? f.editorialFile : f.activeFile)) {
+        swapped = true;
+        f.put(f.activeFile, substitute);
+      }
+    });
+    await assert.rejects(markTaskChange(f.mark), /changed before the transfer|differ on read-back/);
+    mock.mock.restore();
+    assert.deepEqual(f.read(f.activeFile), substitute);
+    assert.deepEqual(f.read(f.editorialFile).map(event => event.status), ["mark", "void"]);
+  });
+});
+
+test("MONO-629 mark: recovery after the active write checks the receipt again", async t => {
+  const { markTaskChange } = await import("./orchestrator/task-change.mjs");
+  const { recordTaskChange, taskChanges } = await import("./orchestrator/command-state.mjs");
+  for (const interruptedBy of ["nothing", "new head", "resume", "resume with the same link"]) await t.test(interruptedBy, async t => {
+    const f = editorialAttempt(t), rename = fs.renameSync;
+    const mock = t.mock.method(fs, "renameSync", (from, to) => {
+      if (to === f.editorialFile && fs.existsSync(to)) throw new Error("interrupted before completion");
+      return rename(from, to);
+    });
+    await assert.rejects(markTaskChange(f.mark), /interrupted before completion/);
+    mock.mock.restore();
+    assert.deepEqual(f.read(f.activeFile), [f.earlier]);
+    if (interruptedBy === "new head") {
+      f.git("commit", "-qm", "new code", "--allow-empty");
+      await assert.rejects(markTaskChange(f.mark), /no clean receipt/);
+      assert.deepEqual(f.read(f.activeFile), [f.earlier, f.change]);
+      assert.deepEqual(f.read(f.editorialFile).map(event => event.status), ["mark", "void"]);
+    } else if (interruptedBy.startsWith("resume")) {
+      const url = interruptedBy === "resume" ? f.change.url.replace("000000000001", "000000000003") : f.change.url;
+      const added = recordTaskChange(f.attemptDir, url, `${url}\nНовое обязательство.`);
+      assert.equal(added.number, f.change.number, "resume reused the slot of the tentatively removed change");
+      await assert.rejects(markTaskChange(f.mark), /new task change was recorded/);
+      assert.deepEqual(taskChanges(f.attemptDir), [f.earlier, f.change, { ...added, number: 3 }]);
+      const saved = f.controls();
+      await assert.rejects(markTaskChange(f.mark), /editorial mark is void/);
+      assert.deepEqual(f.controls(), saved);
+      assert.deepEqual(f.read(f.editorialFile).map(event => event.status), ["mark", "void"]);
+    } else {
+      assert.equal((await markTaskChange(f.mark)).runId, f.receipt.runId);
+      assert.deepEqual(f.read(f.editorialFile).map(event => event.status), ["mark", "complete"]);
+    }
+  });
+});
+
+test("MONO-629 mark: refusal leaves both control files byte for byte", async t => {
+  const { markTaskChange } = await import("./orchestrator/task-change.mjs");
+  const cases = [
+    ["new code", f => f.git("commit", "-qm", "code written for the change", "--allow-empty"), /no clean receipt/],
+    ["base changed", f => f.git("update-ref", f.pins.baseRef, f.head), /no clean receipt/],
+    ["dirty worktree", f => fs.writeFileSync(path.join(f.worktree, "untracked"), "dirty"), /working tree is dirty/],
+    ["wrong entry", f => f.put(f.commentsFile, [{ ...f.savedDecision, body: f.savedDecision.body.replace("entry=2", "entry=1") }]), /machine line/],
+    ["wrong SHA", f => f.put(f.commentsFile, [{ ...f.savedDecision, body: f.savedDecision.body.replace(f.mark.entrySha256, "0".repeat(64)) }]), /machine line/],
+    ["missing comparison", f => f.put(f.commentsFile, [{ ...f.savedDecision, body: f.savedDecision.body.replace("Обязательства: до и после одинаковы\n", "") }]), /Обязательства/],
+    ["missing decision", f => f.put(f.commentsFile, []), /decision comment missing/],
+    ["project export has no issue binding", f => f.put(f.commentsFile,
+      [{ id: f.savedDecision.id, body: f.savedDecision.body }]), /Issue binding required/],
+    ["different issue", f => f.put(f.commentsFile, [{ ...f.savedDecision, url: f.savedDecision.url.replace("MONO-615", "MONO-580") }]), /decision comment missing/],
+    ["different export scope", f => f.put(f.commentsFile, { issueKey: "MONO-580", comments: [f.savedDecision] }), /decision comment missing/],
+    ["different export Issue ID", f => f.put(f.commentsFile, { issueId: "0968da2c-35ce-4edc-8f8d-4c51c291e282",
+      comments: [{ id: f.savedDecision.id, body: f.savedDecision.body }] }), /decision comment missing/],
+    ["different comment Issue ID", f => f.put(f.commentsFile, [{ ...f.savedDecision, issueId: "0968da2c-35ce-4edc-8f8d-4c51c291e282" }]), /decision comment missing/],
+    ["in receipt history", f => f.put(path.join(f.history, "earlier-head.json"), { receipt: { ...f.receipt, collectionId: "earlier-head", head: "0".repeat(40),
+      review: { ...f.receipt.review, contractDigest: legacyContract(f.issueText, [f.earlier, f.change]) }, size: { taskChanges: 1 } } }), /already entered receipt/],
+    ["in current receipt", f => f.put(f.currentReceipt, { receipt: { ...f.receipt,
+      review: { ...f.receipt.review, contractDigest: legacyContract(f.issueText, [f.earlier, f.change]) }, size: { taskChanges: 2 } } }), /already entered receipt/],
+    ["receipt pins differ", f => f.seal({ ...f.receipt, pins: { ...f.receipt.pins, digest: "0".repeat(64) } }), /receipt pins digest mismatch/],
+    ["no receipt", f => { fs.rmSync(f.currentReceipt); fs.rmSync(f.savedReceipt); }, /no clean receipt/],
+    ["review is open", f => f.seal({ ...f.receipt, review: { ...f.receipt.review, outcome: "not-converged" } }), /no clean receipt/],
+    ["not last", f => f.put(f.activeFile, [f.earlier, f.change, { ...f.change, number: 3 }]), /not the last active entry/],
+    ["broken active JSON", f => fs.writeFileSync(f.activeFile, "["), /JSON/],
+    ["broken journal", f => f.put(f.editorialFile, [{ status: "wrong" }]), /invalid task-changes-editorial/],
+    ["launch locked", f => f.put(path.join(f.root, "launch.lock"), { pid: process.pid }), /operation locked/],
+    ["another host run", f => {
+      const evidence = path.join(f.scratch, "other-evidence");
+      f.put(path.join(f.root, "dispatch", "MONO-580-a1", "pins.json"), { evidenceRoot: evidence });
+      f.put(hostRunMarker(evidence, f.preflight.collectionId), {});
+    }, /host verification .* running or unrecovered/],
+    ["round in flight", f => admitRound(f.root, f.mark.issue, f.mark.attempt, f.preflight), /round .* has no result yet/],
+  ];
+  for (const [name, setup, error] of cases) await t.test(name, async t => {
+    const f = editorialAttempt(t);
+    setup(f);
+    const before = f.controls();
+    await assert.rejects(markTaskChange(f.mark), error);
+    assert.deepEqual(f.controls(), before);
+  });
+});
+
+test("MONO-629 host verification detects and restores an edited editorial journal", t => {
+  const f = editorialAttempt(t);
+  f.put(f.editorialFile, [{ status: "mark", at: "2026-12-05T03:00:00.000Z" }]);
+  const before = f.controls(), snapshot = evidenceSnapshot(f.evidenceRoot, f.pinsFile);
+  fs.appendFileSync(f.editorialFile, "host changed the file");
+  assert.match(evidenceTouched(snapshot, f.evidenceRoot, f.pinsFile), /evidence changed during host verification: task-changes-editorial\.json/);
+  assert.deepEqual(f.controls(), before);
 });
