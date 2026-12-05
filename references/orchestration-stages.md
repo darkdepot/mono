@@ -65,11 +65,26 @@ calls, not isolation; terminal remains for verification and the isolated second 
 
 Desktop names `mcp__<uuid>__…` differ from CLI `mcp__claude_ai_<Имя>__…`: assemble
 for the orchestrator's host; wrong names mean no access. Map each allowed exact
-name to its category, leave all other connections absent. For Design include the exact available Paper, Wonder and Figma tool names, including
-Wonder `get_skills`, `get_design_context`, `take_screenshot` and `get_element_code`, and
-Figma `whoami`, `create_new_file`, `use_figma`, `get_metadata`, `get_screenshot` and
-`get_design_context` (Figma's `whoami`, not Linear's). The stage takes the tool from its
-task journal, owner words, product `design.tool`, else asks once and records the answer;
+name to its category and leave all other connections absent. For Design, map
+these operations to exact names for each tool available to the stage:
+
+- Figma: `whoami` from Figma, `create_new_file`, `create_session`,
+  `get_libraries`, `search_design_system`, `use_figma`, `get_metadata`,
+  `get_design_context`, `get_screenshot`. Include `get_figma_skill` when the
+  host connector serves the skill.
+- Wonder: `get_skills`, `get_design_context`, `create_file`, `open_file`,
+  `create_page`, `get_components`, `create_components`, `update_components`,
+  `get_design_tokens`, `create_design_tokens`, `update_design_tokens`,
+  `get_artboards`, `create_artboard`, `update_elements`, `duplicate_elements`,
+  `rename_elements`, `find_elements`, `get_element_tree`, `get_element_code`,
+  `take_screenshot`, `finish_artboard`.
+- Paper: `get_guide`, `create_file`, `open_file`, `create_page`, `get_basic_info`,
+  `update_pages`, `arrange_pages`, `get_tokens`, `create_tokens`, `set_tokens`,
+  `create_artboard`, `write_html`, `duplicate_nodes`, `get_jsx`, `export`,
+  `list_comment_threads`, `get_comment_thread`, `set_comment_thread_status`.
+
+The stage takes the tool from its task journal, owner words or product
+`design.tool`. Otherwise it asks once and records the answer;
 in a delegated project the orchestrator answers that question with a reason. Missing
 selected tools stop the stage with an explicit alternative, never a silent switch.
 New connections stay excluded until explicitly added. Scouts get their own exact allowlists plus read-only
