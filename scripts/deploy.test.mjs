@@ -1557,3 +1557,15 @@ test('MONO-532: a settings write waits while the tester settings are read and th
   assert.equal(f.read().probe, 'held');
   assert.equal(fs.existsSync(lock), false, 'released after the merge');
 });
+
+test('Deploy waives a red Greptile app security check with an unchanged bot certificate', async t => {
+  const f = fixture(t, [{ kind: 'pack' }]);
+  f.request.certificate += '\nБот: нет\nВызовов Greptile: 0, причины в PR';
+  f.mutate(s => {
+    s.mergeState = 'UNSTABLE';
+    s.checks.push({ __typename: 'CheckRun', name: 'Greptile Security Review', status: 'COMPLETED', conclusion: 'FAILURE',
+      checkSuite: { commit: { oid: H }, app: { slug: 'greptile-apps' } } });
+  });
+  await f.call('merge');
+  assert.equal(f.read().merged, true);
+});

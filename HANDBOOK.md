@@ -1033,27 +1033,31 @@ rules API 403/404 is unavailable, not success; other reads retry to the evidence
 deadline and their expiry parks.
 
 Configure PR bots with `orchestration.ship.botChecks`: unique names, default
-`["Greptile Review"]`, or `[]` for no bot when the product has yet to choose
-a Greptile mode. Dispatch pins those names and the optional
-`orchestration.ship.greptile.mode` from the immutable base. With `none`, Ship
-skips the Greptile wait and `ship-pr.mjs mention` skips the Greptile call.
-`own` includes Greptile in the usual bot wait. Both modes keep the other
-configured bots in the wait. Required CI still follows the repository's branch
-rules. Workers cannot override the pinned policy.
-New attempts wait thirty minutes from first fully green
-mandatory CI; red/pending CI never opens the bot clock. Task-level Ship state
-`reports/<Issue>-a<attempt>-ship-bot.json` stores `startedAt` and outcome across
-restarts, corrected heads, task changes and new gate state files. Silence becomes
-`молчал` without a park. An empty wait list gives `нет`. Timely reply gives `ответил`:
-fix P1 in the PR, fix P2 or publish a reply, retain `botRemarks`; later heads do not
-wait again. General evidence/quiet clocks still govern other Ship conditions.
+`["Greptile Review"]`, or `[]` when a product with no Greptile choice wants no
+bot. Dispatch pins names and the optional Greptile mode from the immutable
+base. `none` skips Greptile. `own` keeps auto-review unless the base's
+`.greptile/config.json` sets `autoReview: []`, which uses on-demand behavior.
 
-The certificate adds `Бот: ответил|молчал|нет`. Installed Deploy with this line
-ignores pending bot checks and late bot feedback; mandatory CI and owner remarks
-always block. Certificates without it keep legacy blocking. Bot checks must not
-be branch-required (Mono requires only `validate`). Attempts from before the bot
-clock end before the quiescent install that removed `amend --bot-unavailable`.
-Product [] is enabled only after installation and orchestration restart.
+On demand, the leader records `call` or `skip` with a reason after clean
+review on the current SHA. The orchestrator uses `collector.mjs decide`.
+A manual leader uses `ship-pr.mjs decide`. Ready rechecks the decision at draft
+exit under the host verification launch lock. Ship uses the same lock at call
+publication. Ship posts one marked call with the reason and waits up to thirty
+minutes from it for an exact-SHA response. The first code review uses `call`,
+a text-only PR uses `skip`, and a repeat on a new head needs a named risk.
+A subsequent skip preserves a previous response.
+
+With auto-review and for other configured bots, the usual wait starts at first
+green mandatory CI and survives restarts or fixes. Ship calls auto-review
+Greptile once if it is silent. A red Greptile app check, including security,
+does not block Ready, Ship or Deploy. Only `Greptile Review`, an inline Greptile
+comment or Greptile review can answer an on-demand call.
+
+The certificate adds the human lines for the count of calls and any unmarked
+mentions, with `Бот: ответил|молчал|нет` for Deploy. Installed Deploy with that
+line ignores pending bot checks and late bot feedback. Mandatory CI and owner
+remarks still block. Keep bot checks outside branch-required CI. See
+[Greptile decisions](references/orchestration-delivery.md#greptile-decisions).
 
 After a ship fix, made in the same worker session, preserve old gate state; new
 head/stateFile/proof uses a new gate attempt without resetting task bot state. Green reports retain issue/head/PR

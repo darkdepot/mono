@@ -113,6 +113,13 @@ export function shipBotMode(config = {}) {
   return greptile.mode;
 }
 
+export function greptileModeAtBase(mode, readConfig) {
+  if (mode !== 'own') return mode;
+  const config = readConfig();
+  if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error('base Greptile settings must be a JSON object');
+  return Array.isArray(config.autoReview) && config.autoReview.length === 0 ? 'on-demand' : mode;
+}
+
 // The product file (or another settings file) at an immutable commit; `missing` is returned when it is absent.
 export function readBaseConfig(worktree, base, file = CONFIG_FILE, missing = {}) {
   if (!/^[a-f0-9]{40}$/.test(base)) throw new Error('models: immutable base commit required');

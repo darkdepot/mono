@@ -1,3 +1,5 @@
+import { readBaseConfig } from '../settings.mjs';
+import { greptileModeAtBase } from '../greptile-ship.mjs';
 import fs from "node:fs";
 import { validateShipCertificate } from "../ship-certificate.mjs";
 import { qaDeliveryState, requireQaPassed } from '../qa-gate.mjs';
@@ -323,6 +325,7 @@ export function collectionPinsBinding(entry) {
   return { file: entry.pins.file, digest: sha256File(entry.pins.file) };
 }
 export function collectionPinMismatch(request, pins) {
+  if (Object.hasOwn(request, 'greptileDecision')) return { field: 'greptileDecision', expected: 'collector decide' };
   for (const key of ["product", "root", "worktree", "packRoot", "skillsRoot", "baseRef", "evidenceRoot", "modelRoutes", "verification", "risk", "critical", "workerWritableRoots", "idea"]) {
     if (canonical(request[key] ?? null) !== canonical(pins[key] ?? null)) return { field: key, expected: pins[key] ?? null };
   }
@@ -380,7 +383,9 @@ export function pinnedShipPolicy(request) {
   const config = pins.shipBotChecks === undefined ? (pins.base ? baseModelConfig(request.worktree, pins.base) : {}) :
     { orchestration: { ship: { botChecks: pins.shipBotChecks } } };
   return { botChecks: shipBotChecks(config), botUnavailable: null,
-    ...(pins.shipBotMode === undefined ? {} : { shipBotMode: pins.shipBotMode }) };
+    ...(pins.shipBotMode === undefined ? {} : { shipBotMode: pins.shipBotMode }),
+    ...(pins.shipBotMode === 'own' ? { effectiveGreptileMode: greptileModeAtBase('own',
+      () => readBaseConfig(request.worktree, pins.base, '.greptile/config.json')) } : {}) };
 }
 function collectionExecuted(pins,collectionId) {
   const history=path.join(pins.evidenceRoot,'history');

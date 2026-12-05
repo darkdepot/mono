@@ -1,3 +1,9 @@
+// Human-readable counts. The Deploy contract still consumes only the Бот line.
+export function greptileCertificateLines({ calls, unmarked }) {
+  return [`Вызовов Greptile: ${calls.length}, причины в PR`,
+    ...(unmarked ? [`Упоминаний Greptile вне Ship: ${unmarked}`] : [])];
+}
+
 // MONO-559: a Ship certificate copied from its Linear comment arrives folded: a human lead, the line
 // `>>> **Для агента**`, a text fence holding the block, `>>>`. The core runs from the marker line to the
 // closing fence; an unfolded certificate (the older form, or a report's core) comes back unchanged, and

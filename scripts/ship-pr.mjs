@@ -1,20 +1,22 @@
 #!/usr/bin/env node
 // Ship's pull request: a draft opened at the first collection, secrets checked before every push,
 // remarks from the bot, CI and the owner gathered for the review rounds, and the way out of draft.
-// The ship gate (gate.mjs ship), its decision format and the certificate are unchanged.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { atomicJson, canonical, digest, readJson, flags, isMain, attemptModelConfig, shipBotMode } from './runtime.mjs';
+import { atomicJson, canonical, digest, readJson, flags, isMain, attemptModelConfig, shipBotMode, shipBotChecks, stateRoot, resolvedLocation } from './runtime.mjs';
 import { ignoresGreptileCheck, readShipSnapshot, shipPolicyAtBase } from './gate.mjs';
 import { pinnedShipPolicy } from './orchestrator/command-state.mjs';
 import { CONFIG_FILE } from './settings.mjs';
 import { runRemarkCheck, remarkDigest } from './code-review.mjs';
 
-// Every body Ship publishes on a PR carries this marker, in every phase, attempt and manual run.
-export const SHIP_MARKER = '<!-- mono:ship -->';
+import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER } from './pr-publications.mjs';
+import { GREPTILE_CHECK, greptileModeAtBase, checkName, greptileAppCheck, greptileActivity, greptileDecisionInput,
+  withGreptileDecision, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
+
+export { pushesTo, readPrPublications, SHIP_MARKER };
 const requireThat = (condition, message) => { if (!condition) throw new Error(message); };
 
 // Plain signs only: a private key header, cloud keys, GitHub and model tokens.
@@ -50,37 +52,8 @@ export function unpushedSecrets(worktree, remote) {
     });
   });
 }
-const gh = (...args) => execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 120_000 }).trim();
-const ghJson = (...args) => JSON.parse(gh(...args) || 'null');
-export function readPrPublications(repo, number, { includeReviews = false } = {}) {
-  let reviewBodies;
-  if (includeReviews) {
-    reviewBodies = [];
-    const [owner, name] = repo.split('/');
-    let cursor = null;
-    do {
-      const query = 'query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviews(first:100,after:$after){nodes{id body submittedAt updatedAt author{login} commit{oid}} pageInfo{hasNextPage endCursor}}}}}';
-      const data = ghJson('api', 'graphql', '-f', `query=${query}`, '-F', `owner=${owner}`, '-F', `name=${name}`, '-F', `number=${number}`, ...(cursor ? ['-f', `after=${cursor}`] : []));
-      const page = data.data?.repository?.pullRequest?.reviews;
-      requireThat(Array.isArray(page?.nodes) && typeof page.pageInfo?.hasNextPage === 'boolean', 'PR review update times unavailable');
-      for (const review of page.nodes) {
-        requireThat(review && Number.isFinite(Date.parse(review.updatedAt)), 'PR review updatedAt missing');
-        reviewBodies.push({ ...review, commit_id: review.commit?.oid, submitted_at: review.submittedAt });
-      }
-      cursor = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
-      requireThat(!page.pageInfo.hasNextPage || cursor, 'PR reviews pagination cursor missing');
-    } while (cursor);
-  }
-  return { issueComments: ghJson('api', '--paginate', '--slurp', `repos/${repo}/issues/${number}/comments`).flat(),
-    reviewComments: ghJson('api', '--paginate', '--slurp', `repos/${repo}/pulls/${number}/comments`).flat(),
-    pr: ghJson('api', `repos/${repo}/pulls/${number}`), ...(includeReviews ? { reviewBodies } : {}) };
-}
 // Where GitHub push protection is on, GitHub is the check; elsewhere (or unreadable) Ship scans first.
 // GitHub protection counts only when the remote really pushes to that repository.
-export function pushesTo(url, repo) {
-  const match = /github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/.exec(String(url ?? '').trim());
-  return !!match && `${match[1]}/${match[2]}`.toLowerCase() === String(repo).toLowerCase();
-}
 export function checkSecrets({ worktree, repo, remote, protection = null }) {
   let pushUrl = null; try { pushUrl = git(worktree, 'remote', 'get-url', '--push', remote); } catch {}
   if (!pushesTo(pushUrl, repo)) protection = 'not this repository';
@@ -229,8 +202,8 @@ export function collectRemarks({ snapshot, reviewComments = [], issueComments = 
   for (const comment of issueComments.filter(owner)) remarks.push({ id: remarkId(comment.node_id), source: 'owner', file: '(pr)', line: 1, title: firstLine(comment.body),
     body: clip(comment.body, 4000), urgent: false, head, digest: digest({ body: comment.body, updatedAt: comment.updated_at ?? null }) });
   for (const check of snapshot.checks ?? []) {
-    const name = check.__typename === 'StatusContext' ? check.context : check.name;
-    if (ignoresGreptileCheck(name, snapshot, policy)) continue;
+    const name = checkName(check);
+    if (greptileAppCheck(check) || ignoresGreptileCheck(name, snapshot, policy)) continue;
     const failed = check.__typename === 'StatusContext' ? ['FAILURE', 'ERROR'].includes(check.state) : check.status === 'COMPLETED' && FAILED_RUNS.includes(check.conclusion);
     if (failed && check.head === head) remarks.push({ id: remarkId(`ci:${name}`), source: 'ci', file: '(pr)', line: 1, title: `CI check failed: ${name}`,
       body: clip(`${name}: ${check.conclusion ?? check.state}${check.targetUrl ? ` ${check.targetUrl}` : ''}`, 4000), urgent: false, head,
@@ -273,27 +246,59 @@ export function mentionNeeded({ snapshot, issueComments = [], shipBotMode, menti
 export const u6File = (stateFile, head) => `${stateFile}.u6-${head}.json`;
 function policyForRemarks(request, head) {
   requireThat(request.collect === false && request.head === head, 'preflight request must be collect:false for this head');
-  return pinnedShipPolicy(request) ?? shipPolicyAtBase(request.worktree, head, request.baseRef, request.modelRoutes?.base);
+  const policy = pinnedShipPolicy(request) ?? shipPolicyAtBase(request.worktree, head, request.baseRef, request.modelRoutes?.base);
+  return { ...policy, shipBotMode: policy.effectiveGreptileMode ?? policy.shipBotMode };
 }
-function standaloneBotMode(repo, snapshot) {
+function standalonePolicy(repo, snapshot) {
   const sha = value => /^[a-f0-9]{40}$/.test(value ?? '');
   requireThat(sha(snapshot.baseRefOid) && sha(snapshot.head), 'PR base and head are required');
-  // The current GitHub base tip may be ahead of any local clone. Pin the
-  // comparison to the two commits observed on the PR and read that merge base.
+  // The PR merge base may be ahead of the local clone.
   const { merge_base_commit } = ghJson('api', '--method', 'GET',
     `repos/${repo}/compare/${snapshot.baseRefOid}...${snapshot.head}?per_page=1`);
   const base = merge_base_commit?.sha;
   requireThat(sha(base), 'PR merge base unavailable');
-  let file;
-  try { file = ghJson('api', '--method', 'GET', `repos/${repo}/contents/${CONFIG_FILE}?ref=${base}`); }
-  catch (error) {
-    if (/\(HTTP 404\)/.test(error.stderr ?? '')) return null;
-    throw error;
-  }
-  requireThat(file?.type === 'file' && file.encoding === 'base64' && typeof file.content === 'string', 'base product settings unavailable');
-  const config = JSON.parse(Buffer.from(file.content, 'base64').toString('utf8'));
-  requireThat(config && typeof config === 'object' && !Array.isArray(config), 'base product settings must be an object');
-  return shipBotMode(config);
+  const readConfig = name => {
+    let file;
+    try { file = ghJson('api', '--method', 'GET', `repos/${repo}/contents/${name}?ref=${base}`); }
+    catch (error) {
+      if (/\(HTTP 404\)/.test(error.stderr ?? '')) return {};
+      throw error;
+    }
+    requireThat(file?.type === 'file' && file.encoding === 'base64' && typeof file.content === 'string', 'base settings unavailable');
+    const config = JSON.parse(Buffer.from(file.content, 'base64').toString('utf8'));
+    requireThat(config && typeof config === 'object' && !Array.isArray(config), 'base settings must be a JSON object');
+    return config;
+  };
+  const config = readConfig(CONFIG_FILE);
+  return { botChecks: shipBotChecks(config),
+    shipBotMode: greptileModeAtBase(shipBotMode(config), () => readConfig('.greptile/config.json')) };
+}
+
+function manualOnly({ worktree, request, repo, number, pr }) {
+  requireThat(!request?.pins && !process.env.MONO_WORKER_JOURNAL_IDENTITY,
+    'orchestrated attempt: only the collector can decide and only the Ship gate can call Greptile');
+  requireThat(worktree, 'manual Greptile commands require --worktree');
+  const root = fs.realpathSync(git(worktree, 'rev-parse', '--show-toplevel'));
+  const registryDir = path.join(stateRoot(), 'orchestrator');
+  const registries = (fs.existsSync(registryDir) ? fs.readdirSync(registryDir, { withFileTypes: true })
+    .filter(entry => entry.isDirectory() || entry.isSymbolicLink())
+    .map(entry => path.join(registryDir, entry.name, 'workers.json')) : []);
+  if (request?.root) registries.push(path.join(request.root, 'workers.json'));
+  const entries = [...new Set(registries)].filter(file => fs.existsSync(file)).flatMap(file => Object.values(readJson(file)));
+  const managed = entries.some(entry => entry.stage === 'mono-deliver' && (
+    (entry.worktree && resolvedLocation(entry.worktree) === root) ||
+    (entry.repo?.toLowerCase() === repo.toLowerCase() && Number(entry.pr) === number) ||
+    (pr?.head?.ref && entry.branch === pr.head.ref && entry.worktree &&
+      pushesTo(git(entry.worktree, 'remote', 'get-url', 'origin'), repo))));
+  requireThat(!managed, 'orchestrated attempt: only the collector can decide and only the Ship gate can call Greptile');
+}
+
+export function requireGreptileDecision(request, repo, number, snapshot, policy, ready = () => {}) {
+  if (policy.shipBotMode !== 'on-demand') return ready();
+  return withGreptileDecision(request, repo, number, snapshot.greptile ?? { decisions: [] }, decision => {
+    requireThat(decision, 'stays draft: ждёт решения ведущего о Greptile');
+    return ready();
+  });
 }
 
 const usage = `Usage: ship-pr.mjs <command> [flags]
@@ -304,7 +309,8 @@ const usage = `Usage: ship-pr.mjs <command> [flags]
   check   --worktree W --base SHA --head SHA --state-file S --remarks FILE [--pins PINS.json]            read-only pass: remarks settled without a code change (decision, evidence); --pins: the attempt's checker
   ready   --repo R --pr N --head SHA --state-file S --preflight REQUEST                                 leave draft: clean receipt, no failed CI, remarks settled
   undo    --repo R --pr N                                                                                  back to draft (gh pr ready --undo)
-  mention --repo R --pr N [--mention @greptileai] [--preflight REQUEST]                                     ask the bot once for this head
+  decide  --worktree W --repo R --pr N --head SHA --decision call|skip --reason TEXT                       manual leader decision
+  mention --worktree W --repo R --pr N [--preflight REQUEST]                                               manual legacy fallback
 Every published body carries ${SHIP_MARKER}. Exit 1 prints the reason; nothing is merged.`;
 async function main(argv) {
   const [command, ...rest] = argv, args = flags(rest);
@@ -365,26 +371,45 @@ async function main(argv) {
     if (check && pinnedChecker) requireThat(check.checker === pinnedChecker,
       'stays draft: the remark check ran another checker than this attempt pinned; rerun ship-pr.mjs check with --pins <this attempt pins>');
     const policy = policyForRemarks(request, snapshot.head);
+    requireGreptileDecision(request, args.repo, Number(args.pr), snapshot, policy);
     const blockers = readyBlockers({ head: args.head, remarks: collectRemarks({ ...found, policy }), sent: request.prRemarks ?? [], check });
     requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
-    gh('pr', 'ready', String(args.pr), '--repo', args.repo);
+    requireGreptileDecision(request, args.repo, Number(args.pr), snapshot, policy,
+      () => gh('pr', 'ready', String(args.pr), '--repo', args.repo));
     return console.log(JSON.stringify({ ready: true, head: args.head }));
   }
   if (command === 'undo') { gh('pr', 'ready', String(args.pr), '--repo', args.repo, '--undo'); return console.log(JSON.stringify({ draft: true })); }
-  if (command === 'mention') {
+  if (command === 'decide' || command === 'mention') {
     const request = args.preflight ? readJson(args.preflight) : null;
-    const mention = args.mention ?? '@greptileai';
-    if (request) requireThat(request.collect === false, 'preflight request must be collect:false');
-    const pinned = request && pinnedShipPolicy(request);
-    if (greptileMentionDisabled(pinned?.shipBotMode, mention)) return console.log(JSON.stringify({ mentioned: false }));
-    const { snapshot, issueComments } = snapshotFor();
-    if (request) requireThat(request.head === snapshot.head, 'preflight request must be for this head');
-    if (!mentionNeeded({ snapshot, issueComments })) return console.log(JSON.stringify({ mentioned: false }));
-    if (mentionsGreptile(mention)) {
-      const mode = request ? (pinned ?? policyForRemarks(request, snapshot.head)).shipBotMode : standaloneBotMode(args.repo, snapshot);
-      if (mode === 'none') return console.log(JSON.stringify({ mentioned: false }));
+    const repo = args.repo, number = Number(args.pr), worktree = args.worktree;
+    manualOnly({ worktree, request, repo, number });
+    const decision = command === 'decide' ? greptileDecisionInput(args.decision, args.reason) : null;
+    const { snapshot, pr } = snapshotFor();
+    const beforeWrite = current => manualOnly({ worktree, request, repo, number, pr: current });
+    beforeWrite(pr);
+    if (request) requireThat(request.collect === false && request.head === snapshot.head, 'preflight request must be collect:false for this head');
+    const policy = standalonePolicy(repo, snapshot);
+    if (decision) {
+      requireThat(policy.shipBotMode === 'on-demand', 'decide requires Greptile on-demand');
+      requireThat(args.head === snapshot.head, 'decision must name the current PR head');
+      return console.log(JSON.stringify(await publishGreptileDecision({ ...decision, repo, number, head: args.head }, { beforeWrite })));
     }
-    gh('pr', 'comment', String(args.pr), '--repo', args.repo, '--body', `${SHIP_MARKER}\n${mention} review ${snapshot.head}`);
+    requireThat(policy.shipBotMode !== 'on-demand', 'manual mention refused in Greptile on-demand; use decide and Ship');
+    if (args.mention && !mentionsGreptile(args.mention)) {
+      if (!mentionNeeded({ snapshot, issueComments: readPrPublications(repo, number).issueComments, mention: args.mention }))
+        return console.log(JSON.stringify({ mentioned: false }));
+      const current = ghJson('api', `repos/${repo}/pulls/${number}`);
+      beforeWrite(current);
+      requireThat(current.head?.sha === snapshot.head && current.state === 'open' && !current.draft, 'PR must be open on this head and out of draft');
+      gh('pr', 'comment', String(number), '--repo', repo, '--body', `${SHIP_MARKER}\n${args.mention} review ${snapshot.head}`);
+      return console.log(JSON.stringify({ mentioned: true, head: snapshot.head }));
+    }
+    if (snapshot.greptile.calls.some(call => call.head === snapshot.head)) throw new Error('Greptile already called on this head');
+    if (policy.shipBotMode === 'none' ||
+      (policy.shipBotMode !== 'own' && !policy.botChecks.includes(GREPTILE_CHECK)) || greptileActivity(snapshot))
+      return console.log(JSON.stringify({ mentioned: false }));
+    const call = await publishGreptileCall({ repo, number, head: snapshot.head, reason: 'Ручной вызов при молчании Greptile' }, { beforeWrite });
+    requireThat(call.posted, 'Greptile already called on this head');
     return console.log(JSON.stringify({ mentioned: true, head: snapshot.head }));
   }
   throw new Error(`unknown command: ${command}\n${usage}`);

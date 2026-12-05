@@ -4,7 +4,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { atomicJson, canonical, digest, readJson, lockTreeDead, syncDir, processTable, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
+import { greptileModeAtBase, readBaseConfig } from "./settings.mjs";
 import { addRemarks } from "./qa-remarks.mjs";
 
 export const TERMINAL = ["done", "refused", "failed"];
@@ -39,6 +41,8 @@ const issueOfAttempt = (receiptPins, pinsFile) => typeof receiptPins === "string
 // MONO-483: the attempt's host-owned control files beside the launch pins (task-changes.json, review-retries.json)
 // are judged too: the run has host rights, and a planted task change or review retry would steer the review gate.
 const CONTROL_FILES = ["task-changes.json", "review-retries.json"];
+// The filename reserves this host-owned record even if a run supplies invalid JSON or another binding.
+const GREPTILE_DECISION_FILE = /^[a-f0-9]{40}\.greptile-[a-f0-9]{64}\.json$/;
 // Control files whose entries a refused startup may void during the run: each is restored under its own lock.
 const VOIDABLE = { "review-retries.json": "review-retries.lock" };
 // MONO-482 review: the run's host rights reach every attempt of the root, so the control files of every attempt
@@ -63,11 +67,22 @@ export function evidenceSnapshot(evidenceRoot, pinsFile) {
     if (!fs.existsSync(directory)) continue;
     for (const name of fs.readdirSync(directory).filter(name => name.endsWith(".json"))) {
       const file = path.join(directory, name);
-      let bytes; try { if (!fs.lstatSync(file).isFile()) continue; bytes = fs.readFileSync(file); } catch { continue; }
-      let ours = false;
-      try { const pins = JSON.parse(bytes).receipt?.pins?.file; ours = attemptOf(pins, pinsFile) || (directory === path.join(evidenceRoot, "history") && issueOfAttempt(pins, pinsFile)); } catch {}
-      files.push([file, { hash: crypto.createHash("sha256").update(bytes).digest("hex"), ours, history: directory === path.join(evidenceRoot, "history"),
-        ...(ours ? { bytes: bytes.toString("base64") } : {}) }]);
+      const history = directory === path.join(evidenceRoot, "history");
+      const decision = !history && GREPTILE_DECISION_FILE.test(name);
+      let bytes;
+      try {
+        if (!fs.lstatSync(file).isFile()) {
+          if (decision) files.push([file, { hash: "irregular", ours: true, history, decision }]);
+          continue;
+        }
+        bytes = fs.readFileSync(file);
+      } catch { continue; }
+      let ours = decision;
+      if (!decision) {
+        try { const pins = JSON.parse(bytes).receipt?.pins?.file; ours = attemptOf(pins, pinsFile) || (history && issueOfAttempt(pins, pinsFile)); } catch {}
+      }
+      files.push([file, { hash: crypto.createHash("sha256").update(bytes).digest("hex"), ours, history,
+        ...(decision ? { decision } : {}), ...(ours ? { bytes: bytes.toString("base64") } : {}) }]);
     }
   }
   return files;
@@ -106,11 +121,11 @@ export function evidenceTouched(snapshot, evidenceRoot, pinsFile) {
   for (const [file, old] of before) {
     if (old.cache) continue;
     const now = after.get(file);
-    if (now?.hash === old.hash || (!old.history && !old.control && !now?.ours)) continue;
+    if (now?.hash === old.hash || (!old.history && !old.control && !old.decision && !now?.ours)) continue;
     touched.push(old.control ? controlLabel(file, pinsFile) : path.relative(evidenceRoot, file));
     if (old.control && VOIDABLE[path.basename(file)] && old.bytes !== undefined) restoreVoidable(file, old.bytes);
     else if (old.ours && old.bytes !== undefined) { fs.rmSync(file, { recursive: true, force: true }); fs.writeFileSync(file, Buffer.from(old.bytes, "base64"), { flag: "wx" }); }
-    else if (old.control) fs.rmSync(file, { recursive: true, force: true });
+    else if (old.control || old.decision) fs.rmSync(file, { recursive: true, force: true });
     else if (now?.ours) quarantineEvidence(evidenceRoot, file);
   }
   for (const [file, now] of after) {
@@ -127,9 +142,51 @@ export function evidenceTouched(snapshot, evidenceRoot, pinsFile) {
 // At most one host run per orchestrator root: while another marker is open or unrecovered the run is refused
 // (EHOSTRUN) before its snapshot, so no snapshot ever holds another run's plant and no settlement can put one back.
 export class HostRunBusy extends Error { constructor(message) { super(message); this.code = "EHOSTRUN"; } }
+const directoryFlock = `import fcntl, sys
+try:
+    fcntl.flock(3, getattr(fcntl, sys.argv[1]) | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(75)`;
+
+// Share the host-run launch boundary with read-only workers. The child locks the inherited open file description;
+// closing the parent's descriptor releases it even if a GitHub command fails. Keep launch.lock for host writes.
+export function withHostRunLock(root, action, { exclusive = false } = {}) {
+  const fd = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
+  try {
+    const linux = process.platform === "linux";
+    const command = linux ? "flock" : "python3";
+    const args = linux ? [exclusive ? "-x" : "-s", "-n", "-E", "75", "3"]
+      : ["-I", "-S", "-c", directoryFlock, exclusive ? "LOCK_EX" : "LOCK_SH"];
+    const lock = spawnSync(command, args, {
+      stdio: ["ignore", "ignore", "pipe", fd], encoding: "utf8", timeout: 5000,
+    });
+    if (lock.status === 75) throw new HostRunBusy(exclusive
+      ? "host verification launch waits for Ship's Greptile decision; request this head again after it ends"
+      : "Greptile decision waits for host verification to settle");
+    if (lock.status !== 0) throw new Error(`on-demand Greptile requires ${linux ? "util-linux flock" : "python3 with fcntl"} for the host verification lock: ${lock.error?.message ?? (lock.stderr.trim() || lock.signal)}`);
+    return action();
+  } finally { fs.closeSync(fd); }
+}
+
+function dispatchPinPaths(root) {
+  const dispatch = path.join(root, "dispatch");
+  return (fs.existsSync(dispatch) ? fs.readdirSync(dispatch) : []).map(name => path.join(dispatch, name, "pins.json"));
+}
+
+export const needsGreptileDecision = pins => greptileModeAtBase(pins.shipBotMode,
+  () => readBaseConfig(pins.worktree, pins.base, ".greptile/config.json")) === "on-demand";
+
+function hostRunNeedsShipLock(root) {
+  return dispatchPinPaths(root).some(file => {
+    if (!fs.existsSync(file)) return false;
+    try { return needsGreptileDecision(readJson(file)); }
+    catch { return true; }
+  });
+}
+
 export function openHostRun(evidenceRoot, collectionId, pinsFile, options) {
-  const marker = hostRunMarker(evidenceRoot, collectionId), root = path.dirname(path.dirname(path.dirname(pinsFile)));
-  return withLockSync(path.join(root, "launch.lock"), () => {
+  const marker = hostRunMarker(evidenceRoot, collectionId), root = hostRunRoot(pinsFile);
+  const openMarker = () => {
     settleRetiredHostRunsSync(root);
     const open = hostRunsInProgress(root);
     if (open.length) throw new HostRunBusy(`host verification ${path.basename(open[0], ".running")} is running or unrecovered in this orchestrator root; ` +
@@ -137,7 +194,10 @@ export function openHostRun(evidenceRoot, collectionId, pinsFile, options) {
     fs.mkdirSync(path.dirname(marker), { recursive: true });
     atomicJson(marker, { collectionId, pinsFile, group: null, startedAt: new Date().toISOString(), snapshot: evidenceSnapshot(evidenceRoot, pinsFile) });
     return marker;
-  }, options);
+  };
+  // The launch lock keeps an undispatched reader from starting before an unguarded marker becomes visible.
+  return withLockSync(path.join(root, "launch.lock"), () => hostRunNeedsShipLock(root)
+    ? withHostRunLock(root, openMarker, { exclusive: true }) : openMarker(), options);
 }
 // A marker is recovered by its attempt's collector (recoverHostRun once its gate is dead). An attempt no longer in the
 // registry has no collector left: the next opening settles its marker here, under launch.lock. Only a marker that names
@@ -166,9 +226,9 @@ export function settleRetiredHostRunsSync(root) {
 }
 // The host-run markers of every attempt of the root (each attempt's pinned evidence root).
 export function hostRunsInProgress(root) {
-  const dispatch = path.join(root, "dispatch"), roots = new Set(), markers = [];
-  for (const name of fs.existsSync(dispatch) ? fs.readdirSync(dispatch) : []) {
-    try { const evidenceRoot = readJson(path.join(dispatch, name, "pins.json")).evidenceRoot; if (typeof evidenceRoot === "string" && path.isAbsolute(evidenceRoot)) roots.add(evidenceRoot); } catch {}
+  const roots = new Set(), markers = [];
+  for (const pinsFile of dispatchPinPaths(root)) {
+    try { const evidenceRoot = readJson(pinsFile).evidenceRoot; if (typeof evidenceRoot === "string" && path.isAbsolute(evidenceRoot)) roots.add(evidenceRoot); } catch {}
   }
   for (const evidenceRoot of roots) {
     const directory = path.join(evidenceRoot, "verification");

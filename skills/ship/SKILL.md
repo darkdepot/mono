@@ -42,8 +42,10 @@ Linear: находки, документы и задачи GitHub её не за
 5. `mono:check pre-ship`: только готовность, без ремонта.
 6. Описание: `--file` через `prose-check.mjs --kind pr` → `scripts/ship-pr.mjs body`
    после каждого круга, перед `ready` и зелёным. Укажи для `remarks` тот же `--preflight`. Каждое замечание исправлено в чистом круге или решено без
-   кода `check` (в botRemarks evidence). Затем `ready`; бот молчит: один
-   `mention` с тем же `--preflight` (пропусти при `botChecks: []` без выбора Greptile, при `greptile.mode: none` Greptile не вызывается). In Review после `ready`.
+   кода `check` (в botRemarks evidence). В режиме по вызову `ready` ждёт
+   решения ведущего на текущем SHA. Пока решения нет, запиши «ждёт решения ведущего
+   о Greptile» в отчёт фазы и соблюдай предел доказательств. После `ready`
+   переведи задачу в In Review. Вызов публикует `gate.mjs ship`.
 7. Documentation workflow после выхода из черновика; нет процесса: недоступен с причиной.
 8. P1 бота, принятый P2, красный CI: ship-fix здесь, без `undo` и стоянки:
    правка, проверка, push, круг review-admission с ними в `prRemarks`, ответ
@@ -63,6 +65,10 @@ Linear: находки, документы и задачи GitHub её не за
 ревью clean или clean-with-successors на текущей версии из сбора задачи.
 `collect:false` берёт последний запрос сбора к этой квитанции; своего сбора нет.
 Нет задачи или квитанции: отказ с причиной; нужна правка: стоп.
+В режиме по вызову запиши решение командой `ship-pr.mjs decide --worktree W
+--repo R --pr N --head SHA --decision call|skip --reason TEXT`. Первый вызов
+на PR с кодом после чистого ревью, пропуск для PR только с текстами, повтор
+на новом SHA с названным риском. Затем `ready` и `gate.mjs ship`.
 Linear пишешь сам. Нет права отвечать в обсуждениях: стоп «нет права публиковать ответы».
 
 ## Итог
@@ -86,3 +92,7 @@ Checked: <states inspected>
 Not checked: <manual/browser/mobile/prod/deploy surfaces not inspected>
 Next: mono:deploy
 ```
+
+В человеческую часть сертификата перенеси «Вызовов Greptile: N, причины в PR»
+из вывода ворот. Если были сторонние упоминания, добавь «Упоминаний Greptile
+вне Ship: N».
