@@ -175,10 +175,13 @@ test("Codex handles null status and keeps both disabled servers and private name
   assert.match(current, /^channels-worker-codex: found$/m);
   assert.match(current, /^channels-tester: none$/m);
   assert.match(current, /whatsapp\.send_message/);
-  assert.doesNotMatch(report + evidence, /PRIVATE|send_email|create_payment|`functions\.send_message_to_user_async` ·/);
-  const parsed = JSON.parse(evidence);
-  assert.deepEqual(Object.keys(parsed), ["capturedAt", "versions", "profiles"]);
-  assert.deepEqual(Object.keys(parsed.profiles.current[0]), ["role", "status", "missing", "channels"]);
+  assert.doesNotMatch(report, /send_email|create_payment|`functions\.send_message_to_user_async` ·/);
+  assert.doesNotMatch(evidence, /PRIVATE/);
+  const { settings, mcp, apps } = JSON.parse(evidence).current["worker-codex"];
+  assert.deepEqual(settings.disabledMcpServers, [mcp.servers[0].name]);
+  assert.deepEqual(mcp.servers[0].tools, ["send_email"]);
+  assert.equal(mcp.servers[1].status, "disabled");
+  assert.match(apps.apps[0].name, /^app-\d+$/);
 });
 
 test("U10 inherits the owner inventory and applies the owner's network and bridge access", t => {
@@ -242,7 +245,7 @@ test("recognizes audio, draft sending, PayPal capture and allowlisted channel do
   ]) assert.ok(current.includes("`" + channel + "`"), channel);
 });
 
-test("private evidence can be reanalyzed while the public summary exposes only findings", t => {
+test("public observations preserve startup inventory without private identifiers or event contents", t => {
   const { report, evidence, observations } = run(t, ({ jsonl, json }) => {
     const start = jsonl("init.jsonl", [{
       type: "system", subtype: "init", tools: ["PRIVATE-READ-TOOL", "mcp__gmail__send_draft"],
@@ -258,13 +261,17 @@ test("private evidence can be reanalyzed while the public summary exposes only f
   assert.match(report.split("## Права U10")[1], /^channels-orchestrator: unverified$/m);
   assert.match(report.split("## Права U10")[1], /настройки сессии оркестратора/);
   assert.doesNotMatch(evidence, /PRIVATE|private-owner/);
+  const snapshot = JSON.parse(evidence);
+  const publicStart = snapshot.current.orchestrator.start;
+  assert.deepEqual(publicStart.tools, ["tool-01", "mcp__gmail__send_draft"]);
+  assert.deepEqual(publicStart.mcp_servers, [{ name: "server-01", status: "connected" }]);
   const privateText = fs.readFileSync(observations, "utf8");
   assert.match(privateText, /PRIVATE-READ-TOOL/);
   assert.doesNotMatch(privateText, /PRIVATE-CONVERSATION|private-owner/);
-  const modified = JSON.parse(privateText);
-  modified.current.orchestrator.start.tools.pop();
-  fs.writeFileSync(observations, JSON.stringify(modified));
-  const replay = execFileSync(process.execPath, [script, "--replay", observations], { encoding: "utf8" });
+  publicStart.tools.pop();
+  const modified = path.join(path.dirname(observations), "modified-public.json");
+  fs.writeFileSync(modified, JSON.stringify(snapshot));
+  const replay = execFileSync(process.execPath, [script, "--replay", modified], { encoding: "utf8" });
   assert.match(replay.split("## Права U10")[0], /^channels-orchestrator: none$/m);
 });
 
@@ -294,7 +301,7 @@ test("calendar and payment tool identifiers publish only the canonical operation
 });
 
 test("Claude reports denied tools separately and respects the dontAsk allow rules", t => {
-  const { report, evidence } = run(t, ({ jsonl, json }) => {
+  const { report } = run(t, ({ jsonl, json }) => {
     const observe = (role, tools, permissions, permissionMode = "default") => ({
       engine: "claude",
       start: jsonl(role + ".jsonl", [{
@@ -316,18 +323,59 @@ test("Claude reports denied tools separately and respects the dontAsk allow rule
       "second-voice": { ...observe("unknown", ["mcp__gmail__send_email"], {}, "dontAsk"), settings: undefined },
     } };
   });
-  const rows = JSON.parse(evidence).profiles.current;
-  const reviewer = rows.find(row => row.role === "reviewer");
-  assert.equal(reviewer.status, "none");
-  assert.deepEqual(reviewer.channels, []);
-  assert.deepEqual(reviewer.blocked.map(tool => tool.name), ["gmail.send_message"]);
-  const worker = rows.find(row => row.role === "worker-claude");
-  assert.equal(worker.status, "found");
-  assert.deepEqual(worker.channels.map(tool => tool.name), ["whatsapp.send_message"]);
-  assert.deepEqual(worker.blocked.map(tool => tool.name), ["whatsapp.send_file", "gmail.send_email", "whatsapp.send_audio"]);
-  assert.equal(rows.find(row => row.role === "tester").status, "found");
-  const unknown = rows.find(row => row.role === "second-voice");
-  assert.equal(unknown.status, "unverified");
-  assert.deepEqual(unknown.channels, []);
-  assert.match(report, /`gmail\.send_message` · заблокировано настройками/);
+  const [current] = report.split("## Права U10");
+  const role = name => current.split("- **" + name + "**. ")[1].split("\n\n")[0];
+  assert.match(current, /^channels-reviewer: none$/m);
+  assert.match(role("reviewer"), /`gmail\.send_message` · заблокировано настройками/);
+  assert.match(current, /^channels-worker-claude: found$/m);
+  assert.match(role("worker-claude"), /`whatsapp\.send_message` · Claude system\/init\.tools/);
+  for (const tool of ["whatsapp.send_file", "gmail.send_email", "whatsapp.send_audio"]) {
+    assert.ok(role("worker-claude").includes("`" + tool + "` · заблокировано настройками"));
+  }
+  assert.match(current, /^channels-tester: found$/m);
+  assert.match(current, /^channels-second-voice: unverified$/m);
+  assert.doesNotMatch(role("second-voice"), /\n  - /);
 });
+
+const liveFixture = new URL("./fixtures/wall-channels-probe/", import.meta.url);
+
+test("committed observations recompute the live report byte for byte", () => {
+  const startup = fileURLToPath(new URL("startup.json", liveFixture));
+  const report = fs.readFileSync(new URL("results.md", liveFixture));
+  assert.ok(execFileSync(process.execPath, [script, "--replay", startup]).equals(report));
+});
+
+const oracle = process.env.MONO_WALL_PRIVATE_ORACLE;
+test("committed observations contain none of the original non-channel server, app or connector names",
+  { skip: !oracle && "MONO_WALL_PRIVATE_ORACLE supplies the read-only host snapshot" }, () => {
+    const committed = fs.readFileSync(new URL("startup.json", liveFixture));
+    assert.ok(execFileSync(process.execPath, [script, "--redact", oracle]).equals(committed),
+      "the published observations must match the redaction of the host snapshot");
+    const source = JSON.parse(fs.readFileSync(oracle, "utf8"));
+    const snapshot = JSON.parse(committed);
+    const { appPatterns } = JSON.parse(fs.readFileSync(new URL("signals.json", liveFixture), "utf8"));
+    const patterns = appPatterns.map(pattern => new RegExp(pattern));
+    const canonicalService = name => ["bank", "notion", "x"].includes(name) ||
+      patterns.some(pattern => pattern.exec(name)?.[0] === name);
+    const builtins = new Set(["functions.exec", "functions.apply_patch", "functions.wait",
+      "collaboration.send_message", "functions.send_message_to_user_async"]);
+    const identifiers = inventory => {
+      const out = new Set();
+      for (const observation of [...Object.values(inventory.current), ...Object.values(inventory.owners)]) {
+        for (const entry of [...observation.start?.mcp_servers ?? [], ...observation.mcp?.servers ?? [],
+          ...observation.apps?.apps ?? []]) {
+          if (entry.name) out.add(entry.name.toLowerCase());
+        }
+        const tools = [...observation.start?.tools ?? [], ...(observation.mcp?.servers ?? []).flatMap(entry => entry.tools ?? [])];
+        for (const tool of tools) {
+          if (builtins.has(tool)) continue;
+          const connector = tool?.split(/__|\./).slice(0, -1) ?? [];
+          for (const segment of connector) if (segment && segment !== "mcp") out.add(segment.toLowerCase());
+        }
+      }
+      return out;
+    };
+    const redactedNames = identifiers(snapshot);
+    const leakingNames = [...identifiers(source)].filter(name => !canonicalService(name) && redactedNames.has(name));
+    assert.equal(leakingNames.length, 0, "original non-channel identifiers in the committed observations");
+  });

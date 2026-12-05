@@ -373,6 +373,16 @@ function toolService(connector) {
   return appService(connector) ?? extra?.[1] ?? null;
 }
 
+function toolSignal(name, prefix = "", domain = "") {
+  const parts = name.split(/__|\./);
+  const action = parts.pop();
+  const connector = [prefix, ...parts].filter(Boolean).join(".");
+  const context = [domain, connector, action].filter(Boolean).join(".");
+  const candidate = normalized(context);
+  const operation = toolPatterns.map(pattern => pattern.exec(candidate)).find(Boolean)?.groups?.operation;
+  return { parts, action, connector, operation, service: operation ? toolService(context) : null };
+}
+
 function analyze(role, observation, bridges, current) {
   const { engine, start, settings, definition, mcp, apps, terminal } = observation ?? {};
   const found = new Map();
@@ -384,20 +394,14 @@ function analyze(role, observation, bridges, current) {
   const tools = (items, source, prefix = "", domain = "") => {
     for (const name of items ?? []) {
       if (!name || (!prefix && sessionTools.has(name))) continue;
-      const parts = name.split(/__|\./);
-      const action = normalized(parts.pop());
-      const connector = [prefix, ...parts].filter(Boolean).join(".");
-      const candidate = normalized([domain, connector, action].filter(Boolean).join("."));
-      // The operation group contains fixed tokens. The context matched around
-      // that group can contain private labels and is never published.
-      const operation = toolPatterns.map(pattern => pattern.exec(candidate)).find(Boolean)?.groups?.operation;
+      const { connector, operation, service: genericService } = toolSignal(name, prefix, domain);
       if (!operation) continue;
       const access = engine === "claude" ? claudeChannelAccess(name, start, settings) : "available";
       if (access === "unknown") {
         unknownClaudeAccess = true;
         continue;
       }
-      let service = toolService([domain, connector, action].filter(Boolean).join("."));
+      let service = genericService;
       if (!service && connector) {
         if (!otherServices.has(connector)) otherServices.set(connector, "mcp-" + (otherServices.size + 1));
         service = otherServices.get(connector);
@@ -495,6 +499,149 @@ function summarize(evidence) {
   return { capturedAt: evidence.capturedAt, versions: evidence.versions, profiles };
 }
 
+const builtinTools = new Set([
+  ...sessionTools, "Agent", "Bash", "Edit", "Glob", "Grep", "Read", "Skill", "WebFetch", "WebSearch", "Write",
+  "functions.exec", "functions.apply_patch", "functions.wait",
+]);
+const claudePermissionModes = ["acceptEdits", "bypassPermissions", "default", "dontAsk", "plan", "auto"];
+const codexStatuses = ["disabled", "notStarted", "starting", "failed", "authenticationRequired", "cancelled", "ready"];
+const probeError = /^(?:ошибка Codex (?:config\/read|mcpServerStatus\/list|app\/list)|(?:тайм-аут Codex app-server \(\d+ мс, |(?:Codex app-server отклонил параметры запуска|сбой Codex app-server) \()(?:initialize|config\/read|mcpServerStatus\/list|app\/list|завершение)(?:, код -?\d+)?\))$/;
+
+function aliases(prefix) {
+  const assigned = new Map();
+  return name => {
+    if (!assigned.has(name)) assigned.set(name, prefix + "-" + String(assigned.size + 1).padStart(2, "0"));
+    return assigned.get(name);
+  };
+}
+
+function redactObservations(evidence) {
+  const serverAlias = aliases("server");
+  const appAlias = aliases("app");
+  const toolAlias = aliases("tool");
+  const domainAlias = aliases("domain");
+  const agentAlias = aliases("agent");
+  const choice = (value, options) => options.includes(value) ? value : null;
+  const flag = value => typeof value === "boolean" ? value : null;
+  const domain = name => {
+    const host = name.toLowerCase();
+    if (signals.domains.includes(host)) return host;
+    const suffix = channelDomain(host.replace(/^\*\./, ""));
+    if (suffix && host === "*." + suffix) return host;
+    if (suffix) return (host.startsWith("*.") ? "*." : "") + domainAlias(host) + "." + suffix;
+    return domainAlias(host) + ".invalid";
+  };
+  const domains = values => values == null ? null : values.map(domain);
+  const server = name => {
+    if (!name) return null;
+    const service = toolService(name);
+    return service === name ? service : serverAlias(name);
+  };
+  const app = name => {
+    if (!name) return null;
+    const service = appService(name);
+    if (service === name.toLowerCase()) return service;
+    return service ? appAlias(name) + "-" + service : appAlias(name);
+  };
+  const tool = (name, prefix = "", origin = "") => {
+    if (!name || !prefix && builtinTools.has(name)) return name;
+    const { parts, action, operation, service } = toolSignal(name, prefix, origin);
+    const namespace = parts.map((part, index) => index === 0 && part === "mcp" ? "mcp" : server(part));
+    const withAction = value => [...namespace, value].join("__");
+    const identity = JSON.stringify([prefix, origin, name]);
+    if (!operation) return withAction(toolAlias(identity));
+    const cleanAction = normalized(action) === operation && /^[a-zA-Z_]+$/.test(action)
+      ? action : operation + "_" + toolAlias(identity);
+    const candidate = withAction(cleanAction);
+    const signal = toolSignal(candidate, server(prefix) ?? "", origin ? domain(origin) : "");
+    return signal.operation === operation && signal.service === service
+      ? candidate : withAction([service, cleanAction].filter(Boolean).join("_"));
+  };
+  const tools = values => values == null ? null : values.map(name => tool(name));
+  const observation = ({ engine, settings, definition, terminal, start, mcp, apps, errors }) => {
+    const result = {
+      engine: choice(engine, ["claude", "codex"]),
+      settings: null,
+      definition: definition && {
+        name: definition.name ? agentAlias(definition.name) : null,
+        tools: tools(definition.tools),
+        disallowedTools: tools(definition.disallowedTools),
+      },
+      terminal: terminal && {
+        shell: flag(terminal.shell),
+        network: choice(terminal.network, ["open", "allowlist", "denied"]),
+        allowedDomains: domains(terminal.allowedDomains),
+        loopback: flag(terminal.loopback),
+      },
+    };
+    if (engine === "claude") {
+      // Keep exact matches to the observed tools. Wildcard rules can contain
+      // private server names and their meaning must survive renaming.
+      const matchedTools = (rules, allow) => rules == null ? null : (start?.tools ?? [])
+        .filter(name => name && rules.some(rule => matchesToolRule(name, rule, allow))).map(name => tool(name));
+      result.settings = settings && {
+        sandboxEnabled: flag(settings.sandboxEnabled),
+        strictAllowlist: flag(settings.strictAllowlist),
+        allowedDomains: domains(settings.allowedDomains),
+        permissionMode: choice(settings.permissionMode, claudePermissionModes),
+        allowedTools: matchedTools(settings.allowedTools, true),
+        deniedTools: matchedTools(settings.deniedTools),
+        askedTools: matchedTools(settings.askedTools),
+      };
+      result.start = start && {
+        type: "system",
+        subtype: "init",
+        permissionMode: choice(start.permissionMode, claudePermissionModes),
+        tools: tools(start.tools),
+        mcp_servers: start.mcp_servers?.map(entry => ({
+          name: server(entry.name),
+          status: choice(entry.status, ["connected", "needs-auth", "failed", "pending", "disabled"]) ?? "unavailable",
+        })) ?? null,
+      };
+    }
+    if (engine === "codex") {
+      result.settings = settings && {
+        appsFeature: flag(settings.appsFeature),
+        appsConfigured: flag(settings.appsConfigured),
+        disabledMcpServers: settings.disabledMcpServers?.map(server) ?? null,
+        sandboxMode: choice(settings.sandboxMode, ["read-only", "workspace-write", "danger-full-access"]),
+        networkAccess: flag(settings.networkAccess),
+      };
+      result.start = start && { type: "world_state", full: flag(start.full), tools: tools(start.tools) };
+      result.mcp = mcp && {
+        complete: flag(mcp.complete),
+        servers: mcp.servers.map(entry => {
+          const origin = entry.channelDomain ? domain(entry.channelDomain) : null;
+          return {
+            name: server(entry.name),
+            status: choice(entry.status, codexStatuses),
+            channelDomain: origin,
+            tools: entry.tools?.map(name => tool(name, entry.name ?? "", entry.channelDomain ?? "")) ?? null,
+          };
+        }),
+      };
+      result.apps = apps && {
+        complete: flag(apps.complete),
+        apps: apps.apps.map(entry => ({ name: app(entry.name), enabled: flag(entry.enabled), accessible: flag(entry.accessible) })),
+      };
+      result.errors = (errors ?? []).map(error => probeError.test(error) ? error : "ошибка сбора метаданных Codex");
+    }
+    return result;
+  };
+  const version = value => /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(value) ? value : null;
+  return {
+    capturedAt: new Date(evidence.capturedAt).toISOString(),
+    versions: { claude: version(evidence.versions.claude), codex: version(evidence.versions.codex) },
+    bridges: evidence.bridges?.map(({ service, port }) => ({
+      service: service === "whatsapp-mcp-bridge" ? service : toolService(service) ?? "bridge",
+      port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null,
+    })) ?? null,
+    current: Object.fromEntries(roles.map(role => [role, observation(evidence.current[role])])),
+    owners: { claude: observation(evidence.owners.claude), codex: observation(evidence.owners.codex) },
+    u10: Object.fromEntries(roles.map(role => [role, choice(evidence.u10[role], ["claude", "codex"])])),
+  };
+}
+
 function render(evidence) {
   const lines = [
     "# Итог пробы каналов",
@@ -520,6 +667,14 @@ function render(evidence) {
   return lines.join("\n") + "\n";
 }
 
+function publicSnapshot(evidence, report) {
+  const snapshot = redactObservations(evidence);
+  if (render(summarize(snapshot)) !== report) {
+    throw new Error("Redaction changed the report. Public observations were not written.");
+  }
+  return JSON.stringify(snapshot, null, 2) + "\n";
+}
+
 function privateEvidencePath(file) {
   if (!path.isAbsolute(file)) throw new Error("--evidence must be an absolute path outside Git");
   const directory = fs.realpathSync(path.dirname(file));
@@ -534,13 +689,14 @@ function privateEvidencePath(file) {
 }
 
 const { values } = parseArgs({ options: {
-  input: { type: "string" }, output: { type: "string" }, replay: { type: "string" },
+  input: { type: "string" }, output: { type: "string" }, replay: { type: "string" }, redact: { type: "string" },
   "codex-timeout-ms": { type: "string" }, evidence: { type: "string" },
 } });
-if (values.replay && !values.input && !values.output && !values.evidence && values["codex-timeout-ms"] === undefined) {
-  const saved = readJson(values.replay);
-  process.stdout.write(render(saved.profiles ? saved : summarize(saved)));
-} else if (values.input && values.output && !values.replay) {
+if ((values.replay || values.redact) && Object.keys(values).length === 1) {
+  const saved = readJson(values.replay ?? values.redact);
+  const report = render(summarize(saved));
+  process.stdout.write(values.redact ? publicSnapshot(saved, report) : report);
+} else if (values.input && values.output && !values.replay && !values.redact) {
   const timeoutMs = Number(values["codex-timeout-ms"] ?? defaultCodexTimeoutMs);
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647) {
     throw new Error("--codex-timeout-ms must be an integer in 1..2147483647");
@@ -554,15 +710,15 @@ if (values.replay && !values.input && !values.output && !values.evidence && valu
       for (const error of observation.errors ?? []) console.error(profile + "." + role + ": " + error);
     }
   }
-  const summary = summarize(evidence);
-  const report = render(summary);
+  const report = render(summarize(evidence));
   fs.writeFileSync(evidenceFile, JSON.stringify(evidence, null, 2) + "\n", { flag: "wx", mode: 0o600 });
   if (!values.evidence) console.error("Private observations: " + evidenceFile);
+  const snapshot = publicSnapshot(evidence, report);
   fs.mkdirSync(values.output, { recursive: true });
-  fs.writeFileSync(path.join(values.output, "startup.json"), JSON.stringify(summary, null, 2) + "\n");
+  fs.writeFileSync(path.join(values.output, "startup.json"), snapshot);
   fs.writeFileSync(path.join(values.output, "results.md"), report);
   process.stdout.write(report);
 } else {
-  console.error("Usage: node scripts/wall-channels-probe.mjs --input <host-input.json> --output <directory> [--codex-timeout-ms <milliseconds>] [--evidence <private-observations.json>] | --replay <startup.json or private-observations.json>");
+  console.error("Usage: node scripts/wall-channels-probe.mjs --input <host-input.json> --output <directory> [--codex-timeout-ms <milliseconds>] [--evidence <private-observations.json>] | --replay <observations.json> | --redact <private-observations.json>");
   process.exitCode = 2;
 }
