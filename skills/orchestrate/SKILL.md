@@ -159,11 +159,11 @@ Workflow states:
    - Research start `by=orchestrator` is not approval: reason only, no second model.
      Before orchestrator approvals/work start require a successful foreground read-only
      countercheck in `references/orchestration-stages.md`: text/version/reason; verdict/model/version outside fences in the same comment;
-     changed text/reason needs recheck. Explain the objection in words without approval; repeated
-     objection may be overridden with explicit reason; no answer after one retry
-     means no approval, other Projects continue.
+     changed text/reason needs recheck. After a blocker, require a fresh
+     `approve` on the corrected version before approving. Explain the blocker
+     and continue other Projects while waiting for a conclusion.
    - Send each stage's R1 result to owner with «Утвердил сам, потому что…»;
-     first lines «Решил за тебя: …, потому что …», including overrides.
+     first lines «Решил за тебя: …, потому что …».
 3. `handoff`
    - Launch Handoff after the routed required records. It owns package/review/Issues.
      Missing `next=`: consume effective valid tech for current PRD without another

@@ -15,6 +15,7 @@ const packRoot = path.resolve(import.meta.dirname, '..');
 const kinds = ['code', 'linear', 'web'];
 const hosts = ['claude-code', 'codex'];
 const shortClaudeModel = /^(sonnet|opus|haiku)$/u;
+const SECOND_VOICE_TIMEOUT_MS = 600_000;
 
 function definitionParts(text) {
   const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/u.exec(text);
@@ -279,7 +280,7 @@ export function verifyAgentModel(events, route, { turn, native = false, transcri
     return { model: context.model, effort: context.effort, turn };
   }
 
-  if (route.role === 'scout' && [...events, ...transcript].some(event =>
+  if (['scout', 'second-voice'].includes(route.role) && [...events, ...transcript].some(event =>
     failedToolResult(event) || (Array.isArray(event?.message?.content) && event.message.content.some(failedToolResult)))) {
     reject(route.role, route, 'инструмент Claude Code вернул ошибку');
   }
@@ -411,7 +412,7 @@ function runClaudePrint(route, options, args, prefix = '', permissions = null) {
   let result;
   try {
     result = spawnSync('claude', printArgs, { cwd: options.cwd, env, input: prefix + prompt, encoding: 'utf8',
-      timeout: 300_000, maxBuffer: 16 * 1024 * 1024 });
+      timeout: route.role === 'second-voice' ? SECOND_VOICE_TIMEOUT_MS : 300_000, maxBuffer: 16 * 1024 * 1024 });
     fs.writeFileSync(log, result.stdout ?? '');
   } finally {
     fs.closeSync(log);
@@ -436,7 +437,9 @@ function runClaudePrint(route, options, args, prefix = '', permissions = null) {
       reject(route.role, route, `источник ${permissions.server} недоступен в записи запуска Claude`);
     }
   }
-  if (permissions && end.permission_denials?.length) reject(route.role, route, 'Claude Code отказал в доступе к инструменту');
+  if ((permissions || route.role === 'second-voice') && end.permission_denials?.length) {
+    reject(route.role, route, 'Claude Code отказал в доступе к инструменту');
+  }
   let transcriptPath;
   let transcript;
   try {
@@ -481,7 +484,7 @@ function runCodexVoice(route, options) {
   let result;
   try {
     result = spawnSync('codex', args, { cwd, env, input: conclusionInstructions + prompt, encoding: 'utf8',
-      timeout: 300_000, maxBuffer: 16 * 1024 * 1024 });
+      timeout: SECOND_VOICE_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 });
     fs.writeFileSync(fd, result.stdout ?? '');
   } finally { fs.closeSync(fd); }
   const cause = streamFailureCause(result.stdout) ?? stderrInfraCause(result.stderr);

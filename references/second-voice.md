@@ -22,7 +22,9 @@ on that family. Claude uses `claude -p --strict-mcp-config` with read tools and
 an empty MCP config. GPT uses `codex exec` with the [U1 probe flags](../scripts/fixtures/codex-gpt-rights-probe/README.md#флаги-и-изоляция)
 and a private Codex home using the existing subscription login. Its rollout
 is copied next to the stream log. Keep the command on the foreground where
-required by the stage and allow the full command timeout.
+required by the stage. Each review process gets 600 seconds. Allow extra time
+for route checks before launch. If the host yields while the command is
+running, wait for that command to finish.
 
 Keep the exit status and read the result file, including exit 1 with a blocker.
 The JSON carries the `verdict`, objections in `conclusion`, model and session

@@ -587,6 +587,20 @@ test('second voice CLI publishes verified blockers and clears them only on a fre
   const model = defaults.roles['second-voice'].gpt.model;
   const opus = defaults.roles['second-voice'].claude.model;
   const launches = path.join(f.dir, 'launches.jsonl');
+  const timeouts = path.join(f.dir, 'timeouts.jsonl');
+  const observeTimeout = f.write('observe-timeout.mjs', `
+    import fs from 'node:fs';
+    import childProcess from 'node:child_process';
+    import { syncBuiltinESMExports } from 'node:module';
+    const spawn = childProcess.spawnSync;
+    childProcess.spawnSync = (command, args, options) => {
+      if (args.includes('-p') || args[0] === 'exec') {
+        fs.appendFileSync(${JSON.stringify(timeouts)}, JSON.stringify({ command, timeout: options.timeout }) + '\\n');
+      }
+      return spawn(command, args, options);
+    };
+    syncBuiltinESMExports();
+  `);
   const mode = path.join(f.dir, 'mode');
   const bin = path.join(f.dir, 'bin');
   const fake = engine => `#!${process.execPath}
@@ -614,7 +628,11 @@ if (engine === 'claude') {
   emit({type:'system',subtype:'init',model:requested,session_id:session,mcp_servers:[]});
   if (mode === 'fallback') emit({type:'system',subtype:'model_refusal_fallback',fallback_model:'other'});
   emit({type:'assistant',session_id:session,message:{model:requested}});
-  emit({type:'result',subtype:'success',is_error:false,result:JSON.stringify(answer),structured_output:answer});
+  if (mode === 'read-failed') {
+    emit({type:'user',session_id:session,message:{content:[{type:'tool_result',is_error:true,content:'Read failed'}]}});
+  }
+  emit({type:'result',subtype:'success',is_error:false,result:JSON.stringify(answer),structured_output:answer,
+    permission_denials:mode === 'read-denied' ? [{tool_name:'Read'}] : []});
 } else {
   const turn = 'turn-1';
   const directory = path.join(process.env.CODEX_HOME,'sessions','2026','12','06');
@@ -640,7 +658,7 @@ if (engine === 'claude') {
   let runs = 0;
   const run = (host, family, state) => {
     f.write('mode', state);
-    return spawnSync(process.execPath, [launcher, 'second-voice', '--host', host,
+    return spawnSync(process.execPath, ['--import', observeTimeout, launcher, 'second-voice', '--host', host,
       '--author-family', family, '--config', file, '--prompt', prompt, '--log', path.join(f.dir, `run-${++runs}.jsonl`)], {
       cwd: f.dir, encoding: 'utf8', env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH,
         CODEX_HOME: path.dirname(auth), CLAUDE_CONFIG_DIR: f.dir, MONO_LOGIN_PROBE_BIN: '', MONO_MODEL_CATALOG_BIN: '' },
@@ -666,7 +684,9 @@ if (engine === 'claude') {
   const claudeFromCodex = run('codex', 'gpt', 'approve');
   assert.equal(claudeFromCodex.status, 0, claudeFromCodex.stderr);
   assert.equal(JSON.parse(claudeFromCodex.stdout).recordNote, undefined);
-  for (const [state, reason] of [['empty', /заключение/u], ['fallback', /model_refusal_fallback/u], ['logout', /войди в Claude/u]]) {
+  for (const [state, reason] of [['empty', /заключение/u], ['fallback', /model_refusal_fallback/u],
+    ['read-failed', /инструмент Claude Code вернул ошибку/u], ['read-denied', /отказал в доступе/u],
+    ['logout', /войди в Claude/u]]) {
     const result = run('claude-code', 'claude', state);
     assert.equal(result.status, 1, result.stderr);
     assert.equal(result.stdout, '');
@@ -709,7 +729,12 @@ if (engine === 'claude') {
   assert.ok(unavailable.stderr.includes(model));
   assert.match(unavailable.stderr, /second-voice.*модель недоступна/u);
   const calls = fs.readFileSync(launches, 'utf8').trim().split('\n').map(JSON.parse);
-  assert.deepEqual(calls.map(call => call.engine), ['claude', 'claude', 'claude', 'claude', 'claude', 'codex', 'codex', 'codex', 'codex', 'codex']);
+  assert.deepEqual(calls.map(call => call.engine), [
+    'claude', 'claude', 'claude', 'claude', 'claude', 'claude', 'claude',
+    'codex', 'codex', 'codex', 'codex', 'codex',
+  ]);
+  assert.deepEqual(fs.readFileSync(timeouts, 'utf8').trim().split('\n').map(JSON.parse),
+    calls.map(call => ({ command: call.engine, timeout: 600_000 })));
   assert.ok(calls[0].args.includes('--strict-mcp-config'));
   const args = calls.at(-1).args;
   for (const flag of ['--ignore-user-config', 'read-only', 'web_search="disabled"', 'apps', 'goals', 'multi_agent',
