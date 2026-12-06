@@ -42,15 +42,9 @@ role with its model and cause. `sameFamilyReview` marks a worker/reviewer match.
 `models.roles` accepts model names or `gpt-latest` and `claude-latest`.
 Set engine or transport, effort and provider as needed. Omitted fields inherit.
 
-Legacy `worker-claude` and `second-voice-alt` supply Claude defaults for
+Legacy `worker-claude` and `second-voice-alt` supply Claude models for
 `worker-default` and `second-voice`. Legacy `autoreview` reads Claude, Codex,
-Kimi and Pi. Ordinary attempts use `worker-default` on Codex and
-`worker-claude` on Claude. Complex attempts with a recorded reason use
-`worker-complex` on either transport. Models and effort follow the transport's
-family. For an older config with an explicit transport and a role selected in
-the other family, the explicit transport uses its family defaults, including
-any applicable legacy Claude worker setting.
-[Worker transport order](orchestration-dispatch.md#worker-transports).
+Kimi and Pi. [Worker roles and transport order](orchestration-dispatch.md#worker-transports).
 
 [Checks at save and launch](settings-check.md#model-choices).
 Check the catalog before registration. Claude refusal records `cause=model`.

@@ -12,7 +12,7 @@ export function workerTransport(transport) {
 
 export function selectWorkerAttempt(config, requestedRole, options) {
   const transport = workerTransport(workerTransportName(config, requestedRole, options));
-  const role = requestedRole === undefined || requestedRole === "worker-default" ? transport?.workerRoles[0] : requestedRole;
+  const role = requestedRole === undefined ? transport?.workerRoles[0] : requestedRole;
   if (!transport?.workerRoles.includes(role)) throw new Error("unsupported managed worker role/transport on BASE");
   return { transport, role };
 }
