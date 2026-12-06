@@ -273,6 +273,14 @@ test('Codex rejects each failed or unrecognized result in the selected turn', as
       { status: 'fulfilled', value: '{"exit_code":1,"output":""}' },
     ] }))], /код выхода 1/],
     ['standalone JSON nonzero exit', [customCall, customOutput('{"exit_code":1,"output":""}')], /код выхода 1/],
+    ['settled array with a running command', [customCall, customOutput('[{"status":"fulfilled","value":{"session_id":42,"exit_code":null,"output":""}}]')], /не завершилась/],
+    ['results object with a running command in a JSON string', [customCall, customOutput(JSON.stringify({ results: [
+      { status: 'fulfilled', value: '{"session_id":42,"output":""}' },
+    ] }))], /не завершилась/],
+    ['settled command without an exit code or session id', [customCall, customOutput('[{"status":"fulfilled","value":{"chunk_id":"a1b2","output":""}}]')], /не завершилась/],
+    ['settled command with a null exit code and no session id', [customCall, customOutput('[{"status":"fulfilled","value":{"exit_code":null,"output":""}}]')], /не завершилась/],
+    ['standalone JSON with a running command', [customCall, customOutput('{"session_id":42,"exit_code":null,"output":""}')], /не завершилась/],
+    ['unrelated exit code leaves the custom command running', [customCall, customOutput('[{"status":"fulfilled","value":{"session_id":42,"output":""}},{"status":"fulfilled","value":{"exit_code":0,"output":""}}]')], /не завершилась/],
     ['unparseable custom output', [customCall, customOutput('not JSON')], /неизвестный вид результата/],
     ['unrecognized JSON object', [customCall, customOutput('{"anything":true}')], /неизвестный вид результата/],
     ['failed code-mode script', [customCall, customOutput('Script failed\nWall time 0.0 seconds\nOutput:\n')], /неизвестный вид результата/],
@@ -313,6 +321,7 @@ test('Codex accepts zero-exit searches, reads the header only and can finish a r
   assert.deepEqual(verifyTurn(customCall, customOutput(completedScript, '{"exit_code":1,"status":"rejected"}')), expectedCodexProof);
   assert.deepEqual(verifyTurn(customCall, customOutput('{"exit_code":0,"output":"patch rejected"}')), expectedCodexProof);
   assert.deepEqual(verifyTurn(customCall, customOutput('{"results":[{"status":"fulfilled","value":"ordinary text"}]}')), expectedCodexProof);
+  assert.deepEqual(verifyTurn(customCall, customOutput('[{"status":"fulfilled","value":{"session_id":42,"output":""}},{"status":"fulfilled","value":{"session_id":42,"exit_code":0,"output":""}}]')), expectedCodexProof);
 });
 
 test('Codex scopes results and their calls to the requested task_started boundary', () => {

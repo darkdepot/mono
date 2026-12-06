@@ -144,7 +144,27 @@ function parseJson(text) {
   catch { return undefined; }
 }
 
-function codexCustomFailure(call, output) {
+function codexCommandValue(value) {
+  return value && typeof value === 'object' && (Object.hasOwn(value, 'exit_code') ||
+    Number.isInteger(value.session_id) || (typeof value.chunk_id === 'string' && typeof value.output === 'string'));
+}
+
+function codexCustomCommandFailure(value, pendingSessions) {
+  const session = Number.isInteger(value.session_id) ? String(value.session_id) : null;
+  const exit = value.exit_code;
+  if (Number.isInteger(exit)) {
+    if (exit !== 0) return `код выхода ${exit}`;
+    if (session) pendingSessions.delete(session);
+  } else if (exit != null) {
+    return unknownCodexResult;
+  } else if (session) {
+    pendingSessions.add(session);
+  } else {
+    return incompleteCodexCommand;
+  }
+}
+
+function codexCustomFailure(call, output, pendingSessions) {
   const first = Array.isArray(output) && output[0];
   if (first?.type !== 'input_text' || typeof first.text !== 'string') return unknownCodexResult;
 
@@ -161,12 +181,15 @@ function codexCustomFailure(call, output) {
         if (result?.status === 'rejected') return 'вызов в скрипте отклонён';
         if (result?.status !== 'fulfilled' || !Object.hasOwn(result, 'value')) return unknownCodexResult;
         const value = typeof result.value === 'string' ? parseJson(result.value) : result.value;
-        if (Number.isInteger(value?.exit_code) && value.exit_code !== 0) return `код выхода ${value.exit_code}`;
+        if (codexCommandValue(value)) {
+          const failure = codexCustomCommandFailure(value, pendingSessions);
+          if (failure) return failure;
+        }
       }
-    } else if (!Number.isInteger(decoded?.exit_code) || typeof decoded.output !== 'string') {
-      return unknownCodexResult;
-    } else if (decoded.exit_code !== 0) {
-      return `код выхода ${decoded.exit_code}`;
+    } else {
+      if (!codexCommandValue(decoded) || typeof decoded.output !== 'string') return unknownCodexResult;
+      const failure = codexCustomCommandFailure(decoded, pendingSessions);
+      if (failure) return failure;
     }
   }
 }
@@ -222,7 +245,7 @@ function codexTurnFailure(events, turn) {
     if (!call || call.type + '_output' !== row.type) return 'результат без парного вызова в ходе';
     calls.delete(row.call_id);
     const failure = call.type === 'custom_tool_call'
-      ? codexCustomFailure(call, row.output)
+      ? codexCustomFailure(call, row.output, pendingSessions)
       : codexFunctionFailure(call, row.output, pendingSessions);
     if (failure) return failure;
     if (call.type === 'function_call' && codexExternalFunction(call)) externalCalls.add(row.call_id);
