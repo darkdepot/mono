@@ -928,6 +928,42 @@ test('MONO-650 legacy run observes a completed install without admission and all
   assert.equal((await f.call('outcome')).outcome, 'откатили');
 });
 
+test('MONO-650 release holds the QA state and task mutexes through the install command', async t => {
+  const f = fixture(t, [localRelease], { legacyQa: false });
+  releasePublication(f);
+  assert.equal((await f.call('merge')).state, 'merged');
+  const probes = [
+    { kind: 'state-write', root: f.root, source: path.join(f.root, 'qa/state.json'), target: path.join(f.root, 'state-probe.json') },
+    { kind: 'task-try', root: f.root, issue: f.request.issue },
+  ];
+  // Ask another host process to take each mutex while the install is executing.
+  fs.appendFileSync(path.join(f.root, 'local.mjs'), `
+import { spawnSync } from 'node:child_process';
+if (verb === 'install') {
+  s.releaseProbes = ${JSON.stringify(probes)}.map(probe =>
+    spawnSync(process.execPath, [${JSON.stringify(probeScript)}, JSON.stringify(probe)], { encoding: 'utf8' }).status);
+  fs.writeFileSync(p, JSON.stringify(s));
+}
+`);
+  assert.equal((await f.call('local')).state, 'proven');
+  assert.deepEqual(f.read().releaseProbes, [1, 1]);
+});
+
+test('MONO-650 recovery of an already merged run reads the repaired QA state before release', async t => {
+  const f = fixture(t, [localRelease], { legacyQa: false });
+  const publication = releasePublication(f);
+  const stateFile = path.join(f.root, 'qa/state.json'), good = readJson(stateFile);
+  atomicJson(stateFile, { tasks: {}, projects: {} });
+  publication.withdraw();
+  f.mutate(s => { s.merged = true; });
+  assert.equal((await f.call('merge')).state, 'merged');
+  assert.match((await f.call('local')).reason, /current task\/head missing/);
+  atomicJson(stateFile, { ...readJson(stateFile), ...good });
+  assert.match((await f.call('local')).reason, /не опубликовано/);
+  publication.confirm();
+  assert.equal((await f.call('local')).state, 'proven');
+});
+
 test('MONO-650 Vercel rollback stays available and first promote rechecks the repair publication', async t => {
   const f = fixture(t, [web], { legacyQa: false });
   const original = releasePublication(f);

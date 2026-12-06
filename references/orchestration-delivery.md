@@ -155,7 +155,8 @@ snapshot can also reach the verdict check. The same rule covers task, project
 and `main-final` passes and is used for merge and release admission. Deploy
 rechecks QA before executing an install, a deployment repeat or a promotion,
 including a retry confirmed to have made no change. Older runs without a saved
-QA basis check the current host state for the same issue and head. Recovery of
+QA basis check the current host state for the same issue and head. Deploy holds
+the QA state and task locks through the release command. Recovery of
 an action already executed and rollback remain available. A replaced local
 recording needs a fresh Linear attachment and confirmation.
 
