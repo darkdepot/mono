@@ -5750,7 +5750,7 @@ function checkModelPolicy(base) {
   binding(voiceFile, body(voiceFile), ["second-voice"]);
   const workers = modelSection(dispatchPolicy, "Worker model selection");
   binding(dispatchFile + " spawn", workers, ["worker-default", "worker-complex"]);
-  binding(dispatchFile + " Claude transport", modelSection(dispatchPolicy, "Claude worker transports"), ["worker-claude"]);
+  binding(dispatchFile + " Claude transport", modelSection(dispatchPolicy, "Claude worker transports"), ["worker-claude", "worker-complex"]);
   // Worker and Second Voice efforts cannot be copied into their consumers.
   for (const file of ["references/orchestration.md", orchestrationFile, dispatchFile, "references/orchestration-delivery.md", "skills/orchestrate/SKILL.md", "templates/orchestrator-brief.md", "templates/orchestrator-report.md"]) {
     const literalEffort = /(?:model_reasoning_effort\s*=\s*["']?|--effort\s+|(?:at|both sides at)\s+)(?:low|medium|high|xhigh)\b/i;

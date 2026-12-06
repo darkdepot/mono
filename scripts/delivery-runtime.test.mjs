@@ -842,7 +842,7 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
     process.env.MONO_LOGIN_PROBE_BIN = new URL("./test-fixtures/fake-login-probe.mjs", import.meta.url).pathname;
     process.env.MONO_FAKE_CODEX_LINEAR = JSON.stringify({ mcp: "absent" });
     for (const [spec, message] of [[{ claude: false }, /login-expired: войди в Claude в профиле \S*profiles\/second: CLAUDE_CONFIG_DIR=\S*profiles\/second claude \/login \(нужен для code-review-checker, remark-check\)/],
-      [{ codex: false }, /login-expired: войди в Codex в профиле \S*codex-home: CODEX_HOME=\S*codex-home codex login \(нужен для code-review\)/]]) {
+      [{ codex: false }, /login-expired: worker-default \(gpt-[^)]+\): войди в Codex в профиле \S*codex-home: CODEX_HOME=\S*codex-home codex login \(нужен для code-review, worker-default\)/]]) {
       process.env.MONO_FAKE_LOGIN = JSON.stringify({ ...spec, seenFile, lockFile: path.join(state, "launch.lock") });
       await assert.rejects(spawnWorker({ ...request, worktree: alias }), message);
       assert.equal(starts().length, 0); assert.equal(fs.existsSync(path.join(state, "attempts.json")), false, "a login refusal spends no attempt");
@@ -861,7 +861,7 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
     const entry = json(path.join(state, "workers.json"))[request.issue];
     // The attempt records each checked profile as its roles see it; the watcher checks exactly these.
     assert.deepEqual(entry.loginTargets.map(({ engine, configDir, uses }) => ({ engine, configDir, uses })),
-      [{ engine: "codex", configDir: codexHome, uses: ["code-review"] }, { engine: "claude", configDir: loginProfile, uses: ["code-review-checker", "remark-check"] }]);
+      [{ engine: "codex", configDir: codexHome, uses: ["code-review", "worker-default"] }, { engine: "claude", configDir: loginProfile, uses: ["code-review-checker", "remark-check"] }]);
     assert.deepEqual(entry.linearPath, { kind: "app", connectorId: appId }); appPath(starts().at(-1).args);
     for (const actual of [entry.writable_roots, entry.workerWritableRoots, entry.capsule.writable_roots]) assert.deepEqual(actual, canonicalExpected);
     const argsRoots = args => JSON.parse(args.find(a => a.startsWith("sandbox_workspace_write.writable_roots=")).split("=").slice(1).join("="));

@@ -547,11 +547,21 @@ Both transports, because the pause and the resume differ in mechanism only:
 ## Worker Transports
 
 Three transport operations: spawn worker, continue worker, read worker
-reports. Transport selection: `orchestration.transport` from the project
-config wins when present (`codex-cli` | `claude-cli` | `claude-code-desktop` | `fallback`);
-without config, prefer `codex-cli` when the `codex` CLI is installed and
-authenticated, then `claude-code-desktop` when running in Claude Code
-Desktop, then `fallback`. Per-runtime bindings:
+reports. For a new managed attempt, dispatch and launch use the following
+precedence from immutable BASE.
+
+1. Explicit `orchestration.transport` in the main product config.
+2. An explicit family choice for the attempted role in the effective model
+   settings, including the choices file. GPT uses `codex-cli` and Claude uses
+   `claude-cli`. Ordinary attempts consult `worker-default`, complex attempts
+   consult `worker-complex` and require a recorded reason.
+3. `codex-cli` when neither setting selects a transport.
+
+An older `worker-claude` override supplies a Claude model without selecting
+the transport. Saving conflicting choices for `orchestration.transport`
+and `worker-default` fails. Startup warns about a previously saved conflict
+and checks both delivery transports when ordinary and complex attempts differ.
+An active attempt uses its recorded transport and unchanged pins.
 
 Every transport is pinned to the installed pack identity. Before dispatch,
 read `packVersion` from `VERSION`, `surfaceRevision` from runtime and optional
@@ -585,7 +595,7 @@ remains exceptional, recorded in the ledger with the owner mandate/reason.
 
 ### Worker model selection
 
-For a new Codex worker, select [role:worker-default](model-policy.md#roles).
+For an ordinary Codex worker, select [role:worker-default](model-policy.md#roles).
 The orchestrator may select [role:worker-complex](model-policy.md#roles) per
 dispatch by judgment, recording the reason under «Решил сам:». There is no
 automatic risk-class-to-worker mapping. Resolve model AND effort from the
@@ -622,9 +632,11 @@ recorded launch pins; do not resolve new policy values for an existing thread.
 
 ### Claude worker transports
 
-Claude worker transports select [role:worker-claude](model-policy.md#roles).
-Resolve its modelRoutes with installed runtime.mjs --role worker-claude from
-immutable BASE config. They share policy intent, but launch guarantees differ. Record the case
+An ordinary Claude worker uses [role:worker-claude](model-policy.md#roles)
+with the Claude route for `worker-default`. Older Claude overrides still
+apply. A complex managed Claude attempt uses [role:worker-complex](model-policy.md#roles)
+with the Claude route and a recorded reason. Resolve managed worker pins
+with installed spawn --pins from immutable BASE config. Record the case
 in every generated dispatch and registry entry, with unknown values kept
 separate from the policy target:
 

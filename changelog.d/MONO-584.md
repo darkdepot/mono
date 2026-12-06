@@ -1,0 +1,1 @@
+Managed delivery chooses Codex or Claude from the attempt's worker role when the product has no explicit transport. Startup checks both transports for mixed worker roles and warns about old conflicts between an explicit transport and the ordinary worker. New conflicting settings are rejected, and active attempts keep their launch pins.

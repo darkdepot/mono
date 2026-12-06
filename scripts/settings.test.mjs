@@ -610,12 +610,12 @@ test('MONO-581 AE1: choose checks the QA model, program and subscription and pre
   assert.deepEqual(JSON.parse(fs.readFileSync(choices)).models.roles.qa, { engine: 'codex', model: qa, effort: 'high' });
 });
 
-test('MONO-581: choose refuses Claude worker models with the default Codex transport and saves matching models', t => {
+test('MONO-584: CLI choose refuses a conflicting ordinary worker and accepts the complex Claude role', t => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-worker-'));
   t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
   fs.mkdirSync(path.join(repo, '.agents'));
   const main = path.join(repo, CONFIG_FILE), choices = path.join(repo, CHOICES_FILE);
-  fs.writeFileSync(main, JSON.stringify({ models: { roles: Object.fromEntries(
+  fs.writeFileSync(main, JSON.stringify({ orchestration: { transport: 'codex-cli' }, models: { roles: Object.fromEntries(
     ['worker-default', 'worker-complex'].map(role => [role, { model: defaults.models.legacyNames[role].gpt[0] }]),
   ) } }));
   fs.writeFileSync(choices, '{"design":{"tool":"figma"},"orchestration":{"transport":"claude-cli"}}\n');
@@ -628,12 +628,13 @@ test('MONO-581: choose refuses Claude worker models with the default Codex trans
   const choose = (role, alias) => spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo,
     '--set', `models.roles.${role}.model=${alias}`],
   { encoding: 'utf8', env: { ...process.env, MONO_MODEL_CATALOG_BIN: catalog, MONO_FAKE_LOGIN: '{}' } });
-  for (const role of ['worker-default', 'worker-complex']) {
-    const refused = choose(role, 'claude-latest');
-    assert.equal(refused.status, 3, refused.stderr);
-    assert.match(refused.stderr, new RegExp(`${role} .*исполнитель на этой семье при этом транспорте появится с MONO-584`));
-    assert.deepEqual([fs.readFileSync(main), fs.readFileSync(choices)], before);
-  }
+  const refused = choose('worker-default', 'claude-latest');
+  assert.equal(refused.status, 3, refused.stderr);
+  assert.match(refused.stderr, /worker-default .*orchestration\.transport=codex-cli/);
+  assert.deepEqual([fs.readFileSync(main), fs.readFileSync(choices)], before);
+  const complex = choose('worker-complex', 'claude-latest');
+  assert.equal(complex.status, 0, complex.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(choices)).models.roles['worker-complex'].model, 'claude-latest');
   for (const role of ['worker-default', 'worker-complex']) {
     const saved = choose(role, 'gpt-latest');
     assert.equal(saved.status, 0, saved.stderr);

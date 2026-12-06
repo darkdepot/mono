@@ -57,10 +57,10 @@ function validateSandboxWrites(roots) {
   }
 }
 
-function validateRoute(route) {
+function validateRoute(route, role = "worker-claude") {
   if (route?.engine !== "claude" || route.provider?.id !== "anthropic" ||
       route.provider.endpoint !== null || route.credentialEnv !== null)
-    throw new Error("claude-cli requires the native Anthropic subscription route without endpoint or credentialEnv; repair worker-claude on BASE");
+    throw new Error(`${role} (${route?.model ?? "unknown model"}): claude-cli requires the native Anthropic subscription route without endpoint or credentialEnv`);
 }
 
 function assertStopped(entry) {
@@ -247,7 +247,8 @@ function startupEvent(event, entry, state) {
   if (identity) {
     state.identity = identity;
     if (identity.thread_id !== entry.thread_id) throw new Error("Claude startup session differs from pinned session; inspect retained attempt and retry");
-    if (identity.model !== entry.model_launch.model_parameter) throw new Error("Claude startup model differs from requested model; repair the model route and retry");
+    if (identity.model !== entry.model_launch.model_parameter)
+      throw new Error(`Claude startup model differs from requested model: ${entry.model_policy?.role ?? "worker-claude"} requested ${entry.model_launch.model_parameter}, observed ${identity.model}`);
     if (identity.permissionMode !== "dontAsk") throw new Error("Claude startup permission mode not dontAsk; inspect managed settings");
     if (identity.apiKeySource !== "none") throw new Error("Claude startup is not the confirmed subscription route; run claude auth login");
     // MONO-572: exactly the worker's Linear server, connected, and exactly the allowed Linear tools.
@@ -424,7 +425,7 @@ function commandOutput(event) {
 }
 
 export const claudeCli = Object.freeze({
-  transport: "claude-cli", workerRoles: Object.freeze(["worker-claude"]), complexRole: null,
+  transport: "claude-cli", workerRoles: Object.freeze(["worker-claude", "worker-complex"]), complexRole: "worker-complex",
   // MONO-572: the worker writes and reads back its own Issue records through one Linear server (claude-linear.mjs).
   linearWrites: true, resolveLinearPath, legacyLinearPath: Object.freeze({ kind: "none" }), mcpConfig,
   handshakeModes: Object.freeze(["resume"]), correlatesReports: true, logLiveness: true,

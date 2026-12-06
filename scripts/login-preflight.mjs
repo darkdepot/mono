@@ -35,21 +35,22 @@ function target(engine, env, uses) {
 
 // Where each role runs: review roles in the collector (launcher env); the ship remark check in the worker,
 // whose Claude transport keeps neither CLAUDE_CONFIG_DIR nor CODEX_HOME; the Claude worker itself likewise.
-function loginProfiles(role, source, claudeWorker) {
-  if (role !== 'worker-claude' && role !== 'code-review-checker') return [[source, role]];
+function loginProfiles(role, source, claudeWorker, localWorker = false) {
+  if (!localWorker && role !== 'code-review-checker') return [[source, role]];
   const plain = { ...source }; delete plain.CLAUDE_CONFIG_DIR; delete plain.CODEX_HOME;
-  if (role === 'worker-claude') return [[plain, role]];
+  if (localWorker) return [[plain, role]];
   return [[source, role], [claudeWorker ? plain : source, 'remark-check']];
 }
 
-export function loginTargets(modelRoutes, workerRole, source = process.env) {
-  const roles = modelRoutes?.roles ?? {}, claudeWorker = workerRole === 'worker-claude';
+export function loginTargets(modelRoutes, workerRole, source = process.env, transport = modelRoutes?.workerTransport) {
+  const roles = modelRoutes?.roles ?? {}, worker = roles[workerRole];
+  const claudeWorker = transport ? transport === 'claude-cli' : workerRole === 'worker-claude';
   const targets = new Map();
   const calls = [['code-review', roles['code-review']?.engine], ['code-review-checker', roles['code-review-checker']?.engine]];
-  if (claudeWorker) calls.push(['worker-claude', 'claude']);
+  if (claudeWorker || (worker && native(worker))) calls.push([workerRole, claudeWorker ? 'claude' : worker.engine]);
   for (const [role, engine] of calls) {
     if (!PROFILE[engine]) continue;
-    for (const [env, use] of loginProfiles(role, source, claudeWorker)) {
+    for (const [env, use] of loginProfiles(role, source, claudeWorker, claudeWorker && role === workerRole)) {
       const next = target(engine, env, [use]), known = targets.get(next.key);
       if (!known) targets.set(next.key, next); else if (!known.uses.includes(use)) known.uses.push(use);
     }
@@ -129,13 +130,16 @@ export function recordedTargets(records, source = process.env) {
 
 // Launch and resume: runs the probes and refreshes (outside any shared lock) and returns the record for the
 // attempt plus the refusal, if any, which the caller throws under its lock before anything is registered.
-export async function checkLogins(modelRoutes, workerRole, { env = process.env, ...options } = {}) {
-  const targets = loginTargets(modelRoutes, workerRole, env), records = targets.map(loginRecord);
+export async function checkLogins(modelRoutes, workerRole, { env = process.env, transport, ...options } = {}) {
+  const targets = loginTargets(modelRoutes, workerRole, env, transport), records = targets.map(loginRecord);
   if (loginChecksOff(env)) return { records, refusal: null };
   const refused = [];
   for (const item of targets) {
     const state = await checkLogin(item, options);
-    if (['expired', 'api-key'].includes(state)) refused.push(loginAdvice(item, state));
+    if (['expired', 'api-key'].includes(state)) {
+      const worker = item.uses.includes(workerRole) && modelRoutes?.roles?.[workerRole];
+      refused.push(`${worker ? `${workerRole} (${worker.model}): ` : ''}${loginAdvice(item, state)}`);
+    }
   }
   return { records, refusal: refused.length ? `login-expired: ${refused.join('; ')}; the attempt is not registered` : null };
 }
@@ -201,14 +205,14 @@ export function checkModels(modelRoutes, { packRoot, env = process.env, catalog 
   const refused = claude.flatMap(([role, route]) => modelProblems(role, route, known));
   if (codex.length && (env.MONO_MODEL_CATALOG_BIN || (probeEnabled && !env.MONO_LOGIN_PROBE_BIN))) {
     const found = catalog(env);
-    if (found.unavailable) refused.push(catalogUnavailable);
+    if (found.unavailable) for (const [role, route] of codex) refused.push(`${role} (${route.model}): ${found.missing ? 'Codex не установлен' : catalogUnavailable}`);
     else for (const [role, route] of codex) refused.push(...modelProblems(role, route, known, found));
   }
   return { refusal: refused.length ? `model-unavailable: ${refused.join('; ')}; the attempt is not registered` : null };
 }
 
 // Settings and session startup share the launch profiles and reuse each login store's result.
-export async function checkSettingsModels(routes, { packRoot, env = process.env, catalog = codexCatalog, login = probeLoginStatus, transport, launchHost } = {}) {
+export async function checkSettingsModels(routes, { packRoot, env = process.env, catalog = codexCatalog, login = probeLoginStatus, transport, claudeWorker = transport === 'claude-cli', launchHost } = {}) {
   const claudeModels = packDefaults(packRoot).models.claudeModels;
   const errors = [], warnings = [], pending = new Map();
   let bundled;
@@ -232,7 +236,8 @@ export async function checkSettingsModels(routes, { packRoot, env = process.env,
     }
     const issues = modelProblems(role, route, claudeModels, bundled);
     if (issues.length) { errors.push(...issues); continue; }
-    for (const [source, use] of loginProfiles(role, env, transport === 'claude-cli')) {
+    const localWorker = engine === 'claude' && ['worker-default', 'worker-complex', 'worker-claude'].includes(role);
+    for (const [source, use] of loginProfiles(role, env, claudeWorker, localWorker)) {
       const profile = target(engine, source, [use]);
       if (!pending.has(profile.key)) pending.set(profile.key, { result: login(engine, source), routes: new Map() });
       const selected = pending.get(profile.key).routes;

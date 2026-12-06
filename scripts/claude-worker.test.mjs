@@ -130,6 +130,10 @@ process.stdin.on("end", () => {
     emit({type:"result",is_error:true,subtype:"error_during_execution",session_id:session,errors:["Not logged in. Run claude auth login"]});
     return;
   }
+  if (mode === "model-error") {
+    emit({type:"result",is_error:true,subtype:"error_during_execution",session_id:session,api_error_status:404});
+    return;
+  }
   const reply = () => emit({type:"assistant",session_id:session,
     message:{model:value("--model"),content:[{type:"text",text:"fixture response"}]}});
   if (mode === "late-response") setTimeout(reply, 2000);
@@ -499,7 +503,8 @@ test("Claude refuses an unusable internal temporary path before launch", async (
 test("Claude startup refuses missing identity, response, login, wrong identity, and uncovered tools with retained attempts", async t => {
   for (const [mode, reason] of [
     ["wrong-model", /model/], ["wrong-session", /session/], ["no-identity", /identity/], ["no-response", /response/],
-    ["login-error", /auth login/], ["unknown-tool", /policy/], ["connector", /connector/], ["wrong-mode", /permission/],
+    ["login-error", /auth login/], ["model-error", /model-unavailable: worker-claude \(claude-[^)]+\): the CLI refused/],
+    ["unknown-tool", /policy/], ["connector", /connector/], ["wrong-mode", /permission/],
     ["api-key", /subscription/], ["late-response", /response/], ["foreign-mcp-tool", /MCP tools outside the worker's Linear server: mcp__fixture__tool/],
     ["missing-linear-tool", /Linear tools missing: mcp__claude_ai_Linear__save_issue/],
   ]) await t.test(mode, () => fixture(async ({ start, registry, root }) => {
@@ -641,6 +646,98 @@ test("installed dispatch prepares Claude delivery: its worker writes its own Iss
     assert.deepEqual(entry.linearPath, { kind: "connector" });
     assert.equal(entry.startup.status, "ready");
     assert.equal(JSON.parse(fs.readFileSync(path.join(root, "attempts.json"), "utf8"))["MONO-999"], 1);
+  });
+});
+
+test("MONO-584: installed dispatch and launch agree on the worker transport and pins", async t => {
+  const cases = [
+    { name: "explicit Codex", transport: "codex-cli", expected: "codex-cli" },
+    { name: "legacy explicit Claude with GPT default", transport: "claude-cli", ordinary: "gpt", expected: "claude-cli", legacy: true },
+    { name: "Claude default from choices", ordinary: "claude", expected: "claude-cli", choices: true },
+    { name: "GPT default with Claude complex", ordinary: "gpt", complex: "claude", expected: "codex-cli" },
+    { name: "Claude complex with GPT default", ordinary: "gpt", complex: "claude", complexAttempt: true, expected: "claude-cli" },
+    { name: "Claude default with GPT complex", ordinary: "claude", complex: "gpt", expected: "claude-cli" },
+    { name: "GPT complex with Claude default", ordinary: "claude", complex: "gpt", complexAttempt: true, expected: "codex-cli" },
+  ];
+  await fixture(async ({ scratch, repo, bin, root, pack, request, registry, runtime, git }) => {
+    const codex = path.join(bin, "codex");
+    write(codex, '#!/usr/bin/env node\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"routing-fixture"}));setInterval(()=>{},1000);\n');
+    fs.chmodSync(codex, 0o700);
+    process.env.MONO_CODEX_PROBE_BIN = new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname;
+    const origin = path.join(scratch, "origin.git"), snapshot = path.join(scratch, "snapshot");
+    execFileSync("git", ["init", "--bare", origin], { stdio: "ignore" });
+    git("remote", "add", "origin", origin);
+    git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.invalid");
+    write(path.join(repo, ".gitignore"), ".worktrees/\n");
+    const extras = path.join(scratch, "extras.json"); write(extras, request.writable_roots);
+    const choicesFile = path.join(repo, ".agents/mono-workflow.choices.json");
+    const { verifyModelPins } = await import(pathToFileURL(path.join(pack, "scripts/gate.mjs")));
+    const { packDefaults } = await import(pathToFileURL(path.join(pack, "scripts/settings.mjs")));
+    const defaults = packDefaults(pack).models.roles;
+    for (const [index, scenario] of cases.entries()) await t.test(scenario.name, async () => {
+      const { transport, ordinary, complex, complexAttempt, expected, choices, legacy } = scenario;
+      const issue = `MONO-${1000 + index}`;
+      const roles = {
+        ...(ordinary && { "worker-default": choices ? { engine: "claude", model: "sonnet", effort: "medium" } : { model: ordinary + "-latest" } }),
+        ...(complex && { "worker-complex": complex === "claude" ? { engine: "claude", model: "sonnet", effort: "high" } : { model: "gpt-latest" } }),
+        ...(legacy && { "worker-claude": { model: "sonnet", effort: "medium" } }),
+      };
+      const config = { projectName: "Fixture", ideaGate: { since: "2026-10-17" },
+        orchestration: { transport, dispatch: { product: "fixture", evidenceRoot: request.evidenceRoot, openDecisions: 0,
+          verification: { command: "node", args: ["scripts/verify.mjs"] }, lifecycle_moves: [] } },
+        ...(!choices && { models: { roles } }) };
+      write(request.config, config);
+      if (choices) write(choicesFile, { models: { roles }, orchestration: { transport: "codex-cli" } });
+      else fs.rmSync(choicesFile, { force: true });
+      git("add", "."); git("commit", "--allow-empty", "-m", scenario.name); git("push", "origin", "HEAD:main");
+      write(path.join(snapshot, `issue-${issue}.md`), "# Fixture\n# Что сделать\nLaunch fixture.\n# Как проверить\nFixture only.\n# Ключевые контракты\nNo live model.\n# Готовность агента\nAFK\nРиск: standard\n");
+      for (const name of ["approval.md", "project-brief.md", "prd.md", "tech-spec.md"]) write(path.join(snapshot, name), "Approved fixture.");
+      ideaDispatchFixture(snapshot, issue);
+      const args = [path.join(pack, "scripts/orchestrator/dispatch.mjs"), "--issue", issue, "--root", root,
+        "--config", request.config, "--snapshot", snapshot, "--full-snapshot", "--skills-root", request.skillsRoot,
+        "--worker-writable-roots", extras];
+      const dispatch = (...flags) => spawnSync(process.execPath, [...args, ...flags], { encoding: "utf8", timeout: 20_000 });
+      if (complexAttempt) {
+        const refused = dispatch("--role", "worker-complex");
+        assert.equal(refused.status, 1, refused.stderr);
+        assert.match(refused.stderr, /complex worker requires --reason/);
+      }
+      const launched = dispatch(...(complexAttempt ? ["--role", "worker-complex", "--reason", "Fixture reason"] : []));
+      assert.equal(launched.status, 0, launched.stderr);
+      const entry = registry()[issue];
+      const saved = JSON.parse(fs.readFileSync(path.join(root, "dispatch", `${issue}-a1`, "spawn.json"), "utf8"));
+      assert.equal(saved.transport, expected, "dispatch transport");
+      assert.equal(entry.transport, expected, "launched transport");
+      const role = complexAttempt ? "worker-complex" : expected === "claude-cli" ? "worker-claude" : "worker-default";
+      const family = expected === "claude-cli" ? "claude" : "gpt";
+      assert.equal(entry.model_policy.role, role);
+      const claudeComplex = complexAttempt && complex === "claude";
+      assert.equal(entry.model, choices || legacy || claudeComplex ? "sonnet" : defaults[role][family].model);
+      assert.equal(entry.effort, choices || legacy ? "medium" : claudeComplex ? "high" : defaults[role][family].effort);
+      assert.deepEqual(runtime.resolveWorkerPins({ ...saved, transport: undefined }), saved.modelRoutes);
+      assert.doesNotThrow(() => verifyModelPins(saved, saved.base));
+      const other = expected === "claude-cli" ? "codex-cli" : "claude-cli";
+      assert.throws(() => runtime.resolveWorkerPins({ ...saved, transport: other }), /transport/);
+      if (complexAttempt) await assert.rejects(runtime.spawnWorker({ ...saved, modelReason: null }), /requires a recorded reason/);
+    });
+
+    const issue = "MONO-1004", entry = registry()[issue], pinBytes = fs.readFileSync(entry.pins.file, "utf8");
+    while (true) {
+      try { process.kill(entry.pid, 0); } catch (error) { if (error.code !== "ESRCH") throw error; break; }
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    const changed = JSON.parse(fs.readFileSync(request.config, "utf8"));
+    changed.orchestration.transport = "codex-cli";
+    write(request.config, changed);
+    git("add", "."); git("commit", "-m", "select Codex for the next attempt"); git("push", "origin", "HEAD:main");
+    const resumeFile = path.join(root, "resume.md"); write(resumeFile, '{"mode":"success"}');
+    await runtime.resumeWorker({ root, issue, resumeFile });
+    const resumed = registry()[issue];
+    assert.equal(resumed.transport, "claude-cli");
+    assert.equal(resumed.thread_id, entry.thread_id);
+    assert.deepEqual(resumed.modelRoutes, entry.modelRoutes);
+    assert.deepEqual(resumed.model_launch, entry.model_launch);
+    assert.equal(fs.readFileSync(resumed.pins.file, "utf8"), pinBytes);
   });
 });
 

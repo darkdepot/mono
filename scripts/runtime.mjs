@@ -716,6 +716,31 @@ export function resolveRole(role, config = {}, { configDigest, ...options } = {}
   const route = roles[role];
   return { ...route, fingerprint: digest({ route, configDigest: configDigest ?? digest(config) }) };
 }
+export const WORKER_ROLES = ['worker-default', 'worker-complex', 'worker-claude'];
+
+export function explicitWorkerRoute(role, config, packRoot) {
+  const override = config.models?.roles?.[role];
+  if (!['model', 'engine', 'transport'].some(field => override?.[field] !== undefined)) return null;
+  return resolveRole(role, { models: { roles: { [role]: override } } }, { packRoot });
+}
+
+export function workerTransportName(config, role, { packRoot, transport = config.orchestration?.transport } = {}) {
+  if (transport != null) return transport;
+  const policyRole = role === 'worker-complex' ? role : 'worker-default';
+  return explicitWorkerRoute(policyRole, config, packRoot)?.engine === 'claude' ? 'claude-cli' : 'codex-cli';
+}
+
+export function resolveWorkerRole(role, config, transport, { packRoot, skillsRoot, configDigest = digest(config) } = {}) {
+  const options = { packRoot, skillsRoot, configDigest };
+  const policyRole = role === 'worker-claude' ? 'worker-default' : role;
+  const engine = TRANSPORT_ENGINES[transport];
+  const selected = resolveRole(policyRole, config, options);
+  if (selected.engine === engine) return selected;
+  // The explicit transport wins over a saved role of a different family. Claude's
+  // ordinary worker keeps the legacy Claude settings when its canonical role is GPT.
+  if (role === 'worker-claude') return resolveRole(role, config, options);
+  return resolveRole(role, { models: { roles: { [role]: { engine } } } }, options);
+}
 export function baseModelConfig(worktree, base) {
   return readBaseConfig(worktree, base);
 }
@@ -730,12 +755,14 @@ export function attemptModelConfig(worktree, base, { choices = true } = {}) {
 // Launch pins bind the worker and the review round roles; a launch prepared by an older pack pinned the
 // legacy reviewer instead (legacyReviewer), and both shapes stay valid until that attempt ends.
 export const REVIEW_ROUND_ROLES = ['code-review', 'code-review-checker'];
-export function resolveModelRoutes(worktree, base, role, { legacyReviewer = false, choices = true, ...options } = {}) {
+export function resolveModelRoutes(worktree, base, role, { legacyReviewer = false, choices = true, workerTransport, ...options } = {}) {
   const { config, configDigest } = attemptModelConfig(worktree, base, { choices });
   need(['worker-default', 'worker-complex', 'worker-claude', 'second-voice'].includes(role), 'unsupported launch role');
   const pinned = [...new Set([role, ...(legacyReviewer ? ['autoreview'] : REVIEW_ROUND_ROLES)])];
-  return { base, configDigest, ...(choices ? { choices: true } : {}),
-    roles: Object.fromEntries(pinned.map(name => [name, resolveRole(name, config, { ...options, configDigest })])) };
+  const routeOptions = { ...options, configDigest };
+  return { base, configDigest, ...(choices ? { choices: true } : {}), ...(workerTransport ? { workerTransport } : {}),
+    roles: Object.fromEntries(pinned.map(name => [name, workerTransport && name === role
+      ? resolveWorkerRole(name, config, workerTransport, routeOptions) : resolveRole(name, config, routeOptions)])) };
 }
 
 if (isMain(import.meta.url)) {
