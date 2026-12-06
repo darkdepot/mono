@@ -140,9 +140,9 @@ export function verifyModelPins(request, base) {
       const options = { packRoot: request.packRoot, skillsRoot: request.skillsRoot, configDigest };
       if (pins.workerTransport !== undefined && workerRoles.includes(role)) {
         const selected = selectWorkerAttempt(config, role, { packRoot: options.packRoot ?? options.skillsRoot,
-          transport: raw.orchestration?.transport ?? null });
+          transport: raw.orchestration?.transport ?? null, allowPinnedConflict: true });
         requireThat(selected.role === role && selected.transport.transport === pins.workerTransport, 'model route transport mismatch');
-        requireThat(canonical(route) === canonical(resolveWorkerRole(role, config, pins.workerTransport, options)), `model route fingerprint mismatch: ${role}`);
+        requireThat(canonical(route) === canonical(resolveWorkerRole(role, config, pins.workerTransport, { ...options, pinnedRoute: route })), `model route fingerprint mismatch: ${role}`);
         continue;
       }
       const matches = host => canonical(route) === canonical(resolveRole(role, config, { ...options, host }));

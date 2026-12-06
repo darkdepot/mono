@@ -46,6 +46,8 @@ Legacy `worker-claude` and `second-voice-alt` supply Claude models for
 `worker-default` and `second-voice`. Legacy `autoreview` reads Claude, Codex,
 Kimi and Pi. [Worker roles and transport order](orchestration-dispatch.md#worker-transports).
 
+New launches reject worker transport conflicts and pin effort on compatible routes.
+
 [Checks at save and launch](settings-check.md#model-choices).
 Check the catalog before registration. Claude refusal records `cause=model`.
 

@@ -1280,11 +1280,15 @@ Run `node --test scripts/worktree-sandbox.test.mjs` on the orchestrator host at 
 
 Mono reads the worker's settings from the Issue's immutable base commit.
 An explicit `orchestration.transport` in the main product settings takes
-precedence. Otherwise the attempt's explicitly selected family chooses
+precedence when it agrees with any explicit family for the attempted role.
+If the settings conflict, Mono stops the new attempt and names the role,
+model and transport. Without an explicit transport, the role's selected family chooses
 `codex-cli` for GPT or `claude-cli` for Claude. An ordinary attempt consults
 `worker-default`, while a complex attempt consults `worker-complex` and
 requires a recorded reason. With neither setting, Mono uses `codex-cli`.
 Older `worker-claude` overrides still supply a model for the Claude transport.
+On a compatible route Mono uses configured effort when present and the role's
+default otherwise.
 
 An attempt keeps its recorded transport and pins when the product settings
 change. Before registration, Mono checks the selected transport's model

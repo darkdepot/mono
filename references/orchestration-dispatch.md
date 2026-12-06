@@ -557,11 +557,13 @@ precedence from immutable BASE.
    consult `worker-complex` and require a recorded reason.
 3. `codex-cli` when neither setting selects a transport.
 
+A new dispatch or launch stops if the attempted role explicitly selects a
+family that conflicts with `orchestration.transport`. The error gives the
+role, model, transport and the instruction to fix the worker settings.
 An older `worker-claude` override supplies a Claude model without selecting
-the transport. Saving conflicting choices for `orchestration.transport`
-and `worker-default` fails. Startup warns about a previously saved conflict
-and checks both delivery transports when ordinary and complex attempts differ.
-An active attempt uses its recorded transport and unchanged pins.
+the transport. A compatible route uses the role's configured effort, with
+the default effort used when the setting is absent. An active attempt uses
+its recorded transport and pins.
 
 Every transport is pinned to the installed pack identity. Before dispatch,
 read `packVersion` from `VERSION`, `surfaceRevision` from runtime and optional

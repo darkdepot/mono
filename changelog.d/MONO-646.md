@@ -1,0 +1,1 @@
+New worker attempts stop when the configured transport conflicts with the selected role's family. The error names the role, model and transport. Compatible routes carry the configured effort, and active attempts keep their recorded pins.
