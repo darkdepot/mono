@@ -2072,8 +2072,11 @@ Routes that authenticate from the environment must declare `provider.credentialE
 Second Voice and both code review roles require native subscriptions.
 [Second Voice launch](references/second-voice.md) checks the settings and starts
 a fresh session. A family match with the content author adds «противовес той же
-семьи» to the record for either verdict. Orchestrator approval and mandatory
-package writes require an unblocked conclusion. After a blocker, a fresh
+семьи» to the record for either verdict. In Codex, Second Voice uses the code
+reviewer's settings and bundled catalog rewrite to disable delegation. A helper
+call in the checked turn, even unfinished, invalidates the conclusion.
+Orchestrator approval and mandatory package writes require an unblocked
+conclusion. After a blocker, a fresh
 check must clear the revised draft. Advisory reviews record how the author
 addressed the blocker.
 A worker and its code reviewer of one family are allowed; the launch result, its

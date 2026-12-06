@@ -613,17 +613,25 @@ if (args.includes('auth')) {
   process.exit(mode === 'logout' ? 1 : 0);
 }
 if (args[0] === 'login') { console.log('Logged in using ChatGPT'); process.exit(0); }
-if (args[0] === 'debug') { emit({models:[{slug:${JSON.stringify(model)},supported_reasoning_levels:[{effort:'low'},{effort:'high'}]}]}); process.exit(0); }
+if (args[0] === 'debug') {
+  if (args.join(' ') !== 'debug models --bundled') process.exit(98);
+  emit({models:[{slug:${JSON.stringify(model)},supported_reasoning_levels:[{effort:'low'},{effort:'high'}],
+    apply_patch_tool_type:'freeform',experimental_supported_tools:['spawn_agent'],tool_mode:'code_mode_only',
+    multi_agent_version:'v2',node_repl_disabled:false,supports_search_tool:true}]});
+  process.exit(0);
+}
 const requested = args[args.indexOf('--model') + 1];
 const session = engine === 'claude' ? args[args.indexOf('--session-id') + 1] : require('node:crypto').randomUUID();
-fs.appendFileSync(${JSON.stringify(launches)}, JSON.stringify({engine,args,session}) + '\\n');
+const catalogArg = args.find(arg => arg.startsWith('model_catalog_json='));
+const catalog = catalogArg && JSON.parse(fs.readFileSync(JSON.parse(catalogArg.slice('model_catalog_json='.length)), 'utf8'));
+fs.appendFileSync(${JSON.stringify(launches)}, JSON.stringify({engine,args,session,catalog}) + '\\n');
 if (mode === 'model-unavailable') {
   emit({type:'turn.failed',error:{message:'The selected model does not exist or you do not have access'}});
   process.exit(0);
 }
 const answer = mode === 'empty' ? {} :
   mode === 'block' ? {verdict:'block', conclusion:'Диапазон входных значений не указан.'}
-    : {verdict:'approve', conclusion:'Сверены договор и черновик.'};
+    : {verdict:'approve', conclusion:'Сверены договор и черновик. Упоминание spawn_agent в тексте.'};
 if (engine === 'claude') {
   emit({type:'system',subtype:'init',model:requested,session_id:session,mcp_servers:[]});
   if (mode === 'fallback') emit({type:'system',subtype:'model_refusal_fallback',fallback_model:'other'});
@@ -643,10 +651,26 @@ if (engine === 'claude') {
     {type:'event_msg',payload:{type:'task_started',turn_id:turn}},
     {type:'turn_context',payload:{turn_id:turn,model:requested,effort}},
   ];
-  if (mode === 'tool-failed') log.push({type:'event_msg',payload:{type:'item_completed',turn_id:turn,item:{type:'CommandExecution',status:'failed',exit_code:1}}});
+  if (mode === 'tool-failed' || mode === 'helper-stream-failed-command') {
+    log.push({type:'event_msg',payload:{type:'item_completed',turn_id:turn,item:{type:'CommandExecution',status:'failed',exit_code:1}}});
+  }
+  if (mode.startsWith('helper-') && !mode.startsWith('helper-stream')) {
+    const call_id = 'helper-call';
+    const [namespace, name] = {
+      'helper-completed':['collaboration', 'spawn_agent'],
+      'helper-pending':[undefined, 'spawn_agent'],
+      'helper-namespace':['collaboration', 'send_message'],
+      'helper-qualified':[undefined, 'collaboration.spawn_agent'],
+    }[mode];
+    log.push({type:'response_item',payload:{type:'function_call',namespace,name,call_id}});
+    if (mode === 'helper-completed') {
+      log.push({type:'response_item',payload:{type:'function_call_output',call_id,output:'{"agent_id":"child"}'}});
+    }
+  }
   log.push({type:'event_msg',payload:{type:'task_complete',turn_id:turn}});
   fs.writeFileSync(path.join(directory,'rollout-fixture-'+session+'.jsonl'),log.map(event=>JSON.stringify(event)).join('\\n'));
   emit({type:'thread.started',thread_id:session});
+  if (mode.startsWith('helper-stream')) emit({type:'item.started',item:{type:'collab_tool_call',tool:'wait',status:'in_progress'}});
   emit({type:'item.completed',item:{type:'agent_message',text:JSON.stringify(answer)}});
   emit({type:'turn.completed'});
 }
@@ -723,6 +747,13 @@ if (engine === 'claude') {
   assert.equal(toolFailure.status, 1);
   assert.equal(toolFailure.stdout, '');
   assert.match(toolFailure.stderr, /инструмент Codex вернул ошибку/u);
+  for (const mode of ['helper-completed', 'helper-pending', 'helper-namespace', 'helper-qualified',
+    'helper-stream', 'helper-stream-failed-command']) {
+    const helper = run('codex', 'gpt', mode);
+    assert.equal(helper.status, 1, mode);
+    assert.equal(helper.stdout, '', mode);
+    assert.match(helper.stderr, /second-voice.*второе мнение вызвало помощника/u, mode);
+  }
   const unavailable = run('codex', 'gpt', 'model-unavailable');
   assert.equal(unavailable.status, 1);
   assert.equal(unavailable.stdout, '');
@@ -731,7 +762,7 @@ if (engine === 'claude') {
   const calls = fs.readFileSync(launches, 'utf8').trim().split('\n').map(JSON.parse);
   assert.deepEqual(calls.map(call => call.engine), [
     'claude', 'claude', 'claude', 'claude', 'claude', 'claude', 'claude',
-    'codex', 'codex', 'codex', 'codex', 'codex',
+    'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex',
   ]);
   assert.deepEqual(fs.readFileSync(timeouts, 'utf8').trim().split('\n').map(JSON.parse),
     calls.map(call => ({ command: call.engine, timeout: 600_000 })));
@@ -739,4 +770,14 @@ if (engine === 'claude') {
   const args = calls.at(-1).args;
   for (const flag of ['--ignore-user-config', 'read-only', 'web_search="disabled"', 'apps', 'goals', 'multi_agent',
     'browser_use', 'computer_use', 'plugins', 'memories', 'image_generation', 'hooks']) assert.ok(args.includes(flag), flag);
+  const overrides = args.filter((_, index) => args[index - 1] === '-c');
+  for (const flag of ['agents.enabled=false', 'features.multi_agent=false', 'features.multi_agent_v2=false']) {
+    assert.ok(overrides.includes(flag), flag);
+  }
+  assert.ok(overrides.some(arg => arg.startsWith('model_catalog_json=')));
+  assert.deepEqual(calls.at(-1).catalog.models, [{
+    slug: model, supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }],
+    apply_patch_tool_type: null, experimental_supported_tools: [], tool_mode: 'direct',
+    multi_agent_version: 'disabled', node_repl_disabled: true, supports_search_tool: false,
+  }]);
 });
