@@ -180,13 +180,15 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
   const invocation = resolved?.invocation ?? transport.invocation(entry, invocationOptions);
   guard(root, resume);
   const logOffset = fs.statSync(entry.log).size;
+  const stderrLog = entry.log.replace(/\.jsonl$/, ".stderr.log");
+  const stderrOffset = fs.statSync(stderrLog, { throwIfNoEntry: false })?.size ?? 0;
   const piped = invocation.stdin !== undefined;
-  const stdout = piped ? null : fs.openSync(entry.log, "a"), stderr = piped ? null : fs.openSync(entry.log.replace(/\.jsonl$/, ".stderr.log"), "a", 0o600);
+  const stdout = piped ? null : fs.openSync(entry.log, "a"), stderr = piped ? null : fs.openSync(stderrLog, "a", 0o600);
   let child, spawned = false;
   try {
     const command = piped ? process.execPath : invocation.command;
     const args = piped ? [path.join(entry.packRoot, transport.journalRunner), entry.log,
-      entry.log.replace(/\.jsonl$/, ".stderr.log"), invocation.command, ...invocation.args] : invocation.args;
+      stderrLog, invocation.command, ...invocation.args] : invocation.args;
     const options = { cwd: entry.worktree, detached: true,
       stdio: piped ? ["pipe", "ignore", "ignore"] : ["ignore", stdout, stderr],
       env: { ...env,
@@ -214,7 +216,7 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
   if (resume) registry[entry.issue].last_resume = { pid: child.pid, thread_id: entry.thread_id,
     registeredAt: registry[entry.issue].last_activity_at, gateAckDigest, logOffset };
   atomicJson(registryPath, registry);
-  return { pid: child.pid, thread_id: entry.thread_id, procStart, logOffset };
+  return { pid: child.pid, thread_id: entry.thread_id, procStart, logOffset, stderrOffset };
 }
 async function waitForThread(root, entry, pid, launchedStart, logOffset = 0) {
   const registryPath = path.join(root, "workers.json");
@@ -279,7 +281,7 @@ async function waitForThread(root, entry, pid, launchedStart, logOffset = 0) {
 async function confirmStartup(root, entry, launched) {
   try { return await waitForThread(root, entry, launched.pid, launched.procStart, launched.logOffset); }
   catch (error) {
-    if (workerDeathCause(entry.log) === MODEL_CAUSE)
+    if (workerDeathCause(entry.log, undefined, launched) === MODEL_CAUSE)
       error.message = `model-unavailable: ${entry.model_policy.role} (${entry.model}): the CLI refused the requested model; see the attempt log`;
     if (workerTransport(entry.transport)?.startupEvent) {
       try { process.kill(launched.pid, "SIGTERM"); } catch (cause) { if (cause.code !== "ESRCH") throw cause; }

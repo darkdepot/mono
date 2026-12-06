@@ -466,25 +466,27 @@ export function streamFailureCause(stdout) {
   }
   return null;
 }
-function logTail(file, bytes) {
-  const size = fs.statSync(file).size, start = Math.max(0, size - bytes), buffer = Buffer.alloc(size - start);
+function logTail(file, bytes, offset) {
+  const size = fs.statSync(file).size;
+  if (size <= offset) return "";
+  const start = Math.max(offset, size - bytes), buffer = Buffer.alloc(size - start);
   const fd = fs.openSync(file, "r");
   try { fs.readSync(fd, buffer, 0, buffer.length, start); } finally { fs.closeSync(fd); }
   const text = buffer.toString("utf8");
-  return start > 0 ? text.slice(text.indexOf("\n") + 1) : text;
+  return start > offset ? text.slice(text.indexOf("\n") + 1) : text;
 }
 // Why a worker died, from the last 64 KB of its attempt log: capacity | rate-limit | network | model | other; null when
 // unreadable. `model`: the run ended on an error result and Claude Code's stderr beside the log named the model unknown.
-export function workerDeathCause(logFile, bytes = 64 * 1024) {
+export function workerDeathCause(logFile, bytes = 64 * 1024, { logOffset = 0, stderrOffset = 0 } = {}) {
   let text;
-  try { text = logTail(logFile, bytes); } catch { return null; }
+  try { text = logTail(logFile, bytes, logOffset); } catch { return null; }
   const found = streamFailureCause(text);
   if (found) return found;
   try {
     const last = text.split("\n").filter(line => line.trim()).at(-1);
     const event = last ? JSON.parse(last) : null;
     if (logFile.endsWith(".jsonl") && event?.type === "result" && event.is_error === true &&
-        MODEL_UNAVAILABLE[0].test(logTail(logFile.replace(/\.jsonl$/, ".stderr.log"), bytes))) return MODEL_CAUSE;
+        MODEL_UNAVAILABLE[0].test(logTail(logFile.replace(/\.jsonl$/, ".stderr.log"), bytes, stderrOffset))) return MODEL_CAUSE;
   } catch {}
   return "other";
 }

@@ -518,6 +518,21 @@ test("Claude startup refuses missing identity, response, login, wrong identity, 
   }, { shortWindow: mode === "late-response" }));
 });
 
+test("Claude resume classifies its login error without consulting previous stderr", async () => {
+  await fixture(async ({ start, runtime, request, registry, root }) => {
+    await start("success");
+    const entry = registry()[request.issue];
+    for (let i = 0; i < 200; i++) {
+      try { process.kill(entry.pid, 0); } catch (error) { if (error.code !== "ESRCH") throw error; break; }
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    fs.appendFileSync(entry.log.replace(/\.jsonl$/, ".stderr.log"), "[claude-code:unrecognized_model]\n");
+    const resumeFile = path.join(root, "resume.md"); write(resumeFile, '{"mode":"login-error"}');
+    await assert.rejects(runtime.resumeWorker({ root, issue: request.issue, resumeFile }), /auth login/);
+    assert.match(registry()[request.issue].startup.reason, /auth login/);
+  });
+});
+
 // MONO-483 review: a resume whose wrapper starts but whose startup is refused delivered nothing: its review retry is voided,
 // even while another launch holds the shared launch.lock.
 test("Claude resume with reviewRetry: a refused startup voids the recorded retry, also under a held launch.lock", async () => {
