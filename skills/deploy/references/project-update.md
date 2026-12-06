@@ -1,8 +1,10 @@
 # Project update
 
 Only after proven version reached people: verified/unavailable scenario with proof,
-installed pack release, confirmed repair return. No update for awaiting release,
-failed deploy, rollback, Stop, unreadable domain, no targets or no block.
+installed pack release, confirmed repair return. An ordinary pack PR awaiting
+release leaves publication to [Release closeout](pack.md#release-closeout),
+which uses the feed rules below and the ordinary «Выкладка» form.
+No update for failed deploy, rollback, Stop, unreadable domain, no targets or no block.
 
 One Issue/result, no duplicate chip. Bold outcome title ≤10 words; body 1–2
 sentences ≤35 words; Issue link last. No process/IDs/dates/PRs/forecasts/links.

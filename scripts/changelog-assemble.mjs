@@ -5,15 +5,19 @@ import fs from "node:fs";
 import path from "node:path";
 import { validateLanding, resolvedLocation, syncDir } from "./runtime.mjs";
 
+const fragmentMarker = /^<!-- fragment: ([A-Z][A-Z0-9]*-\d+) sha256:([a-f0-9]{64}) -->\r?$/gm;
+const decode = bytes => new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+
 function argumentsFor(argv) {
   const args = { check: false };
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
     if (flag === "--check" && !args.check) args.check = true;
-    else if (["--worktree", "--config"].includes(flag) && !args[flag.slice(2)] && argv[i + 1] && !argv[i + 1].startsWith("--")) args[flag.slice(2)] = argv[++i];
+    else if (["--worktree", "--config", "--issues"].includes(flag) && !args[flag.slice(2)] && argv[i + 1] && !argv[i + 1].startsWith("--")) args[flag.slice(2)] = argv[++i];
     else throw new Error(`invalid argument: ${flag}`);
   }
-  if (!args.worktree || !args.config) throw new Error("Usage: changelog-assemble.mjs --worktree DIR --config FILE [--check]");
+  if (!args.worktree || !args.config || (args.check && args.issues))
+    throw new Error("Usage: changelog-assemble.mjs --worktree DIR --config FILE [--check | --issues VERSION]");
   return args;
 }
 
@@ -43,21 +47,38 @@ function replaceAtomic(target, bytes) {
   }
 }
 
+function releaseIssues(text, version) {
+  if (/[\r\n]/.test(version)) throw new Error("version must be a single line");
+  const lines = text.split(/\r?\n/);
+  const heading = `## [${version}]`;
+  const start = lines.findIndex(line => line.replace(/ - \d{4}-\d{2}-\d{2}$/, "") === heading);
+  if (start < 0) throw new Error(`missing changelog section: ${version}`);
+  const end = lines.findIndex((line, index) => index > start && line.startsWith("## "));
+  const section = lines.slice(start + 1, end < 0 ? lines.length : end).join("\n");
+  return [...new Set(Array.from(section.matchAll(fragmentMarker), match => match[1]))];
+}
+
 function assemble(args) {
   const config = JSON.parse(fs.readFileSync(path.resolve(args.config), "utf8"));
   const policy = validateLanding(config)?.changelog;
+  if (!policy && args.issues) throw new Error("landing.changelog is not configured");
   if (!policy) { console.log("changelog: not configured"); return; }
   const worktree = fs.realpathSync(path.resolve(args.worktree));
-  const target = inside(worktree, policy.target), dir = inside(worktree, policy.fragmentDir);
+  const target = inside(worktree, policy.target);
+  if (args.issues) {
+    const issues = releaseIssues(decode(regularBytes(target)), args.issues);
+    console.log(JSON.stringify({ version: args.issues, issues }));
+    return;
+  }
+  const dir = inside(worktree, policy.fragmentDir);
   const realTarget = resolvedLocation(target), realDir = resolvedLocation(dir);
   if (realTarget.startsWith(realDir + path.sep) || realTarget === realDir) throw new Error("changelog target must be outside fragmentDir");
-  const decode = bytes => new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   const original = regularBytes(target), text = decode(original);
   const escaped = policy.heading.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const heading = new RegExp(`^${escaped}(\\r?\\n|$)`, "m").exec(text);
   if (!heading) throw new Error(`missing heading: ${policy.heading}`);
   const markers = new Map();
-  for (const match of text.matchAll(/^<!-- fragment: ([A-Z][A-Z0-9]*-\d+) sha256:([a-f0-9]{64}) -->\r?$/gm)) {
+  for (const match of text.matchAll(fragmentMarker)) {
     const hashes = markers.get(match[1]) ?? new Set(); hashes.add(match[2]); markers.set(match[1], hashes);
   }
   const names = fs.existsSync(dir) ? fs.readdirSync(dir).filter(name => name.endsWith(".md")) : [];
