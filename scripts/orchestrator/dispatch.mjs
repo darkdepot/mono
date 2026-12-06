@@ -11,7 +11,7 @@ import { copyDesignSnapshot } from "./design-snapshot.mjs";
 import { copyChainSnapshot } from './chain-snapshot.mjs';
 import { preapplyManifest, preapplyMandate, applyPreapply } from "./preapply.mjs";
 import { fetchMain, requireAuthor, prepareWorktree, mergeBaseOnLaunch, rollbackLaunchMerge, launchTreeChanges, removeCreatedWorktree, onBranch } from "./launch-merge.mjs";
-import { deliveryCapability, workerTransport } from "../worker-transport.mjs";
+import { deliveryCapability, selectWorkerAttempt } from "../worker-transport.mjs";
 import { spawnWorker, approachChange } from "./launch.mjs";
 import { enableLoginProbe } from "../login-preflight.mjs";
 import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot } from '../idea-gate.mjs';
@@ -124,14 +124,14 @@ async function prepareDispatch(args, cleanup = {}) {
   const baseConfig = baseModelConfig(repo, base);
   screenCheckPinned(baseConfig, null); // Refuse both switches on BASE before any worktree or snapshot work.
   const landing = validateLanding(baseConfig);
-  const transport = workerTransport(baseConfig.orchestration?.transport ?? "codex-cli");
-  const role = args.role ?? transport?.workerRoles[0], reason = args.reason ?? null;
-  if (!transport?.workerRoles.includes(role)) throw new Error("unsupported managed worker role/transport on BASE");
+  const baseChoices = readBaseConfig(repo, base, CHOICES_FILE, null);
+  const { transport, role } = selectWorkerAttempt(overlayChoices(baseConfig, baseChoices), args.role,
+    { transport: baseConfig.orchestration?.transport ?? null, packRoot });
+  const reason = args.reason ?? null;
   if (role === transport.complexRole && !reason?.trim()) throw new Error("complex worker requires --reason");
   if (!transport.handshakeModes.includes(handshake)) throw new Error(transport.transport + " requires handshake " + transport.handshakeModes.join(" or "));
   const capability = deliveryCapability(transport.transport); // MONO-572: the transport's declared delivery capability
   if (!capability.ok) throw new Error(capability.reason + "; set orchestration.transport to codex-cli on BASE");
-  const baseChoices = readBaseConfig(repo, base, CHOICES_FILE, null);
   const mcpServers = transport.transport === "codex-cli" ? codexMcpServers(overlayChoices(baseConfig, baseChoices), packRoot) : undefined;
   requireAuthor(fs.existsSync(worktree) ? worktree : repo); // MONO-543: before the first change, even when no commit follows
   const createdWorktree = prepareWorktree(repo, worktree, branch, base);
@@ -154,7 +154,7 @@ async function prepareDispatch(args, cleanup = {}) {
   fs.mkdirSync(output, { recursive: true });
   const gateFile = path.join(output, "start-gate.json"), spawnFile = path.join(output, "spawn.json"), pinsFile = path.join(output, "pins.json"), dispatchFile = path.join(output, "dispatch.md"), movesFile = path.join(output, "moves.json");
   const gate = { worktree, branch, base, packRoot, skillsRoot, packVersion: installed.packVersion, sourceCommit: installed.sourceCommit, surfaceRevision: installed.surfaceRevision };
-  const modelFile = path.join(output, "model-request.json"); atomicJson(modelFile, { ...gate, role });
+  const modelFile = path.join(output, "model-request.json"); atomicJson(modelFile, { ...gate, role, transport: transport.transport, modelReason: reason });
   const modelRoutes = JSON.parse(run("spawn.mjs", ["--pins", modelFile]));
   const mode = shipBotMode(baseConfig);
   const pins = { ...gate, release, modelRoutes, shipBotChecks: shipBotChecks(baseConfig), ...(mode === null ? {} : { shipBotMode: mode }), product, root: args.root, skillsRoot, evidenceRoot, verification, baseRef: "origin/main", handshake, profile,

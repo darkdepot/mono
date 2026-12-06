@@ -1,11 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
-import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, deliveryConfig, canonical, resolvedLocation, validateEvidenceGrants, digest, resolveModelRoutes, baseModelConfig, attemptModelConfig, engineFamily, processStart, processStartEpoch, packLayout, runtimePackRoot } from "../runtime.mjs";
+import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, deliveryConfig, canonical, resolvedLocation, validateEvidenceGrants, digest, resolveModelRoutes, attemptModelConfig, engineFamily, MODEL_CAUSE, workerDeathCause, processStart, processStartEpoch, packLayout, runtimePackRoot } from "../runtime.mjs";
 import { startGate, issuePasses, progressStop, EXITS } from "../gate.mjs";
 import crypto from "node:crypto";
 import os from "node:os";
-import { workerTransport } from "../worker-transport.mjs";
+import { selectWorkerAttempt, workerTransport } from "../worker-transport.mjs";
 import { effectivePins, attemptState, recordTaskChange, dropTaskChange, recordReviewRetry, dropReviewRetry, voidReviewRetry, attemptCapState, ATTEMPT_LIMIT, uncountedReason, uncountedAttempts, uncountedFile, retireState, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { ensureCollector } from "./collector.mjs";
 import { hostRunsInProgress, settleRetiredHostRunsSync, inFlight, readLedger } from "../review-rounds.mjs";
@@ -57,21 +57,29 @@ function deliveryLaunch(request, transport) {
   return { handshake, profile, pins };
 }
 function selectedTransport(request) {
-  const config = baseModelConfig(request.worktree, request.base);
-  const transport = config.orchestration?.transport ?? 'codex-cli';
-  if (request.transport !== undefined && request.transport !== transport) throw new Error('request transport conflicts with immutable BASE config');
-  const implementation = workerTransport(transport);
-  if (!implementation?.workerRoles.includes(request.role)) throw new Error('unsupported worker role/transport for managed launch');
-  return implementation;
+  const choices = request.modelRoutes ? request.modelRoutes.choices === true : true;
+  const { raw, config } = attemptModelConfig(request.worktree, request.base, { choices });
+  const attempt = selectWorkerAttempt(config, request.role, { packRoot: request.packRoot,
+    transport: raw.orchestration?.transport ?? null });
+  if (request.transport !== undefined && request.transport !== attempt.transport.transport)
+    throw new Error('request transport conflicts with immutable BASE config');
+  return attempt;
 }
 export function resolveWorkerPins(request) {
-  const transport = selectedTransport(request);
+  return workerPins(request, selectedTransport(request));
+}
+function workerPins(request, { transport, role }) {
   // A dispatch prepared before the review roles were pinned keeps its legacy reviewer pin.
   const legacyReviewer = Object.hasOwn(request.modelRoutes?.roles ?? {}, 'autoreview');
   // A dispatch prepared before the choices file joined the pins keeps the main-file rule it was prepared with.
   const choices = request.modelRoutes ? request.modelRoutes.choices === true : true;
-  const modelRoutes = resolveModelRoutes(request.worktree, request.base, request.role, { packRoot: request.packRoot, legacyReviewer, choices });
-  transport.validateRoute?.(modelRoutes.roles[request.role]);
+  const workerTransport = request.modelRoutes ? request.modelRoutes.workerTransport : transport.transport;
+  if (workerTransport !== undefined && workerTransport !== transport.transport) throw new Error('dispatch model route transport mismatch');
+  const modelRoutes = resolveModelRoutes(request.worktree, request.base, role, { packRoot: request.packRoot, legacyReviewer, choices, workerTransport });
+  const route = modelRoutes.roles[role];
+  transport.validateRoute?.(route, role);
+  if (transport.transport === 'codex-cli' && route.engine !== 'codex')
+    throw new Error(`${role} (${route.model}): codex-cli requires a Codex route`);
   if (request.modelRoutes && canonical(request.modelRoutes) !== canonical(modelRoutes)) throw new Error('dispatch model route fingerprint mismatch');
   return modelRoutes;
 }
@@ -172,13 +180,15 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
   const invocation = resolved?.invocation ?? transport.invocation(entry, invocationOptions);
   guard(root, resume);
   const logOffset = fs.statSync(entry.log).size;
+  const stderrLog = entry.log.replace(/\.jsonl$/, ".stderr.log");
+  const stderrOffset = fs.statSync(stderrLog, { throwIfNoEntry: false })?.size ?? 0;
   const piped = invocation.stdin !== undefined;
-  const stdout = piped ? null : fs.openSync(entry.log, "a"), stderr = piped ? null : fs.openSync(entry.log.replace(/\.jsonl$/, ".stderr.log"), "a", 0o600);
+  const stdout = piped ? null : fs.openSync(entry.log, "a"), stderr = piped ? null : fs.openSync(stderrLog, "a", 0o600);
   let child, spawned = false;
   try {
     const command = piped ? process.execPath : invocation.command;
     const args = piped ? [path.join(entry.packRoot, transport.journalRunner), entry.log,
-      entry.log.replace(/\.jsonl$/, ".stderr.log"), invocation.command, ...invocation.args] : invocation.args;
+      stderrLog, invocation.command, ...invocation.args] : invocation.args;
     const options = { cwd: entry.worktree, detached: true,
       stdio: piped ? ["pipe", "ignore", "ignore"] : ["ignore", stdout, stderr],
       env: { ...env,
@@ -206,7 +216,7 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
   if (resume) registry[entry.issue].last_resume = { pid: child.pid, thread_id: entry.thread_id,
     registeredAt: registry[entry.issue].last_activity_at, gateAckDigest, logOffset };
   atomicJson(registryPath, registry);
-  return { pid: child.pid, thread_id: entry.thread_id, procStart, logOffset };
+  return { pid: child.pid, thread_id: entry.thread_id, procStart, logOffset, stderrOffset };
 }
 async function waitForThread(root, entry, pid, launchedStart, logOffset = 0) {
   const registryPath = path.join(root, "workers.json");
@@ -271,6 +281,8 @@ async function waitForThread(root, entry, pid, launchedStart, logOffset = 0) {
 async function confirmStartup(root, entry, launched) {
   try { return await waitForThread(root, entry, launched.pid, launched.procStart, launched.logOffset); }
   catch (error) {
+    if (workerDeathCause(entry.log, undefined, launched) === MODEL_CAUSE)
+      error.message = `model-unavailable: ${entry.model_policy.role} (${entry.model}): the CLI refused the requested model; see the attempt log`;
     if (workerTransport(entry.transport)?.startupEvent) {
       try { process.kill(launched.pid, "SIGTERM"); } catch (cause) { if (cause.code !== "ESRCH") throw cause; }
       await withLock(path.join(root, "launch.lock"), () => {
@@ -328,9 +340,11 @@ function recordLaunchRefusal(root, issue, attempt, error) {
 
 export async function spawnWorker(request, preparation = {}) {
   checkRequest(request);
-  const transport = selectedTransport(request);
+  const attemptRoute = selectedTransport(request), { transport, role } = attemptRoute;
+  request = { ...request, role };
+  if (role === transport.complexRole && !request.modelReason?.trim()) throw new Error("complex worker selection requires a recorded reason");
   const launch = deliveryLaunch(request, transport);
-  const modelRoutes = resolveWorkerPins(request);
+  const modelRoutes = workerPins(request, attemptRoute);
   // MONO-548: an issue-only attempt starts only after a fresh owner re-check, whichever entry point launches it
   // (dispatch, or spawn.mjs --request retrying a saved request with --owner-comments).
   const pinned = launch.pins ? readJson(launch.pins.file) : null;
@@ -348,7 +362,7 @@ export async function spawnWorker(request, preparation = {}) {
   guard(request.root);
   // MONO-516: the CLI login probes and refreshes (up to a minute) run before the shared launch lock; the result
   // is applied under it, with no second refresh.
-  const logins = await checkLogins(modelRoutes, request.role);
+  const logins = await checkLogins(modelRoutes, request.role, { transport: transport.transport });
   // MONO-548 (U5): the pinned models exist where they will run (the Codex catalog, the pack's Claude list); applied with the logins.
   const models = checkModels(modelRoutes, { packRoot: request.packRoot });
   // U4: a worker and its code reviewer of one family are allowed and named in the launch record.
@@ -364,7 +378,6 @@ export async function spawnWorker(request, preparation = {}) {
       if (!path.isAbsolute(request.dispatchFile ?? "")) throw new Error("absolute dispatch file required");
       const prompt = fs.readFileSync(request.dispatchFile, "utf8");
       const model_policy = { role: request.role, ...modelRoutes.roles[request.role] };
-      if (request.role === "worker-complex" && !request.modelReason?.trim()) throw new Error("complex worker selection requires a recorded reason");
       if (!Array.isArray(request.writable_roots) || request.writable_roots.some(p => !path.isAbsolute(p))) throw new Error("explicit writable roots required");
       fs.mkdirSync(path.join(request.root, "reports"), { recursive: true });
       const roots = effectiveGrants(request, request.root);
@@ -458,7 +471,7 @@ export async function resumeWorker(request) {
   checkRequest(request); guard(request.root, true);
   // MONO-516: logins are checked before the shared launch lock against the registered pins; under it the pins must be unchanged.
   const pinned = readJson(path.join(request.root, "workers.json"))[request.issue];
-  const logins = await checkLogins(pinned?.modelRoutes, pinned?.model_policy?.role);
+  const logins = await checkLogins(pinned?.modelRoutes, pinned?.model_policy?.role, { transport: pinned?.transport });
   const extra = Object.keys(request).filter(key => !["root", "issue", "resumeFile", "taskChange", "reviewRetry"].includes(key));
   if (extra.length) throw new Error(`resume takes only root, issue, resumeFile, taskChange and reviewRetry; ${extra.join(", ")}: a risk or grant change is a new attempt on the same branch${extra.includes("extraRound") ? "; there is no extra review round (at most two rounds per attempt)" : ""}`);
   if (request.reviewRetry !== undefined && request.reviewRetry !== true) throw new Error("reviewRetry must be true when given");
@@ -498,7 +511,8 @@ export async function resumeWorker(request) {
       if (open.length) throw new Error(`review round ${open[0].admission.collectionId} has no result yet; resume with a review retry after it ends`);
     }
     // MONO-516: a resume runs the same pinned roles; a logged-out CLI refuses before the registry changes.
-    if (canonical(entry.modelRoutes ?? null) !== canonical(pinned?.modelRoutes ?? null) || entry.model_policy?.role !== pinned?.model_policy?.role)
+    if (canonical(entry.modelRoutes ?? null) !== canonical(pinned?.modelRoutes ?? null) ||
+        entry.transport !== pinned?.transport || entry.model_policy?.role !== pinned?.model_policy?.role)
       throw new Error("registered pins changed during the login check; retry the resume");
     if (logins.refusal) throw new Error(logins.refusal);
     const roots = effectiveGrants(entry, request.root);
@@ -507,7 +521,7 @@ export async function resumeWorker(request) {
     if (transport.startupEvent && !transport.workerRoles.includes(entry.model_policy.role)) throw new Error("registered worker role/transport mismatch");
     if (transport.prepare && !path.isAbsolute(entry.githubConfigDir ?? ""))
       throw new Error("GitHub private configuration directory missing; reconcile the pinned attempt before resume");
-    transport.validateRoute?.(entry.modelRoutes?.roles[entry.model_policy.role]);
+    transport.validateRoute?.(entry.modelRoutes?.roles[entry.model_policy.role], entry.model_policy.role);
     const prepared = transport.prepare?.(entry.modelRoutes.roles[entry.model_policy.role], { cwd: entry.worktree,
       roots, tempDir: temporaryDirectory(transport, entry, roots),
       githubConfigDir: entry.githubConfigDir, previousCredentialPaths: entry.githubCredentialPaths });

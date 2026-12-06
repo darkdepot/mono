@@ -13,7 +13,8 @@ import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { atomicJson, engineFamily, isMain, processTable, readJson, REVIEW_ROUND_ROLES, stateRoot, validateModels, withLockSync } from './runtime.mjs';
+import { atomicJson, engineFamily, explicitWorkerRoute, isMain, processTable, readJson, resolveWorkerRole, REVIEW_ROUND_ROLES,
+  stateRoot, validateModels, withLockSync, workerTransportName } from './runtime.mjs';
 import { CHOICES_FILE, CONFIG_FILE, GREPTILE_MODES, SETTINGS_DEFAULTS_FILE, SETTINGS_LOCK_OPTIONS, deprecatedFields, isOldShape, overlayChoices,
   choicePlan, modelChoiceRole, packDefaults, productId, readSettings, resolveAliases, roleRoute, sameSettingsBytes, settingsLockFile,
   settingsSnapshot, shipBotMode, SETTINGS_HOSTS as HOSTS, TRANSPORT_ENGINES,
@@ -237,15 +238,18 @@ function checkModelShape(config, packRoot) {
   routesFor(shape, 'codex', packRoot);
 }
 
+function modelScope(config, names, defaults) {
+  const overrides = config.models?.roles;
+  if (!object(overrides)) return config;
+  const scoped = Object.fromEntries(Object.entries(overrides)
+    .filter(([name]) => names.includes(name) || names.includes(defaults.roles[name]?.legacyFor)));
+  return { models: { roles: scoped } };
+}
+
 // A startup check of one role still honors the legacy model name used by that role.
 function routeFor(role, config, host, packRoot, defaults, checkPair = REVIEW_ROUND_ROLES.includes(role)) {
   if (!Object.hasOwn(defaults.roles, role)) throw new Error(`models: unknown role ${role}`);
-  const overrides = config.models?.roles;
-  if (!object(overrides)) return routesFor(config, host, packRoot, checkPair)[role];
-  const names = checkPair ? REVIEW_ROUND_ROLES : [role];
-  const scoped = Object.fromEntries(Object.entries(overrides)
-    .filter(([name]) => names.includes(name) || names.includes(defaults.roles[name]?.legacyFor)));
-  return routesFor({ models: { roles: scoped } }, host, packRoot, checkPair)[role];
+  return routesFor(modelScope(config, checkPair ? REVIEW_ROUND_ROLES : [role], defaults), host, packRoot, checkPair)[role];
 }
 
 function reviewWarnings(config, packRoot, hosts = HOSTS) {
@@ -276,13 +280,23 @@ function reviewWarnings(config, packRoot, hosts = HOSTS) {
 }
 
 const SCOUT_KINDS = ['code', 'linear', 'web'];
-// MONO-584 will select the worker transport from the role's family.
-function workerFamilyCheck(role, route, errors, transport) {
-  const selected = transport ?? 'codex-cli';
-  if (!['worker-default', 'worker-complex'].includes(role) || !workerTransport(selected) ||
-      route.engine === TRANSPORT_ENGINES[selected]) return true;
-  errors.add(`${role} (${route.model}): исполнитель на этой семье при этом транспорте появится с MONO-584`);
-  return false;
+function workerFamilyConflict(config, transport, packRoot) {
+  if (!workerTransport(transport)) return null;
+  const route = explicitWorkerRoute('worker-default', config, packRoot);
+  if (!route || route.engine === TRANSPORT_ENGINES[transport]) return null;
+  return `worker-default (${route.model}): выбранная семья противоречит orchestration.transport=${transport}`;
+}
+
+function workerAssignments(config, packRoot) {
+  const explicitTransport = config.orchestration?.transport != null;
+  return ['worker-default', 'worker-complex'].map(policyRole => {
+    const name = workerTransportName(config, policyRole, { packRoot });
+    const transport = workerTransport(name);
+    const fallback = !explicitTransport && !explicitWorkerRoute(policyRole, config, packRoot);
+    const source = explicitTransport ? 'orchestration.transport'
+      : fallback ? `по умолчанию для ${policyRole}` : `семья роли ${policyRole}`;
+    return { name, role: policyRole === 'worker-complex' ? transport?.complexRole : transport?.workerRoles[0], source, fallback };
+  });
 }
 
 function releaseCheck(role, route, override, models, errors, warnings) {
@@ -298,17 +312,22 @@ function releaseCheck(role, route, override, models, errors, warnings) {
   return true;
 }
 
-async function probeRoutes(routes, errors, warnings, { packRoot, env, host, transport }) {
-  const checks = await checkSettingsModels(routes, { packRoot, env, transport, ...host?.modelProbes });
+async function probeRoutes(routes, errors, warnings, { packRoot, env, host, claudeWorker }) {
+  const checks = await checkSettingsModels(routes, { packRoot, env, claudeWorker, ...host?.modelProbes });
   return { errors: [...new Set([...errors, ...checks.errors])], warnings: [...new Set([...warnings, ...checks.warnings])] };
 }
 
 async function checkChangedModels(before, after, options) {
-  if (isDeepStrictEqual(before.models, after.models)) return [...reviewWarnings(after, options.packRoot)];
   const { packRoot } = options, defaults = packDefaults(packRoot).models;
   const errors = new Set(), warnings = reviewWarnings(after, packRoot), changed = [];
   const previous = before.models?.roles ?? {}, next = after.models?.roles ?? {};
+  let claudeWorker;
   try {
+    const conflict = workerFamilyConflict(after, options.transport, packRoot);
+    if (conflict) throw new Error(conflict);
+    if (isDeepStrictEqual(before.models, after.models)) return [...warnings];
+    claudeWorker = workerAssignments({ ...after, orchestration: { transport: options.transport } }, packRoot)
+      .some(({ name }) => name === 'claude-cli');
     // Validate the enclosing model settings separately; malformed legacy routes outside the edit stay visible at startup.
     checkModelShape(after, packRoot);
     const edits = [...new Set([...Object.keys(previous), ...Object.keys(next)])].filter(role => !isDeepStrictEqual(previous[role], next[role]));
@@ -322,44 +341,46 @@ async function checkChangedModels(before, after, options) {
         try { prior = routeFor(role, before, host, packRoot, defaults, false); } catch { /* Allow correcting the invalid route. */ }
         const routeChanged = !isDeepStrictEqual(prior, route);
         if (!routeChanged && !edits.includes(role)) continue;
-        if (!workerFamilyCheck(role, route, errors, options.transport)) continue;
         if (!releaseCheck(role, route, next[role], defaults, errors, warnings)) continue;
         if (routeChanged && !changed.some(([name, other]) => name === role && isDeepStrictEqual(route, other))) changed.push([role, route]);
       }
     }
   } catch (error) { throw choiceRefusal(error.message); }
   if (errors.size) throw choiceRefusal([...errors].join('; '));
-  const checks = await probeRoutes(changed, errors, warnings, options);
+  const checks = await probeRoutes(changed, errors, warnings, { ...options, claudeWorker });
   if (checks.errors.length) throw choiceRefusal(checks.errors.join('; '));
   return checks.warnings;
 }
 
-function callableRoles(config, sessionHost, defaults) {
+function callableRoles(config, sessionHost, defaults, workers) {
   const roles = ['idea-helper', 'scout', 'second-voice', 'code-review', 'code-review-checker'];
   if (config.qa?.beforeMerge !== false) roles.push('qa');
-  const transport = config.orchestration?.transport ?? 'codex-cli';
-  if (transport === 'claude-cli') roles.push('worker-claude');
-  if (transport === 'codex-cli') roles.push('worker-default', 'worker-complex');
+  roles.push(...workers.map(({ role }) => role).filter(Boolean));
   if (sessionHost === 'claude-code') roles.push(...Object.keys(defaults.roles).filter(role => role.startsWith('stage-')));
   return roles;
 }
 
-async function startupModels(config, { sessionHost, roles, packRoot, ...options }) {
+async function startupModels(config, { sessionHost, roles, packRoot, workers, ...options }) {
   try { checkModelShape(config, packRoot); }
   catch (error) { return { errors: [error.message], warnings: [] }; }
   const defaults = packDefaults(packRoot).models, routes = [], errors = new Set(), warnings = reviewWarnings(config, packRoot, [sessionHost]);
-  const transport = config.orchestration?.transport;
+  try {
+    const conflict = workerFamilyConflict(config, config.orchestration?.transport, packRoot);
+    if (conflict) warnings.add(conflict + '. Сохранённый выбор транспорта действует для запуска.');
+  } catch (error) { errors.add(error.message); }
   for (const role of Object.keys(config.models?.roles ?? {})) {
     if (!Object.hasOwn(defaults.roles, role)) errors.add(`models: unknown role ${role}`);
   }
-  for (const role of new Set(roles ?? callableRoles(config, sessionHost, defaults))) {
+  for (const role of new Set(roles ?? callableRoles(config, sessionHost, defaults, workers))) {
     try {
-      const route = routeFor(role, config, sessionHost, packRoot, defaults);
-      if (!workerFamilyCheck(role, route, errors, transport)) continue;
+      const worker = workers.find(entry => entry.role === role);
+      const route = worker
+        ? resolveWorkerRole(role, modelScope(config, [role === 'worker-claude' ? 'worker-default' : role], defaults), worker.name, { packRoot })
+        : routeFor(role, config, sessionHost, packRoot, defaults);
       if (role !== 'orchestrator' && releaseCheck(role, route, config.models?.roles?.[role], defaults, errors, warnings)) routes.push([role, route]);
     } catch (error) { errors.add(error.message.includes(role) ? error.message : `${role}: ${error.message}`); }
   }
-  return probeRoutes(routes, errors, warnings, { packRoot, ...options, transport });
+  return probeRoutes(routes, errors, warnings, { packRoot, ...options, claudeWorker: workers.some(({ name }) => name === 'claude-cli') });
 }
 
 const familyOf = (defaults, engine) => Object.entries(defaults.models.families).find(([, value]) => value === engine)?.[0] ?? null;
@@ -565,16 +586,25 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
     result.offers.push({ kind: 'greptile', branchConsent, reason });
   }
   result.text = render(result, repo, root);
-  // MONO-572: the selected delivery worker must be able to deliver on this computer (its Linear write path included).
-  // The main file, as dispatch reads it from BASE.
-  const transport = input.main.orchestration?.transport ?? 'codex-cli';
-  const delivery = (host?.delivery ?? deliveryReadiness)(transport, { cwd: repo, env });
-  result.delivery = { transport, ...delivery };
-  if (!delivery.ok) result.text = [`Исполнитель задач ${transport} (orchestration.transport) не сможет вести задачи на этом компьютере: ${delivery.reason}. ` +
-    'Предлагаю подключить Linear для него или выбрать codex-cli.', result.text].filter(Boolean).join('\n');
-  const models = await startupModels({ ...merged, orchestration: input.main.orchestration }, { sessionHost, roles, packRoot, env, host });
+  const config = { ...merged, orchestration: input.main.orchestration };
+  let workers = [];
+  try { workers = workerAssignments(config, packRoot); }
+  catch (error) { result.errors.push(error.message); }
+  const deliveries = [...new Set(workers.map(({ name }) => name))]
+    .map(transport => ({ transport, ...(host?.delivery ?? deliveryReadiness)(transport, { cwd: repo, env }) }));
+  if (deliveries.length) result.delivery = deliveries[0];
+  if (deliveries.length > 1) result.complexDelivery = deliveries[1];
+  const unavailable = deliveries.filter(({ ok }) => !ok).map(({ transport, reason }) => {
+    const sources = [...new Set(workers.filter(({ name }) => name === transport).map(({ source }) => source))];
+    return `Исполнитель задач ${transport} (${sources.join(', ')}) не сможет вести задачи на этом компьютере: ${reason}.`;
+  });
+  result.text = [...unavailable, result.text].filter(Boolean).join('\n');
+  const models = await startupModels(config, { sessionHost, roles, workers, packRoot, env, host });
   result.errors.push(...models.errors);
   result.warnings = models.warnings;
+  const [ordinary, complex] = workers;
+  if (ordinary?.name === 'claude-cli' && complex?.name === 'codex-cli' && complex.fallback)
+    result.warnings.push('сложная попытка пойдёт через Codex; чтобы работать без Codex, выберите worker-complex на Claude');
   return result;
 }
 
@@ -627,17 +657,18 @@ export async function settingsChoose({ repo, values, unless, packRoot = OWN_ROOT
     const input = settingsSnapshot(repo);
     const saved = await checkedSettingsWrite(input, async () => {
       const { file, current, before, after } = choicePlan(input, values, { unless, packRoot });
+      const transport = (file === input.mainFile ? current : input.main).orchestration?.transport;
+      const warnings = await checkChangedModels(before, after, { ...options, transport });
       // Dispatch reads only the main-file transport. Keep the MONO-572 Linear probe outside the lock.
       if (Object.hasOwn(values, 'orchestration.transport') || Object.hasOwn(values, 'orchestration')) {
         if (file !== input.mainFile) throw choiceRefusal('orchestration.transport is read from the main settings file; rewrite the file to the new shape first (settings-check.mjs)');
-        const transport = current.orchestration?.transport ?? 'codex-cli';
-        if (workerTransport(transport) || !['claude-code-desktop', 'fallback'].includes(transport)) {
-          const ready = (host?.delivery ?? deliveryReadiness)(transport, { cwd: repo, env });
+        const transports = new Set(workerAssignments(current, packRoot).map(({ name }) => name));
+        for (const name of transports) {
+          if (['claude-code-desktop', 'fallback'].includes(name)) continue;
+          const ready = (host?.delivery ?? deliveryReadiness)(name, { cwd: repo, env });
           if (!ready.ok) throw choiceRefusal(ready.reason);
         }
       }
-      const transport = (file === input.mainFile ? current : input.main).orchestration?.transport;
-      const warnings = await checkChangedModels(before, after, { ...options, transport });
       const targetBefore = file === input.mainFile ? input.main : input.choices ?? {};
       checkStageReaders(targetBefore, current, { ...options, config: input.main });
       return () => { writeFileAtomic(file, current); return { file, warnings }; };
@@ -752,7 +783,7 @@ export async function settingsApply({ repo, consent, rewrite = false, follow = [
   for (const role of latest) for (const host of HOSTS) roleRoute(role, plan.after, { host, packRoot });
   const output = serialize(plan.after);
   const saved = await checkedSettingsWrite(input, async () => {
-    const warnings = await checkChangedModels(plan.merged, plan.after, options);
+    const warnings = await checkChangedModels(plan.merged, plan.after, { ...options, transport: plan.after.orchestration?.transport });
     const readers = state();
     if (!readers.ok) throw waitError('переписать', readers);
     checkStageReaders(input.main, plan.after, { ...options, config: input.main });

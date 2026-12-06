@@ -45,9 +45,11 @@ the save changes. The probe reads `codex debug models --bundled` or the pack's
 profile used by the changed routes. A Claude CLI worker and the process that
 checks its PR remarks use the default profiles. Review route changes also
 check the existing constraints for the reviewer and checker as a pair.
-Until MONO-584, changed `worker-default` and `worker-complex` choices must
-match the family of the worker transport in the main settings file, which
-defaults to `codex-cli`.
+Saving fails when an explicit `orchestration.transport` in the main settings
+file conflicts with the selected family of `worker-default`. Startup warns
+about an existing conflict and checks the selected transport's routes.
+Without an explicit transport, the ordinary and complex roles select their
+transports independently, and startup checks each transport they use.
 Unknown names, the wrong family, unsupported effort, a
 missing CLI, a logged-out CLI and API-key login are reported with the role.
 An inconclusive login check reports «вход проверить не удалось» and allows

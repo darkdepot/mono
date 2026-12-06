@@ -5,7 +5,8 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import os from "node:os";
 import { execFileSync, spawnSync, spawn } from "node:child_process";
-import { atomicJson, canonical, digest, readJson, flags, identity, isMain, processStart, deliveryConfig, shipBotChecks, shipBotMode, withLock, resolvedLocation, validateEvidenceGrants, resolveRole, baseModelConfig, attemptModelConfig, validateLanding, ownFragment, changedPaths, packLayout, REVIEW_PRODUCER, REVIEW_ROUND_ROLES } from "./runtime.mjs";
+import { atomicJson, canonical, digest, readJson, flags, identity, isMain, processStart, deliveryConfig, shipBotChecks, shipBotMode, withLock, resolvedLocation, validateEvidenceGrants, resolveRole, resolveWorkerRole, baseModelConfig, attemptModelConfig, validateLanding, ownFragment, changedPaths, packLayout, WORKER_ROLES, REVIEW_PRODUCER, REVIEW_ROUND_ROLES } from "./runtime.mjs";
+import { selectWorkerAttempt } from "./worker-transport.mjs";
 import { checkCollectionRequest, pinnedShipPolicy, verifyIdeaArtifact, effectivePins, collectionPinsBinding, sha256File, taskChanges, reviewRetries } from "./orchestrator/command-state.mjs";
 
 import { runReviewRound, prRemarkFindings, STRICT_DANGER, ROUND_LIMIT } from './code-review.mjs';
@@ -128,13 +129,22 @@ export function startGate(request, { beforeSpawn = false } = {}) {
 export function verifyModelPins(request, base) {
   const pins = request.modelRoutes;
   // Pins built with the choices file say so; older pins keep the main-file rule they were built with.
-  const { config, configDigest } = attemptModelConfig(request.worktree, pins?.base ?? base, { choices: pins?.choices === true });
+  const { raw, config, configDigest } = attemptModelConfig(request.worktree, pins?.base ?? base, { choices: pins?.choices === true });
   if (pins) {
     requireThat(git(request.worktree, 'merge-base', base, pins.base) === pins.base, 'model route base is not an ancestor of the review base');
     const reviewer = REVIEW_ROUND_ROLES.every(role => pins.roles?.[role]) || pins.roles?.autoreview;
     requireThat(pins.configDigest === configDigest && reviewer, 'model route config fingerprint mismatch');
+    const workerRoles = Object.keys(pins.roles).filter(role => WORKER_ROLES.includes(role));
+    if (pins.workerTransport !== undefined) requireThat(workerRoles.length === 1, 'model route worker transport requires one worker role');
     for (const [role, route] of Object.entries(pins.roles)) {
       const options = { packRoot: request.packRoot, skillsRoot: request.skillsRoot, configDigest };
+      if (pins.workerTransport !== undefined && workerRoles.includes(role)) {
+        const selected = selectWorkerAttempt(config, role, { packRoot: options.packRoot ?? options.skillsRoot,
+          transport: raw.orchestration?.transport ?? null });
+        requireThat(selected.role === role && selected.transport.transport === pins.workerTransport, 'model route transport mismatch');
+        requireThat(canonical(route) === canonical(resolveWorkerRole(role, config, pins.workerTransport, options)), `model route fingerprint mismatch: ${role}`);
+        continue;
+      }
       const matches = host => canonical(route) === canonical(resolveRole(role, config, { ...options, host }));
       // Second Voice can be pinned on either host. The legacy envelope does not carry the host.
       requireThat(matches() || (role === 'second-voice' && matches('codex')), `model route fingerprint mismatch: ${role}`);

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loginTargets, checkLogin, requireLogins, loginWatch, probeLogin, loginRecord, recordedTargets, loginAdvice } from './login-preflight.mjs';
+import { loginTargets, checkLogin, checkModels, requireLogins, loginWatch, probeLogin, loginRecord, recordedTargets, loginAdvice } from './login-preflight.mjs';
 
 // No test runs a real CLI or reads the real keychain: the refresh and the probe are injected or a fixture binary.
 const routes = { roles: { 'worker-default': { engine: 'codex' }, 'code-review': { engine: 'codex' }, 'code-review-checker': { engine: 'claude' } } };
@@ -16,6 +16,20 @@ test('targets: each engine in the profile its roles run with, deduplicated', () 
     .map(({ engine, profile, uses }) => ({ engine, profile, uses }));
   assert.deepEqual(claudeWorker.at(-1), { engine: 'claude', profile: '/home/owner/.claude', uses: ['remark-check', 'worker-claude'] });
   assert.deepEqual(loginTargets({ roles: { autoreview: { engine: 'kimi' } } }, 'worker-default', env), [], 'legacy pins name no checked role');
+});
+
+test('MONO-584: a complex Claude worker and its remark check use the default profile', async () => {
+  const worker = { engine: 'claude', model: 'claude-fixture-missing', effort: 'xhigh',
+    provider: { id: 'anthropic', endpoint: null }, credentialEnv: null };
+  const pins = { workerTransport: 'claude-cli', roles: { ...routes.roles, 'worker-complex': worker } };
+  const targets = loginTargets(pins, 'worker-complex', env);
+  assert.deepEqual(targets.at(-1).uses, ['remark-check', 'worker-complex']);
+  assert.equal(targets.at(-1).profile, '/home/owner/.claude');
+  assert.equal(targets.at(-1).env.CODEX_HOME, undefined);
+  await assert.rejects(requireLogins(pins, 'worker-complex', { env: { ...env, MONO_LOGIN_PROBE_BIN: probeBin },
+    ensure: async () => ({ status: 'unknown' }), probe: async (engine, profile) => engine !== 'claude' || !!profile.CLAUDE_CONFIG_DIR }),
+  /worker-complex \(claude-fixture-missing\).*войди в Claude/);
+  assert.match(checkModels(pins).refusal, /claude-fixture-missing \(worker-complex\).*неизвестна/);
 });
 
 test('a logged-out Claude gets the existing refresh once, forced; restored passes, still out is expired', async () => {

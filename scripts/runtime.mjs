@@ -466,25 +466,27 @@ export function streamFailureCause(stdout) {
   }
   return null;
 }
-function logTail(file, bytes) {
-  const size = fs.statSync(file).size, start = Math.max(0, size - bytes), buffer = Buffer.alloc(size - start);
+function logTail(file, bytes, offset) {
+  const size = fs.statSync(file).size;
+  if (size <= offset) return "";
+  const start = Math.max(offset, size - bytes), buffer = Buffer.alloc(size - start);
   const fd = fs.openSync(file, "r");
   try { fs.readSync(fd, buffer, 0, buffer.length, start); } finally { fs.closeSync(fd); }
   const text = buffer.toString("utf8");
-  return start > 0 ? text.slice(text.indexOf("\n") + 1) : text;
+  return start > offset ? text.slice(text.indexOf("\n") + 1) : text;
 }
 // Why a worker died, from the last 64 KB of its attempt log: capacity | rate-limit | network | model | other; null when
 // unreadable. `model`: the run ended on an error result and Claude Code's stderr beside the log named the model unknown.
-export function workerDeathCause(logFile, bytes = 64 * 1024) {
+export function workerDeathCause(logFile, bytes = 64 * 1024, { logOffset = 0, stderrOffset = 0 } = {}) {
   let text;
-  try { text = logTail(logFile, bytes); } catch { return null; }
+  try { text = logTail(logFile, bytes, logOffset); } catch { return null; }
   const found = streamFailureCause(text);
   if (found) return found;
   try {
     const last = text.split("\n").filter(line => line.trim()).at(-1);
     const event = last ? JSON.parse(last) : null;
     if (logFile.endsWith(".jsonl") && event?.type === "result" && event.is_error === true &&
-        MODEL_UNAVAILABLE[0].test(logTail(logFile.replace(/\.jsonl$/, ".stderr.log"), bytes))) return MODEL_CAUSE;
+        MODEL_UNAVAILABLE[0].test(logTail(logFile.replace(/\.jsonl$/, ".stderr.log"), bytes, stderrOffset))) return MODEL_CAUSE;
   } catch {}
   return "other";
 }
@@ -716,6 +718,31 @@ export function resolveRole(role, config = {}, { configDigest, ...options } = {}
   const route = roles[role];
   return { ...route, fingerprint: digest({ route, configDigest: configDigest ?? digest(config) }) };
 }
+export const WORKER_ROLES = ['worker-default', 'worker-complex', 'worker-claude'];
+
+export function explicitWorkerRoute(role, config, packRoot) {
+  const override = config.models?.roles?.[role];
+  if (!['model', 'engine', 'transport'].some(field => override?.[field] !== undefined)) return null;
+  return resolveRole(role, { models: { roles: { [role]: override } } }, { packRoot });
+}
+
+export function workerTransportName(config, role, { packRoot, transport = config.orchestration?.transport } = {}) {
+  if (transport != null) return transport;
+  const policyRole = role === 'worker-complex' ? role : 'worker-default';
+  return explicitWorkerRoute(policyRole, config, packRoot)?.engine === 'claude' ? 'claude-cli' : 'codex-cli';
+}
+
+export function resolveWorkerRole(role, config, transport, { packRoot, skillsRoot, configDigest = digest(config) } = {}) {
+  const options = { packRoot, skillsRoot, configDigest };
+  const policyRole = role === 'worker-claude' ? 'worker-default' : role;
+  const engine = TRANSPORT_ENGINES[transport];
+  const selected = resolveRole(policyRole, config, options);
+  if (selected.engine === engine) return selected;
+  // The explicit transport wins over a saved role of a different family. Claude's
+  // ordinary worker keeps the legacy Claude settings when its canonical role is GPT.
+  if (role === 'worker-claude') return resolveRole(role, config, options);
+  return resolveRole(role, { models: { roles: { [role]: { engine } } } }, options);
+}
 export function baseModelConfig(worktree, base) {
   return readBaseConfig(worktree, base);
 }
@@ -730,12 +757,14 @@ export function attemptModelConfig(worktree, base, { choices = true } = {}) {
 // Launch pins bind the worker and the review round roles; a launch prepared by an older pack pinned the
 // legacy reviewer instead (legacyReviewer), and both shapes stay valid until that attempt ends.
 export const REVIEW_ROUND_ROLES = ['code-review', 'code-review-checker'];
-export function resolveModelRoutes(worktree, base, role, { legacyReviewer = false, choices = true, ...options } = {}) {
+export function resolveModelRoutes(worktree, base, role, { legacyReviewer = false, choices = true, workerTransport, ...options } = {}) {
   const { config, configDigest } = attemptModelConfig(worktree, base, { choices });
   need(['worker-default', 'worker-complex', 'worker-claude', 'second-voice'].includes(role), 'unsupported launch role');
   const pinned = [...new Set([role, ...(legacyReviewer ? ['autoreview'] : REVIEW_ROUND_ROLES)])];
-  return { base, configDigest, ...(choices ? { choices: true } : {}),
-    roles: Object.fromEntries(pinned.map(name => [name, resolveRole(name, config, { ...options, configDigest })])) };
+  const routeOptions = { ...options, configDigest };
+  return { base, configDigest, ...(choices ? { choices: true } : {}), ...(workerTransport ? { workerTransport } : {}),
+    roles: Object.fromEntries(pinned.map(name => [name, workerTransport && name === role
+      ? resolveWorkerRole(name, config, workerTransport, routeOptions) : resolveRole(name, config, routeOptions)])) };
 }
 
 if (isMain(import.meta.url)) {

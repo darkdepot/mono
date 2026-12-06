@@ -1,12 +1,20 @@
 import { codexCli } from "./transports/codex-cli.mjs";
 import { claudeCli } from "./transports/claude-cli.mjs";
 import { readJsonLines } from "./transports/journal.mjs";
+import { workerTransportName } from "./runtime.mjs";
 
 // Consumers use capabilities; journal events and CLI options belong to implementations.
 export const workerTransports = Object.freeze({ "codex-cli": codexCli, "claude-cli": claudeCli });
 
 export function workerTransport(transport) {
   return Object.hasOwn(workerTransports, transport) ? workerTransports[transport] : null;
+}
+
+export function selectWorkerAttempt(config, requestedRole, options) {
+  const transport = workerTransport(workerTransportName(config, requestedRole, options));
+  const role = requestedRole === undefined ? transport?.workerRoles[0] : requestedRole;
+  if (!transport?.workerRoles.includes(role)) throw new Error("unsupported managed worker role/transport on BASE");
+  return { transport, role };
 }
 
 export function workerLog(filename) {
