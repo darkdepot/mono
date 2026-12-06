@@ -9,7 +9,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { validateModels, validateLanding, withLockSync } from './runtime.mjs';
+import { isDeepStrictEqual } from 'node:util';
+import { validateModels, validateLanding, withLockSync, workerTransportConflict, WORKER_ROLES } from './runtime.mjs';
 import { qaRecipeSource } from './qa-recipe.mjs';
 
 export const SETTINGS_DEFAULTS_FILE = 'scripts/settings-defaults.json';
@@ -467,6 +468,19 @@ export function choicePlan(input, values, { unless, packRoot } = {}) {
   if (partChoice) validateDesignConfig(after.design);
   return { file: intoChoices ? choicesFile : mainFile, current, before, after };
 }
+
+// The main file supplies the transport and both files supply the role overrides.
+export function workerChoiceWarnings(before, after, { packRoot, beforeTransport, transport }) {
+  const conflicts = ['worker-default', 'worker-complex']
+    .map(role => workerTransportConflict(after, role, { packRoot, transport: transport ?? null }))
+    .filter(Boolean);
+  if (!conflicts.length) return [];
+  const workerChanged = (beforeTransport ?? null) !== (transport ?? null) ||
+    WORKER_ROLES.some(role => !isDeepStrictEqual(before.models?.roles?.[role], after.models?.roles?.[role]));
+  if (workerChanged) throw new Error(conflicts.join('; '));
+  return conflicts.map(conflict => conflict + '. Исполнитель не запустится до исправления настроек.');
+}
+
 export function writeChoice(repo, values, { unless } = {}) {
   const main = path.join(repo, CONFIG_FILE);
   if (!fs.existsSync(main)) throw new Error(`choice: ${CONFIG_FILE} missing; create it with project-config.mjs --write`);

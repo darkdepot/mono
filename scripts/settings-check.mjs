@@ -14,11 +14,11 @@ import { isDeepStrictEqual } from 'node:util';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, engineFamily, explicitWorkerRoute, isMain, processTable, readJson, resolveWorkerRole, REVIEW_ROUND_ROLES,
-  stateRoot, validateModels, withLockSync, workerTransportConflict, workerTransportName } from './runtime.mjs';
+  stateRoot, validateModels, withLockSync, workerTransportConflict, workerTransportName, WORKER_ROLES } from './runtime.mjs';
 import { CHOICES_FILE, CONFIG_FILE, GREPTILE_MODES, SETTINGS_DEFAULTS_FILE, SETTINGS_LOCK_OPTIONS, deprecatedFields, isOldShape, overlayChoices,
   choicePlan, modelChoiceRole, packDefaults, productId, readSettings, resolveAliases, roleRoute, sameSettingsBytes, settingsLockFile,
   settingsSnapshot, shipBotMode, SETTINGS_HOSTS as HOSTS,
-  writeFileAtomic, writeFileBytesAtomic } from './settings.mjs';
+  workerChoiceWarnings, writeFileAtomic, writeFileBytesAtomic } from './settings.mjs';
 import { greptileBranchOffer, readGreptileConfig } from './greptile-settings.mjs';
 import { claudeProfiles, cwdOf, installRecord, installed, pluginCopies } from './pack-install.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
@@ -316,8 +316,7 @@ async function checkChangedModels(before, after, options) {
   const previous = before.models?.roles ?? {}, next = after.models?.roles ?? {};
   let claudeWorker;
   try {
-    const conflict = workerTransportConflict(after, 'worker-default', { transport: options.transport ?? null, packRoot });
-    if (conflict) throw new Error(conflict);
+    for (const warning of workerChoiceWarnings(before, after, options)) warnings.add(warning);
     if (isDeepStrictEqual(before.models, after.models)) return [...warnings];
     claudeWorker = workerAssignments({ ...after, orchestration: { transport: options.transport } }, packRoot)
       .some(({ name }) => name === 'claude-cli');
@@ -357,15 +356,18 @@ async function startupModels(config, { sessionHost, roles, packRoot, workers, ..
   try { checkModelShape(config, packRoot); }
   catch (error) { return { errors: [error.message], warnings: [] }; }
   const defaults = packDefaults(packRoot).models, routes = [], errors = new Set(), warnings = reviewWarnings(config, packRoot, [sessionHost]);
-  try {
-    const conflict = workerTransportConflict(config, 'worker-default', { packRoot });
-    if (conflict) warnings.add(conflict + '. Сохранённый выбор транспорта действует для запуска.');
-  } catch (error) { errors.add(error.message); }
   for (const role of Object.keys(config.models?.roles ?? {})) {
     if (!Object.hasOwn(defaults.roles, role)) errors.add(`models: unknown role ${role}`);
   }
   for (const role of new Set(roles ?? callableRoles(config, sessionHost, defaults, workers))) {
     try {
+      if (WORKER_ROLES.includes(role)) {
+        const conflict = workerTransportConflict(config, role, { packRoot });
+        if (conflict) {
+          errors.add(conflict + '. Запуск исполнителя остановится до исправления настроек.');
+          continue;
+        }
+      }
       const worker = workers.find(entry => entry.role === role);
       const route = worker
         ? resolveWorkerRole(role, modelScope(config, [role === 'worker-claude' ? 'worker-default' : role], defaults), worker.name, { packRoot })
@@ -650,8 +652,9 @@ export async function settingsChoose({ repo, values, unless, packRoot = OWN_ROOT
     const input = settingsSnapshot(repo);
     const saved = await checkedSettingsWrite(input, async () => {
       const { file, current, before, after } = choicePlan(input, values, { unless, packRoot });
-      const transport = (file === input.mainFile ? current : input.main).orchestration?.transport;
-      const warnings = await checkChangedModels(before, after, { ...options, transport });
+      const beforeTransport = input.main.orchestration?.transport;
+      const transport = file === input.mainFile ? current.orchestration?.transport : beforeTransport;
+      const warnings = await checkChangedModels(before, after, { ...options, beforeTransport, transport });
       // Dispatch reads only the main-file transport. Keep the MONO-572 Linear probe outside the lock.
       if (Object.hasOwn(values, 'orchestration.transport') || Object.hasOwn(values, 'orchestration')) {
         if (file !== input.mainFile) throw choiceRefusal('orchestration.transport is read from the main settings file; rewrite the file to the new shape first (settings-check.mjs)');
@@ -749,7 +752,8 @@ export async function settingsApply({ repo, consent, rewrite = false, follow = [
   const offers = legacyOffers(overlayChoices(input.main, input.choices), packRoot);
   for (const role of latest) if (!offers.some(offer => offer.role === role)) throw new Error(`no older-model offer for ${role}`);
   const alias = role => offers.find(offer => offer.role === role).alias;
-  const options = { repo, packRoot, home, env, root, host, transport: input.main.orchestration?.transport };
+  const beforeTransport = input.main.orchestration?.transport;
+  const options = { repo, packRoot, home, env, root, host, beforeTransport, transport: beforeTransport };
   if (!rewrite) {
     const values = Object.fromEntries(latest.map(role => [`models.roles.${role}.model`, alias(role)]));
     const saved = await checkedSettingsWrite(input, async () => {

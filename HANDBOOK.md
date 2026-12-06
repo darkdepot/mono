@@ -1935,10 +1935,10 @@ model route using the two files' effective settings. The catalog and login
 probes run before the settings lock. The save checks that both files still
 match the probed inputs. A login probe that cannot confirm its result allows
 saving with a warning. The startup check shows the same model and login
-errors for callable roles. Saving rejects a conflict between an explicit
-transport and the explicitly chosen `worker-default` family. Startup warns
-about older saved conflicts and checks both transports when the ordinary
-and complex worker routes use different families.
+errors for callable roles, including conflicts between an explicit transport
+and a selected worker family. Changes to worker roles or transport must
+resolve these conflicts. Other saves warn that the affected worker cannot
+launch until its settings are fixed.
 [Model choices](references/settings-check.md#model-choices)
 
 An old-shape file is rewritten only with the owner's «да»

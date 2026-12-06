@@ -14,6 +14,7 @@ import { settingsCheck, settingsApply, settingsChoose, settingsRefuse, readersSt
 import { probeLoginStatus } from './login-preflight.mjs';
 import { effectiveSummary } from './settings-compare.mjs';
 import { latestDesignApproval } from './idea-gate.mjs';
+import { resolveWorkerPins, spawnWorker } from './orchestrator/launch.mjs';
 
 const OWN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const defaults = packDefaults();
@@ -730,15 +731,88 @@ test('MONO-581: apply refuses a GPT worker alias against an explicit Claude tran
   assert.equal(fs.readFileSync(choices, 'utf8'), priorChoices);
 });
 
-test('MONO-584: a legacy conflict warns at startup and either direction of a new conflict refuses the write', async t => {
+test('MONO-645: saving QA, startup and a new launch agree about the worker conflict', async t => {
+  for (const role of ['worker-default', 'worker-complex']) {
+    for (const explicit of [true, false]) {
+      const f = fixture(t, { orchestration: { transport: 'claude-cli' },
+        models: { roles: { [role]: explicit ? { model: 'gpt-latest' } : { effort: 'medium' } } } });
+      const before = f.read();
+      const saved = await chooseQa(f);
+      const conflict = new RegExp(`${role} .*выбранная семья противоречит orchestration\\.transport=claude-cli`);
+      const warnings = saved.warnings.join('\n');
+      if (explicit) assert.match(warnings, new RegExp(conflict.source + '.*не запустится до исправления'));
+      else assert.doesNotMatch(warnings, conflict);
+      assert.deepEqual(f.read(), { ...before, models: { roles: { ...before.models.roles, qa: gptQa } } });
+
+      const startup = await settingsCheck(f.options);
+      assert.doesNotMatch(startup.warnings.join('\n'), conflict);
+      const callable = role === 'worker-default' ? 'worker-claude' : role;
+      const scoped = await settingsCheck({ ...f.options, roles: [callable] });
+      if (explicit) {
+        assert.equal(startup.errors.length, 1);
+        assert.match(startup.errors[0], conflict);
+        assert.deepEqual(scoped.errors, startup.errors);
+        assert.deepEqual((await settingsCheck({ ...f.options, roles: ['qa'] })).errors, []);
+      } else {
+        assert.deepEqual(startup.errors, []);
+        assert.deepEqual(scoped.errors, []);
+      }
+
+      const git = (...args) => {
+        const result = spawnSync('git', ['-C', f.repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+          '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { encoding: 'utf8' });
+        assert.equal(result.status, 0, result.stderr);
+        return result.stdout.trim();
+      };
+      git('init', '-b', 'main');
+      git('add', CONFIG_FILE);
+      git('commit', '-m', 'saved worker settings');
+      const request = { root: f.options.root, worktree: f.repo, base: git('rev-parse', 'HEAD'),
+        issue: 'MONO-645', role: callable };
+      if (explicit) await assert.rejects(spawnWorker(request), conflict);
+      else assert.equal(resolveWorkerPins(request).roles[callable].engine, 'claude');
+    }
+  }
+});
+
+test('MONO-645: apply allows a QA alias, refuses a conflicting worker alias and allows restoring inheritance', async t => {
+  for (const role of ['worker-default', 'worker-complex']) {
+    const roles = {
+      [role]: { model: defaults.models.legacyNames[role].gpt[0] },
+      qa: { model: defaults.models.legacyNames.qa.claude[0] },
+    };
+    const f = fixture(t, { orchestration: { transport: 'claude-cli' }, models: { roles } });
+    const choices = path.join(f.repo, CHOICES_FILE), priorChoices = '{"design":{"tool":"figma"}}\n';
+    fs.writeFileSync(choices, priorChoices);
+    const before = f.bytes();
+    const apply = async options => {
+      const { consent } = await settingsCheck({ ...f.options, roles: [] });
+      return settingsApply({ ...f.options, consent, ...options });
+    };
+    const reason = new RegExp(`${role} .*выбранная семья противоречит orchestration\\.transport=claude-cli`);
+    await assert.rejects(apply({ latest: [role] }), reason);
+    assert.equal(f.bytes(), before);
+    assert.equal(fs.readFileSync(choices, 'utf8'), priorChoices);
+    const saved = await apply({ latest: ['qa'] });
+    assert.match(saved.warnings.join('\n'), new RegExp(reason.source + '.*не запустится до исправления'));
+    assert.equal(f.bytes(), before);
+    assert.deepEqual(JSON.parse(fs.readFileSync(choices, 'utf8')),
+      { design: { tool: 'figma' }, models: { roles: { qa: { model: 'claude-latest' } } } });
+
+    const fix = fixture(t, { orchestration: { transport: 'claude-cli' },
+      models: { roles: { [role]: { model: model(role, 'gpt') } } } });
+    fs.writeFileSync(path.join(fix.repo, CHOICES_FILE), priorChoices);
+    const shown = await settingsCheck({ ...fix.options, roles: [] });
+    const repaired = await settingsApply({ ...fix.options, consent: shown.consent, rewrite: true, follow: [role] });
+    assert.doesNotMatch(repaired.warnings.join('\n'), reason);
+    assert.equal(fix.read().models?.roles?.[role]?.model, undefined);
+    assert.deepEqual((await settingsCheck(fix.options)).errors, []);
+  }
+});
+
+test('MONO-584: either direction of a new worker conflict refuses the write', async t => {
   const role = 'worker-default';
   const reason = /worker-default .*orchestration\.transport/;
-  const old = fixture(t, { orchestration: { transport: 'claude-cli' }, models: { roles: { [role]: { model: 'gpt-latest' } } } });
-  const read = await settingsCheck({ ...old.options, roles: [] });
-  assert.deepEqual(read.errors, []);
-  assert.match(read.warnings.join('\n'), reason);
-  assert.equal(read.delivery.transport, 'claude-cli');
-
   const codex = fixture(t, { orchestration: { transport: 'codex-cli' } });
   const choices = path.join(codex.repo, CHOICES_FILE), priorChoices = '{"design":{"tool":"figma"}}\n';
   fs.writeFileSync(choices, priorChoices);
@@ -751,6 +825,23 @@ test('MONO-584: a legacy conflict warns at startup and either direction of a new
   const prior = claude.bytes();
   await assert.rejects(settingsChoose({ ...claude.options, values: { 'orchestration.transport': 'codex-cli' } }), reason);
   assert.equal(claude.bytes(), prior);
+});
+
+test('MONO-645: a transport or legacy worker edit must leave both workers compatible', async t => {
+  const f = fixture(t, { orchestration: { transport: 'claude-cli' }, models: { roles: {
+    'worker-default': { model: 'gpt-latest' },
+    'worker-complex': { model: 'claude-latest' },
+    'worker-claude': { model: 'sonnet' },
+  } } });
+  const before = f.bytes();
+  const choose = values => settingsChoose({ ...f.options, values });
+  await assert.rejects(choose({ 'models.roles.worker-claude.effort': 'medium' }), /worker-default .*orchestration\.transport=claude-cli/);
+  await assert.rejects(choose({ 'orchestration.transport': 'codex-cli' }), /worker-complex .*orchestration\.transport=codex-cli/);
+  assert.equal(f.bytes(), before);
+  assert.equal(fs.existsSync(path.join(f.repo, CHOICES_FILE)), false);
+  await choose({ 'orchestration.transport': 'codex-cli', 'models.roles.worker-complex.model': 'gpt-latest' });
+  assert.equal(f.read().orchestration.transport, 'codex-cli');
+  assert.equal(f.read().models.roles['worker-complex'].model, 'gpt-latest');
 });
 
 test('MONO-584: startup probes both transports in either order and legacy worker-claude does not select a family', async t => {
