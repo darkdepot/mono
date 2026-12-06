@@ -70,6 +70,8 @@ Use session evidence for «Модель оркестратора: <модель 
 GPT route without an engine stays GPT. Use native providers. The [launch and
 admission rules](second-voice.md) cover fresh sessions and mandatory checks.
 A family match with the author warns on save and records «противовес той же семьи».
+On Codex, Second Voice shares the code reviewer's delegation settings and
+model catalog rewrite. A helper call invalidates the conclusion.
 
 ## Launch evidence
 

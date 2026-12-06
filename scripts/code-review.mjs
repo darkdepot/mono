@@ -9,6 +9,7 @@ import { digest, atomicJson, readJson, processStart, processStartEpoch, resolveR
 export { NETWORK_SIGNS };
 import { ensureClaudeLogin, claudeLoginFailure, LOGIN_FAILURE_REASON } from './claude-login.mjs';
 import { acquireHostSlot, SLOT_POLL_MS } from './host-slots.mjs';
+import { CODEX_REVIEW_TOOL_OVERRIDES, decodeChildBytes, writeCodexReviewCatalog } from './codex-review-tools.mjs';
 
 export const DANGER_CASES = ['data', 'security', 'gate-bypass', 'gate-stall', 'silent-result', 'readiness', 'unknown'];
 const text = value => typeof value === 'string' && value.trim().length > 0;
@@ -90,10 +91,6 @@ export function reviewContractDigest(contract, identity) {
 }
 function exact(value, keys) {
   requireValue(object(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key)), 'response fields differ from schema');
-}
-function decodeChildBytes(value) {
-  try { return typeof value === 'string' ? value : new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(value ?? Buffer.alloc(0)); }
-  catch { throw new Error('child process output unreadable: non-UTF8 stream'); }
 }
 // raw: exact bytes (blobs, identity reads). Otherwise text: Git path listings are
 // decoded leniently because names are raw bytes; file content must be valid UTF-8.
@@ -326,31 +323,13 @@ export function roleInvocation(role, route, { scratch, worktree, schemaFile }) {
     const auth = path.join(home, 'auth.json');
     if (!fs.existsSync(auth)) fs.symlinkSync(path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'auth.json'), auth);
     env.CODEX_HOME = home;
-    // Model metadata can override feature flags. Retain the native model and instructions,
-    // but remove tool selectors that would reopen writing, delegation or code-mode tools.
-    const catalogResult = spawnSync('codex', ['debug', 'models', '--bundled'], {
-      cwd: scratch, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000, maxBuffer: 16 * 1024 * 1024,
-    });
-    requireValue(catalogResult.status === 0 && !catalogResult.error, 'installed Codex model catalog unavailable');
-    let catalog;
-    const catalogSource = decodeChildBytes(catalogResult.stdout);
-    decodeChildBytes(catalogResult.stderr);
-    try { catalog = JSON.parse(catalogSource); } catch { throw new Error('installed Codex model catalog unreadable'); }
-    requireValue(catalog.models?.some(model => model.slug === route.model), 'native model missing from installed catalog');
-    for (const model of catalog.models) Object.assign(model, { apply_patch_tool_type: null, experimental_supported_tools: [],
-      tool_mode: 'direct', multi_agent_version: 'disabled', node_repl_disabled: true, supports_search_tool: false });
-    // Native diagnostics stay transient; only the outgoing catalog is retained.
-    const catalogFile = path.join(scratch, 'models.json');
-    fs.writeFileSync(catalogFile, JSON.stringify(catalog));
+    const catalogFile = writeCodexReviewCatalog(route.model, { cwd: scratch, env });
 
     return { ...common, command: 'codex', args: ['exec', '--ignore-user-config', '--ignore-rules',
     '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only', '--cd', scratch, '--json',
     '--model', route.model, '-c', `model_catalog_json=${JSON.stringify(catalogFile)}`, '-c', `model_reasoning_effort=${JSON.stringify(route.effort)}`,
     '-c', 'approval_policy="never"', '-c', 'shell_environment_policy.inherit="all"', '-c', 'project_doc_max_bytes=0', '-c', 'web_search="disabled"', '-c', 'mcp_servers={}',
-    '-c', 'features.apps=false', '-c', 'features.multi_agent=false', '-c', 'features.hooks=false',
-    '-c', 'agents.enabled=false', '-c', 'tools.experimental_request_user_input.enabled=false', '-c', 'tools.update_plan.enabled=false',
-    ...['plugins', 'remote_plugin', 'apps', 'multi_agent', 'multi_agent_v2', 'goals', 'image_generation', 'view_image', 'browser_use', 'computer_use',
-      'in_app_browser', 'in_app_local_automation', 'memories', 'skill_search', 'skill_mcp_dependency_install', 'tool_suggest', 'sleep_tool', 'code_mode', 'code_mode_host'].flatMap(name => ['-c', `features.${name}=false`]),
+    ...CODEX_REVIEW_TOOL_OVERRIDES,
     '--output-schema', schemaFile, '-'] };
   }
   assertReadableWorktree(worktree);

@@ -20,8 +20,9 @@ node "<pack>/scripts/agent-launch.mjs" second-voice --host "<claude-code|codex>"
 The launcher resolves the current product choice and starts a fresh process
 on that family. Claude uses `claude -p --strict-mcp-config` with read tools and
 an empty MCP config. GPT uses `codex exec` with the [U1 probe flags](../scripts/fixtures/codex-gpt-rights-probe/README.md#флаги-и-изоляция)
-and a private Codex home using the existing subscription login. Its rollout
-is copied next to the stream log. Keep the command on the foreground where
+and a private Codex home using the existing subscription login. It uses the
+code reviewer's tool overrides and bundled model catalog rewrite to disable
+delegation. Its rollout is copied next to the stream log. Keep the command on the foreground where
 required by the stage. Each review process gets 600 seconds. Allow extra time
 for route checks before launch. If the host yields while the command is
 running, wait for that command to finish.
@@ -31,13 +32,17 @@ The JSON carries the `verdict`, objections in `conclusion`, model and session
 evidence. Exit 0 accompanies `approve`. A `block` returns exit 1 and names the
 role, model and blocker on stderr. A launch refusal or incomplete answer
 returns nonzero with a reason on stderr and empty stdout.
+An observed Codex helper call, including an unfinished call, returns
+«второе мнение вызвало помощника» with empty stdout. The call leaves the
+mandatory check without a conclusion.
 
 Keep `recordNote`, when present, for either verdict. Add it verbatim as the
 visible line «противовес той же семьи» in the stage document, approval
 comment or package record, as directed by the stage. Confirm the line during
 read-back.
 
-For mandatory checks, hold the applicable approval and writes after a blocker.
+For mandatory checks, hold the applicable approval and writes when the
+conclusion is missing or raises a blocker.
 Send the corrected draft and blocker disposition to a fresh Second Voice
 session within the stage's review limits. Proceed once its conclusion on that
 version is `approve`. For advisory checks, identify the check as advisory in

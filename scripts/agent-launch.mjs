@@ -9,6 +9,7 @@ import { checkSettingsModels } from './login-preflight.mjs';
 import { packDefaults, readSettings, roleRoute } from './settings.mjs';
 import { engineFamily, isMain, stderrInfraCause, streamFailureCause } from './runtime.mjs';
 import { U1_CODEX_FEATURES } from './codex-gpt-rights-evidence.mjs';
+import { CODEX_REVIEW_TOOL_OVERRIDES, writeCodexReviewCatalog } from './codex-review-tools.mjs';
 import { codeScoutReads, codeScoutServer } from './scout-code-tools.mjs';
 
 const packRoot = path.resolve(import.meta.dirname, '..');
@@ -141,6 +142,14 @@ const unknownCodexResult = 'неизвестный вид результата �
 const incompleteCodexCommand = 'команда не завершилась к концу хода';
 const codexCommand = call => call.type === 'function_call' && ['exec_command', 'write_stdin'].includes(call.name);
 const codexExternalFunction = call => call.type === 'function_call' && /^(?:mcp__|web(?:$|[._]))/u.test(call.namespace || call.name);
+const helperCallReason = 'второе мнение вызвало помощника';
+
+function codexHelperCall(event) {
+  const call = event.payload;
+  return event.type === 'response_item' && ['function_call', 'custom_tool_call'].includes(call?.type) &&
+    (call.namespace === 'collaboration' || call.name === 'spawn_agent' ||
+      call.name === 'collaboration' || call.name?.startsWith('collaboration.'));
+}
 
 function parseJson(text) {
   try { return JSON.parse(text); }
@@ -275,6 +284,7 @@ export function verifyAgentModel(events, route, { turn, native = false, transcri
       reject(route.role, route, 'журнал хода Codex не подтвердил модель и усилие' +
         (context ? ` (записано ${context.model}, ${context.effort})` : ''));
     }
+    if (route.role === 'second-voice' && scoped.some(codexHelperCall)) reject(route.role, route, helperCallReason);
     const failure = codexTurnFailure(scoped, turn);
     if (failure) reject(route.role, route, `инструмент Codex вернул ошибку: ${failure}`);
     return { model: context.model, effort: context.effort, turn };
@@ -474,9 +484,12 @@ function runCodexVoice(route, options) {
   fs.symlinkSync(auth, path.join(env.CODEX_HOME, 'auth.json'));
   const schema = path.join(cwd, 'conclusion.json');
   fs.writeFileSync(schema, JSON.stringify(conclusionSchema));
+  const catalogFile = writeCodexReviewCatalog(route.model, { cwd, env });
   const args = ['exec', '--json', '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check',
     '-s', 'read-only', '--model', route.model, '-c', `model_reasoning_effort=${JSON.stringify(route.effort)}`,
-    '-c', 'approval_policy="never"', '-c', 'web_search="disabled"', '-c', 'mcp_servers={}',
+    '-c', `model_catalog_json=${JSON.stringify(catalogFile)}`,
+    '-c', 'approval_policy="never"', '-c', 'project_doc_max_bytes=0', '-c', 'web_search="disabled"', '-c', 'mcp_servers={}',
+    ...CODEX_REVIEW_TOOL_OVERRIDES,
     ...U1_CODEX_FEATURES.flatMap(name => ['--disable', name]), '--output-schema', schema, '-'];
   const prompt = fs.readFileSync(options.prompt, 'utf8');
   if (!prompt.trim()) reject(route.role, route, 'файл задания пуст');
@@ -514,6 +527,8 @@ function runCodexVoice(route, options) {
     reject(route.role, route, 'журнал Codex не подтвердил завершённый свежий ход');
   }
   const proof = verifyAgentModel(records, route, { turn });
+  if (events.some(event => ['item.started', 'item.updated', 'item.completed'].includes(event.type) &&
+      event.item?.type === 'collab_tool_call')) reject(route.role, route, helperCallReason);
   const final = events.filter(event => event.type === 'item.completed' && event.item?.type === 'agent_message').at(-1);
   if (!final || !events.some(event => event.type === 'turn.completed') ||
       events.some(event => ['error', 'turn.failed'].includes(event.type) || event.item?.type === 'error')) {
