@@ -288,10 +288,14 @@ function workerFamilyConflict(config, transport, packRoot) {
 }
 
 function workerAssignments(config, packRoot) {
+  const explicitTransport = config.orchestration?.transport != null;
   return ['worker-default', 'worker-complex'].map(policyRole => {
     const name = workerTransportName(config, policyRole, { packRoot });
     const transport = workerTransport(name);
-    return { name, role: policyRole === 'worker-complex' ? transport?.complexRole : transport?.workerRoles[0] };
+    const fallback = !explicitTransport && !explicitWorkerRoute(policyRole, config, packRoot);
+    const source = explicitTransport ? 'orchestration.transport'
+      : fallback ? `по умолчанию для ${policyRole}` : `семья роли ${policyRole}`;
+    return { name, role: policyRole === 'worker-complex' ? transport?.complexRole : transport?.workerRoles[0], source, fallback };
   });
 }
 
@@ -590,12 +594,17 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
     .map(transport => ({ transport, ...(host?.delivery ?? deliveryReadiness)(transport, { cwd: repo, env }) }));
   if (deliveries.length) result.delivery = deliveries[0];
   if (deliveries.length > 1) result.complexDelivery = deliveries[1];
-  const unavailable = deliveries.filter(({ ok }) => !ok).map(({ transport, reason }) =>
-    `Исполнитель задач ${transport} (orchestration.transport) не сможет вести задачи на этом компьютере: ${reason}.`);
+  const unavailable = deliveries.filter(({ ok }) => !ok).map(({ transport, reason }) => {
+    const sources = [...new Set(workers.filter(({ name }) => name === transport).map(({ source }) => source))];
+    return `Исполнитель задач ${transport} (${sources.join(', ')}) не сможет вести задачи на этом компьютере: ${reason}.`;
+  });
   result.text = [...unavailable, result.text].filter(Boolean).join('\n');
   const models = await startupModels(config, { sessionHost, roles, workers, packRoot, env, host });
   result.errors.push(...models.errors);
   result.warnings = models.warnings;
+  const [ordinary, complex] = workers;
+  if (ordinary?.name === 'claude-cli' && complex?.name === 'codex-cli' && complex.fallback)
+    result.warnings.push('сложная попытка пойдёт через Codex; чтобы работать без Codex, выберите worker-complex на Claude');
   return result;
 }
 

@@ -773,6 +773,29 @@ test('MONO-584: startup probes both transports in either order and legacy worker
   assert.equal((await settingsCheck({ ...f.options, roles: [] })).delivery.transport, 'codex-cli');
 });
 
+test('MONO-584: startup explains the implicit Codex complex route and names each delivery source', async t => {
+  const warning = 'сложная попытка пойдёт через Codex; чтобы работать без Codex, выберите worker-complex на Claude';
+  const roles = { 'worker-default': { model: 'claude-latest' } };
+  for (const [orchestration, complex, fallback] of [
+    [{}, undefined, true],
+    [{}, { model: 'gpt-latest' }, false],
+    [{}, { model: 'claude-latest' }, false],
+    [{ transport: 'claude-cli' }, undefined, false],
+  ]) {
+    const f = fixture(t, { orchestration, models: { roles: {
+      ...roles, ...(complex ? { 'worker-complex': complex } : {}),
+    } } });
+    f.host.delivery = () => ({ ok: false, reason: 'fixture unavailable' });
+    const read = await settingsCheck({ ...f.options, roles: [] });
+    assert.equal(read.warnings.filter(line => line === warning).length, fallback ? 1 : 0);
+    assert.match(read.text, orchestration.transport
+      ? /claude-cli \(orchestration\.transport\) не сможет/
+      : /claude-cli \(семья роли worker-default(?:, [^)]+)?\) не сможет/);
+    if (fallback) assert.match(read.text, /codex-cli \(по умолчанию для worker-complex\) не сможет/);
+    if (complex?.model === 'gpt-latest') assert.match(read.text, /codex-cli \(семья роли worker-complex\) не сможет/);
+  }
+});
+
 test('MONO-581: startup reports a misspelled override even when checking another callable role', async t => {
   const f = fixture(t, { models: { roles: { qaa: { model: 'gpt-latest' } } } });
   const { errors } = await settingsCheck({ ...f.options, roles: ['qa'] });
