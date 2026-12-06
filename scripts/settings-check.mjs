@@ -14,10 +14,10 @@ import { isDeepStrictEqual } from 'node:util';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, engineFamily, explicitWorkerRoute, isMain, processTable, readJson, resolveWorkerRole, REVIEW_ROUND_ROLES,
-  stateRoot, validateModels, withLockSync, workerTransportName } from './runtime.mjs';
+  stateRoot, validateModels, withLockSync, workerTransportConflict, workerTransportName } from './runtime.mjs';
 import { CHOICES_FILE, CONFIG_FILE, GREPTILE_MODES, SETTINGS_DEFAULTS_FILE, SETTINGS_LOCK_OPTIONS, deprecatedFields, isOldShape, overlayChoices,
   choicePlan, modelChoiceRole, packDefaults, productId, readSettings, resolveAliases, roleRoute, sameSettingsBytes, settingsLockFile,
-  settingsSnapshot, shipBotMode, SETTINGS_HOSTS as HOSTS, TRANSPORT_ENGINES,
+  settingsSnapshot, shipBotMode, SETTINGS_HOSTS as HOSTS,
   writeFileAtomic, writeFileBytesAtomic } from './settings.mjs';
 import { greptileBranchOffer, readGreptileConfig } from './greptile-settings.mjs';
 import { claudeProfiles, cwdOf, installRecord, installed, pluginCopies } from './pack-install.mjs';
@@ -280,13 +280,6 @@ function reviewWarnings(config, packRoot, hosts = HOSTS) {
 }
 
 const SCOUT_KINDS = ['code', 'linear', 'web'];
-function workerFamilyConflict(config, transport, packRoot) {
-  if (!workerTransport(transport)) return null;
-  const route = explicitWorkerRoute('worker-default', config, packRoot);
-  if (!route || route.engine === TRANSPORT_ENGINES[transport]) return null;
-  return `worker-default (${route.model}): выбранная семья противоречит orchestration.transport=${transport}`;
-}
-
 function workerAssignments(config, packRoot) {
   const explicitTransport = config.orchestration?.transport != null;
   return ['worker-default', 'worker-complex'].map(policyRole => {
@@ -323,7 +316,7 @@ async function checkChangedModels(before, after, options) {
   const previous = before.models?.roles ?? {}, next = after.models?.roles ?? {};
   let claudeWorker;
   try {
-    const conflict = workerFamilyConflict(after, options.transport, packRoot);
+    const conflict = workerTransportConflict(after, 'worker-default', { transport: options.transport ?? null, packRoot });
     if (conflict) throw new Error(conflict);
     if (isDeepStrictEqual(before.models, after.models)) return [...warnings];
     claudeWorker = workerAssignments({ ...after, orchestration: { transport: options.transport } }, packRoot)
@@ -365,7 +358,7 @@ async function startupModels(config, { sessionHost, roles, packRoot, workers, ..
   catch (error) { return { errors: [error.message], warnings: [] }; }
   const defaults = packDefaults(packRoot).models, routes = [], errors = new Set(), warnings = reviewWarnings(config, packRoot, [sessionHost]);
   try {
-    const conflict = workerFamilyConflict(config, config.orchestration?.transport, packRoot);
+    const conflict = workerTransportConflict(config, 'worker-default', { packRoot });
     if (conflict) warnings.add(conflict + '. Сохранённый выбор транспорта действует для запуска.');
   } catch (error) { errors.add(error.message); }
   for (const role of Object.keys(config.models?.roles ?? {})) {

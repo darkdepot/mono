@@ -1167,6 +1167,84 @@ test('launch pins resolve BASE config and refuse unsupported transport before la
   }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
 
+test('MONO-646: new launches refuse conflicting routes and preexisting pins still resolve', async t => {
+  const { resolveWorkerPins, spawnWorker } = await import('./orchestrator/launch.mjs');
+  const { resolveModelRoutes, resolveRole } = await import('./runtime.mjs');
+  const { packDefaults } = await import('./settings.mjs');
+  const { verifyModelPins } = await import('./gate.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-worker-conflict-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+    GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
+  const git = (...args) => pass(run('git', args, root, env)).stdout.trim();
+  git('init', '-b', 'main');
+  const configure = (config, choices = {}) => {
+    write(path.join(root, '.agents/mono-workflow.config.json'), config);
+    write(path.join(root, '.agents/mono-workflow.choices.json'), choices);
+    git('add', '.');
+    git('commit', '--allow-empty', '-m', 'worker settings fixture');
+    return { root, worktree: root, base: git('rev-parse', 'HEAD'), issue: 'MONO-646', risk: 'risky', critical: null };
+  };
+  const model = packDefaults().models.roles['worker-default'].gpt.model;
+  const conflict = {
+    orchestration: { transport: 'claude-cli' },
+    models: { roles: { 'worker-default': { engine: 'codex', model, effort: 'xhigh' } } },
+  };
+  const previous = configure(conflict);
+  const oldRoutes = resolveModelRoutes(root, previous.base, 'worker-claude');
+  const oldPins = {
+    base: oldRoutes.base, configDigest: oldRoutes.configDigest, choices: true, workerTransport: 'claude-cli', roles: oldRoutes.roles,
+  };
+  const pinned = { ...previous, role: 'worker-claude', modelRoutes: oldPins };
+  assert.equal(JSON.stringify(resolveWorkerPins(pinned)), JSON.stringify(oldPins));
+  assert.doesNotThrow(() => verifyModelPins(pinned, previous.base));
+  const refusal = error => [`worker-default (${model})`, 'claude-cli', 'исправь настройки исполнителя']
+    .every(detail => error.message.includes(detail));
+  assert.throws(() => resolveWorkerPins(previous), refusal);
+  await assert.rejects(() => spawnWorker(pinned), refusal);
+
+  const fixed = configure({ ...conflict, orchestration: { transport: 'codex-cli' } });
+  assert.equal(resolveWorkerPins(fixed).roles['worker-default'].effort, 'xhigh');
+  assert.equal(JSON.stringify(resolveWorkerPins(pinned)), JSON.stringify(oldPins));
+  assert.doesNotThrow(() => verifyModelPins(pinned, fixed.base));
+
+  const { orchestration } = conflict;
+  const defaultClaude = resolveWorkerPins(configure({ orchestration }));
+  const defaults = resolveRole('worker-claude');
+  assert.equal(defaultClaude.roles['worker-claude'].model, defaults.model);
+  assert.equal(defaultClaude.roles['worker-claude'].effort, defaults.effort);
+
+  const effortOnly = { orchestration, models: { roles: {
+    'worker-default': { effort: 'low' },
+    'worker-complex': { effort: 'medium' },
+    'worker-claude': { model: 'sonnet', effort: 'xhigh' },
+  } } };
+  const ordinary = configure(effortOnly);
+  const complex = { ...ordinary, role: 'worker-complex' };
+  const ordinaryPins = resolveWorkerPins(ordinary);
+  const complexPins = resolveWorkerPins(complex);
+  assert.equal(ordinaryPins.workerTransport, 'claude-cli');
+  assert.equal(ordinaryPins.roles['worker-claude'].model, 'sonnet');
+  assert.equal(ordinaryPins.roles['worker-claude'].effort, 'low');
+  assert.equal(complexPins.roles['worker-complex'].effort, 'medium');
+  assert.doesNotThrow(() => verifyModelPins({ ...ordinary, modelRoutes: ordinaryPins }, ordinary.base));
+  assert.doesNotThrow(() => verifyModelPins({ ...complex, modelRoutes: complexPins }, complex.base));
+  const priorEffortPins = { ...ordinaryPins, roles: {
+    ...ordinaryPins.roles, 'worker-claude': resolveRole('worker-claude', effortOnly, { configDigest: ordinaryPins.configDigest }),
+  } };
+  const priorEffort = { ...ordinary, role: 'worker-claude', modelRoutes: priorEffortPins };
+  assert.equal(JSON.stringify(resolveWorkerPins(priorEffort)), JSON.stringify(priorEffortPins));
+  assert.doesNotThrow(() => verifyModelPins(priorEffort, ordinary.base));
+  assert.throws(() => verifyModelPins({ ...ordinary, modelRoutes: { ...priorEffortPins, roles: {
+    ...priorEffortPins.roles, 'worker-claude': { ...priorEffortPins.roles['worker-claude'], effort: 'high' },
+  } } }, ordinary.base), /fingerprint mismatch/);
+
+  const byFamily = configure({}, { models: { roles: { 'worker-complex': { model: 'claude-latest', effort: 'low' } } } });
+  const byFamilyPins = resolveWorkerPins({ ...byFamily, role: 'worker-complex' });
+  assert.equal(byFamilyPins.workerTransport, 'claude-cli');
+  assert.equal(byFamilyPins.roles['worker-complex'].effort, 'low');
+});
+
 test('installed collector accepts an all-Claude review from immutable BASE pins (AE2)', async () => {
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'mono-engines-'));
   const skills=path.join(root,'skills'),repo=path.join(root,'repo'),state=path.join(root,'state'),bin=path.join(root,'bin');
