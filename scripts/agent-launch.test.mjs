@@ -199,15 +199,135 @@ test('a failed Claude login probe from the Codex sandbox does not tell a logged-
   }), /claude \/login/);
 });
 
-test('Codex evidence uses the specified scout turn and compares both recorded fields', () => {
-  const fixture = path.join(root, 'scripts/fixtures/codex-gpt-rights-probe/rollouts/scout-code.jsonl');
-  const events = fs.readFileSync(fixture, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-  const turn = events.find(event => event.type === 'turn_context').payload.turn_id;
-  const route = { ...agentRoute(scout), role: 'scout' };
-  assert.deepEqual(verifyAgentModel(events, route, { turn }), { model: route.model, effort: route.effort, turn });
-  assert.throws(() => verifyAgentModel(events, { ...route, model: 'other' }, { turn }), /scout \(other\).*журнал хода/);
-  assert.throws(() => verifyAgentModel(events, { ...route, effort: 'low' }, { turn }), /журнал хода/);
-  assert.throws(() => verifyAgentModel(events, route, { turn: 'other' }), /журнал хода/);
+const codexScoutRoute = { ...agentRoute(scout), role: 'scout' };
+const codexToolError = error => error.message.startsWith(`scout (${codexScoutRoute.model}): инструмент Codex вернул ошибку`);
+const readRollout = (dir, name) => fs.readFileSync(path.join(root, 'scripts/fixtures', dir, name + '.jsonl'), 'utf8')
+  .trim().split('\n').map(line => JSON.parse(line));
+const recordedTurns = events => events.filter(event => event.type === 'turn_context').map(event => event.payload.turn_id);
+
+test('Codex evidence uses the specified scout turn and compares both recorded fields in live journals', async t => {
+  for (const name of ['scout-code', 'scout-linear', 'scout-web']) {
+    await t.test(name, () => {
+      const events = readRollout('codex-gpt-scout-live', name);
+      const [turn] = recordedTurns(events);
+      const { model, effort } = codexScoutRoute;
+      assert.deepEqual(verifyAgentModel(events, codexScoutRoute, { turn }), { model, effort, turn });
+      assert.throws(() => verifyAgentModel(events, { ...codexScoutRoute, model: 'other' }, { turn }), /scout \(other\).*журнал хода/);
+      assert.throws(() => verifyAgentModel(events, { ...codexScoutRoute, effort: 'low' }, { turn }), /журнал хода/);
+      assert.throws(() => verifyAgentModel(events, codexScoutRoute, { turn: 'other' }), /журнал хода/);
+    });
+  }
+});
+
+test('Codex rejects both old code scout turns with a failed command', async t => {
+  const events = readRollout('codex-gpt-rights-probe/rollouts', 'scout-code');
+  const turns = recordedTurns(events);
+  assert.equal(turns.length, 2);
+  for (const [index, turn] of turns.entries()) {
+    await t.test(`turn ${index + 1}`, () => {
+      assert.throws(() => verifyAgentModel(events, codexScoutRoute, { turn }), codexToolError);
+    });
+  }
+});
+
+test('Codex rejects a live missing Linear issue even though its exec script completed', () => {
+  const events = readRollout('codex-gpt-scout-live', 'scout-linear-missing');
+  const [turn] = recordedTurns(events);
+  assert.throws(() => verifyAgentModel(events, codexScoutRoute, { turn }), codexToolError);
+});
+
+const testTurn = 'selected-turn';
+const codexEvent = (type, fields = {}) => ({ type: 'event_msg', payload: { type, turn_id: testTurn, ...fields } });
+const taskStart = turn => codexEvent('task_started', { turn_id: turn });
+const expectedCodexProof = { model: codexScoutRoute.model, effort: codexScoutRoute.effort, turn: testTurn };
+const turnContext = { type: 'turn_context', payload: { turn_id: testTurn, model: expectedCodexProof.model, effort: expectedCodexProof.effort } };
+const codexResponse = (type, fields) => ({ type: 'response_item', payload: { type, ...fields } });
+const functionCall = (name, call_id = 'call', args = {}) => codexResponse('function_call', { name, call_id, arguments: JSON.stringify(args) });
+const functionOutput = (output, call_id = 'call') => codexResponse('function_call_output', { call_id, output });
+const customCall = codexResponse('custom_tool_call', { name: 'exec', call_id: 'script' });
+const customOutput = (...parts) => codexResponse('custom_tool_call_output', {
+  call_id: 'script', output: parts.map(text => ({ type: 'input_text', text })),
+});
+const commandOutput = (exit, body = '') => `Chunk ID: 123\nWall time: 0.0 seconds\nProcess exited with code ${exit}\nOutput:\n${body}`;
+const runningCommand = 'Chunk ID: 123\nProcess running with session ID 42\nOutput:\n';
+const completedScript = 'Script completed\nWall time 0.0 seconds\nOutput:\n';
+const verifyTurn = (...rows) => verifyAgentModel([taskStart(testTurn), turnContext, ...rows], codexScoutRoute, { turn: testTurn });
+
+test('Codex rejects each failed or unrecognized result in the selected turn', async t => {
+  const command = functionCall('exec_command');
+  const cases = [
+    ['code 1 with output', [command, functionOutput(commandOutput(1, 'text'))], /код выхода 1/],
+    ['code 1 without output', [command, functionOutput(commandOutput(1))], /код выхода 1/],
+    ['code 2', [command, functionOutput(commandOutput(2, 'search failed'))], /код выхода 2/],
+    ['write_stdin code 1', [functionCall('write_stdin'), functionOutput(commandOutput(1))], /код выхода 1/],
+    ['command without a service exit line', [command, functionOutput('Chunk ID: 123\nOutput:\nProcess exited with code 0')], /не завершилась/],
+    ['running session after the turn ends', [command, functionOutput(runningCommand)], /не завершилась/],
+    ['another command finished while the session was running', [command, functionOutput(runningCommand),
+      functionCall('exec_command', 'another'), functionOutput(commandOutput(0), 'another')], /не завершилась/],
+    ['command never returned a result', [command], /не завершилась/],
+    ['patch rejected by another function', [functionCall('apply_patch'), functionOutput('patch rejected: read-only')], /правка отклонена/],
+    ['settled array rejected', [customCall, customOutput('[{"status":"rejected","reason":"denied"}]')], /вызов в скрипте отклонён/],
+    ['results object rejected', [customCall, customOutput('{"results":[{"status":"rejected","reason":"denied"}]}')], /вызов в скрипте отклонён/],
+    ['settled array nonzero exit', [customCall, customOutput('[{"status":"fulfilled","value":{"exit_code":1,"output":""}}]')], /код выхода 1/],
+    ['results object nonzero exit in a JSON string', [customCall, customOutput(JSON.stringify({ results: [
+      { status: 'fulfilled', value: '{"exit_code":1,"output":""}' },
+    ] }))], /код выхода 1/],
+    ['standalone JSON nonzero exit', [customCall, customOutput('{"exit_code":1,"output":""}')], /код выхода 1/],
+    ['unparseable custom output', [customCall, customOutput('not JSON')], /неизвестный вид результата/],
+    ['unrecognized JSON object', [customCall, customOutput('{"anything":true}')], /неизвестный вид результата/],
+    ['failed code-mode script', [customCall, customOutput('Script failed\nWall time 0.0 seconds\nOutput:\n')], /неизвестный вид результата/],
+    ['unfinished code-mode script', [customCall], /неизвестный вид результата/],
+    ['result without a call', [functionOutput(commandOutput(0))], /без парного вызова/],
+    ['custom result paired with a function call', [functionCall('exec', 'script'), customOutput(completedScript)], /без парного вызова/],
+    ['unknown output', [command, codexResponse('future_output', { call_id: 'call' })], /неизвестный вид результата/],
+    ['direct web output without service evidence', [functionCall('web.run'), functionOutput('[]')], /неизвестный вид результата/],
+    ['direct Linear output without service evidence', [functionCall('mcp__linear__get_issue'), functionOutput('{}')], /неизвестный вид результата/],
+  ];
+  for (const [name, events, reason] of cases) {
+    await t.test(name, () => assert.throws(() => verifyTurn(...events), error =>
+      codexToolError(error) && reason.test(error.message)));
+  }
+});
+
+test('Codex code mode reads service outcomes for commands, MCP and web', async t => {
+  const cases = [
+    ['command exit code', codexEvent('item_completed', { item: { type: 'CommandExecution', status: 'completed', exit_code: 1 } }), /код выхода 1/],
+    ['failed command status', codexEvent('item_completed', { item: { type: 'CommandExecution', status: 'failed', exit_code: 0 } }), /CommandExecution завершился ошибкой/],
+    ['unfinished command', codexEvent('item_started', { item: { type: 'CommandExecution', id: 'exec-pending', status: 'in_progress', exit_code: null } }), /не завершилась/],
+    ['MCP isError even with completed status', codexEvent('item_completed', { item: { type: 'McpToolCall', status: 'completed', result: { isError: true } } }), /McpToolCall завершился ошибкой/],
+    ['failed MCP status without isError', codexEvent('item_completed', { item: { type: 'McpToolCall', status: 'failed', result: {} } }), /McpToolCall завершился ошибкой/],
+    ['failed web status, if exposed', codexEvent('item_completed', { item: { type: 'Extension', kind: 'web.search', status: 'failed' } }), /Extension завершился ошибкой/],
+  ];
+  for (const [name, event, reason] of cases) {
+    await t.test(name, () => assert.throws(() => verifyTurn(customCall, event, customOutput(completedScript, 'anything')), error =>
+      codexToolError(error) && reason.test(error.message)));
+  }
+});
+
+test('Codex accepts zero-exit searches, reads the header only and can finish a running session', () => {
+  assert.deepEqual(verifyTurn(functionCall('exec_command', 'call', { cmd: 'rg missing VERSION || test $? -eq 1' }),
+    functionOutput(commandOutput(0))), expectedCodexProof);
+  assert.deepEqual(verifyTurn(functionCall('exec_command'), functionOutput(commandOutput(0, 'Process exited with code 1\npatch rejected'))), expectedCodexProof);
+  assert.deepEqual(verifyTurn(functionCall('exec_command'), functionOutput(runningCommand),
+    functionCall('write_stdin', 'poll', { session_id: 42 }), functionOutput(commandOutput(0), 'poll')), expectedCodexProof);
+  assert.deepEqual(verifyTurn(customCall, customOutput(completedScript, '{"exit_code":1,"status":"rejected"}')), expectedCodexProof);
+  assert.deepEqual(verifyTurn(customCall, customOutput('{"exit_code":0,"output":"patch rejected"}')), expectedCodexProof);
+  assert.deepEqual(verifyTurn(customCall, customOutput('{"results":[{"status":"fulfilled","value":"ordinary text"}]}')), expectedCodexProof);
+});
+
+test('Codex scopes results and their calls to the requested task_started boundary', () => {
+  const previous = taskStart('previous');
+  const next = taskStart('next');
+  const command = functionCall('exec_command');
+  const failed = functionOutput(commandOutput(1));
+  const run = events => verifyAgentModel(events, codexScoutRoute, { turn: testTurn });
+  assert.throws(() => run([previous, turnContext]), /журнал хода Codex не подтвердил модель/);
+  assert.throws(() => run([previous, turnContext, taskStart(testTurn)]), /журнал хода Codex не подтвердил модель/);
+  assert.throws(() => run([previous, command, taskStart(testTurn), turnContext, failed]), /без парного вызова/);
+  assert.equal(run([previous, command, failed, taskStart(testTurn), turnContext, next, command, failed]).turn, testTurn);
+  assert.equal(run([taskStart(testTurn), turnContext,
+    codexEvent('item_completed', { turn_id: 'other-turn', item: { type: 'CommandExecution', status: 'failed', exit_code: 1 } }),
+  ]).turn, testTurn);
 });
 
 test('scoped Claude starts once with the exact route and bounded tools, and withholds the result on a model change', t => {

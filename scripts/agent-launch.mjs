@@ -133,14 +133,119 @@ function observedClaudeEffort(events, responses, transcript, route) {
 
 const failedToolResult = item => item?.type === 'tool_result' && item.is_error === true;
 
+const codexTaskStart = event => event.type === 'event_msg' && event.payload?.type === 'task_started';
+const unknownCodexResult = 'неизвестный вид результата инструмента';
+const incompleteCodexCommand = 'команда не завершилась к концу хода';
+const codexCommand = call => call.type === 'function_call' && ['exec_command', 'write_stdin'].includes(call.name);
+const codexExternalFunction = call => /^(?:mcp__|web(?:$|[._]))/u.test(call.namespace || call.name);
+
+function parseJson(text) {
+  try { return JSON.parse(text); }
+  catch { return undefined; }
+}
+
+function codexCustomFailure(call, output) {
+  const first = Array.isArray(output) && output[0];
+  if (first?.type !== 'input_text' || typeof first.text !== 'string') return unknownCodexResult;
+
+  // Code mode renders arbitrary text after this header. Its nested outcomes
+  // are service events in the turn, without an outer call_id.
+  if (call.name === 'exec' && /^Script completed\r?\nWall time \d+(?:\.\d+)? seconds\r?\nOutput:\r?\n?$/u.test(first.text)) return;
+
+  for (const part of output) {
+    if (part?.type !== 'input_text' || typeof part.text !== 'string') return unknownCodexResult;
+    const decoded = parseJson(part.text);
+    const results = Array.isArray(decoded) ? decoded : decoded?.results;
+    if (Array.isArray(results)) {
+      for (const result of results) {
+        if (result?.status === 'rejected') return 'вызов в скрипте отклонён';
+        if (result?.status !== 'fulfilled' || !Object.hasOwn(result, 'value')) return unknownCodexResult;
+        const value = typeof result.value === 'string' ? parseJson(result.value) : result.value;
+        if (Number.isInteger(value?.exit_code) && value.exit_code !== 0) return `код выхода ${value.exit_code}`;
+      }
+    } else if (!Number.isInteger(decoded?.exit_code) || typeof decoded.output !== 'string') {
+      return unknownCodexResult;
+    } else if (decoded.exit_code !== 0) {
+      return `код выхода ${decoded.exit_code}`;
+    }
+  }
+}
+
+function codexFunctionFailure(call, output, pendingSessions) {
+  if (typeof output === 'string' && /^patch rejected\b/u.test(output)) return 'правка отклонена';
+  if (!codexCommand(call)) return;
+  if (typeof output !== 'string') return unknownCodexResult;
+
+  const [header] = output.split(/^Output:[ \t]*\r?$/mu, 1);
+  const exit = /^Process exited with code (-?\d+)\r?$/mu.exec(header);
+  const session = /^Process running with session ID (\d+)\r?$/mu.exec(header)?.[1];
+  if (!exit && !session) return incompleteCodexCommand;
+  if (call.name === 'write_stdin') pendingSessions.delete(String(parseJson(call.arguments)?.session_id));
+  if (session && !exit) pendingSessions.add(session);
+  if (exit && Number(exit[1]) !== 0) return `код выхода ${exit[1]}`;
+}
+
+function codexTurnFailure(events, turn) {
+  const calls = new Map();
+  const pendingSessions = new Set();
+  const pendingCommands = new Set();
+  const externalCalls = new Set();
+  const externalResults = new Set();
+
+  for (const event of events) {
+    const row = event.payload;
+    if (event.type === 'event_msg' && row?.turn_id === turn) {
+      const item = row.item;
+      const command = item?.type === 'CommandExecution';
+      const external = item?.type === 'McpToolCall' || (item?.type === 'Extension' && item.kind === 'web.search');
+      if (row.type === 'item_started' && command) pendingCommands.add(item.id);
+      if (row.type !== 'item_completed' || (!command && !external)) continue;
+      if (item.status === 'failed' || item.result?.isError === true) return `${item.type} завершился ошибкой`;
+      if (command) {
+        if (Number.isInteger(item.exit_code) && item.exit_code !== 0) return `код выхода ${item.exit_code}`;
+        if (item.status === 'completed' && item.exit_code === 0) pendingCommands.delete(item.id);
+        else pendingCommands.add(item.id);
+      } else {
+        if (item.type === 'McpToolCall' && item.status !== 'completed') return unknownCodexResult;
+        externalResults.add(item.id);
+      }
+    }
+    if (event.type !== 'response_item') continue;
+    if (row?.type === 'function_call' || row?.type === 'custom_tool_call') {
+      if (row.call_id) calls.set(row.call_id, row);
+      continue;
+    }
+    if (!row?.type?.endsWith('_output')) continue;
+    if (!['function_call_output', 'custom_tool_call_output'].includes(row.type)) return unknownCodexResult;
+
+    const call = calls.get(row.call_id);
+    if (!call || call.type + '_output' !== row.type) return 'результат без парного вызова в ходе';
+    calls.delete(row.call_id);
+    const failure = call.type === 'custom_tool_call'
+      ? codexCustomFailure(call, row.output)
+      : codexFunctionFailure(call, row.output, pendingSessions);
+    if (failure) return failure;
+    if (call.type === 'function_call' && codexExternalFunction(call)) externalCalls.add(row.call_id);
+  }
+
+  if (pendingSessions.size || pendingCommands.size || [...calls.values()].some(codexCommand)) return incompleteCodexCommand;
+  if ([...calls.values()].some(call => call.type === 'custom_tool_call') ||
+      [...externalCalls].some(id => !externalResults.has(id))) return unknownCodexResult;
+}
+
 export function verifyAgentModel(events, route, { turn, native = false, transcript = [] } = {}) {
   if (route.engine === 'codex') {
-    const contexts = events.filter(event => event.type === 'turn_context' && event.payload?.turn_id === turn);
+    const start = events.findIndex(event => codexTaskStart(event) && event.payload.turn_id === turn);
+    const end = events.findIndex((event, index) => index > start && codexTaskStart(event));
+    const scoped = start === -1 ? [] : events.slice(start, end === -1 ? events.length : end);
+    const contexts = scoped.filter(event => event.type === 'turn_context' && event.payload?.turn_id === turn);
     const context = contexts[0]?.payload;
     if (!turn || contexts.length !== 1 || context.model !== route.model || context.effort !== route.effort) {
       reject(route.role, route, 'журнал хода Codex не подтвердил модель и усилие' +
         (context ? ` (записано ${context.model}, ${context.effort})` : ''));
     }
+    const failure = codexTurnFailure(scoped, turn);
+    if (failure) reject(route.role, route, `инструмент Codex вернул ошибку: ${failure}`);
     return { model: context.model, effort: context.effort, turn };
   }
 

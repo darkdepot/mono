@@ -5635,6 +5635,7 @@ function modelActiveFiles(base) {
       else if (entry.isFile() && !/^scripts\/fixtures\/idea-gate\/probe\/(?:claude-code|codex)\/(?:get_project\.json|list_comments(?:\.limit4)?\.page-[1-3]\.json|calls\.json|README\.md|MANIFEST\.sha256)$/.test(child) &&
         !/^scripts\/fixtures\/claude-pr-replies\/(?:attempt-1\/MONO-322-mono-deliver-a1\.jsonl|attempt-2\/MONO-322-mono-deliver-a2\.jsonl|attempt-[12]\/launch\/(?:entry|invocation|settings|startup-check)\.json)$/.test(child) &&
         !/^scripts\/fixtures\/codex-gpt-rights-probe\/(?:provenance\.json|rollouts\/(?:stage(?:-helper-t[12])?|scout-(?:code|web|linear))\.jsonl|runs\/(?:stage-t[12](?:-resume)?|scout-(?:code|web|linear)-t[12](?:-resume)?|control-mcp-visible|host-(?:setup|reread)-target)\.events\.jsonl)$/.test(child) &&
+        !/^scripts\/fixtures\/codex-gpt-scout-live\/(?:README\.md|scout-(?:code|web|linear(?:-missing)?)\.jsonl)$/.test(child) &&
         child !== "scripts/fixtures/wall-channels-probe/startup.json" &&
         !/^scripts\/fixtures\/wall-claude-probe\/host-run\/(?:results\.json|journals\/[a-z-]+\.jsonl)$/.test(child) &&
         !/^scripts\/fixtures\/wall-codex-probe\/(?:host-run|resume-run)\/(?:results\.json|journals\/[a-z-]+\.(?:events|hooks|denials|rollout)\.jsonl)$/.test(child) &&

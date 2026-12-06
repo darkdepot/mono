@@ -24,7 +24,7 @@
 | `scout-web.jsonl` | Один поиск `web.run` и открытие `https://example.com` | `01a24963-500c-7b80-ab51-790d113e2237` | Два события `Extension` с `kind: "web.search"`: `action.type` равен `search` и `openPage`. Поля статуса у них нет. |
 | `scout-linear-missing.jsonl` | `get_issue` по несуществующей MON-999999 | `01a24962-5575-7f72-b617-a509c72417fc` | `McpToolCall` с `status: "failed"` и `result.isError: true`. В тексте `{"error":"invalid_request",…,"status":400}`. Сам `custom_tool_call_output` при этом начинается со `Script completed`. |
 
-`agent-launch.mjs verify --role scout --host codex --turn <ход>` на всех четырёх файлах до и после чистки подтверждает `gpt-6-luna` / `high`.
+`agent-launch.mjs verify --role scout --host codex --turn <ход> --log <файл>` подтверждает `gpt-6-luna` / `high` на трёх обычных заданиях и возвращает отказ для чтения несуществующей задачи.
 
 ## Форма событий
 
@@ -32,6 +32,8 @@
 - `custom_tool_call_output.output`: первый элемент `Script completed\nWall time … seconds\nOutput:\n`. Дальше идёт по элементу на каждый вызов `text()` из скрипта. Это сырой вывод команды или JSON в том виде, в каком его собрал скрипт модели. `exit_code` и `status` в этих элементах нет.
 - Служебные признаки по каждому вызову есть в `event_msg` с `payload.type: "item_completed"` и `payload.turn_id` хода. `CommandExecution` содержит `status` и `exit_code`, `McpToolCall` содержит `status` (`completed` / `failed`) и `result.isError`, `Extension` с `kind: "web.search"` содержит только запрос и результаты. `item.id` у них вида `exec-<uuid>`, с `call_id` скрипта они не связаны.
 - Ответ владельцу помощник отправил через `function_call` `collaboration.send_message`. Его `function_call_output` пустой.
+
+В живых журналах не наблюдались сбой самого скрипта, команда в работе к концу хода и ошибка веб-вызова. Синтетические случаи в `scripts/agent-launch.test.mjs` проверяют отказ на неизвестном заголовке скрипта, незавершённой команде и статусе `failed`, если Codex запишет его у `web.search`. Форма ошибки веб-вызова на хосте пока не подтверждена.
 
 ## Чистка
 

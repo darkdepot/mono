@@ -26,6 +26,7 @@ Routes come from `scripts/settings-defaults.json`. Link roles to `#roles`.
 | `stage-handoff` | `claude-opus-5-5` | `high` | Handoff | Owner. |
 
 `idea-helper` and `scout` default to the host. See [stage and scout launches](scout-launch.md).
+Scout evidence rejects tool errors in the selected Codex turn or the Claude session.
 
 ## Reviewer and producer
 
