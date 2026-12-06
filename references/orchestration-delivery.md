@@ -152,8 +152,11 @@ record a missing attachment after a retry, pass the fresh comment body and id
 with no attachment flags. The gate expects the matching launch, report and
 certificate fingerprints. An unchanged legacy pair from the one-time install
 snapshot can also reach the verdict check. The same rule covers task, project
-and `main-final` passes and is used for merge and release admission. A release
-rechecks the merge's QA build before starting a new action. A replaced local
+and `main-final` passes and is used for merge and release admission. Deploy
+rechecks QA before executing an install, a deployment repeat or a promotion,
+including a retry confirmed to have made no change. Older runs without a saved
+QA basis check the current host state for the same issue and head. Recovery of
+an action already executed and rollback remain available. A replaced local
 recording needs a fresh Linear attachment and confirmation.
 
 `delivery-state.mjs qa-status --root <root> --config <config> --report <ship-report>`

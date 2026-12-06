@@ -12,6 +12,8 @@ import { digest, atomicJson, readJson } from './runtime.mjs';
 import { pinLegacyQaFixtureReports } from './test-fixtures/qa-publication.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
 import { prepareQa } from './orchestrator/qa.mjs';
+import { openQaPass, publishPassFile } from './qa-progress.mjs';
+import { confirmQaPublication, formatQaPublication } from './qa-publication.mjs';
 
 const H = 'a'.repeat(40), M = 'b'.repeat(40), F = 'c'.repeat(40), FM = 'd'.repeat(40), OLD = 'e'.repeat(40);
 const T = Date.parse('2026-11-15T10:00:00Z');
@@ -840,6 +842,126 @@ test('MONO-650 manual publication and attachment removal agree in QA preparation
   assert.equal(confirm(...attachment).status, 0);
   assert.notEqual((await deploy.call('prove')).state, 'blocked');
   assert.equal((await deploy.call('local', { target: 1 })).state, 'proven');
+});
+
+function releasePublication(deploy, issue = deploy.request.issue, head = deploy.request.head) {
+  const f = writeQaFixtureInputs({ root: deploy.root, issue, head, base: OLD, kind: 'no-behavior' });
+  const config = readJson(deploy.config);
+  config.qa = { ...f.config.qa, beforeMerge: true };
+  atomicJson(deploy.config, config);
+  const opened = openQaPass({ ...f, family: 'claude', model: 'fixture', effort: 'high', mainVideo: null, videoOmissionReason: 'Comments only' });
+  publishPassFile({ ...f, part: 'report', value: fixtureReport(f, opened) });
+  const bodyFile = path.join(f.dir, 'comment-readback.md');
+  const input = { ...f, launchId: opened.launch.id, commentId: 'comment-id', bodyFile };
+  const confirm = () => {
+    fs.writeFileSync(bodyFile, formatQaPublication(f));
+    confirmQaPublication(input);
+  };
+  const withdraw = () => {
+    fs.writeFileSync(bodyFile, 'The published report is missing');
+    assert.throws(() => confirmQaPublication(input), /не опубликовано/);
+  };
+  confirm();
+  return { confirm, withdraw };
+}
+
+const localRelease = { kind: 'local', command: 'node local.mjs', check: 'node health.mjs' };
+
+test('MONO-650 rechecks publication before replaying a local install confirmed not executed', async t => {
+  const f = fixture(t, [localRelease], { legacyQa: false });
+  const publication = releasePublication(f);
+  assert.equal((await f.call('merge')).state, 'merged');
+  f.mutate(s => { s.localUnknown = true; });
+  assert.equal((await f.call('local')).state, 'stopped');
+  publication.withdraw();
+  f.mutate(s => { s.localUnknown = false; });
+  const refused = await f.call('local');
+  assert.equal(refused.state, 'blocked');
+  assert.match(refused.reason, /не опубликовано/);
+  const run = f.savedRun();
+  assert.equal(run.intents[`${run.targets[0].key}:install`].replayed, undefined);
+  assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1);
+  publication.confirm();
+  assert.equal((await f.call('local')).state, 'proven');
+  assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 2);
+});
+
+for (const action of ['local', 'prove']) {
+  test(`MONO-650 legacy run without QA admission requires publication before a new ${action} write`, async t => {
+    const f = fixture(t, [action === 'local' ? localRelease : web], { legacyQa: false });
+    const publication = releasePublication(f);
+    assert.equal((await f.call('merge')).state, 'merged');
+    f.editRun(run => { delete run.qaAdmission; });
+    publication.withdraw();
+    const calls = () => f.read().calls.filter(c => action === 'local' ? c[0] === 'local' && c[1] === 'install' : c[0] === 'vercel' && c.includes('POST'));
+    const refused = await f.call(action);
+    assert.equal(refused.state, 'blocked');
+    assert.match(refused.reason, /не опубликовано/);
+    assert.deepEqual(calls(), []);
+    assert.deepEqual(f.savedRun().intents, {});
+    publication.confirm();
+    if (action === 'prove') f.mutate(s => { s.repeatDomain = true; });
+    assert.equal((await f.call(action)).state, 'proven');
+    assert.equal(calls().length, 1);
+  });
+}
+
+test('MONO-650 legacy run observes a completed install without admission and allows local restore', async t => {
+  const f = fixture(t, [localRelease], { legacyQa: false });
+  const publication = releasePublication(f);
+  assert.equal((await f.call('merge')).state, 'merged');
+  f.editRun(run => {
+    delete run.qaAdmission;
+    const target = run.targets[0];
+    target.baseline = f.read().local;
+    run.intents[`${target.key}:install`] = { action: 'install', target: M, at: T };
+  });
+  publication.withdraw();
+  f.mutate(s => {
+    s.local = { copyCommit: M, processCommit: M, startedAt: T, installing: false, restoring: false };
+    s.healthByCommit = { [M]: 1, [OLD]: 0 };
+  });
+  assert.equal((await f.call('local')).state, 'rolled-back');
+  const writes = f.read().calls.filter(c => c[0] === 'local' && c[1] !== 'status');
+  assert.deepEqual(writes, [['local', 'restore', OLD]]);
+  assert.equal(f.read().local.processCommit, OLD);
+  assert.equal((await f.call('outcome')).outcome, 'откатили');
+});
+
+test('MONO-650 Vercel rollback stays available and first promote rechecks the repair publication', async t => {
+  const f = fixture(t, [web], { legacyQa: false });
+  const original = releasePublication(f);
+  await f.badNew();
+  original.withdraw();
+  assert.equal((await f.call('rollback', { repairIssue: 'MONO-424' })).state, 'rolled-back');
+  assert.equal((await f.call('outcome')).outcome, 'откатили');
+  // Prepare the actual repair with the same production rollback record.
+  f.request.head = F; f.request.issue = 'MONO-424'; f.request.certificate = cert(F, f.request.issue);
+  f.mutate(s => {
+    s.head = F; s.merge = FM; s.main = FM; s.merged = false; s.checks[0].checkSuite.commit.oid = F;
+    s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${F}`, created_at: new Date(s.clock).toISOString() }];
+    s.deployments.fix = { ...s.deployments.new, id: 'fix', url: 'fix.vercel.app', meta: { githubCommitSha: FM }, readySubstate: 'STAGED' };
+    s.project.latestDeployments = [s.deployments.fix];
+  });
+  const repair = releasePublication(f);
+  assert.equal((await f.call('merge', { fix: 'MONO-424' })).state, 'merged');
+  assert.equal((await f.call('prove')).state, 'repair-ready');
+  await f.check('quick', 'green', 'fix');
+  await f.check('scenario', 'green', 'fix');
+  repair.withdraw();
+  const refused = await f.call('return');
+  assert.equal(refused.state, 'blocked');
+  assert.match(refused.reason, /не опубликовано/);
+  assert.equal(f.read().domain.id, 'old');
+  assert.equal(f.read().calls.some(c => c[0] === 'vercel' && c[1] === 'promote'), false);
+  repair.confirm();
+  f.mutate(s => { s.health = 1; });
+  assert.equal((await f.call('return')).state, 'awaiting-prod-check');
+  assert.equal(f.read().domain.id, 'fix');
+  repair.withdraw();
+  f.mutate(s => { s.health = 0; });
+  assert.match((await f.call('return')).reason, /return canceled/);
+  assert.equal(f.read().domain.id, 'old');
 });
 
 for (const completeAtInstall of [true, false]) {

@@ -1,1 +1,2 @@
 - QA requires a confirmed Linear publication for new passes before merge and release. The confirmation binds the launch, saved report, certificate and main video. Completed passes recorded at install keep their existing verdicts.
+- Deploy checks QA immediately before a new release action, including an install retry or the first promotion after rollback. Unfinished older releases check QA before writing. Rollback and confirmation of actions already executed remain available.
