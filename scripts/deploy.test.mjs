@@ -785,7 +785,8 @@ function qaGate(f, issue, head, { green = false, fullPass } = {}) {
 const runFiles = f => fs.existsSync(path.join(f.root, 'landing/deploy')) ? fs.readdirSync(path.join(f.root, 'landing/deploy')).filter(name => name.endsWith('.json')) : [];
 
 test('MONO-650 manual publication and attachment removal agree in QA preparation and Deploy', async t => {
-  const deploy = fixture(t, [web], { legacyQa: false });
+  const local = { kind: 'local', command: 'node local.mjs', check: 'node health.mjs' };
+  const deploy = fixture(t, [web, local], { legacyQa: false });
   const f = writeQaFixtureInputs({ root: deploy.root, issue: deploy.request.issue, head: H, base: OLD });
   const config = readJson(deploy.config);
   config.qa = f.config.qa; atomicJson(deploy.config, config);
@@ -827,6 +828,18 @@ test('MONO-650 manual publication and attachment removal agree in QA preparation
   await expectRefused();
   assert.equal(confirm(...attachment).status, 0);
   assert.equal((await deploy.call('merge')).state, 'merged');
+  assert.equal(confirm().status, 1);
+  for (const action of ['prove', 'outcome']) {
+    const refused = await deploy.call(action);
+    assert.equal(refused.state, 'blocked');
+    assert.match(refused.reason, /не опубликовано/);
+  }
+  const refusedInstall = await deploy.call('local', { target: 1 });
+  assert.match(refusedInstall.reason, /не опубликовано/);
+  assert.equal(deploy.read().calls.some(call => call[0] === 'local' && call[1] === 'install'), false);
+  assert.equal(confirm(...attachment).status, 0);
+  assert.notEqual((await deploy.call('prove')).state, 'blocked');
+  assert.equal((await deploy.call('local', { target: 1 })).state, 'proven');
 });
 
 for (const completeAtInstall of [true, false]) {

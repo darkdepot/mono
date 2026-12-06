@@ -88,7 +88,8 @@ automatic review. The start gate checks that the tool can lock a directory.
    and their valid certificate strings. A pass with a progress file enters the
    snapshot only if the certificate already closed that file. A repeat or
    later install leaves both records intact. Passes missing from the snapshot
-   need a new launch and confirmed Linear publication. If an older installer
+   need a new launch and confirmed Linear publication. If the first scan fails
+   after its boundary was recorded, a retry seals an empty exception. If an older installer
    launched the upgrade, run the new version's `installed` command explicitly
    for each product state root as part of the upgrade.
 

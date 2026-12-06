@@ -9,7 +9,6 @@ export const QA_KEY = /^[A-Z][A-Z0-9]*-\d+$/;
 export const QA_HEAD = /^[a-f0-9]{40}$/;
 export const LEGACY_PUBLICATIONS = 'qa/legacy-publications.json';
 const RUN_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-const SHA256 = /^[0-9a-f]{64}$/;
 const text = value => typeof value === 'string' && value.trim().length > 0;
 const need = (ok, message) => { if (!ok) throw new Error(message); };
 export const publicationDigest = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
@@ -69,6 +68,13 @@ function checkLaunch(launch, { issue, head, scope }, dir) {
 // Called by the host opener under the same task mutex as progress and report writes.
 export function recordQaLaunch({ root, issue, head, scope, family, model, effort, kind, mainVideo = null, videoOmissionReason = null }) {
   const paths = files(root, issue, head, scope);
+  // The root can be given through a system alias (/tmp or /var on macOS).
+  // Bind the path returned to the tester to the same physical root as the launch file.
+  if (text(mainVideo) && path.isAbsolute(mainVideo)) {
+    const relative = path.relative(path.resolve(root), mainVideo);
+    if (relative && !relative.startsWith('..' + path.sep) && relative !== '..')
+      mainVideo = path.join(fs.realpathSync(root), relative);
+  }
   const launch = { id: crypto.randomUUID(), issue, head, scope, kind, role: 'qa', family, model, effort, mainVideo, videoOmissionReason };
   checkLaunch(launch, { issue, head, scope }, paths.dir);
   clearConfirmation(paths.confirmation);
@@ -149,6 +155,11 @@ function videoDigest(file, label) {
   } finally { fs.closeSync(fd); }
 }
 
+function mainVideoDigest(launch, dir) {
+  need(fs.realpathSync(launch.mainVideo).startsWith(dir + path.sep), 'main video escapes the pass folder');
+  return videoDigest(launch.mainVideo, 'main video');
+}
+
 export function confirmQaPublication(input) {
   const { root, issue, head, scope, launchId, commentId, bodyFile, attachmentId, downloadedFile, shipReport } = input;
   const paths = files(root, issue, head, scope);
@@ -179,8 +190,7 @@ export function confirmQaPublication(input) {
         need(certificate.kind === 'no-behavior', 'omitting video requires a valid no-behavior certificate');
       } else {
         need(text(attachmentId), 'main video attachment is missing from Linear read-back');
-        need(fs.realpathSync(launch.mainVideo).startsWith(paths.dir + path.sep), 'main video escapes the pass folder');
-        const original = videoDigest(launch.mainVideo, 'main video');
+        const original = mainVideoDigest(launch, paths.dir);
         const downloaded = videoDigest(downloadedFile, 'downloaded attachment');
         need(original.dev !== downloaded.dev || original.ino !== downloaded.ino, 'downloaded attachment must be a separate file');
         need(original.digest === downloaded.digest, 'downloaded attachment digest differs from the main video');
@@ -208,7 +218,7 @@ export function requireQaPublication({ root, issue, head, scope, report, bytes }
         && confirmation.report === hashes.report && confirmation.certificate === hashes.certificate,
       'matching publication confirmation is missing');
       need(launch.mainVideo === null ? confirmation.attachment === null
-        : text(confirmation.attachment?.id) && SHA256.test(confirmation.attachment.sha256 ?? ''),
+        : text(confirmation.attachment?.id) && confirmation.attachment.sha256 === mainVideoDigest(launch, paths.dir).digest,
       'matching video attachment confirmation is missing');
       return;
     }

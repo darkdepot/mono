@@ -14,7 +14,7 @@ import { TESTER_LINES, TESTER_DEFAULT_FILE, SETUP_LOG } from './qa-gate.mjs';
 import { readConfigFile } from './settings.mjs';
 import { confirmedShip } from './orchestrator/command-state.mjs';
 import crypto from 'node:crypto';
-import { validateQaCertificate, reportWithQaCaptures } from './qa-certificate.mjs';
+import { validateQaCertificateAtInstall, reportWithQaCaptures } from './qa-certificate.mjs';
 import { LEGACY_PUBLICATIONS, QA_KEY, QA_HEAD, reportPublicationDigests, requiresLaunch } from './qa-publication.mjs';
 import { passClosedAtInstall } from './qa-progress.mjs';
 import { withStateMutex, withTaskMutexes } from './qa-mutex.mjs';
@@ -78,8 +78,8 @@ function legacyPair(root, issue, head, scope, recipeSource) {
     if (fs.lstatSync(taskExpectedFile, { throwIfNoEntry: false })?.isFile())
       expected.shipCertificate = readJson(taskExpectedFile).shipCertificate;
   }
-  const cert = validateQaCertificate(reportWithQaCaptures(report, reportFile), { mode: 'ship', recipeSource, ...expected, issue, head, scope },
-    { taskDir: path.dirname(dir) });
+  const cert = validateQaCertificateAtInstall(reportWithQaCaptures(report, reportFile),
+    { mode: 'ship', recipeSource, ...expected, issue, head, scope }, path.dirname(dir));
   return passClosedAtInstall(root, issue, head, scope, bytes, cert)
     ? reportPublicationDigests(report, bytes) : null;
 }
@@ -87,13 +87,16 @@ function legacyPair(root, issue, head, scope, recipeSource) {
 export function recordLegacyQaPublications(entries) {
   const written = [], errors = [];
   for (const { root, config } of entries) {
+    const file = path.join(root, LEGACY_PUBLICATIONS), boundary = `${file}.started`;
     try {
-      const file = path.join(root, LEGACY_PUBLICATIONS);
       if (fs.lstatSync(file, { throwIfNoEntry: false })) continue;
       let recipeSource;
       try { recipeSource = qaRecipeSource(readGateConfig(config)); } catch { /* saved expectations may name the recipe source */ }
       const created = withStateMutex(root, () => {
         if (fs.lstatSync(file, { throwIfNoEntry: false })) return false;
+        // If the first scan was interrupted, the original set is unknown.
+        // Seal an empty exception rather than admitting a later report.
+        if (!writeInstallRecord(boundary, { version: 1 })) return writeInstallRecord(file, { version: 1, passes: {} });
         const qa = path.dirname(file);
         const issues = fs.readdirSync(qa, { withFileTypes: true }).filter(row => row.isDirectory() && QA_KEY.test(row.name)).map(row => row.name).sort();
         return withTaskMutexes(root, issues, () => {
@@ -111,7 +114,12 @@ export function recordLegacyQaPublications(entries) {
         });
       });
       if (created) written.push(file);
-    } catch (error) { errors.push(`${root}: ${error.message}`); }
+    } catch (error) {
+      errors.push(`${root}: ${error.message}`);
+      // Record the failed boundary even if the state mutex could not be opened.
+      try { writeInstallRecord(boundary, { version: 1 }); }
+      catch (boundaryError) { errors.push(`${root}: cannot preserve first QA snapshot boundary: ${boundaryError.message}`); }
+    }
   }
   return { written, errors };
 }

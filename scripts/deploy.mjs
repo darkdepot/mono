@@ -9,7 +9,7 @@ import { validateDeployConfig, affected } from './deploy-config.mjs';
 import { shipCertificateCore, validateShipCertificate } from './ship-certificate.mjs';
 import { readShipSnapshot, isReviewBot, isBotCheck } from './gate.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
-import { requireQaPassed, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, testerMode } from './qa-gate.mjs';
+import { requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, testerMode } from './qa-gate.mjs';
 import { packDefaults, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { withTaskMutex, withStateMutex } from './qa-mutex.mjs';
 import { check as landingCheck } from './orchestrator/landing-guard.mjs';
@@ -353,6 +353,10 @@ export async function runDeploy(command, request, clock = {}) {
           need(ready(target.baseline) && target.baseline.id && target.baseline.url && target.projectId, 'production rollback target unavailable');
         }
       }
+      const keepQaAdmission = snapshot => {
+        run.qaAdmission = { shipCertificate: request.certificate, state: qaGateBasis(request.root, request.issue, snapshot) };
+      };
+      if (pr.merged && gated() && !run.qaAdmission) keepQaAdmission();
       for (const file of filesIn(path.join(request.root, 'landing/rollback')))
         need(run.targets.some(target => path.basename(file) === `${target.key}.json`), 'product on rollback; repair must affect recorded target');
       // MONO-529 (finding 6): the repair binding is checked here and written only right before the merge, after the
@@ -403,7 +407,9 @@ export async function runDeploy(command, request, clock = {}) {
           // Waiting for a busy task must not outlive the browser approval of an AFK merge.
           if (request.afk && run.targets.some(target => target.recipe.kind === 'vercel' && !browserReady(target))) return { state: 'waiting-morning', outcome: null, reason: 'browser with Vercel login not ready' };
           lateGated = gated(); lateDigest = recipeDigest();
-          return qaRefusal(snapshot);
+          const refusal = qaRefusal(snapshot);
+          if (!refusal && lateGated) keepQaAdmission(snapshot);
+          return refusal;
         }, () => {
           // MONO-542: the attempt is checked again right before the merge, under launch.lock (which every attempt
           // registration holds) through `gh pr merge`, so no first attempt registers between the check and the merge.
@@ -443,6 +449,19 @@ export async function runDeploy(command, request, clock = {}) {
     }
     if (config.landing?.validation && (run.landing?.code !== 0 || run.landing.sha !== run.merge) && ['local', 'prove', 'return', 'outcome'].includes(command))
       return { state: 'waiting-validation', outcome: null, open: true, reason: 'green landing-guard check on merge commit not recorded; resume merge', landing: run.landing ?? null };
+    // Re-read publication before starting a release action or recording an open
+    // run's outcome. Recovering an already recorded action and rollback stay available.
+    const newReleaseAction = command === 'outcome'
+      || (command === 'local' && !run.intents[`${target?.key}:install`] && !run.intents[`${target?.key}:restore`])
+      || (command === 'prove' && !run.intents[`${target?.key}:retry`]);
+    if (run.qaAdmission && gated() && newReleaseAction) {
+      try {
+        requireQaPassed({ root: request.root, config, issue: request.issue, head: request.head, ...run.qaAdmission });
+      } catch (error) {
+        if (!error.qa) throw error;
+        return { state: 'blocked', outcome: null, qa: error.qa.state, reason: error.qa.reason, lists: error.qa.lists };
+      }
+    }
     if (['prove', 'local', 'check', 'rollback', 'return'].includes(command)) need(target, 'affected target index required');
     const currentChecks = t => t.recipe.kind === 'local' ? t.checks.slice(t.proof?.checksFrom ?? 0) : t.checks;
     const latest = (t, id, surface, kind) => currentChecks(t).filter(check => check.id === id && check.surface === surface && check.kind === kind).at(-1);

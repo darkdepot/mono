@@ -6,10 +6,11 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { atomicJson } from './runtime.mjs';
 import { installPack } from './pack-install.mjs';
+import { fixtureReport, writeQaFixtureInputs } from './fixtures/qa-publication.mjs';
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
 const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
-function fixture(t) {
+function fixture(t, { qaPublication = false } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pack-install-'));
   t.after(() => {
     const pulse = path.join(tmp, 'products/mono/watcher.json');
@@ -36,6 +37,7 @@ const pulse=()=>fs.writeFileSync(path.join(root,'watcher.json'),JSON.stringify({
   fs.symlinkSync('VERSION', path.join(repo, 'version-link'));
   const releases = {};
   for (const version of ['1.0.0', '1.1.0']) {
+    if (qaPublication && version === '1.1.0') fs.writeFileSync(path.join(repo, 'scripts/qa-publication.mjs'), '// Release marker\n');
     fs.writeFileSync(path.join(repo, 'VERSION'), `${version}\n`);
     git('add', '.'); git('commit', '-qm', version); git('tag', `v${version}`);
     const folder = path.join(tmp, version); fs.mkdirSync(folder);
@@ -703,6 +705,23 @@ function addRelease(f, version) {
   execFileSync('tar', ['-xf', '-', '-C', folder], { input: execFileSync('git', ['-C', f.repo, 'archive', 'v' + version], { env: f.env }) });
   f.releases['v' + version] = { version, folder, sha: git('rev-parse', 'HEAD') }; atomicJson(path.join(f.tmp, 'releases.json'), f.releases);
 }
+
+test('MONO-650 a failed first snapshot prevents installation from grandfathering a later report', async t => {
+  const f = fixture(t, { qaPublication: true });
+  const busy = path.join(f.root, 'qa/state-mutex.db');
+  fs.mkdirSync(busy, { recursive: true });
+  const first = await f.run();
+  assert.equal(first.outcome, 'rolled-back', JSON.stringify(first));
+  assert.match(first.reason, /legacy QA snapshot/);
+  fs.rmdirSync(busy);
+  const pass = writeQaFixtureInputs({ root: f.root, issue: 'TEST-1', head: 'a'.repeat(40),
+    base: 'b'.repeat(40), kind: 'no-behavior' });
+  atomicJson(path.join(pass.dir, 'task-report.json'), fixtureReport(pass));
+  addRelease(f, '1.2.0');
+  const later = await f.run({ tag: 'v1.2.0' });
+  assert.equal(later.outcome, 'installed', JSON.stringify(later));
+  assert.deepEqual(read(path.join(f.root, 'qa/legacy-publications.json')).passes, {});
+});
 
 test('review regression: older-tag extensions survive newer records and absent historical places stop', async t => {
   const f = fixture(t); assert.equal((await f.run()).outcome, 'installed');

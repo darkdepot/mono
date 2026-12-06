@@ -9,6 +9,7 @@ import { openQaPass, publishPassFile, settlePass, startPass } from './qa-progres
 import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS } from './qa-publication.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
 import { atomicJson } from './runtime.mjs';
+import { recordLegacyQaPublications } from './qa-setup.mjs';
 
 const ISSUE = 'TEST-1', HEAD = 'a'.repeat(40), BASE = 'b'.repeat(40);
 const cli = (script, ...args) => spawnSync(process.execPath, [new URL(script, import.meta.url).pathname, ...args], { encoding: 'utf8' });
@@ -53,6 +54,10 @@ for (const family of ['gpt', 'claude']) test(`${family} requires the current lau
   assert.equal(confirmQaPublication({ ...f, ...evidence }).attachment.id, evidence.attachmentId);
   assert.equal(f.gate().state, 'passed');
   const receipt = JSON.parse(fs.readFileSync(f.files.publication));
+  const video = fs.readFileSync(f.mainVideo);
+  fs.writeFileSync(f.mainVideo, 'replacement recording');
+  assert.match(f.gate().reason, /не опубликовано.*attachment confirmation/);
+  fs.writeFileSync(f.mainVideo, video);
   for (const field of ['report', 'certificate', 'launchId']) {
     atomicJson(f.files.publication, { ...receipt, [field]: 'wrong' });
     assert.match(f.gate().reason, /не опубликовано/);
@@ -134,6 +139,7 @@ test('opening a behavior pass with kind-less items still creates a launch', t =>
 
 test('only a checked short certificate and recorded omission reason allow confirmation without a video', t => {
   const f = fixture(t, { kind: 'no-behavior' });
+  publishPassFile({ ...f, part: 'expected', value: { ...f.expected, expectedItems: [], taskCriteria: [] } });
   assert.throws(() => f.open('claude', { videoOmissionReason: null }), /requires a reason/);
   const opened = f.open();
   assert.equal(opened.progress, null);
@@ -160,6 +166,9 @@ test('only a checked short certificate and recorded omission reason allow confir
 for (const verdict of ['failed', 'unverified']) test(`published ${verdict} retains the certificate verdict`, t => {
   const f = fixture(t), opened = f.open();
   save(f, opened, verdict);
+  const pending = f.gate();
+  assert.match(pending.reason, /не опубликовано/);
+  assert.equal(pending.lists.holding[0].item, 'C1');
   confirmQaPublication({ ...f, ...readback(f, opened.launch) });
   assert.match(f.gate().reason, new RegExp(`task QA ${verdict}`));
 });
@@ -176,7 +185,10 @@ test('install includes only complete version 6 pairs and cannot be extended by l
   const openReportFile = path.join(open.dir, 'task-report.json');
   atomicJson(openReportFile, fixtureReport(open, { progress }));
   const closed = writeQaFixtureInputs({ root: f.root, issue: 'TEST-4', head: HEAD, base: BASE });
-  save(closed, { progress: startPass(closed) });
+  publishPassFile({ ...closed, part: 'expected', value: { ...closed.expected, shipCertificate: undefined } });
+  writeFixtureVideo(closed.mainVideo);
+  publishPassFile({ ...closed, part: 'report', value: fixtureReport(closed, { progress: startPass(closed) }) });
+  assert.equal(settlePass(closed).action, 'closed', 'Ship came from the separate report at settlement');
   const install = (...extra) => cli('./qa-setup.mjs', 'installed', '--root', f.root, '--config', f.configFile, ...extra);
   const installed = install('--version', '0.67.0');
   assert.equal(installed.status, 0, installed.stderr);
@@ -197,6 +209,42 @@ test('install includes only complete version 6 pairs and cannot be extended by l
   assert.match(check(f).reason, /не опубликовано/);
   fs.writeFileSync(f.files.report, report);
   assert.equal(check(f).state, 'passed');
+});
+
+test('a failed first install cannot grandfather a report written before the retry', t => {
+  const f = fixture(t, { kind: 'no-behavior' });
+  const blockedLock = path.join(f.root, 'qa/state-mutex.db');
+  fs.mkdirSync(blockedLock);
+  const failed = recordLegacyQaPublications([{ root: f.root, config: f.configFile }]);
+  assert.equal(failed.errors.length, 1);
+  assert.equal(fs.existsSync(f.snapshot), false);
+  fs.rmdirSync(blockedLock);
+  save(f);
+  assert.deepEqual(recordLegacyQaPublications([{ root: f.root, config: f.configFile }]).written, [f.snapshot]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.snapshot)).passes, {});
+  assert.match(f.gate().reason, /не опубликовано/);
+});
+
+test('open canonicalizes a root alias and can use a given-version assignment recipe', t => {
+  const f = fixture(t, { mode: 'given-version' });
+  const aliasParent = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-alias-'));
+  t.after(() => fs.rmSync(aliasParent, { recursive: true, force: true }));
+  const root = path.join(aliasParent, 'qa-root');
+  fs.symlinkSync(f.root, root, 'dir');
+  const recipeFile = path.join(f.root, 'assignment-recipe.md');
+  fs.writeFileSync(recipeFile, 'Run the chosen terminal command and read its result.');
+  const expected = { ...f.expected, recipeSource: 'file', recipeFile };
+  publishPassFile({ ...f, part: 'expected', value: expected });
+  const opened = openQaPass({ ...f, root, config: {}, family: 'claude', model: 'fixture', effort: 'high',
+    mainVideo: path.join(root, path.relative(f.root, f.mainVideo)) });
+  assert.equal(opened.launch.mainVideo, f.mainVideo);
+  assert.equal(opened.progress.pass, 1);
+  writeFixtureVideo(f.mainVideo);
+  const report = fixtureReport(f, opened);
+  const certificate = JSON.parse(report.certificate.slice('mono-qa certificate\n'.length));
+  report.certificate = 'mono-qa certificate\n' + JSON.stringify({ ...certificate, recipeSource: 'file', gateEligible: false });
+  publishPassFile({ ...f, part: 'report', value: report });
+  assert.equal(settlePass({ ...f, config: {} }).action, 'closed');
 });
 
 test('main-final and project scopes use the same publication gate', t => {

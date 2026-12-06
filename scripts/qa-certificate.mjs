@@ -146,6 +146,12 @@ export function validateQaCertificate(report, expected, { taskDir, acceptedScree
   return validate(report, expected, { skipShip: false, taskDir, acceptedScreenRemarks, seen: new Set(), top: true });
 }
 
+// Legacy gates also obtained Ship separately from the QA expectations. The
+// install snapshot checks the QA pair. Admission still checks Ship on every use.
+export function validateQaCertificateAtInstall(report, expected, taskDir) {
+  return validate(report, expected, { skipShip: expected.shipCertificate == null, taskDir, seen: new Set(), top: true });
+}
+
 // MONO-503: a bug is blocking (breaks an acceptance item, regresses a passing item, data, security,
 // crash) or successor (filed as a new issue after merge, never holds it).
 const BLOCKING = ['acceptance', 'regression', 'data', 'security', 'crash'];

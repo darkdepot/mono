@@ -274,15 +274,21 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       const reportFile = path.join(dir, `${scope}-report.json`);
       const reportBytes = fs.readFileSync(reportFile);
       const report = JSON.parse(reportBytes);
-      requireQaPublication({ root, issue: target.issue, head: target.head, scope, report, bytes: reportBytes });
+      let publicationError;
+      try { requireQaPublication({ root, issue: target.issue, head: target.head, scope, report, bytes: reportBytes }); }
+      catch (error) { publicationError = error; }
       const closed = honourProgress && openPassReason(root, target.issue, target.head, scope, reportBytes);
-      if (closed) throw Object.assign(new Error(`QA: ${closed}`), { code: 'QA_PASS_OPEN' });
-      const cert = validateQaCertificate(reportWithQaCaptures(report, reportFile), expected, {
-        taskDir: path.join(root, 'qa', target.issue),
-        ...(expected.screenDesigns !== undefined ? { acceptedScreenRemarks: acceptedScreenPassRemarks(root, target.issue, scope, expected.build, expected.screenDesigns) } : {}),
-      });
+      if (closed) throw publicationError ?? Object.assign(new Error(`QA: ${closed}`), { code: 'QA_PASS_OPEN' });
+      let cert;
+      try {
+        cert = validateQaCertificate(reportWithQaCaptures(report, reportFile), expected, {
+          taskDir: path.join(root, 'qa', target.issue),
+          ...(expected.screenDesigns !== undefined ? { acceptedScreenRemarks: acceptedScreenPassRemarks(root, target.issue, scope, expected.build, expected.screenDesigns) } : {}),
+        });
+      } catch (error) { throw publicationError ?? error; }
       for (const [name, rows] of Object.entries(qaLists(cert, undefined, { kinded: newRules })))
         (lists[name] ??= []).push(...rows.map(row => ({ ...row, scope })));
+      if (publicationError) throw publicationError;
       need(cert.gateEligible, `${scope} certificate cannot open gates`);
       // A settled red verdict is a finished observation of that scope (its rows are already in the lists).
       if (cert.verdict !== 'passed') {
@@ -455,20 +461,23 @@ export function advanceHostState(root, { issue, head, at = new Date().toISOStrin
 
 // MONO-529 (review 3): the tester outcome of an ungated merge (Deploy at merge and at outcome): the lists of the pass
 // that ran on the head, apart from the decision to merge without it. Finished: a passed pass, or none saved for a scope.
-export function ungatedTester({ root, config, issue, head, shipCertificate, state }) {
-  // The host state the pass was read on (`basis`: this task, its project and its tasks): an outcome read later keeps
-  // the classification of the merge even after a refresh changed the project (MONO-529 review 4).
+export function qaGateBasis(root, issue, state) {
   let basis = state; try { basis ??= read(path.join(root, 'qa/state.json')); } catch {}
   const project = basis?.tasks?.[issue]?.project, rows = typeof project === 'string' ? basis.projects?.[project] : undefined;
   const keys = [issue, ...(Array.isArray(rows?.issues) ? rows.issues.map(row => row?.issue) : [])];
-  const kept = basis && typeof basis === 'object' ? { tasks: Object.fromEntries(keys.filter(key => basis.tasks?.[key]).map(key => [key, basis.tasks[key]])),
+  return basis && typeof basis === 'object' ? { tasks: Object.fromEntries(keys.filter(key => basis.tasks?.[key]).map(key => [key, basis.tasks[key]])),
     projects: rows ? { [project]: rows } : {} } : undefined;
+}
+
+export function ungatedTester({ root, config, issue, head, shipCertificate, state }) {
+  // An outcome read later keeps the build of the merge after a project refresh.
+  const basis = qaGateBasis(root, issue, state);
   const seen = qaDeliveryState({ root, config: { ...config, qa: { ...config.qa, beforeMerge: true } }, issue, head, shipCertificate,
     scopes: true, ...(state ? { state } : {}) });
   const tester = seen.state === 'waiting' ? (seen.waitingOn === 'expectations' ? 'none' : 'waiting') : seen.state;
   return { lists: seen.lists ?? null, ...(seen.projectOpen ? { projectOpen: seen.projectOpen } : {}), ...(seen.closedRemarks ? { closedRemarks: seen.closedRemarks } : {}),
     tester: { state: tester, reason: seen.reason, finished: tester === 'passed' || tester === 'none', ...(seen.scopes ? { scopes: seen.scopes } : {}),
-      ...(kept ? { basis: kept } : {}) } };
+      ...(basis ? { basis } : {}) } };
 }
 // The gate.json the closeout reads: passed, or ungated with a tester pass that ran to a verdict (or none saved), or a
 // finished scope (MONO-529 review 3).

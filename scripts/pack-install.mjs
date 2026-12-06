@@ -559,7 +559,15 @@ export async function installPack(input, overrides = {}) {
       try {
         if (progress.phase !== 'rollback' && options.wave && !closedWave && (await host.verifyDrain(drainArgs, { underInstallLocks: true })).code !== 0) throw new Error('landing-drain verify refused installation');
         if (progress.phase !== 'rollback') {
-          try { await reconcile(false); await installedWatchers(false); }
+          try {
+            await reconcile(false);
+            if (expected.tree.has('scripts/qa-publication.mjs')) {
+              const recorded = recordLegacyQaPublications(watcherConfigs);
+              result.legacyQaPublications = recorded.written;
+              if (recorded.errors.length) throw new Error(`legacy QA snapshot: ${recorded.errors.join('; ')}`);
+            }
+            await installedWatchers(false);
+          }
           catch (error) { if (error.waiting) throw error; progress.phase = 'rollback'; progress.reason = error.message; persist(); }
         }
         if (progress.phase === 'rollback') { await reconcile(true); await installedWatchers(true); }
@@ -573,11 +581,6 @@ export async function installPack(input, overrides = {}) {
           const recorded = recordTesterDefault(watcherConfigs, { version: expected.version, at: baseline.createdAt });
           result.testerDefault = recorded.written;
           if (recorded.errors.length) result.testerDefaultErrors = recorded.errors;
-        }
-        if (result.outcome === 'installed' && expected.tree.has('scripts/qa-publication.mjs')) {
-          const recorded = recordLegacyQaPublications(watcherConfigs);
-          result.legacyQaPublications = recorded.written;
-          if (recorded.errors.length) result.legacyQaPublicationErrors = recorded.errors;
         }
         progress.outcome = result.outcome; progress.places = result.places; persist();
         completed = true;

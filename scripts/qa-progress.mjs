@@ -16,6 +16,7 @@ import { buildScreenCaptureDigest } from "./qa-screen.mjs";
 import { detectSleep, readPmsetLog } from "./qa-sleep.mjs";
 import { withTaskMutex, withTaskMutexes } from "./qa-mutex.mjs";
 import { checkReportForLaunch, publicationDigest, qaPassFolder, recordQaLaunch } from "./qa-publication.mjs";
+import { readQaRecipeFile } from "./qa-recipe.mjs";
 
 const SCOPES = ["task", "project"];
 const RESULTS = ["passed", "failed", "unverified", "excluded"];
@@ -35,7 +36,8 @@ const readFile = file => {
 };
 const expectedOf = (root, issue, head, scope) => {
   const expected = readFile(path.join(qaPassFolder(root, issue, head), `${scope}-expected.json`));
-  need(Array.isArray(expected?.expectedItems) && expected.expectedItems.length > 0, `${scope}-expected.json has no items`);
+  need(Array.isArray(expected?.expectedItems) && (expected.kind === "no-behavior" || expected.expectedItems.length > 0),
+    `${scope}-expected.json has no items`);
   return expected;
 };
 
@@ -55,7 +57,9 @@ export function newRulesBuild(dir, scope, expected) {
 export function progressKey({ config, issue, head, scope, expected }) {
   const build = scope === "project" ? [...(expected.build ?? [])].map(({ issue, head }) => ({ issue, head })).sort((a, b) => a.issue.localeCompare(b.issue))
     : [{ issue, head }];
-  return { pass: `${scope}:${expected.mode ?? "ship"}`, head, project: expected.project ?? null, build, recipe: qaRecipeDigest(config),
+  const recipe = expected.recipeSource === "file"
+    ? publicationDigest(readQaRecipeFile(expected.recipeFile)) : qaRecipeDigest(config);
+  return { pass: `${scope}:${expected.mode ?? "ship"}`, head, project: expected.project ?? null, build, recipe,
     expectations: digest({ expectedItems: expected.expectedItems, taskCriteria: expected.taskCriteria ?? [], remarks: expected.remarks ?? [],
       base: expected.base ?? null, kind: expected.kind ?? null, purpose: expected.purpose ?? null, recheck: expected.recheck ?? null,
       fullPass: expected.fullPass ?? null,
@@ -265,7 +269,8 @@ function settleLocked({ root, config, issue, head, scope, shipCertificate, now, 
   try {
     if (expected.screenDesigns !== undefined)
       accepted = acceptedScreenPassRemarks(root, issue, scope, expected.build, expected.screenDesigns);
-    validated = validateQaCertificate(reportWithQaCaptures(JSON.parse(report), reportFile), { ...expected, issue, head, scope, mode: expected.mode ?? "ship", recipeSource: qaRecipeSource(config),
+    const recipeSource = expected.recipeSource === "file" ? "file" : qaRecipeSource(config);
+    validated = validateQaCertificate(reportWithQaCaptures(JSON.parse(report), reportFile), { ...expected, issue, head, scope, mode: expected.mode ?? "ship", recipeSource,
       ...(shipCertificate ? { shipCertificate } : {}) }, { taskDir: path.join(root, "qa", issue),
       acceptedScreenRemarks: accepted });
   } catch (error) { return { action: "waiting", reason: `report of pass ${progress.pass} is not a valid certificate: ${error.message}` }; }

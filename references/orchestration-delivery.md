@@ -152,7 +152,9 @@ record a missing attachment after a retry, pass the fresh comment body and id
 with no attachment flags. The gate expects the matching launch, report and
 certificate fingerprints. An unchanged legacy pair from the one-time install
 snapshot can also reach the verdict check. The same rule covers task, project
-and `main-final` passes and is used for merge and release admission.
+and `main-final` passes and is used for merge and release admission. A release
+rechecks the merge's QA build before starting a new action. A replaced local
+recording needs a fresh Linear attachment and confirmation.
 
 `delivery-state.mjs qa-status --root <root> --config <config> --report <ship-report>`
 returns the same QA state used by deploy preparation, landing record/status and
