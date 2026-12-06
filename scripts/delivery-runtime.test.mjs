@@ -1208,6 +1208,12 @@ test('MONO-646: new launches refuse conflicting routes and preexisting pins stil
   assert.equal(JSON.stringify(resolveWorkerPins(pinned)), JSON.stringify(oldPins));
   assert.doesNotThrow(() => verifyModelPins(pinned, fixed.base));
 
+  const inherited = configure({ orchestration: { transport: 'codex-cli' }, models: { roles: {
+    'worker-default': { engine: 'claude' },
+    'worker-claude': { model: 'sonnet' },
+  } } });
+  assert.throws(() => resolveWorkerPins(inherited), /worker-default \(sonnet\).*codex-cli.*исправь настройки исполнителя/);
+
   const { orchestration } = conflict;
   const defaultClaude = resolveWorkerPins(configure({ orchestration }));
   const defaults = resolveRole('worker-claude');

@@ -723,7 +723,11 @@ export const WORKER_ROLES = ['worker-default', 'worker-complex', 'worker-claude'
 export function explicitWorkerRoute(role, config, packRoot) {
   const override = config.models?.roles?.[role];
   if (!['model', 'engine', 'transport'].some(field => override?.[field] !== undefined)) return null;
-  return resolveRole(role, { models: { roles: { [role]: override } } }, { packRoot });
+  const roles = { [role]: override };
+  const legacyModel = config.models.roles['worker-claude']?.model;
+  if (role === 'worker-default' && override.model === undefined && legacyModel !== undefined)
+    roles['worker-claude'] = { model: legacyModel };
+  return resolveRole(role, { models: { roles } }, { packRoot });
 }
 
 export function workerTransportName(config, role, { packRoot, transport = config.orchestration?.transport } = {}) {
