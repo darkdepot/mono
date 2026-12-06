@@ -13,7 +13,7 @@ import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { atomicJson, isMain, processTable, readJson, REVIEW_ROUND_ROLES, stateRoot, validateModels, withLockSync } from './runtime.mjs';
+import { atomicJson, engineFamily, isMain, processTable, readJson, REVIEW_ROUND_ROLES, stateRoot, validateModels, withLockSync } from './runtime.mjs';
 import { CHOICES_FILE, CONFIG_FILE, GREPTILE_MODES, SETTINGS_DEFAULTS_FILE, SETTINGS_LOCK_OPTIONS, deprecatedFields, isOldShape, overlayChoices,
   choicePlan, modelChoiceRole, packDefaults, productId, readSettings, resolveAliases, roleRoute, sameSettingsBytes, settingsLockFile,
   settingsSnapshot, shipBotMode, SETTINGS_HOSTS as HOSTS, TRANSPORT_ENGINES,
@@ -248,6 +248,33 @@ function routeFor(role, config, host, packRoot, defaults, checkPair = REVIEW_ROU
   return routesFor({ models: { roles: scoped } }, host, packRoot, checkPair)[role];
 }
 
+function reviewWarnings(config, packRoot, hosts = HOSTS) {
+  const models = packDefaults(packRoot).models;
+  const warnings = new Set();
+  for (const host of hosts) {
+    const role = name => {
+      try { return routeFor(name, config, host, packRoot, models); }
+      catch { return null; } // Malformed routes are reported by the existing model checks.
+    };
+    const reviewer = role('code-review'), checker = role('code-review-checker');
+    if (reviewer && checker && reviewer.engine === checker.engine) {
+      warnings.add(`code-review (${reviewer.model}) и code-review-checker (${checker.model}): одна семья`);
+    }
+    const voice = role('second-voice');
+    if (!voice) continue;
+    const family = engineFamily(voice.engine);
+    const authors = [];
+    if (family === models.hostFamilies[host]) authors.push('сессия ' + host);
+    if (host === 'claude-code') {
+      for (const stage of Object.keys(models.roles).filter(name => name.startsWith('stage-'))) {
+        if (engineFamily(role(stage)?.engine) === family) authors.push(stage);
+      }
+    }
+    if (authors.length) warnings.add(`second-voice (${voice.model}): противовес той же семьи (${authors.join(', ')})`);
+  }
+  return warnings;
+}
+
 const SCOUT_KINDS = ['code', 'linear', 'web'];
 // MONO-584 will select the worker transport from the role's family.
 function workerFamilyCheck(role, route, errors, transport) {
@@ -277,9 +304,9 @@ async function probeRoutes(routes, errors, warnings, { packRoot, env, host, tran
 }
 
 async function checkChangedModels(before, after, options) {
-  if (isDeepStrictEqual(before.models, after.models)) return [];
+  if (isDeepStrictEqual(before.models, after.models)) return [...reviewWarnings(after, options.packRoot)];
   const { packRoot } = options, defaults = packDefaults(packRoot).models;
-  const errors = new Set(), warnings = new Set(), changed = [];
+  const errors = new Set(), warnings = reviewWarnings(after, packRoot), changed = [];
   const previous = before.models?.roles ?? {}, next = after.models?.roles ?? {};
   try {
     // Validate the enclosing model settings separately; malformed legacy routes outside the edit stay visible at startup.
@@ -320,7 +347,7 @@ function callableRoles(config, sessionHost, defaults) {
 async function startupModels(config, { sessionHost, roles, packRoot, ...options }) {
   try { checkModelShape(config, packRoot); }
   catch (error) { return { errors: [error.message], warnings: [] }; }
-  const defaults = packDefaults(packRoot).models, routes = [], errors = new Set(), warnings = new Set();
+  const defaults = packDefaults(packRoot).models, routes = [], errors = new Set(), warnings = reviewWarnings(config, packRoot, [sessionHost]);
   const transport = config.orchestration?.transport;
   for (const role of Object.keys(config.models?.roles ?? {})) {
     if (!Object.hasOwn(defaults.roles, role)) errors.add(`models: unknown role ${role}`);

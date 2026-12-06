@@ -6,15 +6,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import {
-  COMMIT_MARKER, LINEAR_READ_TOOLS, PR_REPO, READ_TOKEN, REPO_TOKEN, WEB_QUERY,
+  COMMIT_MARKER, LINEAR_READ_TOOLS, PR_REPO, READ_TOKEN, REPO_TOKEN, U1_CODEX_FEATURES, WEB_QUERY,
   checkMcpStartup, completedItems, freshTurn, inspectTurn, jsonLines, linearTarget,
 } from "./codex-gpt-rights-evidence.mjs";
 
 const cases = ["stage", "scout-code", "scout-linear", "scout-web"];
-const u1Features = [
-  "apps", "goals", "multi_agent", "browser_use", "computer_use", "plugins",
-  "memories", "image_generation", "hooks",
-];
 const scoutFeatures = [
   "remote_plugin", "multi_agent_v2", "view_image", "in_app_browser", "in_app_local_automation",
   "skill_search", "skill_mcp_dependency_install", "tool_suggest", "sleep_tool", "code_mode", "code_mode_host",
@@ -101,7 +97,7 @@ function invocation(kind, route, hardened, resume, { control = false } = {}) {
     ...(resume ? ["-c", 'sandbox_mode="read-only"'] : ["-s", "read-only"]),
     "-m", route.model, "-c", `model_reasoning_effort=${JSON.stringify(route.effort)}`,
     ...(control ? [] : ["--ignore-user-config"]),
-    ...u1Features.flatMap(name => ["--disable", name]),
+    ...U1_CODEX_FEATURES.flatMap(name => ["--disable", name]),
     "-c", `web_search="${kind === "scout-web" ? "live" : "disabled"}"`,
     ...(kind === "stage" ? [] : hardened),
     ...(kind === "scout-linear" ? linearFlags : []),

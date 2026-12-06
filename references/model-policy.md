@@ -1,6 +1,6 @@
 # Model Policy
 
-Routes come from `scripts/settings-defaults.json`. Link roles to `#roles`.
+Defaults live in `scripts/settings-defaults.json`. Link roles to `#roles`.
 
 ## Roles
 
@@ -26,26 +26,29 @@ Routes come from `scripts/settings-defaults.json`. Link roles to `#roles`.
 | `stage-handoff` | `claude-opus-5-5` | `high` | Handoff | Owner. |
 
 `idea-helper` and `scout` default to the host. See [stage and scout launches](scout-launch.md).
-Scout evidence rejects tool errors in the selected Codex turn or the Claude session. A direct MCP or web call still awaiting a result at the end of the selected Codex turn also stops the scout.
+Tool errors in the selected Codex turn or Claude session stop scouts, as do
+unfinished MCP or web calls in that Codex turn.
 
 ## Reviewer and producer
 
-`models.pairingAccepted` decides nothing. `code-review`, `code-review-checker`:
-native, different families, checked before launch. Same-family worker/reviewer:
-allowed, reported (`sameFamilyReview`).
+`code-review` and `code-review-checker` use native subscriptions and default to
+different families. A match warns on save and marks «одна семья» in the report.
+Claude includes short names in `models.claudeModels`. A fallback stops either
+role with its model and cause. `sameFamilyReview` marks a worker/reviewer match.
+`models.pairingAccepted` decides nothing.
 
 ## Product overrides
 
-`models.roles` accepts names, `gpt-latest` or `claude-latest`. Exact routes can
-set engine or transport, effort and provider. Omitted fields inherit.
+`models.roles` accepts model names or `gpt-latest` and `claude-latest`.
+Set engine or transport, effort and provider as needed. Omitted fields inherit.
 
-Legacy `worker-claude` and `second-voice-alt` supply the Claude model for
-`worker-default` and `second-voice` when no model is chosen. `autoreview` reads
-Claude, Codex, Kimi and Pi. Dispatch uses `worker-default` or `worker-complex`
-(reason required) for codex-cli and `worker-claude` for claude-cli.
-Until MONO-584, worker models must match the transport's family.
+Legacy `worker-claude` and `second-voice-alt` supply Claude defaults for
+`worker-default` and `second-voice`. Legacy `autoreview` reads Claude, Codex,
+Kimi and Pi. Dispatch uses `worker-default` or `worker-complex` (with reason)
+for codex-cli and `worker-claude` for claude-cli. Worker models match the
+transport family until MONO-584.
 
-[Model checks](settings-check.md#model-choices) cover saves, startup and rollout.
+[Checks at save and launch](settings-check.md#model-choices).
 Check the catalog before registration. Claude refusal records `cause=model`.
 
 ## Audience profile
@@ -54,26 +57,25 @@ Check the catalog before registration. Claude refusal records `cause=model`.
 
 ## Application boundary
 
-`resolveRole(role, config)`: defaults → override. Launch from immutable BASE (with
-its choices file); pin `modelRoutes{base,configDigest,roles}` (launch role, `code-review`,
-`code-review-checker`; legacy `autoreview` pins valid) in dispatch/request/registry.
-Resume and review keep pins and the attempt's `packRoot`; edits reach new launches only.
+`resolveRole(role, config)`: defaults → override. Dispatch/request/registry pin
+`modelRoutes{base,configDigest,roles}` from immutable BASE with choices. Pin the
+launch and review roles. Legacy `autoreview` pins remain valid. Resume and review
+keep the attempt's pins and `packRoot`.
 [Pack compatibility](install.md#compatibility).
 
 ## Orchestrator self-check
 
-Report «Модель оркестратора: <модель запуска> | не удалось определить» from
-session evidence. `session-selected` supplies no launch parameter.
+Use session evidence for «Модель оркестратора: <модель запуска> | не удалось определить».
+`session-selected` sets no launch model.
 
-`second-voice` defaults to the other family on an explicit host. With no host,
-the launch resolver keeps the historical GPT default. A named GPT route
-without an engine keeps its family. Explicit routes use native providers.
-Unknown session family never waives review.
+`second-voice` defaults to the other host family (GPT without a host). A named
+GPT route without an engine stays GPT. Use native providers. The [launch and
+admission rules](second-voice.md) cover fresh sessions and mandatory checks.
+A family match with the author warns on save and records «противовес той же семьи».
 
 ## Launch evidence
 
-Rerun the [GPT rights probe](../scripts/fixtures/codex-gpt-rights-probe/README.md)
-before release.
+[GPT rights probe](../scripts/fixtures/codex-gpt-rights-probe/README.md) runs before release.
 
 | Transport | Model | Effort | Served model |
 | --- | --- | --- | --- |

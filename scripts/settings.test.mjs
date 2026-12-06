@@ -503,12 +503,12 @@ test('review round 2: runtime signatures, list values, prototype keys in choices
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /Warning: workflows\.ship is deprecated/);
   } finally { fs.rmSync(repo, { recursive: true, force: true }); }
-  // One refused role leaves the other routes in the effective view.
-  // MONO-548: a code reviewer of the checker's family is the refused role now (pair records decide nothing).
+  // Pairing records do not change the effective routes.
   const config = { models: { roles: { 'code-review': { engine: 'claude', model: model('code-review-checker', 'claude'), effort: 'high' } } } };
   config.models.pairingAccepted = runtime.requiredPairings(config, {}).map(pair => ({ ...pair, linearDecision: decision, by: 'fixture', date: '2026-11-27' }));
   const settings = readSettings({ config, overlay: false });
-  assert.ok(settings.errors.some(error => /code-review.*different families/.test(error)), JSON.stringify(settings.errors));
+  assert.deepEqual(settings.errors, []);
+  assert.equal(settings.effective.models.codex['code-review'].engine, 'claude');
   assert.equal(settings.effective.models.codex.scout.model, model('scout', 'gpt'));
 });
 

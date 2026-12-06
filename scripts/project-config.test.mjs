@@ -348,7 +348,7 @@ test('provider endpoints reject credential-shaped path segments before route per
   }
   assert.doesNotThrow(() => runtime.validateModels(config));
 });
-test('CLI check: pair records change nothing; the code reviewer and its checker stay of different families', () => {
+test('CLI check: pair records change nothing and an all-Claude review pair is valid', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-role-config-'));
   try {
     const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
@@ -362,7 +362,7 @@ test('CLI check: pair records change nothing; the code reviewer and its checker 
     result = check(); assert.equal(result.status, 0, result.stderr);
     config.models.roles['code-review'] = { engine: 'claude', model: 'claude-fixture-review', effort: 'high' };
     fs.writeFileSync(file, JSON.stringify(accepted(config)));
-    result = check(); assert.equal(result.status, 1); assert.match(result.stderr, /code-review and code-review-checker must be of different families/);
+    result = check(); assert.equal(result.status, 0, result.stderr);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 

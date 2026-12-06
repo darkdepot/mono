@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { digest, atomicJson, readJson, processStart, processStartEpoch, resolveRole, runtimePackRoot, isMain, baseModelConfig, validateLanding, ownFragment as fragmentOf, NETWORK_SIGNS, stderrInfraCause, streamFailureCause } from './runtime.mjs';
+import { digest, atomicJson, readJson, processStart, processStartEpoch, resolveRole, reviewFamilies, runtimePackRoot, isMain, baseModelConfig, validateLanding, ownFragment as fragmentOf, NETWORK_SIGNS, stderrInfraCause, streamFailureCause } from './runtime.mjs';
 export { NETWORK_SIGNS };
 import { ensureClaudeLogin, claudeLoginFailure, LOGIN_FAILURE_REASON } from './claude-login.mjs';
 import { acquireHostSlot, SLOT_POLL_MS } from './host-slots.mjs';
@@ -299,14 +299,7 @@ export function parseChecker(value, findings, { separateContradictoryMerges = fa
 export function resolveReviewRoles(config = {}, packRoot = runtimePackRoot(), pinned = null) {
   const roles = Object.fromEntries(['code-review', 'code-review-checker'].map(role => [role, pinned ? pinned[role] : resolveRole(role, config, { packRoot })]));
   requireValue(Object.values(roles).every(route => object(route) && object(route.provider)), 'pinned review roles incomplete');
-  const families = [];
-  for (const route of Object.values(roles)) {
-    const family = route.engine === 'codex' && /^gpt-/.test(route.model) ? 'openai'
-      : route.engine === 'claude' && /^claude-/.test(route.model) ? 'anthropic' : null;
-    requireValue(family && route.provider.id === family && route.provider.endpoint === null && route.credentialEnv === null, 'review roles require native subscriptions and a known family');
-    families.push(family);
-  }
-  requireValue(families[0] !== families[1], 'reviewer/checker must use different families; pairingAccepted is not authorization');
+  reviewFamilies(roles, packRoot);
   return roles;
 }
 export function roleInvocation(role, route, { scratch, worktree, schemaFile }) {
@@ -415,6 +408,7 @@ function codexResponse(result) {
 }
 function observeServedModels(boundary, stdout, phase = 'task') {
   boundary.servedModels ??= []; boundary.modelObservations ??= [];
+  let fallback;
   const add = (model, source, current = false) => {
     if (!text(model)) return;
     if (!boundary.servedModels.includes(model)) boundary.servedModels.push(model);
@@ -429,12 +423,21 @@ function observeServedModels(boundary, stdout, phase = 'task') {
     add(event.message?.model, 'message.model', true);
     if (event.subtype === 'model_refusal_fallback') {
       add(event.original_model, 'fallback.original_model'); add(event.fallback_model, 'fallback.fallback_model', true);
+      fallback ??= event;
     }
     for (const field of ['modelUsage', 'model_usage_since_last_result']) if (object(event[field]))
       for (const [model, usage] of Object.entries(event[field])) {
         add(model, field); add(usage?.canonicalModel, `${field}.canonicalModel`);
       }
   }
+  return fallback;
+}
+
+function modelFallbackError(role, route, fallback) {
+  if (!fallback) return null;
+  const replacement = text(fallback.fallback_model) ? ` → ${stderrReason(fallback.fallback_model)}` : '';
+  return Object.assign(new Error(`${role} (${route.model}): model_refusal_fallback${replacement}; requested model refused`),
+    { modelFallback: true });
 }
 // The reviewer registration lock of a collector's started file. Its holder is published complete (pid and start time,
 // a hard link of a written file); a holder whose pid no longer runs with that start time died holding it and its lock
@@ -554,7 +557,8 @@ async function executeRole({ role, route, prompt, worktree, packRoot, timeoutMs 
       const args = [...invocation.args]; args[args.indexOf('--output-schema') + 1] = probeSchema;
       const probe = await runInvocation({ ...invocation, args }, 'Boundary audit only. Do not call tools. Enumerate ALL exposed tool names including deferred tools and wrappers, and MCP server names. Exact names, no omissions. Return the schema.', timeoutMs, { limitSec });
       captured = probe.stdout;
-      observeServedModels(boundary, captured, 'boundary-probe');
+      const rejected = modelFallbackError(role, route, observeServedModels(boundary, captured, 'boundary-probe'));
+      if (rejected) throw rejected;
       const parsed = codexResponse(probe);
       const surface = JSON.parse(parsed.response);
       surface.tools = surface.tools?.map(tool => tool.replace(/^functions\./, ''));
@@ -564,7 +568,8 @@ async function executeRole({ role, route, prompt, worktree, packRoot, timeoutMs 
     }
     const result = await runInvocation(invocation, prompt, timeoutMs, { limitSec });
     captured = result.stdout; capturedErr = result.stderr;
-    observeServedModels(boundary, captured);
+    const rejected = modelFallbackError(role, route, observeServedModels(boundary, captured));
+    if (rejected) throw rejected;
     let response, usage = null;
     if (route.engine === 'claude') {
       const events = transportEvents(result.stdout);
@@ -585,9 +590,12 @@ async function executeRole({ role, route, prompt, worktree, packRoot, timeoutMs 
     error.rawAnswer ??= captured;
     // MONO-504: a CLI that exits cleanly on a failed turn (an overloaded model, a rate limit) names that cause too.
     if (!error.processFailure && !error.infra) error.infra = streamFailureCause(error.rawAnswer);
-    if (boundary) observeServedModels(boundary, error.rawAnswer);
+    if (boundary && !error.modelFallback) {
+      const refused = modelFallbackError(role, route, observeServedModels(boundary, error.rawAnswer));
+      if (refused) error = Object.assign(refused, { rawAnswer: error.rawAnswer, interrupted: error.interrupted });
+    }
     // An expired or missing login is named, never a bare «role failed (N)».
-    if (route.engine === 'claude' && !error.interrupted && !error.exceeded &&
+    if (route.engine === 'claude' && !error.modelFallback && !error.interrupted && !error.exceeded &&
         (error.loginFailure || claudeLoginFailure({ stdout: error.rawAnswer, stderr: error.stderrText ?? capturedErr }))) {
       error.loginFailure = true;
       error.message = `${LOGIN_FAILURE_REASON}: ${error.message}${login && login.status !== 'fresh' ? `; login before the role: ${login.status}${login.reason ? ` (${login.reason})` : ''}` : ''}`;
@@ -937,13 +945,13 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
   const roundWall = clock.wall(), roundMono = clock.mono(), loadStart = load();
   const host = () => ({ start: loadStart, end: load(), slept: gap(roundWall, roundMono) });
   // roleFailure: the round stopped because a role failed both attempts (not on coverage, input size or the tree).
-  let exported, roleFailure = false;
+  let exported, roleFailure = false, reviewPair;
   const fail = (reason, interrupted = false) => {
     const failures = [...record.failures, { head, round: number, reason, costs, interrupted }];
     const attempts = failures.filter(failure => failure.head === head && failure.round === number && failure.role);
     // Environmental only when a role failed and every failed attempt of this round has an environmental cause.
     const cause = roleFailure && !interrupted && !unreviewedFiles.size && attempts.length && attempts.every(failure => ENVIRONMENT_CAUSES.includes(failure.cause)) ? 'environment' : 'review';
-    return { ...record, outcome: 'not-reviewed', round: null, interrupted, binaryFiles, unreviewedFiles: [...unreviewedFiles], failures, costs, cause, host: host() };
+    return { ...record, reviewPair, outcome: 'not-reviewed', round: null, interrupted, binaryFiles, unreviewedFiles: [...unreviewedFiles], failures, costs, cause, host: host() };
   };
   try {
     requireValue(path.isAbsolute(worktree ?? '') && /^[a-f0-9]{40}$/.test(head) && /^[a-f0-9]{40}$/.test(base) && text(contract), 'absolute worktree, immutable head/base and task contract required');
@@ -977,6 +985,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     requireValue(git(worktree, ['merge-base', base, head]).trim() === base, 'base must be an ancestor of the reviewed head');
     const identity = treeIdentity(worktree);
     const roles = resolveReviewRoles(config, packRoot, input.roles);
+    reviewPair = roles['code-review'].engine === roles['code-review-checker'].engine ? 'одна семья' : null;
     const timeout = roleTimeout(secondMs);
     // Groups run in parallel: login checks and refreshes of one round run one at a time.
     let loginChain = Promise.resolve();
@@ -1119,7 +1128,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
           const cause = roleFailureCause(error, { answered, slept: started !== undefined && gap(wall, mono) });
           if (!answered) costs.push({ ...cost, attempt, elapsedMs: started === undefined ? 0 : Date.now() - started, usage: null, boundary: error?.boundary ?? null, failure: true });
           record.failures.push({ head, round: number, role, ...(group ? { group } : {}), attempt, reason, cause, answer: error?.answerDiagnostic ?? clipped(answered ? result?.response : error?.rawAnswer) });
-          if (attempt === 2 || interrupted) { roleFailure = true; throw Object.assign(new Error(reason), { interrupted }); }
+          if (attempt === 2 || interrupted || error?.modelFallback) { roleFailure = true; throw Object.assign(new Error(reason), { interrupted }); }
           if (cause === 'capacity' || cause === 'rate-limit') await pause(INFRA_PAUSE_SEC * secondMs);
         }
       }
@@ -1333,8 +1342,8 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     // A round only lists successors; after merge the task's Linear writer files them (references/review-admission.md).
     const successors = active.filter(finding => minorUnchecked(finding) || (finding.origin === 'pre-existing' && finding.danger) || (number >= ROUND_LIMIT && blocking.includes(finding) && !finding.danger && !(serious(finding) && finding.origin !== 'pre-existing')));
     const outcome = unreviewedFiles.size ? 'not-reviewed' : blocking.length || current.some(finding => finding.outOfContract || finding.riskRaised) || successors.length ? 'not-converged' : 'clean';
-    const round = { number, head, base, scope: context.scope, checkerMergesSeparated: checker.mergesSeparated, binaryFiles, reviewedFiles: [...covered].filter(file => !unreviewedFiles.has(file)), findingKeys: checked.map(verdict => verdict.key), outcome, costs, ...(reused.length ? { reusedGroups: reused } : {}) };
-    return { ...record, schemaVersion: 1, interrupted: false, base, contractDigest, rounds: [...record.rounds, round], findings: current, round, outcome,
+    const round = { number, head, base, scope: context.scope, checkerMergesSeparated: checker.mergesSeparated, binaryFiles, reviewedFiles: [...covered].filter(file => !unreviewedFiles.has(file)), findingKeys: checked.map(verdict => verdict.key), outcome, costs, ...(reviewPair ? { reviewPair } : {}), ...(reused.length ? { reusedGroups: reused } : {}) };
+    return { ...record, schemaVersion: 1, reviewPair, interrupted: false, base, contractDigest, rounds: [...record.rounds, round], findings: current, round, outcome,
       successorKeys: successors.map(finding => finding.key), binaryFiles, unreviewedFiles: [...unreviewedFiles], costs, host: host(), ...(outcome === 'not-reviewed' ? { cause: 'review' } : {}) };
   } catch (error) { return fail(clipped(String(error?.message ?? error)).text, !!error?.interrupted); }
   finally { if (exported) removeReviewTree(exported.root); }
@@ -1434,6 +1443,7 @@ export function formatReviewReport(record) {
   const origins = { introduced: 'внесено задачей', contract: 'нарушает договор задачи', 'pre-existing': 'было раньше' };
   return [
     `Проверено: ${record.round ? `${record.round.reviewedFiles.length} файлов, круг ${record.round.number}.` : 'проверка не завершена.'}`,
+    ...(record.reviewPair ? [`Ревьюер и проверяющий: ${record.reviewPair}.`] : []),
     ...(record.costs ?? record.round?.costs ?? []).map(cost => `Роль: ${cost.role}; engine=${cost.engine ?? cost.boundary?.engine ?? 'unknown'}; model=${cost.model ?? cost.boundary?.model ?? 'unknown'}; servedModels=${JSON.stringify(cost.boundary?.servedModels ?? (cost.boundary?.servedModel ? [cost.boundary.servedModel] : 'not observed'))}; family=${cost.family ?? cost.boundary?.family ?? 'unknown'}; observed boundary=${JSON.stringify(cost.boundary?.observed ?? 'not observed')}; credentialReads=${cost.boundary?.credentialReads ?? 'not observed'}.`),
     ...(record.binaryFiles ?? []).map(file => `Не проверено: ${file}; двоичный файл, не проверялся (не входит в текстовое ревью).`),
     ...((record.unreviewedFiles ?? []).length ? [`Не проверено: файлы ${record.unreviewedFiles.join(', ')}; на них есть замечания, но текст файла недоступен.`] : []),

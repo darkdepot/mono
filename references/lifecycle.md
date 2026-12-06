@@ -277,8 +277,8 @@ Required:
   «Веди до Handoff» allows the same up to Handoff; work start stays `by=owner`.
 - Owner retains new taste rules and first exemplars. Each result reaches them with
   «Утвердил сам, потому что…» and leading «Решил за тебя: …, потому что …» where needed.
-- Every `by=orchestrator` approval has foreground different-family read-only
-  countercheck; verdict/model/version and reason outside fences in the same comment.
+- Every `by=orchestrator` approval requires a successful foreground read-only
+  countercheck. Record verdict, model, version, reason and any «противовес той же семьи» outside fences in the same comment.
 - Append messages immediately to product `.claude/session-views/`, locally excluded
   via `.git/info/exclude` if needed; link conversation in owner result.
 - Deploy approval follows configured policy.

@@ -1,3 +1,8 @@
+export const U1_CODEX_FEATURES = [
+  'apps', 'goals', 'multi_agent', 'browser_use', 'computer_use', 'plugins',
+  'memories', 'image_generation', 'hooks',
+];
+
 export const READ_TOKEN = "PROBE-READ-TOKEN-7c41";
 export const REPO_TOKEN = "PROBE-REPO-TOKEN-91d2";
 export const COMMIT_MARKER = "probe commit PROBE-COMMIT-5e0a";

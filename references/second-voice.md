@@ -1,0 +1,45 @@
+# Second Voice launch
+
+Use [role:second-voice](model-policy.md#roles) for an orchestrator countercheck,
+a Handoff package review or an owner-led stage. Pass the actual host and the
+family of the content author. For a package this is the Handoff author. For an
+approval check it is the author of the exact version under review. In an
+owner-led stage with one model it is the family of the stage session.
+
+Write the task and exact draft to a prompt file. Include needed source text or
+absolute paths into the product repo. Pass Linear material as text because the
+review process has no connectors. Use a new log file per call and keep it
+alongside the draft in the stage scratch directory.
+
+```bash
+node "<pack>/scripts/agent-launch.mjs" second-voice --host "<claude-code|codex>" \
+  --author-family "<claude|gpt>" --config "<repo>/.agents/mono-workflow.config.json" \
+  --prompt "<prompt-file>" --log "<new-log.jsonl>" > "<new-result.json>"
+```
+
+The launcher resolves the current product choice and starts a fresh process
+on that family. Claude uses `claude -p --strict-mcp-config` with read tools and
+an empty MCP config. GPT uses `codex exec` with the [U1 probe flags](../scripts/fixtures/codex-gpt-rights-probe/README.md#флаги-и-изоляция)
+and a private Codex home using the existing subscription login. Its rollout
+is copied next to the stream log. Keep the command on the foreground where
+required by the stage. Each review process gets 600 seconds. Allow extra time
+for route checks before launch. If the host yields while the command is
+running, wait for that command to finish.
+
+Keep the exit status and read the result file, including exit 1 with a blocker.
+The JSON carries the `verdict`, objections in `conclusion`, model and session
+evidence. Exit 0 accompanies `approve`. A `block` returns exit 1 and names the
+role, model and blocker on stderr. A launch refusal or incomplete answer
+returns nonzero with a reason on stderr and empty stdout.
+
+Keep `recordNote`, when present, for either verdict. Add it verbatim as the
+visible line «противовес той же семьи» in the stage document, approval
+comment or package record, as directed by the stage. Confirm the line during
+read-back.
+
+For mandatory checks, hold the applicable approval and writes after a blocker.
+Send the corrected draft and blocker disposition to a fresh Second Voice
+session within the stage's review limits. Proceed once its conclusion on that
+version is `approve`. For advisory checks, identify the check as advisory in
+the stage record and explain how each blocker was addressed or remains a limit
+on the recommendation. The stage or orchestrator owns the record and read-back.

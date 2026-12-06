@@ -457,7 +457,7 @@ const limitRefusal = (limit, host = false, strict = limit >= ROUND_LIMIT) => !st
 // MONO-488: the work's cause is named; login is mentioned only when a role failed on its login.
 const notReviewedTwice = (cause, causes = [], work = []) => cause === 'environment'
   ? `not-reviewed twice in a row on this head (environment${causes.length ? `: ${causes.join(', ')}` : ''}); restore the environment (host awake, load down, network, CLI login; an overloaded model or a rate limit: wait 1, 5, 15 minutes) and resume the worker with reviewRetry, without a task change`
-  : `not-reviewed twice in a row on this head (review${work.length ? `: ${work.join(', ')}` : ''}); ${work.includes(LOGIN_CAUSE) ? 'check that both review CLIs are logged in, then ' : ''}fix it (a code fix is a new head) or resume the worker with reviewRetry, without a task change`;
+  : `not-reviewed twice in a row on this head (review${work.length ? `: ${work.join(', ')}` : ''}); ${work.includes(LOGIN_CAUSE) ? 'check the login of the failed review role, then ' : ''}fix it (a code fix is a new head) or resume the worker with reviewRetry, without a task change`;
 export const blockedTwice = prior => `blocked: ${notReviewedTwice(prior.notReviewedCause, prior.notReviewedCauses, prior.notReviewedWork)}` +
   (prior.notReviewedCause !== 'environment' && prior.notReviewedReason ? `: ${clip(prior.notReviewedReason, 300)}` : '');
 // MONO-488: only the exact messages behind each cause are mapped; any other reason gets no label (the line keeps the raw reason).
@@ -465,7 +465,6 @@ const LOGIN_CAUSE = 'CLI login';
 const WORK_CAUSES = [
   [/^(?:(?:Codex|Claude) did not complete|Claude (?:result|structured output) missing|unreadable (?:transport|role) JSON|role JSON (?:over size limit|object required)|response fields differ from schema|(?:review|checker) incomplete|finding needs code evidence|finding without checker response|unknown or repeated checker id|contradictory merge verdicts|danger needs a concrete basis|checker provenance missing|closure requires a rejected current defect|invalid (?:reviewer|checker|finding|danger)\b)/, 'malformed or incomplete reviewer answer'],
   [/^incomplete changed-file coverage/, 'incomplete coverage of the changed files'],
-  [/^reviewer\/checker must use different families/, 'a single model family for reviewer and checker'],
   [/^no readable text for /, 'unreadable or binary files'],
   [/^role process (?:could not start|input failed)/, 'a review CLI could not start'],
   [/^review interrupted/, 'review interrupted'],
@@ -794,7 +793,7 @@ export async function verifyPreflight(request, live = null, allowPending = false
           // The refusal line of a second one names the streak's cause: environment only when the whole streak is.
           ...(repeated ? { streakCause: prior.notReviewedCause === 'environment' && cause === 'environment' ? 'environment' : 'review',
             causes: [...new Set([...prior.notReviewedCauses, ...roleCauses])], streakWork: [...new Set([...prior.notReviewedWork, ...work])] } : {}),
-          successors: [], record: null, failures: record.failures.slice(-6), costs, ...(host ? { host } : {}) }
+          successors: [], record: null, failures: record.failures.slice(-6), costs, ...(record.reviewPair ? { reviewPair: record.reviewPair } : {}), ...(host ? { host } : {}) }
         : { ...roundOutcome(record, prior.spent + 1, strict), spent: true, round: prior.spent + 1, record: stageRecord, ...(host ? { host } : {}) };
     }
     // MONO-512: rounds count per attempt; a task change never resets «round N of 2». limit stays the contract's rule.

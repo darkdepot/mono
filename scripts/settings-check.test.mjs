@@ -804,18 +804,23 @@ test('MONO-581 U12: a stage role waits for every installed reader, even one alre
   assert.deepEqual(f.read().models.roles['stage-research'], { model: 'sonnet' });
 });
 
-test('MONO-581 review: keep the review pairing rule and allow saving an unrelated valid role', async t => {
+test('AE2: save a Claude review pair and second voice with warnings, even with an unrelated invalid route', async t => {
   const f = fixture(t, { models: { roles: { 'worker-default': { effort: 'invalid' } } } });
   await chooseQa(f);
-  const before = f.bytes();
-  const values = { 'models.roles.code-review.model': 'claude-latest' };
-  await assert.rejects(settingsChoose({ ...f.options, values }), /code-review and code-review-checker must be of different families/);
-  assert.equal(f.bytes(), before);
-  writeChoice(f.repo, values);
-  const check = await settingsCheck({ ...f.options, roles: ['code-review'] });
-  assert.match(check.errors.join('\n'), /code-review and code-review-checker must be of different families/);
-  await settingsChoose({ ...f.options, values: { 'models.roles.code-review-checker.model': 'gpt-latest' } });
-  assert.deepEqual((await settingsCheck({ ...f.options, roles: ['code-review', 'code-review-checker'] })).errors, []);
+  const values = {
+    'models.roles.code-review.engine': 'claude',
+    'models.roles.code-review.model': 'sonnet',
+    'models.roles.second-voice.model': 'claude-latest',
+  };
+  const saved = await settingsChoose({ ...f.options, values });
+  assert.equal(f.read().models.roles['code-review'].model, 'sonnet');
+  assert.match(saved.warnings.join('\n'), /code-review.*одна семья/u);
+  assert.match(saved.warnings.join('\n'), /second-voice.*противовес той же семьи/u);
+  const check = await settingsCheck({ ...f.options, sessionHost: 'claude-code', roles: ['code-review', 'code-review-checker', 'second-voice'] });
+  assert.deepEqual(check.errors, []);
+  assert.match(check.warnings.join('\n'), /code-review.*одна семья/u);
+  const swapped = await settingsChoose({ ...f.options, values: { 'models.roles.code-review-checker.model': 'gpt-latest' } });
+  assert.doesNotMatch(swapped.warnings.join('\n'), /code-review.*одна семья/u);
 });
 
 test('MONO-581 review: startup and saves probe the default profile for Claude workers and their remark checker', async t => {

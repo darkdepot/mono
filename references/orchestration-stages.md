@@ -141,28 +141,22 @@ carry its text to the owner as is. You never answer it, delegated work included.
 
 Research start `by=orchestrator` is not approval: reason, no second model.
 Before each orchestrator approval (PRD/renewals/Design callbacks, mockup, tech page,
-package repair) and work start, run a different-family second model per
-`references/model-policy.md`, read-only, foreground. It alone checks Discovery,
+package repair) and work start, run the [Second Voice launch](second-voice.md)
+read-only on the foreground. Require a successful conclusion with no blocker. It alone checks Discovery,
 Design or Tech Evaluation versions; stage agents run no second model. Give result, exact approved text/version
 (tech page with the Tech Spec draft, sources and scout report; ask what is
 excess, which case is uncovered, any hidden owner decision, what breaks nearby,
 whether Spec answers every PRD open question, whether the page reads without
 technical words), PRD, earlier owner decisions, package review report for work
 start and proposed reason. Ask the checker to label each objection «по сути» or
-«по формулировке» itself; no label means substance. Pass text/local paths, never Linear links: no owner
-connections. Resolve model/effort by policy; invoke:
-
-```bash
-codex exec --ignore-user-config --disable apps --skip-git-repo-check -m <модель> -c model_reasoning_effort=<усилие> -s read-only "<задание>" < /dev/null
-claude -p --strict-mcp-config --model <модель> --effort <усилие> "<задание>" < /dev/null
-```
-
-`--disable apps` blocks default ChatGPT connectors even with user config ignored.
+«по формулировке» itself; no label means substance. Pass text/local paths, never Linear links. The reviewer reads the supplied text and local sources.
 
 Record verdict with model and reviewed-text version outside fences in that same
-approval comment, alongside reason; machine lines unchanged. Text or reason changes:
-check again, with this sole exception at any size (mockups, repairs and
-projectless Issues excluded). If all objections are explicitly
+approval comment, alongside reason and any `recordNote` from the launch.
+Keep the note from a blocking conclusion for the eventual record. Read the
+JSON on exit 1 as well. Keep the machine block intact. Text or reason changes:
+check again, with this sole exception after `approve` at any size (mockups,
+repairs and projectless Issues excluded). If all objections are explicitly
 «по формулировке», agree to those named fixes; the stage applies only them as a
 minor correction per `references/owner-dialog.md`, without another check round.
 The approved version is the shown text plus only those fixes; bind the approval
@@ -171,12 +165,13 @@ model, reviewed version and «Поправки по формулировке: б
 Any substance objection or other text/reason change requires another round.
 In a Project expecting one Issue reject a blocker only by source refutation
 proving it wrong; “it was so before” is not refutation. Only the owner approves issue-only.
-Explain objections without approving. Repeated objection on the same
-point: decide (one-Issue blockers still require source refutation), retain
-objection/rejection reason in record; first owner-result line:
-«Решил за тебя: … вопреки второй модели, потому что …». No response after one retry:
-no approval; report reason and continue other Projects. This countercheck is separate
-from the unchanged package Second Voice dialogue below.
+Explain objections without approving. For a repeated objection, put the
+decision and its grounds back to the checker. One-Issue blockers still require
+source refutation. A blocker or missing conclusion holds the approval. After
+a blocker, require a fresh `approve` on the corrected version. Retry
+a failed response at most once on the same route. On a launch refusal report
+the reason and continue other Projects. The package dialogue below has its
+own rounds.
 
 ### Second Voice
 
@@ -185,60 +180,20 @@ Second Voice with the product brief, Linear links and repo read access. It revie
 the package; the orchestrator answers as product director. This dialogue protocol
 does not run the Idea, Research or Discovery stages.
 
-Model selection is mandatory and cross-vendor: the Second Voice runs on
-a different model family from the orchestrator. A fresh context on the same
-model is not a second voice. Resolve the model AND reasoning effort from the
-selected policy row; never copy an effort literal into this consumer.
-
-#### Claude orchestrator
-
-Orchestrator on Claude → [role:second-voice](model-policy.md#roles).
-Resolve from the immutable BASE config with the installed runtime before launch:
-
-```bash
-node <installed-runtime>/runtime.mjs --role second-voice --worktree <repo> --base <base-commit>
-```
-
-Require `modelRoutes.roles["second-voice"].engine` to be `codex` for this recipe.
-Use its model/effort in a fresh Codex thread:
-
-```bash
-codex exec --json -c 'model="<second-voice-model>"' -c 'model_reasoning_effort="<second-voice-effort>"' "$(cat <review-prompt-file>)" < /dev/null
-```
-
-Replace both placeholders from the resolved route and record its fingerprint/base. Continue
-with `codex exec resume`, preserving the requested launch pins. This is a
-reviewer, not a worker: no worktree, Issue or registry entry. Record its
-thread id, resolved role, requested model and effort, and round count in
-discovery notes. On resume rebind or deliberately restart the dialogue and
-end orphaned reviewer processes.
-
-#### GPT orchestrator
-
-Orchestrator on GPT → [role:second-voice-alt](model-policy.md#roles).
-Use its exact model id and row effort through the Claude CLI, never an
-alias or a floating latest selector:
-
-```bash
-claude -p --model <second-voice-alt-model> --effort <second-voice-alt-effort> "$(cat <review-prompt-file>)" < /dev/null
-```
-
-Replace both placeholders from this row before launch and continue the same
-review session with its launch pins. This role is independent of the
-Claude worker row; changing a worker never selects the alternative reviewer.
+Use the [Second Voice launch](second-voice.md) with the actual host and the
+Handoff author's family. Start each check in a fresh session. For a follow-up,
+include the earlier findings, answers and disputed points in the prompt and
+record the session, model, effort and round. Read the JSON even on exit 1.
+Carry the `recordNote` from either verdict into the visible package review
+record.
 
 #### Unavailable route
 
-A required pre-write package reviewer cannot be replaced by this fallback:
-if the cross-vendor reviewer is unavailable, stop before package/Issue writes.
-Only multi-Issue tiny packages may skip the advisory review with a recorded reason.
-
-- Fallback, only when the cross-vendor model is unreachable (no Codex
-  auth, or no Claude access): run the lens review in-session (product,
-  engineering, and design lenses) and record the substitution and its
-  reason in the discovery notes.
-  A same-model Second Voice is not an acceptable fallback; an in-session
-  lens pass is.
+An unavailable route or absent conclusion holds a mandatory package write.
+After `block`, the write needs a fresh `approve` on the corrected draft
+within the review limit. Multi-Issue tiny packages treat the review as
+advisory. Record how each blocker was addressed or what it limits. A skip
+needs a recorded reason.
 
 Dispatch shape per skill run: the reviewer role and the named skill; the
 product brief and Linear links; repo read access; the instruction to
@@ -249,7 +204,7 @@ closing verdict: strengths, top risks, contested items, recommendation.
 Dialogue protocol: rounds of ask → answer → challenge, capped at 3
 rounds per skill (guidance, not a gate), except single-Issue package review:
 exactly one full round at any risk, including tiny, with both reviewers. Its
-wording fixes need no round; P0/P1 substance fixes go only to their finder for
+wording fixes after `approve` need no round; P0/P1 substance fixes go only to their finder for
 targeted recheck, rejection needs source refutation. Unresolved blockers stop
 writing. Multiple-Issue packages keep the prior limit and tiny advisory reason.
 After the cap, unresolved
@@ -273,8 +228,8 @@ Order, not preference: synthesize the draft, review it, fix the draft, then writ
 set Ready and bring the owner the summary.
 
 - The reviewer is a discovery agent under the Second Voice protocol above —
-  fresh context, cross-vendor model, no worktree, no Issue, no registry
-  entry — and it has no Linear-write capability and no owner contact.
+  fresh context, configured model, no worktree, no Issue or registry entry,
+  with read-only access to the supplied materials.
   Findings return to the orchestrator, which applies accepted fixes to the
   draft package per `skills/handoff/references/review.md`. Reviewers also check
   every needed Tech Spec decision is in U and the single Issue references U

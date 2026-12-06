@@ -1,7 +1,7 @@
 # Review Admission
 
 A collection is one read-only review round on the committed head (reviewer, and
-for P0/P1 of a `risky` task a checker of another model family). The gate line is
+for P0/P1 of a `risky` task the configured checker). The gate line is
 the result; findings are in the receipt (`review.record.findings`).
 Behavior changes: a live main-scenario run before round 1.
 
@@ -23,7 +23,7 @@ read fixes and open findings. Same head reuses its round.
   says `(environment: …)` for a host failure (timeout, sleep, network, login,
   model capacity or rate limit), which the orchestrator restores and retries
   without a task change, or `(review: …)` for a failure on the work (malformed
-  or incomplete answer, incomplete coverage, a single model family, unreadable
+  or incomplete answer, incomplete coverage, a refused model fallback, unreadable
   or binary files, a CLI that could not start; login only when a login failed),
   which needs a task change.
 
