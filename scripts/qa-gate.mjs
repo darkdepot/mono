@@ -5,7 +5,7 @@ import { validateQaCertificate, qaLists, reportWithQaCaptures } from './qa-certi
 import { qaRecipeSource, qaBeforeMerge, QA_REGISTRY as registry } from './qa-recipe.mjs';
 import { openPassReason, newRulesBuild } from './qa-progress.mjs';
 import { atomicJson } from './runtime.mjs';
-import { withStateMutex, withTaskMutex } from './qa-mutex.mjs';
+import { withStateMutex, withTaskMutex, withTaskMutexes } from './qa-mutex.mjs';
 import { POLISH_LABEL } from './polish-gate.mjs';
 import { acceptedScreenPassRemarks, polishRemarks, screenPassRoundStatus } from './qa-remarks.mjs';
 import { screenHoldingDetails } from './qa-screen.mjs';
@@ -119,7 +119,7 @@ export function visualAfterPolish(root, rows, issue, closedNow = []) {
 // MONO-529 (review 3, P1 7): `scopes: true` (Deploy's read of an ungated merge) reads the task and project passes each on
 // its own and returns `scopes` ({ task, project }: state passed, failed, waiting or none, and finished): a scope with no
 // expectations saved or still waiting never hides the finished rows of the other. The aggregate answer stays as without it.
-export function qaDeliveryState({ root, config, issue, head, shipCertificate, mode = 'ship', state: snapshot, scopes: each = false }) {
+export function qaDeliveryState({ root, config, issue, head, shipCertificate, mode = 'ship', state: snapshot, scopes: each = false, legacyPublications }) {
   let connected = false, polish, taskPolish = false, closesProject = false, last = false;
   // MONO-520 (U7): the four lists are read before the verdict and returned in every connected state.
   const lists = { passed: [], holding: [], polish: [], standGap: [], separate: [] };
@@ -275,7 +275,7 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       const reportBytes = fs.readFileSync(reportFile);
       const report = JSON.parse(reportBytes);
       let publicationError;
-      try { requireQaPublication({ root, issue: target.issue, head: target.head, scope, report, bytes: reportBytes }); }
+      try { requireQaPublication({ root, issue: target.issue, head: target.head, scope, report, bytes: reportBytes, legacyPublications }); }
       catch (error) { publicationError = error; }
       const closed = honourProgress && openPassReason(root, target.issue, target.head, scope, reportBytes);
       if (closed) throw publicationError ?? Object.assign(new Error(`QA: ${closed}`), { code: 'QA_PASS_OPEN' });
@@ -467,6 +467,18 @@ export function qaGateBasis(root, issue, state) {
   const keys = [issue, ...(Array.isArray(rows?.issues) ? rows.issues.map(row => row?.issue) : [])];
   return basis && typeof basis === 'object' ? { tasks: Object.fromEntries(keys.filter(key => basis.tasks?.[key]).map(key => [key, basis.tasks[key]])),
     projects: rows ? { [project]: rows } : {} } : undefined;
+}
+
+// State first, then all task folders the selected build can read.
+export function withQaGateBasis(root, issue, basis, action) {
+  return withStateMutex(root, () => {
+    let snapshot = basis;
+    if (snapshot === undefined) try { snapshot = read(path.join(root, 'qa/state.json')); } catch {}
+    const project = snapshot?.tasks?.[issue]?.project;
+    const rows = project ? snapshot.projects?.[project]?.issues ?? [] : [];
+    const keys = [issue, ...rows.map(row => row?.issue)].filter(key => /^[A-Z][A-Z0-9]*-\d+$/.test(key ?? ''));
+    return withTaskMutexes(root, keys, () => action(snapshot, [...new Set(keys)].sort()));
+  });
 }
 
 export function ungatedTester({ root, config, issue, head, shipCertificate, state }) {

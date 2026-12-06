@@ -84,6 +84,28 @@ function legacyPair(root, issue, head, scope, recipeSource) {
     ? reportPublicationDigests(report, bytes) : null;
 }
 
+function scanLegacyPublications(root, issues, recipeSource) {
+  const passes = {};
+  for (const issue of issues) for (const row of fs.readdirSync(path.join(root, 'qa', issue), { withFileTypes: true })) {
+    if (!row.isDirectory() || !QA_HEAD.test(row.name)) continue;
+    for (const scope of ['task', 'project']) {
+      try {
+        const pair = legacyPair(root, issue, row.name, scope, recipeSource);
+        if (pair) passes[`${issue}/${row.name}/${scope}`] = pair;
+      } catch { /* Missing or invalid evidence does not qualify for the exception. */ }
+    }
+  }
+  return { version: 1, passes };
+}
+
+// A first install can consult this view while holding the gate's state and task
+// mutexes. Only the successful install step records a snapshot on disk.
+export function legacyPublicationsAtAdmission(root, issues, recipeSource) {
+  const file = path.join(root, LEGACY_PUBLICATIONS);
+  if (fs.lstatSync(file, { throwIfNoEntry: false }) || fs.lstatSync(`${file}.started`, { throwIfNoEntry: false })) return undefined;
+  return scanLegacyPublications(root, issues, recipeSource);
+}
+
 export function recordLegacyQaPublications(entries) {
   const written = [], errors = [];
   for (const { root, config } of entries) {
@@ -99,19 +121,7 @@ export function recordLegacyQaPublications(entries) {
         if (!writeInstallRecord(boundary, { version: 1 })) return writeInstallRecord(file, { version: 1, passes: {} });
         const qa = path.dirname(file);
         const issues = fs.readdirSync(qa, { withFileTypes: true }).filter(row => row.isDirectory() && QA_KEY.test(row.name)).map(row => row.name).sort();
-        return withTaskMutexes(root, issues, () => {
-          const passes = {};
-          for (const issue of issues) for (const row of fs.readdirSync(path.join(qa, issue), { withFileTypes: true })) {
-            if (!row.isDirectory() || !QA_HEAD.test(row.name)) continue;
-            for (const scope of ['task', 'project']) {
-              try {
-                const pair = legacyPair(root, issue, row.name, scope, recipeSource);
-                if (pair) passes[`${issue}/${row.name}/${scope}`] = pair;
-              } catch { /* Missing or invalid evidence does not qualify for the exception. */ }
-            }
-          }
-          return writeInstallRecord(file, { version: 1, passes });
-        });
+        return withTaskMutexes(root, issues, () => writeInstallRecord(file, scanLegacyPublications(root, issues, recipeSource)));
       });
       if (created) written.push(file);
     } catch (error) {

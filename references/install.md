@@ -44,7 +44,45 @@ not. The plugin has the repository layout: `skills/`, `references/`, `templates/
 ## Plugin Updates
 
 The Mono session installs a merged, tagged release `v<VERSION>` in every place:
-each Claude Code profile and Codex.
+each Claude Code profile and Codex. Follow this file in a verified checkout of
+the release tag. Use that checkout's installer for the first release with QA
+publication admission, including when updating from an older installed pack.
+
+### QA admission before updating
+
+For the product that owns the pack target, run this as the first manual step,
+before changing a profile or marketplace:
+
+```bash
+node "$TAG_COPY/scripts/pack-install.mjs" --check-admission --repo "$TAG_COPY" \
+  --tag "v$RELEASE_VERSION" --root "$PRODUCT_STATE" --config "$PRODUCT_CONFIG" \
+  --issue "$RELEASE_ISSUE"
+```
+
+Use absolute paths. Include any additional install profiles with `--profile DIR`.
+A product with a QA recipe and `qa.beforeMerge` enabled must supply the release
+Issue key. The install finds its unique Deploy record and requires its merge
+to be the last change to `VERSION` on the tag's first-parent history. When the
+release is in tester mode `gate`, admission uses the Deploy record's build and
+Ship certificate. For an older record without the certificate, pass
+`--ship-certificate FILE` with the real Ship certificate for that head.
+Proceed after `admitted`. A `stopped` result leaves the installed versions
+as observed and the Deploy run open. Restore the required evidence and rerun the check.
+
+Automatic and `--wave` installs run the same admission on each attempt, even
+when all places already match. They hold the QA and settings locks through
+replacements. Manual updates run as separate host commands after admission.
+The cache check and Deploy outcome still apply. A product without a QA recipe
+or with `qa.beforeMerge` off can update without a release key. With a release
+key and a tester mode other than `gate`, the install proceeds without QA
+admission. A rollback proceeds without QA admission or a release key, including
+when every place that will change receives a strictly older version. During a
+manual rollback, leave places already verified at the target tag untouched.
+
+On first install, admission may consult the legacy report and certificate
+pairs eligible at that moment. A launch record still requires confirmed
+publication. The installation records the permanent snapshot after the
+successful replacements (step 5 for a manual update).
 
 Folder condition, before any command: list the installed version folders each
 update will overwrite or delete, pause launches in the affected products and run
@@ -89,16 +127,15 @@ automatic review. The start gate checks that the tool can lock a directory.
    snapshot only if the certificate already closed that file. A repeat or
    later install leaves both records intact. Passes missing from the snapshot
    need a new launch and confirmed Linear publication. If the first scan fails
-   after its boundary was recorded, a retry seals an empty exception. If an older installer
-   launched the upgrade, run the new version's `installed` command explicitly
-   for each product state root as part of the upgrade.
+   after its boundary was recorded, a retry seals an empty exception.
 
 A mismatch or failed fresh run means the place is not installed: repeat the
 commands, or report it with the reason. Deploy's `packResult` lists each place
 ([Pack](../skills/deploy/references/pack.md)).
 
-An optional installer automates the same steps with holders, pauses and rollback; nobody uses it now:
-`node scripts/pack-install.mjs --root DIR --repo DIR --tag v<VERSION> --config FILE`
+An optional installer automates the same steps with holders, pauses and rollback.
+Run the following from the verified tag copy:
+`node scripts/pack-install.mjs --root DIR --repo DIR --tag v<VERSION> --config FILE --issue KEY`
 (`--wave`, `--profile`, `--remove-place`, `--watcher-config`, `--breaking`; see `--help`).
 
 ## Compatibility

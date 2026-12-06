@@ -571,6 +571,11 @@ setup](references/qa-recipes.md#recipe-setup-by-the-agent).
 неизменённая пара отчёта и годного сертификата была в снимке установки.
 [Публикация QA](references/orchestration-delivery.md#qa-publication)
 
+Установка пака с рецептом QA и включённым `qa.beforeMerge` требует ключ задачи
+выпуска. В режиме `gate` установщик из копии тега допускает тот же head задачи,
+что и Deploy, до замены любого места. При отказе установка ждёт, выпуск остаётся
+открытым. [Допуск установки](references/install.md#qa-admission-before-updating)
+
 Четыре списка тестировщика: «проверено и прошло», «держит», «в доводку» (замечания
 вида) и «не проверено стендом»; прочие наследники и `excluded` идут отдельными
 задачами со ссылкой. Ворота считают их до вердикта и отдают в любом состоянии:
@@ -1655,6 +1660,9 @@ stage-agent allowlists and start fresh sessions after changes.
 
 ### Install or update a release
 
+Start with the installation instructions from the verified tag checkout.
+With a QA recipe and `qa.beforeMerge` enabled, supply the release Issue key.
+In tester mode `gate`, admission runs before replacing any place.
 The Mono session installs each tagged release by plugin update in every place:
 each Claude Code profile (`claude plugin marketplace update`, then
 `claude plugin update`) and Codex (re-add the marketplace on `v<VERSION>`, then

@@ -205,7 +205,7 @@ export function confirmQaPublication(input) {
   });
 }
 
-export function requireQaPublication({ root, issue, head, scope, report, bytes }) {
+export function requireQaPublication({ root, issue, head, scope, report, bytes, legacyPublications }) {
   const paths = files(root, issue, head, scope);
   try {
     const launch = readOptional(paths.launch);
@@ -223,7 +223,7 @@ export function requireQaPublication({ root, issue, head, scope, report, bytes }
       return;
     }
     need(!requiresLaunch(report), 'QA launch record is missing');
-    const snapshot = readOptional(path.join(root, LEGACY_PUBLICATIONS));
+    const snapshot = readOptional(path.join(root, LEGACY_PUBLICATIONS)) ?? legacyPublications;
     const saved = snapshot?.version === 1 && snapshot.passes?.[`${issue}/${head}/${scope}`];
     need(saved?.report === hashes.report && saved.certificate === hashes.certificate, 'report and certificate were not in the install snapshot');
   } catch (error) {

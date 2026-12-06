@@ -9,9 +9,8 @@ import { validateDeployConfig, affected } from './deploy-config.mjs';
 import { shipCertificateCore, validateShipCertificate } from './ship-certificate.mjs';
 import { readShipSnapshot, isReviewBot, isBotCheck } from './gate.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
-import { requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, testerMode } from './qa-gate.mjs';
+import { requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { packDefaults, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
-import { withTaskMutexes, withStateMutex } from './qa-mutex.mjs';
 import { check as landingCheck } from './orchestrator/landing-guard.mjs';
 import { confirmedShip, retireState } from './orchestrator/command-state.mjs';
 
@@ -168,16 +167,7 @@ export async function runDeploy(command, request, clock = {}) {
     // MONO-529 (review 4): only a connected product with the merge gate on owes a state advance; merge and closeout agree.
     const qaSource = () => { try { return qaRecipeSource(config); } catch { return null; } };
     const gated = () => Boolean(qaSource()) && tester() === 'gate';
-    // Lock the state, then the tasks the gate can read. Its caller holds
-    // settings inside these locks through the synchronous merge or release write.
-    const withQaBasis = (basis, action) => withStateMutex(request.root, () => {
-      let snapshot = basis;
-      if (snapshot === undefined) try { snapshot = readJson(path.join(request.root, 'qa/state.json')); } catch {}
-      const project = snapshot?.tasks?.[request.issue]?.project;
-      const rows = project ? snapshot.projects?.[project]?.issues ?? [] : [];
-      const keys = [request.issue, ...rows.map(row => row?.issue)].filter(key => /^[A-Z][A-Z0-9]*-\d+$/.test(key ?? ''));
-      return withTaskMutexes(request.root, keys, () => action(snapshot));
-    });
+    const withQaBasis = (basis, action) => withQaGateBasis(request.root, request.issue, basis, action);
     const underQaMutex = (gate, action) => {
       refreshQa();
       if (!qaRecipeSource(config)) return underSettings(() => gate(undefined) ?? action());
