@@ -56,26 +56,29 @@ function deliveryLaunch(request, transport) {
   if (pins === null && (handshake === "wait" || profile === "short")) throw new Error("dispatch pins required for wait/short");
   return { handshake, profile, pins };
 }
-function selectedTransport(request) {
+function selectedTransport(request, allowPinnedConflict = false) {
   const choices = request.modelRoutes ? request.modelRoutes.choices === true : true;
   const { raw, config } = attemptModelConfig(request.worktree, request.base, { choices });
-  const attempt = selectWorkerAttempt(config, request.role, { packRoot: request.packRoot,
+  const attempt = selectWorkerAttempt(config, request.role, { packRoot: request.packRoot, allowPinnedConflict,
     transport: raw.orchestration?.transport ?? null });
   if (request.transport !== undefined && request.transport !== attempt.transport.transport)
     throw new Error('request transport conflicts with immutable BASE config');
   return attempt;
 }
 export function resolveWorkerPins(request) {
-  return workerPins(request, selectedTransport(request));
+  // Read-only validation of an existing attempt must reproduce its recorded route.
+  return workerPins(request, selectedTransport(request, Boolean(request.modelRoutes)), request.modelRoutes?.roles);
 }
-function workerPins(request, { transport, role }) {
+function workerPins(request, { transport, role }, pinnedRoles) {
   // A dispatch prepared before the review roles were pinned keeps its legacy reviewer pin.
   const legacyReviewer = Object.hasOwn(request.modelRoutes?.roles ?? {}, 'autoreview');
   // A dispatch prepared before the choices file joined the pins keeps the main-file rule it was prepared with.
   const choices = request.modelRoutes ? request.modelRoutes.choices === true : true;
   const workerTransport = request.modelRoutes ? request.modelRoutes.workerTransport : transport.transport;
   if (workerTransport !== undefined && workerTransport !== transport.transport) throw new Error('dispatch model route transport mismatch');
-  const modelRoutes = resolveModelRoutes(request.worktree, request.base, role, { packRoot: request.packRoot, legacyReviewer, choices, workerTransport });
+  const modelRoutes = resolveModelRoutes(request.worktree, request.base, role, {
+    packRoot: request.packRoot, legacyReviewer, choices, workerTransport, pinnedRoute: pinnedRoles?.[role],
+  });
   const route = modelRoutes.roles[role];
   transport.validateRoute?.(route, role);
   if (transport.transport === 'codex-cli' && route.engine !== 'codex')

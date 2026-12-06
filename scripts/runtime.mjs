@@ -723,7 +723,11 @@ export const WORKER_ROLES = ['worker-default', 'worker-complex', 'worker-claude'
 export function explicitWorkerRoute(role, config, packRoot) {
   const override = config.models?.roles?.[role];
   if (!['model', 'engine', 'transport'].some(field => override?.[field] !== undefined)) return null;
-  return resolveRole(role, { models: { roles: { [role]: override } } }, { packRoot });
+  const roles = { [role]: override };
+  const legacyModel = config.models.roles['worker-claude']?.model;
+  if (role === 'worker-default' && override.model === undefined && legacyModel !== undefined)
+    roles['worker-claude'] = { model: legacyModel };
+  return resolveRole(role, { models: { roles } }, { packRoot });
 }
 
 export function workerTransportName(config, role, { packRoot, transport = config.orchestration?.transport } = {}) {
@@ -732,16 +736,29 @@ export function workerTransportName(config, role, { packRoot, transport = config
   return explicitWorkerRoute(policyRole, config, packRoot)?.engine === 'claude' ? 'claude-cli' : 'codex-cli';
 }
 
-export function resolveWorkerRole(role, config, transport, { packRoot, skillsRoot, configDigest = digest(config) } = {}) {
+export function workerTransportConflict(config, role, { packRoot, transport = config.orchestration?.transport } = {}) {
+  if (transport !== 'codex-cli' && transport !== 'claude-cli') return null;
+  const policyRole = role === 'worker-complex' ? role : 'worker-default';
+  const selected = explicitWorkerRoute(policyRole, config, packRoot);
+  if (!selected || selected.engine === TRANSPORT_ENGINES[transport]) return null;
+  return `${policyRole} (${selected.model}): выбранная семья противоречит orchestration.transport=${transport}`;
+}
+
+export function resolveWorkerRole(role, config, transport, { packRoot, skillsRoot, configDigest = digest(config), pinnedRoute } = {}) {
   const options = { packRoot, skillsRoot, configDigest };
   const policyRole = role === 'worker-claude' ? 'worker-default' : role;
   const engine = TRANSPORT_ENGINES[transport];
   const selected = resolveRole(policyRole, config, options);
   if (selected.engine === engine) return selected;
-  // The explicit transport wins over a saved role of a different family. Claude's
-  // ordinary worker keeps the legacy Claude settings when its canonical role is GPT.
-  if (role === 'worker-claude') return resolveRole(role, config, options);
-  return resolveRole(role, { models: { roles: { [role]: { engine } } } }, options);
+
+  // Claude's ordinary worker inherits the legacy Claude settings when the canonical role has no Claude model.
+  const roles = role === 'worker-claude' ? config.models?.roles : { [role]: { engine } };
+  const fallback = resolveRole(role, { models: { roles: roles ?? {} } }, options);
+  const effort = config.models?.roles?.[policyRole]?.effort;
+  // Preserve the preexisting route for historical pins and leave conflict reporting to the caller.
+  if (effort === undefined || pinnedRoute?.fingerprint === fallback.fingerprint ||
+      explicitWorkerRoute(policyRole, config, packRoot ?? skillsRoot)) return fallback;
+  return resolveRole(role, { models: { roles: { ...roles, [role]: { ...roles?.[role], effort } } } }, options);
 }
 export function baseModelConfig(worktree, base) {
   return readBaseConfig(worktree, base);

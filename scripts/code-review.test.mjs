@@ -1066,7 +1066,26 @@ test('D1: native Claude auth retains Unix login identity without inheriting work
 test('D2: Codex uses isolated auth-only home and rejects forbidden observed tool surfaces',async t=>{
  const scratch=fs.mkdtempSync(path.join(os.tmpdir(),'mono-isolation-test-'));t.after(()=>fs.rmSync(scratch,{recursive:true,force:true}));
  const route=resolveReviewRoles({},packRoot)['code-review'];
- const invocation=roleInvocation('code-review',route,{scratch,worktree:os.tmpdir(),schemaFile:path.join(packRoot,'skills/code-review/reviewer.schema.json')});
+ const schemaFile=path.join(packRoot,'skills/code-review/reviewer.schema.json');
+ const invocation=roleInvocation('code-review',route,{scratch,worktree:os.tmpdir(),schemaFile});
+ assert.deepEqual(invocation.args, [
+   'exec', '--ignore-user-config', '--ignore-rules', '--ephemeral', '--skip-git-repo-check',
+   '--sandbox', 'read-only', '--cd', scratch, '--json', '--model', route.model,
+   '-c', `model_catalog_json=${JSON.stringify(path.join(scratch, 'models.json'))}`,
+   '-c', `model_reasoning_effort=${JSON.stringify(route.effort)}`,
+   '-c', 'approval_policy="never"', '-c', 'shell_environment_policy.inherit="all"',
+   '-c', 'project_doc_max_bytes=0', '-c', 'web_search="disabled"', '-c', 'mcp_servers={}',
+   '-c', 'features.apps=false', '-c', 'features.multi_agent=false', '-c', 'features.hooks=false',
+   '-c', 'agents.enabled=false', '-c', 'tools.experimental_request_user_input.enabled=false',
+   '-c', 'tools.update_plan.enabled=false', '-c', 'features.plugins=false', '-c', 'features.remote_plugin=false',
+   '-c', 'features.apps=false', '-c', 'features.multi_agent=false', '-c', 'features.multi_agent_v2=false',
+   '-c', 'features.goals=false', '-c', 'features.image_generation=false', '-c', 'features.view_image=false',
+   '-c', 'features.browser_use=false', '-c', 'features.computer_use=false', '-c', 'features.in_app_browser=false',
+   '-c', 'features.in_app_local_automation=false', '-c', 'features.memories=false', '-c', 'features.skill_search=false',
+   '-c', 'features.skill_mcp_dependency_install=false', '-c', 'features.tool_suggest=false',
+   '-c', 'features.sleep_tool=false', '-c', 'features.code_mode=false', '-c', 'features.code_mode_host=false',
+   '--output-schema', schemaFile, '-',
+ ]);
  assert.equal(invocation.env.CODEX_HOME,path.join(scratch,'codex-home'));
  assert.ok(fs.readdirSync(invocation.env.CODEX_HOME).every(name=>['auth.json','tmp'].includes(name)));
  const catalog=JSON.parse(fs.readFileSync(path.join(scratch,'models.json'),'utf8'));assert.ok(catalog.models.every(model=>model.apply_patch_tool_type===null&&model.tool_mode==='direct'&&model.multi_agent_version==='disabled'));

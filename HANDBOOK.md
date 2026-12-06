@@ -1289,11 +1289,15 @@ Run `node --test scripts/worktree-sandbox.test.mjs` on the orchestrator host at 
 
 Mono reads the worker's settings from the Issue's immutable base commit.
 An explicit `orchestration.transport` in the main product settings takes
-precedence. Otherwise the attempt's explicitly selected family chooses
+precedence when it agrees with any explicit family for the attempted role.
+If the settings conflict, Mono stops the new attempt and names the role,
+model and transport. Without an explicit transport, the role's selected family chooses
 `codex-cli` for GPT or `claude-cli` for Claude. An ordinary attempt consults
 `worker-default`, while a complex attempt consults `worker-complex` and
 requires a recorded reason. With neither setting, Mono uses `codex-cli`.
 Older `worker-claude` overrides still supply a model for the Claude transport.
+On a compatible route Mono uses configured effort when present and the role's
+default otherwise.
 
 An attempt keeps its recorded transport and pins when the product settings
 change. Before registration, Mono checks the selected transport's model
@@ -2081,8 +2085,11 @@ Routes that authenticate from the environment must declare `provider.credentialE
 Second Voice and both code review roles require native subscriptions.
 [Second Voice launch](references/second-voice.md) checks the settings and starts
 a fresh session. A family match with the content author adds «противовес той же
-семьи» to the record for either verdict. Orchestrator approval and mandatory
-package writes require an unblocked conclusion. After a blocker, a fresh
+семьи» to the record for either verdict. In Codex, Second Voice uses the code
+reviewer's settings and bundled catalog rewrite to disable delegation. A helper
+call in the checked turn, even unfinished, invalidates the conclusion.
+Orchestrator approval and mandatory package writes require an unblocked
+conclusion. After a blocker, a fresh
 check must clear the revised draft. Advisory reviews record how the author
 addressed the blocker.
 A worker and its code reviewer of one family are allowed; the launch result, its

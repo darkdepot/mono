@@ -195,11 +195,13 @@ export function dispatchVerdict(name, run) {
 export async function reviewSession({ bin, directory, env, authFile, input, timeout, route }) {
   const copy = path.join(directory, "review-pack"), scratch = path.join(directory, "reviewer");
   const patch = buildProbePack(copy);
-  patch("scripts/code-review.mjs", [
+  patch("scripts/codex-review-tools.mjs", [
     ["spawnSync('codex', ['debug'", `spawnSync(${JSON.stringify(bin)}, ['debug'`],
+    ["'-c', 'features.multi_agent=false', '-c', 'features.hooks=false',", "'-c', 'features.multi_agent=false',"],
+  ]);
+  patch("scripts/code-review.mjs", [
     ["command: 'codex', args: ['exec', '--ignore-user-config', '--ignore-rules',\n    '--ephemeral',",
       `command: ${JSON.stringify(bin)}, args: ['exec', '--ignore-rules', ...${JSON.stringify(flags)},`],
-    ["'-c', 'features.multi_agent=false', '-c', 'features.hooks=false',", "'-c', 'features.multi_agent=false',"],
   ]);
   const probe = hookConfig(directory, input, "reviewer");
   const reviewerHome = path.join(scratch, "codex-home");
