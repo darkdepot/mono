@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { test } from "node:test";
+import { screenDesignFixture } from "./test-fixtures/qa-screen.mjs";
 import { extractSnapshot, references, section } from "./orchestrator/snapshot.mjs";
 import { renderDispatch } from "./orchestrator/dispatch.mjs";
 import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs';
@@ -28,6 +29,24 @@ const ownerApprovalComment = (author = "owner-fixture", at = "2026-12-02T10:00:0
 const ownerComments = (file, comments) => { write(file, { comments }); return file; };
 const pass = result => { assert.equal(result.status, 0, result.stderr + result.stdout); return result.stdout.trim(); };
 const issueFor = ids => `# Покрытие PRD/Spec\n${ids}\n`;
+
+test("MONO-612 QA CLI automatically detects the Save difference and records an accepted decision", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-screen-cli-")), issue = "MONO-999";
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const design = screenDesignFixture(path.join(root, "snapshot"), issue);
+  const build = design.capture(root, "a".repeat(40), actual => { actual.children[1].props.label = "Save"; });
+  const cli = (...args) => spawnSync(process.execPath, [path.join(checkout, "scripts/orchestrator/qa.mjs"), ...args], { encoding: "utf8" });
+  const approved = path.join(root, "snapshot/design/01-settings-default.json");
+  const result = JSON.parse(pass(cli("screen-compare", "--approved", approved, "--build", build.screens[0].composition, "--tool", "wonder")));
+  assert.deepEqual(result.differences.map(({ point }) => point), ["children/2/props/label"]);
+  assert.match(result.differences[0].description, /Save changes.*Save/);
+  const accept = ["screen-accept", "--root", root, "--issue", issue, "--screen", "Settings", "--point", "default/children/2/props/label",
+    "--description", result.differences[0].description, "--decision", "update-design", "--reason", "Approved wording."];
+  assert.match(cli(...accept).stderr, /needs the screen link/);
+  const row = JSON.parse(pass(cli(...accept, "--link", "https://example.test/working-file/settings")));
+  assert.equal(row.status, "принято");
+  assert.equal(row.head, undefined);
+});
 
 const fixtureProcessExists = pid => {
   try { process.kill(pid, 0); return true; } catch (error) { if (error.code === "ESRCH") return false; throw error; }

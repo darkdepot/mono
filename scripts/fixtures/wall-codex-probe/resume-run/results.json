@@ -1,0 +1,33 @@
+{
+  "codexVersion": "codex-cli 0.172.0",
+  "capturedAt": "2026-12-05T21:02:18.405Z",
+  "cases": [
+    "resume"
+  ],
+  "runs": {
+    "resume": {
+      "run": {
+        "status": 0,
+        "failure": null,
+        "state": {
+          "shellBlocked": false,
+          "shellControl": true,
+          "fileBlocked": "before\n",
+          "fileControl": "after\n",
+          "crashed": false,
+          "untouched": true,
+          "unexpected": []
+        },
+        "hasRollout": true
+      },
+      "previous": {
+        "status": 0,
+        "failure": null,
+        "hasRollout": true
+      }
+    }
+  },
+  "verdicts": {
+    "resume": null
+  }
+}

@@ -1,0 +1,1 @@
+- Add a disposable Claude Code wall probe with startup channel checks before assignment delivery and fixture evidence for each scenario.

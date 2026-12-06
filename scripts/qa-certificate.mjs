@@ -4,12 +4,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateShipCertificate } from './ship-certificate.mjs';
 import { readQaRecipeFile } from './qa-recipe.mjs';
+import { buildScreenCaptureDigest, compareScreens, readScreenDesign, SCREEN_NOISE, screenFindingKey, screenRemarkIssues, selectedScreenFiles } from './qa-screen.mjs';
+import { digest as contentDigest } from './runtime.mjs';
 
 const SOURCES = ['task', 'requirement', 'acceptance', 'design', 'heuristic', 'scenario'];
 // MONO-520 (U1): a mockup item names its artboard, mode and kind. Only the expectations carry them;
 // an item without `kind` keeps the rules it had before.
 const KINDS = ['look', 'action', 'value', 'state'];
-const MARKS = ['kind', 'artboard', 'mode'];
+const MARKS = ['kind', 'artboard', 'mode', 'image', 'designIssue'];
 // MONO-529: the marks bind only an item with `kind` on either side; kind-less items compare as in 0.58.
 const sameMarks = (a, b) => (a?.kind === undefined && b?.kind === undefined) || MARKS.every(key => (a?.[key] ?? null) === (b?.[key] ?? null));
 const REMARK_OUTCOMES = ['repeated', 'closed', 'not-rechecked'];
@@ -123,15 +125,15 @@ function carriedItem(item, prior, bound) {
 
 // Expected identity comes from the caller, never from the certificate being checked.
 // `taskDir` is the host's qa/<KEY>/ folder; the gate passes it, the CLI derives it from the recheck block.
-export function validateQaCertificate(report, expected, { taskDir } = {}) {
-  return validate(report, expected, { skipShip: false, taskDir, seen: new Set(), top: true });
+export function validateQaCertificate(report, expected, { taskDir, acceptedScreenRemarks } = {}) {
+  return validate(report, expected, { skipShip: false, taskDir, acceptedScreenRemarks, seen: new Set(), top: true });
 }
 
 // MONO-503: a bug is blocking (breaks an acceptance item, regresses a passing item, data, security,
 // crash) or successor (filed as a new issue after merge, never holds it).
 const BLOCKING = ['acceptance', 'regression', 'data', 'security', 'crash'];
 const PROTECTED = ['task', 'requirement', 'acceptance', 'scenario'];
-function triage(cert, expected, prior, before) {
+function triage(cert, expected, prior, before, screens) {
   const bugs = cert.bugs ?? [];
   need(Array.isArray(bugs), 'bugs must be an array');
   const items = new Map(cert.items.map(item => [item.id, item])), ids = new Set();
@@ -148,11 +150,12 @@ function triage(cert, expected, prior, before) {
     need(bug.class === 'blocking' || !BLOCKING.includes(bug.why), `bug ${bug.id} with why ${bug.why} is a blocking bug, not a successor`);
     // MONO-520 (U3): a look item fails as a successor remark with why visual, never as acceptance or regression.
     const look = bug.item !== undefined && kinds.get(bug.item) === 'look';
+    if (screens) need(bug.why !== 'visual', 'put look findings in the screen comparison with visible or a named noise kind');
     // MONO-529 (review 3): a pass with the polish duty defers nothing as visual, an item-less successor included.
     need(bug.why !== 'visual' || (bug.class === 'successor' && !polish && (look || kinds.get(bug.item) === undefined)),
       `bug ${bug.id} with why visual must be a successor on a look item${polish ? ' outside the polish task' : ''}`);
     need(!look || polish || bug.class === 'blocking' || bug.why === 'visual', `successor ${bug.id} on look item ${bug.item} requires why visual`);
-    need(!look || polish || !['acceptance', 'regression'].includes(bug.why), `look item ${bug.item} cannot hold as ${bug.why}; it is a visual remark`);
+    need(!look || polish || screens || !['acceptance', 'regression'].includes(bug.why), `look item ${bug.item} cannot hold as ${bug.why}; it is a visual remark`);
     if (bug.class === 'blocking') {
       need(BLOCKING.includes(bug.why), `blocking bug ${bug.id} requires why: ${BLOCKING.join(', ')}`);
       need(!['acceptance', 'regression'].includes(bug.why) || items.get(bug.item)?.outcome === 'failed',
@@ -162,7 +165,9 @@ function triage(cert, expected, prior, before) {
   const successorFor = id => bugs.some(bug => bug.class === 'successor' && bug.item === id);
   for (const item of cert.items) {
     // A failed look is always a visual remark, whatever its source; it is never in taskCriteria.
-    if (item.outcome === 'failed' && kinds.get(item.id) === 'look' && !polish) { need(successorFor(item.id), `failed look item ${item.id} requires a visual remark`); continue; }
+    if (item.outcome === 'failed' && kinds.get(item.id) === 'look' && !polish && !screens) { need(successorFor(item.id), `failed look item ${item.id} requires a visual remark`); continue; }
+    need(!screens || item.outcome !== 'failed' || kinds.get(item.id) !== 'look' || !successorFor(item.id),
+      `failed look item ${item.id} holds with the screen comparison`);
     if (item.outcome !== 'failed' || !successorFor(item.id)) continue;
     need(!PROTECTED.includes(item.source) && !expected.taskCriteria.includes(item.id), `failed acceptance item ${item.id} is a blocking bug`);
     // A baseline counts only for the same expectation: changed text under the same id is a new item.
@@ -171,13 +176,14 @@ function triage(cert, expected, prior, before) {
       `item ${item.id} passed on the previous head: regression is a blocking bug`);
   }
   // In the polish pass a repeated remark is a defect still there: it holds like a failed look.
-  const repeated = polish && (cert.remarks ?? []).some(entry => entry?.outcome === 'repeated');
-  const holding = repeated || bugs.some(bug => bug.class === 'blocking')
+  const repeated = polish && expected.screenNoiseOnly !== true && (cert.remarks ?? []).some(entry => entry?.outcome === 'repeated');
+  const holding = screens?.holding.length > 0 || repeated || bugs.some(bug => bug.class === 'blocking')
     || cert.items.some(item => (item.outcome === 'unverified' && item.standGap !== true) || (item.outcome === 'failed' && !successorFor(item.id)));
+  if (screens?.holding.length) need(cert.verdict === 'failed', 'visible screen differences hold the QA verdict');
   if (cert.verdict === 'passed') need(!holding, `green verdict has a blocking bug, a failed or an unverified item${repeated ? ' or a repeated remark of the polish pass' : ''}`);
   else need(holding || !bugs.length, 'successor bugs alone cannot hold the verdict');
   // With kind, remarks and stand gaps alone never hold: such a pass is green.
-  if (kinded && cert.verdict !== 'passed') need(holding, `verdict ${cert.verdict} needs a holding item, bug or unverified result`);
+  if ((kinded || screens) && cert.verdict !== 'passed') need(holding, `verdict ${cert.verdict} needs a holding item, bug or unverified result`);
   // Successors found on earlier heads stay listed in every second pass until the current pass sees their item
   // pass live or lists them in `resolved` ({head, id}).
   const resolved = cert.resolved ?? [];
@@ -235,12 +241,59 @@ function secondPass(expected, ctx, prior, enforce) {
   return found;
 }
 
+function certificateScreens(cert, expected, ctx) {
+  const inputs = expected.screenDesigns;
+  if (inputs === undefined) {
+    need(cert.screenComparison === undefined, 'screen comparison needs independently saved screenDesigns');
+    return undefined;
+  }
+  need(Array.isArray(inputs) && inputs.length > 0 && Array.isArray(cert.screenComparison)
+    && cert.screenComparison.length === inputs.length, 'each approved design needs a fresh screen comparison');
+  const accepted = expected.screenAccepted ?? [];
+  need(Array.isArray(accepted) && accepted.every(row => row?.status === 'принято'), 'invalid accepted screen remarks');
+  if (ctx.acceptedScreenRemarks) {
+    const key = row => JSON.stringify([row.issue ?? null, screenFindingKey(row)]);
+    const saved = new Set(ctx.acceptedScreenRemarks.map(key));
+    need(accepted.every(row => saved.has(key(row))), 'accepted screen remark is missing from the ledger');
+  }
+  const taskDir = ctx.taskDir ?? derivedTaskDir(expected);
+  const folder = taskDir ? headFolder(taskDir, cert.head, 'current head folder missing') : expected.evidenceRoot;
+  need(text(folder), 'screen comparison needs an evidence folder');
+  need(Array.isArray(ctx.screenCaptureDigests) && ctx.screenCaptureDigests.length === inputs.length
+    && cert.screenComparison.every((input, index) => ctx.screenCaptureDigests[index] === buildScreenCaptureDigest(input, folder)),
+  'current screen evidence differs from the published QA captures');
+  const sourceIssues = new Set(cert.scope === 'task' ? [expected.issue] : expected.build.map(row => row.issue));
+  const observations = [...cert.screenComparison];
+  const seenVersions = new Set();
+  const results = { screens: [], holding: [], noise: [], accepted: [], notes: [] };
+  const gaps = new Set(cert.items.filter(row => row.standGap === true && row.carriedFrom === undefined).map(row => row.id));
+  const standGaps = expected.expectedItems.filter(row => gaps.has(row.id));
+  for (const entry of inputs) {
+    const design = readScreenDesign(entry?.manifest);
+    const version = JSON.stringify([design.issue, design.images]);
+    need(sourceIssues.has(design.issue) && entry.images === design.images && !seenVersions.has(version), 'approved screen design version/issue mismatch');
+    seenVersions.add(version);
+    const candidates = observations.filter(input => input?.images === design.images && (input.issue === undefined || input.issue === design.issue));
+    need(candidates.length === 1, 'screen comparison must identify its approved version and source issue');
+    observations.splice(observations.indexOf(candidates[0]), 1);
+    const remarkIssues = screenRemarkIssues(design).filter(key => cert.scope === 'task' || sourceIssues.has(key));
+    const relevant = accepted.filter(row => remarkIssues.includes(row.issue ?? expected.issue));
+    const files = selectedScreenFiles(design, entry.files, { explicit: cert.scope === 'task' });
+    const matchingGaps = cert.scope === 'project' ? standGaps.filter(row => row.designIssue === design.issue) : standGaps;
+    const result = compareScreens(design, candidates[0], { head: cert.head, accepted: relevant, files, standGaps: matchingGaps, evidenceRoot: folder });
+    for (const key of Object.keys(results)) results[key].push(...result[key]);
+  }
+  return results;
+}
+
 function validate(report, expected, ctx) {
   need(object(expected), 'expected identity required');
   const raw = report?.certificate;
   need(typeof raw === 'string' && raw.startsWith(QA_MARKER + '\n'), 'one marker required');
   const cert = reportCertificate(report);
   need(object(cert), 'JSON object required');
+  delete cert.screens;
+  delete cert.screenNoiseOnly;
   need(['task', 'project'].includes(cert.scope) && cert.scope === expected.scope, 'scope mismatch');
   const target = cert.scope === 'task' ? 'issue' : 'project';
   need(text(cert[target]) && text(expected[target]) && cert[target] === expected[target], `${target} mismatch`);
@@ -262,6 +315,8 @@ function validate(report, expected, ctx) {
   need(cert.mode === expected.mode && cert.recipeSource === expected.recipeSource, 'mode/recipe source mismatch');
   if (cert.recipeSource === 'file') readQaRecipeFile(expected.recipeFile);
   need(expected.polish === undefined || typeof expected.polish === 'boolean', 'polish must be a boolean');
+  need(expected.screenNoiseOnly === undefined || expected.screenNoiseOnly === true && expected.polish === true,
+    'screenNoiseOnly requires the polish duty');
   const gateEligible = cert.recipeSource !== 'file' && (cert.mode === 'ship' || (cert.mode === 'main-final' && expected.polish === true));
   need(typeof cert.gateEligible === 'boolean' && cert.gateEligible === gateEligible, 'gateEligible mismatch');
   if (cert.mode === 'ship' && !ctx.skipShip) validateShipCertificate({ issue: expected.issue, head: expected.head, certificate: expected.shipCertificate });
@@ -278,15 +333,19 @@ function validate(report, expected, ctx) {
   const remarks = expected.remarks ?? [];
   need(Array.isArray(remarks) && remarks.every(remark => object(remark) && text(remark.id))
     && new Set(remarks.map(remark => remark.id)).size === remarks.length, 'remarks need unique ids');
+  if (expected.screenNoiseOnly) need(cert.kind === 'behavior' && remarks.every(row => SCREEN_NOISE.includes(row.kind)),
+    'screenNoiseOnly expects only reported screen noise');
   const expectations = new Map(expected.expectedItems.map(item => [item.id, item]));
   need(!(cert.kind === 'no-behavior' && expected.expectedItems.some(item => item.source === 'scenario')), 'scenario cannot use no-behavior');
   // MONO-522 (U8): the polish pass checks every artboard; it is never short and always has look items.
-  if (expected.polish === true && cert.scope === 'task') need(cert.kind === 'behavior' && expected.expectedItems.some(item => item.kind === 'look'),
+  const legacyPolish = expected.polish === true && expected.screenNoiseOnly !== true;
+  if (legacyPolish && cert.scope === 'task') need(cert.kind === 'behavior' && expected.expectedItems.some(item => item.kind === 'look'),
     'the polish pass needs a behavior pass with look items of every artboard');
   if (cert.kind === 'no-behavior') {
     need(cert.scope === 'task' && text(cert.reason), 'no-behavior requires task and reason');
     need(cert.items === undefined && cert.bugs === undefined, 'no-behavior cannot replace item results');
     need(!remarks.length && expected.expectedItems.every(item => item.kind === undefined), 'open remarks and mockup items need a behavior pass');
+    need(expected.screenDesigns === undefined && cert.screenComparison === undefined, 'screen comparison needs a behavior pass');
     return { ...cert, gateEligible, successors: [], openRemarks: [] };
   }
   need(Array.isArray(cert.items) && cert.items.length > 0, 'items must be nonempty');
@@ -296,8 +355,8 @@ function validate(report, expected, ctx) {
   // MONO-520 (U1): action, value and state hold as task criteria; look never does, except in the final pass of the
   // polish task (MONO-522, U8), where every mockup item, look included, is a task criterion.
   for (const item of expected.expectedItems) if (item.kind !== undefined)
-    need(expected.taskCriteria.includes(item.id) === (item.kind !== 'look' || expected.polish === true),
-      `${item.kind} item ${item.id} ${item.kind === 'look' && expected.polish !== true ? 'cannot be' : 'must be'} in taskCriteria`);
+    need(expected.taskCriteria.includes(item.id) === (item.kind !== 'look' || legacyPolish),
+      `${item.kind} item ${item.id} ${item.kind === 'look' && !legacyPolish ? 'cannot be' : 'must be'} in taskCriteria`);
   const prior = expected.recheck === undefined ? null : priorPass(cert, expected, ctx);
   if (expected.fullPass !== undefined) need(cert.scope === 'task' && cert.kind === 'behavior', 'fullPass only for a task pass');
   const ids = new Set();
@@ -336,9 +395,12 @@ function validate(report, expected, ctx) {
   remarkOutcomes(cert, remarks, expected.evidenceRoot, expected.polish === true);
   const passedBefore = ctx.top && cert.scope === 'task' && cert.mode === 'ship' && cert.recipeSource !== 'file'
     ? secondPass(expected, ctx, prior, !['release', 'acceptance'].includes(expected.purpose)) : { passed: [], successors: [] };
-  const successors = triage(cert, expected, prior, passedBefore);
+  const screens = certificateScreens(cert, expected, { ...ctx, screenCaptureDigests: report.screenCaptureDigests });
+  const successors = triage(cert, expected, prior, passedBefore, screens);
   const marked = cert.items.map(item => ({ ...item, ...marksOf(expectations.get(item.id)) }));
-  return { ...cert, items: marked, gateEligible, successors, openRemarks: remarks, ...(expected.polish === true ? { polish: true } : {}) };
+  return { ...cert, items: marked, gateEligible, successors, openRemarks: remarks,
+    ...(screens ? { screens } : {}), ...(expected.polish === true ? { polish: true } : {}),
+    ...(expected.screenNoiseOnly ? { screenNoiseOnly: true } : {}) };
 }
 const marksOf = item => Object.fromEntries(MARKS.filter(key => item?.[key] !== undefined).map(key => [key, item[key]]));
 // MONO-520 (U7): what a successor's item looked like on the build where it was found, kept with the successor.
@@ -379,6 +441,12 @@ export function findingOf(remark) {
 export function qaLists(cert, remarks = cert?.openRemarks ?? [], { kinded: newRules } = {}) {
   const lists = { passed: [], holding: [], polish: [], standGap: [], separate: [] };
   if (!object(cert) || !Array.isArray(cert.items)) return lists;
+  if (cert.screens) {
+    const screenRow = row => ({ ...row, item: `screen:${contentDigest([row.issue, row.image, row.kind ?? null, screenFindingKey(row)])}`,
+      actual: row.description, head: cert.head });
+    lists.holding.push(...cert.screens.holding.map(screenRow));
+    lists.screenNotes = [...cert.screens.noise, ...cert.screens.notes, ...cert.screens.accepted.map(row => ({ ...row, status: 'принято' }))].map(screenRow);
+  }
   const bugs = Array.isArray(cert.bugs) ? cert.bugs : [];
   const successors = Array.isArray(cert.successors) ? cert.successors
     : bugs.filter(bug => bug.class === 'successor').map(bug => ({ ...bug, head: cert.head }));
@@ -394,7 +462,9 @@ export function qaLists(cert, remarks = cert?.openRemarks ?? [], { kinded: newRu
     if (item.outcome === 'passed') lists.passed.push(row(item));
     else if (item.outcome === 'unverified' && item.standGap === true) lists.standGap.push(row(item));
     else if (item.outcome === 'excluded') lists.separate.push(row(item, { link: item.successor }));
-    else if (!(item.outcome === 'failed' && covered(item.id))) {
+    else if (!(item.outcome === 'failed' && (covered(item.id)
+      || item.kind === 'look' && item.image && cert.screens?.holding.some(entry => entry.image === item.image
+        && (item.designIssue === undefined || entry.issue === item.designIssue))))) {
       const bug = bugs.find(entry => entry.class === 'blocking' && entry.item === item.id);
       lists.holding.push(row(item, bug ? { bug: bug.id, why: bug.why, summary: bug.summary } : {}));
     }
@@ -427,6 +497,7 @@ export function qaLists(cert, remarks = cert?.openRemarks ?? [], { kinded: newRu
       expected: remark.expected ?? null, actual: remark.actual ?? null, evidence: remark.evidence ?? [], head: remark.head ?? null };
     const entry = { ...base, remark: remark.id, outcome: outcome?.outcome ?? null,
       ...(fresh ? { evidence: outcome.evidence, head: cert.head } : {}), ...(outcome?.outcome === 'repeated' ? { seenOn: cert.head } : {}) };
+    if (cert.screenNoiseOnly) { (lists.screenNotes ??= []).push({ ...entry, kind: remark.kind, screen: remark.screen, point: remark.point }); continue; }
     // MONO-522: in the polish pass a repeated remark holds, so it is listed as holding.
     if (cert.polish === true && outcome?.outcome === 'repeated') { if (index >= 0) lists.polish.splice(index, 1); lists.holding.push(entry); continue; }
     // MONO-522 (U13): a stand gap handed to the polish pass and still out of reach stays «не проверено стендом».

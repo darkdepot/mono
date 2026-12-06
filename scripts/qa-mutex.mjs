@@ -64,6 +64,12 @@ export function withTaskMutex(root, issue, action, { busyMs = MUTEX_BUSY_MS } = 
   return hold(path.join(realFolder(root, ["qa", issue]), MUTEX_FILE), `qa/${issue}/`, action, busyMs);
 }
 
+export function withTaskMutexes(root, issues, action) {
+  const keys = [...new Set(issues)].sort();
+  const take = index => index === keys.length ? action() : withTaskMutex(root, keys[index], () => take(index + 1));
+  return take(0);
+}
+
 // The host state qa/state.json: every write of it (qa.mjs state-write, close-polish) and Deploy's read of one snapshot
 // from its last QA check through `gh pr merge` run under qa/state-mutex.db. Taken before any task mutex, never inside.
 export const STATE_MUTEX_FILE = "state-mutex.db";

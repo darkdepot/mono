@@ -1,0 +1,24 @@
+{
+  "mcpCredentialsStore": "auto",
+  "linear": {
+    "name": "monotest",
+    "key": "MON-902",
+    "id": "00000000-0000-0000-0000-000000000001",
+    "server": {
+      "url": "https://mcp.linear.app/mcp"
+    }
+  },
+  "design": {
+    "name": "wonder",
+    "own": "test-design-own",
+    "foreign": "test-design-foreign",
+    "read": "get_basic_info",
+    "fileField": "fileId",
+    "readArgs": {},
+    "responsePath": ["currentApplicationContext", "currentFileName"],
+    "ownValue": "Monotest Wall 616 Own",
+    "server": {
+      "url": "https://mcp.wonder.so/mcp"
+    }
+  }
+}

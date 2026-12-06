@@ -97,6 +97,7 @@ test('MONO-522 the polish task without a project takes the design record of its 
   // A project task still needs its own Project; a polish naming itself is refused.
   const other = path.join(f.target, '..', 'other'); fs.mkdirSync(other);
   assert.throws(() => f.copy(f.source, other, '66666666-6666-6666-6666-666666666666'), /Project/);
+  assert.equal(f.copy(f.source, other).polishOf, 'MONO-998', 'a same-project polish keeps the source issue');
   fs.writeFileSync(path.join(f.source, 'design.json'), JSON.stringify({ ...f.manifest, polishOf: 'MONO-999' }));
   const self = path.join(f.target, '..', 'self'); fs.mkdirSync(self);
   assert.throws(() => f.copy(f.source, self, null), /Project/);

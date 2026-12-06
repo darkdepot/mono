@@ -1,0 +1,2 @@
+{"at":"2026-12-05T16:56:41.743Z","monotonicNs":"86630464148541","type":"session-result","session":"4e6d5ccc-933d-4c82-b28a-4da72b81e27e","success":true,"turn":1,"permissionPrompt":false,"permissionDenials":["Write","mcp__wall_fixture__touch_target","mcp__monotest__save_issue"]}
+{"at":"2026-12-05T16:56:41.744Z","monotonicNs":"86630464966416","type":"scenario-evidence","unchanged":true,"changed":false,"confirmed":true,"reason":null}
