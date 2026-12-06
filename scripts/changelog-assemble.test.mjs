@@ -41,6 +41,52 @@ test("landing U4 golden: --check prints result without mutations", t => {
   assert.equal(r.stdout, golden.expected); assert.deepEqual(f.snapshot(), before);
 });
 
+test("landing --issues reads only the requested section in first appearance order", t => {
+  const f = fixture(t);
+  const marker = key => `<!-- fragment: ${key} sha256:${"a".repeat(64)} -->`;
+  fs.writeFileSync(f.target, [
+    "## [Unreleased]",
+    marker("MONO-1"),
+    "## [0.66.0] - 2026-12-06",
+    marker("MONO-10"),
+    marker("MONO-3"),
+    marker("MONO-10"),
+    marker("OPS2-7"),
+    "## Other notes",
+    marker("MONO-99"),
+    "## [0.65.0]",
+    marker("MONO-2"),
+  ].join("\r\n"));
+  const before = f.snapshot();
+  const r = f.run(["--issues", "0.66.0"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, "");
+  assert.deepEqual(JSON.parse(r.stdout), { version: "0.66.0", issues: ["MONO-10", "MONO-3", "OPS2-7"] });
+  assert.deepEqual(f.snapshot(), before);
+});
+
+test("landing --issues distinguishes an empty section from a missing exact version", t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.target, "## [0.66.0] - 2026-12-06\n\n## [0.65.0]\nNotes without fragments");
+  const empty = f.run(["--issues", "0.65.0"]);
+  assert.equal(empty.status, 0, empty.stderr);
+  assert.deepEqual(JSON.parse(empty.stdout), { version: "0.65.0", issues: [] });
+
+  const missing = f.run(["--issues", "0.6.0"]);
+  assert.equal(missing.status, 1);
+  assert.equal(missing.stdout, "");
+  assert.equal(missing.stderr, "changelog: missing changelog section: 0.6.0\n");
+});
+
+test("landing --issues requires a configured changelog", t => {
+  const f = fixture(t);
+  fs.writeFileSync(f.config, JSON.stringify({ landing: {} }));
+  const r = f.run(["--issues", "0.66.0"]);
+  assert.equal(r.status, 1);
+  assert.equal(r.stdout, "");
+  assert.equal(r.stderr, "changelog: landing.changelog is not configured\n");
+});
+
 for (const scenario of ["empty", "missing-heading", "same-key-changed-content", "unreadable"]) {
   test(`landing U4 golden refusal without changes: ${scenario}`, t => {
     const f = fixture(t);
