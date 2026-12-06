@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { agentRoute, prepareAgentLaunch, renderAgentDefinition, verifyAgentModel } from './agent-launch.mjs';
+import { lintResearchDraft } from './idea-gate.mjs';
 import { codeScoutReads, codeScoutServer } from './scout-code-tools.mjs';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
 
@@ -580,7 +581,7 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.G
   assert.equal(JSON.parse(verify.stdout).effort, 'medium');
 });
 
-test('second voice CLI admits only a fresh, approved conclusion from the selected family', t => {
+test('second voice CLI publishes verified blockers and clears them only on a fresh approved conclusion', t => {
   const f = workspace(t);
   const auth = f.write('codex-home/auth.json', {});
   const model = defaults.roles['second-voice'].gpt.model;
@@ -607,7 +608,8 @@ if (mode === 'model-unavailable') {
   process.exit(0);
 }
 const answer = mode === 'empty' ? {} :
-  {verdict:mode === 'block' ? 'block' : 'approve', conclusion:'Сверены договор и черновик.'};
+  mode === 'block' ? {verdict:'block', conclusion:'Диапазон входных значений не указан.'}
+    : {verdict:'approve', conclusion:'Сверены договор и черновик.'};
 if (engine === 'claude') {
   emit({type:'system',subtype:'init',model:requested,session_id:session,mcp_servers:[]});
   if (mode === 'fallback') emit({type:'system',subtype:'model_refusal_fallback',fallback_model:'other'});
@@ -646,16 +648,25 @@ if (engine === 'claude') {
   };
 
   choose({ engine: 'claude', model: opus });
-  const first = run('claude-code', 'claude', 'approve');
+  const first = run('claude-code', 'claude', 'block');
+  assert.equal(first.status, 1, first.stderr);
+  assert.match(first.stderr, /second-voice.*блокер/u);
+  const blocked = JSON.parse(first.stdout);
+  assert.equal(blocked.verdict, 'block');
+  assert.equal(blocked.conclusion, 'Диапазон входных значений не указан.');
+  assert.equal(blocked.requestedModel, opus);
+  assert.equal(blocked.recordNote, 'противовес той же семьи');
+
   const second = run('claude-code', 'claude', 'approve');
-  assert.equal(first.status, 0, first.stderr);
   assert.equal(second.status, 0, second.stderr);
-  assert.equal(JSON.parse(first.stdout).recordNote, 'противовес той же семьи');
-  assert.notEqual(JSON.parse(first.stdout).session, JSON.parse(second.stdout).session);
+  const approved = JSON.parse(second.stdout);
+  assert.equal(approved.verdict, 'approve');
+  assert.equal(approved.recordNote, blocked.recordNote);
+  assert.notEqual(approved.session, blocked.session);
   const claudeFromCodex = run('codex', 'gpt', 'approve');
   assert.equal(claudeFromCodex.status, 0, claudeFromCodex.stderr);
   assert.equal(JSON.parse(claudeFromCodex.stdout).recordNote, undefined);
-  for (const [state, reason] of [['empty', /заключение/u], ['block', /блокер/u], ['fallback', /model_refusal_fallback/u], ['logout', /войди в Claude/u]]) {
+  for (const [state, reason] of [['empty', /заключение/u], ['fallback', /model_refusal_fallback/u], ['logout', /войди в Claude/u]]) {
     const result = run('claude-code', 'claude', state);
     assert.equal(result.status, 1, result.stderr);
     assert.equal(result.stdout, '');
@@ -665,11 +676,26 @@ if (engine === 'claude') {
   }
 
   choose({ engine: 'codex', model, effort: 'low' });
+  const gptBlock = run('codex', 'gpt', 'block');
+  assert.equal(gptBlock.status, 1, gptBlock.stderr);
+  assert.match(gptBlock.stderr, /second-voice.*блокер/u);
+  const gptBlocked = JSON.parse(gptBlock.stdout);
+  assert.equal(gptBlocked.verdict, 'block');
+  assert.equal(gptBlocked.conclusion, 'Диапазон входных значений не указан.');
+  assert.equal(gptBlocked.recordNote, 'противовес той же семьи');
   const gpt = run('codex', 'gpt', 'approve');
   assert.equal(gpt.status, 0, gpt.stderr);
-  assert.equal(JSON.parse(gpt.stdout).model, model);
-  assert.equal(JSON.parse(gpt.stdout).effort, 'low');
-  assert.equal(JSON.parse(gpt.stdout).recordNote, 'противовес той же семьи');
+  const gptApproved = JSON.parse(gpt.stdout);
+  assert.equal(gptApproved.model, model);
+  assert.equal(gptApproved.effort, 'low');
+  assert.equal(gptApproved.verdict, 'approve');
+  assert.equal(gptApproved.recordNote, gptBlocked.recordNote);
+  assert.notEqual(gptApproved.session, gptBlocked.session);
+  const draft = fs.readFileSync(new URL('./fixtures/research-draft/good.md', import.meta.url), 'utf8');
+  const record = draft.replace(/## Как искали\n[\s\S]*?(?=## Источники)/u,
+    `## Как искали\n\nВторая модель проверила исправленный черновик.\n\n${gptApproved.recordNote}\n\n`);
+  assert.match(record, /^## Как искали\n[^#]+\nпротивовес той же семьи$/mu);
+  assert.deepEqual(lintResearchDraft(record).findings, []);
   const gptFromClaude = run('claude-code', 'claude', 'approve');
   assert.equal(gptFromClaude.status, 0, gptFromClaude.stderr);
   assert.equal(JSON.parse(gptFromClaude.stdout).recordNote, undefined);
@@ -683,7 +709,7 @@ if (engine === 'claude') {
   assert.ok(unavailable.stderr.includes(model));
   assert.match(unavailable.stderr, /second-voice.*модель недоступна/u);
   const calls = fs.readFileSync(launches, 'utf8').trim().split('\n').map(JSON.parse);
-  assert.deepEqual(calls.map(call => call.engine), ['claude', 'claude', 'claude', 'claude', 'claude', 'claude', 'codex', 'codex', 'codex', 'codex']);
+  assert.deepEqual(calls.map(call => call.engine), ['claude', 'claude', 'claude', 'claude', 'claude', 'codex', 'codex', 'codex', 'codex', 'codex']);
   assert.ok(calls[0].args.includes('--strict-mcp-config'));
   const args = calls.at(-1).args;
   for (const flag of ['--ignore-user-config', 'read-only', 'web_search="disabled"', 'apps', 'goals', 'multi_agent',

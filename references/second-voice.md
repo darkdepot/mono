@@ -12,9 +12,9 @@ review process has no connectors. Use a new log file per call and keep it
 alongside the draft in the stage scratch directory.
 
 ```bash
-node "<pack>/scripts/agent-launch.mjs" second-voice --host <claude-code|codex> \
-  --author-family <claude|gpt> --config "<repo>/.agents/mono-workflow.config.json" \
-  --prompt "<prompt-file>" --log "<new-log.jsonl>"
+node "<pack>/scripts/agent-launch.mjs" second-voice --host "<claude-code|codex>" \
+  --author-family "<claude|gpt>" --config "<repo>/.agents/mono-workflow.config.json" \
+  --prompt "<prompt-file>" --log "<new-log.jsonl>" > "<new-result.json>"
 ```
 
 The launcher resolves the current product choice and starts a fresh process
@@ -24,14 +24,20 @@ and a private Codex home using the existing subscription login. Its rollout
 is copied next to the stream log. Keep the command on the foreground where
 required by the stage and allow the full command timeout.
 
-An exit of 0 returns JSON with `verdict: approve`, the `conclusion`, model and
-session evidence. Use it for that version only. Read the conclusion and
-resolve its objections before the approval or package write. Include
-`recordNote` verbatim when present, as the line «противовес той же семьи» in
-the same record. This also applies to the owner-led stage record when the
-check ran successfully. An incomplete result, launch refusal or `block`
-returns a nonzero exit with the role, model and reason. When a check is
-mandatory, stop before approval or package writes until there is an
-unblocked conclusion. For an advisory check, follow the stage's rules for
-logging the outcome and proceeding. The stage or orchestrator owns the
-record and its read-back.
+Keep the exit status and read the result file, including exit 1 with a blocker.
+The JSON carries the `verdict`, objections in `conclusion`, model and session
+evidence. Exit 0 accompanies `approve`. A `block` returns exit 1 and names the
+role, model and blocker on stderr. A launch refusal or incomplete answer
+returns nonzero with a reason on stderr and empty stdout.
+
+Keep `recordNote`, when present, for either verdict. Add it verbatim as the
+visible line «противовес той же семьи» in the stage document, approval
+comment or package record, as directed by the stage. Confirm the line during
+read-back.
+
+For mandatory checks, hold the applicable approval and writes after a blocker.
+Send the corrected draft and blocker disposition to a fresh Second Voice
+session within the stage's review limits. Proceed once its conclusion on that
+version is `approve`. For advisory checks, identify the check as advisory in
+the stage record and explain how each blocker was addressed or remains a limit
+on the recommendation. The stage or orchestrator owns the record and read-back.

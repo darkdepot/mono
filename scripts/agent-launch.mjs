@@ -538,7 +538,6 @@ async function runSecondVoice(options) {
     if (!['approve', 'block'].includes(result?.verdict) || typeof result.conclusion !== 'string' || !result.conclusion.trim()) {
       reject(route.role, route, 'заключение отсутствует или не содержит вердикт и вывод');
     }
-    if (result.verdict === 'block') reject(route.role, route, 'блокер: ' + result.conclusion.trim());
     if (!isDeepStrictEqual(agentRoute(launch), selected)) reject(role, route, 'маршрут изменился во время проверки. Проверьте заново');
     return { role, engine: route.engine, requestedModel: route.model, ...proof,
       verdict: result.verdict, conclusion: result.conclusion.trim(), log: invocation.log,
@@ -571,9 +570,15 @@ async function main(argv) {
     case 'stage-probe':
       console.log(JSON.stringify(await runClaudeStageProbe(options)));
       break;
-    case 'second-voice':
-      console.log(JSON.stringify(await runSecondVoice(options)));
+    case 'second-voice': {
+      const result = await runSecondVoice(options);
+      console.log(JSON.stringify(result));
+      if (result.verdict === 'block') {
+        console.error(`${result.role} (${result.requestedModel}): блокер: ${result.conclusion}`);
+        process.exitCode = 1;
+      }
       break;
+    }
     case 'verify': {
       const route = { role: options.role, ...agentRoute(options) };
       const transcript = options.transcript ? parseLog(fs.readFileSync(options.transcript, 'utf8')) : undefined;

@@ -152,10 +152,11 @@ start and proposed reason. Ask the checker to label each objection «по сут
 «по формулировке» itself; no label means substance. Pass text/local paths, never Linear links. The reviewer reads the supplied text and local sources.
 
 Record verdict with model and reviewed-text version outside fences in that same
-approval comment, alongside reason and any `recordNote` from the launch. Keep
-the machine block intact. Text or reason changes:
-check again, with this sole exception at any size (mockups, repairs and
-projectless Issues excluded). If all objections are explicitly
+approval comment, alongside reason and any `recordNote` from the launch.
+Keep the note from a blocking conclusion for the eventual record. Read the
+JSON on exit 1 as well. Keep the machine block intact. Text or reason changes:
+check again, with this sole exception after `approve` at any size (mockups,
+repairs and projectless Issues excluded). If all objections are explicitly
 «по формулировке», agree to those named fixes; the stage applies only them as a
 minor correction per `references/owner-dialog.md`, without another check round.
 The approved version is the shown text plus only those fixes; bind the approval
@@ -166,7 +167,8 @@ In a Project expecting one Issue reject a blocker only by source refutation
 proving it wrong; “it was so before” is not refutation. Only the owner approves issue-only.
 Explain objections without approving. For a repeated objection, put the
 decision and its grounds back to the checker. One-Issue blockers still require
-source refutation. A blocker or missing conclusion holds the approval. Retry
+source refutation. A blocker or missing conclusion holds the approval. After
+a blocker, require a fresh `approve` on the corrected version. Retry
 a failed response at most once on the same route. On a launch refusal report
 the reason and continue other Projects. The package dialogue below has its
 own rounds.
@@ -181,14 +183,17 @@ does not run the Idea, Research or Discovery stages.
 Use the [Second Voice launch](second-voice.md) with the actual host and the
 Handoff author's family. Start each check in a fresh session. For a follow-up,
 include the earlier findings, answers and disputed points in the prompt and
-record the session, model, effort and round. Record the conclusion and
-`recordNote` in the package review notes.
+record the session, model, effort and round. Read the JSON even on exit 1.
+Carry the `recordNote` from either verdict into the visible package review
+record.
 
 #### Unavailable route
 
-An unavailable route, absent
-conclusion or remaining blocker holds the mandatory package write. Only
-multi-Issue tiny packages may skip the advisory review with a recorded reason.
+An unavailable route or absent conclusion holds a mandatory package write.
+After `block`, the write needs a fresh `approve` on the corrected draft
+within the review limit. Multi-Issue tiny packages treat the review as
+advisory. Record how each blocker was addressed or what it limits. A skip
+needs a recorded reason.
 
 Dispatch shape per skill run: the reviewer role and the named skill; the
 product brief and Linear links; repo read access; the instruction to
@@ -199,7 +204,7 @@ closing verdict: strengths, top risks, contested items, recommendation.
 Dialogue protocol: rounds of ask → answer → challenge, capped at 3
 rounds per skill (guidance, not a gate), except single-Issue package review:
 exactly one full round at any risk, including tiny, with both reviewers. Its
-wording fixes need no round; P0/P1 substance fixes go only to their finder for
+wording fixes after `approve` need no round; P0/P1 substance fixes go only to their finder for
 targeted recheck, rejection needs source refutation. Unresolved blockers stop
 writing. Multiple-Issue packages keep the prior limit and tiny advisory reason.
 After the cap, unresolved

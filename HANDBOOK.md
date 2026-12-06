@@ -2071,8 +2071,10 @@ Routes that authenticate from the environment must declare `provider.credentialE
 Second Voice and both code review roles require native subscriptions.
 [Second Voice launch](references/second-voice.md) checks the settings and starts
 a fresh session. A family match with the content author adds «противовес той же
-семьи» to the record. A blocker or missing conclusion stops orchestrator
-approval and mandatory package writes.
+семьи» to the record for either verdict. Orchestrator approval and mandatory
+package writes require an unblocked conclusion. After a blocker, a fresh
+check must clear the revised draft. Advisory reviews record how the author
+addressed the blocker.
 A worker and its code reviewer of one family are allowed; the launch result, its
 `mono.launch` log event and the dispatch ledger line name it (`sameFamilyReview`).
 
