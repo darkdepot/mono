@@ -119,13 +119,17 @@ test('the choices file joins routes and pins from the same base; configDigest st
   assert.equal(resolveModelRoutes(p.repo, fourth, 'worker-default', { packRoot: own }).roles['worker-default'].model, packModel('worker-default', 'gpt'));
 });
 
-test('U4: one family for the code reviewer and its checker is refused before launch; pair records change nothing', t => {
+test('U3: launch pins accept both review roles on Claude; pair records change nothing', t => {
   const root = scratch(t), own = pack(root, 'pack'), p = product(root);
   const same = { models: { roles: { 'code-review': { engine: 'claude', model: packModel('code-review-checker', 'claude'), effort: 'high' } } } };
   const base = p.commit({ [CONFIG_FILE]: same });
-  assert.throws(() => resolveModelRoutes(p.repo, base, 'worker-default', { packRoot: own }), /different families/);
+  const pinned = resolveModelRoutes(p.repo, base, 'worker-default', { packRoot: own });
+  assert.equal(pinned.roles['code-review'].engine, 'claude');
+  assert.equal(pinned.roles['code-review-checker'].engine, 'claude');
+  assert.doesNotThrow(() => verify(p.repo, pinned, own, base));
   const withRecords = { models: { ...same.models, pairingAccepted: [{ producer: { role: 'worker-default' }, reviewer: {}, riskClasses: [], linearDecision: 'x', by: 'x', date: 'x' }] } };
-  assert.throws(() => resolveModelRoutes(p.repo, p.commit({ [CONFIG_FILE]: withRecords }), 'worker-default', { packRoot: own }), /different families/);
+  const current = resolveModelRoutes(p.repo, p.commit({ [CONFIG_FILE]: withRecords }), 'worker-default', { packRoot: own });
+  assert.equal(current.roles['code-review'].model, pinned.roles['code-review'].model);
   // A worker and its code reviewer of one family launch (U4 shows it in the launch record).
   const plain = p.commit({ [CONFIG_FILE]: {} });
   const routes = resolveModelRoutes(p.repo, plain, 'worker-default', { packRoot: own });

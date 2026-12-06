@@ -691,20 +691,20 @@ export function requiredPairings(config, { packRoot, skillsRoot, host, reviewerR
   need(['autoreview', 'code-review'].includes(reviewerRole), 'unsupported reviewer pairing role');
   return changedPairs(modelState(config, packRoot ?? skillsRoot, host), reviewerRole);
 }
-// MONO-548 (U4): pairingAccepted records decide nothing. The review pair still uses native, distinct families.
+// Pairing records do not change the native-subscription requirement.
 export const engineFamily = engine => ({ codex: 'gpt', claude: 'claude' })[engine] ?? null;
-function reviewFamilies(roles) {
+export function reviewFamilies(roles, packRoot) {
   const routes = ['code-review', 'code-review-checker'].map(role => roles[role]);
-  // The round (code-review.mjs resolveReviewRoles) knows a family by engine and model name; the launch uses the same rule.
-  const known = route => (route.engine === 'codex' && /^gpt-/.test(route.model)) || (route.engine === 'claude' && /^claude-/.test(route.model));
+  const { claudeModels = {} } = modelPolicy(packRoot);
+  const known = route => (route.engine === 'codex' && /^gpt-/.test(route.model)) ||
+    (route.engine === 'claude' && (/^claude-/.test(route.model) || Object.hasOwn(claudeModels, route.model)));
   need(routes.every(route => known(route) && route.provider.id === NATIVE_PROVIDERS[route.engine] &&
-    route.provider.endpoint === null && route.credentialEnv === null), 'code-review and code-review-checker require native subscriptions and a known family (gpt-… on Codex, claude-… on Claude)');
-  need(engineFamily(routes[0].engine) !== engineFamily(routes[1].engine), 'code-review and code-review-checker must be of different families');
+    route.provider.endpoint === null && route.credentialEnv === null), 'code-review and code-review-checker require native subscriptions and a known family (gpt-… on Codex, Claude model or alias on Claude)');
 }
 export function validateModels(config, { packRoot, skillsRoot, host, reviewerRole = 'autoreview' } = {}) {
   need(['autoreview', 'code-review'].includes(reviewerRole), 'unsupported reviewer pairing role');
   const state = modelState(config, packRoot ?? skillsRoot, host);
-  if (reviewerRole === 'code-review') reviewFamilies(state.roles);
+  if (reviewerRole === 'code-review') reviewFamilies(state.roles, packRoot ?? skillsRoot);
   return state.roles;
 }
 // The fingerprint binds the route to the product's main file (`configDigest`, U9), not to the choices overlay.

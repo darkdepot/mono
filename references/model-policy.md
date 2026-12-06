@@ -31,8 +31,11 @@ Scout evidence rejects tool errors in the selected Codex turn or the Claude sess
 ## Reviewer and producer
 
 `models.pairingAccepted` decides nothing. `code-review`, `code-review-checker`:
-native, different families, checked before launch. Same-family worker/reviewer:
-allowed, reported (`sameFamilyReview`).
+native subscriptions, different families by default. A pair on one family warns
+on save and marks «одна семья» in the report. Claude short names from
+`models.claudeModels` count as Claude. A fallback event stops either review role
+with the requested model and cause. Worker/reviewer family matches are reported
+as `sameFamilyReview`.
 
 ## Product overrides
 
@@ -67,8 +70,11 @@ session evidence. `session-selected` supplies no launch parameter.
 
 `second-voice` defaults to the other family on an explicit host. With no host,
 the launch resolver keeps the historical GPT default. A named GPT route
-without an engine keeps its family. Explicit routes use native providers.
-Unknown session family never waives review.
+without an engine keeps its family. Explicit routes use native providers. The
+[Second Voice launch](second-voice.md) runs the selected family in a fresh
+session and requires a conclusion with no blocker for approval or a mandatory
+package write. A family match with the content author warns at save and records
+«противовес той же семьи».
 
 ## Launch evidence
 

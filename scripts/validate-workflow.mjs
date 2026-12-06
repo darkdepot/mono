@@ -422,18 +422,6 @@ const STAGE_VOICE_FILES = [
   "skills/tech-evaluation/references/helpers.md", "skills/handoff/references/review.md",
   "references/orchestration-stages.md",
 ];
-function stageVoiceFaults(text) {
-  const faults = [];
-  for (const [executable, flag] of [["codex exec", "--ignore-user-config"], ["claude -p", "--strict-mcp-config"]]) {
-    requireMachineToken(executable); requireMachineToken(flag); requireMachineToken("-s read-only"); requireMachineToken("--disable apps");
-    // The localized model placeholder identifies stage invocations; package
-    // Second Voice commands have their own policy placeholders and stay unchanged.
-    const commands = text.split("\n").filter(line => line.includes(executable) && line.includes("<модель>"));
-    if (commands.length !== 1 || !commands[0].includes(flag)
-      || (executable === "codex exec" && (!commands[0].includes("-s read-only") || !commands[0].includes("--disable apps")))) faults.push(`${executable} isolated stage invocation`);
-  }
-  return faults;
-}
 function stageTemplateFaults(text) {
   const faults = pluginAgentFaults(text, "mono-{{product}}-{{stage}}", true);
   const fields = parseFrontmatter(text);
@@ -451,12 +439,10 @@ function stageTemplateFaults(text) {
   return faults;
 }
 function validateStageDelegation() {
+  const launchReference = "second-voice.md";
+  requireMachineToken(launchReference);
   for (const file of STAGE_VOICE_FILES) {
-    const text = read(file);
-    for (const fault of stageVoiceFaults(text)) fail(`${file}: ${fault}`);
-    for (const flag of ["--ignore-user-config", "--strict-mcp-config", "--disable apps"]) {
-      if (!stageVoiceFaults(text.replace(flag, "")).length) fail(`${file}: isolated-flag negative fixture passed`);
-    }
+    if (!read(file).includes(launchReference)) fail(`${file}: missing shared Second Voice launch reference`);
   }
   const file = "templates/stage-agent.md", text = read(file);
   for (const fault of stageTemplateFaults(text)) fail(`${file}: ${fault}`);
@@ -489,7 +475,7 @@ function validateStageDelegation() {
     requireMachineToken(token);
     if (!section?.join("\n").includes(token)) fail(`owner-dialog launch-context skeleton missing ${token}`);
   }
-  console.log("PASS stage delegation: isolated invocations, template and helper-hook fixtures");
+  console.log("PASS stage delegation: shared Second Voice launch, template and helper-hook fixtures");
 }
 
 function validateStageDialogueRules() {
@@ -5647,14 +5633,6 @@ function modelActiveFiles(base) {
   return files;
 }
 
-function modelCommand(section, executable) {
-  const commands = [...section.matchAll(/```bash\s*\n([\s\S]*?)```/g)]
-    .map((match) => match[1].trim())
-    .filter((command) => command.startsWith(executable));
-  if (commands.length !== 1) throw new Error(`expected one ${executable} command template`);
-  return commands[0];
-}
-
 function modelRecordErrors(record) {
   // Fixture validation only: never reads or mutates a live worker registry.
   const intended = record.model_policy;
@@ -5768,25 +5746,11 @@ function checkModelPolicy(base) {
   const dispatchFile = "references/orchestration-dispatch.md";
   const orchestration = body(orchestrationFile);
   const dispatchPolicy = body(dispatchFile);
-  const secondVoice = modelSection(orchestration, "Second Voice");
-  const codexVoice = modelSection(secondVoice, "Claude orchestrator");
-  const claudeVoice = modelSection(secondVoice, "GPT orchestrator");
-  binding(orchestrationFile + " Second Voice/Claude", codexVoice, ["second-voice"]);
-  binding(orchestrationFile + " Second Voice/GPT", claudeVoice, ["second-voice-alt"]);
+  const voiceFile = "references/second-voice.md";
+  binding(voiceFile, body(voiceFile), ["second-voice"]);
   const workers = modelSection(dispatchPolicy, "Worker model selection");
   binding(dispatchFile + " spawn", workers, ["worker-default", "worker-complex"]);
   binding(dispatchFile + " Claude transport", modelSection(dispatchPolicy, "Claude worker transports"), ["worker-claude"]);
-  for (const [section, executable, model, effort] of [
-    [codexVoice, "codex exec", "second-voice-model", "second-voice-effort"],
-    [claudeVoice, "claude -p", "second-voice-alt-model", "second-voice-alt-effort"],
-  ]) {
-    try {
-      const command = modelCommand(section, executable);
-      const modelFlag = executable === "claude -p" ? `--model <${model}>` : `-c 'model="<${model}>"'`;
-      const effortFlag = executable === "claude -p" ? `--effort <${effort}>` : `-c 'model_reasoning_effort="<${effort}>"'`;
-      if (!command.includes(modelFlag) || !command.includes(effortFlag)) errors.push(`${orchestrationFile}: command must consume row model AND effort (${model})`);
-    } catch (error) { errors.push(`${orchestrationFile}: ${error.message}`); }
-  }
   // Worker and Second Voice efforts cannot be copied into their consumers.
   for (const file of ["references/orchestration.md", orchestrationFile, dispatchFile, "references/orchestration-delivery.md", "skills/orchestrate/SKILL.md", "templates/orchestrator-brief.md", "templates/orchestrator-report.md"]) {
     const literalEffort = /(?:model_reasoning_effort\s*=\s*["']?|--effort\s+|(?:at|both sides at)\s+)(?:low|medium|high|xhigh)\b/i;
@@ -6014,7 +5978,7 @@ function validateModelPolicyFixtures() {
     // Worker launch policy is exercised by the installed spawn/resume fixture in delivery-runtime.test.mjs; no shell-template prose pin.
     negative("AE4 route table outside the policy cell", () => change("references/readiness-gates.md",
       (text) => `${text}\n| \`tiny\` | [role:code-review](model-policy.md#roles) | \`high\` | Copied route. |\n`), "route rows outside the policy");
-    negative("Second Voice wrong branch", () => change("references/orchestration-stages.md", (text) => text.replace(marker("second-voice"), marker("second-voice-alt"))), "Second Voice/Claude: role binding must be second-voice");
+    negative("Second Voice wrong role", () => change("references/second-voice.md", (text) => text.replace(marker("second-voice"), marker("orchestrator"))), "references/second-voice.md: role binding must be second-voice");
     negative("registry provenance fields", () => change("templates/orchestrator-report.md", (text) => text.replace(/"effort_parameter"\s*:/, '"lost_effort_parameter":')), "missing model_launch provenance fields");
     negative("registry template model mismatch", () => change("templates/orchestrator-report.md", (text) => text.replace(/("model_parameter"\s*:)\s*"[^"]*"/, '$1 "runtime-alias"')), "codex-cli template provenance: codex launch pins differ");
     negative("registry template uncontrolled effort", () => change("templates/orchestrator-report.md", (text) => text.replace(/("effort_source"\s*:)\s*"[^"]*"/, '$1 "explicit"')), "fallback template provenance: fallback must record alias and uncontrolled effort");
@@ -6025,17 +5989,12 @@ function validateModelPolicyFixtures() {
     const nextEffort = MODEL_EFFORTS.find((effort) => effort !== roles.get("second-voice").effort);
     change(MODEL_POLICY_PATH, (text) => cell(cell(cell(text, "second-voice", 1, nextVoiceModel), "second-voice", 2, nextEffort), "autoreview", 1, nextReviewModel));
     check();
-    const changedRoles = policyRoles(fs.readFileSync(file(MODEL_POLICY_PATH), "utf8"), packDefaults(scratch));
-    const orchestration = fs.readFileSync(file("references/orchestration-stages.md"), "utf8");
-    const voiceTemplate = modelCommand(modelSection(orchestration, "Claude orchestrator"), "codex exec");
-    const voiceCommand = voiceTemplate.replaceAll("<second-voice-model>", changedRoles.get("second-voice").model)
-      .replaceAll("<second-voice-effort>", changedRoles.get("second-voice").effort);
-    // The legacy reviewer route is read by the runtime from the same policy cells.
-    const legacyRoute = roleDefaults(scratch).autoreview;
-    if (!voiceCommand.includes(`model="${nextVoiceModel}"`) || !voiceCommand.includes(`model_reasoning_effort="${nextEffort}"`) ||
+    const defaults = roleDefaults(scratch, "claude-code");
+    const voice = defaults["second-voice"], legacyRoute = defaults.autoreview;
+    if (voice.model !== nextVoiceModel || voice.effort !== nextEffort ||
         legacyRoute.model !== nextReviewModel || legacyRoute.effortByRisk.risky !== REVIEW_ROUTES.get("risky") ||
         legacyRoute.effortByRisk.riskyCritical !== REVIEW_ROUTES.get("risky with critical escalation")) fail("AE5 consumers must read changed model and effort cells");
-    console.log(`PASS model-policy AE5 Second Voice: ${voiceCommand}`);
+    console.log(`PASS model-policy AE5 Second Voice: ${voice.model} ${voice.effort}`);
     console.log(`PASS model-policy AE5 legacy reviewer route: ${legacyRoute.model} ${JSON.stringify(legacyRoute.effortByRisk)}`);
     restore(); check();
 
@@ -6319,10 +6278,8 @@ const STRING_PINS = [
   ["references/install.md","\"orchestration\""],
   ["scripts/verify.mjs","watch-workers.mjs"],
   ["references/orchestration-dispatch.md","thread.started"],
-  ["references/orchestration-stages.md","< /dev/null"],
   ["references/orchestration-delivery.md","watch-workers.mjs"],
   ["references/orchestration-delivery.md","EVENT:"],
-  ["references/orchestration-stages.md","model_reasoning_effort"],
   ["skills/orchestrate/SKILL.md","watch-workers.mjs"],
   ["skills/orchestrate/SKILL.md","scripts/watch-workers.mjs"],
   ["references/orchestration-delivery.md","node '<pack-root>/scripts/watch-workers.mjs' --root ~/.mono-agent-workflow/orchestrator/<product>"],
@@ -6710,7 +6667,7 @@ const REQUIRED_HEADINGS = [
   ["references/lifecycle.md","Preflight"],
   ["AGENTS.md","Fixture Coupling"],
   ["HANDBOOK.md","Documentation Map"],
-  ["references/orchestration-stages.md","Claude orchestrator"],
+  ["references/second-voice.md","Second Voice launch"],
   ["templates/ship-status-ux.md","Статус ревью при наличии PR"],
   ["templates/ship-status-ux.md","Review timeline"],
   ["templates/ship-status-ux.md","Verdict copy"],
@@ -6797,7 +6754,6 @@ const MACHINE_TOKENS = new Set([
   // MONO-333: retired stage question form, a label line followed by option labels.
   "Вопрос: «",
   // MONO-239: invocation flags, template fields/placeholders and dialogue skeleton.
-  "--ignore-user-config", "--strict-mcp-config", "--disable apps", "-s read-only", "codex exec", "claude -p",
   "tools", "hooks", "PreToolUse", "Agent|Task", "command", "type",
   "{{tools}}", "{{model}}", "{{effort}}", "{{hook_path}}", "{{linear_scout}}", "{{code_scout}}", "{{web_scout}}",
   "mono-{{product}}-{{stage}}", "Владелец из задания запуска", "Idea",
@@ -7190,6 +7146,7 @@ const MACHINE_TOKENS = new Set([
   "scope-drift-needs-handoff",
   "scripts/resolve-issue-context.mjs",
   "second-voice",
+  "second-voice.md",
   "separate-follow-up-project",
   "ship-unchanged-or-cancel",
   "skills/check/SKILL.md",

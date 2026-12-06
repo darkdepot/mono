@@ -413,9 +413,9 @@ runs no reviewer, a change to the head, worktree or this attempt's receipts
 during the run fails consistency (receipts restored or quarantined), recovery
 after a gate that died mid-run quarantines that collection's receipts, and the
 fast path accepts a fixed head on this run. No orchestrator step: the worker requests without
-`workerVerification` ([HANDBOOK](../HANDBOOK.md#host-verification)). The collector host needs both the Codex and
-Claude CLIs logged in by subscription; a single-family setup gives
-`not-reviewed`, and so does a logged-out CLI whose role has to run (the checker
+`workerVerification` ([HANDBOOK](../HANDBOOK.md#host-verification)). The collector uses native subscriptions
+for the pinned review roles. The record marks «одна семья» if both roles share
+a family. A logged-out CLI whose role has to run gives `not-reviewed` (the checker
 runs only for P0/P1 findings of a `risky` task; elsewhere findings stand as the
 reviewer reported them and unchecked P2/P3 leave as successors). The Claude login refreshes itself
 on the host (before each Claude role and from the watcher); a role failed on it

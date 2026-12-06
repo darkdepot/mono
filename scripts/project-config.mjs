@@ -340,8 +340,7 @@ export function validateConfig(config, failures) {
   if (hasPlaceholder(currentFields)) {
     failures.push("Project config contains unresolved <...> placeholder");
   }
-  // MONO-548: gpt-latest / claude-latest resolve as launches resolve them (U3); the code reviewer and its checker keep
-  // different families (U4); pairingAccepted records decide nothing.
+  // Resolve aliases as launches do and validate the review pair's native routes.
   try { validateModels(config, { reviewerRole: "code-review" }); } catch (error) { failures.push(error.message); }
   try { validateLanding(config); } catch (error) { failures.push(error.message); }
   try { validateIdeaGate(config.ideaGate); } catch (error) { failures.push(error.message); }

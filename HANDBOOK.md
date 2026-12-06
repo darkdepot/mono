@@ -13,7 +13,7 @@ This handbook is the complete rule reference and owner-rule index. Follow its li
 
 Code review before the PR is a read-only round inside the orchestrator's
 collection: a reviewer (and, for P0/P1 of a risky task, an independent checker
-from another model family) read the pinned diff of the committed head and one receipt is written. By
+on its configured model) read the pinned diff of the committed head and one receipt is written. By
 default the collection does not verify: the worker runs the full product
 verification on the head and sends `workerVerification {head, exitCode}`, and the
 receipt passes only with exit 0 on its head. A product whose full verification
@@ -41,9 +41,9 @@ second round on (never about data, security or a gate bypass), unchecked P2/P3
 findings and, on the second round, leftovers marked harmless pass as
 successor candidates; anything else left after the second round parks
 `needs-decision` with the exits: merge by the rule, merge what is done and split
-the rest, move findings to successors, or change the approach. The collector host needs both the Codex and Claude CLIs logged in by
-subscription, from different model families; a single-family setup gives
-`not-reviewed`, and so does a logged-out CLI whose role has to run. The Claude login refreshes itself: before each Claude role on the host, and every five minutes from the watcher while a worker is registered; a role that fails on an expired login names it («вход Claude истёк или не найден»), gets one refresh and one relaunch. Spawn and resume first check each pinned role's CLI login in the profile it runs with, a second Claude profile included, and refuse with `login-expired` and the profile to log in without spending the attempt; the watcher re-checks hourly. A `not-reviewed` receipt names its cause: `environment` when every failed role attempt timed out, met a sleeping host, the network, a login still failing after its refresh, an overloaded model or a rate limit (the second attempt waits a minute), otherwise `review`, with the host load and a sleep flag; two in a row on one head park `blocked`, and a pair is retried by resuming the worker with `reviewRetry` after the host or the cause is fixed, never with a task change; a `review` pair names the work's cause on its blocked line (a malformed or incomplete answer, incomplete coverage, a single model family, unreadable or binary files, a CLI that could not start) and mentions the CLI login only when a login failed. See [review rounds](references/orchestration-delivery.md#review-rounds).
+the rest, move findings to successors, or change the approach. The collector
+uses subscription logins for the pinned review roles. A family match is marked
+«одна семья». A logged-out CLI whose role has to run gives `not-reviewed`. The Claude login refreshes itself: before each Claude role on the host, and every five minutes from the watcher while a worker is registered; a role that fails on an expired login names it («вход Claude истёк или не найден»), gets one refresh and one relaunch. Spawn and resume first check each pinned role's CLI login in the profile it runs with, a second Claude profile included, and refuse with `login-expired` and the profile to log in without spending the attempt; the watcher re-checks hourly. A `not-reviewed` receipt names its cause: `environment` when every failed role attempt timed out, met a sleeping host, the network, a login still failing after its refresh, an overloaded model or a rate limit (the second attempt waits a minute), otherwise `review`, with the host load and a sleep flag; two in a row on one head park `blocked`, and a pair is retried by resuming the worker with `reviewRetry` after the host or the cause is fixed, never with a task change; a `review` pair names the work's cause on its blocked line (a malformed or incomplete answer, incomplete coverage, a refused model fallback, unreadable or binary files, a CLI that could not start) and mentions the CLI login only when a login failed. See [review rounds](references/orchestration-delivery.md#review-rounds).
 A large change (over about 200 KB of diff, or over the engine's input limit: Codex 1,000,000 bytes, Claude 800,000) is reviewed in small file groups of about 200 KB of diff, files of one directory together, a large file by its hunks (one indivisible hunk over 200 KB gets a group of its own up to the engine limit), with the same contract and open findings in every group plus a bounded map of the whole change (every changed file with its added and removed lines and the headers of its changed places; hunk headers are dropped first when the map is too large); the groups of one pass run two at a time, each call with its own single retry (the PR remark check also goes in groups, where one group's needs-fix decides). Every role call keeps the fixed 600 s limit, and a timeout names it (`role failed (timeout after 600 s)`, cause `timeout`). Answers of finished groups are kept in the host's evidence root (`review-groups/<head>.json`, outside every worker grant, bound to head, base, contract and launch pins and judged by the host-run evidence snapshot for every attempt of the root: any change, a symlink or a missing file discards the saved answers instead of restoring them, it is touched evidence for the attempt whose run it was). Reuse is off under host verification: when this attempt or any attempt of the orchestrator root has `hostVerification` pinned (checked under launch.lock at opening and again right before every read and write), nothing is saved or read and every collection reviews every group, because host verification runs worker code with host rights that could plant saved answers; isolating it is MONO-489. Otherwise, when a group fails twice the round is `not-reviewed` and spends nothing, and the next collection on the same head and contract runs only the missing groups; any change of head, contract, open findings or group plan reuses nothing. The round is spent only when every group of every pass is covered: each pass must cover every changed file from its own answers (an answer that leaves out files it was sent gets its pass one focused pass on them, then the round is `not-reviewed`), so an empty answer never rides on an earlier pass; from round 2 on (same contract) the checker reads the fixes since the last round and the change and files only around the open findings; the checker's evidence is otherwise cut to the findings' regions to fit; over 16 findings go to the checker in batches of at most 16 (whole files, one directory together, halved when over the input limit, two at a time, each with its own retry), a merge holds only inside one batch (a duplicate across a batch boundary counts twice) and one failed batch leaves the round `not-reviewed`; what cannot fit fails with its reason, as does a role failure, which keeps the engine's trimmed stderr.
 Every collection requires a pinned request and correlated admission; unpinned
 legacy requests cannot start collections. Receipts of the previous format are not accepted.
@@ -1251,13 +1251,13 @@ after the merge (`waiting-validation`, a backfill) and a manual PR without attem
 | Owner | Product scope, slicing, design, acceptance of risk, package/start approval and the product deploy block |
 | Orchestrator | One control session per product; inspect, dispatch, monitor, answer technical questions, apply/read back start moves and «Изменение задачи» for delivery workers, launch restricted stage agents and relay their results, and run deploy; each stage agent writes and reads back its own Linear records; never absorb code/preflight/ship |
 | Delivery worker | One Issue/worktree/context; execute code, local readiness and ship in order; report evidence; write and read back its own Issue comments and statuses through Linear MCP; no other Linear writes, sub-workers, session management or owner questions in AFK mode |
-| Second Voice | Independent pre-write package challenge on the policy-selected cross-vendor route |
-| Code reviewer and checker | Read-only review round by [role:code-review](references/model-policy.md#roles) and [role:code-review-checker](references/model-policy.md#roles) from different model families; the checker rechecks only P0/P1 findings of a risky task, every other finding counts as the reviewer reported it |
+| Second Voice | Independent approval and pre-write package check on the configured route |
+| Code reviewer and checker | Read-only review round by [role:code-review](references/model-policy.md#roles) and [role:code-review-checker](references/model-policy.md#roles) with two families by default. The checker rechecks only P0/P1 findings of a risky task, every other finding counts as the reviewer reported it |
 | PR reviewers and CI | Evaluate the actual PR head; findings and check results become inputs to ship |
 
 Record technical decisions as “Decided independently” in owner-facing reporting. Ask about scope, slicing, risk acceptance and design with prepared options and a recommendation; show design choices visually. Do not ask questions whose answer is already in the repository, Linear or config. The worker sends a blocked question and recommendation through its report to the orchestrator. When the owner has said to work without him, the orchestrator decides technical and reversible questions itself with «Решил сам:», sends owner questions as non-blocking messages, never a question window, and keeps working.
 
-The orchestrator uses the owner-selected launch model and reports its authoritative identity or «не удалось определить», without a policy verdict; product overrides for this role remain refused. Second Voice selection still follows the actual orchestrator family. Resolve other role defaults from [the roles table](references/model-policy.md#roles) plus validated product `models` overrides, never helper defaults. Risk has four classes: `tiny`, `standard`, `deep`, `risky`; use the higher approved/final-diff class. Risk controls review depth and artifact needs, while a complex worker is an explicit orchestrator launch decision with a recorded reason. Preserve model/effort provenance; missing authoritative runtime data means unverified, not compliant. Policy changes govern new launches after installation, without rewriting historical records; role models change only between waves, never while attempts are live.
+The orchestrator uses the owner-selected launch model and reports its authoritative identity or «не удалось определить», without a policy verdict; product overrides for this role remain refused. Second Voice defaults to the other family for the current host. The configured route can use either family. Resolve other role defaults from [the roles table](references/model-policy.md#roles) plus validated product `models` overrides, never helper defaults. Risk has four classes: `tiny`, `standard`, `deep`, `risky`; use the higher approved/final-diff class. Risk controls review depth and artifact needs, while a complex worker is an explicit orchestrator launch decision with a recorded reason. Preserve model/effort provenance; missing authoritative runtime data means unverified, not compliant. Policy changes govern new launches after installation, without rewriting historical records; role models change only between waves, never while attempts are live.
 
 Owner decision dates for the policy roles: `orchestrator` 2026-10-13; `scout`
 2026-10-17; `code-review` 2026-11-01; `second-voice`, `second-voice-alt`,
@@ -1921,9 +1921,10 @@ shows the pack's Claude model and high effort by default. The defaults file
 also holds a GPT route for each stage for the later rollout. The save checks
 that every local Mono reader understands a stage role before writing its
 choice. The first release refuses explicit GPT choices for stages and scouts.
-Second Voice
-defaults to GPT in Claude Code and Claude in Codex. Use `worker-default` and
-`second-voice` for new choices. Old role names can still supply the Claude model.
+Second Voice defaults to GPT in Claude Code and Claude in Codex. Use
+`worker-default` and `second-voice` for new choices. Old role names can still
+supply the Claude model. Saving warns when review roles share a family or the
+Second Voice shares the author's family.
 [Model policy](references/model-policy.md#roles) lists the defaults and launch boundaries.
 
 `settings.mjs choose` and `settings-check.mjs apply` validate each changed
@@ -2059,17 +2060,19 @@ model, effort and provider. Efforts: Claude/Codex low|medium|high|xhigh|max;
 Kimi on|off; Pi off|minimal|low|medium|high|xhigh. `models.pairingAccepted`
 records from earlier packs are accepted quietly and decide nothing.
 The legacy `autoreview` role (old pins and configs only; it never runs) accepts claude, kimi, pi or codex with `effortByRisk` for all five risk keys.
-Worker Codex roles stay on Codex, worker Claude stays on Claude; Second Voice stays
-cross-vendor and the orchestrator is not overridable. The CLI worker launcher
+Worker Codex roles stay on Codex and worker Claude stays on Claude. Second Voice
+supports both families. The orchestrator model follows its session. The CLI worker launcher
 supports Codex workers and managed Claude Code workers selected by `orchestration.transport`. Native authentication uses null endpoint
 and credentialEnv; external credentials are environment variable **names**, never
 values. Pi supports native xai/google/minimax with a null endpoint, or OpenAI-compatible
 routing via `OPENAI_BASE_URL`; unsupported endpoint mappings are refused.
 Routes that authenticate from the environment must declare `provider.credentialEnv`.
 
-The family rules hold without records: Second Voice is native Codex for a Claude
-orchestrator, and `code-review` and `code-review-checker` are native and of
-different families; `project-config.mjs --check` and the launch refuse otherwise.
+Second Voice and both code review roles require native subscriptions.
+[Second Voice launch](references/second-voice.md) checks the settings and starts
+a fresh session. A family match with the content author adds «противовес той же
+семьи» to the record. A blocker or missing conclusion stops orchestrator
+approval and mandatory package writes.
 A worker and its code reviewer of one family are allowed; the launch result, its
 `mono.launch` log event and the dispatch ledger line name it (`sameFamilyReview`).
 
@@ -2180,7 +2183,7 @@ The following 34 numbered entries are the sole owner-rule index, transferred fro
 - **K-14.** Treat project updates as informational closeout results whose absence or failure cannot block delivery or change its verdict, so reporting cannot stop shipment — [Skill Design Rules](AGENTS.md#skill-design-rules).
 - **K-15.** Turn a raw idea into a Project with a read-back owner approval record and a verified move to Discovery, before PRD, Tech Spec, Issues or code — [Idea exit](references/lifecycle.md#idea).
 - **K-16.** Review record and slicing before writing; one Issue uses a short record with needed Spec decisions in U and references their numbers, both reviewers run one full round at any risk. Wording fixes need no round; P0/P1 substance fixes get finder-only targeted recheck, rejection needs source refutation. Bring one summary with «Начать работу» — [Pre-write package review](references/orchestration-stages.md#pre-write-package-review).
-- **K-17.** Have an independent cross-vendor Second Voice review the package draft before its first Linear write, so author and reviewer do not share the same blind spots — [Second Voice](references/orchestration-stages.md#second-voice).
+- **K-17.** Have a fresh Second Voice session review the package draft before its first Linear write when the check is required — [Second Voice](references/orchestration-stages.md#second-voice).
 - **K-18.** Decide repository-, Linear- and config-derived implementation details, document structure and risk classification autonomously, but ask about scope, slicing, risk acceptance and design, so routine questions do not consume owner time or seize owner authority — [Autonomy Defaults](references/questioning.md#autonomy-defaults).
 - **K-19.** Require a green Ship certificate bound to the current PR head; prove delivery only through the owner-approved deploy.targets block — [Project Config](HANDBOOK.md#project-config).
 - **K-20.** Grant issue-only delivery only when all nine conditions hold and the owner approves the exact Issue fingerprint, falling back to Project-first on doubt, so the shortcut cannot bypass its boundary — [Nine eligibility conditions](skills/issue/references/run.md#девять-условий) and [Trust boundary](references/issue-only-lane.md#trust-boundary).

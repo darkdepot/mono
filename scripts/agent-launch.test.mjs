@@ -579,3 +579,113 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.G
   assert.equal(verify.status, 0, verify.stderr);
   assert.equal(JSON.parse(verify.stdout).effort, 'medium');
 });
+
+test('second voice CLI admits only a fresh, approved conclusion from the selected family', t => {
+  const f = workspace(t);
+  const auth = f.write('codex-home/auth.json', {});
+  const model = defaults.roles['second-voice'].gpt.model;
+  const opus = defaults.roles['second-voice'].claude.model;
+  const launches = path.join(f.dir, 'launches.jsonl');
+  const mode = path.join(f.dir, 'mode');
+  const bin = path.join(f.dir, 'bin');
+  const fake = engine => `#!${process.execPath}
+const fs = require('node:fs'), path = require('node:path');
+const args = process.argv.slice(2), engine = ${JSON.stringify(engine)};
+const mode = fs.readFileSync(${JSON.stringify(mode)}, 'utf8');
+const emit = event => console.log(JSON.stringify(event));
+if (args.includes('auth')) {
+  emit({ loggedIn: mode !== 'logout', authMethod: 'claude.ai' });
+  process.exit(mode === 'logout' ? 1 : 0);
+}
+if (args[0] === 'login') { console.log('Logged in using ChatGPT'); process.exit(0); }
+if (args[0] === 'debug') { emit({models:[{slug:${JSON.stringify(model)},supported_reasoning_levels:[{effort:'low'},{effort:'high'}]}]}); process.exit(0); }
+const requested = args[args.indexOf('--model') + 1];
+const session = engine === 'claude' ? args[args.indexOf('--session-id') + 1] : require('node:crypto').randomUUID();
+fs.appendFileSync(${JSON.stringify(launches)}, JSON.stringify({engine,args,session}) + '\\n');
+if (mode === 'model-unavailable') {
+  emit({type:'turn.failed',error:{message:'The selected model does not exist or you do not have access'}});
+  process.exit(0);
+}
+const answer = mode === 'empty' ? {} :
+  {verdict:mode === 'block' ? 'block' : 'approve', conclusion:'Сверены договор и черновик.'};
+if (engine === 'claude') {
+  emit({type:'system',subtype:'init',model:requested,session_id:session,mcp_servers:[]});
+  if (mode === 'fallback') emit({type:'system',subtype:'model_refusal_fallback',fallback_model:'other'});
+  emit({type:'assistant',session_id:session,message:{model:requested}});
+  emit({type:'result',subtype:'success',is_error:false,result:JSON.stringify(answer),structured_output:answer});
+} else {
+  const turn = 'turn-1';
+  const directory = path.join(process.env.CODEX_HOME,'sessions','2026','12','06');
+  fs.mkdirSync(directory,{recursive:true});
+  const effort = JSON.parse(args.find(arg => arg.startsWith('model_reasoning_effort=')).split('=')[1]);
+  const log = [
+    {type:'session_meta',payload:{id:session}},
+    {type:'event_msg',payload:{type:'task_started',turn_id:turn}},
+    {type:'turn_context',payload:{turn_id:turn,model:requested,effort}},
+  ];
+  if (mode === 'tool-failed') log.push({type:'event_msg',payload:{type:'item_completed',turn_id:turn,item:{type:'CommandExecution',status:'failed',exit_code:1}}});
+  log.push({type:'event_msg',payload:{type:'task_complete',turn_id:turn}});
+  fs.writeFileSync(path.join(directory,'rollout-fixture-'+session+'.jsonl'),log.map(event=>JSON.stringify(event)).join('\\n'));
+  emit({type:'thread.started',thread_id:session});
+  emit({type:'item.completed',item:{type:'agent_message',text:JSON.stringify(answer)}});
+  emit({type:'turn.completed'});
+}
+`;
+  for (const engine of ['claude', 'codex']) fs.chmodSync(f.write('bin/' + engine, fake(engine)), 0o700);
+  const prompt = f.write('prompt.md', 'Сверь договор и черновик.');
+  const file = f.write(CONFIG_FILE, config({}));
+  const choose = route => f.write(CHOICES_FILE, config({ 'second-voice': route }));
+  let runs = 0;
+  const run = (host, family, state) => {
+    f.write('mode', state);
+    return spawnSync(process.execPath, [launcher, 'second-voice', '--host', host,
+      '--author-family', family, '--config', file, '--prompt', prompt, '--log', path.join(f.dir, `run-${++runs}.jsonl`)], {
+      cwd: f.dir, encoding: 'utf8', env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH,
+        CODEX_HOME: path.dirname(auth), CLAUDE_CONFIG_DIR: f.dir, MONO_LOGIN_PROBE_BIN: '', MONO_MODEL_CATALOG_BIN: '' },
+    });
+  };
+
+  choose({ engine: 'claude', model: opus });
+  const first = run('claude-code', 'claude', 'approve');
+  const second = run('claude-code', 'claude', 'approve');
+  assert.equal(first.status, 0, first.stderr);
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(JSON.parse(first.stdout).recordNote, 'противовес той же семьи');
+  assert.notEqual(JSON.parse(first.stdout).session, JSON.parse(second.stdout).session);
+  const claudeFromCodex = run('codex', 'gpt', 'approve');
+  assert.equal(claudeFromCodex.status, 0, claudeFromCodex.stderr);
+  assert.equal(JSON.parse(claudeFromCodex.stdout).recordNote, undefined);
+  for (const [state, reason] of [['empty', /заключение/u], ['block', /блокер/u], ['fallback', /model_refusal_fallback/u], ['logout', /войди в Claude/u]]) {
+    const result = run('claude-code', 'claude', state);
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /second-voice/u);
+    assert.ok(result.stderr.includes(opus), result.stderr);
+    assert.match(result.stderr, reason);
+  }
+
+  choose({ engine: 'codex', model, effort: 'low' });
+  const gpt = run('codex', 'gpt', 'approve');
+  assert.equal(gpt.status, 0, gpt.stderr);
+  assert.equal(JSON.parse(gpt.stdout).model, model);
+  assert.equal(JSON.parse(gpt.stdout).effort, 'low');
+  assert.equal(JSON.parse(gpt.stdout).recordNote, 'противовес той же семьи');
+  const gptFromClaude = run('claude-code', 'claude', 'approve');
+  assert.equal(gptFromClaude.status, 0, gptFromClaude.stderr);
+  assert.equal(JSON.parse(gptFromClaude.stdout).recordNote, undefined);
+  const toolFailure = run('codex', 'gpt', 'tool-failed');
+  assert.equal(toolFailure.status, 1);
+  assert.equal(toolFailure.stdout, '');
+  assert.match(toolFailure.stderr, /инструмент Codex вернул ошибку/u);
+  const unavailable = run('codex', 'gpt', 'model-unavailable');
+  assert.equal(unavailable.status, 1);
+  assert.equal(unavailable.stdout, '');
+  assert.ok(unavailable.stderr.includes(model));
+  assert.match(unavailable.stderr, /second-voice.*модель недоступна/u);
+  const calls = fs.readFileSync(launches, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(calls.map(call => call.engine), ['claude', 'claude', 'claude', 'claude', 'claude', 'claude', 'codex', 'codex', 'codex', 'codex']);
+  assert.ok(calls[0].args.includes('--strict-mcp-config'));
+  const args = calls.at(-1).args;
+  for (const flag of ['--ignore-user-config', 'read-only', 'web_search="disabled"', 'apps', 'goals', 'multi_agent',
+    'browser_use', 'computer_use', 'plugins', 'memories', 'image_generation', 'hooks']) assert.ok(args.includes(flag), flag);
+});

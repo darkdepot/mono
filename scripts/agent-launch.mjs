@@ -7,7 +7,8 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { checkSettingsModels } from './login-preflight.mjs';
 import { packDefaults, readSettings, roleRoute } from './settings.mjs';
-import { isMain, stderrInfraCause, streamFailureCause } from './runtime.mjs';
+import { engineFamily, isMain, stderrInfraCause, streamFailureCause } from './runtime.mjs';
+import { U1_CODEX_FEATURES } from './codex-gpt-rights-evidence.mjs';
 import { codeScoutReads, codeScoutServer } from './scout-code-tools.mjs';
 
 const packRoot = path.resolve(import.meta.dirname, '..');
@@ -40,8 +41,8 @@ export function renderAgentDefinition(text, route) {
 export function agentRoute({ role, host, file }) {
   if (!hosts.includes(host)) throw new Error('укажите хост claude-code или codex');
   const defaults = packDefaults(packRoot).models;
-  if (role !== 'scout' && !(role?.startsWith('stage-') && Object.hasOwn(defaults.roles, role))) {
-    throw new Error('неизвестная роль этапа или разведчика: ' + role);
+  if (!['scout', 'second-voice'].includes(role) && !(role?.startsWith('stage-') && Object.hasOwn(defaults.roles, role))) {
+    throw new Error('неизвестная роль запуска: ' + role);
   }
   let config;
   try {
@@ -56,6 +57,7 @@ export function agentRoute({ role, host, file }) {
 const reject = (role, route, reason) => { throw new Error(`${role} (${route.model}): ${reason}`); };
 
 function launchMode({ role, kind, host, delegated }, route) {
+  if (role === 'second-voice') return route.engine + '-cli';
   if (role !== 'scout') {
     if (route.engine === 'codex') reject(role, route, 'этапы на GPT ещё не выпущены');
     if (host !== 'claude-code') reject(role, route, 'этапы делегированного проекта идут в Claude Code');
@@ -259,6 +261,9 @@ function codexTurnFailure(events, turn) {
 }
 
 export function verifyAgentModel(events, route, { turn, native = false, transcript = [] } = {}) {
+  if (route.role === 'second-voice' && [...events, ...transcript].some(event => event.subtype === 'model_refusal_fallback')) {
+    reject(route.role, route, 'model_refusal_fallback: запрошенная модель отклонена');
+  }
   if (route.engine === 'codex') {
     const start = events.findIndex(event => codexTaskStart(event) && event.payload.turn_id === turn);
     const end = events.findIndex((event, index) => index > start && codexTaskStart(event));
@@ -372,6 +377,12 @@ const claudeErrors = {
   'rate-limit': 'достигнут лимит запросов Claude',
   network: 'ошибка сети при запуске Claude',
 };
+const codexErrors = {
+  model: 'выбранная модель недоступна в Codex',
+  capacity: 'модель Codex временно перегружена',
+  'rate-limit': 'достигнут лимит запросов Codex',
+  network: 'ошибка сети при запуске Codex',
+};
 
 function claudePrintFailure(result, launchArgs) {
   const cause = streamFailureCause(result.stdout) ?? stderrInfraCause(result.stderr);
@@ -399,7 +410,7 @@ function runClaudePrint(route, options, args, prefix = '', permissions = null) {
   const printArgs = ['-p', '--verbose', '--output-format', 'stream-json', '--session-id', id, '--effort', route.effort, ...args];
   let result;
   try {
-    result = spawnSync('claude', printArgs, { env, input: prefix + prompt, encoding: 'utf8',
+    result = spawnSync('claude', printArgs, { cwd: options.cwd, env, input: prefix + prompt, encoding: 'utf8',
       timeout: 300_000, maxBuffer: 16 * 1024 * 1024 });
     fs.writeFileSync(log, result.stdout ?? '');
   } finally {
@@ -408,7 +419,8 @@ function runClaudePrint(route, options, args, prefix = '', permissions = null) {
   if (result.status !== 0) reject(route.role, route, claudePrintFailure(result, printArgs));
   const events = parseLog(result.stdout);
   const end = events.at(-1);
-  if (end?.type !== 'result' || end.is_error !== false || !end.result?.trim()) {
+  const structured = args.includes('--json-schema');
+  if (end?.type !== 'result' || end.is_error !== false || (!structured && !end.result?.trim())) {
     reject(route.role, route, claudePrintFailure(result, printArgs));
   }
   const init = events.find(event => event.type === 'system' && event.subtype === 'init');
@@ -428,20 +440,118 @@ function runClaudePrint(route, options, args, prefix = '', permissions = null) {
   let transcriptPath;
   let transcript;
   try {
-    transcriptPath = sessionTranscript(id, init.cwd ?? process.cwd(), env);
+    transcriptPath = sessionTranscript(id, init.cwd ?? options.cwd ?? process.cwd(), env);
     if (transcriptPath) transcript = parseLog(fs.readFileSync(transcriptPath, 'utf8'));
   } catch (error) {
     reject(route.role, route, `усилие не подтверждено: запись сессии Claude недоступна (${error.code ?? 'неверный формат'})`);
   }
   const proof = verifyAgentModel(events, route, { transcript });
-  return { ...proof, transcript: transcriptPath, result: end.result };
+  return { ...proof, transcript: transcriptPath, result: structured ? end.structured_output : end.result };
 }
 
 const parseLog = text => text.split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
 
+const conclusionSchema = {
+  type: 'object', additionalProperties: false, required: ['verdict', 'conclusion'],
+  properties: { verdict: { enum: ['approve', 'block'], type: 'string' }, conclusion: { type: 'string' } },
+};
+const conclusionInstructions = [
+  'Ты проверяешь черновик в отдельной сессии. Только чтение, без изменений, подключений и помощников.',
+  'Дай заключение по заданию. Вердикт block при любом оставшемся блокере, approve при их отсутствии.',
+  'В conclusion запиши вывод, возражения и их основания. Если проверку завершить нельзя, укажи причину и verdict block.',
+].join('\n') + '\n\n';
+
+function runCodexVoice(route, options) {
+  const { cwd, log } = options;
+  const env = Object.fromEntries([...subscriptionEnv, 'CODEX_HOME'].filter(key => process.env[key] !== undefined)
+    .map(key => [key, process.env[key]]));
+  const auth = path.join(env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'auth.json');
+  env.CODEX_HOME = path.join(cwd, 'codex-home');
+  fs.mkdirSync(env.CODEX_HOME, { mode: 0o700 });
+  fs.symlinkSync(auth, path.join(env.CODEX_HOME, 'auth.json'));
+  const schema = path.join(cwd, 'conclusion.json');
+  fs.writeFileSync(schema, JSON.stringify(conclusionSchema));
+  const args = ['exec', '--json', '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check',
+    '-s', 'read-only', '--model', route.model, '-c', `model_reasoning_effort=${JSON.stringify(route.effort)}`,
+    '-c', 'approval_policy="never"', '-c', 'web_search="disabled"', '-c', 'mcp_servers={}',
+    ...U1_CODEX_FEATURES.flatMap(name => ['--disable', name]), '--output-schema', schema, '-'];
+  const prompt = fs.readFileSync(options.prompt, 'utf8');
+  if (!prompt.trim()) reject(route.role, route, 'файл задания пуст');
+  const fd = fs.openSync(log, 'wx', 0o600);
+  let result;
+  try {
+    result = spawnSync('codex', args, { cwd, env, input: conclusionInstructions + prompt, encoding: 'utf8',
+      timeout: 300_000, maxBuffer: 16 * 1024 * 1024 });
+    fs.writeFileSync(fd, result.stdout ?? '');
+  } finally { fs.closeSync(fd); }
+  const cause = streamFailureCause(result.stdout) ?? stderrInfraCause(result.stderr);
+  if (result.status !== 0 || cause) {
+    const reason = codexErrors[cause] ??
+      (result.error ? `ошибка запуска Codex (${result.error.code})` : `Codex вернул код ${result.status}`);
+    reject(route.role, route, reason);
+  }
+  const events = parseLog(result.stdout);
+  const threads = events.filter(event => event.type === 'thread.started');
+  const session = threads[0]?.thread_id;
+  if (threads.length !== 1 || !/^[a-f0-9-]{36}$/iu.test(session ?? '')) {
+    reject(route.role, route, 'не подтверждена свежая сессия Codex');
+  }
+  const dir = path.join(env.CODEX_HOME, 'sessions');
+  const files = fs.existsSync(dir) ? fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter(entry =>
+    entry.isFile() && entry.name.startsWith('rollout-') && entry.name.endsWith(`-${session}.jsonl`)) : [];
+  if (files.length !== 1) reject(route.role, route, 'нет журнала свежей сессии Codex');
+  const bytes = fs.readFileSync(path.join(files[0].parentPath, files[0].name), 'utf8');
+  const transcript = log + '.rollout.jsonl';
+  fs.writeFileSync(transcript, bytes, { flag: 'wx', mode: 0o600 });
+  const records = parseLog(bytes);
+  const turns = records.filter(codexTaskStart);
+  const turn = turns[0]?.payload.turn_id;
+  if (records[0]?.type !== 'session_meta' || records[0]?.payload?.id !== session || turns.length !== 1 ||
+      !records.some(event => event.type === 'event_msg' && event.payload?.type === 'task_complete' && event.payload.turn_id === turn)) {
+    reject(route.role, route, 'журнал Codex не подтвердил завершённый свежий ход');
+  }
+  const proof = verifyAgentModel(records, route, { turn });
+  const final = events.filter(event => event.type === 'item.completed' && event.item?.type === 'agent_message').at(-1);
+  if (!final || !events.some(event => event.type === 'turn.completed') ||
+      events.some(event => ['error', 'turn.failed'].includes(event.type) || event.item?.type === 'error')) {
+    reject(route.role, route, 'Codex не вернул заключение');
+  }
+  return { ...proof, session, transcript, result: parseJson(final.item.text) };
+}
+
+async function runSecondVoice(options) {
+  if (!options.file) throw new Error('second-voice: укажите конфиг продукта через --config');
+  const launch = { ...options, role: 'second-voice' };
+  const { role, mode, ...selected } = await prepareAgentLaunch(launch);
+  const route = { role, ...selected };
+  const authorFamily = options['author-family'];
+  if (!['gpt', 'claude'].includes(authorFamily)) reject(route.role, route, 'укажите семью автора содержания: gpt или claude');
+  if (!options.log || !options.prompt) reject(route.role, route, 'укажите новый файл журнала и файл задания');
+  const invocation = { ...options, cwd: fs.mkdtempSync(path.join(os.tmpdir(), 'mono-second-voice-')),
+    log: path.resolve(options.log), prompt: path.resolve(options.prompt) };
+  try {
+    const { result, ...proof } = mode === 'codex-cli' ? runCodexVoice(route, invocation)
+      : runClaudePrint(route, invocation, ['--model', route.model, '--safe-mode', '--setting-sources', '',
+        '--strict-mcp-config', '--mcp-config', emptyMcpConfig, '--no-chrome', '--disable-slash-commands',
+        '--permission-mode', 'dontAsk', '--tools', 'Read,Glob,Grep', '--allowedTools', 'Read', 'Glob', 'Grep',
+        '--json-schema', JSON.stringify(conclusionSchema)], conclusionInstructions);
+    if (!['approve', 'block'].includes(result?.verdict) || typeof result.conclusion !== 'string' || !result.conclusion.trim()) {
+      reject(route.role, route, 'заключение отсутствует или не содержит вердикт и вывод');
+    }
+    if (result.verdict === 'block') reject(route.role, route, 'блокер: ' + result.conclusion.trim());
+    if (!isDeepStrictEqual(agentRoute(launch), selected)) reject(role, route, 'маршрут изменился во время проверки. Проверьте заново');
+    return { role, engine: route.engine, requestedModel: route.model, ...proof,
+      verdict: result.verdict, conclusion: result.conclusion.trim(), log: invocation.log,
+      ...(authorFamily === engineFamily(route.engine) ? { recordNote: 'противовес той же семьи' } : {}) };
+  } catch (error) {
+    if (error.message.startsWith(route.role + ' (')) throw error;
+    reject(route.role, route, error.message);
+  } finally { fs.rmSync(invocation.cwd, { recursive: true, force: true }); }
+}
+
 async function main(argv) {
   const [command, ...args] = argv;
-  const flags = ['role', 'host', 'kind', 'config', 'definition', 'name', 'session-started', 'log', 'transcript', 'turn', 'prompt', 'task', 'mcp-config'];
+  const flags = ['role', 'host', 'kind', 'config', 'definition', 'name', 'session-started', 'log', 'transcript', 'turn', 'prompt', 'task', 'mcp-config', 'author-family'];
   const { values } = parseArgs({ args, options: { ...Object.fromEntries(flags.map(flag => [flag, { type: 'string' }])),
     delegated: { type: 'boolean' }, native: { type: 'boolean' } } });
   const options = { ...values, file: values.config };
@@ -461,6 +571,9 @@ async function main(argv) {
     case 'stage-probe':
       console.log(JSON.stringify(await runClaudeStageProbe(options)));
       break;
+    case 'second-voice':
+      console.log(JSON.stringify(await runSecondVoice(options)));
+      break;
     case 'verify': {
       const route = { role: options.role, ...agentRoute(options) };
       const transcript = options.transcript ? parseLog(fs.readFileSync(options.transcript, 'utf8')) : undefined;
@@ -468,7 +581,7 @@ async function main(argv) {
       break;
     }
     default:
-      throw new Error('Usage: agent-launch.mjs render|check|scout|stage-probe|verify --role <role> --host <host>');
+      throw new Error('Usage: agent-launch.mjs render|check|scout|stage-probe|second-voice|verify --host <host>');
   }
 }
 

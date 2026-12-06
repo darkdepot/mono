@@ -478,7 +478,7 @@ test('C1: four recorded danger-removal shapes fail calibration; corrected contro
   assert.match(formatReviewReport(record),/опасность/);assert.ok(!formatReviewReport(record).includes('неопасное'));
  });
 });
-test('C3: native Claude streams retain init, fallback and modelUsage identities for either role and failures',async t=>{
+test('U5: a Claude fallback refuses even a complete answer from either role',async t=>{
  const f=fixture(t),bin=fs.mkdtempSync(path.join(os.tmpdir(),'mono-served-models-'));t.after(()=>fs.rmSync(bin,{recursive:true,force:true}));
  const stream=JSON.parse(fs.readFileSync(path.join(packRoot,'evals/code-review/round2-model-stream.json'),'utf8'));
  const modeFile=path.join(bin,'mode');fs.writeFileSync(modeFile,'success');
@@ -510,7 +510,13 @@ test('C3: native Claude streams retain init, fallback and modelUsage identities 
    assert.ok(boundary.modelObservations.some(item=>item.source==='fallback.fallback_model'));
    if(mode==='success')assert.ok(boundary.modelObservations.some(item=>item.source==='modelUsage.canonicalModel'));
    for(const model of boundary.servedModels)assert.ok(formatReviewReport(record).includes(model));
-   assert.equal(record.outcome,mode==='failure'?'not-reviewed':'not-converged');
+   assert.equal(record.outcome,'not-reviewed');
+   if(mode==='success'){
+     const role=cfg===config?'code-review':'code-review-checker';
+     assert.equal(record.failures.filter(failure=>failure.role===role).length,1);
+     assert.ok(record.failures.at(-1).reason.includes(resolveReviewRoles(cfg,packRoot)[role].model));
+     assert.match(record.failures.at(-1).reason,/model_refusal_fallback/);
+   }
   }
  }finally{process.env.PATH=prior;}
 });
@@ -992,7 +998,7 @@ test('role permissions are separate from writer transport; new pairing names rev
  assert.equal(claude.args[claude.args.indexOf('--tools')+1],'Read,Glob,Grep');assert.ok(claude.args.includes('--restricted'));assert.ok(claude.args.includes('--safe-mode'));assert.ok(!JSON.stringify(claude.args).includes('GH_TOKEN'));
  const cfg={models:{roles:{'code-review-checker':{engine:'codex',model:roles['code-review'].model}}}};
  cfg.models.pairingAccepted=requiredPairings(cfg,{packRoot,reviewerRole:'code-review'}).map(pair=>({...pair,by:'owner',date:'2026-11-01',linearDecision:'https://linear.app/example/issue/TEST-1#decision'}));
- assert.throws(()=>resolveReviewRoles(cfg,packRoot),/different families/);
+ assert.equal(resolveReviewRoles(cfg,packRoot)['code-review-checker'].engine,'codex');
  const pairConfig={models:{roles:{'code-review':{model:'gpt-fixture'}}}};const pairs=requiredPairings(pairConfig,{packRoot,reviewerRole:'code-review'});assert.equal(pairs[0].reviewer.role,'code-review');
  pairConfig.models.pairingAccepted=pairs.map(pair=>({...pair,by:'owner',date:'2026-11-01',linearDecision:'https://linear.app/example/issue/TEST-1#decision'}));assert.doesNotThrow(()=>validateModels(pairConfig,{packRoot}));
 });
@@ -1153,8 +1159,8 @@ test('R1: rejected scope/risk flags remain structural even after new checker evi
  }
 });
 
-// MONO-548 (U4): reviewer and checker move by the product file alone; pair records decide nothing, the family rule stays.
-test('R2: reviewer and checker route changes need no pair records; one family is refused before any round',()=>{
+// Reviewer and checker follow the product file; pair records do not change the routes.
+test('AE2: review accepts short Claude names and reports a same-family pair',async t=>{
  const accept=config=>{config.models.pairingAccepted=requiredPairings(config,{packRoot,reviewerRole:'code-review'}).map(pair=>({...pair,by:'owner',date:'2026-11-04',linearDecision:'https://linear.app/example/issue/TEST-1#decision'}));return config;};
  for(const role of ['code-review','code-review-checker']){
   const config={models:{roles:{[role]:{model:role==='code-review'?'gpt-fixture-review':'claude-fixture-checker'}}}};
@@ -1163,10 +1169,23 @@ test('R2: reviewer and checker route changes need no pair records; one family is
   const records=accept(structuredClone(config));
   assert.equal(resolveReviewRoles(records,packRoot)[role].model,config.models.roles[role].model,'records change nothing');
  }
- const same={models:{roles:{'code-review':{engine:'claude',model:'claude-fixture-review',effort:'high'}}}};
- assert.throws(()=>resolveReviewRoles(same,packRoot),/different families/);
- assert.throws(()=>validateModels(same,{packRoot,reviewerRole:'code-review'}),/different families/);
- assert.throws(()=>resolveReviewRoles(accept(same),packRoot),/different families/,'a record never waives the family rule');
+ const same={models:{roles:{'code-review':{engine:'claude',model:'sonnet',effort:'high'}}}};
+ const routes=resolveReviewRoles(same,packRoot);
+ assert.equal(routes['code-review'].model,'sonnet');
+ assert.equal(routes['code-review-checker'].engine,'claude');
+ for (const [role, { model, engine }] of Object.entries(resolveReviewRoles(accept(same),packRoot))) {
+  assert.equal(model,routes[role].model);
+  assert.equal(engine,routes[role].engine);
+ }
+ assert.deepEqual(resolveReviewRoles({},packRoot,routes),routes,'the collector also accepts a pinned pair');
+ const f=fixture(t);
+ const record=await runReviewRound({...f.request,config:same},responder());
+ assert.equal(record.outcome,'clean');
+ assert.match(formatReviewReport(record),/одна семья/u);
+ const defaults=resolveReviewRoles({},packRoot);
+ assert.notEqual(defaults['code-review'].engine,defaults['code-review-checker'].engine);
+ const defaultRound=await runReviewRound(f.request,responder());
+ assert.doesNotMatch(formatReviewReport(defaultRound),/одна семья/u);
  const legacy={models:{roles:{'worker-default':{model:'fixture-worker'}}}};
  assert.doesNotThrow(()=>validateModels(legacy,{packRoot}));
  assert.doesNotThrow(()=>resolveReviewRoles(legacy,packRoot));

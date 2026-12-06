@@ -157,7 +157,7 @@ Workflow states:
      Carry it to owner; require their Idea agreement in words, confirmed record and fresh check.
      Never approve that snapshot through your reply or work-start comment.
    - Research start `by=orchestrator` is not approval: reason only, no second model.
-     Before orchestrator approvals/work start run the foreground read-only different-family
+     Before orchestrator approvals/work start require a successful foreground read-only
      countercheck in `references/orchestration-stages.md`: text/version/reason; verdict/model/version outside fences in the same comment;
      changed text/reason needs recheck. Explain the objection in words without approval; repeated
      objection may be overridden with explicit reason; no answer after one retry
@@ -248,7 +248,7 @@ Workflow states:
      A `not-reviewed twice … (environment: …)` park: restore the host (wake, load,
      network, login; capacity or rate limit: wait), then resume.mjs with reviewRetry: true.
      A `needs-decision` after round 2: no further round; merge by the rule or take an exit the line names ([Parks](../../references/orchestration-delivery.md#review-rounds)).
-     Grant workers reports/ only. The collector host needs both the Codex and Claude CLIs logged in by subscription, from different model families; a single-family setup gives `not-reviewed`. Approve nothing between rounds ([Review rounds](../../references/orchestration-delivery.md#review-rounds)); recheck collect:false before ship.
+     Grant workers reports/ only. The collector uses subscription logins for the pinned review roles. A logged-out CLI for a required role gives `not-reviewed`. The review record marks «одна семья» when the roles share a family. Approve nothing between rounds ([Review rounds](../../references/orchestration-delivery.md#review-rounds)); recheck collect:false before ship.
      Never send a stage-resume prompt to a worker waiting on a round.
    - Validate each terminal verification_items list against every Issue line;
      missing coverage or wholesale deferral without pass is non-green. Green

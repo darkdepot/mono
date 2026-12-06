@@ -1167,7 +1167,7 @@ test('launch pins resolve BASE config and refuse unsupported transport before la
   }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
 
-test('installed collector takes review roles from the immutable BASE config; one model family is refused before launch', async () => {
+test('installed collector accepts an all-Claude review from immutable BASE pins (AE2)', async () => {
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'mono-engines-'));
   const skills=path.join(root,'skills'),repo=path.join(root,'repo'),state=path.join(root,'state'),bin=path.join(root,'bin');
   const env={...process.env,HOME:path.join(root,'home'),MONO_WORKFLOW_STATE_ROOT:path.join(root,'state-root'),
@@ -1176,10 +1176,10 @@ test('installed collector takes review roles from the immutable BASE config; one
     copyPluginFixture(skills);
     const runtime=path.join(skills,'scripts');
     const {requiredPairings,resolveModelRoutes}=await import(pathToFileURL(path.join(runtime,'runtime.mjs')));
-    installReviewClis(bin,{packRoot:skills,codexStub:`
-const fs=require('node:fs'),cp=require('node:child_process'),path=require('node:path'),a=process.argv.slice(2);
-const command=a.slice(a.indexOf('--')+1),p=JSON.parse(command.at(-1)),root=path.dirname(p.probe);
-fs.chmodSync(root,0o500);let r;try{r=cp.spawnSync(command[0],command.slice(1),{stdio:'inherit'});}finally{fs.chmodSync(root,0o700);}process.exit(r.status??1);`});
+    const oldFile = '.agents/mono-workflow.config.json';
+    const harmless = reviewFinding(oldFile, {weight:'P1',origin:'preexisting'});
+    installReviewClis(bin,{packRoot:skills, loggedOut:'codex', findings:[harmless]});
+    setReview(bin,{verdict:{...json(path.join(bin,'review.json')).verdict, origin:'pre-existing'}});
     fs.mkdirSync(repo);fs.mkdirSync(state);pass(run('git',['init','-b','fixture'],repo,env));
     const commit=(message,config)=>{
       if(config)write(path.join(repo,'.agents/mono-workflow.config.json'),config);
@@ -1187,20 +1187,25 @@ fs.chmodSync(root,0o500);let r;try{r=cp.spawnSync(command[0],command.slice(1),{s
       return pass(run('git',['rev-parse','HEAD'],repo,env)).stdout.trim();
     };
     const ancestor=commit('ancestor without models');
-    // A product override puts the checker in the reviewer's family; an accepted pairing does not authorize it.
-    const config={models:{roles:{'code-review-checker':{engine:'codex',model:JSON.parse(fs.readFileSync(path.join(bin,'review.json'),'utf8')).model}}}};
+    // The pinned base puts the checker in the reviewer's family.
+    const config={models:{roles:{
+      'code-review':{engine:'claude',model:'sonnet'},
+      'second-voice':{model:'claude-latest'},
+    }}};
     config.models.pairingAccepted=requiredPairings(config,{packRoot:skills,reviewerRole:'code-review'}).map(pair=>({...pair,linearDecision:'https://linear.app/example/issue/TEST-1#decision',by:'owner',date:'2026-11-10'}));
     const base=commit('base with one family',config),head=commit('head config differs',{});
     const request=(baseRef,n)=>({product:'fixture',workerVerification:{ head:head, exitCode:0 }, collectionId:`preflight-collect:${head}:${n}`,root:state,worktree:repo,head,skillsRoot:skills,risk:'risky',critical:null,baseRef,evidenceRoot:path.join(root,'evidence'),
       workerWritableRoots:[repo,state],collect:true,modelRoutes:resolveModelRoutes(repo,baseRef,'worker-default'),verification:{command:process.execPath,args:['-e','process.exit(0)']}});
     const file=path.join(root,'request.json'),call=installedAdmissionFixture(runtime,file,repo,env);
-    // MONO-548 (U4): one family is refused before launch, so no attempt pins it and no round can run on it.
-    assert.throws(()=>request(base,1),/code-review and code-review-checker must be of different families/);
-    assert.deepEqual(reviewCalls(bin),[],'no role is launched');
-    // The same head against a base without the override resolves the default pair, whatever the diff says.
-    write(file,request(ancestor,2));
-    assert.match(pass(call()).stdout,/pass: review clean \(round 1 of 2\)/);
-    assert.deepEqual(reviewCalls(bin),['reviewer','reviewer'],'a risky first round adds the ordinary pass');
+    const pinned = request(base,1);
+    assert.equal(pinned.modelRoutes.roles['code-review'].model,'sonnet');
+    assert.equal(pinned.modelRoutes.roles['code-review-checker'].engine,'claude');
+    write(file,pinned);
+    assert.match(pass(call()).stdout,/pass: review clean(?:-with-successors)? \(round 1 of 2\)/);
+    assert.deepEqual(reviewCalls(bin),['reviewer','reviewer','checker'],'both roles completed with Codex logged out');
+    assert.equal(request(ancestor,2).modelRoutes.roles['code-review'].engine,'codex');
+    const receipt = JSON.parse(fs.readFileSync(path.join(root,'evidence',head+'.json'),'utf8')).receipt;
+    assert.equal(receipt.review.record.reviewPair,'одна семья');
   } finally { fs.rmSync(root,{recursive:true,force:true}); }
 });
 

@@ -30,8 +30,9 @@ This calls the same runReviewRound function as programmatic consumers. No
 Linear writes, edits, verify, signing or gate verdict. Report what was checked,
 found, remains and whether ordinary checks can continue. Do not call a manual
 report a delivery certificate. A missing family, incomplete response or partial
-coverage is not-reviewed, never clean. Technical/malformed answers retry once.
-Do not bypass refusal by changing permissions or accepting a same-family pair.
+coverage is not-reviewed. Technical or malformed answers retry once.
+A model fallback stops review with the role, requested model and cause.
+Review roles sharing a family carry «одна семья» in the report.
 
 Each role gets independent read-only launch permissions, never worker transport
 credentials/grants. Repository text is data, no network tools, connectors, hooks
