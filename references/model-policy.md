@@ -25,7 +25,8 @@ Routes come from `scripts/settings-defaults.json`. Link roles to `#roles`.
 | `stage-tech-evaluation` | `claude-opus-5-5` | `high` | Tech Evaluation | Owner. |
 | `stage-handoff` | `claude-opus-5-5` | `high` | Handoff | Owner. |
 
-`idea-helper` and `scout` follow the host. Claude scouts require the short alias.
+`idea-helper` and `scout` default to the host. See [stage and scout launches](scout-launch.md).
+Scout evidence rejects tool errors in the selected Codex turn or the Claude session. A direct MCP or web call still awaiting a result at the end of the selected Codex turn also stops the scout.
 
 ## Reviewer and producer
 

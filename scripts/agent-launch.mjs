@@ -1,0 +1,478 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
+import { checkSettingsModels } from './login-preflight.mjs';
+import { packDefaults, readSettings, roleRoute } from './settings.mjs';
+import { isMain, stderrInfraCause, streamFailureCause } from './runtime.mjs';
+import { codeScoutReads, codeScoutServer } from './scout-code-tools.mjs';
+
+const packRoot = path.resolve(import.meta.dirname, '..');
+const kinds = ['code', 'linear', 'web'];
+const hosts = ['claude-code', 'codex'];
+const shortClaudeModel = /^(sonnet|opus|haiku)$/u;
+
+function definitionParts(text) {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/u.exec(text);
+  if (!match) throw new Error('нет шапки определения');
+  const lines = match[1].split(/\r?\n/u);
+  const fields = new Map();
+  for (const line of lines) {
+    const entry = /^([A-Za-z][A-Za-z0-9_-]*):[ \t]+(.+)$/u.exec(line);
+    if (!entry) throw new Error('неверный формат шапки определения');
+    const [, key, value] = entry;
+    if (fields.has(key)) throw new Error('поле повторено: ' + key);
+    fields.set(key, value.trim());
+  }
+  return { lines, fields, body: match[2] };
+}
+
+export function renderAgentDefinition(text, route) {
+  const { lines, body } = definitionParts(text);
+  // Leave permissions and body alone.
+  const other = lines.filter(line => !/^(model|effort):/u.test(line));
+  return ['---', ...other, 'model: ' + route.model, 'effort: ' + route.effort, '---', body].join('\n');
+}
+
+export function agentRoute({ role, host, file }) {
+  if (!hosts.includes(host)) throw new Error('укажите хост claude-code или codex');
+  const defaults = packDefaults(packRoot).models;
+  if (role !== 'scout' && !(role?.startsWith('stage-') && Object.hasOwn(defaults.roles, role))) {
+    throw new Error('неизвестная роль этапа или разведчика: ' + role);
+  }
+  let config;
+  try {
+    config = file ? readSettings({ file }).merged : {};
+    return roleRoute(role, config, { host, packRoot });
+  } catch (error) {
+    const model = config?.models?.roles?.[role]?.model ?? 'модель не разрешена';
+    reject(role, { model }, error.message);
+  }
+}
+
+const reject = (role, route, reason) => { throw new Error(`${role} (${route.model}): ${reason}`); };
+
+function launchMode({ role, kind, host, delegated }, route) {
+  if (role !== 'scout') {
+    if (route.engine === 'codex') reject(role, route, 'этапы на GPT ещё не выпущены');
+    if (host !== 'claude-code') reject(role, route, 'этапы делегированного проекта идут в Claude Code');
+    return 'claude-agent';
+  }
+  if (!kinds.includes(kind)) reject(role, route, 'укажите вид разведчика: code, linear или web');
+  if (route.engine === 'claude') {
+    return host === 'claude-code' && (delegated || shortClaudeModel.test(route.model)) ? 'claude-agent' : 'claude-cli';
+  }
+  if (host === 'codex') return 'codex-agent';
+  if (!packDefaults(packRoot).models.claudeCodeGptScoutKinds.includes(kind)) {
+    reject(role, route, 'разведчик на GPT под Claude Code ещё не выпущен');
+  }
+  // MONO-586 owns the isolated Codex launch and its per-process rights check.
+  reject(role, route, 'для этого вида не установлен запуск GPT под Claude Code');
+}
+
+function checkDefinition(options, route) {
+  try {
+    const stat = fs.statSync(options.definition);
+    const { fields } = definitionParts(fs.readFileSync(options.definition, 'utf8'));
+    if (fields.get('name') !== options.name || fields.get('model') !== route.model || fields.get('effort') !== route.effort) {
+      throw new Error('имя, модель или усилие разошлись с настройками');
+    }
+    const started = Date.parse(options['session-started']);
+    if (!Number.isFinite(started) || stat.mtimeMs >= started) {
+      throw new Error('нет подтверждения, что определение загружено в этой сессии');
+    }
+  } catch (error) {
+    reject(options.role, route, 'определение устарело (' + error.message + '). Пересоберите определение и начните новую сессию');
+  }
+}
+
+export async function prepareAgentLaunch(options, probes = {}) {
+  const route = agentRoute(options);
+  const mode = launchMode(options, route);
+  const checks = await checkSettingsModels([[options.role, route]], { packRoot, launchHost: options.host, ...probes });
+  if (checks.errors.length) throw new Error(checks.errors.join('\n'));
+  if (checks.warnings.length) throw new Error(checks.warnings.join('\n'));
+  if (!isDeepStrictEqual(agentRoute(options), route)) reject(options.role, route, 'маршрут изменился во время проверки. Проверьте запуск заново');
+  if (mode === 'claude-agent') checkDefinition(options, route);
+  return { role: options.role, ...route, mode };
+}
+
+function observedClaudeModel(observed, requested) {
+  return observed === requested || (shortClaudeModel.test(requested) && typeof observed === 'string' &&
+    observed.startsWith(`claude-${requested}-`));
+}
+
+const sessionId = event => event?.session_id ?? event?.sessionId;
+
+function observedClaudeEffort(events, responses, transcript, route) {
+  const checks = [...events, ...transcript];
+  let observed = route.effort;
+  for (const response of responses) {
+    const sameAgent = row => sessionId(row) === sessionId(response) && row.agentId === response.agentId;
+    // stream-json can omit effort. Only the transcript's copy of this response
+    // and its linked API request can attest what Claude recorded for it.
+    const copies = response.uuid ? transcript.filter(row =>
+      row.type === 'assistant' && row.uuid === response.uuid && sameAgent(row) &&
+      row.message?.model === response.message?.model) : [];
+    const rows = [response, ...copies];
+    const effort = rows.map(row => row.effort);
+    const refs = new Set(rows.map(row => row.requestRef).filter(Boolean));
+    for (const row of checks) {
+      if (row.type === 'api-request' && refs.has(row.id) && sameAgent(row)) effort.push(row.params?.output_config?.effort);
+    }
+    const recorded = effort.filter(value => value != null);
+    if (!recorded.length) observed = null;
+    const mismatch = recorded.find(value => value !== route.effort);
+    if (mismatch !== undefined) reject(route.role, route, `усилие не совпадает (записано ${mismatch}, ожидалось ${route.effort})`);
+  }
+  return observed;
+}
+
+const failedToolResult = item => item?.type === 'tool_result' && item.is_error === true;
+
+const codexTaskStart = event => event.type === 'event_msg' && event.payload?.type === 'task_started';
+const unknownCodexResult = 'неизвестный вид результата инструмента';
+const incompleteCodexCommand = 'команда не завершилась к концу хода';
+const codexCommand = call => call.type === 'function_call' && ['exec_command', 'write_stdin'].includes(call.name);
+const codexExternalFunction = call => call.type === 'function_call' && /^(?:mcp__|web(?:$|[._]))/u.test(call.namespace || call.name);
+
+function parseJson(text) {
+  try { return JSON.parse(text); }
+  catch { return undefined; }
+}
+
+function codexCommandValue(value) {
+  return value && typeof value === 'object' && (Object.hasOwn(value, 'exit_code') ||
+    Number.isInteger(value.session_id) || (typeof value.chunk_id === 'string' && typeof value.output === 'string'));
+}
+
+function codexCustomCommandFailure(value, pendingSessions) {
+  const session = Number.isInteger(value.session_id) ? String(value.session_id) : null;
+  const exit = value.exit_code;
+  if (Number.isInteger(exit)) {
+    if (exit !== 0) return `код выхода ${exit}`;
+    if (session) pendingSessions.delete(session);
+  } else if (exit != null) {
+    return unknownCodexResult;
+  } else if (session) {
+    pendingSessions.add(session);
+  } else {
+    return incompleteCodexCommand;
+  }
+}
+
+function codexCustomFailure(call, output, pendingSessions) {
+  const first = Array.isArray(output) && output[0];
+  if (first?.type !== 'input_text' || typeof first.text !== 'string') return unknownCodexResult;
+
+  // Code mode renders arbitrary text after this header. Its nested outcomes
+  // are service events in the turn, without an outer call_id.
+  if (call.name === 'exec' && /^Script completed\r?\nWall time \d+(?:\.\d+)? seconds\r?\nOutput:\r?\n?$/u.test(first.text)) return;
+
+  for (const part of output) {
+    if (part?.type !== 'input_text' || typeof part.text !== 'string') return unknownCodexResult;
+    const decoded = parseJson(part.text);
+    const results = Array.isArray(decoded) ? decoded : decoded?.results;
+    if (Array.isArray(results)) {
+      for (const result of results) {
+        if (result?.status === 'rejected') return 'вызов в скрипте отклонён';
+        if (result?.status !== 'fulfilled' || !Object.hasOwn(result, 'value')) return unknownCodexResult;
+        const value = typeof result.value === 'string' ? parseJson(result.value) : result.value;
+        if (codexCommandValue(value)) {
+          const failure = codexCustomCommandFailure(value, pendingSessions);
+          if (failure) return failure;
+        }
+      }
+    } else {
+      if (!codexCommandValue(decoded) || typeof decoded.output !== 'string') return unknownCodexResult;
+      const failure = codexCustomCommandFailure(decoded, pendingSessions);
+      if (failure) return failure;
+    }
+  }
+}
+
+function codexFunctionFailure(call, output, pendingSessions) {
+  if (typeof output === 'string' && /^patch rejected\b/u.test(output)) return 'правка отклонена';
+  if (!codexCommand(call)) return;
+  if (typeof output !== 'string') return unknownCodexResult;
+
+  const [header] = output.split(/^Output:[ \t]*\r?$/mu, 1);
+  const exit = /^Process exited with code (-?\d+)\r?$/mu.exec(header);
+  const session = /^Process running with session ID (\d+)\r?$/mu.exec(header)?.[1];
+  if (!exit && !session) return incompleteCodexCommand;
+  if (call.name === 'write_stdin') pendingSessions.delete(String(parseJson(call.arguments)?.session_id));
+  if (session && !exit) pendingSessions.add(session);
+  if (exit && Number(exit[1]) !== 0) return `код выхода ${exit[1]}`;
+}
+
+function codexTurnFailure(events, turn) {
+  const calls = new Map();
+  const pendingSessions = new Set();
+  const pendingCommands = new Set();
+  const externalCalls = new Set();
+  const externalResults = new Set();
+
+  for (const event of events) {
+    const row = event.payload;
+    if (event.type === 'event_msg' && row?.turn_id === turn) {
+      const item = row.item;
+      const command = item?.type === 'CommandExecution';
+      const external = item?.type === 'McpToolCall' || (item?.type === 'Extension' && item.kind === 'web.search');
+      if (row.type === 'item_started' && command) pendingCommands.add(item.id);
+      if (row.type !== 'item_completed' || (!command && !external)) continue;
+      if (item.status === 'failed' || item.result?.isError === true) return `${item.type} завершился ошибкой`;
+      if (command) {
+        if (Number.isInteger(item.exit_code) && item.exit_code !== 0) return `код выхода ${item.exit_code}`;
+        if (item.status === 'completed' && item.exit_code === 0) pendingCommands.delete(item.id);
+        else pendingCommands.add(item.id);
+      } else {
+        if (item.type === 'McpToolCall' && item.status !== 'completed') return unknownCodexResult;
+        externalResults.add(item.id);
+      }
+    }
+    if (event.type !== 'response_item') continue;
+    if (row?.type === 'function_call' || row?.type === 'custom_tool_call') {
+      if (row.call_id) calls.set(row.call_id, row);
+      continue;
+    }
+    if (!row?.type?.endsWith('_output')) continue;
+    if (!['function_call_output', 'custom_tool_call_output'].includes(row.type)) return unknownCodexResult;
+
+    const call = calls.get(row.call_id);
+    if (!call || call.type + '_output' !== row.type) return 'результат без парного вызова в ходе';
+    calls.delete(row.call_id);
+    const failure = call.type === 'custom_tool_call'
+      ? codexCustomFailure(call, row.output, pendingSessions)
+      : codexFunctionFailure(call, row.output, pendingSessions);
+    if (failure) return failure;
+    if (codexExternalFunction(call)) externalCalls.add(row.call_id);
+  }
+
+  const pendingCalls = [...calls.values()];
+  if (pendingSessions.size || pendingCommands.size || pendingCalls.some(codexCommand)) return incompleteCodexCommand;
+  if (pendingCalls.some(codexExternalFunction)) return 'вызов MCP или веба не завершился к концу хода';
+  if (pendingCalls.some(call => call.type === 'custom_tool_call') ||
+      [...externalCalls].some(id => !externalResults.has(id))) return unknownCodexResult;
+}
+
+export function verifyAgentModel(events, route, { turn, native = false, transcript = [] } = {}) {
+  if (route.engine === 'codex') {
+    const start = events.findIndex(event => codexTaskStart(event) && event.payload.turn_id === turn);
+    const end = events.findIndex((event, index) => index > start && codexTaskStart(event));
+    const scoped = start === -1 ? [] : events.slice(start, end === -1 ? events.length : end);
+    const contexts = scoped.filter(event => event.type === 'turn_context' && event.payload?.turn_id === turn);
+    const context = contexts[0]?.payload;
+    if (!turn || contexts.length !== 1 || context.model !== route.model || context.effort !== route.effort) {
+      reject(route.role, route, 'журнал хода Codex не подтвердил модель и усилие' +
+        (context ? ` (записано ${context.model}, ${context.effort})` : ''));
+    }
+    const failure = codexTurnFailure(scoped, turn);
+    if (failure) reject(route.role, route, `инструмент Codex вернул ошибку: ${failure}`);
+    return { model: context.model, effort: context.effort, turn };
+  }
+
+  if (route.role === 'scout' && [...events, ...transcript].some(event =>
+    failedToolResult(event) || (Array.isArray(event?.message?.content) && event.message.content.some(failedToolResult)))) {
+    reject(route.role, route, 'инструмент Claude Code вернул ошибку');
+  }
+  const inits = events.filter(event => event.type === 'system' && event.subtype === 'init');
+  const init = inits[0];
+  const responses = events.filter(event => event.type === 'assistant' && event.message?.model !== '<synthetic>');
+  const models = responses.map(event => event.message?.model);
+  // Interactive Agent transcripts can have assistant records without a print-mode init.
+  const model = init?.model ?? models[0];
+  const session = sessionId(init ?? responses[0]);
+  const invalidInit = (!native || inits.length > 0) && inits.length !== 1;
+  const mixedSessions = !session || responses.some(event => sessionId(event) !== session || event.agentId !== responses[0].agentId);
+  if (invalidInit || mixedSessions || !observedClaudeModel(model, route.model) || !models.length || models.some(value => value !== model)) {
+    reject(route.role, route, 'запись сессии Claude не подтвердила модель' + (model ? ` (записано ${model})` : ''));
+  }
+  const effort = observedClaudeEffort(events, responses, transcript, route);
+  return { model, effort, session, evidence: init ? 'init + assistant' : 'assistant' };
+}
+
+const linearReads = ['get_issue', 'list_issues', 'list_comments', 'get_project', 'list_projects',
+  'get_document', 'list_documents', 'list_issue_statuses', 'get_issue_status',
+  'get_initiative', 'list_initiatives', 'get_status_updates'];
+const exaReads = ['web_search_exa', 'web_fetch_exa'];
+const builtIns = { code: ['Read', 'Glob', 'Grep'], linear: [], web: ['WebSearch', 'WebFetch'] };
+const subscriptionEnv = ['PATH', 'HOME', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'USER', 'LOGNAME',
+  'SystemRoot', 'PATHEXT', 'CLAUDE_CONFIG_DIR'];
+const emptyMcpConfig = '{"mcpServers":{}}';
+
+function scoutPermissions(kind, configFile) {
+  if (kind === 'code') {
+    if (configFile) throw new Error('кодовый разведчик использует только подключение чтения из пака');
+    const mcp = { mcpServers: {
+      [codeScoutServer]: { type: 'stdio', command: process.execPath, args: [path.join(import.meta.dirname, 'scout-code-tools.mjs')] },
+    } };
+    return { mcp, allowed: [...builtIns.code, ...codeScoutReads], server: codeScoutServer, reads: codeScoutReads };
+  }
+  const server = { linear: 'linear', web: 'exa' }[kind];
+  let mcp = { mcpServers: {} };
+  if (configFile) {
+    mcp = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+    const names = Object.keys(mcp.mcpServers ?? {});
+    if (names.length !== 1 || names[0] !== server) throw new Error('нужен отдельный MCP-файл только для ' + server);
+  } else if (kind === 'linear') throw new Error('нет отдельного MCP-файла с существующим подключением Linear');
+  const reads = configFile ? (kind === 'linear' ? linearReads : exaReads).map(name => `mcp__${server}__${name}`) : [];
+  const allowed = [...builtIns[kind], ...reads];
+  return { mcp, allowed, server: configFile ? server : null, reads };
+}
+
+export async function runClaudeScout(options) {
+  const route = await prepareAgentLaunch(options);
+  const { kind } = options;
+  if (route.mode !== 'claude-cli') reject(route.role, route, 'для этой роли используйте ' + route.mode);
+  let permissions;
+  try { permissions = scoutPermissions(kind, options['mcp-config']); }
+  catch (error) { reject(route.role, route, error.message); }
+  const source = definitionParts(fs.readFileSync(path.join(packRoot, 'agents', kind + '-scout.md'), 'utf8'));
+  const denied = source.fields.get('disallowedTools') + (kind === 'code' ? ', Bash' : '');
+  const args = ['--model', route.model,
+    '--setting-sources', '', '--strict-mcp-config', '--mcp-config', options['mcp-config'] ?? JSON.stringify(permissions.mcp),
+    '--no-chrome', '--disable-slash-commands', '--permission-mode', 'dontAsk', '--tools', builtIns[kind].join(','),
+    '--disallowedTools', denied, '--allowedTools', ...permissions.allowed];
+  const task = options.task ? fs.readFileSync(options.task, 'utf8') : '';
+  if (options.task && !task.trim()) reject(route.role, route, 'файл задания разведчика пуст');
+  return runClaudePrint(route, options, args, [source.body, task].filter(Boolean).join('\n\n') + '\n\n', permissions);
+}
+
+async function runClaudeStageProbe(options) {
+  const route = await prepareAgentLaunch(options);
+  if (!route.role.startsWith('stage-')) reject(route.role, route, 'для пробы нужна роль этапа');
+  // This startup probe reads the definition's model but Claude print mode
+  // does not inherit its effort. The native Agent launch keeps its definition.
+  const args = ['--agent', options.name, '--strict-mcp-config', '--mcp-config', emptyMcpConfig,
+    '--permission-mode', 'dontAsk', '--no-chrome', '--tools', ''];
+  return runClaudePrint(route, options, args);
+}
+
+function sessionTranscript(id, cwd, env) {
+  const projects = path.join(env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'projects');
+  const slug = cwd.replace(/[^a-zA-Z0-9]/gu, '-');
+  const direct = path.join(projects, slug, id + '.jsonl');
+  if (fs.existsSync(direct)) return direct;
+  // Long project names are truncated and hashed by Claude Code. Match only
+  // the known prefix and our fresh session ID, without reading other logs.
+  if (slug.length <= 200 || !fs.existsSync(projects)) return undefined;
+  for (const dir of fs.readdirSync(projects, { withFileTypes: true })) {
+    if (!dir.isDirectory() || !dir.name.startsWith(slug.slice(0, 200))) continue;
+    const candidate = path.join(projects, dir.name, id + '.jsonl');
+    if (fs.existsSync(candidate)) return candidate;
+  }
+}
+
+const claudeErrors = {
+  model: 'выбранная модель недоступна в Claude Code',
+  capacity: 'модель Claude временно перегружена',
+  'rate-limit': 'достигнут лимит запросов Claude',
+  network: 'ошибка сети при запуске Claude',
+};
+
+function claudePrintFailure(result, launchArgs) {
+  const cause = streamFailureCause(result.stdout) ?? stderrInfraCause(result.stderr);
+  if (cause) return claudeErrors[cause];
+  // Only report an option we passed. Other stderr can contain private paths,
+  // tool output or authentication details.
+  const option = /^(?:error:\s*)?(?:unknown|unrecognized) (?:option|flag) ['"]?(--[a-z-]+)\b/imu.exec(result.stderr ?? '')?.[1];
+  if (launchArgs.includes(option)) return `Claude Code не поддерживает параметр ${option}`;
+  return result.error ? `ошибка запуска Claude Code (${result.error.code ?? 'неизвестная причина'})` :
+    result.status !== 0 ? `Claude Code вернул код ${result.status}` : 'Claude Code не вернул итог запуска';
+}
+
+function runClaudePrint(route, options, args, prefix = '', permissions = null) {
+  const env = Object.fromEntries(subscriptionEnv.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]]));
+  if (permissions && options.kind === 'code' && process.env.GH_CONFIG_DIR) env.GH_CONFIG_DIR = process.env.GH_CONFIG_DIR;
+  if (permissions?.server) {
+    // The scout has no ToolSearch permission. Load its one connector at startup.
+    env.ENABLE_TOOL_SEARCH = 'false';
+    env.MCP_CONNECTION_NONBLOCKING = 'false';
+  }
+  const prompt = fs.readFileSync(options.prompt, 'utf8');
+  if (!prompt.trim()) reject(route.role, route, 'файл задания пуст');
+  const log = fs.openSync(options.log, 'wx', 0o600);
+  const id = randomUUID();
+  const printArgs = ['-p', '--verbose', '--output-format', 'stream-json', '--session-id', id, '--effort', route.effort, ...args];
+  let result;
+  try {
+    result = spawnSync('claude', printArgs, { env, input: prefix + prompt, encoding: 'utf8',
+      timeout: 300_000, maxBuffer: 16 * 1024 * 1024 });
+    fs.writeFileSync(log, result.stdout ?? '');
+  } finally {
+    fs.closeSync(log);
+  }
+  if (result.status !== 0) reject(route.role, route, claudePrintFailure(result, printArgs));
+  const events = parseLog(result.stdout);
+  const end = events.at(-1);
+  if (end?.type !== 'result' || end.is_error !== false || !end.result?.trim()) {
+    reject(route.role, route, claudePrintFailure(result, printArgs));
+  }
+  const init = events.find(event => event.type === 'system' && event.subtype === 'init');
+  if (init?.session_id !== id) reject(route.role, route, 'запись запуска Claude не подтвердила идентификатор сессии');
+  if (permissions?.server) {
+    const servers = init.mcp_servers;
+    const available = Array.isArray(init.tools) ? init.tools : [];
+    const expectedTools = permissions.server === codeScoutServer
+      ? permissions.reads.every(tool => available.includes(tool))
+      : permissions.reads.some(tool => available.includes(tool));
+    if (!Array.isArray(servers) || servers.length !== 1 || servers[0]?.name !== permissions.server || servers[0]?.status !== 'connected' ||
+        !expectedTools) {
+      reject(route.role, route, `источник ${permissions.server} недоступен в записи запуска Claude`);
+    }
+  }
+  if (permissions && end.permission_denials?.length) reject(route.role, route, 'Claude Code отказал в доступе к инструменту');
+  let transcriptPath;
+  let transcript;
+  try {
+    transcriptPath = sessionTranscript(id, init.cwd ?? process.cwd(), env);
+    if (transcriptPath) transcript = parseLog(fs.readFileSync(transcriptPath, 'utf8'));
+  } catch (error) {
+    reject(route.role, route, `усилие не подтверждено: запись сессии Claude недоступна (${error.code ?? 'неверный формат'})`);
+  }
+  const proof = verifyAgentModel(events, route, { transcript });
+  return { ...proof, transcript: transcriptPath, result: end.result };
+}
+
+const parseLog = text => text.split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
+
+async function main(argv) {
+  const [command, ...args] = argv;
+  const flags = ['role', 'host', 'kind', 'config', 'definition', 'name', 'session-started', 'log', 'transcript', 'turn', 'prompt', 'task', 'mcp-config'];
+  const { values } = parseArgs({ args, options: { ...Object.fromEntries(flags.map(flag => [flag, { type: 'string' }])),
+    delegated: { type: 'boolean' }, native: { type: 'boolean' } } });
+  const options = { ...values, file: values.config };
+  switch (command) {
+    case 'render': {
+      const route = agentRoute(options);
+      if (route.engine !== 'claude') reject(options.role, route, 'определения Claude требуют модель Claude');
+      process.stdout.write(renderAgentDefinition(fs.readFileSync(options.definition, 'utf8'), route));
+      break;
+    }
+    case 'check':
+      console.log(JSON.stringify(await prepareAgentLaunch(options)));
+      break;
+    case 'scout':
+      console.log(JSON.stringify(await runClaudeScout(options)));
+      break;
+    case 'stage-probe':
+      console.log(JSON.stringify(await runClaudeStageProbe(options)));
+      break;
+    case 'verify': {
+      const route = { role: options.role, ...agentRoute(options) };
+      const transcript = options.transcript ? parseLog(fs.readFileSync(options.transcript, 'utf8')) : undefined;
+      console.log(JSON.stringify(verifyAgentModel(parseLog(fs.readFileSync(options.log, 'utf8')), route, { ...options, transcript })));
+      break;
+    }
+    default:
+      throw new Error('Usage: agent-launch.mjs render|check|scout|stage-probe|verify --role <role> --host <host>');
+  }
+}
+
+if (isMain(import.meta.url)) main(process.argv.slice(2)).catch(error => {
+  console.error(error.message);
+  process.exitCode = 1;
+});
