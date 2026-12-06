@@ -1,0 +1,1 @@
+- QA requires a confirmed Linear publication for new passes before merge and release. The confirmation binds the launch, saved report, certificate and main video. Completed passes recorded at install keep their existing verdicts.

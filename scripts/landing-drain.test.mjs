@@ -1,3 +1,4 @@
+import { pinLegacyQaFixtureReports } from './test-fixtures/qa-publication.mjs';
 import { copyPluginFixture, writeWatcherFixture } from './plugin-fixture.mjs';
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -679,6 +680,7 @@ function qaFixture(t) {
   const save = (scope = 'task', cert = certificate, exp = expected, target = dir) => {
     atomicJson(path.join(target, scope + '-report.json'), { certificate: 'mono-qa certificate\n' + JSON.stringify(cert) });
     atomicJson(path.join(target, scope + '-expected.json'), exp);
+    pinLegacyQaFixtureReports(f.root);
   };
   saveState();
   const prepare = () => spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'prepare',

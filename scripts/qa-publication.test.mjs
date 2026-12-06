@@ -1,0 +1,226 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { test } from 'node:test';
+import { qaDeliveryState } from './qa-gate.mjs';
+import { openQaPass, publishPassFile, settlePass, startPass } from './qa-progress.mjs';
+import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS } from './qa-publication.mjs';
+import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
+import { atomicJson } from './runtime.mjs';
+
+const ISSUE = 'TEST-1', HEAD = 'a'.repeat(40), BASE = 'b'.repeat(40);
+const cli = (script, ...args) => spawnSync(process.execPath, [new URL(script, import.meta.url).pathname, ...args], { encoding: 'utf8' });
+function fixture(t, options = {}) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-publication-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const f = writeQaFixtureInputs({ root, issue: ISSUE, head: HEAD, base: BASE, ...options });
+  const short = f.expected.kind === 'no-behavior';
+  return { ...f, short, gate: () => qaDeliveryState({ ...f, mode: f.expected.mode }),
+    open: (family = 'claude', options = {}) => openQaPass({ ...f, family, model: 'fixture-model', effort: 'high',
+      mainVideo: short ? null : f.mainVideo, videoOmissionReason: short ? 'Comments only' : null, ...options }),
+    files: Object.fromEntries(['launch', 'report', 'publication', 'progress'].map(name => [name, path.join(f.dir, `task-${name}.json`)])),
+    snapshot: path.join(root, LEGACY_PUBLICATIONS) };
+}
+
+function save(f, opened, verdict = 'passed') {
+  if (!f.short) writeFixtureVideo(f.mainVideo);
+  const report = fixtureReport(f, { ...opened, verdict });
+  const bytes = Buffer.from(JSON.stringify(report, null, 3) + '\n\n');
+  const saved = publishPassFile({ ...f, part: 'report', bytes });
+  assert.deepEqual(fs.readFileSync(saved.file), bytes);
+  if (opened?.progress) assert.equal(settlePass(f).action, 'closed');
+  return report;
+}
+
+function readback(f, launch) {
+  const bodyFile = path.join(f.root, 'readback.md'), downloadedFile = path.join(f.root, 'download.cast');
+  fs.writeFileSync(bodyFile, formatQaPublication(f));
+  if (!f.short) fs.copyFileSync(f.mainVideo, downloadedFile);
+  return { launchId: launch.id, commentId: 'comment-from-linear', bodyFile,
+    ...(f.short ? {} : { attachmentId: 'attachment-from-linear', downloadedFile }) };
+}
+
+for (const family of ['gpt', 'claude']) test(`${family} requires the current launch and matching published bytes`, t => {
+  const f = fixture(t);
+  const opened = f.open(family);
+  save(f, opened);
+  assert.match(f.gate().reason, /не опубликовано/);
+  const evidence = readback(f, opened.launch);
+  assert.throws(() => confirmQaPublication({ ...f, ...evidence, attachmentId: undefined }), /attachment is missing/);
+  assert.equal(fs.existsSync(f.files.publication), false);
+  assert.equal(confirmQaPublication({ ...f, ...evidence }).attachment.id, evidence.attachmentId);
+  assert.equal(f.gate().state, 'passed');
+  const receipt = JSON.parse(fs.readFileSync(f.files.publication));
+  for (const field of ['report', 'certificate', 'launchId']) {
+    atomicJson(f.files.publication, { ...receipt, [field]: 'wrong' });
+    assert.match(f.gate().reason, /не опубликовано/);
+  }
+  atomicJson(f.files.publication, receipt);
+  fs.unlinkSync(f.files.launch);
+  assert.match(f.gate().reason, /не опубликовано.*launch record/);
+  if (family === 'gpt') {
+    const report = JSON.parse(fs.readFileSync(f.files.report));
+    delete report.launchId;
+    atomicJson(f.files.report, report);
+    assert.match(f.gate().reason, /не опубликовано.*launch record/);
+  }
+});
+
+test('only a read-back body and a separately downloaded matching file can confirm a behavior pass', t => {
+  const f = fixture(t);
+  const opened = f.open(), report = save(f, opened);
+  const evidence = readback(f, opened.launch);
+  const original = fs.readFileSync(evidence.bodyFile, 'utf8');
+  assert.match(original, /^`{5}\n/);
+  for (const [change, reason] of [
+    [original.replace('Fixture report', 'Edited report'), /report digest differs/],
+    [original.replace(/(mono-qa certificate\n[\s\S]*)}([^}]*$)/, '$1} $2'), /certificate digest differs/],
+    [original.replaceAll('\n', '\r\n'), /with LF/],
+  ]) {
+    fs.writeFileSync(evidence.bodyFile, change);
+    assert.throws(() => confirmQaPublication({ ...f, ...evidence }), reason);
+    assert.equal(fs.existsSync(f.files.publication), false);
+  }
+  fs.writeFileSync(evidence.bodyFile, JSON.stringify({ report: 'fixed digest', certificate: 'fixed digest' }));
+  assert.throws(() => confirmQaPublication({ ...f, ...evidence }), /two fences/);
+  fs.writeFileSync(evidence.bodyFile, original);
+  assert.throws(() => confirmQaPublication({ ...f, ...evidence, downloadedFile: 4 }), /absolute file path/);
+  assert.throws(() => confirmQaPublication({ ...f, ...evidence, downloadedFile: f.mainVideo }), /separate file/);
+  fs.writeFileSync(evidence.downloadedFile, 'different bytes');
+  assert.throws(() => confirmQaPublication({ ...f, ...evidence }), /attachment digest differs/);
+  readback(f, opened.launch);
+  assert.equal(confirmQaPublication({ ...f, ...evidence }).launchId, opened.launch.id);
+  assert.throws(() => confirmQaPublication({ ...f, ...evidence, attachmentId: undefined }), /attachment is missing/);
+  assert.equal(fs.existsSync(f.files.publication), false);
+  assert.match(f.gate().reason, /не опубликовано/);
+  const otherVideo = path.join(f.dir, 'other.cast');
+  atomicJson(f.files.report, { ...report, mainVideo: otherVideo });
+  fs.writeFileSync(evidence.bodyFile, formatQaPublication(f));
+  assert.throws(() => confirmQaPublication({ ...f, ...evidence }), /main video path differs/);
+});
+
+test('a replacement run on the same head cannot confirm the previous run', t => {
+  const f = fixture(t);
+  const first = f.open('gpt'); save(f, first);
+  const evidence = readback(f, first.launch);
+  const priorReceipt = confirmQaPublication({ ...f, ...evidence });
+  const second = f.open('gpt');
+  assert.notEqual(second.launch.id, first.launch.id);
+  assert.throws(() => confirmQaPublication({ ...f, ...evidence }), /different launch/);
+  assert.throws(() => confirmQaPublication({ ...f, ...evidence, launchId: second.launch.id }), /report launch id differs/);
+  assert.equal(fs.existsSync(f.files.publication), false);
+  save(f, second);
+  atomicJson(f.files.publication, priorReceipt);
+  assert.match(f.gate().reason, /не опубликовано/);
+  const current = readback(f, second.launch);
+  confirmQaPublication({ ...f, ...current });
+  assert.throws(() => confirmQaPublication({ ...f, ...evidence }), /different launch/);
+  assert.equal(f.gate().state, 'passed', 'a late retry of the first launch does not revoke the second receipt');
+});
+
+test('opening a behavior pass with kind-less items still creates a launch', t => {
+  const f = fixture(t, { kinded: false });
+  const opened = f.open();
+  assert.equal(opened.progress, null);
+  assert.equal(fs.existsSync(f.files.progress), false);
+  assert.equal(JSON.parse(fs.readFileSync(f.files.launch)).id, opened.launch.id);
+  save(f, opened);
+  assert.match(f.gate().reason, /не опубликовано/);
+  confirmQaPublication({ ...f, ...readback(f, opened.launch) });
+  assert.equal(f.gate().state, 'passed');
+});
+
+test('only a checked short certificate and recorded omission reason allow confirmation without a video', t => {
+  const f = fixture(t, { kind: 'no-behavior' });
+  assert.throws(() => f.open('claude', { videoOmissionReason: null }), /requires a reason/);
+  const opened = f.open();
+  assert.equal(opened.progress, null);
+  save(f, opened);
+  const evidence = readback(f, opened.launch);
+  assert.equal(confirmQaPublication({ ...f, ...evidence }).attachment, null);
+  assert.equal(f.gate().state, 'passed');
+  atomicJson(f.files.launch, { ...opened.launch, videoOmissionReason: '' });
+  assert.throws(() => confirmQaPublication({ ...f, ...evidence }), /requires a reason/);
+  assert.equal(fs.existsSync(f.files.publication), false);
+  atomicJson(f.files.launch, opened.launch);
+  const old = fixtureReport(f, opened);
+  const cert = JSON.parse(old.certificate.split('\n').slice(1).join('\n'));
+  atomicJson(f.files.report, { ...old, certificate: 'mono-qa certificate\n' + JSON.stringify({ ...cert, reason: '' }) });
+  assert.throws(() => confirmQaPublication({ ...f, ...readback(f, opened.launch) }), /no-behavior requires task and reason/);
+  const behavior = fixture(t);
+  assert.throws(() => behavior.open('claude', { mainVideo: null, videoOmissionReason: 'no video' }), /behavior pass requires/);
+  const bad = behavior.open();
+  save(behavior, bad);
+  atomicJson(behavior.files.launch, { ...bad.launch, mainVideo: null, videoOmissionReason: 'no video' });
+  assert.throws(() => confirmQaPublication({ ...behavior, ...readback(behavior, bad.launch) }), /behavior pass requires/);
+});
+
+for (const verdict of ['failed', 'unverified']) test(`published ${verdict} retains the certificate verdict`, t => {
+  const f = fixture(t), opened = f.open();
+  save(f, opened, verdict);
+  confirmQaPublication({ ...f, ...readback(f, opened.launch) });
+  assert.match(f.gate().reason, new RegExp(`task QA ${verdict}`));
+});
+
+test('install includes only complete version 6 pairs and cannot be extended by later certificates or later installs', t => {
+  const f = fixture(t, { kind: 'no-behavior' });
+  save(f);
+  assert.match(f.gate().reason, /не опубликовано/);
+  const incomplete = writeQaFixtureInputs({ root: f.root, issue: 'TEST-2', head: HEAD, base: BASE, kind: 'no-behavior' });
+  atomicJson(path.join(incomplete.dir, 'task-report.json'), { verdict: 'passed' });
+  const open = writeQaFixtureInputs({ root: f.root, issue: 'TEST-3', head: HEAD, base: BASE });
+  const progress = startPass(open);
+  save(open, { progress: undefined });
+  const openReportFile = path.join(open.dir, 'task-report.json');
+  atomicJson(openReportFile, fixtureReport(open, { progress }));
+  const closed = writeQaFixtureInputs({ root: f.root, issue: 'TEST-4', head: HEAD, base: BASE });
+  save(closed, { progress: startPass(closed) });
+  const install = (...extra) => cli('./qa-setup.mjs', 'installed', '--root', f.root, '--config', f.configFile, ...extra);
+  const installed = install('--version', '0.67.0');
+  assert.equal(installed.status, 0, installed.stderr);
+  const snapshot = fs.readFileSync(f.snapshot);
+  assert.deepEqual(Object.keys(JSON.parse(snapshot).passes), [`${ISSUE}/${HEAD}/task`, `TEST-4/${HEAD}/task`]);
+  const check = subject => qaDeliveryState({ ...subject, state: { tasks: { [subject.issue]: { head: subject.head, project: null } } } });
+  assert.equal(check(f).state, 'passed');
+  save({ ...incomplete, short: true });
+  assert.equal(settlePass(open).action, 'closed');
+  for (const subject of [incomplete, open]) assert.match(check(subject).reason, /не опубликовано/);
+  for (const version of ['0.67.0', '0.68.0']) {
+    const result = install('--version', version);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(fs.readFileSync(f.snapshot), snapshot);
+  }
+  const report = fs.readFileSync(f.files.report);
+  fs.appendFileSync(f.files.report, '\n');
+  assert.match(check(f).reason, /не опубликовано/);
+  fs.writeFileSync(f.files.report, report);
+  assert.equal(check(f).state, 'passed');
+});
+
+test('main-final and project scopes use the same publication gate', t => {
+  const f = fixture(t, { mode: 'main-final' });
+  const opened = f.open();
+  save(f, opened);
+  assert.match(f.gate().reason, /не опубликовано/);
+  confirmQaPublication({ ...f, ...readback(f, opened.launch) });
+  assert.equal(f.gate().state, 'passed');
+  const project = 'fixture-project', build = [{ issue: f.issue, head: f.head }];
+  const scope = 'project', expected = { ...f.expected, scope, project, build };
+  const input = { ...f, scope };
+  const state = { tasks: { [f.issue]: { head: f.head, project } },
+    projects: { [project]: { issues: [{ ...build[0], labels: ['Доводка'], statusType: 'started', mergedAt: null }] } } };
+  publishPassFile({ ...input, part: 'expected', value: expected });
+  const run = openQaPass({ ...input, mainVideo: f.mainVideo, family: 'claude', model: 'fixture', effort: 'high' });
+  const report = fixtureReport(f, run);
+  const cert = JSON.parse(report.certificate.slice('mono-qa certificate\n'.length));
+  Object.assign(cert, { scope, project, build });
+  report.certificate = 'mono-qa certificate\n' + JSON.stringify(cert);
+  publishPassFile({ ...input, part: 'report', bytes: Buffer.from(JSON.stringify(report)) });
+  assert.equal(settlePass(input).action, 'closed');
+  const gate = () => qaDeliveryState({ ...f, state, mode: 'main-final' });
+  assert.match(gate().reason, /не опубликовано/);
+  confirmQaPublication({ ...input, ...readback(input, run.launch) });
+  assert.equal(gate().state, 'passed');
+});

@@ -1,0 +1,222 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { atomicJson, syncDir } from './runtime.mjs';
+import { validateQaCertificate } from './qa-certificate.mjs';
+import { withTaskMutex } from './qa-mutex.mjs';
+
+export const QA_KEY = /^[A-Z][A-Z0-9]*-\d+$/;
+export const QA_HEAD = /^[a-f0-9]{40}$/;
+export const LEGACY_PUBLICATIONS = 'qa/legacy-publications.json';
+const RUN_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const SHA256 = /^[0-9a-f]{64}$/;
+const text = value => typeof value === 'string' && value.trim().length > 0;
+const need = (ok, message) => { if (!ok) throw new Error(message); };
+export const publicationDigest = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+
+export function qaPassFolder(root, issue, head) {
+  need(QA_KEY.test(issue ?? '') && QA_HEAD.test(head ?? ''), 'issue key and full head SHA required');
+  let dir = fs.realpathSync(root);
+  for (const part of ['qa', issue, head]) {
+    dir = path.join(dir, part);
+    const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+    need(!stat || stat.isDirectory(), `symlink or non-directory in ${dir}`);
+  }
+  return dir;
+}
+
+function files(root, issue, head, scope) {
+  need(['task', 'project'].includes(scope), 'scope must be task or project');
+  const dir = qaPassFolder(root, issue, head);
+  return { dir, launch: path.join(dir, `${scope}-launch.json`), confirmation: path.join(dir, `${scope}-publication.json`),
+    report: path.join(dir, `${scope}-report.json`), expected: path.join(dir, `${scope}-expected.json`) };
+}
+
+function readOptional(file) {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return null;
+  need(stat.isFile(), `expected a regular file: ${file}`);
+  const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+  need(value !== null && typeof value === 'object' && !Array.isArray(value), `expected a JSON object: ${file}`);
+  return value;
+}
+
+function clearConfirmation(file) {
+  if (fs.lstatSync(file, { throwIfNoEntry: false })) {
+    fs.unlinkSync(file);
+    syncDir(path.dirname(file));
+  }
+}
+
+function checkVideoPlan(launch, dir) {
+  if (launch.kind === 'no-behavior') {
+    need(launch.scope === 'task' && launch.mainVideo === null && text(launch.videoOmissionReason),
+      'no-behavior requires a reason for omitting the main video');
+    return;
+  }
+  need(launch.kind === 'behavior' && text(launch.mainVideo) && path.isAbsolute(launch.mainVideo)
+    && path.resolve(launch.mainVideo) === launch.mainVideo && launch.mainVideo.startsWith(dir + path.sep)
+    && launch.videoOmissionReason === null, 'a behavior pass requires an absolute main video path in the pass folder');
+}
+
+function checkLaunch(launch, { issue, head, scope }, dir) {
+  need(typeof launch?.id === 'string' && RUN_ID.test(launch.id) && launch.issue === issue && launch.head === head
+    && launch.scope === scope && launch.role === 'qa' && ['gpt', 'claude'].includes(launch.family)
+    && text(launch.model) && text(launch.effort), 'invalid QA launch record');
+  checkVideoPlan(launch, dir);
+}
+
+// Called by the host opener under the same task mutex as progress and report writes.
+export function recordQaLaunch({ root, issue, head, scope, family, model, effort, kind, mainVideo = null, videoOmissionReason = null }) {
+  const paths = files(root, issue, head, scope);
+  const launch = { id: crypto.randomUUID(), issue, head, scope, kind, role: 'qa', family, model, effort, mainVideo, videoOmissionReason };
+  checkLaunch(launch, { issue, head, scope }, paths.dir);
+  clearConfirmation(paths.confirmation);
+  atomicJson(paths.launch, launch);
+  return { launch, launchFile: paths.launch };
+}
+
+function checkReportLaunch(report, launch) {
+  need(report.launchId === launch.id, 'report launch id differs from the current launch');
+  need(report.family === undefined || report.family === launch.family, 'report family differs from the current launch');
+  need((report.mainVideo ?? null) === launch.mainVideo, 'report main video path differs from the current launch');
+}
+
+export function checkReportForLaunch({ root, issue, head, scope, report }) {
+  const launch = readOptional(files(root, issue, head, scope).launch);
+  if (launch) checkReportLaunch(report, launch);
+  else need(!requiresLaunch(report), 'the report requires a launch record');
+}
+
+export const requiresLaunch = report => report.launchId !== undefined || report.family === 'gpt';
+
+export function reportPublicationDigests(report, bytes) {
+  need(typeof report.certificate === 'string', 'saved report lacks its certificate string');
+  return { report: publicationDigest(bytes), certificate: publicationDigest(report.certificate) };
+}
+
+function longestBackticks(value) {
+  return [...value.matchAll(/`+/g)].reduce((longest, run) => Math.max(longest, run[0].length), 0);
+}
+
+function fence(value) {
+  const ticks = '`'.repeat(Math.max(3, 1 + longestBackticks(value)));
+  return `${ticks}\n${value}\n${ticks}`;
+}
+
+function readUtf8(file) {
+  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(fs.readFileSync(file));
+}
+
+export function formatQaPublication({ root, issue, head, scope }) {
+  const paths = files(root, issue, head, scope);
+  const reportText = readUtf8(paths.report);
+  const report = JSON.parse(reportText);
+  need(typeof report.certificate === 'string', 'saved report lacks its certificate string');
+  need(!reportText.includes('\r') && !report.certificate.includes('\r'), 'saved report and certificate must use LF');
+  return `${fence(reportText)}\n\n${fence(report.certificate)}`;
+}
+
+function readFences(body) {
+  need(typeof body === 'string' && !body.includes('\r'), 'Linear comment body with LF is required');
+  const blocks = [];
+  let open;
+  for (const line of body.matchAll(/^(`{3,})([\w+-]*)[ \t]*$/gm)) {
+    if (!open) open = line;
+    else if (!line[2] && line[1].length >= open[1].length) {
+      const start = open.index + open[0].length + 1;
+      need(line.index > start && body[line.index - 1] === '\n', 'empty publication fence');
+      const value = body.slice(start, line.index - 1);
+      need(longestBackticks(value) < open[1].length, 'publication fence is shorter than its content requires');
+      blocks.push(value);
+      open = undefined;
+    }
+  }
+  need(!open && blocks.length === 2, 'Linear comment must contain two fences, report then certificate');
+  return blocks;
+}
+
+function videoDigest(file, label) {
+  need(text(file) && path.isAbsolute(file), `${label} requires an absolute file path`);
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    need(stat.isFile() && stat.size > 0, `${label} must be a nonempty regular file`);
+    const digest = crypto.createHash('sha256'), chunk = Buffer.alloc(64 * 1024);
+    let count;
+    while ((count = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0) digest.update(chunk.subarray(0, count));
+    return { digest: digest.digest('hex'), dev: stat.dev, ino: stat.ino };
+  } finally { fs.closeSync(fd); }
+}
+
+export function confirmQaPublication(input) {
+  const { root, issue, head, scope, launchId, commentId, bodyFile, attachmentId, downloadedFile, shipReport } = input;
+  const paths = files(root, issue, head, scope);
+  return withTaskMutex(root, issue, () => {
+    try {
+      const launch = readOptional(paths.launch);
+      need(launch && launchId === launch.id, 'confirmation request names a different launch');
+      // Invalidate before reading new evidence. A failed or interrupted retry cannot leave stale proof.
+      clearConfirmation(paths.confirmation);
+      checkLaunch(launch, input, paths.dir);
+      need(text(commentId), 'Linear comment id is required');
+      need(text(bodyFile), 'Linear comment body file is required');
+      const [postedReport, postedCertificate] = readFences(readUtf8(bodyFile));
+      checkReportLaunch(JSON.parse(postedReport), launch);
+      const bytes = fs.readFileSync(paths.report);
+      const report = JSON.parse(bytes);
+      checkReportLaunch(report, launch);
+      const hashes = reportPublicationDigests(report, bytes);
+      need(publicationDigest(postedReport) === hashes.report, 'Linear report digest differs from the saved report');
+      need(publicationDigest(postedCertificate) === hashes.certificate, 'Linear certificate digest differs from the saved certificate');
+      let attachment = null;
+      if (launch.mainVideo === null) {
+        need(attachmentId === undefined && downloadedFile === undefined, 'no-behavior launch has no main video attachment');
+        const expected = readOptional(paths.expected);
+        need(expected?.kind === 'no-behavior', 'omitting video requires no-behavior expectations');
+        const shipCertificate = shipReport ? readOptional(shipReport)?.certificate : expected.shipCertificate;
+        const certificate = validateQaCertificate(report, { ...expected, issue, head, scope, shipCertificate });
+        need(certificate.kind === 'no-behavior', 'omitting video requires a valid no-behavior certificate');
+      } else {
+        need(text(attachmentId), 'main video attachment is missing from Linear read-back');
+        need(fs.realpathSync(launch.mainVideo).startsWith(paths.dir + path.sep), 'main video escapes the pass folder');
+        const original = videoDigest(launch.mainVideo, 'main video');
+        const downloaded = videoDigest(downloadedFile, 'downloaded attachment');
+        need(original.dev !== downloaded.dev || original.ino !== downloaded.ino, 'downloaded attachment must be a separate file');
+        need(original.digest === downloaded.digest, 'downloaded attachment digest differs from the main video');
+        attachment = { id: attachmentId, sha256: downloaded.digest };
+      }
+      const confirmation = { launchId, commentId, ...hashes, attachment };
+      atomicJson(paths.confirmation, confirmation);
+      return { file: paths.confirmation, ...confirmation };
+    } catch (error) {
+      throw new Error(`не опубликовано: ${error.message}`);
+    }
+  });
+}
+
+export function requireQaPublication({ root, issue, head, scope, report, bytes }) {
+  const paths = files(root, issue, head, scope);
+  try {
+    const launch = readOptional(paths.launch);
+    const hashes = reportPublicationDigests(report, bytes);
+    if (launch) {
+      checkLaunch(launch, { issue, head, scope }, paths.dir);
+      checkReportLaunch(report, launch);
+      const confirmation = readOptional(paths.confirmation);
+      need(confirmation?.launchId === launch.id && text(confirmation.commentId)
+        && confirmation.report === hashes.report && confirmation.certificate === hashes.certificate,
+      'matching publication confirmation is missing');
+      need(launch.mainVideo === null ? confirmation.attachment === null
+        : text(confirmation.attachment?.id) && SHA256.test(confirmation.attachment.sha256 ?? ''),
+      'matching video attachment confirmation is missing');
+      return;
+    }
+    need(!requiresLaunch(report), 'QA launch record is missing');
+    const snapshot = readOptional(path.join(root, LEGACY_PUBLICATIONS));
+    const saved = snapshot?.version === 1 && snapshot.passes?.[`${issue}/${head}/${scope}`];
+    need(saved?.report === hashes.report && saved.certificate === hashes.certificate, 'report and certificate were not in the install snapshot');
+  } catch (error) {
+    throw Object.assign(new Error(`не опубликовано: ${error.message}`), { code: 'QA_NOT_PUBLISHED' });
+  }
+}

@@ -9,7 +9,7 @@ import { updateBlockers, verifyQuiescence } from './verify-pack-state.mjs';
 import { verify as verifyDrain, close as closeDrain } from './orchestrator/landing-drain.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
 import { readConfigFile } from './settings.mjs';
-import { recordTesterDefault } from './qa-setup.mjs';
+import { recordLegacyQaPublications, recordTesterDefault } from './qa-setup.mjs';
 
 const plugin = 'mono@mono-marketplace', marketplace = 'mono-marketplace';
 const optional = (file, fallback) => fs.existsSync(file) ? readJson(file) : fallback;
@@ -573,6 +573,11 @@ export async function installPack(input, overrides = {}) {
           const recorded = recordTesterDefault(watcherConfigs, { version: expected.version, at: baseline.createdAt });
           result.testerDefault = recorded.written;
           if (recorded.errors.length) result.testerDefaultErrors = recorded.errors;
+        }
+        if (result.outcome === 'installed' && expected.tree.has('scripts/qa-publication.mjs')) {
+          const recorded = recordLegacyQaPublications(watcherConfigs);
+          result.legacyQaPublications = recorded.written;
+          if (recorded.errors.length) result.legacyQaPublicationErrors = recorded.errors;
         }
         progress.outcome = result.outcome; progress.places = result.places; persist();
         completed = true;

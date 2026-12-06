@@ -82,7 +82,15 @@ automatic review. The start gate checks that the tool can lock a directory.
    folder>/scripts/qa-setup.mjs installed --root <state root> --config <product
    settings file>`. It records once when the tester before merge became the
    default, whether the product had a recipe and which attempts had a confirmed
-   green Ship then; those keep the earlier order. A repeat changes nothing.
+   green Ship then; those keep the earlier order. On the first install with the
+   QA publication gate, run this step before starting any new QA. It records
+   `qa/legacy-publications.json` once with the fingerprints of existing reports
+   and their valid certificate strings. A pass with a progress file enters the
+   snapshot only if the certificate already closed that file. A repeat or
+   later install leaves both records intact. Passes missing from the snapshot
+   need a new launch and confirmed Linear publication. If an older installer
+   launched the upgrade, run the new version's `installed` command explicitly
+   for each product state root as part of the upgrade.
 
 A mismatch or failed fresh run means the place is not installed: repeat the
 commands, or report it with the reason. Deploy's `packResult` lists each place

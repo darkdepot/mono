@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { validateQaCertificate, qaLists } from './qa-certificate.mjs';
+import { validateQaCertificate, qaLists, reportWithQaCaptures } from './qa-certificate.mjs';
 import { qaRecipeSource, qaBeforeMerge, QA_REGISTRY as registry } from './qa-recipe.mjs';
 import { openPassReason, newRulesBuild } from './qa-progress.mjs';
 import { atomicJson } from './runtime.mjs';
@@ -9,6 +9,7 @@ import { withStateMutex, withTaskMutex } from './qa-mutex.mjs';
 import { POLISH_LABEL } from './polish-gate.mjs';
 import { acceptedScreenPassRemarks, polishRemarks, screenPassRoundStatus } from './qa-remarks.mjs';
 import { screenHoldingDetails } from './qa-screen.mjs';
+import { qaPassFolder, requireQaPublication } from './qa-publication.mjs';
 
 const sha = value => /^[a-f0-9]{40}$/.test(value ?? '');
 const need = (ok, message) => { if (!ok) throw new Error(`QA: ${message}`); };
@@ -234,7 +235,7 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
         if (each) scopes[scope] = { state: 'passed', finished: true };
         return;
       }
-      const dir = path.join(root, 'qa', target.issue, target.head);
+      const dir = qaPassFolder(root, target.issue, target.head);
       const saved = read(path.join(dir, `${scope}-expected.json`));
       const expected = { ...saved, ...overrides,
         issue: target.issue, head: target.head, scope, mode, recipeSource };
@@ -270,10 +271,13 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
         need(expected.recipeDigest === qaRecipeDigest(config), 'recipe changed since the expectations were saved');
       // A scoped recheck (MONO-484) reads its prior pass only from this task's qa/<KEY>/ folder.
       // One read of the report: the bytes a closed pass is bound to are the bytes validated.
-      const reportBytes = fs.readFileSync(path.join(dir, `${scope}-report.json`));
+      const reportFile = path.join(dir, `${scope}-report.json`);
+      const reportBytes = fs.readFileSync(reportFile);
+      const report = JSON.parse(reportBytes);
+      requireQaPublication({ root, issue: target.issue, head: target.head, scope, report, bytes: reportBytes });
       const closed = honourProgress && openPassReason(root, target.issue, target.head, scope, reportBytes);
       if (closed) throw Object.assign(new Error(`QA: ${closed}`), { code: 'QA_PASS_OPEN' });
-      const cert = validateQaCertificate(JSON.parse(reportBytes), expected, {
+      const cert = validateQaCertificate(reportWithQaCaptures(report, reportFile), expected, {
         taskDir: path.join(root, 'qa', target.issue),
         ...(expected.screenDesigns !== undefined ? { acceptedScreenRemarks: acceptedScreenPassRemarks(root, target.issue, scope, expected.build, expected.screenDesigns) } : {}),
       });
@@ -299,7 +303,7 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       if (!each) return check(scope, ...args);
       try { check(scope, ...args); }
       catch (error) {
-        const waiting = ['ENOENT', 'QA_PASS_OPEN'].includes(error.code), none = waiting && /-expected\.json$/.test(error.path ?? '');
+        const waiting = ['ENOENT', 'QA_PASS_OPEN', 'QA_NOT_PUBLISHED'].includes(error.code), none = waiting && /-expected\.json$/.test(error.path ?? '');
         // A settled verdict keeps its name (failed, unverified, …).
         scopes[scope] = { state: none ? 'none' : waiting ? 'waiting' : error.verdict ?? 'failed', finished: none || error.code === 'QA_VERDICT' };
         scopeErrors.push(error);
@@ -326,10 +330,11 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       ...(closes && !open ? { closesProject: true } : {}),
       ...(closes && open ? { projectOpen: `visual findings remain in lists.polish${later.length ? ` (also of ${later.join(', ')})` : ''}` } : {}) };
   } catch (error) {
-    const waiting = ['ENOENT', 'QA_PASS_OPEN'].includes(error.code);
+    const waiting = ['ENOENT', 'QA_PASS_OPEN', 'QA_NOT_PUBLISHED'].includes(error.code);
     // MONO-529 (review 3): what a wait is for: `expectations` (no pass was saved for that scope), `pass` (one is open)
     // or `other` (a report, the host state, a merge); Deploy keeps an ungated merge apart from a tester pass in flight.
-    const waitingOn = error.code === 'QA_PASS_OPEN' ? 'pass' : /-expected\.json$/.test(error.path ?? '') ? 'expectations' : 'other';
+    const waitingOn = error.code === 'QA_PASS_OPEN' ? 'pass' : error.code === 'QA_NOT_PUBLISHED' ? 'publication'
+      : /-expected\.json$/.test(error.path ?? '') ? 'expectations' : 'other';
     return { state: waiting ? 'waiting' : 'failed',
       reason: error.message.startsWith('QA: ') ? error.message : `QA: ${error.message}`, connected, ...(connected ? { lists } : {}),
       ...(waiting ? { waitingOn } : {}), ...(polish ? { polish: true } : {}), ...(each && connected ? { scopes } : {}) };
