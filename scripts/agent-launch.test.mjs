@@ -651,8 +651,10 @@ if (engine === 'claude') {
     {type:'event_msg',payload:{type:'task_started',turn_id:turn}},
     {type:'turn_context',payload:{turn_id:turn,model:requested,effort}},
   ];
-  if (mode === 'tool-failed') log.push({type:'event_msg',payload:{type:'item_completed',turn_id:turn,item:{type:'CommandExecution',status:'failed',exit_code:1}}});
-  if (mode.startsWith('helper-') && mode !== 'helper-stream') {
+  if (mode === 'tool-failed' || mode === 'helper-stream-failed-command') {
+    log.push({type:'event_msg',payload:{type:'item_completed',turn_id:turn,item:{type:'CommandExecution',status:'failed',exit_code:1}}});
+  }
+  if (mode.startsWith('helper-') && !mode.startsWith('helper-stream')) {
     const call_id = 'helper-call';
     const [namespace, name] = {
       'helper-completed':['collaboration', 'spawn_agent'],
@@ -668,7 +670,7 @@ if (engine === 'claude') {
   log.push({type:'event_msg',payload:{type:'task_complete',turn_id:turn}});
   fs.writeFileSync(path.join(directory,'rollout-fixture-'+session+'.jsonl'),log.map(event=>JSON.stringify(event)).join('\\n'));
   emit({type:'thread.started',thread_id:session});
-  if (mode === 'helper-stream') emit({type:'item.started',item:{type:'collab_tool_call',tool:'wait',status:'in_progress'}});
+  if (mode.startsWith('helper-stream')) emit({type:'item.started',item:{type:'collab_tool_call',tool:'wait',status:'in_progress'}});
   emit({type:'item.completed',item:{type:'agent_message',text:JSON.stringify(answer)}});
   emit({type:'turn.completed'});
 }
@@ -745,7 +747,8 @@ if (engine === 'claude') {
   assert.equal(toolFailure.status, 1);
   assert.equal(toolFailure.stdout, '');
   assert.match(toolFailure.stderr, /инструмент Codex вернул ошибку/u);
-  for (const mode of ['helper-completed', 'helper-pending', 'helper-namespace', 'helper-qualified', 'helper-stream']) {
+  for (const mode of ['helper-completed', 'helper-pending', 'helper-namespace', 'helper-qualified',
+    'helper-stream', 'helper-stream-failed-command']) {
     const helper = run('codex', 'gpt', mode);
     assert.equal(helper.status, 1, mode);
     assert.equal(helper.stdout, '', mode);
@@ -759,7 +762,7 @@ if (engine === 'claude') {
   const calls = fs.readFileSync(launches, 'utf8').trim().split('\n').map(JSON.parse);
   assert.deepEqual(calls.map(call => call.engine), [
     'claude', 'claude', 'claude', 'claude', 'claude', 'claude', 'claude',
-    'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex',
+    'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex',
   ]);
   assert.deepEqual(fs.readFileSync(timeouts, 'utf8').trim().split('\n').map(JSON.parse),
     calls.map(call => ({ command: call.engine, timeout: 600_000 })));

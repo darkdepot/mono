@@ -142,7 +142,6 @@ const unknownCodexResult = 'неизвестный вид результата �
 const incompleteCodexCommand = 'команда не завершилась к концу хода';
 const codexCommand = call => call.type === 'function_call' && ['exec_command', 'write_stdin'].includes(call.name);
 const codexExternalFunction = call => call.type === 'function_call' && /^(?:mcp__|web(?:$|[._]))/u.test(call.namespace || call.name);
-const helperCallReason = 'второе мнение вызвало помощника';
 
 function codexHelperCall(event) {
   const call = event.payload;
@@ -270,7 +269,7 @@ function codexTurnFailure(events, turn) {
       [...externalCalls].some(id => !externalResults.has(id))) return unknownCodexResult;
 }
 
-export function verifyAgentModel(events, route, { turn, native = false, transcript = [] } = {}) {
+export function verifyAgentModel(events, route, { turn, native = false, transcript = [], codexStream = [] } = {}) {
   if (route.role === 'second-voice' && [...events, ...transcript].some(event => event.subtype === 'model_refusal_fallback')) {
     reject(route.role, route, 'model_refusal_fallback: запрошенная модель отклонена');
   }
@@ -284,7 +283,11 @@ export function verifyAgentModel(events, route, { turn, native = false, transcri
       reject(route.role, route, 'журнал хода Codex не подтвердил модель и усилие' +
         (context ? ` (записано ${context.model}, ${context.effort})` : ''));
     }
-    if (route.role === 'second-voice' && scoped.some(codexHelperCall)) reject(route.role, route, helperCallReason);
+    if (route.role === 'second-voice' && (scoped.some(codexHelperCall) ||
+        codexStream.some(event => ['item.started', 'item.updated', 'item.completed'].includes(event.type) &&
+          event.item?.type === 'collab_tool_call'))) {
+      reject(route.role, route, 'второе мнение вызвало помощника');
+    }
     const failure = codexTurnFailure(scoped, turn);
     if (failure) reject(route.role, route, `инструмент Codex вернул ошибку: ${failure}`);
     return { model: context.model, effort: context.effort, turn };
@@ -526,9 +529,7 @@ function runCodexVoice(route, options) {
       !records.some(event => event.type === 'event_msg' && event.payload?.type === 'task_complete' && event.payload.turn_id === turn)) {
     reject(route.role, route, 'журнал Codex не подтвердил завершённый свежий ход');
   }
-  const proof = verifyAgentModel(records, route, { turn });
-  if (events.some(event => ['item.started', 'item.updated', 'item.completed'].includes(event.type) &&
-      event.item?.type === 'collab_tool_call')) reject(route.role, route, helperCallReason);
+  const proof = verifyAgentModel(records, route, { turn, codexStream: events });
   const final = events.filter(event => event.type === 'item.completed' && event.item?.type === 'agent_message').at(-1);
   if (!final || !events.some(event => event.type === 'turn.completed') ||
       events.some(event => ['error', 'turn.failed'].includes(event.type) || event.item?.type === 'error')) {
