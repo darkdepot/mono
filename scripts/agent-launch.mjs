@@ -137,7 +137,7 @@ const codexTaskStart = event => event.type === 'event_msg' && event.payload?.typ
 const unknownCodexResult = 'неизвестный вид результата инструмента';
 const incompleteCodexCommand = 'команда не завершилась к концу хода';
 const codexCommand = call => call.type === 'function_call' && ['exec_command', 'write_stdin'].includes(call.name);
-const codexExternalFunction = call => /^(?:mcp__|web(?:$|[._]))/u.test(call.namespace || call.name);
+const codexExternalFunction = call => call.type === 'function_call' && /^(?:mcp__|web(?:$|[._]))/u.test(call.namespace || call.name);
 
 function parseJson(text) {
   try { return JSON.parse(text); }
@@ -248,11 +248,13 @@ function codexTurnFailure(events, turn) {
       ? codexCustomFailure(call, row.output, pendingSessions)
       : codexFunctionFailure(call, row.output, pendingSessions);
     if (failure) return failure;
-    if (call.type === 'function_call' && codexExternalFunction(call)) externalCalls.add(row.call_id);
+    if (codexExternalFunction(call)) externalCalls.add(row.call_id);
   }
 
-  if (pendingSessions.size || pendingCommands.size || [...calls.values()].some(codexCommand)) return incompleteCodexCommand;
-  if ([...calls.values()].some(call => call.type === 'custom_tool_call') ||
+  const pendingCalls = [...calls.values()];
+  if (pendingSessions.size || pendingCommands.size || pendingCalls.some(codexCommand)) return incompleteCodexCommand;
+  if (pendingCalls.some(codexExternalFunction)) return 'вызов MCP или веба не завершился к концу хода';
+  if (pendingCalls.some(call => call.type === 'custom_tool_call') ||
       [...externalCalls].some(id => !externalResults.has(id))) return unknownCodexResult;
 }
 

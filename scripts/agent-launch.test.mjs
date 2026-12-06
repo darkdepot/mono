@@ -288,6 +288,8 @@ test('Codex rejects each failed or unrecognized result in the selected turn', as
     ['result without a call', [functionOutput(commandOutput(0))], /без парного вызова/],
     ['custom result paired with a function call', [functionCall('exec', 'script'), customOutput(completedScript)], /без парного вызова/],
     ['unknown output', [command, codexResponse('future_output', { call_id: 'call' })], /неизвестный вид результата/],
+    ['direct MCP call interrupted before its result', [functionCall('mcp__linear__get_issue')], /вызов MCP или веба не завершился/],
+    ['direct web call answered only in the next turn', [functionCall('web.run'), taskStart('next'), functionOutput('[]')], /вызов MCP или веба не завершился/],
     ['direct web output without service evidence', [functionCall('web.run'), functionOutput('[]')], /неизвестный вид результата/],
     ['direct Linear output without service evidence', [functionCall('mcp__linear__get_issue'), functionOutput('{}')], /неизвестный вид результата/],
   ];
@@ -295,6 +297,17 @@ test('Codex rejects each failed or unrecognized result in the selected turn', as
     await t.test(name, () => assert.throws(() => verifyTurn(...events), error =>
       codexToolError(error) && reason.test(error.message)));
   }
+});
+
+test('Codex accepts direct MCP and web calls with matching results in the selected turn', () => {
+  assert.deepEqual(verifyTurn(
+    functionCall('mcp__linear__get_issue', 'linear'),
+    functionCall('web.run', 'web'),
+    codexEvent('item_completed', { item: { type: 'McpToolCall', id: 'linear', status: 'completed', result: { isError: false } } }),
+    functionOutput('{}', 'linear'),
+    codexEvent('item_completed', { item: { type: 'Extension', kind: 'web.search', id: 'web' } }),
+    functionOutput('[]', 'web'),
+  ), expectedCodexProof);
 });
 
 test('Codex code mode reads service outcomes for commands, MCP and web', async t => {
