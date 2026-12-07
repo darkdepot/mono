@@ -225,6 +225,13 @@ QA_PORT=<port> QA_OUTPUT_DIR=<evidence>/playwright npx playwright test --config 
 
 <!-- mono-qa product: Mono Agent Workflow -->
 
+Для оркестратора с тестировщиком на GPT [qa.mjs launch-gpt](qa-gpt-launch.md)
+запускает сам рецепт на хосте. Он читает блок `qa` из `origin/main`,
+записывает `install`, `ready.command` и `start` в одном `.cast`, сохраняет
+коды шагов и текст проигрывания. При расхождении блока `qa` в копии пак
+выставляет `unverified`. Ожидания, требующие других действий на хосте, остаются
+`unverified`, пока у тестировщика нет подтверждённых результатов.
+
 Источник — проверяемая версия пака, данные — его локальные скрипты и fixtures.
 Сеть, настоящий продукт и порт серверу не нужны. В `ship` создать detached
 worktree, сохранив основной checkout и его ветку:

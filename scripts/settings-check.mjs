@@ -27,6 +27,7 @@ import { validateConfig } from './project-config.mjs';
 import { ROLE_LABELS } from './settings-show.mjs';
 import { deliveryReadiness, workerTransport } from './worker-transport.mjs';
 import { checkSettingsModels } from './login-preflight.mjs';
+import { gptQaModeRefusal } from './qa-recipe.mjs';
 
 const OWN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // The full-set marker (S12): a pack whose defaults file carries it reads a rewritten file. Later releases keep it (U17).
@@ -292,7 +293,15 @@ function workerAssignments(config, packRoot) {
   });
 }
 
-function releaseCheck(role, route, override, models, errors, warnings) {
+function releaseCheck(role, route, config, models, errors, warnings) {
+  const override = config.models?.roles?.[role];
+  if (role === 'qa' && route.engine === models.families.gpt) {
+    const reason = gptQaModeRefusal(config);
+    if (reason) {
+      errors.add(`qa (${route.model}): ${reason}`);
+      return false;
+    }
+  }
   if (route.engine !== models.families.gpt || !['model', 'engine', 'transport'].some(field => override?.[field] !== undefined)) return true;
   if (models.unreleasedGptRoles?.includes(role)) {
     errors.add(`${role} (${route.model}): ${role === 'scout' ? 'разведчики' : 'этапы'} на GPT ещё не выпущены`);
@@ -317,6 +326,10 @@ async function checkChangedModels(before, after, options) {
   let claudeWorker;
   try {
     for (const warning of workerChoiceWarnings(before, after, options)) warnings.add(warning);
+    if (gptQaModeRefusal(after)) {
+      const qa = routeFor('qa', after, 'claude-code', packRoot, defaults);
+      if (!releaseCheck('qa', qa, after, defaults, errors, warnings)) throw new Error([...errors].join('; '));
+    }
     if (isDeepStrictEqual(before.models, after.models)) return [...warnings];
     claudeWorker = workerAssignments({ ...after, orchestration: { transport: options.transport } }, packRoot)
       .some(({ name }) => name === 'claude-cli');
@@ -333,7 +346,7 @@ async function checkChangedModels(before, after, options) {
         try { prior = routeFor(role, before, host, packRoot, defaults, false); } catch { /* Allow correcting the invalid route. */ }
         const routeChanged = !isDeepStrictEqual(prior, route);
         if (!routeChanged && !edits.includes(role)) continue;
-        if (!releaseCheck(role, route, next[role], defaults, errors, warnings)) continue;
+        if (!releaseCheck(role, route, after, defaults, errors, warnings)) continue;
         if (routeChanged && !changed.some(([name, other]) => name === role && isDeepStrictEqual(route, other))) changed.push([role, route]);
       }
     }
@@ -346,7 +359,7 @@ async function checkChangedModels(before, after, options) {
 
 function callableRoles(config, sessionHost, defaults, workers) {
   const roles = ['idea-helper', 'scout', 'second-voice', 'code-review', 'code-review-checker'];
-  if (config.qa?.beforeMerge !== false) roles.push('qa');
+  if (config.qa?.beforeMerge !== false || (config.models?.roles?.qa && gptQaModeRefusal(config))) roles.push('qa');
   roles.push(...workers.map(({ role }) => role).filter(Boolean));
   if (sessionHost === 'claude-code') roles.push(...Object.keys(defaults.roles).filter(role => role.startsWith('stage-')));
   return roles;
@@ -372,7 +385,7 @@ async function startupModels(config, { sessionHost, roles, packRoot, workers, ..
       const route = worker
         ? resolveWorkerRole(role, modelScope(config, [role === 'worker-claude' ? 'worker-default' : role], defaults), worker.name, { packRoot })
         : routeFor(role, config, sessionHost, packRoot, defaults);
-      if (role !== 'orchestrator' && releaseCheck(role, route, config.models?.roles?.[role], defaults, errors, warnings)) routes.push([role, route]);
+      if (role !== 'orchestrator' && releaseCheck(role, route, config, defaults, errors, warnings)) routes.push([role, route]);
     } catch (error) { errors.add(error.message.includes(role) ? error.message : `${role}: ${error.message}`); }
   }
   return probeRoutes(routes, errors, warnings, { packRoot, ...options, claudeWorker: workers.some(({ name }) => name === 'claude-cli') });

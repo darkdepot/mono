@@ -76,3 +76,8 @@ export const STATE_MUTEX_FILE = "state-mutex.db";
 export function withStateMutex(root, action, { busyMs = MUTEX_BUSY_MS } = {}) {
   return hold(path.join(realFolder(root, ["qa"]), STATE_MUTEX_FILE), "qa/state.json", action, busyMs);
 }
+
+export function withTerminalRecipeMutex(root, action) {
+  const dir = realFolder(root, ["qa"]);
+  return hold(path.join(dir, "terminal-recipe-mutex.db"), "terminal QA recipe", action, 0);
+}

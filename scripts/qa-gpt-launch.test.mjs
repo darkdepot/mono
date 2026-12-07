@@ -1,0 +1,253 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { CONFIG_FILE, packDefaults } from './settings.mjs';
+import { writeQaFixtureInputs } from './fixtures/qa-publication.mjs';
+import { qaDeliveryState } from './qa-gate.mjs';
+import { confirmQaPublication, formatQaPublication } from './qa-publication.mjs';
+import { reportCertificate } from './qa-certificate.mjs';
+
+const qa = path.join(import.meta.dirname, 'orchestrator/qa.mjs');
+const login = path.join(import.meta.dirname, 'test-fixtures/fake-login-probe.mjs');
+const { model, effort } = packDefaults().models.roles.qa.gpt;
+const issueBody = '# Что сделать\n\nТочный текст задачи.\n\n# Исключение\n\nПоследняя оговорка меняет вердикт.\n';
+
+function fixture(t, { mode = 'terminal', drift = false, tester = 'passed', kind, qaMode = 'ship' } = {}) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-gpt-qa-test-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, 'repo'), bin = path.join(root, 'bin');
+  fs.mkdirSync(repo); fs.mkdirSync(bin);
+  const write = (name, data) => {
+    const file = path.join(root, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, typeof data === 'string' ? data : JSON.stringify(data));
+    return file;
+  };
+  const executable = (name, body) => fs.chmodSync(write(`bin/${name}`, `#!${process.execPath}\n${body}`), 0o700);
+  const git = (...args) => {
+    const result = spawnSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+      '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], { cwd: repo, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  const recipe = { mode, install: ["printf '%s\\n' 'install exact ; $literal'"],
+    ready: { command: "printf 'ready: '; git rev-parse HEAD", identity: 'copy SHA' },
+    start: mode === 'terminal' ? "printf '%s\\n' \"start exact with a ' and a \\\$literal\"" : 'fixture $QA_PORT',
+    data: { source: 'synthetic', description: 'local fixture' }, forbiddenActions: ['external writes'],
+    skills: { indexFile: 'evals/index.json', hosts: ['claude', 'codex'], perChange: false } };
+  const config = { projectName: 'QA Fixture', qa: { ...recipe, beforeMerge: true }, models: { roles: { qa: { model: 'gpt-latest' } } } };
+  git('init', '-b', 'main');
+  const cfg = write(`repo/${CONFIG_FILE}`, config);
+  git('add', '.'); git('commit', '-m', 'trusted recipe');
+  const base = git('rev-parse', 'HEAD');
+  git('update-ref', 'refs/remotes/origin/main', base);
+  write('repo/product.txt', 'exact checked head');
+  if (drift) write(`repo/${CONFIG_FILE}`, { ...config, qa: { ...config.qa, start: 'echo wrong recipe from copy' } });
+  git('add', '.'); git('commit', '-m', 'checked head');
+  const head = git('rev-parse', 'HEAD');
+  const f = writeQaFixtureInputs({ root, issue: 'TEST-585', base, head, mode: qaMode, kind });
+  const expectedFile = write('expected.json', f.expected), issueFile = write('issue.md', issueBody);
+  const modelCalls = path.join(root, 'codex-call.json');
+  executable('asciinema', `
+    const fs = require('node:fs'), { spawnSync } = require('node:child_process');
+    const args = process.argv.slice(2);
+    if (args[0] === 'convert') { fs.copyFileSync(args[1], args[2]); process.exit(0); }
+    if (args[0] !== 'rec' || !args.includes('--headless') || !args.includes('--return')) process.exit(9);
+    const checks = spawnSync('bash', ['-c', args[args.indexOf('-c') + 1]], { encoding: 'utf8' });
+    fs.writeFileSync(args.at(-1), checks.stdout + checks.stderr);
+    process.exit(checks.status);
+  `);
+  executable('script', `
+    const fs = require('node:fs'), args = process.argv.slice(2);
+    const video = process.platform === 'darwin' ? args.at(-1) : args.at(-2).match(/'([^']+)'$/)[1];
+    fs.copyFileSync(video, process.platform === 'darwin' ? args[1] : args.at(-1));
+  `);
+  executable('codex', `
+    const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path');
+    const args = process.argv.slice(2);
+    if (args[0] === 'debug') {
+      console.log(JSON.stringify({ models: [{ slug: ${JSON.stringify(model)}, supported_reasoning_levels: [{ effort: ${JSON.stringify(effort)} }] }] }));
+      process.exit(0);
+    }
+    const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+    const state = ${JSON.stringify(f.dir)}, tester = ${JSON.stringify(tester)};
+    const launch = read(path.join(state, 'task-launch.json'));
+    const short = launch.kind === 'no-behavior';
+    const progress = short ? null : read(path.join(state, 'task-progress.json'));
+    assert.ok(short || progress.closedAt === null);
+    const expected = read(path.join(state, 'task-expected.json'));
+    const host = path.join(state, 'host-' + launch.id);
+    const inputs = read(path.join(host, 'inputs.json'));
+    const prompt = fs.readFileSync(0, 'utf8');
+    const git = (...args) => require('node:child_process').execFileSync('git', ['-C', inputs.copy, ...args], { encoding: 'utf8' }).trim();
+    assert.equal(git('rev-parse', 'HEAD'), inputs.checkedHead);
+    assert.equal(git('remote', '-v'), '');
+    assert.equal(fs.readFileSync(path.join(inputs.copy, 'product.txt'), 'utf8'), 'exact checked head');
+    const catalog = read(JSON.parse(args.find(arg => arg.startsWith('model_catalog_json=')).split('=')[1]));
+    fs.writeFileSync(${JSON.stringify(modelCalls)}, JSON.stringify({ args, cwd: process.cwd(), temp: process.env.TMPDIR,
+      launch, inputs, prompt, catalog, home: process.env.CODEX_HOME, keyReceived: Boolean(process.env.OPENAI_API_KEY) }));
+    const thread = '12345678-9012-3456-7890-123456789012', turn = 'fixture-turn';
+    const rollout = [
+      { type: 'session_meta', payload: { id: thread } },
+      { type: 'event_msg', payload: { type: 'task_started', turn_id: turn } },
+      { type: 'turn_context', payload: { turn_id: turn, model: launch.model, effort: tester === 'wrong effort' ? 'low' : launch.effort } },
+      ...(tester === 'helper' ? [{ type: 'response_item', payload: { type: 'function_call', namespace: 'collaboration', name: 'spawn_agent' } }] : []),
+      { type: 'event_msg', payload: { type: 'task_complete', turn_id: turn } },
+    ];
+    const sessions = path.join(process.env.CODEX_HOME, 'sessions');
+    fs.mkdirSync(sessions);
+    fs.writeFileSync(path.join(sessions, 'rollout-' + thread + '.jsonl'), rollout.map(row => JSON.stringify(row)).join('\\n'));
+    const verdict = tester === 'unverified' ? 'unverified' : 'passed';
+    const { issue, head, base, scope, kind, mode, recipeSource } = expected;
+    const cert = { issue, head, base, scope, kind, mode, recipeSource, verdict, gateEligible: mode === 'ship',
+      ...(short ? { reason: launch.videoOmissionReason } : { pass: progress.pass, items: expected.expectedItems.map(item => ({
+        ...item, outcome: verdict, evidence: verdict === 'passed' ? [launch.mainVideo] : [],
+        ...(verdict === 'unverified' ? { reason: 'Рецепт не наблюдал этот сценарий' } : {}),
+      })) }) };
+    if (tester === 'bad expectation') cert.items[0].expectation = 'подменённое ожидание';
+    const report = { launchId: launch.id, family: 'gpt', mainVideo: launch.mainVideo, report: 'Видимый отчёт',
+      certificate: 'mono-qa certificate\\n' + JSON.stringify(cert) };
+    fs.writeFileSync('report.json', JSON.stringify(report));
+    console.log(JSON.stringify({ type: 'thread.started', thread_id: thread }));
+    console.log(JSON.stringify({ type: 'turn.completed' }));
+  `);
+  const auth = write('auth/auth.json', {});
+  const launch = (overrides = {}, extra = []) => spawnSync(process.execPath, [qa, 'launch-gpt', '--root', root, '--issue', f.issue, '--head', head,
+    '--repo', repo, '--config', cfg, '--expected', expectedFile, '--issue-file', issueFile,
+    ...(qaMode === 'ship' ? ['--ship-report', f.shipReport] : []), ...extra],
+  { encoding: 'utf8', env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH, CODEX_HOME: path.dirname(auth),
+    MONO_LOGIN_PROBE_BIN: login, MONO_FAKE_LOGIN: JSON.stringify(overrides), OPENAI_API_KEY: 'fixture-key' } });
+  const read = name => JSON.parse(fs.readFileSync(name, 'utf8'));
+  const gate = () => qaDeliveryState({ ...f, config });
+  const confirm = ({ launch }) => {
+    const bodyFile = write('body.md', formatQaPublication(f));
+    const downloadedFile = path.join(root, 'download.cast');
+    if (launch.mainVideo) fs.copyFileSync(launch.mainVideo, downloadedFile);
+    return confirmQaPublication({ ...f, launchId: launch.id, commentId: 'readback-comment', bodyFile,
+      ...(launch.mainVideo ? { attachmentId: 'readback-attachment', downloadedFile } : {}) });
+  };
+  return { ...f, launch, read, gate, confirm, modelCalls, base, repo, cfg };
+}
+
+const success = run => {
+  assert.equal(run.status, 0, run.stderr);
+  return JSON.parse(run.stdout);
+};
+
+test('MONO-585: terminal QA executes main recipe, opens a bounded Codex session and publishes through existing gate', t => {
+  const f = fixture(t);
+  const outcome = success(f.launch());
+  const call = f.read(f.modelCalls);
+  assert.equal(call.launch.model, model);
+  assert.equal(call.launch.effort, effort);
+  assert.equal(outcome.session.model, model);
+  assert.equal(outcome.session.effort, effort);
+  assert.equal(f.read(path.join(f.dir, 'task-progress.json')).closedBy, 'certificate');
+  assert.ok(call.prompt.endsWith(issueBody));
+  assert.ok(call.prompt.includes('skills/qa/SKILL.md'));
+  assert.ok(call.prompt.includes('проход 1'));
+  assert.equal(outcome.launch.id, call.launch.id);
+  assert.ok(!call.args.includes('--ephemeral'));
+  assert.ok(call.args.includes('workspace-write'));
+  for (const flag of ['approval_policy="never"', 'mcp_servers={}', 'web_search="disabled"',
+    'features.apps=false', 'agents.enabled=false', 'features.multi_agent=false', 'features.multi_agent_v2=false',
+    'sandbox_workspace_write.network_access=false', 'sandbox_workspace_write.exclude_slash_tmp=true',
+    'sandbox_workspace_write.exclude_tmpdir_env_var=true', '--ignore-user-config', '--ignore-rules'])
+    assert.ok(call.args.includes(flag), flag);
+  assert.deepEqual(call.catalog.models[0].experimental_supported_tools, []);
+  assert.equal(call.catalog.models[0].multi_agent_version, 'disabled');
+  assert.equal(call.catalog.models[0].supports_search_tool, false);
+  assert.equal(call.keyReceived, false);
+  assert.equal(call.cwd, path.join(f.dir, 'gpt-' + outcome.launch.id));
+  const roots = call.args.find(arg => arg.startsWith('sandbox_workspace_write.writable_roots='));
+  assert.deepEqual(JSON.parse(roots.split('=')[1]), [call.cwd, call.temp]);
+  const protectedPaths = ['task-expected.json', 'task-progress.json', 'task-launch.json', 'task-publication.json']
+    .map(name => path.join(f.dir, name)).concat(call.inputs.copy, outcome.inputsFile, outcome.launch.mainVideo, outcome.session.transcript);
+  for (const protectedPath of protectedPaths)
+    assert.ok(![call.cwd, call.temp].some(folder => protectedPath.startsWith(folder + path.sep)));
+  assert.ok(!call.home.startsWith(call.cwd + path.sep) && !call.home.startsWith(call.temp + path.sep));
+  assert.equal(fs.readFileSync(call.inputs.recipe.resultsFile, 'utf8'), 'install[0]\t0\nready.command\t0\nstart\t0\n');
+  assert.match(fs.readFileSync(call.inputs.recipe.transcript, 'utf8'), /install exact ; \$literal[\s\S]*start exact with a ' and a \$literal/);
+  assert.match(f.gate().reason, /не опубликовано/);
+  assert.equal(f.confirm(outcome).launchId, outcome.launch.id);
+  assert.equal(f.gate().state, 'passed');
+});
+
+test('MONO-585: a changed QA block cannot replace host steps or produce passed', t => {
+  const f = fixture(t, { drift: true });
+  const outcome = success(f.launch());
+  const inputs = f.read(outcome.inputsFile);
+  assert.equal(inputs.recipeChanged, true);
+  assert.doesNotMatch(fs.readFileSync(inputs.recipe.transcript, 'utf8'), /wrong recipe from copy/);
+  assert.match(fs.readFileSync(inputs.recipe.transcript, 'utf8'), /start exact/);
+  const cert = reportCertificate(f.read(outcome.reportFile));
+  assert.equal(cert.verdict, 'unverified');
+  assert.equal(cert.items[0].outcome, 'unverified');
+  assert.match(cert.items[0].reason, /отличается от origin\/main/);
+  f.confirm(outcome);
+  assert.match(f.gate().reason, /QA unverified/);
+});
+
+test('MONO-585: unsupported expectations remain unverified and stop the gate after publication', t => {
+  const f = fixture(t, { tester: 'unverified' });
+  const outcome = success(f.launch());
+  assert.equal(outcome.verdict, 'unverified');
+  f.confirm(outcome);
+  assert.match(f.gate().reason, /QA unverified/);
+});
+
+test('MONO-585: stopped turns and invalid certificates leave no accepted report', t => {
+  for (const [tester, reason] of [
+    ['helper', /тестировщик вызвал помощника/], ['wrong effort', /не подтвердил модель и усилие/],
+    ['bad expectation', /expectation text or source changed/],
+  ]) {
+    const f = fixture(t, { tester });
+    const result = f.launch();
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, reason);
+    assert.equal(fs.existsSync(path.join(f.dir, 'task-report.json')), false);
+    assert.equal(f.read(path.join(f.dir, 'task-progress.json')).closedAt, null);
+  }
+});
+
+test('MONO-585: unsupported mode, missing model and missing login stop before opening or running a pass', t => {
+  const modes = [
+    [{ mode: 'web' }, {}, /тестировщик на GPT для web и mobile ещё не выпущен/],
+    [{ mode: 'mobile' }, {}, /тестировщик на GPT для web и mobile ещё не выпущен/],
+    [{}, { codex: false }, /qa \(.*\).*войди в Codex/],
+    [{}, {}, /модели gpt-fixture-missing \(qa\) нет в каталоге/],
+  ];
+  for (const [options, login, reason] of modes) {
+    const f = fixture(t, options);
+    if (reason.source.includes('gpt-fixture-missing')) {
+      const config = f.read(f.cfg);
+      config.models.roles.qa = { engine: 'codex', model: 'gpt-fixture-missing', effort };
+      fs.writeFileSync(f.cfg, JSON.stringify(config));
+    }
+    const result = f.launch(login);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, reason);
+    assert.equal(fs.existsSync(path.join(f.dir, 'task-launch.json')), false);
+    assert.equal(fs.existsSync(f.modelCalls), false);
+  }
+});
+
+test('MONO-585: a short no-behavior run closes with the agreed reason and no attachment', t => {
+  const f = fixture(t, { kind: 'no-behavior' });
+  const result = success(f.launch({}, ['--video-omission-reason', 'Comments only']));
+  assert.equal(result.progress, null);
+  assert.equal(result.launch.mainVideo, null);
+  assert.equal(f.confirm(result).attachment, null);
+  assert.equal(f.gate().state, 'passed');
+});
+
+test('MONO-585: given-version checks only the assigned history and cannot supply a ship certificate', t => {
+  const f = fixture(t, { qaMode: 'given-version' });
+  const outcome = success(f.launch());
+  assert.equal(f.read(outcome.inputsFile).checkedHead, f.head);
+  assert.equal(outcome.progress.pass, 1);
+  assert.equal(reportCertificate(f.read(outcome.reportFile)).gateEligible, false);
+});

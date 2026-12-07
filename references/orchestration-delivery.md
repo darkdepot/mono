@@ -30,8 +30,9 @@ keeps the earlier order to the end: no recipe then means «тестировщи�
 подключён», even after a recipe was written.
 
 For connected products launch **mono:qa on the host**, on role `qa`, outside the
-worker's copy. Use the [Claude tester launch](qa-claude-launch.md) for role `qa`
-on Claude. Give it the task, approved PRD/design, current PR head, confirmed
+worker's copy. Use [Claude launch](qa-claude-launch.md) for Claude or
+[`qa.mjs launch-gpt`](qa-gpt-launch.md) for GPT on a terminal recipe. Give the
+tester the task, approved PRD/design, current PR head, confirmed
 ship certificate, current main as test-merge base and recipe. Save its expectation
 list before actions. The orchestrator publishes the saved QA report, certificate
 and main recording on the checked issue for either tester family and verifies
@@ -114,8 +115,9 @@ the tested base. Moving main alone does not restart QA.
 Use the installed `scripts/orchestrator/qa.mjs` for each host step below. All
 commands take `--root <state> --issue <KEY> --head <SHA> [--scope task|project]`.
 
-1. After saving expectations, follow the [Claude tester launch](qa-claude-launch.md)
-   when delegating on Claude. In an owner session run `open --config <file>
+1. Under orchestration use [Claude launch](qa-claude-launch.md) after saving
+   expectations or [`launch-gpt`](qa-gpt-launch.md) with the expectations file.
+   In an owner session run `open --config <file>
    --family gpt|claude --model <session model> --effort <session effort>
    --main-video <absolute path in the pass folder>`. For a short `no-behavior`
    pass use `--video-omission-reason <reason>` in place of the video flag.
@@ -125,10 +127,9 @@ commands take `--root <state> --issue <KEY> --head <SHA> [--scope task|project]`
 2. GPT writes its report and certificate in `gpt-<launch-id>/` under the pass
    folder. Only this subfolder is writable by that session within the pass folder.
    The expectations, progress, launch and confirmation files are host-owned.
-   The host saves the report with `publish --part report --file <report.json>`,
-   which preserves the submitted bytes, and settles its progress when present.
-   For early Ship passes, settlement can wait for the Ship certificate. The
-   report carries its launch id and the assigned main video path.
+   `launch-gpt` validates, saves and settles its own result. With Claude or
+   owner QA, the host uses `publish --part report --file <report.json>` and
+   settles progress when present. The report carries the launch id and video path.
 3. For either family the orchestrator publishes every verdict, including
    `failed` and `unverified`. In an owner session, the tester performs the same
    save, publish and read-back. Use `publication-body` for the comment body.
