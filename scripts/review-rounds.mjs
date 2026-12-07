@@ -80,7 +80,7 @@ const attemptDirectories = pinsFile => {
   return [...new Set([own, ...dirs])].sort();
 };
 const controlLabel = (file, pinsFile) => path.dirname(file) === path.dirname(pinsFile) ? path.basename(file) : `${path.basename(path.dirname(file))}/${path.basename(file)}`;
-export function evidenceSnapshot(evidenceRoot, pinsFile, historyDirectories = null) {
+export function evidenceSnapshot(evidenceRoot, pinsFile, historyDirectories = null, { settling = false } = {}) {
   const files = [];
   for (const directory of attemptDirectories(pinsFile)) for (const name of CONTROL_FILES) {
     const file = path.join(directory, name);
@@ -88,14 +88,14 @@ export function evidenceSnapshot(evidenceRoot, pinsFile, historyDirectories = nu
     files.push([file, { hash: crypto.createHash("sha256").update(bytes).digest("hex"), ours: true, history: false, control: true, bytes: bytes.toString("base64") }]);
   }
   files.push(...reviewGroupsSnapshot(evidenceRoot, pinsFile));
-  for (const directory of [evidenceRoot, ...(historyDirectories ?? [path.join(evidenceRoot, "history")])]) {
+  const historyLocations = new Set(historyDirectories ?? [path.join(evidenceRoot, "history")]);
+  for (const directory of new Set([evidenceRoot, ...historyLocations])) {
     if (!fs.existsSync(directory)) continue;
-    const history = directory !== evidenceRoot;
-    if (history && historyDirectories && !fs.lstatSync(directory).isDirectory())
+    const history = historyLocations.has(directory), coveredHistory = history && historyDirectories !== null;
+    if (coveredHistory && !fs.lstatSync(directory).isDirectory())
       throw new Error(`invalid receipt history directory: ${directory}`);
     for (const name of fs.readdirSync(directory).filter(name => name.endsWith(".json"))) {
       const file = path.join(directory, name);
-      const coveredHistory = history && historyDirectories !== null;
       const decision = !history && GREPTILE_DECISION_FILE.test(name);
       let bytes;
       try {
@@ -105,7 +105,11 @@ export function evidenceSnapshot(evidenceRoot, pinsFile, historyDirectories = nu
         }
         bytes = fs.readFileSync(file);
       } catch (error) {
-        if (coveredHistory && error.code !== "ENOENT") throw error;
+        if (coveredHistory && error.code !== "ENOENT") {
+          // Opening has no saved bytes yet. Settlement can restore a known file or quarantine an addition.
+          if (!settling) throw error;
+          files.push([file, { hash: "unreadable", ours: true, history }]);
+        }
         continue;
       }
       let ours = decision || coveredHistory;
@@ -142,7 +146,7 @@ export function evidenceTouched(snapshot, evidenceRoot, pinsFile, historyDirecto
       quarantineEvidence(path.dirname(directory), directory);
     }
   }
-  const before = new Map(snapshot), after = new Map(evidenceSnapshot(evidenceRoot, pinsFile, historyDirectories));
+  const before = new Map(snapshot), after = new Map(evidenceSnapshot(evidenceRoot, pinsFile, historyDirectories, { settling: true }));
   const quarantine = (file, record) => quarantineEvidence(record.history && historyDirectories ? path.dirname(path.dirname(file)) : evidenceRoot, file);
   // MONO-494 review: saved review groups of every attempt are discarded on any change, never put back: a missing cache
   // only costs a rerun, a planted one would pass unreviewed work. This attempt's (or an irregular entry) is touched evidence.

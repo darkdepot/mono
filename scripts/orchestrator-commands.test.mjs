@@ -1238,6 +1238,24 @@ test("collector launch lock error records nothing", async () => {
   });
 });
 
+test("MONO-489: an admitted round stays in flight while the launch lock is occupied", async t => {
+  await collectorAttentionFixture(async f => {
+    const { admitRound } = await import("./review-rounds.mjs");
+    const { root, issue, attempt } = f.options, request = f.request(1);
+    admitRound(root, issue, attempt, request);
+    await f.signedHistory(request);
+    const lock = path.join(root, "launch.lock");
+    atomicJson(lock, { pid: process.pid });
+    const wait = t.mock.method(Atomics, "wait", () => "timed-out");
+    try { await f.poll(); }
+    finally { wait.mock.restore(); fs.unlinkSync(lock); }
+    assert.equal(readLedger(root, issue, attempt)[0].result, null);
+    assert.match(f.lines().at(-1), /launch\.lock/);
+    await f.poll();
+    assert.equal(readLedger(root, issue, attempt)[0].result.status, "done");
+  });
+});
+
 test("collector installed scratch: gate crash leaves both locks, admitted recovery, binding checks and commands", async t => {
   const { collectorStart, collectorStop, collectorStatus, collectOnce } = await import("./orchestrator/collector.mjs");
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-collector-recovery-"));

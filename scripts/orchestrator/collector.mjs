@@ -252,9 +252,10 @@ async function runRound(options, entry, admission) {
     log(options, `round ${admission.ordinal} ${admission.collectionId}: refused: ${admission.refusal}`);
     return;
   }
+  let running;
   try {
     const pins = effectivePins(entry);
-    const running = beginCollection(admission.request.pins, admission.collectionId, pins.hostVerification === true);
+    running = beginCollection(admission.request.pins, admission.collectionId, pins.hostVerification === true);
     let evidence, keepGate = false;
     try { evidence = await collection(options, entry, admission, pins, running); }
     catch (error) { keepGate = error instanceof GateAlive; throw error; }
@@ -262,7 +263,10 @@ async function runRound(options, entry, admission) {
     recordResult(options.root, options.issue, options.attempt, admission, { status: "done", ...evidence });
     log(options, `round ${admission.ordinal} ${admission.collectionId}: done`);
   } catch (error) {
-    if (error instanceof GateAlive || error instanceof RoundWaiting) { attention(options, admission.collectionId, error.message); return; }
+    if (error instanceof GateAlive || error instanceof RoundWaiting || (!running && error.code === "ELOCKED")) {
+      attention(options, admission.collectionId, error.message);
+      return;
+    }
     recordResult(options.root, options.issue, options.attempt, admission, { status: "failed", reason: error.message });
     log(options, `round ${admission.ordinal} ${admission.collectionId}: failed: ${error.message}`);
   }

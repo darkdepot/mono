@@ -261,6 +261,50 @@ test('MONO-489: a legacy marker settles only the shared history in its original 
   assert.equal(fs.readFileSync(file, 'utf8'), '{"fixture":"pre-existing history"}\n');
 });
 
+test('MONO-489: settlement restores a covered receipt that cannot be read', t => {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-history-read-error-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const evidence = path.join(scratch, 'evidence'), pins = path.join(scratch, 'root/dispatch/MONO-1-a1/pins.json');
+  const receipt = path.join(evidence, 'history', 'receipt.json'), saved = '{"fixture":"original"}\n';
+  for (const file of [pins, receipt]) fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(pins, JSON.stringify({ evidenceRoot: evidence }));
+  fs.writeFileSync(receipt, saved);
+  const id = `preflight-collect:${'a'.repeat(40)}:1`;
+  const marker = openHostRun(evidence, id, pins);
+  const read = fs.readFileSync;
+  const mock = t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (file === receipt) throw Object.assign(new Error('fixture read denied'), { code: 'EACCES' });
+    return read(file, ...args);
+  });
+  try {
+    assert.match(settleHostRun(evidence, id, pins).touched, /evidence changed during host verification/);
+  } finally { mock.mock.restore(); }
+  assert.equal(fs.readFileSync(receipt, 'utf8'), saved);
+  assert.equal(fs.existsSync(marker), false);
+});
+
+test('MONO-489: a directory shared by a head and another attempt’s history is covered as history', t => {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-overlapping-history-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const outer = path.join(scratch, 'evidence'), inner = path.join(outer, 'history');
+  const root = path.join(scratch, 'root'), pins = path.join(root, 'dispatch/MONO-1-a1/pins.json');
+  const peer = path.join(root, 'dispatch/MONO-2-a1/pins.json');
+  for (const [file, evidenceRoot] of [[pins, inner], [peer, outer]]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ evidenceRoot }));
+  }
+  fs.mkdirSync(inner, { recursive: true });
+  const receipt = path.join(inner, 'receipt.json'), saved = '{"fixture":"peer receipt"}\n';
+  fs.writeFileSync(receipt, saved);
+  const id = `preflight-collect:${'a'.repeat(40)}:1`;
+  const marker = openHostRun(inner, id, pins);
+  const entries = JSON.parse(fs.readFileSync(marker, 'utf8')).snapshot.filter(([file]) => file === receipt);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0][1].history, true);
+  assert.equal(Buffer.from(entries[0][1].bytes, 'base64').toString(), saved);
+  settleHostRun(inner, id, pins);
+});
+
 test('MONO-494: an answer that leaves out a file it was sent is never saved, so the next collection asks again', async t => {
   const files = largeChange(30), f = fixture(t, files);
   const evidenceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-review-groups-evidence-')); t.after(() => fs.rmSync(evidenceRoot, { recursive: true, force: true }));
