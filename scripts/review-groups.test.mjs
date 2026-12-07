@@ -392,6 +392,13 @@ test('MONO-489: an unchanged read-only history directory keeps its mode and pass
   const [quarantined] = fs.readdirSync(path.join(evidence, 'quarantine'));
   assert.equal(fs.readFileSync(path.join(evidence, 'quarantine', quarantined), 'utf8'), saved);
   assert.equal(fs.existsSync(marker), false);
+
+  fs.chmodSync(history, 0o755);
+  openHostRun(evidence, id, pins);
+  fs.chmodSync(history, 0o555);
+  assert.match(settleHostRun(evidence, id, pins).touched, /evidence changed during host verification: history/);
+  assert.equal(fs.statSync(history).mode & 0o777, 0o755);
+  assert.equal(fs.existsSync(marker), false);
 });
 
 test('MONO-489: settlement retains the marker when history remains unreadable and still restores readable evidence', t => {

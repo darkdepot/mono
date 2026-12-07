@@ -82,7 +82,7 @@ const attemptDirectories = (pinsFile, reader) => {
 };
 const controlLabel = (file, pinsFile) => path.dirname(file) === path.dirname(pinsFile) ? path.basename(file) : `${path.basename(path.dirname(file))}/${path.basename(file)}`;
 
-function evidenceReader({ onError, onRepair, known = new Map() } = {}) {
+function evidenceReader({ onError, onRepair, onDirectory, known = new Map() } = {}) {
   const knownChildren = new Map();
   for (const [file, record] of known) {
     const paths = record.control ? [file, path.dirname(file)] : [file];
@@ -102,6 +102,7 @@ function evidenceReader({ onError, onRepair, known = new Map() } = {}) {
       let stat;
       try { stat = fs.lstatSync(file, { throwIfNoEntry: false }); }
       catch (error) { failed(file, error); return null; }
+      if (covered && stat?.isDirectory() && stat.uid === process.getuid?.()) onDirectory?.(file, stat.mode & 0o7777);
       if (onRepair && (covered || known.get(file)?.ours) && stat && stat.uid === process.getuid?.()) {
         // A hard-linked file may also name an inode outside the snapshot.
         const currentMode = stat.mode & 0o7777;
@@ -214,14 +215,22 @@ export function evidenceTouched(snapshot, evidenceRoot, pinsFile, historyDirecto
 function reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories, afterRestore) {
   if (historyDirectories) evidenceRoot = resolvedLocation(evidenceRoot);
   const touched = [];
-  const before = new Map(snapshot);
-  const failures = new Set(), repaired = new Set(), temporaryModes = new Map();
+  const before = new Map(), directoryModes = new Map();
+  for (const [file, record] of snapshot) {
+    if (record.hash === "directory") directoryModes.set(file, record.mode);
+    else before.set(file, record);
+  }
+  const failures = new Set(), repaired = new Set(), directoryModesToRestore = new Map();
   const reader = evidenceReader({
     known: before,
     onError: file => failures.add(file),
+    onDirectory(file, mode) {
+      const original = directoryModes.get(file);
+      if (original !== undefined && original !== mode && !directoryModesToRestore.has(file)) directoryModesToRestore.set(file, original);
+    },
     onRepair(file, mode) {
-      if (mode === undefined) repaired.add(file);
-      else temporaryModes.set(file, mode);
+      if (mode === undefined || directoryModesToRestore.has(file)) repaired.add(file);
+      else directoryModesToRestore.set(file, mode);
     },
   });
   const restore = (file, action) => {
@@ -312,7 +321,7 @@ function reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories,
     if (!failures.size) afterRestore?.();
   } finally {
     // Restore children first so restoring a parent cannot block access to them.
-    for (const [directory, mode] of [...temporaryModes].sort(([left], [right]) => right.length - left.length)) {
+    for (const [directory, mode] of [...directoryModesToRestore].sort(([left], [right]) => right.length - left.length)) {
       try {
         if (!fs.lstatSync(directory).isDirectory()) throw new Error(`invalid evidence directory: ${directory}`);
         fs.chmodSync(directory, mode);
@@ -440,8 +449,15 @@ export function openHostRun(evidenceRoot, collectionId, pinsFile, options) {
     const coveredRoots = new Set([snapshotRoot, ...Array.from(evidenceRoots(root), resolvedLocation)]);
     const historyDirectories = Array.from(coveredRoots, directory => path.join(directory, "history"));
     fs.mkdirSync(path.dirname(marker), { recursive: true });
-    atomicJson(marker, { collectionId, pinsFile, group: null, startedAt: new Date().toISOString(), historyDirectories,
-      snapshot: evidenceSnapshot(snapshotRoot, pinsFile, historyDirectories) });
+    const startedAt = new Date().toISOString();
+    // Record modes alongside file snapshots so settlement can distinguish an existing read-only directory from lost access.
+    const directories = new Map();
+    const snapshot = evidenceSnapshot(snapshotRoot, pinsFile, historyDirectories, evidenceReader({
+      onDirectory: (file, mode) => directories.set(file, { hash: "directory", mode }),
+    }));
+    for (const [file] of snapshot) directories.delete(file);
+    atomicJson(marker, { collectionId, pinsFile, group: null, startedAt, historyDirectories,
+      snapshot: snapshot.concat([...directories]) });
     return marker;
   };
   // The launch lock keeps an undispatched reader from starting before an unguarded marker becomes visible.
