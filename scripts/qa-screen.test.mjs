@@ -1,0 +1,123 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { designArtifactFingerprint } from './design-artifacts.mjs';
+import { acceptedScreenRemarks, remarksFile } from './qa-remarks.mjs';
+import { compareScreenComposition, compareScreens, readScreenDesign } from './qa-screen.mjs';
+import { screenDesignFixture } from './test-fixtures/qa-screen.mjs';
+
+const textNode = (order, text, layout) => ({ order, kind: 'text', text, layout });
+const instance = (order, component, props, children, layout) =>
+  ({ order, kind: 'instance', component, props, children, layout });
+const screen = (children, tokens = {}, layout) => ({ screen: 'Checkout', state: 'default', children, tokens, layout });
+const comparePaper = (approved, build) => compareScreenComposition(approved, build, { paper: true });
+const group = (order, children, layout) => ({ order, kind: 'group', children, layout });
+
+test('Paper compares a standalone design text to its matching text inside a build component', () => {
+  const approved = screen([textNode(1, 'Купить', { color: '#fff', padding: 4 })]);
+  const build = screen([instance(1, 'Button', {}, [
+    textNode(1, 'Купить', { color: '#fff', padding: 4, width: 200 }),
+  ], { color: '#000', padding: 20 })]);
+  assert.deepEqual(comparePaper(approved, build), []);
+});
+
+test('Paper lists instance text properties before nested texts and skips a property repeated inside the instance', () => {
+  const approved = screen([
+    textNode(1, 'Купить'), textNode(2, 'Сейчас'), textNode(3, 'Описание'),
+  ]);
+  const build = screen([instance(1, 'Card', { title: 'Описание', text: 'Сейчас', label: 'Купить' }, [
+    textNode(1, 'Описание'),
+  ])]);
+  assert.deepEqual(comparePaper(approved, build), []);
+
+  build.children[0].props.label = 'Продать';
+  assert.deepEqual(comparePaper(approved, build), [
+    { point: 'texts/1', kind: 'visible', description: 'Ожидалось "Купить". Получено "Продать".' },
+  ]);
+});
+
+test('Paper matches repeated texts in occurrence order and still reports a different screen order', () => {
+  const approved = screen([
+    textNode(1, 'Buy', { color: '#fff' }), textNode(2, 'Details'), textNode(3, 'Buy', { color: '#000', padding: 4 }),
+  ]);
+  const build = screen([group(1, [
+    textNode(1, 'Buy', { color: '#fff' }), textNode(2, 'Buy', { color: '#f00', padding: 8 }), textNode(3, 'Details'),
+  ])]);
+
+  assert.deepEqual(comparePaper(approved, build), [
+    { point: 'texts/2', kind: 'visible', description: 'Ожидалось "Details". Получено "Buy".' },
+    { point: 'texts/3', kind: 'visible', description: 'Ожидалось "Buy". Получено "Details".' },
+    { point: 'children/3/layout/color', kind: 'visible', description: 'Ожидалось "#000". Получено "#f00".' },
+    { point: 'children/3/layout/padding', kind: 'visible', description: 'Ожидалось 4. Получено 8.' },
+  ]);
+});
+
+test('Paper compares only shared layout keys for a text supplied by an instance property', () => {
+  const approved = screen([textNode(1, 'Buy', { padding: 4, type: { weight: 700, color: 'text/brand' } })],
+    { 'text/brand': '#fff' });
+  const build = screen([instance(1, 'Button', { label: 'Buy' }, undefined, { type: { color: '#000', width: 200 } })]);
+  assert.deepEqual(comparePaper(approved, build), [
+    { point: 'children/1/layout/type/color', kind: 'visible', description: 'Ожидалось "#fff". Получено "#000".' },
+  ]);
+  build.children[0].layout.type.color = '#fff';
+  assert.deepEqual(comparePaper(approved, build), []);
+});
+
+test('Paper confirms group-only tokens from build layout literals without comparing container positions', () => {
+  const approved = screen([group(1, [textNode(1, 'Buy')], {
+    horizontal: { padding: 'space/4', gap: 8, gap_token: 'space/2' },
+  })], { 'space/4': 16, 'space/2': 8 });
+  const build = screen([instance(1, 'Button', {}, [textNode(1, 'Buy')], {
+    vertical: { padding: 16, gap: 8 },
+  })]);
+
+  assert.deepEqual(comparePaper(approved, build), []);
+  build.children[0].layout.vertical.gap = 12;
+  assert.deepEqual(comparePaper(approved, build).map(row => row.point), ['tokens/space/2']);
+});
+
+test('Paper cannot use a coincidental layout literal to confirm a token also used by unmatched text', () => {
+  const approved = screen([group(1, [textNode(1, 'Buy', { padding: 'space/4' })], { padding: 'space/4' })],
+    { 'space/4': 16 });
+  const build = screen([group(1, [textNode(1, 'Sell')], { padding: 16 })]);
+  assert.deepEqual(comparePaper(approved, build).map(row => row.point), ['texts/1', 'tokens/space/4']);
+});
+
+test('Paper reports extra or missing texts without comparing a missing text to another node', () => {
+  const approved = screen([textNode(1, 'Buy', { color: '#fff' })]);
+  assert.deepEqual(comparePaper(approved, screen([])).map(row => row.point), ['texts/count']);
+  const build = screen([textNode(1, 'Buy', { color: '#fff' }), textNode(2, 'Details')]);
+  assert.deepEqual(comparePaper(approved, build).map(row => row.point), ['texts/count']);
+});
+
+test('Paper continues to honor a persisted remark keyed by the original nested design path', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-qa-screen-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const issue = 'EXAMPLE-1', head = 'a'.repeat(40);
+  const fixture = screenDesignFixture(path.join(root, 'approved'), issue, { tool: 'paper' });
+  const snapshot = path.join(path.dirname(fixture.manifest), 'design');
+  const manifest = JSON.parse(fs.readFileSync(fixture.manifest, 'utf8'));
+  fixture.approved.children = [group(1, [textNode(1, 'Buy', { color: '#fff' })])];
+  fs.writeFileSync(path.join(snapshot, '01-settings-default.json'), JSON.stringify(fixture.approved));
+  manifest.images = designArtifactFingerprint(snapshot, manifest.files);
+  fs.writeFileSync(fixture.manifest, JSON.stringify(manifest));
+  const design = readScreenDesign(fixture.manifest, issue);
+  const input = fixture.capture(root, head, build => {
+    build.children = [instance(1, 'Button', {}, [textNode(1, 'Buy', { color: '#000' })])];
+  });
+  input.images = design.images;
+
+  const remark = { status: 'принято', screen: 'Settings', point: 'default/children/1/1/layout/color',
+    description: 'Ожидалось "#fff". Получено "#000".' };
+  fs.writeFileSync(remarksFile(root, issue), JSON.stringify({ issue, remarks: [remark] }));
+
+  const holding = compareScreens(design, input, { head }).holding;
+  assert.deepEqual(holding.map(({ screen, point, description }) => ({ screen, point, description })), [
+    { screen: remark.screen, point: remark.point, description: remark.description },
+  ]);
+  const checked = compareScreens(design, input, { head, accepted: acceptedScreenRemarks(root, issue) });
+  assert.deepEqual(checked.holding, []);
+  assert.deepEqual(checked.accepted, holding);
+});
