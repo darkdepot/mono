@@ -133,6 +133,7 @@ function restoreVoidable(file, bytes) {
 }
 // Restore earlier evidence and quarantine additions within the scope recorded by the marker.
 export function evidenceTouched(snapshot, evidenceRoot, pinsFile, historyDirectories = null) {
+  if (historyDirectories) evidenceRoot = resolvedLocation(evidenceRoot);
   const touched = [];
   for (const directory of historyDirectories ?? []) {
     const stat = fs.lstatSync(directory, { throwIfNoEntry: false });
@@ -222,7 +223,7 @@ function evidenceRoots(root) {
   for (const pinsFile of dispatchPinPaths(root)) {
     let evidenceRoot;
     try { ({ evidenceRoot } = readJson(pinsFile)); } catch { continue; }
-    if (typeof evidenceRoot === "string" && path.isAbsolute(evidenceRoot)) roots.add(resolvedLocation(evidenceRoot));
+    if (typeof evidenceRoot === "string" && path.isAbsolute(evidenceRoot)) roots.add(evidenceRoot);
   }
   return roots;
 }
@@ -293,11 +294,12 @@ export function openHostRun(evidenceRoot, collectionId, pinsFile, options) {
     const collecting = runningCollection(root, run => run.pins.file !== pinsFile);
     if (collecting) throw new HostRunBusy(`collection ${collecting.collectionId} is running for another attempt; ` +
       "nothing ran and no round is spent, request this head again after it ends");
-    evidenceRoot = resolvedLocation(evidenceRoot);
-    const historyDirectories = [...new Set([evidenceRoot, ...evidenceRoots(root)])].map(directory => path.join(directory, "history"));
+    const snapshotRoot = resolvedLocation(evidenceRoot);
+    const coveredRoots = new Set([snapshotRoot, ...Array.from(evidenceRoots(root), resolvedLocation)]);
+    const historyDirectories = Array.from(coveredRoots, directory => path.join(directory, "history"));
     fs.mkdirSync(path.dirname(marker), { recursive: true });
     atomicJson(marker, { collectionId, pinsFile, group: null, startedAt: new Date().toISOString(), historyDirectories,
-      snapshot: evidenceSnapshot(evidenceRoot, pinsFile, historyDirectories) });
+      snapshot: evidenceSnapshot(snapshotRoot, pinsFile, historyDirectories) });
     return marker;
   };
   // The launch lock keeps an undispatched reader from starting before an unguarded marker becomes visible.
@@ -402,7 +404,7 @@ export function settleHostRun(evidenceRoot, collectionId, pinsFile, { keepMarker
   const marker = hostRunMarker(evidenceRoot, collectionId);
   return settleUnderLock(hostRunRoot(pinsFile), marker, state => {
     if (state.collectionId !== collectionId || state.pinsFile !== pinsFile) return null;
-    const touched = evidenceTouched(state.snapshot ?? [], state.historyDirectories ? resolvedLocation(evidenceRoot) : evidenceRoot, pinsFile, state.historyDirectories);
+    const touched = evidenceTouched(state.snapshot ?? [], evidenceRoot, pinsFile, state.historyDirectories);
     const read = reread?.();
     if (!keepMarker) fs.rmSync(marker, { force: true });
     return { touched, read };
