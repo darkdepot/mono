@@ -5,16 +5,25 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { validateQaConfig } from './qa-recipe.mjs';
-import { qaDeliveryState, qaRecipeDigest, qaRecipeSource, requireQaPassed, closePolish, writeHostState, advanceHostState, keepConfirmedGate } from './qa-gate.mjs';
+import { qaDeliveryState as readGate, qaRecipeDigest, qaRecipeSource, requireQaPassed as requireGate, closePolish as closeGate, writeHostState, advanceHostState, keepConfirmedGate } from './qa-gate.mjs';
 import { startPass, recordStep, pausePass, settlePass, progressFile, newRulesBuild, publishPassFile } from './qa-progress.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
 import { parsePmsetLog, detectSleep, readPmsetLog, sleepByGap } from './qa-sleep.mjs';
 import { readRemarks, transferCertificateRemarks, polishRemarks, addRemarks, applyRemarkOutcomes, acceptScreenRemark, screenRoundStatus } from './qa-remarks.mjs';
 import { screenDesignFixture } from './test-fixtures/qa-screen.mjs';
+import { pinLegacyQaFixtureReports } from './test-fixtures/qa-publication.mjs';
 import { sleepCheck } from './orchestrator/qa.mjs';
 
 // MONO-529: a second process using the QA mutexes; its spec is JSON data, never code.
 const probeScript = path.resolve('scripts/fixtures/qa-mutex-probe.mjs');
+
+const fromLegacyFixture = check => input => {
+  pinLegacyQaFixtureReports(input.root);
+  return check(input);
+};
+const qaDeliveryState = fromLegacyFixture(readGate);
+const requireQaPassed = fromLegacyFixture(requireGate);
+const closePolish = fromLegacyFixture(closeGate);
 
 // The gate result without the four lists (MONO-520), for shape assertions written before them.
 const core = ({ lists, ...rest }) => rest;
@@ -127,6 +136,23 @@ test('MONO-612 settling seals the final screen evidence and rejects a replacemen
   assert.throws(() => requireQaPassed(f.input), /differs from the published QA captures/);
   publishPassFile({ ...scope, part: 'report', value: report });
   assert.throws(() => requireQaPassed(f.input), /differs from the published QA captures/, 'republishing the same report keeps its binding');
+});
+
+test('MONO-641 merge and pass settlement require saved screen capture digests', t => {
+  const f = fixture(t), saved = f.save();
+  f.saveState();
+  const scope = { ...f.input, scope: 'task' };
+  const design = screenDesignFixture(path.join(f.root, 'approved'), f.issue);
+  saved.expected.screenDesigns = [{ manifest: design.manifest, images: design.images }];
+  saved.cert.screenComparison = [design.capture(f.root, f.head)];
+  saved.flush();
+  assert.throws(() => requireQaPassed(f.input), /differs from the published QA captures/);
+
+  saved.cert.pass = startPass(scope).pass;
+  saved.flush();
+  const unsettled = settlePass(scope);
+  assert.equal(unsettled.action, 'waiting');
+  assert.match(unsettled.reason, /differs from the published QA captures/);
 });
 
 test('MONO-612 final polish QA inherits only matching acceptance from its source task', t => {
@@ -631,6 +657,7 @@ test('MONO-484 gate opens on a valid scoped recheck and fails clearly when the p
 
 test('MONO-484 deploy preparation needs the green ship of the rechecked head itself', async t => {
   const f = recheckGate(t);
+  pinLegacyQaFixtureReports(f.root);
   const { prepareQa } = await import('./orchestrator/qa.mjs');
   const configFile = path.join(f.root, 'config.json'); fs.writeFileSync(configFile, JSON.stringify(f.config));
   const shipReport = (head, certificate) => { const file = path.join(f.root, `ship-${head.slice(0, 4)}.json`);
@@ -1858,6 +1885,7 @@ test('MONO-529 review 2: close-polish waits for the task mutex of the polish tas
   t.after(() => holder.kill('SIGKILL'));
   assert.equal(await line(holder), 'held');
   const started = Date.now();
+  pinLegacyQaFixtureReports(f.root);
   const closing = spawn(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), 'close-polish', '--root', f.root, '--config', configFile,
     '--issue', f.issue, '--head', main, '--repo', 'example/product'], { stdio: ['ignore', 'pipe', 'pipe'], env: fakeGh(f.root, main) });
   let out = ''; closing.stdout.on('data', data => { out += data; });

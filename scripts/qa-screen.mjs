@@ -51,14 +51,32 @@ function assertComposition(value, where, { paper = false } = {}) {
 }
 
 const TEXT_PROPS = ['label', 'text', 'title'];
+const tokenName = (value, tokens) => typeof value === 'string' && owns(tokens, value) ? value : undefined;
 
-// Paper records visible text in order. An unexpanded build instance can carry it in its properties.
-function visibleText(children) {
-  return children.flatMap(node => {
-    const nested = visibleText(node.children ?? []);
-    if (typeof node.text === 'string') return [node.text, ...nested];
-    if (node.kind !== 'instance' || nested.length) return nested;
-    return TEXT_PROPS.map(key => node.props[key]).filter(value => typeof value === 'string');
+function visitLayoutFields(layout, tokens, visit) {
+  for (const [key, value] of Object.entries(object(layout) ? layout : {})) {
+    if (key.endsWith('_token') && owns(layout, key.slice(0, -6))) continue;
+    if (object(value)) {
+      visitLayoutFields(value, tokens, visit);
+    } else {
+      visit(layout[`${key}_token`] ?? tokenName(value, tokens), value);
+    }
+  }
+}
+
+// Keep the source node and its existing finding path with each visible text.
+function visibleText(children, point, visit) {
+  return children.flatMap((node, index) => {
+    visit(node);
+    const child = `${point}/${index + 1}`;
+    const nested = visibleText(node.children ?? [], child, visit);
+    if (node.kind === 'text') return [{ value: node.text, node, point: child }, ...nested];
+    if (node.kind !== 'instance') return nested;
+    const nestedValues = new Set(nested.map(entry => entry.value));
+    const properties = TEXT_PROPS.map(key => node.props[key])
+      .filter(value => typeof value === 'string' && !nestedValues.has(value))
+      .map(value => ({ value, node, point: child }));
+    return [...properties, ...nested];
   });
 }
 
@@ -76,8 +94,8 @@ export function compareScreenComposition(expected, actual, { paper = false } = {
     }
     differences.push({ point, description: `Ожидалось ${shown(want)}. Получено ${shown(got)}.`, kind: 'visible' });
   }
-  const tokenName = (value, tokens) => typeof value === 'string' && owns(tokens, value) ? value : undefined;
-  function tokenFields(want, got, point, layout) {
+  function tokenFields(want, got, point, layout, shared = false) {
+    if (shared && (!object(want) || !object(got))) return;
     if (paper && layout && want === undefined) return;
     if (!object(want) || !object(got)) {
       compare(point, want, got);
@@ -85,10 +103,11 @@ export function compareScreenComposition(expected, actual, { paper = false } = {
     }
     const keys = paper && layout ? Object.keys(want) : new Set([...Object.keys(want), ...Object.keys(got)]);
     for (const key of keys) {
+      if (shared && !owns(got, key)) continue;
       if (layout && key.endsWith('_token') && (owns(want, key.slice(0, -6)) || owns(got, key.slice(0, -6)))) continue;
       const at = `${point}/${key}`, alias = `${key}_token`;
       if (object(want[key]) && object(got[key])) {
-        tokenFields(want[key], got[key], at, layout);
+        tokenFields(want[key], got[key], at, layout, shared);
         continue;
       }
       if (!layout && TEXT_PROPS.includes(key.toLowerCase())) {
@@ -112,20 +131,17 @@ export function compareScreenComposition(expected, actual, { paper = false } = {
       }
     }
   }
-  const fields = (node, observed, point) => tokenFields(node.layout, observed?.layout, `${point}/layout`, true);
+  const fields = (node, observed, point, shared) => tokenFields(node.layout, observed.layout, `${point}/layout`, true, shared);
   function order(want, got, point) {
-    if (!paper) compare(`${point}/count`, want.length, got.length);
-    const nodes = paper ? want : want.slice(0, got.length);
-    nodes.forEach((node, index) => {
+    compare(`${point}/count`, want.length, got.length);
+    want.slice(0, got.length).forEach((node, index) => {
       const child = `${point}/${index + 1}`, observed = got[index];
-      if (!paper) {
-        compare(`${child}/kind`, node.kind, observed.kind);
-        compare(`${child}/text`, node.text, observed.text);
-        compare(`${child}/component`, node.component, observed.component);
-        tokenFields(node.props, observed.props, `${child}/props`, false);
-      }
+      compare(`${child}/kind`, node.kind, observed.kind);
+      compare(`${child}/text`, node.text, observed.text);
+      compare(`${child}/component`, node.component, observed.component);
+      tokenFields(node.props, observed.props, `${child}/props`, false);
       fields(node, observed, child);
-      order(node.children ?? [], observed?.children ?? [], child);
+      order(node.children ?? [], observed.children ?? [], child);
     });
   }
   compare('screen', expected.screen, actual.screen);
@@ -135,11 +151,32 @@ export function compareScreenComposition(expected, actual, { paper = false } = {
     if (!text(actual.unavailable_states?.[state]))
       differences.push({ point: `unavailable_states/${state}`, kind: 'visible', description: 'Сборка не подтвердила, что состояние недоступно.' });
   if (paper) {
-    const want = visibleText(expected.children), got = visibleText(actual.children);
+    const groupTokens = new Set(), otherTokens = new Set(), buildLiterals = [];
+    const expectedLayout = node => visitLayoutFields(node.layout, expected.tokens, ref => {
+      if (ref) (node.kind === 'group' ? groupTokens : otherTokens).add(ref);
+    });
+    const buildLayout = node => visitLayoutFields(node.layout, actual.tokens, (ref, value) => {
+      if (!ref) buildLiterals.push(value);
+    });
+    expectedLayout(expected);
+    buildLayout(actual);
+    const want = visibleText(expected.children, 'children', expectedLayout);
+    const got = visibleText(actual.children, 'children', buildLayout);
     compare('texts/count', want.length, got.length);
-    want.slice(0, got.length).forEach((value, index) => compare(`texts/${index + 1}`, value, got[index]));
+    const matches = Map.groupBy(got, entry => entry.value);
+    // Consume the earliest unused occurrence without shifting the rest of its group.
+    for (const entries of matches.values()) entries.reverse();
+    want.forEach((entry, index) => {
+      if (index < got.length) compare(`texts/${index + 1}`, entry.value, got[index].value);
+      const match = matches.get(entry.value)?.pop();
+      if (match) fields(entry.node, match.node, entry.point, match.node.kind === 'instance');
+    });
+    for (const ref of groupTokens)
+      if (!otherTokens.has(ref) && owns(expected.tokens, ref) && buildLiterals.some(value => isDeepStrictEqual(value, expected.tokens[ref])))
+        observedAsValue.add(ref);
+  } else {
+    order(expected.children, actual.children, 'children');
   }
-  order(expected.children, actual.children, 'children');
   for (const [token, value] of Object.entries(expected.tokens)) {
     if (owns(actual.tokens, token) || !observedAsValue.has(token))
       compare(`tokens/${token}`, value, owns(actual.tokens, token) ? actual.tokens[token] : undefined);

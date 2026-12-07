@@ -9,6 +9,7 @@ import { checkSettingsModels } from './login-preflight.mjs';
 import { packDefaults, readSettings, roleRoute } from './settings.mjs';
 import { engineFamily, isMain, stderrInfraCause, streamFailureCause } from './runtime.mjs';
 import { U1_CODEX_FEATURES } from './codex-gpt-rights-evidence.mjs';
+import { CODEX_REVIEW_TOOL_OVERRIDES, writeCodexReviewCatalog } from './codex-review-tools.mjs';
 import { codeScoutReads, codeScoutServer } from './scout-code-tools.mjs';
 
 const packRoot = path.resolve(import.meta.dirname, '..');
@@ -42,7 +43,7 @@ export function renderAgentDefinition(text, route) {
 export function agentRoute({ role, host, file }) {
   if (!hosts.includes(host)) throw new Error('укажите хост claude-code или codex');
   const defaults = packDefaults(packRoot).models;
-  if (!['scout', 'second-voice'].includes(role) && !(role?.startsWith('stage-') && Object.hasOwn(defaults.roles, role))) {
+  if (!['scout', 'second-voice', 'qa'].includes(role) && !(role?.startsWith('stage-') && Object.hasOwn(defaults.roles, role))) {
     throw new Error('неизвестная роль запуска: ' + role);
   }
   let config;
@@ -59,6 +60,12 @@ const reject = (role, route, reason) => { throw new Error(`${role} (${route.mode
 
 function launchMode({ role, kind, host, delegated }, route) {
   if (role === 'second-voice') return route.engine + '-cli';
+  if (role === 'qa') {
+    if (route.engine !== 'claude' || host !== 'claude-code' || !delegated) {
+      reject(role, route, 'этот запуск тестировщика требует помощника Claude Code под оркестратором');
+    }
+    return 'claude-agent';
+  }
   if (role !== 'scout') {
     if (route.engine === 'codex') reject(role, route, 'этапы на GPT ещё не выпущены');
     if (host !== 'claude-code') reject(role, route, 'этапы делегированного проекта идут в Claude Code');
@@ -83,6 +90,10 @@ function checkDefinition(options, route) {
     if (fields.get('name') !== options.name || fields.get('model') !== route.model || fields.get('effort') !== route.effort) {
       throw new Error('имя, модель или усилие разошлись с настройками');
     }
+    if (options.role === 'qa' && (![...fields.keys()].every(key => ['name', 'description', 'tools', 'model', 'effort'].includes(key)) ||
+        !/^[A-Za-z][\w-]*(?:,\s*[A-Za-z][\w-]*)*$/u.test(fields.get('tools') ?? ''))) {
+      throw new Error('тестировщику нужен точный список инструментов хоста без новых подключений и разрешений');
+    }
     const started = Date.parse(options['session-started']);
     if (!Number.isFinite(started) || stat.mtimeMs >= started) {
       throw new Error('нет подтверждения, что определение загружено в этой сессии');
@@ -95,6 +106,10 @@ function checkDefinition(options, route) {
 export async function prepareAgentLaunch(options, probes = {}) {
   const route = agentRoute(options);
   const mode = launchMode(options, route);
+  const forcedEffort = (probes.env ?? process.env).CLAUDE_CODE_EFFORT_LEVEL;
+  if (options.role === 'qa' && forcedEffort && forcedEffort !== route.effort) {
+    reject(options.role, route, `CLAUDE_CODE_EFFORT_LEVEL задаёт ${forcedEffort}, ожидалось ${route.effort}`);
+  }
   const checks = await checkSettingsModels([[options.role, route]], { packRoot, launchHost: options.host, ...probes });
   if (checks.errors.length) throw new Error(checks.errors.join('\n'));
   if (checks.warnings.length) throw new Error(checks.warnings.join('\n'));
@@ -106,6 +121,27 @@ export async function prepareAgentLaunch(options, probes = {}) {
 function observedClaudeModel(observed, requested) {
   return observed === requested || (shortClaudeModel.test(requested) && typeof observed === 'string' &&
     observed.startsWith(`claude-${requested}-`));
+}
+
+export function checkOwnerQaSession({ file, family, model, effort, launch }) {
+  const host = family === 'gpt' ? 'codex' : 'claude-code';
+  const route = agentRoute({ role: 'qa', host, file });
+  const routeFamily = engineFamily(route.engine);
+  const matches = routeFamily === 'claude' ? observedClaudeModel(model, route.model) : model === route.model;
+  const stop = reason => {
+    throw new Error(`qa (${route.model}, ${route.effort}): ${reason}. ` +
+      'Откройте сессию на выбранной модели и усилии или измените роль qa в настройках продукта');
+  };
+  if (family !== routeFamily) stop(`семья сессии не совпадает (прочитано ${family || 'неизвестно'})`);
+  if (!model) stop('модель текущей сессии прочитать не удалось');
+  if (!matches) stop(`модель сессии не совпадает (прочитано ${model})`);
+  if (!effort) stop('усилие текущей сессии прочитать не удалось');
+  if (effort !== route.effort) stop(`усилие сессии не совпадает (прочитано ${effort})`);
+  if (launch?.agent) reject('qa', route, 'возобновите помощника исходного запуска через оркестратора');
+  if (launch && (launch.family !== family || launch.model !== model || launch.effort !== effort)) {
+    reject('qa', route, `исходный запуск записан на ${launch.model} с усилием ${launch.effort}. ` +
+      'Начните новый проход или верните настройки и сессию исходного запуска');
+  }
 }
 
 const sessionId = event => event?.session_id ?? event?.sessionId;
@@ -141,6 +177,13 @@ const unknownCodexResult = 'неизвестный вид результата �
 const incompleteCodexCommand = 'команда не завершилась к концу хода';
 const codexCommand = call => call.type === 'function_call' && ['exec_command', 'write_stdin'].includes(call.name);
 const codexExternalFunction = call => call.type === 'function_call' && /^(?:mcp__|web(?:$|[._]))/u.test(call.namespace || call.name);
+
+function codexHelperCall(event) {
+  const call = event.payload;
+  return event.type === 'response_item' && ['function_call', 'custom_tool_call'].includes(call?.type) &&
+    (call.namespace === 'collaboration' || call.name === 'spawn_agent' ||
+      call.name === 'collaboration' || call.name?.startsWith('collaboration.'));
+}
 
 function parseJson(text) {
   try { return JSON.parse(text); }
@@ -261,8 +304,8 @@ function codexTurnFailure(events, turn) {
       [...externalCalls].some(id => !externalResults.has(id))) return unknownCodexResult;
 }
 
-export function verifyAgentModel(events, route, { turn, native = false, transcript = [] } = {}) {
-  if (route.role === 'second-voice' && [...events, ...transcript].some(event => event.subtype === 'model_refusal_fallback')) {
+export function verifyAgentModel(events, route, { turn, native = false, transcript = [], codexStream = [], agentId } = {}) {
+  if (['second-voice', 'qa'].includes(route.role) && [...events, ...transcript].some(event => event.subtype === 'model_refusal_fallback')) {
     reject(route.role, route, 'model_refusal_fallback: запрошенная модель отклонена');
   }
   if (route.engine === 'codex') {
@@ -274,6 +317,11 @@ export function verifyAgentModel(events, route, { turn, native = false, transcri
     if (!turn || contexts.length !== 1 || context.model !== route.model || context.effort !== route.effort) {
       reject(route.role, route, 'журнал хода Codex не подтвердил модель и усилие' +
         (context ? ` (записано ${context.model}, ${context.effort})` : ''));
+    }
+    if (route.role === 'second-voice' && (scoped.some(codexHelperCall) ||
+        codexStream.some(event => ['item.started', 'item.updated', 'item.completed'].includes(event.type) &&
+          event.item?.type === 'collab_tool_call'))) {
+      reject(route.role, route, 'второе мнение вызвало помощника');
     }
     const failure = codexTurnFailure(scoped, turn);
     if (failure) reject(route.role, route, `инструмент Codex вернул ошибку: ${failure}`);
@@ -287,6 +335,9 @@ export function verifyAgentModel(events, route, { turn, native = false, transcri
   const inits = events.filter(event => event.type === 'system' && event.subtype === 'init');
   const init = inits[0];
   const responses = events.filter(event => event.type === 'assistant' && event.message?.model !== '<synthetic>');
+  if (agentId !== undefined && responses.some(event => event.agentId !== agentId)) {
+    reject(route.role, route, 'запись сессии принадлежит другому помощнику Claude');
+  }
   const models = responses.map(event => event.message?.model);
   // Interactive Agent transcripts can have assistant records without a print-mode init.
   const model = init?.model ?? models[0];
@@ -454,6 +505,26 @@ function runClaudePrint(route, options, args, prefix = '', permissions = null) {
 
 const parseLog = text => text.split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
 
+export function verifyClaudeQaLog(log, agentId, launch) {
+  const route = { role: 'qa', engine: 'claude', model: launch.model, effort: launch.effort };
+  if (!agentId) reject(route.role, route, 'нет id запущенного помощника Claude');
+  let events;
+  try {
+    events = parseLog(fs.readFileSync(log, 'utf8'));
+    if (events.some(row => !row || typeof row !== 'object' || Array.isArray(row))) throw new Error('invalid session event');
+  } catch { reject(route.role, route, 'журнал запущенного помощника Claude прочитать не удалось'); }
+  const verified = verifyAgentModel(events, route, { native: true, agentId });
+  const marker = `mono-qa launch: ${launch.id}`;
+  const launched = events.some(row => {
+    if (row.type !== 'user' || row.agentId !== agentId || sessionId(row) !== verified.session) return false;
+    const content = row.message?.content;
+    const texts = Array.isArray(content) ? content.filter(part => part?.type === 'text').map(part => part.text) : [content];
+    return texts.some(text => typeof text === 'string' && text.split(/\r?\n/u, 1)[0] === marker);
+  });
+  if (!launched) reject(route.role, route, 'в задании помощника нет id текущего запуска');
+  return { ...verified, effort: launch.effort };
+}
+
 const conclusionSchema = {
   type: 'object', additionalProperties: false, required: ['verdict', 'conclusion'],
   properties: { verdict: { enum: ['approve', 'block'], type: 'string' }, conclusion: { type: 'string' } },
@@ -474,9 +545,12 @@ function runCodexVoice(route, options) {
   fs.symlinkSync(auth, path.join(env.CODEX_HOME, 'auth.json'));
   const schema = path.join(cwd, 'conclusion.json');
   fs.writeFileSync(schema, JSON.stringify(conclusionSchema));
+  const catalogFile = writeCodexReviewCatalog(route.model, { cwd, env });
   const args = ['exec', '--json', '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check',
     '-s', 'read-only', '--model', route.model, '-c', `model_reasoning_effort=${JSON.stringify(route.effort)}`,
-    '-c', 'approval_policy="never"', '-c', 'web_search="disabled"', '-c', 'mcp_servers={}',
+    '-c', `model_catalog_json=${JSON.stringify(catalogFile)}`,
+    '-c', 'approval_policy="never"', '-c', 'project_doc_max_bytes=0', '-c', 'web_search="disabled"', '-c', 'mcp_servers={}',
+    ...CODEX_REVIEW_TOOL_OVERRIDES,
     ...U1_CODEX_FEATURES.flatMap(name => ['--disable', name]), '--output-schema', schema, '-'];
   const prompt = fs.readFileSync(options.prompt, 'utf8');
   if (!prompt.trim()) reject(route.role, route, 'файл задания пуст');
@@ -513,7 +587,7 @@ function runCodexVoice(route, options) {
       !records.some(event => event.type === 'event_msg' && event.payload?.type === 'task_complete' && event.payload.turn_id === turn)) {
     reject(route.role, route, 'журнал Codex не подтвердил завершённый свежий ход');
   }
-  const proof = verifyAgentModel(records, route, { turn });
+  const proof = verifyAgentModel(records, route, { turn, codexStream: events });
   const final = events.filter(event => event.type === 'item.completed' && event.item?.type === 'agent_message').at(-1);
   if (!final || !events.some(event => event.type === 'turn.completed') ||
       events.some(event => ['error', 'turn.failed'].includes(event.type) || event.item?.type === 'error')) {

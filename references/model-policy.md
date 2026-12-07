@@ -29,6 +29,16 @@ Defaults live in `scripts/settings-defaults.json`. Link roles to `#roles`.
 Tool errors in the selected Codex turn or Claude session stop scouts, as do
 unfinished MCP or web calls in that Codex turn.
 
+The QA launch record binds family, model and effort. Claude QA uses a generated
+helper and verifies its session model. Owner QA checks the active session.
+[Tester launch](qa-claude-launch.md)
+For either family, the orchestrator publishes and confirms the QA result on
+the host. In an owner session, the tester does so. A delegated GPT session
+hands its files to the host from its own launch subdirectory.
+For a gated pack release, install rechecks the release task's publication
+from the tagged checkout before replacing any installed version.
+[QA publication](orchestration-delivery.md#qa-publication)
+
 ## Reviewer and producer
 
 `code-review` and `code-review-checker` use native subscriptions and default to
@@ -45,6 +55,8 @@ Set engine or transport, effort and provider as needed. Omitted fields inherit.
 Legacy `worker-claude` and `second-voice-alt` supply Claude models for
 `worker-default` and `second-voice`. Legacy `autoreview` reads Claude, Codex,
 Kimi and Pi. [Worker roles and transport order](orchestration-dispatch.md#worker-transports).
+
+Startup reports worker transport conflicts. Launches reject them and pin effort.
 
 [Checks at save and launch](settings-check.md#model-choices).
 Check the catalog before registration. Claude refusal records `cause=model`.
@@ -67,9 +79,11 @@ Use session evidence for «Модель оркестратора: <модель 
 `session-selected` sets no launch model.
 
 `second-voice` defaults to the other host family (GPT without a host). A named
-GPT route without an engine stays GPT. Use native providers. The [launch and
-admission rules](second-voice.md) cover fresh sessions and mandatory checks.
+GPT route without an engine stays GPT. Use native providers. See [launch and
+admission rules](second-voice.md) for fresh sessions and mandatory checks.
 A family match with the author warns on save and records «противовес той же семьи».
+Codex uses the code reviewer's delegation settings. A helper call invalidates
+the conclusion.
 
 ## Launch evidence
 

@@ -142,9 +142,11 @@ Linear, дизайн-Paper/Wonder/Figma и поисковых инструмен
 сразу в `.claude/session-views/<этап>-<ключ проекта>-<круг>.md` продукта,
 при необходимости исключённую через `.git/info/exclude`, со ссылкой в итоге.
 
-Перед утверждением оркестратора и стартом работ другая семья модели читает
-текст/версию и причину без подключений владельца; вердикт/модель/версия
-вне заборов той же записи. Только она проверяет версию Discovery, Design и Tech Evaluation:
+Перед утверждением оркестратора и стартом работ второе мнение проверяет
+текст/версию и причину без подключений владельца. По умолчанию модель другой
+семьи. При совпадении семьи с автором проверка идёт в свежей сессии с пометкой
+«противовес той же семьи». Вердикт, модель и версия идут вне заборов той же
+записи. Только второе мнение проверяет версию Discovery, Design и Tech Evaluation:
 агенты этих этапов вторую модель не запускают; ревью Handoff до записи остаётся.
 При любом размере отмеченные автором возражения «по формулировке» вносятся
 мелкой поправкой без нового круга: «Поправки по формулировке: было → стало»,
@@ -301,9 +303,11 @@ Idea. Инициативой проекты не запускаются и не 
 Выпущенный в 0.36.0 этап [mono:tech-evaluation](skills/tech-evaluation/SKILL.md) выбирает одно
 техническое решение по утверждённым идее, исследованию и PRD. Сначала что можно
 не строить и что уже есть, затем минимум, который не придётся переделывать.
-Помощник проверяет настоящие случаи путём продукта, только на чтение; другая
-семья модели проверяет черновики страницы и Tech Spec (в цепочке оркестратора
-это его встречная проверка перед утверждением). Владелец получает одну
+Помощник проверяет настоящие случаи путём продукта, только на чтение. Второе
+мнение проверяет черновики страницы и Tech Spec. В цепочке оркестратора это его
+встречная проверка перед утверждением. По умолчанию модель другой семьи.
+При совпадении семьи с автором проверка идёт в свежей сессии с пометкой
+«противовес той же семьи». Владелец получает одну
 страницу до 130 слов, позицию и вопрос об утверждении и старте Handoff,
 без технических вопросов.
 
@@ -561,6 +565,25 @@ false}` выключает его и без рецепта: по запросу 
 записи настроек от последнего чтения настроек тестировщика до `gh pr merge` и
 сверяет решение и отпечаток рецепта перед вливанием. Порядок: [Recipe
 setup](references/qa-recipes.md#recipe-setup-by-the-agent).
+
+Новый проход допускается к вливанию, выпуску и закрытию доводки после
+подтверждения публикации отчёта, сертификата и главного видео на своей задаче
+в Linear. Короткая проверка без поведения требует проверенного сертификата и
+причины отсутствия видео в записи запуска. Оркестратор публикует итог обеих
+семейств, а в сессии владельца публикует тестировщик. Без подтверждения ворота
+отвечают «не опубликовано». Прежний проход доходит до проверки вердикта, если
+неизменённая пара отчёта и годного сертификата была в снимке установки.
+[Публикация QA](references/orchestration-delivery.md#qa-publication)
+
+При ручной проверке до публикации команда
+`node scripts/qa-certificate.mjs <report.json> <expected.json>` сама считает
+отсутствующие отпечатки снимков сборки в памяти. Ворота вливания сверяют отпечатки,
+закреплённые при публикации.
+
+Установка пака с рецептом QA и включённым `qa.beforeMerge` требует ключ задачи
+выпуска. В режиме `gate` установщик из копии тега допускает тот же head задачи,
+что и Deploy, до замены любого места. При отказе установка ждёт, выпуск остаётся
+открытым. [Допуск установки](references/install.md#qa-admission-before-updating)
 
 Четыре списка тестировщика: «проверено и прошло», «держит», «в доводку» (замечания
 вида) и «не проверено стендом»; прочие наследники и `excluded` идут отдельными
@@ -1048,7 +1071,7 @@ A gate proves only its stated boundary. `mono:review` returns quality/risk findi
 | `gate.mjs preflight` | Current committed head/merge-base has an authentic receipt with review `clean` or `clean-with-successors` and the worker's verification exit 0 on that head; missing, stale, fabricated, old-format or incomplete evidence fails |
 | Pre-ship review and check | Diff matches the Issue, readiness is recoverable, required review is complete, artifacts are current and accepted drift is synchronized |
 | `gate.mjs ship` | PR is open on the certified head, mandatory CI covers that head and the task bot wait is settled, threads and bot remarks are resolved/disposed, closure replies are published, no own review draft or outstanding change request remains, and mergeability is acceptable under policy |
-| Independent QA before merge | On by default (`qa.beforeMerge`). Connected products require current-head task QA; held final work also requires project QA matching the current build. Ship green precedes this gate. Without a recipe merge carries «тестировщик ещё не настроен» and the agent composes one (`scripts/qa-setup.mjs`). `"qa": {"beforeMerge": false}` turns it off, recipe or not: QA runs on request and before a release |
+| Independent QA before merge | On by default (`qa.beforeMerge`). Connected products require current-head task QA with confirmed publication or an unchanged install snapshot pair. Held final work also requires project QA matching the current build. Ship green precedes this gate. Without a recipe merge carries «тестировщик ещё не настроен» and the agent composes one (`scripts/qa-setup.mjs`). `"qa": {"beforeMerge": false}` turns it off, recipe or not: QA runs on request and before a release |
 | Deploy verification and live QA | Certified change was merged and delivered to the target; acceptance was checked where consumed, with explicit evidence or a permitted recorded skip |
 
 Ship also requires recorded valid outcomes for pre-ship review, readiness, and documentation. Apply only the repository's accepted check exceptions. Pending or unknown evidence is not success; terminal failures stop the gate. A new head invalidates its old proof. The gate accumulates evidence on the current head, waits the configured quiet interval after events, and stops at its deadline rather than waiting forever.
@@ -1280,11 +1303,15 @@ Run `node --test scripts/worktree-sandbox.test.mjs` on the orchestrator host at 
 
 Mono reads the worker's settings from the Issue's immutable base commit.
 An explicit `orchestration.transport` in the main product settings takes
-precedence. Otherwise the attempt's explicitly selected family chooses
+precedence when it agrees with any explicit family for the attempted role.
+If the settings conflict, Mono stops the new attempt and names the role,
+model and transport. Without an explicit transport, the role's selected family chooses
 `codex-cli` for GPT or `claude-cli` for Claude. An ordinary attempt consults
 `worker-default`, while a complex attempt consults `worker-complex` and
 requires a recorded reason. With neither setting, Mono uses `codex-cli`.
 Older `worker-claude` overrides still supply a model for the Claude transport.
+On a compatible route Mono uses configured effort when present and the role's
+default otherwise.
 
 An attempt keeps its recorded transport and pins when the product settings
 change. Before registration, Mono checks the selected transport's model
@@ -1642,6 +1669,9 @@ stage-agent allowlists and start fresh sessions after changes.
 
 ### Install or update a release
 
+Start with the installation instructions from the verified tag checkout.
+With a QA recipe and `qa.beforeMerge` enabled, supply the release Issue key.
+In tester mode `gate`, admission runs before replacing any place.
 The Mono session installs each tagged release by plugin update in every place:
 each Claude Code profile (`claude plugin marketplace update`, then
 `claude plugin update`) and Codex (re-add the marketplace on `v<VERSION>`, then
@@ -1786,7 +1816,8 @@ domain, team (Vercel team ID, never a slug), check; `local` has paths, command, 
 `none` has paths/reason. Unknown fields and a sixth field fail. Paths are root
 relative * / ** globs; omitted means all files. See the [web](skills/deploy/references/web.md),
 [local](skills/deploy/references/local.md) and [pack](skills/deploy/references/pack.md)
-recipes. Each block needs owner yes in its own product session. Web paths cover
+recipes. A verified pack release publishes project updates for the Issues it delivered.
+Each block needs owner yes in its own product session. Web paths cover
 the product's ignore-build list and mobile uses none. Mono's exact block is
 `{"targets":[{"kind":"pack"}]}`. Product sessions write their own blocks; Mono
 only reads other products' blocks. Block examples:
@@ -1930,10 +1961,10 @@ model route using the two files' effective settings. The catalog and login
 probes run before the settings lock. The save checks that both files still
 match the probed inputs. A login probe that cannot confirm its result allows
 saving with a warning. The startup check shows the same model and login
-errors for callable roles. Saving rejects a conflict between an explicit
-transport and the explicitly chosen `worker-default` family. Startup warns
-about older saved conflicts and checks both transports when the ordinary
-and complex worker routes use different families.
+errors for callable roles, including conflicts between an explicit transport
+and a selected worker family. Changes to worker roles or transport must
+resolve these conflicts. Other saves warn that the affected worker cannot
+launch until its settings are fixed.
 [Model choices](references/settings-check.md#model-choices)
 
 An old-shape file is rewritten only with the owner's «да»
@@ -2041,6 +2072,9 @@ is a nonempty list of external action restrictions. Unknown recipe fields fail.
 Without `qa`, use only this product's record in [QA recipes](references/qa-recipes.md).
 An unconnected product can supply a recipe file for a given-version run; that
 certificate cannot open gates. `models.roles.qa` overrides the pack QA role.
+An orchestrated Claude pass runs in a dedicated helper on the QA role's model
+and effort. Mono verifies the model in the helper's session record. Owner QA
+checks the current session before testing. [Tester launch](references/qa-claude-launch.md)
 
 Optional `orchestration.preapply.mandate` names the owner comment URL; absent/empty means no pre-application mandate.
 
@@ -2071,8 +2105,11 @@ Routes that authenticate from the environment must declare `provider.credentialE
 Second Voice and both code review roles require native subscriptions.
 [Second Voice launch](references/second-voice.md) checks the settings and starts
 a fresh session. A family match with the content author adds «противовес той же
-семьи» to the record for either verdict. Orchestrator approval and mandatory
-package writes require an unblocked conclusion. After a blocker, a fresh
+семьи» to the record for either verdict. In Codex, Second Voice uses the code
+reviewer's settings and bundled catalog rewrite to disable delegation. A helper
+call in the checked turn, even unfinished, invalidates the conclusion.
+Orchestrator approval and mandatory package writes require an unblocked
+conclusion. After a blocker, a fresh
 check must clear the revised draft. Advisory reviews record how the author
 addressed the blocker.
 A worker and its code reviewer of one family are allowed; the launch result, its
@@ -2190,7 +2227,7 @@ The following 34 numbered entries are the sole owner-rule index, transferred fro
 - **K-19.** Require a green Ship certificate bound to the current PR head; prove delivery only through the owner-approved deploy.targets block — [Project Config](HANDBOOK.md#project-config).
 - **K-20.** Grant issue-only delivery only when all nine conditions hold and the owner approves the exact Issue fingerprint, falling back to Project-first on doubt, so the shortcut cannot bypass its boundary — [Nine eligibility conditions](skills/issue/references/run.md#девять-условий) and [Trust boundary](references/issue-only-lane.md#trust-boundary).
 - **K-21.** Invalidate approval whenever an approved issue-only body changes and obtain new review and fingerprint approval, so the approved text remains the executed contract — [Renewal recovery](skills/issue/references/decisions.md#повторный-вход).
-- **K-22.** Run the code review round at every risk class with the policy's reviewer, and for P0/P1 findings of a risky task a checker from a different model family, pinned at launch, so the reviewer has the capability and depth to challenge the author — [Roles](references/model-policy.md#roles) and [Review admission](references/review-admission.md#review-admission).
+- **K-22.** Run code review at every risk class with the reviewer resolved by the role policy. The checker pinned at launch rechecks P0/P1 findings on risky tasks. The two roles default to different model families. A same-family pair is allowed. Saving it triggers a warning and the review report marks it «одна семья». See [Roles](references/model-policy.md#roles) and [Review admission](references/review-admission.md#review-admission).
 - **K-23.** Classify work as tiny, standard, deep or risky to set artifact requirements and review depth, treating money, data, access, production and public interfaces as risky domains, so dangerous work cannot pass through a light process — [Risk Classification](references/readiness-gates.md#risk-classification).
 - **K-24.** Require both pre-write package reviewers for a single Issue at every risk, including tiny; multiple Issues keep up to three rounds and tiny advisory with reason. Formal pre-ship review for standard/deep/risky stays unchanged — [Review Gate Policy](references/readiness-gates.md#review-gate-policy).
 - **K-25.** Close an Issue on confirmed merge and keep delivery truth, proof, checker and date in its closeout comment — [Deploy](skills/deploy/SKILL.md#run).
@@ -2375,8 +2412,10 @@ stage outcome.
 
 Roles [code-review](references/model-policy.md#roles) and
 [code-review-checker](references/model-policy.md#roles) resolve separately with
-native subscription auth and different known families, checked before launch and
-again at the round; a round runs the roles its attempt pinned. Either role moves by
+native subscription auth and a known model family for each role. The pack checks
+both before launch and again at the round, which uses the roles pinned for the
+attempt. The roles default to different families. Saving a same-family pair
+triggers a warning and the review report marks it «одна семья». Either role moves by
 the product file alone, without pair records. Each launch has its own read-only permissions and a
 neutral working directory, with user/project configuration, hooks and connectors
 excluded. Codex gets a temporary auth-only CODEX_HOME and a native catalog with

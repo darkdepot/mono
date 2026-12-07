@@ -597,6 +597,7 @@ test('qa.skills config connects another product and binds task expectations befo
 test('another product config flows from selected scenarios through suite and unchanged certificate gate',async t=>{
  const {selectQaScenarios}=await import('./skills-select.mjs');
  const {qaDeliveryState}=await import('./qa-gate.mjs');
+ const {pinLegacyQaFixtureReports}=await import('./test-fixtures/qa-publication.mjs');
  const f=fixture(t),qaRoot=path.join(f.dir,'host-qa'),indexFile=path.join(f.catalogDir,'index.json');
  const index=json(indexFile);index.productName='Example Skills';index.skillPrefix='example';write(indexFile,JSON.stringify(index));const base=f.commit();
  write(path.join(f.dir,'skills/idea/SKILL.md'),'changed\n');const head=f.commit();
@@ -614,7 +615,7 @@ test('another product config flows from selected scenarios through suite and unc
  const shipCertificate=`mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${head}\nPR: #1`;
  const expected={...json(path.join(f.dir,'task-expected.json')),scope:'task',issue,mode:'ship',recipeSource:'config',evidenceRoot:dir,shipCertificate};
  const cert={scope:'task',issue,head,base:selection.base,kind:'behavior',mode:'ship',recipeSource:'config',gateEligible:true,verdict:'passed',items:expected.expectedItems.map(item=>({...item,outcome:'passed',evidence:[proof]}))};
- const flush=()=>{write(path.join(dir,'task-expected.json'),JSON.stringify(expected));write(path.join(dir,'task-report.json'),JSON.stringify({certificate:'mono-qa certificate\n'+JSON.stringify(cert)}));};
+ const flush=()=>{write(path.join(dir,'task-expected.json'),JSON.stringify(expected));write(path.join(dir,'task-report.json'),JSON.stringify({certificate:'mono-qa certificate\n'+JSON.stringify(cert)}));pinLegacyQaFixtureReports(qaRoot);};
  write(path.join(qaRoot,'qa/state.json'),JSON.stringify({tasks:{[issue]:{head,project:null}},projects:{}}));flush();
  const input={root:qaRoot,config,issue,head,shipCertificate};assert.equal(qaDeliveryState(input).state,'passed');
  // Real trace checker: no native response and no live fallback keeps the scenario unverified.

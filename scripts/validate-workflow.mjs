@@ -5704,6 +5704,7 @@ function checkModelPolicy(base) {
     const agentTemplates = [
       ...PLUGIN_SCOUTS.map(name => [`agents/${name}.md`, "scout"]),
       ...Object.keys(defaults.models.roles).filter(role => role.startsWith("stage-")).map(role => ["templates/stage-agent.md", role]),
+      ["templates/qa-agent.md", "qa"],
     ];
     for (const [file, role] of agentTemplates) {
       const route = resolveRole(role, {}, { packRoot: base, host: "claude-code" });

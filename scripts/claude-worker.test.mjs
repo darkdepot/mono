@@ -667,7 +667,9 @@ test("installed dispatch prepares Claude delivery: its worker writes its own Iss
 test("MONO-584: installed dispatch and launch agree on the worker transport and pins", async t => {
   const cases = [
     { name: "explicit Codex", transport: "codex-cli", expected: "codex-cli" },
-    { name: "legacy explicit Claude with GPT default", transport: "claude-cli", ordinary: "gpt", expected: "claude-cli", legacy: true },
+    { name: "explicit Claude with legacy worker", transport: "claude-cli", expected: "claude-cli", legacy: true },
+    { name: "MONO-646 refuses an ordinary GPT role on Claude", transport: "claude-cli", ordinary: "gpt", conflict: "worker-default" },
+    { name: "MONO-646 refuses a complex Claude role on Codex", transport: "codex-cli", complex: "claude", complexAttempt: true, conflict: "worker-complex" },
     { name: "Claude default from choices", ordinary: "claude", expected: "claude-cli", choices: true },
     { name: "GPT default with Claude complex", ordinary: "gpt", complex: "claude", expected: "codex-cli" },
     { name: "Claude complex with GPT default", ordinary: "gpt", complex: "claude", complexAttempt: true, expected: "claude-cli" },
@@ -690,7 +692,7 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
     const { packDefaults } = await import(pathToFileURL(path.join(pack, "scripts/settings.mjs")));
     const defaults = packDefaults(pack).models.roles;
     for (const [index, scenario] of cases.entries()) await t.test(scenario.name, async () => {
-      const { transport, ordinary, complex, complexAttempt, expected, choices, legacy } = scenario;
+      const { transport, ordinary, complex, complexAttempt, expected, choices, legacy, conflict } = scenario;
       const issue = `MONO-${1000 + index}`;
       const roles = {
         ...(ordinary && { "worker-default": choices ? { engine: "claude", model: "sonnet", effort: "medium" } : { model: ordinary + "-latest" } }),
@@ -712,12 +714,22 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
         "--config", request.config, "--snapshot", snapshot, "--full-snapshot", "--skills-root", request.skillsRoot,
         "--worker-writable-roots", extras];
       const dispatch = (...flags) => spawnSync(process.execPath, [...args, ...flags], { encoding: "utf8", timeout: 20_000 });
-      if (complexAttempt) {
+      if (complexAttempt && !conflict) {
         const refused = dispatch("--role", "worker-complex");
         assert.equal(refused.status, 1, refused.stderr);
         assert.match(refused.stderr, /complex worker requires --reason/);
       }
       const launched = dispatch(...(complexAttempt ? ["--role", "worker-complex", "--reason", "Fixture reason"] : []));
+      if (conflict) {
+        const model = ordinary ? defaults[conflict].gpt.model : "sonnet";
+        assert.equal(launched.status, 1, launched.stdout);
+        for (const detail of [conflict, model, transport, "исправь настройки исполнителя"]) {
+          assert.ok(launched.stderr.includes(detail), launched.stderr);
+        }
+        assert.equal(registry()[issue], undefined);
+        assert.equal(fs.existsSync(path.join(repo, ".worktrees", issue)), false);
+        return;
+      }
       assert.equal(launched.status, 0, launched.stderr);
       const entry = registry()[issue];
       const saved = JSON.parse(fs.readFileSync(path.join(root, "dispatch", `${issue}-a1`, "spawn.json"), "utf8"));
@@ -736,7 +748,7 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
       if (complexAttempt) await assert.rejects(runtime.spawnWorker({ ...saved, modelReason: null }), /requires a recorded reason/);
     });
 
-    const issue = "MONO-1004", entry = registry()[issue], pinBytes = fs.readFileSync(entry.pins.file, "utf8");
+    const issue = "MONO-1006", entry = registry()[issue], pinBytes = fs.readFileSync(entry.pins.file, "utf8");
     while (true) {
       try { process.kill(entry.pid, 0); } catch (error) { if (error.code !== "ESRCH") throw error; break; }
       await new Promise(resolve => setTimeout(resolve, 20));

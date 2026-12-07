@@ -1694,15 +1694,15 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   const { atomicJson } = await import('./runtime.mjs');
   const { greptileDecisionBinding, publishGreptileDecision, greptilePublications } = await import('./greptile-ship.mjs');
   const { openHostRun, settleHostRun } = await import('./review-rounds.mjs');
+  const crypto = await import('node:crypto');
   const root = path.join(scratch, 'host'), issue = 'MONO-596';
   const file = path.join(root, 'dispatch', `${issue}-a1/pins.json`), evidenceRoot = path.join(scratch, 'evidence');
-  const repo = 'test/greptile-delivery', number = 596, viewer = 'authority';
+  const repo = `test/greptile-delivery-${crypto.randomUUID()}`, number = 596, viewer = 'authority';
   const pins = { root, evidenceRoot, worktree: path.join(scratch, 'work'), workerWritableRoots: [path.join(scratch, 'work')],
     shipBotMode: 'on-demand', shipBotChecks: [] };
   atomicJson(file, pins);
   const otherAttempt = path.join(root, 'dispatch', `${issue}-a2/pins.json`), otherRun = `preflight-collect:${'d'.repeat(40)}:1`;
   atomicJson(otherAttempt, pins);
-  const crypto = await import('node:crypto');
   const binding = { file, digest: crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') };
   atomicJson(path.join(root, 'workers.json'), { [issue]: { issue, worktree: pins.worktree, stage: 'mono-deliver', attempt: 1,
     packVersion: 'test', surfaceRevision: 6, pins: binding } });

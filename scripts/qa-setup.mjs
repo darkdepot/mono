@@ -7,15 +7,31 @@
 // attempts log lives in the orchestrator state root (qa/setup.json). Nothing is composed while the tester is off.
 import fs from 'node:fs';
 import path from 'node:path';
-import { atomicJson, readJson, isMain } from './runtime.mjs';
+import { atomicJson, readJson, isMain, syncDir } from './runtime.mjs';
 import { CONFIG_FILE, readGateConfig, writeChoice } from './settings.mjs';
 import { QA_SWITCHES, hasQaRecipe, qaBeforeMerge, qaRecipeSource, validateQaConfig } from './qa-recipe.mjs';
 import { TESTER_LINES, TESTER_DEFAULT_FILE, SETUP_LOG } from './qa-gate.mjs';
 import { readConfigFile } from './settings.mjs';
 import { confirmedShip } from './orchestrator/command-state.mjs';
 import crypto from 'node:crypto';
+import { validateQaCertificateAtInstall, reportWithQaCaptures } from './qa-certificate.mjs';
+import { LEGACY_PUBLICATIONS, QA_KEY, QA_HEAD, reportPublicationDigests, requiresLaunch } from './qa-publication.mjs';
+import { passClosedAtInstall } from './qa-progress.mjs';
+import { withStateMutex, withTaskMutexes } from './qa-mutex.mjs';
 
 export { SETUP_LOG };
+
+function writeInstallRecord(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const temp = `${file}.${crypto.randomUUID()}.tmp`;
+  try {
+    atomicJson(temp, value);
+    try { fs.linkSync(temp, file); } catch (error) { if (error.code === 'EEXIST') return false; throw error; }
+    syncDir(path.dirname(file));
+    if (JSON.stringify(readJson(file)) !== JSON.stringify(value)) throw new Error('read-back differs');
+    return true;
+  } finally { fs.rmSync(temp, { force: true }); }
+}
 
 // The attempts with a confirmed green Ship right now, read by the host from its registry (issue and head). These lists
 // are what the earlier-order exceptions trust; a date a worker wrote never counts.
@@ -42,14 +58,78 @@ export function recordTesterDefault(entries, { version, at = new Date().toISOStr
       let connected = true;
       try { connected = Boolean(qaRecipeSource(readConfigFile(config))); } catch { /* fail closed: the gate stays */ }
       const value = { since: at, packVersion: version ?? null, connected, green: greenAttempts(root, confirm) };
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      // Write once even against a concurrent install: a complete temporary file is linked into place, never renamed over.
-      const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
-      fs.writeFileSync(temp, JSON.stringify(value, null, 2) + '\n', { flag: 'wx' });
-      try { fs.linkSync(temp, file); } catch (error) { if (error.code !== 'EEXIST') throw error; continue; } finally { fs.rmSync(temp, { force: true }); }
-      if (JSON.stringify(readJson(file)) !== JSON.stringify(value)) throw new Error('read-back differs');
-      written.push(file);
+      if (writeInstallRecord(file, value)) written.push(file);
     } catch (error) { errors.push(`${root}: ${error.message}`); }
+  }
+  return { written, errors };
+}
+
+function legacyPair(root, issue, head, scope, recipeSource) {
+  const dir = path.join(root, 'qa', issue, head);
+  const reportFile = path.join(dir, `${scope}-report.json`), expectedFile = path.join(dir, `${scope}-expected.json`);
+  if (fs.lstatSync(path.join(dir, `${scope}-launch.json`), { throwIfNoEntry: false })
+    || !fs.lstatSync(reportFile, { throwIfNoEntry: false })?.isFile()
+    || !fs.lstatSync(expectedFile, { throwIfNoEntry: false })?.isFile()) return null;
+  const bytes = fs.readFileSync(reportFile), report = JSON.parse(bytes);
+  if (requiresLaunch(report)) return null;
+  const expected = readJson(expectedFile);
+  if (scope === 'project' && (expected.mode ?? 'ship') === 'ship' && !expected.shipCertificate) {
+    const taskExpectedFile = path.join(dir, 'task-expected.json');
+    if (fs.lstatSync(taskExpectedFile, { throwIfNoEntry: false })?.isFile())
+      expected.shipCertificate = readJson(taskExpectedFile).shipCertificate;
+  }
+  const cert = validateQaCertificateAtInstall(reportWithQaCaptures(report, reportFile),
+    { mode: 'ship', recipeSource, ...expected, issue, head, scope }, path.dirname(dir));
+  return passClosedAtInstall(root, issue, head, scope, bytes, cert)
+    ? reportPublicationDigests(report, bytes) : null;
+}
+
+function scanLegacyPublications(root, issues, recipeSource) {
+  const passes = {};
+  for (const issue of issues) for (const row of fs.readdirSync(path.join(root, 'qa', issue), { withFileTypes: true })) {
+    if (!row.isDirectory() || !QA_HEAD.test(row.name)) continue;
+    for (const scope of ['task', 'project']) {
+      try {
+        const pair = legacyPair(root, issue, row.name, scope, recipeSource);
+        if (pair) passes[`${issue}/${row.name}/${scope}`] = pair;
+      } catch { /* Missing or invalid evidence does not qualify for the exception. */ }
+    }
+  }
+  return { version: 1, passes };
+}
+
+// A first install can consult this view while holding the gate's state and task
+// mutexes. Only the successful install step records a snapshot on disk.
+export function legacyPublicationsAtAdmission(root, issues, recipeSource) {
+  const file = path.join(root, LEGACY_PUBLICATIONS);
+  if (fs.lstatSync(file, { throwIfNoEntry: false }) || fs.lstatSync(`${file}.started`, { throwIfNoEntry: false })) return undefined;
+  return scanLegacyPublications(root, issues, recipeSource);
+}
+
+export function recordLegacyQaPublications(entries) {
+  const written = [], errors = [];
+  for (const { root, config } of entries) {
+    const file = path.join(root, LEGACY_PUBLICATIONS), boundary = `${file}.started`;
+    try {
+      if (fs.lstatSync(file, { throwIfNoEntry: false })) continue;
+      let recipeSource;
+      try { recipeSource = qaRecipeSource(readGateConfig(config)); } catch { /* saved expectations may name the recipe source */ }
+      const created = withStateMutex(root, () => {
+        if (fs.lstatSync(file, { throwIfNoEntry: false })) return false;
+        // If the first scan was interrupted, the original set is unknown.
+        // Seal an empty exception rather than admitting a later report.
+        if (!writeInstallRecord(boundary, { version: 1 })) return writeInstallRecord(file, { version: 1, passes: {} });
+        const qa = path.dirname(file);
+        const issues = fs.readdirSync(qa, { withFileTypes: true }).filter(row => row.isDirectory() && QA_KEY.test(row.name)).map(row => row.name).sort();
+        return withTaskMutexes(root, issues, () => writeInstallRecord(file, scanLegacyPublications(root, issues, recipeSource)));
+      });
+      if (created) written.push(file);
+    } catch (error) {
+      errors.push(`${root}: ${error.message}`);
+      // Record the failed boundary even if the state mutex could not be opened.
+      try { writeInstallRecord(boundary, { version: 1 }); }
+      catch (boundaryError) { errors.push(`${root}: cannot preserve first QA snapshot boundary: ${boundaryError.message}`); }
+    }
   }
   return { written, errors };
 }
@@ -152,8 +232,10 @@ if (isMain(import.meta.url)) {
           : command === 'installed' ? (() => {
             need(path.isAbsolute(options.root ?? '') && path.isAbsolute(options.config ?? ''), 'installed needs absolute --root and --config');
             const recorded = recordTesterDefault([{ root: options.root, config: options.config }], { version: options.version ?? fs.readFileSync(new URL('../VERSION', import.meta.url), 'utf8').trim() });
-            if (recorded.errors.length) throw new Error(`qa-setup: ${recorded.errors.join('; ')}`);
-            return { written: recorded.written };
+            const publication = recordLegacyQaPublications([{ root: options.root, config: options.config }]);
+            const errors = [...recorded.errors, ...publication.errors];
+            if (errors.length) throw new Error(`qa-setup: ${errors.join('; ')}`);
+            return { written: recorded.written, legacyPublications: publication.written };
           })() : null;
     if (!result) {
       console.log('Usage: qa-setup.mjs status --root STATE --repo CHECKOUT\n       qa-setup.mjs write --root STATE --repo CHECKOUT --recipe FILE\n       qa-setup.mjs fail --root STATE --repo CHECKOUT --reason TEXT [--unsupported]\n       qa-setup.mjs installed --root STATE --config FILE   (after installing the release, once per product)');

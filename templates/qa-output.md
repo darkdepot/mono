@@ -81,7 +81,9 @@ WebM по ссылке играл в Chrome; плеер карточки/MP4 в 
 
 ## Машинная форма
 
-`report.json`: объект с `certificate` — строкой: точный маркер
+`report.json` содержит `launchId` из записи запуска, `family` (`claude` или
+`gpt`), `mainVideo` с назначенным абсолютным путём (или `null` для
+`no-behavior`) и `certificate` строкой с точным маркером
 `mono-qa certificate`, перевод строки, затем JSON **без Markdown-забора**:
 
 ```json

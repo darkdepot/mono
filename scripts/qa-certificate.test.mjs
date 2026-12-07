@@ -3,8 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { QA_MARKER, qaLists, validateQaCertificate } from './qa-certificate.mjs';
+import { QA_MARKER, qaCaptureBindingsFile, qaLists, validateQaCertificate } from './qa-certificate.mjs';
 import { screenDesignFixture } from './test-fixtures/qa-screen.mjs';
 import { buildScreenCaptureDigest, compareScreenComposition } from './qa-screen.mjs';
 
@@ -250,6 +251,50 @@ test('CLI validates the same certificate and fails on foreign head', t => {
   expected.head = 'f'.repeat(40); fs.writeFileSync(expectedFile, JSON.stringify(expected));
   assert.equal(run().status, 1);
 });
+
+for (const versionFolder of [true, false]) {
+  test(`MONO-641 CLI checks an unpinned screen report without writing it (${versionFolder ? 'version folder' : 'evidence root'})`, t => {
+    const { cert, expected, root } = fixture(t);
+    const design = screenDesignFixture(path.join(root, 'approved'), expected.issue);
+    const capture = design.capture(root, cert.head);
+    cert.screenComparison = [capture];
+    expected.screenDesigns = [{ manifest: design.manifest, images: design.images }];
+    if (versionFolder) {
+      expected.evidenceRoot = path.dirname(capture.screens[0].screenshot);
+      cert.items[0].evidence = [capture.screens[0].screenshot];
+    }
+    const reportFile = path.join(root, 'task-report.json'), expectedFile = path.join(root, 'expected.json');
+    const report = { launchId: 'draft-qa', certificate: QA_MARKER + '\n' + JSON.stringify(cert) };
+    const bytes = Buffer.from(JSON.stringify(report, null, 2) + '\n');
+    fs.writeFileSync(reportFile, bytes);
+    fs.writeFileSync(expectedFile, JSON.stringify(expected));
+    const run = () => spawnSync(process.execPath, ['scripts/qa-certificate.mjs', reportFile, expectedFile], { encoding: 'utf8' });
+
+    const draft = run();
+    assert.equal(draft.status, 0, draft.stderr);
+    assert.deepEqual(JSON.parse(draft.stdout), { valid: true, verdict: 'passed', gateEligible: true });
+    assert.deepEqual(fs.readFileSync(reportFile), bytes);
+    assert.equal(fs.existsSync(path.join(root, 'task-screen-captures.json')), false);
+
+    for (const screenCaptureDigests of [['0'.repeat(64)], null]) {
+      fs.writeFileSync(reportFile, JSON.stringify({ ...report, screenCaptureDigests }));
+      const pinned = run();
+      assert.equal(pinned.status, 1);
+      assert.match(pinned.stderr, /differs from the published QA captures/);
+    }
+
+    const digests = [buildScreenCaptureDigest(capture, expected.evidenceRoot)];
+    fs.writeFileSync(qaCaptureBindingsFile(reportFile), JSON.stringify({
+      certificate: createHash('sha256').update(report.certificate).digest('hex'), digests,
+    }));
+    fs.writeFileSync(reportFile, bytes);
+    assert.equal(run().status, 0, 'a report with only the published sidecar passes');
+    fs.writeFileSync(reportFile, JSON.stringify({ ...report, screenCaptureDigests: ['0'.repeat(64)] }));
+    const both = run();
+    assert.equal(both.status, 1, 'the CLI checks the digest field even with a valid sidecar');
+    assert.match(both.stderr, /differs from the published QA captures/);
+  });
+}
 
 
 test('certificate expectations may mention the certificate marker without becoming a second header', t => {

@@ -82,6 +82,151 @@ test('settings drift rejects the loaded model and effort until a rebuilt definit
   assert.equal((await prepareAgentLaunch({ ...options, 'session-started': session() }, goodLogins)).model, other);
 });
 
+const qa = path.join(import.meta.dirname, 'orchestrator/qa.mjs');
+const qaHead = 'a'.repeat(40);
+const qaIssue = 'TEST-1';
+const qaChoice = { engine: 'claude', model: other, effort: 'low' };
+const qaAgent = 'mono-fixture-qa';
+const qaSource = fs.readFileSync(path.join(root, 'templates/qa-agent.md'), 'utf8')
+  .replace('{{product}}', 'fixture').replace('{{tools}}', 'Read, Bash, mcp__paper__get_basic_info');
+
+function qaCommands(t) {
+  const f = workspace(t);
+  const file = f.write(CONFIG_FILE, { ...config({ qa: qaChoice }), qa: {
+    mode: 'terminal', install: [], start: 'node --version', ready: { command: 'pwd', identity: 'QA copy' },
+    data: { source: 'synthetic', description: 'QA fixture' }, forbiddenActions: ['No external writes'],
+  } });
+  const choices = choice => f.write(CHOICES_FILE, config({ qa: choice }));
+  const login = f.write('login', '#!/bin/sh\nprintf \'%s\\n\' \'{"loggedIn":true,"authMethod":"claude.ai"}\'\n');
+  fs.chmodSync(login, 0o700);
+  const env = { ...process.env, MONO_LOGIN_PROBE_BIN: login, CLAUDE_CODE_EFFORT_LEVEL: '' };
+  const run = (script, ...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env });
+  const common = ['--root', f.dir, '--issue', qaIssue, '--head', qaHead];
+  const expected = (scope, kind) => f.write(`qa/${qaIssue}/${qaHead}/${scope}-expected.json`, {
+    kind, expectedItems: kind === 'no-behavior' ? [] : [{ id: 'C1', kind: 'action', expectation: 'Start copy' }],
+  });
+  return { ...f, file, choices, login, run, common, expected };
+}
+
+const success = result => {
+  assert.equal(result.status, 0, result.stderr);
+  return JSON.parse(result.stdout);
+};
+const refusal = (result, reason) => {
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(result.stdout, '');
+  assert.match(result.stderr, reason);
+};
+
+test('QA renders the selected Claude route and records the assigned recording before handing off to Agent', t => {
+  const f = qaCommands(t);
+  const draft = f.write('draft.md', qaSource);
+  const render = () => f.run(launcher, 'render', '--role', 'qa', '--host', claudeHost, '--config', f.file, '--definition', draft);
+  const compiled = render();
+  assert.equal(compiled.status, 0, compiled.stderr);
+  assert.equal(compiled.stdout, qaSource.replace('model: {{model}}\neffort: {{effort}}\n', '')
+    .replace('\n---\n', `\nmodel: ${other}\neffort: low\n---\n`));
+  const loaded = f.write('qa.md', compiled.stdout);
+  const startedAfterLoad = () => new Date(Math.ceil(fs.statSync(loaded).mtimeMs) + 1000);
+  const started = startedAfterLoad();
+  const launch = (time, flags) => f.run(qa, 'launch-claude', ...f.common, '--config', f.file,
+    '--definition', loaded, '--name', qaAgent, '--session-started', time.toISOString(), ...flags);
+  const taskExpected = f.expected('task', 'behavior');
+  const taskLaunch = taskExpected.replace('-expected.json', '-launch.json');
+  f.choices({ ...qaChoice, model: exact, effort: 'medium' });
+  refusal(launch(started, ['--recording', 'cast']), /qa .*определение устарело/);
+  assert.equal(fs.existsSync(taskLaunch), false);
+  const rebuilt = render();
+  assert.equal(rebuilt.status, 0, rebuilt.stderr);
+  f.write('qa.md', rebuilt.stdout.replace('tools: Read,', 'mcpServers: extra\ntools: Read,'));
+  refusal(launch(startedAfterLoad(), ['--recording', 'cast']), /без новых подключений/);
+  f.write('qa.md', rebuilt.stdout);
+  const changedAt = new Date(started.valueOf() + 1000);
+  fs.utimesSync(loaded, changedAt, changedAt);
+  refusal(launch(started, ['--recording', 'cast']), /определение устарело.*новую сессию/);
+
+  const fresh = startedAfterLoad();
+  const task = success(launch(fresh, ['--recording', 'cast']));
+  assert.equal(task.launch.agent, qaAgent);
+  assert.equal(task.launchFile, fs.realpathSync(taskLaunch));
+  assert.deepEqual(JSON.parse(fs.readFileSync(task.launchFile)), task.launch);
+  assert.equal(task.launch.family, 'claude');
+  assert.equal(task.launch.model, exact);
+  assert.equal(task.launch.effort, 'medium');
+  assert.equal(task.progress.pass, 1);
+  assert.equal(path.dirname(task.launch.mainVideo), path.dirname(task.launchFile));
+  assert.equal(path.extname(task.launch.mainVideo), '.cast');
+  assert.equal(fs.existsSync(task.launch.mainVideo), false);
+  const retry = success(launch(fresh, ['--recording', 'cast']));
+  assert.notEqual(retry.launch.id, task.launch.id);
+  assert.notEqual(retry.launch.mainVideo, task.launch.mainVideo);
+
+  f.expected('project', 'behavior');
+  const project = success(launch(fresh, ['--scope', 'project', '--recording', 'webm']));
+  assert.equal(project.launch.scope, 'project');
+  assert.equal(path.extname(project.launch.mainVideo), '.webm');
+
+  f.expected('task', 'no-behavior');
+  const short = success(launch(fresh, ['--video-omission-reason', 'Only documentation changed']));
+  assert.equal(short.launch.mainVideo, null);
+  assert.equal(short.launch.videoOmissionReason, 'Only documentation changed');
+  assert.equal(short.progress, null);
+  refusal(launch(fresh, ['--recording', 'mp4']), /no-behavior requires a reason/);
+  assert.equal(JSON.parse(fs.readFileSync(taskLaunch)).id, short.launch.id);
+
+  f.write('login', '#!/bin/sh\nprintf \'%s\\n\' \'{"loggedIn":false}\'\nexit 1\n');
+  refusal(launch(fresh, ['--video-omission-reason', 'Only documentation changed']), /qa \(claude-.*\).*войди в Claude/);
+  assert.equal(JSON.parse(fs.readFileSync(taskLaunch)).id, short.launch.id);
+});
+
+test('owner QA refuses a different or unreadable session model and effort before writing a pass', t => {
+  const f = qaCommands(t);
+  const expected = f.expected('task');
+  const launchFile = expected.replace('-expected.json', '-launch.json');
+  const video = path.join(path.dirname(expected), 'main.cast');
+  const open = (model, effort) => f.run(qa, 'open', ...f.common, '--config', f.file, '--family', 'claude',
+    ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : []), '--main-video', video);
+  refusal(open(exact, 'low'), /qa \(claude-.*, low\).*модель сессии не совпадает.*Откройте сессию.*измените роль qa/);
+  refusal(open(other, 'high'), /qa \(claude-.*, low\).*усилие сессии не совпадает.*Откройте сессию/);
+  refusal(open(null, 'low'), /модель текущей сессии прочитать не удалось.*Откройте сессию/);
+  refusal(open(other), /усилие текущей сессии прочитать не удалось.*Откройте сессию/);
+  assert.equal(fs.existsSync(launchFile), false);
+  const { launch } = success(open(other, 'low'));
+  assert.equal(launch.model, other);
+  assert.equal(launch.effort, 'low');
+  assert.equal(launch.kind, 'behavior');
+  const resume = (model, effort, launchId = launch.id) => f.run(qa, 'check-owner', ...f.common,
+    '--launch-id', launchId, '--config', f.file, '--family', 'claude', '--model', model, '--effort', effort);
+  assert.deepEqual(success(resume(other, 'low')).launch, launch);
+  refusal(resume(other, 'low', 'old-id'), /id не совпадает/);
+  f.choices({ ...qaChoice, model: exact, effort: 'medium' });
+  refusal(resume(exact, 'medium'), /исходный запуск записан.*Начните новый проход/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(launchFile)), launch);
+});
+
+test('QA attests the native Claude helper and rejects a wrong model, fallback or another launch', t => {
+  const f = qaCommands(t);
+  f.expected('task', 'no-behavior');
+  const file = f.write('qa.md', renderAgentDefinition(qaSource, qaChoice));
+  const { launch } = success(f.run(qa, 'launch-claude', ...f.common, '--config', f.file,
+    '--definition', file, '--name', qaAgent, '--session-started', new Date(Date.now() + 2000).toISOString(),
+    '--video-omission-reason', 'Text only'));
+  const native = { agentId: 'a123', sessionId: 'session-1' };
+  const prompt = { ...native, type: 'user', message: { content: `mono-qa launch: ${launch.id}\nПодтверди запуск.` } };
+  const response = { ...native, type: 'assistant', message: { model: other } };
+  const verify = (...rows) => f.run(qa, 'verify-claude', ...f.common, '--launch-id', launch.id,
+    '--agent-id', native.agentId, '--log', f.write('agent-a123.jsonl', rows.map(row => JSON.stringify(row)).join('\n')));
+  assert.deepEqual(success(verify(prompt, response)), {
+    launchId: launch.id, model: other, effort: 'low', session: native.sessionId, evidence: 'assistant',
+  });
+  refusal(verify(prompt, { ...response, message: { model: exact } }), /qa .*не подтвердила модель.*записано/);
+  refusal(verify(prompt), /qa .*не подтвердила модель/);
+  refusal(verify(prompt, { ...response, agentId: 'other' }), /qa .*другому помощнику/);
+  refusal(verify(response), /qa .*нет id текущего запуска/);
+  refusal(verify(prompt, response, { type: 'system', subtype: 'model_refusal_fallback' }), /qa .*запрошенная модель отклонена/);
+  refusal(verify(prompt, { ...response, effort: 'high' }), /qa .*усилие не совпадает/);
+});
+
 test('three scout definitions get the scout model and effort while preserving tool denials', async t => {
   const f = workspace(t);
   const file = f.write(CONFIG_FILE, config({ scout: { engine: 'claude', model: other, effort: 'low' } }));
@@ -613,17 +758,25 @@ if (args.includes('auth')) {
   process.exit(mode === 'logout' ? 1 : 0);
 }
 if (args[0] === 'login') { console.log('Logged in using ChatGPT'); process.exit(0); }
-if (args[0] === 'debug') { emit({models:[{slug:${JSON.stringify(model)},supported_reasoning_levels:[{effort:'low'},{effort:'high'}]}]}); process.exit(0); }
+if (args[0] === 'debug') {
+  if (args.join(' ') !== 'debug models --bundled') process.exit(98);
+  emit({models:[{slug:${JSON.stringify(model)},supported_reasoning_levels:[{effort:'low'},{effort:'high'}],
+    apply_patch_tool_type:'freeform',experimental_supported_tools:['spawn_agent'],tool_mode:'code_mode_only',
+    multi_agent_version:'v2',node_repl_disabled:false,supports_search_tool:true}]});
+  process.exit(0);
+}
 const requested = args[args.indexOf('--model') + 1];
 const session = engine === 'claude' ? args[args.indexOf('--session-id') + 1] : require('node:crypto').randomUUID();
-fs.appendFileSync(${JSON.stringify(launches)}, JSON.stringify({engine,args,session}) + '\\n');
+const catalogArg = args.find(arg => arg.startsWith('model_catalog_json='));
+const catalog = catalogArg && JSON.parse(fs.readFileSync(JSON.parse(catalogArg.slice('model_catalog_json='.length)), 'utf8'));
+fs.appendFileSync(${JSON.stringify(launches)}, JSON.stringify({engine,args,session,catalog}) + '\\n');
 if (mode === 'model-unavailable') {
   emit({type:'turn.failed',error:{message:'The selected model does not exist or you do not have access'}});
   process.exit(0);
 }
 const answer = mode === 'empty' ? {} :
   mode === 'block' ? {verdict:'block', conclusion:'Диапазон входных значений не указан.'}
-    : {verdict:'approve', conclusion:'Сверены договор и черновик.'};
+    : {verdict:'approve', conclusion:'Сверены договор и черновик. Упоминание spawn_agent в тексте.'};
 if (engine === 'claude') {
   emit({type:'system',subtype:'init',model:requested,session_id:session,mcp_servers:[]});
   if (mode === 'fallback') emit({type:'system',subtype:'model_refusal_fallback',fallback_model:'other'});
@@ -643,10 +796,26 @@ if (engine === 'claude') {
     {type:'event_msg',payload:{type:'task_started',turn_id:turn}},
     {type:'turn_context',payload:{turn_id:turn,model:requested,effort}},
   ];
-  if (mode === 'tool-failed') log.push({type:'event_msg',payload:{type:'item_completed',turn_id:turn,item:{type:'CommandExecution',status:'failed',exit_code:1}}});
+  if (mode === 'tool-failed' || mode === 'helper-stream-failed-command') {
+    log.push({type:'event_msg',payload:{type:'item_completed',turn_id:turn,item:{type:'CommandExecution',status:'failed',exit_code:1}}});
+  }
+  if (mode.startsWith('helper-') && !mode.startsWith('helper-stream')) {
+    const call_id = 'helper-call';
+    const [namespace, name] = {
+      'helper-completed':['collaboration', 'spawn_agent'],
+      'helper-pending':[undefined, 'spawn_agent'],
+      'helper-namespace':['collaboration', 'send_message'],
+      'helper-qualified':[undefined, 'collaboration.spawn_agent'],
+    }[mode];
+    log.push({type:'response_item',payload:{type:'function_call',namespace,name,call_id}});
+    if (mode === 'helper-completed') {
+      log.push({type:'response_item',payload:{type:'function_call_output',call_id,output:'{"agent_id":"child"}'}});
+    }
+  }
   log.push({type:'event_msg',payload:{type:'task_complete',turn_id:turn}});
   fs.writeFileSync(path.join(directory,'rollout-fixture-'+session+'.jsonl'),log.map(event=>JSON.stringify(event)).join('\\n'));
   emit({type:'thread.started',thread_id:session});
+  if (mode.startsWith('helper-stream')) emit({type:'item.started',item:{type:'collab_tool_call',tool:'wait',status:'in_progress'}});
   emit({type:'item.completed',item:{type:'agent_message',text:JSON.stringify(answer)}});
   emit({type:'turn.completed'});
 }
@@ -723,6 +892,13 @@ if (engine === 'claude') {
   assert.equal(toolFailure.status, 1);
   assert.equal(toolFailure.stdout, '');
   assert.match(toolFailure.stderr, /инструмент Codex вернул ошибку/u);
+  for (const mode of ['helper-completed', 'helper-pending', 'helper-namespace', 'helper-qualified',
+    'helper-stream', 'helper-stream-failed-command']) {
+    const helper = run('codex', 'gpt', mode);
+    assert.equal(helper.status, 1, mode);
+    assert.equal(helper.stdout, '', mode);
+    assert.match(helper.stderr, /second-voice.*второе мнение вызвало помощника/u, mode);
+  }
   const unavailable = run('codex', 'gpt', 'model-unavailable');
   assert.equal(unavailable.status, 1);
   assert.equal(unavailable.stdout, '');
@@ -731,7 +907,7 @@ if (engine === 'claude') {
   const calls = fs.readFileSync(launches, 'utf8').trim().split('\n').map(JSON.parse);
   assert.deepEqual(calls.map(call => call.engine), [
     'claude', 'claude', 'claude', 'claude', 'claude', 'claude', 'claude',
-    'codex', 'codex', 'codex', 'codex', 'codex',
+    'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex',
   ]);
   assert.deepEqual(fs.readFileSync(timeouts, 'utf8').trim().split('\n').map(JSON.parse),
     calls.map(call => ({ command: call.engine, timeout: 600_000 })));
@@ -739,4 +915,14 @@ if (engine === 'claude') {
   const args = calls.at(-1).args;
   for (const flag of ['--ignore-user-config', 'read-only', 'web_search="disabled"', 'apps', 'goals', 'multi_agent',
     'browser_use', 'computer_use', 'plugins', 'memories', 'image_generation', 'hooks']) assert.ok(args.includes(flag), flag);
+  const overrides = args.filter((_, index) => args[index - 1] === '-c');
+  for (const flag of ['agents.enabled=false', 'features.multi_agent=false', 'features.multi_agent_v2=false']) {
+    assert.ok(overrides.includes(flag), flag);
+  }
+  assert.ok(overrides.some(arg => arg.startsWith('model_catalog_json=')));
+  assert.deepEqual(calls.at(-1).catalog.models, [{
+    slug: model, supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }],
+    apply_patch_tool_type: null, experimental_supported_tools: [], tool_mode: 'direct',
+    multi_agent_version: 'disabled', node_repl_disabled: true, supports_search_tool: false,
+  }]);
 });
