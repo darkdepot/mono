@@ -1476,8 +1476,10 @@ the reviewed head:
   folders are restored byte for byte, and new receipts go to the corresponding
   evidence root's `quarantine/`. An older marker settles the history it covered.
   Settlement restores owner permissions on covered paths it owns before reading
-  them. If it cannot finish checking or restoring a path, it restores the
-  evidence it can and leaves the marker open for recovery.
+  them and puts back the original mode of saved files. Control-file readers
+  require a real attempt directory. Settlement quarantines an irregular
+  directory entry itself. If settlement cannot finish checking or restoring
+  a path, it restores the evidence it can and leaves the marker open for recovery.
 
 The worker runs focused checks, reports the full verification as deferred to the
 round and requests without `workerVerification`; it never parks for it.

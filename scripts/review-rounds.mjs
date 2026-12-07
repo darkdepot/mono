@@ -104,9 +104,11 @@ function evidenceReader({ onError, onRepair, known = new Map() } = {}) {
       catch (error) { failed(file, error); return null; }
       if (onRepair && (covered || known.get(file)?.ours) && stat && stat.uid === process.getuid?.()) {
         // A hard-linked file may also name an inode outside the snapshot.
+        const currentMode = stat.mode & 0o7777;
+        if (stat.isFile() && (currentMode & 0o400) && currentMode === known.get(file)?.mode) return stat;
         const mode = stat.isDirectory() ? 0o700 : stat.isFile() && stat.nlink === 1 ? 0o600 : 0;
-        if ((stat.mode & mode) !== mode) {
-          try { fs.chmodSync(file, (stat.mode & 0o7777) | mode); onRepair(file); }
+        if ((currentMode & mode) !== mode) {
+          try { fs.chmodSync(file, currentMode | mode); onRepair(file); }
           catch (error) { failed(file, error); }
         }
       }
@@ -130,7 +132,14 @@ function evidenceReader({ onError, onRepair, known = new Map() } = {}) {
 export function evidenceSnapshot(evidenceRoot, pinsFile, historyDirectories = null, reader = evidenceReader()) {
   const files = [];
   for (const directory of attemptDirectories(pinsFile, reader)) {
-    if (!reader.stat(directory)?.isDirectory()) continue;
+    const stat = reader.stat(directory);
+    if (!stat) continue;
+    if (!stat.isDirectory()) {
+      if (directory === path.dirname(pinsFile) || issueOf(path.join(directory, "pins.json"))) {
+        files.push([directory, { hash: "irregular", ours: true, attemptDirectory: true }]);
+      }
+      continue;
+    }
     for (const name of CONTROL_FILES) {
       const file = path.join(directory, name), stat = reader.stat(file);
       if (!stat) continue;
@@ -168,7 +177,17 @@ export function evidenceSnapshot(evidenceRoot, pinsFile, historyDirectories = nu
 
 function snapshotBytes(stat, bytes, keepBytes) {
   if (!bytes) return { hash: stat.isFile() ? "unreadable" : "irregular" };
-  return { hash: crypto.createHash("sha256").update(bytes).digest("hex"), ...(keepBytes ? { bytes: bytes.toString("base64") } : {}) };
+  return { hash: crypto.createHash("sha256").update(bytes).digest("hex"),
+    ...(keepBytes ? { bytes: bytes.toString("base64"), mode: stat.mode & 0o7777 } : {}) };
+}
+
+function restoreFileMode(file, mode) {
+  if (mode === undefined) return; // Legacy marks did not record permissions.
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile()) throw new Error(`invalid evidence file: ${file}`);
+  if ((stat.mode & 0o7777) === mode) return;
+  if (stat.nlink !== 1) throw new Error(`linked evidence file: ${file}`);
+  fs.chmodSync(file, mode);
 }
 // The snapshot of review-retries.json goes back under its own lock, but a void the current file
 // carries for the same entry is kept: a void only narrows what an entry may do (a refused startup may void it during the host run).
@@ -220,6 +239,12 @@ function reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories)
   // only costs a rerun, a planted one would pass unreviewed work. This attempt's (or an irregular entry) is touched evidence.
   const label = file => path.relative(evidenceRoot, file);
   const remove = file => fs.rmSync(file, { recursive: true, force: true });
+  // Move only the irregular entry before recovering controls. Its target may hold unrelated data.
+  for (const [file, now] of after) {
+    if (!now.attemptDirectory) continue;
+    touched.push(label(file));
+    restore(file, () => quarantine(evidenceRoot, file));
+  }
   for (const [file, old] of before) {
     if (!old.cache) continue;
     const now = after.get(file);
@@ -233,28 +258,34 @@ function reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories)
     if (now.ours || now.hash === "irregular") touched.push(label(file));
   }
   for (const [file, old] of before) {
-    if (old.cache) continue;
+    if (old.cache || old.attemptDirectory) continue;
     const now = after.get(file);
+    if (now?.hash === old.hash) {
+      if (now.mode !== old.mode || repaired.has(file)) restore(file, () => restoreFileMode(file, old.mode));
+      continue;
+    }
     const unreadableOwnReceipt = old.ours && now?.hash === "unreadable";
-    if (now?.hash === old.hash || !(old.history || old.control || old.decision || now?.ours || unreadableOwnReceipt)) continue;
+    if (!(old.history || old.control || old.decision || now?.ours || unreadableOwnReceipt)) continue;
     touched.push(old.control ? controlLabel(file, pinsFile) : path.relative(evidenceRoot, file));
     const voidable = old.control && VOIDABLE[path.basename(file)];
     if (voidable && failures.has(file)) continue; // Leave the marker open until any current voids can be preserved.
     restore(file, () => {
       const parent = path.dirname(file), stat = fs.lstatSync(parent, { throwIfNoEntry: false });
       if (stat && !stat.isDirectory()) throw new Error(`invalid evidence directory: ${parent}`);
-      if (voidable && old.bytes !== undefined) restoreVoidable(file, old.bytes);
-      else if (old.ours && old.bytes !== undefined) {
-        if (old.history && historyDirectories) fs.mkdirSync(parent, { recursive: true });
-        remove(file);
-        fs.writeFileSync(file, Buffer.from(old.bytes, "base64"), { flag: "wx" });
-      }
-      else if (old.control || old.decision) remove(file);
+      if (old.ours && old.bytes !== undefined) {
+        if (voidable) restoreVoidable(file, old.bytes);
+        else {
+          if (old.history && historyDirectories) fs.mkdirSync(parent, { recursive: true });
+          remove(file);
+          fs.writeFileSync(file, Buffer.from(old.bytes, "base64"), { flag: "wx" });
+        }
+        restoreFileMode(file, old.mode);
+      } else if (old.control || old.decision) remove(file);
       else if (now?.ours) quarantineRecord(file, now);
     });
   }
   for (const [file, now] of after) {
-    if (now.cache || before.has(file) || !now.ours) continue;
+    if (now.cache || now.attemptDirectory || before.has(file) || !now.ours) continue;
     // A control file created during the run is moved aside into the evidence quarantine.
     touched.push(now.control ? controlLabel(file, pinsFile) : path.relative(evidenceRoot, file));
     restore(file, () => {
@@ -262,6 +293,7 @@ function reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories)
     });
   }
   for (const file of repaired) {
+    if (before.get(file)?.mode !== undefined) continue;
     if ((before.has(file) || after.has(file)) && !(before.get(file)?.ours || after.get(file)?.ours)) continue;
     touched.push(label(file));
   }

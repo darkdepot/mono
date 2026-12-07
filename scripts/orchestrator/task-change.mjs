@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { atomicJson, canonical, isMain, readJson, reclaimLock, validateEvidenceGrants, withLock } from "../runtime.mjs";
 import { hostRunsInProgress, inFlight, readLedger } from "../review-rounds.mjs";
-import { allowedFlags, commandFlags, effectivePins, registryEntry } from "./command-state.mjs";
+import { allowedFlags, commandFlags, effectivePins, registryEntry, requireControlDirectory } from "./command-state.mjs";
 
 const sha256 = text => crypto.createHash("sha256").update(text).digest("hex");
 const sha = value => typeof value === "string" && /^[0-9a-f]{64}$/u.test(value);
@@ -196,6 +196,7 @@ export async function markTaskChange(request) {
   return withLock(lock, async () => {
     const worker = registryEntry(root, issue, attempt);
     const directory = path.join(root, "dispatch", `${issue}-a${attempt}`);
+    requireControlDirectory(directory);
     const pinsFile = path.join(directory, "pins.json");
     requireThat(worker.pins?.file === pinsFile, "registered dispatch pins file mismatch");
     bytes(pinsFile);

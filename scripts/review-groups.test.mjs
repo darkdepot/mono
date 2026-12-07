@@ -8,6 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runReviewRound, runInvocation, findingKey, changeMap, GROUP_DIFF_BYTES, GROUP_CONCURRENCY, ROLE_TIMEOUT_SEC } from './code-review.mjs';
 import { reviewGroupStore, reviewGroupsDirectory, evidenceSnapshot, evidenceTouched, openHostRun, recoverHostRun, settleHostRun } from './review-rounds.mjs';
+import { reviewRetries, taskChanges } from './orchestrator/command-state.mjs';
 import { digest } from './runtime.mjs';
 
 // MONO-494: a large change is reviewed in small groups, two at a time; answers of finished groups survive a group that
@@ -311,6 +312,52 @@ test('MONO-489: settlement repairs owner permissions on covered history and rece
   assert.equal(fs.existsSync(added), false);
   assert.ok(fs.readdirSync(path.join(evidence, 'quarantine')).some(name => name.endsWith('-added.json')));
   assert.equal(fs.existsSync(marker), false);
+});
+
+test('MONO-489: settlement rejects an irregular attempt path and leaves its target alone', t => {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-attempt-dir-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const evidence = path.join(scratch, 'evidence'), dispatch = path.join(scratch, 'root/dispatch');
+  const pins = path.join(dispatch, 'MONO-1-a1/pins.json'), peer = path.join(dispatch, 'MONO-2-a1');
+  const target = path.join(scratch, 'unrelated'), sentinel = path.join(target, 'task-changes.json');
+  for (const directory of [path.dirname(pins), peer, target]) fs.mkdirSync(directory, { recursive: true });
+  fs.writeFileSync(pins, JSON.stringify({ evidenceRoot: evidence }));
+  fs.writeFileSync(sentinel, '[]\n');
+  const id = `preflight-collect:${'a'.repeat(40)}:1`;
+  openHostRun(evidence, id, pins);
+  fs.rmdirSync(peer);
+  fs.symlinkSync(target, peer);
+
+  assert.throws(() => taskChanges(peer), /invalid attempt directory/);
+  assert.throws(() => reviewRetries(peer), /invalid attempt directory/);
+  assert.ok(evidenceSnapshot(evidence, pins).some(([file, record]) => file === peer && record.hash === 'irregular'));
+  assert.match(settleHostRun(evidence, id, pins).touched, /evidence changed during host verification: .*MONO-2-a1/);
+  assert.equal(fs.existsSync(path.join(peer, 'task-changes.json')), false);
+  assert.equal(fs.readFileSync(sentinel, 'utf8'), '[]\n');
+});
+
+test('MONO-489: an unchanged read-only receipt keeps its original mode and passes settlement', t => {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-readonly-history-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const evidence = path.join(scratch, 'evidence'), pins = path.join(scratch, 'root/dispatch/MONO-1-a1/pins.json');
+  const receipt = path.join(evidence, 'history', 'receipt.json');
+  for (const file of [pins, receipt]) fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(pins, JSON.stringify({ evidenceRoot: evidence }));
+  fs.writeFileSync(receipt, '{}\n');
+  fs.chmodSync(receipt, 0o444);
+  const id = `preflight-collect:${'a'.repeat(40)}:1`;
+  openHostRun(evidence, id, pins);
+
+  assert.equal(settleHostRun(evidence, id, pins).touched, null);
+  assert.equal(fs.statSync(receipt).mode & 0o777, 0o444);
+  assert.equal(fs.readFileSync(receipt, 'utf8'), '{}\n');
+
+  openHostRun(evidence, id, pins);
+  fs.chmodSync(receipt, 0o600);
+  fs.appendFileSync(receipt, '\n');
+  assert.match(settleHostRun(evidence, id, pins).touched, /evidence changed during host verification/);
+  assert.equal(fs.statSync(receipt).mode & 0o777, 0o444);
+  assert.equal(fs.readFileSync(receipt, 'utf8'), '{}\n');
 });
 
 test('MONO-489: settlement retains the marker when history remains unreadable and still restores readable evidence', t => {

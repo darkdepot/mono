@@ -428,7 +428,12 @@ export function admitUnderLock(root, round, reportsDir = path.join(root, "report
 // review round reads it with the Issue; pins, risk and grants never change within an attempt.
 const taskChangesFile = pinsDirectory => path.join(pinsDirectory, "task-changes.json");
 const LINEAR_URL = /^https:\/\/linear\.app\/\S+$/u;
+export function requireControlDirectory(directory) {
+  const stat = fs.lstatSync(directory, { throwIfNoEntry: false });
+  if (stat && !stat.isDirectory()) throw new Error(`invalid attempt directory: ${directory}`);
+}
 export function taskChanges(pinsDirectory) {
+  requireControlDirectory(pinsDirectory);
   const file = taskChangesFile(pinsDirectory);
   if (!fs.existsSync(file)) return [];
   const changes = readJson(file);
@@ -453,6 +458,7 @@ const validRetry = (retry, index) => retry?.number === index + 1 && typeof retry
   Object.keys(retry).every(key => ["number", "recordedAt", "void"].includes(key)) &&
   (retry.void === undefined || (typeof retry.void === "string" && retry.void.trim() !== ""));
 export function reviewRetries(pinsDirectory) {
+  requireControlDirectory(pinsDirectory);
   const file = reviewRetriesFile(pinsDirectory);
   if (!fs.existsSync(file)) return [];
   const retries = readJson(file);
