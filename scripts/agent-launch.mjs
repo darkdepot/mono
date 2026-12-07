@@ -43,7 +43,7 @@ export function renderAgentDefinition(text, route) {
 export function agentRoute({ role, host, file }) {
   if (!hosts.includes(host)) throw new Error('укажите хост claude-code или codex');
   const defaults = packDefaults(packRoot).models;
-  if (!['scout', 'second-voice'].includes(role) && !(role?.startsWith('stage-') && Object.hasOwn(defaults.roles, role))) {
+  if (!['scout', 'second-voice', 'qa'].includes(role) && !(role?.startsWith('stage-') && Object.hasOwn(defaults.roles, role))) {
     throw new Error('неизвестная роль запуска: ' + role);
   }
   let config;
@@ -60,6 +60,12 @@ const reject = (role, route, reason) => { throw new Error(`${role} (${route.mode
 
 function launchMode({ role, kind, host, delegated }, route) {
   if (role === 'second-voice') return route.engine + '-cli';
+  if (role === 'qa') {
+    if (route.engine !== 'claude' || host !== 'claude-code' || !delegated) {
+      reject(role, route, 'этот запуск тестировщика требует помощника Claude Code под оркестратором');
+    }
+    return 'claude-agent';
+  }
   if (role !== 'scout') {
     if (route.engine === 'codex') reject(role, route, 'этапы на GPT ещё не выпущены');
     if (host !== 'claude-code') reject(role, route, 'этапы делегированного проекта идут в Claude Code');
@@ -84,6 +90,10 @@ function checkDefinition(options, route) {
     if (fields.get('name') !== options.name || fields.get('model') !== route.model || fields.get('effort') !== route.effort) {
       throw new Error('имя, модель или усилие разошлись с настройками');
     }
+    if (options.role === 'qa' && (![...fields.keys()].every(key => ['name', 'description', 'tools', 'model', 'effort'].includes(key)) ||
+        !/^[A-Za-z][\w-]*(?:,\s*[A-Za-z][\w-]*)*$/u.test(fields.get('tools') ?? ''))) {
+      throw new Error('тестировщику нужен точный список инструментов хоста без новых подключений и разрешений');
+    }
     const started = Date.parse(options['session-started']);
     if (!Number.isFinite(started) || stat.mtimeMs >= started) {
       throw new Error('нет подтверждения, что определение загружено в этой сессии');
@@ -96,6 +106,10 @@ function checkDefinition(options, route) {
 export async function prepareAgentLaunch(options, probes = {}) {
   const route = agentRoute(options);
   const mode = launchMode(options, route);
+  const forcedEffort = (probes.env ?? process.env).CLAUDE_CODE_EFFORT_LEVEL;
+  if (options.role === 'qa' && forcedEffort && forcedEffort !== route.effort) {
+    reject(options.role, route, `CLAUDE_CODE_EFFORT_LEVEL задаёт ${forcedEffort}, ожидалось ${route.effort}`);
+  }
   const checks = await checkSettingsModels([[options.role, route]], { packRoot, launchHost: options.host, ...probes });
   if (checks.errors.length) throw new Error(checks.errors.join('\n'));
   if (checks.warnings.length) throw new Error(checks.warnings.join('\n'));
@@ -107,6 +121,22 @@ export async function prepareAgentLaunch(options, probes = {}) {
 function observedClaudeModel(observed, requested) {
   return observed === requested || (shortClaudeModel.test(requested) && typeof observed === 'string' &&
     observed.startsWith(`claude-${requested}-`));
+}
+
+export function checkOwnerQaSession({ file, family, model, effort }) {
+  const host = family === 'gpt' ? 'codex' : 'claude-code';
+  const route = agentRoute({ role: 'qa', host, file });
+  const routeFamily = engineFamily(route.engine);
+  const matches = routeFamily === 'claude' ? observedClaudeModel(model, route.model) : model === route.model;
+  const stop = reason => {
+    throw new Error(`qa (${route.model}, ${route.effort}): ${reason}. ` +
+      'Откройте сессию на выбранной модели и усилии или измените роль qa в настройках продукта');
+  };
+  if (family !== routeFamily) stop(`семья сессии не совпадает (прочитано ${family || 'неизвестно'})`);
+  if (!model) stop('модель текущей сессии прочитать не удалось');
+  if (!matches) stop(`модель сессии не совпадает (прочитано ${model})`);
+  if (!effort) stop('усилие текущей сессии прочитать не удалось');
+  if (effort !== route.effort) stop(`усилие сессии не совпадает (прочитано ${effort})`);
 }
 
 const sessionId = event => event?.session_id ?? event?.sessionId;
@@ -269,8 +299,8 @@ function codexTurnFailure(events, turn) {
       [...externalCalls].some(id => !externalResults.has(id))) return unknownCodexResult;
 }
 
-export function verifyAgentModel(events, route, { turn, native = false, transcript = [], codexStream = [] } = {}) {
-  if (route.role === 'second-voice' && [...events, ...transcript].some(event => event.subtype === 'model_refusal_fallback')) {
+export function verifyAgentModel(events, route, { turn, native = false, transcript = [], codexStream = [], agentId } = {}) {
+  if (['second-voice', 'qa'].includes(route.role) && [...events, ...transcript].some(event => event.subtype === 'model_refusal_fallback')) {
     reject(route.role, route, 'model_refusal_fallback: запрошенная модель отклонена');
   }
   if (route.engine === 'codex') {
@@ -300,6 +330,9 @@ export function verifyAgentModel(events, route, { turn, native = false, transcri
   const inits = events.filter(event => event.type === 'system' && event.subtype === 'init');
   const init = inits[0];
   const responses = events.filter(event => event.type === 'assistant' && event.message?.model !== '<synthetic>');
+  if (agentId !== undefined && responses.some(event => event.agentId !== agentId)) {
+    reject(route.role, route, 'запись сессии принадлежит другому помощнику Claude');
+  }
   const models = responses.map(event => event.message?.model);
   // Interactive Agent transcripts can have assistant records without a print-mode init.
   const model = init?.model ?? models[0];
@@ -466,6 +499,26 @@ function runClaudePrint(route, options, args, prefix = '', permissions = null) {
 }
 
 const parseLog = text => text.split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
+
+export function verifyClaudeQaLog(log, agentId, launch) {
+  const route = { role: 'qa', engine: 'claude', model: launch.model, effort: launch.effort };
+  if (!agentId) reject(route.role, route, 'нет id запущенного помощника Claude');
+  let events;
+  try {
+    events = parseLog(fs.readFileSync(log, 'utf8'));
+    if (events.some(row => !row || typeof row !== 'object' || Array.isArray(row))) throw new Error('invalid session event');
+  } catch { reject(route.role, route, 'журнал запущенного помощника Claude прочитать не удалось'); }
+  const verified = verifyAgentModel(events, route, { native: true, agentId });
+  const marker = `mono-qa launch: ${launch.id}`;
+  const launched = events.some(row => {
+    if (row.type !== 'user' || row.agentId !== agentId || sessionId(row) !== verified.session) return false;
+    const content = row.message?.content;
+    const texts = Array.isArray(content) ? content.filter(part => part?.type === 'text').map(part => part.text) : [content];
+    return texts.some(text => typeof text === 'string' && text.split(/\r?\n/u, 1)[0] === marker);
+  });
+  if (!launched) reject(route.role, route, 'в задании помощника нет id текущего запуска');
+  return { ...verified, effort: launch.effort };
+}
 
 const conclusionSchema = {
   type: 'object', additionalProperties: false, required: ['verdict', 'conclusion'],

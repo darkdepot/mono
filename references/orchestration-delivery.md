@@ -30,7 +30,8 @@ keeps the earlier order to the end: no recipe then means «тестировщи�
 подключён», even after a recipe was written.
 
 For connected products launch **mono:qa on the host**, on role `qa`, outside the
-worker's copy. Give it the task, approved PRD/design, current PR head, confirmed
+worker's copy. Use the [Claude tester launch](qa-claude-launch.md) for role `qa`
+on Claude. Give it the task, approved PRD/design, current PR head, confirmed
 ship certificate, current main as test-merge base and recipe. Save its expectation
 list before actions. The orchestrator publishes the saved QA report, certificate
 and main recording on the checked issue for either tester family and verifies
@@ -113,13 +114,14 @@ the tested base. Moving main alone does not restart QA.
 Use the installed `scripts/orchestrator/qa.mjs` for each host step below. All
 commands take `--root <state> --issue <KEY> --head <SHA> [--scope task|project]`.
 
-1. After saving expectations, run `open --config <file> --family gpt|claude
-   --model <name> --effort <level> --main-video <absolute path in the pass folder>`.
-   For a short `no-behavior` pass use `--video-omission-reason <reason>` in place of
-   the video flag. The command writes `<scope>-launch.json` and returns the launch
-   id and any progress pass number. Give both and the video path to the tester.
-   In an owner session use the model, family and effort of that session. A resumed
-   pass keeps its launch id. A new `open` gives a new id even on the same head.
+1. After saving expectations, follow the [Claude tester launch](qa-claude-launch.md)
+   when delegating on Claude. In an owner session run `open --config <file>
+   --family gpt|claude --model <session model> --effort <session effort>
+   --main-video <absolute path in the pass folder>`. For a short `no-behavior`
+   pass use `--video-omission-reason <reason>` in place of the video flag.
+   The opener records `<scope>-launch.json` with the launch id, video path or
+   omission reason and returns any progress pass number. A resumed pass keeps
+   the same launch id. Opening another pass gives a new id even on the same head.
 2. GPT writes its report and certificate in `gpt-<launch-id>/` under the pass
    folder. Only this subfolder is writable by that session within the pass folder.
    The expectations, progress, launch and confirmation files are host-owned.
@@ -187,7 +189,7 @@ Interrupted passes (host only; a pass the host started this way; expectations wi
 `kind`, `screenDesigns` or `screenNoiseOnly`). Host steps of one task (progress of every build and scope, and
 `qa/<KEY>/remarks.json`) run under its mutex `qa/<KEY>/host-mutex.db` (SQLite `BEGIN
 IMMEDIATE`, released when the host dies). Before the first
-action use `qa.mjs open` as described in [QA publication](#qa-publication).
+action use the opener in [QA publication](#qa-publication).
 It opens `qa/<KEY>/<head>/<scope>-progress.json` with
 the key (kind of pass, build, project composition, recipe digest, expectations digest)
 and gives the pass number the certificate carries as `pass`. Record each item with
@@ -589,7 +591,8 @@ default stays off without an error, and an explicit `screenCheck: true` is refus
 - Who and when: the orchestrator on the host runs `mono:qa` in `given-version`
   (never gate-eligible) on the head of the attempt's first preflight collection
   request: the first point where everything in the code report is committed and
-  pushed. Never start it from the code report alone; it may describe uncommitted
+  pushed. Use the [Claude tester launch](qa-claude-launch.md) for a Claude route.
+  Never start it from the code report alone; it may describe uncommitted
   edits. Trigger: `EVENT:screen-check KEY screen check needed: KEY head <SHA>`
   from the watcher, repeated while the collector's note
   `consumed/KEY-aN/screen-check-request.json` stands (the collector log also

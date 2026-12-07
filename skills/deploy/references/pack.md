@@ -3,7 +3,7 @@
 Ordinary pack PR: outcome «влито, ждёт выпуска»; Issue Done on merge. A registered
 attempt's pending-install record stays open and does not block retirement.
 
-Release PR: run `mono:qa` on its head. After merge and tag, install per
+Release PR: run `mono:qa` on its head ([Claude launch](../../../references/qa-claude-launch.md)). After merge and tag, install per
 `references/install.md` in the verified tag checkout, starting with admission.
 Pass to this release's run `packResult`
 `{"outcome":"installed","places":[{"place":"<profile>","expected":"<VERSION>","actual":"<VERSION>","verified":true}]}`:

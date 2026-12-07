@@ -285,7 +285,9 @@ Workflow states:
      calls. See [delivery rules](../../references/orchestration-delivery.md#greptile-decisions).
    - Invoke `mono:deploy` in this product session after green Ship and green
      `mono:qa` of the same head per references/orchestration-delivery.md (QA may start
-     earlier with `qa.earlyStart: true`); it owns merge/proof/checks/
+     earlier with `qa.earlyStart: true`). For every orchestrated Claude QA pass use
+     the [Claude tester launch](../../references/qa-claude-launch.md).
+     Deploy owns merge/proof/checks/
      rollback/outcome, Linear closeout and project update. Retire the delivered
      worker after closeout and carry its update/completion result to owner status.
 

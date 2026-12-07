@@ -139,7 +139,9 @@ export function openQaPass(input) {
     const expected = expectedOf(root, issue, head, scope);
     const resumable = expected.kind !== "no-behavior" && newRulesBuild(path.dirname(file), scope, expected) === true;
     const key = resumable ? progressKey({ config, issue, head, scope, expected }) : null;
-    const opened = recordQaLaunch({ ...input, kind: expected.kind });
+    const mainVideo = input.recordingExtension === undefined ? input.mainVideo
+      : path.join(path.dirname(file), `${scope}-${crypto.randomUUID()}.${input.recordingExtension}`);
+    const opened = recordQaLaunch({ ...input, mainVideo, kind: expected.kind ?? 'behavior' });
     const progress = resumable ? startLocked({ file, expected, key, issue, head, scope, now, fresh: true }) : null;
     if (!resumable && archiveProgress(file, scope, now)) {
       fs.unlinkSync(file);

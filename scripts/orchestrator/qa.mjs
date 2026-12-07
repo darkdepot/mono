@@ -8,7 +8,8 @@ import { acceptScreenRemark, polishRemarks, readRemarks } from '../qa-remarks.mj
 import { validateShipCertificate } from '../ship-certificate.mjs';
 import { writeScreenCheck, writeScreenItems, writeScreenFindings } from '../review-rounds.mjs';
 import { startPass, openQaPass, recordStep, pausePass, settlePass, openPassReason, newRulesBuild, progressFile, publishPassFile } from '../qa-progress.mjs';
-import { confirmQaPublication, formatQaPublication } from '../qa-publication.mjs';
+import { confirmQaPublication, formatQaPublication, readQaLaunch } from '../qa-publication.mjs';
+import { checkOwnerQaSession, prepareAgentLaunch, verifyClaudeQaLog } from '../agent-launch.mjs';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
@@ -109,6 +110,20 @@ function progress(action, args) {
   throw new Error('progress: action must be start, step, pause or settle');
 }
 
+async function launchClaudeQa(identity, args) {
+  const route = await prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file: args.config,
+    definition: args.definition, name: args.name, 'session-started': args['session-started'] });
+  const recordingExtension = args.recording;
+  const videoOmissionReason = args['video-omission-reason'];
+  if ((recordingExtension === undefined) === (videoOmissionReason === undefined) ||
+      (recordingExtension !== undefined && !['cast', 'webm', 'mp4'].includes(recordingExtension))) {
+    throw new Error(`qa (${route.model}): укажите --recording cast|webm|mp4 или --video-omission-reason`);
+  }
+  const opened = openQaPass({ ...identity, config: readGateConfig(args.config), family: 'claude',
+    model: route.model, effort: route.effort, recordingExtension, videoOmissionReason });
+  return { ...opened, agent: args.name };
+}
+
 if (isMain(import.meta.url)) {
   try {
     const [command, ...argv] = process.argv.slice(2), args = commandFlags(command === 'progress' ? argv.slice(1) : argv);
@@ -121,7 +136,10 @@ if (isMain(import.meta.url)) {
       ' [--config <file>] [--ship-report <file>] [--pass <n> (step, pause)] [--item <id> --result <outcome>] [--stand ok|failed] [--reason limit|stand|refused|sleep|time-limit]' +
       ' | sleep-check --from <ISO> [--to <ISO>] [--root <root> --issue <KEY> --head <SHA> [--scope task|project]] | rollback-check --root <root> | state-write --root <root> --file <state.json> --expect <revision>' +
       ' | publish --root <root> --issue <KEY> --head <SHA> [--scope task|project] --part expected|report --file <json>' +
-      ' | open --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> --family gpt|claude --model <name> --effort <level> (--main-video <path> | --video-omission-reason <text>)' +
+      ' | check-owner --config <file> --family gpt|claude --model <session model> --effort <session effort>' +
+      ' | open --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> --family gpt|claude --model <session model> --effort <session effort> (--main-video <path> | --video-omission-reason <text>)' +
+      ' | launch-claude --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> --definition <file> --name <agent> --session-started <ISO> (--recording cast|webm|mp4 | --video-omission-reason <text>)' +
+      ' | verify-claude --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --agent-id <id> --log <jsonl>' +
       ' | publication-body --root <root> --issue <KEY> --head <SHA> [--scope task|project]' +
       ' | confirm-publication --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --comment-id <id> --body-file <file> [--attachment-id <id> --downloaded-file <path>] [--ship-report <file>]' +
       ' | polish-remarks --root <root> --sources <file: [{issue, head}] merged source builds> [--noise-only true]' +
@@ -130,6 +148,11 @@ if (isMain(import.meta.url)) {
       allowedFlags(args, ['config']);
       if (!args.config) throw new Error(`${usage}\nmissing --config`);
       console.log(JSON.stringify({ recipeDigest: qaRecipeDigest(readGateConfig(args.config)) }));
+    } else if (command === 'check-owner') {
+      allowedFlags(args, ['config', 'family', 'model', 'effort']);
+      if (!args.config) throw new Error(`${usage}\nmissing --config`);
+      checkOwnerQaSession({ file: args.config, family: args.family, model: args.model, effort: args.effort });
+      console.log(JSON.stringify({ role: 'qa', family: args.family, model: args.model, effort: args.effort }));
     } else if (command === 'screen-check') {
       allowedFlags(args, ['pins', 'head', 'outcome', 'findings', 'report']);
       for (const key of ['pins', 'head', 'report']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
@@ -154,17 +177,30 @@ if (isMain(import.meta.url)) {
       for (const key of ['root', 'issue', 'head']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       if (['start', 'settle'].includes(argv[0]) && !args.config) throw new Error(`${usage}\nmissing --config`);
       console.log(JSON.stringify(progress(argv[0], args)));
-    } else if (['open', 'publication-body', 'confirm-publication'].includes(command)) {
-      const extra = command === 'open' ? ['config', 'family', 'model', 'effort', 'main-video', 'video-omission-reason']
-        : command === 'confirm-publication' ? ['launch-id', 'comment-id', 'body-file', 'attachment-id', 'downloaded-file', 'ship-report'] : [];
-      allowedFlags(args, ['root', 'issue', 'head', 'scope', ...extra]);
+    } else if (['open', 'launch-claude', 'verify-claude', 'publication-body', 'confirm-publication'].includes(command)) {
+      const flags = {
+        open: ['config', 'family', 'model', 'effort', 'main-video', 'video-omission-reason'],
+        'launch-claude': ['config', 'definition', 'name', 'session-started', 'recording', 'video-omission-reason'],
+        'verify-claude': ['launch-id', 'agent-id', 'log'],
+        'publication-body': [],
+        'confirm-publication': ['launch-id', 'comment-id', 'body-file', 'attachment-id', 'downloaded-file', 'ship-report'],
+      };
+      allowedFlags(args, ['root', 'issue', 'head', 'scope', ...flags[command]]);
       for (const key of ['root', 'issue', 'head']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       const identity = { root: path.resolve(args.root), issue: args.issue, head: args.head, scope: args.scope ?? 'task' };
       if (command === 'publication-body') process.stdout.write(formatQaPublication(identity));
       else if (command === 'open') {
         if (!args.config) throw new Error(`${usage}\nmissing --config`);
+        checkOwnerQaSession({ file: args.config, family: args.family, model: args.model, effort: args.effort });
         console.log(JSON.stringify(openQaPass({ ...identity, config: readGateConfig(args.config),
           family: args.family, model: args.model, effort: args.effort, mainVideo: args['main-video'], videoOmissionReason: args['video-omission-reason'] })));
+      } else if (command === 'launch-claude') {
+        if (!args.config) throw new Error(`${usage}\nmissing --config`);
+        console.log(JSON.stringify(await launchClaudeQa(identity, args)));
+      } else if (command === 'verify-claude') {
+        const launch = readQaLaunch({ ...identity, launchId: args['launch-id'] });
+        if (launch.family !== 'claude') throw new Error(`qa (${launch.model}): запись запуска требует другую семью`);
+        console.log(JSON.stringify({ launchId: launch.id, ...verifyClaudeQaLog(args.log, args['agent-id'], launch) }));
       } else console.log(JSON.stringify(confirmQaPublication({ ...identity, launchId: args['launch-id'], commentId: args['comment-id'],
         bodyFile: args['body-file'], attachmentId: args['attachment-id'], downloadedFile: args['downloaded-file'], shipReport: args['ship-report'] })));
     } else if (command === 'publish') {

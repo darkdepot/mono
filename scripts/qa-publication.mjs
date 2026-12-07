@@ -88,6 +88,14 @@ function checkReportLaunch(report, launch) {
   need((report.mainVideo ?? null) === launch.mainVideo, 'report main video path differs from the current launch');
 }
 
+export function readQaLaunch({ root, issue, head, scope, launchId }) {
+  const paths = files(root, issue, head, scope);
+  const launch = readOptional(paths.launch);
+  need(launch && launch.id === launchId, 'QA: id не совпадает с текущей записью запуска');
+  checkLaunch(launch, { issue, head, scope }, paths.dir);
+  return launch;
+}
+
 export function checkReportForLaunch({ root, issue, head, scope, report }) {
   const launch = readOptional(files(root, issue, head, scope).launch);
   if (launch) checkReportLaunch(report, launch);
