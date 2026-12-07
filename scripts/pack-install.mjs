@@ -4,12 +4,17 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
-import { atomicJson, canonical, readJson, withLock, processTable, processStart, isMain, resolvedLocation } from './runtime.mjs';
+import { fileURLToPath } from 'node:url';
+import { atomicJson, canonical, readJson, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, isMain, resolvedLocation } from './runtime.mjs';
 import { updateBlockers, verifyQuiescence } from './verify-pack-state.mjs';
 import { verify as verifyDrain, close as closeDrain } from './orchestrator/landing-drain.mjs';
 import { attemptState } from './orchestrator/command-state.mjs';
-import { readConfigFile } from './settings.mjs';
-import { recordTesterDefault } from './qa-setup.mjs';
+import { readConfigFile, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
+import { legacyPublicationsAtAdmission, recordLegacyQaPublications, recordTesterDefault } from './qa-setup.mjs';
+import { qaBeforeMerge, qaRecipeSource } from './qa-recipe.mjs';
+import { requireQaPassed, testerMode, withQaGateBasis } from './qa-gate.mjs';
+import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
+import { shipCertificateCore } from './ship-certificate.mjs';
 
 const plugin = 'mono@mono-marketplace', marketplace = 'mono-marketplace';
 const optional = (file, fallback) => fs.existsSync(file) ? readJson(file) : fallback;
@@ -18,6 +23,13 @@ const claudeEntries = place => optional(registryFile(place), { plugins: {} }).pl
 const run = (command, args, options = {}) => execFileSync(command, args, { encoding: 'utf8', timeout: 120_000,
   maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], ...options });
 const inside = (file, dir) => file === dir || file?.startsWith(dir + path.sep);
+const installerRoot = fileURLToPath(new URL('../', import.meta.url));
+
+function releaseGit(repo, env) {
+  const gitEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith('GIT_')));
+  Object.assign(gitEnv, { GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null', GIT_NO_LAZY_FETCH: '1' });
+  return (...args) => run('git', ['-C', repo, '-c', 'core.fsmonitor=false', '-c', 'advice.graftFileDeprecated=false', ...args], { env: gitEnv }).trim();
+}
 
 function release(repo, tag, env) {
   const git = (...args) => run('git', ['-C', repo, ...args], { env }).trim();
@@ -34,11 +46,13 @@ function release(repo, tag, env) {
   return { tag, sha, version, tree, algorithm: git('rev-parse', '--show-object-format') };
 }
 
-export function verifyTree(folder, expected, kind) {
+export function verifyTree(folder, expected, kind, settingsLock) {
   const seen = new Set(), errors = [];
   function walk(dir, prefix = '') {
     for (const name of fs.readdirSync(dir)) {
       const file = prefix + name, absolute = path.join(dir, name), stat = fs.lstatSync(absolute), wanted = expected.tree.get(file);
+      if (kind === 'git' && !wanted && !prefix && name === '.git' && (stat.isFile() || stat.isDirectory())) continue;
+      if (kind === 'git' && !wanted && absolute === settingsLock && stat.isFile()) continue;
       if (!wanted && !prefix && ((kind === 'codex' && name === '.git' || kind === 'claude' && name === '.in_use') && stat.isDirectory() ||
           kind === 'codex' && name === '.codex-marketplace-install.json' && stat.isFile())) continue;
       seen.add(file);
@@ -55,6 +69,97 @@ export function verifyTree(folder, expected, kind) {
   walk(folder);
   for (const file of expected.tree.keys()) if (!seen.has(file)) errors.push(`${file}: missing`);
   if (errors.length) throw new Error(`tree differs at ${folder}: ${errors.join('; ')}`);
+}
+
+function isOlderVersion(candidate, installed) {
+  const parse = version => /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(version ?? '');
+  const left = parse(candidate), right = parse(installed);
+  if (!left || !right) return false;
+  for (let i = 1; i <= 3; i++) {
+    const a = BigInt(left[i]), b = BigInt(right[i]);
+    if (a !== b) return a < b;
+  }
+  if (!left[4] || !right[4]) return Boolean(left[4]);
+  const a = left[4].split('.'), b = right[4].split('.');
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    const numericA = /^\d+$/.test(a[i]), numericB = /^\d+$/.test(b[i]);
+    if (numericA && numericB) {
+      if (BigInt(a[i]) !== BigInt(b[i])) return BigInt(a[i]) < BigInt(b[i]);
+    } else if (numericA !== numericB) return numericA;
+    else if (a[i] !== b[i]) return a[i] < b[i];
+  }
+  return a.length < b.length;
+}
+
+function releaseRun({ root, issue, repo, env }, expected) {
+  if (!QA_KEY.test(issue ?? '')) throw new Error(issue ? 'неверный ключ задачи выпуска' : 'нужен ключ задачи выпуска');
+  const dir = path.join(root, 'landing/deploy');
+  // Deploy keeps unmerged history, including heads superseded by this release.
+  const merged = (fs.existsSync(dir) ? fs.readdirSync(dir) : []).filter(name => name.endsWith('.json'))
+    .map(name => ({ name, run: readJson(path.join(dir, name)) })).filter(({ run }) => run.issue === issue && run.merge != null);
+  if (!merged.length) throw new Error(`${issue}: нужна одна запись deploy, найдено 0`);
+  if (merged.some(({ name, run }) => !QA_HEAD.test(run.head ?? '') || name !== `${run.head}.json` || !QA_HEAD.test(run.merge)))
+    throw new Error(`${issue}: запись deploy не подтверждает вливание`);
+  const git = releaseGit(repo, env);
+  if (git('rev-parse', `refs/tags/${expected.tag}^{commit}`) !== expected.sha)
+    throw new Error(`${expected.tag}: проверенный тег не совпадает с версией установки`);
+  const lastVersionChange = git('log', '--first-parent', '-1', '--format=%H', expected.sha, '--', 'VERSION');
+  const matches = merged.filter(({ run }) => run.merge === lastVersionChange);
+  if (matches.length !== merged.length || git('show', `${lastVersionChange}:VERSION`) !== expected.version)
+    throw new Error(`${issue}: вливание deploy не является последним изменением VERSION в ${expected.tag}`);
+  const parent = git('rev-parse', `${lastVersionChange}^1`);
+  if (git('show', `${parent}:VERSION`) === expected.version)
+    throw new Error(`${issue}: VERSION первого родителя вливания совпадает с ${expected.tag}`);
+  if (matches.length !== 1) throw new Error(`${issue}: нужна одна запись deploy, найдено ${matches.length}`);
+  return matches[0].run;
+}
+
+function withPackAdmission(options, expected, before, inspections, installLock, action) {
+  const settingsLock = settingsLockFile(options.config);
+  const underSettings = check => {
+    if (!settingsLock) return check();
+    let previous;
+    try { previous = readJson(settingsLock); } catch { /* A concurrent writer may still be creating or releasing it. */ }
+    if (previous?.packInstall === true && lockTreeDead(previous)) reclaimLock(settingsLock);
+    return withLockSync(settingsLock, () => {
+      // Preserve the installer's isolated process identity so a retry can
+      // recover this lock after a crash using the existing lock protocol.
+      const { procStart, processGroup } = readJson(installLock);
+      atomicJson(settingsLock, { ...readJson(settingsLock), packInstall: true, procStart, processGroup });
+      return check();
+    }, SETTINGS_LOCK_OPTIONS);
+  };
+  const connected = config => qaBeforeMerge(config) && qaRecipeSource(config);
+  const record = underSettings(() => {
+    const config = readGateConfig(options.config);
+    if (connected(config)) {
+      const changing = before.filter((_, index) => !inspections[index].verified);
+      const downgrade = changing.length > 0 && changing.every(({ entries }) =>
+        entries.length > 0 && entries.every(row => isOlderVersion(expected.version, row.version)));
+      if (!downgrade) {
+        const run = releaseRun(options, expected);
+        if (testerMode(config, { root: options.root, issue: run.issue, head: run.head }) === 'gate') return run;
+      }
+    }
+    action();
+    return null;
+  });
+  if (!record) return;
+  return withQaGateBasis(options.root, record.issue, record.qaAdmission?.state, (state, issues) => underSettings(() => {
+    const config = readGateConfig(options.config), recipeSource = connected(config);
+    if (recipeSource && testerMode(config, { root: options.root, issue: record.issue, head: record.head }) === 'gate') {
+      const git = releaseGit(options.repo, options.env), checkout = fs.realpathSync(options.repo);
+      if (fs.realpathSync(installerRoot) !== checkout || git('rev-parse', 'HEAD') !== expected.sha)
+        throw new Error(`запустите установщик из проверенной копии ${expected.tag} в --repo`);
+      verifyTree(checkout, expected, 'git', settingsLock && fs.realpathSync(settingsLock));
+      const saved = record.qaAdmission?.shipCertificate;
+      const certificate = saved ?? (options.shipCertificate ? fs.readFileSync(options.shipCertificate, 'utf8') : null);
+      if (typeof certificate !== 'string' || !certificate.trim()) throw new Error(`${record.issue}: нужен сертификат Ship`);
+      requireQaPassed({ root: options.root, config, issue: record.issue, head: record.head, shipCertificate: shipCertificateCore(certificate),
+        state, legacyPublications: legacyPublicationsAtAdmission(options.root, issues, recipeSource) });
+    }
+    return action();
+  }));
 }
 
 // Accept the literal table emitted by the CLI; refuse ambiguous/unsupported TOML
@@ -320,7 +425,8 @@ export async function installPack(input, overrides = {}) {
       .map(row => path.join(products, row.name))])].sort();
     // Dispatch always precedes launch, matching orchestrator publication order.
     const lockFiles = ['dispatch.lock', 'launch.lock'].flatMap(name => roots.map(dir => path.join(dir, name)));
-    return await withLock(path.join(products, 'pack-install.lock'), () => locks(lockFiles, async () => {
+    const installLock = path.join(products, 'pack-install.lock');
+    return await withLock(installLock, () => locks(lockFiles, async () => {
       // Only the installing product may bootstrap. Other products remain strict.
       for (const [file, empty] of [[control, { state: 'idle' }], [path.join(root, 'workers.json'), {}]]) {
         if (!fs.existsSync(file)) {
@@ -430,14 +536,26 @@ export async function installPack(input, overrides = {}) {
       }
       refreshHolders();
       result.places = places.map(place => inspect(place, expected, options.env));
+      // An interrupted rollback resumes directly. Retrying a completed
+      // rollback starts a new forward installation and checks admission again.
+      const resumingRollback = progress.phase === 'rollback' && progress.outcome !== 'rolled-back';
+      const admit = (action, inspections = result.places, current = before) =>
+        resumingRollback && !options.checkAdmission ? action() : withPackAdmission(options, expected, current, inspections, installLock, action);
+      if (options.checkAdmission) {
+        admit(() => {});
+        return { ...result, code: 0, outcome: 'admitted' };
+      }
       if (result.holders.some(row => row.state !== 'dead')) return { ...result, code: 2, outcome: 'waiting' };
+      // Refuse before creating install intent or replaying a closed wave. The
+      // final check below also covers time spent verifying the wave.
+      admit(() => {});
       const drainArgs = { root, config: options.config, 'install-sha': expected.sha, worktree: options.repo };
       // close writes its archive before removing pending records. Finish that
       // committed cleanup before quiescence counts the same landing twice.
       // An archived wave covers its original places. Additional profiles are
       // reconciled below without asking an already closed wave to verify again.
       const wavePlaces = baseline ? result.places.filter(place => readJson(baselineFile).places.some(prior => prior.place === place.place)) : result.places;
-      const closedWave = progress.phase !== 'rollback' && options.wave && await replayClosedWave(drainArgs, wavePlaces, host.closeDrain);
+      const closedWave = !resumingRollback && options.wave && await replayClosedWave(drainArgs, wavePlaces, host.closeDrain);
       const quiescence = () => verifyInstallQuiescence(root, roots, options.config, options.wave);
       if (options.breaking) quiescence();
       const watcherConfigs = roots.map(dir => {
@@ -522,7 +640,7 @@ export async function installPack(input, overrides = {}) {
         catch (error) { intent.error = error.message; persist(); throw error; }
         return intent;
       };
-      async function reconcile(rollback) {
+      function reconcile(rollback) {
         // U8: machine-wide quiescence applies to breaking rollback. Every
         // compatible replacement still rechecks its live/unknown holders.
         if (rollback && options.breaking) quiescence();
@@ -555,14 +673,34 @@ export async function installPack(input, overrides = {}) {
         const desired = rollback ? rollbackRelease(place) : expected;
         await watchers(place.folders[0], desired);
       }
-      let completed = false;
+      let completed = false, admissionRefused = false;
       try {
         if (progress.phase !== 'rollback' && options.wave && !closedWave && (await host.verifyDrain(drainArgs, { underInstallLocks: true })).code !== 0) throw new Error('landing-drain verify refused installation');
         if (progress.phase !== 'rollback') {
-          try { await reconcile(false); await installedWatchers(false); }
-          catch (error) { if (error.waiting) throw error; progress.phase = 'rollback'; progress.reason = error.message; persist(); }
+          let admitted = false;
+          try {
+            const current = places.map(place => ({ ...place, entries: installed(place, options.env) }));
+            const inspections = places.map(place => inspect(place, expected, options.env));
+            admit(() => {
+              admitted = true;
+              // Synchronous replacements hold Deploy's QA and settings locks
+              // until the final place has been verified.
+              reconcile(false);
+            }, inspections, current);
+            if (expected.tree.has('scripts/qa-publication.mjs')) {
+              const recorded = recordLegacyQaPublications(watcherConfigs);
+              result.legacyQaPublications = recorded.written;
+              if (recorded.errors.length) throw new Error(`legacy QA snapshot: ${recorded.errors.join('; ')}`);
+            }
+            await installedWatchers(false);
+          }
+          catch (error) {
+            if (!admitted) { admissionRefused = true; throw error; }
+            if (error.waiting) throw error;
+            progress.phase = 'rollback'; progress.reason = error.message; persist();
+          }
         }
-        if (progress.phase === 'rollback') { await reconcile(true); await installedWatchers(true); }
+        if (progress.phase === 'rollback') { reconcile(true); await installedWatchers(true); }
         if (options.wave && !closedWave && progress.phase !== 'rollback' && (await host.closeDrain({ ...drainArgs, evidence: JSON.stringify(result.places) }, { underInstallLocks: true })).code !== 0) throw new Error('landing-drain close refused installation');
         result.restart = processPlaces(host).map(({ argv, ...row }) => row);
         result.localCopies = localCopies();
@@ -578,7 +716,7 @@ export async function installPack(input, overrides = {}) {
         completed = true;
         return result;
       } finally {
-        if (!completed) {
+        if (!completed && !admissionRefused) {
           const candidates = before.filter(place => place.entries.length).sort((a, b) => Number(b.kind === 'codex') - Number(a.kind === 'codex'));
           for (const place of candidates) {
             const prior = baseline.places.find(row => row.place === place.place).previous;
@@ -642,12 +780,14 @@ if (isMain(import.meta.url) && !process.argv.includes('--help') && Number(proces
 } else if (isMain(import.meta.url)) {
   const args = process.argv.slice(2), options = { profiles: [], removePlaces: [], watcherConfigs: {} };
   try {
-    if (args.includes('--help')) console.log('pack-install.mjs --root STATE --repo CHECKOUT --tag v<VERSION> --config FILE [--profile DIR] [--remove-place DIR] [--products-root DIR] [--watcher-config ROOT=FILE] [--breaking] [--wave]');
+    if (args.includes('--help')) console.log('pack-install.mjs --root STATE --repo CHECKOUT --tag v<VERSION> --config FILE [--issue KEY] [--ship-certificate FILE] [--check-admission] [--profile DIR] [--remove-place DIR] [--products-root DIR] [--watcher-config ROOT=FILE] [--breaking] [--wave]');
     else {
       for (let i = 0; i < args.length; i++) {
         const flag = args[i];
-        if (flag === '--breaking' || flag === '--wave') { options[flag.slice(2)] = true; continue; }
-        if (!['--root', '--repo', '--tag', '--config', '--profile', '--remove-place', '--products-root', '--watcher-config'].includes(flag) || !args[i + 1] || args[i + 1].startsWith('--')) throw new Error(`invalid argument ${flag}`);
+        if (flag === '--breaking' || flag === '--wave' || flag === '--check-admission') {
+          options[flag === '--check-admission' ? 'checkAdmission' : flag.slice(2)] = true; continue;
+        }
+        if (!['--root', '--repo', '--tag', '--config', '--issue', '--ship-certificate', '--profile', '--remove-place', '--products-root', '--watcher-config'].includes(flag) || !args[i + 1] || args[i + 1].startsWith('--')) throw new Error(`invalid argument ${flag}`);
         const value = args[++i];
         if (flag === '--profile') options.profiles.push(value);
         else if (flag === '--remove-place') options.removePlaces.push(value);
@@ -656,7 +796,7 @@ if (isMain(import.meta.url) && !process.argv.includes('--help') && Number(proces
           if (separator < 0 || !path.isAbsolute(root) || !path.isAbsolute(config)) throw new Error('--watcher-config requires absolute ROOT=FILE');
           options.watcherConfigs[path.resolve(root)] = config;
         }
-        else options[flag === '--products-root' ? 'productsRoot' : flag.slice(2)] = value;
+        else options[{ '--products-root': 'productsRoot', '--ship-certificate': 'shipCertificate' }[flag] ?? flag.slice(2)] = value;
       }
       const result = await installPack(options); console.log(JSON.stringify(result)); process.exitCode = result.code;
     }

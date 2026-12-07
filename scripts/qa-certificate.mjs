@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { validateShipCertificate } from './ship-certificate.mjs';
 import { readQaRecipeFile } from './qa-recipe.mjs';
@@ -18,6 +19,21 @@ const REMARK_OUTCOMES = ['repeated', 'closed', 'not-rechecked'];
 export const QA_MARKER = 'mono-qa certificate';
 // The certificate a task report carries after its marker line.
 export const reportCertificate = report => JSON.parse(report.certificate.slice(QA_MARKER.length).trim());
+export const qaCaptureBindingsFile = reportFile => reportFile.replace(/-report\.json$/, '-screen-captures.json');
+
+// Capture pins are host-written sidecar data. Version 6 reports carried their pins inline.
+export function reportWithQaCaptures(report, reportFile) {
+  const file = qaCaptureBindingsFile(reportFile);
+  if (file === reportFile || typeof report.certificate !== 'string') return report;
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (stat) {
+    if (!stat.isFile()) throw new Error(`qa certificate: capture pins must be a regular file: ${file}`);
+    const pins = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (pins.certificate === crypto.createHash('sha256').update(report.certificate).digest('hex'))
+      return { ...report, screenCaptureDigests: pins.digests };
+  }
+  return report.launchId === undefined ? report : { ...report, screenCaptureDigests: undefined };
+}
 const text = value => typeof value === 'string' && value.trim().length > 0;
 const sha = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 const need = (ok, message) => { if (!ok) throw new Error(`qa certificate: ${message}`); };
@@ -76,7 +92,8 @@ function priorPass(cert, expected, ctx) {
     'previous head folder must be a real folder inside qa/<KEY>/');
   if (ctx.taskDir) need(carryStep('previous QA folder missing', () => real(taskDir)) === carryStep('task QA folder missing', () => real(ctx.taskDir)),
     'previous report is outside qa/<KEY>/ of this task');
-  const prevReport = carryStep('previous QA report missing', () => JSON.parse(fs.readFileSync(block.previousReport, 'utf8')));
+  const prevReport = carryStep('previous QA report missing', () => reportWithQaCaptures(
+    JSON.parse(fs.readFileSync(block.previousReport, 'utf8')), block.previousReport));
   const prevExpected = carryStep('previous QA expectations missing', () => JSON.parse(fs.readFileSync(block.previousExpected, 'utf8')));
   need(object(prevExpected), 'previous expectations must be an object');
   // The prior pass keeps its own saved bindings; they must be this task, its head, ship and the same recipe.
@@ -127,6 +144,12 @@ function carriedItem(item, prior, bound) {
 // `taskDir` is the host's qa/<KEY>/ folder; the gate passes it, the CLI derives it from the recheck block.
 export function validateQaCertificate(report, expected, { taskDir, acceptedScreenRemarks } = {}) {
   return validate(report, expected, { skipShip: false, taskDir, acceptedScreenRemarks, seen: new Set(), top: true });
+}
+
+// Legacy gates also obtained Ship separately from the QA expectations. The
+// install snapshot checks the QA pair. Admission still checks Ship on every use.
+export function validateQaCertificateAtInstall(report, expected, taskDir) {
+  return validate(report, expected, { skipShip: expected.shipCertificate == null, taskDir, seen: new Set(), top: true });
 }
 
 // MONO-503: a bug is blocking (breaks an acceptance item, regresses a passing item, data, security,
@@ -511,7 +534,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   try {
     const [reportFile, expectedFile, ...extra] = process.argv.slice(2);
     need(reportFile && expectedFile && extra.length === 0, 'usage: qa-certificate.mjs <report.json> <expected.json>');
-    const cert = validateQaCertificate(JSON.parse(fs.readFileSync(reportFile)), JSON.parse(fs.readFileSync(expectedFile)));
+    const cert = validateQaCertificate(reportWithQaCaptures(JSON.parse(fs.readFileSync(reportFile)), reportFile),
+      JSON.parse(fs.readFileSync(expectedFile)));
     console.log(JSON.stringify({ valid: true, verdict: cert.verdict, gateEligible: cert.gateEligible }));
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }

@@ -7,7 +7,8 @@ import { readGateConfig } from '../settings.mjs';
 import { acceptScreenRemark, polishRemarks, readRemarks } from '../qa-remarks.mjs';
 import { validateShipCertificate } from '../ship-certificate.mjs';
 import { writeScreenCheck, writeScreenItems, writeScreenFindings } from '../review-rounds.mjs';
-import { startPass, recordStep, pausePass, settlePass, openPassReason, newRulesBuild, progressFile, publishPassFile } from '../qa-progress.mjs';
+import { startPass, openQaPass, recordStep, pausePass, settlePass, openPassReason, newRulesBuild, progressFile, publishPassFile } from '../qa-progress.mjs';
+import { confirmQaPublication, formatQaPublication } from '../qa-publication.mjs';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
@@ -120,6 +121,9 @@ if (isMain(import.meta.url)) {
       ' [--config <file>] [--ship-report <file>] [--pass <n> (step, pause)] [--item <id> --result <outcome>] [--stand ok|failed] [--reason limit|stand|refused|sleep|time-limit]' +
       ' | sleep-check --from <ISO> [--to <ISO>] [--root <root> --issue <KEY> --head <SHA> [--scope task|project]] | rollback-check --root <root> | state-write --root <root> --file <state.json> --expect <revision>' +
       ' | publish --root <root> --issue <KEY> --head <SHA> [--scope task|project] --part expected|report --file <json>' +
+      ' | open --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> --family gpt|claude --model <name> --effort <level> (--main-video <path> | --video-omission-reason <text>)' +
+      ' | publication-body --root <root> --issue <KEY> --head <SHA> [--scope task|project]' +
+      ' | confirm-publication --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --comment-id <id> --body-file <file> [--attachment-id <id> --downloaded-file <path>] [--ship-report <file>]' +
       ' | polish-remarks --root <root> --sources <file: [{issue, head}] merged source builds> [--noise-only true]' +
       ' | close-polish --root <root> --config <file> --issue <KEY> --head <current main SHA> --repo <owner/name>';
     if (command === 'digest') {
@@ -150,12 +154,25 @@ if (isMain(import.meta.url)) {
       for (const key of ['root', 'issue', 'head']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       if (['start', 'settle'].includes(argv[0]) && !args.config) throw new Error(`${usage}\nmissing --config`);
       console.log(JSON.stringify(progress(argv[0], args)));
+    } else if (['open', 'publication-body', 'confirm-publication'].includes(command)) {
+      const extra = command === 'open' ? ['config', 'family', 'model', 'effort', 'main-video', 'video-omission-reason']
+        : command === 'confirm-publication' ? ['launch-id', 'comment-id', 'body-file', 'attachment-id', 'downloaded-file', 'ship-report'] : [];
+      allowedFlags(args, ['root', 'issue', 'head', 'scope', ...extra]);
+      for (const key of ['root', 'issue', 'head']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
+      const identity = { root: path.resolve(args.root), issue: args.issue, head: args.head, scope: args.scope ?? 'task' };
+      if (command === 'publication-body') process.stdout.write(formatQaPublication(identity));
+      else if (command === 'open') {
+        if (!args.config) throw new Error(`${usage}\nmissing --config`);
+        console.log(JSON.stringify(openQaPass({ ...identity, config: readGateConfig(args.config),
+          family: args.family, model: args.model, effort: args.effort, mainVideo: args['main-video'], videoOmissionReason: args['video-omission-reason'] })));
+      } else console.log(JSON.stringify(confirmQaPublication({ ...identity, launchId: args['launch-id'], commentId: args['comment-id'],
+        bodyFile: args['body-file'], attachmentId: args['attachment-id'], downloadedFile: args['downloaded-file'], shipReport: args['ship-report'] })));
     } else if (command === 'publish') {
       // MONO-529 (review 3): expectations and reports of a build, published under the task mutex.
       allowedFlags(args, ['root', 'issue', 'head', 'scope', 'part', 'file']);
       for (const key of ['root', 'issue', 'head', 'part', 'file']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       console.log(JSON.stringify(publishPassFile({ root: path.resolve(args.root), issue: args.issue, head: args.head, scope: args.scope ?? 'task',
-        part: args.part, value: readJson(args.file) })));
+        part: args.part, bytes: fs.readFileSync(args.file) })));
     } else if (command === 'polish-remarks') {
       // MONO-522 (U13): open remarks and gate rows of the source tasks, the `remarks` input of the polish pass.
       allowedFlags(args, ['root', 'sources', 'noise-only']);

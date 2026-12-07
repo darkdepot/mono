@@ -9,6 +9,11 @@ import { runDeploy, performIntent, afterShip } from './deploy.mjs';
 import { affected } from './deploy-config.mjs';
 import { composeBody } from './ship-pr.mjs';
 import { digest, atomicJson, readJson } from './runtime.mjs';
+import { pinLegacyQaFixtureReports } from './test-fixtures/qa-publication.mjs';
+import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
+import { prepareQa } from './orchestrator/qa.mjs';
+import { openQaPass, publishPassFile } from './qa-progress.mjs';
+import { confirmQaPublication, formatQaPublication } from './qa-publication.mjs';
 
 const H = 'a'.repeat(40), M = 'b'.repeat(40), F = 'c'.repeat(40), FM = 'd'.repeat(40), OLD = 'e'.repeat(40);
 const T = Date.parse('2026-11-15T10:00:00Z');
@@ -17,7 +22,7 @@ const threadsFixture = JSON.parse(fs.readFileSync(new URL('./fixtures/claude-pr-
 const web = { kind: 'vercel', paths: ['src/**'], domain: 'probe.vercel.app', team: 'team_probe', check: 'node health.mjs' };
 const cert = (head, issue = 'MONO-423') => `mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${head}\nPR: https://github.com/test/product/pull/1`;
 const connection = nodes => ({ nodes, pageInfo: { hasNextPage: false, endCursor: null } });
-function fixture(t, targets = [web]) {
+function fixture(t, targets = [web], { legacyQa = true } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-deploy-test-'));
   const file = path.join(root, 'fake.json'), config = path.join(root, 'config.json');
   const baseline = { ...vercelFixture('06-domain-read-before-rollback'), id: 'old', url: 'old.vercel.app', projectId: 'prj_probe', meta: { githubCommitSha: OLD }, gitSource: { sha: OLD } };
@@ -92,7 +97,10 @@ if(name==='vercel') {
   const runFile = head => path.join(root, 'landing/deploy', `${head??request.head}.json`);
   const savedRun = () => JSON.parse(fs.readFileSync(runFile()));
   const editRun = fn => { const r=savedRun();fn(r);fs.writeFileSync(runFile(),JSON.stringify(r)); };
-  const call = (command, extra={}) => runDeploy(command, {...request,target:0,...extra}, { now: () => read().clock, sleep: async ms => mutate(s => {s.clock += ms;}) });
+  const call = (command, extra={}) => {
+    if (legacyQa && ['merge', 'outcome'].includes(command)) pinLegacyQaFixtureReports(root);
+    return runDeploy(command, {...request,target:0,...extra}, { now: () => read().clock, sleep: async ms => mutate(s => {s.clock += ms;}) });
+  };
   const prove = async () => { await call('merge'); mutate(s=>{s.domain=s.deployments.new;s.project.latestDeployments=[s.deployments.new];}); return call('prove'); };
   const check = (kind,result='green',id='new',surface='browser',attempt=1,extra={}) => call('check',{kind,result,id,surface,attempt,url:surface==='domain'?'https://probe.vercel.app':`https://${id}.vercel.app`,...extra});
   const badNew = async () => { mutate(s=>s.healthByCommit={}); mutate(s=>s.health=1); await prove(); mutate(s=>s.health=0); for (const attempt of [1,2]) await check('quick','red','new','browser',attempt); await check('quick','green','old'); };
@@ -777,6 +785,249 @@ function qaGate(f, issue, head, { green = false, fullPass } = {}) {
   return path.join(dir, 'gate.json');
 }
 const runFiles = f => fs.existsSync(path.join(f.root, 'landing/deploy')) ? fs.readdirSync(path.join(f.root, 'landing/deploy')).filter(name => name.endsWith('.json')) : [];
+
+test('MONO-650 manual publication and attachment removal agree in QA preparation and Deploy', async t => {
+  const local = { kind: 'local', command: 'node local.mjs', check: 'node health.mjs' };
+  const deploy = fixture(t, [web, local], { legacyQa: false });
+  const f = writeQaFixtureInputs({ root: deploy.root, issue: deploy.request.issue, head: H, base: OLD });
+  const config = readJson(deploy.config);
+  config.qa = f.config.qa; atomicJson(deploy.config, config);
+  const cli = (action, ...flags) => spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), ...action.split(' '),
+    '--root', f.root, '--issue', f.issue, '--head', f.head, ...flags], { encoding: 'utf8' });
+  const opened = cli('open', '--config', deploy.config, '--family', 'claude', '--model', 'fixture', '--effort', 'high', '--main-video', f.mainVideo);
+  assert.equal(opened.status, 0, opened.stderr);
+  const run = JSON.parse(opened.stdout);
+  writeFixtureVideo(f.mainVideo);
+  const file = path.join(f.root, 'report-input.json');
+  atomicJson(file, fixtureReport(f, run));
+  const saved = cli('publish', '--part', 'report', '--file', file);
+  assert.equal(saved.status, 0, saved.stderr);
+  assert.deepEqual(fs.readFileSync(JSON.parse(saved.stdout).file), fs.readFileSync(file));
+  const settled = cli('progress settle', '--config', deploy.config, '--ship-report', f.shipReport);
+  assert.equal(settled.status, 0, settled.stderr);
+  assert.equal(JSON.parse(settled.stdout).action, 'closed');
+  const prepare = () => prepareQa({ ...f });
+  const expectRefused = async () => {
+    assert.throws(prepare, /не опубликовано/);
+    const merged = await deploy.call('merge');
+    assert.equal(merged.state, 'blocked');
+    assert.match(merged.reason, /не опубликовано/);
+    assert.deepEqual(runFiles(deploy), []);
+  };
+  await expectRefused();
+  const formatted = cli('publication-body');
+  assert.equal(formatted.status, 0, formatted.stderr);
+  const body = path.join(f.root, 'comment-readback.md'), downloaded = path.join(f.root, 'download.cast');
+  fs.writeFileSync(body, formatted.stdout); fs.copyFileSync(f.mainVideo, downloaded);
+  const confirm = (...flags) => cli('confirm-publication', '--launch-id', run.launch.id, '--comment-id', 'comment-id', '--body-file', body, ...flags);
+  const attachment = ['--attachment-id', 'file-from-readback', '--downloaded-file', downloaded];
+  const confirmed = confirm(...attachment);
+  assert.equal(confirmed.status, 0, confirmed.stderr);
+  assert.equal(prepare().state, 'passed');
+  const removed = confirm();
+  assert.equal(removed.status, 1);
+  assert.match(removed.stderr, /не опубликовано.*attachment is missing/);
+  await expectRefused();
+  assert.equal(confirm(...attachment).status, 0);
+  assert.equal((await deploy.call('merge')).state, 'merged');
+  assert.equal(confirm().status, 1);
+  for (const action of ['prove', 'outcome']) {
+    const refused = await deploy.call(action);
+    assert.equal(refused.state, 'blocked');
+    assert.match(refused.reason, /не опубликовано/);
+  }
+  const refusedInstall = await deploy.call('local', { target: 1 });
+  assert.match(refusedInstall.reason, /не опубликовано/);
+  assert.equal(deploy.read().calls.some(call => call[0] === 'local' && call[1] === 'install'), false);
+  assert.equal(confirm(...attachment).status, 0);
+  assert.notEqual((await deploy.call('prove')).state, 'blocked');
+  assert.equal((await deploy.call('local', { target: 1 })).state, 'proven');
+});
+
+function releasePublication(deploy, issue = deploy.request.issue, head = deploy.request.head) {
+  const f = writeQaFixtureInputs({ root: deploy.root, issue, head, base: OLD, kind: 'no-behavior' });
+  const config = readJson(deploy.config);
+  config.qa = { ...f.config.qa, beforeMerge: true };
+  atomicJson(deploy.config, config);
+  const opened = openQaPass({ ...f, family: 'claude', model: 'fixture', effort: 'high', mainVideo: null, videoOmissionReason: 'Comments only' });
+  publishPassFile({ ...f, part: 'report', value: fixtureReport(f, opened) });
+  const bodyFile = path.join(f.dir, 'comment-readback.md');
+  const input = { ...f, launchId: opened.launch.id, commentId: 'comment-id', bodyFile };
+  const confirm = () => {
+    fs.writeFileSync(bodyFile, formatQaPublication(f));
+    confirmQaPublication(input);
+  };
+  const withdraw = () => {
+    fs.writeFileSync(bodyFile, 'The published report is missing');
+    assert.throws(() => confirmQaPublication(input), /не опубликовано/);
+  };
+  confirm();
+  return { confirm, withdraw };
+}
+
+const localRelease = { kind: 'local', command: 'node local.mjs', check: 'node health.mjs' };
+
+test('MONO-650 rechecks publication before replaying a local install confirmed not executed', async t => {
+  const f = fixture(t, [localRelease], { legacyQa: false });
+  const publication = releasePublication(f);
+  assert.equal((await f.call('merge')).state, 'merged');
+  f.mutate(s => { s.localUnknown = true; });
+  assert.equal((await f.call('local')).state, 'stopped');
+  publication.withdraw();
+  f.mutate(s => { s.localUnknown = false; });
+  const refused = await f.call('local');
+  assert.equal(refused.state, 'blocked');
+  assert.match(refused.reason, /не опубликовано/);
+  const run = f.savedRun();
+  assert.equal(run.intents[`${run.targets[0].key}:install`].replayed, undefined);
+  assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 1);
+  publication.confirm();
+  assert.equal((await f.call('local')).state, 'proven');
+  assert.equal(f.read().calls.filter(c => c[0] === 'local' && c[1] === 'install').length, 2);
+});
+
+for (const action of ['local', 'prove']) {
+  test(`MONO-650 legacy run without QA admission requires publication before a new ${action} write`, async t => {
+    const f = fixture(t, [action === 'local' ? localRelease : web], { legacyQa: false });
+    const publication = releasePublication(f);
+    assert.equal((await f.call('merge')).state, 'merged');
+    f.editRun(run => { delete run.qaAdmission; });
+    publication.withdraw();
+    const calls = () => f.read().calls.filter(c => action === 'local' ? c[0] === 'local' && c[1] === 'install' : c[0] === 'vercel' && c.includes('POST'));
+    const refused = await f.call(action);
+    assert.equal(refused.state, 'blocked');
+    assert.match(refused.reason, /не опубликовано/);
+    assert.deepEqual(calls(), []);
+    assert.deepEqual(f.savedRun().intents, {});
+    publication.confirm();
+    if (action === 'prove') f.mutate(s => { s.repeatDomain = true; });
+    assert.equal((await f.call(action)).state, 'proven');
+    assert.equal(calls().length, 1);
+  });
+}
+
+test('MONO-650 legacy run observes a completed install without admission and allows local restore', async t => {
+  const f = fixture(t, [localRelease], { legacyQa: false });
+  const publication = releasePublication(f);
+  assert.equal((await f.call('merge')).state, 'merged');
+  f.editRun(run => {
+    delete run.qaAdmission;
+    const target = run.targets[0];
+    target.baseline = f.read().local;
+    run.intents[`${target.key}:install`] = { action: 'install', target: M, at: T };
+  });
+  publication.withdraw();
+  f.mutate(s => {
+    s.local = { copyCommit: M, processCommit: M, startedAt: T, installing: false, restoring: false };
+    s.healthByCommit = { [M]: 1, [OLD]: 0 };
+  });
+  assert.equal((await f.call('local')).state, 'rolled-back');
+  const writes = f.read().calls.filter(c => c[0] === 'local' && c[1] !== 'status');
+  assert.deepEqual(writes, [['local', 'restore', OLD]]);
+  assert.equal(f.read().local.processCommit, OLD);
+  assert.equal((await f.call('outcome')).outcome, 'откатили');
+});
+
+test('MONO-650 release holds the QA state and task mutexes through the install command', async t => {
+  const f = fixture(t, [localRelease], { legacyQa: false });
+  releasePublication(f);
+  assert.equal((await f.call('merge')).state, 'merged');
+  const probes = [
+    { kind: 'state-write', root: f.root, source: path.join(f.root, 'qa/state.json'), target: path.join(f.root, 'state-probe.json') },
+    { kind: 'task-try', root: f.root, issue: f.request.issue },
+  ];
+  // Ask another host process to take each mutex while the install is executing.
+  fs.appendFileSync(path.join(f.root, 'local.mjs'), `
+import { spawnSync } from 'node:child_process';
+if (verb === 'install') {
+  s.releaseProbes = ${JSON.stringify(probes)}.map(probe =>
+    spawnSync(process.execPath, [${JSON.stringify(probeScript)}, JSON.stringify(probe)], { encoding: 'utf8' }).status);
+  fs.writeFileSync(p, JSON.stringify(s));
+}
+`);
+  assert.equal((await f.call('local')).state, 'proven');
+  assert.deepEqual(f.read().releaseProbes, [1, 1]);
+});
+
+test('MONO-650 recovery of an already merged run reads the repaired QA state before release', async t => {
+  const f = fixture(t, [localRelease], { legacyQa: false });
+  const publication = releasePublication(f);
+  const stateFile = path.join(f.root, 'qa/state.json'), good = readJson(stateFile);
+  atomicJson(stateFile, { tasks: {}, projects: {} });
+  publication.withdraw();
+  f.mutate(s => { s.merged = true; });
+  assert.equal((await f.call('merge')).state, 'merged');
+  assert.match((await f.call('local')).reason, /current task\/head missing/);
+  atomicJson(stateFile, { ...readJson(stateFile), ...good });
+  assert.match((await f.call('local')).reason, /не опубликовано/);
+  publication.confirm();
+  assert.equal((await f.call('local')).state, 'proven');
+});
+
+test('MONO-650 Vercel rollback stays available and first promote rechecks the repair publication', async t => {
+  const f = fixture(t, [web], { legacyQa: false });
+  const original = releasePublication(f);
+  await f.badNew();
+  original.withdraw();
+  assert.equal((await f.call('rollback', { repairIssue: 'MONO-424' })).state, 'rolled-back');
+  assert.equal((await f.call('outcome')).outcome, 'откатили');
+  // Prepare the actual repair with the same production rollback record.
+  f.request.head = F; f.request.issue = 'MONO-424'; f.request.certificate = cert(F, f.request.issue);
+  f.mutate(s => {
+    s.head = F; s.merge = FM; s.main = FM; s.merged = false; s.checks[0].checkSuite.commit.oid = F;
+    s.comments = [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${F}`, created_at: new Date(s.clock).toISOString() }];
+    s.deployments.fix = { ...s.deployments.new, id: 'fix', url: 'fix.vercel.app', meta: { githubCommitSha: FM }, readySubstate: 'STAGED' };
+    s.project.latestDeployments = [s.deployments.fix];
+  });
+  const repair = releasePublication(f);
+  assert.equal((await f.call('merge', { fix: 'MONO-424' })).state, 'merged');
+  assert.equal((await f.call('prove')).state, 'repair-ready');
+  await f.check('quick', 'green', 'fix');
+  await f.check('scenario', 'green', 'fix');
+  repair.withdraw();
+  const refused = await f.call('return');
+  assert.equal(refused.state, 'blocked');
+  assert.match(refused.reason, /не опубликовано/);
+  assert.equal(f.read().domain.id, 'old');
+  assert.equal(f.read().calls.some(c => c[0] === 'vercel' && c[1] === 'promote'), false);
+  repair.confirm();
+  f.mutate(s => { s.health = 1; });
+  assert.equal((await f.call('return')).state, 'awaiting-prod-check');
+  assert.equal(f.read().domain.id, 'fix');
+  repair.withdraw();
+  f.mutate(s => { s.health = 0; });
+  assert.match((await f.call('return')).reason, /return canceled/);
+  assert.equal(f.read().domain.id, 'old');
+});
+
+for (const completeAtInstall of [true, false]) {
+  test(`MONO-650 Deploy ${completeAtInstall ? 'accepts an unchanged install pair' : 'requires publication after a late certificate'}`, async t => {
+    const deploy = fixture(t, [web], { legacyQa: false });
+    const f = writeQaFixtureInputs({ root: deploy.root, issue: deploy.request.issue, head: H, base: OLD, kind: 'no-behavior' });
+    const config = readJson(deploy.config); config.qa = f.config.qa; atomicJson(deploy.config, config);
+    const reportFile = path.join(f.dir, 'task-report.json');
+    const report = fixtureReport(f);
+    atomicJson(reportFile, completeAtInstall ? report : { verdict: 'passed' });
+    const installed = spawnSync(process.execPath, [path.resolve('scripts/qa-setup.mjs'), 'installed', '--root', f.root, '--config', deploy.config], { encoding: 'utf8' });
+    assert.equal(installed.status, 0, installed.stderr);
+    const prepare = () => prepareQa(f);
+    if (!completeAtInstall) {
+      atomicJson(reportFile, report);
+      assert.throws(prepare, /не опубликовано/);
+      assert.match((await deploy.call('merge')).reason, /не опубликовано/);
+      const { openQaPass, publishPassFile } = await import('./qa-progress.mjs');
+      const { confirmQaPublication, formatQaPublication } = await import('./qa-publication.mjs');
+      const retry = openQaPass({ ...f, family: 'claude', model: 'fixture', effort: 'high', mainVideo: null, videoOmissionReason: 'Comments only' });
+      publishPassFile({ ...f, part: 'report', value: fixtureReport(f, retry) });
+      const bodyFile = path.join(f.root, 'comment-readback.md');
+      fs.writeFileSync(bodyFile, formatQaPublication(f));
+      confirmQaPublication({ ...f, launchId: retry.launch.id, commentId: 'comment-id', bodyFile });
+    }
+    assert.equal(prepare().state, 'passed');
+    assert.equal((await deploy.call('merge')).state, 'merged');
+  });
+}
+
 test('MONO-520 QA refusal returns blocked without a run file; gate.json and the outcome carry the four lists', async t => {
   const f = fixture(t), gate = qaGate(f, 'MONO-423', H);
   const r = await f.call('merge');
