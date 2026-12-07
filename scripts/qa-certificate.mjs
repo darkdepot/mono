@@ -540,8 +540,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     need(reportFile && expectedFile && extra.length === 0, 'usage: qa-certificate.mjs <report.json> <expected.json>');
     const draft = JSON.parse(fs.readFileSync(reportFile));
     const expected = JSON.parse(fs.readFileSync(expectedFile));
-    let report = reportWithQaCaptures(draft, reportFile);
-    if (report.screenCaptureDigests === undefined && Object.hasOwn(draft, 'screenCaptureDigests')) report = draft;
+    let report = Object.hasOwn(draft, 'screenCaptureDigests') ? draft : reportWithQaCaptures(draft, reportFile);
     let screenFolder;
     if (report.screenCaptureDigests === undefined && Array.isArray(expected?.screenDesigns)
       && typeof report.certificate === 'string' && report.certificate.startsWith(QA_MARKER + '\n')) {

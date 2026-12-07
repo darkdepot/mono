@@ -3,8 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
-import { QA_MARKER, qaLists, validateQaCertificate } from './qa-certificate.mjs';
+import { QA_MARKER, qaCaptureBindingsFile, qaLists, validateQaCertificate } from './qa-certificate.mjs';
 import { screenDesignFixture } from './test-fixtures/qa-screen.mjs';
 import { buildScreenCaptureDigest, compareScreenComposition } from './qa-screen.mjs';
 
@@ -281,6 +282,17 @@ for (const versionFolder of [true, false]) {
       assert.equal(pinned.status, 1);
       assert.match(pinned.stderr, /differs from the published QA captures/);
     }
+
+    const digests = [buildScreenCaptureDigest(capture, expected.evidenceRoot)];
+    fs.writeFileSync(qaCaptureBindingsFile(reportFile), JSON.stringify({
+      certificate: createHash('sha256').update(report.certificate).digest('hex'), digests,
+    }));
+    fs.writeFileSync(reportFile, bytes);
+    assert.equal(run().status, 0, 'a report with only the published sidecar passes');
+    fs.writeFileSync(reportFile, JSON.stringify({ ...report, screenCaptureDigests: ['0'.repeat(64)] }));
+    const both = run();
+    assert.equal(both.status, 1, 'the CLI checks the digest field even with a valid sidecar');
+    assert.match(both.stderr, /differs from the published QA captures/);
   });
 }
 
