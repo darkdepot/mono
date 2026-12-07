@@ -1475,8 +1475,10 @@ the reviewed head:
   folders of all pinned evidence roots. Changed or deleted receipts in those
   folders are restored byte for byte, and new receipts go to the corresponding
   evidence root's `quarantine/`. An older marker settles the history it covered.
-  Settlement restores owner permissions on covered paths it owns before reading
-  them and puts back the original mode of saved files. Control-file readers
+  Settlement regains owner access to covered paths it owns and puts back the
+  original mode of saved files. It restores any directory mode it temporarily
+  made writable when the directory was already readable and traversable.
+  Control-file readers
   require a real attempt directory. Settlement quarantines an irregular
   directory entry itself. If settlement cannot finish checking or restoring
   a path, it restores the evidence it can and leaves the marker open for recovery.

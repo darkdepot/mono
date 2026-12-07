@@ -105,10 +105,14 @@ function evidenceReader({ onError, onRepair, known = new Map() } = {}) {
       if (onRepair && (covered || known.get(file)?.ours) && stat && stat.uid === process.getuid?.()) {
         // A hard-linked file may also name an inode outside the snapshot.
         const currentMode = stat.mode & 0o7777;
-        if (stat.isFile() && (currentMode & 0o400) && currentMode === known.get(file)?.mode) return stat;
+        if (stat.isFile() && (currentMode & 0o400)) return stat;
         const mode = stat.isDirectory() ? 0o700 : stat.isFile() && stat.nlink === 1 ? 0o600 : 0;
         if ((currentMode & mode) !== mode) {
-          try { fs.chmodSync(file, currentMode | mode); onRepair(file); }
+          try {
+            fs.chmodSync(file, currentMode | mode);
+            // A directory we could already read and traverse only needed temporary write access.
+            onRepair(file, stat.isDirectory() && (currentMode & 0o500) === 0o500 ? currentMode : undefined);
+          }
           catch (error) { failed(file, error); }
         }
       }
@@ -207,12 +211,19 @@ export function evidenceTouched(snapshot, evidenceRoot, pinsFile, historyDirecto
   return reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories).touched;
 }
 
-function reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories) {
+function reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories, afterRestore) {
   if (historyDirectories) evidenceRoot = resolvedLocation(evidenceRoot);
   const touched = [];
   const before = new Map(snapshot);
-  const failures = new Set(), repaired = new Set();
-  const reader = evidenceReader({ known: before, onError: file => failures.add(file), onRepair: file => repaired.add(file) });
+  const failures = new Set(), repaired = new Set(), temporaryModes = new Map();
+  const reader = evidenceReader({
+    known: before,
+    onError: file => failures.add(file),
+    onRepair(file, mode) {
+      if (mode === undefined) repaired.add(file);
+      else temporaryModes.set(file, mode);
+    },
+  });
   const restore = (file, action) => {
     try { action(); failures.delete(file); } catch { failures.add(file); }
   };
@@ -296,6 +307,17 @@ function reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories)
     if (before.get(file)?.mode !== undefined) continue;
     if ((before.has(file) || after.has(file)) && !(before.get(file)?.ours || after.get(file)?.ours)) continue;
     touched.push(label(file));
+  }
+  try {
+    if (!failures.size) afterRestore?.();
+  } finally {
+    // Restore children first so restoring a parent cannot block access to them.
+    for (const [directory, mode] of [...temporaryModes].sort(([left], [right]) => right.length - left.length)) {
+      try {
+        if (!fs.lstatSync(directory).isDirectory()) throw new Error(`invalid evidence directory: ${directory}`);
+        fs.chmodSync(directory, mode);
+      } catch { failures.add(directory); }
+    }
   }
   for (const file of failures) touched.push(`${label(file)} (unavailable)`);
   return { touched: touched.length ? `evidence changed during host verification: ${[...new Set(touched)].join(", ")}` : null,
@@ -497,15 +519,16 @@ export async function recoverHostRun(evidenceRoot, collectionId, pinsFile, { aft
   return settleUnderLock(hostRunRoot(pinsFile), marker, current => {
     if (canonical(current) !== canonical(state)) return null;
     removeHostCheckout(evidenceRoot, collectionId);
-    const { touched, incomplete } = reconcileEvidence(state.snapshot ?? [], evidenceRoot, pinsFile, state.historyDirectories);
+    const { touched, incomplete } = reconcileEvidence(state.snapshot ?? [], evidenceRoot, pinsFile, state.historyDirectories, () => {
+      for (const directory of [evidenceRoot, path.join(evidenceRoot, "history")]) if (fs.existsSync(directory))
+        for (const name of fs.readdirSync(directory).filter(name => name.endsWith(".json"))) {
+          const file = path.join(directory, name);
+          let receipt; try { if (fs.lstatSync(file).isFile()) receipt = readJson(file).receipt; } catch {}
+          if (binding ? receiptMatchesCollection(receipt, collectionId, binding) :
+            receipt?.collectionId === collectionId && receipt.pins?.file === pinsFile) quarantineEvidence(evidenceRoot, file);
+        }
+    });
     if (incomplete) throw new Error(touched);
-    for (const directory of [evidenceRoot, path.join(evidenceRoot, "history")]) if (fs.existsSync(directory))
-      for (const name of fs.readdirSync(directory).filter(name => name.endsWith(".json"))) {
-        const file = path.join(directory, name);
-        let receipt; try { if (fs.lstatSync(file).isFile()) receipt = readJson(file).receipt; } catch {}
-        if (binding ? receiptMatchesCollection(receipt, collectionId, binding) :
-          receipt?.collectionId === collectionId && receipt.pins?.file === pinsFile) quarantineEvidence(evidenceRoot, file);
-      }
     fs.rmSync(marker, { force: true });
     return touched ?? "host run interrupted";
   });

@@ -360,6 +360,40 @@ test('MONO-489: an unchanged read-only receipt keeps its original mode and passe
   assert.equal(fs.readFileSync(receipt, 'utf8'), '{}\n');
 });
 
+test('MONO-489: an unchanged read-only history directory keeps its mode and passes settlement', async t => {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-readonly-directory-')));
+  const evidence = path.join(scratch, 'evidence'), history = path.join(evidence, 'history');
+  const pins = path.join(scratch, 'root/dispatch/MONO-1-a1/pins.json');
+  const receipt = path.join(history, 'receipt.json');
+  const cache = path.join(reviewGroupsDirectory(evidence), 'cache.json');
+  t.after(() => {
+    fs.chmodSync(history, 0o700);
+    fs.rmSync(scratch, { recursive: true, force: true });
+  });
+  for (const file of [pins, receipt, cache]) fs.mkdirSync(path.dirname(file), { recursive: true });
+  const id = `preflight-collect:${'a'.repeat(40)}:1`;
+  const saved = JSON.stringify({ receipt: { collectionId: id, pins: { file: pins } } });
+  fs.writeFileSync(pins, JSON.stringify({ evidenceRoot: evidence }));
+  fs.writeFileSync(receipt, saved);
+  fs.writeFileSync(cache, JSON.stringify({ pinsFile: pins }), { mode: 0o444 });
+  fs.chmodSync(history, 0o555);
+  const marker = openHostRun(evidence, id, pins);
+
+  assert.equal(settleHostRun(evidence, id, pins).touched, null);
+  assert.equal(fs.statSync(history).mode & 0o777, 0o555);
+  assert.equal(fs.statSync(cache).mode & 0o777, 0o444);
+  assert.equal(fs.readFileSync(receipt, 'utf8'), saved);
+  assert.equal(fs.existsSync(marker), false);
+
+  openHostRun(evidence, id, pins);
+  assert.equal(await recoverHostRun(evidence, id, pins), 'host run interrupted');
+  assert.equal(fs.statSync(history).mode & 0o777, 0o555);
+  assert.equal(fs.existsSync(receipt), false);
+  const [quarantined] = fs.readdirSync(path.join(evidence, 'quarantine'));
+  assert.equal(fs.readFileSync(path.join(evidence, 'quarantine', quarantined), 'utf8'), saved);
+  assert.equal(fs.existsSync(marker), false);
+});
+
 test('MONO-489: settlement retains the marker when history remains unreadable and still restores readable evidence', t => {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-history-list-error-')));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
