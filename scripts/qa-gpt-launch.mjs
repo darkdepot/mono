@@ -90,14 +90,17 @@ function recipeGroup(file) {
 
 async function recordRecipe({ script, video, copy, env, host, permit, waiting, groupFile, done, timeLeft }) {
   const log = fs.openSync(path.join(host, 'record.log'), 'wx', 0o600);
-  let child, result, group, stopped;
+  const interruptSignals = ['SIGINT', 'SIGTERM'];
+  let child, result, group, stopped, interrupted;
+  const interrupt = signal => { interrupted ??= signal; };
+  for (const signal of interruptSignals) process.on(signal, interrupt);
   try {
     // The recorder has its own group. Its PTY creates another group, whose leader execs the script.
     child = spawn('asciinema', ['rec', '--headless', '--return', '-c', `exec bash ${shellQuote(script)}`, video],
       { cwd: copy, env, detached: true, stdio: ['ignore', log, log] });
     child.once('error', error => { result = { error: error.code }; });
     child.once('exit', (status, signal) => { result = { status, signal }; });
-    while (!result) {
+    while (!result && !interrupted) {
       if (!group) {
         group = recipeGroup(groupFile);
         if (group) {
@@ -112,10 +115,8 @@ async function recordRecipe({ script, video, copy, env, host, permit, waiting, g
         await stopRecipeGroup(group);
         stopped = true;
       }
-      if (!result) await delay(Math.min(recipePollMs, timeLeft()));
+      if (!result && !interrupted) await delay(Math.min(recipePollMs, timeLeft()));
     }
-    requireInput(Number.isInteger(result.status), `asciinema: ${result.error ?? result.signal}`);
-    return result.status;
   } finally {
     // A shell that starts late may register, but cannot run steps after cancellation.
     try { fs.rmSync(waiting, { force: true }); }
@@ -123,10 +124,17 @@ async function recordRecipe({ script, video, copy, env, host, permit, waiting, g
       try { if (!stopped) await stopRecipeGroup(group ?? recipeGroup(groupFile)); }
       finally {
         try { await stopRecipeGroup(child?.pid); }
-        finally { fs.closeSync(log); }
+        finally {
+          for (const signal of interruptSignals) process.off(signal, interrupt);
+          fs.closeSync(log);
+        }
       }
     }
   }
+  if (interrupted) throw Object.assign(new Error(`терминальный рецепт прерван сигналом ${interrupted}`),
+    { code: 'QA_RECIPE_INTERRUPTED', signal: interrupted });
+  requireInput(Number.isInteger(result.status), `asciinema: ${result.error ?? result.signal}`);
+  return result.status;
 }
 
 export async function collectRecipe({ recipe, copy, temp, host, video, timeLeft }) {

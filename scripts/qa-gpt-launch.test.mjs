@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
 import { writeQaFixtureInputs } from './fixtures/qa-publication.mjs';
 import { qaDeliveryState } from './qa-gate.mjs';
 import { confirmQaPublication, formatQaPublication } from './qa-publication.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
+import { withTerminalRecipeMutex } from './qa-mutex.mjs';
 import { processTable } from './runtime.mjs';
 
 const qa = path.join(import.meta.dirname, 'orchestrator/qa.mjs');
@@ -16,7 +19,7 @@ const login = path.join(import.meta.dirname, 'test-fixtures/fake-login-probe.mjs
 const { model, effort } = packDefaults().models.roles.qa.gpt;
 const issueBody = '# Что сделать\n\nТочный текст задачи.\n\n# Исключение\n\nПоследняя оговорка меняет вердикт.\n';
 
-function fixture(t, { mode = 'terminal', drift = false, choices = false, tester = 'passed', kind, qaMode = 'ship', kinded } = {}) {
+function fixture(t, { mode = 'terminal', drift = false, choices = false, tester = 'passed', kind, qaMode = 'ship', kinded, recipeStart } = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-gpt-qa-test-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const repo = path.join(root, 'repo'), bin = path.join(root, 'bin');
@@ -36,7 +39,7 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
   };
   const recipe = { mode, install: ["printf '%s\\n' 'install exact ; $literal'"],
     ready: { command: "printf 'ready: '; git rev-parse HEAD", identity: 'copy SHA' },
-    start: mode === 'terminal' ? "printf '%s\\n' \"start exact with a ' and a \\\$literal\"" : 'fixture $QA_PORT',
+    start: recipeStart?.(root) ?? (mode === 'terminal' ? "printf '%s\\n' \"start exact with a ' and a \\\$literal\"" : 'fixture $QA_PORT'),
     data: { source: 'synthetic', description: 'local fixture' }, forbiddenActions: ['external writes'],
     skills: { indexFile: 'evals/index.json', hosts: ['claude', 'codex'], perChange: false } };
   const config = { projectName: 'QA Fixture', qa: { ...recipe, beforeMerge: true }, models: { roles: { qa: { model: 'gpt-latest' } } } };
@@ -127,10 +130,11 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
   const auth = write('auth/auth.json', {});
   const env = { ...process.env, PATH: bin + path.delimiter + process.env.PATH, CODEX_HOME: path.dirname(auth),
     MONO_LOGIN_PROBE_BIN: login, OPENAI_API_KEY: 'fixture-key' };
-  const launch = (overrides = {}, extra = []) => spawnSync(process.execPath, [qa, 'launch-gpt', '--root', root, '--issue', f.issue, '--head', head,
+  const launchArgs = [qa, 'launch-gpt', '--root', root, '--issue', f.issue, '--head', head,
     '--repo', repo, '--config', cfg, '--expected', expectedFile, '--issue-file', issueFile,
-    ...(qaMode === 'ship' ? ['--ship-report', f.shipReport] : []), ...extra],
-  { encoding: 'utf8', env: { ...env, MONO_FAKE_LOGIN: JSON.stringify(overrides) } });
+    ...(qaMode === 'ship' ? ['--ship-report', f.shipReport] : [])];
+  const launch = (overrides = {}, extra = []) => spawnSync(process.execPath, [...launchArgs, ...extra],
+    { encoding: 'utf8', env: { ...env, MONO_FAKE_LOGIN: JSON.stringify(overrides) } });
   const read = name => JSON.parse(fs.readFileSync(name, 'utf8'));
   const gate = () => qaDeliveryState({ ...f, config });
   const confirm = ({ launch }) => {
@@ -140,7 +144,7 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
     return confirmQaPublication({ ...f, launchId: launch.id, commentId: 'readback-comment', bodyFile,
       ...(launch.mainVideo ? { attachmentId: 'readback-attachment', downloadedFile } : {}) });
   };
-  return { ...f, launch, read, gate, confirm, modelCalls, base, repo, cfg, env, write };
+  return { ...f, launch, launchArgs, read, gate, confirm, modelCalls, base, repo, cfg, env, write };
 }
 
 test('MONO-585: recipe leaves no live group members after success, failure or timeout', async t => {
@@ -188,6 +192,62 @@ test('MONO-585: recipe leaves no live group members after success, failure or ti
       } finally {
         bystander.kill();
         if (pid > 1) try { process.kill(pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+      }
+    });
+  }
+});
+
+test('MONO-585: interrupting launch-gpt stops the recipe before releasing its lock', async t => {
+  for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+    await t.test(signal, async t => {
+      const f = fixture(t, { recipeStart(root) {
+        const worker = path.join(root, 'worker.mjs');
+        fs.writeFileSync(worker, `
+          import fs from 'node:fs';
+          import { withTerminalRecipeMutex } from ${JSON.stringify(new URL('./qa-mutex.mjs', import.meta.url).href)};
+          process.on('SIGTERM', async () => {
+            let lock;
+            try { await withTerminalRecipeMutex(${JSON.stringify(root)}, () => {}); } catch (error) { lock = error.code; }
+            fs.writeFileSync(${JSON.stringify(path.join(root, 'stopping.json'))}, JSON.stringify({ lock, copy: fs.existsSync(process.cwd()) }));
+          });
+          process.on('SIGHUP', () => {});
+          fs.writeFileSync(${JSON.stringify(path.join(root, 'worker.json'))}, JSON.stringify({ copy: process.cwd() }));
+          setInterval(() => {}, 1000);
+        `);
+        return `node '${worker}'`;
+      } });
+      const child = spawn(process.execPath, f.launchArgs, { env: f.env, stdio: ['ignore', 'ignore', 'pipe'] });
+      const exit = once(child, 'close');
+      let stderr = '', group;
+      child.stderr.setEncoding('utf8').on('data', part => { stderr += part; });
+      const waitFor = async file => {
+        const deadline = Date.now() + 5000;
+        const written = () => fs.statSync(file, { throwIfNoEntry: false })?.size > 0;
+        while (!written() && child.exitCode === null && child.signalCode === null && Date.now() < deadline) await delay(10);
+        assert.ok(written(), stderr || `missing ${path.basename(file)}`);
+      };
+      try {
+        const worker = path.join(f.root, 'worker.json');
+        await waitFor(worker);
+        const { copy } = f.read(worker);
+        group = Number(fs.readFileSync(path.resolve(copy, '../host-tmp/recipe-group'), 'utf8'));
+        assert.ok(group > 1);
+        child.kill(signal);
+        const outcome = await Promise.race([exit, delay(5000, null, { ref: false })]);
+        try {
+          process.kill(-group, 0);
+          assert.ok(!processTable().some(row => row.group === group && !row.state.startsWith('Z')));
+        } catch (error) { if (error.code !== 'ESRCH') throw error; }
+        assert.deepEqual(outcome, [code, null], stderr);
+        assert.match(stderr, new RegExp(signal));
+        assert.deepEqual(f.read(path.join(f.root, 'stopping.json')), { lock: 'QA_MUTEX_BUSY', copy: true });
+        assert.equal(fs.existsSync(copy), false);
+        assert.equal(fs.existsSync(f.modelCalls), false);
+        await withTerminalRecipeMutex(f.root, () => {});
+      } finally {
+        if (group > 1) try { process.kill(-group, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+        child.kill('SIGKILL');
+        await exit;
       }
     });
   }

@@ -268,6 +268,8 @@ if (isMain(import.meta.url)) {
   } catch (error) {
     // MONO-520 (U7): a refusal prints the gate state with its four lists before the reason.
     if (error.qa) console.log(JSON.stringify(error.qa));
-    console.error(error.message); process.exitCode = 1;
+    console.error(error.message);
+    const interruption = error.cause?.code === 'QA_RECIPE_INTERRUPTED' ? error.cause.signal : null;
+    process.exitCode = interruption ? (interruption === 'SIGINT' ? 130 : 143) : 1;
   }
 }
