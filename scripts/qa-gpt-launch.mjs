@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
 import { agentRoute, prepareAgentLaunch, runCodexQa } from './agent-launch.mjs';
 import { atomicJson, digest, readJson } from './runtime.mjs';
-import { CONFIG_FILE, readBaseConfig, readGateConfig } from './settings.mjs';
+import { CHOICES_FILE, readBaseConfig, readGateConfig, withQaChoices } from './settings.mjs';
 import { validateQaConfig } from './qa-recipe.mjs';
 import { QA_HEAD, qaPassFolder, checkReportForLaunch } from './qa-publication.mjs';
 import { openQaPass, publishPassFile, settlePass } from './qa-progress.mjs';
@@ -48,8 +48,12 @@ function makeQaCopy({ repo, copy, expected, temp }) {
   return checkedHead;
 }
 
+function recipeConfigAt(repo, head) {
+  return withQaChoices(readBaseConfig(repo, head), readBaseConfig(repo, head, CHOICES_FILE, null));
+}
+
 function changedQaBlock(repo, head, recipe) {
-  try { return !isDeepStrictEqual(readBaseConfig(repo, head, CONFIG_FILE).qa, recipe); }
+  try { return !isDeepStrictEqual(recipeConfigAt(repo, head).qa, recipe); }
   catch (error) {
     if (error instanceof SyntaxError) return true;
     throw error;
@@ -189,7 +193,7 @@ export async function launchGptQa(identity, options) {
     fs.mkdirSync(hostTemp);
     fs.mkdirSync(temp);
     const main = hostGit(repo, ['rev-parse', '--verify', 'refs/remotes/origin/main^{commit}'], hostTemp);
-    const mainConfig = readBaseConfig(repo, main, CONFIG_FILE);
+    const mainConfig = recipeConfigAt(repo, main);
     requireInput(mainConfig.qa && validateQaConfig(mainConfig.qa, mainConfig).mode === 'terminal',
       'в origin/main нужен конфиг с qa.mode terminal');
     const gateConfig = readGateConfig(options.config);

@@ -57,7 +57,7 @@ export function rollbackCheck(root) {
       if (!present(path.join(dir, `${scope}-progress.json`)) || !present(report)) continue;
       // The gate reads a progress file only on the new rules (kind); a kind-less build reads alike in 0.58 and 0.59.
       let expected = null; try { expected = JSON.parse(fs.readFileSync(path.join(dir, `${scope}-expected.json`), 'utf8')); } catch {}
-      if (expected && newRulesBuild(dir, scope, expected) === false) continue;
+      if (expected && expected.hostRunner !== 'gpt' && newRulesBuild(dir, scope, expected) === false) continue;
       let bytes = null; try { bytes = fs.readFileSync(report); } catch {}
       const reason = bytes ? openPassReason(root, issue, head, scope, bytes) : `${scope}-report.json on ${head} is unreadable`;
       if (reason) held.push({ issue, head, scope, reason });

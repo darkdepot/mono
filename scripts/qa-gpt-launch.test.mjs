@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { CONFIG_FILE, packDefaults } from './settings.mjs';
+import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
 import { writeQaFixtureInputs } from './fixtures/qa-publication.mjs';
 import { qaDeliveryState } from './qa-gate.mjs';
 import { confirmQaPublication, formatQaPublication } from './qa-publication.mjs';
@@ -15,7 +15,7 @@ const login = path.join(import.meta.dirname, 'test-fixtures/fake-login-probe.mjs
 const { model, effort } = packDefaults().models.roles.qa.gpt;
 const issueBody = '# Что сделать\n\nТочный текст задачи.\n\n# Исключение\n\nПоследняя оговорка меняет вердикт.\n';
 
-function fixture(t, { mode = 'terminal', drift = false, tester = 'passed', kind, qaMode = 'ship' } = {}) {
+function fixture(t, { mode = 'terminal', drift = false, choices = false, tester = 'passed', kind, qaMode = 'ship', kinded } = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-gpt-qa-test-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const repo = path.join(root, 'repo'), bin = path.join(root, 'bin');
@@ -40,15 +40,20 @@ function fixture(t, { mode = 'terminal', drift = false, tester = 'passed', kind,
     skills: { indexFile: 'evals/index.json', hosts: ['claude', 'codex'], perChange: false } };
   const config = { projectName: 'QA Fixture', qa: { ...recipe, beforeMerge: true }, models: { roles: { qa: { model: 'gpt-latest' } } } };
   git('init', '-b', 'main');
-  const cfg = write(`repo/${CONFIG_FILE}`, config);
+  const cfg = write(`repo/${CONFIG_FILE}`, choices ? { ...config, qa: { beforeMerge: true } } : config);
+  if (choices) write(`repo/${CHOICES_FILE}`, { qa: recipe });
   git('add', '.'); git('commit', '-m', 'trusted recipe');
   const base = git('rev-parse', 'HEAD');
   git('update-ref', 'refs/remotes/origin/main', base);
   write('repo/product.txt', 'exact checked head');
-  if (drift) write(`repo/${CONFIG_FILE}`, { ...config, qa: { ...config.qa, start: 'echo wrong recipe from copy' } });
+  if (drift) {
+    const start = 'echo wrong recipe from copy';
+    if (choices) write(`repo/${CHOICES_FILE}`, { qa: { ...recipe, start } });
+    else write(`repo/${CONFIG_FILE}`, { ...config, qa: { ...config.qa, start } });
+  }
   git('add', '.'); git('commit', '-m', 'checked head');
   const head = git('rev-parse', 'HEAD');
-  const f = writeQaFixtureInputs({ root, issue: 'TEST-585', base, head, mode: qaMode, kind });
+  const f = writeQaFixtureInputs({ root, issue: 'TEST-585', base, head, mode: qaMode, kind, kinded });
   const expectedFile = write('expected.json', f.expected), issueFile = write('issue.md', issueBody);
   const modelCalls = path.join(root, 'codex-call.json');
   executable('asciinema', `
@@ -107,6 +112,7 @@ function fixture(t, { mode = 'terminal', drift = false, tester = 'passed', kind,
         ...item, outcome: verdict, evidence: verdict === 'passed' ? [launch.mainVideo] : [],
         ...(verdict === 'unverified' ? { reason: 'Рецепт не наблюдал этот сценарий' } : {}),
       })) }) };
+    if (tester === 'legacy visual') cert.bugs = [{ id: 'V1', class: 'successor', why: 'visual', summary: 'Terminal output layout' }];
     if (tester === 'bad expectation') cert.items[0].expectation = 'подменённое ожидание';
     const report = { launchId: launch.id, family: 'gpt', mainVideo: launch.mainVideo, report: 'Видимый отчёт',
       certificate: 'mono-qa certificate\\n' + JSON.stringify(cert) };
@@ -189,6 +195,32 @@ test('MONO-585: a changed QA block cannot replace host steps or produce passed',
   assert.match(cert.items[0].reason, /отличается от origin\/main/);
   f.confirm(outcome);
   assert.match(f.gate().reason, /QA unverified/);
+});
+
+test('MONO-585: committed choices supply the host recipe and changes there downgrade the verdict', t => {
+  for (const drift of [false, true]) {
+    const f = fixture(t, { choices: true, drift });
+    const result = success(f.launch());
+    const inputs = f.read(result.inputsFile);
+    assert.equal(inputs.recipeChanged, drift);
+    assert.match(fs.readFileSync(inputs.recipe.transcript, 'utf8'), /start exact/);
+    assert.equal(result.verdict, drift ? 'unverified' : 'passed');
+    if (!drift) {
+      f.confirm(result);
+      assert.equal(f.gate().state, 'passed');
+    }
+  }
+});
+
+test('MONO-585: GPT settles legacy expectations and retains visual successors as separate issues', t => {
+  const f = fixture(t, { kinded: false, tester: 'legacy visual' });
+  const result = success(f.launch());
+  f.confirm(result);
+  const gate = f.gate();
+  assert.equal(gate.state, 'passed');
+  assert.equal(gate.lists.separate[0].bug, 'V1');
+  assert.deepEqual(gate.lists.polish, []);
+  assert.equal(fs.existsSync(path.join(path.dirname(f.dir), 'remarks.json')), false);
 });
 
 test('MONO-585: unsupported expectations remain unverified and stop the gate after publication', t => {

@@ -47,11 +47,13 @@ const kinded = items => Array.isArray(items) && items.some(item => item?.kind !=
 // Returns undefined when a project pass cannot tell (task expectations of its build missing, unreadable or without items): the gate
 // then still honours a progress file there, and no pass starts.
 export function newRulesBuild(dir, scope, expected) {
-  if (expected?.hostRunner === "gpt" || expected?.screenDesigns !== undefined || expected?.screenNoiseOnly === true || kinded(expected?.expectedItems)) return true;
+  if (expected?.screenDesigns !== undefined || expected?.screenNoiseOnly === true || kinded(expected?.expectedItems)) return true;
   if (scope !== "project") return false;
   let items; try { items = JSON.parse(fs.readFileSync(path.join(dir, "task-expected.json"), "utf8"))?.expectedItems; } catch { return undefined; }
   return Array.isArray(items) && items.length ? kinded(items) : undefined;
 }
+
+const tracksProgress = (dir, scope, expected) => expected.hostRunner === "gpt" || newRulesBuild(dir, scope, expected) === true;
 
 // The key a continuation must match: kind of pass, build, project composition, recipe and expectations fingerprints.
 export function progressKey({ config, issue, head, scope, expected }) {
@@ -140,7 +142,7 @@ export function openQaPass(input) {
   return withTaskMutexes(root, screenLocks, () => {
     if (input.expectedInput !== undefined) publishPassFile({ root, issue, head, scope, part: "expected", value: input.expectedInput });
     const expected = expectedOf(root, issue, head, scope);
-    const resumable = expected.kind !== "no-behavior" && newRulesBuild(path.dirname(file), scope, expected) === true;
+    const resumable = expected.kind !== "no-behavior" && tracksProgress(path.dirname(file), scope, expected);
     const key = resumable ? progressKey({ config, issue, head, scope, expected }) : null;
     const mainVideo = input.recordingExtension === undefined ? input.mainVideo
       : path.join(path.dirname(file), `${scope}-${crypto.randomUUID()}.${input.recordingExtension}`);
@@ -164,7 +166,7 @@ export function startPass({ root, config, issue, head, scope, now = new Date().t
     const expected = expectedOf(root, issue, head, scope);
     // A pass without behavior has no items to continue; its short certificate never needs a progress file.
     need(expected.kind !== "no-behavior", "a no-behavior pass has no items to continue; run it without a progress file");
-    need(newRulesBuild(path.dirname(file), scope, expected) === true, "expectations without kind keep the old rules: no progress file, run the pass whole");
+    need(tracksProgress(path.dirname(file), scope, expected), "expectations without kind keep the old rules: no progress file, run the pass whole");
     const key = progressKey({ config, issue, head, scope, expected });
     fs.mkdirSync(path.dirname(file), { recursive: true });
     return startLocked({ file, expected, key, issue, head, scope, now });
@@ -293,7 +295,8 @@ function settleLocked({ root, config, issue, head, scope, shipCertificate, repor
   const screenDecisions = validated.screens ? screenPassRoundStatus(root, head, validated.screens, {
     record: true, accepted: scope === "task" ? accepted : undefined,
   }) : null;
-  transferCertificateRemarks(root, issue, cert, expected);
+  if (expected.hostRunner !== "gpt" || newRulesBuild(path.dirname(file), scope, expected) === true)
+    transferCertificateRemarks(root, issue, cert, expected);
   const marks = new Map(expected.expectedItems.map(item => [item.id, item]));
   const artboards = [...new Set((cert.items ?? []).filter(item => item.carriedFrom === undefined)
     .map(item => marks.get(item.id)?.artboard).filter(Boolean))].sort();

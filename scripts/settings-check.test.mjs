@@ -1026,5 +1026,14 @@ test('MONO-585: web and mobile refuse GPT QA during choice, settings rewrite and
     await assert.rejects(settingsApply({ ...f.options, consent: check.consent, rewrite: true }), reason);
     assert.equal(f.bytes(), before);
     assert.equal(fs.readFileSync(choices, 'utf8'), beforeChoices);
+    await settingsChoose({ ...f.options, values: { 'design.tool': 'paper' } });
+    assert.equal(readSettings({ worktree: f.repo }).merged.design.tool, 'paper');
+
+    const disabledClaude = fixture(t, { qa, models: { roles: { qa: {
+      engine: 'claude', model: 'claude-fixture-removed-model', effort: 'high',
+    } } } });
+    assert.deepEqual((await settingsCheck(disabledClaude.options)).errors, []);
+    assert.match((await settingsCheck({ ...disabledClaude.options, roles: ['qa'] })).errors.join('\n'),
+      /claude-fixture-removed-model.*qa/);
   }
 });

@@ -255,7 +255,8 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       // MONO-521 (U6): an open progress file holds the gate, even over an older report on this build. MONO-529: only
       // on the new rules (expectations with kind); without kind the gate reads the report as 0.58 did.
       // A project pass whose build's task expectations cannot be read honours a progress file (fail closed).
-      const newRules = newRulesBuild(dir, scope, expected), honourProgress = newRules !== false;
+      const newRules = newRulesBuild(dir, scope, expected);
+      const honourProgress = expected.hostRunner === 'gpt' || newRules !== false;
       const open = honourProgress && openPassReason(root, target.issue, target.head, scope);
       if (open) throw Object.assign(new Error(`QA: ${open}`), { code: 'QA_PASS_OPEN' });
       // New rules only: the task expectations of that build carry `kind` (the project pass reads its task's).

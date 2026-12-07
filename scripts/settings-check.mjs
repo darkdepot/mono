@@ -326,7 +326,7 @@ async function checkChangedModels(before, after, options) {
   let claudeWorker;
   try {
     for (const warning of workerChoiceWarnings(before, after, options)) warnings.add(warning);
-    if (gptQaModeRefusal(after)) {
+    if ((options.rewriteQa || before.qa?.mode !== after.qa?.mode) && gptQaModeRefusal(after)) {
       const qa = routeFor('qa', after, 'claude-code', packRoot, defaults);
       if (!releaseCheck('qa', qa, after, defaults, errors, warnings)) throw new Error([...errors].join('; '));
     }
@@ -385,6 +385,7 @@ async function startupModels(config, { sessionHost, roles, packRoot, workers, ..
       const route = worker
         ? resolveWorkerRole(role, modelScope(config, [role === 'worker-claude' ? 'worker-default' : role], defaults), worker.name, { packRoot })
         : routeFor(role, config, sessionHost, packRoot, defaults);
+      if (role === 'qa' && !roles && config.qa?.beforeMerge === false && route.engine !== defaults.families.gpt) continue;
       if (role !== 'orchestrator' && releaseCheck(role, route, config, defaults, errors, warnings)) routes.push([role, route]);
     } catch (error) { errors.add(error.message.includes(role) ? error.message : `${role}: ${error.message}`); }
   }
@@ -793,7 +794,7 @@ export async function settingsApply({ repo, consent, rewrite = false, follow = [
   for (const role of latest) for (const host of HOSTS) roleRoute(role, plan.after, { host, packRoot });
   const output = serialize(plan.after);
   const saved = await checkedSettingsWrite(input, async () => {
-    const warnings = await checkChangedModels(plan.merged, plan.after, { ...options, transport: plan.after.orchestration?.transport });
+    const warnings = await checkChangedModels(plan.merged, plan.after, { ...options, rewriteQa: true, transport: plan.after.orchestration?.transport });
     const readers = state();
     if (!readers.ok) throw waitError('переписать', readers);
     checkStageReaders(input.main, plan.after, { ...options, config: input.main });
