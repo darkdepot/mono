@@ -587,8 +587,8 @@ for (const folder of ['evidence', 'verification']) {
   });
 }
 
-for (const state of ['active', 'group may still live', 'retired']) {
-  test(`MONO-661: a missing marker is handled using the live run state (${state})`, t => {
+for (const state of ['active', 'group may still live', 'registry unavailable', 'marker changed']) {
+  test(`MONO-661: live settlement uses the original snapshot (${state})`, t => {
     const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-live-snapshot-')));
     t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
     const root = path.join(scratch, 'root'), evidence = path.join(scratch, 'evidence');
@@ -603,19 +603,18 @@ for (const state of ['active', 'group may still live', 'retired']) {
     const id = `preflight-collect:${'a'.repeat(40)}:1`;
     const marker = openHostRun(evidence, id, pins);
     const markerState = JSON.parse(fs.readFileSync(marker, 'utf8'));
-    fs.unlinkSync(marker);
     const registry = path.join(root, 'workers.json');
-    fs.writeFileSync(registry, JSON.stringify({ 'MONO-1': { attempt: state === 'retired' ? 2 : 1 } }));
+    if (state === 'marker changed') fs.writeFileSync(marker, JSON.stringify({ ...markerState, startedAt: null }));
+    else fs.unlinkSync(marker);
+    if (state === 'registry unavailable') {
+      const read = fs.readFileSync;
+      t.mock.method(fs, 'readFileSync', (file, ...args) => {
+        assert.notEqual(file, registry, 'settlement must not consult the registry');
+        return read(file, ...args);
+      });
+    }
 
     const keepMarker = state === 'group may still live';
-    if (state === 'retired') {
-      const later = '{ "receipt": null }\n\n';
-      fs.writeFileSync(saved, later);
-      assert.deepEqual(settleHostRun(evidence, id, pins, { markerState }), { gone: true });
-      assert.equal(fs.readFileSync(saved, 'utf8'), later);
-      assert.equal(fs.existsSync(marker), false);
-      return;
-    }
     fs.unlinkSync(saved);
     const settled = settleHostRun(evidence, id, pins, { markerState, keepMarker,
       reread: () => assert.fail('an unavailable marker must fail the host check') });
@@ -626,6 +625,29 @@ for (const state of ['active', 'group may still live', 'retired']) {
     if (keepMarker) assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')), markerState);
   });
 }
+
+test('MONO-661: collector recovery uses its checkpoint when marker storage is unavailable', async t => {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-recovery-checkpoint-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const pins = path.join(scratch, 'root/dispatch/MONO-1-a1/pins.json');
+  const evidence = path.join(scratch, 'evidence');
+  const history = path.join(evidence, 'history');
+  fs.mkdirSync(path.dirname(pins), { recursive: true });
+  fs.mkdirSync(history, { recursive: true });
+  fs.writeFileSync(pins, JSON.stringify({ evidenceRoot: evidence }));
+  const file = path.join(history, 'saved.json'), original = '{ "receipt": null }\n';
+  fs.writeFileSync(file, original);
+
+  const id = `preflight-collect:${'a'.repeat(40)}:1`;
+  let markerState;
+  const marker = openHostRun(evidence, id, pins, { onOpen: state => { markerState = state; } });
+  fs.rmSync(marker);
+  fs.rmSync(file);
+
+  assert.match(await recoverHostRun(evidence, id, pins, { markerState }), /evidence changed during host verification/);
+  assert.equal(fs.readFileSync(file, 'utf8'), original);
+  assert.equal(fs.existsSync(marker), false);
+});
 
 test('MONO-489: a directory shared by a head and another attempt’s history is covered as history', t => {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-overlapping-history-')));

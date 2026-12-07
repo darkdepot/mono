@@ -314,7 +314,8 @@ export async function runHostVerification(verification, repo, head, evidenceRoot
 async function runHostVerificationInSlot({ command, args }, repo, head, evidenceRoot, collectionId, pinsFile, slot, onMarker) {
   const marker = hostRunMarker(evidenceRoot, collectionId), log = marker.replace(/\.running$/, ".log"), checkout = hostRunCheckout(evidenceRoot, collectionId);
   // MONO-482 review: one host run per orchestrator root; another open run refuses this one before anything runs.
-  try { openHostRun(evidenceRoot, collectionId, pinsFile); }
+  let opened;
+  try { openHostRun(evidenceRoot, collectionId, pinsFile, { onOpen: state => { opened = state; onMarker?.(state); } }); }
   catch (error) { if (error.code === "EHOSTRUN") return { command, args, host: true, head, exitCode: null, busy: error.message }; throw error; }
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mono-host-verify-"));
   const fd = fs.openSync(log, "w", 0o644);
@@ -352,10 +353,14 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
         group = child.pid; slot.setStop(() => { try { process.kill(-group, "SIGKILL"); } catch {} });
         const procStart = processStart(group);
         if (!procStart) throw new Error("verification group incarnation unavailable");
-        const state = { ...readJson(marker), group, procStart };
+        const state = { ...opened, group, procStart };
         atomicJson(marker, state);
         onMarker?.(state);
-        registered = true; child.stdin.end("go\n");
+        const release = () => { registered = true; child.stdin.end("go\n"); };
+        const refuse = cause => { registered = cause.message; child.stdin.destroy(); };
+        // A collector can retain the checkpoint if the gate dies. The host command has no IPC channel.
+        if (globalThis.monoHostRunCheckpoint) globalThis.monoHostRunCheckpoint(state).then(release, refuse);
+        else release();
       } catch (cause) { child.stdin.destroy(); registered = cause.message; }
     });
     fs.closeSync(fd);
@@ -784,11 +789,12 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
         request.pins.file, state => { markerState = state; });
     }
     if (hostVerify && verification.busy === undefined && verification.host === true) {
-      // Settled under launch.lock while the marker still exists: touched evidence is put back or quarantined, then the
+      // Settled under launch.lock from the live snapshot: touched evidence is put back or quarantined, then the
       // contract and history are read again with the root's only host-run slot still held (MONO-482 review: no decision
       // from a control file read before this run opened); a group that may still live keeps the marker.
       const settled = settleHostRun(evidenceRoot, request.collectionId, request.pins.file, { markerState, keepMarker: !!verification.descendants,
         reread: () => { try { return { value: attemptContext(request, pins, head, base) }; } catch (error) { return { error: error.message }; } } });
+      if (!settled.gone && !settled.pending) await globalThis.monoHostRunCheckpoint?.(null);
       const touched = settled.gone ? 'host verification was settled by recovery before this collection ended' : settled.touched ?? verification.descendants ?? settled.read.error ?? null;
       if (touched) { consistency.passed = false; consistency.error = touched; }
       else {

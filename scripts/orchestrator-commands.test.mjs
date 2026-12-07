@@ -1113,6 +1113,33 @@ console.log(${JSON.stringify(`gate preflight: fail: ${reason}`)});`);
   });
 });
 
+test("MONO-661: an interrupted gate leaves its verification checkpoint with the collector", async () => {
+  await collectorAttentionFixture(async f => {
+    const { openHostRun } = await import("./review-rounds.mjs");
+    const { collectionId } = f.request(1);
+    const saved = path.join(f.evidenceRoot, "history", "saved.json");
+    atomicJson(saved, { receipt: null });
+    const original = fs.readFileSync(saved);
+    let checkpoint;
+    const marker = openHostRun(f.evidenceRoot, collectionId, f.pinsFile, { onOpen: state => { checkpoint = state; } });
+    fs.rmSync(marker);
+    fs.rmSync(saved);
+
+    write(path.join(f.skillsRoot, "scripts/gate.mjs"), `
+await globalThis.monoHostRunCheckpoint(${JSON.stringify(checkpoint)});
+process.exitCode = 1;
+`);
+    atomicJson(f.roundFile, f.round(1));
+    await f.poll();
+
+    const { root, issue, attempt } = f.options;
+    const { result } = readLedger(root, issue, attempt)[0];
+    assert.equal(result.status, "failed");
+    assert.match(result.reason, /evidence changed during host verification: history\/saved\.json/u);
+    assert.deepEqual(fs.readFileSync(saved), original);
+  }, false, { hostVerification: true });
+});
+
 test("MONO-489: host-verified collectors wait for an active collection and proceed after its owner exits", async () => {
   await collectorAttentionFixture(async f => {
     const { beginCollection, openHostRun, settleHostRun } = await import("./review-rounds.mjs");

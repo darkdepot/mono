@@ -524,8 +524,10 @@ export function openHostRun(evidenceRoot, collectionId, pinsFile, options) {
     reader.stat(path.join(snapshotRoot, "verification"));
     const snapshot = evidenceSnapshot(snapshotRoot, pinsFile, historyDirectories, reader);
     for (const [file] of snapshot) directories.delete(file);
-    atomicJson(marker, { collectionId, pinsFile, group: null, startedAt, historyDirectories,
-      snapshot: snapshot.concat([...directories]) });
+    const state = { collectionId, pinsFile, group: null, startedAt, historyDirectories,
+      snapshot: snapshot.concat([...directories]) };
+    atomicJson(marker, state);
+    options?.onOpen?.(state);
     return marker;
   };
   // The launch lock keeps an undispatched reader from starting before an unguarded marker becomes visible.
@@ -592,8 +594,8 @@ export async function stopHostGroup(group, procStart = null) {
 // Collector recovery after a gate that died during its host run: stop the group (or refuse while it may live),
 // remove the head checkout, settle the evidence against the stored snapshot, quarantine anything left for this
 // collection, drop the marker.
-export async function recoverHostRun(evidenceRoot, collectionId, pinsFile, { afterStop, binding } = {}) {
-  const state = readRunRecord(hostRunMarker(evidenceRoot, collectionId));
+export async function recoverHostRun(evidenceRoot, collectionId, pinsFile, { afterStop, binding, markerState } = {}) {
+  const state = markerState ?? readRunRecord(hostRunMarker(evidenceRoot, collectionId));
   if (!state || state.collectionId !== collectionId || (state.pinsFile ?? pinsFile) !== pinsFile) return null;
   // The gate snapshots the resolved evidence root: a request path through a symlink must compare the same files.
   evidenceRoot = fs.realpathSync(evidenceRoot);
@@ -605,10 +607,9 @@ export async function recoverHostRun(evidenceRoot, collectionId, pinsFile, { aft
     if (failure) throw new Error(`host verification group of ${collectionId} not confirmed stopped: ${failure}`);
   }
   afterStop?.();
-  // MONO-482 review: every settlement of a marker (the gate's own end, this recovery, a retired attempt's) holds the
-  // root's launch.lock and re-reads the marker: one settled meanwhile is never settled again from a stale snapshot.
-  return settleUnderLock(hostRunRoot(pinsFile), marker, current => {
-    if (canonical(current) !== canonical(state)) return null;
+  // Cold recovery rechecks the marker under launch.lock so it cannot reapply a snapshot
+  // after another process has already restored it.
+  const settle = () => {
     const snapshot = state.snapshot ?? [];
     const foreignHeads = new Set(snapshot.filter(([, record]) => isForeignHead(record)).map(([file]) => file));
     const { touched, incomplete } = reconcileEvidence(snapshot, evidenceRoot, pinsFile, state.historyDirectories, () => {
@@ -627,57 +628,63 @@ export async function recoverHostRun(evidenceRoot, collectionId, pinsFile, { aft
             receipt?.collectionId === collectionId && receipt.pins?.file === pinsFile) quarantineEvidence(evidenceRoot, file);
         }
     });
-    if (incomplete) throw new Error(touched);
+    if (incomplete) {
+      if (markerState) atomicJson(marker, state);
+      throw new Error(touched);
+    }
     fs.rmSync(marker, { force: true });
     return touched ?? "host run interrupted";
-  });
+  };
+  const root = hostRunRoot(pinsFile);
+  // The owning collector has waited for this gate to die and still holds its collection
+  // reservation. A checkpoint received directly from that gate survives marker changes.
+  if (markerState) return withLockSync(path.join(root, "launch.lock"), settle);
+  return settleUnderLock(root, marker, current => canonical(current) === canonical(state) ? settle() : null);
 }
 const hostRunRoot = pinsFile => path.dirname(path.dirname(path.dirname(pinsFile)));
-// Recovery acts only on a current marker. The live gate can also settle from its in-memory snapshot.
-function settleUnderLock(root, marker, action, { unavailable, missing } = {}) {
+// Cold recovery rechecks that it still owns the marker after stopping the group.
+function settleUnderLock(root, marker, action) {
   return withLockSync(path.join(root, "launch.lock"), () => {
-    let current;
-    try { current = readRunRecord(marker); }
-    catch (error) { if (unavailable) return unavailable(error); throw error; }
-    return current ? action(current) : missing?.() ?? null;
+    const current = readRunRecord(marker);
+    return current ? action(current) : null;
   });
 }
-// The gate's own end of its host run: under launch.lock, while its marker still exists, put back touched evidence,
-// let the caller re-read what it decides from (with the run's single slot still held), then drop the marker unless
-// a group may still live. An unavailable marker fails verification even when the live snapshot can restore evidence.
+// The live gate has the original snapshot. The disk marker is only an integrity check;
+// a changed or missing marker cannot authorize skipping settlement or replace the snapshot.
 export function settleHostRun(evidenceRoot, collectionId, pinsFile, { keepMarker = false, reread, markerState } = {}) {
   const root = hostRunRoot(pinsFile), marker = hostRunMarker(evidenceRoot, collectionId);
   const unavailable = message => ({ touched: `evidence changed during host verification: marker unavailable: ${message}` });
-  const settle = (state, accessError, missing = false) => {
+  if (reread && !markerState) return { ...unavailable("missing live snapshot"), pending: true };
+  return withLockSync(path.join(root, "launch.lock"), () => {
+    let current, markerError, inaccessible = false;
+    try {
+      const stat = fs.lstatSync(marker, { throwIfNoEntry: false });
+      if (stat && !stat.isFile()) markerError = `not a regular file: ${marker}`;
+      else if (stat) current = readRunRecord(marker);
+      if (!current) markerError ??= `missing ${marker}`;
+      else if (markerState && canonical(current) !== canonical(markerState)) markerError = `changed ${marker}`;
+    } catch (error) {
+      markerError = error.message;
+      inaccessible = true;
+    }
+    const state = markerState ?? current;
+    if (!state) return inaccessible ? unavailable(markerError) : { gone: true };
     if (state.collectionId !== collectionId || state.pinsFile !== pinsFile) return null;
     const checkout = hostRunCheckout(evidenceRoot, collectionId);
+    const retain = keepMarker || inaccessible;
     const { touched, incomplete } = reconcileEvidence(state.snapshot ?? [], evidenceRoot, pinsFile, state.historyDirectories,
       restore => { if (!keepMarker) restore(checkout, () => removeHostCheckout(evidenceRoot, collectionId)); });
-    if (accessError) {
-      let message = accessError.message;
-      if (missing && (keepMarker || incomplete)) {
-        try { atomicJson(marker, state); }
-        catch (error) { message += `; could not retain marker: ${error.message}`; }
-      }
-      return touched ? { touched: `${touched}; marker unavailable: ${message}` } : unavailable(message);
+    const read = incomplete || markerError ? undefined : reread?.();
+    let pending = retain || incomplete;
+    try {
+      if (!pending) fs.rmSync(marker, { force: true });
+      else if (markerError) atomicJson(marker, state);
+    } catch (error) {
+      pending = true;
+      markerError = [markerError, error.message].filter(Boolean).join("; ");
     }
-    const read = incomplete ? undefined : reread?.();
-    if (!keepMarker && !incomplete) {
-      try { fs.rmSync(marker, { force: true }); } catch (error) { return unavailable(error.message); }
-    }
-    return { touched, read };
-  };
-  // A live attempt still owns its in-memory snapshot when its marker disappears.
-  // A retired attempt may already have settled and released the root for later work.
-  return settleUnderLock(root, marker, settle, {
-    unavailable: error => (markerState && settle(markerState, error)) ?? unavailable(error.message),
-    missing() {
-      if (!markerState) return null;
-      const registry = readRunRecord(path.join(root, "workers.json"));
-      if (registry && retiredHostRun(root, registry, pinsFile)) return null;
-      const error = new Error(`missing ${marker}`);
-      return settle(markerState, error, true) ?? unavailable(error.message);
-    },
+    if (markerError) return { ...(touched ? { touched: `${touched}; marker unavailable: ${markerError}` } : unavailable(markerError)), pending };
+    return { touched, read, pending };
   }) ?? { gone: true };
 }
 

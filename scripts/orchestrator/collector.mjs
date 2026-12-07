@@ -44,6 +44,7 @@ export async function decideGreptile(options, { json = ghJson, verify } = {}) {
 const lockPath = ({ root, issue, attempt }) => collectorLock(root, issue, attempt);
 const logPath = ({ root, issue, attempt }) => path.join(root, "reports", `${issue}-collector-a${attempt}.log`);
 const noted = new Map();
+const hostCheckpoints = new WeakMap();
 function log(options, text) { fs.appendFileSync(logPath(options), `${new Date().toISOString()} ${text}\n`); }
 // Repeated attention for the same subject is logged once per collector process.
 function attention(options, subject, text) {
@@ -69,16 +70,19 @@ function verifyReceipt(file, request) {
 // A gate that died during its host verification left the marker: what that run may have written is never a
 // receipt. Its group is stopped and the evidence settled before any receipt is read; while the group may
 // still live, the round stays in flight.
-async function settleHostRun(options, request, started) {
+async function settleHostRun(options, request, started, observed) {
   let settled;
   try {
-    if (!request.pins?.file || !ownsHostRun(request.evidenceRoot, request.collectionId, request.pins.file)) return;
-    const gate = collectionStart(started)?.gate;
+    if (!request.pins?.file) return;
+    const markerState = observed?.markerState;
+    if (!markerState && (observed?.settled || !ownsHostRun(request.evidenceRoot, request.collectionId, request.pins.file))) return;
+    const gate = observed?.gate ?? collectionStart(started)?.gate;
     if (gate && !lockTreeDead(gate)) throw new Error("gate with a host verification run live/unverified; retry refused");
-    settled = await recoverHostRun(request.evidenceRoot, request.collectionId, request.pins.file, { binding: request.pins });
+    settled = await recoverHostRun(request.evidenceRoot, request.collectionId, request.pins.file, { binding: request.pins, markerState });
   }
   catch (error) { throw new GateAlive(error.message); }
   if (settled) log(options, `collection ${request.collectionId}: interrupted host verification settled: ${settled}`);
+  if (observed?.markerState && settled?.startsWith("evidence changed during host verification")) return settled;
 }
 function historyReceipt(request) {
   const matches = collectionReceiptFiles(request.evidenceRoot, request.collectionId, request.pins);
@@ -116,7 +120,7 @@ async function stopGate(gate) {
   }
   throw new GateAlive('gate descendants live/unverified; retry refused');
 }
-async function runGate(options, request, running, heldLock = null, startedFile = null) {
+async function runGate(options, request, running, heldLock = null, startedFile = null, observed = null) {
   const file = path.join(options.root, "reports", `${options.issue}-collector-a${options.attempt}-request.json`);
   atomicJson(file, request);
   const script = packLayout(request.packRoot ?? request.skillsRoot).script("gate.mjs");
@@ -135,18 +139,33 @@ async function runGate(options, request, running, heldLock = null, startedFile =
 if (token !== "go\\n") process.exit(1);
 setInterval(() => { if (Date.now() >= ${ceilingAt} + (globalThis.monoHostSlotWaitMs?.() ?? 0)) { try { process.kill(-process.pid, 'SIGKILL'); } catch { process.exit(1); } } }, 1000).unref();
 process.argv = ${JSON.stringify([process.execPath, script, "preflight", "--request", file])};
+if (process.send && ${!!observed}) {
+  process.channel.unref();
+  globalThis.monoHostRunCheckpoint = markerState => new Promise((resolve, reject) => {
+    if (markerState === null && !process.connected) return resolve();
+    process.send({ markerState }, error => {
+      if (error && (markerState !== null || process.connected)) reject(error);
+      else resolve();
+    });
+  });
+}
 try { await import(${JSON.stringify(pathToFileURL(script).href)}); }
 catch (error) { console.error(error); process.exitCode = 1; }`;
-  const child = spawn(process.execPath, ["--input-type=module", "-e", runner], { detached: true, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, MONO_HOST_SLOTS_WAIT_FILE: waitFile,
+  const child = spawn(process.execPath, ["--input-type=module", "-e", runner], { detached: true, stdio: observed ? ["pipe", "pipe", "pipe", "ipc"] : ["pipe", "pipe", "pipe"], env: { ...process.env, MONO_HOST_SLOTS_WAIT_FILE: waitFile,
     // MONO-542: the review records pid, start time and group of every reviewer it launches in this started file.
     ...(startedFile ? { MONO_REVIEW_PROCESSES_FILE: startedFile } : {}) } });
   const locks = [lockPath(options), heldLock].filter(Boolean);
   child.stdin.on("error", () => {}); // Child exit may close the release pipe.
+  if (observed) child.on("message", ({ markerState }) => {
+    if (markerState?.collectionId === request.collectionId && markerState.pinsFile === request.pins.file) observed.markerState = markerState;
+    if (markerState === null && observed.markerState) { observed.markerState = null; observed.settled = true; }
+  });
   let gate;
   try {
     const procStart = processStart(child.pid);
     if (!procStart) throw new Error("gate process incarnation unavailable");
     gate = { pid: child.pid, procStart, processGroup: child.pid };
+    if (observed) observed.gate = gate;
     running.registerGate(gate);
     if (startedFile) atomicJson(startedFile, { ...readJson(startedFile), gate });
     for (const lock of locks) {
@@ -233,16 +252,20 @@ async function collection(options, entry, admission, pins, running) {
       ...(prior?.reviewers ? { reviewers: prior.reviewers } : {}) });
     log(options, `collection ${admission.collectionId} launch ${launches + 1}`);
     let gate;
-    try { gate = await runGate(options, { ...request, collect: true }, running, null, started); }
+    const observed = pins.hostVerification === true ? {} : null;
+    if (observed) hostCheckpoints.set(options, { observed, admission, started });
+    try { gate = await runGate(options, { ...request, collect: true }, running, null, started, observed); }
     catch (error) {
       log(options, `collection ${admission.collectionId} launch ${launches + 1}: ${error.message}`);
       if (error instanceof GateAlive) throw error;
-      const active = readJson(started).gate;
+      const active = observed?.gate ?? readJson(started).gate;
       let dead = true;
       try { dead = !active || lockTreeDead(active); } catch { dead = false; }
       if (!dead) throw new GateAlive('gate descendants live/unverified; retry refused');
     }
-    await settleHostRun(options, request, started);
+    const changed = await settleHostRun(options, request, started, observed);
+    hostCheckpoints.delete(options);
+    if (changed) throw new Error(`collection consistency failed: ${changed}`);
     found = historyReceipt(request);
     // Recovery can quarantine a refusal written while the run's marker was still open.
     // A gate that reported changed evidence failed verification even after that recovery.
@@ -285,6 +308,20 @@ async function runRound(options, entry, admission) {
 }
 // One pass: finish an admitted round first, then admit the worker's current round request.
 export async function collectOnce(options) {
+  // A prior pass can leave a gate or its host group alive. Retry its checkpoint before
+  // reading the registry, which is not a witness to whether that host run finished.
+  const checkpoint = hostCheckpoints.get(options);
+  if (checkpoint) {
+    const { observed, admission, started } = checkpoint, { request } = admission;
+    let changed;
+    try { changed = await settleHostRun(options, request, started, observed); }
+    catch (error) { if (!(error instanceof GateAlive)) throw error; attention(options, request.collectionId, error.message); return; }
+    hostCheckpoints.delete(options);
+    if (changed) {
+      recordResult(options.root, options.issue, options.attempt, admission, { status: "failed", reason: `collection consistency failed: ${changed}` });
+      return;
+    }
+  }
   const entry = registryEntry(options.root, options.issue, options.attempt);
   const open = inFlight(readLedger(options.root, options.issue, options.attempt));
   if (open.length) return runRound(options, entry, open[0].admission);
