@@ -2081,7 +2081,8 @@ checks the current session before testing. [Claude launch](references/qa-claude-
 
 Orchestrated GPT QA supports terminal recipes through
 [`qa.mjs launch-gpt`](references/qa-gpt-launch.md). The pack runs the main-branch
-recipe on the host, verifies the Codex turn and settles the certificate. Saving
+recipe on the host, stops its process group, verifies that the Codex turn's
+commands finished and settles the certificate. Saving
 GPT QA or starting it for web and mobile reports that those modes are unreleased.
 
 Optional `orchestration.preapply.mandate` names the owner comment URL; absent/empty means no pre-application mandate.

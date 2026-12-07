@@ -399,6 +399,29 @@ const runningCommand = 'Chunk ID: 123\nProcess running with session ID 42\nOutpu
 const completedScript = 'Script completed\nWall time 0.0 seconds\nOutput:\n';
 const verifyTurn = (...rows) => verifyAgentModel([taskStart(testTurn), turnContext, ...rows], codexScoutRoute, { turn: testTurn });
 
+test('MONO-585: Codex QA rejects unfinished calls but accepts commands that ended nonzero', () => {
+  const verifyQa = (...rows) => verifyAgentModel([taskStart(testTurn), turnContext, ...rows],
+    { ...codexScoutRoute, role: 'qa' }, { turn: testTurn });
+  const command = functionCall('exec_command');
+  assert.throws(() => verifyQa(command, functionOutput(runningCommand)), /команда не завершилась/);
+  assert.throws(() => verifyQa(command), /команда не завершилась/);
+  assert.throws(() => verifyQa(functionCall('apply_patch')), /неизвестный вид результата/);
+  const item = { type: 'CommandExecution', id: 'nested' };
+  const started = codexEvent('item_started', { item });
+  assert.throws(() => verifyQa(started), /команда не завершилась/);
+
+  assert.deepEqual(verifyQa(command, functionOutput(commandOutput(1))), expectedCodexProof);
+  assert.deepEqual(verifyQa(command, functionOutput(runningCommand),
+    functionCall('write_stdin', 'poll', { session_id: 42 }), functionOutput(commandOutput(2), 'poll')), expectedCodexProof);
+  assert.deepEqual(verifyQa(command, functionOutput(runningCommand), functionCall('exec_command', 'other'),
+    functionOutput(commandOutput(1), 'other'), functionCall('write_stdin', 'poll', { session_id: 42 }),
+    functionOutput(commandOutput(0), 'poll')), expectedCodexProof);
+  assert.deepEqual(verifyQa(started,
+    codexEvent('item_completed', { item: { ...item, status: 'failed', exit_code: 1 } })), expectedCodexProof);
+  assert.deepEqual(verifyQa(customCall, customOutput('[{"status":"fulfilled","value":{"session_id":42,"output":""}},' +
+    '{"status":"fulfilled","value":{"session_id":42,"exit_code":1,"output":""}}]')), expectedCodexProof);
+});
+
 test('Codex rejects each failed or unrecognized result in the selected turn', async t => {
   const command = functionCall('exec_command');
   const cases = [

@@ -205,11 +205,11 @@ function codexCommandValue(value) {
     Number.isInteger(value.session_id) || (typeof value.chunk_id === 'string' && typeof value.output === 'string'));
 }
 
-function codexCustomCommandFailure(value, pendingSessions) {
+function codexCustomCommandFailure(value, pendingSessions, allowNonzero) {
   const session = Number.isInteger(value.session_id) ? String(value.session_id) : null;
   const exit = value.exit_code;
   if (Number.isInteger(exit)) {
-    if (exit !== 0) return `код выхода ${exit}`;
+    if (!allowNonzero && exit !== 0) return `код выхода ${exit}`;
     if (session) pendingSessions.delete(session);
   } else if (exit != null) {
     return unknownCodexResult;
@@ -220,7 +220,7 @@ function codexCustomCommandFailure(value, pendingSessions) {
   }
 }
 
-function codexCustomFailure(call, output, pendingSessions) {
+function codexCustomFailure(call, output, pendingSessions, allowNonzero) {
   const first = Array.isArray(output) && output[0];
   if (first?.type !== 'input_text' || typeof first.text !== 'string') return unknownCodexResult;
 
@@ -238,19 +238,19 @@ function codexCustomFailure(call, output, pendingSessions) {
         if (result?.status !== 'fulfilled' || !Object.hasOwn(result, 'value')) return unknownCodexResult;
         const value = typeof result.value === 'string' ? parseJson(result.value) : result.value;
         if (codexCommandValue(value)) {
-          const failure = codexCustomCommandFailure(value, pendingSessions);
+          const failure = codexCustomCommandFailure(value, pendingSessions, allowNonzero);
           if (failure) return failure;
         }
       }
     } else {
       if (!codexCommandValue(decoded) || typeof decoded.output !== 'string') return unknownCodexResult;
-      const failure = codexCustomCommandFailure(decoded, pendingSessions);
+      const failure = codexCustomCommandFailure(decoded, pendingSessions, allowNonzero);
       if (failure) return failure;
     }
   }
 }
 
-function codexFunctionFailure(call, output, pendingSessions) {
+function codexFunctionFailure(call, output, pendingSessions, allowNonzero) {
   if (typeof output === 'string' && /^patch rejected\b/u.test(output)) return 'правка отклонена';
   if (!codexCommand(call)) return;
   if (typeof output !== 'string') return unknownCodexResult;
@@ -261,10 +261,10 @@ function codexFunctionFailure(call, output, pendingSessions) {
   if (!exit && !session) return incompleteCodexCommand;
   if (call.name === 'write_stdin') pendingSessions.delete(String(parseJson(call.arguments)?.session_id));
   if (session && !exit) pendingSessions.add(session);
-  if (exit && Number(exit[1]) !== 0) return `код выхода ${exit[1]}`;
+  if (!allowNonzero && exit && Number(exit[1]) !== 0) return `код выхода ${exit[1]}`;
 }
 
-function codexTurnFailure(events, turn) {
+function codexTurnFailure(events, turn, { allowNonzero = false } = {}) {
   const calls = new Map();
   const pendingSessions = new Set();
   const pendingCommands = new Set();
@@ -279,6 +279,10 @@ function codexTurnFailure(events, turn) {
       const external = item?.type === 'McpToolCall' || (item?.type === 'Extension' && item.kind === 'web.search');
       if (row.type === 'item_started' && command) pendingCommands.add(item.id);
       if (row.type !== 'item_completed' || (!command && !external)) continue;
+      if (command && allowNonzero && ['completed', 'failed'].includes(item.status) && Number.isInteger(item.exit_code)) {
+        pendingCommands.delete(item.id);
+        continue;
+      }
       if (item.status === 'failed' || item.result?.isError === true) return `${item.type} завершился ошибкой`;
       if (command) {
         if (Number.isInteger(item.exit_code) && item.exit_code !== 0) return `код выхода ${item.exit_code}`;
@@ -301,8 +305,8 @@ function codexTurnFailure(events, turn) {
     if (!call || call.type + '_output' !== row.type) return 'результат без парного вызова в ходе';
     calls.delete(row.call_id);
     const failure = call.type === 'custom_tool_call'
-      ? codexCustomFailure(call, row.output, pendingSessions)
-      : codexFunctionFailure(call, row.output, pendingSessions);
+      ? codexCustomFailure(call, row.output, pendingSessions, allowNonzero)
+      : codexFunctionFailure(call, row.output, pendingSessions, allowNonzero);
     if (failure) return failure;
     if (codexExternalFunction(call)) externalCalls.add(row.call_id);
   }
@@ -310,7 +314,7 @@ function codexTurnFailure(events, turn) {
   const pendingCalls = [...calls.values()];
   if (pendingSessions.size || pendingCommands.size || pendingCalls.some(codexCommand)) return incompleteCodexCommand;
   if (pendingCalls.some(codexExternalFunction)) return 'вызов MCP или веба не завершился к концу хода';
-  if (pendingCalls.some(call => call.type === 'custom_tool_call') ||
+  if (pendingCalls.some(call => allowNonzero || call.type === 'custom_tool_call') ||
       [...externalCalls].some(id => !externalResults.has(id))) return unknownCodexResult;
 }
 
@@ -333,7 +337,8 @@ export function verifyAgentModel(events, route, { turn, native = false, transcri
           event.item?.type === 'collab_tool_call'))) {
       reject(route.role, route, route.role === 'qa' ? 'тестировщик вызвал помощника' : 'второе мнение вызвало помощника');
     }
-    const failure = route.role === 'qa' ? qaCodexToolRefusal(scoped, codexStream) : codexTurnFailure(scoped, turn);
+    const qa = route.role === 'qa';
+    const failure = (qa && qaCodexToolRefusal(scoped, codexStream)) || codexTurnFailure(scoped, turn, { allowNonzero: qa });
     if (failure) reject(route.role, route, `инструмент Codex вернул ошибку: ${failure}`);
     return { model: context.model, effort: context.effort, turn };
   }

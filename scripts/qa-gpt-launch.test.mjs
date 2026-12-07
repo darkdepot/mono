@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,6 +9,7 @@ import { writeQaFixtureInputs } from './fixtures/qa-publication.mjs';
 import { qaDeliveryState } from './qa-gate.mjs';
 import { confirmQaPublication, formatQaPublication } from './qa-publication.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
+import { processTable } from './runtime.mjs';
 
 const qa = path.join(import.meta.dirname, 'orchestrator/qa.mjs');
 const login = path.join(import.meta.dirname, 'test-fixtures/fake-login-probe.mjs');
@@ -57,13 +58,16 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
   const expectedFile = write('expected.json', f.expected), issueFile = write('issue.md', issueBody);
   const modelCalls = path.join(root, 'codex-call.json');
   executable('asciinema', `
-    const fs = require('node:fs'), { spawnSync } = require('node:child_process');
+    const fs = require('node:fs'), { spawn } = require('node:child_process');
     const args = process.argv.slice(2);
     if (args[0] === 'convert') { fs.copyFileSync(args[1], args[2]); process.exit(0); }
     if (args[0] !== 'rec' || !args.includes('--headless') || !args.includes('--return')) process.exit(9);
-    const checks = spawnSync('bash', ['-c', args[args.indexOf('-c') + 1]], { encoding: 'utf8' });
-    fs.writeFileSync(args.at(-1), checks.stdout + checks.stderr);
-    process.exit(checks.status);
+    // Match the separate group that asciinema creates for its pseudo-terminal.
+    const checks = spawn('bash', ['-c', args[args.indexOf('-c') + 1]], { detached: true });
+    const recorded = fs.createWriteStream(args.at(-1));
+    checks.stdout.pipe(recorded, { end: false });
+    checks.stderr.pipe(recorded, { end: false });
+    checks.on('close', code => { recorded.end(); process.exitCode = code ?? 1; });
   `);
   executable('script', `
     const fs = require('node:fs'), args = process.argv.slice(2);
@@ -121,11 +125,12 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
     console.log(JSON.stringify({ type: 'turn.completed' }));
   `);
   const auth = write('auth/auth.json', {});
+  const env = { ...process.env, PATH: bin + path.delimiter + process.env.PATH, CODEX_HOME: path.dirname(auth),
+    MONO_LOGIN_PROBE_BIN: login, OPENAI_API_KEY: 'fixture-key' };
   const launch = (overrides = {}, extra = []) => spawnSync(process.execPath, [qa, 'launch-gpt', '--root', root, '--issue', f.issue, '--head', head,
     '--repo', repo, '--config', cfg, '--expected', expectedFile, '--issue-file', issueFile,
     ...(qaMode === 'ship' ? ['--ship-report', f.shipReport] : []), ...extra],
-  { encoding: 'utf8', env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH, CODEX_HOME: path.dirname(auth),
-    MONO_LOGIN_PROBE_BIN: login, MONO_FAKE_LOGIN: JSON.stringify(overrides), OPENAI_API_KEY: 'fixture-key' } });
+  { encoding: 'utf8', env: { ...env, MONO_FAKE_LOGIN: JSON.stringify(overrides) } });
   const read = name => JSON.parse(fs.readFileSync(name, 'utf8'));
   const gate = () => qaDeliveryState({ ...f, config });
   const confirm = ({ launch }) => {
@@ -135,8 +140,58 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
     return confirmQaPublication({ ...f, launchId: launch.id, commentId: 'readback-comment', bodyFile,
       ...(launch.mainVideo ? { attachmentId: 'readback-attachment', downloadedFile } : {}) });
   };
-  return { ...f, launch, read, gate, confirm, modelCalls, base, repo, cfg };
+  return { ...f, launch, read, gate, confirm, modelCalls, base, repo, cfg, env, write };
 }
+
+test('MONO-585: recipe leaves no live group members after success, failure or timeout', async t => {
+  const module = new URL('./qa-gpt-launch.mjs', import.meta.url).href;
+  for (const [name, end, expected] of [['success', 'exit 0', 0], ['failure', 'exit 7', 7], ['timeout', 'wait', 'timeout']]) {
+    await t.test(name, t => {
+      const f = fixture(t);
+      const sleeperPid = path.join(f.dir, 'sleeper.pid');
+      // Print through the recorder's pipe and keep it open after the recipe shell exits.
+      const bg = `bash -c 'trap "" TERM HUP; echo started; printf "%s\\n" "$$" > "$1"; exec sleep 60' sleeper "${sleeperPid}" & ` +
+        `while [ ! -s "${sleeperPid}" ]; do sleep 0.025; done; ${end}`;
+      const runner = f.write('collect.mjs', `
+        import { collectRecipe } from ${JSON.stringify(module)};
+        const deadline = Date.now() + 2000;
+        function timeLeft() {
+          const ms = deadline - Date.now();
+          if (ms <= 0) throw new Error('recipe timeout');
+          return ms;
+        }
+        try {
+          const result = await collectRecipe({ recipe: { install: [], ready: { command: 'true' }, start: ${JSON.stringify(bg)} },
+            copy: ${JSON.stringify(f.repo)}, temp: ${JSON.stringify(f.dir)}, host: ${JSON.stringify(f.dir)},
+            video: ${JSON.stringify(path.join(f.dir, 'recipe.cast'))}, timeLeft });
+          console.log(result.record);
+        } catch (error) { console.error(error.message); process.exitCode = 1; }
+      `);
+      const bystander = spawn('sleep', ['60'], { detached: true, stdio: 'ignore' });
+      let pid;
+      try {
+        const result = spawnSync(process.execPath, [runner], { env: f.env, encoding: 'utf8', timeout: 10_000 });
+        pid = Number(fs.readFileSync(sleeperPid, 'utf8'));
+        if (expected === 'timeout') {
+          assert.equal(result.status, 1, result.stderr);
+          assert.match(result.stderr, /recipe timeout/);
+        } else {
+          assert.equal(result.status, 0, result.stderr);
+          assert.equal(Number(result.stdout), expected);
+        }
+        const group = Number(fs.readFileSync(path.join(f.dir, 'recipe-group'), 'utf8'));
+        try {
+          process.kill(-group, 0);
+          assert.ok(!processTable().some(row => row.group === group && !row.state.startsWith('Z')));
+        } catch (error) { if (error.code !== 'ESRCH') throw error; }
+        assert.ok(process.kill(-bystander.pid, 0));
+      } finally {
+        bystander.kill();
+        if (pid > 1) try { process.kill(pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+      }
+    });
+  }
+});
 
 const success = run => {
   assert.equal(run.status, 0, run.stderr);

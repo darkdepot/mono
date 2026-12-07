@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { agentRoute, prepareAgentLaunch, runCodexQa } from './agent-launch.mjs';
-import { atomicJson, digest, readJson } from './runtime.mjs';
+import { atomicJson, digest, processTable, readJson } from './runtime.mjs';
 import { CHOICES_FILE, readBaseConfig, readGateConfig, withQaChoices } from './settings.mjs';
 import { validateQaConfig } from './qa-recipe.mjs';
 import { QA_HEAD, qaPassFolder, checkReportForLaunch } from './qa-publication.mjs';
@@ -17,6 +18,8 @@ const packRoot = path.resolve(import.meta.dirname, '..');
 const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 const requireInput = (condition, message) => { if (!condition) throw new Error(message); };
 const tempEnv = temp => ({ TMPDIR: temp, TMP: temp, TEMP: temp });
+const recipePollMs = 25;
+const recipeStopGraceMs = 500;
 
 function hostGit(cwd, args, temp) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
@@ -60,12 +63,87 @@ function changedQaBlock(repo, head, recipe) {
   }
 }
 
-function collectRecipe({ recipe, copy, temp, host, video, timeLeft }) {
+async function stopRecipeGroup(group) {
+  if (!group) return;
+  const signal = name => {
+    try { return process.kill(-group, name); }
+    catch (error) { if (error.code !== 'ESRCH') throw error; return false; }
+  };
+  if (!signal('SIGTERM')) return;
+  const grace = Date.now() + recipeStopGraceMs;
+  while (signal(0) && Date.now() < grace) await delay(recipePollMs);
+  if (!signal(0) || !signal('SIGKILL')) return;
+  const reap = Date.now() + recipeStopGraceMs;
+  while (signal(0)) {
+    // An unreaped zombie can keep the group ID present without a live process.
+    if (Date.now() >= reap && !processTable().some(row => row.group === group && !row.state.startsWith('Z'))) return;
+    await delay(recipePollMs);
+  }
+}
+
+function recipeGroup(file) {
+  try {
+    const pid = fs.readFileSync(file, 'utf8');
+    return /^\d+\n$/u.test(pid) && Number(pid) > 1 ? Number(pid) : undefined;
+  } catch (error) { if (error.code !== 'ENOENT') throw error; }
+}
+
+async function recordRecipe({ script, video, copy, env, host, permit, waiting, groupFile, done, timeLeft }) {
+  const log = fs.openSync(path.join(host, 'record.log'), 'wx', 0o600);
+  let child, result, group, stopped;
+  try {
+    // The recorder has its own group. Its PTY creates another group, whose leader execs the script.
+    child = spawn('asciinema', ['rec', '--headless', '--return', '-c', `exec bash ${shellQuote(script)}`, video],
+      { cwd: copy, env, detached: true, stdio: ['ignore', log, log] });
+    child.once('error', error => { result = { error: error.code }; });
+    child.once('exit', (status, signal) => { result = { status, signal }; });
+    while (!result) {
+      if (!group) {
+        group = recipeGroup(groupFile);
+        if (group) {
+          timeLeft();
+          requireInput(process.kill(-group, 0), 'нет группы процессов терминального рецепта');
+          // Pin the group before any recipe step can run.
+          fs.writeFileSync(permit, '', { flag: 'wx', mode: 0o600 });
+        }
+      }
+      // A leftover PTY writer can keep the recorder open after the recipe itself exits.
+      if (group && !stopped && fs.existsSync(done)) {
+        await stopRecipeGroup(group);
+        stopped = true;
+      }
+      if (!result) await delay(Math.min(recipePollMs, timeLeft()));
+    }
+    requireInput(Number.isInteger(result.status), `asciinema: ${result.error ?? result.signal}`);
+    return result.status;
+  } finally {
+    // A shell that starts late may register, but cannot run steps after cancellation.
+    try { fs.rmSync(waiting, { force: true }); }
+    finally {
+      try { if (!stopped) await stopRecipeGroup(group ?? recipeGroup(groupFile)); }
+      finally {
+        try { await stopRecipeGroup(child?.pid); }
+        finally { fs.closeSync(log); }
+      }
+    }
+  }
+}
+
+export async function collectRecipe({ recipe, copy, temp, host, video, timeLeft }) {
   const resultsFile = path.join(host, 'recipe-results.tsv');
   const script = path.join(temp, 'recipe.sh');
+  const permit = path.join(temp, 'recipe-permit');
+  const waiting = path.join(temp, 'recipe-waiting');
+  const groupFile = path.join(temp, 'recipe-group');
+  const done = path.join(temp, 'recipe-done');
   const steps = [...recipe.install.map((command, index) => [`install[${index}]`, command]),
     ['ready.command', recipe.ready.command], ['start', recipe.start]];
   fs.writeFileSync(script, [
+    `printf '%s\\n' "$$" > ${shellQuote(groupFile)} || exit 1`,
+    `while [ ! -f ${shellQuote(permit)} ]; do [ -f ${shellQuote(waiting)} ] || exit 1; sleep 0.025; done`,
+    `[ -f ${shellQuote(waiting)} ] || exit 1`,
+    // Preserve the recipe's exit status if the host signals the group as the shell exits.
+    `trap ${shellQuote(`trap '' TERM; : > ${shellQuote(done)}`)} EXIT`,
     'run_step() {',
     '  printf "\\n=== %s ===\\n" "$1"',
     '  bash -c "$2"',
@@ -78,6 +156,9 @@ function collectRecipe({ recipe, copy, temp, host, video, timeLeft }) {
     '',
   ].join('\n'), { mode: 0o600 });
   const env = { ...process.env, ...tempEnv(temp), SHELL: '/bin/bash' };
+  timeLeft();
+  fs.writeFileSync(waiting, '', { flag: 'wx', mode: 0o600 });
+  const record = await recordRecipe({ script, video, copy, env, host, permit, waiting, groupFile, done, timeLeft });
   const run = (command, args, name) => {
     const log = fs.openSync(path.join(host, name), 'wx', 0o600);
     try {
@@ -86,7 +167,6 @@ function collectRecipe({ recipe, copy, temp, host, video, timeLeft }) {
       return result.status;
     } finally { fs.closeSync(log); }
   };
-  const record = run('asciinema', ['rec', '--headless', '--return', '-c', `bash ${shellQuote(script)}`, video], 'record.log');
   requireInput(fs.statSync(video).size > 0 && fs.existsSync(resultsFile), 'запись рецепта или коды шагов отсутствуют');
   const playback = path.join(host, 'playback.typescript');
   const play = ['asciinema', 'play', '-i', '0.01', video];
@@ -211,7 +291,7 @@ export async function launchGptQa(identity, options) {
     const expectedInput = { ...input, evidenceRoot: dir, recipeDigest, hostRunner: 'gpt' };
     if (ship) expectedInput.shipCertificate = ship.certificate;
     else delete expectedInput.shipCertificate;
-    return withTerminalRecipeMutex(root, () => {
+    return await withTerminalRecipeMutex(root, async () => {
       const opened = openQaPass({ ...identity, config, expectedInput, family: 'gpt', model: route.model, effort: route.effort,
         ...(short ? { videoOmissionReason: options['video-omission-reason'] } : { recordingExtension: 'cast' }) });
       const expected = readJson(expectedFile);
@@ -222,7 +302,7 @@ export async function launchGptQa(identity, options) {
       const copy = path.join(workspace, 'copy');
       const checkedHead = makeQaCopy({ repo, copy, expected, temp: hostTemp });
       const recipeChanged = [head, checkedHead].some(sha => changedQaBlock(copy, sha, mainConfig.qa));
-      const recipe = short ? null : collectRecipe({
+      const recipe = short ? null : await collectRecipe({
         recipe: mainConfig.qa, copy, temp: hostTemp, host, video: opened.launch.mainVideo, timeLeft,
       });
       const inputsFile = path.join(host, 'inputs.json');
