@@ -14,6 +14,7 @@ import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtur
 import { prepareQa } from './orchestrator/qa.mjs';
 import { openQaPass, publishPassFile } from './qa-progress.mjs';
 import { confirmQaPublication, formatQaPublication } from './qa-publication.mjs';
+import { packDefaults } from './settings.mjs';
 
 const H = 'a'.repeat(40), M = 'b'.repeat(40), F = 'c'.repeat(40), FM = 'd'.repeat(40), OLD = 'e'.repeat(40);
 const T = Date.parse('2026-11-15T10:00:00Z');
@@ -794,7 +795,8 @@ test('MONO-650 manual publication and attachment removal agree in QA preparation
   config.qa = f.config.qa; atomicJson(deploy.config, config);
   const cli = (action, ...flags) => spawnSync(process.execPath, [path.resolve('scripts/orchestrator/qa.mjs'), ...action.split(' '),
     '--root', f.root, '--issue', f.issue, '--head', f.head, ...flags], { encoding: 'utf8' });
-  const opened = cli('open', '--config', deploy.config, '--family', 'claude', '--model', 'fixture', '--effort', 'high', '--main-video', f.mainVideo);
+  const { model, effort } = packDefaults().models.roles.qa.claude;
+  const opened = cli('open', '--config', deploy.config, '--family', 'claude', '--model', model, '--effort', effort, '--main-video', f.mainVideo);
   assert.equal(opened.status, 0, opened.stderr);
   const run = JSON.parse(opened.stdout);
   writeFixtureVideo(f.mainVideo);
