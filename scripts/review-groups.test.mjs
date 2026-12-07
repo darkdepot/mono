@@ -7,7 +7,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runReviewRound, runInvocation, findingKey, changeMap, GROUP_DIFF_BYTES, GROUP_CONCURRENCY, ROLE_TIMEOUT_SEC } from './code-review.mjs';
-import { reviewGroupStore, reviewGroupsDirectory, evidenceSnapshot, evidenceTouched } from './review-rounds.mjs';
+import { reviewGroupStore, reviewGroupsDirectory, evidenceSnapshot, evidenceTouched, openHostRun, recoverHostRun, settleHostRun } from './review-rounds.mjs';
 import { digest } from './runtime.mjs';
 
 // MONO-494: a large change is reviewed in small groups, two at a time; answers of finished groups survive a group that
@@ -199,6 +199,66 @@ test('MONO-494: saved groups are host evidence: a host run that plants or edits 
   const third = evidenceSnapshot(evidenceRoot, pinsFile);
   reviewGroupStore(evidenceRoot, { head: 'd'.repeat(40), base, contractDigest: digest(contract), pinsFile: otherPins }).put('x', { pass: null, group: null, response: {} });
   assert.equal(evidenceTouched(third, evidenceRoot, pinsFile), null);
+});
+
+test('MONO-489: host snapshots restore shared and separate receipt histories byte for byte', t => {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-host-histories-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const own = path.join(scratch, 'evidence'), separate = path.join(scratch, 'separate');
+  const root = path.join(scratch, 'root');
+  const pinned = (issue, evidenceRoot) => {
+    const file = path.join(root, 'dispatch', `MONO-${issue}-a1`, 'pins.json');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ evidenceRoot }));
+    return file;
+  };
+  const pins = pinned(1, own);
+  pinned(2, own);
+  pinned(3, separate);
+  const id = `preflight-collect:${'a'.repeat(40)}:1`;
+  const snapshots = [own, separate].map(evidence => {
+    const directory = path.join(evidence, 'history');
+    fs.mkdirSync(directory, { recursive: true });
+    const present = path.join(directory, 'present.json'), removed = path.join(directory, 'removed.json');
+    const bytes = Buffer.from('{ "fixture": "receipt bytes" }\n');
+    fs.writeFileSync(present, bytes);
+    fs.writeFileSync(removed, bytes);
+    return { directory, present, removed, bytes, added: path.join(directory, 'added.json') };
+  });
+  const marker = openHostRun(own, id, pins);
+  for (const { present, removed, added } of snapshots) {
+    fs.appendFileSync(present, "\n");
+    fs.unlinkSync(removed);
+    fs.writeFileSync(added, '{"fixture":"new history entry"}\n');
+  }
+  assert.match(settleHostRun(own, id, pins).touched, /evidence changed during host verification/);
+  assert.equal(fs.existsSync(marker), false);
+  for (const { directory, present, removed, bytes, added } of snapshots) {
+    assert.deepEqual(fs.readFileSync(present), bytes);
+    assert.deepEqual(fs.readFileSync(removed), bytes);
+    assert.equal(fs.existsSync(added), false);
+    assert.ok(fs.readdirSync(path.join(path.dirname(directory), 'quarantine')).some(name => name.endsWith('-added.json')));
+  }
+});
+
+test('MONO-489: a legacy marker settles only the shared history in its original snapshot', async t => {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-host-legacy-history-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const own = path.join(scratch, 'evidence'), separate = path.join(scratch, 'separate');
+  const root = path.join(scratch, 'root'), pins = path.join(root, 'dispatch/MONO-1-a1/pins.json');
+  const peer = path.join(root, 'dispatch/MONO-2-a1/pins.json');
+  for (const [file, evidenceRoot] of [[pins, own], [peer, separate]]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ evidenceRoot }));
+  }
+  const id = `preflight-collect:${'a'.repeat(40)}:1`, file = path.join(separate, 'history', 'existing.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, '{"fixture":"pre-existing history"}\n');
+  const snapshot = evidenceSnapshot(own, pins);
+  const marker = openHostRun(own, id, pins);
+  fs.writeFileSync(marker, JSON.stringify({ collectionId: id, pinsFile: pins, group: null, snapshot }));
+  assert.equal(await recoverHostRun(own, id, pins), 'host run interrupted');
+  assert.equal(fs.readFileSync(file, 'utf8'), '{"fixture":"pre-existing history"}\n');
 });
 
 test('MONO-494: an answer that leaves out a file it was sent is never saved, so the next collection asks again', async t => {

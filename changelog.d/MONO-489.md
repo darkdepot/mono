@@ -1,0 +1,1 @@
+Host verification and collections for other attempts in the same orchestrator root now take turns. Recovering a verification run restores changed receipt history across every covered evidence root and quarantines new receipts. Receipts with the same collection ID are matched to their attempt pins.

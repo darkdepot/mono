@@ -1443,11 +1443,24 @@ exits and a private temporary directory, writes its output to
 once the group is confirmed stopped (otherwise recovery removes it). While it runs, a
 `<collectionId>.running` marker beside the log holds the evidence snapshot
 taken before the run and the group, registered before the command is released:
-no receipt of that collection is read while the marker exists, and if the gate
-dies mid-run, collector recovery confirms the group stopped (or keeps the round
-in flight), removes the checkout, settles the evidence against the snapshot like
-the gate would, quarantines what was written for that collection and runs it
-again. The receipt records `verification {host: true, head, exitCode, log, tail}`
+the marker and its receipts are matched by collection ID and attempt pins. If
+the gate dies mid-run, its collector confirms the group stopped, removes the
+checkout, settles the evidence against the snapshot and quarantines receipts
+of that collection before retrying. A group that may still be alive keeps the
+round in flight.
+
+Before reading receipts or control files, the collector checks the root's
+host verification markers and records its active collection under
+`launch.lock`. A foreign marker or a conflicting collection leaves the round
+in flight without launching a gate or spending a round. A collection with host
+verification runs on its own, and a collection without it can run alongside
+other collections without it. The record lasts through receipt reconciliation
+and continues to hold the slot for a gate that may still be alive. Opening host
+verification while another attempt is collecting returns `EHOSTRUN`. Request
+the same head with a new collection number once the other collection finishes.
+Dispatch refuses to publish new pins while a host marker is open or unrecovered.
+
+The receipt records `verification {host: true, head, exitCode, log, tail}`
 (the tail prefers failing lines); a host run counts only with `head` equal to
 the reviewed head:
 
@@ -1457,19 +1470,19 @@ the reviewed head:
   `verification failed on this head on the host (exit N)` with the log path and
   tail, fixes and requests again (the same head with the next collection number
   for a flaky run);
-- the head, base or worktree changed, a history receipt changed, or a receipt
-  bound to this attempt appeared or changed during the run: the collection's
-  consistency fails; this attempt's earlier receipts get their bytes back and
-  new ones go to `<evidenceRoot>/quarantine/`, so no later collection reads them.
+- if the head, base, worktree or protected evidence changes during the run,
+  the collection fails its consistency check. The snapshot records the history
+  folders of all pinned evidence roots. Changed or deleted receipts in those
+  folders are restored byte for byte, and new receipts go to the corresponding
+  evidence root's `quarantine/`. An older marker settles the history it covered.
 
 The worker runs focused checks, reports the full verification as deferred to the
 round and requests without `workerVerification`; it never parks for it.
 Trade-off: the run executes worker-authored code with the orchestrator's rights,
 outside the sandbox that otherwise keeps the evidence out of the worker's reach.
-The group stop, the marker and the evidence check catch a run that plants or
-edits this attempt's receipts, including through leftover children, but not
-code that deliberately escapes into a new session or touches other host state;
-this is why the switch is per product and off by default.
+The process group and the snapshot cover the run's child processes and the
+evidence described above. The product setting is off by default because the
+command still has access to other host state.
 
 Receipts keep the raw usage of every review call: Claude input excludes both cache counters, whereas Codex input includes cached input and has no cache-write counter. A call without usage stays null and counts as unmeasured, never as zero. Old receipts remain valid without usage metadata; those inputs remain unavailable for reproduction.
 

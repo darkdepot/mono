@@ -566,6 +566,12 @@ test("named collection fixtures through the gate CLI", async t => {
       for (const policy of ["model-policy.md"]) write(path.join(skills, "references", policy), fs.readFileSync(path.join("references", policy), "utf8"));
       // The collection runs only the review roles: any other codex call (the old sandbox) fails the fixture.
       installReviewClis(bin);
+      if (!fixture.mode.startsWith("review-host")) {
+        // Direct fixture collections need a process identity, even when the sandbox denies the real ps.
+        const ps = path.join(bin, "ps");
+        write(ps, "#!/bin/sh\nif [ \"$1\" = -p ]; then echo fixture-start; else exec /bin/ps \"$@\"; fi\n");
+        fs.chmodSync(ps, 0o700);
+      }
       const pinsFile = path.join(root, "dispatch/MONO-999-a1/pins.json");
       write(path.join(path.dirname(pinsFile), "snapshot/issue-MONO-999.md"), "# MONO-999\n\nFixture task contract.\n");
       const pins = { product: "fixture", root, worktree: repo, skillsRoot: skills, baseRef: "HEAD", evidenceRoot: evidence,
@@ -948,7 +954,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         // MONO-482 review: one host run per root at a time. While another collection's marker is open this one is refused
         // before any worker code runs: no snapshot, no verification run, no review round, no round spent, not a not-reviewed.
         const otherMarker = path.join(evidence, 'verification', `preflight-collect-${'e'.repeat(40)}-1.running`);
-        write(otherMarker, JSON.stringify({ collectionId: `preflight-collect:${'e'.repeat(40)}:1`, group: null, snapshot: [] }));
+        write(otherMarker, JSON.stringify({ collectionId: `preflight-collect:${'e'.repeat(40)}:1`, pinsFile, group: null, snapshot: [] }));
         const runsBefore = runs().length, reviewsBefore = reviewCalls(bin).length;
         const busy = await round(at(fixed, 5), 1, /fail: host verification preflight-collect-e{40}-1 is running or unrecovered in this orchestrator root; nothing ran and no round is spent, request this head again after it ends/);
         assert.deepEqual([runs().length, reviewCalls(bin).length, busy.review.outcome, busy.review.spent, fs.existsSync(hostRunMarker(evidence, `preflight-collect:${fixed}:5`))],
@@ -1166,14 +1172,17 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
       if (fixture.mode === "collect") { expectedStatus = 0; request.collect = true; }
       if (fixture.mode === "legacy") {
         const envelope = await collect(request); delete envelope.receipt.pins; delete envelope.receipt.idea; seal(envelope);
-        expectedStatus = 1;
-        if (fixture.unregistered) { delete request.pins; expectedStatus = 0; }
+        expectedStatus = 0;
+        if (fixture.unregistered) delete request.pins;
       }
       if (fixture.mode === "receipt-pins") {
-        const envelope = await collect(request); envelope.receipt.pins.digest = "0".repeat(64); seal(envelope); expectedStatus = 1;
+        const envelope = await collect(request); envelope.receipt.pins.digest = "0".repeat(64); seal(envelope); expectedStatus = 0;
       }
       if (fixture.mode === "history") {
         const envelope = await collect(request); envelope.receipt.collectionId = `preflight-collect:${head}:2`; seal(envelope); expectedStatus = 0;
+        const peer = { ...envelope.receipt, collectionId: request.collectionId, runId: crypto.randomUUID(),
+          pins: { file: path.join(root, "dispatch/MONO-998-a1/pins.json"), digest: "d".repeat(64) } };
+        atomicJson(path.join(evidence, "history", `${peer.runId}.json`), { receipt: peer });
       }
       if (fixture.mode === "unregistered-receipt") {
         await collect(request); fs.unlinkSync(registryFile); delete request.pins; expectedField = "pins"; expectedValue = binding;
@@ -1195,7 +1204,6 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         if (receiptBefore) assert.deepEqual(fs.readFileSync(receiptFile), receiptBefore);
         else assert.equal(fs.existsSync(receiptFile), false);
       }
-      if (fixture.mode === "receipt-pins") assert.match(result.stdout, /receipt pins differs from dispatch request/u);
       if (fixture.mode === "collect") {
         const envelope = JSON.parse(fs.readFileSync(receiptFile, "utf8")); assert.deepEqual(envelope.receipt.pins, binding);
         const history = path.join(evidence, "history", `${envelope.receipt.runId}.json`);

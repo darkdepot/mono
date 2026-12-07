@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { atomicJson, canonical, digest, readJson, identity, IDENTITY_FIELDS, withLock, withLockSync, shipBotChecks, baseModelConfig, processStart, workerDeathCause, INFRA_CAUSES, MODEL_CAUSE } from "../runtime.mjs";
 import { configParseDeath } from "../transports/codex-linear.mjs";
 import { validatePhase, requirePredecessors } from "../delivery-state.mjs";
-import { readLedger, inFlight, admissionFor, admitRound, requestDigest, validRoundRequest } from "../review-rounds.mjs";
+import { readLedger, inFlight, admissionFor, admitRound, requestDigest, validRoundRequest, collectionReceiptFiles } from "../review-rounds.mjs";
 import { checkIdea, IDEA_GATE_DEFAULT_SINCE } from '../idea-gate.mjs';
 import { readConfigFile, choicesBeside, withQaChoices } from '../settings.mjs';
 
@@ -335,7 +335,7 @@ const requestMismatch = (field, expected) => { throw new Error(`collection reque
 
 // Gate-side admission comparison: reads registry/dispatch/admission/history.
 // No launch lock, admission record or worker phase is created here.
-export function checkCollectionRequest(request) {
+export function checkCollectionRequest(request, { checkHistory = true } = {}) {
   const root = request.pins?.file ? path.dirname(path.dirname(path.dirname(request.pins.file))) : request.root;
   const registryFile = path.join(root, "workers.json");
   if (!fs.existsSync(registryFile) && !request.pins) {
@@ -368,8 +368,7 @@ export function checkCollectionRequest(request) {
   if (request.collect !== false && request.collect !== true) requestMismatch("collect", false);
   if(request.collect===true) {
     if(!admission)requestMismatch('admission','collector admission of the round request before collection');
-    if(collectionExecuted(pins,request.collectionId))
-      throw new Error('collection already executed; reconcile the same request with collect:false');
+    if (checkHistory) assertCollectionNotExecuted(request);
   }
   return pins;
 }
@@ -387,10 +386,9 @@ export function pinnedShipPolicy(request) {
     ...(pins.shipBotMode === 'own' ? { effectiveGreptileMode: greptileModeAtBase('own',
       () => readBaseConfig(request.worktree, pins.base, '.greptile/config.json')) } : {}) };
 }
-function collectionExecuted(pins,collectionId) {
-  const history=path.join(pins.evidenceRoot,'history');
-  return (fs.existsSync(history)?fs.readdirSync(history).filter(n=>n.endsWith('.json')):[])
-    .some(name=>readJson(path.join(history,name)).receipt?.collectionId===collectionId);
+export function assertCollectionNotExecuted(request) {
+  if (collectionReceiptFiles(request.evidenceRoot, request.collectionId, request.pins).length)
+    throw new Error('collection already executed; reconcile the same request with collect:false');
 }
 
 // The collector's admission transaction, serialized on launch.lock. A round request is

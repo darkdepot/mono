@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
 import { atomicJson, canonical, digest, readJson, isMain, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, REVIEW_PRODUCER } from "../runtime.mjs";
 import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, pinnedShipPolicy, retireFiles } from "./command-state.mjs";
-import { readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, hostRunMarker, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest } from "../review-rounds.mjs";
+import { readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, beginCollection, collectionReceiptFiles, RoundWaiting } from "../review-rounds.mjs";
 
 import { greptileDecisionBinding, greptileDecisionInput, publishGreptileDecision } from '../greptile-ship.mjs';
 import { ghJson, pushesTo } from '../pr-publications.mjs';
@@ -70,27 +70,23 @@ function verifyReceipt(file, request) {
 // receipt. Its group is stopped and the evidence settled before any receipt is read; while the group may
 // still live, the round stays in flight.
 async function settleHostRun(options, request, started) {
-  if (!fs.existsSync(hostRunMarker(request.evidenceRoot, request.collectionId))) return;
+  if (!request.pins?.file || !ownsHostRun(request.evidenceRoot, request.collectionId, request.pins.file)) return;
   const gate = fs.existsSync(started) ? readJson(started).gate : null;
   let dead = true;
   try { dead = !gate || lockTreeDead(gate); } catch { dead = false; }
   if (!dead) throw new GateAlive("gate with a host verification run live/unverified; retry refused");
   let settled;
-  try { settled = request.pins?.file ? await recoverHostRun(request.evidenceRoot, request.collectionId, request.pins.file) : null; }
+  try { settled = await recoverHostRun(request.evidenceRoot, request.collectionId, request.pins.file, { binding: request.pins }); }
   catch (error) { throw new GateAlive(error.message); }
   if (settled) log(options, `collection ${request.collectionId}: interrupted host verification settled: ${settled}`);
 }
 function historyReceipt(request) {
-  const history = path.join(request.evidenceRoot, "history");
-  const matches = fs.existsSync(history) ? fs.readdirSync(history).filter(name => name.endsWith(".json")).map(name => path.join(history, name))
-    .filter(file => readJson(file).receipt?.collectionId === request.collectionId) : [];
+  const matches = collectionReceiptFiles(request.evidenceRoot, request.collectionId, request.pins);
   if (matches.length > 1) throw new Error("multiple history receipts for collectionId");
   return matches.length ? { file: matches[0], envelope: verifyReceipt(matches[0], request) } : null;
 }
 // A live or unverified gate keeps its round in flight: it may still write a receipt.
 class GateAlive extends Error {}
-// A round waiting on host work (the screen check) stays in flight; the next poll checks again.
-class RoundWaiting extends Error {}
 // Not a collection window: a safety ceiling for a gate stuck outside the reviewer time limits
 // (for example a blocking Git read). Past it the gate group is stopped and the round fails.
 export const GATE_STUCK_MS = 2 * 60 * 60 * 1000;
@@ -113,7 +109,7 @@ async function stopGate(gate) {
   }
   throw new GateAlive('gate descendants live/unverified; retry refused');
 }
-async function runGate(options, request, heldLock = null, startedFile = null) {
+async function runGate(options, request, running, heldLock = null, startedFile = null) {
   const file = path.join(options.root, "reports", `${options.issue}-collector-a${options.attempt}-request.json`);
   atomicJson(file, request);
   const script = packLayout(request.packRoot ?? request.skillsRoot).script("gate.mjs");
@@ -144,6 +140,7 @@ catch (error) { console.error(error); process.exitCode = 1; }`;
     const procStart = processStart(child.pid);
     if (!procStart) throw new Error("gate process incarnation unavailable");
     gate = { pid: child.pid, procStart, processGroup: child.pid };
+    running.registerGate(gate);
     if (startedFile) atomicJson(startedFile, { ...readJson(startedFile), gate });
     for (const lock of locks) {
       if (!fs.existsSync(lock)) { if (lock === heldLock) throw new Error("held head lock disappeared"); continue; }
@@ -185,12 +182,15 @@ catch (error) { console.error(error); process.exitCode = 1; }`;
   if (!answer) throw new Error("gate terminated without an answer; retain history for reconciliation");
   return answer;
 }
-async function collection(options, entry, admission) {
+async function collection(options, entry, admission, pins, running) {
   const request = admission.request;
   const evidenceRoot = validateEvidenceGrants(request.evidenceRoot, [request.root, request.worktree, ...request.workerWritableRoots, ...entry.workerWritableRoots]);
   const headLock = path.join(evidenceRoot, `${request.head}.collect.lock`);
   const retries = entry.collectionRetries ?? deliveryConfig().collectionRetries;
   const started = path.join(options.root, "consumed", `${options.issue}-a${options.attempt}`, "collections", `${admission.collectionId}.json`);
+  // A resumed collector can find a gate registered by a collector that exited before it reconciled.
+  const previousGate = fs.existsSync(started) ? readJson(started).gate : null;
+  if (previousGate) running.registerGate(previousGate);
   await settleHostRun(options, request, started);
   let found = historyReceipt(request);
   // MONO-481 pinned screenCheck: until the host has a result for this head the round stays in flight without a gate
@@ -198,7 +198,6 @@ async function collection(options, entry, admission) {
   // While it waits, a note in the host-owned ledger makes the watcher report EVENT:screen-check to the orchestrator.
   const note = screenCheckRequestFile(options.root, options.issue, options.attempt);
   if (!found && entry.pins) {
-    const pins = effectivePins(entry);
     const hold = screenCheckHold({ pins, binding: entry.pins, spent: spentRounds(evidenceRoot, entry.pins.file), head: request.head });
     if (hold?.state === "waiting") {
       writeScreenCheckRequest(options.root, options.issue, options.attempt, { head: request.head, collectionId: request.collectionId, pins: entry.pins.file });
@@ -226,7 +225,7 @@ async function collection(options, entry, admission) {
     atomicJson(started, { collectionId: admission.collectionId, requestDigest: admission.requestDigest, launches: launches + 1, startedAt: new Date().toISOString(),
       ...(prior?.reviewers ? { reviewers: prior.reviewers } : {}) });
     log(options, `collection ${admission.collectionId} launch ${launches + 1}`);
-    try { await runGate(options, { ...request, collect: true }, null, started); }
+    try { await runGate(options, { ...request, collect: true }, running, null, started); }
     catch (error) {
       log(options, `collection ${admission.collectionId} launch ${launches + 1}: ${error.message}`);
       if (error instanceof GateAlive) throw error;
@@ -241,7 +240,7 @@ async function collection(options, entry, admission) {
   const gate = await withLock(headLock, async () => {
     // History wins, even if another run replaced the mutable head receipt.
     atomicJson(path.join(evidenceRoot, `${request.head}.json`), found.envelope);
-    try { return await runGate(options, { ...request, collect: false }, headLock); }
+    try { return await runGate(options, { ...request, collect: false }, running, headLock); }
     catch (error) { if (error instanceof GateAlive) throw error; throw new Error(`receipt reconciliation failed: ${error.message}`); }
   }, { reclaim: true });
   log(options, `reconciled ${admission.collectionId} from ${found.file}`);
@@ -254,7 +253,12 @@ async function runRound(options, entry, admission) {
     return;
   }
   try {
-    const evidence = await collection(options, entry, admission);
+    const pins = effectivePins(entry);
+    const running = beginCollection(admission.request.pins, admission.collectionId, pins.hostVerification === true);
+    let evidence, keepGate = false;
+    try { evidence = await collection(options, entry, admission, pins, running); }
+    catch (error) { keepGate = error instanceof GateAlive; throw error; }
+    finally { running.end(keepGate); }
     recordResult(options.root, options.issue, options.attempt, admission, { status: "done", ...evidence });
     log(options, `round ${admission.ordinal} ${admission.collectionId}: done`);
   } catch (error) {

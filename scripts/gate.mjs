@@ -7,13 +7,13 @@ import os from "node:os";
 import { execFileSync, spawnSync, spawn } from "node:child_process";
 import { atomicJson, canonical, digest, readJson, flags, identity, isMain, processStart, deliveryConfig, shipBotChecks, shipBotMode, withLock, resolvedLocation, validateEvidenceGrants, resolveRole, resolveWorkerRole, baseModelConfig, attemptModelConfig, validateLanding, ownFragment, changedPaths, packLayout, WORKER_ROLES, REVIEW_PRODUCER, REVIEW_ROUND_ROLES } from "./runtime.mjs";
 import { selectWorkerAttempt } from "./worker-transport.mjs";
-import { checkCollectionRequest, pinnedShipPolicy, verifyIdeaArtifact, effectivePins, collectionPinsBinding, sha256File, taskChanges, reviewRetries } from "./orchestrator/command-state.mjs";
+import { checkCollectionRequest, assertCollectionNotExecuted, pinnedShipPolicy, verifyIdeaArtifact, effectivePins, collectionPinsBinding, sha256File, taskChanges, reviewRetries } from "./orchestrator/command-state.mjs";
 
 import { runReviewRound, prRemarkFindings, STRICT_DANGER, ROUND_LIMIT } from './code-review.mjs';
 import { greptileCertificateLines } from './ship-certificate.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { withHostSlot } from './host-slots.mjs';
-import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, reviewGroupStore, needsGreptileDecision, withHostRunLock } from './review-rounds.mjs';
+import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, receiptMatchesCollection, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
 
 export { reviewEnvironment } from "./model-environment.mjs";
 import { packDefaults, readBaseConfig } from './settings.mjs';
@@ -519,7 +519,7 @@ export function sourceReceipts(evidenceRoot, pinsFile, current) {
       const receipt = readJson(path.join(history, name)).receipt, file = receipt?.pins?.file, key = attemptKey(file);
       const earlier = key && path.dirname(path.dirname(file)) === path.dirname(path.dirname(pinsFile)) && key[1] === own[1] && Number(key[2]) < Number(own[2]);
       return earlier && receipt.producer === REVIEW_PRODUCER && receipt.review?.spent === true && receipt.risk === current.risk &&
-        (receipt.critical ?? null) === (current.critical ?? null) && !fs.existsSync(hostRunMarker(evidenceRoot, receipt.collectionId ?? "")) &&
+        (receipt.critical ?? null) === (current.critical ?? null) && !receiptHasOpenHostRun(evidenceRoot, receipt) &&
         sameBranch(file) ? [receipt] : [];
     } catch { return []; }
   }).sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)));
@@ -601,7 +601,18 @@ function attemptContext(request, pins, head, base) {
 }
 export async function verifyPreflight(request, live = null, allowPending = false) {
   requireThat(!Object.hasOwn(request, 'greptileDecision'), 'worker Greptile decision requires collector decide');
-  const pins = checkCollectionRequest(request);
+  const pins = checkCollectionRequest(request, { checkHistory: false });
+  if (request.collect !== true) return verifyPreflightBound(request, pins, live, allowPending);
+  const running = beginCollection(request.pins, request.collectionId, pins.hostVerification === true, { gate: true });
+  try {
+    if (running && ownsHostRun(request.evidenceRoot, request.collectionId, request.pins.file))
+      throw new RoundWaiting("the collector must recover this collection's interrupted host verification before a gate can resume it");
+    assertCollectionNotExecuted(request);
+    return await verifyPreflightBound(request, pins, live, allowPending);
+  } finally { running?.end(false); }
+}
+
+async function verifyPreflightBound(request, pins, live, allowPending) {
   if (live) {
     requireThat(request.head === live.head, "preflight request does not match live PR head");
     requireThat(/^[a-f0-9]{40}$/.test(live.baseRefOid ?? ""), "live PR base unavailable");
@@ -670,15 +681,14 @@ export async function verifyPreflight(request, live = null, allowPending = false
     // evidenceRoot is outside every worker grant (checked above), so its regular files are the receipts.
     const readReceipt = file => {
       regularEvidence(file); const read = readJson(file).receipt;
-      requireThat(!fs.existsSync(hostRunMarker(evidenceRoot, read?.collectionId ?? "")), "host verification of this collection did not finish; request a new collection");
+      if (pins && !receiptMatchesCollection(read, request.collectionId, request.pins)) return null;
+      requireThat(!receiptHasOpenHostRun(evidenceRoot, read), "host verification of this collection did not finish; request a new collection");
       return read;
     };
     if (!pins) receipt = readReceipt(receiptFile);
     else if (fs.existsSync(receiptFile)) receipt = readReceipt(receiptFile);
-    if (pins && receipt?.collectionId !== request.collectionId) {
-      const history = path.join(evidenceRoot, "history");
-      const matches = fs.existsSync(history) ? fs.readdirSync(history).filter(name => name.endsWith(".json"))
-        .map(name => path.join(history, name)).filter(file => readJson(file).receipt?.collectionId === request.collectionId) : [];
+    if (pins && !receipt) {
+      const matches = collectionReceiptFiles(evidenceRoot, request.collectionId, request.pins);
       requireThat(matches.length <= 1, "multiple history receipts for collectionId");
       if (matches.length) { verifiedReceiptFile = matches[0]; receipt = readReceipt(verifiedReceiptFile); }
       else receipt = null;
