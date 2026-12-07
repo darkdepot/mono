@@ -881,6 +881,22 @@ catch (error) { fs.writeFileSync(${JSON.stringify(resultFile)}, JSON.stringify(e
   stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/, ['1.1.0', '1.1.0', '1.1.0']);
 });
 
+test('MONO-650 installs from the merged Deploy run after an unmerged run was superseded', async t => {
+  const f = await releaseQa(t);
+  const head = 'b'.repeat(40), file = path.join(path.dirname(f.recordFile), `${head}.json`);
+  const pr = 465, superseded = { issue: f.issue, head, pr, supersededBy: f.record.head, closedAt: Date.now() };
+  atomicJson(file, superseded);
+  fs.unlinkSync(f.recordFile);
+  stoppedBeforeReplacing(await f.runRelease(), /найдено 0/);
+  atomicJson(f.recordFile, { ...f.record, pr });
+  stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/);
+  f.confirm();
+  const result = await f.runRelease();
+  assert.equal(result.outcome, 'installed', JSON.stringify(result));
+  assert.ok(result.places.every(place => place.actual === '1.1.0' && place.verified));
+  assert.deepEqual(read(file), superseded);
+});
+
 test('MONO-650 release lookup binds the unique deploy run to the last first-parent VERSION change', async t => {
   const f = await releaseQa(t);
   f.confirm();
@@ -891,6 +907,8 @@ test('MONO-650 release lookup binds the unique deploy run to the last first-pare
   const another = 'b'.repeat(40), otherFile = path.join(path.dirname(f.recordFile), `${another}.json`);
   atomicJson(otherFile, { ...f.record, head: another });
   stoppedBeforeReplacing(await f.runRelease(), /найдено 2/);
+  atomicJson(otherFile, { ...f.record, head: another, merge: f.releases['v1.0.0'].sha });
+  stoppedBeforeReplacing(await f.runRelease(), /не является последним изменением VERSION/);
   fs.unlinkSync(otherFile);
   atomicJson(f.recordFile, { ...f.record, merge: another });
   stoppedBeforeReplacing(await f.runRelease(), /не является последним изменением VERSION/);

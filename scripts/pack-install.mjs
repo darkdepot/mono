@@ -94,22 +94,24 @@ function isOlderVersion(candidate, installed) {
 function releaseRun({ root, issue, repo, env }, expected) {
   if (!QA_KEY.test(issue ?? '')) throw new Error(issue ? 'неверный ключ задачи выпуска' : 'нужен ключ задачи выпуска');
   const dir = path.join(root, 'landing/deploy');
-  const matches = (fs.existsSync(dir) ? fs.readdirSync(dir) : []).filter(name => name.endsWith('.json'))
-    .map(name => ({ name, run: readJson(path.join(dir, name)) })).filter(({ run }) => run.issue === issue);
-  if (matches.length !== 1) throw new Error(`${issue}: нужна одна запись deploy, найдено ${matches.length}`);
-  const [{ name, run: record }] = matches;
-  if (!QA_HEAD.test(record.head ?? '') || name !== `${record.head}.json` || !QA_HEAD.test(record.merge ?? ''))
+  // Deploy keeps unmerged history, including heads superseded by this release.
+  const merged = (fs.existsSync(dir) ? fs.readdirSync(dir) : []).filter(name => name.endsWith('.json'))
+    .map(name => ({ name, run: readJson(path.join(dir, name)) })).filter(({ run }) => run.issue === issue && run.merge != null);
+  if (!merged.length) throw new Error(`${issue}: нужна одна запись deploy, найдено 0`);
+  if (merged.some(({ name, run }) => !QA_HEAD.test(run.head ?? '') || name !== `${run.head}.json` || !QA_HEAD.test(run.merge)))
     throw new Error(`${issue}: запись deploy не подтверждает вливание`);
   const git = releaseGit(repo, env);
   if (git('rev-parse', `refs/tags/${expected.tag}^{commit}`) !== expected.sha)
     throw new Error(`${expected.tag}: проверенный тег не совпадает с версией установки`);
   const lastVersionChange = git('log', '--first-parent', '-1', '--format=%H', expected.sha, '--', 'VERSION');
-  if (record.merge !== lastVersionChange || git('show', `${record.merge}:VERSION`) !== expected.version)
+  const matches = merged.filter(({ run }) => run.merge === lastVersionChange);
+  if (matches.length !== merged.length || git('show', `${lastVersionChange}:VERSION`) !== expected.version)
     throw new Error(`${issue}: вливание deploy не является последним изменением VERSION в ${expected.tag}`);
-  const parent = git('rev-parse', `${record.merge}^1`);
+  const parent = git('rev-parse', `${lastVersionChange}^1`);
   if (git('show', `${parent}:VERSION`) === expected.version)
     throw new Error(`${issue}: VERSION первого родителя вливания совпадает с ${expected.tag}`);
-  return record;
+  if (matches.length !== 1) throw new Error(`${issue}: нужна одна запись deploy, найдено ${matches.length}`);
+  return matches[0].run;
 }
 
 function withPackAdmission(options, expected, before, inspections, installLock, action) {
