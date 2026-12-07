@@ -32,9 +32,10 @@ keeps the earlier order to the end: no recipe then means «тестировщи�
 For connected products launch **mono:qa on the host**, on role `qa`, outside the
 worker's copy. Give it the task, approved PRD/design, current PR head, confirmed
 ship certificate, current main as test-merge base and recipe. Save its expectation
-list before actions. The tester publishes and reads back its report, certificate
-and main recording in the task; the project pass also publishes its report in the
-Project. Worker self-assessment cannot replace this pass. With recipe
+list before actions. The orchestrator publishes the saved QA report, certificate
+and main recording on the checked issue for either tester family and verifies
+the read-back. The project pass also publishes its report in the Project.
+Worker self-assessment cannot replace this pass. With recipe
 `earlyStart: true` (off by default) launch as soon as the code phase report is
 confirmed and the PR head is published, before green ship; the certificate is
 saved at once and checked with ship only after the same head's ship certificate is
@@ -97,7 +98,7 @@ base/head, `expectedFile` (independent task inputs), `taskExpectedFile` and `out
 before the pass. It appends scenario × host entries to the new task-expected.json.
 `purpose: change` respects perChange; release/acceptance select the complete catalog.
 Never call a selected scenario no-behavior or excluded; failed/unverified holds merge.
-After publication/read-back save `task-report.json` with the certificate string.
+Save `task-report.json` with the certificate string before publishing to Linear.
 For final QA use `project-expected.json` and `project-report.json` at the final
 Issue/head. Save every `<scope>-expected.json` and `<scope>-report.json`, with or
 without `kind`, only through `qa.mjs publish --root <root> --issue <KEY> --head <SHA>
@@ -106,6 +107,58 @@ mutex Deploy holds from its last QA check through the merge. Save expectations i
 kind or composition from the completed certificate. The gate overwrites task,
 head, scope, recipe source, mode and task ship from current inputs; base remains
 the tested base. Moving main alone does not restart QA.
+
+### QA publication
+
+Use the installed `scripts/orchestrator/qa.mjs` for each host step below. All
+commands take `--root <state> --issue <KEY> --head <SHA> [--scope task|project]`.
+
+1. After saving expectations, run `open --config <file> --family gpt|claude
+   --model <name> --effort <level> --main-video <absolute path in the pass folder>`.
+   For a short `no-behavior` pass use `--video-omission-reason <reason>` in place of
+   the video flag. The command writes `<scope>-launch.json` and returns the launch
+   id and any progress pass number. Give both and the video path to the tester.
+   In an owner session use the model, family and effort of that session. A resumed
+   pass keeps its launch id. A new `open` gives a new id even on the same head.
+2. GPT writes its report and certificate in `gpt-<launch-id>/` under the pass
+   folder. Only this subfolder is writable by that session within the pass folder.
+   The expectations, progress, launch and confirmation files are host-owned.
+   The host saves the report with `publish --part report --file <report.json>`,
+   which preserves the submitted bytes, and settles its progress when present.
+   For early Ship passes, settlement can wait for the Ship certificate. The
+   report carries its launch id and the assigned main video path.
+3. For either family the orchestrator publishes every verdict, including
+   `failed` and `unverified`. In an owner session, the tester performs the same
+   save, publish and read-back. Use `publication-body` for the comment body.
+   It emits the saved report and certificate in two backtick fences, with each
+   fence longer than any backtick run inside. Preserve LF and every byte of
+   content, including trailing newlines. The main video goes into the checked
+   issue's resources as a file. For `terminal` attach the full check's `.cast`.
+   The owner's 07.12.2026 approval covers this upload to the checked issue in
+   the product's Linear in both workflows. [Owner approval](https://linear.app/darkdepot/project/svobodnyj-vybor-modelej-6c78c2949125#comment-46e8edaa-c4b7-4eb3-bd42-e5f389ef4960)
+4. Use the [attachment upload procedure](qa-recipes.md#linear-что-проверено-при-загрузке).
+   Read the comment back from Linear and write its body verbatim to a file.
+   Read the issue's resources back and download the main attachment to a separate
+   file. Run `confirm-publication --launch-id <id> --comment-id <id>
+   --body-file <read-back body> --attachment-id <read-back id>
+   --downloaded-file <downloaded path>`. For `no-behavior`, omit the attachment
+   flags and supply `--ship-report <file>` for Ship if the saved expectations
+   lack the read-back Ship certificate. The command checks the short certificate
+   and recorded omission reason.
+
+A failed read-back or upload gives «не опубликовано». On a failed recheck of
+the same launch the command removes that launch's previous confirmation. To
+record a missing attachment after a retry, pass the fresh comment body and id
+with no attachment flags. The gate expects the matching launch, report and
+certificate fingerprints. An unchanged legacy pair from the one-time install
+snapshot can also reach the verdict check. The same rule covers task, project
+and `main-final` passes and is used for merge and release admission. Deploy
+rechecks QA before executing an install, a deployment repeat or a promotion,
+including a retry confirmed to have made no change. Older runs without a saved
+QA basis check the current host state for the same issue and head. Deploy holds
+the QA state and task locks through the release command. Recovery of
+an action already executed and rollback remain available. A replaced local
+recording needs a fresh Linear attachment and confirmation.
 
 `delivery-state.mjs qa-status --root <root> --config <config> --report <ship-report>`
 returns the same QA state used by deploy preparation, landing record/status and
@@ -134,8 +187,8 @@ Interrupted passes (host only; a pass the host started this way; expectations wi
 `kind`, `screenDesigns` or `screenNoiseOnly`). Host steps of one task (progress of every build and scope, and
 `qa/<KEY>/remarks.json`) run under its mutex `qa/<KEY>/host-mutex.db` (SQLite `BEGIN
 IMMEDIATE`, released when the host dies). Before the first
-action run `qa.mjs progress start --root <root> --issue <KEY> --head <SHA> [--scope
-task|project] --config <config>`: it opens `qa/<KEY>/<head>/<scope>-progress.json` with
+action use `qa.mjs open` as described in [QA publication](#qa-publication).
+It opens `qa/<KEY>/<head>/<scope>-progress.json` with
 the key (kind of pass, build, project composition, recipe digest, expectations digest)
 and gives the pass number the certificate carries as `pass`. Record each item with
 `progress step --pass <n> --item <id> --result <outcome>` and a step that found the stand not
@@ -152,7 +205,7 @@ fewer than two steps answer `sleep: null`, cannot tell).
 `progress start` again with the same key resumes from the first item without a
 result; another key (build, recipe, expectations) closes the old file as superseded
 and starts a full pass with the next number. While the file is open the gate answers
-`waiting`, even over an older report on this build. After publishing the certificate
+`waiting`, even over an older report on this build. After saving the local report
 run `progress settle`: a report with the same pass number and a result for every
 item first moves its visual remarks into `qa/<KEY>/remarks.json` (by id, no
 duplicates, evidence beside the build, each with its finding: bug, scope, pass),

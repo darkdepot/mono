@@ -2,22 +2,22 @@
 // recipe has a way, the host's sleep) or paused at the 60/120 minute limit continues from the first item without a
 // result instead of starting over. The host keeps qa/<KEY>/<head>/<scope>-progress.json: the pass key, the pass number
 // given at its start, each item's result, steps, pauses and resumes. While the file is open the gate waits, even when
-// an older report lies on this build. The host publishes the certificate with the pass number, moves its visual
-// remarks into qa/<KEY>/remarks.json, then closes the file with closedAt and the certificate digest; a crash in between
+// an older report lies on this build. The host saves the report with the pass number, moves its visual
+// remarks into qa/<KEY>/remarks.json, then closes the file with closedAt and the report digest; a crash in between
 // is settled by the next host step. A closed file stays as the record of pauses, repeats and artboards checked.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { atomicJson, digest } from "./runtime.mjs";
+import { atomicJson, digest, syncDir } from "./runtime.mjs";
 import { qaRecipeDigest, qaRecipeSource } from "./qa-gate.mjs";
-import { reportCertificate, validateQaCertificate } from "./qa-certificate.mjs";
+import { qaCaptureBindingsFile, reportCertificate, reportWithQaCaptures, validateQaCertificate } from "./qa-certificate.mjs";
 import { acceptedScreenPassRemarks, screenPassIssues, screenPassRoundStatus, transferCertificateRemarks } from "./qa-remarks.mjs";
 import { buildScreenCaptureDigest } from "./qa-screen.mjs";
 import { detectSleep, readPmsetLog } from "./qa-sleep.mjs";
 import { withTaskMutex, withTaskMutexes } from "./qa-mutex.mjs";
+import { checkReportForLaunch, publicationDigest, qaPassFolder, recordQaLaunch } from "./qa-publication.mjs";
+import { readQaRecipeFile } from "./qa-recipe.mjs";
 
-const KEY = /^[A-Z][A-Z0-9]*-\d+$/;
-const SHA = /^[a-f0-9]{40}$/;
 const SCOPES = ["task", "project"];
 const RESULTS = ["passed", "failed", "unverified", "excluded"];
 const OUTCOMES = RESULTS;
@@ -25,20 +25,9 @@ const OUTCOMES = RESULTS;
 export const PAUSE_REASONS = ["limit", "stand", "refused", "sleep", "time-limit"];
 const need = (ok, message) => { if (!ok) throw new Error(`QA progress: ${message}`); };
 
-// qa/<KEY>/<head>/ under the real root; a symlink anywhere in the chain is refused (missing parts are fine).
-function folder(root, issue, head) {
-  need(KEY.test(issue ?? "") && SHA.test(head ?? ""), "issue key and full head SHA required");
-  let dir = fs.realpathSync(root);
-  for (const part of ["qa", issue, head]) {
-    dir = path.join(dir, part);
-    const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
-    need(!stat || (stat.isDirectory() && !stat.isSymbolicLink()), `symlink or non-directory in ${dir}`);
-  }
-  return dir;
-}
 export const progressFile = (root, issue, head, scope) => {
   need(SCOPES.includes(scope), "scope must be task or project");
-  return path.join(folder(root, issue, head), `${scope}-progress.json`);
+  return path.join(qaPassFolder(root, issue, head), `${scope}-progress.json`);
 };
 const readFile = file => {
   let stat; try { stat = fs.lstatSync(file); } catch (error) { if (error.code === "ENOENT") return null; throw error; }
@@ -46,8 +35,9 @@ const readFile = file => {
   return JSON.parse(fs.readFileSync(file, "utf8"));
 };
 const expectedOf = (root, issue, head, scope) => {
-  const expected = JSON.parse(fs.readFileSync(path.join(folder(root, issue, head), `${scope}-expected.json`), "utf8"));
-  need(Array.isArray(expected?.expectedItems) && expected.expectedItems.length > 0, `${scope}-expected.json has no items`);
+  const expected = readFile(path.join(qaPassFolder(root, issue, head), `${scope}-expected.json`));
+  need(Array.isArray(expected?.expectedItems) && (expected.kind === "no-behavior" || expected.expectedItems.length > 0),
+    `${scope}-expected.json has no items`);
   return expected;
 };
 
@@ -67,7 +57,9 @@ export function newRulesBuild(dir, scope, expected) {
 export function progressKey({ config, issue, head, scope, expected }) {
   const build = scope === "project" ? [...(expected.build ?? [])].map(({ issue, head }) => ({ issue, head })).sort((a, b) => a.issue.localeCompare(b.issue))
     : [{ issue, head }];
-  return { pass: `${scope}:${expected.mode ?? "ship"}`, head, project: expected.project ?? null, build, recipe: qaRecipeDigest(config),
+  const recipe = expected.recipeSource === "file"
+    ? publicationDigest(readQaRecipeFile(expected.recipeFile)) : qaRecipeDigest(config);
+  return { pass: `${scope}:${expected.mode ?? "ship"}`, head, project: expected.project ?? null, build, recipe,
     expectations: digest({ expectedItems: expected.expectedItems, taskCriteria: expected.taskCriteria ?? [], remarks: expected.remarks ?? [],
       base: expected.base ?? null, kind: expected.kind ?? null, purpose: expected.purpose ?? null, recheck: expected.recheck ?? null,
       fullPass: expected.fullPass ?? null,
@@ -95,32 +87,65 @@ function passNumbers(dir, scope) {
 // under the task mutex of the build's task, with and without kind: Deploy holds the mutexes of every task its gate reads
 // from its last QA check through `gh pr merge`, so no report or expectation is replaced in between.
 const PARTS = ["expected", "report"];
-export function publishPassFile({ root, issue, head, scope, part, value }) {
+export function publishPassFile({ root, issue, head, scope, part, value, bytes }) {
   need(SCOPES.includes(scope) && PARTS.includes(part), "scope task|project and part expected|report required");
+  if (bytes !== undefined) value = JSON.parse(bytes);
   need(value !== null && typeof value === "object" && !Array.isArray(value), `${part} must be a JSON object`);
   need(part !== "report" || typeof value.certificate === "string", "a report carries its certificate string");
+  if (part === "report" && bytes !== undefined)
+    need(!bytes.includes(13) && !value.certificate.includes("\r") && Buffer.from(bytes.toString("utf8")).equals(bytes),
+      "report and certificate must be UTF-8 with LF line endings");
   const screenLocks = part === "expected" && value.screenDesigns !== undefined
     ? screenPassIssues(issue, scope, value.build, value.screenDesigns) : [issue];
   return withTaskMutexes(root, screenLocks, () => {
-    const dir = folder(root, issue, head);
+    const dir = qaPassFolder(root, issue, head);
     fs.mkdirSync(dir, { recursive: true });
-    const file = path.join(folder(root, issue, head), `${scope}-${part}.json`);
+    const file = path.join(dir, `${scope}-${part}.json`);
     const stat = fs.lstatSync(file, { throwIfNoEntry: false });
     need(!stat || (stat.isFile() && !stat.isSymbolicLink()), `${file} must be a regular file`);
-    let saved = value;
     if (part === "expected" && value.screenDesigns !== undefined) {
-      saved = { ...value, screenAccepted: acceptedScreenPassRemarks(root, issue, scope, value.build, value.screenDesigns) };
+      value = { ...value, screenAccepted: acceptedScreenPassRemarks(root, issue, scope, value.build, value.screenDesigns) };
     }
     if (part === "report") {
+      checkReportForLaunch({ root, issue, head, scope, report: value });
       const cert = reportCertificate(value);
       if (Array.isArray(cert?.screenComparison)) {
         const prior = readFile(file);
-        const previousDigests = prior?.certificate === value.certificate ? prior.screenCaptureDigests : undefined;
-        saved = { ...value, screenCaptureDigests: previousDigests ?? cert.screenComparison.map(input => buildScreenCaptureDigest(input, dir)) };
+        const previousDigests = prior?.certificate === value.certificate ? reportWithQaCaptures(prior, file).screenCaptureDigests : undefined;
+        atomicJson(qaCaptureBindingsFile(file), { certificate: publicationDigest(value.certificate),
+          digests: previousDigests ?? cert.screenComparison.map(input => buildScreenCaptureDigest(input, dir)) });
+      }
+      if (bytes !== undefined) {
+        const temp = `${file}.${crypto.randomUUID()}.tmp`;
+        try {
+          const fd = fs.openSync(temp, "wx", 0o600);
+          try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+          fs.renameSync(temp, file);
+          syncDir(dir);
+        } finally { fs.rmSync(temp, { force: true }); }
+        return { file };
       }
     }
-    atomicJson(file, saved);
+    atomicJson(file, value);
     return { file };
+  });
+}
+
+// New runs take a fresh id even on the same head. progress start remains the continuation command.
+export function openQaPass(input) {
+  const { root, config, issue, head, scope, now = new Date().toISOString() } = input;
+  const file = progressFile(root, issue, head, scope);
+  return locked(root, issue, () => {
+    const expected = expectedOf(root, issue, head, scope);
+    const resumable = expected.kind !== "no-behavior" && newRulesBuild(path.dirname(file), scope, expected) === true;
+    const key = resumable ? progressKey({ config, issue, head, scope, expected }) : null;
+    const opened = recordQaLaunch({ ...input, kind: expected.kind });
+    const progress = resumable ? startLocked({ file, expected, key, issue, head, scope, now, fresh: true }) : null;
+    if (!resumable && archiveProgress(file, scope, now)) {
+      fs.unlinkSync(file);
+      syncDir(path.dirname(file));
+    }
+    return { ...opened, progress };
   });
 }
 
@@ -140,22 +165,26 @@ export function startPass({ root, config, issue, head, scope, now = new Date().t
     return startLocked({ file, expected, key, issue, head, scope, now });
   });
 }
-function startLocked({ file, expected, key, issue, head, scope, now }) {
+function startLocked({ file, expected, key, issue, head, scope, now, fresh = false }) {
   const current = readFile(file);
-  if (current && !current.closedAt && sameKey(current.key, key)) {
+  if (!fresh && current && !current.closedAt && sameKey(current.key, key)) {
     current.resumes = [...(current.resumes ?? []), { at: now }];
     atomicJson(file, current);
     const pending = nextItems(current, expected);
     return { action: "resume", pass: current.pass, next: pending[0] ?? null, pending, file };
   }
-  if (current) {
-    if (!current.closedAt) Object.assign(current, { closedAt: now, closedBy: "key-changed" });
-    atomicJson(path.join(path.dirname(file), `${scope}-progress-${current.pass}.json`), current);
-  }
+  if (current) archiveProgress(file, scope, now, current);
   const pass = Math.max(0, ...passNumbers(path.dirname(file), scope)) + 1;
   const progress = { issue, head, scope, key, pass, startedAt: now, results: {}, steps: [], pauses: [], resumes: [], closedAt: null };
   atomicJson(file, progress);
   return { action: "start", pass, next: expected.expectedItems[0].id, pending: nextItems(progress, expected), file };
+}
+
+function archiveProgress(file, scope, now, current = readFile(file)) {
+  if (!current) return false;
+  if (!current.closedAt) Object.assign(current, { closedAt: now, closedBy: "key-changed" });
+  atomicJson(path.join(path.dirname(file), `${scope}-progress-${current.pass}.json`), current);
+  return true;
 }
 
 // MONO-529 (review 3): a step or pause names the pass that issued it (the number `progress start` gave); a late step of
@@ -240,7 +269,8 @@ function settleLocked({ root, config, issue, head, scope, shipCertificate, now, 
   try {
     if (expected.screenDesigns !== undefined)
       accepted = acceptedScreenPassRemarks(root, issue, scope, expected.build, expected.screenDesigns);
-    validated = validateQaCertificate(JSON.parse(report), { ...expected, issue, head, scope, mode: expected.mode ?? "ship", recipeSource: qaRecipeSource(config),
+    const recipeSource = expected.recipeSource === "file" ? "file" : qaRecipeSource(config);
+    validated = validateQaCertificate(reportWithQaCaptures(JSON.parse(report), reportFile), { ...expected, issue, head, scope, mode: expected.mode ?? "ship", recipeSource,
       ...(shipCertificate ? { shipCertificate } : {}) }, { taskDir: path.join(root, "qa", issue),
       acceptedScreenRemarks: accepted });
   } catch (error) { return { action: "waiting", reason: `report of pass ${progress.pass} is not a valid certificate: ${error.message}` }; }
@@ -257,6 +287,12 @@ function settleLocked({ root, config, issue, head, scope, shipCertificate, now, 
   Object.assign(progress, { closedAt: now, closedBy: "certificate", certificate: crypto.createHash("sha256").update(report).digest("hex"), artboards });
   atomicJson(file, progress);
   return { action: "closed", pass: progress.pass, artboards, ...(screenDecisions ? { screenDecisions } : {}) };
+}
+
+export function passClosedAtInstall(root, issue, head, scope, report, cert) {
+  const progress = readFile(progressFile(root, issue, head, scope));
+  return !progress || (typeof progress.closedAt === "string" && Boolean(progress.closedAt)
+    && progress.closedBy === "certificate" && progress.pass === cert.pass && progress.certificate === publicationDigest(report));
 }
 
 // For the gate: an open progress file holds it. A closed one holds only a report that is not the certificate it was

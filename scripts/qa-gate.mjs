@@ -1,14 +1,15 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { validateQaCertificate, qaLists } from './qa-certificate.mjs';
+import { validateQaCertificate, qaLists, reportWithQaCaptures } from './qa-certificate.mjs';
 import { qaRecipeSource, qaBeforeMerge, QA_REGISTRY as registry } from './qa-recipe.mjs';
 import { openPassReason, newRulesBuild } from './qa-progress.mjs';
 import { atomicJson } from './runtime.mjs';
-import { withStateMutex, withTaskMutex } from './qa-mutex.mjs';
+import { withStateMutex, withTaskMutex, withTaskMutexes } from './qa-mutex.mjs';
 import { POLISH_LABEL } from './polish-gate.mjs';
 import { acceptedScreenPassRemarks, polishRemarks, screenPassRoundStatus } from './qa-remarks.mjs';
 import { screenHoldingDetails } from './qa-screen.mjs';
+import { qaPassFolder, requireQaPublication } from './qa-publication.mjs';
 
 const sha = value => /^[a-f0-9]{40}$/.test(value ?? '');
 const need = (ok, message) => { if (!ok) throw new Error(`QA: ${message}`); };
@@ -118,7 +119,7 @@ export function visualAfterPolish(root, rows, issue, closedNow = []) {
 // MONO-529 (review 3, P1 7): `scopes: true` (Deploy's read of an ungated merge) reads the task and project passes each on
 // its own and returns `scopes` ({ task, project }: state passed, failed, waiting or none, and finished): a scope with no
 // expectations saved or still waiting never hides the finished rows of the other. The aggregate answer stays as without it.
-export function qaDeliveryState({ root, config, issue, head, shipCertificate, mode = 'ship', state: snapshot, scopes: each = false }) {
+export function qaDeliveryState({ root, config, issue, head, shipCertificate, mode = 'ship', state: snapshot, scopes: each = false, legacyPublications }) {
   let connected = false, polish, taskPolish = false, closesProject = false, last = false;
   // MONO-520 (U7): the four lists are read before the verdict and returned in every connected state.
   const lists = { passed: [], holding: [], polish: [], standGap: [], separate: [] };
@@ -234,7 +235,7 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
         if (each) scopes[scope] = { state: 'passed', finished: true };
         return;
       }
-      const dir = path.join(root, 'qa', target.issue, target.head);
+      const dir = qaPassFolder(root, target.issue, target.head);
       const saved = read(path.join(dir, `${scope}-expected.json`));
       const expected = { ...saved, ...overrides,
         issue: target.issue, head: target.head, scope, mode, recipeSource };
@@ -270,15 +271,24 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
         need(expected.recipeDigest === qaRecipeDigest(config), 'recipe changed since the expectations were saved');
       // A scoped recheck (MONO-484) reads its prior pass only from this task's qa/<KEY>/ folder.
       // One read of the report: the bytes a closed pass is bound to are the bytes validated.
-      const reportBytes = fs.readFileSync(path.join(dir, `${scope}-report.json`));
+      const reportFile = path.join(dir, `${scope}-report.json`);
+      const reportBytes = fs.readFileSync(reportFile);
+      const report = JSON.parse(reportBytes);
+      let publicationError;
+      try { requireQaPublication({ root, issue: target.issue, head: target.head, scope, report, bytes: reportBytes, legacyPublications }); }
+      catch (error) { publicationError = error; }
       const closed = honourProgress && openPassReason(root, target.issue, target.head, scope, reportBytes);
-      if (closed) throw Object.assign(new Error(`QA: ${closed}`), { code: 'QA_PASS_OPEN' });
-      const cert = validateQaCertificate(JSON.parse(reportBytes), expected, {
-        taskDir: path.join(root, 'qa', target.issue),
-        ...(expected.screenDesigns !== undefined ? { acceptedScreenRemarks: acceptedScreenPassRemarks(root, target.issue, scope, expected.build, expected.screenDesigns) } : {}),
-      });
+      if (closed) throw publicationError ?? Object.assign(new Error(`QA: ${closed}`), { code: 'QA_PASS_OPEN' });
+      let cert;
+      try {
+        cert = validateQaCertificate(reportWithQaCaptures(report, reportFile), expected, {
+          taskDir: path.join(root, 'qa', target.issue),
+          ...(expected.screenDesigns !== undefined ? { acceptedScreenRemarks: acceptedScreenPassRemarks(root, target.issue, scope, expected.build, expected.screenDesigns) } : {}),
+        });
+      } catch (error) { throw publicationError ?? error; }
       for (const [name, rows] of Object.entries(qaLists(cert, undefined, { kinded: newRules })))
         (lists[name] ??= []).push(...rows.map(row => ({ ...row, scope })));
+      if (publicationError) throw publicationError;
       need(cert.gateEligible, `${scope} certificate cannot open gates`);
       // A settled red verdict is a finished observation of that scope (its rows are already in the lists).
       if (cert.verdict !== 'passed') {
@@ -299,7 +309,7 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       if (!each) return check(scope, ...args);
       try { check(scope, ...args); }
       catch (error) {
-        const waiting = ['ENOENT', 'QA_PASS_OPEN'].includes(error.code), none = waiting && /-expected\.json$/.test(error.path ?? '');
+        const waiting = ['ENOENT', 'QA_PASS_OPEN', 'QA_NOT_PUBLISHED'].includes(error.code), none = waiting && /-expected\.json$/.test(error.path ?? '');
         // A settled verdict keeps its name (failed, unverified, …).
         scopes[scope] = { state: none ? 'none' : waiting ? 'waiting' : error.verdict ?? 'failed', finished: none || error.code === 'QA_VERDICT' };
         scopeErrors.push(error);
@@ -326,10 +336,11 @@ export function qaDeliveryState({ root, config, issue, head, shipCertificate, mo
       ...(closes && !open ? { closesProject: true } : {}),
       ...(closes && open ? { projectOpen: `visual findings remain in lists.polish${later.length ? ` (also of ${later.join(', ')})` : ''}` } : {}) };
   } catch (error) {
-    const waiting = ['ENOENT', 'QA_PASS_OPEN'].includes(error.code);
+    const waiting = ['ENOENT', 'QA_PASS_OPEN', 'QA_NOT_PUBLISHED'].includes(error.code);
     // MONO-529 (review 3): what a wait is for: `expectations` (no pass was saved for that scope), `pass` (one is open)
     // or `other` (a report, the host state, a merge); Deploy keeps an ungated merge apart from a tester pass in flight.
-    const waitingOn = error.code === 'QA_PASS_OPEN' ? 'pass' : /-expected\.json$/.test(error.path ?? '') ? 'expectations' : 'other';
+    const waitingOn = error.code === 'QA_PASS_OPEN' ? 'pass' : error.code === 'QA_NOT_PUBLISHED' ? 'publication'
+      : /-expected\.json$/.test(error.path ?? '') ? 'expectations' : 'other';
     return { state: waiting ? 'waiting' : 'failed',
       reason: error.message.startsWith('QA: ') ? error.message : `QA: ${error.message}`, connected, ...(connected ? { lists } : {}),
       ...(waiting ? { waitingOn } : {}), ...(polish ? { polish: true } : {}), ...(each && connected ? { scopes } : {}) };
@@ -450,20 +461,35 @@ export function advanceHostState(root, { issue, head, at = new Date().toISOStrin
 
 // MONO-529 (review 3): the tester outcome of an ungated merge (Deploy at merge and at outcome): the lists of the pass
 // that ran on the head, apart from the decision to merge without it. Finished: a passed pass, or none saved for a scope.
-export function ungatedTester({ root, config, issue, head, shipCertificate, state }) {
-  // The host state the pass was read on (`basis`: this task, its project and its tasks): an outcome read later keeps
-  // the classification of the merge even after a refresh changed the project (MONO-529 review 4).
+export function qaGateBasis(root, issue, state) {
   let basis = state; try { basis ??= read(path.join(root, 'qa/state.json')); } catch {}
   const project = basis?.tasks?.[issue]?.project, rows = typeof project === 'string' ? basis.projects?.[project] : undefined;
   const keys = [issue, ...(Array.isArray(rows?.issues) ? rows.issues.map(row => row?.issue) : [])];
-  const kept = basis && typeof basis === 'object' ? { tasks: Object.fromEntries(keys.filter(key => basis.tasks?.[key]).map(key => [key, basis.tasks[key]])),
+  return basis && typeof basis === 'object' ? { tasks: Object.fromEntries(keys.filter(key => basis.tasks?.[key]).map(key => [key, basis.tasks[key]])),
     projects: rows ? { [project]: rows } : {} } : undefined;
+}
+
+// State first, then all task folders the selected build can read.
+export function withQaGateBasis(root, issue, basis, action) {
+  return withStateMutex(root, () => {
+    let snapshot = basis;
+    if (snapshot === undefined) try { snapshot = read(path.join(root, 'qa/state.json')); } catch {}
+    const project = snapshot?.tasks?.[issue]?.project;
+    const rows = project ? snapshot.projects?.[project]?.issues ?? [] : [];
+    const keys = [issue, ...rows.map(row => row?.issue)].filter(key => /^[A-Z][A-Z0-9]*-\d+$/.test(key ?? ''));
+    return withTaskMutexes(root, keys, () => action(snapshot, [...new Set(keys)].sort()));
+  });
+}
+
+export function ungatedTester({ root, config, issue, head, shipCertificate, state }) {
+  // An outcome read later keeps the build of the merge after a project refresh.
+  const basis = qaGateBasis(root, issue, state);
   const seen = qaDeliveryState({ root, config: { ...config, qa: { ...config.qa, beforeMerge: true } }, issue, head, shipCertificate,
     scopes: true, ...(state ? { state } : {}) });
   const tester = seen.state === 'waiting' ? (seen.waitingOn === 'expectations' ? 'none' : 'waiting') : seen.state;
   return { lists: seen.lists ?? null, ...(seen.projectOpen ? { projectOpen: seen.projectOpen } : {}), ...(seen.closedRemarks ? { closedRemarks: seen.closedRemarks } : {}),
     tester: { state: tester, reason: seen.reason, finished: tester === 'passed' || tester === 'none', ...(seen.scopes ? { scopes: seen.scopes } : {}),
-      ...(kept ? { basis: kept } : {}) } };
+      ...(basis ? { basis } : {}) } };
 }
 // The gate.json the closeout reads: passed, or ungated with a tester pass that ran to a verdict (or none saved), or a
 // finished scope (MONO-529 review 3).

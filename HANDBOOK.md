@@ -562,6 +562,20 @@ false}` выключает его и без рецепта: по запросу 
 сверяет решение и отпечаток рецепта перед вливанием. Порядок: [Recipe
 setup](references/qa-recipes.md#recipe-setup-by-the-agent).
 
+Новый проход допускается к вливанию, выпуску и закрытию доводки после
+подтверждения публикации отчёта, сертификата и главного видео на своей задаче
+в Linear. Короткая проверка без поведения требует проверенного сертификата и
+причины отсутствия видео в записи запуска. Оркестратор публикует итог обеих
+семейств, а в сессии владельца публикует тестировщик. Без подтверждения ворота
+отвечают «не опубликовано». Прежний проход доходит до проверки вердикта, если
+неизменённая пара отчёта и годного сертификата была в снимке установки.
+[Публикация QA](references/orchestration-delivery.md#qa-publication)
+
+Установка пака с рецептом QA и включённым `qa.beforeMerge` требует ключ задачи
+выпуска. В режиме `gate` установщик из копии тега допускает тот же head задачи,
+что и Deploy, до замены любого места. При отказе установка ждёт, выпуск остаётся
+открытым. [Допуск установки](references/install.md#qa-admission-before-updating)
+
 Четыре списка тестировщика: «проверено и прошло», «держит», «в доводку» (замечания
 вида) и «не проверено стендом»; прочие наследники и `excluded` идут отдельными
 задачами со ссылкой. Ворота считают их до вердикта и отдают в любом состоянии:
@@ -1048,7 +1062,7 @@ A gate proves only its stated boundary. `mono:review` returns quality/risk findi
 | `gate.mjs preflight` | Current committed head/merge-base has an authentic receipt with review `clean` or `clean-with-successors` and the worker's verification exit 0 on that head; missing, stale, fabricated, old-format or incomplete evidence fails |
 | Pre-ship review and check | Diff matches the Issue, readiness is recoverable, required review is complete, artifacts are current and accepted drift is synchronized |
 | `gate.mjs ship` | PR is open on the certified head, mandatory CI covers that head and the task bot wait is settled, threads and bot remarks are resolved/disposed, closure replies are published, no own review draft or outstanding change request remains, and mergeability is acceptable under policy |
-| Independent QA before merge | On by default (`qa.beforeMerge`). Connected products require current-head task QA; held final work also requires project QA matching the current build. Ship green precedes this gate. Without a recipe merge carries «тестировщик ещё не настроен» and the agent composes one (`scripts/qa-setup.mjs`). `"qa": {"beforeMerge": false}` turns it off, recipe or not: QA runs on request and before a release |
+| Independent QA before merge | On by default (`qa.beforeMerge`). Connected products require current-head task QA with confirmed publication or an unchanged install snapshot pair. Held final work also requires project QA matching the current build. Ship green precedes this gate. Without a recipe merge carries «тестировщик ещё не настроен» and the agent composes one (`scripts/qa-setup.mjs`). `"qa": {"beforeMerge": false}` turns it off, recipe or not: QA runs on request and before a release |
 | Deploy verification and live QA | Certified change was merged and delivered to the target; acceptance was checked where consumed, with explicit evidence or a permitted recorded skip |
 
 Ship also requires recorded valid outcomes for pre-ship review, readiness, and documentation. Apply only the repository's accepted check exceptions. Pending or unknown evidence is not success; terminal failures stop the gate. A new head invalidates its old proof. The gate accumulates evidence on the current head, waits the configured quiet interval after events, and stops at its deadline rather than waiting forever.
@@ -1646,6 +1660,9 @@ stage-agent allowlists and start fresh sessions after changes.
 
 ### Install or update a release
 
+Start with the installation instructions from the verified tag checkout.
+With a QA recipe and `qa.beforeMerge` enabled, supply the release Issue key.
+In tester mode `gate`, admission runs before replacing any place.
 The Mono session installs each tagged release by plugin update in every place:
 each Claude Code profile (`claude plugin marketplace update`, then
 `claude plugin update`) and Codex (re-add the marketplace on `v<VERSION>`, then

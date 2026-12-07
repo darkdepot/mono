@@ -9,9 +9,8 @@ import { validateDeployConfig, affected } from './deploy-config.mjs';
 import { shipCertificateCore, validateShipCertificate } from './ship-certificate.mjs';
 import { readShipSnapshot, isReviewBot, isBotCheck } from './gate.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
-import { requireQaPassed, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, testerMode } from './qa-gate.mjs';
+import { requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { packDefaults, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
-import { withTaskMutex, withStateMutex } from './qa-mutex.mjs';
 import { check as landingCheck } from './orchestrator/landing-guard.mjs';
 import { confirmedShip, retireState } from './orchestrator/command-state.mjs';
 
@@ -96,7 +95,7 @@ export function afterShip({ snapshot, issueComments, reviewComments, pr, reviewB
 
 // An interrupted action is never replayed merely because its result is absent.
 // The adapter must positively establish non-execution; unknown waits then stops.
-export async function performIntent({ state, key, action, target, persist, observe, execute, now, sleep, deadline }) {
+export async function performIntent({ state, key, action, target, persist, observe, execute, withExecution = run => run(), now, sleep, deadline }) {
   let intent = state.intents[key];
   if (intent?.result) return intent.result;
   if (intent) {
@@ -104,14 +103,24 @@ export async function performIntent({ state, key, action, target, persist, obser
     while (true) {
       const fact = await observe(intent);
       if (fact.state === 'occurred') { intent.result = fact.value; persist(); return intent.result; }
-      if (fact.state === 'not-executed' && !intent.replayed) { intent.replayed = true; persist(); break; }
+      if (fact.state === 'not-executed' && !intent.replayed) break;
       need(now() < deadline, `${action} did not confirm${intent.error ? ` (${intent.error})` : ''}; Stop without repeating`);
       await sleep(Math.min(20_000, deadline - now()));
     }
-  } else {
-    intent = state.intents[key] = { action, target, at: now() }; persist();
   }
-  try { await execute(intent); } catch (error) { intent.error = error.message; persist(); }
+  let issued = false;
+  try {
+    await withExecution(() => {
+      if (intent) intent.replayed = true;
+      else intent = state.intents[key] = { action, target, at: now() };
+      persist();
+      issued = true;
+      return execute(intent);
+    });
+  } catch (error) {
+    if (!issued) throw error;
+    intent.error = error.message; persist();
+  }
   while (true) {
     const fact = await observe(intent);
     if (fact.state === 'occurred') { intent.result = fact.value; persist(); return intent.result; }
@@ -158,6 +167,20 @@ export async function runDeploy(command, request, clock = {}) {
     // MONO-529 (review 4): only a connected product with the merge gate on owes a state advance; merge and closeout agree.
     const qaSource = () => { try { return qaRecipeSource(config); } catch { return null; } };
     const gated = () => Boolean(qaSource()) && tester() === 'gate';
+    const withQaBasis = (basis, action) => withQaGateBasis(request.root, request.issue, basis, action);
+    const underQaMutex = (gate, action) => {
+      refreshQa();
+      if (!qaRecipeSource(config)) return underSettings(() => gate(undefined) ?? action());
+      let entered = false;
+      const locked = () => withQaBasis(undefined, snapshot => {
+        entered = true; return underSettings(() => gate(snapshot) ?? action());
+      });
+      if (gated()) return locked();
+      // An optional tester also uses these locks when available. An unwritable
+      // QA folder never holds an ungated product.
+      try { return locked(); }
+      catch (error) { if (entered || error.code === 'QA_MUTEX_BUSY') throw error; return underSettings(() => gate(undefined) ?? action()); }
+    };
     // null: no gate.json yet; undefined: one that cannot be read, never replaced (MONO-529 review 4).
     const gateOf = () => { try { return readJson(gateFile(request.root, request.issue, request.head)); } catch (error) { return error.code === 'ENOENT' ? null : undefined; } };
     // MONO-529 (review 4): an ungated record is read again at outcome, so a pass finished after the merge reaches it.
@@ -307,31 +330,6 @@ export async function runDeploy(command, request, clock = {}) {
         // still brings its lists (Greptile, MONO-529).
         if (!run?.merge || recorded?.state !== 'passed') qaRefusal(undefined, true);
       }
-      // The late check reads one snapshot of qa/state.json under the state mutex (every host write of the file takes it:
-      // qa.mjs state-write, close-polish), locks every task that snapshot names for this task and its project, and runs
-      // the gate on that same snapshot; both mutexes stay held through `gh pr merge`. Order: state, then tasks sorted;
-      // host steps take one task mutex and never the state one inside it, so there is no cycle.
-      const qaConnected = () => gated();
-      const qaTasks = state => {
-        const project = state?.tasks?.[request.issue]?.project, rows = project ? state.projects?.[project]?.issues ?? [] : [];
-        return [...new Set([request.issue, ...rows.map(row => row?.issue)])].filter(key => /^[A-Z][A-Z0-9]*-\d+$/.test(key ?? '')).sort();
-      };
-      const underTasks = (keys, action) => keys.length ? withTaskMutex(request.root, keys[0], () => underTasks(keys.slice(1), action)) : action();
-      const underQaMutex = (gate, action) => {
-        refreshQa();
-        if (!qaRecipeSource(config)) return underSettings(() => gate(undefined) ?? action());
-        const locked = () => withStateMutex(request.root, () => {
-          let snapshot; try { snapshot = readJson(path.join(request.root, 'qa/state.json')); } catch { snapshot = undefined; }
-          return underTasks(qaTasks(snapshot), () => { entered = true; return underSettings(() => gate(snapshot) ?? action()); });
-        });
-        let entered = false;
-        if (qaConnected()) return locked();
-        // MONO-529 (review 3): an ungated merge of a product with a tester takes the same mutexes, so it never moves main
-        // while close-polish reads the tip, nor records a tester outcome while a pass starts. A qa/ where the mutexes
-        // cannot be created (read-only) still never stops an ungated merge.
-        try { return locked(); }
-        catch (error) { if (entered || error.code === 'QA_MUTEX_BUSY') throw error; return underSettings(() => gate(undefined) ?? action()); }
-      };
       // MONO-529 (finding 6): a run of an earlier head of this PR that never merged (gh refused it, or the host stopped
       // before) is superseded by the current head of the same PR instead of blocking it.
       const runs = filesIn(path.dirname(runFile)).map(file => ({ file, row: readJson(file) }));
@@ -353,6 +351,9 @@ export async function runDeploy(command, request, clock = {}) {
           need(ready(target.baseline) && target.baseline.id && target.baseline.url && target.projectId, 'production rollback target unavailable');
         }
       }
+      const keepQaAdmission = snapshot => {
+        run.qaAdmission = { shipCertificate: request.certificate, state: qaGateBasis(request.root, request.issue, snapshot) };
+      };
       for (const file of filesIn(path.join(request.root, 'landing/rollback')))
         need(run.targets.some(target => path.basename(file) === `${target.key}.json`), 'product on rollback; repair must affect recorded target');
       // MONO-529 (finding 6): the repair binding is checked here and written only right before the merge, after the
@@ -403,7 +404,9 @@ export async function runDeploy(command, request, clock = {}) {
           // Waiting for a busy task must not outlive the browser approval of an AFK merge.
           if (request.afk && run.targets.some(target => target.recipe.kind === 'vercel' && !browserReady(target))) return { state: 'waiting-morning', outcome: null, reason: 'browser with Vercel login not ready' };
           lateGated = gated(); lateDigest = recipeDigest();
-          return qaRefusal(snapshot);
+          const refusal = qaRefusal(snapshot);
+          if (!refusal && lateGated) keepQaAdmission(snapshot);
+          return refusal;
         }, () => {
           // MONO-542: the attempt is checked again right before the merge, under launch.lock (which every attempt
           // registration holds) through `gh pr merge`, so no first attempt registers between the check and the merge.
@@ -443,6 +446,24 @@ export async function runDeploy(command, request, clock = {}) {
     }
     if (config.landing?.validation && (run.landing?.code !== 0 || run.landing.sha !== run.merge) && ['local', 'prove', 'return', 'outcome'].includes(command))
       return { state: 'waiting-validation', outcome: null, open: true, reason: 'green landing-guard check on merge commit not recorded; resume merge', landing: run.landing ?? null };
+    // Retain the merge's QA basis when available. Older runs consult current
+    // host state and have to pass the same gate before any new release write.
+    const admitRelease = state => {
+      if (gated()) requireQaPassed({ root: request.root, config, issue: run.issue, head: run.head,
+        shipCertificate: run.qaAdmission?.shipCertificate ?? request.certificate, state });
+    };
+    const withReleaseAdmission = writeIntent => {
+      if (!gated() && underSettings(() => {
+        if (gated()) return false;
+        writeIntent(); return true;
+      })) return;
+      return withQaBasis(run.qaAdmission?.state, snapshot => underSettings(() => {
+        admitRelease(snapshot);
+        return writeIntent();
+      }));
+    };
+    const qaBlocked = ({ qa }) => ({ state: 'blocked', outcome: null, qa: qa.state, reason: qa.reason, lists: qa.lists });
+    const actionFailure = error => error.qa ? qaBlocked(error) : stopped(error.message, target);
     if (['prove', 'local', 'check', 'rollback', 'return'].includes(command)) need(target, 'affected target index required');
     const currentChecks = t => t.recipe.kind === 'local' ? t.checks.slice(t.proof?.checksFrom ?? 0) : t.checks;
     const latest = (t, id, surface, kind) => currentChecks(t).filter(check => check.id === id && check.surface === surface && check.kind === kind).at(-1);
@@ -453,7 +474,10 @@ export async function runDeploy(command, request, clock = {}) {
       const found = [...(p.latestDeployments ?? []), p.targets?.production].filter(Boolean).find(item => commit(item) === run.merge && item.target === 'production');
       return found ? api(t, `/v13/deployments/${found.id}`) : null;
     };
-    const intent = (key, action, destination, observe, execute, deadline) => performIntent({ state: run, key: `${target.key}:${key}`, action, target: destination, persist, observe, execute, now, sleep, deadline });
+    const intent = (key, action, destination, observe, execute, deadline) => performIntent({
+      state: run, key: `${target.key}:${key}`, action, target: destination, persist, observe, execute, now, sleep, deadline,
+      withExecution: ['install', 'repeat', 'promote'].includes(action) ? withReleaseAdmission : undefined,
+    });
     const retry = async deadline => {
       // Admission governs a new POST, not observation of a recorded action.
       if (!run.intents[`${target.key}:retry`]) {
@@ -479,7 +503,7 @@ export async function runDeploy(command, request, clock = {}) {
           if (['INITIALIZING', 'BUILDING', 'QUEUED'].includes(d.readyState)) return { state: 'unknown' };
           return { state: 'occurred', value: { id: d.id, at: recorded.at } };
         } catch { return { state: 'unknown' }; }
-      }, async () => {
+      }, () => {
         const body = { name: p.name, project: p.id, target: 'production', gitSource: { type: 'github', repoId: p.link.repoId, ref: 'main', sha: run.merge } };
         const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-deploy-'));
         try {
@@ -495,7 +519,7 @@ export async function runDeploy(command, request, clock = {}) {
         // domain target stays unknown; it cannot authorize replaying a write.
         try { const d = domain(target); return ready(d) && d.id === destination.id ? { state: 'occurred', value: d } : { state: 'unknown' }; }
         catch { return { state: 'unknown' }; }
-      }, async () => vercel([action === 'promote' ? 'promote' : 'rollback', destination.id, '--yes', '--scope', target.recipe.team, '--timeout', '120s']), now() + 600_000);
+      }, () => vercel([action === 'promote' ? 'promote' : 'rollback', destination.id, '--yes', '--scope', target.recipe.team, '--timeout', '120s']), now() + 600_000);
       target.proof = result; persist(); return result;
     };
     if (command === 'prove') {
@@ -505,7 +529,7 @@ export async function runDeploy(command, request, clock = {}) {
       const pendingRepeat = run.intents[`${target.key}:retry`];
       if (pendingRepeat && !pendingRepeat.result) {
         try { await retry(pendingRepeat.at + 600_000); }
-        catch (error) { return stopped(error.message, target); }
+        catch (error) { return actionFailure(error); }
       }
       while (true) {
         let d;
@@ -524,7 +548,7 @@ export async function runDeploy(command, request, clock = {}) {
         const build = repair ? d : deploymentFor(target);
         if (!repeated && (!build || ['ERROR', 'CANCELED'].includes(build.readyState) || now() >= deadline)) {
           try { if (await retry(now() + 600_000)) continue; }
-          catch (error) { return stopped(error.message, target); }
+          catch (error) { return actionFailure(error); }
         }
         if (now() >= deadline) {
           if (repair) return stopped('repair deployment is not READY; production stays on rollback', target);
@@ -593,7 +617,7 @@ export async function runDeploy(command, request, clock = {}) {
           rb.prodChecksFrom ??= target.checks.length; save(rollbackFile(target), rb);
           await webAction('promote', rb.deployment); await flagMatches(target, true);
         }
-        catch (error) { return stopped(error.message, target); }
+        catch (error) { return actionFailure(error); }
         rb.phase = 'awaiting-prod'; save(rollbackFile(target), rb); quick(target, url(target.recipe.domain));
         return { state: 'awaiting-prod-check', outcome: null };
       }
@@ -640,7 +664,7 @@ export async function runDeploy(command, request, clock = {}) {
             if (s.copyCommit === previous.copyCommit && s.processCommit === previous.processCommit && !s.installing && !s.restoring) return { state: 'not-executed' };
           } catch {}
           return { state: 'unknown' };
-        }, async () => cli('sh', ['-c', `${target.recipe.command} ${verb} "$1"`, 'deploy-local', sha], { cwd: request.worktree }), now() + 600_000);
+        }, () => cli('sh', ['-c', `${target.recipe.command} ${verb} "$1"`, 'deploy-local', sha], { cwd: request.worktree }), now() + 600_000);
       };
       const restore = async before => {
         const destination = rb?.rollback ?? target.baseline;
@@ -670,12 +694,16 @@ export async function runDeploy(command, request, clock = {}) {
           persist(); return { state: 'proven' };
         }
         return await restore(s);
-      } catch (error) { return stopped(error.message, target); }
+      } catch (error) { return actionFailure(error); }
     }
     if (command === 'outcome') {
       need(run.qaRevision !== null || !gated(), 'merge not recorded in qa/state.json; repeat merge');
       refreshUngated();
       if (run.stop) return stopped(run.stop.reason, run.targets.find(t => t.key === run.stop.target), run.stop.browser);
+      if (!run.targets.some(t => t.rolledBack || (t.recipe.kind === 'pack' && request.packResult?.outcome === 'rolled-back'))) {
+        try { underSettings(() => admitRelease(run.qaAdmission?.state)); }
+        catch (error) { if (error.qa) return qaBlocked(error); throw error; }
+      }
       const order = ['откатили', 'выкатка упала, прод на старой версии', 'выкатили, не проверено', 'влито, ждёт выпуска', 'выкатили и проверили'];
       const rows = [];
       for (const t of run.targets) {
