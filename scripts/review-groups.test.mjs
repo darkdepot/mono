@@ -587,6 +587,46 @@ for (const folder of ['evidence', 'verification']) {
   });
 }
 
+for (const state of ['active', 'group may still live', 'retired']) {
+  test(`MONO-661: a missing marker is handled using the live run state (${state})`, t => {
+    const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-live-snapshot-')));
+    t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+    const root = path.join(scratch, 'root'), evidence = path.join(scratch, 'evidence');
+    const pins = path.join(root, 'dispatch/MONO-1-a1/pins.json');
+    fs.mkdirSync(path.dirname(pins), { recursive: true });
+    fs.writeFileSync(pins, JSON.stringify({ evidenceRoot: evidence }));
+    const history = path.join(evidence, 'history');
+    fs.mkdirSync(history, { recursive: true });
+    const saved = path.join(history, 'saved.json');
+    const original = '{ "receipt": null }\n';
+    fs.writeFileSync(saved, original);
+    const id = `preflight-collect:${'a'.repeat(40)}:1`;
+    const marker = openHostRun(evidence, id, pins);
+    const markerState = JSON.parse(fs.readFileSync(marker, 'utf8'));
+    fs.unlinkSync(marker);
+    const registry = path.join(root, 'workers.json');
+    fs.writeFileSync(registry, JSON.stringify({ 'MONO-1': { attempt: state === 'retired' ? 2 : 1 } }));
+
+    const keepMarker = state === 'group may still live';
+    if (state === 'retired') {
+      const later = '{ "receipt": null }\n\n';
+      fs.writeFileSync(saved, later);
+      assert.deepEqual(settleHostRun(evidence, id, pins, { markerState }), { gone: true });
+      assert.equal(fs.readFileSync(saved, 'utf8'), later);
+      assert.equal(fs.existsSync(marker), false);
+      return;
+    }
+    fs.unlinkSync(saved);
+    const settled = settleHostRun(evidence, id, pins, { markerState, keepMarker,
+      reread: () => assert.fail('an unavailable marker must fail the host check') });
+    assert.match(settled.touched, /evidence changed during host verification: .*history\/saved\.json/);
+    assert.match(settled.touched, /marker unavailable/);
+    assert.equal(fs.readFileSync(saved, 'utf8'), original);
+    assert.equal(fs.existsSync(marker), keepMarker);
+    if (keepMarker) assert.deepEqual(JSON.parse(fs.readFileSync(marker, 'utf8')), markerState);
+  });
+}
+
 test('MONO-489: a directory shared by a head and another attempt’s history is covered as history', t => {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-overlapping-history-')));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
