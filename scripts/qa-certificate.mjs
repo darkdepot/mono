@@ -230,6 +230,11 @@ function derivedTaskDir(expected) {
   return root && path.basename(root) === expected.head && path.basename(path.dirname(root)) === expected.issue
     && path.basename(path.dirname(path.dirname(root))) === 'qa' ? path.dirname(root) : null;
 }
+
+function screenEvidenceFolder(expected, taskDir) {
+  const dir = taskDir ?? derivedTaskDir(expected);
+  return dir ? headFolder(dir, expected.head, 'current head folder missing') : expected.evidenceRoot;
+}
 // MONO-503: from the second pass on a task the recheck block is mandatory; a full pass needs a recorded
 // reason, and the full list at the final gate (`fullPass.final`) runs once per task. Returns the ids that passed
 // on another head of this task, so a full second pass cannot call a regression a successor either.
@@ -279,8 +284,7 @@ function certificateScreens(cert, expected, ctx) {
     const saved = new Set(ctx.acceptedScreenRemarks.map(key));
     need(accepted.every(row => saved.has(key(row))), 'accepted screen remark is missing from the ledger');
   }
-  const taskDir = ctx.taskDir ?? derivedTaskDir(expected);
-  const folder = taskDir ? headFolder(taskDir, cert.head, 'current head folder missing') : expected.evidenceRoot;
+  const folder = ctx.screenFolder ?? screenEvidenceFolder(expected, ctx.taskDir);
   need(text(folder), 'screen comparison needs an evidence folder');
   need(Array.isArray(ctx.screenCaptureDigests) && ctx.screenCaptureDigests.length === inputs.length
     && cert.screenComparison.every((input, index) => ctx.screenCaptureDigests[index] === buildScreenCaptureDigest(input, folder)),
@@ -534,8 +538,20 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   try {
     const [reportFile, expectedFile, ...extra] = process.argv.slice(2);
     need(reportFile && expectedFile && extra.length === 0, 'usage: qa-certificate.mjs <report.json> <expected.json>');
-    const cert = validateQaCertificate(reportWithQaCaptures(JSON.parse(fs.readFileSync(reportFile)), reportFile),
-      JSON.parse(fs.readFileSync(expectedFile)));
+    const draft = JSON.parse(fs.readFileSync(reportFile));
+    const expected = JSON.parse(fs.readFileSync(expectedFile));
+    let report = reportWithQaCaptures(draft, reportFile);
+    if (report.screenCaptureDigests === undefined && Object.hasOwn(draft, 'screenCaptureDigests')) report = draft;
+    let screenFolder;
+    if (report.screenCaptureDigests === undefined && Array.isArray(expected?.screenDesigns)
+      && typeof report.certificate === 'string' && report.certificate.startsWith(QA_MARKER + '\n')) {
+      const draftCert = reportCertificate(report);
+      if (draftCert?.head === expected.head && sha(expected.head) && Array.isArray(draftCert.screenComparison)) {
+        screenFolder = screenEvidenceFolder(expected);
+        report = { ...report, screenCaptureDigests: draftCert.screenComparison.map(input => buildScreenCaptureDigest(input, screenFolder)) };
+      }
+    }
+    const cert = validate(report, expected, { screenFolder, seen: new Set(), top: true });
     console.log(JSON.stringify({ valid: true, verdict: cert.verdict, gateEligible: cert.gateEligible }));
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }

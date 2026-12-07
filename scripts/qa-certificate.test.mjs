@@ -251,6 +251,39 @@ test('CLI validates the same certificate and fails on foreign head', t => {
   assert.equal(run().status, 1);
 });
 
+for (const versionFolder of [true, false]) {
+  test(`MONO-641 CLI checks an unpinned screen report without writing it (${versionFolder ? 'version folder' : 'evidence root'})`, t => {
+    const { cert, expected, root } = fixture(t);
+    const design = screenDesignFixture(path.join(root, 'approved'), expected.issue);
+    const capture = design.capture(root, cert.head);
+    cert.screenComparison = [capture];
+    expected.screenDesigns = [{ manifest: design.manifest, images: design.images }];
+    if (versionFolder) {
+      expected.evidenceRoot = path.dirname(capture.screens[0].screenshot);
+      cert.items[0].evidence = [capture.screens[0].screenshot];
+    }
+    const reportFile = path.join(root, 'task-report.json'), expectedFile = path.join(root, 'expected.json');
+    const report = { launchId: 'draft-qa', certificate: QA_MARKER + '\n' + JSON.stringify(cert) };
+    const bytes = Buffer.from(JSON.stringify(report, null, 2) + '\n');
+    fs.writeFileSync(reportFile, bytes);
+    fs.writeFileSync(expectedFile, JSON.stringify(expected));
+    const run = () => spawnSync(process.execPath, ['scripts/qa-certificate.mjs', reportFile, expectedFile], { encoding: 'utf8' });
+
+    const draft = run();
+    assert.equal(draft.status, 0, draft.stderr);
+    assert.deepEqual(JSON.parse(draft.stdout), { valid: true, verdict: 'passed', gateEligible: true });
+    assert.deepEqual(fs.readFileSync(reportFile), bytes);
+    assert.equal(fs.existsSync(path.join(root, 'task-screen-captures.json')), false);
+
+    for (const screenCaptureDigests of [['0'.repeat(64)], null]) {
+      fs.writeFileSync(reportFile, JSON.stringify({ ...report, screenCaptureDigests }));
+      const pinned = run();
+      assert.equal(pinned.status, 1);
+      assert.match(pinned.stderr, /differs from the published QA captures/);
+    }
+  });
+}
+
 
 test('certificate expectations may mention the certificate marker without becoming a second header', t => {
   const { cert, expected, check } = fixture(t);
