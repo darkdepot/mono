@@ -7,7 +7,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runReviewRound, runInvocation, findingKey, changeMap, GROUP_DIFF_BYTES, GROUP_CONCURRENCY, ROLE_TIMEOUT_SEC } from './code-review.mjs';
-import { reviewGroupStore, reviewGroupsDirectory, evidenceSnapshot, evidenceTouched, openHostRun, recoverHostRun, settleHostRun } from './review-rounds.mjs';
+import { reviewGroupStore, reviewGroupsDirectory, evidenceSnapshot, evidenceTouched, hostRunsInProgress, openHostRun, ownsHostRun, recoverHostRun, settleHostRun } from './review-rounds.mjs';
 import { reviewRetries, taskChanges } from './orchestrator/command-state.mjs';
 import { digest } from './runtime.mjs';
 
@@ -431,6 +431,85 @@ test('MONO-489: settlement retains the marker when history remains unreadable an
   assert.equal(settleHostRun(evidence, id, pins).touched, null);
   assert.equal(fs.existsSync(marker), false);
 });
+
+test('MONO-489: an unreadable foreign head receipt does not keep settlement open', t => {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-foreign-head-mode-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const root = path.join(scratch, 'root'), evidence = path.join(scratch, 'evidence');
+  const pins = path.join(root, 'dispatch/MONO-1-a1/pins.json'), peer = path.join(root, 'dispatch/MONO-2-a1/pins.json');
+  for (const file of [pins, peer]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ evidenceRoot: evidence }));
+  }
+  fs.mkdirSync(evidence);
+  const foreign = path.join(evidence, `${'b'.repeat(40)}.json`);
+  const saved = JSON.stringify({ receipt: { pins: { file: peer } } });
+  fs.writeFileSync(foreign, saved);
+  const id = `preflight-collect:${'a'.repeat(40)}:1`;
+  const marker = openHostRun(evidence, id, pins);
+  fs.chmodSync(foreign, 0);
+  const read = fs.readFileSync;
+  const mock = t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (file === foreign && !(fs.statSync(file).mode & 0o400)) throw Object.assign(new Error('fixture read denied'), { code: 'EACCES' });
+    return read(file, ...args);
+  });
+  try {
+    assert.equal(settleHostRun(evidence, id, pins).touched, null);
+    assert.equal(fs.existsSync(marker), false);
+    assert.deepEqual(hostRunsInProgress(root), []);
+    assert.equal(fs.statSync(foreign).mode & 0o777, 0);
+  } finally { mock.mock.restore(); }
+  fs.chmodSync(foreign, 0o600);
+  assert.equal(fs.readFileSync(foreign, 'utf8'), saved);
+});
+
+for (const folder of ['evidence', 'verification']) {
+  test(`MONO-489: unavailable ${folder} keeps the marker and restores a peer control file`, async t => {
+    const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-marker-access-')));
+    const root = path.join(scratch, 'root'), evidence = path.join(scratch, 'evidence');
+    const verification = path.join(evidence, 'verification'), restricted = folder === 'evidence' ? evidence : verification;
+    const pins = path.join(root, 'dispatch/MONO-1-a1/pins.json'), peer = path.join(root, 'dispatch/MONO-2-a1/pins.json');
+    const control = path.join(path.dirname(peer), 'task-changes.json');
+    t.after(() => {
+      fs.chmodSync(restricted, 0o700);
+      fs.rmSync(scratch, { recursive: true, force: true });
+    });
+    for (const [file, evidenceRoot] of [[pins, evidence], [peer, path.join(scratch, 'peer-evidence')]]) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify({ evidenceRoot }));
+    }
+    fs.writeFileSync(control, '[]\n');
+    const id = `preflight-collect:${'a'.repeat(40)}:1`;
+    const marker = openHostRun(evidence, id, pins);
+    const markerState = JSON.parse(fs.readFileSync(marker, 'utf8'));
+    fs.writeFileSync(control, '[]');
+    fs.chmodSync(restricted, 0);
+    const denied = () => Object.assign(new Error('fixture access denied'), { code: 'EACCES' });
+    const read = fs.readFileSync, list = fs.readdirSync;
+    const reads = t.mock.method(fs, 'readFileSync', (file, ...args) => {
+      if (file === marker && !(fs.statSync(restricted).mode & 0o500)) throw denied();
+      return read(file, ...args);
+    });
+    const lists = t.mock.method(fs, 'readdirSync', (file, ...args) => {
+      if (file === verification && !(fs.statSync(restricted).mode & 0o500)) throw denied();
+      return list(file, ...args);
+    });
+    try {
+      assert.throws(() => hostRunsInProgress(root), { code: 'EHOSTRUN' });
+      assert.throws(() => ownsHostRun(evidence, id, pins), { code: 'EACCES' });
+      await assert.rejects(recoverHostRun(evidence, id, pins), { code: 'EACCES' });
+      const settled = settleHostRun(evidence, id, pins, { markerState, reread: () => assert.fail('unavailable marker') });
+      assert.match(settled.touched, /evidence changed during host verification/);
+      assert.equal(fs.readFileSync(control, 'utf8'), '[]\n');
+      assert.deepEqual(hostRunsInProgress(root), [marker]);
+    } finally {
+      lists.mock.restore();
+      reads.mock.restore();
+    }
+    assert.equal(await recoverHostRun(evidence, id, pins), 'host run interrupted');
+    assert.deepEqual(hostRunsInProgress(root), []);
+  });
+}
 
 test('MONO-489: a directory shared by a head and another attempt’s history is covered as history', t => {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-overlapping-history-')));

@@ -1064,6 +1064,45 @@ test("MONO-489: recovery quarantines the interrupted collection's receipt and ke
   });
 });
 
+test("MONO-489: a read-denied mutable head receipt does not block the peer's collector", async () => {
+  await collectorAttentionFixture(async f => {
+    const { openHostRun, settleHostRun } = await import("./review-rounds.mjs");
+    const { root, issue, attempt } = f.options;
+    const otherPins = path.join(root, "dispatch/MONO-998-a1/pins.json");
+    atomicJson(otherPins, { evidenceRoot: f.evidenceRoot, hostVerification: true });
+    const own = await f.signedHistory(f.request(1));
+    const headReceipt = path.join(f.evidenceRoot, `${f.head}.json`);
+    atomicJson(headReceipt, readJson(own.receipt));
+    const id = f.request(2).collectionId;
+    openHostRun(f.evidenceRoot, id, otherPins);
+    fs.chmodSync(headReceipt, 0);
+    assert.equal(settleHostRun(f.evidenceRoot, id, otherPins).touched, null);
+    assert.equal(fs.statSync(headReceipt).mode & 0o777, 0);
+    atomicJson(f.roundFile, f.round(1));
+    await f.poll();
+    const { result } = readLedger(root, issue, attempt)[0];
+    assert.equal(result.status, "done");
+    assert.equal(result.receiptDigest, own.receiptDigest);
+  });
+});
+
+test("MONO-489: the collector stops after an explicit evidence refusal without a receipt", async () => {
+  await collectorAttentionFixture(async f => {
+    const launches = path.join(f.scratch, "launches");
+    const reason = "collection consistency failed: evidence changed during host verification: marker unavailable";
+    write(path.join(f.skillsRoot, "scripts/gate.mjs"), `import fs from "node:fs";
+fs.appendFileSync(${JSON.stringify(launches)}, "launch\\n");
+console.log(${JSON.stringify(`gate preflight: fail: ${reason}`)});`);
+    atomicJson(f.roundFile, f.round(1));
+    await f.poll();
+    const { root, issue, attempt } = f.options;
+    const { result } = readLedger(root, issue, attempt)[0];
+    assert.equal(result.status, "failed");
+    assert.equal(result.reason, reason);
+    assert.equal(fs.readFileSync(launches, "utf8"), "launch\n");
+  });
+});
+
 test("MONO-489: host-verified collectors wait for an active collection and proceed after its owner exits", async () => {
   await collectorAttentionFixture(async f => {
     const { beginCollection, openHostRun, settleHostRun } = await import("./review-rounds.mjs");

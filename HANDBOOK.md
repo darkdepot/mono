@@ -1479,8 +1479,11 @@ the reviewed head:
   original modes of saved files and directories. An unchanged read-only
   directory keeps its mode after settlement and the consistency check passes.
   Control-file readers require a real attempt directory. Settlement quarantines
-  an irregular directory entry itself. If settlement cannot finish checking or restoring
-  a path, it restores the evidence it can and leaves the marker open for recovery.
+  an irregular directory entry itself. It skips unreadable head receipts already
+  identified as another attempt's, outside the history folders. If evidence or
+  the marker is inaccessible, the live gate restores what it can from its
+  original snapshot and leaves the marker open for recovery. Other collections
+  wait until marker access is restored and settlement finishes.
 
 The worker runs focused checks, reports the full verification as deferred to the
 round and requests without `workerVerification`; it never parks for it.

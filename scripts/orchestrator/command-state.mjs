@@ -435,7 +435,7 @@ export function requireControlDirectory(directory) {
 export function taskChanges(pinsDirectory) {
   requireControlDirectory(pinsDirectory);
   const file = taskChangesFile(pinsDirectory);
-  if (!fs.existsSync(file)) return [];
+  if (!fs.lstatSync(file, { throwIfNoEntry: false })) return [];
   const changes = readJson(file);
   if (!Array.isArray(changes) || changes.some((change, index) => change?.number !== index + 1 ||
       !LINEAR_URL.test(change.url ?? "") || typeof change.text !== "string" || !change.text.trim()))
@@ -460,7 +460,7 @@ const validRetry = (retry, index) => retry?.number === index + 1 && typeof retry
 export function reviewRetries(pinsDirectory) {
   requireControlDirectory(pinsDirectory);
   const file = reviewRetriesFile(pinsDirectory);
-  if (!fs.existsSync(file)) return [];
+  if (!fs.lstatSync(file, { throwIfNoEntry: false })) return [];
   const retries = readJson(file);
   if (!Array.isArray(retries) || !retries.every(validRetry)) throw new Error("invalid review-retries.json");
   return retries;

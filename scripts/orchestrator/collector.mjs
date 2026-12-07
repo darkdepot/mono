@@ -70,13 +70,13 @@ function verifyReceipt(file, request) {
 // receipt. Its group is stopped and the evidence settled before any receipt is read; while the group may
 // still live, the round stays in flight.
 async function settleHostRun(options, request, started) {
-  if (!request.pins?.file || !ownsHostRun(request.evidenceRoot, request.collectionId, request.pins.file)) return;
-  const gate = fs.existsSync(started) ? readJson(started).gate : null;
-  let dead = true;
-  try { dead = !gate || lockTreeDead(gate); } catch { dead = false; }
-  if (!dead) throw new GateAlive("gate with a host verification run live/unverified; retry refused");
   let settled;
-  try { settled = await recoverHostRun(request.evidenceRoot, request.collectionId, request.pins.file, { binding: request.pins }); }
+  try {
+    if (!request.pins?.file || !ownsHostRun(request.evidenceRoot, request.collectionId, request.pins.file)) return;
+    const gate = collectionStart(started)?.gate;
+    if (gate && !lockTreeDead(gate)) throw new Error("gate with a host verification run live/unverified; retry refused");
+    settled = await recoverHostRun(request.evidenceRoot, request.collectionId, request.pins.file, { binding: request.pins });
+  }
   catch (error) { throw new GateAlive(error.message); }
   if (settled) log(options, `collection ${request.collectionId}: interrupted host verification settled: ${settled}`);
 }
@@ -87,6 +87,13 @@ function historyReceipt(request) {
 }
 // A live or unverified gate keeps its round in flight: it may still write a receipt.
 class GateAlive extends Error {}
+function collectionStart(file) {
+  try { return readJson(file); }
+  catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw new GateAlive(`previous gate record unavailable; retry refused: ${error.message}`);
+  }
+}
 // Not a collection window: a safety ceiling for a gate stuck outside the reviewer time limits
 // (for example a blocking Git read). Past it the gate group is stopped and the round fails.
 export const GATE_STUCK_MS = 2 * 60 * 60 * 1000;
@@ -189,7 +196,7 @@ async function collection(options, entry, admission, pins, running) {
   const retries = entry.collectionRetries ?? deliveryConfig().collectionRetries;
   const started = path.join(options.root, "consumed", `${options.issue}-a${options.attempt}`, "collections", `${admission.collectionId}.json`);
   // A resumed collector can find a gate registered by a collector that exited before it reconciled.
-  const previousGate = fs.existsSync(started) ? readJson(started).gate : null;
+  const previousGate = collectionStart(started)?.gate;
   if (previousGate) running.registerGate(previousGate);
   await settleHostRun(options, request, started);
   let found = historyReceipt(request);
@@ -208,7 +215,7 @@ async function collection(options, entry, admission, pins, running) {
   }
   fs.rmSync(note, { force: true });
   while (!found) {
-    const prior = fs.existsSync(started) ? readJson(started) : null;
+    const prior = collectionStart(started);
     if (prior && prior.requestDigest !== admission.requestDigest) throw new Error("collection retry admission mismatch");
     if (prior?.gate) {
       let dead;
@@ -225,7 +232,8 @@ async function collection(options, entry, admission, pins, running) {
     atomicJson(started, { collectionId: admission.collectionId, requestDigest: admission.requestDigest, launches: launches + 1, startedAt: new Date().toISOString(),
       ...(prior?.reviewers ? { reviewers: prior.reviewers } : {}) });
     log(options, `collection ${admission.collectionId} launch ${launches + 1}`);
-    try { await runGate(options, { ...request, collect: true }, running, null, started); }
+    let gate;
+    try { gate = await runGate(options, { ...request, collect: true }, running, null, started); }
     catch (error) {
       log(options, `collection ${admission.collectionId} launch ${launches + 1}: ${error.message}`);
       if (error instanceof GateAlive) throw error;
@@ -236,6 +244,10 @@ async function collection(options, entry, admission, pins, running) {
     }
     await settleHostRun(options, request, started);
     found = historyReceipt(request);
+    // Recovery can quarantine a refusal written while the run's marker was still open.
+    // A gate that reported changed evidence failed verification even after that recovery.
+    const evidenceRefusal = "gate preflight: fail: collection consistency failed: evidence changed during host verification";
+    if (!found && gate?.startsWith(evidenceRefusal)) throw new Error(gate.slice("gate preflight: fail: ".length));
   }
   const gate = await withLock(headLock, async () => {
     // History wins, even if another run replaced the mutable head receipt.
