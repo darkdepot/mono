@@ -7,7 +7,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runReviewRound, runInvocation, findingKey, changeMap, GROUP_DIFF_BYTES, GROUP_CONCURRENCY, ROLE_TIMEOUT_SEC } from './code-review.mjs';
-import { reviewGroupStore, reviewGroupsDirectory, evidenceSnapshot, evidenceTouched, hostRunsInProgress, openHostRun, ownsHostRun, recoverHostRun, settleHostRun } from './review-rounds.mjs';
+import { reviewGroupStore, reviewGroupsDirectory, evidenceSnapshot, evidenceTouched, hostRunMarker, hostRunsInProgress, openHostRun, ownsHostRun, recoverHostRun, settleHostRun } from './review-rounds.mjs';
 import { reviewRetries, taskChanges } from './orchestrator/command-state.mjs';
 import { digest } from './runtime.mjs';
 
@@ -462,6 +462,82 @@ test('MONO-489: an unreadable foreign head receipt does not keep settlement open
   fs.chmodSync(foreign, 0o600);
   assert.equal(fs.readFileSync(foreign, 'utf8'), saved);
 });
+
+function unreadableHeadFixture(t, ownership = 'foreign') {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-unreadable-head-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const root = path.join(scratch, 'root'), evidence = path.join(scratch, 'evidence');
+  const pins = path.join(root, 'dispatch/MONO-1-a1/pins.json'), peer = path.join(root, 'dispatch/MONO-2-a1/pins.json');
+  const peerEvidence = ownership === 'other-root' ? path.join(scratch, 'peer-evidence') : evidence;
+  const head = 'b'.repeat(40), file = path.join(evidence, `${head}.json`);
+  const id = `preflight-collect:${'a'.repeat(40)}:1`;
+  const put = (file, contents) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, contents);
+  };
+  const receipt = binding => JSON.stringify({ receipt: { head, pins: { file: binding } } });
+  const saved = receipt(peer);
+  put(pins, JSON.stringify({ evidenceRoot: evidence }));
+  put(peer, JSON.stringify({ evidenceRoot: peerEvidence }));
+  if (['foreign', 'mixed', 'other-root'].includes(ownership)) put(path.join(peerEvidence, 'history/peer.json'), saved);
+  if (['own', 'mixed'].includes(ownership)) put(path.join(evidence, 'history/own.json'), receipt(pins));
+  put(file, saved);
+  fs.chmodSync(file, 0);
+  return { evidence, pins, file, id, saved };
+}
+
+for (const ownership of ['own', 'mixed', 'unknown', 'other-root']) {
+  test(`MONO-661: opening refuses an unreadable ${ownership} head with no exclusive same-root peer history`, t => {
+    const { evidence, pins, file, id } = unreadableHeadFixture(t, ownership);
+    assert.throws(() => openHostRun(evidence, id, pins), error => error.code === 'EACCES' && error.path === file);
+    assert.equal(fs.existsSync(hostRunMarker(evidence, id)), false);
+  });
+}
+
+for (const folder of ['verification', 'history']) {
+  test(`MONO-661: opening refuses an unreadable ${folder} directory`, t => {
+    const { evidence, pins, id, file } = unreadableHeadFixture(t);
+    fs.chmodSync(file, 0o600);
+    const directory = path.join(evidence, folder);
+    fs.mkdirSync(directory, { recursive: true });
+    fs.chmodSync(directory, 0);
+    try {
+      assert.throws(() => openHostRun(evidence, id, pins), error => error.message.includes(directory));
+    } finally { fs.chmodSync(directory, 0o700); }
+    assert.equal(fs.existsSync(hostRunMarker(evidence, id)), false);
+  });
+}
+
+for (const change of ['identical bytes', 'different formatting', 'removed', 'non-file']) {
+  test(`MONO-661: settlement checks a skipped head that is now ${change}`, t => {
+    const { evidence, pins, file, id, saved } = unreadableHeadFixture(t);
+    openHostRun(evidence, id, pins);
+    if (change === 'removed' || change === 'non-file') {
+      fs.rmSync(file);
+      if (change === 'non-file') fs.mkdirSync(file);
+    } else {
+      fs.chmodSync(file, 0o600);
+      if (change === 'different formatting') fs.writeFileSync(file, saved + '\n');
+    }
+    const { touched } = settleHostRun(evidence, id, pins);
+    if (change === 'identical bytes') {
+      assert.equal(touched, null);
+      assert.equal(fs.readFileSync(file, 'utf8'), saved);
+    } else {
+      assert.equal(touched, `evidence changed during host verification: ${path.basename(file)}`);
+      assert.equal(fs.existsSync(file), false);
+      if (change !== 'removed') {
+        const quarantine = path.join(evidence, 'quarantine');
+        const [entry] = fs.readdirSync(quarantine);
+        assert.equal(entry.endsWith(path.basename(file)), true);
+        const quarantined = path.join(quarantine, entry);
+        if (change === 'non-file') assert.equal(fs.lstatSync(quarantined).isDirectory(), true);
+        else assert.equal(fs.readFileSync(quarantined, 'utf8'), saved + '\n');
+      }
+    }
+    assert.equal(fs.existsSync(hostRunMarker(evidence, id)), false);
+  });
+}
 
 for (const folder of ['evidence', 'verification']) {
   test(`MONO-489: unavailable ${folder} keeps the marker and restores a peer control file`, async t => {

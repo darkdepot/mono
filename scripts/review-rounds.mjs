@@ -77,6 +77,16 @@ const CONTROL_FILES = ["task-changes.json", "task-changes-editorial.json", "revi
 const isForeignHead = record => record?.ours === false && record.history === false && !record.cache;
 // The filename reserves this host-owned record even if a run supplies invalid JSON or another binding.
 const GREPTILE_DECISION_FILE = /^[a-f0-9]{40}\.greptile-[a-f0-9]{64}\.json$/;
+const accessDenied = error => error.code === "EACCES" || error.code === "EPERM";
+// The caller supplies only readable history from this head file's evidence root.
+// Snapshot ownership is deliberately ignored: covered history is protected regardless of its pins.
+export function foreignHeadSources(file, error, pinsFile, history) {
+  const head = path.basename(file, ".json");
+  if (!accessDenied(error) || !/^[a-f0-9]{40}$/u.test(head)) return [];
+  const matching = history.filter(({ receipt }) => receipt?.head === head);
+  if (matching.some(({ receipt }) => attemptOf(receipt.pins?.file, pinsFile))) return [];
+  return matching.filter(({ receipt }) => typeof receipt.pins?.file === "string" && path.isAbsolute(receipt.pins.file));
+}
 // Control files whose entries a refused startup may void during the run: each is restored under its own lock.
 const VOIDABLE = { "review-retries.json": "review-retries.lock" };
 // MONO-482 review: the run's host rights reach every attempt of the root, so the control files of every attempt
@@ -91,7 +101,7 @@ const attemptDirectories = (pinsFile, reader) => {
 };
 const controlLabel = (file, pinsFile) => path.dirname(file) === path.dirname(pinsFile) ? path.basename(file) : `${path.basename(path.dirname(file))}/${path.basename(file)}`;
 
-function evidenceReader({ onError, onRepair, onDirectory, known = new Map() } = {}) {
+function evidenceReader({ onError, onRepair, onDirectory, known = new Map(), classifyUnreadableHeads = false } = {}) {
   const knownChildren = new Map();
   for (const [file, record] of known) {
     const paths = record.control ? [file, path.dirname(file)] : [file];
@@ -102,12 +112,12 @@ function evidenceReader({ onError, onRepair, onDirectory, known = new Map() } = 
     }
   }
   const failed = (file, error) => {
-    // The snapshot already identified this mutable head receipt as belonging to another attempt.
-    if (isForeignHead(known.get(file)) && ["EACCES", "EPERM"].includes(error.code)) return;
     if (!onError) throw error;
     onError(file, error);
   };
   return {
+    classifyUnreadableHeads,
+    skippedHead(file) { return known.get(file)?.foreignHistoryHashes !== undefined; },
     invalidDirectory(file) { failed(file, new Error(`invalid evidence directory: ${file}`)); },
     stat(file, covered = true) {
       let stat;
@@ -138,9 +148,12 @@ function evidenceReader({ onError, onRepair, onDirectory, known = new Map() } = 
         return [...(knownChildren.get(directory) ?? [])];
       }
     },
-    bytes(file) {
+    bytes(file, skipReadError) {
       try { return fs.readFileSync(file); }
-      catch (error) { failed(file, error); return null; }
+      catch (error) {
+        if (!(isForeignHead(known.get(file)) && accessDenied(error)) && !skipReadError?.(error)) failed(file, error);
+        return null;
+      }
     },
   };
 }
@@ -164,8 +177,9 @@ export function evidenceSnapshot(evidenceRoot, pinsFile, historyDirectories = nu
     }
   }
   if (reader.stat(evidenceRoot)?.isDirectory()) files.push(...reviewGroupsSnapshot(evidenceRoot, pinsFile, reader));
-  const historyLocations = new Set(historyDirectories ?? [path.join(evidenceRoot, "history")]);
-  for (const directory of new Set([evidenceRoot, ...historyLocations])) {
+  const ownHistory = path.join(evidenceRoot, "history"), historyReceipts = [];
+  const historyLocations = new Set(historyDirectories ?? [ownHistory]);
+  for (const directory of new Set([...historyLocations, evidenceRoot])) {
     if (historyLocations.has(directory)) {
       const parent = path.dirname(directory), parentStat = reader.stat(parent);
       if (parentStat && !parentStat.isDirectory()) reader.invalidDirectory(parent);
@@ -179,13 +193,29 @@ export function evidenceSnapshot(evidenceRoot, pinsFile, historyDirectories = nu
       const file = path.join(directory, name);
       const decision = !history && GREPTILE_DECISION_FILE.test(name);
       const entry = reader.stat(file, decision || coveredHistory);
-      if (!entry || (!entry.isFile() && !decision && !coveredHistory)) continue;
-      const bytes = entry.isFile() ? reader.bytes(file) : null;
+      if (!entry || (!entry.isFile() && !decision && !coveredHistory && !reader.skippedHead(file))) continue;
+      let foreignHistoryHashes;
+      const classify = reader.classifyUnreadableHeads && !history && !decision ? error => {
+        const sources = foreignHeadSources(file, error, pinsFile, historyReceipts);
+        if (!sources.length) return false;
+        foreignHistoryHashes = [...new Set(sources.map(source => source.hash))];
+        return true;
+      } : undefined;
+      const bytes = entry.isFile() ? reader.bytes(file, classify) : null;
       let ours = decision || coveredHistory;
-      if (!ours && bytes) {
-        try { const pins = JSON.parse(bytes).receipt?.pins?.file; ours = attemptOf(pins, pinsFile) || (history && issueOfAttempt(pins, pinsFile)); } catch {}
+      const indexHistory = reader.classifyUnreadableHeads && directory === ownHistory;
+      let receipt;
+      if (bytes && (!ours || indexHistory)) {
+        try { receipt = JSON.parse(bytes)?.receipt; } catch {}
       }
-      files.push([file, { ...snapshotBytes(entry, bytes, ours), ours, history, ...(decision ? { decision } : {}) }]);
+      if (!ours && receipt) {
+        const pins = receipt.pins?.file;
+        ours = attemptOf(pins, pinsFile) || (history && issueOfAttempt(pins, pinsFile));
+      }
+      const snapshot = snapshotBytes(entry, bytes, ours);
+      if (indexHistory && receipt) historyReceipts.push({ receipt, hash: snapshot.hash });
+      files.push([file, { ...snapshot, ours, history, ...(decision ? { decision } : {}),
+        ...(foreignHistoryHashes ? { foreignHistoryHashes } : {}) }]);
     }
   }
   return files;
@@ -300,6 +330,14 @@ function reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories,
   for (const [file, old] of before) {
     if (old.cache || old.attemptDirectory) continue;
     const now = after.get(file);
+    // A head skipped at opening has no saved bytes. Compare against the history
+    // fingerprints captured at opening, never against history read during settlement.
+    if (old.foreignHistoryHashes) {
+      if ((now?.hash === "unreadable" && !failures.has(file)) || old.foreignHistoryHashes.includes(now?.hash)) continue;
+      touched.push(label(file));
+      if (now) restore(file, () => quarantineRecord(file, now));
+      continue;
+    }
     if (now?.hash === old.hash) {
       if (now.mode !== old.mode || repaired.has(file)) restore(file, () => restoreFileMode(file, old.mode));
       continue;
@@ -480,6 +518,7 @@ export function openHostRun(evidenceRoot, collectionId, pinsFile, options) {
     // Record modes alongside file snapshots so settlement can distinguish an existing read-only directory from lost access.
     const directories = new Map();
     const reader = evidenceReader({
+      classifyUnreadableHeads: true,
       onDirectory: (file, mode) => directories.set(file, { hash: "directory", mode }),
     });
     reader.stat(path.join(snapshotRoot, "verification"));

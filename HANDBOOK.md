@@ -1480,7 +1480,10 @@ the reviewed head:
   directory keeps its mode after settlement and the consistency check passes.
   Control-file readers require a real attempt directory. Settlement quarantines
   an irregular directory entry itself. It skips unreadable head receipts already
-  identified as another attempt's, outside the history folders. If evidence or
+  identified as another attempt's, outside the history folders. An unreadable
+  head can also be skipped at opening when the same root's history ties it
+  exclusively to other attempts, and if it becomes readable, settlement
+  requires an exact byte match with one of those history receipts. If evidence or
   the marker is inaccessible, the live gate restores what it can from its
   original snapshot and leaves the marker open for recovery. Other collections
   wait until marker access is restored and settlement finishes.

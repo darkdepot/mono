@@ -1085,6 +1085,59 @@ test("MONO-629 mark: the only active change can be removed using a clean-with-su
   assert.equal(f.controls()[0], "[]\n");
 });
 
+test("MONO-661 mark: an unreadable peer head with same-root history leaves the editorial result unchanged", async t => {
+  const { markTaskChange } = await import("./orchestrator/task-change.mjs");
+  const control = editorialAttempt(t), f = editorialAttempt(t);
+  const expected = await markTaskChange(control.mark);
+  const head = "e".repeat(40), peer = path.join(f.root, "dispatch/MONO-616-a1/pins.json");
+  const receipt = { receipt: { head, pins: { file: peer } } };
+  const unreadable = path.join(f.evidenceRoot, `${head}.json`);
+  f.put(path.join(f.history, "peer.json"), receipt);
+  f.put(unreadable, receipt);
+  fs.chmodSync(unreadable, 0);
+  const { head: _head, base: _base, collectionId: _collection, ...stable } = await markTaskChange(f.mark);
+  assert.deepEqual(stable, { contractDigest: expected.contractDigest, runId: expected.runId });
+  assert.deepEqual(f.read(f.activeFile), control.read(control.activeFile));
+  assert.equal(f.read(f.editorialFile).at(-1).status, "complete");
+  assert.equal(fs.statSync(unreadable).mode & 0o777, 0);
+});
+
+for (const ownership of ["own", "mixed", "unknown"]) {
+  test(`MONO-661 mark: an unreadable ${ownership} head leaves both control files unchanged`, async t => {
+    const { markTaskChange } = await import("./orchestrator/task-change.mjs");
+    const f = editorialAttempt(t);
+    const head = ownership === "unknown" ? "e".repeat(40) : f.head;
+    if (ownership === "mixed") {
+      const peer = path.join(f.root, "dispatch/MONO-616-a1/pins.json");
+      f.put(path.join(f.history, "peer.json"), { receipt: { head, pins: { file: peer } } });
+    }
+    const unreadable = path.join(f.evidenceRoot, `${head}.json`);
+    if (ownership === "unknown") f.put(unreadable, {});
+    fs.chmodSync(unreadable, 0);
+    const starting = f.controls();
+    await assert.rejects(markTaskChange(f.mark), error => error.code === "EACCES" && error.path === unreadable);
+    assert.deepEqual(f.controls(), starting);
+  });
+}
+
+test("MONO-661 mark: the mutable head alone cannot supply a receipt", async t => {
+  const { markTaskChange } = await import("./orchestrator/task-change.mjs");
+  const f = editorialAttempt(t);
+  fs.rmSync(f.savedReceipt);
+  const starting = f.controls();
+  await assert.rejects(markTaskChange(f.mark), /no clean receipt/);
+  assert.deepEqual(f.controls(), starting);
+});
+
+test("MONO-661 mark: a mutable head with conflicting receipt metadata is rejected", async t => {
+  const { markTaskChange } = await import("./orchestrator/task-change.mjs");
+  const f = editorialAttempt(t);
+  f.put(f.currentReceipt, { receipt: { ...f.receipt, size: { ...f.receipt.size, taskChanges: 0 } } });
+  const starting = f.controls();
+  await assert.rejects(markTaskChange(f.mark), /conflicting receipts/);
+  assert.deepEqual(f.controls(), starting);
+});
+
 test("MONO-629 mark: the receipt's contract digest decides even when its size was counted later", async t => {
   const f = editorialAttempt(t);
   const { markTaskChange } = await import("./orchestrator/task-change.mjs");

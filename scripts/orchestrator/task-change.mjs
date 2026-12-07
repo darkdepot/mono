@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { atomicJson, canonical, isMain, readJson, reclaimLock, validateEvidenceGrants, withLock } from "../runtime.mjs";
-import { hostRunsInProgress, inFlight, readLedger } from "../review-rounds.mjs";
+import { foreignHeadSources, hostRunsInProgress, inFlight, readLedger } from "../review-rounds.mjs";
 import { allowedFlags, commandFlags, effectivePins, registryEntry, requireControlDirectory } from "./command-state.mjs";
 
 const sha256 = text => crypto.createHash("sha256").update(text).digest("hex");
@@ -17,12 +17,13 @@ const activeName = "task-changes.json";
 const journalName = "task-changes-editorial.json";
 const jsonBytes = value => JSON.stringify(value, null, 2) + "\n";
 
-function bytes(file, optional = false) {
+function bytes(file, optional = false, skipReadError) {
   let stat;
   try { stat = fs.lstatSync(file); }
   catch (error) { if (optional && error.code === "ENOENT") return null; throw error; }
   requireThat(stat.isFile(), `not a regular file: ${file}`);
-  return fs.readFileSync(file, "utf8");
+  try { return fs.readFileSync(file, "utf8"); }
+  catch (error) { if (skipReadError?.(error)) return null; throw error; }
 }
 
 function commentLink(url, issue) {
@@ -139,13 +140,27 @@ function rollbackWithAppendedChanges(active, mark) {
 }
 
 function readReceipts(pins, binding, digests, entry, producer) {
-  const receipts = new Map();
-  for (const directory of [pins.evidenceRoot, path.join(pins.evidenceRoot, "history")]) {
-    if (!fs.existsSync(directory)) continue;
-    requireThat(fs.lstatSync(directory).isDirectory(), `not a regular evidence directory: ${directory}`);
+  const receipts = new Map(), historyReceipts = [];
+  const evidenceRoot = pins.evidenceRoot, history = path.join(evidenceRoot, "history");
+  const isEvidenceDirectory = directory => {
+    const stat = fs.lstatSync(directory, { throwIfNoEntry: false });
+    requireThat(!stat || stat.isDirectory(), `not a regular evidence directory: ${directory}`);
+    return !!stat;
+  };
+  if (!isEvidenceDirectory(evidenceRoot)) return [];
+  for (const directory of isEvidenceDirectory(history) ? [history, evidenceRoot] : [evidenceRoot]) {
+    const inHistory = directory === history;
     for (const name of fs.readdirSync(directory).filter(name => name.endsWith(".json"))) {
-      const file = path.join(directory, name), { receipt } = JSON.parse(bytes(file));
+      const file = path.join(directory, name);
+      const raw = bytes(file, false, inHistory ? undefined : error =>
+        foreignHeadSources(file, error, binding.file, historyReceipts).length > 0);
+      if (raw === null) continue;
+      const { receipt } = JSON.parse(raw);
+      if (inHistory) historyReceipts.push({ receipt });
       if (receipt?.pins?.file !== binding.file) continue;
+      // History is authoritative. A mutable copy can corroborate a known collection.
+      const previous = receipts.get(receipt.collectionId);
+      if (!inHistory && !previous) continue;
       requireThat(same(receipt.pins, binding), `receipt pins digest mismatch: ${file}`);
       requireThat(receipt.producer === producer && typeof receipt.runId === "string" &&
         typeof receipt.collectionId === "string", `ambiguous attempt receipt: ${file}`);
@@ -154,9 +169,8 @@ function readReceipts(pins, binding, digests, entry, producer) {
       const count = digests.indexOf(receipt.review?.contractDigest);
       requireThat(count >= 0, `cannot reconstruct the contract of receipt ${file}`);
       requireThat(count < entry, `task change ${entry} already entered receipt ${file}`);
-      const previous = receipts.get(receipt.collectionId);
       requireThat(!previous || same(previous, receipt), `conflicting receipts for ${receipt.collectionId}`);
-      receipts.set(receipt.collectionId, receipt);
+      if (inHistory) receipts.set(receipt.collectionId, receipt);
     }
   }
   return [...receipts.values()];

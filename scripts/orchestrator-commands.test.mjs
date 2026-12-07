@@ -1075,9 +1075,19 @@ test("MONO-489: a read-denied mutable head receipt does not block the peer's col
     atomicJson(headReceipt, readJson(own.receipt));
     const id = f.request(2).collectionId;
     openHostRun(f.evidenceRoot, id, otherPins);
-    fs.chmodSync(headReceipt, 0);
-    assert.equal(settleHostRun(f.evidenceRoot, id, otherPins).touched, null);
-    assert.equal(fs.statSync(headReceipt).mode & 0o777, 0);
+    const fd = fs.openSync(headReceipt, "r");
+    try {
+      fs.chmodSync(headReceipt, 0);
+      assert.equal(settleHostRun(f.evidenceRoot, id, otherPins).touched, null);
+      assert.equal(fs.statSync(headReceipt).mode & 0o777, 0);
+      const second = f.request(3).collectionId;
+      openHostRun(f.evidenceRoot, second, otherPins);
+      assert.equal(settleHostRun(f.evidenceRoot, second, otherPins).touched, null);
+      const stat = fs.statSync(headReceipt);
+      assert.equal(stat.mode & 0o777, 0);
+      assert.equal(stat.ino, fs.fstatSync(fd).ino);
+      assert.deepEqual(fs.readFileSync(fd), fs.readFileSync(own.receipt));
+    } finally { fs.closeSync(fd); }
     atomicJson(f.roundFile, f.round(1));
     await f.poll();
     const { result } = readLedger(root, issue, attempt)[0];
