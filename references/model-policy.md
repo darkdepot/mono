@@ -29,6 +29,14 @@ Defaults live in `scripts/settings-defaults.json`. Link roles to `#roles`.
 Tool errors in the selected Codex turn or Claude session stop scouts, as do
 unfinished MCP or web calls in that Codex turn.
 
+The QA launch record binds the role's family, model and effort to the pass.
+For either family, the orchestrator publishes and confirms the QA result on
+the host. In an owner session, the tester does so. A delegated GPT session
+hands its files to the host from its own launch subdirectory.
+For a gated pack release, install rechecks the release task's publication
+from the tagged checkout before replacing any installed version.
+[QA publication](orchestration-delivery.md#qa-publication)
+
 ## Reviewer and producer
 
 `code-review` and `code-review-checker` use native subscriptions and default to

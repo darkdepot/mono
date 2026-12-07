@@ -3,13 +3,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { atomicJson } from './runtime.mjs';
 import { installPack } from './pack-install.mjs';
+import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS } from './qa-publication.mjs';
+import { openQaPass, publishPassFile, recordStep, settlePass } from './qa-progress.mjs';
+import { fixtureReport, writeFixtureVideo, writeQaFixtureInputs } from './fixtures/qa-publication.mjs';
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
 const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
-function fixture(t) {
+function fixture(t, { qaPublication = false, tagInstaller = false } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pack-install-'));
   t.after(() => {
     const pulse = path.join(tmp, 'products/mono/watcher.json');
@@ -36,10 +40,16 @@ const pulse=()=>fs.writeFileSync(path.join(root,'watcher.json'),JSON.stringify({
   fs.symlinkSync('VERSION', path.join(repo, 'version-link'));
   const releases = {};
   for (const version of ['1.0.0', '1.1.0']) {
+    if (version === '1.1.0' && tagInstaller) {
+      fs.cpSync(new URL('./', import.meta.url), path.join(repo, 'scripts'), { recursive: true, verbatimSymlinks: true,
+        filter: source => !source.split(path.sep).some(part => ['fixtures', 'test-fixtures'].includes(part)) && !source.endsWith('.test.mjs') });
+      fs.mkdirSync(path.join(repo, 'references'));
+      fs.copyFileSync(new URL('../references/qa-recipes.md', import.meta.url), path.join(repo, 'references/qa-recipes.md'));
+    } else if (qaPublication && version === '1.1.0') fs.writeFileSync(path.join(repo, 'scripts/qa-publication.mjs'), '// Release marker\n');
     fs.writeFileSync(path.join(repo, 'VERSION'), `${version}\n`);
     git('add', '.'); git('commit', '-qm', version); git('tag', `v${version}`);
     const folder = path.join(tmp, version); fs.mkdirSync(folder);
-    execFileSync('tar', ['-xf', '-','-C', folder], { input: execFileSync('git', ['archive', `v${version}`], { cwd: repo, env }) });
+    execFileSync('tar', ['-xf', '-','-C', folder], { input: execFileSync('git', ['archive', `v${version}`], { cwd: repo, env, maxBuffer: 16 * 1024 * 1024 }) });
     releases[`v${version}`] = { folder, version, sha: git('rev-parse', 'HEAD') };
   }
   atomicJson(path.join(tmp, 'releases.json'), releases);
@@ -75,6 +85,15 @@ if(tool==='claude') {
  if(args[1]==='update'&&!(priorPlugins['mono@mono-marketplace']||[]).some(row=>!row.projectPath))process.exit(18);
  const r=releases[a],dest=path.join(profile,'plugins/cache/mono-marketplace/mono',r.version);
  if(args[1]==='update'&&(priorPlugins['mono@mono-marketplace']||[]).some(row=>!row.projectPath&&row.version===r.version)){console.log('Already at version '+r.version);process.exit(0)}
+ if(fault.revokeScript&&!fs.existsSync(path.join(tmp,'revocation-started'))) {
+  const child=require('node:child_process').spawn(process.execPath,[fault.revokeScript],{stdio:'ignore'});
+  child.unref();
+  const until=Date.now()+3000, wait=new Int32Array(new SharedArrayBuffer(4));
+  while(!fs.existsSync(path.join(tmp,'revocation-started'))&&Date.now()<until)Atomics.wait(wait,0,0,10);
+  Atomics.wait(wait,0,0,200);
+  write(path.join(tmp,'replacement-observed.json'),{started:fs.existsSync(path.join(tmp,'revocation-started')),
+   settled:fs.existsSync(path.join(tmp,'revocation-result.json')),settingsLocked:fs.existsSync(fault.settingsLock)});
+ }
  fs.rmSync(dest,{recursive:true,force:true});fs.mkdirSync(path.dirname(dest),{recursive:true,verbatimSymlinks:true});fs.cpSync(r.folder,dest,{recursive:true,verbatimSymlinks:true});
  if(fault.tree&&a==='v1.1.0'&&profile.endsWith('.claude-second'))fs.writeFileSync(path.join(dest,'VERSION'),'broken');
  const old=fs.existsSync(path.join(profile,'plugins/installed_plugins.json'))?read(path.join(profile,'plugins/installed_plugins.json')).plugins:{};
@@ -127,16 +146,16 @@ else console.log(process.ppid+' node');
 const options=${JSON.stringify({ root, repo, config, home, tag: 'v1.1.0', profiles: [], removePlaces: [] })};
 const result=await installPack({...options,env:process.env},{processes:()=>[],...(process.env.PACK_REAL_WATCHER?{}:{restartWatcher:async()=>{}})});
 console.log(JSON.stringify(result));process.exitCode=result.code;`);
-  return { tmp, home, repo, root, bin, env, profiles, releases, options, host, events, runner,
+  return { tmp, home, repo, root, bin, env, profiles, releases, options, host, events, runner, git,
     run: extra => installPack({ ...options, ...extra }, host),
     fault: value => atomicJson(path.join(tmp, 'fault.json'), value),
     calls: () => fs.existsSync(path.join(tmp, 'calls.jsonl')) ? fs.readFileSync(path.join(tmp, 'calls.jsonl'), 'utf8').trim().split('\n').map(JSON.parse) : [] };
 }
 
-function addClaudeProfile(f, place) {
-  const prior = f.releases['v1.0.0'], folder = path.join(place, 'plugins/cache/mono-marketplace/mono/1.0.0');
+function addClaudeProfile(f, place, tag = 'v1.0.0') {
+  const prior = f.releases[tag], folder = path.join(place, 'plugins/cache/mono-marketplace/mono', prior.version);
   fs.mkdirSync(path.dirname(folder), { recursive: true }); fs.cpSync(prior.folder, folder, { recursive: true, verbatimSymlinks: true });
-  const entry = { source: { source: 'github', repo: 'darkdepot/mono', ref: prior.tag ?? 'v1.0.0' } };
+  const entry = { source: { source: 'github', repo: 'darkdepot/mono', ref: tag } };
   atomicJson(path.join(place, 'settings.json'), { extraKnownMarketplaces: { 'mono-marketplace': { ...entry, autoUpdate: false } } });
   atomicJson(path.join(place, 'plugins/known_marketplaces.json'), { 'mono-marketplace': entry });
   atomicJson(path.join(place, 'plugins/installed_plugins.json'), { plugins: { 'mono@mono-marketplace': [{ scope: 'user', installPath: folder, version: prior.version, gitCommitSha: prior.sha }] } });
@@ -700,9 +719,293 @@ function addRelease(f, version) {
   const git = (...args) => execFileSync('git', ['-C', f.repo, ...args], { env: f.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   fs.writeFileSync(path.join(f.repo, 'VERSION'), version + '\n'); git('add', '.'); git('commit', '-qm', version); git('tag', '-f', 'v' + version);
   const folder = path.join(f.tmp, version + '-extra'); fs.mkdirSync(folder);
-  execFileSync('tar', ['-xf', '-', '-C', folder], { input: execFileSync('git', ['-C', f.repo, 'archive', 'v' + version], { env: f.env }) });
+  execFileSync('tar', ['-xf', '-', '-C', folder], { input: execFileSync('git', ['-C', f.repo, 'archive', 'v' + version], { env: f.env, maxBuffer: 16 * 1024 * 1024 }) });
   f.releases['v' + version] = { version, folder, sha: git('rev-parse', 'HEAD') }; atomicJson(path.join(f.tmp, 'releases.json'), f.releases);
 }
+
+test('MONO-650 a failed first snapshot prevents installation from grandfathering a later report', async t => {
+  const f = fixture(t, { qaPublication: true });
+  const busy = path.join(f.root, 'qa/state-mutex.db');
+  fs.mkdirSync(busy, { recursive: true });
+  const first = await f.run();
+  assert.equal(first.outcome, 'rolled-back', JSON.stringify(first));
+  assert.match(first.reason, /legacy QA snapshot/);
+  fs.rmdirSync(busy);
+  const pass = writeQaFixtureInputs({ root: f.root, issue: 'TEST-1', head: 'a'.repeat(40),
+    base: 'b'.repeat(40), kind: 'no-behavior' });
+  atomicJson(path.join(pass.dir, 'task-report.json'), fixtureReport(pass));
+  addRelease(f, '1.2.0');
+  const later = await f.run({ tag: 'v1.2.0' });
+  assert.equal(later.outcome, 'installed', JSON.stringify(later));
+  assert.deepEqual(read(path.join(f.root, 'qa/legacy-publications.json')).passes, {});
+});
+
+test('MONO-650 a release with the tester enabled stops before replacement when its release key is missing', async t => {
+  const f = fixture(t);
+  const pass = writeQaFixtureInputs({ root: f.root, issue: 'TEST-1', head: 'a'.repeat(40),
+    base: 'b'.repeat(40), kind: 'no-behavior' });
+  atomicJson(f.options.config, pass.config);
+  const result = await f.run();
+  assert.equal(result.outcome, 'stopped', JSON.stringify(result));
+  assert.match(result.reason, /нужен ключ задачи выпуска/);
+  assert.deepEqual(result.places.map(row => row.actual), ['1.0.0', '1.0.0', '1.0.0']);
+  assert.ok(!fs.existsSync(path.join(f.root, 'landing/install/v1.1.0.progress.json')));
+});
+
+async function releaseQa(t, { legacy = false } = {}) {
+  const f = fixture(t, { tagInstaller: true });
+  const issue = 'TEST-650', merge = f.releases['v1.1.0'].sha;
+  const head = 'a'.repeat(40), base = f.releases['v1.0.0'].sha;
+  const config = path.join(f.tmp, '.agents/mono-workflow.config.json');
+  const pass = writeQaFixtureInputs({ root: f.root, issue, head, base, ...(legacy ? { kind: 'no-behavior' } : {}) });
+  atomicJson(config, { ...pass.config, deploy: { targets: [{ kind: 'pack' }] } });
+  const record = { issue, head, merge, targets: [{ recipe: { kind: 'pack' } }],
+    qaAdmission: { shipCertificate: pass.shipCertificate, state: read(path.join(f.root, 'qa/state.json')) } };
+  const recordFile = path.join(f.root, 'landing/deploy', `${head}.json`);
+  atomicJson(recordFile, record);
+  const script = path.join(f.repo, 'scripts/pack-install.mjs');
+  const { installPack: fromTag } = await import(pathToFileURL(script).href);
+  const runRelease = (extra, host) => fromTag({ ...f.options, config, issue, ...extra }, { ...f.host, ...host });
+  let publication;
+  if (legacy) publishPassFile({ ...pass, part: 'report', value: fixtureReport(pass) });
+  else {
+    const opened = openQaPass({ ...pass, family: 'claude', model: 'fixture-model', effort: 'high', mainVideo: pass.mainVideo });
+    writeFixtureVideo(pass.mainVideo);
+    recordStep({ ...pass, pass: opened.progress.pass, item: pass.item.id, result: 'passed' });
+    publishPassFile({ ...pass, part: 'report', value: fixtureReport(pass, opened) });
+    assert.equal(settlePass(pass).action, 'closed');
+    const bodyFile = path.join(f.tmp, 'readback.md'), downloadedFile = path.join(f.tmp, 'download.cast');
+    fs.writeFileSync(bodyFile, formatQaPublication(pass));
+    fs.copyFileSync(pass.mainVideo, downloadedFile);
+    publication = { ...pass, launchId: opened.launch.id, commentId: 'readback-comment', bodyFile, downloadedFile };
+  }
+  return { ...f, pass, issue, config, record, recordFile, runRelease, publication,
+    snapshotFile: path.join(f.root, LEGACY_PUBLICATIONS),
+    installProgress: path.join(f.root, 'landing/install/v1.1.0.progress.json'),
+    confirm: () => confirmQaPublication({ ...publication, attachmentId: 'readback-attachment' }),
+    revoke: () => assert.throws(() => confirmQaPublication(publication), /attachment is missing/),
+    manual: (...extra) => {
+      const run = spawnSync(process.execPath, [script, '--check-admission', '--root', f.root, '--repo', f.repo,
+        '--tag', 'v1.1.0', '--config', config, '--issue', issue, ...extra], { env: f.env, encoding: 'utf8', timeout: 30_000 });
+      assert.ifError(run.error);
+      const result = JSON.parse(run.stdout);
+      assert.equal(run.status, result.code);
+      return result;
+    },
+  };
+}
+
+function stoppedBeforeReplacing(result, reason, versions = ['1.0.0', '1.0.0', '1.0.0']) {
+  assert.equal(result.outcome, 'stopped', JSON.stringify(result));
+  assert.match(result.reason, reason);
+  assert.deepEqual(result.places.map(row => row.actual), versions);
+}
+
+test('MONO-650 manual and automatic installs read the current publication on every run, including no-op installs', async t => {
+  const f = await releaseQa(t);
+  f.confirm();
+  f.revoke();
+  stoppedBeforeReplacing(f.manual(), /не опубликовано/);
+  stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/);
+  assert.ok(!fs.existsSync(f.installProgress) && !fs.existsSync(f.snapshotFile));
+  assert.deepEqual(read(f.recordFile), f.record);
+  f.confirm();
+  assert.equal(f.manual().outcome, 'admitted');
+  assert.ok(!fs.existsSync(f.installProgress) && !fs.existsSync(f.snapshotFile));
+  const result = await f.runRelease();
+  assert.equal(result.outcome, 'installed', JSON.stringify(result));
+  const snapshot = fs.readFileSync(f.snapshotFile);
+  assert.deepEqual(JSON.parse(snapshot).passes, {}, 'new launch never belongs to the legacy snapshot');
+  f.revoke();
+  stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/, ['1.1.0', '1.1.0', '1.1.0']);
+  assert.deepEqual(fs.readFileSync(f.snapshotFile), snapshot);
+  assert.equal(read(f.installProgress).outcome, 'installed', 'a refused retry does not overwrite previous success');
+});
+
+test('MONO-650 wave verification and replay require admission before closing or replacing places', async t => {
+  const f = await releaseQa(t);
+  const archive = path.join(f.root, 'landing/installed', `${f.record.merge}.json`);
+  const host = { verifyDrain: async () => ({ code: 0 }), closeDrain: async args => {
+    atomicJson(archive, { evidence: args.evidence });
+    return { code: 0 };
+  } };
+  f.confirm();
+  stoppedBeforeReplacing(await f.runRelease({ wave: true }, { ...host, verifyDrain: async () => {
+    f.revoke(); return { code: 0 };
+  } }), /не опубликовано/);
+  assert.ok(!fs.existsSync(archive));
+  assert.equal(read(f.installProgress).phase, 'install');
+  assert.equal(read(f.installProgress).outcome, undefined);
+  f.confirm();
+  assert.equal((await f.runRelease({ wave: true }, host)).outcome, 'installed');
+  assert.ok(fs.existsSync(archive));
+  f.revoke();
+  stoppedBeforeReplacing(await f.runRelease({ wave: true }, { ...host, closeDrain: () => assert.fail('replayed a closed wave without admission') }),
+    /не опубликовано/, ['1.1.0', '1.1.0', '1.1.0']);
+});
+
+test('MONO-650 a partial installation waits for holders and rechecks before resuming', async t => {
+  const f = await releaseQa(t);
+  f.confirm();
+  let processReads = 0;
+  // The first Claude profile can update. A Codex holder appears before the second.
+  const first = await f.runRelease({}, { processes: () => ++processReads >= 3 ?
+    [{ command: 'codex exec', pid: 12345 }] : [], cwdOf: () => f.tmp });
+  assert.equal(first.outcome, 'waiting', JSON.stringify(first));
+  assert.deepEqual(first.places.map(row => row.actual), ['1.1.0', '1.0.0', '1.0.0']);
+  f.revoke();
+  stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/, ['1.1.0', '1.0.0', '1.0.0']);
+  assert.equal(read(f.installProgress).phase, 'install');
+  assert.equal(read(f.installProgress).outcome, undefined);
+  f.confirm();
+  assert.equal((await f.runRelease()).outcome, 'installed');
+});
+
+test('MONO-650 revoking publication waits for replacement under the QA and settings locks', async t => {
+  const f = await releaseQa(t);
+  f.confirm();
+  const revokeScript = path.join(f.tmp, 'revoke.mjs'), resultFile = path.join(f.tmp, 'revocation-result.json');
+  const settingsLock = path.join(path.dirname(f.config), 'mono-workflow.settings.lock');
+  fs.writeFileSync(revokeScript, `import fs from 'node:fs';
+import { confirmQaPublication } from ${JSON.stringify(new URL('./qa-publication.mjs', import.meta.url).href)};
+fs.writeFileSync(${JSON.stringify(path.join(f.tmp, 'revocation-started'))}, '');
+try { confirmQaPublication(${JSON.stringify(f.publication)}); }
+catch (error) { fs.writeFileSync(${JSON.stringify(resultFile)}, JSON.stringify(error.message)); }`);
+  f.fault({ revokeScript, settingsLock });
+  const installed = await f.runRelease();
+  assert.equal(installed.outcome, 'installed', JSON.stringify(installed));
+  assert.deepEqual(read(path.join(f.tmp, 'replacement-observed.json')), { started: true, settled: false, settingsLocked: true });
+  for (const until = Date.now() + 3000; !fs.existsSync(resultFile) && Date.now() < until;)
+    await new Promise(resolve => setTimeout(resolve, 20));
+  assert.match(read(resultFile), /attachment is missing/);
+  stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/, ['1.1.0', '1.1.0', '1.1.0']);
+});
+
+test('MONO-650 installs from the merged Deploy run after an unmerged run was superseded', async t => {
+  const f = await releaseQa(t);
+  const head = 'b'.repeat(40), file = path.join(path.dirname(f.recordFile), `${head}.json`);
+  const pr = 465, superseded = { issue: f.issue, head, pr, supersededBy: f.record.head, closedAt: Date.now() };
+  atomicJson(file, superseded);
+  fs.unlinkSync(f.recordFile);
+  stoppedBeforeReplacing(await f.runRelease(), /найдено 0/);
+  atomicJson(f.recordFile, { ...f.record, pr });
+  stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/);
+  f.confirm();
+  const result = await f.runRelease();
+  assert.equal(result.outcome, 'installed', JSON.stringify(result));
+  assert.ok(result.places.every(place => place.actual === '1.1.0' && place.verified));
+  assert.deepEqual(read(file), superseded);
+});
+
+test('MONO-650 release lookup binds the unique deploy run to the last first-parent VERSION change', async t => {
+  const f = await releaseQa(t);
+  f.confirm();
+  stoppedBeforeReplacing(await f.run({ config: f.config, issue: f.issue }), /из проверенной копии/);
+  fs.unlinkSync(f.recordFile);
+  stoppedBeforeReplacing(await f.runRelease(), /найдено 0/);
+  atomicJson(f.recordFile, f.record);
+  const another = 'b'.repeat(40), otherFile = path.join(path.dirname(f.recordFile), `${another}.json`);
+  atomicJson(otherFile, { ...f.record, head: another });
+  stoppedBeforeReplacing(await f.runRelease(), /найдено 2/);
+  atomicJson(otherFile, { ...f.record, head: another, merge: f.releases['v1.0.0'].sha });
+  stoppedBeforeReplacing(await f.runRelease(), /не является последним изменением VERSION/);
+  fs.unlinkSync(otherFile);
+  atomicJson(f.recordFile, { ...f.record, merge: another });
+  stoppedBeforeReplacing(await f.runRelease(), /не является последним изменением VERSION/);
+  atomicJson(f.recordFile, f.record);
+
+  // The old merge stays an ancestor and wrote the very same version string.
+  fs.writeFileSync(path.join(f.repo, 'VERSION'), '1.0.0\n');
+  f.git('commit', '-qam', 'revert release version');
+  fs.writeFileSync(path.join(f.repo, 'VERSION'), '1.1.0\n');
+  f.git('commit', '-qam', 'release again');
+  f.git('tag', '-f', 'v1.1.0');
+  stoppedBeforeReplacing(await f.runRelease(), /не является последним изменением VERSION/);
+});
+
+test('MONO-650 verified tag checkout can also hold the tracked product settings', async t => {
+  const f = await releaseQa(t);
+  f.confirm();
+  const config = path.join(f.repo, '.agents/mono-workflow.config.json');
+  atomicJson(config, read(f.config));
+  f.git('add', '.agents/mono-workflow.config.json');
+  f.git('commit', '--amend', '--no-edit');
+  f.git('tag', '-f', 'v1.1.0');
+  atomicJson(f.recordFile, { ...f.record, merge: f.git('rev-parse', 'HEAD') });
+  assert.equal(f.manual('--config', config).outcome, 'admitted');
+  fs.appendFileSync(path.join(f.repo, 'scripts/qa-gate.mjs'), '\n// A local change\n');
+  stoppedBeforeReplacing(f.manual('--config', config), /qa-gate\.mjs: content differs/);
+});
+
+test('MONO-650 retry recovers a dead installer settings lock and rechecks publication', async t => {
+  const f = await releaseQa(t);
+  const lock = path.join(path.dirname(f.config), 'mono-workflow.settings.lock');
+  atomicJson(lock, { packInstall: true, pid: 1_900_000_000, processGroup: 1_900_000_000,
+    procStart: 'Mon Jan  1 00:00:00 2024', lockId: 'interrupted-installer' });
+  stoppedBeforeReplacing(f.manual(), /не опубликовано/);
+  assert.ok(!fs.existsSync(lock));
+  f.confirm();
+  assert.equal(f.manual().outcome, 'admitted');
+});
+
+test('MONO-650 first install can admit a legacy pass, records it once and uses the Ship fallback only when needed', async t => {
+  const f = await releaseQa(t, { legacy: true });
+  const { qaAdmission, ...old } = f.record;
+  atomicJson(f.recordFile, old);
+  stoppedBeforeReplacing(await f.runRelease(), /нужен сертификат Ship/);
+  assert.ok(!fs.existsSync(f.snapshotFile));
+  const shipCertificate = path.join(f.tmp, 'ship.md');
+  fs.writeFileSync(shipCertificate, qaAdmission.shipCertificate);
+  assert.equal(f.manual('--ship-certificate', shipCertificate).outcome, 'admitted');
+  assert.ok(!fs.existsSync(f.snapshotFile));
+  const installed = await f.runRelease({ shipCertificate });
+  assert.equal(installed.outcome, 'installed', JSON.stringify(installed));
+  const snapshot = fs.readFileSync(f.snapshotFile);
+  assert.deepEqual(Object.keys(JSON.parse(snapshot).passes), [`${f.issue}/${f.record.head}/task`]);
+  assert.equal((await f.runRelease({ shipCertificate })).outcome, 'installed');
+  assert.deepEqual(fs.readFileSync(f.snapshotFile), snapshot);
+});
+
+for (const mode of ['earlier', 'pending']) test(`MONO-650 ${mode} still requires a release key, but installs without QA admission`, async t => {
+  const f = await releaseQa(t);
+  const green = [{ issue: f.issue, head: f.record.head }];
+  if (mode === 'earlier') atomicJson(path.join(f.root, 'qa/tester-default.json'), { since: new Date().toISOString(), connected: false, green });
+  else atomicJson(path.join(f.root, 'qa/setup.json'), { attempts: [{ id: 'setup', outcome: 'written', green }] });
+  stoppedBeforeReplacing(await f.runRelease({ issue: undefined }), /нужен ключ задачи выпуска/);
+  assert.equal((await f.runRelease()).outcome, 'installed');
+});
+
+test('MONO-650 pack installs without a release key when beforeMerge is off, and true downgrades also skip admission', async t => {
+  const f = await releaseQa(t);
+  const config = read(f.config);
+  atomicJson(f.config, { ...config, qa: { ...config.qa, beforeMerge: false } });
+  assert.equal((await f.runRelease({ issue: undefined })).outcome, 'installed');
+  atomicJson(f.config, config);
+  const result = await f.runRelease({ issue: undefined, tag: 'v1.0.0' });
+  assert.equal(result.outcome, 'installed', JSON.stringify(result));
+  assert.ok(result.places.every(place => place.actual === '1.0.0'));
+});
+
+test('MONO-650 recovery of an interrupted rollback remains available after publication is withdrawn', async t => {
+  const f = await releaseQa(t);
+  f.confirm();
+  assert.equal((await f.runRelease()).outcome, 'installed');
+  f.revoke();
+  const { outcome, ...progress } = read(f.installProgress);
+  atomicJson(f.installProgress, { ...progress, phase: 'rollback' });
+  const result = await f.runRelease({ issue: undefined });
+  assert.equal(result.outcome, 'rolled-back', JSON.stringify(result));
+  assert.ok(result.places.every(place => place.actual === '1.0.0'));
+  stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/);
+});
+
+test('MONO-650 mixed upgrade and downgrade still requires admission before any replacement', async t => {
+  const f = await releaseQa(t);
+  addRelease(f, '1.2.0');
+  addClaudeProfile(f, f.profiles[0], 'v1.2.0');
+  f.git('checkout', '--detach', 'v1.1.0');
+  stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/, ['1.2.0', '1.0.0', '1.0.0']);
+});
 
 test('review regression: older-tag extensions survive newer records and absent historical places stop', async t => {
   const f = fixture(t); assert.equal((await f.run()).outcome, 'installed');
