@@ -254,12 +254,14 @@ function restoreVoidable(file, bytes) {
 }
 // Restore earlier evidence and quarantine additions within the scope recorded by the marker.
 export function evidenceTouched(snapshot, evidenceRoot, pinsFile, historyDirectories = null) {
-  return reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories).touched;
+  const snapshotRoot = historyDirectories ? resolvedLocation(evidenceRoot) : evidenceRoot;
+  return reconcileEvidence(snapshot, snapshotRoot, pinsFile, historyDirectories).touched;
 }
 
-function reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories, afterRestore) {
-  if (historyDirectories) evidenceRoot = resolvedLocation(evidenceRoot);
-  const touched = [];
+const changedEvidence = paths => `evidence changed during host verification: ${paths.join(", ")}`;
+
+function reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories, afterRestore, changedRoots = []) {
+  const touched = [...changedRoots];
   const before = new Map(), directoryModes = new Map();
   for (const [file, record] of snapshot) {
     if (record.hash === "directory") directoryModes.set(file, record.mode);
@@ -387,7 +389,7 @@ function reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories,
     }
   }
   for (const file of failures) touched.push(`${label(file)} (unavailable)`);
-  return { touched: touched.length ? `evidence changed during host verification: ${[...new Set(touched)].join(", ")}` : null,
+  return { touched: touched.length ? changedEvidence([...new Set(touched)]) : null,
     incomplete: failures.size > 0 };
 }
 // MONO-482 review: the marker and its snapshot are written under the root's launch.lock, the lock every resume that
@@ -434,6 +436,35 @@ function evidenceRoots(root) {
     if (typeof evidenceRoot === "string" && path.isAbsolute(evidenceRoot)) roots.add(evidenceRoot);
   }
   return roots;
+}
+
+function evidenceRootBinding(pinnedPath) {
+  const realPath = resolvedLocation(pinnedPath);
+  const stat = fs.lstatSync(realPath, { throwIfNoEntry: false });
+  if (stat && !stat.isDirectory()) throw new Error(`invalid evidence directory: ${pinnedPath}`);
+  return { pinnedPath, realPath, dev: stat?.dev ?? null, ino: stat?.ino ?? null };
+}
+
+function sameEvidenceRoot(binding, pathname) {
+  try {
+    const current = evidenceRootBinding(pathname);
+    return current.realPath === binding.realPath && current.dev === binding.dev && current.ino === binding.ino;
+  } catch { return false; }
+}
+
+function originalHostRoot(state, fallback) {
+  return state.evidenceRoots?.[0].realPath ?? (state.historyDirectories ? resolvedLocation(fallback) : fallback);
+}
+
+function reconcileHostEvidence(state, evidenceRoot, pinsFile, afterRestore) {
+  // Use the paths captured at opening even if an alias now resolves elsewhere.
+  // If a captured directory itself was replaced, leave the snapshot for recovery without writing into the replacement.
+  const roots = state.evidenceRoots ?? [];
+  const changed = roots.filter(binding => !sameEvidenceRoot(binding, binding.pinnedPath));
+  const unavailable = changed.filter(binding => !sameEvidenceRoot(binding, binding.realPath));
+  const changedRoots = changed.map(binding => binding.pinnedPath);
+  if (unavailable.length) return { touched: changedEvidence(changedRoots), incomplete: true };
+  return reconcileEvidence(state.snapshot ?? [], evidenceRoot, pinsFile, state.historyDirectories, afterRestore, changedRoots);
 }
 
 export class RoundWaiting extends Error {}
@@ -501,7 +532,7 @@ function hostRunNeedsShipLock(root) {
 }
 
 export function openHostRun(evidenceRoot, collectionId, pinsFile, options) {
-  const marker = hostRunMarker(evidenceRoot, collectionId), root = hostRunRoot(pinsFile);
+  const root = hostRunRoot(pinsFile);
   const openMarker = () => {
     settleRetiredHostRunsSync(root);
     const open = hostRunsInProgress(root);
@@ -510,10 +541,12 @@ export function openHostRun(evidenceRoot, collectionId, pinsFile, options) {
     const collecting = runningCollection(root, run => run.pins.file !== pinsFile);
     if (collecting) throw new HostRunBusy(`collection ${collecting.collectionId} is running for another attempt; ` +
       "nothing ran and no round is spent, request this head again after it ends");
-    const snapshotRoot = resolvedLocation(evidenceRoot);
-    const coveredRoots = new Set([snapshotRoot, ...Array.from(evidenceRoots(root), resolvedLocation)]);
-    const historyDirectories = Array.from(coveredRoots, directory => path.join(directory, "history"));
+    const marker = hostRunMarker(resolvedLocation(evidenceRoot), collectionId);
     fs.mkdirSync(path.dirname(marker), { recursive: true });
+    // First binding is the running attempt's root. Preserve each alias, even when several share one history.
+    const bindings = Array.from(new Set([evidenceRoot, ...evidenceRoots(root)]), evidenceRootBinding);
+    const snapshotRoot = bindings[0].realPath;
+    const historyDirectories = [...new Set(bindings.map(({ realPath }) => path.join(realPath, "history")))];
     const startedAt = new Date().toISOString();
     // Record modes alongside file snapshots so settlement can distinguish an existing read-only directory from lost access.
     const directories = new Map();
@@ -524,7 +557,7 @@ export function openHostRun(evidenceRoot, collectionId, pinsFile, options) {
     reader.stat(path.join(snapshotRoot, "verification"));
     const snapshot = evidenceSnapshot(snapshotRoot, pinsFile, historyDirectories, reader);
     for (const [file] of snapshot) directories.delete(file);
-    const state = { collectionId, pinsFile, group: null, startedAt, historyDirectories,
+    const state = { collectionId, pinsFile, group: null, startedAt, historyDirectories, evidenceRoots: bindings,
       snapshot: snapshot.concat([...directories]) };
     atomicJson(marker, state);
     options?.onOpen?.(state);
@@ -556,11 +589,11 @@ export function settleRetiredHostRunsSync(root) {
       } catch { continue; }
       if (live) continue;
     }
-    const evidenceRoot = path.dirname(path.dirname(marker));
+    const evidenceRoot = originalHostRoot(state, path.dirname(path.dirname(marker)));
     const checkout = hostRunCheckout(evidenceRoot, state.collectionId);
-    const settled = reconcileEvidence(state.snapshot ?? [], evidenceRoot, state.pinsFile, state.historyDirectories,
+    const settled = reconcileHostEvidence(state, evidenceRoot, state.pinsFile,
       restore => restore(checkout, () => removeHostCheckout(evidenceRoot, state.collectionId)));
-    if (!settled.incomplete) fs.rmSync(marker, { force: true });
+    if (!settled.incomplete) fs.rmSync(path.join(evidenceRoot, "verification", path.basename(marker)), { force: true });
   }
 }
 // The host-run markers of every attempt of the root (each attempt's pinned evidence root).
@@ -597,8 +630,8 @@ export async function stopHostGroup(group, procStart = null) {
 export async function recoverHostRun(evidenceRoot, collectionId, pinsFile, { afterStop, binding, markerState } = {}) {
   const state = markerState ?? readRunRecord(hostRunMarker(evidenceRoot, collectionId));
   if (!state || state.collectionId !== collectionId || (state.pinsFile ?? pinsFile) !== pinsFile) return null;
-  // The gate snapshots the resolved evidence root: a request path through a symlink must compare the same files.
-  evidenceRoot = fs.realpathSync(evidenceRoot);
+  // Legacy markers predate the root binding.
+  evidenceRoot = state.evidenceRoots ? originalHostRoot(state, evidenceRoot) : fs.realpathSync(evidenceRoot);
   const marker = hostRunMarker(evidenceRoot, collectionId);
   // A marker without a group was written before the run was released: nothing ran.
   if (state.group !== null) {
@@ -610,9 +643,11 @@ export async function recoverHostRun(evidenceRoot, collectionId, pinsFile, { aft
   // Cold recovery rechecks the marker under launch.lock so it cannot reapply a snapshot
   // after another process has already restored it.
   const settle = () => {
+    const ownRoot = state.evidenceRoots?.[0];
+    if (ownRoot && !sameEvidenceRoot(ownRoot, evidenceRoot)) throw new Error(changedEvidence([ownRoot.pinnedPath]));
     const snapshot = state.snapshot ?? [];
     const foreignHeads = new Set(snapshot.filter(([, record]) => isForeignHead(record)).map(([file]) => file));
-    const { touched, incomplete } = reconcileEvidence(snapshot, evidenceRoot, pinsFile, state.historyDirectories, () => {
+    const { touched, incomplete } = reconcileHostEvidence(state, evidenceRoot, pinsFile, () => {
       removeHostCheckout(evidenceRoot, collectionId);
       for (const directory of [evidenceRoot, path.join(evidenceRoot, "history")])
         for (const name of directoryEntries(directory).filter(name => name.endsWith(".json"))) {
@@ -652,10 +687,14 @@ function settleUnderLock(root, marker, action) {
 // The live gate has the original snapshot. The disk marker is only an integrity check;
 // a changed or missing marker cannot authorize skipping settlement or replace the snapshot.
 export function settleHostRun(evidenceRoot, collectionId, pinsFile, { keepMarker = false, reread, markerState } = {}) {
-  const root = hostRunRoot(pinsFile), marker = hostRunMarker(evidenceRoot, collectionId);
+  const root = hostRunRoot(pinsFile);
   const unavailable = message => ({ touched: `evidence changed during host verification: marker unavailable: ${message}` });
   if (reread && !markerState) return { ...unavailable("missing live snapshot"), pending: true };
   return withLockSync(path.join(root, "launch.lock"), () => {
+    const ownRoot = markerState?.evidenceRoots?.[0];
+    const markerRoot = ownRoot?.realPath ?? evidenceRoot;
+    if (ownRoot && !sameEvidenceRoot(ownRoot, markerRoot)) return { touched: changedEvidence([ownRoot.pinnedPath]), pending: true };
+    const marker = hostRunMarker(markerRoot, collectionId);
     let current, markerError, inaccessible = false;
     try {
       const stat = fs.lstatSync(marker, { throwIfNoEntry: false });
@@ -670,11 +709,12 @@ export function settleHostRun(evidenceRoot, collectionId, pinsFile, { keepMarker
     const state = markerState ?? current;
     if (!state) return inaccessible ? unavailable(markerError) : { gone: true };
     if (state.collectionId !== collectionId || state.pinsFile !== pinsFile) return null;
-    const checkout = hostRunCheckout(evidenceRoot, collectionId);
+    const snapshotRoot = originalHostRoot(state, evidenceRoot);
+    const checkout = hostRunCheckout(snapshotRoot, collectionId);
     const retain = keepMarker || inaccessible;
-    const { touched, incomplete } = reconcileEvidence(state.snapshot ?? [], evidenceRoot, pinsFile, state.historyDirectories,
-      restore => { if (!keepMarker) restore(checkout, () => removeHostCheckout(evidenceRoot, collectionId)); });
-    const read = incomplete || markerError ? undefined : reread?.();
+    const { touched, incomplete } = reconcileHostEvidence(state, snapshotRoot, pinsFile,
+      restore => { if (!keepMarker) restore(checkout, () => removeHostCheckout(snapshotRoot, collectionId)); });
+    const read = touched || markerError ? undefined : reread?.();
     let pending = retain || incomplete;
     try {
       if (!pending) fs.rmSync(marker, { force: true });

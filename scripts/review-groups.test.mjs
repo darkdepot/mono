@@ -242,6 +242,79 @@ test('MONO-489: host snapshots restore shared and separate receipt histories byt
   }
 });
 
+for (const recover of [false, true]) {
+  test(`MONO-661: ${recover ? 'recovery' : 'settlement'} checks the original peer evidence directory`, async t => {
+    const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-evidence-binding-')));
+    t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+    const own = path.join(scratch, 'own'), peer = path.join(scratch, 'peer');
+    const old = path.join(scratch, 'old'), replacement = path.join(scratch, 'replacement');
+    const root = path.join(scratch, 'root'), pins = path.join(root, 'dispatch/MONO-1-a1/pins.json');
+    const peerPins = path.join(root, 'dispatch/MONO-2-a1/pins.json');
+    for (const [file, evidenceRoot] of [[pins, own], [peerPins, peer]]) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify({ evidenceRoot }));
+    }
+    for (const directory of [old, replacement]) fs.mkdirSync(path.join(directory, 'history'), { recursive: true });
+    const original = path.join(old, 'history', 'saved.json'), unrelated = path.join(replacement, 'history', 'unrelated.json');
+    fs.writeFileSync(original, '{"fixture":"original bytes"}\n');
+    fs.writeFileSync(unrelated, '{"fixture":"unrelated bytes"}\n');
+    fs.symlinkSync(old, peer);
+
+    const id = `preflight-collect:${'a'.repeat(40)}:1`;
+    openHostRun(own, id, pins);
+    assert.equal(settleHostRun(own, id, pins).touched, null, 'an unchanged alias is valid');
+
+    let markerState;
+    const marker = openHostRun(own, id, pins, { onOpen: state => { markerState = state; } });
+    fs.unlinkSync(peer);
+    fs.symlinkSync(replacement, peer);
+    if (recover) fs.appendFileSync(original, '\n');
+
+    const touched = recover ? await recoverHostRun(own, id, pins) : settleHostRun(own, id, pins, {
+      markerState,
+      reread: () => assert.fail('context reads are blocked after a root change'),
+    }).touched;
+    assert.match(touched, /evidence changed during host verification/);
+    assert.ok(touched.includes(peer), 'the diagnostic identifies the pinned path');
+    assert.equal(fs.readFileSync(original, 'utf8'), '{"fixture":"original bytes"}\n');
+    assert.equal(fs.readFileSync(unrelated, 'utf8'), '{"fixture":"unrelated bytes"}\n');
+    assert.equal(fs.existsSync(path.join(replacement, 'quarantine')), false);
+    assert.equal(fs.existsSync(marker), false);
+  });
+}
+
+test('MONO-661: replacement at the original evidence path keeps the snapshot pending', t => {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-evidence-replaced-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const own = path.join(scratch, 'own'), peer = path.join(scratch, 'peer'), moved = path.join(scratch, 'moved');
+  const pins = path.join(scratch, 'root/dispatch/MONO-1-a1/pins.json');
+  const peerPins = path.join(scratch, 'root/dispatch/MONO-2-a1/pins.json');
+  for (const [file, evidenceRoot] of [[pins, own], [peerPins, peer]]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ evidenceRoot }));
+  }
+  const receipt = path.join(peer, 'history', 'saved.json');
+  fs.mkdirSync(path.dirname(receipt), { recursive: true });
+  fs.writeFileSync(receipt, '{"fixture":"original bytes"}\n');
+  const id = `preflight-collect:${'a'.repeat(40)}:1`, marker = openHostRun(own, id, pins);
+  fs.renameSync(peer, moved);
+  fs.mkdirSync(path.dirname(receipt), { recursive: true });
+  fs.writeFileSync(receipt, '{"fixture":"replacement bytes"}\n');
+
+  const { touched, pending } = settleHostRun(own, id, pins);
+  assert.match(touched, /evidence changed during host verification/);
+  assert.ok(touched.includes(peer));
+  assert.equal(pending, true);
+  assert.equal(fs.existsSync(marker), true);
+  assert.equal(fs.readFileSync(receipt, 'utf8'), '{"fixture":"replacement bytes"}\n');
+
+  fs.renameSync(peer, path.join(scratch, 'replacement'));
+  fs.renameSync(moved, peer);
+  assert.equal(settleHostRun(own, id, pins).touched, null);
+  assert.equal(fs.readFileSync(receipt, 'utf8'), '{"fixture":"original bytes"}\n');
+  assert.equal(fs.existsSync(marker), false);
+});
+
 test('MONO-489: a legacy marker settles only the shared history in its original snapshot', async t => {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-host-legacy-history-')));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));

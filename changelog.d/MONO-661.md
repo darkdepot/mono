@@ -3,3 +3,5 @@ Host verification and collections for other attempts in the same orchestrator ro
 An unreadable head receipt backed exclusively by another attempt's history in the same evidence root no longer blocks host verification or editorial task changes. Host verification checks any newly readable copy against the original history bytes. Editorial task changes use history receipts as candidates and check any matching mutable copy for conflicts.
 
 The live gate and its collector retain the original verification snapshot in memory. Changes to the on-disk marker fail verification, and settlement still restores covered evidence from that snapshot.
+
+Host verification binds each pinned evidence path to the real directory captured at opening. A changed binding fails verification, and settlement stays with the original directory.
