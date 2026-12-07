@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
 import { compareScreenComposition } from '../qa-screen.mjs';
+import { launchGptQa } from '../qa-gpt-launch.mjs';
 
 // Read-only deploy preparation; the caller supplies the freshly read PR head.
 // MONO-532 (R9): the attempt (issue and head) decides the earlier order, against the host's own records.
@@ -56,7 +57,7 @@ export function rollbackCheck(root) {
       if (!present(path.join(dir, `${scope}-progress.json`)) || !present(report)) continue;
       // The gate reads a progress file only on the new rules (kind); a kind-less build reads alike in 0.58 and 0.59.
       let expected = null; try { expected = JSON.parse(fs.readFileSync(path.join(dir, `${scope}-expected.json`), 'utf8')); } catch {}
-      if (expected && newRulesBuild(dir, scope, expected) === false) continue;
+      if (expected && expected.hostRunner !== 'gpt' && newRulesBuild(dir, scope, expected) === false) continue;
       let bytes = null; try { bytes = fs.readFileSync(report); } catch {}
       const reason = bytes ? openPassReason(root, issue, head, scope, bytes) : `${scope}-report.json on ${head} is unreadable`;
       if (reason) held.push({ issue, head, scope, reason });
@@ -112,7 +113,7 @@ function progress(action, args) {
 
 async function launchClaudeQa(identity, args) {
   const route = await prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file: args.config,
-    definition: args.definition, name: args.name, 'session-started': args['session-started'] });
+    expectedEngine: 'claude', definition: args.definition, name: args.name, 'session-started': args['session-started'] });
   const recordingExtension = args.recording;
   const videoOmissionReason = args['video-omission-reason'];
   if ((recordingExtension === undefined) === (videoOmissionReason === undefined) ||
@@ -138,6 +139,7 @@ if (isMain(import.meta.url)) {
       ' | check-owner --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --config <file> --family gpt|claude --model <session model> --effort <session effort>' +
       ' | open --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> --family gpt|claude --model <session model> --effort <session effort> (--main-video <path> | --video-omission-reason <text>)' +
       ' | launch-claude --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> --definition <file> --name <agent> --session-started <ISO> (--recording cast|webm|mp4 | --video-omission-reason <text>)' +
+      ' | launch-gpt --root <root> --issue <KEY> --head <SHA> [--scope task|project] --repo <checkout> --config <file> --expected <json> --issue-file <markdown> [--ship-report <file>] [--video-omission-reason <text>]' +
       ' | verify-claude --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --agent-id <id> --log <jsonl>' +
       ' | publication-body --root <root> --issue <KEY> --head <SHA> [--scope task|project]' +
       ' | confirm-publication --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --comment-id <id> --body-file <file> [--attachment-id <id> --downloaded-file <path>] [--ship-report <file>]' +
@@ -171,11 +173,12 @@ if (isMain(import.meta.url)) {
       for (const key of ['root', 'issue', 'head']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       if (['start', 'settle'].includes(argv[0]) && !args.config) throw new Error(`${usage}\nmissing --config`);
       console.log(JSON.stringify(progress(argv[0], args)));
-    } else if (['open', 'check-owner', 'launch-claude', 'verify-claude', 'publication-body', 'confirm-publication'].includes(command)) {
+    } else if (['open', 'check-owner', 'launch-claude', 'launch-gpt', 'verify-claude', 'publication-body', 'confirm-publication'].includes(command)) {
       const flags = {
         open: ['config', 'family', 'model', 'effort', 'main-video', 'video-omission-reason'],
         'check-owner': ['config', 'family', 'model', 'effort', 'launch-id'],
         'launch-claude': ['config', 'definition', 'name', 'session-started', 'recording', 'video-omission-reason'],
+        'launch-gpt': ['config', 'repo', 'expected', 'issue-file', 'ship-report', 'video-omission-reason'],
         'verify-claude': ['launch-id', 'agent-id', 'log'],
         'publication-body': [],
         'confirm-publication': ['launch-id', 'comment-id', 'body-file', 'attachment-id', 'downloaded-file', 'ship-report'],
@@ -194,6 +197,9 @@ if (isMain(import.meta.url)) {
       } else if (command === 'launch-claude') {
         if (!args.config) throw new Error(`${usage}\nmissing --config`);
         console.log(JSON.stringify(await launchClaudeQa(identity, args)));
+      } else if (command === 'launch-gpt') {
+        for (const key of ['config', 'repo', 'expected', 'issue-file']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
+        console.log(JSON.stringify(await launchGptQa(identity, args)));
       } else if (command === 'verify-claude') {
         const launch = readQaLaunch({ ...identity, launchId: args['launch-id'] });
         if (!launch.agent) throw new Error(`qa (${launch.model}): запись запуска не относится к помощнику Claude`);
@@ -262,6 +268,8 @@ if (isMain(import.meta.url)) {
   } catch (error) {
     // MONO-520 (U7): a refusal prints the gate state with its four lists before the reason.
     if (error.qa) console.log(JSON.stringify(error.qa));
-    console.error(error.message); process.exitCode = 1;
+    console.error(error.message);
+    const interruption = error.cause?.code === 'QA_RECIPE_INTERRUPTED' ? error.cause.signal : null;
+    process.exitCode = interruption ? (interruption === 'SIGINT' ? 130 : 143) : 1;
   }
 }

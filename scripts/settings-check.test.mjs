@@ -1003,3 +1003,37 @@ test('MONO-581 ship: a scoped startup check still reports an invalid models sect
   const result = await settingsCheck({ ...f.options, roles: ['qa'] });
   assert.deepEqual(result.errors, ['models: pairingAccepted must be an array']);
 });
+
+test('MONO-585: web and mobile refuse GPT QA during choice, settings rewrite and startup even with the merge gate off', async t => {
+  const reason = /qa \(.*\): тестировщик на GPT для web и mobile ещё не выпущен/;
+  for (const mode of ['web', 'mobile']) {
+    const qa = { mode, beforeMerge: false, install: [], start: 'fixture $QA_PORT',
+      ready: { command: 'fixture', identity: 'fixture' }, data: { source: 'synthetic', description: 'fixture' },
+      forbiddenActions: ['No external writes'] };
+    const fresh = fixture(t, { qa });
+    const initial = fresh.bytes();
+    await assert.rejects(chooseQa(fresh), reason);
+    assert.equal(fresh.bytes(), initial);
+    assert.equal(fs.existsSync(path.join(fresh.repo, CHOICES_FILE)), false);
+    const f = fixture(t, oldShape({ qa, models: { roles: { qa: { model: 'gpt-latest' } } } }));
+    const before = f.bytes(), choices = path.join(f.repo, CHOICES_FILE);
+    fs.writeFileSync(choices, '{"design":{"tool":"figma"}}\n');
+    const beforeChoices = fs.readFileSync(choices, 'utf8');
+    const check = await settingsCheck({ ...f.options, roles: ['qa'] });
+    assert.match(check.errors.join('\n'), reason);
+    assert.match((await settingsCheck(f.options)).errors.join('\n'), reason);
+    await assert.rejects(chooseQa(f), reason);
+    await assert.rejects(settingsApply({ ...f.options, consent: check.consent, rewrite: true }), reason);
+    assert.equal(f.bytes(), before);
+    assert.equal(fs.readFileSync(choices, 'utf8'), beforeChoices);
+    await settingsChoose({ ...f.options, values: { 'design.tool': 'paper' } });
+    assert.equal(readSettings({ worktree: f.repo }).merged.design.tool, 'paper');
+
+    const disabledClaude = fixture(t, { qa, models: { roles: { qa: {
+      engine: 'claude', model: 'claude-fixture-removed-model', effort: 'high',
+    } } } });
+    assert.deepEqual((await settingsCheck(disabledClaude.options)).errors, []);
+    assert.match((await settingsCheck({ ...disabledClaude.options, roles: ['qa'] })).errors.join('\n'),
+      /claude-fixture-removed-model.*qa/);
+  }
+});

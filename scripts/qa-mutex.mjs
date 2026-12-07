@@ -42,8 +42,7 @@ function realFolder(root, parts) {
   return dir;
 }
 
-function hold(file, label, action, busyMs) {
-  if (held.has(file)) return action();
+function acquire(file, label, busyMs) {
   const db = database(file);
   try {
     db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.trunc(busyMs))}`);
@@ -53,9 +52,19 @@ function hold(file, label, action, busyMs) {
       throw error;
     }
     held.add(file);
-    try { return action(); }
-    finally { held.delete(file); try { db.exec("ROLLBACK"); } catch {} }
-  } finally { db.close(); }
+  } catch (error) { db.close(); throw error; }
+  return () => {
+    held.delete(file);
+    try { db.exec("ROLLBACK"); } catch {}
+    db.close();
+  };
+}
+
+function hold(file, label, action, busyMs) {
+  if (held.has(file)) return action();
+  const release = acquire(file, label, busyMs);
+  try { return action(); }
+  finally { release(); }
 }
 
 // Runs the synchronous `action` while this process holds the mutex of qa/<KEY>/; waits up to `busyMs` for another.
@@ -75,4 +84,11 @@ export function withTaskMutexes(root, issues, action) {
 export const STATE_MUTEX_FILE = "state-mutex.db";
 export function withStateMutex(root, action, { busyMs = MUTEX_BUSY_MS } = {}) {
   return hold(path.join(realFolder(root, ["qa"]), STATE_MUTEX_FILE), "qa/state.json", action, busyMs);
+}
+
+export async function withTerminalRecipeMutex(root, action) {
+  const dir = realFolder(root, ["qa"]);
+  const release = acquire(path.join(dir, "terminal-recipe-mutex.db"), "terminal QA recipe", 0);
+  try { return await action(); }
+  finally { release(); }
 }

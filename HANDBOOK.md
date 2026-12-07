@@ -527,8 +527,11 @@ Ready — готовность, не старт: обычный проект и 
 
 ## QA перед вливанием
 
-После зелёного ship оркестратор подключённого продукта зовёт `mono:qa` на хосте;
-с `qa.earlyStart: true` (по умолчанию выключено) раньше, после подтверждённого
+После зелёного Ship оркестратор подключённого продукта зовёт `mono:qa` на хосте.
+Для терминальной роли на GPT он использует [qa.mjs launch-gpt](references/qa-gpt-launch.md).
+Пак записывает прогон рецепта из main, а Codex оценивает результаты в песочнице.
+Роль на Claude идёт [через помощника](references/qa-claude-launch.md).
+При `qa.earlyStart: true` оркестратор запускает тестировщика после подтверждённого
 отчёта code для опубликованного head. Подготовка deploy и очередь посадки ждут
 зелёные Ship и QA одного head. Баги тестировщика делятся на блокирующие (не выполнен
 пункт «Готово, когда» или R/AE, регрессия, данные, безопасность, падение) и
@@ -2074,7 +2077,13 @@ An unconnected product can supply a recipe file for a given-version run; that
 certificate cannot open gates. `models.roles.qa` overrides the pack QA role.
 An orchestrated Claude pass runs in a dedicated helper on the QA role's model
 and effort. Mono verifies the model in the helper's session record. Owner QA
-checks the current session before testing. [Tester launch](references/qa-claude-launch.md)
+checks the current session before testing. [Claude launch](references/qa-claude-launch.md)
+
+Orchestrated GPT QA supports terminal recipes through
+[`qa.mjs launch-gpt`](references/qa-gpt-launch.md). The pack runs the main-branch
+recipe on the host, stops its process group, verifies that the Codex turn's
+commands finished and settles the certificate. Saving
+GPT QA or starting it for web and mobile reports that those modes are unreleased.
 
 Optional `orchestration.preapply.mandate` names the owner comment URL; absent/empty means no pre-application mandate.
 

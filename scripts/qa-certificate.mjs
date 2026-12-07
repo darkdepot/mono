@@ -142,8 +142,8 @@ function carriedItem(item, prior, bound) {
 
 // Expected identity comes from the caller, never from the certificate being checked.
 // `taskDir` is the host's qa/<KEY>/ folder; the gate passes it, the CLI derives it from the recheck block.
-export function validateQaCertificate(report, expected, { taskDir, acceptedScreenRemarks } = {}) {
-  return validate(report, expected, { skipShip: false, taskDir, acceptedScreenRemarks, seen: new Set(), top: true });
+export function validateQaCertificate(report, expected, { taskDir, acceptedScreenRemarks, earlyShip = false } = {}) {
+  return validate(report, expected, { skipShip: earlyShip, taskDir, acceptedScreenRemarks, seen: new Set(), top: true });
 }
 
 // Legacy gates also obtained Ship separately from the QA expectations. The

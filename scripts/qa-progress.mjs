@@ -53,6 +53,8 @@ export function newRulesBuild(dir, scope, expected) {
   return Array.isArray(items) && items.length ? kinded(items) : undefined;
 }
 
+const tracksProgress = (dir, scope, expected) => expected.hostRunner === "gpt" || newRulesBuild(dir, scope, expected) === true;
+
 // The key a continuation must match: kind of pass, build, project composition, recipe and expectations fingerprints.
 export function progressKey({ config, issue, head, scope, expected }) {
   const build = scope === "project" ? [...(expected.build ?? [])].map(({ issue, head }) => ({ issue, head })).sort((a, b) => a.issue.localeCompare(b.issue))
@@ -135,9 +137,12 @@ export function publishPassFile({ root, issue, head, scope, part, value, bytes }
 export function openQaPass(input) {
   const { root, config, issue, head, scope, now = new Date().toISOString() } = input;
   const file = progressFile(root, issue, head, scope);
-  return locked(root, issue, () => {
+  const screenLocks = input.expectedInput?.screenDesigns !== undefined
+    ? screenPassIssues(issue, scope, input.expectedInput.build, input.expectedInput.screenDesigns) : [issue];
+  return withTaskMutexes(root, screenLocks, () => {
+    if (input.expectedInput !== undefined) publishPassFile({ root, issue, head, scope, part: "expected", value: input.expectedInput });
     const expected = expectedOf(root, issue, head, scope);
-    const resumable = expected.kind !== "no-behavior" && newRulesBuild(path.dirname(file), scope, expected) === true;
+    const resumable = expected.kind !== "no-behavior" && tracksProgress(path.dirname(file), scope, expected);
     const key = resumable ? progressKey({ config, issue, head, scope, expected }) : null;
     const mainVideo = input.recordingExtension === undefined ? input.mainVideo
       : path.join(path.dirname(file), `${scope}-${crypto.randomUUID()}.${input.recordingExtension}`);
@@ -161,7 +166,7 @@ export function startPass({ root, config, issue, head, scope, now = new Date().t
     const expected = expectedOf(root, issue, head, scope);
     // A pass without behavior has no items to continue; its short certificate never needs a progress file.
     need(expected.kind !== "no-behavior", "a no-behavior pass has no items to continue; run it without a progress file");
-    need(newRulesBuild(path.dirname(file), scope, expected) === true, "expectations without kind keep the old rules: no progress file, run the pass whole");
+    need(tracksProgress(path.dirname(file), scope, expected), "expectations without kind keep the old rules: no progress file, run the pass whole");
     const key = progressKey({ config, issue, head, scope, expected });
     fs.mkdirSync(path.dirname(file), { recursive: true });
     return startLocked({ file, expected, key, issue, head, scope, now });
@@ -240,22 +245,24 @@ function pauseLocked({ root, issue, head, scope, pass, reason, now, journal }) {
 // The next host step after the certificate is published (and recovery after a crash in between): a report with
 // the same pass number and a result for every item first moves its visual remarks (by id, no duplicates), then closes
 // the file. A report of another pass, a missing item or a changed key keeps the file open and the gate waiting.
-export function settlePass({ root, config, issue, head, scope, shipCertificate, now = new Date().toISOString() }) {
+export function settlePass({ root, config, issue, head, scope, shipCertificate, reportBytes, launchId, expectedDigest, now = new Date().toISOString() }) {
   const file = progressFile(root, issue, head, scope);
   const saved = readFile(path.join(path.dirname(file), `${scope}-expected.json`));
   const screenLocks = saved?.screenDesigns !== undefined ? screenPassIssues(issue, scope, saved.build, saved.screenDesigns) : [issue];
-  return withTaskMutexes(root, screenLocks, () => settleLocked({ root, config, issue, head, scope, shipCertificate, now, screenLocks }));
+  return withTaskMutexes(root, screenLocks, () => settleLocked({ root, config, issue, head, scope, shipCertificate, reportBytes, launchId, expectedDigest, now, screenLocks }));
 }
-function settleLocked({ root, config, issue, head, scope, shipCertificate, now, screenLocks }) {
+function settleLocked({ root, config, issue, head, scope, shipCertificate, reportBytes, launchId, expectedDigest, now, screenLocks }) {
   const { file, progress } = openProgress(root, issue, head, scope, "any");
   const expected = expectedOf(root, issue, head, scope);
+  if (expectedDigest !== undefined && digest(expected) !== expectedDigest)
+    return { action: "waiting", reason: "the host expectations changed during the pass" };
   if (expected.screenDesigns !== undefined && screenPassIssues(issue, scope, expected.build, expected.screenDesigns).some(key => !screenLocks.includes(key)))
     return { action: "waiting", reason: "screen sources changed while settling; retry with the current build" };
   if (!sameKey(progress.key, progressKey({ config, issue, head, scope, expected })))
     return { action: "waiting", reason: "the pass key changed since the pass started; start a full pass" };
   const reportFile = path.join(path.dirname(file), `${scope}-report.json`);
   let report, cert;
-  try { report = fs.readFileSync(reportFile); cert = reportCertificate(JSON.parse(report)); }
+  try { report = reportBytes ?? fs.readFileSync(reportFile); cert = reportCertificate(JSON.parse(report)); }
   catch { return { action: "waiting", reason: `no readable ${scope}-report.json of pass ${progress.pass}` }; }
   if (cert?.pass !== progress.pass) return { action: "waiting", reason: `${scope}-report.json is not of pass ${progress.pass}` };
   // The certificate answers the saved pass inputs; the gate checks it in full, these writes need at least that much.
@@ -269,20 +276,27 @@ function settleLocked({ root, config, issue, head, scope, shipCertificate, now, 
   // report is never bound to the closed pass and its remark outcomes never reach remarks.json.
   let validated, accepted;
   try {
+    const value = JSON.parse(report);
+    if (reportBytes !== undefined) {
+      need(value.launchId === launchId, "the report does not name this launch");
+      checkReportForLaunch({ root, issue, head, scope, report: value });
+    }
     if (expected.screenDesigns !== undefined)
       accepted = acceptedScreenPassRemarks(root, issue, scope, expected.build, expected.screenDesigns);
     const recipeSource = expected.recipeSource === "file" ? "file" : qaRecipeSource(config);
-    validated = validateQaCertificate(reportWithQaCaptures(JSON.parse(report), reportFile), { ...expected, issue, head, scope, mode: expected.mode ?? "ship", recipeSource,
+    validated = validateQaCertificate(reportBytes === undefined ? reportWithQaCaptures(value, reportFile) : value, { ...expected, issue, head, scope, mode: expected.mode ?? "ship", recipeSource,
       ...(shipCertificate ? { shipCertificate } : {}) }, { taskDir: path.join(root, "qa", issue),
-      acceptedScreenRemarks: accepted });
+      acceptedScreenRemarks: accepted, earlyShip: reportBytes !== undefined && !shipCertificate && config.qa?.earlyStart === true });
   } catch (error) { return { action: "waiting", reason: `report of pass ${progress.pass} is not a valid certificate: ${error.message}` }; }
   // Every result the pass recorded is the one its certificate states.
   const differs = Object.entries(progress.results ?? {}).filter(([id, entry]) => items.get(id)?.outcome !== entry.result).map(([id]) => id);
   if (differs.length) return { action: "waiting", reason: `report of pass ${progress.pass} states other results than the pass recorded for ${differs.join(", ")}` };
+  if (reportBytes !== undefined) publishPassFile({ root, issue, head, scope, part: "report", bytes: reportBytes });
   const screenDecisions = validated.screens ? screenPassRoundStatus(root, head, validated.screens, {
     record: true, accepted: scope === "task" ? accepted : undefined,
   }) : null;
-  transferCertificateRemarks(root, issue, cert, expected);
+  if (expected.hostRunner !== "gpt" || newRulesBuild(path.dirname(file), scope, expected) === true)
+    transferCertificateRemarks(root, issue, cert, expected);
   const marks = new Map(expected.expectedItems.map(item => [item.id, item]));
   const artboards = [...new Set((cert.items ?? []).filter(item => item.carriedFrom === undefined)
     .map(item => marks.get(item.id)?.artboard).filter(Boolean))].sort();

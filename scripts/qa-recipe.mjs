@@ -86,3 +86,8 @@ export function qaRecipeMode(config) {
   const heading = lines.slice(0, lines.indexOf(`<!-- mono-qa product: ${config.projectName} -->`)).reverse().find(line => /^## /.test(line));
   return /^## (web|terminal|mobile):/.exec(heading ?? '')?.[1] ?? null;
 }
+
+export function gptQaModeRefusal(config) {
+  if (['web', 'mobile'].includes(qaRecipeMode(config)))
+    return 'тестировщик на GPT для web и mobile ещё не выпущен';
+}
