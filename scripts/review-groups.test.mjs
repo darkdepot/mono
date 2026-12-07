@@ -283,6 +283,67 @@ test('MONO-489: settlement restores a covered receipt that cannot be read', t =>
   assert.equal(fs.existsSync(marker), false);
 });
 
+test('MONO-489: settlement repairs owner permissions on covered history and receipts', t => {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-history-mode-')));
+  const evidence = path.join(scratch, 'evidence'), history = path.join(evidence, 'history');
+  const pins = path.join(scratch, 'root/dispatch/MONO-1-a1/pins.json');
+  const receipt = path.join(history, 'receipt.json'), added = path.join(history, 'added.json');
+  t.after(() => {
+    fs.chmodSync(history, 0o700);
+    fs.rmSync(scratch, { recursive: true, force: true });
+  });
+  for (const file of [pins, receipt]) fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(pins, JSON.stringify({ evidenceRoot: evidence }));
+  const saved = '{"fixture":"original"}\n';
+  fs.writeFileSync(receipt, saved, { mode: 0o600 });
+  const id = `preflight-collect:${'a'.repeat(40)}:1`;
+  const marker = openHostRun(evidence, id, pins);
+
+  fs.appendFileSync(receipt, '\n');
+  fs.writeFileSync(added, '{"fixture":"extra"}\n');
+  fs.chmodSync(receipt, 0);
+  fs.chmodSync(history, 0);
+
+  assert.match(settleHostRun(evidence, id, pins).touched, /evidence changed during host verification/);
+  assert.equal(fs.statSync(history).mode & 0o700, 0o700);
+  assert.equal(fs.statSync(receipt).mode & 0o600, 0o600);
+  assert.equal(fs.readFileSync(receipt, 'utf8'), saved);
+  assert.equal(fs.existsSync(added), false);
+  assert.ok(fs.readdirSync(path.join(evidence, 'quarantine')).some(name => name.endsWith('-added.json')));
+  assert.equal(fs.existsSync(marker), false);
+});
+
+test('MONO-489: settlement retains the marker when history remains unreadable and still restores readable evidence', t => {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-history-list-error-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const evidence = path.join(scratch, 'evidence'), history = path.join(evidence, 'history');
+  const pins = path.join(scratch, 'root/dispatch/MONO-1-a1/pins.json');
+  const control = path.join(path.dirname(pins), 'task-changes.json'), receipt = path.join(history, 'known.json');
+  fs.mkdirSync(history, { recursive: true });
+  fs.mkdirSync(path.dirname(pins), { recursive: true });
+  fs.writeFileSync(pins, JSON.stringify({ evidenceRoot: evidence }));
+  fs.writeFileSync(control, '[]\n');
+  fs.writeFileSync(receipt, '{}\n');
+  const id = `preflight-collect:${'a'.repeat(40)}:1`;
+  const marker = openHostRun(evidence, id, pins);
+  fs.writeFileSync(control, '[]');
+  fs.writeFileSync(receipt, '{}');
+
+  const list = fs.readdirSync;
+  const mock = t.mock.method(fs, 'readdirSync', (file, ...args) => {
+    if (file === history) throw Object.assign(new Error('fixture list denied'), { code: 'EACCES' });
+    return list(file, ...args);
+  });
+  try {
+    assert.match(settleHostRun(evidence, id, pins).touched, /evidence changed during host verification: .*history/);
+    assert.equal(fs.readFileSync(control, 'utf8'), '[]\n');
+    assert.equal(fs.readFileSync(receipt, 'utf8'), '{}\n');
+    assert.equal(fs.existsSync(marker), true);
+  } finally { mock.mock.restore(); }
+  assert.equal(settleHostRun(evidence, id, pins).touched, null);
+  assert.equal(fs.existsSync(marker), false);
+});
+
 test('MONO-489: a directory shared by a head and another attempt’s history is covered as history', t => {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-overlapping-history-')));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));

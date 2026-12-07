@@ -1475,6 +1475,9 @@ the reviewed head:
   folders of all pinned evidence roots. Changed or deleted receipts in those
   folders are restored byte for byte, and new receipts go to the corresponding
   evidence root's `quarantine/`. An older marker settles the history it covered.
+  Settlement restores owner permissions on covered paths it owns before reading
+  them. If it cannot finish checking or restoring a path, it restores the
+  evidence it can and leaves the marker open for recovery.
 
 The worker runs focused checks, reports the full verification as deferred to the
 round and requests without `workerVerification`; it never parks for it.
