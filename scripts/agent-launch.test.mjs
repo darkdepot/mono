@@ -147,7 +147,7 @@ test('QA renders the selected Claude route and records the assigned recording be
 
   const fresh = startedAfterLoad();
   const task = success(launch(fresh, ['--recording', 'cast']));
-  assert.equal(task.agent, qaAgent);
+  assert.equal(task.launch.agent, qaAgent);
   assert.equal(task.launchFile, fs.realpathSync(taskLaunch));
   assert.deepEqual(JSON.parse(fs.readFileSync(task.launchFile)), task.launch);
   assert.equal(task.launch.family, 'claude');
@@ -191,14 +191,17 @@ test('owner QA refuses a different or unreadable session model and effort before
   refusal(open(null, 'low'), /модель текущей сессии прочитать не удалось.*Откройте сессию/);
   refusal(open(other), /усилие текущей сессии прочитать не удалось.*Откройте сессию/);
   assert.equal(fs.existsSync(launchFile), false);
-  const check = effort => f.run(qa, 'check-owner', '--config', f.file, '--family', 'claude', '--model', other, '--effort', effort);
-  refusal(check('high'), /усилие сессии не совпадает/);
-  assert.equal(success(check('low')).model, other);
-  assert.equal(fs.existsSync(launchFile), false);
   const { launch } = success(open(other, 'low'));
   assert.equal(launch.model, other);
   assert.equal(launch.effort, 'low');
   assert.equal(launch.kind, 'behavior');
+  const resume = (model, effort, launchId = launch.id) => f.run(qa, 'check-owner', ...f.common,
+    '--launch-id', launchId, '--config', f.file, '--family', 'claude', '--model', model, '--effort', effort);
+  assert.deepEqual(success(resume(other, 'low')).launch, launch);
+  refusal(resume(other, 'low', 'old-id'), /id не совпадает/);
+  f.choices({ ...qaChoice, model: exact, effort: 'medium' });
+  refusal(resume(exact, 'medium'), /исходный запуск записан.*Начните новый проход/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(launchFile)), launch);
 });
 
 test('QA attests the native Claude helper and rejects a wrong model, fallback or another launch', t => {

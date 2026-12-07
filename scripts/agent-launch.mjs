@@ -123,7 +123,7 @@ function observedClaudeModel(observed, requested) {
     observed.startsWith(`claude-${requested}-`));
 }
 
-export function checkOwnerQaSession({ file, family, model, effort }) {
+export function checkOwnerQaSession({ file, family, model, effort, launch }) {
   const host = family === 'gpt' ? 'codex' : 'claude-code';
   const route = agentRoute({ role: 'qa', host, file });
   const routeFamily = engineFamily(route.engine);
@@ -137,6 +137,11 @@ export function checkOwnerQaSession({ file, family, model, effort }) {
   if (!matches) stop(`модель сессии не совпадает (прочитано ${model})`);
   if (!effort) stop('усилие текущей сессии прочитать не удалось');
   if (effort !== route.effort) stop(`усилие сессии не совпадает (прочитано ${effort})`);
+  if (launch?.agent) reject('qa', route, 'возобновите помощника исходного запуска через оркестратора');
+  if (launch && (launch.family !== family || launch.model !== model || launch.effort !== effort)) {
+    reject('qa', route, `исходный запуск записан на ${launch.model} с усилием ${launch.effort}. ` +
+      'Начните новый проход или верните настройки и сессию исходного запуска');
+  }
 }
 
 const sessionId = event => event?.session_id ?? event?.sessionId;

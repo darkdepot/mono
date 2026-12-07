@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicJson, syncDir } from './runtime.mjs';
-import { validateQaCertificate } from './qa-certificate.mjs';
+import { reportCertificate, validateQaCertificate } from './qa-certificate.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
 
 export const QA_KEY = /^[A-Z][A-Z0-9]*-\d+$/;
@@ -62,11 +62,12 @@ function checkLaunch(launch, { issue, head, scope }, dir) {
   need(typeof launch?.id === 'string' && RUN_ID.test(launch.id) && launch.issue === issue && launch.head === head
     && launch.scope === scope && launch.role === 'qa' && ['gpt', 'claude'].includes(launch.family)
     && text(launch.model) && text(launch.effort), 'invalid QA launch record');
+  need(launch.agent === undefined || (launch.family === 'claude' && text(launch.agent)), 'invalid Claude QA agent');
   checkVideoPlan(launch, dir);
 }
 
 // Called by the host opener under the same task mutex as progress and report writes.
-export function recordQaLaunch({ root, issue, head, scope, family, model, effort, kind, mainVideo = null, videoOmissionReason = null }) {
+export function recordQaLaunch({ root, issue, head, scope, family, model, effort, kind, mainVideo = null, videoOmissionReason = null, agent }) {
   const paths = files(root, issue, head, scope);
   // The root can be given through a system alias (/tmp or /var on macOS).
   // Bind the path returned to the tester to the same physical root as the launch file.
@@ -75,7 +76,8 @@ export function recordQaLaunch({ root, issue, head, scope, family, model, effort
     if (relative && !relative.startsWith('..' + path.sep) && relative !== '..')
       mainVideo = path.join(fs.realpathSync(root), relative);
   }
-  const launch = { id: crypto.randomUUID(), issue, head, scope, kind, role: 'qa', family, model, effort, mainVideo, videoOmissionReason };
+  const launch = { id: crypto.randomUUID(), issue, head, scope, kind, role: 'qa', family, model, effort, mainVideo, videoOmissionReason,
+    ...(agent === undefined ? {} : { agent }) };
   checkLaunch(launch, { issue, head, scope }, paths.dir);
   clearConfirmation(paths.confirmation);
   atomicJson(paths.launch, launch);
@@ -86,6 +88,9 @@ function checkReportLaunch(report, launch) {
   need(report.launchId === launch.id, 'report launch id differs from the current launch');
   need(report.family === undefined || report.family === launch.family, 'report family differs from the current launch');
   need((report.mainVideo ?? null) === launch.mainVideo, 'report main video path differs from the current launch');
+  if (launch.agent && launch.kind === 'no-behavior') {
+    need(reportCertificate(report)?.reason === launch.videoOmissionReason, 'report video omission reason differs from the current launch');
+  }
 }
 
 export function readQaLaunch({ root, issue, head, scope, launchId }) {

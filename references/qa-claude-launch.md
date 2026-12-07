@@ -35,7 +35,7 @@ node <pack>/scripts/agent-launch.mjs render --host claude-code --role qa --confi
    Для web и mobile укажи формат записи рецепта (`webm` или `mp4`). Для
    `no-behavior` передай `--video-omission-reason <reason>` вместо `--recording`.
    Команда проверит роль и доступность, откроет проход и до вызова `Agent`
-   запишет `<scope>-launch.json`. Из результата возьми `agent`, `launch.id`,
+   запишет `<scope>-launch.json`. Из результата возьми `launch.agent`, `launch.id`,
    `launch.mainVideo` или `launch.videoOmissionReason` и, если есть, `progress.pass`.
 2. Вызови точное имя через `Agent` в переднем плане, без параметров `model` и
    `effort`. Первой строкой первого задания поставь `mono-qa launch: <launch.id>`.
@@ -47,7 +47,8 @@ node <pack>/scripts/agent-launch.mjs render --host claude-code --role qa --confi
    проверки останавливает проход с ролью, ожидаемой моделью и причиной.
 3. Продолжи того же помощника по id через `SendMessage` и передай полное задание
    `mono:qa`. Включи в него запись запуска, назначенный путь видео или причину,
-   номер прохода и зафиксированные ожидания. Границы действий и прогон рецепта
+   номер прохода и зафиксированные ожидания. Для `no-behavior` перенеси причину
+   отсутствия видео из записи запуска в `reason` короткого сертификата. Границы действий и прогон рецепта
    следуют `mono:qa`. После паузы продолжи тот же проход с тем же id и путём.
 4. Перед сохранением отчёта снова выполни `verify-claude` на полном журнале
    помощника. При отказе останови проход и назови причину. После успешной сверки
@@ -65,6 +66,7 @@ node <pack>/scripts/agent-launch.mjs render --host claude-code --role qa --confi
 При расхождении или пропуске `open` назовёт роль, ожидаемую модель и усилие
 и предложит открыть подходящую сессию или изменить роль в настройках. До этого
 не запускай рецепт. При продолжении открытого прохода сначала выполни
-`qa.mjs check-owner --config <config> --family <family> --model <model>
---effort <effort>` с текущими наблюдениями и сохрани прежний id.
+`qa.mjs check-owner --root <state> --issue <KEY> --head <SHA> [--scope task|project]
+--launch-id <id> --config <config> --family <family> --model <model> --effort <effort>`
+с текущими наблюдениями. При смене маршрута начни новый проход.
 После прохода публикуй и подтверждай сам.
