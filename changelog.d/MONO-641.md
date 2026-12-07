@@ -1,0 +1,1 @@
+- The manual QA certificate check computes missing screen capture digests in memory. Merge admission and QA pass settlement require the digests saved at publication.

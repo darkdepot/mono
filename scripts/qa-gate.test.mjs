@@ -138,6 +138,23 @@ test('MONO-612 settling seals the final screen evidence and rejects a replacemen
   assert.throws(() => requireQaPassed(f.input), /differs from the published QA captures/, 'republishing the same report keeps its binding');
 });
 
+test('MONO-641 merge and pass settlement require saved screen capture digests', t => {
+  const f = fixture(t), saved = f.save();
+  f.saveState();
+  const scope = { ...f.input, scope: 'task' };
+  const design = screenDesignFixture(path.join(f.root, 'approved'), f.issue);
+  saved.expected.screenDesigns = [{ manifest: design.manifest, images: design.images }];
+  saved.cert.screenComparison = [design.capture(f.root, f.head)];
+  saved.flush();
+  assert.throws(() => requireQaPassed(f.input), /differs from the published QA captures/);
+
+  saved.cert.pass = startPass(scope).pass;
+  saved.flush();
+  const unsettled = settlePass(scope);
+  assert.equal(unsettled.action, 'waiting');
+  assert.match(unsettled.reason, /differs from the published QA captures/);
+});
+
 test('MONO-612 final polish QA inherits only matching acceptance from its source task', t => {
   const f = fixture(t), original = 'EXAMPLE-2', other = 'EXAMPLE-3';
   const design = screenDesignFixture(path.join(f.root, 'approved'), f.issue);
