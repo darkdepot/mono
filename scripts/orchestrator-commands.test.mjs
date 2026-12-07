@@ -63,6 +63,17 @@ const stopFixtureProcess = async pid => {
   }
   assert.equal(fixtureProcessExists(pid), false, `fixture pid ${pid} must no longer exist`);
 };
+async function stopFixtureCollection(root, issue, attempt) {
+  const directory = path.join(root, "consumed", `${issue}-a${attempt}`);
+  const read = name => {
+    try { return readJson(path.join(directory, name)); }
+    catch (error) { if (error.code === "ENOENT") return null; throw error; }
+  };
+  // The collector can register a gate while stopping. Wait for it first, then
+  // stop any detached gate still recorded after its collector has exited.
+  await stopFixtureProcess(read("collector.json")?.pid);
+  await stopFixtureProcess(read("collection-running.json")?.gate?.pid);
+}
 const fixtureProcesses = () => {
   const pids = new Set(), registrations = new Map(), retired = new Set();
   const track = pid => { if (pid) pids.add(pid); return pid; };
@@ -907,7 +918,13 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     processes.track(livePid);
     processes.registry(path.join(root, "workers.json"));
     processes.registry(path.join(scratch, "lane-orchestrator/workers.json"));
-    try { await processes.cleanup(); } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+    try {
+      await Promise.all([
+        stopFixtureCollection(root, "MONO-999", 1),
+        stopFixtureCollection(path.join(scratch, "lane-orchestrator"), "MONO-998", 1),
+      ]);
+    } finally { await processes.cleanup(); }
+    fs.rmSync(scratch, { recursive: true, force: true });
   }
 });
 
