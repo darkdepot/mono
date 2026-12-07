@@ -875,6 +875,9 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     });
     const report = publishPhase(base, reportFile);
     assert.equal(fs.existsSync(path.join(root, "confirmations")), false, "an empty phase report advances without any confirmation");
+    // The assertions below drive admission and results directly. The background
+    // collector would also consume these admissions and contend for launch.lock.
+    await stopFixtureCollection(root, ack.issue, 1);
     const pins = effectivePins(readJson(path.join(root, "workers.json"))[ack.issue]);
     const request = { ...pins, pins: entry.pins, head, collect: false, workerVerification: { head: head, exitCode: 0 }, collectionId: `preflight-collect:${head}:1` };
     const round = { issue: ack.issue, attempt: 1, request };
