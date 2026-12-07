@@ -142,9 +142,11 @@ Linear, дизайн-Paper/Wonder/Figma и поисковых инструмен
 сразу в `.claude/session-views/<этап>-<ключ проекта>-<круг>.md` продукта,
 при необходимости исключённую через `.git/info/exclude`, со ссылкой в итоге.
 
-Перед утверждением оркестратора и стартом работ другая семья модели читает
-текст/версию и причину без подключений владельца; вердикт/модель/версия
-вне заборов той же записи. Только она проверяет версию Discovery, Design и Tech Evaluation:
+Перед утверждением оркестратора и стартом работ второе мнение проверяет
+текст/версию и причину без подключений владельца. По умолчанию модель другой
+семьи. При совпадении семьи с автором проверка идёт в свежей сессии с пометкой
+«противовес той же семьи». Вердикт, модель и версия идут вне заборов той же
+записи. Только второе мнение проверяет версию Discovery, Design и Tech Evaluation:
 агенты этих этапов вторую модель не запускают; ревью Handoff до записи остаётся.
 При любом размере отмеченные автором возражения «по формулировке» вносятся
 мелкой поправкой без нового круга: «Поправки по формулировке: было → стало»,
@@ -301,9 +303,11 @@ Idea. Инициативой проекты не запускаются и не 
 Выпущенный в 0.36.0 этап [mono:tech-evaluation](skills/tech-evaluation/SKILL.md) выбирает одно
 техническое решение по утверждённым идее, исследованию и PRD. Сначала что можно
 не строить и что уже есть, затем минимум, который не придётся переделывать.
-Помощник проверяет настоящие случаи путём продукта, только на чтение; другая
-семья модели проверяет черновики страницы и Tech Spec (в цепочке оркестратора
-это его встречная проверка перед утверждением). Владелец получает одну
+Помощник проверяет настоящие случаи путём продукта, только на чтение. Второе
+мнение проверяет черновики страницы и Tech Spec. В цепочке оркестратора это его
+встречная проверка перед утверждением. По умолчанию модель другой семьи.
+При совпадении семьи с автором проверка идёт в свежей сессии с пометкой
+«противовес той же семьи». Владелец получает одну
 страницу до 130 слов, позицию и вопрос об утверждении и старте Handoff,
 без технических вопросов.
 
@@ -1957,10 +1961,10 @@ model route using the two files' effective settings. The catalog and login
 probes run before the settings lock. The save checks that both files still
 match the probed inputs. A login probe that cannot confirm its result allows
 saving with a warning. The startup check shows the same model and login
-errors for callable roles. Saving rejects a conflict between an explicit
-transport and the explicitly chosen `worker-default` family. Startup warns
-about older saved conflicts and checks both transports when the ordinary
-and complex worker routes use different families.
+errors for callable roles, including conflicts between an explicit transport
+and a selected worker family. Changes to worker roles or transport must
+resolve these conflicts. Other saves warn that the affected worker cannot
+launch until its settings are fixed.
 [Model choices](references/settings-check.md#model-choices)
 
 An old-shape file is rewritten only with the owner's «да»
@@ -2220,7 +2224,7 @@ The following 34 numbered entries are the sole owner-rule index, transferred fro
 - **K-19.** Require a green Ship certificate bound to the current PR head; prove delivery only through the owner-approved deploy.targets block — [Project Config](HANDBOOK.md#project-config).
 - **K-20.** Grant issue-only delivery only when all nine conditions hold and the owner approves the exact Issue fingerprint, falling back to Project-first on doubt, so the shortcut cannot bypass its boundary — [Nine eligibility conditions](skills/issue/references/run.md#девять-условий) and [Trust boundary](references/issue-only-lane.md#trust-boundary).
 - **K-21.** Invalidate approval whenever an approved issue-only body changes and obtain new review and fingerprint approval, so the approved text remains the executed contract — [Renewal recovery](skills/issue/references/decisions.md#повторный-вход).
-- **K-22.** Run the code review round at every risk class with the policy's reviewer, and for P0/P1 findings of a risky task a checker from a different model family, pinned at launch, so the reviewer has the capability and depth to challenge the author — [Roles](references/model-policy.md#roles) and [Review admission](references/review-admission.md#review-admission).
+- **K-22.** Run code review at every risk class with the reviewer resolved by the role policy. The checker pinned at launch rechecks P0/P1 findings on risky tasks. The two roles default to different model families. A same-family pair is allowed. Saving it triggers a warning and the review report marks it «одна семья». See [Roles](references/model-policy.md#roles) and [Review admission](references/review-admission.md#review-admission).
 - **K-23.** Classify work as tiny, standard, deep or risky to set artifact requirements and review depth, treating money, data, access, production and public interfaces as risky domains, so dangerous work cannot pass through a light process — [Risk Classification](references/readiness-gates.md#risk-classification).
 - **K-24.** Require both pre-write package reviewers for a single Issue at every risk, including tiny; multiple Issues keep up to three rounds and tiny advisory with reason. Formal pre-ship review for standard/deep/risky stays unchanged — [Review Gate Policy](references/readiness-gates.md#review-gate-policy).
 - **K-25.** Close an Issue on confirmed merge and keep delivery truth, proof, checker and date in its closeout comment — [Deploy](skills/deploy/SKILL.md#run).
@@ -2405,8 +2409,10 @@ stage outcome.
 
 Roles [code-review](references/model-policy.md#roles) and
 [code-review-checker](references/model-policy.md#roles) resolve separately with
-native subscription auth and different known families, checked before launch and
-again at the round; a round runs the roles its attempt pinned. Either role moves by
+native subscription auth and a known model family for each role. The pack checks
+both before launch and again at the round, which uses the roles pinned for the
+attempt. The roles default to different families. Saving a same-family pair
+triggers a warning and the review report marks it «одна семья». Either role moves by
 the product file alone, without pair records. Each launch has its own read-only permissions and a
 neutral working directory, with user/project configuration, hooks and connectors
 excluded. Codex gets a temporary auth-only CODEX_HOME and a native catalog with

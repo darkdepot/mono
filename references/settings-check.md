@@ -45,9 +45,11 @@ the save changes. The probe reads `codex debug models --bundled` or the pack's
 profile used by the changed routes. A Claude CLI worker and the process that
 checks its PR remarks use the default profiles. Review route changes also
 check the existing constraints for the reviewer and checker as a pair.
-Saving fails when an explicit `orchestration.transport` in the main settings
-file conflicts with the selected family of `worker-default`. Startup warns
-about an existing conflict and checks the selected transport's routes.
+An explicit `orchestration.transport` in the main settings file can conflict
+with the selected family of `worker-default` or `worker-complex`. A change
+to the transport or worker roles must resolve any such conflict. Other saves
+warn that the affected worker will fail to launch until its settings are fixed.
+Startup reports a conflict as an error for each callable worker it affects.
 Without an explicit transport, the ordinary and complex roles select their
 transports independently, and startup checks each transport they use.
 Unknown names, the wrong family, unsupported effort, a
