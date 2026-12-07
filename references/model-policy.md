@@ -29,7 +29,9 @@ Defaults live in `scripts/settings-defaults.json`. Link roles to `#roles`.
 Tool errors in the selected Codex turn or Claude session stop scouts, as do
 unfinished MCP or web calls in that Codex turn.
 
-The QA launch record binds the role's family, model and effort to the pass.
+The QA launch record binds family, model and effort. Claude QA uses a generated
+helper and verifies its session model. Owner QA checks the active session.
+[Tester launch](qa-claude-launch.md)
 For either family, the orchestrator publishes and confirms the QA result on
 the host. In an owner session, the tester does so. A delegated GPT session
 hands its files to the host from its own launch subdirectory.

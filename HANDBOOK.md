@@ -2072,6 +2072,9 @@ is a nonempty list of external action restrictions. Unknown recipe fields fail.
 Without `qa`, use only this product's record in [QA recipes](references/qa-recipes.md).
 An unconnected product can supply a recipe file for a given-version run; that
 certificate cannot open gates. `models.roles.qa` overrides the pack QA role.
+An orchestrated Claude pass runs in a dedicated helper on the QA role's model
+and effort. Mono verifies the model in the helper's session record. Owner QA
+checks the current session before testing. [Tester launch](references/qa-claude-launch.md)
 
 Optional `orchestration.preapply.mandate` names the owner comment URL; absent/empty means no pre-application mandate.
 

@@ -10,6 +10,7 @@ import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS } from '
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
 import { atomicJson } from './runtime.mjs';
 import { recordLegacyQaPublications } from './qa-setup.mjs';
+import { QA_MARKER, reportCertificate } from './qa-certificate.mjs';
 
 const ISSUE = 'TEST-1', HEAD = 'a'.repeat(40), BASE = 'b'.repeat(40);
 const cli = (script, ...args) => spawnSync(process.execPath, [new URL(script, import.meta.url).pathname, ...args], { encoding: 'utf8' });
@@ -161,6 +162,25 @@ test('only a checked short certificate and recorded omission reason allow confir
   save(behavior, bad);
   atomicJson(behavior.files.launch, { ...bad.launch, mainVideo: null, videoOmissionReason: 'no video' });
   assert.throws(() => confirmQaPublication({ ...behavior, ...readback(behavior, bad.launch) }), /behavior pass requires/);
+});
+
+test('a short Claude helper report must carry the launch video omission reason', t => {
+  const f = fixture(t, { kind: 'no-behavior' });
+  const reason = 'No behavior changed in the checked diff';
+  const opened = f.open('claude', { agent: 'mono-fixture-qa', videoOmissionReason: reason });
+  const report = fixtureReport(f, opened);
+  const cert = reportCertificate(report);
+  const withReason = reason => ({ ...report, certificate: `${QA_MARKER}\n${JSON.stringify({ ...cert, reason })}` });
+  for (const value of [undefined, 'Different reason']) {
+    const wrong = withReason(value);
+    assert.throws(() => publishPassFile({ ...f, part: 'report', value: wrong }), /video omission reason differs/);
+    atomicJson(f.files.report, wrong);
+    assert.throws(() => confirmQaPublication({ ...f, ...readback(f, opened.launch) }), /не опубликовано.*video omission reason differs/);
+    assert.equal(fs.existsSync(f.files.publication), false);
+  }
+  publishPassFile({ ...f, part: 'report', value: withReason(reason) });
+  assert.equal(confirmQaPublication({ ...f, ...readback(f, opened.launch) }).attachment, null);
+  assert.equal(f.gate().state, 'passed');
 });
 
 for (const verdict of ['failed', 'unverified']) test(`published ${verdict} retains the certificate verdict`, t => {
