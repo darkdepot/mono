@@ -63,12 +63,26 @@ function changedQaBlock(repo, head, recipe) {
   }
 }
 
+export function groupHasLiveMembers(group, readProcessTable = processTable) {
+  return readProcessTable().some(row => row.group === group && !row.state.startsWith('Z'));
+}
+
+export function signalProcessGroup(group, signal, { kill = process.kill, readProcessTable = processTable } = {}) {
+  try {
+    return kill(-group, signal);
+  } catch (error) {
+    if (error.code === 'ESRCH') return false;
+    if (error.code !== 'EPERM') throw error;
+    // macOS can return EPERM for a group that has only unreaped zombies.
+    if (!groupHasLiveMembers(group, readProcessTable)) return false;
+    throw Object.assign(new Error(`группа процессов ${group} жива, но сигнал не доходит: EPERM`, { cause: error }),
+      { code: 'EPERM' });
+  }
+}
+
 async function stopRecipeGroup(group) {
   if (!group) return;
-  const signal = name => {
-    try { return process.kill(-group, name); }
-    catch (error) { if (error.code !== 'ESRCH') throw error; return false; }
-  };
+  const signal = name => signalProcessGroup(group, name);
   if (!signal('SIGTERM')) return;
   const grace = Date.now() + recipeStopGraceMs;
   while (signal(0) && Date.now() < grace) await delay(recipePollMs);
@@ -76,7 +90,7 @@ async function stopRecipeGroup(group) {
   const reap = Date.now() + recipeStopGraceMs;
   while (signal(0)) {
     // An unreaped zombie can keep the group ID present without a live process.
-    if (Date.now() >= reap && !processTable().some(row => row.group === group && !row.state.startsWith('Z'))) return;
+    if (Date.now() >= reap && !groupHasLiveMembers(group)) return;
     await delay(recipePollMs);
   }
 }
@@ -105,7 +119,7 @@ async function recordRecipe({ script, video, copy, env, host, permit, waiting, g
         group = recipeGroup(groupFile);
         if (group) {
           timeLeft();
-          requireInput(process.kill(-group, 0), 'нет группы процессов терминального рецепта');
+          requireInput(signalProcessGroup(group, 0), 'нет группы процессов терминального рецепта');
           // Pin the group before any recipe step can run.
           fs.writeFileSync(permit, '', { flag: 'wx', mode: 0o600 });
         }
