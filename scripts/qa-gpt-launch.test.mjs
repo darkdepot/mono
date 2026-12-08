@@ -12,7 +12,7 @@ import { qaDeliveryState } from './qa-gate.mjs';
 import { confirmQaPublication, formatQaPublication } from './qa-publication.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { withTerminalRecipeMutex } from './qa-mutex.mjs';
-import { processTable } from './runtime.mjs';
+import { groupHasLiveMembers, signalProcessGroup } from './qa-gpt-launch.mjs';
 
 const qa = path.join(import.meta.dirname, 'orchestrator/qa.mjs');
 const login = path.join(import.meta.dirname, 'test-fixtures/fake-login-probe.mjs');
@@ -147,6 +147,32 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
   return { ...f, launch, launchArgs, read, gate, confirm, modelCalls, base, repo, cfg, env, write };
 }
 
+test('MONO-666: EPERM means a recorded group with no live members has exited', () => {
+  const group = 123;
+  const kill = (pid, signal) => {
+    assert.equal(pid, -group);
+    assert.equal(signal, 'SIGTERM');
+    throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
+  };
+  const readProcessTable = () => [
+    { pid: 123, group, state: 'Z+' },
+    { pid: 456, group: 456, state: 'S' },
+  ];
+  assert.equal(signalProcessGroup(group, 'SIGTERM', { kill, readProcessTable }), false);
+});
+
+test('MONO-666: EPERM reports the recorded group when a live member cannot be signalled', () => {
+  const group = 123;
+  const kill = (pid, signal) => {
+    assert.equal(pid, -group);
+    assert.equal(signal, 0);
+    throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
+  };
+  const readProcessTable = () => [{ pid: 124, group, state: 'S' }];
+  assert.throws(() => signalProcessGroup(group, 0, { kill, readProcessTable }),
+    { code: 'EPERM', message: /\b123\b.*EPERM/ });
+});
+
 test('MONO-585: recipe leaves no live group members after success, failure or timeout', async t => {
   const module = new URL('./qa-gpt-launch.mjs', import.meta.url).href;
   for (const [name, end, expected] of [['success', 'exit 0', 0], ['failure', 'exit 7', 7], ['timeout', 'wait', 'timeout']]) {
@@ -184,10 +210,7 @@ test('MONO-585: recipe leaves no live group members after success, failure or ti
           assert.equal(Number(result.stdout), expected);
         }
         const group = Number(fs.readFileSync(path.join(f.dir, 'recipe-group'), 'utf8'));
-        try {
-          process.kill(-group, 0);
-          assert.ok(!processTable().some(row => row.group === group && !row.state.startsWith('Z')));
-        } catch (error) { if (error.code !== 'ESRCH') throw error; }
+        if (signalProcessGroup(group, 0)) assert.ok(!groupHasLiveMembers(group));
         assert.ok(process.kill(-bystander.pid, 0));
       } finally {
         bystander.kill();
@@ -234,10 +257,7 @@ test('MONO-585: interrupting launch-gpt stops the recipe before releasing its lo
         assert.ok(group > 1);
         child.kill(signal);
         const outcome = await Promise.race([exit, delay(5000, null, { ref: false })]);
-        try {
-          process.kill(-group, 0);
-          assert.ok(!processTable().some(row => row.group === group && !row.state.startsWith('Z')));
-        } catch (error) { if (error.code !== 'ESRCH') throw error; }
+        if (signalProcessGroup(group, 0)) assert.ok(!groupHasLiveMembers(group));
         assert.deepEqual(outcome, [code, null], stderr);
         assert.match(stderr, new RegExp(signal));
         assert.deepEqual(f.read(path.join(f.root, 'stopping.json')), { lock: 'QA_MUTEX_BUSY', copy: true });
@@ -245,9 +265,12 @@ test('MONO-585: interrupting launch-gpt stops the recipe before releasing its lo
         assert.equal(fs.existsSync(f.modelCalls), false);
         await withTerminalRecipeMutex(f.root, () => {});
       } finally {
-        if (group > 1) try { process.kill(-group, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
-        child.kill('SIGKILL');
-        await exit;
+        try {
+          if (group > 1) signalProcessGroup(group, 'SIGKILL');
+        } finally {
+          child.kill('SIGKILL');
+          await exit;
+        }
       }
     });
   }
