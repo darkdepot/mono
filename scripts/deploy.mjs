@@ -86,11 +86,12 @@ export function afterShip({ snapshot, issueComments, reviewComments, pr, reviewB
   const time = comment => stamp(comment.updated_at ?? comment.updatedAt ?? comment.submitted_at ?? comment.publishedAt ?? comment.created_at);
   const boundary = Math.max(...publications.filter(onHead).map(time));
   need(Number.isFinite(boundary), 'latest Ship publication time missing; republish Ship body');
-  const reviewBot = user => isReviewBot(user, [...new Set([...botChecks, ...recognizedBots()])], [...snapshot.checks, ...(snapshot.ciHistory ?? []).flatMap(item => item.checks)]);
+  const reviewBot = user => isReviewBot(user, [...new Set([...botChecks, ...recognizedBots()])], [...(snapshot.checks ?? []), ...(snapshot.ciHistory ?? []).flatMap(item => item.checks)]);
   const threads = snapshot.threads.filter(thread => !ignoreBots || !reviewBot(thread.comments?.[0]?.author));
   need(threads.every(thread => thread.isResolved === true), 'unresolved review thread');
   const threadComments = new Set(threads.flatMap(thread => thread.comments.map(comment => comment.id)));
-  const comments = [...issueComments, ...reviewBodies, ...reviewComments.filter(comment => !threadComments.has(comment.node_id) || reviewBot(comment.user))];
+  const inline = reviewComments.filter(comment => !threadComments.has(comment.node_id) || comment.user?.type === 'Bot' || reviewBot(comment.user));
+  const comments = [...issueComments, ...reviewBodies, ...inline];
   if (pr.body && !ship(pr)) comments.push(pr);
   return comments.filter(comment => comment.body?.trim() && !ship(comment) && time(comment) > boundary);
 }
