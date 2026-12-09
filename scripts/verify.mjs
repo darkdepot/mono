@@ -111,11 +111,19 @@ const jobs = Number.isInteger(requestedJobs) && requestedJobs > 0
   ? requestedJobs
   : Math.max(1, Math.min(DEFAULT_JOBS, Math.floor(os.availableParallelism() / 2)));
 
+// Verification steps use fixture logins, slots and process records.
+const stepEnv = {
+  ...process.env,
+  MONO_CLAUDE_LOGIN_CHECK: "off",
+  MONO_HOST_SLOTS_DIR: hostSlotsDir,
+  MONO_HOST_SLOTS: process.env.MONO_HOST_SLOTS ?? "64",
+};
+delete stepEnv.MONO_REVIEW_PROCESSES_FILE;
+
 function runStep(step) {
   return new Promise((resolve) => {
     const out = [], err = [];
-    // Checks never read the real Claude login or start the real CLI (scripts/claude-login.mjs).
-    const child = spawn(step.cmd, step.cmdArgs, { cwd: root, env: { ...process.env, MONO_CLAUDE_LOGIN_CHECK: "off", MONO_HOST_SLOTS_DIR: hostSlotsDir, MONO_HOST_SLOTS: process.env.MONO_HOST_SLOTS ?? "64" }, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(step.cmd, step.cmdArgs, { cwd: root, env: stepEnv, stdio: ["ignore", "pipe", "pipe"] });
     child.stdout.on("data", (chunk) => out.push(chunk));
     child.stderr.on("data", (chunk) => err.push(chunk));
     const finish = (ok, extra = "") => resolve({
