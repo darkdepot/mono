@@ -6,7 +6,7 @@ contract, deterministic resolver and no-promotion fallback.
 ## The Marker
 
 Open to every product without a switch (issueOnlyLane.enabled is ignored). Needs
-the verified exact issue-only label and a fresh owner-verified marker approval.
+the verified exact issue-only label and a freshly verified marker approval.
 
 A Linear Issue comment starts with an outcome sentence in the configured language
 (Russian by default), then the unchanged machine block, per
@@ -31,7 +31,7 @@ Exactly five fields, no extras:
 - Risk class: the Issue's Ревью-гейт class tiny|standard|deep|risky, never a new
   classifier; downgrades fail, standard→deep uses the higher. Only tiny/standard
   are eligible; valid deep/risky falls back.
-- Approval: owner's start-approved fingerprint or none; self-attested until the
+- Approval: start-approved fingerprint or none; self-attested until the
   caller's matching --approval-verified (Trust boundary).
 
 The latest standalone mono-issue-only marker line outside fences wins; prose
@@ -55,7 +55,26 @@ never activates delivery; mono:implement owns its check and move.
 The resolver checks structure, freshness, eligibility, provenance. Any session
 passes `--verify-owner <comment.json>` first: author.id equals the line, and
 ownerPrincipal when set; without the line the author must be ownerPrincipal; an
-orchestrator never approves. Only then --label issue-only and --approval-verified.
+orchestrator can approve only a delegated small fix. Only then pass `--label issue-only`
+and `--approval-verified`.
+
+## Delegated small fix
+
+The orchestrator may approve a focused fix found by QA on approved work. The fix
+restores an existing acceptance criterion within the approved scope and requires
+no new access, irreversible action or product decision. Only `tiny` and `standard`
+qualify. The owner grants standing permission through a Linear record whose URL
+is set in `orchestration.smallFixes.permission`. With no permission, or for findings
+from code review, bring the Issue to the owner for approval.
+
+The [existing approval sequence](../skills/issue/references/decisions.md) defines
+the record. Run the orchestrator's approval countercheck before writing it.
+Keep the fingerprint, `Старт: сейчас` and `Owner principal:`; record
+`by=orchestrator` and use the delegated decision and evidence lines from that sequence.
+Verify against the current product config, the fresh source Issue comments and
+the source QA publication confirmation in the delivery root. The read must match
+the published comment ID and both QA block digests. A later owner stop or
+revocation still wins.
 
 ## The Context Contract (the seam)
 
@@ -67,7 +86,7 @@ Every consumer first resolves exactly this 5-field contract:
 | lifecycle_state_entity | issue \| project | Lifecycle carrier. |
 | behavioral_oracle | {kind: issue-verification, acceptance_ids, verify_steps} or null | Nonempty Issue criteria and verify steps; a holistic suite is valid. Project-first: null. |
 | risk_class | tiny \| standard or null | Recorded review-gate class, never re-derived. Project-first: null. |
-| approval_status | approved-fresh \| absent | approved-fresh only when owner-approved, live and caller-verified fingerprints match. |
+| approval_status | approved-fresh \| absent | approved-fresh only when approved, live and caller-verified fingerprints match. |
 
 Fail-closed: no marker ⇒ package_kind=project-first; any missing signal above or
 valid deep/risky returns project-first, never a silent lane.

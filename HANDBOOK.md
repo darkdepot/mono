@@ -149,8 +149,10 @@ Linear, дизайн-Paper/Wonder/Figma и поисковых инструмен
 При любом размере отмеченные автором возражения «по формулировке» вносятся
 мелкой поправкой без нового круга: «Поправки по формулировке: было → стало»,
 утверждение связано с исправленной версией. Без отметки возражение по сути;
-по сути или иная правка текста/причины — новая проверка; макеты, ремонт и
-issue-only исключением не пользуются. PRD и Tech Spec до 15 КБ.
+макеты, ремонт и issue-only проходят общую встречную проверку. Всего до двух
+кругов, второй только по возражениям первого. Новые темы уходят в открытые
+вопросы или наследника. Если согласия нет, оркестратор решает сам и записывает
+причину и несогласие проверяющего в утверждении. PRD и Tech Spec до 15 КБ.
 Команды второй модели: `--ignore-user-config`/`--strict-mcp-config`, Codex также
 `--disable apps --skip-git-repo-check`: без приложений ChatGPT, работают вне git.
 Research: дословная команда без обёрток, всегда передний план, таймаут `600000`;
@@ -1023,7 +1025,12 @@ Handoff keeps an Issue to one screen or one flow, about 400 changed lines or 25 
 маркера (`resolve-issue-context.mjs --owner-principal`); любая сессия, включая
 `mono:check issue` и `mono:implement`, проверяет его `--verify-owner`: автор равен
 строке и заданному `ownerPrincipal`, прежнее одобрение без строки проходит только
-от заданного `ownerPrincipal`, одобрение оркестратора (`by=orchestrator`) не проходит.
+от заданного `ownerPrincipal`. Оркестратор утверждает только
+[мелкую починку](references/issue-only-lane.md#delegated-small-fix) по
+`orchestration.smallFixes.permission`. Она восстанавливает утверждённый критерий
+без расширения объёма, новых доступов, необратимого действия или нового
+продуктового решения. При запуске сверяются свежий комментарий исходной задачи
+и подтверждение публикации отчёта тестировщика.
 Одобрение со строкой несёт решение владельца: строку «Решение владельца: …» с начала
 строки вне заборов и цитат или прежнюю «Владелец: ответил «…»»; обе действительны и
 для проверки старта перед диспатчем, обычная фраза о владельце решением не считается.
@@ -1035,8 +1042,10 @@ Handoff keeps an Issue to one screen or one flow, about 400 changed lines or 25 
 только из перечитанного тела. Скилл исполнения читается после записи старта,
 даты и «вчера»/«сегодня» владельцу по его часовому поясу, в итогах нет служебных слов. Справка даёт команды от сохранённого JSON get_issue до извлечения description и отпечатка
 именно этого тела; каждый разрешающий ответ, включая второй в сессии, проходит
-полный цикл с отдельной проверкой готовности. Оркестратор показывает итог дословно, передаёт вопрос и ответ,
-сам задачу не утверждает; после перезапуска возвращает в этап не начатые
+полный цикл с отдельной проверкой готовности. Для обычной задачи оркестратор
+передаёт вопрос и ответ владельца. Мелкие починки с последнего утреннего отчёта
+он перечисляет в первом отчёте за день по часовому поясу владельца. После
+перезапуска возвращает в этап не начатые
 кандидаты с меткой issue-only без approved-fresh. Отложенные и отозванные не
 запускаются. Даже для approved-fresh перед стартом после Resume заново нужна
 отдельная mono:check issue до PASS. Если после снятия метки ответ потерян,
@@ -2257,7 +2266,7 @@ The following 34 numbered entries are the sole owner-rule index, transferred fro
 - **K-17.** Have a fresh Second Voice session review the package draft before its first Linear write when the check is required — [Second Voice](references/orchestration-stages.md#second-voice).
 - **K-18.** Decide repository-, Linear- and config-derived implementation details, document structure and risk classification autonomously, but ask about scope, slicing, risk acceptance and design, so routine questions do not consume owner time or seize owner authority — [Autonomy Defaults](references/questioning.md#autonomy-defaults).
 - **K-19.** Require a green Ship certificate bound to the current PR head; prove delivery only through the owner-approved deploy.targets block — [Project Config](HANDBOOK.md#project-config).
-- **K-20.** Grant issue-only delivery only when all nine conditions hold and the owner approves the exact Issue fingerprint, falling back to Project-first on doubt, so the shortcut cannot bypass its boundary — [Nine eligibility conditions](skills/issue/references/run.md#девять-условий) and [Trust boundary](references/issue-only-lane.md#trust-boundary).
+- **K-20.** Grant issue-only delivery only when all nine conditions hold and the exact Issue fingerprint has a verified approval, falling back to Project-first on doubt, so the shortcut cannot bypass its boundary — [Nine eligibility conditions](skills/issue/references/run.md#девять-условий) and [Trust boundary](references/issue-only-lane.md#trust-boundary).
 - **K-21.** Invalidate approval whenever an approved issue-only body changes and obtain new review and fingerprint approval, so the approved text remains the executed contract — [Renewal recovery](skills/issue/references/decisions.md#повторный-вход).
 - **K-22.** Run code review at every risk class with the reviewer resolved by the role policy. The checker pinned at launch rechecks P0/P1 findings on risky tasks. The two roles default to different model families. A same-family pair is allowed. Saving it triggers a warning and the review report marks it «одна семья». See [Roles](references/model-policy.md#roles) and [Review admission](references/review-admission.md#review-admission).
 - **K-23.** Classify work as tiny, standard, deep or risky to set artifact requirements and review depth, treating money, data, access, production and public interfaces as risky domains, so dangerous work cannot pass through a light process — [Risk Classification](references/readiness-gates.md#risk-classification).

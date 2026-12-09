@@ -20,7 +20,7 @@ left context after compaction is read again when its condition holds.
 
 ## Roles
 
-- Owner: always approves Idea, projectless Issues through `mono:issue`, first-product exemplars and new taste-memory rules;
+- Owner: approves Idea, ordinary projectless Issues through `mono:issue`, first-product exemplars and new taste-memory rules;
   may reopen any approval by speaking in the orchestrator chat.
 - Orchestrator: one product session; dispatch, monitoring, technical decisions,
   ledger and deploy. Writes only start moves and «Изменение задачи» for delivery
@@ -35,7 +35,7 @@ left context after compaction is read again when its condition holds.
 | --- | --- |
 | `mono:initiative` | сессия владельца, оркестратор не запускает |
 | `mono:idea` | stage agent; orchestrator shows owner its description verbatim as its final message and relays the shown text, question and verbatim owner reply |
-| `mono:issue` | stage agent; orchestrator shows its result verbatim as final message and relays shown text, question and verbatim owner reply; only owner approves, then orchestrator launches worker |
+| `mono:issue` | stage agent; orchestrator shows its result verbatim as final message and relays shown text, question and verbatim owner reply; owner approves ordinary work and orchestrator approves eligible small fixes, then launches the worker |
 | `mono:research` | stage agent after authorized start; no owner questions or separate approval |
 | `mono:discovery` | stage agent; orchestrator answers with reasons and approves the shown PRD |
 | `mono:design` | stage agent when routed; first-product exemplars and taste consent remain with owner |
@@ -75,11 +75,14 @@ existing records without duplicates (`skills/handoff/references/run.md`). The ow
 earlier version no longer counts. Stage approval does not
 execute external writes/spending. Proven delivery needs configured deploy targets and owner-approved rollback; without them merges close unverified.
 
-Apply Approval countercheck (`references/orchestration-stages.md`) before approvals/work start;
-Research start is not approval: reason, no second model. The owner keeps
-Idea approval, first-product exemplars and consent to new taste rules. Their words
-reopen any approval. Owner-led stage sessions never accept another agent's reply
-as approval; the sole exception is a stage launched by the orchestrator, never Idea or `mono:issue`.
+Apply [Approval countercheck](orchestration-stages.md#approval-countercheck) before approvals and work start.
+The second and final round addresses only first-round objections. Log new topics
+as open questions or follow-ups. If objections remain, record the orchestrator's
+reason and the disagreement in the approval. Research start requires a reason.
+Idea, first-product exemplars and new taste rules require owner approval. The
+owner's words reopen any approval. For `mono:issue`, the orchestrator can approve
+only a [delegated small fix](issue-only-lane.md#delegated-small-fix). List those approvals
+in «Мелкие починки» in the first owner report of each day in their time zone.
 
 Narrow control-plane exception: an explicit owner mandate may permit operational
 and deploy-repair changes (scripts, infra config, docs sweeps), recorded in the ledger

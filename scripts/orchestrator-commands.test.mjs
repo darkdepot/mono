@@ -17,6 +17,8 @@ import { publishPhase } from "./delivery-state.mjs";
 import { effectivePins, admitCollection, collectionPinsBinding, checkCollectionRequest, pinnedShipPolicy, verifyIssueOnlyOwner } from "./orchestrator/command-state.mjs";
 import { acceptAck } from "./orchestrator/accept.mjs";
 import { readLedger, recordResult, roundRequestName, writeScreenCheck, writeScreenItems, writeScreenFindings } from "./review-rounds.mjs";
+import { fixtureReport, writeFixtureVideo, writeQaFixtureInputs } from "./fixtures/qa-publication.mjs";
+import { confirmQaPublication, formatQaPublication, recordQaLaunch } from "./qa-publication.mjs";
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
@@ -29,6 +31,77 @@ const ownerApprovalComment = (author = "owner-fixture", at = "2026-12-02T10:00:0
 const ownerComments = (file, comments) => { write(file, { comments }); return file; };
 const pass = result => { assert.equal(result.status, 0, result.stderr + result.stdout); return result.stdout.trim(); };
 const issueFor = ids => `# Покрытие PRD/Spec\n${ids}\n`;
+
+function smallFixFixture(root, fingerprint) {
+  const source = "TEST-1", head = "a".repeat(40), commentId = "e94806dd-91a2-4d1a-8714-8f5ea604d884";
+  const qa = writeQaFixtureInputs({ root, issue: source, head, base: "b".repeat(40) });
+  const { launch } = recordQaLaunch({ ...qa, family: "claude", model: "fixture", effort: "high", kind: "behavior", mainVideo: qa.mainVideo });
+  const report = fixtureReport(qa, { launch, verdict: "failed" });
+  const bodyFile = path.join(root, "qa-comment.md"), downloadedFile = path.join(root, "download.cast");
+  write(path.join(qa.dir, "task-report.json"), report);
+  const body = formatQaPublication(qa);
+  write(bodyFile, body);
+  writeFixtureVideo(qa.mainVideo);
+  fs.copyFileSync(qa.mainVideo, downloadedFile);
+  const permission = "https://linear.app/fixture/project/probe#comment-permission";
+  const approved = ownerApprovalComment("owner-fixture", undefined, undefined, fingerprint);
+  const fields = [
+    "Решение оркестратора: мелкая починка по постоянному разрешению владельца",
+    `Разрешение: ${permission}`,
+    `Источник: ${source} https://linear.app/fixture/issue/${source}/probe#comment-${commentId}`,
+    "Критерий приёмки: C1 — команда печатает ready",
+    "Причина: восстановить утверждённый вывод",
+  ];
+  const approval = { ...approved, body: approved.body.replace("Владелец: ответил «да»", fields.join("\n")) + "\n\n```text\nmono-issue: approve by=orchestrator\n```" };
+  const sourceComments = path.join(root, "source.json");
+  const refresh = (value = body, id = commentId) => ownerComments(sourceComments, [{ id, body: value }]);
+  const confirm = () => confirmQaPublication({ ...qa, launchId: launch.id, commentId, bodyFile, attachmentId: "fixture-video", downloadedFile });
+  return { permission, body, sourceComments, fields, approval, commentId, refresh, confirm };
+}
+
+test("small fix start binds the latest approval to permission, risk and the confirmed QA comment", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-small-fix-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fingerprint = "b".repeat(64);
+  const { permission, body, sourceComments, fields, approval, commentId, refresh, confirm } = smallFixFixture(root, fingerprint);
+  const config = path.join(root, "config.json"), comments = path.join(root, "comments.json");
+  const writeConfig = value => write(config, { schemaVersion: 1, issueOnlyLane: { ownerPrincipal: "owner-fixture" },
+    orchestration: { smallFixes: value === undefined ? {} : { permission: value } } });
+  writeConfig(permission);
+  refresh();
+  const check = (risk = "standard", reply = approval, extra = []) => verifyIssueOnlyOwner(
+    { fingerprint, ownerApproval: { id: approval.id }, seam: { risk_class: risk } },
+    ownerComments(comments, [reply, ...extra]), config, { root, sourceComments, risk });
+  assert.throws(() => check(), /publication confirmation/u);
+  confirm();
+  for (const risk of ["tiny", "standard"]) assert.equal(check(risk).approval, approval.id);
+  for (const risk of ["deep", "risky"]) assert.throws(() => check(risk), /risk/u);
+  for (const line of fields)
+    assert.throws(() => check("standard", { ...approval, body: approval.body.replace(line, "") }), new RegExp(line.split(":")[0], "u"));
+  assert.throws(() => check("standard", { ...approval, body: approval.body.replace("/issue/TEST-1", "/issue/TEST-10") }), /Источник.*TEST-1/u);
+  assert.throws(() => check("standard", { ...approval, body: approval.body.replace(permission, permission + "-other") }), /Разрешение/u);
+  writeConfig(undefined);
+  assert.throws(() => check(), /orchestration\.smallFixes\.permission/u);
+  writeConfig(permission);
+  refresh(body, commentId + "-copy");
+  assert.throws(() => check(), /fresh.*comments/u);
+  assert.throws(() => check("standard", { ...approval, body: approval.body.replace("#comment-" + commentId, "#comment-" + commentId + "-copy") }), /publication confirmation/u);
+  refresh("Обычный комментарий");
+  assert.throws(() => check(), /Источник.*QA certificate/u);
+  refresh("```\nmono-review round receipt\n```");
+  assert.throws(() => check(), /Источник.*QA certificate/u);
+  refresh(body.replace("Fixture report", "Changed report"));
+  assert.throws(() => check(), /Linear report digest differs/u);
+  const certificateOffset = body.lastIndexOf("mono-qa certificate");
+  refresh(body.slice(0, certificateOffset) + body.slice(certificateOffset).replace("ready", "changed"));
+  assert.throws(() => check(), /Linear certificate digest differs/u);
+  refresh("Новая вводная\n\n" + body + "\n\n```text\nПояснение изменилось.\n```");
+  assert.equal(check().approval, approval.id);
+  const stop = { ...approval, id: "stop", createdAt: "2026-12-02T11:00:00.000Z", body: "Решение владельца: остановить." };
+  assert.throws(() => check("standard", approval, [stop]), /latest decision \(comment stop\)/u);
+  const revoked = { ...stop, body: "mono-issue-only marker\nApproval: superseded" };
+  assert.throws(() => check("standard", approval, [revoked]), /latest marker.*superseded/u);
+});
 
 test("MONO-612 QA CLI automatically detects the Save difference and records an accepted decision", t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-screen-cli-")), issue = "MONO-999";
@@ -773,6 +846,29 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     const saved = path.join(scratch, "lane-spawn-saved.json"), unpinned = path.join(scratch, "lane-spawn-unpinned.json");
     write(saved, { ...readJson(laneLaunch.spawnFile), ownerComments: laneComments("owner") });
     assert.match(run(process.execPath, [spawnScript, "--request", saved]).stderr, /issue-only start requires --owner-comments/u);
+    const small = smallFixFixture(laneRoot, fingerprint);
+    small.refresh(); small.confirm();
+    const smallOwner = ["--owner-comments", ownerComments(laneComments("small-fix"), [small.approval])];
+    const smallSource = ["--source-comments", small.sourceComments];
+    const smallConfig = { ...laneConfig, orchestration: { ...laneConfig.orchestration, smallFixes: { permission: small.permission } } };
+    atomicJson(laneConfigFile, smallConfig);
+    const retrySmall = (...extra) => run(process.execPath, [spawnScript, "--request", saved, ...smallOwner, ...extra]).stderr;
+    assert.equal(Object.hasOwn(readJson(laneLaunch.spawnFile), "sourceComments"), false);
+    write(saved, { ...readJson(laneLaunch.spawnFile), sourceComments: small.sourceComments });
+    assert.match(retrySmall(), /Источник requires absolute --source-comments/u);
+    atomicJson(laneConfigFile, laneConfig);
+    assert.match(retrySmall(...smallSource), /orchestration\.smallFixes\.permission/u);
+    assert.match(run(process.execPath, [command, ...laneOptions.slice(0, -2), ...smallOwner, ...smallSource]).stderr,
+      /orchestration\.smallFixes\.permission/u);
+    atomicJson(laneConfigFile, smallConfig);
+    small.refresh(small.body.replace("Fixture report", "Updated report"));
+    assert.match(retrySmall(...smallSource), /Linear report digest differs/u);
+    const certificate = small.body.lastIndexOf("mono-qa certificate");
+    small.refresh(small.body.slice(0, certificate) + small.body.slice(certificate).replace("ready", "updated"));
+    assert.match(retrySmall(...smallSource), /Linear certificate digest differs/u);
+    small.refresh(small.body + "\n\nОбновлено пояснение.");
+    assert.match(retrySmall(...smallSource), /Issue already registered/u);
+    atomicJson(laneConfigFile, laneConfig);
     const { pins: _pins, ...withoutPins } = readJson(laneLaunch.spawnFile);
     write(unpinned, { ...withoutPins, profile: "full", handshake: "resume" });
     write(path.join(laneRoot, "dispatch/MONO-998-a2/pins.json"), { packageKind: "issue-only" });

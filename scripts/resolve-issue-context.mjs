@@ -23,7 +23,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
-import { readConfigFile } from "./settings.mjs";
+import { readConfigFile, smallFixPermission } from "./settings.mjs";
+import { verifyQaCommentPublication } from "./qa-publication.mjs";
 
 const MARKER_LINE = "mono-issue-only marker";
 // A real marker line stands alone with 0-3 spaces of indentation. A 4+-space (or
@@ -97,6 +98,7 @@ function usage(exitCode = 2) {
   console.error("  --owner-principal       Print the owner ID for the approval comment: ownerPrincipal, else --session-user");
   console.error("  --session-user <id>     Linear user ID of the session recording the approval (get_user me)");
   console.error("  --verify-owner <path>   Linear approval comment JSON {body, author.id}; prints the verified owner or exits 1");
+  console.error("     Small fixes also require --risk tiny|standard --root <delivery-root> --source-comments <fresh list_comments JSON>");
   console.error("  --marker-approval <path> Comment text; prints {marker, approval} of its latest real marker (exits 1 on a broken one)");
   console.error("  --help, -h              Show this help and exit");
   process.exit(exitCode);
@@ -125,6 +127,8 @@ function parseArgs(argv) {
       args.sessionUser = argv[++index] || "";
     } else if (arg === "--verify-owner") {
       args.verifyOwner = argv[++index] || "";
+    } else if (["--risk", "--root", "--source-comments"].includes(arg)) {
+      args[arg.slice(2)] = argv[++index] || "";
     } else if (arg === "--marker-approval") {
       args.markerApproval = argv[++index] || "";
     } else if (arg === "--help" || arg === "-h") {
@@ -696,9 +700,41 @@ function ownerPrincipal(args) {
 // («Решение владельца: …») or the older owner-words line. An approval
 // without the line (written before it existed) is accepted only from the
 // configured principal; its words stay the caller's check as before. An
-// orchestrator attribution (`by=orchestrator`, fenced machine records included,
-// the quoted owner words excluded) never approves an issue-only Issue, and the
-// approval comment is never the marker comment.
+// Orchestrator attribution requires the small-fix decision and fresh QA proof.
+// The approval comment is never the marker comment.
+function verifySmallFix(args, lines) {
+  const field = name => {
+    const values = lines.filter(line => line.startsWith(name + ":")).map(line => line.slice(name.length + 1).trim());
+    if (values.length !== 1 || !values[0]) violation(`small fix: ${name} must appear once and be nonempty`);
+    return values[0];
+  };
+  const decision = lines.filter(line => line.startsWith("Решение оркестратора:"));
+  if (decision.length !== 1 || decision[0] !== "Решение оркестратора: мелкая починка по постоянному разрешению владельца")
+    violation("owner mismatch: the orchestrator does not approve an issue-only Issue without «Решение оркестратора: мелкая починка по постоянному разрешению владельца»");
+  const permission = field("Разрешение"), source = field("Источник");
+  field("Критерий приёмки");
+  field("Причина");
+  if (!LANE_ELIGIBLE_RISK.includes(args.risk)) violation("small fix: risk must be tiny or standard");
+  let configured;
+  try { configured = smallFixPermission(readConfig(args.config)); } catch (error) { violation(error.message); }
+  if (!configured || permission !== configured)
+    violation("small fix: Разрешение must match the configured orchestration.smallFixes.permission");
+  const match = /^([A-Z][A-Z0-9]*-\d+)[ \t]+https:\/\/linear\.app\/[\w-]+\/issue\/([^\s/?#]+)(?:\/[^\s/?#]+)?#comment-([\w-]+)$/u.exec(source);
+  if (!match || match[1] !== match[2]) violation(`small fix: Источник URL must name a comment on the declared Issue (${source})`);
+  const [, issue, , id] = match;
+  if (!path.isAbsolute(args["source-comments"] ?? "") || !path.isAbsolute(args.root ?? ""))
+    violation("small fix: Источник requires absolute --source-comments and --root paths");
+  try {
+    const read = JSON.parse(fs.readFileSync(args["source-comments"], "utf8"));
+    const comments = Array.isArray(read) ? read : read?.comments;
+    const matching = Array.isArray(comments) ? comments.filter(comment => comment?.id === id) : [];
+    if (matching.length !== 1) throw new Error(`comment ${id} is missing or ambiguous in the fresh ${issue} comments`);
+    verifyQaCommentPublication({ root: args.root, issue, commentId: id, body: matching[0].body });
+  } catch (error) {
+    violation(`small fix: Источник: ${error.message}`);
+  }
+}
+
 function verifyOwner(args) {
   let comment;
   try {
@@ -724,21 +760,27 @@ function verifyOwner(args) {
   const restLines = rest.split(/\r?\n/);
   const unquoted = restLines.map(line => (/^ {0,3}>/.test(line) ? "" : line)).join("\n");
   let decision = false;
+  const visible = [];
   for (const { text, inFence, index } of contentTokens(unquoted)) {
     if (!inFence && OWNER_DECISION_RE.test(text) && OWNER_DECISION_RE.test(restLines[index])) decision = true;
+    if (!inFence && /^ {0,3}\S/u.test(text) && text === restLines[index]) visible.push(text.trim());
   }
   for (const { text, inFence } of contentTokens(rest)) {
     if (inFence) continue;
     const match = OWNER_LINE_RE.exec(text);
     if (match) lines.push(match[1]);
   }
-  if (orchestrator) violation("owner mismatch: the orchestrator does not approve an issue-only Issue");
   if (markerLineIndices(body).length) violation("owner mismatch: the approval comment must not carry the marker");
   if (lines.length > 1) violation("owner mismatch: more than one Owner principal line");
   const configured = configuredOwner(args.config);
   const recorded = lines[0];
+  if (orchestrator) {
+    verifySmallFix(args, visible);
+    if (!recorded || !visible.includes(`Owner principal: ${recorded}`))
+      violation("owner mismatch: small fix requires Owner principal");
+  }
   if (recorded !== undefined) {
-    if (!ownerWords && !decision) violation("owner mismatch: no owner decision line «Решение владельца: …» or owner words line «Владелец: ответил «…»»");
+    if (!orchestrator && !ownerWords && !decision) violation("owner mismatch: no owner decision line «Решение владельца: …» or owner words line «Владелец: ответил «…»»");
     if (!recorded) violation("owner mismatch: empty Owner principal line");
     if (author !== recorded) violation(`owner mismatch: author ${author} is not the recorded owner ${recorded}`);
     if (configured && recorded !== configured) {

@@ -124,6 +124,9 @@ never has to ask for a human version.
 Решил сам:
 - <Решение этого отрезка> — <одна причина>. <Влияет ли на сроки>. Или «ничего».
 
+Мелкие починки:
+- <Что восстанавливаем и почему> — <ссылка на отчёт тестировщика>. (<ISSUE-KEY>)
+
 Проверил вживую: <что именно и как>. Не проверял: <что и с каким последствием, если там что-то поехало>.
 
 Следующий контакт: <когда и по какому поводу>. Раньше — только если понадобится твоё решение.
@@ -135,6 +138,11 @@ never has to ask for a human version.
 1a-<ТОКЕН>. <Бриф решения по форме выше: что решаем, варианты с последствиями для тебя и продукта, рекомендация с причиной>
 2b-<ТОКЕН>. <Следующий бриф; ID берётся из своей секции борда, сквозной нумерации нет>
 ```
+
+In the first status of each day in the owner's time zone, include «Мелкие починки»
+with every delegated small fix approved since the preceding morning report.
+Use one line per fix with the reason, source and Issue key. Write «нет», if empty.
+Omit this block from subsequent statuses that day.
 
 Rules that bind every status:
 

@@ -6,6 +6,11 @@ family of the content author. For a package this is the Handoff author. For an
 approval check it is the author of the exact version under review. In an
 owner-led stage with one model it is the family of the stage session.
 
+For [approval counterchecks](orchestration-stages.md#approval-countercheck), use at
+most two rounds. Use round two only to check first-round objections. Route new
+topics to open questions or a follow-up. The orchestrator records its reason
+and any remaining disagreement with the approval.
+
 Write the task and exact draft to a prompt file. Include needed source text or
 absolute paths into the product repo. Pass Linear material as text because the
 review process has no connectors. Use a new log file per call and keep it
