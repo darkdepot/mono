@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import { validateShipCertificate } from "./ship-certificate.mjs";
+import { requireObservedGreenShip } from "./late-pr-remarks.mjs";
 import { qaDeliveryState } from './qa-gate.mjs';
 import { readGateConfig } from './settings.mjs';
 export { qaDeliveryState } from './qa-gate.mjs';
@@ -87,13 +88,13 @@ export function requirePredecessors(report, root, reportsDir, action) {
       throw new Error(`phase ${phase} report is foreign or conflicts between mailboxes; reconcile before ${action} ${report.phase}`);
   }
 }
-function codeHistory(root, report, directory = path.join(root, 'reports')) {
-  return path.join(directory, `${report.issue}-phase-code-a${report.attempt}-s${report.sequence}.json`);
+function phaseHistory(report, directory) {
+  return path.join(directory, `${report.issue}-phase-${report.phase}-a${report.attempt}-s${report.sequence}.json`);
 }
 export function publishPhase(report, output, root = path.dirname(path.dirname(output))) {
   validatePhase(report);
   if (report.phase === 'code' && report.pre_capture_stop?.kind === 'capture-refused') {
-    const history = codeHistory(root, report, path.dirname(output));
+    const history = phaseHistory(report, path.dirname(output));
     const saved = fs.existsSync(history) ? readJson(history) : null;
     // Only exact replay may reuse source evidence; a new publication observes the actual source.
     if (!saved || canonical(saved) !== canonical(report)) {
@@ -116,19 +117,21 @@ export function publishPhase(report, output, root = path.dirname(path.dirname(ou
   if (fs.existsSync(output)) {
     if (identical) return previous;
     if (report.attempt !== previous.attempt || report.sequence <= previous.sequence) throw new Error("phase report sequence must advance in the same attempt; archive reconciled old attempts first");
+    // Keep the visible publication until the host has preserved its timestamp for late remarks.
+    if (previous.phase === "ship" && previous.status === "green") requireObservedGreenShip(root, previous);
   }
-  if (implementationExit(published)) {
-    const history = codeHistory(root, published, path.dirname(output));
+  if (implementationExit(published) || (published.phase === "ship" && published.status === "green")) {
+    const history = phaseHistory(published, path.dirname(output));
     if (fs.existsSync(history)) {
       const saved = readJson(history);
-      if (canonical(content(saved)) !== canonical(content(published))) throw new Error('immutable code report fingerprint mismatch');
+      if (canonical(content(saved)) !== canonical(content(published))) throw new Error(`immutable ${published.phase} report fingerprint mismatch`);
       published = saved;
     } else atomicJson(history, published);
   }
   atomicJson(output, published);
   return published;
 }
-export async function waitForGateAck({ root, issue, attempt, ack, moves, config }) {
+export async function waitForGateAck({ root, issue, attempt, ack, moves, config }, { now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), warn = console.error } = {}) {
   if (!path.isAbsolute(root ?? "") || !path.isAbsolute(ack ?? "") ||
       !/^[A-Z][A-Z0-9]*-\d+$/.test(issue) || !Number.isInteger(attempt) || attempt < 1 || !Array.isArray(moves))
     throw new Error("invalid gate-ack wait request");
@@ -144,7 +147,8 @@ export async function waitForGateAck({ root, issue, attempt, ack, moves, config 
   const ackDigest = digest(own);
   if (own.issue !== issue || own.phase !== "gate" || own.status !== "gates-passed") throw new Error("invalid own gate-ack");
   const { ackWaitSec, pollSec } = deliveryConfig(config);
-  const deadline = ackMtime + ackWaitSec * 1000;
+  const interval = ackWaitSec * 1000;
+  let deadline = ackMtime + interval;
   const file = path.join(root, "consumed", `${issue}-gate-ack-a${attempt}.json`);
   while (true) {
     if (fs.existsSync(file)) {
@@ -158,8 +162,12 @@ export async function waitForGateAck({ root, issue, attempt, ack, moves, config 
         throw new Error("lifecycle read-back incomplete");
       return record;
     }
-    if (Date.now() >= deadline) throw new Error("write-unconfirmed: gate-ack consumption not confirmed");
-    await new Promise(resolve => setTimeout(resolve, Math.min(pollSec * 1000, deadline - Date.now())));
+    const time = now();
+    if (time >= deadline) {
+      warn(`warning: ackWaitSec (${ackWaitSec}s) exceeded; waiting for lifecycle read-back`);
+      deadline = time + interval;
+    }
+    await sleep(Math.min(pollSec * 1000, deadline - time));
   }
 }
 if (isMain(import.meta.url)) {

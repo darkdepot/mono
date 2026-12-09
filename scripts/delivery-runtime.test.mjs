@@ -226,7 +226,7 @@ test("clean installed runtime: tool evidence, spawn/resume, halt, attempts and d
     assert.equal(envelope.receipt.base, head);
     setReview(bin, { findings: blocking });
     write(gateRequest, { ...preflight, collect: true });
-    assert.match(preflightCall().stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\)$/);
+    assert.match(preflightCall().stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\)$/);
     setReview(bin, { findings: [] });
     write(receiptFile, envelope); write(gateRequest, preflight); pass(preflightCall());
     // Request pins describe the worker boundary; they never become collector grants.
@@ -237,12 +237,12 @@ test("clean installed runtime: tool evidence, spawn/resume, halt, attempts and d
     write(gateRequest, { ...preflight, collect: true });
     const findingResult = preflightCall();
     assert.equal(findingResult.status, 1);
-    assert.match(findingResult.stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\)$/);
+    assert.match(findingResult.stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\)$/);
     const failedReview = json(receiptFile).receipt;
     assert.deepEqual([failedReview.review.outcome, failedReview.review.spent, failedReview.verification.exitCode], ["not-converged", true, null], "no verification after an unaccepted review");
     setReview(bin, { findings: [] });
     write(gateRequest, preflight);
-    assert.match(preflightCall().stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\)$/);
+    assert.match(preflightCall().stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\)$/);
     write(receiptFile, envelope);
     const tree = pass(run("git", ["rev-parse", "HEAD^{tree}"], repo, env)).stdout.trim();
     const alternate = pass(run("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit-tree", tree, "-m", "alternate"], repo, env)).stdout.trim();
@@ -395,7 +395,7 @@ console.log(JSON.stringify(result));
       [r => { r.base = alternate; }, /missing or stale review receipt\/head\/base/],
       [r => { r.producer = "gate-autoreview-v2"; }, /old receipt format/],
       [r => { r.review.outcome = "not-converged"; }, /review not-converged \(round 1 of 2\)/],
-      [r => { r.verification.exitCode = 1; }, /needs-decision: verification failed/],
+      [r => { r.verification.exitCode = 1; }, /verification failed on the reviewed head/],
       [r => { r.workerVerification.exitCode = 1; }, /receipt workerVerification differs from the request/],
     ]) {
       const invalid = structuredClone(envelope.receipt); change(invalid); saveFixtureReceipt(invalid);
@@ -466,9 +466,13 @@ console.log(JSON.stringify(result));
     // process startup in the final millisecond of this deliberately short window.
     write(errorConfig, { orchestration: { delivery: { quietSec: 0.01, pollSec: 1, evidenceLimitSec: 1 } } });
     const errorState = path.join(root, "rules-timeout.json");
-    write(gateRequest, { ...shipRequest, config: errorConfig, stateFile: errorState });
+    const { evidenceWarnAt: _, ...lastEvidence } = json(shipRequest.stateFile);
+    write(errorState, { ...lastEvidence, startedAt: Date.now() - 7201_000 });
+    write(gateRequest, { ...shipRequest, config: errorConfig, stateFile: errorState, watch: false });
     write(githubFile, { github, checks, rulesStatus: 500 });
-    assert.match(shipCall().stdout, /gate ship: fail: evidence-limit/);
+    const failedRead = shipCall();
+    assert.match(failedRead.stdout, /GitHub read unavailable/);
+    assert.match(failedRead.stderr, /warning: evidenceLimitSec/);
     assert.match(json(errorState).pendingReason, /HTTP 500/);
     write(githubFile, { github, checks });
     // A remote base can advance without changing the reviewed diff or PR head.
@@ -499,9 +503,9 @@ console.log(JSON.stringify(result));
     const failedFetch = { ...shipRequest, preflight: remotePreflight, stateFile: path.join(root, "fetch-refusal.json"), watch: false };
     write(gateRequest, failedFetch);
     assert.match(shipCall().stdout, /gate ship: fail: base fetch failed/);
-    const fetchWait = { ...failedFetch, config: errorConfig, stateFile: path.join(root, "fetch-pending.json"), watch: true };
+    const fetchWait = { ...failedFetch, config: errorConfig, stateFile: path.join(root, "fetch-pending.json"), watch: false };
     write(gateRequest, fetchWait);
-    assert.match(shipCall().stdout, /gate ship: fail: evidence-limit/);
+    assert.match(shipCall().stdout, /gate ship: fail: base fetch failed/);
     assert.match(json(fetchWait.stateFile).pendingReason, /base fetch failed/);
     pass(run("git", ["remote", "set-url", "origin", remoteRepo], repo, env));
 
@@ -543,8 +547,11 @@ console.log(JSON.stringify(result));
     write(githubFile, { github: { ...github, mergeStateStatus: "UNKNOWN" }, checks });
     assert.match(shipCall().stdout, /fail: mergeability pending/);
     write(githubFile, { github, checks });
-    const clock = json(oneShotState); clock.startedAt = Date.now() - 31_000; write(oneShotState, clock);
-    assert.match(shipCall().stdout, /fail: evidence-limit:/);
+    const clock = json(oneShotState); clock.startedAt = Date.now() - 31_000; delete clock.evidenceWarnAt; write(oneShotState, clock);
+    const afterExpiry = shipCall();
+    assert.match(afterExpiry.stderr, /warning: evidenceLimitSec/);
+    assert.match(afterExpiry.stdout, /current-head evidence quiet period pending/);
+    assert.match(pass(shipCall()).stdout, /gate ship: pass/);
 
     const nonBlocking = { ...shipRequest, stateFile: path.join(root, "accepted-red.json"),
       policy: { nonBlockingChecks: [{ name: "validate", reason: "repository accepts this optional check" }] } };
@@ -562,8 +569,7 @@ console.log(JSON.stringify(result));
       assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
       assert.equal(json(githubFile).pendingReads, 0);
     }
-    // A full paginated snapshot must finish before the pending-state assertion;
-    // the watched cases below still prove expiry at this configured deadline.
+    // An expired evidence window warns and remains pending until the required evidence arrives.
     write(config, { orchestration: { delivery: { quietSec: 0.01, pollSec: 0.01, evidenceLimitSec: 5 } } });
     for (const state of ["BLOCKED", "UNKNOWN"]) {
       const pendingChecks = state === "UNKNOWN" ? [] : checks.map(c => c.name === "validate" ? { ...c, status: "IN_PROGRESS", conclusion: null } : c);
@@ -572,16 +578,22 @@ console.log(JSON.stringify(result));
       write(gateRequest, waiting);
       const oneShot = shipCall(); assert.equal(oneShot.status, 1);
       assert.match(oneShot.stdout, /gate ship: fail: (check validate pending on head|checks not created on head)/);
-      write(gateRequest, { ...waiting, stateFile: path.join(root, `wait-deadline-${state}.json`), watch: true });
-      assert.match(shipCall().stdout, /fail: evidence-limit:/);
+      const { evidenceWarnAt: _, ...after } = json(waiting.stateFile);
+      write(waiting.stateFile, { ...after, startedAt: Date.now() - 31_000 });
+      const warned = shipCall();
+      assert.match(warned.stderr, /warning: evidenceLimitSec/);
+      assert.doesNotMatch(warned.stdout, /gate ship: pass:/);
     }
     for (const unknown of [{ mergeable: "UNKNOWN" }, { mergeStateStatus: "UNKNOWN" }]) {
       const waiting = { ...shipRequest, stateFile: path.join(root, `complete-${Object.keys(unknown)[0]}.json`), watch: false };
       write(githubFile, { github: { ...github, ...unknown }, checks });
       write(gateRequest, waiting);
       assert.match(shipCall().stdout, /gate ship: fail: mergeability pending/);
-      write(gateRequest, { ...waiting, watch: true });
-      assert.match(shipCall().stdout, /gate ship: fail: evidence-limit/);
+      const { evidenceWarnAt: _, ...after } = json(waiting.stateFile);
+      write(waiting.stateFile, { ...after, startedAt: Date.now() - 31_000 });
+      const warned = shipCall();
+      assert.match(warned.stderr, /warning: evidenceLimitSec/);
+      assert.doesNotMatch(warned.stdout, /gate ship: pass:/);
     }
     write(gateRequest, { ...shipRequest, stateFile: path.join(root, "wait-red.json") });
     write(githubFile, { github, checks: checks.map(c => c.name === "validate" ? { ...c, conclusion: "FAILURE" } : c) });
@@ -739,21 +751,24 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     assert.equal(resumedArgs[resumedArgs.indexOf('--disable') + 1], 'apps', 'resume keeps built-in apps off');
     assert.ok(resumedArgs.includes(`model_reasoning_effort=${JSON.stringify(entry.effort)}`));
     assert.ok(!resumedArgs.includes("--sandbox") && !resumedArgs.includes("--cd") && !resumedArgs.includes("--add-dir"));
+    assert.match(resumedArgs.at(-1), /найди уже сделанное и сверь результат/);
     process.kill(livePid, "SIGTERM"); livePid = null;
     assert.equal(fs.readFileSync(path.join(repo, "recovery-dirty.txt"), "utf8"), "preserve recovery work");
     write(path.join(state, "workers.json"), {});
     await assert.rejects(spawnWorker(request), /working tree is dirty/);
     assert.equal(json(path.join(state, "attempts.json"))[request.issue], 1);
     fs.unlinkSync(path.join(repo, "recovery-dirty.txt"));
+    const uncounted = path.join(state, "attempts-uncounted.json");
+    assert.deepEqual(json(uncounted)[request.issue].map(item => [item.attempt, item.reason]), [[1, "без смены подхода"]]);
     write(path.join(state, "attempts.json"), { "MONO-999": 3 });
-    await assert.rejects(spawnWorker(request), /attempt limit reached: 3 of 3/);
+    write(uncounted, {});
     const price = pass(run(process.execPath, [path.join(runtime, "wave-cost.mjs"), request.issue, "--root", state], root, env));
     assert.equal(JSON.parse(price.stdout.split("\nЦена волны")[0]).model.model, entry.model);
-    // MONO-504: attempt 3 died of an overloaded model: the next attempt opens past the cap and is recorded as uncounted.
+    // A previously recorded count of three warns. A new attempt with no approach change records the last failure.
     fs.writeFileSync(path.join(state, "logs", `${request.issue}-mono-deliver-a3.jsonl`), JSON.stringify({ type: "turn.failed", error: { message: "Selected model is at capacity." } }) + "\n");
     const free = await spawnWorker(request); livePid = free.pid;
     assert.equal(free.attempt, 4);
-    assert.deepEqual(json(path.join(state, "attempts-uncounted.json"))[request.issue].map(item => [item.attempt, item.reason]), [[4, "environment: attempt 3 died of capacity"]]);
+    assert.deepEqual(json(path.join(state, "attempts-uncounted.json"))[request.issue].map(item => [item.attempt, item.reason]), [[4, "attempt 3: cause=capacity"]]);
     process.kill(livePid, "SIGTERM"); livePid = null;
     passed = true;
   } finally {
@@ -1387,6 +1402,74 @@ test('scratch short launch pins profile, handshake, pins digest, version and pro
   } finally { process.env.PATH = oldPath; if (pid) { try { process.kill(pid, 'SIGTERM'); } catch {} } fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('MONO-623: Codex death before thread.started restarts the same attempt', async t => {
+  const { spawnWorker, resumeWorker } = await import('./orchestrator/launch.mjs');
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-early-codex-')));
+  const state = path.join(root, 'state'), repo = path.join(root, 'repo'), bin = path.join(root, 'bin');
+  const dispatchFile = path.join(root, 'dispatch.md'), resumeFile = path.join(root, 'resume.md');
+  const capture = path.join(root, 'args.json'), marker = path.join(root, 'first-start');
+  const issue = 'MONO-993', oldPath = process.env.PATH;
+  let pid;
+  t.after(() => {
+    process.env.PATH = oldPath;
+    if (pid) { try { process.kill(pid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; } }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  fs.mkdirSync(repo);
+  pass(run('git', ['init', '-b', 'delivery'], repo, process.env));
+  pass(run('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'base'], repo, process.env));
+  const base = pass(run('git', ['rev-parse', 'HEAD'], repo, process.env)).stdout.trim();
+  write(dispatchFile, 'fixture original task and attempt');
+  write(resumeFile, 'fixture continue after failure');
+  write(path.join(state, 'control.json'), { state: 'active', halt: false });
+  write(path.join(state, 'workers.json'), {});
+  write(path.join(bin, 'codex'), `#!/usr/bin/env node
+${ownerWatchdog()}
+const fs = require('node:fs');
+if (!fs.existsSync(${JSON.stringify(marker)})) {
+  fs.writeFileSync(${JSON.stringify(marker)}, 'started');
+  process.exit(1);
+}
+fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify(process.argv.slice(2)));
+console.log(JSON.stringify({type:'thread.started',thread_id:'replacement-thread'}));
+setTimeout(() => process.exit(0), 10000);
+`);
+  fs.chmodSync(path.join(bin, 'codex'), 0o700);
+  process.env.PATH = bin + path.delimiter + oldPath;
+  writeWatcherFixture(state);
+  const request = { root: state, issue, worktree: repo, branch: 'delivery', base, packRoot: checkout, skillsRoot: checkout,
+    ...packLayout(checkout).identity(), role: 'worker-default', dispatchFile, evidenceRoot: path.join(root, 'evidence'), writable_roots: [],
+    workerWritableRoots: [repo, path.join(repo, '.git'), path.join(state, 'reports')], lifecycle_moves: [] };
+  await assert.rejects(spawnWorker(request), /exited before thread.started/);
+  const registryFile = path.join(state, 'workers.json');
+  const failed = json(registryFile)[issue];
+  assert.equal(failed.thread_id, null);
+  const resumed = await resumeWorker({ root: state, issue, resumeFile });
+  pid = resumed.pid;
+  assert.equal(resumed.thread_id, 'replacement-thread');
+  const current = json(registryFile)[issue];
+  assert.equal(current.attempt, failed.attempt);
+  assert.equal(current.log, failed.log);
+  assert.deepEqual(current.modelRoutes, failed.modelRoutes);
+  assert.deepEqual(current.workerWritableRoots, failed.workerWritableRoots);
+  assert.equal(json(path.join(state, 'attempts.json'))[issue], 1);
+  const args = json(capture);
+  assert.deepEqual(args.slice(0, 2), ['exec', '--json']);
+  assert.match(args.at(-1), /fixture original task and attempt[\s\S]*fixture continue after failure[\s\S]*найди уже сделанное/);
+
+  // If thread.started made it to the log, recover that thread before launching another.
+  process.kill(pid, 'SIGTERM');
+  await new Promise(resolve => setTimeout(resolve, 100));
+  pid = null;
+  write(registryFile, { [issue]: { ...current, thread_id: null } });
+  const recovered = await resumeWorker({ root: state, issue, resumeFile });
+  pid = recovered.pid;
+  assert.equal(recovered.thread_id, 'replacement-thread');
+  for (let i = 0; i < 50 && json(capture)[1] !== 'resume'; i++) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(json(capture).slice(0, 3), ['exec', 'resume', 'replacement-thread']);
+  assert.equal(json(path.join(state, 'attempts.json'))[issue], 1);
+});
+
 function watcherProcessFixture(root) {
   const bin = path.join(root, 'bin');
   write(path.join(bin, 'ps'), '#!/usr/bin/env node\nconsole.log("fixture-start");\n');
@@ -1467,10 +1550,42 @@ await import(${JSON.stringify(pathToFileURL(path.join(checkout, 'scripts/watch-w
     phase('preflight', 1, { phase_result: 'drift-candidate', next: 'mono:ship' });
     assert.match(watch(), new RegExp(`EVENT:parked ${issue} reason=drift-candidate next=mono:ship phase=preflight`));
 
-    phase('ship', 1, { status: 'green', phase_result: 'green', next: 'mono:deploy', reason: null });
+    const certificate = `mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${head}\nPR: #1`;
+    const { publishPhase } = await import('./delivery-state.mjs');
+    const shipFile = path.join(root, 'reports', `${issue}-phase-ship.json`);
+    const candidate = { ...entry, head, phase: 'ship', sequence: 1, kind: 'phase', status: 'green',
+      phase_result: 'green', next: 'mono:deploy', reason: null, certificate,
+      capsule: { phase: 'ship', head, decisions: [], writable_roots: [entry.worktree, path.join(root, 'reports')] } };
+    const published = publishPhase(candidate, shipFile);
+    const repeated = { ...candidate, sequence: 2 };
+    assert.deepEqual(publishPhase(candidate, shipFile), published, 'replaying a publication preserves its timestamp');
+    assert.throws(() => publishPhase(repeated, shipFile), /green Ship publication unconfirmed/);
+    assert.throws(() => publishPhase({ ...repeated, status: 'parked', certificate: null }, shipFile), /green Ship publication unconfirmed/);
+    assert.deepEqual(json(shipFile), published);
+    const { openHostRun, settleHostRun } = await import('./review-rounds.mjs');
+    const evidenceRoot = path.join(root, 'evidence');
+    const pinsFile = path.join(root, 'dispatch', 'MONO-999-a1', 'pins.json');
+    write(pinsFile, { evidenceRoot });
+    const collectionId = `preflight-collect:${head}:1`;
+    openHostRun(evidenceRoot, collectionId, pinsFile);
+    write(stageReport, { ...entry, status: 'green', phase_result: 'green', next: 'mono:deploy', capsule: { phase: 'ship' },
+      publishedAt: published.publishedAt });
+    assert.doesNotMatch(watch(), /EVENT:green/, 'the final report cannot announce Ship before its history is sealed');
+    assert.equal(settleHostRun(evidenceRoot, collectionId, pinsFile).touched, null);
+    fs.unlinkSync(stageReport);
     const green = watch();
     assert.match(green, new RegExp(`EVENT:green ${issue} phase=ship next=mono:deploy sequence=1 attempt=1 report=${issue}-phase-ship.json`));
     assert.doesNotMatch(green, /EVENT:parked/);
+    const history = path.join(root, 'dispatch', `${issue}-a1`, 'green-ship.json');
+    const first = json(history);
+    assert.equal(first[0].head, head);
+    phase('ship', 1, { status: 'green', certificate });
+    watch();
+    assert.deepEqual(json(history), first, 'rewriting the phase cannot move the observed publication');
+    write(shipFile, published);
+    const second = publishPhase(repeated, shipFile);
+    watch();
+    assert.deepEqual(json(history), [...first, { ...first[0], sequence: 2, at: Date.parse(second.publishedAt) }]);
 
     // Deregistration ends the reminder.
     write(path.join(root, 'workers.json'), {});
@@ -1530,7 +1645,11 @@ test('watcher shares configured clocks and bounds wait continuation after consum
     const pending = pass(watch()); assert.match(pending.stderr, /stall-sec=150/); assert.doesNotMatch(pending.stdout, /EVENT:(stall|dead)/);
     const incompatible = watch(['--stall-sec', '120']); assert.notEqual(incompatible.status, 0); assert.match(incompatible.stderr, /ackWaitSec.*effective.*stall/i);
     write(config, { orchestration: { delivery: { stallSec: 120, ackWaitSec: 420, pollSec: 10 } } });
-    silence(481); assert.match(pass(watch()).stdout, /EVENT:stall/);
+    silence(481);
+    const past = new Date(Date.now() - 421_000); fs.utimesSync(ackFile, past, past);
+    const warning = pass(watch()).stdout;
+    assert.match(warning, /EVENT:warning MONO-993 ackWaitSec exceeded/);
+    assert.doesNotMatch(warning, /EVENT:(stall|dead|parked)/);
     fs.renameSync(ackFile, applied);
     for (const age of [0, 100, 119]) {
       registry({ gates: undefined, last_wait: { pid: entry.pid, procStart: entry.procStart, thread_id: entry.thread_id, gateAckDigest: crypto.createHash('sha256').update('fixture').digest('hex'), consumedAt: new Date(Date.now() - age * 1000).toISOString() } });

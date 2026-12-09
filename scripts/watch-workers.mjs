@@ -4,7 +4,7 @@
 // "## Heartbeat"). Watches one orchestrator mailbox root and prints one
 // stable line per worker liveness event to stdout:
 //
-//   <ISO time> EVENT:<stall|dead|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>
+//   <ISO time> EVENT:<stall|dead|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>
 //
 // Checks per scan (log checks apply only to Issues present in workers.json,
 // the active registry; logs of retired Issues are history and are skipped
@@ -58,6 +58,10 @@ import path from "node:path";
 import process from "node:process";
 import { validatePhase, correlatedDeliveryReport, PARKED_REASONS } from "./delivery-state.mjs";
 import { readLedger, admissionFor, collectorAlive, roundRequestName, screenCheckRequestFile } from "./review-rounds.mjs";
+import { DEATH_EXITS, recordWorkerDeath } from "./orchestrator/worker-deaths.mjs";
+import { confirmedShip, effectivePins } from "./orchestrator/command-state.mjs";
+import { recordGreenShip } from "./late-pr-remarks.mjs";
+import { issuePasses, progressStop } from "./gate.mjs";
 import { atomicJson, deliveryConfig, processStart, IDENTITY_FIELDS, identity, packLayout, runtimePackRoot, workerDeathCause } from "./runtime.mjs";
 
 import { workerTransport } from "./worker-transport.mjs";
@@ -103,7 +107,7 @@ function usage(exitCode = 2) {
   console.error("");
   console.error("Watch an orchestrator mailbox root (logs/, reports/, workers.json) and");
   console.error("print one line per worker liveness event to stdout:");
-  console.error("  <ISO time> EVENT:<stall|dead|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>");
+  console.error("  <ISO time> EVENT:<stall|dead|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>");
   console.error("");
   console.error("Options:");
   console.error("  --root <dir>        Orchestrator root, e.g. ~/.mono-agent-workflow/orchestrator/<product> (required)");
@@ -874,6 +878,41 @@ function waitingContinuation(log, entry, nowMs) {
   return candidates.some(file => readGateAckAt(file, log)?.status === "gates-passed");
 }
 
+function emitDeath(event, issue, detail, entry, log, nowMs) {
+  let recorded;
+  try { if (entry) recorded = recordWorkerDeath(args.root, entry, nowMs); }
+  catch (error) {
+    emitEvent("warning", issue, `death journal: ${error.message}`, `death-journal:${issue}`, nowMs);
+    return;
+  }
+  const cause = recorded?.cause ?? workerDeathCause(log) ?? "other";
+  const key = `${event}:${entry?.log ?? log}:${recorded?.instance ?? "legacy"}`;
+  if (recorded && recorded.retryAt === null) {
+    emitEvent("parked", issue, `reason=needs-decision cause=${cause} repeated without progress; ${DEATH_EXITS}`, key, nowMs);
+    return;
+  }
+  const next = recorded ? `; resume.mjs on the same attempt at ${new Date(recorded.retryAt).toISOString()}` : "";
+  emitEvent(event, issue, `${detail} cause=${cause}${next}`, key, nowMs);
+}
+
+function emitDeliveryWarnings(entry, gateAck, nowMs) {
+  if (entry?.stage !== "mono-deliver") return;
+  let config;
+  try { config = deliveryConfig(entry.config ?? args.config); } catch { config = deliveryConfig(); }
+  if (gateAck?.status === "gates-passed" && nowMs >= gateAck.stat.mtimeMs + config.ackWaitSec * 1000)
+    emitEvent("warning", entry.issue, "ackWaitSec exceeded; waiting for lifecycle read-back", `ack-warning:${entry.issue}:${entry.attempt}`, nowMs);
+  const file = path.join(args.root, "reports", `${entry.issue}-ship-wait-a${entry.attempt}.json`);
+  try {
+    const state = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (state.until >= nowMs && writerPidState(entry) === "alive")
+      emitEvent("warning", entry.issue, "evidenceLimitSec exceeded; waiting for Ship evidence", `ship-warning:${entry.issue}:${entry.attempt}`, nowMs);
+  } catch {}
+  if (entry.pins) {
+    const stop = progressStop(issuePasses(args.root, entry.issue, entry.attempt));
+    if (stop) emitEvent("warning", entry.issue, `progressStop: ${stop}`, `progress-warning:${entry.issue}:${entry.attempt}`, nowMs);
+  }
+}
+
 function checkLog(log, gateAck, report, registry, nowMs, phasePending = false) {
   const registryEntry = registry[log.issue];
   const transport = workerTransport(registryEntry?.transport) ?? workerTransport("codex-cli");
@@ -958,9 +997,9 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false) {
   const turn = transport.turnState?.(registryEntry);
   if (turn && !report && !gateAck) {
     const event = turn.status === "failed" ? "failed" : "completed-without-report";
-    // MONO-504: a failed turn names the same environment cause as a dead worker, so recovery treats both alike.
-    const found = event === "failed" ? workerDeathCause(log.filePath) : null;
-    emitEvent(event, log.issue, `${turn.status} turn without an attempt-correlated terminal report; resume the same session for a report${found ? ` cause=${found}` : ""}`, `${event}:${log.name}`, nowMs);
+    const detail = `${turn.status} turn without an attempt-correlated terminal report; resume the same session for a report`;
+    if (event === "failed" || pidState === "dead") emitDeath(event, log.issue, detail, registryEntry, log.filePath, nowMs);
+    else emitEvent(event, log.issue, detail, `${event}:${log.name}`, nowMs);
     return;
   }
   if (ageSec < args.stallSec) return;
@@ -1058,7 +1097,7 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false) {
     // log is what being alive looks like, and a live log returns above long
     // before this line. Future-dating is separately decided once, at the read
     // boundary, against the clock read there.
-    if (ageSec <= args.stallSec * GATE_PAUSE_SUPPRESSION_STALLS) {
+    if (ageSec <= args.stallSec * GATE_PAUSE_SUPPRESSION_STALLS || (pidState === "alive" && registryEntry?.handshake === "wait")) {
       return;
     }
   }
@@ -1077,24 +1116,10 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false) {
   const ordinaryCommand = !pausedOnAck && !continuationPending && !phasePending ? command : null;
   if (ordinaryCommand && nowMs - command.since < RUNNING_COMMAND_LIMIT_MS) return;
 
-  // MONO-504: the cause the worker's log ended on (capacity | rate-limit | network | other) decides resume vs new attempt.
-  const cause = () => { const found = workerDeathCause(log.filePath); return found ? ` cause=${found}` : ""; };
   if (pidState === "dead") {
-    emitEvent(
-      "dead",
-      log.issue,
-      `log ${log.name} silent for ${ageSec}s and writer pid ${registry[log.issue].pid} is gone${cause()}`,
-      `dead:${log.name}`,
-      nowMs
-    );
+    emitDeath("dead", log.issue, `log ${log.name} silent for ${ageSec}s and writer pid ${registryEntry.pid} is gone`, registryEntry, log.filePath, nowMs);
   } else if (pidState !== "alive" && ageSec >= args.stallSec * 2) {
-    emitEvent(
-      "dead",
-      log.issue,
-      `log ${log.name} silent for ${ageSec}s (over 2x stall threshold ${args.stallSec}s) with no writer evidence${cause()}`,
-      `dead:${log.name}`,
-      nowMs
-    );
+    emitDeath("dead", log.issue, `log ${log.name} silent for ${ageSec}s (over 2x stall threshold ${args.stallSec}s) with no writer evidence`, registryEntry, log.filePath, nowMs);
   } else {
     if (ordinaryCommand?.expiredEmitted) return;
     if (ordinaryCommand) ordinaryCommand.expiredEmitted = true;
@@ -1126,6 +1151,10 @@ function checkRegistry(registry, nowMs) {
     }
     if (!hasReadableLog) {
       const inactiveGateEntry = isInactiveGateRegistryEntry(entry);
+      if (!inactiveGateEntry && writerPidState(entry) !== "alive") {
+        emitDeath("dead", issueKey, "registry entry has no live log file", entry, logPath, nowMs);
+        continue;
+      }
       emitEvent(
         inactiveGateEntry ? "spawn-fail" : "dead",
         issueKey,
@@ -1182,6 +1211,16 @@ function checkPhase(log, entry, nowMs) {
   for (const { file, stat, report } of phases) {
     const version = `${stat.mtimeMs}:${stat.size}`;
     if (emittedReportVersions.get(file) !== version) {
+      if (report.phase === "ship" && report.status === "green" && report.certificate) {
+        try {
+          const { report: confirmed } = confirmedShip(args.root, entry);
+          const grants = entry.pins ? effectivePins(entry).workerWritableRoots : undefined;
+          recordGreenShip({ root: args.root, worktree: entry.worktree, grants }, confirmed);
+        } catch (error) {
+          warnOnce(`green Ship publication unconfirmed for ${entry.issue}: ${error.message}`);
+          return { awaitingGreenShip: true };
+        }
+      }
       emittedReportVersions.set(file, version);
       emitEvent("phase", log.issue, `phase ${report.phase} sequence ${report.sequence}: ${file}`, `phase:${file}:${version}`, nowMs);
     }
@@ -1352,9 +1391,10 @@ function scan() {
     // after that successor's ack, and no timestamp rule tells the two apart.
     // Both events go out; the consumer branches on the ack's status.
     checkGateAck(attemptLog, gateAck, nowMs);
+    emitDeliveryWarnings(registryEntry, gateAck, nowMs);
     checkReport(log, report, nowMs);
     const waitingOnPhase = checkPhase(attemptLog, registryEntry, nowMs);
-    checkStop(attemptLog, registryEntry, report, waitingOnPhase?.latest ?? null, nowMs);
+    if (!waitingOnPhase?.awaitingGreenShip) checkStop(attemptLog, registryEntry, report, waitingOnPhase?.latest ?? null, nowMs);
     if (!waitingOnPhase?.waiting) checkLog(attemptLog, gateAck, report, registry, nowMs, waitingOnPhase?.pending);
   }
   checkRegistry(registry, nowMs);

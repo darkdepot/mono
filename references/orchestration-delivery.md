@@ -357,6 +357,11 @@ Merge waits up to 8 min for the main check; on `waiting-validation` repeat the s
 
 ## Monitoring Protocol
 
+Configured `evidenceLimitSec` (7200 seconds), `ackWaitSec` (420 seconds) and
+`quietSec` (120 seconds) keep their defaults. Expiry warns and the observer
+repeats the advisory. Ship needs complete evidence and the quiet interval.
+The start move needs its confirmed read-back.
+
 Do not steer progressing workers, raise proof mid-flight or intervene for polling
 alone. Intervene on reported questions/blockers, exhausted work, repeated failures
 without progress, gross scope divergence or unsafe mutation; inspect latest state
@@ -411,34 +416,18 @@ No unfinished command means ordinary stall; missing writer evidence and `dead`
 remain unchanged. A hung command that keeps writing progress still has a fresh
 log: detecting it remains outside this rule.
 
-A `dead` or `failed` line names the cause the worker's log ended on: `cause=capacity`,
-`rate-limit`, `network` or `other`. An environmental death (the first three) is
-resumed in the same attempt after 1, 5 and 15 minutes, then every 15, for as long
-as the cause stays environmental; it never opens a new attempt. Should a new
-attempt follow one anyway, or follow a pack surface change (resume refuses an
-incompatible surface), spawn records it in `attempts-uncounted.json` beside
-`attempts.json` and it does not count toward the cap.
-`cause=model`: the installed Claude Code (or the provider) did not run the pinned
-model. Do not resume; tell the owner to update Claude Code or pin an earlier model
-in `models.roles.<role>.model`; the next attempt does not count.
-No-ack/no-report exit (`cause=other`): resume the same thread once demanding its
-capsule/report; a second reportless exit or failed resume rebuilds from Linear plus
-capsule/worktree and uses a verified new attempt, preserving outstanding write IDs
-and reconciliation. Use installed resume/spawn tools; do not reset Issue or attempt counts.
-A task has at most 3 counted attempts and there is no raise (an older
-`attempt-cap-raises.json` and `attemptCap` in the config are ignored); `attempt-cap.mjs show`
-prints used, counted and uncounted attempts. A new attempt is for a critical defect or a
-changed approach. Spawn reads the issue's review receipts and QA reports and refuses a
-counted attempt when:
-- no progress: open blockers (review findings plus blocking QA bugs) did not decrease
-  over two consecutive passes, a blocker still open came back twice, or the last
-  reviewed change is oversized;
-- the same approach: the last pass was a non-converged review or a failed QA without a
-  critical defect (a blocking QA bug or a P0/P1 finding).
-`dispatch --approach-changed <one-line reason>` passes both; nothing passes the limit.
-On a refusal pick the exit yourself, record it with «Решил сам:» and tell the owner,
-without a question: merge what is done (behind a flag if incomplete) and file the rest
-as successor issues; move the findings to successors; park; or change the approach.
+A `dead` or `failed` event records its cause beside the attempt pins in
+`worker-deaths.json`. Resume all causes in the same attempt. The watcher names
+the retry time (1, 5, 15 minutes, then every 15). A second consecutive death
+with the same cause parks when there was no new commit, report or confirmed
+Linear write. The event names the exits: `resume.mjs`, `retire.mjs` followed
+by `dispatch.mjs --approach-changed`, or `retire.mjs` to remove the worker.
+
+`attempt-cap.mjs show` prints the count and warns at 3 counted attempts.
+Only `dispatch.mjs --approach-changed` counts. Other attempts record the last
+death or park reason, or «без смены подхода». `progressStop` warns when open
+blockers stop decreasing over two passes, a blocker comes back twice or the
+reviewed change is oversized. GitHub and Linear evidence still governs outcomes.
 Size: the review line says `oversized` when the change passes 1.5 times the task budget
 (about 600 lines or 38 files) or after more than two task changes: merge what is done
 and split the rest; it never blocks the PR.
@@ -492,28 +481,15 @@ Every review role and host verification first takes one of the host's shared slo
 (`MONO_HOST_SLOTS`, default 2, for all orchestrators on the machine); the wait is
 outside the role timer and the gate's stuck ceiling and never yields `not-reviewed`.
 
-Between rounds do nothing: the worker fixes open findings and requests the next
-round itself. The pinned risk sets the completed rounds per task attempt, at most
-two for any risk (`risky` two, the fast path one plus one per task change, even on an unchanged head),
-counted from the attempt's receipts; every round after the first reads only the
-fixes since the last reviewed head and the open findings, a task change's round
-too (plus the files its text names; a reviewed file rewritten by more than half is
-read whole); the same head reuses its round; `not-reviewed` spends nothing. A new
-attempt on the same branch and risk carries the last record (findings, last
-reviewed head) and counts rounds afresh: its first round reads only the delta; an
-earlier attempt's round is never reused. After main is merged into the branch the
-delta leaves out files main changed whose head content is main's; a file the
-branch itself restored to its base stays in the delta. `ROUND_LIMIT` is 2, with
-no extra round, and `reviewContext` in `gate.mjs` counts from the receipt history.
-
-Fast path: after its round the worker fixes, runs the full verification on the
-final head and requests it with `workerVerification: {head, exitCode: 0}`; the
-collection accepts that head without another round (`review clean (round 1 of 1),
-fixes after it confirmed by the worker's full verification`; with host
-verification the worker only requests the fixed head and the collection's run
-confirms it), unless an older checked round
-found out-of-contract work or a raised risk (needs-decision; fast-path rounds run no checker). The bot sees the
-result on the PR.
+The worker fixes open findings and requests the next round. The strict path's
+`ROUND_LIMIT` warns after two rounds. The fast path spends one round per
+contract and verifies subsequent fixes, on the host when pinned. A task change
+permits a new fast-path round even on the same head. A blocking finding gets a
+checked fix. Each round after the first reads fixes and open findings, the
+files named in a task change and reviewed files rewritten by more than half.
+An unchanged head and contract reuse the round. `not-reviewed` spends nothing.
+A new attempt on the same branch and risk carries the findings and last reviewed
+head, with a fresh round count. The same verified receipt governs green Ship.
 
 Live run (before review): the worker runs the main scenario of a behavior change
 in its worktree and puts the proof in the code report. Pack skill and stage
@@ -524,15 +500,11 @@ pre-ship review (`mono:review`) reports a missing run; the collection's review
 round never sees the code report. Screens of a task with a mockup: [Screen check
 before review](#screen-check-before-review).
 
+An open `gate-bypass`, `security` or `data` finding holds work in and outside
+the task. Fix and request `gate.mjs preflight` in the same attempt. Repair a red
+verification and repeat `gate.mjs preflight` on the repaired head.
+
 Parks:
-- needs-decision, `review not-converged after round 2 of 2` or `review round
-  limit reached (2 of 2 …)`: no further round; the line names the exits. Merge
-  when CI is green, required checks pass and no open finding harms the main path,
-  data or the owner's install; otherwise merge what is done and split the rest,
-  move open findings to successors, or change the approach in a new attempt
-  (spawn checks it, see the attempt limit). A task change keeps the count.
-- needs-decision, `verification failed on the reviewed head` (older attempts):
-  decide whether the code or the environment is wrong.
 - blocked, `not-reviewed twice in a row on this head (environment: …)`: restore
   the environment (wait for the host to wake and the load to drop, the network,
   the CLI login; an overloaded model or a rate limit: wait 1, 5, 15 minutes,
@@ -551,32 +523,11 @@ Parks:
   the same head with `reviewRetry: true` as above. A collection again on the same
   head is never a task change: it would change the contract for nothing.
 
-`clean-with-successors` passes. Its candidates are older defects (on the strict
-path only harmless ones), minor P3
-leftovers from round 2 on (never data, security or gate bypass), unchecked
-P2/P3 findings and, on round 2, leftovers marked harmless. After merge the task's Linear writer (the
-worker through Linear MCP when it has access, otherwise the orchestrator) files
-every `must-file` entry of the receipt's `review.successors` list (an older dangerous defect; a minor one
-only for data, security or gate bypass) and decide
-which of the rest become Issues; the gate line and ready certificate repeat the
-list. A round takes up to 25 minutes on an ordinary risky change and longer on a
-large one, whose groups run two at a time (below); every reviewer role call
-has its own fixed 600 s limit, so a hung CLI ends the round instead of a window; a gate
-stuck outside them (a blocking Git read) is stopped after a fixed two-hour safety
-ceiling, also when its collector died, and the round fails. A large change goes in
-groups of about 200 KB of diff (`GROUP_DIFF_BYTES`), files of one directory together,
-each with the map of the whole change, two at a time (`GROUP_CONCURRENCY`); passes stay
-in order. Finished groups are saved in `evidenceRoot/review-groups/<head>.json` (bound to
-head, base, contract and launch pins; the host-run evidence snapshot judges every attempt's
-saved groups, discards them on any change, symlink or removal and never puts them back) and reused
-by the next collection on the same binding, so a gate stopped at the ceiling or a group
-that failed twice loses no finished group; the round is spent only when every group of
-every pass is covered (each pass from its own answers), and a spent round clears the file.
-Reuse is off under host verification: when the attempt's pins or any registry entry or dispatch
-pins file of the orchestrator root has `hostVerification: true` (read under launch.lock at
-opening and again right before every read and write; unreadable counts as on), groups are
-neither saved nor read and every collection reviews every group. The command runs in the
-[host verification write sandbox](../HANDBOOK.md#host-verification).
+`clean-with-successors` passes. After the second strict round every open
+non-dangerous finding is a required successor, including serious findings
+and ones outside the task. File serious findings of the task first. A raised
+risk is a warning. The task's Linear writer files each `must-file` entry after
+merge and reads it back.
 
 ### Screen check before review
 
@@ -860,6 +811,29 @@ clock in `reports/<Issue>-a<attempt>-ship-bot.json` survives those changes.
 The certificate keeps `Бот: ответил|молчал|нет` for Deploy. Branch-required CI
 and owner remarks still apply.
 
+### Late PR remarks before merge
+
+For a managed attempt, the first green Ship publication starts the late-remark
+check. A later Ship or head keeps outstanding remarks open. An edit after
+first green Ship also counts. Deploy reads each remark separately. Early review
+threads remain part of Ship.
+
+Use `node scripts/pr-publications.mjs reply --root ROOT --issue KEY --attempt N
+--repo OWNER/REPO --pr N --remark ID --class safe|dangerous|fixed --reason TEXT`.
+For `fixed` add `--head SHA`. The command reads the PR back and registers
+the exact response in `dispatch/KEY-aN/late-pr-replies.json`, next to the pins
+and outside the worker's write grants. Deploy requires the posted marker and
+its matching journal record. An edit to the remark needs a fresh response.
+
+A `safe` reply closes the named bot or outside author's remark. A human with
+write access also needs a subsequent Ship publication. For danger, record the
+remark ID in «Изменение задачи» and use `resume.mjs`. The worker sends the
+remark in `prRemarks` and requests a round through `gate.mjs preflight`.
+The new head needs a checked fix and green `gate.mjs ship`. Publish `fixed`
+for that head before Deploy. The current head must match the reply. A dangerous
+remark cannot be lowered to `safe`. The head check at the merge call remains
+part of Deploy.
+
 ### Late bot feedback
 
 At every product deploy and orchestrator restoration, read bot reviews/comments
@@ -957,7 +931,7 @@ state and, in persistent mode, atomically writes its own `watcher.json` each tic
 procStart, packVersion, startedAt, beatAt, intervalSec; while `workers.json` names a
 worker it also keeps the Claude login fresh every five minutes (stderr only). It emits one stable
 line per watcher event to stdout —
-`<ISO time> EVENT:<stall|dead|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>`.
+`<ISO time> EVENT:<stall|dead|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>`.
 `phase-rejected` names the task and mismatched identity fields when a phase
 report fails strict report-to-task correlation. It never accepts the report or
 suppresses liveness on its strength.

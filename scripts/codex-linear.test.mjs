@@ -184,7 +184,7 @@ test('a resume keeps the path it launched with, never moves an MCP attempt to th
   } finally { for (const dir of [full, none]) fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('Codex dying on config.toml before thread.started does not count the attempt; after a thread it does', () => {
+test('Codex config failures retain their diagnosis and the next dispatch counts only an approach change', () => {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-config-death-')));
   const root = path.join(scratch, 'root'), issue = 'MONO-901', log = path.join(root, 'logs', `${issue}-mono-deliver-a1.jsonl`);
   try {
@@ -194,13 +194,13 @@ test('Codex dying on config.toml before thread.started does not count the attemp
     fs.writeFileSync(log.replace(/\.jsonl$/, '.stderr.log'), 'Error loading config.toml: invalid transport in `mcp_servers.linear`\n');
     assert.equal(configParseDeath(log), true);
     const reason = uncountedReason(root, issue, 1);
-    assert.equal(reason, 'environment: attempt 1 died loading Codex config.toml before thread.started');
+    assert.equal(reason, 'attempt 1: failed loading Codex config.toml before thread.started');
     assert.equal(checkSpawnAvailability({ root, issue }).uncounted, reason, 'the next attempt (2) is marked uncounted at launch');
     atomicJson(path.join(root, 'attempts-uncounted.json'), { [issue]: [{ attempt: 2, reason, recordedAt: new Date().toISOString() }] });
     atomicJson(path.join(root, 'attempts.json'), { [issue]: 2 });
     assert.deepEqual([attemptCapState(root, issue).counted, attemptCapState(root, issue).uncounted], [1, 1]);
     fs.appendFileSync(log, JSON.stringify({ type: 'thread.started', thread_id: 't' }) + '\n');
     assert.equal(configParseDeath(log), false, 'a worker that started did real work');
-    assert.equal(uncountedReason(root, issue, 1), null);
+    assert.equal(uncountedReason(root, issue, 1, { changed: true, reason: 'config repaired and approach changed' }), null);
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 });

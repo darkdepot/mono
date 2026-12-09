@@ -66,6 +66,7 @@ test("Claude adapter pins stdin, session, model, effort, and closed tool sources
     assert.equal(invocation.stdin, "fixture task");
     assert.equal(invocation.args.includes("fixture task"), false);
     const value = key => invocation.args[invocation.args.indexOf(key) + 1];
+    assert.equal(value("--input-format"), "text");
     assert.equal(value(resume ? "--resume" : "--session-id"), entry.thread_id);
     assert.equal(value("--model"), "fixture-model");
     assert.equal(value("--effort"), "high");
@@ -96,9 +97,11 @@ if (args.includes("auth")) {
 }
 let input = ""; process.stdin.on("data", chunk => input += chunk);
 process.stdin.on("end", () => {
-  const mode = input.startsWith("{") ? JSON.parse(input).mode : "success";
+  // Only the fixture's first line is JSON. Claude receives the entire prompt as text.
+  const [control] = input.split("\n", 1);
+  const task = control.startsWith("{") ? JSON.parse(control) : { mode: "success" };
   // MONO-483 review: take the shared launch.lock as if another issue's launch held it.
-  const holdLock = input.startsWith("{") ? JSON.parse(input).holdLock : null;
+  const { mode, holdLock } = task;
   if (holdLock) fs.writeFileSync(holdLock, JSON.stringify({ pid: process.ppid, lockId: "held-by-another-launch" }));
   const session = value("--session-id") || value("--resume");
   fs.writeFileSync(path.join(process.cwd(), "observed.json"), JSON.stringify({args, input, envKeys: Object.keys(process.env),
@@ -139,7 +142,6 @@ process.stdin.on("end", () => {
   if (mode === "late-response") setTimeout(reply, 2000);
   else if (mode !== "no-response") reply();
   if (mode === "gate-pause") {
-    const task = JSON.parse(input);
     fs.writeFileSync(task.ack, JSON.stringify({issue:"MONO-999",phase:"gate",status:"gates-passed",
       gates:[{gate:"identity",status:"pass",evidence:"synthetic startup"}]}));
     emit({type:"result",session_id:session,is_error:false,
@@ -351,6 +353,8 @@ test("managed Claude launch and resume use pinned identity, rights, and credenti
     await runtime.resumeWorker({ root, issue: request.issue, resumeFile });
     entry = registry()["MONO-999"];
     const resumed = JSON.parse(fs.readFileSync(path.join(repo, "observed.json")));
+    assert.equal(resumed.input.split("\n", 1)[0], fs.readFileSync(resumeFile, "utf8"));
+    assert.match(resumed.input, /найди уже сделанное и сверь результат/u);
     assert.equal(resumed.tempPrepared, true);
     assert.equal(resumed.githubConfigDir, observed.githubConfigDir);
     assert.equal(resumed.githubConfigMode, 0o700);

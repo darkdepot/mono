@@ -166,7 +166,7 @@ console.log(JSON.stringify({ models: [{ slug: ${JSON.stringify(SOL)}, supported_
   assert.equal(checkModels({ roles: { 'worker-default': route('codex', 'gpt-fixture-missing', 'high') } }, { packRoot: own, env: unprobed }).refusal, null);
 });
 
-test('U5: Claude Code refusing a known name at the role\'s first run is an environment cause and the next attempt does not count', t => {
+test('U5: Claude Code refusing a known name at first run keeps its model failure diagnosis', t => {
   const root = scratch(t);
   const result = { type: 'result', subtype: 'success', is_error: true, api_error_status: null, result: 'There is a problem' };
   // The provider has no such model: the result's own status or error type names it.
@@ -183,8 +183,7 @@ test('U5: Claude Code refusing a known name at the role\'s first run is an envir
   assert.equal(workerDeathCause(log), 'other', 'without the stderr line the cause stays with the work');
   fs.writeFileSync(log.replace(/\.jsonl$/, '.stderr.log'), '[claude-code:unrecognized_model] {"model":"claude-fixture-unknown","query_source":"sdk"}\n');
   assert.equal(workerDeathCause(log), MODEL_CAUSE);
-  const reason = uncountedReason(root, 'MONO-1', 1, 1);
-  assert.match(reason, /^environment: attempt 1 stopped: the installed CLI did not run the pinned model; update Claude Code \(or Codex\) or pin an earlier model in models\.roles\.<role>\.model$/);
+  assert.equal(uncountedReason(root, 'MONO-1', 1), 'attempt 1: cause=model');
 });
 
 test('the Ship remark check runs the checker the attempt pinned, not the one a later base chooses', async t => {

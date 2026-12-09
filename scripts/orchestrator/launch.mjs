@@ -1,12 +1,14 @@
+import { RESUME_RECONCILIATION, workerDeaths, workerInstance } from "./worker-deaths.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
+import { createInterface } from "node:readline";
 import { atomicJson, readJson, identity, requireCompatiblePack, syncDir, withLock, deliveryConfig, canonical, resolvedLocation, validateEvidenceGrants, digest, resolveModelRoutes, attemptModelConfig, engineFamily, MODEL_CAUSE, workerDeathCause, processStart, processStartEpoch, packLayout, runtimePackRoot } from "../runtime.mjs";
-import { startGate, issuePasses, progressStop, EXITS } from "../gate.mjs";
+import { startGate, issuePasses, progressStop } from "../gate.mjs";
 import crypto from "node:crypto";
 import os from "node:os";
 import { selectWorkerAttempt, workerTransport } from "../worker-transport.mjs";
-import { effectivePins, attemptState, recordTaskChange, dropTaskChange, recordReviewRetry, dropReviewRetry, voidReviewRetry, attemptCapState, ATTEMPT_LIMIT, uncountedReason, uncountedAttempts, uncountedFile, retireState, verifyIssueOnlyOwner } from "./command-state.mjs";
+import { effectivePins, attemptState, recordTaskChange, dropTaskChange, recordReviewRetry, dropReviewRetry, voidReviewRetry, attemptCapState, attemptLimitWarning, uncountedReason, uncountedAttempts, uncountedFile, retireState, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { ensureCollector } from "./collector.mjs";
 import { hostRunsInProgress, settleRetiredHostRunsSync, inFlight, readLedger } from "../review-rounds.mjs";
 import { checkLogins, checkModels } from "../login-preflight.mjs";
@@ -162,7 +164,7 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
   const readRegistry = () => readJson(registryPath);
   const roots = effectiveGrants(entry, root);
   let gateAckDigest = null;
-  if (resume && entry.gates?.length) {
+  if (resume && entry.thread_id && entry.gates?.length) {
     const candidates = [path.join(root, "reports", `${entry.issue}-gate-ack-a${entry.attempt}.json`),
       path.join(entry.worktree, ".orchestrator", `${entry.issue}-gate-ack-a${entry.attempt}.json`)].filter(file => fs.existsSync(file));
     if (candidates.length > 1) throw new Error("gate ack present in both locations");
@@ -216,7 +218,7 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
   const procStart = processStart(child.pid);
   registry[entry.issue].procStart = procStart;
   registry[entry.issue].procStartEpoch = processStartEpoch(child.pid);
-  if (resume) registry[entry.issue].last_resume = { pid: child.pid, thread_id: entry.thread_id,
+  if (resume && entry.thread_id) registry[entry.issue].last_resume = { pid: child.pid, thread_id: entry.thread_id,
     registeredAt: registry[entry.issue].last_activity_at, gateAckDigest, logOffset };
   atomicJson(registryPath, registry);
   return { pid: child.pid, thread_id: entry.thread_id, procStart, logOffset, stderrOffset };
@@ -225,7 +227,7 @@ async function waitForThread(root, entry, pid, launchedStart, logOffset = 0) {
   const registryPath = path.join(root, "workers.json");
   const transport = workerTransport(entry.transport);
   const deadline = Date.now() + (transport.startupTimeoutMs ?? 120_000);
-  let offset = transport.startupEvent ? logOffset : 0, pending = Buffer.alloc(0), threadId = null;
+  let offset = logOffset, pending = Buffer.alloc(0), threadId = null;
   const state = {};
   while (Date.now() < deadline) {
     const fd = fs.openSync(entry.log, "r"); const buffer = Buffer.alloc(1024 * 1024); let size;
@@ -305,7 +307,6 @@ function checkReleaseAvailability(root, registry, issue) {
     effectivePins(entry).release === true && attemptState(root, entry).state === "active");
   if (existing) throw new Error(`release task already registered: ${existing.issue}; retire it before another release`);
 }
-const CHANGE = "; or change the approach: dispatch --approach-changed <one-line reason>";
 export function approachChange(value) {
   if (value !== undefined && (!value || Object.keys(value).sort().join() !== "changed,reason" || value.changed !== true ||
       typeof value.reason !== "string" || !value.reason.trim() || value.reason.length > 300 || /[\r\n]/.test(value.reason)))
@@ -322,19 +323,11 @@ export function checkSpawnAvailability(request) {
   if (!Number.isInteger(used) || used < 0) throw new Error("invalid attempt registry");
   if (request.attempt !== undefined && request.attempt !== used + 1) throw new Error('stale dispatch attempt');
   const cap = attemptCapState(request.root, request.issue);
-  // MONO-504: an attempt after an environmental death or a pack surface change does not count and continues the work.
-  const uncounted = uncountedReason(request.root, request.issue, used, request.surfaceRevision);
   approachChange(request.approach);
-  if (!uncounted) {
-    // MONO-505: a fixed limit with no raise; then no progress, then the same approach after a stalled pass without a
-    // critical defect. A changed approach (dispatch --approach-changed) passes the last two, a critical defect the last.
-    if (cap.counted >= ATTEMPT_LIMIT) throw new Error(`attempt limit reached: ${cap.counted} of ${ATTEMPT_LIMIT} counted attempts used${cap.uncounted ? ` (${cap.uncounted} uncounted)` : ""}; there is no raise; ${EXITS}`);
-    const passes = issuePasses(request.root, request.issue, used), stop = request.approach ? null : progressStop(passes), last = passes.at(-1);
-    if (stop) throw new Error(`no progress: ${stop}; ${EXITS}${CHANGE}`);
-    if (!request.approach && last?.stalled && !last.blockers.some(item => item.critical))
-      throw new Error(`same approach refused: the last ${last.kind === "qa" ? "QA pass failed" : "review did not converge"} without a critical defect; ${EXITS}${CHANGE}`);
-  }
-  return { file, registry, attemptsFile, attempts, used, cap, uncounted };
+  const uncounted = uncountedReason(request.root, request.issue, used, request.approach);
+  const stop = progressStop(issuePasses(request.root, request.issue, used));
+  const warnings = [attemptLimitWarning(cap), stop && `warning: progressStop: ${stop}`].filter(Boolean);
+  return { file, registry, attemptsFile, attempts, used, cap, uncounted, warnings };
 }
 function recordLaunchRefusal(root, issue, attempt, error) {
   atomicJson(path.join(root, "launch-refusals", `${issue}-a${attempt}.json`),
@@ -374,7 +367,8 @@ export async function spawnWorker(request, preparation = {}) {
   const launched = await withLock(path.join(request.root, "launch.lock"), async () => {
     guard(request.root);
     requireWatcher(request.root);
-    const { file, registry, attemptsFile, attempts, used, uncounted } = checkSpawnAvailability(request);
+    const { file, registry, attemptsFile, attempts, used, uncounted, warnings } = checkSpawnAvailability(request);
+      for (const warning of warnings) console.error(warning);
     try {
       await preparation.beforeStart?.();
       startGate(request, { beforeSpawn: true });
@@ -467,6 +461,19 @@ async function startCollector(root, entry) {
   try { const holder = await ensureCollector({ root, issue: entry.issue, attempt: entry.attempt }); return { status: "running", pid: holder.pid }; }
   catch (error) { return { status: "not-started", reason: error.message }; }
 }
+async function readCodexThread(entry, transport) {
+  const input = fs.createReadStream(entry.log);
+  const lines = createInterface({ input, crlfDelay: Infinity });
+  try {
+    for await (const line of lines) {
+      let event; try { event = JSON.parse(line); } catch { continue; }
+      const thread = event && transport.startIdentity(event);
+      if (thread) return thread.thread_id;
+    }
+    return null;
+  } finally { input.destroy(); }
+}
+
 // Resume carries text only: a task change («Изменение задачи» comment, taskChange = its link), a review retry
 // (reviewRetry: true, after restoring the environment or fixing the cause of a not-reviewed streak) or recovery input.
 // Risk, critical and grants come from the immutable launch pins; changing them is a new attempt on the same branch.
@@ -476,7 +483,7 @@ export async function resumeWorker(request) {
   const pinned = readJson(path.join(request.root, "workers.json"))[request.issue];
   const logins = await checkLogins(pinned?.modelRoutes, pinned?.model_policy?.role, { transport: pinned?.transport });
   const extra = Object.keys(request).filter(key => !["root", "issue", "resumeFile", "taskChange", "reviewRetry"].includes(key));
-  if (extra.length) throw new Error(`resume takes only root, issue, resumeFile, taskChange and reviewRetry; ${extra.join(", ")}: a risk or grant change is a new attempt on the same branch${extra.includes("extraRound") ? "; there is no extra review round (at most two rounds per attempt)" : ""}`);
+  if (extra.length) throw new Error(`resume takes only root, issue, resumeFile, taskChange and reviewRetry; ${extra.join(", ")}: a risk or grant change is a new attempt on the same branch${extra.includes("extraRound") ? "; request the next collection with gate.mjs preflight" : ""}`);
   if (request.reviewRetry !== undefined && request.reviewRetry !== true) throw new Error("reviewRetry must be true when given");
   if (request.reviewRetry && request.taskChange !== undefined)
     throw new Error("reviewRetry and taskChange are exclusive: a review retry repeats a round on the same contract, a task change changes the contract");
@@ -484,7 +491,9 @@ export async function resumeWorker(request) {
     guard(request.root, true);
     requireWatcher(request.root);
     const entry = readJson(path.join(request.root, "workers.json"))[request.issue];
-    if (!entry || !identity(entry) || !entry.thread_id || entry.stage !== "mono-deliver") throw new Error("no resumable delivery thread");
+    if (!entry || !identity(entry) || entry.stage !== "mono-deliver") throw new Error("no resumable delivery thread");
+    const transport = workerTransport(entry.transport) ?? workerTransport("codex-cli");
+    if (!entry.thread_id && transport.transport !== "codex-cli") throw new Error("no resumable delivery thread");
     // MONO-542: an attempt whose retire plan is unfinished is finished by retire.mjs, never resumed.
     const retiring = retireState(request.root, entry.issue, entry.attempt);
     if (retiring.unfinished || retiring.retired) throw new Error(`retire plan of ${entry.issue} a${entry.attempt} is unfinished; run the same retire.mjs command to finish it`);
@@ -499,7 +508,14 @@ export async function resumeWorker(request) {
     packLayout(entry.packRoot);
     const installed = packLayout(runtimePackRoot()).identity();
     requireCompatiblePack(installed, entry);
-    const prompt = fs.readFileSync(request.resumeFile, "utf8");
+    const death = workerDeaths(request.root, entry.issue, entry.attempt).at(-1);
+    if (death?.instance === workerInstance(entry) && death.retryAt !== null && Date.now() < death.retryAt)
+      return { waiting: true, cause: death.cause, retryAt: new Date(death.retryAt).toISOString() };
+    const resumeText = fs.readFileSync(request.resumeFile, "utf8");
+    // A dead writer may have emitted its thread id before the launcher registered it.
+    const threadId = entry.thread_id ?? await readCodexThread(entry, transport);
+    const context = threadId ? resumeText : `${fs.readFileSync(entry.dispatchFile, "utf8")}\n\n${resumeText}`;
+    const prompt = `${context}\n\n${RESUME_RECONCILIATION}`;
     if (request.taskChange !== undefined && !entry.pins) throw new Error("taskChange requires a pinned attempt");
     if (request.reviewRetry && !entry.pins) throw new Error("reviewRetry requires a pinned attempt");
     // MONO-482 review: a resume that writes a control file beside the pins waits for every host verification run of the
@@ -519,7 +535,6 @@ export async function resumeWorker(request) {
       throw new Error("registered pins changed during the login check; retry the resume");
     if (logins.refusal) throw new Error(logins.refusal);
     const roots = effectiveGrants(entry, request.root);
-    const transport = workerTransport(entry.transport) ?? workerTransport("codex-cli");
     transport.assertStopped?.(entry);
     if (transport.startupEvent && !transport.workerRoles.includes(entry.model_policy.role)) throw new Error("registered worker role/transport mismatch");
     if (transport.prepare && !path.isAbsolute(entry.githubConfigDir ?? ""))
@@ -533,13 +548,14 @@ export async function resumeWorker(request) {
     // MONO-572: a claude-cli attempt from before Linear access resumes without a server (legacyLinearPath).
     const linearPath = transport.prepareInvocation ? null : transport.resolveLinearPath?.({
       recorded: entry.linearPath ?? transport.legacyLinearPath ?? { kind: "mcp" }, cwd: entry.worktree });
-    const updated = { ...entry, ...(linearPath ? { linearPath } : {}), loginTargets: logins.records, capsule: { ...entry.capsule, writable_roots: roots }, writable_roots: roots, workerWritableRoots: roots };
+    const updated = { ...entry, thread_id: threadId, ...(linearPath ? { linearPath } : {}), loginTargets: logins.records,
+      capsule: { ...entry.capsule, writable_roots: roots }, writable_roots: roots, workerWritableRoots: roots };
     if (transport.prepareInvocation && pins?.mcpServers !== undefined) updated.mcpServers = pins.mcpServers;
     if (prepared?.credentialPaths) updated.githubCredentialPaths = [...new Set([...(entry.githubCredentialPaths ?? []), ...prepared.credentialPaths])];
     let change = null, retry = null;
     return { entry: updated, retry: () => retry, ...await launchTransport(request.root, updated, prompt, true, prepared, { beforeSpawn() {
       // Recorded at delivery: the review round reads every delivered task change with the Issue.
-      if (request.taskChange !== undefined) change = recordTaskChange(path.dirname(entry.pins.file), request.taskChange, prompt);
+      if (request.taskChange !== undefined) change = recordTaskChange(path.dirname(entry.pins.file), request.taskChange, resumeText);
       // A review retry is recorded at delivery too; the gate reads it only against an environmental streak.
       if (request.reviewRetry) retry = recordReviewRetry(path.dirname(entry.pins.file));
       const registryFile = path.join(request.root, "workers.json");
@@ -550,8 +566,9 @@ export async function resumeWorker(request) {
       if (retry) dropReviewRetry(path.dirname(entry.pins.file), retry);
     } }) };
   });
+  if (launched.waiting) return launched;
   const collector = await startCollector(request.root, launched.entry);
-  if (workerTransport(launched.entry.transport)?.startupEvent) {
+  if (!launched.entry.thread_id || workerTransport(launched.entry.transport)?.startupEvent) {
     try { return { ...await confirmStartup(request.root, launched.entry, launched), collector }; }
     catch (error) {
       // A refused startup delivered nothing either: its review retry must not stay effective.

@@ -2,17 +2,17 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { atomicJson, REVIEW_PRODUCER } from './runtime.mjs';
 import { checkSpawnAvailability } from './orchestrator/launch.mjs';
 import { uncountedFile } from './orchestrator/command-state.mjs';
+import { confirmedLinearWrites, DEATH_EXITS, recordWorkerDeath, RESUME_RECONCILIATION } from './orchestrator/worker-deaths.mjs';
 import { QA_MARKER } from './qa-certificate.mjs';
 import { validatePreflight, progressStop } from './gate.mjs';
 
-// MONO-505: at most 3 counted attempts per task, no raise; a new attempt needs progress, and after a stalled pass a
-// critical defect or a changed approach.
+// The attempt threshold and repeated review/QA progress checks are advisory.
 const script = path.join(path.dirname(fileURLToPath(import.meta.url)), 'orchestrator/attempt-cap.mjs');
 const ISSUE = 'MONO-900';
 const CHANGED = { changed: true, reason: 'split the parser from the writer' };
@@ -45,30 +45,31 @@ function fixture(used = 1) {
   return { root, round, qa, spawnCheck, setUsed, cleanup: () => fs.rmSync(scratch, { recursive: true, force: true }) };
 }
 
-test('there is no raise: the 4th counted attempt is refused with the exits, a changed approach does not lift it', () => {
+test('ATTEMPT_LIMIT warns and a new approach can start after three counted attempts', () => {
   const f = fixture(2);
   try {
     assert.equal(f.spawnCheck().used, 2);
     f.setUsed(3);
     for (const extra of [{}, { approach: CHANGED }])
-      assert.throws(() => f.spawnCheck(extra), /attempt limit reached: 3 of 3 counted attempts used; there is no raise; pick an exit yourself, record it with «Решил сам:».*park the task$/);
+      assert.match(f.spawnCheck(extra).warnings.join(' '), /ATTEMPT_LIMIT.*3 counted/);
     const raise = spawnSync(process.execPath, [script, 'raise', '--root', f.root, '--issue', ISSUE, '--reason', 'r'], { encoding: 'utf8' });
     assert.notEqual(raise.status, 0); assert.match(raise.stderr, /Usage: attempt-cap\.mjs show/);
     // An attempt-cap-raises.json of an older pack is ignored.
     atomicJson(path.join(f.root, 'attempt-cap-raises.json'), { [ISSUE]: [{ number: 1, reason: 'r', recordedAt: new Date().toISOString(), cap: 9, ownerWords: 'да' }] });
-    assert.throws(() => f.spawnCheck(), /attempt limit reached: 3 of 3/);
+    assert.match(f.spawnCheck().warnings.join(' '), /ATTEMPT_LIMIT/);
     const shown = spawnSync(process.execPath, [script, 'show', '--root', f.root, '--issue', ISSUE], { encoding: 'utf8' });
     assert.equal(shown.status, 0, shown.stderr);
+    assert.match(shown.stderr, /ATTEMPT_LIMIT/);
     assert.deepEqual(JSON.parse(shown.stdout), { issue: ISSUE, used: 3, counted: 3, uncounted: 0, limit: 3, exhausted: true });
   } finally { f.cleanup(); }
 });
 
-test('the same approach after a non-converged review or a failed QA is refused; a changed approach or a critical defect passes', () => {
+test('a stalled pass permits continuation and only a changed approach counts', () => {
   const f = fixture();
   try {
     f.round(1, [['k1', 'P2']]);
-    assert.throws(() => f.spawnCheck(), /same approach refused: the last review did not converge without a critical defect;.*--approach-changed/);
-    assert.equal(f.spawnCheck({ approach: CHANGED }).used, 1);
+    assert.equal(f.spawnCheck().uncounted, 'без смены подхода');
+    assert.equal(f.spawnCheck({ approach: CHANGED }).uncounted, null);
     for (const approach of [{ changed: true, reason: ' ' }, { changed: true, reason: 'two\nlines' }, { changed: 'yes', reason: 'r' }, { changed: true }])
       assert.throws(() => f.spawnCheck({ approach }), /approach must be \{changed: true, reason\}/);
     f.round(1, [['k1', 'P1']]);
@@ -81,7 +82,7 @@ test('the same approach after a non-converged review or a failed QA is refused; 
   try {
     g.round(1, []);
     g.qa('b'.repeat(40), [], 'unverified');
-    assert.throws(() => g.spawnCheck(), /same approach refused: the last QA pass failed without a critical defect/);
+    assert.equal(g.spawnCheck().uncounted, 'без смены подхода');
     g.qa('c'.repeat(40), ['item-1']);
     assert.equal(g.spawnCheck().used, 1, 'a blocking QA bug is a critical defect');
   } finally { g.cleanup(); }
@@ -92,24 +93,24 @@ test('the same approach after a non-converged review or a failed QA is refused; 
   } finally { h.cleanup(); }
 });
 
-test('the progress breaker trips on blockers that do not decrease, a blocker back twice or an oversized change', () => {
+test('progressStop warns on blockers that do not decrease, repeat or make the change oversized', () => {
   const f = fixture();
   try {
     f.round(1, [['k1', 'P1'], ['k2', 'P1']]); f.round(1, [['k3', 'P1']]); f.qa('a'.repeat(40), ['item-1']);
     assert.equal(f.spawnCheck().used, 1, '2, 1, 2: one decrease');
     f.round(1, [['k3', 'P0']]);
-    assert.throws(() => f.spawnCheck(), /no progress: open blockers did not decrease over the last two passes \(1, 2, 2\); pick an exit yourself.*move the open findings to successor issues; or park the task; or change the approach/);
+    assert.match(f.spawnCheck().warnings.join(' '), /progressStop: open blockers did not decrease over the last two passes \(1, 2, 2\)/);
     assert.equal(f.spawnCheck({ approach: CHANGED }).used, 1);
   } finally { f.cleanup(); }
   const g = fixture();
   try {
     g.round(1, [['k1', 'P1'], ['k2', 'P1'], ['k3', 'P1']]); g.round(1, [['k1', 'P1'], ['k2', 'P1']]); g.round(1, [['k1', 'P1']]);
-    assert.throws(() => g.spawnCheck(), new RegExp('no progress: blocker k1 came back twice'));
+    assert.match(g.spawnCheck().warnings.join(' '), /progressStop: blocker k1 came back twice/);
   } finally { g.cleanup(); }
   const h = fixture();
   try {
     h.round(1, [], { size: { lines: 900, files: 10, taskChanges: 0, oversized: true } });
-    assert.throws(() => h.spawnCheck(), /no progress: the change is oversized/);
+    assert.match(h.spawnCheck().warnings.join(' '), /progressStop: the change is oversized/);
   } finally { h.cleanup(); }
 });
 
@@ -122,31 +123,40 @@ test('the review line says oversized: merge what is done and split the rest, nev
     /^review clean .*; oversized: 700 lines, 12 files, 3 task changes \(budget about 400 lines or 25 files, at most two task changes\); merge what is done and split the rest$/);
 });
 
-// MONO-504: an attempt after an environmental death or a pack surface change does not count and skips the progress checks.
-test('an attempt after a death by an overloaded model or a pack surface change is uncounted; a death of its own counts', () => {
+for (const [cause, message] of [['other', 'progress ended'], ['rate-limit', 'HTTP 429 Too Many Requests']])
+test(`MONO-623: ${cause} resumes after one minute and parks on recurrence without progress`, () => {
   const f = fixture(3);
   try {
-    const capacity = 'Selected model is at capacity. Please try a different model.';
-    const log = attempt => path.join(f.root, 'logs', `${ISSUE}-mono-deliver-a${attempt}.jsonl`);
-    const writeLog = (attempt, events) => { fs.mkdirSync(path.dirname(log(attempt)), { recursive: true });
-      fs.writeFileSync(log(attempt), events.map(event => JSON.stringify(event)).join('\n') + '\n'); };
-    f.round(3, [['k1', 'P2']]);
-    writeLog(3, [{ type: 'mono.launch', attempt: 3 }, { type: 'turn.started' }, { type: 'error', message: capacity }, { type: 'turn.failed', error: { message: capacity } }]);
-    const free = f.spawnCheck();
-    assert.equal(free.uncounted, 'environment: attempt 3 died of capacity', 'neither the limit nor the same-approach rule stops the attempt after an environmental death');
-    assert.equal(free.cap.counted, 3);
-
-    // Launch records it beside attempts.json; that attempt then never counts.
-    atomicJson(uncountedFile(f.root), { [ISSUE]: [{ attempt: 4, reason: free.uncounted, recordedAt: new Date().toISOString() }] });
+    f.round(3, []);
+    const log = path.join(f.root, 'worker.jsonl'), worktree = path.join(f.root, 'worktree');
+    fs.mkdirSync(worktree);
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', ...args], { cwd: worktree });
+    git('init', '-q'); git('commit', '-qm', 'start', '--allow-empty');
+    fs.writeFileSync(log, JSON.stringify({ type: 'error', message }) + '\n');
+    const death = (pid, now) => recordWorkerDeath(f.root, { issue: ISSUE, attempt: 3, pid, log, worktree, procStart: String(pid) }, now);
+    assert.equal(death(1, 1000).retryAt, 61_000);
+    assert.equal(death(1, 9000).at, 1000, 'watcher polling does not count the same process twice');
+    assert.equal(death(2, 62_000).retryAt, null);
+    assert.match(DEATH_EXITS, /resume.mjs.*retire.mjs.*dispatch.mjs --approach-changed/);
+    git('commit', '-qm', 'progress', '--allow-empty');
+    assert.equal(death(3, 70_000).retryAt, 970_000);
+    assert.equal(f.spawnCheck().uncounted, `attempt 3: cause=${cause}`);
+    assert.equal(f.spawnCheck({ approach: CHANGED }).uncounted, null);
+    atomicJson(uncountedFile(f.root), { [ISSUE]: [{ attempt: 4, reason: f.spawnCheck().uncounted }] });
     f.setUsed(4);
-    writeLog(4, [{ type: 'turn.started' }, { type: 'error', message: capacity }, { type: 'turn.completed' }, { type: 'turn.started' }]);
-    assert.throws(() => f.spawnCheck(), /attempt limit reached: 3 of 3 counted attempts used \(1 uncounted\)/, 'a death of its own after a recovered error counts');
-
-    // The pack surface changed since attempt 4's dispatch: the next attempt is uncounted too.
-    atomicJson(path.join(f.root, 'dispatch', `${ISSUE}-a4`, 'pins.json'), { surfaceRevision: 5 });
-    assert.equal(f.spawnCheck({ surfaceRevision: 6 }).uncounted, 'pack change: attempt 4 ran surface 5, this one 6');
-    assert.throws(() => f.spawnCheck({ surfaceRevision: 5 }), /attempt limit reached/, 'the same surface counts');
+    assert.equal(f.spawnCheck().cap.counted, 3);
+    assert.match(RESUME_RECONCILIATION, /найди уже сделанное/);
   } finally { f.cleanup(); }
+});
+
+test('MONO-623: a Linear write counts only with a matching read-back', () => {
+  const call = (tool, data) => JSON.stringify({ type: 'item.completed', item: { type: 'mcp_tool_call', server: 'linear', tool,
+    status: 'completed', result: { structured_content: data } } });
+  const comment = { id: 'external-1', body: 'confirmed state' };
+  const write = call('save_comment', comment);
+  assert.deepEqual(confirmedLinearWrites(write, ISSUE), []);
+  assert.deepEqual(confirmedLinearWrites([write, call('list_comments', { comments: [{ ...comment, body: 'old' }] })].join('\n'), ISSUE), []);
+  assert.equal(confirmedLinearWrites([write, call('list_comments', { comments: [comment] })].join('\n'), ISSUE).length, 1);
 });
 
 test('several blocking bugs on one item in one pass are not a returned blocker (MONO-505)', () => {

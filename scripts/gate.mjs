@@ -8,7 +8,7 @@ import { atomicJson, canonical, digest, readJson, flags, identity, isMain, proce
 import { selectWorkerAttempt } from "./worker-transport.mjs";
 import { checkCollectionRequest, pinnedShipPolicy, verifyIdeaArtifact, effectivePins, collectionPinsBinding, sha256File, taskChanges, reviewRetries } from "./orchestrator/command-state.mjs";
 
-import { runReviewRound, prRemarkFindings, STRICT_DANGER, ROUND_LIMIT } from './code-review.mjs';
+import { runReviewRound, prRemarkFindings, blocksReviewLanding, ROUND_LIMIT } from './code-review.mjs';
 import { greptileCertificateLines } from './ship-certificate.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { withHostSlot } from './host-slots.mjs';
@@ -17,7 +17,8 @@ import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHo
 
 export { reviewEnvironment } from "./model-environment.mjs";
 import { packDefaults, readBaseConfig } from './settings.mjs';
-import { readPrIssueComments } from './pr-publications.mjs';
+import { readPrIssueComments, readPrPublications } from './pr-publications.mjs';
+import { greenShipHistory, lateRemarks, commentId, isShipReply, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { GREPTILE_CHECK, GREPTILE_WINDOW_MS, greptileAuthor, greptileAppCheck, greptileModeAtBase, checkName, greptilePublications,
   readGreptileDecision, greptileCallReason, publishGreptileCall, greptileCallWait, combinedBotOutcome } from './greptile-ship.mjs';
 // MONO-548: the built-in review bots come from the pack's defaults file: required for Ship and recognized.
@@ -152,9 +153,7 @@ export function verifyModelPins(request, base) {
   } else requireThat(config.models === undefined, 'modelRoutes launch pins required for product model overrides');
   requireThat(['tiny', 'standard', 'deep', 'risky'].includes(request.risk) && (!request.critical || request.risk === 'risky'), 'unresolved final risk route');
 }
-// MONO-512: at most ROUND_LIMIT rounds per attempt for every risk, with no extra round. The strict path (risky) has
-// ROUND_LIMIT; the fast path one round per contract (a task change gets one more), after which the worker fixes, runs
-// the full verification and the gate accepts that head on its word.
+// The strict path advises at ROUND_LIMIT. The fast path verifies fixes after one round per contract.
 export { ROUND_LIMIT };
 export const roundLimit = risk => risk === 'risky' ? ROUND_LIMIT : 1;
 const ACCEPTED = ['clean', 'clean-with-successors'];
@@ -232,61 +231,53 @@ function carriedRecord(completed, sources, head, base, ancestor) {
     // Files reviewed in every earlier attempt, not only the last: a source record may itself be a carried one.
     reviewedFiles: [...new Set([...(rest.carried?.reviewedFiles ?? []), ...rounds.flatMap(round => round.reviewedFiles ?? [])])] } };
 }
-// What may leave the rounds as a successor candidate instead of blocking the PR:
-// - an older defect the task did not introduce (any round); on the strict path only a harmless one;
-// - a minor (P3) leftover once the first fixes are in (round 2 on), unless it is about data, security or a gate letting work through;
-// - on the last round also any leftover both roles call harmless;
-// - MONO-512: a P2 or P3 finding the checker did not recheck (it stands as the reviewer reported it).
-// Everything else open means "fix and ask again", and on the last round stays not-converged.
+// The first round keeps its normal fix pass. From the advisory threshold onward,
+// every open finding that can leave the review becomes an issue to file after merge.
 export function roundOutcome(record, round, strict = false) {
-  const open = leftover(record), settled = finding => finding.outcome !== 'unresolved';
-  // MONO-512: rules read the weight that gates (the checker never lowers it); older receipts have only weight.
-  const weight = finding => finding.gateWeight ?? finding.weight, serious = finding => ['P0', 'P1'].includes(weight(finding));
-  const harmful = finding => finding.danger !== false && (weight(finding) !== 'P3' || STRICT_DANGER.includes(finding.dangerCase));
-  const older = finding => finding.origin === 'pre-existing' && settled(finding) && !(strict && harmful(finding));
-  const minor = finding => round > 1 && weight(finding) === 'P3' && !STRICT_DANGER.includes(finding.dangerCase);
-  const unchecked = finding => finding.unchecked === true && ['P2', 'P3'].includes(weight(finding));
-  // An older dangerous defect is filed after merge, not left to choice, unless it is a minor one outside the strict cases;
-  // so is an unchecked one the reviewer did not call harmless.
-  const mustFile = finding => (older(finding) || unchecked(finding) || finding.reviewerOrigin === 'preexisting') && harmful(finding);
-  // The last-round exception never admits an open serious finding of the task.
-  const harmless = finding => round >= ROUND_LIMIT && finding.danger === false && settled(finding) && !(serious(finding) && finding.origin !== 'pre-existing');
-  // An owner's instruction on the PR is done in the round or asked about; it never becomes a successor.
-  const ownerRemark = finding => finding.class === 'pr-remark' && finding.source === 'owner';
-  const stands = !open.length || record.findings.some(finding => finding.outOfContract || finding.riskRaised) || open.some(ownerRemark) ||
-    !open.every(finding => older(finding) || minor(finding) || harmless(finding) || unchecked(finding));
-  // A clean round may still carry older harmless defects: they are listed, never dropped.
-  if (!['not-converged', 'clean'].includes(record.outcome) || stands) return { outcome: record.outcome, successors: [] };
-  return { outcome: 'clean-with-successors', successors: openItems(open).map(item => ({ key: item.key, origin: item.origin,
+  const open = leftover(record);
+  const threshold = strict && round >= ROUND_LIMIT;
+  const successor = finding => threshold || finding.outOfContract ||
+    (finding.origin === 'pre-existing' && finding.outcome !== 'unresolved') ||
+    (finding.unchecked === true && ['P2', 'P3'].includes(finding.gateWeight ?? finding.weight));
+  const blockers = open.some(finding => blocksReviewLanding(finding) || !successor(finding));
+  const raisedRisk = record.findings.some(finding => finding.riskRaised);
+  const flags = raisedRisk || record.findings.some(finding => finding.outOfContract);
+  const notes = [threshold && (open.length || flags) && `review has not converged after ${ROUND_LIMIT} rounds`, raisedRisk && 'review raised the risk'].filter(Boolean);
+  const warning = notes.length ? { warning: `warning: ${notes.join('; ')}` } : {};
+  if (!['clean', 'not-converged'].includes(record.outcome) || blockers)
+    return { outcome: blockers && record.outcome === 'clean' ? 'not-converged' : record.outcome, successors: [], ...warning };
+  if (!open.length) return { outcome: 'clean', successors: [], ...warning };
+  const priority = item => threshold && item.members.some(finding => finding.origin !== 'pre-existing' && !finding.outOfContract &&
+    ['P0', 'P1'].includes(finding.gateWeight ?? finding.weight));
+  const ordered = openItems(open).sort((a, b) => Number(priority(b)) - Number(priority(a)));
+  return { outcome: 'clean-with-successors', successors: ordered.map(item => ({ key: item.key, origin: item.origin,
     ...(item.members.length > 1 ? { keys: item.members.map(finding => finding.key) } : {}),
-    line: `${item.members.some(mustFile) ? 'must-file ' : ''}${findingLine(item)}` })) };
+    line: `${threshold || item.members.some(finding => finding.outOfContract || (finding.danger !== false && finding.weight !== 'P3')) ? 'must-file ' : ''}${findingLine(item)}` })), ...warning };
 }
 function reviewRefusal(review, host = false, risk = undefined) {
-  // MONO-512: an older limit refusal replayed after the upgrade names the exits, never the gone extra round.
-  if (review.outcome === 'refused') return /extraRound|extra round/.test(review.reason ?? '') ? `needs-decision: ${ROUND_LIMIT_REACHED}` : review.reason;
+  if (review.outcome === 'refused') return /review round limit|extraRound|extra round/.test(review.reason ?? '')
+    ? `warning: review threshold is ${ROUND_LIMIT} rounds; request a new collection with gate.mjs preflight` : review.reason;
   if (review.outcome === 'not-reviewed') return review.repeated
     ? `blocked: ${notReviewedTwice(review.streakCause ?? review.cause, review.causes, review.streakWork ?? receiptWork(review))}: ${review.reason}`
     : `not-reviewed: ${review.reason}; no round spent, request this head once more`;
   // The collector reads the last 64 KiB of gate output: keep the line inside it and say what was left out.
   const limit = review.limit ?? ROUND_LIMIT;
-  const all = openDefects(review.record).map(openLine), round = roundText(review.round, review.attemptLimit ?? limit), open = [];
+  const strict = strictPath(risk, limit);
+  const all = openDefects(review.record).map(openLine), round = roundText(review.round, review.attemptLimit ?? limit, strict), open = [];
   for (const line of all) { if (open.join('; ').length + line.length > 40000) break; open.push(line); }
   const list = `${all.length} open: ${open.join('; ')}${open.length < all.length ? `; ${all.length - open.length} more in the next round` : ''}`;
-  // An older receipt's limit may be 3: the attempt's rounds end at ROUND_LIMIT whatever it says.
-  if (review.round < Math.min(limit, ROUND_LIMIT)) return `review not-converged (${round}); fix and request the next round; ${list}`;
-  if (!strictPath(risk, limit)) return `review not-converged (${round}); ${host ? HOST_FAST_FIX : FAST_FIX}; ${list}`;
-  return `needs-decision: review not-converged after ${round}; ${list}; ${ORCHESTRATOR_EXITS}`;
+  const safetyFix = leftover(review.record).some(blocksReviewLanding);
+  if (!strict && !safetyFix) return `review not-converged (${round}); ${host ? HOST_FAST_FIX : FAST_FIX}; ${list}`;
+  const hint = review.warning ? `${review.warning}; ` : strict && review.round >= ROUND_LIMIT ? `warning: review has not converged after ${ROUND_LIMIT} rounds; ` : '';
+  return `${hint}review not-converged (${round}); fix and request the next round with gate.mjs preflight; ${list}`;
 }
 // Strictness comes from the pinned risk (older receipts without it: from their limit, the fast path has one round).
 const strictPath = (risk, limit) => risk === undefined ? limit > 1 : risk === 'risky';
-const roundText = (round, limit) => `round ${round} of ${limit}`;
+const roundText = (round, limit, strict) => round <= limit ? `round ${round} of ${limit}` : `round ${round}${strict ? ` (advisory threshold ${limit})` : ''}`;
 // MONO-505: what the orchestrator picks itself, records with «Решил сам:» and reports to the owner without a question;
 // MONO-512: also the way out after the last not-converged round, never another round.
 export const EXITS = "pick an exit yourself, record it with «Решил сам:» and tell the owner (no question): merge what is done (behind a flag if incomplete) " +
   "and file the rest as successor issues; move the open findings to successor issues; or park the task";
-export const CHANGE = "; or change the approach: dispatch --approach-changed <one-line reason>";
-// The gate line reaches the worker first: it parks, the orchestrator takes the exit.
-const ORCHESTRATOR_EXITS = `no further round; the worker parks and the orchestrator decides: ${EXITS}${CHANGE}`;
 const FAST_FIX = 'fix, run the full verification on the final head and request it with workerVerification {head, exitCode: 0}';
 const HOST_FAST_FIX = 'fix and request the final head; the collection runs the full verification on the host';
 // The worker cannot rerun a check that needs the host (process table): it fixes from this line and the log.
@@ -389,6 +380,8 @@ export function validatePreflight(receipt, head, base) {
   // MONO-481: the worker cannot read the host ledger; the round's line carries the host's screen check of this head.
   const screen = receipt.screenCheck?.head === head ? `; screen check on the host passed on this head (report ${receipt.screenCheck.report})` : '';
   requireThat(ACCEPTED.includes(receipt.review.outcome), reviewRefusal(receipt.review, receipt.verification?.host === true, receipt.risk) + screen + sizeNote(receipt));
+  requireThat(!leftover(receipt.review.record).some(blocksReviewLanding),
+    "review has an open blocking finding; fix and request the next round with gate.mjs preflight");
   requireThat(receipt.consistency?.passed === true && receipt.consistency.error === null, `collection consistency failed or missing: ${receipt.consistency?.error ?? "no record"}`);
   // Host verification (pinned hostVerification): the collection ran the full verification of this head on the host.
   // Otherwise the collection does not verify (exitCode null): only the worker's full verification of this head, exit 0, passes it.
@@ -402,14 +395,15 @@ export function validatePreflight(receipt, head, base) {
   else if (receipt.verification?.exitCode === null) requireThat(receipt.workerVerification?.head === head && receipt.workerVerification.exitCode === 0,
     "worker verification missing on this head: run the full verification and request with workerVerification {head, exitCode: 0}");
   else {
-    requireThat(receipt.verification?.exitCode === 0, "needs-decision: verification failed on the reviewed head");
+    requireThat(receipt.verification?.exitCode === 0, "verification failed on the reviewed head; fix and run gate.mjs preflight again");
     requireThat(receipt.verification.sandbox?.mode === "workspace-write" && receipt.verification.sandbox.probed === true, "verification sandbox proof missing");
   }
   const successors = receipt.review.successors ?? [], worker = receipt.review.workerVerification;
   requireThat(!worker || (worker.head === head && worker.exitCode === 0), "worker verification is not on this head");
   const fixes = receipt.review.hostVerified ? ', fixes after it confirmed by the full verification on the host,' : worker ? ', fixes after it confirmed by the worker\'s full verification,' : '';
-  return `review ${receipt.review.outcome} (${roundText(receipt.review.round, receipt.review.attemptLimit ?? receipt.review.limit ?? ROUND_LIMIT)})${fixes} and ${host ? 'host ' : ''}verification verified on head` +
-    (successors.length ? `; successor candidates: ${successors.map(item => item.line).join('; ')}` : '') + screen + sizeNote(receipt);
+  const limit = receipt.review.limit ?? ROUND_LIMIT;
+  return `review ${receipt.review.outcome} (${roundText(receipt.review.round, receipt.review.attemptLimit ?? limit, strictPath(receipt.risk, limit))})${fixes} and ${host ? 'host ' : ''}verification verified on head` +
+    (successors.length ? `; successor candidates: ${successors.map(item => item.line).join('; ')}` : '') + screen + sizeNote(receipt) + (receipt.review.warning ? `; ${receipt.review.warning}` : '');
 }
 // MONO-505: a task is about SIZE_BUDGET; past 1.5 times it, or after more than two task changes, the collection marks the
 // receipt oversized and the line says so: a signal for the orchestrator (merge what is done, split the rest), never a block.
@@ -466,11 +460,6 @@ export function progressStop(passes) {
   return back ? `blocker ${back.id} came back twice` : null;
 }
 
-const ROUND_LIMIT_REACHED = `review round limit reached (${ROUND_LIMIT} of ${ROUND_LIMIT} on this task attempt); ${ORCHESTRATOR_EXITS}`;
-// Fast path: the spent round needs the worker's full verification on the final head instead of another round.
-// MONO-512: past the attempt's rounds the line names the MONO-505 exits; there is no further round.
-const limitRefusal = (limit, host = false, strict = limit >= ROUND_LIMIT) => !strict && limit < ROUND_LIMIT
-  ? `review round spent (1 of 1 on this task attempt); ${host ? HOST_FAST_FIX : FAST_FIX}` : `needs-decision: ${ROUND_LIMIT_REACHED}`;
 // MONO-483: the refusal names the cause and the next step. The environment (a role timeout, a sleeping host, the network,
 // a login still failing after its refresh, MONO-504: an overloaded model or a rate limit) is restored and retried without a task change; MONO-502: so is the work's own
 // cause once fixed (a code fix is a new head; anything else is a review retry): a retry is never a task change.
@@ -546,6 +535,19 @@ function receiptHistory(evidenceRoot, pinsFile) {
   });
 }
 
+export function lateFixReceipt(pins, entries, head) {
+  if (!path.isAbsolute(pins.evidenceRoot ?? "")) return null;
+  const evidenceRoot = validateEvidenceGrants(pins.evidenceRoot, pins.workerWritableRoots ?? []);
+  const receipt = receiptHistory(evidenceRoot, entries.file).filter(candidate =>
+    candidate.producer === REVIEW_PRODUCER && candidate.head === head && canonical(candidate.pins) === canonical(entries))
+    .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt))).at(-1);
+  if (!receipt || fs.existsSync(hostRunMarker(evidenceRoot, receipt.collectionId))) return null;
+  try {
+    validatePreflight(receipt, head, receipt.base);
+    return !pins.hostVerification || receipt.verification?.host === true ? receipt : null;
+  } catch { return null; }
+}
+
 function preflightEvidenceRoot(request) {
   const evidenceRoot = validateEvidenceGrants(request.evidenceRoot, [request.worktree, request.root, ...(request.workerWritableRoots ?? [])]);
   if (request.collect === true) fs.mkdirSync(evidenceRoot, { recursive: true, mode: 0o700 });
@@ -598,7 +600,8 @@ function attemptContext(request, pins, head, base) {
   contract = fs.readFileSync(file, "utf8");
   // Delivered task changes («Изменение задачи» comment plus resume) narrow or correct the task:
   // the reviewer reads them with the Issue. Resume records them append-only beside the launch pins.
-  for (const change of taskChanges(path.dirname(request.pins.file)))
+  const taskChangeRecords = taskChanges(path.dirname(request.pins.file));
+  for (const change of taskChangeRecords)
     contract += `\n\n## Изменение задачи ${change.number} (${change.url})\n${change.text}`;
   contractDigest = digest(contract);
   // Review retries live beside the launch pins too, outside every worker grant; they never enter the contract.
@@ -607,7 +610,7 @@ function attemptContext(request, pins, head, base) {
   const ancestor = (a, b) => { try { return a === b || git(repo, "merge-base", a, b) === a; } catch { return false; } };
   const sources = sourceReceipts(request.evidenceRoot, request.pins.file, { worktree: pins.worktree, branch: pins.branch, risk: request.risk, critical: request.critical });
   const history = reviewHistory(receipts, { pins: request.pins, head, base, contractDigest, retries: reviewRetries(path.dirname(request.pins.file)), now, sources, ancestor });
-  return { contract, contractDigest, history };
+  return { contract, contractDigest, history, taskChangeRecords };
 }
 export async function verifyPreflight(request, live = null, allowPending = false) {
   requireThat(!Object.hasOwn(request, 'greptileDecision'), 'worker Greptile decision requires collector decide');
@@ -636,19 +639,17 @@ export async function verifyPreflight(request, live = null, allowPending = false
   requireThat(workerCheck === undefined || (Object.keys(workerCheck ?? {}).sort().join(",") === "exitCode,head" && /^[a-f0-9]{40}$/.test(workerCheck.head) &&
     Number.isInteger(workerCheck.exitCode)), "workerVerification must be {head, exitCode} of the worker's full verification run");
   const workerVerified = workerCheck?.head === request.head && workerCheck.exitCode === 0;
-  // Strict path: up to ROUND_LIMIT rounds per attempt, task changes included. Fast path: one round per contract,
-  // so a delivered task change («Изменение задачи») gets one round of its own even on an unchanged head;
-  // the stage record holds ROUND_LIMIT rounds, so a fast-path task change after them needs a new attempt.
-  const roundsUsed = prior => strict ? prior.spent : prior.onContract;
-  const roundOpen = prior => roundsUsed(prior) < limit && prior.spent < ROUND_LIMIT;
+  // A blocking finding always gets a checked fix. Otherwise the fast path needs
+  // one round per contract and full verification after fixes, as before.
+  const roundOpen = prior => strict || prior.onContract < 1 || leftover(prior.record).some(blocksReviewLanding);
   const hostVerify = pins?.hostVerification === true;
-  const closedRefusal = prior => strict || prior.onContract ? limitRefusal(limit, hostVerify, strict) : limitRefusal(ROUND_LIMIT, false, false);
+  const closedRefusal = () => `review round spent (1 of 1 on this task attempt); ${hostVerify ? HOST_FAST_FIX : FAST_FIX}`;
   const evidenceRoot = preflightEvidenceRoot(request);
   validateEvidenceGrants(request.packRoot ?? request.skillsRoot, request.workerWritableRoots, 'packRoot');
   validateEvidenceGrants(request.skillsRoot, request.workerWritableRoots, 'installed skillsRoot');
   const repo = fs.realpathSync(request.worktree);
   requireCleanTree(repo);
-  let { head, base, contract, contractDigest, history } = reviewContext(request, pins, live?.baseRefOid);
+  let { head, base, contract, contractDigest, history, taskChangeRecords } = reviewContext(request, pins, live?.baseRefOid);
   if (pins && head !== request.head) throw new Error(`collection request mismatch: head; expected ${canonical(head)}`);
   if (pins && !new RegExp(`^preflight-collect:${head}:[1-9][0-9]*$`).test(request.collectionId ?? ""))
     throw new Error(`collection request mismatch: collectionId; expected ${canonical(`preflight-collect:${head}:<n>`)}`);
@@ -725,12 +726,8 @@ export async function verifyPreflight(request, live = null, allowPending = false
     // The attempt's last completed round, on any base: a newer base does not clear its blockers or successors.
     const last = receiptHistory(request.evidenceRoot, request.pins.file).filter(receipt => receipt.producer === REVIEW_PRODUCER && receipt.review?.spent === true)
       .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt))).at(-1)?.review ?? null;
-    if (last?.record?.findings?.some(finding => finding.outOfContract || finding.riskRaised))
-      return { outcome: 'refused', spent: false, round: null, successors: [], record: null,
-        reason: 'needs-decision: the review round found work outside the task or a higher risk; the worker\'s verification does not settle it' };
-    // Older defects the worker need not fix stay listed (must-file ones too) for filing after merge.
-    const successors = last?.successors?.length ? last.successors : last?.record
-      ? roundOutcome({ outcome: 'clean', findings: leftover(last.record).filter(finding => finding.origin === 'pre-existing') }, last.round).successors : [];
+    const older = leftover(last?.record).filter(finding => finding.origin === 'pre-existing' || finding.outOfContract);
+    const successors = last?.successors?.length ? last.successors : roundOutcome({ outcome: 'clean', findings: older }, ROUND_LIMIT).successors;
     return { outcome: successors.length ? 'clean-with-successors' : 'clean', spent: false, round: prior.spent, successors,
       record: last?.record ?? null, ...(hostVerify ? { hostVerified: true } : { workerVerification: workerCheck }) };
   }
@@ -774,7 +771,7 @@ export async function verifyPreflight(request, live = null, allowPending = false
       const touched = settled.gone ? 'host verification was settled by recovery before this collection ended' : settled.touched ?? verification.descendants ?? settled.read.error ?? null;
       if (touched) { consistency.passed = false; consistency.error = touched; }
       else {
-        ({ contract, contractDigest, history } = settled.read.value); prior = history; remarkReuse();
+        ({ contract, contractDigest, history, taskChangeRecords } = settled.read.value); prior = history; remarkReuse();
       }
       checkConsistency();
     }
@@ -816,8 +813,9 @@ export async function verifyPreflight(request, live = null, allowPending = false
           successors: [], record: null, failures: record.failures.slice(-6), costs, ...(record.reviewPair ? { reviewPair: record.reviewPair } : {}), ...(host ? { host } : {}) }
         : { ...roundOutcome(record, prior.spent + 1, strict), spent: true, round: prior.spent + 1, record: stageRecord, ...(host ? { host } : {}) };
     }
-    // MONO-512: rounds count per attempt; a task change never resets «round N of 2». limit stays the contract's rule.
+    // A task change keeps the attempt count and records the reviewed additions.
     review.contractDigest = contractDigest; review.limit = limit; review.attemptLimit = ROUND_LIMIT;
+    if (review.spent && taskChangeRecords?.length) review.taskChanges = taskChangeRecords;
     checkConsistency();
     receipt = { producer: REVIEW_PRODUCER, recordedAt, ...binding, runId: crypto.randomUUID(), head, base, review,
       // Without host verification the worker runs the full verification; the collection records the pinned command unrun.
@@ -839,11 +837,11 @@ export async function verifyPreflight(request, live = null, allowPending = false
 export function readShipSnapshot(repo, number, deadline = Infinity, botSince = null, { greptileCalls = false } = {}) {
   const gh = (...args) => {
     const remaining = deadline - Date.now();
-    requireThat(remaining > 0, "evidence-limit: предел доказательств");
+    if (!(remaining > 0)) throw new ShipPending("GitHub evidence read timed out; gate.mjs ship can poll again");
     try {
       return JSON.parse(execFileSync("gh", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: Math.max(1, Math.min(60_000, remaining)) }));
     } catch (error) {
-      requireThat(Date.now() < deadline, "evidence-limit: предел доказательств");
+      if (Date.now() >= deadline) throw new ShipPending("GitHub evidence read timed out; gate.mjs ship can poll again");
       let response;
       try { response = JSON.parse(error.stdout?.toString() ?? ""); } catch {}
       const status = Number(response?.status ?? error.stderr?.toString().match(/HTTP (\d{3})/)?.[1]) || null;
@@ -1049,6 +1047,7 @@ export function evaluateShip(snapshot, judgment, policy = {}) {
   }
   requireThat(s.viewer && Array.isArray(s.reviews), "own review state unavailable");
   requireThat(!s.reviews.some(review => review.state === "PENDING" && review.user?.login === s.viewer), "unpublished own PENDING review");
+  requireThat(!s.lateOwners?.length, `open owner remarks ${s.lateOwners?.join(', ')}; use pr-publications.mjs reply, or verify the fix with gate.mjs preflight`);
   const decisions = new Map();
   for (const review of [...s.reviews].sort((a, b) =>
     (Date.parse(a.submitted_at) || 0) - (Date.parse(b.submitted_at) || 0) || a.id - b.id)) {
@@ -1078,6 +1077,23 @@ export function evaluateShip(snapshot, judgment, policy = {}) {
   requireThat(s.mergeable === "MERGEABLE" && (s.mergeStateStatus === "CLEAN" ||
     (s.mergeStateStatus === "UNSTABLE" && (acceptedFailure || excludedBotFailure))), "merge state is not clean");
   return "all ship conditions satisfied";
+}
+// Late remarks have their own per-comment disposition. Only early threads
+// keep the existing requirement for a GitHub resolve and a published reply.
+export function lateShipSnapshot(snapshot, data, { publications, receipt, hasWrite }) {
+  const { remarks, replies } = lateRemarks({ ...data, snapshot }, {
+    publications, forShip: true, hasWrite,
+    fixed: remark => verifiesLateFix(receipt, remark, snapshot.head)
+  });
+  const late = new Set(remarks.map(remark => remark.id));
+  const replyIds = new Set(replies.map(reply => reply.commentId));
+  const closed = new Set(remarks.filter(remark => remark.closed).map(remark => remark.id));
+  const keep = comment => !late.has(commentId(comment)) && !replyIds.has(commentId(comment));
+  const threads = snapshot.threads.map(thread => ({ ...thread, comments: thread.comments.filter(keep) }))
+    .filter(thread => thread.comments.some(comment => !isShipReply(comment, snapshot.viewer)));
+  return { ...snapshot, threads, reviews: snapshot.reviews.filter(review => review.state === "PENDING" || !closed.has(commentId(review))), botComments: snapshot.botComments.filter(keep),
+    lateOwners: remarks.filter(remark => remark.source === 'owner' && !remark.closed).map(remark => remark.id),
+    lateEvidence: remarks.map(({ id, textDigest, closed }) => ({ id, textDigest, closed })) };
 }
 export function advanceEvidence(previous, snapshot, now) {
   const fingerprint = digest(snapshot);
@@ -1126,22 +1142,22 @@ export async function shipGate(request) {
   const botScope = { repo: request.repo, number: request.number };
   let bot = fs.existsSync(botFile) ? readJson(botFile) : null;
   requireThat(!bot || canonical(bot.scope) === canonical(botScope), 'bot state belongs to another PR/attempt');
-  const evidenceDeadline = previous.startedAt + config.evidenceLimitSec * 1000;
-  // A restart after pure bot waiting still gets one bounded final read/quiet pause.
-  const expiredBotWindow = bot?.startedAt != null && Date.now() >= bot.startedAt + GREPTILE_WINDOW_MS;
-  const expiredCallWindow = previous.greptileWait?.deadline != null && Date.now() >= previous.greptileWait.deadline;
-  let recoveryDeadline = (expiredBotWindow || expiredCallWindow) && previous.pendingReason?.startsWith('bot ')
-    ? Date.now() + config.quietSec * 1000 + 30_000 : 0;
-  const botLimit = () => bot.startedAt + GREPTILE_WINDOW_MS + (config.quietSec + config.pollSec) * 1000;
-  let botDeadline = Math.max(previous.botDeadline ?? 0, bot?.startedAt != null && !bot.outcome ? botLimit() : 0);
-  const deadlineFor = () => Math.max(evidenceDeadline, recoveryDeadline, botDeadline);
-  let deadline = deadlineFor(), checkedUnconfirmedCall = false;
+  const interval = config.evidenceLimitSec * 1000, evidenceDeadline = previous.startedAt + interval;
+  let warnAt = previous.evidenceWarnAt ?? evidenceDeadline;
+  const waitFile = request.preflight.pins?.file ? path.join(request.preflight.root, 'reports',
+    `${path.basename(path.dirname(request.preflight.pins.file)).replace(/-a([1-9]\d*)$/, '-ship-wait-a$1')}.json`) : null;
   while (true) {
-    const expired = Date.now() >= deadline;
-    const recoverUnconfirmedCall = expired && decisionMode && previous.greptilePublishingHead === head && !checkedUnconfirmedCall;
-    requireThat(!expired || recoverUnconfirmedCall, "evidence-limit: предел доказательств");
-    if (recoverUnconfirmedCall) checkedUnconfirmedCall = true;
-    const readDeadline = recoverUnconfirmedCall ? Date.now() + 30_000 : deadline;
+    const time = Date.now();
+    if (time >= warnAt) {
+      console.error(`warning: evidenceLimitSec (${config.evidenceLimitSec}s) exceeded; waiting for Ship evidence`);
+      warnAt = time + interval;
+      previous = { ...previous, evidenceWarnAt: warnAt };
+      atomicJson(request.stateFile, previous);
+    }
+    if (waitFile && time >= evidenceDeadline)
+      atomicJson(waitFile, { issue: path.basename(waitFile).split('-ship-wait-')[0], attempt: request.attempt,
+        until: time + Math.max(config.pollSec * 2_000, 120_000), head });
+    const readDeadline = time + 120_000;
     try {
       const since = request.preflight.pins?.file
         ? fs.statSync(path.join(path.dirname(request.preflight.pins.file), 'pins.json')).mtimeMs : 0;
@@ -1152,11 +1168,11 @@ export async function shipGate(request) {
       const now = Date.now();
       const publications = snapshot.greptile ?? { decisions: [], calls: [], unmarked: 0 };
       const decision = decisionMode ? readGreptileDecision(request.preflight, request.repo, request.number, publications) : null;
-      if (recoverUnconfirmedCall) {
+      if (previous.greptilePublishingHead === head) {
         const observed = publications.calls.findLast(call => call.head === head);
-        requireThat(observed && decision?.action === 'call', "evidence-limit: предел доказательств");
-        recoveryDeadline = now + config.quietSec * 1000 + 30_000;
-        deadline = deadlineFor();
+        if (!observed || decision?.action !== 'call')
+          throw Object.assign(new ShipPending('bot Greptile call awaiting read-back'), { botWaiting: true });
+        previous = { ...previous, greptilePublishingHead: null };
       }
       if (decisionMode && !decision) throw new ShipPending('ждёт решения ведущего о Greptile');
       const reason = greptileCallReason({ snapshot, policy, decision, publications, settled: bot?.outcome });
@@ -1168,42 +1184,59 @@ export async function shipGate(request) {
         }
         const callArgs = { ...scope, head, reason, oncePerPr: !decisionMode,
           preflight: decisionMode ? request.preflight : null };
-        const call = await publishGreptileCall(callArgs);
-        // Preserve the new deadline even if publication occurred just before the evidence limit.
+        let call;
+        try { call = await publishGreptileCall(callArgs); }
+        catch (error) {
+          if (error instanceof HostRunBusy) {
+            previous = { ...previous, greptilePublishingHead: null };
+            atomicJson(request.stateFile, previous);
+          }
+          throw error;
+        }
         if (decisionMode) {
-          const callDeadline = call.at + GREPTILE_WINDOW_MS;
-          botDeadline = Math.max(botDeadline, callDeadline + (config.quietSec + config.pollSec) * 1000);
-          deadline = deadlineFor();
-          previous = { ...previous, greptilePublishingHead: null, botDeadline, pendingReason: 'bot Greptile call awaiting read-back',
-            greptileWait: { deadline: callDeadline, outcome: null } };
+          previous = { ...previous, greptilePublishingHead: null, pendingReason: 'bot Greptile call awaiting read-back',
+            greptileWait: { deadline: call.at + GREPTILE_WINDOW_MS, outcome: null } };
           atomicJson(request.stateFile, previous);
         }
         throw Object.assign(new ShipPending('bot Greptile call awaiting read-back'), { botWaiting: true });
       }
       bot = { ...advanceBotWait(bot, snapshot, policy, now), scope: botScope };
       atomicJson(botFile, bot);
-      if (bot.startedAt != null && !bot.outcome) botDeadline = Math.max(botDeadline, botLimit());
       const greptileWait = decisionMode ? greptileCallWait(publications, snapshot, now) : { deadline: null, outcome: 'нет' };
-      if (greptileWait.deadline != null && !greptileWait.outcome)
-        botDeadline = Math.max(botDeadline, greptileWait.deadline + (config.quietSec + config.pollSec) * 1000);
       const outcome = combinedBotOutcome(bot.outcome, greptileWait.outcome);
-      deadline = deadlineFor();
-      const state = { ...advanceEvidence(previous, { ...snapshot, preflightReceipt: proof.receipt, judgment, policy, decision, outcome }, now),
-        scope, preflightReceipt: proof.receipt, rules: snapshot.rules, bot, botDeadline, greptileWait };
+      const launch = request.preflight.pins?.file;
+      const shipPublications = launch ? greenShipHistory({ root: request.preflight.root, issue: path.basename(path.dirname(launch)).replace(/-a[1-9]\d*$/, ''),
+        attempt: request.attempt, worktree: request.preflight.worktree, repo: request.repo, pr: request.number,
+        grants: request.preflight.workerWritableRoots }) : [];
+      const checked = shipPublications.length ? readJson(proof.receipt.path).receipt : null;
+      requireThat(!checked || digest(checked) === proof.receipt.digest, "review receipt changed while checking late remarks");
+      const shipSnapshot = shipPublications.length ? lateShipSnapshot(snapshot, readPrPublications(request.repo, request.number, { includeReviews: true }), {
+        publications: shipPublications, receipt: checked, hasWrite: writeAccess(request.repo)
+      }) : snapshot;
+      const state = { ...advanceEvidence(previous, { ...shipSnapshot, preflightReceipt: proof.receipt, judgment, policy, decision, outcome }, now),
+        scope, preflightReceipt: proof.receipt, rules: snapshot.rules, bot, greptileWait, evidenceWarnAt: warnAt };
       atomicJson(request.stateFile, state); previous = state;
-      requireThat(now < deadline, "evidence-limit: предел доказательств");
-      evaluateShip(snapshot, judgment, { ...policy, botOutcome: outcome });
+      evaluateShip(shipSnapshot, judgment, { ...policy, botOutcome: outcome });
       // A green bot check from before this attempt is not a reply: keep waiting until the window settles it.
       if (!outcome) throw Object.assign(new ShipPending('bot reply not seen in this attempt'), { botWaiting: true });
-      if (now - state.lastEventAt >= config.quietSec * 1000) return `current-head evidence complete and quiet period passed; Бот: ${outcome}; preflight receipt: ${proof.receipt.path}; ${greptileCertificateLines(publications).join('; ')}`;
+      if (now - state.lastEventAt >= config.quietSec * 1000) {
+        if (waitFile) fs.rmSync(waitFile, { force: true });
+        return `current-head evidence complete and quiet period passed; Бот: ${outcome}; preflight receipt: ${proof.receipt.path}; ${greptileCertificateLines(publications).join('; ')}`;
+      }
       requireThat(request.watch === true, "current-head evidence quiet period pending");
     } catch (error) {
-      if (!(error instanceof ShipPending || error instanceof HostRunBusy)) throw error;
+      if (!(error instanceof ShipPending || error instanceof HostRunBusy)) {
+        if (waitFile) fs.rmSync(waitFile, { force: true });
+        throw error;
+      }
       previous = { ...previous, lastEventAt: error.botWaiting ? previous.lastEventAt : Date.now(), pendingReason: error.message };
       atomicJson(request.stateFile, previous);
-      if (request.watch !== true) throw error;
+      if (request.watch !== true) {
+        if (waitFile) fs.rmSync(waitFile, { force: true });
+        throw error;
+      }
     }
-    await new Promise(resolve => setTimeout(resolve, Math.max(0, Math.min(config.pollSec * 1000, 30_000, deadline - Date.now()))));
+    await new Promise(resolve => setTimeout(resolve, Math.min(config.pollSec * 1000, 30_000)));
   }
 }
 if (isMain(import.meta.url)) {
@@ -1229,7 +1262,7 @@ preflight request: {product,collectionId,root,worktree,head,issue?,skillsRoot,ri
   and records verification unrun (exitCode null); one gate-review-v3 receipt per collectionId.
   Pinned hostVerification (BASE orchestration.delivery.hostVerification): collect:true first runs the pinned verification in a clean checkout of the head
   outside the worker sandbox (log in <evidenceRoot>/verification/); exit 0 passes in place of workerVerification, a red head spends no round.
-  Rounds per task attempt from the pinned risk (at most 2 for every risk, no extra round: risky 2 with task changes counted; else 1 per contract, a task change gets one more); past them needs-decision names the exits, counted from receipt history; rounds after the first review only the fixes and open findings; the same head reuses its round; not-reviewed spends nothing.
+  Strict path warns after ${ROUND_LIMIT} rounds and accepts non-dangerous leftovers as successors. Fast path verifies fixes after one round per contract. Blocking findings need a checked fix. The same head reuses its round; not-reviewed spends nothing.
   not-reviewed names review.cause: environment (every failed role attempt timed out, met a sleeping host, the network, a login still failing after its refresh, an overloaded model or a rate limit)
   or review (anything else, and older receipts); with host load at the start and end of the round and a sleep flag. Twice in a row on a head is blocked:
   environment -> restore it and resume the worker with reviewRetry (no task change, no round, same contract); review -> fix the cause (a code fix is a new head) or resume with reviewRetry; never a task change.

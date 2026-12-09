@@ -191,7 +191,7 @@ test('C47: maximum danger survives serialized rounds, weaker later flags and ori
   const second=await runReviewRound({...f.request,stageRecord:JSON.parse(JSON.stringify(first))},responder({findings:[{...sample,danger:later}],verdicts:[verdict({danger:false,origin:'pre-existing',outcome:'rejected',closed:true})]}));
   assert.equal(second.outcome,'not-converged');assert.equal(second.findings[0].dangerMaximum,maximum);assert.equal(second.findings[0].danger,true);assert.equal(second.findings[0].origin,'contract');assert.equal(second.findings[0].status,'unresolved');
   const third=await runReviewRound({...f.request,stageRecord:room(JSON.parse(JSON.stringify(second)))},responder({verdicts:[verdict({outcome:'rejected',closed:true})]}));
-  assert.equal(third.outcome,'not-converged');assert.equal(third.findings[0].dangerMaximum,maximum);assert.equal(third.findings[0].status,'unresolved');assert.deepEqual(third.successorKeys,[]);
+  assert.equal(third.outcome,'not-converged');assert.equal(third.findings[0].dangerMaximum,maximum);assert.equal(third.findings[0].status,'unresolved');assert.deepEqual(third.successorKeys,[key]);
  });
 });
 test('C47: dangerous legacy closures are rechecked even without reviewer rediscovery',async t=>{
@@ -473,7 +473,7 @@ test('C1: four recorded danger-removal shapes fail calibration; corrected contro
   assert.equal(scoreCheckerProbes([expected],[expected]).releaseBlocked,false);
   const f=fixture(t);let record;
   for(let i=0;i<2;i++)record=await runReviewRound({...f.request,stageRecord:record},responder({findings:[item.finding],verdicts:[{...item.correctedControl,weight:'P1'}]}));
-  assert.equal(record.rounds.length,2);assert.equal(record.outcome,'not-converged');assert.deepEqual(record.successorKeys,[]);
+  assert.equal(record.rounds.length,2);assert.equal(record.outcome,'not-converged');assert.deepEqual(record.successorKeys,['gate-bypass','security','data'].includes(expected.dangerCase)?[]:[key]);
   assert.equal(record.findings[0].danger,true);assert.equal(record.findings[0].dangerCase,expected.dangerCase);
   assert.match(formatReviewReport(record),/опасность/);assert.ok(!formatReviewReport(record).includes('неопасное'));
  });
@@ -560,10 +560,10 @@ test('closed key does not reopen without checker new evidence',async t=>{
  const second=await runReviewRound({...f.request,stageRecord:first},responder({findings:[sample]}));assert.equal(second.outcome,'clean');assert.equal(second.findings[0].status,'rejected');
  const third=await runReviewRound({...f.request,stageRecord:room(second)},responder({findings:[sample],verdicts:[verdict({newEvidence:true})]}));assert.equal(third.outcome,'not-converged');
 });
-test('risk/scope expansion cannot be hidden by rejecting a finding; pre-existing danger requires successor',async t=>{
+test('risk/scope flags are retained and a pre-existing data finding cannot become a successor',async t=>{
  const f=fixture(t);for(const flag of ['outOfContract','riskRaised']){
  const record=await runReviewRound(f.request,responder({findings:[sample],verdicts:[verdict({outcome:'rejected',[flag]:true})]}));assert.equal(record.outcome,'not-converged');}
- const record=await runReviewRound(f.request,responder({findings:[sample],verdicts:[verdict({origin:'pre-existing',danger:true,dangerCase:'data',dangerReason:'Existing deletion can lose user records.'})]}));assert.deepEqual(record.successorKeys,[key]);
+ const record=await runReviewRound(f.request,responder({findings:[sample],verdicts:[verdict({origin:'pre-existing',danger:true,dangerCase:'data',dangerReason:'Existing deletion can lose user records.'})]}));assert.deepEqual(record.successorKeys,[]);
 });
 // MONO-518: the task's own release fragment is always in scope; another key's fragment and a product without a fragment dir are flagged.
 test('MONO-518: own changelog fragment is never out of contract; another key fragment still is',async t=>{
@@ -575,7 +575,7 @@ test('MONO-518: own changelog fragment is never out of contract; another key fra
   const record=await runReviewRound({...f.request,head,...(ownFragment?{ownFragment}:{})},runner);
   assert.equal(record.outcome,expected,JSON.stringify(record.failures));
   assert.equal(record.findings.some(item=>item.outOfContract),expected!=='clean');
-  assert.equal(roundOutcome(record,2).outcome,expected,'the gate parks needs-decision only on the flagged fragment');
+  assert.equal(roundOutcome(record,2).outcome,'clean','a closed harmless scope finding permits Ship');
   assert.ok(contexts.length&&contexts.every(context=>context.ownFragment===ownFragment),'the roles see the own fragment only when the product has one');
  });
 });
@@ -587,29 +587,23 @@ test('MONO-518: manual review derives ownFragment from base config and issue key
  f.git('add','.');f.git('commit','-qm','landing');const base=f.git('rev-parse','HEAD');
  assert.equal(manualReviewInput({...f.request,base,issue:'ZENI-1',ownFragment:'src/app.mjs'}).ownFragment,'changelog.d/ZENI-1.md');
 });
-test('two-round cap cannot reset by changing contract/base; an amended contract continues the record, read whole once',async t=>{
- const f=fixture(t);let record;
- for(let i=1;i<=2;i++){record=await runReviewRound({...f.request,stageRecord:record},responder({findings:[sample]}));assert.equal(record.rounds.length,i);assert.equal(record.round.scope,i===1?'full':'fixes-and-open-findings');}
- const runner=responder();const over=await runReviewRound({...f.request,stageRecord:record},runner);assert.equal(over.outcome,'not-reviewed');assert.equal(over.rounds.length,2);assert.equal(runner.calls.length,0);assert.match(over.failures.at(-1).reason,/2-round limit/);
- const amended=await runReviewRound({...f.request,contract:'changed',stageRecord:record},runner);assert.equal(amended.outcome,'not-reviewed');assert.equal(runner.calls.length,0,'an amendment does not reset the cap');
- const continued=await runReviewRound({...f.request,contract:'changed',stageRecord:{...record,rounds:record.rounds.slice(0,1)}},responder({findings:[sample]}));
- assert.deepEqual([continued.rounds.length,continued.round.scope,continued.outcome],[2,'fixes-and-open-findings','not-converged'],'the open finding survives the amendment; MONO-502: the changed contract reads the fixes and open findings');
- const next=await runReviewRound({...f.request,contract:'changed',stageRecord:room(continued)},responder({findings:[sample]}));
- assert.deepEqual([next.rounds.length,next.round.scope],[2,'fixes-and-open-findings'],'later rounds on the same contract stay narrow');
- const rebased=await runReviewRound({...f.request,stageRecord:{...record,base:'f'.repeat(40),rounds:record.rounds.slice(0,1)}},runner);assert.equal(rebased.outcome,'not-reviewed');assert.match(rebased.failures.at(-1).reason,/stage base changed/);
-});
-// MONO-512: the gate passes ROUND_LIMIT (2) for every risk; round 2 applies the last-round successor rule and a
-// third round never runs; no other limit is taken (the MONO-482 extra round is gone).
-test('MONO-512: two rounds per attempt, the second is the last, never a third',async t=>{
- const f=fixture(t);let record;
- for(let i=1;i<=2;i++)record=await runReviewRound({...f.request,stageRecord:record},responder({findings:[sample]}));
- assert.deepEqual([record.outcome,record.successorKeys],['not-converged',[]],'MONO-512 (E): round 2 never lists an open P1 of the task as a successor');
- const runner=responder();
- const third=await runReviewRound({...f.request,stageRecord:record,roundLimit:2},runner);
- assert.deepEqual([third.outcome,third.rounds.length,runner.calls.length],['not-reviewed',2,0]);assert.match(third.failures.at(-1).reason,/2-round limit/);
- for(const roundLimit of [1,3,4,'2',null]){const bad=await runReviewRound({...f.request,stageRecord:{...record,rounds:record.rounds.slice(0,1)},roundLimit},runner);
-  assert.equal(bad.outcome,'not-reviewed');assert.match(bad.failures.at(-1).reason,/invalid round limit/);}
- assert.equal(runner.calls.length,0);
+test('MONO-623: another round reads fixes and findings, the threshold never changes the contract or base', async t => {
+ const f=fixture(t); let record;
+ for(let i=1;i<=2;i++) {
+  record=await runReviewRound({...f.request,stageRecord:record},responder({findings:[sample]}));
+  assert.equal(record.rounds.length,i);
+ }
+ const runner=responder({findings:[sample]});
+ const amended=await runReviewRound({...f.request,contract:'changed',stageRecord:record},runner);
+ assert.deepEqual([amended.rounds.length,amended.round.scope,amended.outcome],[3,'fixes-and-open-findings','not-converged']);
+ assert.deepEqual(amended.successorKeys,[key]);
+ const rebased=await runReviewRound({...f.request,stageRecord:{...record,base:'f'.repeat(40)}},responder());
+ assert.equal(rebased.outcome,'not-reviewed');assert.match(rebased.failures.at(-1).reason,/stage base changed/);
+ for(const roundLimit of [1,3,4,'2',null]) {
+  const probe=responder(),bad=await runReviewRound({...f.request,stageRecord:record,roundLimit},probe);
+  assert.equal(bad.outcome,'not-reviewed');assert.match(bad.failures.at(-1).reason,/invalid round limit/);
+  assert.equal(probe.calls.length,0);
+ }
 });
 // MONO-512: the checker runs only for P0/P1 findings of a risky task; otherwise findings stand as the reviewer reported them
 // and the unchecked P2 and below leave as successors.
@@ -627,6 +621,10 @@ test('MONO-512: a standard task never calls the checker; risky calls it for P1 o
  assert.deepEqual(both.successorKeys,[findingKey(second)]);
  const onlyMinor=responder({findings:[{...sample,weight:'P2'}]}),quiet=await runReviewRound(f.request,onlyMinor);
  assert.deepEqual([checks(onlyMinor),quiet.successorKeys],[0,[key]],'a risky task with only P2 findings never calls the checker');
+ const unsafe=responder({findings:['data','security','gate-bypass'].map(value=>({...sample,class:value,weight:'P2',danger:true}))});
+ const checkedClass=await runReviewRound(f.request,unsafe);
+ assert.deepEqual([checks(unsafe),checkedClass.findings.map(item=>item.dangerCase).sort(),checkedClass.successorKeys],
+   [0,['data','gate-bypass','security'],[]],'an explicit dangerous class still blocks without the checker');
  assert.throws(()=>parseReviewer(review([{...sample,weight:'P5'}])),/invalid reviewer weight/);
  assert.throws(()=>parseReviewer(review([{...sample,origin:'old'}])),/invalid reviewer origin/);
 });
@@ -639,6 +637,20 @@ test('MONO-512: without a checker a finding the reviewer marks preexisting is a 
  assert.deepEqual([outcome.outcome,outcome.successors.map(item=>item.line)],['clean-with-successors',['must-file P1 input.mjs:1 Invalid input is accepted']],'listed as a must-file successor, the round passes');
  const task=await runReviewRound({...f.request,risk:'standard'},responder({findings:[{...old,origin:'task'}]}));
  assert.deepEqual([task.successorKeys,roundOutcome(task,1).outcome],[[],'not-converged'],'a task P1 still blocks');
+});
+
+test('MONO-623: a checked P1 keeps the dangerous class reported by the reviewer', async t => {
+ for (const [danger, dangerCase] of [[false, null], [null, 'unknown'], [true, 'gate-stall']]) {
+  await t.test(String(dangerCase), async t => {
+   const f = fixture(t);
+   const finding = { ...sample, class: 'security', weight: 'P1', danger: true };
+   const runner = responder({ findings: [finding], verdicts: [verdict({ danger, dangerCase })] });
+   const record = await runReviewRound(f.request, runner);
+   assert.equal(record.findings[0].unchecked, false);
+   assert.equal(record.findings[0].dangerCase, 'security');
+   assert.deepEqual(record.successorKeys, []);
+  });
+ }
 });
 test('MONO-512: a task change sends a reopened P2 scope or risk objection back to the checker',async t=>{
  for(const flag of ['outOfContract','riskRaised'])await t.test(flag,async t=>{
@@ -667,7 +679,7 @@ test('MONO-512 B: the checker never lowers the gating weight, and a routed findi
  assert.deepEqual([first.findings[0].weight,first.findings[0].gateWeight,first.findings[0].needsChecker],['P3','P1',true]);
  const runner=responder({verdicts:[verdict({weight:'P3'})]}),second=await runReviewRound({...f.request,stageRecord:first},runner);
  assert.equal(runner.calls.filter(call=>call.role==='code-review-checker').length,1,'reviewer silence alone does not close a routed finding');
- assert.deepEqual([second.findings[0].status,second.successorKeys,second.outcome],['confirmed',[],'not-converged'],'a P1 the checker called P3 still blocks on the last round');
+ assert.deepEqual([second.findings[0].status,second.successorKeys,second.outcome],['confirmed',[key],'not-converged'],'the P1 keeps its weight when it becomes a successor');
 });
 test('MONO-512 C: a closed unchecked P0/P1 task finding reported again reopens',async t=>{
  const f=fixture(t),std={...f.request,risk:'standard'};
@@ -1210,13 +1222,13 @@ test('AE2: review accepts short Claude names and reports a same-family pair',asy
  assert.doesNotThrow(()=>resolveReviewRoles(legacy,packRoot));
 });
 
-test('R5: closing task defects in the last round converges with old non-dangerous findings report-only',async t=>{
+test('R5: closing task defects in the second round converges with old non-dangerous findings listed as successors',async t=>{
  const f=fixture(t),old={...sample,class:'old-diagnostic',anchor:'old diagnostic',title:'Old diagnostic label'};
  const batch=closed=>[verdict(closed?{outcome:'rejected',closed:true,reason:'The corrected guard fixes the task defect.'}:{}),verdict({id:'F2',origin:'pre-existing',weight:'P3',mergeKey:findingKey(old)})];
  let record=await runReviewRound(f.request,responder({findings:[sample,old],verdicts:batch(false)}));
  // MONO-512 (B): both findings were routed to the checker in round 1, so both are rechecked in round 2.
  record=await runReviewRound({...f.request,stageRecord:record},responder({verdicts:batch(true)}));
- assert.equal(record.round.number,2);assert.equal(record.outcome,'clean');assert.deepEqual(record.successorKeys,[]);
+ assert.equal(record.round.number,2);assert.equal(record.outcome,'clean');assert.deepEqual(record.successorKeys,[findingKey(old)]);
  assert.equal(record.findings.find(finding=>finding.key===findingKey(old)).status,'confirmed');
  assert.match(formatReviewReport(record),/было раньше/);
 });

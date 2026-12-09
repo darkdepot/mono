@@ -140,8 +140,14 @@ test('wait-ack binds consumption to own ack, attempt and every dispatched move',
     const before = Date.now();
     const past = new Date(before - 1900); fs.utimesSync(ack, past, past);
     fs.renameSync(ack, tombstone);
-    await assert.rejects(waitForGateAck(request), /write-unconfirmed/);
-    assert.ok(Date.now() - before < 700, 'deadline uses ack mtime, not invocation time');
+    const warnings = [];
+    let polls = 0, now = before + 2000;
+    assert.deepEqual(await waitForGateAck(request, { now: () => now, warn: line => warnings.push(line), sleep: async () => {
+      now += 2000;
+      if (++polls === 3) put(consumed, record);
+    } }), record);
+    assert.equal(warnings.length, 3);
+    assert.ok(warnings.every(line => line.includes('ackWaitSec') && line.includes('waiting')));
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -169,7 +175,8 @@ test('wait-ack reads a recorded outcome before declaring expiry after a delayed 
     fs.writeFileSync(consumed, JSON.stringify({ ...record, attempt: 2 }));
     await assert.rejects(waitForGateAck(request), /identity\/digest mismatch/, 'an expired poll still validates the record');
     fs.unlinkSync(consumed);
-    await assert.rejects(waitForGateAck(request), /write-unconfirmed/, 'expiry still fails when no record exists');
+    fs.writeFileSync(consumed, JSON.stringify({ ...record, readback: null }));
+    await assert.rejects(waitForGateAck(request), /read-back incomplete/, 'expiry still requires verified consumption');
   } finally { clearTimeout(publisher); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -213,7 +220,7 @@ test('pre-rename stage fixture: queued certificate comments are refused and the 
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('scratch wait-ack CLI scenario refuses foreign digest, accepts own read-backs and expires', () => {
+test('scratch wait-ack CLI scenario refuses foreign digest and accepts own read-backs past expiry', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-wait-cli-'));
   const checkout = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const skills = path.join(root, 'skills'), state = path.join(root, 'state');
@@ -234,7 +241,11 @@ test('scratch wait-ack CLI scenario refuses foreign digest, accepts own read-bac
     put(ack, own); put(consumed, { issue, attempt: 1, outcome: 'applied', ackDigest: digest(own), readback: [] });
     const applied = run(command); assert.equal(applied.status, 0, applied.stderr); assert.match(applied.stdout, /wait-ack: pass/);
     fs.unlinkSync(consumed); put(ack, own);
-    const expired = run(command); assert.notEqual(expired.status, 0); assert.match(expired.stderr, /write-unconfirmed/);
+    const publish = spawnSync(process.execPath, ['-e', `const fs=require('node:fs');fs.writeFileSync(process.argv[1],process.argv[2])`, consumed,
+      JSON.stringify({ issue, attempt: 1, outcome: 'applied', ackDigest: digest(own), readback: [] })]);
+    assert.equal(publish.status, 0, publish.stderr?.toString());
+    const past = new Date(Date.now() - 1000); fs.utimesSync(ack, past, past);
+    const after = run(command); assert.equal(after.status, 0, after.stderr);
     put(config, { orchestration: { delivery: { stallSec: 90, ackWaitSec: 351, pollSec: 10 } } });
     const invalid = run(command); assert.notEqual(invalid.status, 0); assert.match(invalid.stderr, /ackWaitSec.*stallSec/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }

@@ -5,19 +5,17 @@ for P0/P1 of a `risky` task the configured checker). The gate line is
 the result; findings are in the receipt (`review.record.findings`).
 Behavior changes: a live main-scenario run before round 1.
 
-Rounds per attempt by pinned risk, at most two: `risky` two, task changes
-included; others one, plus one per task change, same head too. Round 1 reads
-the whole change; later ones (a task change's and a new attempt's first too)
-read fixes and open findings. Same head reuses its round.
+Pinned `risky` work warns after two rounds and can request another round on a
+new head. The fast path spends one round per contract, then verifies its fixes.
+Round 1 reads the whole change. Later rounds read fixes and open findings.
+The same head reuses its round until the contract or remarks change.
 
-- `review clean` or `clean-with-successors` with your verification: pass.
-- `review not-converged (round 1 of 2)`: fix the error class of each open
-  finding, check, commit, request the next round.
-- Fast path after its round (`of 1`): fix; verify and request the final head
-  as the line says (`hostVerification`: just request).
-- `worker verification missing`: run it, request again.
-- `needs-decision:` (round 2 not-converged, raised risk, round limit): park
-  with that line; no further round.
+- `review clean` or `clean-with-successors` with verification: pass.
+- For a blocking finding, fix, verify, commit and run `gate.mjs preflight`
+  for the next round in the same attempt.
+- Fast path after its round: fix, verify and request the final head.
+  With `hostVerification`, request it for host verification.
+- `worker verification missing`: run it and request again.
 - `not-reviewed:` (a role failed or coverage incomplete): no round spent;
   request this head again. `blocked:` (twice in a row): park blocked. The line
   says `(environment: …)` for a host failure (timeout, sleep, network, login,
@@ -33,9 +31,8 @@ reviewer stops reporting it on a new head (a checked one also needs the
 checker's verified fix). Fixed PR remarks (bot, CI, owner) go in `prRemarks` as
 open findings; a P0/P1 one needs a fix.
 
-Successor candidates pass, not block: an older defect the task did not introduce
-(on `risky` only a harmless one); a P3 leftover from round 2 on, unless about
-data, security or a gate bypass; an unchecked P2/P3; on round 2 any leftover
-marked harmless. Out-of-contract or risk-raised fixes never pass. List them in
-certificate/report. After merge the task's Linear writer files each `must-file`
-one and decides the rest.
+On the strict path after round two, open findings go to required successor
+Issues. Open `gate-bypass`, `security` and `data` findings block inside and
+outside the task. The owner’s PR instructions and red checks still hold Ship.
+Record successors by priority in the certificate and report. After merge, the
+task’s Linear writer files each `must-file` entry.

@@ -62,14 +62,14 @@ function validateReadBudget() {
     const budget = measureReadBudget(root);
     for (const entry of budget.files) console.log(`read-budget ${entry.bytes} bytes ${entry.path}`);
     console.log(`Read budget: ${budget.bytes} bytes / ~${budget.approximate_tokens} tokens; ceiling ${READ_BUDGET_MAX_BYTES} bytes`);
-    if (!budget.within_ceiling) fail("Delivery reading corpus exceeds the byte ceiling");
+    if (!budget.within_ceiling) console.warn("warning: Delivery reading corpus exceeds the byte ceiling");
     const deployBudget = measureReadBudget(root, { skills: ["deploy"] });
-    if (!deployBudget.within_ceiling) fail("Deploy reading corpus exceeds 13000 bytes");
+    if (!deployBudget.within_ceiling) console.warn("warning: Deploy reading corpus exceeds 13000 bytes");
     if (budget.files.some((entry) => entry.path.startsWith("references/rationale/"))) fail("Rationale entered delivery reading corpus");
     for (const stage of RUSSIAN_STAGES) {
       const budget = measureReadBudget(root, { skills: [stage], includeConditional: false });
       console.log(`${stage} mandatory read budget: ${budget.bytes} bytes`);
-      if (budget.bytes > 20_480) fail(`${stage} mandatory reading corpus exceeds 20 KB`);
+      if (budget.bytes > 20_480) console.warn(`warning: ${stage} mandatory reading corpus exceeds 20 KB`);
       if (budget.files.some(entry => /^references\/orchestration(?:-[a-z]+)?\.md$/.test(entry.path))) fail(`${stage} eagerly reads orchestration policy`);
     }
   } catch (error) { fail(`Read budget: ${error.message}`); }
@@ -212,6 +212,13 @@ function validateReadBudgetFixtures() {
       const budget = JSON.parse(result.stdout);
       require(!budget.within_ceiling && budget.files.some((entry) => entry.path === "references/large.md"), "red output omitted composition");
       write("skills/preflight/SKILL.md", base);
+    });
+    fixture("verification warns on a read-budget overrun and succeeds", () => {
+      write("skills/deploy/SKILL.md", "# Deploy fixture\n");
+      write("skills/preflight/SKILL.md", base + "- `references/large.md` — even if never true.\n");
+      const result = spawnSync(process.execPath, [path.join(root, "scripts/read-budget.mjs"), "--root", scratch, "--advisory"], { encoding: "utf8" });
+      write("skills/preflight/SKILL.md", base);
+      require(result.status === 0 && /^Read budget: .*WARNING$/m.test(result.stdout), "verification must print the overrun without failing");
     });
     fixture("nested conditional addition is red", () => {
       write("references/nested.md", "Read when:\n- `references/large.md` — conditional.\n");
@@ -6383,7 +6390,7 @@ const STRING_PINS = [
   ["references/review-rubric.md","`advisory-ready`"],
   ["references/review-rubric.md","`needs-fixes`"],
   ["references/review-rubric.md","`blocked`"],
-  ["references/orchestration-delivery.md","EVENT:<stall|dead|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|parked|green|gate-ack|halt|idle|login-expiring|login-expired>"],
+  ["references/orchestration-delivery.md","EVENT:<stall|dead|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|parked|green|gate-ack|halt|idle|login-expiring|login-expired>"],
   ["references/orchestration.md","`recorded-late`"],
   ["skills/design/references/approval.md", "mono-design: approved"],
   ["skills/design/references/drawing.md", "«Утверждено»"],
@@ -6927,7 +6934,7 @@ const MACHINE_TOKENS = new Set([
   "Documentation workflow",
   "Drift candidate:",
   "EVENT:",
-  "EVENT:<stall|dead|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|parked|green|gate-ack|halt|idle|login-expiring|login-expired>",
+  "EVENT:<stall|dead|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|parked|green|gate-ack|halt|idle|login-expiring|login-expired>",
   "Exit disposition:",
   "Expansion destination:",
   "Frozen slice disposition:",

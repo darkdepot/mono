@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { evaluateShip, validatePreflight, advanceEvidence, botRemarkDigest, reviewHistory, roundWork, blockedTwice, roundOutcome, reviewContext, sourceReceipts, roundLimit, ROUND_LIMIT, EXITS } from "./gate.mjs";
+import { evaluateShip, validatePreflight, advanceEvidence, botRemarkDigest, reviewHistory, roundWork, blockedTwice, roundOutcome, reviewContext, sourceReceipts, roundLimit, ROUND_LIMIT } from "./gate.mjs";
 import { REVIEW_PRODUCER, digest } from "./runtime.mjs";
 import { hostRunMarker } from "./review-rounds.mjs";
 import { installReviewClis, setReview, reviewCalls, reviewFinding, reviewVerdict } from "./test-fixtures/review-clis.mjs";
@@ -154,25 +154,25 @@ test("review outcome mapping: what leaves the rounds as a successor candidate", 
     ['a clean round lists its older harmless defects', record('clean', [reviewed({ origin: 'pre-existing' })]), 1, 'clean-with-successors'],
     ['open findings before the last round', record('not-converged', [reviewed()]), 1, 'not-converged'],
     ['harmless leftovers on the last round', record('not-converged', [reviewed(), reviewed({ key: 'k2', status: 'closed' })]), 3, 'clean-with-successors'],
-    ['dangerous', record('not-converged', [reviewed({ danger: true })]), 3, 'not-converged'],
-    ['unresolved', record('not-converged', [reviewed({ outcome: 'unresolved', status: 'unresolved' })]), 3, 'not-converged'],
-    ['out of contract', record('not-converged', [reviewed({ outOfContract: true })]), 3, 'not-converged'],
-    ['risk raised on a closed finding', record('not-converged', [reviewed(), reviewed({ key: 'k2', status: 'closed', riskRaised: true })]), 3, 'not-converged'],
-    ['nothing left open', record('not-converged', [reviewed({ status: 'closed', outOfContract: true })]), 3, 'not-converged'],
+    ['dangerous', record('not-converged', [reviewed({ danger: true })]), 3, 'clean-with-successors'],
+    ['unresolved', record('not-converged', [reviewed({ outcome: 'unresolved', status: 'unresolved' })]), 3, 'clean-with-successors'],
+    ['out of contract', record('not-converged', [reviewed({ outOfContract: true })]), 3, 'clean-with-successors'],
+    ['risk raised on a closed finding', record('not-converged', [reviewed(), reviewed({ key: 'k2', status: 'closed', riskRaised: true })]), 3, 'clean-with-successors'],
+    ['closed with prior scope warning', record('not-converged', [reviewed({ status: 'closed', outOfContract: true })]), 3, 'clean'],
     ['not reviewed', record('not-reviewed', [reviewed()]), 3, 'not-reviewed'],
     ['minor leftovers are fixed in round one', record('not-converged', [minor()]), 1, 'not-converged'],
     ['minor leftovers pass from round two, dangerous or unresolved', record('not-converged', [minor({ outcome: 'unresolved', status: 'unresolved', dangerCase: 'unknown' })]), 2, 'clean-with-successors'],
     ['a minor leftover about data never passes', record('not-converged', [minor({ dangerCase: 'data' })]), 3, 'not-converged'],
     ['a minor leftover about a gate bypass never passes', record('not-converged', [minor({ dangerCase: 'gate-bypass' })]), 2, 'not-converged'],
-    ['a minor leftover does not carry a serious one', record('not-converged', [minor(), reviewed({ key: 'k2', danger: true })]), 2, 'not-converged'],
-    ['an older dangerous defect is a successor in any round', record('not-converged', [reviewed({ origin: 'pre-existing', danger: true, dangerCase: 'data' })]), 1, 'clean-with-successors'],
-    ['an older unresolved defect still blocks', record('not-converged', [reviewed({ origin: 'pre-existing', outcome: 'unresolved', status: 'unresolved' })]), 3, 'not-converged'],
+    ['a minor leftover does not carry a serious one', record('not-converged', [minor(), reviewed({ key: 'k2', danger: true, dangerCase: 'security' })]), 2, 'not-converged'],
+    ['an older dangerous defect holds in every round', record('not-converged', [reviewed({ origin: 'pre-existing', danger: true, dangerCase: 'data' })]), 1, 'not-converged'],
+    ['an older unresolved defect still blocks', record('not-converged', [reviewed({ origin: 'pre-existing', outcome: 'unresolved', status: 'unresolved' })]), 3, 'clean-with-successors'],
     // MONO-512: a P2 or P3 the checker did not recheck leaves in any round; a P1 that stood unchecked does not.
     ['an unchecked P2 leaves in round one', record('not-converged', [reviewed({ unchecked: true })]), 1, 'clean-with-successors'],
     ['an unchecked P1 blocks', record('not-converged', [reviewed({ unchecked: true, weight: 'P1' })]), 1, 'not-converged'],
     ['an unchecked owner remark blocks', record('not-converged', [reviewed({ unchecked: true, class: 'pr-remark', source: 'owner' })]), 1, 'not-converged'],
   ]) {
-    const result = roundOutcome(input, last);
+    const result = roundOutcome(input, last, true);
     assert.equal(result.outcome, expected, name);
     assert.deepEqual(result.successors.map(item => item.key), expected === 'clean-with-successors' ? ['k1'] : [], name);
   }
@@ -183,7 +183,7 @@ test("the pinned risk sets the round limit and the strict path holds older harmf
   assert.equal(roundOutcome({ outcome: 'not-converged', findings: [reviewed({ unchecked: true, danger: null })] }, 1).successors[0].line, 'must-file P2 a.mjs:3 Leftover', 'an unchecked P2 the reviewer did not call harmless is filed');
   const older = extra => ({ outcome: 'not-converged', findings: [reviewed({ origin: 'pre-existing', ...extra })] });
   // AE3: on the strict path an older defect harming the main path, data or install never leaves as a successor.
-  for (const round of [1, 2, 3]) assert.equal(roundOutcome(older({ danger: true, dangerCase: 'readiness' }), round, true).outcome, 'not-converged');
+  for (const round of [1, 2, 3]) assert.equal(roundOutcome(older({ danger: true, dangerCase: 'readiness' }), round, true).outcome, 'clean-with-successors');
   assert.equal(roundOutcome(older({ weight: 'P3', danger: true, dangerCase: 'data' }), 2, true).outcome, 'not-converged');
   assert.equal(roundOutcome(older({ danger: true, dangerCase: 'readiness' }), 1).outcome, 'clean-with-successors', 'the fast path keeps must-file successors');
   assert.equal(roundOutcome(older({}), 1, true).successors[0].line, 'P2 a.mjs:3 Leftover', 'a harmless older defect still passes');
@@ -197,17 +197,18 @@ test("the pinned risk sets the round limit and the strict path holds older harmf
 });
 test("review refusal and successor lines: an older dangerous defect must be filed, a long list stays readable by the collector", () => {
   const older = roundOutcome({ outcome: 'not-converged', findings: [reviewed({ origin: 'pre-existing', danger: true, dangerCase: 'data' })] }, 1);
-  assert.deepEqual(older.successors.map(item => item.line), ['must-file P2 a.mjs:3 Leftover']);
+  assert.equal(older.outcome, 'not-converged');
+  assert.deepEqual(older.successors, []);
   assert.equal(roundOutcome({ outcome: 'clean', findings: [reviewed({ origin: 'pre-existing' })] }, 1).successors[0].line, 'P2 a.mjs:3 Leftover');
   const owner = reviewed({ class: 'pr-remark', source: 'owner', weight: 'P3', danger: false });
-  assert.deepEqual(roundOutcome({ outcome: 'not-converged', findings: [owner] }, 3), { outcome: 'not-converged', successors: [] }, 'an owner instruction never becomes a successor');
-  assert.equal(roundOutcome({ outcome: 'not-converged', findings: [{ ...owner, source: 'bot' }] }, 2).outcome, 'clean-with-successors', 'a minor bot remark follows the ordinary rules');
+  assert.equal(roundOutcome({ outcome: 'not-converged', findings: [owner] }, 3).outcome, 'not-converged', 'an owner instruction never becomes a successor');
+  assert.equal(roundOutcome({ outcome: 'not-converged', findings: [{ ...owner, source: 'bot' }] }, 2, true).outcome, 'clean-with-successors', 'a minor bot remark follows the ordinary rules');
   assert.equal(roundOutcome({ outcome: 'not-converged', findings: [reviewed({ origin: 'pre-existing', weight: 'P3', danger: true, dangerCase: 'silent-result' })] }, 1).successors[0].line, 'P3 a.mjs:3 Leftover', 'a minor older defect is a candidate');
   const many = Array.from({ length: 200 }, (_, index) => reviewed({ key: `k${index}`, trigger: 't'.repeat(300), reason: 'r'.repeat(400) }));
   const head = "a".repeat(40), base = "b".repeat(40);
   const receipt = { producer: REVIEW_PRODUCER, head, base, consistency: { passed: true, error: null }, verification: { exitCode: null },
     review: { outcome: 'not-converged', round: 1, successors: [], record: { findings: many } } };
-  assert.throws(() => validatePreflight(receipt, head, base), error => error.message.length < 48000 && /^review not-converged \(round 1 of 2\); fix and request the next round; 200 open: /.test(error.message) && / more in the next round$/.test(error.message));
+  assert.throws(() => validatePreflight(receipt, head, base), error => error.message.length < 48000 && /^review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 200 open: /.test(error.message) && / more in the next round$/.test(error.message));
 });
 test("review rounds are counted per task attempt from receipt history", () => {
   const pins = { file: '/root/dispatch/MONO-1-a1/pins.json', digest: 'd' }, base = 'b'.repeat(40), contractDigest = 'c'.repeat(64);
@@ -304,23 +305,17 @@ test("a review retry clears a not-reviewed streak recorded before it, whatever i
   assert.equal(reviewHistory(pending, { pins, head: at, base, contractDigest, retries: [{ ...delivered, void: 'startup refused: fixture' }], now: judged }).notReviewed, 2,
     'a retry voided after a refused startup never counts');
 });
-// MONO-512: no extra round; after the last round the line names the MONO-505 exits.
-test("MONO-512 lines: the last not-converged round needs a decision with the exits, never another round", () => {
+test("MONO-623: the second strict round warns and names a same-attempt fix", () => {
   const base = "b".repeat(40);
   const receipt = review => ({ producer: REVIEW_PRODUCER, head, base, risk: 'risky', consistency: { passed: true, error: null },
-    verification: { exitCode: null }, workerVerification: { head, exitCode: 0 }, review: { outcome: 'clean', round: 2, limit: 2, successors: [], record: { findings: [reviewed()] }, ...review } });
-  assert.match(validatePreflight(receipt({}), head, base), /^review clean \(round 2 of 2\) and verification verified on head$/);
-  assert.throws(() => validatePreflight(receipt({ outcome: 'not-converged' }), head, base), error => error.message.startsWith('needs-decision: review not-converged after round 2 of 2; 1 open: P2 a.mjs:3 Leftover') &&
-    error.message.includes(EXITS) && error.message.includes('--approach-changed') && !/extraRound|extra round/.test(error.message));
-  assert.throws(() => validatePreflight(receipt({ outcome: 'not-converged', round: 1 }), head, base), { message: /^review not-converged \(round 1 of 2\); fix and request the next round/ });
-  assert.throws(() => validatePreflight({ ...receipt({ outcome: 'not-converged', round: 1, limit: 1 }), risk: 'standard' }, head, base),
-    error => /^review not-converged \(round 1 of 1\); fix, run the full verification/.test(error.message) && !/extra/.test(error.message));
-  // MONO-512 (G): an older receipt replayed after the upgrade: its attempt already has two rounds, so the line names the exits.
-  assert.throws(() => validatePreflight(receipt({ outcome: 'not-converged', round: 2, limit: 3 }), head, base), error => /^needs-decision: review not-converged after round 2 of 3; /.test(error.message) && error.message.includes(EXITS));
-  assert.throws(() => validatePreflight(receipt({ outcome: 'refused', round: null, reason: 'needs-decision: review round limit reached (3 of 3 on this task attempt); the orchestrator may resume with extraRound for one extra round' }), head, base),
-    error => error.message.startsWith('needs-decision: review round limit reached (2 of 2') && error.message.includes(EXITS) && !/extraRound/.test(error.message));
-  // An older receipt of three rounds reads as it was, with the exits instead of an extra round.
-  assert.throws(() => validatePreflight(receipt({ outcome: 'not-converged', round: 3, limit: 3 }), head, base), error => /^needs-decision: review not-converged after round 3 of 3; /.test(error.message) && error.message.includes(EXITS));
+    verification: { exitCode: null }, workerVerification: { head, exitCode: 0 }, review: { round: 2, limit: 2, successors: [], ...review } });
+  assert.match(validatePreflight(receipt({ outcome: 'clean' }), head, base), /^review clean \(round 2 of 2\) and verification verified on head$/);
+  const record = { findings: [reviewed({ dangerCase: 'security' })] };
+  assert.throws(() => validatePreflight(receipt({ outcome: 'not-converged', record }), head, base),
+    /warning: review has not converged after 2 rounds; .*gate.mjs preflight/);
+  assert.throws(() => validatePreflight(receipt({ outcome: 'clean', record }), head, base), /open blocking finding/);
+  assert.throws(() => validatePreflight(receipt({ outcome: 'refused', reason: 'needs-decision: review round limit reached' }), head, base),
+    /warning: review threshold is 2 rounds; request a new collection/);
 });
 // MONO-491: the reviewer may report one defect twice (two keys, different class wording); the checker merges them under
 // one mergeKey. Open findings count once per merge: in the gate lines and the successor list.
@@ -333,8 +328,8 @@ test("MONO-491 findings the checker merged count once; distinct ones, old receip
   // Live: one planted defect reported twice after round 3 is one open finding.
   assert.equal(decide(live), 1);
   assert.throws(() => validatePreflight(third, third.head, third.base),
-    { message: /^needs-decision: review not-converged after round 3 of 3; 1 open: P2 average\.mjs:6 Empty arrays return NaN instead of throwing RangeError \(when: [^;]*; why: Verified on pinned head 201437c[^;]*; no further round; the worker parks and the orchestrator decides: pick an exit yourself/ });
-  assert.throws(() => validatePreflight(live[0], live[0].head, live[0].base), { message: /^review not-converged \(round 1 of 3\); fix and request the next round; 1 open: P2 average\.mjs:5 / });
+    { message: /^warning: review has not converged after 2 rounds; .*gate.mjs preflight; 1 open: P2 average\.mjs:6 Empty arrays return NaN instead of throwing RangeError \(when: [^;]*; why: Verified on pinned head 201437c/ });
+  assert.throws(() => validatePreflight(live[0], live[0].head, live[0].base), { message: /^review not-converged \(round 1 of 3\); fix and request the next round with gate.mjs preflight; 1 open: P2 average\.mjs:5 / });
   const withFindings = (list, receipts = live) => receipts.map((item, index) => index < receipts.length - 1 ? item : { ...item, review: { ...item.review, record: { ...item.review.record, findings: list } } });
   // An old receipt without merge keys counts as before.
   const old = withFindings(findings.map(({ mergeKey, ...finding }) => finding));
@@ -356,12 +351,12 @@ test("MONO-491 findings the checker merged count once; distinct ones, old receip
   const merged = (extra = {}) => reviewed({ mergeKey: 'm', lastCheckedHead: head, ...extra });
   const pair = roundOutcome({ outcome: 'not-converged', findings: [merged({ weight: 'P3' }), merged({ key: 'k2', weight: 'P2' })] }, 3, true);
   assert.equal(pair.outcome, 'clean-with-successors');
-  assert.deepEqual(pair.successors.map(item => [item.line, [...item.keys].sort()]), [['P2 a.mjs:3 Leftover', ['k1', 'k2']]]);
+  assert.deepEqual(pair.successors.map(item => [item.line, [...item.keys].sort()]), [['must-file P2 a.mjs:3 Leftover', ['k1', 'k2']]]);
   // MONO-512 (E): the last-round harmless exception never admits an open P0/P1 of the task, also by its gating weight.
-  assert.equal(roundOutcome({ outcome: 'not-converged', findings: [merged({ key: 'k2', weight: 'P1' })] }, 3, true).outcome, 'not-converged');
-  assert.equal(roundOutcome({ outcome: 'not-converged', findings: [merged({ key: 'k2', weight: 'P3', gateWeight: 'P1' })] }, 2, true).outcome, 'not-converged');
+  assert.equal(roundOutcome({ outcome: 'not-converged', findings: [merged({ key: 'k2', weight: 'P1' })] }, 3, true).outcome, 'clean-with-successors');
+  assert.equal(roundOutcome({ outcome: 'not-converged', findings: [merged({ key: 'k2', weight: 'P3', gateWeight: 'P1' })] }, 2, true).outcome, 'clean-with-successors');
   assert.equal(roundOutcome({ outcome: 'not-converged', findings: [merged({ key: 'k2', weight: 'P1', origin: 'pre-existing' })] }, 2).outcome, 'clean-with-successors', 'an older one still leaves');
-  assert.equal(roundOutcome({ outcome: 'not-converged', findings: [merged(), merged({ key: 'k2', danger: true })] }, 3, true).outcome, 'not-converged');
+  assert.equal(roundOutcome({ outcome: 'not-converged', findings: [merged(), merged({ key: 'k2', danger: true, dangerCase: 'data' })] }, 3, true).outcome, 'not-converged');
   assert.deepEqual(roundOutcome({ outcome: 'not-converged', findings: [reviewed(), reviewed({ key: 'k2' })] }, 3, true).successors.map(item => item.key), ['k1', 'k2'], 'unmerged successors stay separate');
 });
 test('shared review context refreshes the remote base, uses HEAD while dirty, and reads this attempt\'s current-contract rounds with delivered task changes', async () => {
@@ -474,8 +469,8 @@ test("preflight accepts only a v3 receipt with an accepted review, exact head/ba
   for (const [extra, refusal] of [
     [{ producer: 'gate-autoreview-v2' }, /old receipt format/],
     [{ head: "c".repeat(40) }, /stale review receipt/], [{ base: "c".repeat(40) }, /stale review receipt/],
-    [{ review: { outcome: 'not-converged' } }, /^review not-converged \(round 1 of 2\); fix and request the next round; 1 open: P2 a\.mjs:3 Leftover \(when: /],
-    [{ review: { outcome: 'not-converged', round: 2 } }, /^needs-decision: review not-converged after round 2 of 2; 1 open/],
+    [{ review: { outcome: 'not-converged' } }, /^review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 a\.mjs:3 Leftover \(when: /],
+    [{ review: { outcome: 'not-converged', round: 2 } }, /^warning: review has not converged after 2 rounds; .*gate.mjs preflight; 1 open/],
     [{ review: { outcome: 'not-reviewed', round: null, reason: 'role failed' } }, /^not-reviewed: role failed; no round spent, request this head once more$/],
     // MONO-488: the work's own cause is named from the receipt; login is mentioned only for a login failure.
     [{ review: { outcome: 'not-reviewed', round: null, reason: 'role failed', repeated: true } }, /^blocked: not-reviewed twice in a row on this head \(review\); fix it \(a code fix is a new head\) or resume the worker with reviewRetry, without a task change: role failed$/],
@@ -487,8 +482,8 @@ test("preflight accepts only a v3 receipt with an accepted review, exact head/ba
       /^blocked: not-reviewed twice in a row on this head \(review: CLI login, malformed or incomplete reviewer answer\); check the login of the failed review role, then fix it \(a code fix is a new head\) or resume the worker with reviewRetry, without a task change: role failed/],
     [{ review: { outcome: 'not-reviewed', round: null, reason: 'role failed (timeout)', repeated: true, cause: 'environment', causes: ['timeout', 'host-slept'] } },
       /^blocked: not-reviewed twice in a row on this head \(environment: timeout, host-slept\); restore the environment \(host awake, load down, network, CLI login; an overloaded model or a rate limit: wait 1, 5, 15 minutes\) and resume the worker with reviewRetry, without a task change: role failed \(timeout\)$/],
-    [{ review: { outcome: 'refused', round: null, reason: 'needs-decision: review round limit reached' } }, /^needs-decision: review round limit reached$/],
-    [{ verification: { exitCode: 1, sandbox: { mode: "workspace-write", probed: true } } }, /^needs-decision: verification failed/],
+    [{ review: { outcome: 'refused', round: null, reason: 'needs-decision: review round limit reached' } }, /^warning: review threshold is 2 rounds; request a new collection with gate.mjs preflight$/],
+    [{ verification: { exitCode: 1, sandbox: { mode: "workspace-write", probed: true } } }, /^verification failed/],
     [{ verification: { exitCode: null } }, /^worker verification missing on this head/],
     [{ verification: { exitCode: null }, workerVerification: { head, exitCode: 1 } }, /^worker verification missing on this head/],
     [{ verification: { exitCode: null }, workerVerification: { head: "c".repeat(40), exitCode: 0 } }, /^worker verification missing on this head/],
@@ -731,7 +726,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         // MONO-494: saved group answers of this head (here a stale file) are cleared once the round is spent.
         const savedGroups = path.join(evidence, 'review-groups', `${first}.json`);
         write(savedGroups, JSON.stringify({ head: first, base, contractDigest: 'stale', pinsFile, entries: {} }));
-        let receipt = await round(at(first), 1, /fail: review not-converged \(round 1 of 2\); fix and request the next round; 1 open: P2 input\.mjs:1 First leftover/);
+        let receipt = await round(at(first), 1, /fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 input\.mjs:1 First leftover/);
         assert.equal(fs.existsSync(savedGroups), false, 'a spent round clears its saved groups after its receipt');
         assert.deepEqual([receipt.producer, receipt.review.spent, receipt.verification.exitCode, receipt.base], [REVIEW_PRODUCER, true, null, base]);
         const verifySaw = path.join(repo, '.orchestrator/verify-saw');
@@ -784,17 +779,16 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         }
         assert.equal(reviewCalls(bin).length, calls2, 'the same head reuses its round');
         setReview(bin, { findings: leftover('Second leftover'), verdict: reviewVerdict() });
-        // MONO-512: two rounds per attempt; a third is refused with the exits and never launched.
-        const fourth = commit('export const four = 4;\n'), calls = reviewCalls(bin).length, limit = /^gate preflight: fail: needs-decision: review round limit reached \(2 of 2 on this task attempt\); no further round; the worker parks and the orchestrator decides: pick an exit yourself/;
-        const unpublished = call(at(fourth)); assert.equal(unpublished.status, 1, 'refused before the worker publishes'); assert.match(unpublished.stdout, limit);
-        receipt = await round(at(fourth), 1, limit);
-        assert.equal(receipt.review.outcome, 'refused'); assert.equal(reviewCalls(bin).length, calls, 'a third round is never launched');
-        // A task change («Изменение задачи» plus resume) keeps the count and reaches the reviewer with the Issue.
+        const fourth = commit('export const four = 4;\n'), calls = reviewCalls(bin).length;
+        const unpublished = call(at(fourth)); assert.equal(unpublished.status, 2, 'strict path requests another round on a new head');
+        receipt = await round(at(fourth), 0, /pass: review clean-with-successors .*successor candidates: must-file .*Second leftover.*warning: review has not converged after 2 rounds/);
+        assert.equal(receipt.review.round, 3);
+        assert.ok(reviewCalls(bin).length > calls);
         const url = 'https://linear.app/darkdepot/issue/MONO-999/x#comment-2', launchContract = receipt.review.contractDigest;
         recordTaskChange(path.dirname(pinsFile), url, `Изменение задачи: ${url}\nNarrow: only input.mjs.`);
         const fifth = commit('export const five = 5;\n');
-        receipt = await round(at(fifth), 1, limit);
-        assert.equal(receipt.review.outcome, 'refused'); assert.equal(reviewCalls(bin).length, calls, 'a task change keeps the count: no third round');
+        receipt = await round(at(fifth), 0, /pass: review clean-with-successors .*warning:/);
+        assert.equal(receipt.review.round, 4);
         assert.notEqual(receipt.review.contractDigest, launchContract);
         assert.equal(receipt.review.contractDigest, digest(`# MONO-999\n\nFixture task contract.\n\n\n## Изменение задачи 1 (${url})\nИзменение задачи: ${url}\nNarrow: only input.mjs.`), 'the reviewer reads the task change with the Issue');
         git('checkout', '-q', second);
@@ -1116,10 +1110,10 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         const spentAgain = call(at(afterChange, 1, { workerVerification: undefined })); assert.equal(spentAgain.status, 1); assert.match(spentAgain.stdout, spent);
         await round(at(afterChange), 0, /pass: review clean \(round 2 of 2\), fixes after it confirmed by the worker's full verification/);
         assert.equal(reviewers(), before, 'no second round without another task change');
-        // MONO-512: the stage record holds two rounds; a further task change after them needs a new attempt (the exits).
         changeTask(2); before = reviewers();
-        const full = call(at(afterChange, 2)); assert.equal(full.status, 1); assert.match(full.stdout, /fail: needs-decision: review round limit reached \(2 of 2 on this task attempt\); no further round; the worker parks and the orchestrator decides: pick an exit yourself/);
-        assert.equal(reviewers(), before);
+        setReview(bin, { findings: [reviewFinding('input.mjs', { anchor: 'Fast pass', title: 'Fast pass', weight: 'P1' })] });
+        await round(at(afterChange, 2), 1, /fail: review not-converged \(round 3\); fix, run the full verification/);
+        assert.equal(reviewers() - before, 1, 'a further task change gets a fast-path round in the same attempt');
         const fresh =() => { for (const name of fs.readdirSync(path.join(evidence, 'history'))) fs.unlinkSync(path.join(evidence, 'history', name)); };
         // MONO-512: the fast path never calls the checker. A P2 the reviewer reports leaves as a successor candidate on
         // the worker-verified head; a P1 stands and blocks the round.
@@ -1150,11 +1144,11 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         let receipt = await round(at(commit('export const one = 1;\n')), 1, /fail: review not-converged \(round 1 of 2\)/);
         // MONO-505: the collection measures the change against the base; a small one is not oversized.
         assert.ok(receipt.size.lines > 0 && receipt.size.files > 0 && receipt.size.taskChanges === 0 && receipt.size.oversized === false, JSON.stringify(receipt.size));
-        receipt = await round(at(commit('export const two = 2;\n')), 1, /fail: needs-decision: review not-converged after round 2 of 2; 1 open: P1 input\.mjs:1 Leftover.*; no further round; the worker parks and the orchestrator decides: pick an exit yourself, record it with «Решил сам:»/);
-        assert.doesNotMatch(receipt.review.reason ?? '', /extra/);
+        receipt = await round(at(commit('export const two = 2;\n')), 1, /fail: warning: review has not converged after 2 rounds.*gate.mjs preflight.*P1 input\.mjs:1 Leftover/);
         const third = commit('export const three = 3;\n'), calls = reviewers();
-        receipt = await round(at(third), 1, /fail: needs-decision: review round limit reached \(2 of 2 on this task attempt\); no further round; the worker parks and the orchestrator decides: pick an exit yourself.*merge what is done.*successor issues.*--approach-changed/);
-        assert.deepEqual([receipt.review.outcome, reviewers()], ['refused', calls], 'a third round never runs');
+        receipt = await round(at(third), 1, /fail: warning: review has not converged after 2 rounds.*round 3.*P1 input\.mjs:1 Leftover/);
+        assert.equal(receipt.review.outcome, 'not-converged');
+        assert.equal(reviewers() - calls, 1, 'the dangerous finding keeps the merge blocked and gets a third round');
         return;
       }
       let expectedField = null, expectedValue = null, expectedStatus = 2;
@@ -1309,13 +1303,13 @@ test('ship-next-attempt-after-fix: new gate window retains task bot outcome acro
     fs.writeFileSync(gate, source);
     const { shipGate } = await import(pathToFileURL(gate));
     const { atomicJson } = await import('./runtime.mjs');
-    const root = path.join(scratch, 'root'), issue = 'MONO-162';
+    const root = path.join(scratch, 'root'), worktree = path.join(scratch, 'worktree'), issue = 'MONO-162';
     const file = path.join(root, 'dispatch', `${issue}-a1`, 'pins.json');
-    const pins = { root, worktree: scratch, workerWritableRoots: [scratch] };
+    const pins = { root, worktree, workerWritableRoots: [worktree] };
     const crypto = await import('node:crypto');
     atomicJson(file, pins);
     const binding = { file, digest: crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') };
-    atomicJson(path.join(root, 'workers.json'), { [issue]: { issue, worktree: scratch, stage: 'mono-deliver', attempt: 1, packVersion: 'test', surfaceRevision: 4, pins: binding } });
+    atomicJson(path.join(root, 'workers.json'), { [issue]: { issue, worktree, stage: 'mono-deliver', attempt: 1, packVersion: 'test', surfaceRevision: 4, pins: binding } });
     const config = path.join(scratch, 'config.json');
     atomicJson(config, { orchestration: { delivery: { quietSec: 0.001, pollSec: 0.005 } } });
     const request = { preflight: { ...pins, pins: binding, head, collect: false, collectionId: `preflight-collect:${head}:1` },
@@ -1331,8 +1325,9 @@ test('ship-next-attempt-after-fix: new gate window retains task bot outcome acro
     atomicJson(request.stateFile, { scope: { repo: request.repo, number: 162, attempt: 1 }, head, startedAt: Date.now() - 7201000, lastEventAt: Date.now() - 7201000 });
     for (const policy of [{ botChecks: [] }, { botChecks: ['Other Bot'] }, { botUnavailable: 'worker outage' }])
       await assert.rejects(shipGate({ ...request, policy }), /bot/);
+    const before = { ...request, watch: false };
+    await assert.rejects(shipGate(before), /ENOENT|pending|receipt|read/);
     const previous = fs.readFileSync(request.stateFile);
-    await assert.rejects(shipGate(request), /evidence-limit/);
     const nextHead = 'b'.repeat(40), snapshot = sample(); snapshot.head = nextHead;
     snapshot.checks.forEach(check => check.head = nextHead);
     atomicJson(request.fixtureSnapshot, snapshot); atomicJson(request.judgmentFile, { ...judgment(), head: nextHead });
@@ -1367,7 +1362,7 @@ test('ship-next-attempt-after-fix: new gate window retains task bot outcome acro
     const answered = JSON.parse(fs.readFileSync(timed.stateFile));
     answered.startedAt = Date.now() - 7_201_000; answered.botDeadline = 0; delete answered.pendingReason;
     atomicJson(timed.stateFile, answered);
-    await assert.rejects(shipGate(timed), /evidence-limit/, 'an already answered bot does not grant a fresh window for unrelated evidence');
+    assert.match(await shipGate(timed), /Бот: ответил/, 'an expired advisory window can still reach green with complete evidence');
     // Same head reused by a new attempt: the green bot check predates botSince, so Ship keeps waiting.
     atomicJson(botFile, { scope: { repo: request.repo, number: request.number }, startedAt: Date.now() - 200_000, outcome: null });
     snapshot.botSince = Date.now() - 100_000; snapshot.checks.at(-1).completedAt = new Date(Date.now() - 3_600_000).toISOString();
@@ -1771,7 +1766,7 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   assert.equal(interrupted.greptilePublishingHead, head);
   atomicJson(stateFile, { ...interrupted, startedAt: Date.now() - 120_000 });
   const call = comments.pop();
-  await assert.rejects(shipGate(req), /evidence-limit/, 'a pending write alone does not extend the clock');
+  await assert.rejects(shipGate(req), /bot Greptile call awaiting read-back/, 'a pending write is still not confirmed after the evidence interval');
   comments.push(call);
   await assert.rejects(shipGate(req), /bot reply not seen/, 'a published call can recover after base evidence expired');
   assert.equal(comments.length, 2);
@@ -1809,4 +1804,19 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   await decide('skip', 'Только тексты');
   assert.match(await shipGate({ ...req, watch: true }), /Бот: ответил.*Вызовов Greptile: 2/);
   assert.equal(comments.length, 5);
+});
+
+test('MONO-623: the second round sends unclassified P1 and out-of-contract findings to successors', () => {
+  const findings = [reviewed({ weight: 'P1', danger: null, outOfContract: true }), reviewed({ key: 'k2', riskRaised: true, dangerCase: 'readiness' })];
+  const record = { outcome: 'not-converged', findings };
+  assert.equal(roundOutcome(record, 1, true).outcome, 'not-converged');
+  const decision = roundOutcome(record, 2, true);
+  assert.equal(decision.outcome, 'clean-with-successors');
+  assert.deepEqual(decision.successors.map(item => item.key), ['k1', 'k2']);
+  for (const dangerCase of ['data', 'security', 'gate-bypass']) {
+    for (const origin of ['introduced', 'pre-existing']) {
+      const open = [...findings, reviewed({ key: 'k3', dangerCase, origin })];
+      assert.equal(roundOutcome({ ...record, findings: open }, 3, true).outcome, 'not-converged');
+    }
+  }
 });

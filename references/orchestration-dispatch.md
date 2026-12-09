@@ -286,7 +286,7 @@ Protocol:
    queuing/applying moves, code or phase reports yet. Wait uses installed
    `delivery-state.mjs wait-ack --root <root> --issue <KEY> --attempt <N>
    --ack <path> --moves <json-file> --config <cfg>`: deadline is ack mtime +
-   `ackWaitSec`; expiry parks `write-unconfirmed`, then exit/resume recovery.
+   `ackWaitSec`. It warns at expiry and continues waiting for verified consumption.
    Validate own issue/attempt, ackDigest and each dispatched moveDigest/read-back.
    Applied read-backs update the snapshot; run the post-move delivery check,
    without rerunning identity in the same process. On `blocked`, write ack then
@@ -533,7 +533,7 @@ because a worker that never acked never reached the contracted wait.
 Both transports, because the pause and the resume differ in mechanism only:
 
 - `codex-cli`: `handshake: wait` keeps the process blocked in wait-ack within
-  ackWaitSec; consumption releases it. Expiry parks write-unconfirmed and exits.
+  ackWaitSec; expiry warns and waiting continues. Verified consumption releases it.
   `resume` (default) retains exit/same-thread `codex exec resume` with the
   read-back prompt. No user interaction.
 - `claude-code-desktop` and `fallback`: the worker writes the ack and ends its

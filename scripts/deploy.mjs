@@ -7,12 +7,13 @@ import { fileURLToPath } from 'node:url';
 import { atomicJson, canonical, digest, readJson, flags, isMain, withLock, withLockSync, shipBotChecks } from './runtime.mjs';
 import { validateDeployConfig, affected } from './deploy-config.mjs';
 import { shipCertificateCore, validateShipCertificate } from './ship-certificate.mjs';
-import { readShipSnapshot, isReviewBot, isBotCheck } from './gate.mjs';
+import { readShipSnapshot, isReviewBot, isBotCheck, lateFixReceipt } from './gate.mjs';
+import { commentId, greenShipHistory, isShipReply, replyJournal, lateRemarks, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
 import { requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { packDefaults, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { check as landingCheck } from './orchestrator/landing-guard.mjs';
-import { confirmedShip, retireState } from './orchestrator/command-state.mjs';
+import { confirmedShip, retireState, effectivePins } from './orchestrator/command-state.mjs';
 
 // MONO-542: a managed Issue (its key in attempts.json) merges only the request of its registered attempt
 // (`workerAttempt`), with the certificate of that attempt's confirmed green Ship on this head. A retired attempt,
@@ -33,6 +34,7 @@ function requireCurrentAttempt(request) {
   catch (error) { need(false, `no confirmed green Ship of attempt ${number}: ${error.message}; PR stays open`); }
   need(report.head === request.head, `confirmed Ship of attempt ${number} is on ${report.head}, not this head; PR stays open`);
   need(shipCertificateCore(report.certificate) === request.certificate, `certificate differs from the confirmed Ship of attempt ${number}; PR stays open`);
+  return entry;
 }
 
 const scripts = path.dirname(fileURLToPath(import.meta.url));
@@ -84,13 +86,14 @@ export function afterShip({ snapshot, issueComments, reviewComments, pr, reviewB
   const time = comment => stamp(comment.updated_at ?? comment.updatedAt ?? comment.submitted_at ?? comment.publishedAt ?? comment.created_at);
   const boundary = Math.max(...publications.filter(onHead).map(time));
   need(Number.isFinite(boundary), 'latest Ship publication time missing; republish Ship body');
-  const reviewBot = user => isReviewBot(user, [...new Set([...botChecks, ...recognizedBots()])], [...snapshot.checks, ...(snapshot.ciHistory ?? []).flatMap(item => item.checks)]);
+  const reviewBot = user => isReviewBot(user, [...new Set([...botChecks, ...recognizedBots()])], [...(snapshot.checks ?? []), ...(snapshot.ciHistory ?? []).flatMap(item => item.checks)]);
   const threads = snapshot.threads.filter(thread => !ignoreBots || !reviewBot(thread.comments?.[0]?.author));
   need(threads.every(thread => thread.isResolved === true), 'unresolved review thread');
   const threadComments = new Set(threads.flatMap(thread => thread.comments.map(comment => comment.id)));
-  const comments = [...issueComments, ...reviewBodies, ...reviewComments.filter(comment => !threadComments.has(comment.node_id))];
+  const inline = reviewComments.filter(comment => !threadComments.has(comment.node_id) || comment.user?.type === 'Bot' || reviewBot(comment.user));
+  const comments = [...issueComments, ...reviewBodies, ...inline];
   if (pr.body && !ship(pr)) comments.push(pr);
-  return comments.filter(comment => comment.body?.trim() && !ship(comment) && (!ignoreBots || !reviewBot(comment.user ?? comment.author)) && time(comment) > boundary);
+  return comments.filter(comment => comment.body?.trim() && !ship(comment) && time(comment) > boundary);
 }
 
 // An interrupted action is never replayed merely because its result is absent.
@@ -232,7 +235,7 @@ export async function runDeploy(command, request, clock = {}) {
       const pr = gh(`repos/${request.repo}/pulls/${binding.pr}`);
       need(pr.head?.sha === request.head, 'head changed; back to Ship');
       need(pr.state === 'open' || pr.merged === true, 'PR is not open');
-      if (!pr.merged) requireCurrentAttempt(request);
+      const entry = !pr.merged ? requireCurrentAttempt(request) : null;
       // A head superseded before it merged (MONO-529) that comes back as the PR head starts a fresh run.
       if (run?.supersededBy && !run.merge) run = null;
       if (run) need(run.pr === binding.pr, 'run belongs to another PR');
@@ -387,7 +390,27 @@ export async function runDeploy(command, request, clock = {}) {
         need((snapshot.mergeStateStatus === 'CLEAN' && pr.mergeable_state === 'clean') ||
           (excludedBot && snapshot.mergeable === 'MERGEABLE' && snapshot.mergeStateStatus === 'UNSTABLE' && pr.mergeable_state === 'unstable'), 'merge state is not clean');
         need(snapshot.checks.filter(check => !waived(check)).every(check => check.head === request.head && (check.__typename === 'StatusContext' ? check.state === 'SUCCESS' : check.status === 'COMPLETED' && ['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(check.conclusion))), 'checks unfinished or red');
-        need(!afterShip({ snapshot, ...readPrPublications(request.repo, binding.pr, { includeReviews: true }) }, request.head, !!binding.bot, bots).length, 'new remarks after Ship');
+        const prData = { snapshot, ...readPrPublications(request.repo, binding.pr, { includeReviews: true }) };
+        if (entry) {
+          const context = { root: request.root, issue: request.issue, worktree: entry.worktree, attempt: entry.attempt, repo: request.repo, pr: binding.pr };
+          const pins = entry.pins ? effectivePins(entry) : null;
+          const grants = pins?.workerWritableRoots ?? [entry.worktree, path.join(request.root, 'reports')];
+          const publications = greenShipHistory({ ...context, grants });
+          need(publications.some(item => item.head === request.head), 'green Ship publication unconfirmed; run watch-workers.mjs --root ROOT --once after publishing the green Ship report');
+          const journal = replyJournal(context, grants);
+          const fixes = journal.some(row => row.reply.kind === 'fixed') && pins ? lateFixReceipt(pins, entry.pins, request.head) : null;
+          const hasWrite = writeAccess(request.repo);
+          const { remarks } = lateRemarks(prData, { publications, journal, hasWrite,
+            fixed: remark => verifiesLateFix(fixes, remark, request.head) });
+          const late = new Set(remarks.map(remark => remark.id));
+          need(!snapshot.threads.some(thread => !thread.isResolved && thread.comments.some(comment =>
+            !late.has(commentId(comment)) && !isShipReply(comment, snapshot.viewer) && hasWrite(comment.author?.login))),
+          'unresolved review thread; resolve the owner thread and run gate.mjs ship');
+          const open = remarks.filter(remark => !remark.closed);
+          need(!open.length, `new remarks after Ship: ${open.map(remark => remark.id ?? 'unknown id').join(', ')}; use pr-publications.mjs reply (dangerous: resume.mjs with «Изменение задачи», gate.mjs preflight and ship, then reply fixed)`);
+        } else {
+          need(!afterShip(prData, request.head, !!binding.bot, bots).length, 'new remarks after Ship');
+        }
         if (config.landing?.validation) {
           const tip = gh(`repos/${request.repo}/commits/main`).sha;
           const guard = await landingCheck({ root: request.root, config: request.config, repo: request.repo, sha: tip });
