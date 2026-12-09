@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import { validateShipCertificate } from "./ship-certificate.mjs";
+import { requireObservedGreenShip } from "./late-pr-remarks.mjs";
 import { qaDeliveryState } from './qa-gate.mjs';
 import { readGateConfig } from './settings.mjs';
 export { qaDeliveryState } from './qa-gate.mjs';
@@ -116,6 +117,8 @@ export function publishPhase(report, output, root = path.dirname(path.dirname(ou
   if (fs.existsSync(output)) {
     if (identical) return previous;
     if (report.attempt !== previous.attempt || report.sequence <= previous.sequence) throw new Error("phase report sequence must advance in the same attempt; archive reconciled old attempts first");
+    // Keep the visible publication until the host has preserved its timestamp for late remarks.
+    if (previous.phase === "ship" && previous.status === "green") requireObservedGreenShip(root, previous);
   }
   if (implementationExit(published) || (published.phase === "ship" && published.status === "green")) {
     const history = phaseHistory(published, path.dirname(output));

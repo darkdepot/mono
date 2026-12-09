@@ -1482,8 +1482,18 @@ await import(${JSON.stringify(pathToFileURL(path.join(checkout, 'scripts/watch-w
     phase('preflight', 1, { phase_result: 'drift-candidate', next: 'mono:ship' });
     assert.match(watch(), new RegExp(`EVENT:parked ${issue} reason=drift-candidate next=mono:ship phase=preflight`));
 
-    const certificate = `mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${head}\nPR: https://github.com/test/product/pull/1`;
-    phase('ship', 1, { status: 'green', phase_result: 'green', next: 'mono:deploy', reason: null, certificate });
+    const certificate = `mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${head}\nPR: #1`;
+    const { publishPhase } = await import('./delivery-state.mjs');
+    const shipFile = path.join(root, 'reports', `${issue}-phase-ship.json`);
+    const candidate = { ...entry, head, phase: 'ship', sequence: 1, kind: 'phase', status: 'green',
+      phase_result: 'green', next: 'mono:deploy', reason: null, certificate,
+      capsule: { phase: 'ship', head, decisions: [], writable_roots: [entry.worktree, path.join(root, 'reports')] } };
+    const published = publishPhase(candidate, shipFile);
+    const repeated = { ...candidate, sequence: 2 };
+    assert.deepEqual(publishPhase(candidate, shipFile), published, 'replaying a publication preserves its timestamp');
+    assert.throws(() => publishPhase(repeated, shipFile), /green Ship publication unconfirmed/);
+    assert.throws(() => publishPhase({ ...repeated, status: 'parked', certificate: null }, shipFile), /green Ship publication unconfirmed/);
+    assert.deepEqual(json(shipFile), published);
     const green = watch();
     assert.match(green, new RegExp(`EVENT:green ${issue} phase=ship next=mono:deploy sequence=1 attempt=1 report=${issue}-phase-ship.json`));
     assert.doesNotMatch(green, /EVENT:parked/);
@@ -1493,6 +1503,10 @@ await import(${JSON.stringify(pathToFileURL(path.join(checkout, 'scripts/watch-w
     phase('ship', 1, { status: 'green', certificate });
     watch();
     assert.deepEqual(json(history), first, 'rewriting the phase cannot move the observed publication');
+    write(shipFile, published);
+    const second = publishPhase(repeated, shipFile);
+    watch();
+    assert.deepEqual(json(history), [...first, { ...first[0], sequence: 2, at: Date.parse(second.publishedAt) }]);
 
     // Deregistration ends the reminder.
     write(path.join(root, 'workers.json'), {});

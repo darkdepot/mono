@@ -25,22 +25,35 @@ function readGreenShip(file) {
   return readJson(file);
 }
 
-// The host observer seals each confirmed green phase before announcing it.
-export function recordGreenShip({ root, worktree, grants }, report) {
-  const { issue, attempt, head, sequence } = report;
+function greenShipPublication(report) {
+  const { head, sequence } = report;
   const at = Date.parse(report.publishedAt);
   need(Number.isFinite(at) && SHA.test(head), 'invalid green Ship publication');
   const { repo, pr } = validateShipCertificate({ ...report, certificate: shipCertificateCore(report.certificate) });
-  const file = greenShipFile(root, issue, attempt);
+  return { head, at, repo, pr, sequence };
+}
+
+// The host observer seals each confirmed green phase before announcing it.
+export function recordGreenShip({ root, worktree, grants }, report) {
+  const publication = greenShipPublication(report);
+  const file = greenShipFile(root, report.issue, report.attempt);
   const roots = shipGrants(root, worktree, grants);
   validateEvidenceGrants(file, roots, 'green Ship history');
   const lock = validateEvidenceGrants(`${file}.lock`, roots, 'green Ship history lock');
   fs.mkdirSync(path.dirname(file), { recursive: true });
   withLockSync(lock, () => {
     const history = readGreenShip(file);
-    if (!history.some(item => item.sequence === sequence))
-      atomicJson(file, [...history, { head, at, repo, pr, sequence }]);
+    if (!history.some(item => item.sequence === publication.sequence))
+      atomicJson(file, [...history, publication]);
   });
+}
+
+export function requireObservedGreenShip(root, report) {
+  const file = greenShipFile(root, report.issue, report.attempt);
+  validateEvidenceGrants(file, report.capsule.writable_roots, 'green Ship history');
+  const { head, at, repo, pr, sequence } = greenShipPublication(report);
+  need(readGreenShip(file).some(item => item.sequence === sequence && item.head === head && item.at === at && item.repo === repo && item.pr === pr),
+    'green Ship publication unconfirmed; run watch-workers.mjs --root ROOT --once on the host, then retry delivery-state.mjs publish');
 }
 
 export function greenShipHistory({ root, issue, attempt, worktree, repo, pr, grants }) {
