@@ -63,6 +63,17 @@ const stopFixtureProcess = async pid => {
   }
   assert.equal(fixtureProcessExists(pid), false, `fixture pid ${pid} must no longer exist`);
 };
+async function stopFixtureCollection(root, issue, attempt) {
+  const directory = path.join(root, "consumed", `${issue}-a${attempt}`);
+  const read = name => {
+    try { return readJson(path.join(directory, name)); }
+    catch (error) { if (error.code === "ENOENT") return null; throw error; }
+  };
+  // The collector can register a gate while stopping. Wait for it first, then
+  // stop any detached gate still recorded after its collector has exited.
+  await stopFixtureProcess(read("collector.json")?.pid);
+  await stopFixtureProcess(read("collection-running.json")?.gate?.pid);
+}
 const fixtureProcesses = () => {
   const pids = new Set(), registrations = new Map(), retired = new Set();
   const track = pid => { if (pid) pids.add(pid); return pid; };
@@ -778,7 +789,28 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     write(path.join(laneRoot, "dispatch/MONO-998-a2/pins.json"), { packageKind: "issue-only" });
     assert.match(run(process.execPath, [spawnScript, "--request", unpinned]).stderr, /issue-only start requires its dispatch pins/u);
     fs.rmSync(path.join(laneRoot, "dispatch/MONO-998-a2"), { recursive: true, force: true });
+    await t.test("MONO-489: publishing new pins waits for a live attempt's host marker", async () => {
+      const { openHostRun, settleHostRun } = await import("./review-rounds.mjs");
+      const priorPins = path.join(root, "dispatch", "MONO-998-a1", "pins.json");
+      const priorEvidence = path.join(scratch, "prior-evidence");
+      const id = `preflight-collect:${"a".repeat(40)}:1`;
+      atomicJson(priorPins, { evidenceRoot: priorEvidence });
+      const registryFile = path.join(root, "workers.json"), originalRegistry = readJson(registryFile);
+      const nextPins = path.join(root, "dispatch/MONO-999-a1/pins.json"), originalPins = fs.readFileSync(nextPins);
+      atomicJson(registryFile, { ...originalRegistry, "MONO-998": { attempt: 1 } });
+      const marker = openHostRun(priorEvidence, id, priorPins);
+      try {
+        const refusal = run(process.execPath, [command, ...options]);
+        assert.match(refusal.stderr, /идёт проверка на машине другой попытки, запусти позже/u);
+        assert.deepEqual(fs.readFileSync(nextPins), originalPins);
+        assert.equal(fs.existsSync(marker), true);
+        settleHostRun(priorEvidence, id, priorPins);
+        openHostRun(priorEvidence, id, priorPins);
+      } finally { atomicJson(registryFile, originalRegistry); }
+    });
     const launched = JSON.parse(pass(run(process.execPath, [command, ...options]))); livePid = processes.track(launched.pid);
+    assert.equal(fs.existsSync(path.join(scratch, "prior-evidence/verification", `preflight-collect-${"a".repeat(40)}-1.running`)), false,
+      "publishing the next attempt settles the retired attempt's marker");
     const registry = readJson(path.join(root, "workers.json")), entry = registry["MONO-999"];
     assert.equal(entry.attempt, 1); assert.equal(entry.pinsVersion, undefined); assert.equal(entry.profile, "short"); assert.equal(entry.handshake, "wait");
     assert.equal(launched.collector?.status, "running", `the collector starts with the attempt: ${JSON.stringify(launched.collector)}`);
@@ -843,6 +875,9 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     });
     const report = publishPhase(base, reportFile);
     assert.equal(fs.existsSync(path.join(root, "confirmations")), false, "an empty phase report advances without any confirmation");
+    // The assertions below drive admission and results directly. The background
+    // collector would also consume these admissions and contend for launch.lock.
+    await stopFixtureCollection(root, ack.issue, 1);
     const pins = effectivePins(readJson(path.join(root, "workers.json"))[ack.issue]);
     const request = { ...pins, pins: entry.pins, head, collect: false, workerVerification: { head: head, exitCode: 0 }, collectionId: `preflight-collect:${head}:1` };
     const round = { issue: ack.issue, attempt: 1, request };
@@ -886,7 +921,13 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     processes.track(livePid);
     processes.registry(path.join(root, "workers.json"));
     processes.registry(path.join(scratch, "lane-orchestrator/workers.json"));
-    try { await processes.cleanup(); } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+    try {
+      await Promise.all([
+        stopFixtureCollection(root, "MONO-999", 1),
+        stopFixtureCollection(path.join(scratch, "lane-orchestrator"), "MONO-998", 1),
+      ]);
+    } finally { await processes.cleanup(); }
+    fs.rmSync(scratch, { recursive: true, force: true });
   }
 });
 
@@ -958,9 +999,9 @@ async function collectorAttentionFixture(runFixture, plugin = false, extraPins =
     // A receipt in history, as the gate writes it: evidenceRoot is outside every worker grant, so it carries no signature.
     const signedHistory = async value => {
       const { randomUUID } = await import("node:crypto");
-      const receipt = { issue, ...value, root: fs.realpathSync(root), worktree: fs.realpathSync(repo), evidenceRoot: fs.realpathSync(evidenceRoot), workerWritableRoots: [fs.realpathSync(repo)],
+      const receipt = { issue, ...value, root: fs.realpathSync(root), worktree: fs.realpathSync(value.worktree), evidenceRoot: fs.realpathSync(value.evidenceRoot), workerWritableRoots: value.workerWritableRoots.map(dir => fs.realpathSync(dir)).sort(),
         producer: REVIEW_PRODUCER, runId: randomUUID(), modelRoutes: null };
-      const file = path.join(evidenceRoot, "history", `${receipt.runId}.json`);
+      const file = path.join(value.evidenceRoot, "history", `${receipt.runId}.json`);
       atomicJson(file, { receipt });
       return { receipt: file, receiptDigest: digest({ receipt }) };
     };
@@ -980,6 +1021,204 @@ test("plugin collector executes the task folder gate with a separate helper root
   }, true);
 });
 
+for (const sharedId of [false, true]) test(`MONO-489: an open host verification leaves another collector waiting (shared ID: ${sharedId})`, async () => {
+  await collectorAttentionFixture(async f => {
+    const { openHostRun, settleHostRun } = await import("./review-rounds.mjs");
+    const { root, issue, attempt } = f.options;
+    const foreignPins = path.join(root, "dispatch", "MONO-998-a1", "pins.json");
+    atomicJson(foreignPins, { evidenceRoot: f.evidenceRoot, hostVerification: true });
+    const registry = readJson(f.registry);
+    atomicJson(f.registry, { ...registry, "MONO-998": { attempt: 1 } });
+    const id = f.request(sharedId ? 1 : 2).collectionId;
+    const own = await f.signedHistory(f.request(1));
+    const foreign = await f.signedHistory({ ...f.request(1), collectionId: id, pins: { file: foreignPins, digest: "a".repeat(64) } });
+    const kept = fs.readFileSync(foreign.receipt);
+    const marker = openHostRun(f.evidenceRoot, id, foreignPins);
+    atomicJson(f.roundFile, f.round(1));
+    await f.poll();
+    assert.equal(readLedger(root, issue, attempt)[0].result, null);
+    assert.match(f.lines().join("\n"), /host verification .*waiting/);
+    assert.equal(fs.existsSync(path.join(f.evidenceRoot, `${f.head}.json`)), false, "receipt reconciliation waits too");
+    assert.equal(fs.existsSync(marker), true);
+    settleHostRun(f.evidenceRoot, id, foreignPins);
+    await f.poll();
+    const { result } = readLedger(root, issue, attempt)[0];
+    assert.equal(result.status, "done");
+    assert.equal(result.receiptDigest, own.receiptDigest);
+    assert.deepEqual(fs.readFileSync(foreign.receipt), kept);
+  });
+});
+
+test("MONO-489: recovery quarantines the interrupted collection's receipt and keeps the peer's", async () => {
+  await collectorAttentionFixture(async f => {
+    const { openHostRun, recoverHostRun } = await import("./review-rounds.mjs");
+    const request = f.request(1), own = await f.signedHistory(request);
+    const peerPins = { file: path.join(f.options.root, "dispatch/MONO-998-a1/pins.json"), digest: "b".repeat(64) };
+    const peer = await f.signedHistory({ ...request, pins: peerPins });
+    const kept = fs.readFileSync(peer.receipt);
+    const marker = openHostRun(f.evidenceRoot, request.collectionId, f.pinsFile);
+    await recoverHostRun(f.evidenceRoot, request.collectionId, f.pinsFile, { binding: request.pins });
+    assert.equal(fs.existsSync(marker), false);
+    assert.equal(fs.existsSync(own.receipt), false);
+    assert.deepEqual(fs.readFileSync(peer.receipt), kept);
+  });
+});
+
+test("MONO-489: a read-denied mutable head receipt does not block the peer's collector", async () => {
+  await collectorAttentionFixture(async f => {
+    const { openHostRun, settleHostRun } = await import("./review-rounds.mjs");
+    const { root, issue, attempt } = f.options;
+    const otherPins = path.join(root, "dispatch/MONO-998-a1/pins.json");
+    atomicJson(otherPins, { evidenceRoot: f.evidenceRoot, hostVerification: true });
+    const own = await f.signedHistory(f.request(1));
+    const headReceipt = path.join(f.evidenceRoot, `${f.head}.json`);
+    atomicJson(headReceipt, readJson(own.receipt));
+    const id = f.request(2).collectionId;
+    openHostRun(f.evidenceRoot, id, otherPins);
+    const fd = fs.openSync(headReceipt, "r");
+    try {
+      fs.chmodSync(headReceipt, 0);
+      assert.equal(settleHostRun(f.evidenceRoot, id, otherPins).touched, null);
+      assert.equal(fs.statSync(headReceipt).mode & 0o777, 0);
+      const second = f.request(3).collectionId;
+      openHostRun(f.evidenceRoot, second, otherPins);
+      assert.equal(settleHostRun(f.evidenceRoot, second, otherPins).touched, null);
+      const stat = fs.statSync(headReceipt);
+      assert.equal(stat.mode & 0o777, 0);
+      assert.equal(stat.ino, fs.fstatSync(fd).ino);
+      assert.deepEqual(fs.readFileSync(fd), fs.readFileSync(own.receipt));
+    } finally { fs.closeSync(fd); }
+    atomicJson(f.roundFile, f.round(1));
+    await f.poll();
+    const { result } = readLedger(root, issue, attempt)[0];
+    assert.equal(result.status, "done");
+    assert.equal(result.receiptDigest, own.receiptDigest);
+  });
+});
+
+test("MONO-489: the collector stops after an explicit evidence refusal without a receipt", async () => {
+  await collectorAttentionFixture(async f => {
+    const launches = path.join(f.scratch, "launches");
+    const reason = "collection consistency failed: evidence changed during host verification: marker unavailable";
+    write(path.join(f.skillsRoot, "scripts/gate.mjs"), `import fs from "node:fs";
+fs.appendFileSync(${JSON.stringify(launches)}, "launch\\n");
+console.log(${JSON.stringify(`gate preflight: fail: ${reason}`)});`);
+    atomicJson(f.roundFile, f.round(1));
+    await f.poll();
+    const { root, issue, attempt } = f.options;
+    const { result } = readLedger(root, issue, attempt)[0];
+    assert.equal(result.status, "failed");
+    assert.equal(result.reason, reason);
+    assert.equal(fs.readFileSync(launches, "utf8"), "launch\n");
+  });
+});
+
+test("MONO-661: an interrupted gate leaves its verification checkpoint with the collector", async () => {
+  await collectorAttentionFixture(async f => {
+    const { openHostRun } = await import("./review-rounds.mjs");
+    const { collectionId } = f.request(1);
+    const saved = path.join(f.evidenceRoot, "history", "saved.json");
+    atomicJson(saved, { receipt: null });
+    const original = fs.readFileSync(saved);
+    let checkpoint;
+    const marker = openHostRun(f.evidenceRoot, collectionId, f.pinsFile, { onOpen: state => { checkpoint = state; } });
+    fs.rmSync(marker);
+    fs.rmSync(saved);
+
+    write(path.join(f.skillsRoot, "scripts/gate.mjs"), `
+await globalThis.monoHostRunCheckpoint(${JSON.stringify(checkpoint)});
+process.exitCode = 1;
+`);
+    atomicJson(f.roundFile, f.round(1));
+    await f.poll();
+
+    const { root, issue, attempt } = f.options;
+    const { result } = readLedger(root, issue, attempt)[0];
+    assert.equal(result.status, "failed");
+    assert.match(result.reason, /evidence changed during host verification: history\/saved\.json/u);
+    assert.deepEqual(fs.readFileSync(saved), original);
+  }, false, { hostVerification: true });
+});
+
+test("MONO-489: host-verified collectors wait for an active collection and proceed after its owner exits", async () => {
+  await collectorAttentionFixture(async f => {
+    const { beginCollection, openHostRun, settleHostRun } = await import("./review-rounds.mjs");
+    const { root, issue, attempt } = f.options;
+    const foreignPins = path.join(root, "dispatch/MONO-998-a1/pins.json");
+    atomicJson(foreignPins, { evidenceRoot: f.evidenceRoot, hostVerification: true });
+    const peer = { file: foreignPins, digest: "a".repeat(64) }, id = f.request(2).collectionId;
+    const active = beginCollection(peer, id, true);
+    try {
+      assert.throws(() => openHostRun(f.evidenceRoot, f.request(1).collectionId, f.pinsFile), { code: "EHOSTRUN" });
+      assert.equal(fs.existsSync(path.join(f.evidenceRoot, "verification")), false);
+      await f.signedHistory(f.request(1));
+      atomicJson(f.roundFile, f.round(1));
+      await f.poll();
+      assert.equal(readLedger(root, issue, attempt)[0].result, null);
+      assert.match(f.lines().at(-1), /waiting for MONO-998-a1 to finish/);
+      // The reservation remains while the previous owner is alive, and an owner that died
+      // before it registered a gate releases the root on the next collector pass.
+      const record = path.join(root, "consumed/MONO-998-a1/collection-running.json");
+      const data = readJson(record);
+      atomicJson(record, { ...data, owner: { ...data.owner, procStart: "past-collector-incarnation" } });
+      await f.poll();
+      assert.equal(readLedger(root, issue, attempt)[0].result.status, "done");
+      openHostRun(f.evidenceRoot, id, foreignPins);
+      settleHostRun(f.evidenceRoot, id, foreignPins);
+    } finally { active.end(false); }
+  }, false, { hostVerification: true });
+});
+
+test("MONO-489: simultaneous host-pinned collectors each reconcile their receipt in turn", async () => {
+  await collectorAttentionFixture(async f => {
+    const { collectOnce } = await import("./orchestrator/collector.mjs");
+    const { root, attempt } = f.options, peerIssue = "MONO-998";
+    const peerWorktree = path.join(f.scratch, "peer"), peerEvidence = path.join(f.scratch, "peer-evidence");
+    for (const directory of [peerWorktree, peerEvidence]) fs.mkdirSync(directory);
+    const peerPins = path.join(root, "dispatch", `${peerIssue}-a1`, "pins.json");
+    const peer = { ...readJson(f.pinsFile), worktree: peerWorktree, evidenceRoot: peerEvidence, workerWritableRoots: [peerWorktree] };
+    atomicJson(peerPins, peer);
+    const binding = { file: peerPins, digest: createHash("sha256").update(fs.readFileSync(peerPins)).digest("hex") };
+    atomicJson(f.registry, { ...readJson(f.registry), [peerIssue]: { ...f.entry, issue: peerIssue, worktree: peerWorktree, pins: binding, workerWritableRoots: [peerWorktree] } });
+    const phase = f.phase("code", 1);
+    atomicJson(path.join(root, "reports", `${peerIssue}-phase-code.json`), { ...phase, issue: peerIssue, capsule: { ...phase.capsule, writable_roots: [peerWorktree] } });
+    const peerRequest = { ...f.request(1), ...peer, pins: binding };
+    const peerRound = path.join(root, "reports", roundRequestName(peerIssue, attempt));
+    atomicJson(peerRound, { issue: peerIssue, attempt, request: peerRequest });
+    atomicJson(f.roundFile, f.round(1));
+    await f.signedHistory(f.request(1));
+    await f.signedHistory(peerRequest);
+
+    const release = path.join(f.scratch, "release-gate");
+    const reached = path.join(f.scratch, "gate-started");
+    write(path.join(f.skillsRoot, "scripts/gate.mjs"), `import fs from 'node:fs';
+fs.appendFileSync(${JSON.stringify(reached)}, 'gate\\n');
+const request = JSON.parse(fs.readFileSync(process.argv.at(-1)));
+if (request.pins.file === ${JSON.stringify(f.pinsFile)})
+  while (!fs.existsSync(${JSON.stringify(release)})) await new Promise(resolve => setTimeout(resolve, 20));
+console.log('gate preflight: pass: fixture reconciliation');
+`);
+    const first = f.poll();
+    const collectPeer = () => collectOnce({ root, issue: peerIssue, attempt });
+    try {
+      for (let i = 0; i < 200 && !fs.existsSync(reached); i++) await new Promise(resolve => setTimeout(resolve, 20));
+      assert.equal(fs.readFileSync(reached, "utf8"), "gate\n");
+      await collectPeer();
+      assert.equal(readLedger(root, peerIssue, attempt)[0].result, null);
+      assert.equal(fs.readFileSync(reached, "utf8"), "gate\n");
+    } finally {
+      fs.writeFileSync(release, "");
+      await first;
+    }
+    await collectPeer();
+    for (const issue of [f.options.issue, peerIssue]) {
+      const { result } = readLedger(root, issue, attempt)[0];
+      assert.equal(result.status, "done", JSON.stringify(result));
+      assert.match(result.gate, /pass: fixture reconciliation/);
+    }
+  }, false, { hostVerification: true });
+});
+
 test("MONO-481 collector keeps the first round in flight without a gate launch until the host's screen check of the head", async () => {
   await collectorAttentionFixture(async f => {
     const launches = path.join(f.scratch, "gate-launches");
@@ -989,6 +1228,7 @@ test("MONO-481 collector keeps the first round in flight without a gate launch u
     const [waiting] = readLedger(f.options.root, f.options.issue, 1);
     assert.equal(waiting.result ?? null, null, "the round stays in flight: the worker keeps waiting, no new park");
     assert.equal(fs.existsSync(launches), false, "no gate launch, no collection retry consumed");
+    assert.equal(fs.existsSync(path.join(f.options.root, "consumed", `${f.options.issue}-a1`, "collection-running.json")), false);
     assert.deepEqual(f.lines().map(line => line.replace(/^\S+ /u, "")),
       [`attention: screen check waiting: ${f.head}: run mono:qa given-version on this head, then qa.mjs screen-check`], "logged once for the orchestrator");
     // The note the watcher turns into EVENT:screen-check, in the host-owned ledger.
@@ -1091,6 +1331,24 @@ test("collector launch lock error records nothing", async () => {
     atomicJson(f.roundFile, f.round(1));
     await withLock(path.join(f.options.root, "launch.lock"), async () => { await assert.rejects(f.poll(), /operation locked/u); });
     assert.deepEqual(readLedger(f.options.root, f.options.issue, 1), []); assert.equal(f.lines().length, 0);
+  });
+});
+
+test("MONO-489: an admitted round stays in flight while the launch lock is occupied", async t => {
+  await collectorAttentionFixture(async f => {
+    const { admitRound } = await import("./review-rounds.mjs");
+    const { root, issue, attempt } = f.options, request = f.request(1);
+    admitRound(root, issue, attempt, request);
+    await f.signedHistory(request);
+    const lock = path.join(root, "launch.lock");
+    atomicJson(lock, { pid: process.pid });
+    const wait = t.mock.method(Atomics, "wait", () => "timed-out");
+    try { await f.poll(); }
+    finally { wait.mock.restore(); fs.unlinkSync(lock); }
+    assert.equal(readLedger(root, issue, attempt)[0].result, null);
+    assert.match(f.lines().at(-1), /launch\.lock/);
+    await f.poll();
+    assert.equal(readLedger(root, issue, attempt)[0].result.status, "done");
   });
 });
 
@@ -1203,11 +1461,12 @@ await withLock(path.join(request.evidenceRoot,request.head+'.collect.lock'),asyn
     });
     const next = () => { const ordinal = readLedger(root, issue, 1).length + 1, id = `preflight-collect:${head}:${ordinal + 10}`;
       atomicJson(roundFile, { issue, attempt, request: { ...request, collectionId: id } }); return ordinal; };
-    await t.test("receipt actual binding rejects mismatches with a failed result", async () => {
+    await t.test("receipt binding rejects mismatches and ignores a receipt for another attempt", async () => {
       for (const [field, value] of [["risk", "deep"], ["critical", "wrong"], ["workerWritableRoots", []], ["verification", { command: "wrong", args: [] }], ["pins", { file: "wrong", digest: "0".repeat(64) }]]) {
         const ordinal = next(); atomicJson(modeFile, { corrupt: field, value });
         await collectOnce(options);
-        assert.equal(result(ordinal).status, "failed"); assert.match(result(ordinal).reason, new RegExp(`binding mismatch: ${field}`));
+        const reason = field === "pins" ? /collection retries exhausted without a receipt/ : new RegExp(`binding mismatch: ${field}`);
+        assert.equal(result(ordinal).status, "failed"); assert.match(result(ordinal).reason, reason);
       }
     });
     await t.test("failed collections are completed and never reviewed twice", async () => {
@@ -1922,6 +2181,12 @@ test('retry-live-descendant: a live prior group keeps the round in flight and bl
       await f.poll(); assert.equal(readJson(f.stateFile).collections, 0);
       assert.equal(f.result(), null, 'a live gate may still write its receipt');
       assert.match(f.lines().at(-1), /descendants live/);
+      const { openHostRun } = await import("./review-rounds.mjs");
+      const root = f.options.root, foreignPins = path.join(root, "dispatch/MONO-998-a1/pins.json");
+      atomicJson(foreignPins, { evidenceRoot: f.evidenceRoot, hostVerification: true });
+      assert.throws(() => openHostRun(f.evidenceRoot, f.request.collectionId, foreignPins), { code: "EHOSTRUN" });
+      const hold = readJson(path.join(root, "consumed/MONO-999-a1/collection-running.json"));
+      assert.deepEqual([hold.owner, hold.gate.pid], [null, child.pid]);
     } finally { child.kill('SIGTERM'); await closed; }
   });
 });

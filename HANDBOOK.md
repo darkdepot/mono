@@ -1451,11 +1451,24 @@ The checkout is removed
 once the group is confirmed stopped (otherwise recovery removes it). While it runs, a
 `<collectionId>.running` marker beside the log holds the evidence snapshot
 taken before the run and the group, registered before the command is released:
-no receipt of that collection is read while the marker exists, and if the gate
-dies mid-run, collector recovery confirms the group stopped (or keeps the round
-in flight), removes the checkout, settles the evidence against the snapshot like
-the gate would, quarantines what was written for that collection and runs it
-again. The receipt records `verification {host: true, head, exitCode, log, tail}`
+the marker and its receipts are matched by collection ID and attempt pins. If
+the gate dies mid-run, its collector confirms the group stopped, removes the
+checkout, settles the evidence against the snapshot and quarantines receipts
+of that collection before retrying. A group that may still be alive keeps the
+round in flight.
+
+Before reading receipts or control files, the collector checks the root's
+host verification markers and records its active collection under
+`launch.lock`. A foreign marker or a conflicting collection leaves the round
+in flight without launching a gate or spending a round. A collection with host
+verification runs on its own, and a collection without it can run alongside
+other collections without it. The record lasts through receipt reconciliation
+and continues to hold the slot for a gate that may still be alive. Opening host
+verification while another attempt is collecting returns `EHOSTRUN`. Request
+the same head with a new collection number once the other collection finishes.
+Dispatch refuses to publish new pins while a host marker is open or unrecovered.
+
+The receipt records `verification {host: true, head, exitCode, log, tail}`
 (the tail prefers failing lines); a host run counts only with `head` equal to
 the reviewed head:
 
@@ -1465,10 +1478,23 @@ the reviewed head:
   `verification failed on this head on the host (exit N)` with the log path and
   tail, fixes and requests again (the same head with the next collection number
   for a flaky run);
-- the head, base or worktree changed, a history receipt changed, or a receipt
-  bound to this attempt appeared or changed during the run: the collection's
-  consistency fails; this attempt's earlier receipts get their bytes back and
-  new ones go to `<evidenceRoot>/quarantine/`, so no later collection reads them.
+- if the head, base, worktree or protected evidence changes during the run,
+  the collection fails its consistency check. The snapshot records the history
+  folders of all pinned evidence roots. Changed or deleted receipts in those
+  folders are restored byte for byte, and new receipts go to the corresponding
+  evidence root's `quarantine/`. An older marker settles the history it covered.
+  Settlement regains owner access to covered paths it owns and puts back the
+  original modes of saved files and directories. An unchanged read-only
+  directory keeps its mode after settlement and the consistency check passes.
+  Control-file readers require a real attempt directory. Settlement quarantines
+  an irregular directory entry itself. It skips unreadable head receipts already
+  identified as another attempt's, outside the history folders. An unreadable
+  head can also be skipped at opening when the same root's history ties it
+  exclusively to other attempts, and if it becomes readable, settlement
+  requires an exact byte match with one of those history receipts. If evidence or
+  the marker is inaccessible, the live gate restores what it can from its
+  original snapshot and leaves the marker open for recovery. Other collections
+  wait until marker access is restored and settlement finishes.
 
 The worker runs focused checks, reports the full verification as deferred to the
 round and requests without `workerVerification`; it never parks for it.
@@ -1491,7 +1517,8 @@ The log and marker, the rest of the evidence tree, the registry, the pack and
 the other checkouts are read-only to the verification. The gate manages the
 marker, process group, log and snapshot outside the sandbox. This boundary covers
 filesystem writes. Host network access and system services remain outside its scope,
-as do signal controls and filesystem read restrictions.
+as do signal controls and filesystem read restrictions. Host verification is off
+by default because the command still has access to other host state.
 
 Install a release with this sandbox in a product only after its full
 verification passes inside the sandbox. For SwiftPM use `swift --disable-sandbox`

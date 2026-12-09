@@ -4,7 +4,7 @@ import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
-import { atomicJson, readJson, isMain, deliveryConfig, shipBotChecks, shipBotMode, RISK_KEYS, withLock, baseModelConfig, validateLanding, ownFragment, validateEvidenceGrants, packLayout, runtimePackRoot } from "../runtime.mjs";
+import { atomicJson, readJson, isMain, deliveryConfig, shipBotChecks, shipBotMode, RISK_KEYS, withLock, withLockSync, baseModelConfig, validateLanding, ownFragment, validateEvidenceGrants, packLayout, runtimePackRoot } from "../runtime.mjs";
 import { commandFlags, allowedFlags, sha256File, dispatchIdea, ideaBinding, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { extractSnapshot, section } from "./snapshot.mjs";
 import { copyDesignSnapshot } from "./design-snapshot.mjs";
@@ -13,6 +13,7 @@ import { preapplyManifest, preapplyMandate, applyPreapply } from "./preapply.mjs
 import { fetchMain, requireAuthor, prepareWorktree, mergeBaseOnLaunch, rollbackLaunchMerge, launchTreeChanges, removeCreatedWorktree, onBranch } from "./launch-merge.mjs";
 import { deliveryCapability, selectWorkerAttempt } from "../worker-transport.mjs";
 import { spawnWorker, approachChange } from "./launch.mjs";
+import { hostRunsInProgress, settleRetiredHostRunsSync } from "../review-rounds.mjs";
 import { enableLoginProbe } from "../login-preflight.mjs";
 import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot } from '../idea-gate.mjs';
 import { SCREEN_HOST_CONFLICT, screenHostConflict } from '../qa-recipe.mjs';
@@ -191,7 +192,13 @@ async function prepareDispatch(args, cleanup = {}) {
   // the first review round then waits for the host's screen check of the committed head.
   // MONO-532 (U9): a recipe the pack wrote into the choices file (same BASE) counts as the product's recipe.
   if (!pins.hostVerification && screenCheckPinned(withQaChoices(baseConfig, baseChoices), designSnapshot)) pins.screenCheck = true;
-  atomicJson(pinsFile, pins); const pinsDigest = sha256File(pinsFile);
+  const pinsDigest = withLockSync(path.join(args.root, "launch.lock"), () => {
+    settleRetiredHostRunsSync(args.root);
+    if (hostRunsInProgress(args.root).length)
+      throw new Error("идёт проверка на машине другой попытки, запусти позже");
+    atomicJson(pinsFile, pins);
+    return sha256File(pinsFile);
+  });
   Object.assign(gate, { root: args.root, issue, attempt, risk, critical, pins: { file: pinsFile, digest: pinsDigest } });
   atomicJson(gateFile, gate);
   fs.writeFileSync(path.join(output, "pins.sha256"), `${pinsDigest}\n`);
