@@ -7,12 +7,13 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, canonical, digest, readJson, flags, isMain, attemptModelConfig, shipBotMode, shipBotChecks, stateRoot, resolvedLocation } from './runtime.mjs';
-import { ignoresGreptileCheck, readShipSnapshot, shipPolicyAtBase } from './gate.mjs';
-import { pinnedShipPolicy } from './orchestrator/command-state.mjs';
+import { ignoresGreptileCheck, lateFixReceipt, readShipSnapshot, shipPolicyAtBase } from './gate.mjs';
+import { effectivePins, pinnedShipPolicy } from './orchestrator/command-state.mjs';
 import { CONFIG_FILE } from './settings.mjs';
 import { runRemarkCheck, remarkDigest } from './code-review.mjs';
 
 import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER } from './pr-publications.mjs';
+import { clipRemark, commentId, greenShipHistory, lateRemarks, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { GREPTILE_CHECK, greptileModeAtBase, checkName, greptileAppCheck, greptileActivity, greptileDecisionInput,
   withGreptileDecision, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
 
@@ -165,39 +166,47 @@ const URGENT = /\bP[01]\b|badges\/p[01]\.svg/i;
 const FAILED_RUNS = ['FAILURE', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'STALE'];
 const marked = body => String(body ?? '').includes(SHIP_MARKER);
 // A clipped remark names the digest of its full text, so an edit past the limit still changes the remark.
-const clip = (value, limit) => { const flat = String(value ?? '').trim(); return flat.length > limit ? `${flat.slice(0, limit - 90)}…\n[full text sha256 ${digest(flat)}]` : flat; };
+const clip = clipRemark;
 const firstLine = body => clip(String(body ?? '').replace(/<[^>]+>/g, ' ').split('\n').map(line => line.trim()).find(Boolean) ?? 'remark', 300);
 const remarkId = value => String(value).replace(/[^A-Za-z0-9_.:/-]/g, '-').slice(0, 200);
 // U3/U8: every open remark on the current head, with a stable id and a digest of its text.
 // snapshot: readShipSnapshot; reviewComments: REST pulls/N/comments; issueComments: REST issues/N/comments.
-export function collectRemarks({ snapshot, reviewComments = [], issueComments = [], pr = null, policy = {} }) {
+export function collectRemarks({ snapshot, reviewComments = [], issueComments = [], reviewBodies, pr = null, policy = {}, late = null }) {
   const head = snapshot.head, remarks = [];
   const byNode = new Map(reviewComments.map(comment => [comment.node_id, comment]));
+  const lateState = late ? lateRemarks({ snapshot, issueComments, reviewComments, reviewBodies, pr }, { ...late, forShip: true }) : { remarks: [], replies: [] };
+  const skipped = new Set([...lateState.remarks.map(remark => remark.id), ...lateState.replies.map(reply => reply.commentId)]);
+  for (const remark of lateState.remarks.filter(remark => !remark.closed)) {
+    const at = byNode.get(remark.id), body = remark.comment.body;
+    remarks.push({ id: remarkId(remark.id), source: remark.source, file: at?.path ?? '(pr)', line: at?.line ?? at?.original_line ?? 1,
+      title: firstLine(body), body: clip(body, 4000), urgent: remark.classified || URGENT.test(body), head: remark.head ?? head });
+  }
   // Ship's own publications (the draft description included) are recognised by the marker; the owner's
   // instructions are the viewer's unmarked comments newer than Ship's first marked publication on this PR.
   const published = [...issueComments, ...reviewComments, ...(pr ? [pr] : [])].filter(comment => marked(comment.body)).map(comment => comment.created_at).sort();
   const since = published[0] ?? null;
-  const owner = comment => since && comment.user?.login === snapshot.viewer && !marked(comment.body) && comment.created_at > since;
+  const owner = comment => !skipped.has(commentId(comment)) && since && comment.user?.login === snapshot.viewer && !marked(comment.body) && comment.created_at > since;
   for (const thread of snapshot.threads ?? []) {
-    const first = thread.comments?.[0];
+    const comments = thread.comments?.filter(comment => !skipped.has(commentId(comment)));
+    const first = comments?.[0];
     // A resolved thread stays a remark: resolving it on GitHub is not evidence that it was settled.
     if (!first) continue;
     const rest = byNode.get(first.id);
     // Every unmarked owner comment in any thread is an instruction of its own, never part of a bot remark.
-    for (const comment of thread.comments) if (owner({ user: { login: comment.author?.login }, body: comment.body, created_at: comment.publishedAt })) {
+    for (const comment of comments) if (owner({ user: { login: comment.author?.login }, body: comment.body, created_at: comment.publishedAt })) {
       const at = byNode.get(comment.id) ?? rest;
       remarks.push({ id: remarkId(comment.id), source: 'owner', file: at?.path ?? '(pr)', line: at?.line ?? at?.original_line ?? 1, title: firstLine(comment.body),
         body: clip(comment.body, 4000), urgent: false, head });
     }
     if (!BOT(first.author?.login)) continue;
     const source = 'bot';
-    const body = thread.comments.filter(comment => !marked(comment.body)).map(comment => comment.body).join('\n\n');
+    const body = comments.filter(comment => !marked(comment.body)).map(comment => comment.body).join('\n\n');
     remarks.push({ id: remarkId(thread.id), source, file: rest?.path ?? '(pr)', line: rest?.line ?? rest?.original_line ?? 1, title: firstLine(first.body),
       body: clip(body, 4000), urgent: source === 'bot' && URGENT.test(first.body), head: /^[a-f0-9]{40}$/.test(rest?.commit_id ?? '') ? rest.commit_id : head,
       // Ship's own replies in the thread do not change the remark it answers.
-      digest: digest(thread.comments.filter(comment => !marked(comment.body)).map(comment => [comment.id, comment.body])) });
+      digest: digest(comments.filter(comment => !marked(comment.body)).map(comment => [comment.id, comment.body])) });
   }
-  for (const comment of snapshot.botComments ?? []) remarks.push({ id: remarkId(comment.id), source: 'bot', file: '(pr)', line: 1, title: firstLine(comment.body),
+  for (const comment of (snapshot.botComments ?? []).filter(comment => !skipped.has(commentId(comment)))) remarks.push({ id: remarkId(comment.id), source: 'bot', file: '(pr)', line: 1, title: firstLine(comment.body),
     body: clip(comment.body, 4000), urgent: URGENT.test(comment.body), head, digest: digest({ body: comment.body, updatedAt: comment.updatedAt ?? null }) });
   for (const comment of issueComments.filter(owner)) remarks.push({ id: remarkId(comment.node_id), source: 'owner', file: '(pr)', line: 1, title: firstLine(comment.body),
     body: clip(comment.body, 4000), urgent: false, head, digest: digest({ body: comment.body, updatedAt: comment.updated_at ?? null }) });
@@ -321,16 +330,26 @@ Every published body carries ${SHIP_MARKER}. Exit 1 prints the reason; nothing i
 async function main(argv) {
   const [command, ...rest] = argv, args = flags(rest);
   if (!command || command === '--help') { console.log(usage); return; }
-  const snapshotFor = () => {
-    const snapshot = readShipSnapshot(args.repo, Number(args.pr));
-    return { snapshot, ...readPrPublications(args.repo, Number(args.pr)) };
+  const snapshotFor = (request = null) => {
+    const pr = Number(args.pr), repo = args.repo;
+    const snapshot = readShipSnapshot(repo, pr);
+    const attemptName = request?.pins?.file && /^(.+)-a([1-9]\d*)$/.exec(path.basename(path.dirname(request.pins.file)));
+    const publications = attemptName ? greenShipHistory({ root: request.root, issue: attemptName[1], attempt: Number(attemptName[2]),
+      worktree: request.worktree, repo, pr }) : [];
+    if (!publications.length) return { snapshot, ...readPrPublications(repo, pr) };
+    const pinned = effectivePins({ pins: request.pins });
+    const receipt = lateFixReceipt(pinned, request.pins, snapshot.head);
+    return { snapshot, ...readPrPublications(repo, pr, { includeReviews: true }), late: {
+      publications, hasWrite: writeAccess(repo), fixed: remark => verifiesLateFix(receipt, remark, snapshot.head)
+    } };
   };
   if (command === 'open') return console.log(JSON.stringify(openDraft({ worktree: args.worktree, repo: args.repo, remote: args.remote ?? 'origin', branch: args.branch,
     base: args.base ?? 'main', title: args.title, issue: args.issue, issueUrl: args['issue-url'] })));
   if (command === 'push') return console.log(JSON.stringify(push({ worktree: args.worktree, repo: args.repo, remote: args.remote ?? 'origin', branch: args.branch, protection: null })));
   if (command === 'remarks') {
-    const found = snapshotFor();
-    const policy = args.preflight ? policyForRemarks(readJson(args.preflight), found.snapshot.head) : {};
+    const request = args.preflight ? readJson(args.preflight) : null;
+    const found = snapshotFor(request);
+    const policy = request ? policyForRemarks(request, found.snapshot.head) : {};
     const remarks = collectRemarks({ ...found, policy });
     if (args.out) atomicJson(args.out, remarks);
     return console.log(JSON.stringify(remarks, null, 2));
@@ -368,7 +387,7 @@ async function main(argv) {
     requireThat(request.collect === false && request.head === args.head, 'preflight request must be collect:false for this head');
     const gate = spawnSync(process.execPath, [path.join(path.dirname(fileURLToPath(import.meta.url)), 'gate.mjs'), 'preflight', '--request', path.resolve(args.preflight)], { encoding: 'utf8' });
     requireThat(gate.status === 0, `stays draft: no clean review receipt on this head: ${String(gate.stdout || gate.stderr).trim().slice(0, 2000)}`);
-    const found = snapshotFor(), { snapshot } = found;
+    const found = snapshotFor(request), { snapshot } = found;
     requireThat(snapshot.head === args.head, `PR head moved: ${snapshot.head}`);
     const file = u6File(path.resolve(args['state-file']), args.head);
     const check = fs.existsSync(file) ? readJson(file) : null;

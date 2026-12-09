@@ -226,7 +226,7 @@ test("clean installed runtime: tool evidence, spawn/resume, halt, attempts and d
     assert.equal(envelope.receipt.base, head);
     setReview(bin, { findings: blocking });
     write(gateRequest, { ...preflight, collect: true });
-    assert.match(preflightCall().stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\)$/);
+    assert.match(preflightCall().stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\)$/);
     setReview(bin, { findings: [] });
     write(receiptFile, envelope); write(gateRequest, preflight); pass(preflightCall());
     // Request pins describe the worker boundary; they never become collector grants.
@@ -237,12 +237,12 @@ test("clean installed runtime: tool evidence, spawn/resume, halt, attempts and d
     write(gateRequest, { ...preflight, collect: true });
     const findingResult = preflightCall();
     assert.equal(findingResult.status, 1);
-    assert.match(findingResult.stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\)$/);
+    assert.match(findingResult.stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\)$/);
     const failedReview = json(receiptFile).receipt;
     assert.deepEqual([failedReview.review.outcome, failedReview.review.spent, failedReview.verification.exitCode], ["not-converged", true, null], "no verification after an unaccepted review");
     setReview(bin, { findings: [] });
     write(gateRequest, preflight);
-    assert.match(preflightCall().stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\)$/);
+    assert.match(preflightCall().stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\)$/);
     write(receiptFile, envelope);
     const tree = pass(run("git", ["rev-parse", "HEAD^{tree}"], repo, env)).stdout.trim();
     const alternate = pass(run("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit-tree", tree, "-m", "alternate"], repo, env)).stdout.trim();
@@ -395,7 +395,7 @@ console.log(JSON.stringify(result));
       [r => { r.base = alternate; }, /missing or stale review receipt\/head\/base/],
       [r => { r.producer = "gate-autoreview-v2"; }, /old receipt format/],
       [r => { r.review.outcome = "not-converged"; }, /review not-converged \(round 1 of 2\)/],
-      [r => { r.verification.exitCode = 1; }, /needs-decision: verification failed/],
+      [r => { r.verification.exitCode = 1; }, /verification failed on the reviewed head/],
       [r => { r.workerVerification.exitCode = 1; }, /receipt workerVerification differs from the request/],
     ]) {
       const invalid = structuredClone(envelope.receipt); change(invalid); saveFixtureReceipt(invalid);
@@ -466,9 +466,13 @@ console.log(JSON.stringify(result));
     // process startup in the final millisecond of this deliberately short window.
     write(errorConfig, { orchestration: { delivery: { quietSec: 0.01, pollSec: 1, evidenceLimitSec: 1 } } });
     const errorState = path.join(root, "rules-timeout.json");
-    write(gateRequest, { ...shipRequest, config: errorConfig, stateFile: errorState });
+    const { evidenceWarnAt: _, ...lastEvidence } = json(shipRequest.stateFile);
+    write(errorState, { ...lastEvidence, startedAt: Date.now() - 7201_000 });
+    write(gateRequest, { ...shipRequest, config: errorConfig, stateFile: errorState, watch: false });
     write(githubFile, { github, checks, rulesStatus: 500 });
-    assert.match(shipCall().stdout, /gate ship: fail: evidence-limit/);
+    const failedRead = shipCall();
+    assert.match(failedRead.stdout, /GitHub read unavailable/);
+    assert.match(failedRead.stderr, /warning: evidenceLimitSec/);
     assert.match(json(errorState).pendingReason, /HTTP 500/);
     write(githubFile, { github, checks });
     // A remote base can advance without changing the reviewed diff or PR head.
@@ -499,9 +503,9 @@ console.log(JSON.stringify(result));
     const failedFetch = { ...shipRequest, preflight: remotePreflight, stateFile: path.join(root, "fetch-refusal.json"), watch: false };
     write(gateRequest, failedFetch);
     assert.match(shipCall().stdout, /gate ship: fail: base fetch failed/);
-    const fetchWait = { ...failedFetch, config: errorConfig, stateFile: path.join(root, "fetch-pending.json"), watch: true };
+    const fetchWait = { ...failedFetch, config: errorConfig, stateFile: path.join(root, "fetch-pending.json"), watch: false };
     write(gateRequest, fetchWait);
-    assert.match(shipCall().stdout, /gate ship: fail: evidence-limit/);
+    assert.match(shipCall().stdout, /gate ship: fail: base fetch failed/);
     assert.match(json(fetchWait.stateFile).pendingReason, /base fetch failed/);
     pass(run("git", ["remote", "set-url", "origin", remoteRepo], repo, env));
 
@@ -543,8 +547,11 @@ console.log(JSON.stringify(result));
     write(githubFile, { github: { ...github, mergeStateStatus: "UNKNOWN" }, checks });
     assert.match(shipCall().stdout, /fail: mergeability pending/);
     write(githubFile, { github, checks });
-    const clock = json(oneShotState); clock.startedAt = Date.now() - 31_000; write(oneShotState, clock);
-    assert.match(shipCall().stdout, /fail: evidence-limit:/);
+    const clock = json(oneShotState); clock.startedAt = Date.now() - 31_000; delete clock.evidenceWarnAt; write(oneShotState, clock);
+    const afterExpiry = shipCall();
+    assert.match(afterExpiry.stderr, /warning: evidenceLimitSec/);
+    assert.match(afterExpiry.stdout, /current-head evidence quiet period pending/);
+    assert.match(pass(shipCall()).stdout, /gate ship: pass/);
 
     const nonBlocking = { ...shipRequest, stateFile: path.join(root, "accepted-red.json"),
       policy: { nonBlockingChecks: [{ name: "validate", reason: "repository accepts this optional check" }] } };
@@ -572,16 +579,18 @@ console.log(JSON.stringify(result));
       write(gateRequest, waiting);
       const oneShot = shipCall(); assert.equal(oneShot.status, 1);
       assert.match(oneShot.stdout, /gate ship: fail: (check validate pending on head|checks not created on head)/);
-      write(gateRequest, { ...waiting, stateFile: path.join(root, `wait-deadline-${state}.json`), watch: true });
-      assert.match(shipCall().stdout, /fail: evidence-limit:/);
+      const after = json(waiting.stateFile); after.startedAt = Date.now() - 31_000; write(waiting.stateFile, after);
+      assert.match(shipCall().stderr, /warning: evidenceLimitSec/);
+      assert.doesNotMatch(shipCall().stdout, /gate ship: pass:/);
     }
     for (const unknown of [{ mergeable: "UNKNOWN" }, { mergeStateStatus: "UNKNOWN" }]) {
       const waiting = { ...shipRequest, stateFile: path.join(root, `complete-${Object.keys(unknown)[0]}.json`), watch: false };
       write(githubFile, { github: { ...github, ...unknown }, checks });
       write(gateRequest, waiting);
       assert.match(shipCall().stdout, /gate ship: fail: mergeability pending/);
-      write(gateRequest, { ...waiting, watch: true });
-      assert.match(shipCall().stdout, /gate ship: fail: evidence-limit/);
+      const after = json(waiting.stateFile); after.startedAt = Date.now() - 31_000; write(waiting.stateFile, after);
+      assert.match(shipCall().stderr, /warning: evidenceLimitSec/);
+      assert.doesNotMatch(shipCall().stdout, /gate ship: pass:/);
     }
     write(gateRequest, { ...shipRequest, stateFile: path.join(root, "wait-red.json") });
     write(githubFile, { github, checks: checks.map(c => c.name === "validate" ? { ...c, conclusion: "FAILURE" } : c) });
@@ -1530,7 +1539,11 @@ test('watcher shares configured clocks and bounds wait continuation after consum
     const pending = pass(watch()); assert.match(pending.stderr, /stall-sec=150/); assert.doesNotMatch(pending.stdout, /EVENT:(stall|dead)/);
     const incompatible = watch(['--stall-sec', '120']); assert.notEqual(incompatible.status, 0); assert.match(incompatible.stderr, /ackWaitSec.*effective.*stall/i);
     write(config, { orchestration: { delivery: { stallSec: 120, ackWaitSec: 420, pollSec: 10 } } });
-    silence(481); assert.match(pass(watch()).stdout, /EVENT:stall/);
+    silence(481);
+    const past = new Date(Date.now() - 421_000); fs.utimesSync(ackFile, past, past);
+    const warning = pass(watch()).stdout;
+    assert.match(warning, /EVENT:warning MONO-993 ackWaitSec exceeded/);
+    assert.doesNotMatch(warning, /EVENT:(stall|dead|parked)/);
     fs.renameSync(ackFile, applied);
     for (const age of [0, 100, 119]) {
       registry({ gates: undefined, last_wait: { pid: entry.pid, procStart: entry.procStart, thread_id: entry.thread_id, gateAckDigest: crypto.createHash('sha256').update('fixture').digest('hex'), consumedAt: new Date(Date.now() - age * 1000).toISOString() } });

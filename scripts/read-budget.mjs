@@ -119,16 +119,17 @@ const self = fileURLToPath(import.meta.url);
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(self)) {
   try {
     let root = runtimePackRoot();
-    let json = false;
+    let advisory = false, json = false;
     let skills = DELIVERY_SKILLS, includeConditional = true;
     for (let i = 2; i < process.argv.length; i++) {
       const arg = process.argv[i];
       if (arg === "--root" && process.argv[i + 1]) root = path.resolve(process.argv[++i]);
       else if (arg === "--json") json = true;
+      else if (arg === "--advisory") advisory = true;
       else if (arg === "--skill" && /^[a-z][a-z-]*$/.test(process.argv[i + 1] ?? "")) skills = [process.argv[++i]];
       else if (arg === "--mandatory") includeConditional = false;
       else if (arg === "--help" || arg === "-h") {
-        console.log("Usage: node scripts/read-budget.mjs [--root <pack-root>] [--skill <name>] [--mandatory] [--json]");
+        console.log("Usage: node scripts/read-budget.mjs [--root <pack-root>] [--skill <name>] [--mandatory] [--json] [--advisory]");
         process.exit(0);
       } else throw new Error(`Unknown or incomplete argument: ${arg}`);
     }
@@ -136,11 +137,11 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(self
     if (json) console.log(JSON.stringify(result, null, 2));
     else {
       for (const entry of result.files) console.log(`${entry.bytes}\t${entry.approximate_tokens}\t${entry.path}`);
-      console.log(`Read budget: ${result.bytes} bytes / ~${result.approximate_tokens} tokens; ${result.files.length} files; ceiling ${result.ceiling_bytes} bytes; remaining ${result.ceiling_bytes - result.bytes} bytes; ${result.within_ceiling ? "PASS" : "FAIL"}`);
+      console.log(`Read budget: ${result.bytes} bytes / ~${result.approximate_tokens} tokens; ${result.files.length} files; ceiling ${result.ceiling_bytes} bytes; remaining ${result.ceiling_bytes - result.bytes} bytes; ${result.within_ceiling ? "PASS" : advisory ? "WARNING" : "FAIL"}`);
     }
     const deploy = skills === DELIVERY_SKILLS ? measureReadBudget(root, { skills: ['deploy'] }) : null;
-    if (deploy && !json) console.log(`Deploy: ${deploy.bytes} bytes; ceiling ${deploy.ceiling_bytes} bytes; remaining ${deploy.ceiling_bytes - deploy.bytes} bytes; ${deploy.within_ceiling ? 'PASS' : 'FAIL'}`);
-    process.exitCode = result.within_ceiling && (!deploy || deploy.within_ceiling) ? 0 : 1;
+    if (deploy && !json) console.log(`Deploy: ${deploy.bytes} bytes; ceiling ${deploy.ceiling_bytes} bytes; remaining ${deploy.ceiling_bytes - deploy.bytes} bytes; ${deploy.within_ceiling ? 'PASS' : advisory ? 'WARNING' : 'FAIL'}`);
+    process.exitCode = advisory || (result.within_ceiling && (!deploy || deploy.within_ceiling)) ? 0 : 1;
   } catch (error) {
     console.error(`Read budget: ${error.message}`);
     process.exitCode = 1;

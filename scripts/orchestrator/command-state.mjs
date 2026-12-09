@@ -8,8 +8,9 @@ import crypto from "node:crypto";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { atomicJson, canonical, digest, readJson, identity, IDENTITY_FIELDS, withLock, withLockSync, shipBotChecks, baseModelConfig, processStart, workerDeathCause, INFRA_CAUSES, MODEL_CAUSE } from "../runtime.mjs";
+import { atomicJson, canonical, digest, readJson, identity, IDENTITY_FIELDS, withLock, withLockSync, shipBotChecks, baseModelConfig, processStart, workerDeathCause, MODEL_CAUSE, INFRA_CAUSES } from "../runtime.mjs";
 import { configParseDeath } from "../transports/codex-linear.mjs";
+import { workerDeaths } from "./worker-deaths.mjs";
 import { validatePhase, requirePredecessors } from "../delivery-state.mjs";
 import { readLedger, inFlight, admissionFor, admitRound, requestDigest, validRoundRequest } from "../review-rounds.mjs";
 import { checkIdea, IDEA_GATE_DEFAULT_SINCE } from '../idea-gate.mjs';
@@ -491,14 +492,13 @@ export function voidReviewRetry(pinsDirectory, retry, reason, options) {
     return true;
   }, options);
 }
-// MONO-505: a fixed limit of counted attempts per task, with no raise; uncounted attempts (MONO-504) never count.
+// Advisory threshold for counted attempts.
 // An attempt-cap-raises.json left by an older pack and orchestration.delivery.attemptCap are ignored.
 export const ATTEMPT_LIMIT = 3;
 const REASON_LIMIT = 500;
 const filledText = (value, limit) => typeof value === "string" && value.trim() !== "" && value.length <= limit;
 // MONO-504: attempts that do not count toward the cap, beside attempts.json: {ISSUE: [{attempt, reason, recordedAt}]}.
-// Launch alone writes it, from evidence: the previous attempt's log ends on an environmental death (an overloaded model,
-// a rate limit, the network), Codex failing to parse its config before starting (MONO-509) or the pack surface changed since its dispatch. The attempt number still advances.
+// The launch still advances the attempt number and records why it did not count.
 export const uncountedFile = root => path.join(root, "attempts-uncounted.json");
 export function uncountedAttempts(root, issue) {
   const file = uncountedFile(root), all = fs.existsSync(file) ? readJson(file) : {};
@@ -508,21 +508,30 @@ export function uncountedAttempts(root, issue) {
     throw new Error("invalid attempts-uncounted.json");
   return { all, list };
 }
-// Why the next attempt after `used` would not count: null when it counts.
-export function uncountedReason(root, issue, used, surfaceRevision) {
-  if (used < 1) return null;
-  const log = path.join(root, "logs", `${issue}-mono-deliver-a${used}.jsonl`), died = workerDeathCause(log);
-  if (INFRA_CAUSES.includes(died)) return `environment: attempt ${used} died of ${died}`;
-  // MONO-548 (U5): the installed CLI did not run the pinned model; the pack checked the name, the program is the owner's.
-  if (died === MODEL_CAUSE) return `environment: attempt ${used} stopped: the installed CLI did not run the pinned model; update Claude Code (or Codex) or pin an earlier model in models.roles.<role>.model`;
-  // MONO-509: Codex could not parse its config before any thread started; not resumable, so not an infra cause.
-  if (configParseDeath(log)) return `environment: attempt ${used} died loading Codex config.toml before thread.started`;
-  const pins = path.join(root, "dispatch", `${issue}-a${used}`, "pins.json");
-  const prior = fs.existsSync(pins) ? readJson(pins).surfaceRevision : undefined;
-  if (Number.isInteger(surfaceRevision) && Number.isInteger(prior) && prior !== surfaceRevision)
-    return `pack change: attempt ${used} ran surface ${prior}, this one ${surfaceRevision}`;
-  return null;
+// Only a stated change of approach counts.
+export function uncountedReason(root, issue, used, approach) {
+  if (approach?.changed === true) return null;
+  const death = used > 0 ? workerDeaths(root, issue, used).at(-1) : null;
+  const { archive } = retireFiles(root, issue, used);
+  const names = ["mono-deliver", "phase-ship", "phase-preflight", "phase-code"];
+  const parked = [path.join(root, "reports"), path.join(archive, "reports"), path.join(archive, "fallback")]
+    .flatMap(directory => names.map(name => path.join(directory, `${issue}-${name}.json`)))
+    .filter(file => fs.existsSync(file)).map(readJson)
+    .filter(report => report.issue === issue && report.attempt === used && report.status === "parked" && report.reason)
+    .sort((a, b) => String(a.publishedAt).localeCompare(String(b.publishedAt))).at(-1);
+  if (parked && (!death || Date.parse(parked.publishedAt) > death.at)) return `attempt ${used}: ${parked.reason}`;
+  if (death) return `attempt ${used}: cause=${death.cause}`;
+  if (used > 0) {
+    // A launch from a pack predating the journal can still name a known failure.
+    const log = path.join(root, "logs", `${issue}-mono-deliver-a${used}.jsonl`);
+    const cause = workerDeathCause(log);
+    if (INFRA_CAUSES.includes(cause) || cause === MODEL_CAUSE) return `attempt ${used}: cause=${cause}`;
+    if (configParseDeath(log)) return `attempt ${used}: failed loading Codex config.toml before thread.started`;
+  }
+  return "без смены подхода";
 }
+export const attemptLimitWarning = ({ counted, exhausted }) => exhausted
+  ? `warning: ATTEMPT_LIMIT (${counted} counted attempts, advisory threshold ${ATTEMPT_LIMIT})` : null;
 // The issue's attempt state: used attempts, those that count and the fixed limit.
 export function attemptCapState(root, issue) {
   const attemptsFile = path.join(root, "attempts.json");

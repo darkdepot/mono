@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runDeploy, performIntent, afterShip } from './deploy.mjs';
 import { affected } from './deploy-config.mjs';
-import { composeBody } from './ship-pr.mjs';
+import { composeBody, collectRemarks } from './ship-pr.mjs';
 import { digest, atomicJson, readJson } from './runtime.mjs';
 import { pinLegacyQaFixtureReports } from './test-fixtures/qa-publication.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
@@ -15,6 +15,10 @@ import { prepareQa } from './orchestrator/qa.mjs';
 import { openQaPass, publishPassFile } from './qa-progress.mjs';
 import { confirmQaPublication, formatQaPublication } from './qa-publication.mjs';
 import { packDefaults } from './settings.mjs';
+import { prRemarkFindings } from './code-review.mjs';
+import { lateShipSnapshot } from './gate.mjs';
+import { lateRemarks, replyBody, replyJournalFile, verifiesLateFix } from './late-pr-remarks.mjs';
+import { publishLateReply } from './pr-publications.mjs';
 
 const H = 'a'.repeat(40), M = 'b'.repeat(40), F = 'c'.repeat(40), FM = 'd'.repeat(40), OLD = 'e'.repeat(40);
 const T = Date.parse('2026-11-15T10:00:00Z');
@@ -58,7 +62,8 @@ if(name==='gh') {
   if(q.includes('statusCheckRollup')) { const head=a.find(x=>x.startsWith('head=')).slice(5); send({data:{repository:{object:{committedDate:s.headStartedAt,statusCheckRollup:{contexts:conn(s.historicalChecks?.[head]||s.checks)}}}}}); }
   send({data:{repository:{pullRequest:{headRefOid:s.head,state:s.merged?'MERGED':'OPEN',mergeStateStatus:s.mergeState||'CLEAN',mergeable:'MERGEABLE',baseRefName:'main',baseRefOid:s.main,baseRef:null}}}});
  }
- if(a[1]==='user') send({login:'owner'});
+ if(a[1]==='user') send({login:'owner',id:1});
+ if(endpoint?.includes('/collaborators/')) send({permission:endpoint.includes('/owner/')?'write':'read'});
  if(endpoint?.includes('/rules/')) send(s.requiredRules || []);
  if(endpoint?.endsWith('/reviews')) send([s.reviews]);
  if(endpoint?.endsWith('/comments')) send([endpoint.includes('/issues/')?s.comments:s.reviewComments]);
@@ -1345,13 +1350,14 @@ test('MONO-529 review 3: an ungated merge keeps the tester outcome apart; an ope
 
 // MONO-542: a managed Issue (key in attempts.json) with a registered attempt whose Ship is green on `head`.
 const retireScript = fileURLToPath(new URL('./orchestrator/retire.mjs', import.meta.url));
-function manage(f, attempt, { head = H, certificate = cert(head), ship = true } = {}) {
+function manage(f, attempt, { head = H, certificate = cert(head), ship = true, publishedAt = new Date().toISOString() } = {}) {
   const issue = f.request.issue, identity = { packVersion: 'fixture', surfaceRevision: 4 };
-  const entry = { issue, attempt, stage: 'mono-deliver', worktree: f.root, pid: null, spawned_at: '2020-01-01T00:00:00Z', ...identity };
+  const worktree = path.join(f.root, 'worktree'); fs.mkdirSync(worktree, { recursive: true });
+  const entry = { issue, attempt, stage: 'mono-deliver', worktree, pid: null, spawned_at: '2020-01-01T00:00:00Z', ...identity };
   const reports = path.join(f.root, 'reports');
   for (const name of fs.existsSync(reports) ? fs.readdirSync(reports).filter(name => /-phase-\w+\.json$/u.test(name)) : []) fs.rmSync(path.join(reports, name));
   if (ship) {
-    const base = { ...identity, issue, attempt, stage: 'mono-deliver', sequence: 1, kind: 'phase', head, publishedAt: new Date().toISOString() };
+    const base = { ...identity, issue, attempt, stage: 'mono-deliver', sequence: 1, kind: 'phase', head, publishedAt };
     const capsule = phase => ({ phase, head, decisions: [], writable_roots: [f.root] });
     for (const phase of ['code', 'preflight']) atomicJson(path.join(reports, `${issue}-phase-${phase}.json`), { ...base, phase, capsule: capsule(phase) });
     atomicJson(path.join(reports, `${issue}-phase-ship.json`), { ...base, phase: 'ship', status: 'green', certificate, capsule: capsule('ship') });
@@ -1821,4 +1827,159 @@ test('Deploy waives a red Greptile app security check with an unchanged bot cert
   });
   await f.call('merge');
   assert.equal(f.read().merged, true);
+});
+
+const pr437 = readJson(new URL('./fixtures/pr437-late-greptile.json', import.meta.url));
+const lateAt = Date.parse(pr437.created_at);
+const isoLate = ms => new Date(lateAt + ms).toISOString();
+const latePublication = (head = H, offset = -1_000) => ({ head, at: lateAt + offset });
+const lateOwner = { ...pr437, id: 2, node_id: 'owner-comment', body: 'Please fix this', user: { login: 'owner', id: 1, type: 'User' } };
+const lateGuest = { ...lateOwner, node_id: 'guest-comment', user: { login: 'guest', id: 2, type: 'User' } };
+
+function addReply(data, journal, comment, kind, { head, at = 1_000, save = true } = {}) {
+  const reply = { id: comment.node_id, textDigest: digest(comment.body), kind, ...(head ? { head } : {}) };
+  const body = replyBody({ ...reply, reason: 'Решение по замечанию.' });
+  const published = { node_id: `reply-${data.issueComments.length}`, user: lateOwner.user, body, created_at: isoLate(at) };
+  data.issueComments.push(published);
+  if (save) journal.push({ reply, onHead: H, commentId: published.node_id, authorId: 1, at: Date.parse(published.created_at), publicationDigest: digest(body) });
+  return published;
+}
+
+function lateFixture(comment = pr437) {
+  const data = { snapshot: { viewer: 'owner', head: H, reviews: [], threads: [], botComments: [] },
+    pr: { user: lateOwner.user }, issueComments: [], reviewComments: [structuredClone(comment)] };
+  const journal = [], publications = [latePublication()];
+  const hasWrite = name => name === 'owner';
+  const result = (receipt, forShip = false) => lateRemarks(data, { publications, journal, hasWrite, forShip,
+    fixed: remark => verifiesLateFix(receipt, remark, data.snapshot.head) });
+  const open = receipt => result(receipt).remarks.filter(row => !row.closed).map(row => row.id);
+  return { data, journal, publications, hasWrite, result, open,
+    reply: (kind, options) => addReply(data, journal, data.reviewComments[0] ?? data.issueComments[0], kind, options) };
+}
+
+test('MONO-623: the real PR #437 remark and an unjournaled reply both hold; an edit reopens only the named remark', () => {
+  const f = lateFixture(), id = pr437.node_id;
+  f.data.snapshot.threads = [{ id: 'thread', isResolved: false, comments: [{ id, body: pr437.body }] }];
+  assert.deepEqual(f.open(), [id]);
+  const fake = f.reply('safe', { save: false });
+  assert.deepEqual(new Set(f.open()), new Set([id, fake.node_id]));
+  f.data.issueComments.length = 0;
+  f.reply('safe');
+  assert.deepEqual(f.open(), []);
+  f.data.reviewComments.push({ ...pr437, node_id: 'second', in_reply_to_id: pr437.id });
+  assert.deepEqual(f.open(), ['second']);
+  f.publications.push(latePublication(H, 2_000));
+  f.data.reviewComments[0].body += '\nP1: additional evidence';
+  f.data.reviewComments[0].updated_at = isoLate(3_000);
+  assert.deepEqual(f.open(), [id, 'second']);
+  f.reply('safe', { at: 4_000 });
+  assert.deepEqual(f.open(), ['second']);
+  f.data.reviewComments[1].created_at = f.data.reviewComments[1].updated_at = isoLate(-2_000);
+  assert.deepEqual(f.open(), []);
+  f.data.reviewComments[1].updated_at = isoLate(5_000);
+  assert.deepEqual(f.open(), ['second']);
+});
+
+for (const author of [pr437, lateOwner, lateGuest]) test(`MONO-623: danger from ${author.user.login} only clears on the named, reviewed green head`, () => {
+  const f = lateFixture(author), id = author.node_id, source = author === lateOwner ? 'owner' : 'bot';
+  f.reply('dangerous');
+  f.reply('safe', { at: 2_000 });
+  f.publications.push(latePublication(H, 3_000));
+  assert.deepEqual(f.open(), [id], 'danger is sticky even after Ship ran again and a safe reply appears');
+  f.data.snapshot.head = F;
+  f.publications.push(latePublication(F, 4_000));
+  const prRemark = { id, source, file: '(pr)', line: 1, title: 'Fix', body: author.body, urgent: true, head: H };
+  const [{ key }] = prRemarkFindings([prRemark]);
+  const receipt = { head: F, recordedAt: isoLate(3_500), prRemarks: [prRemark], review: { round: 3, outcome: 'clean-with-successors', taskChanges: [{ text: `Исправить замечание ${id}.` }],
+    record: { rounds: [{ head: F, number: 3, findingKeys: [key] }], findings: [{ key, status: 'closed', firstSeenHead: H, lastCheckedHead: F, unchecked: false },
+      { key: 'leftover', dangerCase: 'readiness', status: 'confirmed' }] } } };
+  assert.deepEqual(f.open(receipt), [id], 'a completed unrelated Ship cannot remove a dangerous remark');
+  f.reply('fixed', { head: F, at: 5_000 });
+  assert.deepEqual(f.open({ ...receipt, review: { ...receipt.review, taskChanges: [{ text: `Unrelated ${id}-other` }] } }), [id]);
+  const blocked = structuredClone(receipt);
+  blocked.review.record.findings[1].dangerCase = 'security';
+  assert.deepEqual(f.open(blocked), [id]);
+  assert.deepEqual(f.open(receipt), []);
+  f.data.snapshot.head = 'f'.repeat(40);
+  f.publications.push(latePublication(f.data.snapshot.head, 6_000));
+  assert.deepEqual(f.open(receipt), [id]);
+});
+
+test('MONO-623: late owner thread and top-level feedback survive closure and another Ship until the reply and subsequent publication', () => {
+  const f = lateFixture(lateOwner), id = lateOwner.node_id;
+  f.data.snapshot.threads.push({ id: 'owner-thread', isResolved: true, comments: [{ id, body: lateOwner.body }] });
+  assert.deepEqual(f.open(), [id]);
+  f.data.issueComments.push(f.data.reviewComments.pop());
+  f.publications.push(latePublication(H, 500));
+  f.data.snapshot.head = F;
+  f.publications.push(latePublication(F, 750));
+  assert.deepEqual(f.open(), [id]);
+  f.reply('safe');
+  assert.deepEqual(f.open(), [id], 'Ship publication must follow the reply');
+  assert.deepEqual(collectRemarks({ ...f.data, late: { publications: f.publications, hasWrite: f.hasWrite } }), [],
+    'repeat Ship sees the annotated non-dangerous owner reply, never the reply itself');
+  assert.deepEqual(lateShipSnapshot(f.data.snapshot, f.data, { publications: f.publications, hasWrite: f.hasWrite }).lateOwners, []);
+  f.publications.push(latePublication(F, 2_000));
+  assert.deepEqual(f.open(), []);
+  f.data.issueComments[0].created_at = f.data.issueComments[0].updated_at = isoLate(-2_000);
+  assert.deepEqual(f.open(), [], 'an early owner comment is not a deploy remark');
+  f.data.issueComments[0].updated_at = isoLate(3_000);
+  assert.deepEqual(f.open(), [id]);
+  const guest = lateFixture(lateGuest);
+  assert.deepEqual(guest.open(), [lateGuest.node_id]);
+  guest.reply('safe');
+  assert.deepEqual(guest.open(), [], 'a writer without repository write permissions follows the bot rule');
+});
+
+test('MONO-623: managed Deploy blocks the original PR #437 comment even with the bot response on the green certificate', async t => {
+  const f = fixture(t);
+  const certificate = `${cert(H)}\nБот: ответил`;
+  manage(f, 1, { certificate, publishedAt: isoLate(-1_000) });
+  f.mutate(s => { s.reviewComments = [pr437]; });
+  await assert.rejects(f.call('merge', { workerAttempt: 1, certificate }), new RegExp(`new remarks after Ship: ${pr437.node_id}.*pr-publications`));
+  const binding = { root: f.root, issue: f.request.issue, attempt: 1, repo: f.request.repo, pr: 1 };
+  const data = { issueComments: [] }, journal = [];
+  addReply(data, journal, pr437, 'safe');
+  f.mutate(s => { s.comments.push(...data.issueComments); });
+  await assert.rejects(f.call('merge', { workerAttempt: 1, certificate }), /new remarks after Ship/);
+  atomicJson(replyJournalFile(binding), { ...binding, replies: journal });
+  await f.call('merge', { workerAttempt: 1, certificate });
+  assert.equal(merges(f), 1);
+});
+
+test('MONO-623: reply publication reads GitHub back and journals the exact response even when POST loses its response', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-reply-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const f = lateFixture(), binding = { root, issue: 'MONO-623', attempt: 1, pr: 437, repo: 'darkdepot/mono' };
+  const grants = [path.join(root, 'reports')];
+  const load = () => ({ ...f, grants });
+  let posts = 0;
+  const json = (...args) => {
+    if (args[1] === 'user') return lateOwner.user;
+    if (args.includes('POST')) {
+      posts++;
+      f.data.issueComments.push({ node_id: 'new-reply', user: lateOwner.user, body: args.at(-1).slice('body='.length), created_at: isoLate(2_000) });
+      throw new Error('lost connection after response');
+    }
+    assert.ok(args.includes('repos/darkdepot/mono/issues/437/comments'));
+    return [structuredClone(f.data.issueComments)];
+  };
+  const input = { id: pr437.node_id, kind: 'dangerous', reason: 'Причина с проверкой.' };
+  const reply = await publishLateReply(binding, input, { load, json });
+  assert.equal(reply.reply.kind, 'dangerous');
+  assert.deepEqual(readJson(replyJournalFile(binding)).replies, [reply]);
+  assert.deepEqual(await publishLateReply(binding, input, { load, json }), reply);
+  await assert.rejects(publishLateReply(binding, { ...input, kind: 'safe' }, { load, json }), /dangerous remark requires reply --class fixed/);
+  assert.equal(posts, 1);
+});
+
+test('MONO-623: a review submitted on a new head before its Ship is early, and an edit after Ship reopens it', () => {
+  const f = lateFixture();
+  f.data.snapshot.head = F;
+  f.data.reviewComments = [];
+  f.data.reviewBodies = [{ ...lateOwner, commit_id: F, updated_at: lateOwner.created_at }];
+  f.publications.push(latePublication(F, 1_000));
+  assert.deepEqual(f.open(), []);
+  f.data.reviewBodies[0].updated_at = isoLate(2_000);
+  assert.deepEqual(f.open(), [lateOwner.node_id]);
 });

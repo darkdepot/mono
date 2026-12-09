@@ -75,6 +75,6 @@ CI and owner remarks remain gates.
 
 Conflicts, product/UX/scope decisions, unrelated dirty files or another writer's
 head change: needs-human; Deploy owns merge approval. Missing tools/auth/context:
-blocked. CI/read deadlines: timed-out/evidence-limit. Bot silence alone never
-parks a new attempt. Write Russian results/decisions/certificate yourself (dispatched:
+blocked. Red checks require a fix and another `gate.mjs ship`. Evidence
+deadlines warn while Ship waits for a confirmed result. Write Russian results/decisions/certificate yourself (dispatched:
 worker-contract Linear Writes).

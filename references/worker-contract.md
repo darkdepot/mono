@@ -51,8 +51,7 @@ denied: <worktree>/.orchestrator, same name, never both.
 
 Unique/nonempty gate names. gates-passed: exact set/all pass; blocked: nonempty
 subset/one blocked. Blocked ack precedes report (missing blocked; adverse needs-human),
-no move. Passed: no code/move/write/report. Codex wait-ack expires at ack mtime +
-ackWaitSec → write-unconfirmed. Applied read-backs update state; delivery check,
+no move. Passed: no code/move/write/report. Codex wait-ack warns after ackWaitSec and waits for consumption read-back. Applied read-backs update state; delivery check,
 no identity rerun. Resume: Codex exits; desktop/fallback retains session; all move
 read-backs and identity/check rerun. Never repeat moves. No-move retry: current
 snapshot, no ack/update. Consumption is not approval.

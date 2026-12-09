@@ -1,6 +1,12 @@
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { atomicJson, canonical, digest, flags, isMain, readJson, validateEvidenceGrants, withLock } from './runtime.mjs';
 
 export const SHIP_MARKER = '<!-- mono:ship -->';
+export const namesRemark = (text, id) => (String(text ?? '').match(/[A-Za-z0-9_.:/-]+/g) ?? [])
+  .some(token => token === id || token.replace(/\.+$/, '') === id);
 const requireThat = (condition, message) => { if (!condition) throw new Error(message); };
 
 export function pushesTo(url, repo) {
@@ -37,3 +43,96 @@ export function readPrPublications(repo, number, { includeReviews = false } = {}
     reviewComments: ghJson('api', '--paginate', '--slurp', `repos/${repo}/pulls/${number}/comments`).flat(),
     pr: ghJson('api', `repos/${repo}/pulls/${number}`), ...(includeReviews ? { reviewBodies } : {}) };
 }
+
+// This command runs at the orchestrator, with the same attempt write boundary
+// as review retries. The protected intent makes a lost POST response recoverable.
+export async function publishLateReply(binding, input, { json = ghJson, load } = {}) {
+  const { hostRunsInProgress } = await import('./review-rounds.mjs');
+  const { REPLY_LABELS, commentId, lateRemarks, replyBody, replyJournalFile, replyJournal, verifiesLateFix } = await import('./late-pr-remarks.mjs');
+  requireThat(path.isAbsolute(binding.root) && /^[A-Z][A-Z0-9]*-[1-9]\d*$/.test(binding.issue) &&
+    /^[\w.-]+\/[\w.-]+$/.test(binding.repo) && [binding.attempt, binding.pr].every(n => Number.isSafeInteger(n) && n > 0), 'root, issue, attempt, repo and PR required');
+  requireThat(/^[A-Za-z0-9_.:/-]{1,200}$/.test(input.id ?? '') && Object.hasOwn(REPLY_LABELS, input.kind) &&
+    (input.kind === 'fixed' ? /^[a-f0-9]{40}$/.test(input.head ?? '') : input.head === undefined) && input.reason?.trim(),
+  'reply requires a remark id, class, reason and head for fixed');
+  const file = replyJournalFile(binding);
+  const scope = { issue: binding.issue, attempt: binding.attempt, repo: binding.repo.toLowerCase(), pr: binding.pr };
+  return withLock(path.join(binding.root, 'launch.lock'), async () => {
+    requireThat(!hostRunsInProgress(binding.root).length, 'host verification is running; repeat pr-publications.mjs reply after it finishes');
+    const { data, publications, receipt, grants, hasWrite } = await load();
+    validateEvidenceGrants(file, grants, 'late PR reply journal');
+    const journal = replyJournal(binding, grants);
+    const state = fs.existsSync(file) ? readJson(file) : { ...scope, replies: [] };
+    requireThat(Object.entries(scope).every(([key, value]) => state[key] === value), 'reply journal belongs to another PR');
+    const fixed = remark => verifiesLateFix(receipt, remark, data.snapshot.head);
+    const { remarks, danger } = lateRemarks(data, { publications, journal, hasWrite, fixed });
+    const remark = remarks.find(item => item.id === input.id && item.comment);
+    requireThat(remark, 'late PR remark not found');
+    requireThat(input.kind !== 'safe' || !danger.has(remark.id), 'dangerous remark requires reply --class fixed on a newly reviewed green Ship head');
+    requireThat(input.kind !== 'fixed' || (input.head === data.snapshot.head && input.head !== remark.head &&
+      publications.some(item => item.head === input.head && item.at >= remark.at) && fixed(remark)),
+    'fix requires green Ship on a new head and a review round that verified this remark from «Изменение задачи»');
+    const viewer = json('api', 'user');
+    requireThat(Number.isSafeInteger(viewer?.id) && viewer.login === data.snapshot.viewer, 'reply author unavailable');
+    const reply = { id: remark.id, textDigest: remark.textDigest, kind: input.kind, ...(input.head ? { head: input.head } : {}) };
+    const reason = input.reason.trim().replaceAll('<', '&lt;').replaceAll('@', '&#64;');
+    const existing = journal.findLast(row => canonical(row.reply) === canonical(reply) && row.at >= remark.at &&
+      data.issueComments.some(comment => commentId(comment) === row.commentId && digest(comment.body) === row.publicationDigest));
+    if (existing) return existing;
+
+    const base = replyBody({ ...reply, reason });
+    const pending = state.pending ?? { reply, onHead: remark.head, reason, token: randomUUID(), authorId: viewer.id };
+    requireThat(canonical(pending.reply) === canonical(reply) && pending.reason === reason && pending.authorId === viewer.id,
+      'a different reply has a pending publication; repeat its pr-publications.mjs reply command to reconcile');
+    const body = `${base}\n<!-- mono:ship-reply publication=${pending.token} -->`;
+    if (!state.pending) {
+      atomicJson(file, { ...state, pending });
+      try { json('api', '--method', 'POST', `repos/${binding.repo}/issues/${binding.pr}/comments`, '-f', `body=${body}`); }
+      catch { /* A lost response is settled by reading the publication. */ }
+    }
+    const posted = readPrIssueComments(binding.repo, binding.pr, json)
+      .filter(comment => comment.user?.id === viewer.id && comment.body === body);
+    requireThat(posted.length === 1 && commentId(posted[0]) && Number.isFinite(Date.parse(posted[0].created_at)),
+      'reply publication unconfirmed; repeat the same pr-publications.mjs reply command to read it back');
+    const record = { reply, onHead: pending.onHead, authorId: viewer.id, commentId: commentId(posted[0]),
+      at: Date.parse(posted[0].created_at), publicationDigest: digest(body) };
+    delete state.pending;
+    atomicJson(file, { ...state, replies: [...state.replies, record] });
+    return record;
+  }, { reclaim: true });
+}
+
+async function main() {
+  const usage = 'pr-publications.mjs reply --root ROOT --issue KEY --attempt N --repo OWNER/REPO --pr N --remark ID --class safe|dangerous|fixed [--head SHA] --reason TEXT';
+  try {
+    const [command, ...rest] = process.argv.slice(2), args = flags(rest);
+    if (args.help || command === '--help' || !command) console.log(usage);
+    else {
+      requireThat(command === 'reply', usage);
+          const { confirmedShip, effectivePins, retireState } = await import('./orchestrator/command-state.mjs');
+      const { readShipSnapshot, lateFixReceipt } = await import('./gate.mjs');
+      const { validateShipCertificate } = await import('./ship-certificate.mjs');
+      const { greenShipHistory, writeAccess } = await import('./late-pr-remarks.mjs');
+      const binding = { root: args.root, issue: args.issue, attempt: Number(args.attempt), repo: args.repo, pr: Number(args.pr) };
+      const input = { id: args.remark, kind: args.class, head: args.head, reason: args.reason };
+      const load = () => {
+        const entry = readJson(path.join(binding.root, 'workers.json'))[binding.issue];
+        requireThat(entry?.attempt === binding.attempt, 'reply requires the registered attempt');
+        const retired = retireState(binding.root, binding.issue, binding.attempt);
+        requireThat(!retired.retired && !retired.unfinished, 'reply requires an active attempt');
+        const pins = effectivePins(entry);
+        const { report } = confirmedShip(binding.root, entry);
+        const ship = validateShipCertificate(report, binding.repo);
+        requireThat(ship.pr === binding.pr, 'this attempt shipped another PR');
+        const snapshot = readShipSnapshot(binding.repo, binding.pr, Infinity, null);
+        const data = { snapshot, ...readPrPublications(binding.repo, binding.pr, { includeReviews: true }) };
+        requireThat(data.pr.state === 'open' && data.pr.head?.sha === snapshot.head, 'PR moved; repeat pr-publications.mjs reply after checking the new head');
+        const grants = pins.workerWritableRoots ?? [entry.worktree, path.join(binding.root, 'reports')];
+        return { data, grants, publications: greenShipHistory({ ...binding, worktree: entry.worktree }), hasWrite: writeAccess(binding.repo),
+          receipt: input.kind === 'fixed' && report.head === snapshot.head ? lateFixReceipt(pins, entry.pins, snapshot.head) : null };
+      };
+      console.log(JSON.stringify(await publishLateReply(binding, input, { load })));
+    }
+  } catch (error) { console.error(`pr-publications: ${error.message}`); process.exitCode = 1; }
+}
+
+if (isMain(import.meta.url)) void main();

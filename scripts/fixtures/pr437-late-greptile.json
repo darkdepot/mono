@@ -1,0 +1,17 @@
+{
+  "id": 4802572204,
+  "node_id": "PRRC_kwDOSf2ZUM8AAAABHkFvrA",
+  "user": {
+    "login": "greptile-apps[bot]",
+    "type": "Bot",
+    "id": 165735046
+  },
+  "body": "<a href=\"\"><img alt=\"P2\" src=\"https://greptile-static-assets.s3.amazonaws.com/badges/p2.svg?v=9\" align=\"top\"></a> **Shallow checkouts fail settings tests**\n\nIf a shallow checkout lacks the fixed baseline commit, the new test fails at `git show` before comparing any routes. Contributors must fetch extra history to run the settings tests. Store the baseline config and role defaults beside the expected hashes so the test can run without that history.",
+  "created_at": "2026-12-04T16:25:52Z",
+  "updated_at": "2026-12-04T16:25:53Z",
+  "commit_id": "cb75f3b09376d83ae113acf51ac654194de66313",
+  "path": "scripts/settings.test.mjs",
+  "line": 74,
+  "original_line": 74,
+  "html_url": "https://github.com/darkdepot/mono/pull/437#discussion_r4802572204"
+}

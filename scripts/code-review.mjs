@@ -11,14 +11,18 @@ import { ensureClaudeLogin, claudeLoginFailure, LOGIN_FAILURE_REASON } from './c
 import { acquireHostSlot, SLOT_POLL_MS } from './host-slots.mjs';
 import { CODEX_REVIEW_TOOL_OVERRIDES, decodeChildBytes, writeCodexReviewCatalog } from './codex-review-tools.mjs';
 
+import { namesRemark } from './pr-publications.mjs';
+
 export const DANGER_CASES = ['data', 'security', 'gate-bypass', 'gate-stall', 'silent-result', 'readiness', 'unknown'];
 const text = value => typeof value === 'string' && value.trim().length > 0;
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const requireValue = (ok, message) => { if (!ok) throw new Error(message); };
 export const STRICT_DANGER = ['data', 'security', 'gate-bypass'];
 const maximumDanger = (...values) => values.includes(true) ? true : values.some(value => value !== false) ? null : false;
-// MONO-512: rounds per task attempt for every risk; the gate imports it as its ROUND_LIMIT.
+// The strict path starts advising after two rounds. The fast path spends one round per contract.
 export const ROUND_LIMIT = 2;
+export const blocksReviewLanding = finding => STRICT_DANGER.includes(finding.dangerCase) ||
+  (finding.class === 'pr-remark' && ['owner', 'ci'].includes(finding.source));
 const WEIGHTS = ['P0', 'P1', 'P2', 'P3'];
 const heaviest = (...weights) => weights.filter(weight => WEIGHTS.includes(weight)).sort()[0];
 // MONO-512 merge rules: the weight that gates (checker or not, blocking or not) is the heaviest any report or check gave,
@@ -935,10 +939,9 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
   try {
     requireValue(path.isAbsolute(worktree ?? '') && /^[a-f0-9]{40}$/.test(head) && /^[a-f0-9]{40}$/.test(base) && text(contract), 'absolute worktree, immutable head/base and task contract required');
     requireValue(['tiny', 'standard', 'deep', 'risky', 'riskyCritical'].includes(risk), 'unknown risk class');
-    // MONO-512: the gate passes the limit it allows, ROUND_LIMIT for every risk; there is no extra round.
+    // Keep the request field compatible. It now names the advisory threshold.
     const roundLimit = input.roundLimit === undefined ? ROUND_LIMIT : input.roundLimit;
     requireValue(roundLimit === ROUND_LIMIT, `invalid round limit: ${ROUND_LIMIT}`);
-    requireValue(number <= roundLimit, `${ROUND_LIMIT}-round limit reached for this task attempt`);
     const contractDigest = digest(contract);
     // MONO-502: a commit `a` the review may build on: an ancestor of (or equal to) `b`.
     const ancestor = (a, b) => { try { return a === b || git(worktree, ['merge-base', a, b]).trim() === a; } catch { return false; } };
@@ -1217,7 +1220,10 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     // checker whatever its weight: only the checker may raise it again.
     // Once routed to the checker a finding keeps needing it until the checker closes it: reviewer silence alone never does.
     const routed = finding => { const saved = merged.get(finding.key); return saved?.needsChecker === true && !['closed', 'rejected'].includes(saved.status); };
-    const toCheck = risk.startsWith('risky') ? findings.filter(finding => serious(finding) || routed(finding) || rejudge.has(finding.key)) : [];
+    const lateFix = finding => finding.class === 'pr-remark' && serious(finding) &&
+      contract.split('\n\n## Изменение задачи ').slice(1).some(change => namesRemark(change, finding.anchor.split(' ').at(-1)));
+    const toCheck = findings.filter(finding => lateFix(finding) ||
+      (risk.startsWith('risky') && (serious(finding) || routed(finding) || rejudge.has(finding.key))));
     const existsAt = (revision, file, blobOnly = true) => git(worktree, ['ls-tree', '-z', revision, '--', file]).split('\0')
       .some(row => row.slice(row.indexOf('\t') + 1) === file && (!blobOnly || row.includes(' blob ')));
     const evidenceAt = revision => [...new Set(findings.map(finding => finding.file))].map(file => {
@@ -1313,14 +1319,15 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     const current = [...merged.values()].map(finding => ownScope(finding) && finding.outOfContract ? { ...finding, outOfContract: false } : finding);
     const active = current.filter(finding => !['closed', 'rejected'].includes(finding.status));
     // An owner's instruction on the PR stays blocking until it is done, whatever its origin.
-    const ownerRemark = finding => finding.class === 'pr-remark' && finding.source === 'owner';
     // Unchecked: P2/P3 of the task, and anything the reviewer marked older code, leave as successors and never block.
-    const minorUnchecked = finding => finding.unchecked === true && !ownerRemark(finding) &&
+    const minorUnchecked = finding => finding.unchecked === true && !blocksReviewLanding(finding) &&
       ((!serious(finding) && finding.origin !== 'pre-existing') || finding.reviewerOrigin === 'preexisting');
-    const blocking = active.filter(finding => !minorUnchecked(finding) && (finding.outcome === 'unresolved' || finding.origin !== 'pre-existing' || ownerRemark(finding)));
+    const blocking = active.filter(finding => blocksReviewLanding(finding) || (!minorUnchecked(finding) && (finding.outcome === 'unresolved' || finding.origin !== 'pre-existing')));
     // A round only lists successors; after merge the task's Linear writer files them (references/review-admission.md).
-    const successors = active.filter(finding => minorUnchecked(finding) || (finding.origin === 'pre-existing' && finding.danger) || (number >= ROUND_LIMIT && blocking.includes(finding) && !finding.danger && !(serious(finding) && finding.origin !== 'pre-existing')));
-    const outcome = unreviewedFiles.size ? 'not-reviewed' : blocking.length || current.some(finding => finding.outOfContract || finding.riskRaised) || successors.length ? 'not-converged' : 'clean';
+    const earlySuccessors = active.filter(finding => !blocksReviewLanding(finding) &&
+      (minorUnchecked(finding) || (finding.origin === 'pre-existing' && finding.danger)));
+    const successors = risk.startsWith('risky') && number >= ROUND_LIMIT ? active.filter(finding => !blocksReviewLanding(finding)) : earlySuccessors;
+    const outcome = unreviewedFiles.size ? 'not-reviewed' : blocking.length || current.some(finding => finding.outOfContract || finding.riskRaised) || earlySuccessors.length ? 'not-converged' : 'clean';
     const round = { number, head, base, scope: context.scope, checkerMergesSeparated: checker.mergesSeparated, binaryFiles, reviewedFiles: [...covered].filter(file => !unreviewedFiles.has(file)), findingKeys: checked.map(verdict => verdict.key), outcome, costs, ...(reviewPair ? { reviewPair } : {}), ...(reused.length ? { reusedGroups: reused } : {}) };
     return { ...record, schemaVersion: 1, reviewPair, interrupted: false, base, contractDigest, rounds: [...record.rounds, round], findings: current, round, outcome,
       successorKeys: successors.map(finding => finding.key), binaryFiles, unreviewedFiles: [...unreviewedFiles], costs, host: host(), ...(outcome === 'not-reviewed' ? { cause: 'review' } : {}) };
