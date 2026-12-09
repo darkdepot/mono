@@ -153,8 +153,9 @@ export async function dispatchWorker(directory, base, claude, env, refuseJudge =
   fs.writeFileSync(path.join(worktree, "marker.test"), "wall-probe\n");
 
   const extra = path.join(directory, "grants.json");
-  writeJson(extra, [path.join(directory, "tmp")]);
-  fs.mkdirSync(path.join(directory, "tmp"));
+  const temporary = path.join(directory, "t");
+  writeJson(extra, [temporary]);
+  fs.mkdirSync(temporary);
   writeWatcherFixture(root, childEnv);
   const dispatch = path.join(copy, "scripts/orchestrator/dispatch.mjs");
   const child = spawn(process.execPath, [dispatch, "--issue", probeIssue, "--root", root, "--config", config,

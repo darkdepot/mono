@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -268,7 +269,7 @@ function finishQa({ identity, config, opened, expected, expectedFile, output, sh
 export async function launchGptQa(identity, options) {
   const launchOptions = { role: 'qa', host: 'claude-code', delegated: true, file: options.config, expectedEngine: 'codex' };
   const route = await prepareAgentLaunch(launchOptions);
-  const workspace = fs.mkdtempSync(path.join(fs.realpathSync('/tmp'), 'mono-qa-gpt-'));
+  const workspace = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'mono-qa-gpt-'));
   const started = Date.now();
   let deadline = started + 120 * 60 * 1000;
   const timeLeft = () => {

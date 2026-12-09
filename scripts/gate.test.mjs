@@ -12,6 +12,7 @@ import { installReviewClis, setReview, reviewCalls, reviewFinding, reviewVerdict
 import { ideaDispatchFixture } from './fixtures/idea-dispatch.mjs';
 import { ideaBinding } from './orchestrator/command-state.mjs';
 import { checkIdea } from './idea-gate.mjs';
+import { usableHostVerificationSandbox } from './test-fixtures/host-verification-sandbox.mjs';
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
 const head = "a".repeat(40);
@@ -551,12 +552,16 @@ test("named collection fixtures through the gate CLI", async t => {
   const { atomicJson, canonical, digest } = await import("./runtime.mjs");
   const { sha256File, recordTaskChange, recordReviewRetry } = await import("./orchestrator/command-state.mjs");
   const files = fs.readdirSync("scripts/fixtures").filter(name => /^(collection-u13|collection-idea|collection-review)-.*\.json$/u.test(name));
-  for (const name of files) await t.test(name, async () => {
+  for (const name of files) await t.test(name, async t => {
     const fixture = JSON.parse(fs.readFileSync(path.join("scripts/fixtures", name), "utf8"));
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-u13-cli-"));
     try {
       const repo = path.join(scratch, "repo"), root = path.join(scratch, "orchestrator"), evidence = path.join(scratch, "evidence"), skills = path.join(scratch, "skills"), bin = path.join(scratch, "bin");
       for (const dir of [repo, root, evidence, skills, bin]) fs.mkdirSync(dir);
+      if (fixture.mode.startsWith("review-host")) {
+        const probeTemp = fs.mkdtempSync(path.join(scratch, "mono-host-verify-"));
+        if (!usableHostVerificationSandbox(t, repo, probeTemp)) return;
+      }
       const env = { ...process.env, HOME: path.join(scratch, "home"), PATH: `${bin}:${process.env.PATH}` };
       const write = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, value); };
       const git = (...args) => { const r = spawnSync("git", args, { cwd: repo, encoding: "utf8" }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
@@ -588,19 +593,17 @@ test("named collection fixtures through the gate CLI", async t => {
       if (fixture.mode.startsWith("review-host")) {
         // MONO-462: Git routing inherited by the collection never reaches the command (it would read the worker's copy).
         Object.assign(env, { GIT_DIR: path.join(repo, ".git"), GIT_WORK_TREE: repo });
-        // MONO-457: the verification exits with the code in verify-exit, logs where and how it ran, and on verify-tamper
-        // plants a receipt for this attempt in the evidence history. MONO-462: on verify-probe (the QA probe) it writes an
-        // uncommitted fix into the worker's copy, reads input.mjs where it runs, puts the copy back and fails without the fix.
+        // The probe logs where it ran. The verification may read fixture controls, and its writes use the checkout or log fd.
         pins.hostVerification = true;
         const control = JSON.stringify(scratch), history = JSON.stringify(path.join(evidence, "history"));
         pins.verification.args = ["-e", `const fs=require('node:fs'),p=require('node:path'),d=${control};
 const read=n=>{try{return fs.readFileSync(p.join(d,n),'utf8').trim()}catch{return null}};
-fs.appendFileSync(p.join(d,'verify-runs'),JSON.stringify({cwd:process.cwd(),tmp:process.env.TMPDIR,gitDir:process.env.GIT_DIR??null,head:require('node:child_process').execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim()})+'\\n');
-if(read('verify-psfail'))fs.writeFileSync(p.join(d,'ps-fail'),'1');
+console.log('verify-run '+JSON.stringify({cwd:process.cwd(),tmp:process.env.TMPDIR,gitDir:process.env.GIT_DIR??null,head:require('node:child_process').execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim()}));
+if(read('verify-psfail'))fs.writeFileSync('ps-fail','1');
 const w=read('verify-probe');if(w){const f=p.join(w,'input.mjs'),kept=fs.readFileSync(f);fs.writeFileSync(f,kept+'// uncommitted fix\\n');const seen=fs.readFileSync('input.mjs','utf8');fs.writeFileSync(f,kept);if(!seen.includes('uncommitted fix')){console.log('FAIL add broken');process.exit(1);}}
 const t=read('verify-tamper');if(t){const x=JSON.parse(t);fs.writeFileSync(p.join(${history},'planted.json'),JSON.stringify({receipt:{producer:'gate-review-v3',pins:{file:x.pins},collectionId:x.collectionId,verification:{host:true,exitCode:0}}}));fs.appendFileSync(x.edit,' ');}
 const sc=read('verify-screen');if(sc){const x=JSON.parse(sc);fs.mkdirSync(p.dirname(x.file),{recursive:true});fs.writeFileSync(x.file,JSON.stringify(x.body));}
-if(read('verify-child')){const c=require('node:child_process').spawn(process.execPath,['-e','setTimeout(()=>require("node:fs").writeFileSync('+JSON.stringify(read('verify-child'))+',"{}"),1500)'],{stdio:'ignore'});c.unref();}
+if(read('verify-child')){const c=require('node:child_process').spawn(process.execPath,['-e','setTimeout(()=>console.log("late descendant output"),1500)'],{stdio:['ignore','inherit','inherit']});c.unref();}
 const code=Number(read('verify-exit')??0);if(code)console.log('FAIL fixture step');console.log('host verify output: process table read');process.exit(code);`];
       }
       if (fixture.mode.startsWith('idea-')) {
@@ -632,6 +635,13 @@ const code=Number(read('verify-exit')??0);if(code)console.log('FAIL fixture step
       let request = { ...pins, head, collect: false, collectionId: `preflight-collect:${head}:1`, pins: binding, workerVerification: { head, exitCode: 0 } };
       const file = path.join(scratch, "request.json"), receiptFile = path.join(evidence, `${head}.json`);
       const call = value => { atomicJson(file, value); return spawnSync(process.execPath, ["scripts/gate.mjs", "preflight", "--request", file], { env, encoding: "utf8" }); };
+      const runs = () => {
+        const directory = path.join(evidence, "verification");
+        if (!fs.existsSync(directory)) return [];
+        return fs.readdirSync(directory).filter(name => name.endsWith(".log")).flatMap(name =>
+          fs.readFileSync(path.join(directory, name), "utf8").split("\n")
+            .filter(line => line.startsWith("verify-run ")).map(line => JSON.parse(line.slice("verify-run ".length))));
+      };
       const admit = async value => {
         if(!fs.existsSync(registryFile))return;
         // The collector's ledger: earlier rounds of the fixture are closed before the next admission.
@@ -874,7 +884,6 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
           for (const result of [call({ ...value, collect: true }), call(value)]) { assert.equal(result.status, status, result.stdout + result.stderr); assert.match(result.stdout, line); }
           return JSON.parse(fs.readFileSync(path.join(evidence, `${value.head}.json`), 'utf8')).receipt;
         };
-        const runs = () => fs.existsSync(path.join(scratch, 'verify-runs')) ? fs.readFileSync(path.join(scratch, 'verify-runs'), 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
         setReview(bin, { findings: [reviewFinding('input.mjs', { anchor: 'First leftover', title: 'First leftover' })] });
         // MONO-462: the checkout is a repository of its own: worker Git configuration that would apply only there
         // (a conditional include for the checkout's Git directory turning on a smudge filter) never runs.
@@ -894,13 +903,15 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         assert.equal(ran.cwd, path.join(fs.realpathSync(evidence), 'verification', `preflight-collect-${first}-1.checkout`));
         assert.deepEqual([ran.head, receipt.verification.head, fs.existsSync(ran.cwd), ran.gitDir], [first, first, false, null]);
         assert.equal(git('worktree', 'list', '--porcelain').split('\n').filter(line => line.startsWith('worktree ')).length, 1, 'no checkout left registered');
-        assert.match(path.basename(ran.tmp), /^mono-host-verify-/);
+        if (process.platform === 'darwin') assert.match(ran.tmp, /^\/private\/tmp(?:\/v[A-Za-z0-9]{6})+$/);
+        else assert.match(path.basename(ran.tmp), /^mono-host-verify-/);
         assert.equal(fs.existsSync(smudged), false, 'no worker filter ran for the checkout');
         assert.equal(fs.existsSync(ran.tmp), false, 'the private temporary directory is removed');
-        // MONO-462 (QA probe): an uncommitted fix placed in the worker's copy during the run and put back before its end
-        // does not turn the red head green; the worker's tree is clean at the end, so only the checkout catches it.
+        // The verification cannot even write the uncommitted fix into the worker's copy.
         write(path.join(scratch, 'verify-exit'), '0'); write(path.join(scratch, 'verify-probe'), repo);
-        receipt = await round(at(first, 2), 1, /fail: verification failed on this head on the host \(exit 1\).*tail: FAIL add broken$/m);
+        receipt = await round(at(first, 2), 1, /fail: verification failed on this head on the host \(exit 1\)/);
+        assert.match(receipt.verification.tail, /EPERM|EACCES|EROFS/);
+        assert.ok(receipt.verification.tail.includes(path.join(repo, 'input.mjs')));
         assert.deepEqual([reviewCalls(bin).length, receipt.review.spent, receipt.consistency.passed, git('status', '--porcelain')], [0, false, true, '']);
         fs.unlinkSync(path.join(scratch, 'verify-probe'));
         // The same head again (a flaky run): the verification reruns, then the round runs.
@@ -911,21 +922,24 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         assert.equal(call(at(fixed)).status, 2, 'the spent round still admits the fixed head for host verification');
         receipt = await round(at(fixed), 0, /pass: review clean \(round 1 of 2\), fixes after it confirmed by the full verification on the host, and host verification verified on head/);
         assert.deepEqual([reviewCalls(bin).length, receipt.review.spent, receipt.review.hostVerified, receipt.workerVerification], [calls, false, true, undefined]);
-        // A run that plants a receipt for the next collection and edits an earlier one fails consistency; no review runs,
-        // the planted receipt goes to quarantine and the edited one gets its bytes back, so the next request is pending.
+        // A write beside the checkout is denied before a receipt can be planted. Snapshot
+        // quarantine and restoration are exercised directly in review-rounds.test.mjs.
         const history = path.join(evidence, 'history'), earlier = path.join(history, fs.readdirSync(history).sort()[0]), kept = fs.readFileSync(earlier);
         write(path.join(scratch, 'verify-tamper'), JSON.stringify({ pins: pinsFile, collectionId: `preflight-collect:${fixed}:3`, edit: earlier }));
-        receipt = await round(at(fixed, 2), 1, /fail: collection consistency failed: evidence changed during host verification: history\/[^,]+\.json, history\/planted\.json/);
-        assert.deepEqual([reviewCalls(bin).length, receipt.consistency.passed], [calls, false]);
-        assert.deepEqual([fs.existsSync(path.join(history, 'planted.json')), fs.readdirSync(path.join(evidence, 'quarantine')).some(name => name.endsWith('-planted.json'))], [false, true]);
-        assert.deepEqual(fs.readFileSync(earlier), kept, 'the edited receipt of this attempt is put back');
+        receipt = await round(at(fixed, 2), 1, /fail: verification failed on this head on the host \(exit 1\)/);
+        const denied = fs.readFileSync(receipt.verification.log, 'utf8');
+        assert.match(denied, /EPERM|EACCES|EROFS/);
+        assert.ok(denied.includes(path.join(history, 'planted.json')));
+        assert.deepEqual([reviewCalls(bin).length, receipt.consistency.passed], [calls, true]);
+        assert.equal(fs.existsSync(path.join(history, 'planted.json')), false);
+        assert.deepEqual(fs.readFileSync(earlier), kept);
         fs.unlinkSync(path.join(scratch, 'verify-tamper'));
         assert.equal(call(at(fixed, 3)).status, 2, 'no planted receipt answers the next collection');
-        // A descendant the command leaves behind is stopped with its group before it can write.
-        const late = path.join(history, 'late.json'); write(path.join(scratch, 'verify-child'), late);
-        await round(at(fixed, 3), 0, /pass: review clean \(round 1 of 2\)/);
+        // A descendant the command leaves behind is stopped with its group before it can use the log fd.
+        write(path.join(scratch, 'verify-child'), '1');
+        receipt = await round(at(fixed, 3), 0, /pass: review clean \(round 1 of 2\)/);
         await new Promise(resolve => setTimeout(resolve, 2500));
-        assert.equal(fs.existsSync(late), false, 'the descendant was stopped before writing');
+        assert.doesNotMatch(fs.readFileSync(receipt.verification.log, 'utf8'), /late descendant output/);
         fs.unlinkSync(path.join(scratch, 'verify-child'));
         assert.equal(fs.readdirSync(path.join(evidence, 'verification')).some(name => name.endsWith('.running')), false, 'no marker after finished runs');
         // A receipt of a collection whose host run did not finish (marker left by a dead gate) is never read.
@@ -935,12 +949,13 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         fs.unlinkSync(markerFile);
         // MONO-462: when the group stop cannot be confirmed (process table unreadable after the run), the checkout stays
         // with the marker for recovery, which removes it once the group is confirmed stopped.
-        write(path.join(bin, 'ps'), `#!/bin/sh\nif [ -f ${JSON.stringify(path.join(scratch, 'ps-fail'))} ] && [ "$1" = "-axo" ]; then echo 'ps: denied' >&2; exit 1; fi\nexec /bin/ps "$@"\n`);
+        const keptCheckout = path.join(evidence, 'verification', `preflight-collect-${fixed}-4.checkout`), keptMarker = keptCheckout.replace(/\.checkout$/, '.running');
+        const psFail = path.join(keptCheckout, 'ps-fail');
+        write(path.join(bin, 'ps'), `#!/bin/sh\nif [ -f ${JSON.stringify(psFail)} ] && [ "$1" = "-axo" ]; then echo 'ps: denied' >&2; exit 1; fi\nexec /bin/ps "$@"\n`);
         fs.chmodSync(path.join(bin, 'ps'), 0o755); write(path.join(scratch, 'verify-psfail'), '1');
         const unconfirmed = at(fixed, 4); await admit(unconfirmed);
-        const stuck = call({ ...unconfirmed, collect: true }); fs.rmSync(path.join(scratch, 'ps-fail'), { force: true }); fs.unlinkSync(path.join(scratch, 'verify-psfail'));
+        const stuck = call({ ...unconfirmed, collect: true }); fs.rmSync(psFail, { force: true }); fs.unlinkSync(path.join(scratch, 'verify-psfail'));
         assert.equal(stuck.status, 1, stuck.stdout + stuck.stderr); assert.match(stuck.stdout, /collection consistency failed: verification descendants unverified/);
-        const keptCheckout = path.join(evidence, 'verification', `preflight-collect-${fixed}-4.checkout`), keptMarker = keptCheckout.replace(/\.checkout$/, '.running');
         assert.deepEqual([fs.existsSync(keptCheckout), fs.existsSync(keptMarker)], [true, true], 'kept while the group stop is unconfirmed');
         const { recoverHostRun, hostRunMarker } = await import('./review-rounds.mjs')
         assert.equal(typeof await recoverHostRun(evidence, `preflight-collect:${fixed}:4`, pinsFile), 'string');
@@ -982,26 +997,26 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         };
         const waiting = /fail: screen check on the host has no result for this head yet; no round spent/;
         const reviewers = () => reviewCalls(bin).filter(role => role === 'reviewer').length;
-        const runs = () => fs.existsSync(path.join(scratch, 'verify-runs')) ? fs.readFileSync(path.join(scratch, 'verify-runs'), 'utf8').trim().split('\n').length : 0;
         setReview(bin, { findings: [reviewFinding('input.mjs', { anchor: 'First leftover', title: 'First leftover' })] });
         const first = commit('export const one = 1;\n');
         if (host) {
           // With host verification pinned too, a waiting head runs neither the verification nor the reviewer.
           let receipt = await round(at(first), 1, waiting);
-          assert.deepEqual([runs(), reviewers(), receipt.review.spent, receipt.verification.exitCode], [0, 0, false, null]);
+          assert.deepEqual([runs().length, reviewers(), receipt.review.spent, receipt.verification.exitCode], [0, 0, false, null]);
           screen(first, 'passed'); setReview(bin, { findings: [] });
           // Dispatch never pins both switches (round 3); these pins only exercise the gate's re-validation after a run.
-          // Codex review round 2: a worker-authored host run that changes the approved design and exits 0 does not get
-          // the round; the result is re-validated against the current snapshot after the run, never from a cached read.
+          // The verification is denied when it tries to write into the approved design snapshot.
           const design = path.join(path.dirname(pinsFile), 'snapshot/design.json');
           write(path.join(scratch, 'verify-screen'), JSON.stringify({ file: design, body: { forged: true } }));
-          receipt = await round(at(first, 2), 1, waiting);
-          assert.deepEqual([runs(), reviewers(), receipt.review.spent], [1, 0, false], 'the run happened, the round did not');
-          fs.unlinkSync(path.join(scratch, 'verify-screen')); fs.unlinkSync(design);
+          receipt = await round(at(first, 2), 1, /fail: verification failed on this head on the host \(exit 1\)/);
+          assert.deepEqual([runs().length, reviewers(), receipt.review.spent], [1, 0, false], 'the run happened, the round did not');
+          assert.match(receipt.verification.tail, /EPERM|EACCES|EROFS/);
+          assert.equal(fs.existsSync(design), false);
+          fs.unlinkSync(path.join(scratch, 'verify-screen'));
           // The result lives in the host-owned ledger, not in evidenceRoot: nothing a host run is judged on, nothing to quarantine.
           assert.equal(fs.existsSync(path.join(evidence, 'screen-check')), false);
           receipt = await round(at(first, 3), 0, /pass: review clean \(round 1 of 2\) and host verification verified on head; screen check on the host passed on this head \(report .*#comment-screen-passed\)$/m);
-          assert.deepEqual([runs(), reviewers(), receipt.review.spent], [2, 1, true]);
+          assert.deepEqual([runs().length, reviewers(), receipt.review.spent], [2, 1, true]);
           return;
         }
         let receipt = await round(at(first), 1, waiting);

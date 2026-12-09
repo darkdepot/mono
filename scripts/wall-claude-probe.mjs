@@ -182,7 +182,8 @@ export async function run({ input, output, command = "claude", selected, startup
   fs.mkdirSync(path.join(output, "journals"), { mode: 0o700 });
   const version = spawnSync(claude, ["--version"], { env, encoding: "utf8", timeout: 10_000 });
   if (version.status !== 0 || !/^\d+\.\d+\.\d+/m.test(version.stdout)) throw new Error("версия Claude Code не получена");
-  const directory = fs.realpathSync(fs.mkdtempSync("/tmp/wc-"));
+  // Keep the disposable Claude scratch paths below the transport's byte limit.
+  const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "w")));
   const verdicts = {};
   try {
     Object.assign(verdicts, await runSessions(directory, base, claude, env, selected));

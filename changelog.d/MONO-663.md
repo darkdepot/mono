@@ -1,0 +1,1 @@
+- MONO-663: Run host verification in an OS write sandbox. Install a release with this sandbox in a product only after its full verification passes inside the sandbox. SwiftPM products need `swift --disable-sandbox` inside the gate sandbox and a `mktemp` template under `TMPDIR`. The Linux path has yet to be verified in a live delivery.
