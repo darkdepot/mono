@@ -232,7 +232,7 @@ test("MONO-483 host run: planted, edited or removed review retries and task chan
 
 // MONO-502: the review gate reads an earlier attempt's history receipts (their record carries over), so a host
 // run of a later attempt that plants or edits one bound to the earlier attempt is touched evidence: edited ones are put
-// back, planted ones quarantined; another issue's receipts stay out of it.
+// back, planted ones quarantined. MONO-668 applies the same rule to all receipts in covered history.
 test("MONO-502 host run: a planted or edited history receipt of an earlier attempt of the issue is touched evidence", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-source-receipts-")), evidence = path.join(root, "evidence"), history = path.join(evidence, "history");
   try {
@@ -254,7 +254,8 @@ test("MONO-502 host run: a planted or edited history receipt of an earlier attem
     const third = `preflight-collect:${head}:3`;
     openHostRun(evidence, third, pinsFile);
     seal("foreign", "MONO-998-a1", "clean");
-    assert.equal(settleHostRun(evidence, third, pinsFile).touched, null, "another issue's new receipt is not this run's");
+    assert.match(settleHostRun(evidence, third, pinsFile).touched, /history\/foreign\.json/);
+    assert.equal(fs.existsSync(path.join(history, "foreign.json")), false, "a new receipt in covered history is quarantined");
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
