@@ -91,8 +91,9 @@ function workerFlags(entry, roots) {
 }
 
 function invocation(entry, { reportsDir, roots, prompt, resume, flags = workerFlags(entry, roots) }) {
-  const args = resume ? ["exec", "resume", entry.thread_id, "--json"] : ["exec", "--json", "--cd", entry.worktree];
-  if (!resume) args.push("--add-dir", reportsDir);
+  const threadId = resume && entry.thread_id;
+  const args = threadId ? ["exec", "resume", threadId, "--json"] : ["exec", "--json", "--cd", entry.worktree];
+  if (!threadId) args.push("--add-dir", reportsDir);
   args.push(...flags, prompt);
   return { command: "codex", args };
 }

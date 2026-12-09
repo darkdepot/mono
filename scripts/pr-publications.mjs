@@ -111,7 +111,7 @@ async function main() {
     if (args.help || command === '--help' || !command) console.log(usage);
     else {
       requireThat(command === 'reply', usage);
-          const { confirmedShip, effectivePins, retireState } = await import('./orchestrator/command-state.mjs');
+      const { confirmedShip, effectivePins, retireState } = await import('./orchestrator/command-state.mjs');
       const { readShipSnapshot, lateFixReceipt } = await import('./gate.mjs');
       const { validateShipCertificate } = await import('./ship-certificate.mjs');
       const { greenShipHistory, writeAccess } = await import('./late-pr-remarks.mjs');
@@ -123,15 +123,23 @@ async function main() {
         const retired = retireState(binding.root, binding.issue, binding.attempt);
         requireThat(!retired.retired && !retired.unfinished, 'reply requires an active attempt');
         const pins = effectivePins(entry);
-        const { report } = confirmedShip(binding.root, entry);
-        const ship = validateShipCertificate(report, binding.repo);
-        requireThat(ship.pr === binding.pr, 'this attempt shipped another PR');
+        const grants = pins.workerWritableRoots ?? [entry.worktree, path.join(binding.root, 'reports')];
+        const shipBinding = { ...binding, worktree: entry.worktree, grants };
+        let fixedHead;
+        if (input.kind === 'fixed') {
+          const { report } = confirmedShip(binding.root, entry);
+          const ship = validateShipCertificate(report, binding.repo);
+          requireThat(ship.pr === binding.pr, 'this attempt shipped another PR');
+          fixedHead = report.head;
+        } else {
+          requireThat(greenShipHistory({ ...shipBinding, currentAttemptOnly: true }).length,
+            'reply requires a confirmed green Ship publication for this PR and attempt');
+        }
         const snapshot = readShipSnapshot(binding.repo, binding.pr, Infinity, null);
         const data = { snapshot, ...readPrPublications(binding.repo, binding.pr, { includeReviews: true }) };
         requireThat(data.pr.state === 'open' && data.pr.head?.sha === snapshot.head, 'PR moved; repeat pr-publications.mjs reply after checking the new head');
-        const grants = pins.workerWritableRoots ?? [entry.worktree, path.join(binding.root, 'reports')];
-        return { data, grants, publications: greenShipHistory({ ...binding, worktree: entry.worktree, grants }), hasWrite: writeAccess(binding.repo),
-          receipt: input.kind === 'fixed' && report.head === snapshot.head ? lateFixReceipt(pins, entry.pins, snapshot.head) : null };
+        return { data, grants, publications: greenShipHistory(shipBinding), hasWrite: writeAccess(binding.repo),
+          receipt: fixedHead === snapshot.head ? lateFixReceipt(pins, entry.pins, snapshot.head) : null };
       };
       console.log(JSON.stringify(await publishLateReply(binding, input, { load })));
     }

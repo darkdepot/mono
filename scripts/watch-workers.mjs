@@ -1218,7 +1218,7 @@ function checkPhase(log, entry, nowMs) {
           recordGreenShip({ root: args.root, worktree: entry.worktree, grants }, confirmed);
         } catch (error) {
           warnOnce(`green Ship publication unconfirmed for ${entry.issue}: ${error.message}`);
-          return false;
+          return { awaitingGreenShip: true };
         }
       }
       emittedReportVersions.set(file, version);
@@ -1394,7 +1394,7 @@ function scan() {
     emitDeliveryWarnings(registryEntry, gateAck, nowMs);
     checkReport(log, report, nowMs);
     const waitingOnPhase = checkPhase(attemptLog, registryEntry, nowMs);
-    checkStop(attemptLog, registryEntry, report, waitingOnPhase?.latest ?? null, nowMs);
+    if (!waitingOnPhase?.awaitingGreenShip) checkStop(attemptLog, registryEntry, report, waitingOnPhase?.latest ?? null, nowMs);
     if (!waitingOnPhase?.waiting) checkLog(attemptLog, gateAck, report, registry, nowMs, waitingOnPhase?.pending);
   }
   checkRegistry(registry, nowMs);

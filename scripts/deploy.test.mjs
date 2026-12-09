@@ -19,6 +19,8 @@ import { prRemarkFindings } from './code-review.mjs';
 import { lateShipSnapshot } from './gate.mjs';
 import { greenShipHistory, recordGreenShip, lateRemarks, replyBody, replyJournalFile, verifiesLateFix } from './late-pr-remarks.mjs';
 import { publishLateReply } from './pr-publications.mjs';
+import { openHostRun, settleHostRun } from './review-rounds.mjs';
+import { sha256File } from './orchestrator/command-state.mjs';
 
 const H = 'a'.repeat(40), M = 'b'.repeat(40), F = 'c'.repeat(40), FM = 'd'.repeat(40), OLD = 'e'.repeat(40);
 const T = Date.parse('2026-11-15T10:00:00Z');
@@ -66,6 +68,10 @@ if(name==='gh') {
  if(endpoint?.includes('/collaborators/')) send({permission:endpoint.includes('/owner/')?'write':'read'});
  if(endpoint?.includes('/rules/')) send(s.requiredRules || []);
  if(endpoint?.endsWith('/reviews')) send([s.reviews]);
+ if(endpoint?.includes('/issues/')&&endpoint.endsWith('/comments')&&a.includes('POST')) {
+  const reply={node_id:'fixture-reply',user:{login:'owner',id:1},body:a.at(-1).slice('body='.length),created_at:new Date(s.clock).toISOString()};
+  s.comments.push(reply); send(reply);
+ }
  if(endpoint?.endsWith('/comments')) send([endpoint.includes('/issues/')?s.comments:s.reviewComments]);
  if(endpoint?.endsWith('/commits')) send([s.commitHistory||[]]);
  if(endpoint?.endsWith('/files')) { if(s.filesError) fail('PR file list unavailable'); send([s.files]); }
@@ -1981,6 +1987,58 @@ test('MONO-623: Deploy needs the host publication and blocks a re-opened early o
   f.mutate(s => { s.threads[0].isResolved = true; });
   await f.call('merge', { workerAttempt: 1 });
   assert.equal(merges(f), 1);
+});
+
+test('MONO-623: the Ship observer waits for host verification of another attempt', t => {
+  const f = fixture(t), entry = manage(f, 1, { observed: false });
+  const report = readJson(path.join(f.root, 'reports', `${entry.issue}-phase-ship.json`));
+  const evidenceRoot = path.join(f.root, 'evidence');
+  const otherPins = path.join(f.root, 'dispatch', 'MONO-999-a1', 'pins.json');
+  atomicJson(otherPins, { evidenceRoot });
+  const collectionId = `preflight-collect:${F}:1`;
+  const record = () => recordGreenShip({ root: f.root, worktree: entry.worktree }, report);
+  const publications = () => greenShipHistory({ ...entry, root: f.root, repo: f.request.repo, pr: 1 });
+  openHostRun(evidenceRoot, collectionId, otherPins);
+  assert.throws(record, /host verification/);
+  assert.deepEqual(publications(), []);
+  assert.equal(settleHostRun(evidenceRoot, collectionId, otherPins).touched, null);
+  record();
+  const first = publications();
+  openHostRun(evidenceRoot, collectionId, otherPins);
+  assert.throws(() => recordGreenShip({ root: f.root, worktree: entry.worktree },
+    { ...report, sequence: report.sequence + 1 }), /host verification/);
+  assert.equal(settleHostRun(evidenceRoot, collectionId, otherPins).touched, null);
+  assert.equal(first.length, 1);
+  assert.deepEqual(publications(), first);
+});
+
+test('MONO-623: the reply command classifies a late owner remark after repeat Ship parks', t => {
+  const f = fixture(t), entry = manage(f, 1, { publishedAt: isoLate(-1_000) });
+  const pinsFile = path.join(f.root, 'dispatch', `${entry.issue}-a1`, 'pins.json');
+  atomicJson(pinsFile, { baseRef: 'origin/main' });
+  atomicJson(path.join(f.root, 'workers.json'), { [entry.issue]: {
+    ...entry, pins: { file: pinsFile, digest: sha256File(pinsFile) }
+  } });
+  const reportFile = path.join(f.root, 'reports', `${entry.issue}-phase-ship.json`);
+  const { certificate, ...green } = readJson(reportFile);
+  atomicJson(reportFile, { ...green, status: 'parked', sequence: green.sequence + 1 });
+  const remark = { ...lateOwner, created_at: isoLate(0), updated_at: isoLate(0) };
+  f.mutate(s => { s.clock = Date.parse(isoLate(2_000)); s.comments.push(remark); });
+  const binding = { root: f.root, issue: entry.issue, attempt: 1, repo: f.request.repo, pr: 1 };
+  const reply = (kind, ...extra) => spawnSync(process.execPath, [
+    fileURLToPath(new URL('./pr-publications.mjs', import.meta.url)), 'reply',
+    '--root', binding.root, '--issue', binding.issue, '--attempt', '1', '--repo', binding.repo, '--pr', '1',
+    '--remark', remark.node_id, '--class', kind, '--reason', 'Проверен комментарий владельца.', ...extra
+  ], { encoding: 'utf8' });
+  const safe = reply('safe');
+  assert.equal(safe.status, 0, safe.stderr);
+  const result = JSON.parse(safe.stdout);
+  assert.equal(result.reply.id, remark.node_id);
+  assert.deepEqual(readJson(replyJournalFile(binding)).replies, [result]);
+  assert.equal(f.read().comments.filter(comment => comment.node_id === result.commentId).length, 1);
+  const fixed = reply('fixed', '--head', F);
+  assert.equal(fixed.status, 1);
+  assert.match(fixed.stderr, /not green for this attempt/);
 });
 
 test('MONO-623: reply publication reads GitHub back and journals the exact response even when POST loses its response', async t => {

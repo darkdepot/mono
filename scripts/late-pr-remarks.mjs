@@ -6,6 +6,7 @@ import { atomicJson, canonical, digest, readJson, validateEvidenceGrants, withLo
 import { SHIP_MARKER, ghJson, namesRemark } from './pr-publications.mjs';
 import { shipCertificateCore, validateShipCertificate } from './ship-certificate.mjs';
 import { blocksReviewLanding, prRemarkFindings } from './code-review.mjs';
+import { hostRunsInProgress } from './review-rounds.mjs';
 
 const SHA = /^[a-f0-9]{40}$/;
 const REPLY = /^<!-- mono:ship-reply id=([A-Za-z0-9_.:/-]{1,200}) digest=([a-f0-9]{64}) class=(safe|dangerous|fixed)(?: head=([a-f0-9]{40}))? -->\r?\n/;
@@ -39,13 +40,14 @@ export function recordGreenShip({ root, worktree, grants }, report) {
   const file = greenShipFile(root, report.issue, report.attempt);
   const roots = shipGrants(root, worktree, grants);
   validateEvidenceGrants(file, roots, 'green Ship history');
-  const lock = validateEvidenceGrants(`${file}.lock`, roots, 'green Ship history lock');
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const lock = validateEvidenceGrants(path.join(root, 'launch.lock'), roots, 'green Ship history lock');
   withLockSync(lock, () => {
+    // The host snapshot covers every attempt's Ship history in this root.
+    need(!hostRunsInProgress(root).length, 'waiting for host verification to settle before recording green Ship');
     const history = readGreenShip(file);
     if (!history.some(item => item.sequence === publication.sequence))
       atomicJson(file, [...history, publication]);
-  });
+  }, { tries: 1 });
 }
 
 export function requireObservedGreenShip(root, report) {
@@ -56,9 +58,9 @@ export function requireObservedGreenShip(root, report) {
     'green Ship publication unconfirmed; run watch-workers.mjs --root ROOT --once on the host, then retry delivery-state.mjs publish');
 }
 
-export function greenShipHistory({ root, issue, attempt, worktree, repo, pr, grants }) {
+export function greenShipHistory({ root, issue, attempt, worktree, repo, pr, grants, currentAttemptOnly = false }) {
   const history = [];
-  for (let n = 1; n <= attempt; n++) {
+  for (let n = currentAttemptOnly ? attempt : 1; n <= attempt; n++) {
     const file = greenShipFile(root, issue, n);
     validateEvidenceGrants(file, shipGrants(root, worktree, grants), 'green Ship history');
     history.push(...readGreenShip(file).filter(item => (!item.repo || item.repo === repo) && item.pr === pr));

@@ -1285,7 +1285,8 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     };
     const checked = [...checker.verdicts, ...findings.filter(finding => !verdictOf.has(finding.key)).map(asReported)].map(verdict => {
       const finding = byKey.get(verdict.key), saved = merged.get(verdict.key);
-      const dangerMaximum = maximumDanger(finding.dangerMaximum, verdict.danger), danger = dangerMaximum !== false;
+      const strictCase = [saved?.dangerCase, verdict.dangerCase, finding.class].find(value => STRICT_DANGER.includes(value));
+      const dangerMaximum = strictCase ? true : maximumDanger(finding.dangerMaximum, verdict.danger), danger = dangerMaximum !== false;
       const evidence = headEvidence.find(item => item.file === finding.file);
       const deletionEvidence = evidence?.deletionEvidence;
       // A fix closes a dangerous finding only when both roles agree on a later head: the checker
@@ -1301,8 +1302,8 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
         origin: !verdict.unchecked && saved && savedDanger(saved) !== false ? saved.origin : verdict.origin,
         // The checker may relabel the weight, never lower the one that gates.
         gateWeight: heaviest(finding.gateWeight, verdict.weight), needsChecker: !verdict.unchecked,
-        // A data, security or gate-bypass case, once established, is not downgraded by a later uncertain verdict.
-        dangerCase: danger ? (STRICT_DANGER.includes(saved?.dangerCase) ? saved.dangerCase : verdict.dangerCase ?? saved?.dangerCase ?? 'unknown') : null,
+        // A strict class from either role or an earlier round survives a weaker verdict.
+        dangerCase: danger ? strictCase ?? verdict.dangerCase ?? saved?.dangerCase ?? 'unknown' : null,
         dangerReason: danger && verdict.danger === false ? 'Сохранена ранее отмеченная или неясная опасность. ' + verdict.dangerReason : verdict.dangerReason,
         ...(retained ? { outcome: 'unresolved', closed: false, rejectionUnproven: true, reason: (danger ? 'Отклонение опасной или неразмеченной находки оспаривается; находка остаётся открытой. ' : 'Содержимое файла не проверено; находка остаётся открытой. ') + verdict.reason } : {}) };
     });

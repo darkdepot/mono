@@ -638,6 +638,20 @@ test('MONO-512: without a checker a finding the reviewer marks preexisting is a 
  const task=await runReviewRound({...f.request,risk:'standard'},responder({findings:[{...old,origin:'task'}]}));
  assert.deepEqual([task.successorKeys,roundOutcome(task,1).outcome],[[],'not-converged'],'a task P1 still blocks');
 });
+
+test('MONO-623: a checked P1 keeps the dangerous class reported by the reviewer', async t => {
+ for (const [danger, dangerCase] of [[false, null], [null, 'unknown'], [true, 'gate-stall']]) {
+  await t.test(String(dangerCase), async t => {
+   const f = fixture(t);
+   const finding = { ...sample, class: 'security', weight: 'P1', danger: true };
+   const runner = responder({ findings: [finding], verdicts: [verdict({ danger, dangerCase })] });
+   const record = await runReviewRound(f.request, runner);
+   assert.equal(record.findings[0].unchecked, false);
+   assert.equal(record.findings[0].dangerCase, 'security');
+   assert.deepEqual(record.successorKeys, []);
+  });
+ }
+});
 test('MONO-512: a task change sends a reopened P2 scope or risk objection back to the checker',async t=>{
  for(const flag of ['outOfContract','riskRaised'])await t.test(flag,async t=>{
   const f=fixture(t),first=await runReviewRound(f.request,responder({findings:[sample],verdicts:[verdict({weight:'P2',[flag]:true})]}));

@@ -1402,6 +1402,74 @@ test('scratch short launch pins profile, handshake, pins digest, version and pro
   } finally { process.env.PATH = oldPath; if (pid) { try { process.kill(pid, 'SIGTERM'); } catch {} } fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('MONO-623: Codex death before thread.started restarts the same attempt', async t => {
+  const { spawnWorker, resumeWorker } = await import('./orchestrator/launch.mjs');
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-early-codex-')));
+  const state = path.join(root, 'state'), repo = path.join(root, 'repo'), bin = path.join(root, 'bin');
+  const dispatchFile = path.join(root, 'dispatch.md'), resumeFile = path.join(root, 'resume.md');
+  const capture = path.join(root, 'args.json'), marker = path.join(root, 'first-start');
+  const issue = 'MONO-993', oldPath = process.env.PATH;
+  let pid;
+  t.after(() => {
+    process.env.PATH = oldPath;
+    if (pid) { try { process.kill(pid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; } }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  fs.mkdirSync(repo);
+  pass(run('git', ['init', '-b', 'delivery'], repo, process.env));
+  pass(run('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'base'], repo, process.env));
+  const base = pass(run('git', ['rev-parse', 'HEAD'], repo, process.env)).stdout.trim();
+  write(dispatchFile, 'fixture original task and attempt');
+  write(resumeFile, 'fixture continue after failure');
+  write(path.join(state, 'control.json'), { state: 'active', halt: false });
+  write(path.join(state, 'workers.json'), {});
+  write(path.join(bin, 'codex'), `#!/usr/bin/env node
+${ownerWatchdog()}
+const fs = require('node:fs');
+if (!fs.existsSync(${JSON.stringify(marker)})) {
+  fs.writeFileSync(${JSON.stringify(marker)}, 'started');
+  process.exit(1);
+}
+fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify(process.argv.slice(2)));
+console.log(JSON.stringify({type:'thread.started',thread_id:'replacement-thread'}));
+setTimeout(() => process.exit(0), 10000);
+`);
+  fs.chmodSync(path.join(bin, 'codex'), 0o700);
+  process.env.PATH = bin + path.delimiter + oldPath;
+  writeWatcherFixture(state);
+  const request = { root: state, issue, worktree: repo, branch: 'delivery', base, packRoot: checkout, skillsRoot: checkout,
+    ...packLayout(checkout).identity(), role: 'worker-default', dispatchFile, evidenceRoot: path.join(root, 'evidence'), writable_roots: [],
+    workerWritableRoots: [repo, path.join(repo, '.git'), path.join(state, 'reports')], lifecycle_moves: [] };
+  await assert.rejects(spawnWorker(request), /exited before thread.started/);
+  const registryFile = path.join(state, 'workers.json');
+  const failed = json(registryFile)[issue];
+  assert.equal(failed.thread_id, null);
+  const resumed = await resumeWorker({ root: state, issue, resumeFile });
+  pid = resumed.pid;
+  assert.equal(resumed.thread_id, 'replacement-thread');
+  const current = json(registryFile)[issue];
+  assert.equal(current.attempt, failed.attempt);
+  assert.equal(current.log, failed.log);
+  assert.deepEqual(current.modelRoutes, failed.modelRoutes);
+  assert.deepEqual(current.workerWritableRoots, failed.workerWritableRoots);
+  assert.equal(json(path.join(state, 'attempts.json'))[issue], 1);
+  const args = json(capture);
+  assert.deepEqual(args.slice(0, 2), ['exec', '--json']);
+  assert.match(args.at(-1), /fixture original task and attempt[\s\S]*fixture continue after failure[\s\S]*найди уже сделанное/);
+
+  // If thread.started made it to the log, recover that thread before launching another.
+  process.kill(pid, 'SIGTERM');
+  await new Promise(resolve => setTimeout(resolve, 100));
+  pid = null;
+  write(registryFile, { [issue]: { ...current, thread_id: null } });
+  const recovered = await resumeWorker({ root: state, issue, resumeFile });
+  pid = recovered.pid;
+  assert.equal(recovered.thread_id, 'replacement-thread');
+  for (let i = 0; i < 50 && json(capture)[1] !== 'resume'; i++) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(json(capture).slice(0, 3), ['exec', 'resume', 'replacement-thread']);
+  assert.equal(json(path.join(state, 'attempts.json'))[issue], 1);
+});
+
 function watcherProcessFixture(root) {
   const bin = path.join(root, 'bin');
   write(path.join(bin, 'ps'), '#!/usr/bin/env node\nconsole.log("fixture-start");\n');
@@ -1494,6 +1562,17 @@ await import(${JSON.stringify(pathToFileURL(path.join(checkout, 'scripts/watch-w
     assert.throws(() => publishPhase(repeated, shipFile), /green Ship publication unconfirmed/);
     assert.throws(() => publishPhase({ ...repeated, status: 'parked', certificate: null }, shipFile), /green Ship publication unconfirmed/);
     assert.deepEqual(json(shipFile), published);
+    const { openHostRun, settleHostRun } = await import('./review-rounds.mjs');
+    const evidenceRoot = path.join(root, 'evidence');
+    const pinsFile = path.join(root, 'dispatch', 'MONO-999-a1', 'pins.json');
+    write(pinsFile, { evidenceRoot });
+    const collectionId = `preflight-collect:${head}:1`;
+    openHostRun(evidenceRoot, collectionId, pinsFile);
+    write(stageReport, { ...entry, status: 'green', phase_result: 'green', next: 'mono:deploy', capsule: { phase: 'ship' },
+      publishedAt: published.publishedAt });
+    assert.doesNotMatch(watch(), /EVENT:green/, 'the final report cannot announce Ship before its history is sealed');
+    assert.equal(settleHostRun(evidenceRoot, collectionId, pinsFile).touched, null);
+    fs.unlinkSync(stageReport);
     const green = watch();
     assert.match(green, new RegExp(`EVENT:green ${issue} phase=ship next=mono:deploy sequence=1 attempt=1 report=${issue}-phase-ship.json`));
     assert.doesNotMatch(green, /EVENT:parked/);
