@@ -12,6 +12,7 @@ import { atomicJson } from './runtime.mjs';
 import { sha256File } from './orchestrator/command-state.mjs';
 import { admitRound, recordResult, readLedger, inFlight } from './review-rounds.mjs';
 import { installReviewClis, setReview, reviewCalls, reviewVerdict } from './test-fixtures/review-clis.mjs';
+import { usableHostVerificationSandbox } from './test-fixtures/host-verification-sandbox.mjs';
 
 const fakeGh = `#!/usr/bin/env node
 const fs=require('node:fs'),path=require('node:path');
@@ -34,12 +35,16 @@ else {console.error('unexpected gh call '+a.join(' '));process.exit(9);}
 console.log(JSON.stringify(out));
 `;
 
-for (const [risk, host] of [['standard', false], ['risky', false], ['standard', true]]) test(`bot P2 with a code fix reaches green in the same attempt without a park (${risk}${host ? ', host verification' : ''})`, async () => {
+for (const [risk, host] of [['standard', false], ['risky', false], ['standard', true]]) test(`bot P2 with a code fix reaches green in the same attempt without a park (${risk}${host ? ', host verification' : ''})`, async t => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ship-fix-'));
   try {
     const repo = path.join(scratch, 'repo'), root = path.join(scratch, 'orchestrator'), evidence = path.join(scratch, 'evidence'),
       skills = path.join(scratch, 'skills'), bin = path.join(scratch, 'bin');
     for (const dir of [repo, root, evidence, skills, bin]) fs.mkdirSync(dir);
+    if (host) {
+      const probeTemp = fs.mkdtempSync(path.join(scratch, 'verify-probe-'));
+      if (!usableHostVerificationSandbox(t, repo, probeTemp)) return;
+    }
     const env = { ...process.env, HOME: path.join(scratch, 'home'), PATH: `${bin}:${process.env.PATH}` };
     const git = (...args) => { const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
     const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];

@@ -461,7 +461,7 @@ verification and sends `workerVerification {head, exitCode}`; the receipt passes
 only with exit 0 on its head. Receipts of older attempts keep their sandbox verification.
 Host verification (pinned `hostVerification` from BASE
 `orchestration.delivery.hostVerification`): the collection itself runs the pinned
-verification in a clean checkout of the committed head (never the worker's copy) outside the worker sandbox before the round,
+verification in a clean checkout of the committed head in the host OS write sandbox before the round,
 in its own process group (stopped whole when the command exits) with a private
 temporary directory and a `.running` marker, and records
 `verification {host: true, exitCode, log, tail}`; a red head spends no round and
@@ -575,9 +575,8 @@ every pass is covered (each pass from its own answers), and a spent round clears
 Reuse is off under host verification: when the attempt's pins or any registry entry or dispatch
 pins file of the orchestrator root has `hostVerification: true` (read under launch.lock at
 opening and again right before every read and write; unreadable counts as on), groups are
-neither saved nor read and every collection reviews every group. Host verification runs worker
-code with host rights, which could plant saved answers wherever the host writes; isolating it is
-MONO-489.
+neither saved nor read and every collection reviews every group. The command runs in the
+[host verification write sandbox](../HANDBOOK.md#host-verification).
 
 ### Screen check before review
 

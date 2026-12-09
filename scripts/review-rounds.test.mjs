@@ -6,7 +6,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { admitRound, recordResult, readLedger, inFlight, waitForRound, requestDigest, roundRequestName, collectorLock, hostRunMarker, hostRunCheckout, evidenceSnapshot, evidenceTouched, recoverHostRun, writeScreenCheck, readScreenCheck, writeScreenItems, writeScreenFindings, readScreenItems, screenCheckHold } from "./review-rounds.mjs";
+import { admitRound, recordResult, readLedger, inFlight, waitForRound, requestDigest, roundRequestName, collectorLock, hostRunMarker, hostRunCheckout, openHostRun, settleHostRun, evidenceSnapshot, evidenceTouched, recoverHostRun, writeScreenCheck, readScreenCheck, writeScreenItems, writeScreenFindings, readScreenItems, screenCheckHold } from "./review-rounds.mjs";
 import { acceptScreenRemark, readRemarks } from "./qa-remarks.mjs";
 import { screenDesignFixture } from "./test-fixtures/qa-screen.mjs";
 import { designArtifactFingerprint } from "./design-artifacts.mjs";
@@ -241,17 +241,20 @@ test("MONO-502 host run: a planted or edited history receipt of an earlier attem
     const seal = (name, attempt, outcome) => fs.writeFileSync(path.join(history, `${name}.json`), JSON.stringify({ receipt: { pins: { file: pinsOf(attempt) }, head, review: { spent: true, outcome } } }));
     seal("source", "MONO-999-a1", "not-converged"); seal("other-issue", "MONO-998-a1", "not-converged");
     const original = fs.readFileSync(path.join(history, "source.json"), "utf8");
-    let snapshot = evidenceSnapshot(evidence, pinsFile);
+    const first = `preflight-collect:${head}:1`;
+    openHostRun(evidence, first, pinsFile);
     seal("source", "MONO-999-a1", "clean");
-    assert.match(evidenceTouched(snapshot, evidence, pinsFile), /evidence changed during host verification: history\/source\.json/);
+    assert.match(settleHostRun(evidence, first, pinsFile).touched, /evidence changed during host verification: history\/source\.json/);
     assert.equal(fs.readFileSync(path.join(history, "source.json"), "utf8"), original, "an edited source receipt is put back");
-    snapshot = evidenceSnapshot(evidence, pinsFile);
+    const second = `preflight-collect:${head}:2`;
+    openHostRun(evidence, second, pinsFile);
     seal("planted", "MONO-999-a1", "clean");
-    assert.match(evidenceTouched(snapshot, evidence, pinsFile), /history\/planted\.json/);
+    assert.match(settleHostRun(evidence, second, pinsFile).touched, /history\/planted\.json/);
     assert.equal(fs.existsSync(path.join(history, "planted.json")), false, "a planted source receipt is quarantined");
-    snapshot = evidenceSnapshot(evidence, pinsFile);
+    const third = `preflight-collect:${head}:3`;
+    openHostRun(evidence, third, pinsFile);
     seal("foreign", "MONO-998-a1", "clean");
-    assert.equal(evidenceTouched(snapshot, evidence, pinsFile), null, "another issue's new receipt is not this run's");
+    assert.equal(settleHostRun(evidence, third, pinsFile).touched, null, "another issue's new receipt is not this run's");
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 

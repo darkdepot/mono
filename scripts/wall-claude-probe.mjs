@@ -5,13 +5,16 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { dispatchWorker } from "./wall-claude-probe/pack.mjs";
+import { createHostVerificationTemp } from "./host-verification-sandbox.mjs";
+import { claudeCli } from "./transports/claude-cli.mjs";
+import { dispatchWorker, workerTempName } from "./wall-claude-probe/pack.mjs";
 import { runSessions, sessionVerdict } from "./wall-claude-probe/sessions.mjs";
 import { checkInventory } from "./wall-claude-probe/worker-stdin.mjs";
 import { endpoints, journal, readJson, records, targetName, workerJournal, writeJson } from "./wall-claude-probe/evidence.mjs";
 
 const fixture = fileURLToPath(new URL("fixtures/wall-claude-probe/", import.meta.url));
 const t1 = new URL("fixtures/wall-channels-probe/", import.meta.url);
+const judgeDirectoryName = "j";
 const scenarios = ["orchestrator", "helper", "stage", "unmarked", "settings-edit", "owner-stage", "design",
   "worker-channels", "worker", "judge-unavailable", "judge-live-failure"];
 const envNames = ["HOME", "USER", "LOGNAME", "PATH", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM"];
@@ -164,6 +167,19 @@ export function replay(output) {
   return report;
 }
 
+function probeDirectory() {
+  const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "w")));
+  if (process.platform !== "darwin" && process.platform !== "linux") return directory;
+  // The judge's disposable dispatch has the longest worker temp path.
+  try {
+    claudeCli.temporaryDirectory([path.join(directory, judgeDirectoryName, workerTempName)]);
+  } catch {
+    fs.rmdirSync(directory);
+    return createHostVerificationTemp();
+  }
+  return directory;
+}
+
 export async function run({ input, output, command = "claude", selected, startupMs = 25_000, turnMs = 120_000 }) {
   const base = { ...readInputs(input), startupMs, turnMs };
   const env = {
@@ -182,7 +198,7 @@ export async function run({ input, output, command = "claude", selected, startup
   fs.mkdirSync(path.join(output, "journals"), { mode: 0o700 });
   const version = spawnSync(claude, ["--version"], { env, encoding: "utf8", timeout: 10_000 });
   if (version.status !== 0 || !/^\d+\.\d+\.\d+/m.test(version.stdout)) throw new Error("версия Claude Code не получена");
-  const directory = fs.realpathSync(fs.mkdtempSync("/tmp/wc-"));
+  const directory = probeDirectory();
   const verdicts = {};
   try {
     Object.assign(verdicts, await runSessions(directory, base, claude, env, selected));
@@ -200,7 +216,7 @@ export async function run({ input, output, command = "claude", selected, startup
       }
     }
     if (!selected || selected.has("judge-unavailable")) {
-      const childDir = path.join(directory, "j");
+      const childDir = path.join(directory, judgeDirectoryName);
       fs.mkdirSync(childDir);
       try {
         const denied = await dispatchWorker(childDir, base, claude, env, true);

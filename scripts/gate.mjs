@@ -3,7 +3,6 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
-import os from "node:os";
 import { execFileSync, spawnSync, spawn } from "node:child_process";
 import { atomicJson, canonical, digest, readJson, flags, identity, isMain, processStart, deliveryConfig, shipBotChecks, shipBotMode, withLock, resolvedLocation, validateEvidenceGrants, resolveRole, resolveWorkerRole, baseModelConfig, attemptModelConfig, validateLanding, ownFragment, changedPaths, packLayout, WORKER_ROLES, REVIEW_PRODUCER, REVIEW_ROUND_ROLES } from "./runtime.mjs";
 import { selectWorkerAttempt } from "./worker-transport.mjs";
@@ -13,6 +12,7 @@ import { runReviewRound, prRemarkFindings, STRICT_DANGER, ROUND_LIMIT } from './
 import { greptileCertificateLines } from './ship-certificate.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { withHostSlot } from './host-slots.mjs';
+import { createHostVerificationTemp, hostVerificationSandbox, probeHostVerificationSandbox } from './host-verification-sandbox.mjs';
 import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, reviewGroupStore, needsGreptileDecision, withHostRunLock } from './review-rounds.mjs';
 
 export { reviewEnvironment } from "./model-environment.mjs";
@@ -295,8 +295,8 @@ const hostFailure = verification => `verification failed on this head on the hos
 // The failing lines (test runner and verify summaries) say more than the last lines of a parallel run.
 const failureLines = text => text.split("\n").filter(line => /^\s*(FAIL\b|not ok\b|✖)|AssertionError|Error:/.test(line)).join("\n");
 // Pinned hostVerification: the product's full verification needs the host (for example the process table),
-// so the collection runs it on the committed head outside the worker sandbox, before the review round.
-// It runs worker-authored code with host rights: the owner opts in per product. The run gets a clean checkout of
+// so the collection runs it on the committed head before the review round. Only the verification command is
+// wrapped in the host OS write sandbox. The owner opts into host verification per product. The run gets a clean checkout of
 // exactly the request's head (a fresh repository beside the marker, outside every worker grant, reading objects
 // from the worker repository but none of its configuration, hooks, filters or sparse patterns; only committed
 // files, so untracked inputs such as node_modules are the command's own job), its own process group and a
@@ -316,11 +316,11 @@ async function runHostVerificationInSlot({ command, args }, repo, head, evidence
   // MONO-482 review: one host run per orchestrator root; another open run refuses this one before anything runs.
   try { openHostRun(evidenceRoot, collectionId, pinsFile); }
   catch (error) { if (error.code === "EHOSTRUN") return { command, args, host: true, head, exitCode: null, busy: error.message }; throw error; }
-  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mono-host-verify-"));
   const fd = fs.openSync(log, "w", 0o644);
   const startedAt = Date.now();
   // The checkout goes only once nothing of the run can still use it; otherwise recovery removes it after the group stop.
   let stopped = false;
+  let tempRoot;
   // The wrapper leads the group and runs the command only after "go": the group is durable in the marker first,
   // and a gate that dies before that closes stdin, so nothing unregistered runs.
   // Fixed code: the command arrives as data in argv, never inside the code.
@@ -329,6 +329,8 @@ const [command,...args]=JSON.parse(process.argv[1]);
 const r=require("node:child_process").spawnSync(command,args,{stdio:["ignore","inherit","inherit"]});
 if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1));})()`;
   try {
+    let sandbox, env;
+    let preparing = "clean checkout of the head";
     // The marker exists before the checkout, so a gate that dies here leaves it to collector recovery.
     try {
       removeHostCheckout(evidenceRoot, collectionId);
@@ -338,15 +340,23 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
       fs.writeFileSync(path.join(checkout, ".git/objects/info/alternates"), objects + "\n");
       git(checkout, "-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", head);
       requireThat(git(checkout, "rev-parse", "HEAD") === head && git(checkout, "status", "--porcelain", "--untracked-files=all") === "", "the checkout is not the clean head");
+      preparing = "private host verification temporary directory";
+      tempRoot = createHostVerificationTemp();
+      env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !GIT_ROUTING.includes(key) && key !== "MONO_HOST_SLOTS_WAIT_FILE")),
+        TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot };
+      preparing = "host verification sandbox";
+      sandbox = hostVerificationSandbox(checkout, tempRoot);
+      probeHostVerificationSandbox(sandbox, { cwd: checkout, env });
     } catch (cause) {
-      const error = `clean checkout of the head failed: ${cause.message}`;
+      const error = `${preparing} failed: ${cause.message}`;
       fs.writeSync(fd, error + "\n"); stopped = true;
       return { command, args, host: true, head, exitCode: 1, error, durationMs: Date.now() - startedAt, log, tail: error };
     }
     let group = null, registered = null;
     const { exitCode, error } = await new Promise(resolve => {
-      const child = spawn(process.execPath, ["--input-type=commonjs", "-e", wrapper, JSON.stringify([command, ...args])], { cwd: checkout, detached: true, stdio: ["pipe", fd, fd],
-        env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !GIT_ROUTING.includes(key) && key !== "MONO_HOST_SLOTS_WAIT_FILE")), TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot } });
+      const launch = [sandbox.command, ...sandbox.args, command, ...args];
+      const child = spawn(process.execPath, ["--input-type=commonjs", "-e", wrapper, JSON.stringify(launch)],
+        { cwd: checkout, detached: true, stdio: ["pipe", fd, fd], env });
       child.stdin.on("error", () => {});
       child.once("error", cause => resolve({ exitCode: null, error: cause.message }));
       child.once("exit", (code, signal) => resolve({ exitCode: code ?? (signal ? 128 : null), error: signal ? `signal ${signal}` : null }));
@@ -370,7 +380,7 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
   } finally {
     try { fs.closeSync(fd); } catch {}
     if (stopped) removeHostCheckout(evidenceRoot, collectionId);
-    fs.rmSync(tempRoot, { recursive: true, force: true });
+    if (tempRoot) fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 }
 export function validatePreflight(receipt, head, base) {
@@ -380,7 +390,7 @@ export function validatePreflight(receipt, head, base) {
   const screen = receipt.screenCheck?.head === head ? `; screen check on the host passed on this head (report ${receipt.screenCheck.report})` : '';
   requireThat(ACCEPTED.includes(receipt.review.outcome), reviewRefusal(receipt.review, receipt.verification?.host === true, receipt.risk) + screen + sizeNote(receipt));
   requireThat(receipt.consistency?.passed === true && receipt.consistency.error === null, `collection consistency failed or missing: ${receipt.consistency?.error ?? "no record"}`);
-  // Host verification (pinned hostVerification): the collection ran the full verification of this head outside the sandbox.
+  // Host verification (pinned hostVerification): the collection ran the full verification of this head on the host.
   // Otherwise the collection does not verify (exitCode null): only the worker's full verification of this head, exit 0, passes it.
   // Older receipts keep their own sandbox verification.
   const host = receipt.verification?.host === true;

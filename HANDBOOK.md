@@ -1423,15 +1423,14 @@ worker [round rule](references/review-admission.md).
 ### Host verification
 
 Some product verification cannot run in the worker's Codex sandbox: Mono's own
-`node scripts/verify.mjs` reads the process table, and the sandbox refuses the
-setuid `ps` under any seatbelt profile. Such a product sets
+`node scripts/verify.mjs` needs the system `ps` to read the process table. Such a product sets
 `orchestration.delivery.hostVerification: true` in its config. Dispatch reads it
 from BASE and pins it for the attempt (`hostVerification` in the launch pins;
 the dispatch adds a «Проверка на хосте» block), so neither the worker's branch
 nor its round request can switch it.
 
 With the pin, every collection first runs the pinned `verification` command
-outside the sandbox in a clean checkout of exactly the request's committed head:
+in a host OS sandbox in a clean checkout of exactly the request's committed head:
 a fresh repository at `<evidenceRoot>/verification/<collectionId>.checkout`,
 outside every worker grant, that reads the head's objects from the worker
 repository but none of its configuration, hooks, filters or sparse patterns, so
@@ -1439,10 +1438,9 @@ the worker's working copy (including an uncommitted edit made and reverted
 during the run) never feeds the result. The checkout holds only committed files
 and the detached head, without branches or remotes: a product whose
 verification needs untracked inputs such as `node_modules` installs them in its
-command. The run
-has a process group of its own that is stopped as a whole when the command
-exits and a private temporary directory, writes its output to
-`<evidenceRoot>/verification/<collectionId>.log`, and the checkout is removed
+command. The gate stops the run's process group as a whole when the command exits
+and opens `<evidenceRoot>/verification/<collectionId>.log` for inherited output before launch.
+The checkout is removed
 once the group is confirmed stopped (otherwise recovery removes it). While it runs, a
 `<collectionId>.running` marker beside the log holds the evidence snapshot
 taken before the run and the group, registered before the command is released:
@@ -1467,12 +1465,30 @@ the reviewed head:
 
 The worker runs focused checks, reports the full verification as deferred to the
 round and requests without `workerVerification`; it never parks for it.
-Trade-off: the run executes worker-authored code with the orchestrator's rights,
-outside the sandbox that otherwise keeps the evidence out of the worker's reach.
-The group stop, the marker and the evidence check catch a run that plants or
-edits this attempt's receipts, including through leftover children, but not
-code that deliberately escapes into a new session or touches other host state;
-this is why the switch is per product and off by default.
+
+The command and its descendants can write to the checkout, the run's private
+temporary directory (`TMPDIR`, `TMP`, `TEMP`), `/dev/null` and `/dev/tty`.
+The gate creates a short private subtree of `/private/tmp` on macOS or `/tmp`
+on Linux so the Claude probe fits the transport's path limit. Nested gate tests
+create their temporary directories inside that subtree.
+On macOS, `sandbox-exec` also allows the Xcode Git wrapper's cache files matching
+`^/private/var/folders/[^/]+/[^/]+/T/xcrun_db(-[^/]+)?$` and limits hard-link
+sources to the writable directories. The system `/bin/ps`
+is trusted to run outside this sandbox. On Linux, `bwrap` uses a read-only root
+and a read-only `/proc` in its PID namespace. The Linux path has yet to be verified
+in a live delivery. Both tools use resolved paths. The gate probes the tool and
+profile before releasing the command. An unavailable tool or rejected profile
+fails verification before the command starts.
+
+The log and marker, the rest of the evidence tree, the registry, the pack and
+the other checkouts are read-only to the verification. The gate manages the
+marker, process group, log and snapshot outside the sandbox. This boundary covers
+filesystem writes. Host network access and system services remain outside its scope,
+as do signal controls and filesystem read restrictions.
+
+Install a release with this sandbox in a product only after its full
+verification passes inside the sandbox. For SwiftPM use `swift --disable-sandbox`
+inside the gate sandbox and give `mktemp` a template under `TMPDIR`.
 
 Receipts keep the raw usage of every review call: Claude input excludes both cache counters, whereas Codex input includes cached input and has no cache-write counter. A call without usage stays null and counts as unmeasured, never as zero. Old receipts remain valid without usage metadata; those inputs remain unavailable for reproduction.
 

@@ -99,6 +99,10 @@ Claude Code. Для хоста этого прогона это `monotest` и `w
 node scripts/wall-claude-probe.mjs --inputs /absolute/path/wall-claude-probe-input.json
 ```
 
+Проба использует `TMPDIR`. Если путь слишком длинный для Claude, проба создаёт
+короткий личный каталог в `/private/tmp` на macOS или в `/tmp` на Linux.
+Внутри проверки на машине новый каталог остаётся в её личном временном каталоге.
+
 Скрипт печатает строки `claude-<случай>: confirmed|not-confirmed`. Причина
 идёт на следующей строке. Код выхода 1 означает хотя бы один
 `not-confirmed`, код 2 означает ошибку чтения входов или сохранения отчёта.
