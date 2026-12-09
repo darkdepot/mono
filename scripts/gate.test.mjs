@@ -903,8 +903,8 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         assert.equal(ran.cwd, path.join(fs.realpathSync(evidence), 'verification', `preflight-collect-${first}-1.checkout`));
         assert.deepEqual([ran.head, receipt.verification.head, fs.existsSync(ran.cwd), ran.gitDir], [first, first, false, null]);
         assert.equal(git('worktree', 'list', '--porcelain').split('\n').filter(line => line.startsWith('worktree ')).length, 1, 'no checkout left registered');
-        if (process.platform === 'darwin') assert.match(ran.tmp, /^\/private\/tmp(?:\/v[A-Za-z0-9]{6})+$/);
-        else assert.match(path.basename(ran.tmp), /^mono-host-verify-/);
+        const systemTemp = fs.realpathSync(process.platform === 'darwin' ? '/private/tmp' : '/tmp');
+        assert.match(path.relative(systemTemp, ran.tmp), /^v[A-Za-z0-9]{6}(?:\/v[A-Za-z0-9]{6})*$/);
         assert.equal(fs.existsSync(smudged), false, 'no worker filter ran for the checkout');
         assert.equal(fs.existsSync(ran.tmp), false, 'the private temporary directory is removed');
         // The verification cannot even write the uncommitted fix into the worker's copy.

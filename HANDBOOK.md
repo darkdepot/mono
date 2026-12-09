@@ -1468,11 +1468,12 @@ round and requests without `workerVerification`; it never parks for it.
 
 The command and its descendants can write to the checkout, the run's private
 temporary directory (`TMPDIR`, `TMP`, `TEMP`), `/dev/null` and `/dev/tty`.
-On macOS the gate creates a short private subtree of `/private/tmp` so the
-Claude probe fits the transport's path limit. Nested gate tests create their
-temporary directories inside that subtree.
+The gate creates a short private subtree of `/private/tmp` on macOS or `/tmp`
+on Linux so the Claude probe fits the transport's path limit. Nested gate tests
+create their temporary directories inside that subtree.
 On macOS, `sandbox-exec` also allows the Xcode Git wrapper's cache files matching
-`^/private/var/folders/[^/]+/[^/]+/T/xcrun_db(-[^/]+)?$`. The system `/bin/ps`
+`^/private/var/folders/[^/]+/[^/]+/T/xcrun_db(-[^/]+)?$` and limits hard-link
+sources to the writable directories. The system `/bin/ps`
 is trusted to run outside this sandbox. On Linux, `bwrap` uses a read-only root
 and a read-only `/proc` in its PID namespace. The Linux path has yet to be verified
 in a live delivery. Both tools use resolved paths. The gate probes the tool and

@@ -8,11 +8,12 @@ const XCRUN_CACHE = '^/private/var/folders/[^/]+/[^/]+/T/xcrun_db(-[^/]+)?$';
 
 export function createHostVerificationTemp() {
   const inherited = fs.realpathSync(os.tmpdir());
-  if (process.platform !== "darwin") return fs.mkdtempSync(path.join(inherited, "mono-host-verify-"));
+  const systemTemp = fs.realpathSync(process.platform === "darwin" ? "/private/tmp" : "/tmp");
 
   // Claude's internal temp path has a 44-byte limit. Nested gate tests must
   // create their own subtrees inside the outer verification's writable temp.
-  const parent = inherited.match(/^(\/private\/tmp(?:\/v[A-Za-z0-9]{6})+)(?:\/|$)/)?.[1] ?? "/private/tmp";
+  const privatePath = path.relative(systemTemp, inherited).match(/^(v[A-Za-z0-9]{6}(?:\/v[A-Za-z0-9]{6})*)(?:\/|$)/)?.[1];
+  const parent = privatePath ? path.join(systemTemp, privatePath) : systemTemp;
   return fs.realpathSync(fs.mkdtempSync(path.join(parent, "v")));
 }
 
@@ -34,16 +35,19 @@ export function hostVerificationSandbox(checkout, tempRoot, platform = process.p
   const directories = [checkout, tempRoot].map(directory => fs.realpathSync(directory));
   const devices = ["/dev/null", "/dev/tty"].map(device => fs.realpathSync(device));
   if (platform === "darwin") {
+    const subpaths = directories.map(directory => `(subpath ${JSON.stringify(directory)})`);
     const writes = [
-      ...directories.map(directory => `(subpath ${JSON.stringify(directory)})`),
+      ...subpaths,
       ...devices.map(device => `(literal ${JSON.stringify(device)})`),
       `(regex #"${XCRUN_CACHE}")`,
     ];
     const profile = [
       "(version 1)",
       "(allow default)",
-      "(deny file-write*)",
+      "(deny file-write* file-link)",
       `(allow file-write* ${writes.join(" ")})`,
+      // Hard-link sources are restricted to the writable directories.
+      `(allow file-link ${subpaths.join(" ")})`,
       // macOS refuses setuid ps inside Seatbelt. Trust just the system ps binary.
       '(allow process-exec (literal "/bin/ps") (with no-sandbox))',
     ].join("\n");

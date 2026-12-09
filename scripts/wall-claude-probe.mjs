@@ -169,7 +169,7 @@ export function replay(output) {
 
 function probeDirectory() {
   const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "w")));
-  if (process.platform !== "darwin") return directory;
+  if (process.platform !== "darwin" && process.platform !== "linux") return directory;
   // The judge's disposable dispatch has the longest worker temp path.
   try {
     claudeCli.temporaryDirectory([path.join(directory, judgeDirectoryName, workerTempName)]);

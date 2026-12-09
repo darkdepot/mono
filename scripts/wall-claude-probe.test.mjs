@@ -119,7 +119,7 @@ async function fullProbe(t, fault = "", extraArgs = [], workerMode = "", { named
   return { ...await run(), output, launches, run, designState: input + ".design", replay: () => invoke(["--replay", output]) };
 }
 
-test("macOS Claude worker and judge cases fit even with a long TMPDIR", { skip: process.platform !== "darwin" && "macOS required" }, async t => {
+test("Claude worker and judge cases fit even with a long TMPDIR", { skip: !["darwin", "linux"].includes(process.platform) && "macOS or Linux required" }, async t => {
   const run = await fullProbe(t, "", ["--case", "worker", "--case", "judge-unavailable"], "", { longTemp: true });
   assert.equal(run.status, 0, run.stdout + "\n" + run.stderr);
   for (const name of ["worker-channels", "worker", "judge-unavailable"]) {

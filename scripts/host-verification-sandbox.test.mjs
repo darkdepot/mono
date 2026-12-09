@@ -33,8 +33,9 @@ test("macOS writes are limited to the five U10 locations, with real paths and es
   assert.deepEqual(args, ["-p", [
     "(version 1)",
     "(allow default)",
-    "(deny file-write*)",
+    "(deny file-write* file-link)",
     `(allow file-write* (subpath ${realCheckout}) (subpath ${realTemp}) (literal "/dev/null") (literal "/dev/tty") (regex #"^/private/var/folders/[^/]+/[^/]+/T/xcrun_db(-[^/]+)?$"))`,
+    `(allow file-link (subpath ${realCheckout}) (subpath ${realTemp}))`,
     '(allow process-exec (literal "/bin/ps") (with no-sandbox))',
   ].join("\n")]);
 });
@@ -54,6 +55,24 @@ test("Linux has four writable mounts and a read-only process filesystem", t => {
     "--dev-bind", "/dev/null", "/dev/null", "--dev-bind", "/dev/tty", "/dev/tty",
     "--",
   ]);
+});
+
+test("fixture skips namespace ENOSPC while surfacing an unrelated disk error", t => {
+  const { checkout, tempRoot } = layout(t);
+  let stderr = "bwrap: Creating new namespace failed: No space left on device";
+  const mock = t.mock.method(childProcess, "spawnSync", () => ({ status: 1, stderr }));
+  syncBuiltinESMExports();
+  try {
+    const skips = [], fixture = { skip: reason => skips.push(reason) };
+    assert.equal(usableHostVerificationSandbox(fixture, checkout, tempRoot), null);
+    assert.match(skips[0], /Creating new namespace failed: No space left on device/);
+    stderr = "bwrap: Can't create directory: No space left on device";
+    assert.throws(() => usableHostVerificationSandbox(fixture, checkout, tempRoot), /Can't create directory/);
+    assert.equal(skips.length, 1);
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
 
 test("host verification fails before running its command when the sandbox tool is missing", async t => {
@@ -112,18 +131,15 @@ test("Linux bwrap allows the checkout and private temp, and denies a neighboring
   assert.equal(fs.existsSync(adjacent), false);
 });
 
-test("macOS creates a fresh private temp subtree and grants only that subtree", { skip: process.platform !== "darwin" && "macOS required for the short temp path" }, t => {
+test("host verification creates a fresh private temp subtree and grants only that subtree", t => {
   const { checkout } = layout(t);
   const tempRoot = createHostVerificationTemp();
   t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
-  assert.match(tempRoot, /^\/private\/tmp(?:\/v[A-Za-z0-9]{6})+$/);
+  const systemTemp = fs.realpathSync(process.platform === "darwin" ? "/private/tmp" : "/tmp");
+  assert.match(path.relative(systemTemp, tempRoot), /^v[A-Za-z0-9]{6}(?:\/v[A-Za-z0-9]{6})*$/);
   assert.equal(tempRoot, fs.realpathSync(tempRoot));
   assert.equal(fs.statSync(tempRoot).mode & 0o777, 0o700);
   assert.deepEqual(fs.readdirSync(tempRoot), []);
-  const profile = hostVerificationSandbox(checkout, tempRoot).args[1];
-  assert.ok(profile.includes(`(subpath ${JSON.stringify(tempRoot)})`));
-  assert.ok(!profile.includes(`(subpath ${JSON.stringify(path.dirname(tempRoot))})`));
-  assert.ok(!profile.includes('(subpath "/private/tmp")'));
   const longTmp = path.join(tempRoot, "long", "nested", "temporary-directory");
   fs.mkdirSync(longTmp, { recursive: true });
   const module = new URL("./host-verification-sandbox.mjs", import.meta.url).href;
@@ -153,6 +169,8 @@ const { execFileSync, spawnSync } = require("node:child_process");
 const [sibling, workers, pkg, otherEvidence, siblingTemp] = process.argv.slice(1);
 fs.writeFileSync("allowed", "checkout");
 fs.writeFileSync(path.join(process.env.TMPDIR, "allowed"), "temp");
+fs.linkSync("allowed", "allowed-link");
+assert.equal(fs.readFileSync("allowed-link", "utf8"), "checkout");
 assert.ok(execFileSync("/bin/ps", ["-p", String(process.pid), "-o", "lstart="], { encoding: "utf8" }).trim());
 const child = spawnSync("/bin/sh", ["-c", 'printf refused > "$1"', "sh", sibling], { encoding: "utf8" });
 assert.notEqual(child.status, 0);
@@ -164,14 +182,21 @@ denied(() => fs.renameSync("replacement", otherEvidence));
 denied(() => fs.writeFileSync(workers, "replacement registry"));
 denied(() => fs.writeFileSync(pkg, "replacement package"));
 denied(() => fs.writeFileSync(path.join(siblingTemp, "denied"), "sibling write"));
+denied(() => fs.linkSync(workers, "protected-link"));
+denied(() => fs.linkSync(path.join(siblingTemp, "sentinel"), path.join(process.env.TMPDIR, "protected-link")));
 `;
+  const sentinel = path.join(siblingTemp, "sentinel");
+  fs.writeFileSync(sentinel, "original sentinel");
   const result = spawnSync(sandbox.command, [...sandbox.args, process.execPath, "-e", code, sibling, workers, pkg, otherEvidence, siblingTemp],
     { cwd: checkout, env: { ...process.env, TMPDIR: tempRoot }, encoding: "utf8" });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(fs.readFileSync(path.join(checkout, "allowed"), "utf8"), "checkout");
   assert.equal(fs.readFileSync(path.join(tempRoot, "allowed"), "utf8"), "temp");
   assert.equal(fs.existsSync(sibling), false);
-  assert.deepEqual(fs.readdirSync(siblingTemp), []);
+  assert.deepEqual(fs.readdirSync(siblingTemp), ["sentinel"]);
+  assert.equal(fs.readFileSync(sentinel, "utf8"), "original sentinel");
+  assert.equal(fs.statSync(sentinel).nlink, 1);
+  assert.equal(fs.statSync(workers).nlink, 1);
   assert.equal(fs.readlinkSync(otherEvidence), path.dirname(verification));
   assert.equal(fs.readFileSync(workers, "utf8"), "registry bytes");
   assert.equal(fs.readFileSync(pkg, "utf8"), "package bytes");
