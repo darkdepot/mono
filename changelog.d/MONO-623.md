@@ -1,3 +1,0 @@
-- Warn after two strict review rounds and merge reviewed work with required follow-up issues for non-dangerous findings. Dangerous findings, red checks and late PR remarks keep their merge checks.
-- Record orchestrator replies to late PR remarks beside the attempt pins. A dangerous remark needs a verified fix and a reply naming the green Ship head.
-- Continue the same attempt after worker death, and park only after a second identical failure without progress. Attempt, evidence, acknowledgement, progress and read budgets report warnings.
