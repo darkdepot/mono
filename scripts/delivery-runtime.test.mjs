@@ -751,21 +751,24 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     assert.equal(resumedArgs[resumedArgs.indexOf('--disable') + 1], 'apps', 'resume keeps built-in apps off');
     assert.ok(resumedArgs.includes(`model_reasoning_effort=${JSON.stringify(entry.effort)}`));
     assert.ok(!resumedArgs.includes("--sandbox") && !resumedArgs.includes("--cd") && !resumedArgs.includes("--add-dir"));
+    assert.match(resumedArgs.at(-1), /найди уже сделанное и сверь результат/);
     process.kill(livePid, "SIGTERM"); livePid = null;
     assert.equal(fs.readFileSync(path.join(repo, "recovery-dirty.txt"), "utf8"), "preserve recovery work");
     write(path.join(state, "workers.json"), {});
     await assert.rejects(spawnWorker(request), /working tree is dirty/);
     assert.equal(json(path.join(state, "attempts.json"))[request.issue], 1);
     fs.unlinkSync(path.join(repo, "recovery-dirty.txt"));
+    const uncounted = path.join(state, "attempts-uncounted.json");
+    assert.deepEqual(json(uncounted)[request.issue].map(item => [item.attempt, item.reason]), [[1, "без смены подхода"]]);
     write(path.join(state, "attempts.json"), { "MONO-999": 3 });
-    await assert.rejects(spawnWorker(request), /attempt limit reached: 3 of 3/);
+    write(uncounted, {});
     const price = pass(run(process.execPath, [path.join(runtime, "wave-cost.mjs"), request.issue, "--root", state], root, env));
     assert.equal(JSON.parse(price.stdout.split("\nЦена волны")[0]).model.model, entry.model);
-    // MONO-504: attempt 3 died of an overloaded model: the next attempt opens past the cap and is recorded as uncounted.
+    // A previously recorded count of three warns. A new attempt with no approach change records the last failure.
     fs.writeFileSync(path.join(state, "logs", `${request.issue}-mono-deliver-a3.jsonl`), JSON.stringify({ type: "turn.failed", error: { message: "Selected model is at capacity." } }) + "\n");
     const free = await spawnWorker(request); livePid = free.pid;
     assert.equal(free.attempt, 4);
-    assert.deepEqual(json(path.join(state, "attempts-uncounted.json"))[request.issue].map(item => [item.attempt, item.reason]), [[4, "environment: attempt 3 died of capacity"]]);
+    assert.deepEqual(json(path.join(state, "attempts-uncounted.json"))[request.issue].map(item => [item.attempt, item.reason]), [[4, "attempt 3: cause=capacity"]]);
     process.kill(livePid, "SIGTERM"); livePid = null;
     passed = true;
   } finally {
