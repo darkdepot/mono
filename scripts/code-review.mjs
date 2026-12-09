@@ -1275,7 +1275,9 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
       const gone = !reported.has(finding.key), saved = merged.get(finding.key);
       // A serious task finding reported again reopens even without the checker.
       const reopen = !gone && serious(finding) && finding.reviewerOrigin !== 'preexisting';
-      return { key: finding.key, outcome: gone ? 'rejected' : 'confirmed', weight: finding.weight ?? 'P1', danger: finding.reviewerDanger ?? null, dangerCase: null,
+      const dangerCase = STRICT_DANGER.includes(finding.class) ? finding.class : null;
+      return { key: finding.key, outcome: gone ? 'rejected' : 'confirmed', weight: finding.weight ?? 'P1',
+        danger: dangerCase ? true : finding.reviewerDanger ?? null, dangerCase,
         dangerReason: 'Проверяющий не вызывался: опасность по отметке ревьюера.', mergeKey: finding.key,
         origin: finding.reviewerOrigin === 'preexisting' ? 'pre-existing' : finding.reviewerOrigin === 'task' ? 'introduced' : saved?.origin ?? 'introduced',
         outOfContract: false, riskRaised: false, closed: gone, newEvidence: reopen, codeQuote: '', unchecked: true,

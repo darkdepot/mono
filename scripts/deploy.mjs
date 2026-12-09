@@ -8,7 +8,7 @@ import { atomicJson, canonical, digest, readJson, flags, isMain, withLock, withL
 import { validateDeployConfig, affected } from './deploy-config.mjs';
 import { shipCertificateCore, validateShipCertificate } from './ship-certificate.mjs';
 import { readShipSnapshot, isReviewBot, isBotCheck, lateFixReceipt } from './gate.mjs';
-import { greenShipHistory, replyJournal, lateRemarks, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
+import { commentId, greenShipHistory, isShipReply, replyJournal, lateRemarks, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
 import { requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { packDefaults, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
@@ -90,9 +90,9 @@ export function afterShip({ snapshot, issueComments, reviewComments, pr, reviewB
   const threads = snapshot.threads.filter(thread => !ignoreBots || !reviewBot(thread.comments?.[0]?.author));
   need(threads.every(thread => thread.isResolved === true), 'unresolved review thread');
   const threadComments = new Set(threads.flatMap(thread => thread.comments.map(comment => comment.id)));
-  const comments = [...issueComments, ...reviewBodies, ...reviewComments.filter(comment => !threadComments.has(comment.node_id))];
+  const comments = [...issueComments, ...reviewBodies, ...reviewComments.filter(comment => !threadComments.has(comment.node_id) || reviewBot(comment.user))];
   if (pr.body && !ship(pr)) comments.push(pr);
-  return comments.filter(comment => comment.body?.trim() && !ship(comment) && (!ignoreBots || !reviewBot(comment.user ?? comment.author)) && time(comment) > boundary);
+  return comments.filter(comment => comment.body?.trim() && !ship(comment) && time(comment) > boundary);
 }
 
 // An interrupted action is never replayed merely because its result is absent.
@@ -392,13 +392,19 @@ export async function runDeploy(command, request, clock = {}) {
         const prData = { snapshot, ...readPrPublications(request.repo, binding.pr, { includeReviews: true }) };
         if (entry) {
           const context = { root: request.root, issue: request.issue, worktree: entry.worktree, attempt: entry.attempt, repo: request.repo, pr: binding.pr };
-          const publications = greenShipHistory(context);
-          need(publications.some(item => item.head === request.head), 'green Ship publication missing; run gate.mjs ship and publish its report');
           const pins = entry.pins ? effectivePins(entry) : null;
-          const journal = replyJournal(context, pins?.workerWritableRoots ?? [entry.worktree, path.join(request.root, 'reports')]);
+          const grants = pins?.workerWritableRoots ?? [entry.worktree, path.join(request.root, 'reports')];
+          const publications = greenShipHistory({ ...context, grants });
+          need(publications.some(item => item.head === request.head), 'green Ship publication unconfirmed; run watch-workers.mjs --root ROOT --once after publishing the green Ship report');
+          const journal = replyJournal(context, grants);
           const fixes = journal.some(row => row.reply.kind === 'fixed') && pins ? lateFixReceipt(pins, entry.pins, request.head) : null;
-          const { remarks } = lateRemarks(prData, { publications, journal, hasWrite: writeAccess(request.repo),
+          const hasWrite = writeAccess(request.repo);
+          const { remarks } = lateRemarks(prData, { publications, journal, hasWrite,
             fixed: remark => verifiesLateFix(fixes, remark, request.head) });
+          const late = new Set(remarks.map(remark => remark.id));
+          need(!snapshot.threads.some(thread => !thread.isResolved && thread.comments.some(comment =>
+            !late.has(commentId(comment)) && !isShipReply(comment, snapshot.viewer) && hasWrite(comment.author?.login))),
+          'unresolved review thread; resolve the owner thread and run gate.mjs ship');
           const open = remarks.filter(remark => !remark.closed);
           need(!open.length, `new remarks after Ship: ${open.map(remark => remark.id ?? 'unknown id').join(', ')}; use pr-publications.mjs reply (dangerous: resume.mjs with «Изменение задачи», gate.mjs preflight and ship, then reply fixed)`);
         } else {

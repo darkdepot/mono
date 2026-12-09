@@ -2,7 +2,7 @@
 // orchestrator replies against the attempt journal.
 import fs from 'node:fs';
 import path from 'node:path';
-import { canonical, digest, readJson, validateEvidenceGrants } from './runtime.mjs';
+import { atomicJson, canonical, digest, readJson, validateEvidenceGrants, withLockSync } from './runtime.mjs';
 import { SHIP_MARKER, ghJson, namesRemark } from './pr-publications.mjs';
 import { shipCertificateCore, validateShipCertificate } from './ship-certificate.mjs';
 import { blocksReviewLanding, prRemarkFindings } from './code-review.mjs';
@@ -13,34 +13,43 @@ export const REPLY_LABELS = { safe: 'неопасное', dangerous: 'опасн
 const need = (ok, message) => { if (!ok) throw new Error(message); };
 export const commentId = comment => comment?.node_id ?? comment?.id;
 const login = comment => (comment?.user ?? comment?.author)?.login;
+export const isShipReply = (comment, viewer) => !!viewer && login(comment) === viewer && comment.body?.includes(SHIP_MARKER);
 const isBot = comment => comment.user?.type === 'Bot' || /\[bot\]$/i.test(login(comment) ?? '');
 const created = comment => Date.parse(comment.created_at ?? comment.createdAt ?? comment.submitted_at ?? comment.submittedAt ?? comment.publishedAt);
 const updated = comment => Date.parse(comment.updated_at ?? comment.updatedAt ?? comment.lastEditedAt) || created(comment);
-const historyFiles = (directory, pattern) => fs.existsSync(directory) ? fs.readdirSync(directory)
-  .filter(name => pattern.test(name)).map(name => path.join(directory, name)) : [];
-
-function shipPublication(report, issue, attempt, repo, pr) {
-  if (report.issue !== issue || report.attempt !== attempt || report.phase !== 'ship' || report.status !== 'green') return null;
-  if (!Number.isFinite(Date.parse(report.publishedAt)) || !SHA.test(report.head)) return null;
-  try {
-    const certificate = validateShipCertificate({ ...report, certificate: shipCertificateCore(report.certificate) }, repo);
-    return certificate.pr === pr ? { head: report.head, at: Date.parse(report.publishedAt) } : null;
-  } catch { return null; }
+const greenShipFile = (root, issue, attempt) => path.join(root, 'dispatch', `${issue}-a${attempt}`, 'green-ship.json');
+const shipGrants = (root, worktree, grants) => grants ?? [worktree, path.join(root, 'reports')];
+function readGreenShip(file) {
+  if (!fs.existsSync(file)) return [];
+  need(fs.lstatSync(file).isFile(), 'green Ship history must be a regular file');
+  return readJson(file);
 }
 
-export function greenShipHistory({ root, issue, attempt, worktree, repo, pr }) {
-  const reportName = new RegExp(`^${issue}-phase-ship(?:-a([1-9][0-9]*)-s[1-9][0-9]*)?\\.json$`);
-  const directories = [
-    { directory: path.join(root, 'reports'), attempt },
-    { directory: path.join(worktree, '.orchestrator'), attempt }
-  ];
-  const consumed = path.join(root, 'consumed');
-  for (let n = 1; n < attempt; n++) {
-    const archive = path.join(consumed, `${issue}-a${n}`, 'retired');
-    for (const source of ['reports', 'fallback']) directories.push({ directory: path.join(archive, source), attempt: n });
+// The host observer seals each confirmed green phase before announcing it.
+export function recordGreenShip({ root, worktree, grants }, report) {
+  const { issue, attempt, head, sequence } = report;
+  const at = Date.parse(report.publishedAt);
+  need(Number.isFinite(at) && SHA.test(head), 'invalid green Ship publication');
+  const { repo, pr } = validateShipCertificate({ ...report, certificate: shipCertificateCore(report.certificate) });
+  const file = greenShipFile(root, issue, attempt);
+  const roots = shipGrants(root, worktree, grants);
+  validateEvidenceGrants(file, roots, 'green Ship history');
+  const lock = validateEvidenceGrants(`${file}.lock`, roots, 'green Ship history lock');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  withLockSync(lock, () => {
+    const history = readGreenShip(file);
+    if (!history.some(item => item.sequence === sequence))
+      atomicJson(file, [...history, { head, at, repo, pr, sequence }]);
+  });
+}
+
+export function greenShipHistory({ root, issue, attempt, worktree, repo, pr, grants }) {
+  const history = [];
+  for (let n = 1; n <= attempt; n++) {
+    const file = greenShipFile(root, issue, n);
+    validateEvidenceGrants(file, shipGrants(root, worktree, grants), 'green Ship history');
+    history.push(...readGreenShip(file).filter(item => (!item.repo || item.repo === repo) && item.pr === pr));
   }
-  const history = directories.flatMap(({ directory, attempt: number }) => historyFiles(directory, reportName)
-    .map(file => shipPublication(readJson(file), issue, number, repo, pr)).filter(Boolean));
   return history.sort((a, b) => a.at - b.at);
 }
 
@@ -110,7 +119,7 @@ export function lateRemarks({ snapshot, issueComments = [], reviewComments = [],
   // A confirmed classification stays dangerous even if the reply or original
   // comment is edited or deleted. A fixed reply must still be visible and valid.
   const danger = new Map();
-  for (const row of (forShip ? replies : journal)) {
+  for (const row of (forShip ? [...replies, ...(journal ?? [])] : journal)) {
     const reply = row.reply ?? row;
     if (reply.kind === 'dangerous') danger.set(reply.id, row);
   }
@@ -141,9 +150,14 @@ export function lateRemarks({ snapshot, issueComments = [], reviewComments = [],
     if (forShip && owner && !closed) closed = verifiedFix();
     return [{ ...remark, closed: Boolean(closed), classified: !!classified }];
   });
-  if (!forShip) for (const [id, row] of danger) {
-    if (!remarks.some(remark => remark.id === id))
-      remarks.push({ id, source: 'bot', classified: true, closed: false, head: row.onHead });
+  for (const [id, row] of danger) {
+    if (remarks.some(remark => remark.id === id) || (forShip && !row.remark)) continue;
+    const { textDigest } = row.reply;
+    const remark = { id, textDigest, source: row.remark?.source, at: row.remark?.at ?? row.at,
+      body: row.remark?.body, file: row.remark?.file, line: row.remark?.line, classified: true, head: row.onHead };
+    const last = replies.findLast(reply => reply.id === id && reply.textDigest === textDigest && reply.at >= row.at);
+    const canClose = forShip || (last?.kind === 'fixed' && last.head === head);
+    remarks.push({ ...remark, closed: Boolean(canClose && head !== remark.head && fixed(remark)) });
   }
   return { remarks, replies, danger };
 }
@@ -157,8 +171,10 @@ export function verifiesLateFix(receipt, remark, head) {
       !record?.rounds?.some(round => round.head === head && round.number === review.round)) return false;
   if (record.findings?.some(finding => !['closed', 'rejected'].includes(finding.status) && blocksReviewLanding(finding))) return false;
   if (!review.taskChanges?.some(change => namesRemark(change.text, remark.id))) return false;
-  const input = receipt.prRemarks?.find(item => item.id === remark.id && item.source === remark.source);
-  if (!input || input.head === head || input.body !== clipRemark(remark.comment?.body, 4000)) return false;
+  const input = receipt.prRemarks?.find(item => item.id === remark.id && (!remark.source || item.source === remark.source));
+  if (!input || input.head === head) return false;
+  const body = remark.comment ? clipRemark(remark.comment.body, 4000) : remark.body;
+  if (body === undefined ? digest(input.body) !== remark.textDigest : input.body !== body) return false;
   const [{ key }] = prRemarkFindings([input]);
   const round = record.rounds.find(item => item.head === head && item.number === review.round);
   return round.findingKeys?.includes(key) && record.findings?.some(finding => finding.key === key &&

@@ -172,7 +172,7 @@ test("review outcome mapping: what leaves the rounds as a successor candidate", 
     ['an unchecked P1 blocks', record('not-converged', [reviewed({ unchecked: true, weight: 'P1' })]), 1, 'not-converged'],
     ['an unchecked owner remark blocks', record('not-converged', [reviewed({ unchecked: true, class: 'pr-remark', source: 'owner' })]), 1, 'not-converged'],
   ]) {
-    const result = roundOutcome(input, last);
+    const result = roundOutcome(input, last, true);
     assert.equal(result.outcome, expected, name);
     assert.deepEqual(result.successors.map(item => item.key), expected === 'clean-with-successors' ? ['k1'] : [], name);
   }
@@ -202,7 +202,7 @@ test("review refusal and successor lines: an older dangerous defect must be file
   assert.equal(roundOutcome({ outcome: 'clean', findings: [reviewed({ origin: 'pre-existing' })] }, 1).successors[0].line, 'P2 a.mjs:3 Leftover');
   const owner = reviewed({ class: 'pr-remark', source: 'owner', weight: 'P3', danger: false });
   assert.equal(roundOutcome({ outcome: 'not-converged', findings: [owner] }, 3).outcome, 'not-converged', 'an owner instruction never becomes a successor');
-  assert.equal(roundOutcome({ outcome: 'not-converged', findings: [{ ...owner, source: 'bot' }] }, 2).outcome, 'clean-with-successors', 'a minor bot remark follows the ordinary rules');
+  assert.equal(roundOutcome({ outcome: 'not-converged', findings: [{ ...owner, source: 'bot' }] }, 2, true).outcome, 'clean-with-successors', 'a minor bot remark follows the ordinary rules');
   assert.equal(roundOutcome({ outcome: 'not-converged', findings: [reviewed({ origin: 'pre-existing', weight: 'P3', danger: true, dangerCase: 'silent-result' })] }, 1).successors[0].line, 'P3 a.mjs:3 Leftover', 'a minor older defect is a candidate');
   const many = Array.from({ length: 200 }, (_, index) => reviewed({ key: `k${index}`, trigger: 't'.repeat(300), reason: 'r'.repeat(400) }));
   const head = "a".repeat(40), base = "b".repeat(40);
@@ -1111,7 +1111,8 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         await round(at(afterChange), 0, /pass: review clean \(round 2 of 2\), fixes after it confirmed by the worker's full verification/);
         assert.equal(reviewers(), before, 'no second round without another task change');
         changeTask(2); before = reviewers();
-        await round(at(afterChange, 2), 0, /pass: review clean \(round 3 \(advisory threshold 2\)\)/);
+        setReview(bin, { findings: [reviewFinding('input.mjs', { anchor: 'Fast pass', title: 'Fast pass', weight: 'P1' })] });
+        await round(at(afterChange, 2), 1, /fail: review not-converged \(round 3\); fix, run the full verification/);
         assert.equal(reviewers() - before, 1, 'a further task change gets a fast-path round in the same attempt');
         const fresh =() => { for (const name of fs.readdirSync(path.join(evidence, 'history'))) fs.unlinkSync(path.join(evidence, 'history', name)); };
         // MONO-512: the fast path never calls the checker. A P2 the reviewer reports leaves as a successor candidate on
@@ -1302,13 +1303,13 @@ test('ship-next-attempt-after-fix: new gate window retains task bot outcome acro
     fs.writeFileSync(gate, source);
     const { shipGate } = await import(pathToFileURL(gate));
     const { atomicJson } = await import('./runtime.mjs');
-    const root = path.join(scratch, 'root'), issue = 'MONO-162';
+    const root = path.join(scratch, 'root'), worktree = path.join(scratch, 'worktree'), issue = 'MONO-162';
     const file = path.join(root, 'dispatch', `${issue}-a1`, 'pins.json');
-    const pins = { root, worktree: scratch, workerWritableRoots: [scratch] };
+    const pins = { root, worktree, workerWritableRoots: [worktree] };
     const crypto = await import('node:crypto');
     atomicJson(file, pins);
     const binding = { file, digest: crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') };
-    atomicJson(path.join(root, 'workers.json'), { [issue]: { issue, worktree: scratch, stage: 'mono-deliver', attempt: 1, packVersion: 'test', surfaceRevision: 4, pins: binding } });
+    atomicJson(path.join(root, 'workers.json'), { [issue]: { issue, worktree, stage: 'mono-deliver', attempt: 1, packVersion: 'test', surfaceRevision: 4, pins: binding } });
     const config = path.join(scratch, 'config.json');
     atomicJson(config, { orchestration: { delivery: { quietSec: 0.001, pollSec: 0.005 } } });
     const request = { preflight: { ...pins, pins: binding, head, collect: false, collectionId: `preflight-collect:${head}:1` },

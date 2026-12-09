@@ -1482,10 +1482,17 @@ await import(${JSON.stringify(pathToFileURL(path.join(checkout, 'scripts/watch-w
     phase('preflight', 1, { phase_result: 'drift-candidate', next: 'mono:ship' });
     assert.match(watch(), new RegExp(`EVENT:parked ${issue} reason=drift-candidate next=mono:ship phase=preflight`));
 
-    phase('ship', 1, { status: 'green', phase_result: 'green', next: 'mono:deploy', reason: null });
+    const certificate = `mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${head}\nPR: https://github.com/test/product/pull/1`;
+    phase('ship', 1, { status: 'green', phase_result: 'green', next: 'mono:deploy', reason: null, certificate });
     const green = watch();
     assert.match(green, new RegExp(`EVENT:green ${issue} phase=ship next=mono:deploy sequence=1 attempt=1 report=${issue}-phase-ship.json`));
     assert.doesNotMatch(green, /EVENT:parked/);
+    const history = path.join(root, 'dispatch', `${issue}-a1`, 'green-ship.json');
+    const first = json(history);
+    assert.equal(first[0].head, head);
+    phase('ship', 1, { status: 'green', certificate });
+    watch();
+    assert.deepEqual(json(history), first, 'rewriting the phase cannot move the observed publication');
 
     // Deregistration ends the reminder.
     write(path.join(root, 'workers.json'), {});

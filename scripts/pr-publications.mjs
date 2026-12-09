@@ -48,7 +48,7 @@ export function readPrPublications(repo, number, { includeReviews = false } = {}
 // as review retries. The protected intent makes a lost POST response recoverable.
 export async function publishLateReply(binding, input, { json = ghJson, load } = {}) {
   const { hostRunsInProgress } = await import('./review-rounds.mjs');
-  const { REPLY_LABELS, commentId, lateRemarks, replyBody, replyJournalFile, replyJournal, verifiesLateFix } = await import('./late-pr-remarks.mjs');
+  const { REPLY_LABELS, clipRemark, commentId, lateRemarks, replyBody, replyJournalFile, replyJournal, verifiesLateFix } = await import('./late-pr-remarks.mjs');
   requireThat(path.isAbsolute(binding.root) && /^[A-Z][A-Z0-9]*-[1-9]\d*$/.test(binding.issue) &&
     /^[\w.-]+\/[\w.-]+$/.test(binding.repo) && [binding.attempt, binding.pr].every(n => Number.isSafeInteger(n) && n > 0), 'root, issue, attempt, repo and PR required');
   requireThat(/^[A-Za-z0-9_.:/-]{1,200}$/.test(input.id ?? '') && Object.hasOwn(REPLY_LABELS, input.kind) &&
@@ -65,7 +65,7 @@ export async function publishLateReply(binding, input, { json = ghJson, load } =
     requireThat(Object.entries(scope).every(([key, value]) => state[key] === value), 'reply journal belongs to another PR');
     const fixed = remark => verifiesLateFix(receipt, remark, data.snapshot.head);
     const { remarks, danger } = lateRemarks(data, { publications, journal, hasWrite, fixed });
-    const remark = remarks.find(item => item.id === input.id && item.comment);
+    const remark = remarks.find(item => item.id === input.id && (item.comment || input.kind !== 'dangerous'));
     requireThat(remark, 'late PR remark not found');
     requireThat(input.kind !== 'safe' || !danger.has(remark.id), 'dangerous remark requires reply --class fixed on a newly reviewed green Ship head');
     requireThat(input.kind !== 'fixed' || (input.head === data.snapshot.head && input.head !== remark.head &&
@@ -80,7 +80,10 @@ export async function publishLateReply(binding, input, { json = ghJson, load } =
     if (existing) return existing;
 
     const base = replyBody({ ...reply, reason });
-    const pending = state.pending ?? { reply, onHead: remark.head, reason, token: randomUUID(), authorId: viewer.id };
+    const target = remark.comment;
+    const pending = state.pending ?? { reply, onHead: remark.head, reason, token: randomUUID(), authorId: viewer.id,
+      ...(input.kind === 'dangerous' ? { remark: { source: remark.source, at: remark.at, body: clipRemark(target.body, 4000),
+        file: target.path, line: target.line ?? target.original_line } } : {}) };
     requireThat(canonical(pending.reply) === canonical(reply) && pending.reason === reason && pending.authorId === viewer.id,
       'a different reply has a pending publication; repeat its pr-publications.mjs reply command to reconcile');
     const body = `${base}\n<!-- mono:ship-reply publication=${pending.token} -->`;
@@ -94,7 +97,7 @@ export async function publishLateReply(binding, input, { json = ghJson, load } =
     requireThat(posted.length === 1 && commentId(posted[0]) && Number.isFinite(Date.parse(posted[0].created_at)),
       'reply publication unconfirmed; repeat the same pr-publications.mjs reply command to read it back');
     const record = { reply, onHead: pending.onHead, authorId: viewer.id, commentId: commentId(posted[0]),
-      at: Date.parse(posted[0].created_at), publicationDigest: digest(body) };
+      at: Date.parse(posted[0].created_at), publicationDigest: digest(body), ...(pending.remark ? { remark: pending.remark } : {}) };
     delete state.pending;
     atomicJson(file, { ...state, replies: [...state.replies, record] });
     return record;
@@ -127,7 +130,7 @@ async function main() {
         const data = { snapshot, ...readPrPublications(binding.repo, binding.pr, { includeReviews: true }) };
         requireThat(data.pr.state === 'open' && data.pr.head?.sha === snapshot.head, 'PR moved; repeat pr-publications.mjs reply after checking the new head');
         const grants = pins.workerWritableRoots ?? [entry.worktree, path.join(binding.root, 'reports')];
-        return { data, grants, publications: greenShipHistory({ ...binding, worktree: entry.worktree }), hasWrite: writeAccess(binding.repo),
+        return { data, grants, publications: greenShipHistory({ ...binding, worktree: entry.worktree, grants }), hasWrite: writeAccess(binding.repo),
           receipt: input.kind === 'fixed' && report.head === snapshot.head ? lateFixReceipt(pins, entry.pins, snapshot.head) : null };
       };
       console.log(JSON.stringify(await publishLateReply(binding, input, { load })));

@@ -13,7 +13,7 @@ import { CONFIG_FILE } from './settings.mjs';
 import { runRemarkCheck, remarkDigest } from './code-review.mjs';
 
 import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER } from './pr-publications.mjs';
-import { clipRemark, commentId, greenShipHistory, lateRemarks, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
+import { clipRemark, commentId, greenShipHistory, lateRemarks, replyJournal, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { GREPTILE_CHECK, greptileModeAtBase, checkName, greptileAppCheck, greptileActivity, greptileDecisionInput,
   withGreptileDecision, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
 
@@ -177,8 +177,8 @@ export function collectRemarks({ snapshot, reviewComments = [], issueComments = 
   const lateState = late ? lateRemarks({ snapshot, issueComments, reviewComments, reviewBodies, pr }, { ...late, forShip: true }) : { remarks: [], replies: [] };
   const skipped = new Set([...lateState.remarks.map(remark => remark.id), ...lateState.replies.map(reply => reply.commentId)]);
   for (const remark of lateState.remarks.filter(remark => !remark.closed)) {
-    const at = byNode.get(remark.id), body = remark.comment.body;
-    remarks.push({ id: remarkId(remark.id), source: remark.source, file: at?.path ?? '(pr)', line: at?.line ?? at?.original_line ?? 1,
+    const at = byNode.get(remark.id), body = remark.comment?.body ?? remark.body;
+    remarks.push({ id: remarkId(remark.id), source: remark.source, file: at?.path ?? remark.file ?? '(pr)', line: at?.line ?? at?.original_line ?? remark.line ?? 1,
       title: firstLine(body), body: clip(body, 4000), urgent: remark.classified || URGENT.test(body), head: remark.head ?? head });
   }
   // Ship's own publications (the draft description included) are recognised by the marker; the owner's
@@ -335,12 +335,14 @@ async function main(argv) {
     const snapshot = readShipSnapshot(repo, pr);
     const attemptName = request?.pins?.file && /^(.+)-a([1-9]\d*)$/.exec(path.basename(path.dirname(request.pins.file)));
     const publications = attemptName ? greenShipHistory({ root: request.root, issue: attemptName[1], attempt: Number(attemptName[2]),
-      worktree: request.worktree, repo, pr }) : [];
+      worktree: request.worktree, repo, pr, grants: request.workerWritableRoots }) : [];
     if (!publications.length) return { snapshot, ...readPrPublications(repo, pr) };
     const pinned = effectivePins({ pins: request.pins });
     const receipt = lateFixReceipt(pinned, request.pins, snapshot.head);
+    const journal = replyJournal({ root: request.root, issue: attemptName[1], attempt: Number(attemptName[2]), repo, pr },
+      pinned.workerWritableRoots ?? [request.worktree, path.join(request.root, 'reports')]);
     return { snapshot, ...readPrPublications(repo, pr, { includeReviews: true }), late: {
-      publications, hasWrite: writeAccess(repo), fixed: remark => verifiesLateFix(receipt, remark, snapshot.head)
+      publications, journal, hasWrite: writeAccess(repo), fixed: remark => verifiesLateFix(receipt, remark, snapshot.head)
     } };
   };
   if (command === 'open') return console.log(JSON.stringify(openDraft({ worktree: args.worktree, repo: args.repo, remote: args.remote ?? 'origin', branch: args.branch,

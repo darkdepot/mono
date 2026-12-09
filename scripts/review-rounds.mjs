@@ -43,7 +43,7 @@ const issueOfAttempt = (receiptPins, pinsFile) => typeof receiptPins === "string
 // MONO-483: the attempt's host-owned control files beside the launch pins (task-changes.json, review-retries.json)
 // are judged too: the run has host rights, and a planted task change or review retry would steer the review gate.
 const CONTROL_FILES = ["task-changes.json", "task-changes-editorial.json", "review-retries.json",
-  "late-pr-replies.json", "worker-deaths.json"];
+  "late-pr-replies.json", "worker-deaths.json", "green-ship.json"];
 // The filename reserves this host-owned record even if a run supplies invalid JSON or another binding.
 const GREPTILE_DECISION_FILE = /^[a-f0-9]{40}\.greptile-[a-f0-9]{64}\.json$/;
 // Control files whose entries a refused startup may void during the run: each is restored under its own lock.

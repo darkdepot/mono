@@ -621,6 +621,10 @@ test('MONO-512: a standard task never calls the checker; risky calls it for P1 o
  assert.deepEqual(both.successorKeys,[findingKey(second)]);
  const onlyMinor=responder({findings:[{...sample,weight:'P2'}]}),quiet=await runReviewRound(f.request,onlyMinor);
  assert.deepEqual([checks(onlyMinor),quiet.successorKeys],[0,[key]],'a risky task with only P2 findings never calls the checker');
+ const unsafe=responder({findings:['data','security','gate-bypass'].map(value=>({...sample,class:value,weight:'P2',danger:true}))});
+ const checkedClass=await runReviewRound(f.request,unsafe);
+ assert.deepEqual([checks(unsafe),checkedClass.findings.map(item=>item.dangerCase).sort(),checkedClass.successorKeys],
+   [0,['data','gate-bypass','security'],[]],'an explicit dangerous class still blocks without the checker');
  assert.throws(()=>parseReviewer(review([{...sample,weight:'P5'}])),/invalid reviewer weight/);
  assert.throws(()=>parseReviewer(review([{...sample,origin:'old'}])),/invalid reviewer origin/);
 });

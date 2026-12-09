@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runDeploy, performIntent, afterShip } from './deploy.mjs';
 import { affected } from './deploy-config.mjs';
-import { composeBody, collectRemarks } from './ship-pr.mjs';
+import { composeBody, collectRemarks, requestRemark } from './ship-pr.mjs';
 import { digest, atomicJson, readJson } from './runtime.mjs';
 import { pinLegacyQaFixtureReports } from './test-fixtures/qa-publication.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
@@ -17,7 +17,7 @@ import { confirmQaPublication, formatQaPublication } from './qa-publication.mjs'
 import { packDefaults } from './settings.mjs';
 import { prRemarkFindings } from './code-review.mjs';
 import { lateShipSnapshot } from './gate.mjs';
-import { lateRemarks, replyBody, replyJournalFile, verifiesLateFix } from './late-pr-remarks.mjs';
+import { greenShipHistory, recordGreenShip, lateRemarks, replyBody, replyJournalFile, verifiesLateFix } from './late-pr-remarks.mjs';
 import { publishLateReply } from './pr-publications.mjs';
 
 const H = 'a'.repeat(40), M = 'b'.repeat(40), F = 'c'.repeat(40), FM = 'd'.repeat(40), OLD = 'e'.repeat(40);
@@ -528,13 +528,15 @@ test('a3-r2 F10: old red attempt cannot combine with one red on restarted proces
 });
 
 
-for (const outcome of ['ответил', 'молчал', 'нет']) test(`new Ship certificate ${outcome} admits pending bot and late bot remarks, retaining exact-head merge`, async t => {
+for (const outcome of ['ответил', 'молчал', 'нет']) test(`Ship certificate ${outcome} waives a pending bot check and keeps its late remarks open`, async t => {
   const f = fixture(t, [{ kind: 'pack' }]);
   f.request.certificate += `\nБот: ${outcome}`;
   f.mutate(s => {
     s.checks.push({ __typename: 'CheckRun', name: 'Greptile Review', status: 'IN_PROGRESS', conclusion: null, checkSuite: { commit: { oid: H } } });
     s.comments.push({ user: { login: 'greptile-apps[bot]', type: 'Bot' }, body: 'P1: late finding', created_at: new Date(T + 1).toISOString() });
   });
+  await assert.rejects(f.call('merge'), /new remarks after Ship/);
+  f.mutate(s => { s.comments.pop(); });
   await f.call('merge'); assert.equal(f.read().merged, true);
 });
 for (const scenario of ['pending bot', 'late bot', 'red CI', 'pending CI', 'owner', 'CI remark']) test(`Ship bot policy keeps ${scenario} blocked where required`, async t => {
@@ -559,15 +561,15 @@ test('new bot certificate never waives branch-required bot checks', async t => {
   });
   await assert.rejects(f.call('merge'), /checks/); assert.equal(f.read().merged, false);
 });
-for (const ownerReply of [false, true]) test(`late bot thread is ignored but owner reply blocks: ${ownerReply}`, async t => {
+for (const ownerReply of [false, true]) test(`late bot thread holds manual Deploy with or without an owner reply: ${ownerReply}`, async t => {
   const f = fixture(t, [{ kind: 'pack' }]); f.request.certificate += '\nБот: ответил';
   f.mutate(s => {
     s.threads = [{ id: 'late-thread', isResolved: false, comments: [{ id: 'bot-comment', author: { login: 'greptile-apps[bot]' }, body: 'P1: late thread', publishedAt: new Date(T + 1).toISOString() }] }];
     s.reviewComments = [{ node_id: 'bot-comment', user: { login: 'greptile-apps[bot]', type: 'Bot' }, body: 'P1: late thread', created_at: new Date(T + 1).toISOString() }];
     if (ownerReply) s.reviewComments.push({ node_id: 'owner-comment', user: { login: 'owner' }, body: 'please fix this', created_at: new Date(T + 2).toISOString() });
   });
-  if (ownerReply) await assert.rejects(f.call('merge'), /new remarks/); else await f.call('merge');
-  assert.equal(f.read().merged, !ownerReply);
+  await assert.rejects(f.call('merge'), /new remarks/);
+  assert.equal(f.read().merged, false);
 });
 for (const line of ['Бот: unknown', 'Бот: молчал\nБот: ответил', 'Бот:нет']) test(`invalid bot certificate cannot waive checks: ${line}`, async t => {
   const f = fixture(t); f.request.certificate += `\n${line}`;
@@ -617,31 +619,34 @@ test('GitHub first entry reads earlier commit checks and a pre-CI review comment
   assert.equal(clock.startedAt, T - 3000); assert.equal(clock.outcome, 'ответил');
 });
 
-test('new certificate ignores only the app bound to the configured custom review check', async t => {
+test('a waived custom review check does not waive its late comment', async t => {
   const f = fixture(t, [{ kind: 'pack' }]); f.request.certificate += '\nБот: молчал';
   const config = JSON.parse(fs.readFileSync(f.config)); config.orchestration = { ship: { botChecks: ['Custom Review'] } }; fs.writeFileSync(f.config, JSON.stringify(config));
   f.mutate(s => {
     s.checks.push({ __typename: 'CheckRun', name: 'Custom Review', status: 'IN_PROGRESS', conclusion: null, checkSuite: { app: { slug: 'custom-review' }, commit: { oid: H } } });
     s.comments.push({ user: { login: 'custom-review[bot]', type: 'Bot' }, body: 'P1: late review', created_at: new Date(T + 1).toISOString() });
   });
-  await f.call('merge'); assert.equal(f.read().merged, true);
+  await assert.rejects(f.call('merge'), /new remarks after Ship/);
+  assert.equal(f.read().merged, false);
 });
 
-test('new certificate ignores a configured custom review posted as a commit status by its creator', async t => {
+test('a waived custom review status does not waive its late comment', async t => {
   const f = fixture(t, [{ kind: 'pack' }]); f.request.certificate += '\nБот: молчал';
   const config = JSON.parse(fs.readFileSync(f.config)); config.orchestration = { ship: { botChecks: ['Custom Review'] } }; fs.writeFileSync(f.config, JSON.stringify(config));
   f.mutate(s => {
     s.checks.push({ __typename: 'StatusContext', context: 'Custom Review', state: 'PENDING', createdAt: new Date(T - 1000).toISOString(), creator: { __typename: 'Bot', login: 'custom-review' } });
     s.comments.push({ user: { login: 'custom-review[bot]', type: 'Bot' }, body: 'P1: late review', created_at: new Date(T + 1).toISOString() });
   });
-  await f.call('merge'); assert.equal(f.read().merged, true);
+  await assert.rejects(f.call('merge'), /new remarks after Ship/);
+  assert.equal(f.read().merged, false);
 });
 
-test('empty configured bot list still ignores a late known review bot after the new certificate', async t => {
+test('manual Deploy blocks a late known review bot with an empty configured bot list', async t => {
   const f = fixture(t, [{ kind: 'pack' }]); f.request.certificate += '\nБот: нет';
   const config = JSON.parse(fs.readFileSync(f.config)); config.orchestration = { ship: { botChecks: [] } }; fs.writeFileSync(f.config, JSON.stringify(config));
   f.mutate(s => s.comments.push({ user: { login: 'greptile-apps[bot]', type: 'Bot' }, body: 'late review', created_at: new Date(T + 1).toISOString() }));
-  await f.call('merge'); assert.equal(f.read().merged, true);
+  await assert.rejects(f.call('merge'), /new remarks after Ship/);
+  assert.equal(f.read().merged, false);
 });
 
 test('Deploy accepts Бот: нет from a product with Greptile mode none', async t => {
@@ -1350,17 +1355,20 @@ test('MONO-529 review 3: an ungated merge keeps the tester outcome apart; an ope
 
 // MONO-542: a managed Issue (key in attempts.json) with a registered attempt whose Ship is green on `head`.
 const retireScript = fileURLToPath(new URL('./orchestrator/retire.mjs', import.meta.url));
-function manage(f, attempt, { head = H, certificate = cert(head), ship = true, publishedAt = new Date().toISOString() } = {}) {
+function manage(f, attempt, { head = H, certificate = cert(head), ship = true, observed = true, publishedAt = new Date().toISOString() } = {}) {
   const issue = f.request.issue, identity = { packVersion: 'fixture', surfaceRevision: 4 };
   const worktree = path.join(f.root, 'worktree'); fs.mkdirSync(worktree, { recursive: true });
   const entry = { issue, attempt, stage: 'mono-deliver', worktree, pid: null, spawned_at: '2020-01-01T00:00:00Z', ...identity };
   const reports = path.join(f.root, 'reports');
   for (const name of fs.existsSync(reports) ? fs.readdirSync(reports).filter(name => /-phase-\w+\.json$/u.test(name)) : []) fs.rmSync(path.join(reports, name));
   if (ship) {
-    const base = { ...identity, issue, attempt, stage: 'mono-deliver', sequence: 1, kind: 'phase', head, publishedAt };
+    const history = greenShipHistory({ root: f.root, worktree, issue, attempt, repo: f.request.repo, pr: 1 });
+    const base = { ...identity, issue, attempt, stage: 'mono-deliver', sequence: history.length + 1, kind: 'phase', head, publishedAt };
     const capsule = phase => ({ phase, head, decisions: [], writable_roots: [f.root] });
     for (const phase of ['code', 'preflight']) atomicJson(path.join(reports, `${issue}-phase-${phase}.json`), { ...base, phase, capsule: capsule(phase) });
-    atomicJson(path.join(reports, `${issue}-phase-ship.json`), { ...base, phase: 'ship', status: 'green', certificate, capsule: capsule('ship') });
+    const report = { ...base, phase: 'ship', status: 'green', certificate, capsule: capsule('ship') };
+    atomicJson(path.join(reports, `${issue}-phase-ship.json`), report);
+    if (observed) recordGreenShip({ root: f.root, worktree }, report);
   }
   const workers = path.join(f.root, 'workers.json'), attempts = path.join(f.root, 'attempts.json');
   atomicJson(workers, { ...(fs.existsSync(workers) ? readJson(workers) : {}), [issue]: entry });
@@ -1931,10 +1939,25 @@ test('MONO-623: late owner thread and top-level feedback survive closure and ano
   assert.deepEqual(guest.open(), [], 'a writer without repository write permissions follows the bot rule');
 });
 
+test('MONO-623: Ship drops a thread containing only its replies after a late remark is filtered or deleted', () => {
+  const f = lateFixture();
+  const reply = { id: 'ship-inline', author: { login: 'owner' }, body: '<!-- mono:ship --> Addressed', publishedAt: isoLate(1_000) };
+  const thread = { id: 'late-thread', isResolved: true,
+    comments: [{ id: pr437.node_id, author: pr437.user, body: pr437.body, publishedAt: pr437.created_at }, reply] };
+  f.data.snapshot.threads.push(thread);
+  const ship = () => lateShipSnapshot(f.data.snapshot, f.data, { publications: f.publications, hasWrite: f.hasWrite });
+  assert.deepEqual(ship().threads, []);
+  f.data.reviewComments = [];
+  thread.comments.shift();
+  assert.deepEqual(ship().threads, []);
+});
+
 test('MONO-623: managed Deploy blocks the original PR #437 comment even with the bot response on the green certificate', async t => {
   const f = fixture(t);
   const certificate = `${cert(H)}\nБот: ответил`;
   manage(f, 1, { certificate, publishedAt: isoLate(-1_000) });
+  const reportFile = path.join(f.root, 'reports', `${f.request.issue}-phase-ship.json`);
+  atomicJson(reportFile, { ...readJson(reportFile), publishedAt: isoLate(10_000) });
   f.mutate(s => { s.reviewComments = [pr437]; });
   await assert.rejects(f.call('merge', { workerAttempt: 1, certificate }), new RegExp(`new remarks after Ship: ${pr437.node_id}.*pr-publications`));
   const binding = { root: f.root, issue: f.request.issue, attempt: 1, repo: f.request.repo, pr: 1 };
@@ -1947,18 +1970,32 @@ test('MONO-623: managed Deploy blocks the original PR #437 comment even with the
   assert.equal(merges(f), 1);
 });
 
+test('MONO-623: Deploy needs the host publication and blocks a re-opened early owner thread', async t => {
+  const f = fixture(t);
+  const entry = manage(f, 1, { observed: false, publishedAt: isoLate(1000) });
+  await assert.rejects(f.call('merge', { workerAttempt: 1 }), /green Ship publication unconfirmed/);
+  recordGreenShip({ root: f.root, worktree: entry.worktree }, readJson(path.join(f.root, 'reports', `${entry.issue}-phase-ship.json`)));
+  f.mutate(s => { s.threads = [{ id: 'reopened', isResolved: false,
+    comments: [{ id: lateOwner.node_id, author: lateOwner.user, body: lateOwner.body, publishedAt: lateOwner.created_at }] }]; });
+  await assert.rejects(f.call('merge', { workerAttempt: 1 }), /unresolved review thread/);
+  f.mutate(s => { s.threads[0].isResolved = true; });
+  await f.call('merge', { workerAttempt: 1 });
+  assert.equal(merges(f), 1);
+});
+
 test('MONO-623: reply publication reads GitHub back and journals the exact response even when POST loses its response', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-reply-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const f = lateFixture(), binding = { root, issue: 'MONO-623', attempt: 1, pr: 437, repo: 'darkdepot/mono' };
   const grants = [path.join(root, 'reports')];
-  const load = () => ({ ...f, grants });
+  let receipt;
+  const load = () => ({ ...f, grants, receipt });
   let posts = 0;
   const json = (...args) => {
     if (args[1] === 'user') return lateOwner.user;
     if (args.includes('POST')) {
       posts++;
-      f.data.issueComments.push({ node_id: 'new-reply', user: lateOwner.user, body: args.at(-1).slice('body='.length), created_at: isoLate(2_000) });
+      f.data.issueComments.push({ node_id: `new-reply-${posts}`, user: lateOwner.user, body: args.at(-1).slice('body='.length), created_at: isoLate(posts * 2_000) });
       throw new Error('lost connection after response');
     }
     assert.ok(args.includes('repos/darkdepot/mono/issues/437/comments'));
@@ -1971,6 +2008,24 @@ test('MONO-623: reply publication reads GitHub back and journals the exact respo
   assert.deepEqual(await publishLateReply(binding, input, { load, json }), reply);
   await assert.rejects(publishLateReply(binding, { ...input, kind: 'safe' }, { load, json }), /dangerous remark requires reply --class fixed/);
   assert.equal(posts, 1);
+
+  f.data.reviewComments = [];
+  f.data.snapshot.head = F;
+  f.publications.push(latePublication(F, 3_000));
+  const saved = readJson(replyJournalFile(binding)).replies[0];
+  f.journal.push(saved);
+  const [remark] = collectRemarks({ ...f.data, late: { publications: f.publications, journal: f.journal, hasWrite: f.hasWrite } }).map(requestRemark);
+  assert.deepEqual([remark.id, remark.head, remark.body, remark.urgent], [input.id, H, saved.remark.body, true]);
+  const [{ key }] = prRemarkFindings([remark]);
+  receipt = { head: F, recordedAt: isoLate(2_500), prRemarks: [remark], review: { round: 2, outcome: 'clean',
+    taskChanges: [{ text: `Исправить замечание ${input.id}.` }],
+    record: { rounds: [{ head: F, number: 2, findingKeys: [key] }],
+      findings: [{ key, status: 'closed', firstSeenHead: H, lastCheckedHead: F }] } } };
+  assert.deepEqual(f.open(receipt), [input.id], 'deleting dangerous feedback never closes it');
+  const fix = await publishLateReply(binding, { ...input, kind: 'fixed', head: F }, { load, json });
+  f.journal.push(fix);
+  assert.deepEqual(f.open(receipt), []);
+  assert.deepEqual(f.open({ ...receipt, prRemarks: [{ ...remark, body: 'А другой текст.' }] }), [input.id]);
 });
 
 test('MONO-623: a review submitted on a new head before its Ship is early, and an edit after Ship reopens it', () => {

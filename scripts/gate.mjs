@@ -18,7 +18,7 @@ import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHo
 export { reviewEnvironment } from "./model-environment.mjs";
 import { packDefaults, readBaseConfig } from './settings.mjs';
 import { readPrIssueComments, readPrPublications } from './pr-publications.mjs';
-import { greenShipHistory, lateRemarks, commentId, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
+import { greenShipHistory, lateRemarks, commentId, isShipReply, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { GREPTILE_CHECK, GREPTILE_WINDOW_MS, greptileAuthor, greptileAppCheck, greptileModeAtBase, checkName, greptilePublications,
   readGreptileDecision, greptileCallReason, publishGreptileCall, greptileCallWait, combinedBotOutcome } from './greptile-ship.mjs';
 // MONO-548: the built-in review bots come from the pack's defaults file: required for Ship and recognized.
@@ -233,9 +233,9 @@ function carriedRecord(completed, sources, head, base, ancestor) {
 }
 // The first round keeps its normal fix pass. From the advisory threshold onward,
 // every open finding that can leave the review becomes an issue to file after merge.
-export function roundOutcome(record, round) {
+export function roundOutcome(record, round, strict = false) {
   const open = leftover(record);
-  const threshold = round >= ROUND_LIMIT;
+  const threshold = strict && round >= ROUND_LIMIT;
   const successor = finding => threshold || finding.outOfContract ||
     (finding.origin === 'pre-existing' && finding.outcome !== 'unresolved') ||
     (finding.unchecked === true && ['P2', 'P3'].includes(finding.gateWeight ?? finding.weight));
@@ -262,17 +262,18 @@ function reviewRefusal(review, host = false, risk = undefined) {
     : `not-reviewed: ${review.reason}; no round spent, request this head once more`;
   // The collector reads the last 64 KiB of gate output: keep the line inside it and say what was left out.
   const limit = review.limit ?? ROUND_LIMIT;
-  const all = openDefects(review.record).map(openLine), round = roundText(review.round, review.attemptLimit ?? limit), open = [];
+  const strict = strictPath(risk, limit);
+  const all = openDefects(review.record).map(openLine), round = roundText(review.round, review.attemptLimit ?? limit, strict), open = [];
   for (const line of all) { if (open.join('; ').length + line.length > 40000) break; open.push(line); }
   const list = `${all.length} open: ${open.join('; ')}${open.length < all.length ? `; ${all.length - open.length} more in the next round` : ''}`;
   const safetyFix = leftover(review.record).some(blocksReviewLanding);
-  if (!strictPath(risk, limit) && !safetyFix) return `review not-converged (${round}); ${host ? HOST_FAST_FIX : FAST_FIX}; ${list}`;
-  const hint = review.warning ? `${review.warning}; ` : review.round >= ROUND_LIMIT ? `warning: review has not converged after ${ROUND_LIMIT} rounds; ` : '';
+  if (!strict && !safetyFix) return `review not-converged (${round}); ${host ? HOST_FAST_FIX : FAST_FIX}; ${list}`;
+  const hint = review.warning ? `${review.warning}; ` : strict && review.round >= ROUND_LIMIT ? `warning: review has not converged after ${ROUND_LIMIT} rounds; ` : '';
   return `${hint}review not-converged (${round}); fix and request the next round with gate.mjs preflight; ${list}`;
 }
 // Strictness comes from the pinned risk (older receipts without it: from their limit, the fast path has one round).
 const strictPath = (risk, limit) => risk === undefined ? limit > 1 : risk === 'risky';
-const roundText = (round, limit) => round <= limit ? `round ${round} of ${limit}` : `round ${round} (advisory threshold ${limit})`;
+const roundText = (round, limit, strict) => round <= limit ? `round ${round} of ${limit}` : `round ${round}${strict ? ` (advisory threshold ${limit})` : ''}`;
 // MONO-505: what the orchestrator picks itself, records with «Решил сам:» and reports to the owner without a question;
 // MONO-512: also the way out after the last not-converged round, never another round.
 export const EXITS = "pick an exit yourself, record it with «Решил сам:» and tell the owner (no question): merge what is done (behind a flag if incomplete) " +
@@ -400,7 +401,8 @@ export function validatePreflight(receipt, head, base) {
   const successors = receipt.review.successors ?? [], worker = receipt.review.workerVerification;
   requireThat(!worker || (worker.head === head && worker.exitCode === 0), "worker verification is not on this head");
   const fixes = receipt.review.hostVerified ? ', fixes after it confirmed by the full verification on the host,' : worker ? ', fixes after it confirmed by the worker\'s full verification,' : '';
-  return `review ${receipt.review.outcome} (${roundText(receipt.review.round, receipt.review.attemptLimit ?? receipt.review.limit ?? ROUND_LIMIT)})${fixes} and ${host ? 'host ' : ''}verification verified on head` +
+  const limit = receipt.review.limit ?? ROUND_LIMIT;
+  return `review ${receipt.review.outcome} (${roundText(receipt.review.round, receipt.review.attemptLimit ?? limit, strictPath(receipt.risk, limit))})${fixes} and ${host ? 'host ' : ''}verification verified on head` +
     (successors.length ? `; successor candidates: ${successors.map(item => item.line).join('; ')}` : '') + screen + sizeNote(receipt) + (receipt.review.warning ? `; ${receipt.review.warning}` : '');
 }
 // MONO-505: a task is about SIZE_BUDGET; past 1.5 times it, or after more than two task changes, the collection marks the
@@ -782,7 +784,7 @@ export async function verifyPreflight(request, live = null, allowPending = false
     else if (screen) review = refuse(screen.reason);
     else if (hostVerify && verification.host !== true) review = refuse(blockedTwice(prior));
     else if (verification.host && verification.exitCode !== 0) review = refuse(hostFailure(verification));
-    else if (prior.reuse) review = { ...prior.reuse.review, ...roundOutcome(prior.reuse.review.record, prior.reuse.review.round), spent: false, reusedFrom: prior.reuse.runId };
+    else if (prior.reuse) review = { ...prior.reuse.review, ...roundOutcome(prior.reuse.review.record, prior.reuse.review.round, strict), spent: false, reusedFrom: prior.reuse.runId };
     else if (prior.notReviewed >= 2) review = refuse(blockedTwice(prior));
     else if (!roundOpen(prior)) review = workerFixed(prior, hostVerify ? verification.exitCode === 0 : workerVerified) ?? refuse(closedRefusal(prior));
     else {
@@ -809,7 +811,7 @@ export async function verifyPreflight(request, live = null, allowPending = false
           ...(repeated ? { streakCause: prior.notReviewedCause === 'environment' && cause === 'environment' ? 'environment' : 'review',
             causes: [...new Set([...prior.notReviewedCauses, ...roleCauses])], streakWork: [...new Set([...prior.notReviewedWork, ...work])] } : {}),
           successors: [], record: null, failures: record.failures.slice(-6), costs, ...(record.reviewPair ? { reviewPair: record.reviewPair } : {}), ...(host ? { host } : {}) }
-        : { ...roundOutcome(record, prior.spent + 1), spent: true, round: prior.spent + 1, record: stageRecord, ...(host ? { host } : {}) };
+        : { ...roundOutcome(record, prior.spent + 1, strict), spent: true, round: prior.spent + 1, record: stageRecord, ...(host ? { host } : {}) };
     }
     // A task change keeps the attempt count and records the reviewed additions.
     review.contractDigest = contractDigest; review.limit = limit; review.attemptLimit = ROUND_LIMIT;
@@ -1088,7 +1090,7 @@ export function lateShipSnapshot(snapshot, data, { publications, receipt, hasWri
   const closed = new Set(remarks.filter(remark => remark.closed).map(remark => remark.id));
   const keep = comment => !late.has(commentId(comment)) && !replyIds.has(commentId(comment));
   const threads = snapshot.threads.map(thread => ({ ...thread, comments: thread.comments.filter(keep) }))
-    .filter(thread => thread.comments.length);
+    .filter(thread => thread.comments.some(comment => !isShipReply(comment, snapshot.viewer)));
   return { ...snapshot, threads, reviews: snapshot.reviews.filter(review => review.state === "PENDING" || !closed.has(commentId(review))), botComments: snapshot.botComments.filter(keep),
     lateOwners: remarks.filter(remark => remark.source === 'owner' && !remark.closed).map(remark => remark.id),
     lateEvidence: remarks.map(({ id, textDigest, closed }) => ({ id, textDigest, closed })) };
@@ -1204,7 +1206,8 @@ export async function shipGate(request) {
       const outcome = combinedBotOutcome(bot.outcome, greptileWait.outcome);
       const launch = request.preflight.pins?.file;
       const shipPublications = launch ? greenShipHistory({ root: request.preflight.root, issue: path.basename(path.dirname(launch)).replace(/-a[1-9]\d*$/, ''),
-        attempt: request.attempt, worktree: request.preflight.worktree, repo: request.repo, pr: request.number }) : [];
+        attempt: request.attempt, worktree: request.preflight.worktree, repo: request.repo, pr: request.number,
+        grants: request.preflight.workerWritableRoots }) : [];
       const checked = shipPublications.length ? readJson(proof.receipt.path).receipt : null;
       requireThat(!checked || digest(checked) === proof.receipt.digest, "review receipt changed while checking late remarks");
       const shipSnapshot = shipPublications.length ? lateShipSnapshot(snapshot, readPrPublications(request.repo, request.number, { includeReviews: true }), {

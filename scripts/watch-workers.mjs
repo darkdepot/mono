@@ -59,6 +59,8 @@ import process from "node:process";
 import { validatePhase, correlatedDeliveryReport, PARKED_REASONS } from "./delivery-state.mjs";
 import { readLedger, admissionFor, collectorAlive, roundRequestName, screenCheckRequestFile } from "./review-rounds.mjs";
 import { DEATH_EXITS, recordWorkerDeath } from "./orchestrator/worker-deaths.mjs";
+import { confirmedShip, effectivePins } from "./orchestrator/command-state.mjs";
+import { recordGreenShip } from "./late-pr-remarks.mjs";
 import { issuePasses, progressStop } from "./gate.mjs";
 import { atomicJson, deliveryConfig, processStart, IDENTITY_FIELDS, identity, packLayout, runtimePackRoot, workerDeathCause } from "./runtime.mjs";
 
@@ -1209,6 +1211,16 @@ function checkPhase(log, entry, nowMs) {
   for (const { file, stat, report } of phases) {
     const version = `${stat.mtimeMs}:${stat.size}`;
     if (emittedReportVersions.get(file) !== version) {
+      if (report.phase === "ship" && report.status === "green" && report.certificate) {
+        try {
+          const { report: confirmed } = confirmedShip(args.root, entry);
+          const grants = entry.pins ? effectivePins(entry).workerWritableRoots : undefined;
+          recordGreenShip({ root: args.root, worktree: entry.worktree, grants }, confirmed);
+        } catch (error) {
+          warnOnce(`green Ship publication unconfirmed for ${entry.issue}: ${error.message}`);
+          return false;
+        }
+      }
       emittedReportVersions.set(file, version);
       emitEvent("phase", log.issue, `phase ${report.phase} sequence ${report.sequence}: ${file}`, `phase:${file}:${version}`, nowMs);
     }
