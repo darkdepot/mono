@@ -124,6 +124,13 @@ test("macOS creates a fresh private temp subtree and grants only that subtree", 
   assert.ok(profile.includes(`(subpath ${JSON.stringify(tempRoot)})`));
   assert.ok(!profile.includes(`(subpath ${JSON.stringify(path.dirname(tempRoot))})`));
   assert.ok(!profile.includes('(subpath "/private/tmp")'));
+  const longTmp = path.join(tempRoot, "long", "nested", "temporary-directory");
+  fs.mkdirSync(longTmp, { recursive: true });
+  const module = new URL("./host-verification-sandbox.mjs", import.meta.url).href;
+  const nested = execFileSync(process.execPath, ["--input-type=module", "-e",
+    `import { createHostVerificationTemp } from ${JSON.stringify(module)}; console.log(createHostVerificationTemp());`],
+  { env: { ...process.env, TMPDIR: longTmp }, encoding: "utf8" }).trim();
+  assert.equal(path.dirname(nested), tempRoot, "a long nested TMPDIR keeps the new directory in the private run");
 });
 
 test("macOS sandbox permits checkout, temp and system ps but denies other writes by the command and its child", { skip: process.platform !== "darwin" && "macOS required for real sandbox-exec" }, t => {

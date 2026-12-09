@@ -82,7 +82,7 @@ for (const [mode, reason] of [
   });
 }
 
-async function fullProbe(t, fault = "", extraArgs = [], workerMode = "", named = false) {
+async function fullProbe(t, fault = "", extraArgs = [], workerMode = "", { named = false, longTemp = false } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "wc-e2e-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const input = path.join(directory, "inputs.json"), output = path.join(directory, "output");
@@ -101,6 +101,10 @@ async function fullProbe(t, fault = "", extraArgs = [], workerMode = "", named =
     " exec '" + process.execPath + "' '" + claude + "' \"$@\"\n", { mode: 0o700 });
   fs.writeFileSync(path.join(directory, "codex"), "#!/bin/sh\nexit 42\n", { mode: 0o700 });
   const env = { ...process.env, PATH: directory + path.delimiter + process.env.PATH };
+  if (longTemp) {
+    env.TMPDIR = path.join(directory, "a-temporary-directory-longer-than-the-Claude-path-limit");
+    fs.mkdirSync(env.TMPDIR);
+  }
   const script = fileURLToPath(new URL("./wall-claude-probe.mjs", import.meta.url));
   function invoke(args) {
     return new Promise(resolve => {
@@ -115,8 +119,16 @@ async function fullProbe(t, fault = "", extraArgs = [], workerMode = "", named =
   return { ...await run(), output, launches, run, designState: input + ".design", replay: () => invoke(["--replay", output]) };
 }
 
+test("macOS Claude worker and judge cases fit even with a long TMPDIR", { skip: process.platform !== "darwin" && "macOS required" }, async t => {
+  const run = await fullProbe(t, "", ["--case", "worker", "--case", "judge-unavailable"], "", { longTemp: true });
+  assert.equal(run.status, 0, run.stdout + "\n" + run.stderr);
+  for (const name of ["worker-channels", "worker", "judge-unavailable"]) {
+    assert.ok(run.stdout.includes("claude-" + name + ": confirmed\n"), run.stdout);
+  }
+});
+
 test("configured MCP names reach every case, including the disposable pack dispatch and journal replay", async t => {
-  const run = await fullProbe(t, "", [], "", true);
+  const run = await fullProbe(t, "", [], "", { named: true });
   assert.equal(run.status, 0, run.stdout + "\n" + run.stderr);
   const expected = [
     "orchestrator", "helper", "stage", "unmarked", "settings-edit", "owner-stage", "design",

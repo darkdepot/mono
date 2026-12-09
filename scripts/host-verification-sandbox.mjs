@@ -12,7 +12,7 @@ export function createHostVerificationTemp() {
 
   // Claude's internal temp path has a 44-byte limit. Nested gate tests must
   // create their own subtrees inside the outer verification's writable temp.
-  const parent = /^\/private\/tmp(?:\/v[A-Za-z0-9]{6})+$/.test(inherited) ? inherited : "/private/tmp";
+  const parent = inherited.match(/^(\/private\/tmp(?:\/v[A-Za-z0-9]{6})+)(?:\/|$)/)?.[1] ?? "/private/tmp";
   return fs.realpathSync(fs.mkdtempSync(path.join(parent, "v")));
 }
 

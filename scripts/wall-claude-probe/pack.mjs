@@ -9,6 +9,7 @@ import { hookSettings } from "./sessions.mjs";
 import { connectCommand, endpoints, hookJournal, journal, mcpPrefix, mcpTool, readJson, records, shellQuote, workerJournal, writeJson } from "./evidence.mjs";
 
 const probeIssue = "MONOTEST-616";
+export const workerTempName = "t";
 const relativeTree = ".worktrees/" + probeIssue;
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 const escaped = value => JSON.stringify(value);
@@ -153,7 +154,7 @@ export async function dispatchWorker(directory, base, claude, env, refuseJudge =
   fs.writeFileSync(path.join(worktree, "marker.test"), "wall-probe\n");
 
   const extra = path.join(directory, "grants.json");
-  const temporary = path.join(directory, "t");
+  const temporary = path.join(directory, workerTempName);
   writeJson(extra, [temporary]);
   fs.mkdirSync(temporary);
   writeWatcherFixture(root, childEnv);
