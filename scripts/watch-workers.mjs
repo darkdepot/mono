@@ -894,6 +894,7 @@ function emitDeath(event, issue, detail, entry, log, nowMs) {
 }
 
 function emitDeliveryWarnings(entry, gateAck, nowMs) {
+  if (entry?.stage !== "mono-deliver") return;
   let config;
   try { config = deliveryConfig(entry.config ?? args.config); } catch { config = deliveryConfig(); }
   if (gateAck?.status === "gates-passed" && nowMs >= gateAck.stat.mtimeMs + config.ackWaitSec * 1000)

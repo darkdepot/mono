@@ -569,8 +569,7 @@ console.log(JSON.stringify(result));
       assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
       assert.equal(json(githubFile).pendingReads, 0);
     }
-    // A full paginated snapshot must finish before the pending-state assertion;
-    // the watched cases below still prove expiry at this configured deadline.
+    // An expired evidence window warns and remains pending until the required evidence arrives.
     write(config, { orchestration: { delivery: { quietSec: 0.01, pollSec: 0.01, evidenceLimitSec: 5 } } });
     for (const state of ["BLOCKED", "UNKNOWN"]) {
       const pendingChecks = state === "UNKNOWN" ? [] : checks.map(c => c.name === "validate" ? { ...c, status: "IN_PROGRESS", conclusion: null } : c);
@@ -579,18 +578,22 @@ console.log(JSON.stringify(result));
       write(gateRequest, waiting);
       const oneShot = shipCall(); assert.equal(oneShot.status, 1);
       assert.match(oneShot.stdout, /gate ship: fail: (check validate pending on head|checks not created on head)/);
-      const after = json(waiting.stateFile); after.startedAt = Date.now() - 31_000; write(waiting.stateFile, after);
-      assert.match(shipCall().stderr, /warning: evidenceLimitSec/);
-      assert.doesNotMatch(shipCall().stdout, /gate ship: pass:/);
+      const { evidenceWarnAt: _, ...after } = json(waiting.stateFile);
+      write(waiting.stateFile, { ...after, startedAt: Date.now() - 31_000 });
+      const warned = shipCall();
+      assert.match(warned.stderr, /warning: evidenceLimitSec/);
+      assert.doesNotMatch(warned.stdout, /gate ship: pass:/);
     }
     for (const unknown of [{ mergeable: "UNKNOWN" }, { mergeStateStatus: "UNKNOWN" }]) {
       const waiting = { ...shipRequest, stateFile: path.join(root, `complete-${Object.keys(unknown)[0]}.json`), watch: false };
       write(githubFile, { github: { ...github, ...unknown }, checks });
       write(gateRequest, waiting);
       assert.match(shipCall().stdout, /gate ship: fail: mergeability pending/);
-      const after = json(waiting.stateFile); after.startedAt = Date.now() - 31_000; write(waiting.stateFile, after);
-      assert.match(shipCall().stderr, /warning: evidenceLimitSec/);
-      assert.doesNotMatch(shipCall().stdout, /gate ship: pass:/);
+      const { evidenceWarnAt: _, ...after } = json(waiting.stateFile);
+      write(waiting.stateFile, { ...after, startedAt: Date.now() - 31_000 });
+      const warned = shipCall();
+      assert.match(warned.stderr, /warning: evidenceLimitSec/);
+      assert.doesNotMatch(warned.stdout, /gate ship: pass:/);
     }
     write(gateRequest, { ...shipRequest, stateFile: path.join(root, "wait-red.json") });
     write(githubFile, { github, checks: checks.map(c => c.name === "validate" ? { ...c, conclusion: "FAILURE" } : c) });
