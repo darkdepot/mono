@@ -356,7 +356,7 @@ test('launch-watcher-required after launch preparation and before resume', async
       pulse(f.root);
       if (mode !== 'spawn') { pass(f.dispatch()); await stopped(f.entry().pid); }
       const launch = path.join(f.pack, 'scripts/orchestrator/launch.mjs'), source = fs.readFileSync(launch, 'utf8');
-      const anchor = mode === 'spawn' ? 'const gates = request.gates ?? [];' : 'const updated = { ...entry, ...(linearPath';
+      const anchor = mode === 'spawn' ? 'const gates = request.gates ?? [];' : 'let change = null, retry = null;';
       assert.ok(source.includes(anchor));
       put(launch, source.replace(anchor, `fs.unlinkSync(path.join(request.root, 'watcher.json')); ${anchor}`));
       const resumeFile = path.join(f.scratch, 'race-resume.md'); put(resumeFile, 'Continue.');
