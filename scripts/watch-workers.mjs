@@ -4,7 +4,7 @@
 // "## Heartbeat"). Watches one orchestrator mailbox root and prints one
 // stable line per worker liveness event to stdout:
 //
-//   <ISO time> EVENT:<stall|dead|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>
+//   <ISO time> EVENT:<stall|dead|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>
 //
 // Checks per scan (log checks apply only to Issues present in workers.json,
 // the active registry; logs of retired Issues are history and are skipped
@@ -57,7 +57,7 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { validatePhase, correlatedDeliveryReport, PARKED_REASONS } from "./delivery-state.mjs";
-import { readLedger, admissionFor, collectorAlive, roundRequestName, screenCheckRequestFile } from "./review-rounds.mjs";
+import { readLedger, admissionFor, collectorAlive, roundRequestName, screenCheckRequestFile, LIVE_RUN_WAIT, liveRunRequestHeads, readLiveRun } from "./review-rounds.mjs";
 import { DEATH_EXITS, recordWorkerDeath } from "./orchestrator/worker-deaths.mjs";
 import { confirmedShip, effectivePins } from "./orchestrator/command-state.mjs";
 import { recordGreenShip } from "./late-pr-remarks.mjs";
@@ -107,7 +107,7 @@ function usage(exitCode = 2) {
   console.error("");
   console.error("Watch an orchestrator mailbox root (logs/, reports/, workers.json) and");
   console.error("print one line per worker liveness event to stdout:");
-  console.error("  <ISO time> EVENT:<stall|dead|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>");
+  console.error("  <ISO time> EVENT:<stall|dead|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>");
   console.error("");
   console.error("Options:");
   console.error("  --root <dir>        Orchestrator root, e.g. ~/.mono-agent-workflow/orchestrator/<product> (required)");
@@ -895,6 +895,16 @@ function emitDeath(event, issue, detail, entry, log, nowMs) {
   emitEvent(event, issue, `${detail} cause=${cause}${next}`, key, nowMs);
 }
 
+function emitLiveRun(entry, waiting, nowMs) {
+  if (!entry.pins || effectivePins(entry).liveRun !== true) return;
+  const heads = new Set(liveRunRequestHeads(entry.pins));
+  if (waiting?.reason === LIVE_RUN_WAIT && waiting.until >= nowMs && waiting.issue === entry.issue &&
+      waiting.pins?.file === entry.pins.file && waiting.pins?.digest === entry.pins.digest &&
+      /^[a-f0-9]{40}$/u.test(waiting.head ?? "")) heads.add(waiting.head);
+  for (const head of heads) if (!readLiveRun(head, entry.pins))
+    emitEvent("live-run", entry.issue, `live run needed: ${entry.issue} head ${head} attempt ${entry.attempt}`, `live-run:${entry.issue}:${entry.attempt}:${head}`, nowMs);
+}
+
 function emitDeliveryWarnings(entry, gateAck, nowMs) {
   if (entry?.stage !== "mono-deliver") return;
   let config;
@@ -902,11 +912,13 @@ function emitDeliveryWarnings(entry, gateAck, nowMs) {
   if (gateAck?.status === "gates-passed" && nowMs >= gateAck.stat.mtimeMs + config.ackWaitSec * 1000)
     emitEvent("warning", entry.issue, "ackWaitSec exceeded; waiting for lifecycle read-back", `ack-warning:${entry.issue}:${entry.attempt}`, nowMs);
   const file = path.join(args.root, "reports", `${entry.issue}-ship-wait-a${entry.attempt}.json`);
+  let state;
   try {
-    const state = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (state.until >= nowMs && writerPidState(entry) === "alive")
+    state = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (state?.until >= nowMs && (state.reason !== LIVE_RUN_WAIT || state.limitExceeded === true) && writerPidState(entry) === "alive")
       emitEvent("warning", entry.issue, "evidenceLimitSec exceeded; waiting for Ship evidence", `ship-warning:${entry.issue}:${entry.attempt}`, nowMs);
   } catch {}
+  try { emitLiveRun(entry, state, nowMs); } catch (error) { warnOnce(`live-run ${entry.issue}: ${error.message}`); }
   if (entry.pins) {
     const stop = progressStop(issuePasses(args.root, entry.issue, entry.attempt));
     if (stop) emitEvent("warning", entry.issue, `progressStop: ${stop}`, `progress-warning:${entry.issue}:${entry.attempt}`, nowMs);

@@ -3,7 +3,8 @@
 A collection is one read-only review round on the committed head (reviewer, and
 for P0/P1 of a `risky` task the configured checker). The gate line is
 the result; findings are in the receipt (`review.record.findings`).
-Behavior changes: a live main-scenario run before round 1.
+Behavior changes: a live main-scenario run before round 1. With `liveRun`,
+the orchestrator's run can be pending during review and Ship needs its result.
 
 Pinned `risky` work warns after two rounds and can request another round on a
 new head. The fast path spends one round per contract, then verifies its fixes.

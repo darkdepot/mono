@@ -6,7 +6,7 @@ import { qaRecipeSource, qaDeliveryState, qaRecipeDigest, requireQaPassed, close
 import { readGateConfig } from '../settings.mjs';
 import { acceptScreenRemark, polishRemarks, readRemarks } from '../qa-remarks.mjs';
 import { validateShipCertificate } from '../ship-certificate.mjs';
-import { writeScreenCheck, writeScreenItems, writeScreenFindings } from '../review-rounds.mjs';
+import { writeScreenCheck, writeScreenItems, writeScreenFindings, writeLiveRun } from '../review-rounds.mjs';
 import { startPass, openQaPass, recordStep, pausePass, settlePass, openPassReason, newRulesBuild, progressFile, publishPassFile } from '../qa-progress.mjs';
 import { confirmQaPublication, formatQaPublication, readQaLaunch } from '../qa-publication.mjs';
 import { checkOwnerQaSession, prepareAgentLaunch, verifyClaudeQaLog } from '../agent-launch.mjs';
@@ -126,9 +126,11 @@ async function launchClaudeQa(identity, args) {
 
 if (isMain(import.meta.url)) {
   try {
-    const [command, ...argv] = process.argv.slice(2), args = commandFlags(command === 'progress' ? argv.slice(1) : argv);
+    const [command, ...argv] = process.argv.slice(2);
+    const args = commandFlags(command === 'progress' ? argv.slice(1) : argv, command === 'live-run' ? ['replace'] : []);
     const usage = 'Usage: qa.mjs prepare --config <file> [--root <root> --issue <KEY> --head <SHA> --ship-report <file>] | digest --config <file>' +
       ' | screen-check --pins <dispatch/KEY-aN/pins.json> --head <SHA> (--outcome passed|mismatches | --findings <file>) --report <link>' +
+      ' | live-run --pins <dispatch/KEY-aN/pins.json> --head <SHA> --outcome passed|failed --report <link> [--reason <text>] [--replace]' +
       ' | screen-items --pins <dispatch/KEY-aN/pins.json> --head <SHA> --items <file>' +
       ' | screen-compare --approved <composition.json> --build <composition.json> [--tool paper|wonder|figma]' +
       ' | screen-accept --root <root> --issue <KEY> --screen <name> --point <id> --description <text> --decision accept|update-design --reason <text> [--link <screen URL>]' +
@@ -155,6 +157,12 @@ if (isMain(import.meta.url)) {
       if ((args.outcome === undefined) === (args.findings === undefined)) throw new Error(`${usage}\nexactly one of --outcome and --findings`);
       const recorded = recordScreenCheck(args);
       console.log(JSON.stringify(typeof recorded === 'string' ? { file: recorded } : recorded));
+    } else if (command === 'live-run') {
+      allowedFlags(args, ['pins', 'head', 'outcome', 'report', 'reason', 'replace']);
+      if (!args.pins) throw new Error(`${usage}\nmissing --pins`);
+      const file = path.resolve(args.pins), digest = sha256File(file);
+      if (readJson(file).liveRun !== true) throw new Error('live-run: the attempt has no liveRun pin');
+      console.log(JSON.stringify({ file: writeLiveRun(args, { file, digest }) }));
     } else if (command === 'screen-items') {
       allowedFlags(args, ['pins', 'head', 'items']);
       for (const key of ['pins', 'head', 'items']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);

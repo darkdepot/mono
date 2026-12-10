@@ -68,6 +68,11 @@ fix, commit and request again (a flaky run: the same head with the next
 collection number). Readiness cites the receipt's host verification.
 
 <!-- host-verification:end -->
+<!-- live-run:start -->
+Для этой попытки закреплён `liveRun`. Запроси ревью сразу после отчёта о коде.
+Ship дождётся прогона оркестратора на текущей голове. При подтверждённом провале
+Ship вернёт отказ с причиной, работу продолжай в той же попытке.
+<!-- live-run:end -->
 ## Запрос сбора
 
 Use this pinned preflight request; replace HEAD in head/collectionId with the

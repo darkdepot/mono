@@ -4,10 +4,10 @@ import { test } from "node:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { evaluateShip, validatePreflight, advanceEvidence, botRemarkDigest, reviewHistory, roundWork, blockedTwice, roundOutcome, reviewContext, sourceReceipts, roundLimit, ROUND_LIMIT, runHostVerification } from "./gate.mjs";
-import { REVIEW_PRODUCER, digest } from "./runtime.mjs";
+import { REVIEW_PRODUCER, digest, validateEvidenceGrants } from "./runtime.mjs";
 import { hostRunMarker, settleHostRun } from "./review-rounds.mjs";
 import { installReviewClis, setReview, reviewCalls, reviewFinding, reviewVerdict } from "./test-fixtures/review-clis.mjs";
 import { ideaDispatchFixture } from './fixtures/idea-dispatch.mjs';
@@ -1474,6 +1474,54 @@ test('ship-next-attempt-after-fix: new gate window retains task bot outcome acro
     await assert.rejects(shipGate(reused), /bot reply not seen in this attempt/);
     assert.equal(JSON.parse(fs.readFileSync(botFile)).outcome, null);
 
+    // MONO-691: this head never made a collection request. A previous head's host result cannot release it.
+    const livePins = { ...pins, liveRun: true, hostVerification: true, workerWritableRoots: [worktree, path.join(root, 'reports')] };
+    atomicJson(file, livePins);
+    const liveBinding = { file, digest: crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') };
+    const registryFile = path.join(root, 'workers.json'), entry = JSON.parse(fs.readFileSync(registryFile))[issue];
+    const log = path.join(root, 'logs', `${issue}-mono-deliver-a1.jsonl`);
+    fs.mkdirSync(path.dirname(log));
+    fs.writeFileSync(log, '{"type":"thread.started","thread_id":"fixture"}\n');
+    atomicJson(registryFile, { [issue]: { ...entry, pins: liveBinding, log, transport: 'codex-cli' } });
+    atomicJson(path.join(root, 'control.json'), { state: 'active', halt: false });
+    atomicJson(config, { orchestration: { delivery: { quietSec: 0.001, pollSec: 0.005, evidenceLimitSec: 3600 } } });
+    const live = { ...timed, stateFile: path.join(scratch, 'ship-live.json'),
+      preflight: { ...timed.preflight, pins: liveBinding, workerWritableRoots: livePins.workerWritableRoots } };
+    const waitFile = path.join(root, 'reports', `${issue}-ship-wait-a1.json`);
+    const qa = (tip, outcome, ...flags) => spawnSync(process.execPath, ['scripts/orchestrator/qa.mjs', 'live-run',
+      '--pins', file, '--head', tip, '--outcome', outcome, '--report', `https://linear.app/test/issue/${issue}/fixture#comment-${outcome}`, ...flags], { encoding: 'utf8' });
+    const { writeLiveRunRequest } = await import('./review-rounds.mjs');
+    writeLiveRunRequest(nextHead, liveBinding, `preflight-collect:${nextHead}:1`);
+    const note = path.join(root, 'consumed', `${issue}-a1`, 'live-run-request', `${nextHead}.json`);
+    assert.equal(qa(head, 'passed').status, 0);
+    assert.equal(fs.existsSync(note), true, 'a result for A leaves the request for B');
+    fs.unlinkSync(note); // Exercise the Ship-only signal without a collector note.
+    await assert.rejects(shipGate({ ...live, watch: false }), new RegExp(`${nextHead}.*qa\\.mjs live-run`, 'u'));
+    const waitingForLive = JSON.parse(fs.readFileSync(waitFile));
+    assert.deepEqual([waitingForLive.reason, waitingForLive.head], ['живой прогон', nextHead]);
+    const watch = spawnSync(process.execPath, ['scripts/watch-workers.mjs', '--root', root, '--once'], { encoding: 'utf8' });
+    assert.equal(watch.status, 0, watch.stderr);
+    assert.match(watch.stdout, new RegExp(`EVENT:live-run ${issue} .*head ${nextHead}`, 'u'));
+    assert.doesNotMatch(watch.stdout, /evidenceLimitSec/u);
+    writeLiveRunRequest(nextHead, liveBinding, `preflight-collect:${nextHead}:1`);
+    assert.match(qa(nextHead, 'failed').stderr, /--reason required/u);
+    assert.equal(qa(nextHead, 'failed', '--reason', 'confirmed defect').status, 0);
+    assert.equal(fs.existsSync(note), false);
+    await assert.rejects(shipGate(live), /confirmed defect.*#comment-failed/u);
+    assert.match(qa(nextHead, 'passed').stderr, /use --replace/u);
+    assert.match(qa(nextHead, 'passed', '--replace').stderr, /--reason required/u);
+    const replaced = qa(nextHead, 'passed', '--replace', '--reason', 'verified correction');
+    assert.equal(replaced.status, 0, replaced.stderr);
+    const resultFile = JSON.parse(replaced.stdout).file;
+    const recorded = JSON.parse(fs.readFileSync(resultFile));
+    assert.deepEqual([recorded.outcome, recorded.reason, recorded.history[0].outcome], ['passed', 'verified correction', 'failed']);
+    for (const protectedFile of [note, resultFile]) validateEvidenceGrants(protectedFile, livePins.workerWritableRoots);
+    snapshot.botSince = 0;
+    snapshot.checks.at(-1).completedAt = new Date().toISOString();
+    atomicJson(request.fixtureSnapshot, snapshot);
+    atomicJson(botFile, { scope: { repo: request.repo, number: 162 }, startedAt: Date.now() - 1_000, outcome: 'ответил' });
+    assert.match(await shipGate(live), /evidence complete and quiet period passed/u);
+    assert.equal(fs.existsSync(waitFile), false);
 
 
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }

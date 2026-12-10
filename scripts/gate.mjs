@@ -13,7 +13,7 @@ import { greptileCertificateLines } from './ship-certificate.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { withHostSlot } from './host-slots.mjs';
 import { createHostVerificationTemp, hostVerificationSandbox, probeHostVerificationSandbox } from './host-verification-sandbox.mjs';
-import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptMatchesCollection, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
+import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, readLiveRun, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptMatchesCollection, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
 
 export { reviewEnvironment } from "./model-environment.mjs";
 import { packDefaults, readBaseConfig } from './settings.mjs';
@@ -1190,11 +1190,23 @@ export async function shipGate(request) {
       previous = { ...previous, evidenceWarnAt: warnAt };
       atomicJson(request.stateFile, previous);
     }
-    if (waitFile && time >= evidenceDeadline)
-      atomicJson(waitFile, { issue: path.basename(waitFile).split('-ship-wait-')[0], attempt: request.attempt,
-        until: time + Math.max(config.pollSec * 2_000, 120_000), head });
     const readDeadline = time + 120_000;
     try {
+      const liveRun = trusted.liveRun ? readLiveRun(head, request.preflight.pins) : null;
+      const liveRunPending = trusted.liveRun && !liveRun;
+      if (waitFile && (liveRunPending || time >= evidenceDeadline)) {
+        atomicJson(waitFile, { issue: path.basename(waitFile).split('-ship-wait-')[0], attempt: request.attempt,
+          until: time + Math.max(config.pollSec * 2_000, 120_000), head,
+          ...(liveRunPending ? { reason: LIVE_RUN_WAIT, pins: request.preflight.pins, limitExceeded: time >= evidenceDeadline } : {}) });
+      } else if (waitFile && trusted.liveRun && previous.pendingReason?.startsWith(LIVE_RUN_WAIT)) {
+        fs.rmSync(waitFile, { force: true });
+      }
+      if (liveRunPending) {
+        const reason = `${LIVE_RUN_WAIT}: head ${head}; record on the host with qa.mjs live-run --pins '${request.preflight.pins.file}' --head ${head}`;
+        if (request.watch === true && previous.pendingReason !== reason) console.error(`gate ship: pending: ${reason}`);
+        throw Object.assign(new ShipPending(reason), { liveRun: true });
+      }
+      requireThat(liveRun?.outcome !== 'failed', `${LIVE_RUN_WAIT}: failed on head ${head}: ${liveRun?.reason} (${liveRun?.report}); fix and request gate.mjs preflight`);
       const since = request.preflight.pins?.file
         ? fs.statSync(path.join(path.dirname(request.preflight.pins.file), 'pins.json')).mtimeMs : 0;
       const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode });
@@ -1249,13 +1261,15 @@ export async function shipGate(request) {
       const shipSnapshot = shipPublications.length ? lateShipSnapshot(snapshot, readPrPublications(request.repo, request.number, { includeReviews: true }), {
         publications: shipPublications, receipt: checked, hasWrite: writeAccess(request.repo)
       }) : snapshot;
-      const state = { ...advanceEvidence(previous, { ...shipSnapshot, preflightReceipt: proof.receipt, judgment, policy, decision, outcome }, now),
+      const state = { ...advanceEvidence(previous, { ...shipSnapshot, preflightReceipt: proof.receipt, judgment, policy, decision, outcome,
+        ...(liveRun ? { liveRun } : {}) }, now),
         scope, preflightReceipt: proof.receipt, rules: snapshot.rules, bot, greptileWait, evidenceWarnAt: warnAt };
       atomicJson(request.stateFile, state); previous = state;
       evaluateShip(shipSnapshot, judgment, { ...policy, botOutcome: outcome });
       // A green bot check from before this attempt is not a reply: keep waiting until the window settles it.
       if (!outcome) throw Object.assign(new ShipPending('bot reply not seen in this attempt'), { botWaiting: true });
       if (now - state.lastEventAt >= config.quietSec * 1000) {
+        if (liveRun && canonical(readLiveRun(head, request.preflight.pins)) !== canonical(liveRun)) continue;
         if (waitFile) fs.rmSync(waitFile, { force: true });
         return `current-head evidence complete and quiet period passed; Бот: ${outcome}; preflight receipt: ${proof.receipt.path}; ${greptileCertificateLines(publications).join('; ')}`;
       }
@@ -1268,7 +1282,7 @@ export async function shipGate(request) {
       previous = { ...previous, lastEventAt: error.botWaiting ? previous.lastEventAt : Date.now(), pendingReason: error.message };
       atomicJson(request.stateFile, previous);
       if (request.watch !== true) {
-        if (waitFile) fs.rmSync(waitFile, { force: true });
+        if (waitFile && !error.liveRun) fs.rmSync(waitFile, { force: true });
         throw error;
       }
     }
@@ -1326,5 +1340,9 @@ ship request: {preflight:<complete preflight collect:false request>, repo:"owner
         console.log(JSON.stringify(reason)); process.exitCode = 2;
       } else console.log(`gate ${name}: pass: ${reason}`);
     }
-  } catch (error) { console.log(`gate ${name}: fail: ${error.message.replace(/\s+/g, " ")}`); process.exitCode = 1; }
+  } catch (error) {
+    const pending = name === "ship" && error instanceof ShipPending && error.liveRun;
+    console.log(`gate ${name}: ${pending ? "pending" : "fail"}: ${error.message.replace(/\s+/g, " ")}`);
+    process.exitCode = pending ? 2 : 1;
+  }
 }

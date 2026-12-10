@@ -1343,6 +1343,39 @@ test("MONO-481 collector keeps the first round in flight without a gate launch u
   }, false, { screenCheck: true });
 });
 
+for (const liveRun of [true, undefined]) test(`MONO-691: first collection starts with no live run (pin ${liveRun})`, async () => {
+  await collectorAttentionFixture(async f => {
+    const { root, issue, attempt } = f.options;
+    const log = path.join(root, "logs", `${issue}-mono-deliver-a${attempt}.jsonl`);
+    write(log, '{"type":"thread.started","thread_id":"fixture"}\n');
+    atomicJson(f.registry, { [issue]: { ...f.entry, log, transport: "codex-cli" } });
+    atomicJson(path.join(root, "control.json"), { state: "active", halt: false });
+    const note = path.join(root, "consumed", `${issue}-a${attempt}`, "live-run-request", `${f.head}.json`);
+    const gateStarted = path.join(f.scratch, "gate-started"), release = path.join(f.scratch, "release");
+    write(path.join(f.skillsRoot, "scripts/gate.mjs"), `import fs from "node:fs";
+if (JSON.parse(fs.readFileSync(process.argv.at(-1))).collect) {
+  fs.writeFileSync(${JSON.stringify(gateStarted)}, "");
+  while (!fs.existsSync(${JSON.stringify(release)})) await new Promise(resolve => setTimeout(resolve, 20));
+}
+console.log("gate preflight: pass: fixture admission");\n`);
+    atomicJson(f.roundFile, f.round(1));
+    const polling = f.poll();
+    try {
+      for (let i = 0; i < 200 && !fs.existsSync(gateStarted); i++) await new Promise(resolve => setTimeout(resolve, 20));
+      assert.ok(fs.existsSync(gateStarted), "collection starts without a live result");
+      assert.equal(readLedger(root, issue, attempt)[0].result, null);
+      assert.equal(fs.existsSync(note), liveRun === true);
+      if (liveRun) assert.equal(readJson(note).head, f.head);
+      const output = pass(spawnSync(process.execPath, ["scripts/watch-workers.mjs", "--root", root, "--once"], { encoding: "utf8" }));
+      if (liveRun) assert.match(output, new RegExp(`EVENT:live-run ${issue} .*head ${f.head}`));
+      else assert.doesNotMatch(output, /EVENT:live-run/u);
+    } finally {
+      write(release, "");
+      await polling;
+    }
+  }, false, { liveRun });
+});
+
 test("MONO-521 collector keeps the first round in flight while the host's screen check by items needs a continuation", async () => {
   await collectorAttentionFixture(async f => {
     const launches = path.join(f.scratch, "gate-launches");
@@ -2020,14 +2053,18 @@ if(isMain(import.meta.url)){ fs.writeFileSync(${JSON.stringify(log)},"local log\
       assert.equal(git(repo, "ls-remote", "origin", `refs/heads/${branch}`).split("\t")[0], a1Head, "the server branch is untouched");
       assert.equal(launched.attempt, 2); assert.deepEqual(readJson(attemptsFile), { [issue]: 2 });
       const pins = readJson(path.join(root, `dispatch/${issue}-a2/pins.json`)); assert.equal(pins.base, m1);
+      assert.equal(Object.hasOwn(pins, "liveRun"), false);
+      assert.doesNotMatch(fs.readFileSync(launched.dispatchFile, "utf8"), /закреплён `liveRun`/u);
       assert.throws(() => validatePreflight({ producer: REVIEW_PRODUCER, review: { outcome: "clean" }, head: a1Head, base: base0 }, head, m1), /stale/u, "a1's verdicts do not admit the new head");
       assert.ok(fs.readFileSync(path.join(root, "ledger.md"), "utf8").includes(`DISPATCHED ${issue} a2:`) && fs.readFileSync(path.join(root, "ledger.md"), "utf8").includes(`merged main ${m1} as ${head}`));
       assert.match(fs.readFileSync(launched.dispatchFile, "utf8"), new RegExp(`## Влитый main[\\s\\S]*${head}`, "u"));
       assert.match(pass(run(process.execPath, [path.join(runtime, "gate.mjs"), "start", "--request", launched.gateFile])), /gate start: pass/u);
       await processes.stop(pid); atomicJson(path.join(root, "workers.json"), {});
       // The branch already holds the base: the next attempt starts without another commit.
-      const next = JSON.parse(pass(run(process.execPath, options))); processes.track(next.pid);
+      const next = JSON.parse(pass(run(process.execPath, [...options, "--live-run"]))); processes.track(next.pid);
       assert.equal(next.attempt, 3); assert.equal(git(worktree, "rev-parse", "HEAD"), head);
+      assert.equal(readJson(next.pins.file).liveRun, true);
+      assert.match(fs.readFileSync(next.dispatchFile, "utf8"), /закреплён `liveRun`/u);
       await processes.stop(next.pid); atomicJson(path.join(root, "workers.json"), {});
     });
     await t.test("AE1 first launch on an existing branch without a worktree", async () => {

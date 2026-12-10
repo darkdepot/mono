@@ -491,15 +491,6 @@ An unchanged head and contract reuse the round. `not-reviewed` spends nothing.
 A new attempt on the same branch and risk carries the findings and last reviewed
 head, with a fresh round count. The same verified receipt governs green Ship.
 
-Live run (before review): the worker runs the main scenario of a behavior change
-in its worktree and puts the proof in the code report. Pack skill and stage
-changes it cannot run from its sandbox: the orchestrator runs them in the test
-Linear workspace after the first code report, before review. No separate gate:
-Preflight checks the proof in the code report before its first collection, and
-pre-ship review (`mono:review`) reports a missing run; the collection's review
-round never sees the code report. Screens of a task with a mockup: [Screen check
-before review](#screen-check-before-review).
-
 An open `gate-bypass`, `security` or `data` finding holds work in and outside
 the task. Fix and request `gate.mjs preflight` in the same attempt. Repair a red
 verification and repeat `gate.mjs preflight` on the repaired head.
@@ -528,6 +519,41 @@ non-dangerous finding is a required successor, including serious findings
 and ones outside the task. File serious findings of the task first. A raised
 risk is a warning. The task's Linear writer files each `must-file` entry after
 merge and reads it back.
+
+### Live run
+
+Workers prove the main scenario of a behavior change in the code report before
+the first round. When only the orchestrator can run it (pack skills and stages
+in the test Linear workspace), use `dispatch.mjs --live-run` to pin `liveRun`.
+With no pin, the orchestrator still runs it before the first round, Preflight
+checks the proof, and review reports a missing run.
+
+With the pin, request the first round as soon as the code report is ready.
+The collector writes `consumed/KEY-aN/live-run-request/<head>.json` when that
+head still needs a result. Review can proceed and does not report the missing
+host run as a finding. The watcher emits `EVENT:live-run` with the head.
+
+Run the scenario on that commit and publish a «Живой прогон: …» comment on the
+Issue. After reading back the comment, record the outcome on the host:
+
+```bash
+node '<pack-root>/scripts/orchestrator/qa.mjs' live-run --pins '<dispatch/KEY-aN/pins.json>' \
+  --head '<SHA>' --outcome passed --report '<comment URL>'
+```
+
+Use `--outcome failed --reason '<confirmed defect>'` for a reproduced defect.
+For an environment problem, retry on the same head and leave the request open.
+Use `--replace --reason '<correction>'` to correct a recorded outcome. The
+host-only `consumed/KEY-aN/live-run/<head>.json` keeps the previous entries
+and clears the request for that head. The run uses neither the host verification
+lock nor the full verification command.
+
+Ship waits for this head's result and writes its wait file immediately, so the
+watcher also signals when a head had no collection. The evidence deadline
+warns and waiting continues. A failed result refuses Ship with the reason and
+comment link. Fix in the same attempt and run again on the new head.
+A passed result lets the usual Ship checks proceed. The pin can be used with
+`hostVerification` or with a [screen check](#screen-check-before-review).
 
 ### Screen check before review
 
@@ -931,12 +957,14 @@ state and, in persistent mode, atomically writes its own `watcher.json` each tic
 procStart, packVersion, startedAt, beatAt, intervalSec; while `workers.json` names a
 worker it also keeps the Claude login fresh every five minutes (stderr only). It emits one stable
 line per watcher event to stdout —
-`<ISO time> EVENT:<stall|dead|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>`.
+`<ISO time> EVENT:<stall|dead|warning|spawn-fail|failed|completed-without-report|report|phase|phase-rejected|screen-check|live-run|parked|green|gate-ack|halt|idle|login-expiring|login-expired> <ISSUE-KEY|-> <detail>`.
 `phase-rejected` names the task and mismatched identity fields when a phase
 report fails strict report-to-task correlation. It never accepts the report or
 suppresses liveness on its strength.
 `screen-check` («screen check needed: KEY head SHA») repeats while a round waits
 for the host's screen check ([Screen check before review](#screen-check-before-review)).
+`live-run` repeats while the collector request or Ship wait still needs a result
+for that head ([Live run](#live-run)).
 The watcher observes the active registry (`workers.json`), not the
 directory's history; retired Issues' logs are outside its scope.
 
