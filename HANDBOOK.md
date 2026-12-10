@@ -1482,6 +1482,13 @@ the reviewed head:
 The worker runs focused checks, reports the full verification as deferred to the
 round and requests without `workerVerification`; it never parks for it.
 
+The verification command receives a copy of the environment with the live
+orchestrator's state paths, review process journal, slot wait file and attempt
+identity removed. The collector and reviewers still use their own paths.
+Mono's `scripts/verify.mjs` applies the same filter to its steps so they also
+run in isolation under older gates. It gives those steps a private host slot
+directory and honors the configured parallelism.
+
 The command and its descendants can write to the checkout, the run's private
 temporary directory (`TMPDIR`, `TMP`, `TEMP`), `/dev/null` and `/dev/tty`.
 The gate creates a short private subtree of `/private/tmp` on macOS or `/tmp`

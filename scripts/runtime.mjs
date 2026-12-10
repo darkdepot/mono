@@ -494,6 +494,22 @@ export function workerDeathCause(logFile, bytes = 64 * 1024, { logOffset = 0, st
 export function stateRoot(env = process.env) {
   return path.resolve(env.MONO_WORKFLOW_STATE_ROOT || path.join(os.homedir(), '.mono-agent-workflow'));
 }
+// Verification gets its own workspace and temp. Drop live orchestration paths
+// and attempt identity at both the gate and the pack's verification runner.
+export function verificationEnvironment(env = process.env) {
+  const isolated = { ...env };
+  for (const key of [
+    "MONO_REVIEW_PROCESSES_FILE",
+    "MONO_HOST_SLOTS_WAIT_FILE",
+    "MONO_HOST_SLOTS_DIR",
+    "MONO_WORKFLOW_STATE_ROOT",
+    "MONO_SIM_SEATS_DIR",
+    "MONO_ORCHESTRATOR_ROOT",
+    "MONO_WORKER_JOURNAL_IDENTITY",
+    "MONO_ATTEMPT",
+  ]) delete isolated[key];
+  return isolated;
+}
 export const isMain = (url) => process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(url));
 export function positive(value, fallback, name) {
   value = value ?? fallback;
