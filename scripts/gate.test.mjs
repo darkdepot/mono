@@ -861,7 +861,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         // The orchestrator restored the network and resumed the worker with reviewRetry: the next collection on the same head runs a round.
         setReview(bin, { failRole: null });
         recordReviewRetry(attempt);
-        receipt = await round(at(offline, 3), 1, /fail: review not-converged \(round 1 of 2\)/);
+        receipt = await round(at(offline, 3), 1, /fail: review not-converged \(round 1 of 1\)/);
         assert.deepEqual([receipt.review.spent, receipt.review.round, receipt.review.contractDigest], [true, 1, contractDigest], 'a review retry keeps the contract');
         assert.ok(receipt.review.host && receipt.review.record && !Object.hasOwn(receipt.review.record, 'host'), 'host facts sit on the review, not in the stage record');
         assert.equal(fs.existsSync(changes), false, 'no task change was recorded');
@@ -869,7 +869,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         // The fast path gets no extra round from a retry: the fixed head passes on the worker's verification, no role runs.
         recordReviewRetry(attempt);
         const fixed = commit('export const fixed = 1;\n'), before = reviewCalls(bin).length;
-        receipt = await round(at(fixed), 0, /pass: review clean \(round 1 of 2\), fixes after it confirmed by the worker's full verification/);
+        receipt = await round(at(fixed), 0, /pass: review clean \(round 1 of 1\), fixes after it confirmed by the worker's full verification/);
         assert.deepEqual([reviewCalls(bin).length, receipt.review.spent], [before, false]);
         return;
       }
@@ -1059,7 +1059,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         receipt = await round(at(second, 2), 1, /fail: not-reviewed: .*no round spent, request this head once more/);
         setReview(bin, { loggedOut: null });
         // The round's line carries the host's result for this head: the worker cannot read evidenceRoot.
-        receipt = await round(at(second, 3), 1, /fail: review not-converged \(round 1 of 1\).*; screen check on the host passed on this head \(report .*#comment-screen-passed\); начало .*Z, прошло \d+ мин$/m);
+        receipt = await round(at(second, 3), 1, /fail: review not-converged \(round 1 of 1\).*; начало .*Z, прошло \d+ мин; screen check on the host passed on this head \(report .*#comment-screen-passed\)$/m);
         assert.deepEqual([receipt.review.spent, reviewers(), receipt.screenCheck.head], [true, 1, second]);
         // From the first spent round on no screen check is needed: the fixed head passes on the worker's verification.
         const third = commit('export const third = 3;\n');
