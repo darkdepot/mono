@@ -5341,14 +5341,9 @@ const REGISTRY_GATE_REQUIREMENTS = [
     "text": "if (inactiveSpawn.invalidTimestamp)"
   },
   {
-    "label": "watcher-inactive-partial-first-event",
-    "file": "watcher",
-    "text": "!inspection.hasThreadStarted"
-  },
-  {
     "label": "watcher-inactive-requires-thread-started",
     "file": "watcher",
-    "text": "!inspection.hasThreadStarted"
+    "text": "if (inactiveSpawn !== null && !inspection.hasThreadStarted)"
   },
   {
     "label": "watcher-log-scan-budget",
@@ -6876,7 +6871,7 @@ const MACHINE_TOKENS = new Set([
   "procStart", "last_wait", "consumedAt", "ackWaitSec", "stallSec",
 
   ...README_SECTIONS,
-  "!inspection.hasThreadStarted",
+  "if (inactiveSpawn !== null && !inspection.hasThreadStarted)",
   "\"75\"",
   "\"PreCompact\"",
   "\"issue\"",

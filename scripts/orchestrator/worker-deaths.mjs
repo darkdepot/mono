@@ -100,7 +100,7 @@ export function recordWorkerDeath(root, entry, now = Date.now()) {
     const instance = workerInstance(entry);
     const existing = journal.find(row => row.instance === instance);
     if (existing) return existing;
-    const cause = workerDeathCause(entry.log) ?? 'other', observed = progress(root, entry);
+    const cause = workerDeathCause(entry.log, undefined, entry) ?? 'other', observed = progress(root, entry);
     const last = journal.at(-1);
     const advanced = !last || (observed.head && observed.head !== last.progress.head) ||
       observed.reports.some(item => !last.progress.reports.includes(item)) ||

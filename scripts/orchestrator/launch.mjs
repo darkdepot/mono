@@ -224,6 +224,7 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
   const procStart = processStart(child.pid);
   registry[entry.issue].procStart = procStart;
   registry[entry.issue].procStartEpoch = processStartEpoch(child.pid);
+  Object.assign(registry[entry.issue], { logOffset, stderrOffset });
   if (resume && entry.thread_id) registry[entry.issue].last_resume = { pid: child.pid, thread_id: entry.thread_id,
     registeredAt: registry[entry.issue].last_activity_at, gateAckDigest, logOffset };
   atomicJson(registryPath, registry);

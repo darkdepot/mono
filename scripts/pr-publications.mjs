@@ -46,7 +46,7 @@ export function readPrPublications(repo, number, { includeReviews = false } = {}
 
 // This command runs at the orchestrator, with the same attempt write boundary
 // as review retries. The protected intent makes a lost POST response recoverable.
-export async function publishLateReply(binding, input, { json = ghJson, load } = {}) {
+export async function publishLateReply(binding, input, { json = ghJson, post = gh, load } = {}) {
   const { hostRunsInProgress } = await import('./review-rounds.mjs');
   const { REPLY_LABELS, clipRemark, commentId, lateRemarks, replyBody, replyJournalFile, replyJournal, verifiesLateFix } = await import('./late-pr-remarks.mjs');
   requireThat(path.isAbsolute(binding.root) && /^[A-Z][A-Z0-9]*-[1-9]\d*$/.test(binding.issue) &&
@@ -63,40 +63,68 @@ export async function publishLateReply(binding, input, { json = ghJson, load } =
     const journal = replyJournal(binding, grants);
     const state = fs.existsSync(file) ? readJson(file) : { ...scope, replies: [] };
     requireThat(Object.entries(scope).every(([key, value]) => state[key] === value), 'reply journal belongs to another PR');
-    const fixed = remark => verifiesLateFix(receipt, remark, data.snapshot.head);
-    const { remarks, danger } = lateRemarks(data, { publications, journal, hasWrite, fixed });
-    const remark = remarks.find(item => item.id === input.id && (item.comment || input.kind !== 'dangerous'));
-    requireThat(remark, 'late PR remark not found');
-    requireThat(input.kind !== 'safe' || !danger.has(remark.id), 'dangerous remark requires reply --class fixed on a newly reviewed green Ship head');
-    requireThat(input.kind !== 'fixed' || (input.head === data.snapshot.head && input.head !== remark.head &&
-      publications.some(item => item.head === input.head && item.at >= remark.at) && fixed(remark)),
-    'fix requires green Ship on a new head and a review round that verified this remark from «Изменение задачи»');
     const viewer = json('api', 'user');
     requireThat(Number.isSafeInteger(viewer?.id) && viewer.login === data.snapshot.viewer, 'reply author unavailable');
-    const reply = { id: remark.id, textDigest: remark.textDigest, kind: input.kind, ...(input.head ? { head: input.head } : {}) };
     const reason = input.reason.trim().replaceAll('<', '&lt;').replaceAll('@', '&#64;');
-    const existing = journal.findLast(row => canonical(row.reply) === canonical(reply) && row.at >= remark.at &&
-      data.issueComments.some(comment => commentId(comment) === row.commentId && digest(comment.body) === row.publicationDigest));
-    if (existing) return existing;
-
-    const base = replyBody({ ...reply, reason });
-    const target = remark.comment;
-    const pending = state.pending ?? { reply, onHead: remark.head, reason, token: randomUUID(), authorId: viewer.id,
-      ...(input.kind === 'dangerous' ? { remark: { source: remark.source, at: remark.at, body: clipRemark(target.body, 4000),
-        file: target.path, line: target.line ?? target.original_line } } : {}) };
-    requireThat(canonical(pending.reply) === canonical(reply) && pending.reason === reason && pending.authorId === viewer.id,
-      'a different reply has a pending publication; repeat its pr-publications.mjs reply command to reconcile');
-    const body = `${base}\n<!-- mono:ship-reply publication=${pending.token} -->`;
-    if (!state.pending) {
-      atomicJson(file, { ...state, pending });
-      try { json('api', '--method', 'POST', `repos/${binding.repo}/issues/${binding.pr}/comments`, '-f', `body=${body}`); }
-      catch { /* A lost response is settled by reading the publication. */ }
+    const different = 'a different reply has a pending publication; repeat its pr-publications.mjs reply command to reconcile';
+    let pending = state.pending;
+    if (pending) {
+      requireThat(pending.reply.id === input.id && pending.reply.kind === input.kind && pending.reply.head === input.head &&
+        pending.reason === reason && pending.authorId === viewer.id, different);
     }
-    const posted = readPrIssueComments(binding.repo, binding.pr, json)
-      .filter(comment => comment.user?.id === viewer.id && comment.body === body);
+    // An unknown outcome is reconciled using the saved remark text, even if
+    // the original remark changed or disappeared. Only a new POST needs it live.
+    const canSend = !pending || pending.sendState === 'not-started' || pending.sendState === 'rejected';
+    if (canSend) {
+      const fixed = remark => verifiesLateFix(receipt, remark, data.snapshot.head);
+      const { remarks, danger } = lateRemarks(data, { publications, journal, hasWrite, fixed });
+      const remark = remarks.find(item => item.id === input.id && (item.comment || input.kind !== 'dangerous'));
+      requireThat(remark, 'late PR remark not found');
+      requireThat(input.kind !== 'safe' || !danger.has(remark.id), 'dangerous remark requires reply --class fixed on a newly reviewed green Ship head');
+      requireThat(input.kind !== 'fixed' || (input.head === data.snapshot.head && input.head !== remark.head &&
+        publications.some(item => item.head === input.head && item.at >= remark.at) && fixed(remark)),
+      'fix requires green Ship on a new head and a review round that verified this remark from «Изменение задачи»');
+      const reply = { id: remark.id, textDigest: remark.textDigest, kind: input.kind, ...(input.head ? { head: input.head } : {}) };
+      if (pending) requireThat(canonical(pending.reply) === canonical(reply), different);
+      const existing = journal.findLast(row => canonical(row.reply) === canonical(reply) && row.at >= remark.at &&
+        data.issueComments.some(comment => commentId(comment) === row.commentId && digest(comment.body) === row.publicationDigest));
+      if (existing) return existing;
+      if (!pending) {
+        const target = remark.comment;
+        pending = { reply, onHead: remark.head, reason, token: randomUUID(), authorId: viewer.id, sendState: 'not-started',
+          ...(input.kind === 'dangerous' ? { remark: { source: remark.source, at: remark.at, body: clipRemark(target.body, 4000),
+            file: target.path, line: target.line ?? target.original_line } } : {}) };
+        atomicJson(file, { ...state, pending });
+      }
+    }
+    const base = replyBody({ ...pending.reply, reason: pending.reason });
+    const body = base + '\n<!-- mono:ship-reply publication=' + pending.token + ' -->';
+    if (canSend) {
+      atomicJson(file, { ...state, pending: { ...pending, sendState: 'started' } });
+      const endpoint = 'repos/' + binding.repo + '/issues/' + binding.pr + '/comments';
+      try { post('api', '--include', '--method', 'POST', endpoint, '-f', 'body=' + body); }
+      catch (error) {
+        if (error?.pid === 0 && error.syscall === 'spawnSync gh') {
+          atomicJson(file, { ...state, pending: { ...pending, sendState: 'not-started' } });
+          throw new Error('gh could not start; POST did not run; repeat the same pr-publications.mjs reply command to send it');
+        }
+        // An HTTP client error is a rejection. A timeout or server error can
+        // still have left a comment behind.
+        const status = /^HTTP\/[\d.]+ (4\d\d)\b/.exec(error.stdout ?? '')?.[1];
+        if (status && status !== '408' && status !== '499') {
+          atomicJson(file, { ...state, pending: { ...pending, sendState: 'rejected' } });
+          throw new Error('GitHub rejected reply publication (HTTP ' + status + '); repeat the same pr-publications.mjs reply command to send it');
+        }
+      }
+    }
+    const unknown = 'reply publication outcome unknown; pending retained; repeat the same pr-publications.mjs reply command to read it back';
+    let comments;
+    try { comments = readPrIssueComments(binding.repo, binding.pr, json); }
+    catch (error) { throw new Error(unknown + ' (PR comments could not be read)', { cause: error }); }
+    const posted = comments.filter(comment => comment.user?.id === pending.authorId && comment.body === body);
     requireThat(posted.length === 1 && commentId(posted[0]) && Number.isFinite(Date.parse(posted[0].created_at)),
-      'reply publication unconfirmed; repeat the same pr-publications.mjs reply command to read it back');
-    const record = { reply, onHead: pending.onHead, authorId: viewer.id, commentId: commentId(posted[0]),
+      unknown + ' (expected one matching publication, found ' + posted.length + ')');
+    const record = { reply: pending.reply, onHead: pending.onHead, authorId: pending.authorId, commentId: commentId(posted[0]),
       at: Date.parse(posted[0].created_at), publicationDigest: digest(body), ...(pending.remark ? { remark: pending.remark } : {}) };
     delete state.pending;
     atomicJson(file, { ...state, replies: [...state.replies, record] });
