@@ -1,7 +1,8 @@
-import { codexCli } from "./transports/codex-cli.mjs";
+import { codexCli, sharedToolUrls } from "./transports/codex-cli.mjs";
 import { claudeCli } from "./transports/claude-cli.mjs";
 import { readJsonLines } from "./transports/journal.mjs";
 import { workerTransportConflict, workerTransportName } from "./runtime.mjs";
+import { orchestrationTools } from "./settings.mjs";
 
 // Consumers use capabilities; journal events and CLI options belong to implementations.
 export const workerTransports = Object.freeze({ "codex-cli": codexCli, "claude-cli": claudeCli });
@@ -38,9 +39,19 @@ export function deliveryCapability(name) {
   if (transport.linearWrites !== true) return { ok: false, reason: `${name} delivery workers have no Linear MCP to write and read back their own comments and statuses` };
   return { ok: true };
 }
-export function deliveryReadiness(name, { cwd = process.cwd(), env = process.env } = {}) {
+export function deliveryReadiness(name, { cwd = process.cwd(), env = process.env, config, packRoot } = {}) {
   const capability = deliveryCapability(name);
   if (!capability.ok) return capability;
-  try { workerTransport(name).resolveLinearPath?.({ cwd, env, mcpOnly: name === "codex-cli" }); return { ok: true }; }
+  try {
+    const transport = workerTransport(name);
+    const context = { cwd, env };
+    if (transport.resolveClaudeLinear) {
+      const { connected, linearPath } = transport.resolveClaudeLinear(
+        sharedToolUrls(orchestrationTools(config, packRoot).filter(tool => tool.name === "linear"), context, name), context);
+      if (connected === false) throw new Error(`linear-unavailable: ${linearPath.server.name} is not connected`);
+    }
+    else transport.resolveLinearPath?.({ ...context, mcpOnly: name === "codex-cli" });
+    return { ok: true };
+  }
   catch (error) { return { ok: false, reason: `${name} cannot deliver on this computer: ${error.message}` }; }
 }

@@ -12,14 +12,14 @@ import { copyChainSnapshot } from './chain-snapshot.mjs';
 import { preapplyManifest, preapplyMandate, applyPreapply } from "./preapply.mjs";
 import { fetchMain, requireAuthor, prepareWorktree, mergeBaseOnLaunch, rollbackLaunchMerge, launchTreeChanges, removeCreatedWorktree, onBranch } from "./launch-merge.mjs";
 import { deliveryCapability, selectWorkerAttempt } from "../worker-transport.mjs";
-import { spawnWorker, approachChange, recordLaunchRefusal } from "./launch.mjs";
+import { spawnWorker, approachChange, recordLaunchRefusal, unresolvedStartup } from "./launch.mjs";
 import { hostRunsInProgress, settleRetiredHostRunsSync } from "../review-rounds.mjs";
 import { enableLoginProbe } from "../login-preflight.mjs";
 import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot } from '../idea-gate.mjs';
 import { SCREEN_HOST_CONFLICT, screenHostConflict } from '../qa-recipe.mjs';
 import { qaRecipeSource } from '../qa-gate.mjs';
-import { orchestrationTools, overlayChoices, pinToolAddress, productId, readBaseConfig, withQaChoices, CHOICES_FILE } from '../settings.mjs';
-import { codexToolUrls } from '../transports/codex-cli.mjs';
+import { orchestrationTools, overlayChoices, productId, readBaseConfig, withQaChoices, CHOICES_FILE } from '../settings.mjs';
+import { sharedToolUrls } from '../transports/codex-cli.mjs';
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
 const q = value => `'${String(value).replaceAll("'", "'\\''")}'`;
@@ -58,7 +58,7 @@ export async function dispatch(args) {
   const cleanup = {};
   return withLock(path.join(args.root, "dispatch.lock"), async () => {
     try { return await prepareDispatch(args, cleanup); }
-    catch (error) { try { cleanup.run?.(); } catch { /* the refusal stays the reported outcome */ } throw error; }
+    catch (error) { try { if (!error.startupUnstopped) cleanup.run?.(); } catch { /* the refusal stays the reported outcome */ } throw error; }
   });
 }
 
@@ -121,6 +121,7 @@ async function prepareDispatch(args, cleanup = {}) {
   else if (args["owner-comments"] !== undefined || args["source-comments"] !== undefined)
     throw new Error("--owner-comments and --source-comments are for an issue-only start");
   const attemptsFile = path.join(args.root, "attempts.json"), attempt = (fs.existsSync(attemptsFile) ? readJson(attemptsFile)[issue] ?? 0 : 0) + 1;
+  if (unresolvedStartup(args.root, issue, attempt)) throw new Error("a refused Claude startup group is unverified; reconcile its process group and retained log before retry");
   const worktree = path.join(repo, ".worktrees", issue), branch = `mono/${issue.toLowerCase()}`;
   fetchMain(repo);
   const base = git(repo, "rev-parse", "origin/main");
@@ -144,11 +145,9 @@ async function prepareDispatch(args, cleanup = {}) {
   };
   const actualBranch = git(worktree, "branch", "--show-current");
   if (actualBranch !== branch) throw new Error("existing dispatch worktree has another branch");
-  let tools = configuredTools.map(pinToolAddress);
-  try { tools = codexToolUrls(configuredTools, { cwd: worktree }); }
-  catch (error) {
-    if (transport.transport !== "claude-cli") { recordLaunchRefusal(args.root, issue, attempt, error); throw error; }
-  }
+  let tools;
+  try { tools = sharedToolUrls(configuredTools, { cwd: worktree }, transport.transport); }
+  catch (error) { recordLaunchRefusal(args.root, issue, attempt, error); throw error; }
   const product = productId(config); // MONO-528: the same id as `sim-seats.mjs hold --config`
   if (!product) throw new Error("product slug required");
   const evidenceRoot = settings.evidenceRoot ?? path.join(os.homedir(), ".mono-agent-workflow/evidence", product);
@@ -167,7 +166,7 @@ async function prepareDispatch(args, cleanup = {}) {
   const mode = shipBotMode(baseConfig);
   const pins = { ...gate, release, modelRoutes, shipBotChecks: shipBotChecks(baseConfig), ...(mode === null ? {} : { shipBotMode: mode }), product, root: args.root, skillsRoot, evidenceRoot, verification, baseRef: "origin/main", handshake, profile,
     risk, critical, afk, openDecisions, workerWritableRoots: roots, packageKind: seam.package_kind,
-    tools, ...(transport.transport === "claude-cli" ? { claudeSharedTools: true } : {}),
+    tools,
     // From BASE, immutable for the attempt: the collection runs the full verification on the host.
     ...(deliveryConfig(baseConfig).hostVerification ? { hostVerification: true } : {}) };
   atomicJson(gateFile, gate); atomicJson(movesFile, moves);

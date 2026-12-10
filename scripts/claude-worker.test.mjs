@@ -87,6 +87,11 @@ const inventory = {
   "claude.ai Unlisted": "https://unlisted.example.invalid/mcp",
 };
 if (args.includes("list") && args.includes("mcp")) {
+  const policy = JSON.parse(fs.readFileSync(value("--settings"), "utf8"));
+  if (!policy.allowedMcpServers.length || policy.allowedMcpServers.some(rule => !rule.serverUrl)) process.exit(2);
+  const file = path.join(process.env.HOME, ".claude.json");
+  if (fs.existsSync(file) && Object.keys(JSON.parse(fs.readFileSync(file)).mcpServers ?? {}).some(name =>
+    !policy.deniedMcpServers.some(rule => rule.serverName === name))) process.exit(2);
   for (const [name, url] of Object.entries(inventory)) console.log(name + ": " + url + " (HTTP) - ✔ Connected");
   process.exit(0);
 }
@@ -179,7 +184,7 @@ process.stdin.on("end", () => {
 });
 `;
 
-async function fixture(run, { auth, config, missingTool = false, shortWindow = false, linear, base = os.tmpdir() } = {}) {
+async function fixture(run, { auth, config, missingTool = false, shortWindow = false, linear, shared = false, base = os.tmpdir() } = {}) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(base, "cw-")));
   const repo = path.join(scratch, "repo"), root = path.join(scratch, "control"), pack = path.join(scratch, "pack"),
     skills = path.join(scratch, "skills"), bin = path.join(scratch, "bin"), temp = path.join(scratch, "temp");
@@ -195,7 +200,9 @@ async function fixture(run, { auth, config, missingTool = false, shortWindow = f
     const nativeLimit = "const maximumTemporaryPathBytes = 44;";
     assert.ok(adapterSource.includes(nativeLimit));
     fs.writeFileSync(adapterFile, adapterSource.replace(nativeLimit,
-      "const maximumTemporaryPathBytes = Number.MAX_SAFE_INTEGER;"));
+      "const maximumTemporaryPathBytes = Number.MAX_SAFE_INTEGER;")
+      .replace("resolveLinearPath, resolveClaudeLinear, legacyLinearPath:",
+        shared ? "resolveLinearPath, resolveClaudeLinear, legacyLinearPath:" : "resolveLinearPath, legacyLinearPath:"));
     if (shortWindow) {
       const file = path.join(pack, "scripts/transports/claude-cli.mjs");
       fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("startupTimeoutMs: 120_000", "startupTimeoutMs: 250"));
@@ -256,7 +263,7 @@ test("Claude and Codex launch from the shared MCP list", async () => {
       { name: "playwright", command: "npx", args: ["fixture", "--isolated"] }];
     const idea = ideaAttemptFixture(path.join(root, "dispatch/snapshot"), request.issue);
     const file = path.join(root, "dispatch", "pins.json");
-    write(file, { ...request, idea, claudeSharedTools: true, tools });
+    write(file, { ...request, idea, tools });
     request.pins = { file, digest: pin(fs.readFileSync(file)) };
     write(path.join(process.env.HOME, ".claude.json"), { mcpServers: {
       paper: { command: "/fixture/paper", args: ["local"] }, unlisted: { command: "/fixture/unlisted" },
@@ -278,6 +285,7 @@ test("Claude and Codex launch from the shared MCP list", async () => {
       const refusal = JSON.parse(fs.readFileSync(path.join(root, "launch-refusals", "MONO-999-a1.json")));
       assert.match(refusal.action, reason);
       assert.equal(refusal.attempt_registered, false);
+      assert.equal(refusal.startupGroup, undefined);
     }
 
     await start("shared-connected");
@@ -305,7 +313,17 @@ test("Claude and Codex launch from the shared MCP list", async () => {
     assert.deepEqual(record.mcpServers.filter(name => name !== "codex-only"), entry.mcpServers);
     assert.deepEqual(record.missingMcpServers, ["missing"]);
     assert.match(invocation.args.at(-1), /MCP servers unavailable at startup.*missing/);
-  });
+  }, { shared: true });
+});
+
+test("A new Claude spawn without pins uses the product tool list", async () => {
+  const config = { orchestration: { transport: "claude-cli", tools: { mode: "replace", allow: ["missing"] } } };
+  await fixture(async ({ request, start, registry }) => {
+    await start("shared-connected");
+    const entry = registry()[request.issue];
+    assert.deepEqual(entry.mcpServers, ["linear"]);
+    assert.deepEqual(entry.missingMcpServers, ["missing"]);
+  }, { config, shared: true });
 });
 
 for (const resume of [false, true]) test(`Claude managed permissions on ${resume ? "resume" : "launch"}`, async t => {
@@ -748,7 +766,7 @@ test("installed dispatch prepares Claude delivery: its worker writes its own Iss
     assert.deepEqual(entry.mcpServers, ["linear", "playwright"]);
     assert.equal(entry.startup.status, "ready");
     assert.equal(JSON.parse(fs.readFileSync(path.join(root, "attempts.json"), "utf8"))["MONO-999"], 1);
-  });
+  }, { shared: true });
 });
 
 test("MONO-584: installed dispatch and launch agree on the worker transport and pins", async t => {
@@ -852,7 +870,7 @@ test("MONO-584: installed dispatch and launch agree on the worker transport and 
     assert.deepEqual(resumed.modelRoutes, entry.modelRoutes);
     assert.deepEqual(resumed.model_launch, entry.model_launch);
     assert.equal(fs.readFileSync(resumed.pins.file, "utf8"), pinBytes);
-  });
+  }, { shared: true });
 });
 
 test("Claude startup ack stops, then same-session resume registers before consumption", async () => {

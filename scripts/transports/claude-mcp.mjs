@@ -6,19 +6,35 @@ import { toolUrlDigest } from "../settings.mjs";
 import { probeEnvironment, userServerLookup } from "./claude-linear.mjs";
 
 function connectorInventory(env) {
-  // No project or user settings are loaded. The host CLI lists cloud connectors and their URLs.
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "mono-claude-mcp-"));
   try {
+    // The CLI health-checks its inventory. Exclude local definitions and all stdio commands before that check.
+    const home = env.HOME || os.homedir(), userConfig = path.join(home, ".claude.json");
+    const definitions = fs.existsSync(userConfig) ? JSON.parse(fs.readFileSync(userConfig, "utf8")).mcpServers : null;
+    const settings = path.join(directory, "settings.json");
+    fs.writeFileSync(settings, JSON.stringify({
+      allowedMcpServers: [{ serverUrl: "https://*" }, { serverUrl: "http://*" }],
+      deniedMcpServers: Object.keys(definitions ?? {}).map(serverName => ({ serverName })),
+    }), { mode: 0o600 });
     const output = execFileSync(env.MONO_CLAUDE_PROBE_BIN || "claude",
-      ["--setting-sources", "", "mcp", "list"],
+      ["--setting-sources", "", "--settings", settings, "mcp", "list"],
       { cwd: directory, env: probeEnvironment(env), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 60_000 });
-    return [...output.matchAll(/^(claude\.ai [^\r\n]+?):[ \t]+(https?:\/\/\S+)[ \t]+/gmu)]
-      .map(([, name, url]) => ({ name, url }));
+    return [...output.matchAll(/^(claude\.ai [^\r\n]+?):[ \t]+(https?:\/\/\S+)[ \t]+([^\r\n]*)/gmu)]
+      .map(([, name, url, status]) => ({ name, url, connected: /✔\s*Connected\b/u.test(status) }));
   } catch {
     throw new Error("Claude MCP inventory unavailable (claude mcp list); inspect the subscription connection and retry");
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
+}
+
+export function resolveClaudeLinear(tools, context) {
+  const shared = resolveClaudeTools(tools, context);
+  const linear = shared.expected.find(item => item.name === "linear");
+  if (!linear) throw new Error("linear-unavailable: no Linear connection in Claude Code matches the shared tool list");
+  return { shared, connected: linear.connected, linearPath: {
+    kind: linear.connector ? "connector" : "mcp", server: { name: linear.serverName, prefix: linear.prefix },
+  } };
 }
 
 export function resolveClaudeTools(tools, { cwd, env = process.env, connectors = connectorInventory(env) }) {
@@ -42,7 +58,7 @@ export function resolveClaudeTools(tools, { cwd, env = process.env, connectors =
     const prefix = `mcp__${serverName.replace(/[^a-zA-Z0-9_-]/gu, "_")}__`;
     if (expected.some(item => item.prefix === prefix))
       throw new Error(`Claude MCP server ${name} shares a tool prefix with another allowed server`);
-    expected.push({ name, serverName, prefix, connector: Boolean(connector) });
+    expected.push({ name, serverName, prefix, connector: Boolean(connector), connected: connector?.connected });
     rules.push(url ? { serverUrl: url } : { serverName: name });
     if (!connector) definitions.push([name, local]);
   }

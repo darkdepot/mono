@@ -10,10 +10,10 @@ import os from "node:os";
 import { selectWorkerAttempt, workerTransport } from "../worker-transport.mjs";
 import { effectivePins, attemptState, recordTaskChange, dropTaskChange, recordReviewRetry, dropReviewRetry, voidReviewRetry, attemptCapState, attemptLimitWarning, uncountedReason, uncountedAttempts, uncountedFile, retireState, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { ensureCollector } from "./collector.mjs";
-import { hostRunsInProgress, settleRetiredHostRunsSync, inFlight, readLedger } from "../review-rounds.mjs";
+import { hostRunsInProgress, settleRetiredHostRunsSync, inFlight, readLedger, stopHostGroup } from "../review-rounds.mjs";
 import { checkLogins, checkModels } from "../login-preflight.mjs";
 import { isMcpServerName, orchestrationTools } from "../settings.mjs";
-import { codexFoundTools, codexToolUrls } from "../transports/codex-cli.mjs";
+import { codexFoundTools, sharedToolUrls } from "../transports/codex-cli.mjs";
 
 function releasePin(request) {
   if (!request.pins) return false;
@@ -161,10 +161,7 @@ function prepareClaudeMcp(transport, entry, invocationOptions) {
   if (!entry.claudeSharedTools) return;
   const tools = [...entry.tools, ...(entry.toolAdditions ?? [])];
   const context = { cwd: entry.worktree };
-  const shared = transport.resolveClaudeTools(tools, context);
-  const linear = shared.expected.find(item => item.name === "linear");
-  if (!linear) throw new Error("linear-unavailable: the linear MCP server is missing or does not match its pinned URL");
-  const linearPath = { kind: linear.connector ? "connector" : "mcp", server: { name: linear.serverName, prefix: linear.prefix } };
+  const { shared, linearPath } = transport.resolveClaudeLinear(tools, context);
   if (entry.linearPath && canonical(entry.linearPath) !== canonical(linearPath))
     throw new Error("linear-unavailable: restore the Linear connection recorded for this attempt");
   entry.linearPath = linearPath;
@@ -188,6 +185,19 @@ function prepareClaudeMcp(transport, entry, invocationOptions) {
 
 function temporaryDirectory(transport, entry, roots) {
   return transport.temporaryDirectory?.(roots) ?? roots.find(root => root === resolvedLocation(os.tmpdir())) ?? entry.worktree;
+}
+async function stopClaudeStartup(group, procStart) {
+  try {
+    process.kill(-group, "SIGKILL");
+    for (let i = 0; i < 10; i++) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+      process.kill(-group, 0);
+    }
+  } catch (error) {
+    return error.code === "ESRCH" ? null : error.message;
+  }
+  // Some hosts retain zombie members. Reuse the host's identity-aware group check.
+  return stopHostGroup(group, procStart);
 }
 async function launchTransport(root, entry, prompt, resume, prepared, lifecycle = {}) {
   const registryPath = path.join(root, "workers.json");
@@ -261,8 +271,12 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
       lifecycle.beforeSpawn?.();
       return { pid: child.pid, thread_id: entry.thread_id, procStart: entry.procStart, logOffset, stderrOffset };
     } catch (error) {
-      try { process.kill(-child.pid, "SIGTERM"); } catch (cause) { if (cause.code !== "ESRCH") throw cause; }
-      recordLaunchRefusal(root, entry.issue, entry.attempt, error);
+      const cleanupError = await stopClaudeStartup(child.pid, procStart);
+      if (cleanupError) {
+        error.startupUnstopped = true;
+        error.message += "; Claude startup process group not confirmed stopped: " + cleanupError;
+      }
+      recordLaunchRefusal(root, entry.issue, entry.attempt, error, cleanupError ? { group: child.pid, procStart } : undefined);
       throw error;
     }
   }
@@ -385,6 +399,7 @@ export function checkSpawnAvailability(request) {
   const attempts = fs.existsSync(attemptsFile) ? readJson(attemptsFile) : {};
   const used = attempts[request.issue] ?? 0;
   if (!Number.isInteger(used) || used < 0) throw new Error("invalid attempt registry");
+  if (unresolvedStartup(request.root, request.issue, used + 1)) throw new Error("a refused Claude startup group is unverified; reconcile its process group and retained log before retry");
   if (request.attempt !== undefined && request.attempt !== used + 1) throw new Error('stale dispatch attempt');
   const cap = attemptCapState(request.root, request.issue);
   approachChange(request.approach);
@@ -393,9 +408,14 @@ export function checkSpawnAvailability(request) {
   const warnings = [attemptLimitWarning(cap), stop && `warning: progressStop: ${stop}`].filter(Boolean);
   return { file, registry, attemptsFile, attempts, used, cap, uncounted, warnings };
 }
-export function recordLaunchRefusal(root, issue, attempt, error) {
-  atomicJson(path.join(root, "launch-refusals", `${issue}-a${attempt}.json`),
-    { issue, status: "refused", action: error.message, attempt_registered: false });
+const refusalFile = (root, issue, attempt) => path.join(root, "launch-refusals", `${issue}-a${attempt}.json`);
+export function unresolvedStartup(root, issue, attempt) {
+  const file = refusalFile(root, issue, attempt);
+  return fs.existsSync(file) && Boolean(readJson(file).startupGroup);
+}
+export function recordLaunchRefusal(root, issue, attempt, error, startupGroup) {
+  atomicJson(refusalFile(root, issue, attempt),
+    { issue, status: "refused", action: error.message, attempt_registered: false, startupGroup });
 }
 
 export async function spawnWorker(request, preparation = {}) {
@@ -446,16 +466,17 @@ export async function spawnWorker(request, preparation = {}) {
       // MONO-509: the Linear write path is settled before anything of the attempt exists; a refusal spends nothing.
       // MONO-516: so are the CLI logins of the pinned roles, each in the profile it will run with.
       let linearPath, tools = pinned?.tools;
+      const claudeSharedTools = Boolean(transport.resolveClaudeLinear);
       try {
         if (logins.refusal) throw new Error(logins.refusal);
         if (models.refusal) throw new Error(models.refusal);
         // Codex resolves Linear from the same server list and environment it uses to prepare the invocation.
-        if (transport.prepareInvocation) {
-          if (tools === undefined && pinned?.mcpServers === undefined) {
+        if (transport.prepareInvocation || claudeSharedTools) {
+          if (tools === undefined && (claudeSharedTools || pinned?.mcpServers === undefined)) {
             const { config } = attemptModelConfig(request.worktree, request.base);
-            tools = codexToolUrls(orchestrationTools(config, request.packRoot), { cwd: request.worktree });
+            tools = sharedToolUrls(orchestrationTools(config, request.packRoot), { cwd: request.worktree }, transport.transport);
           }
-        } else if (pinned?.claudeSharedTools !== true) linearPath = transport.resolveLinearPath?.({ cwd: request.worktree });
+        } else linearPath = transport.resolveLinearPath?.({ cwd: request.worktree });
       }
       catch (error) {
         recordLaunchRefusal(request.root, request.issue, used + 1, error);
@@ -496,7 +517,7 @@ export async function spawnWorker(request, preparation = {}) {
           open_queue: [], decisions: [], writable_roots: roots } };
       if (linearPath) entry.linearPath = linearPath;
       if (tools !== undefined) entry.tools = tools;
-      if (pinned?.claudeSharedTools === true) entry.claudeSharedTools = true;
+      if (claudeSharedTools) entry.claudeSharedTools = true;
       if (pinned?.mcpServers !== undefined) entry.mcpServers = pinned.mcpServers;
       entry.loginTargets = logins.records;
       if (gates.length) entry.gates = gates;
@@ -513,9 +534,9 @@ export async function spawnWorker(request, preparation = {}) {
           ...(entry.mcpToolHint ? { mcpToolHint: entry.mcpToolHint } : {}),
           ...(sameFamily ? { sameFamilyReview: sameFamily } : {}) });
       } }) }; }
-      catch (error) { if (!registry[request.issue]) fs.unlinkSync(log); throw error; }
+      catch (error) { if (!registry[request.issue] && !error.startupUnstopped) fs.unlinkSync(log); throw error; }
     } catch (error) {
-      await preparation.onRefusal?.();
+      if (!error.startupUnstopped) await preparation.onRefusal?.();
       throw error;
     }
   });

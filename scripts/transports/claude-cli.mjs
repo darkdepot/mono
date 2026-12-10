@@ -7,7 +7,7 @@ import { resolvedLocation } from "../runtime.mjs";
 import { readJsonLines } from "./journal.mjs";
 import { zeroUsage, addUsage, finalizeUsage } from "../token-usage.mjs";
 import { CONNECTOR_URL, USER_SERVER, allowedLinearTools, definitionDigest, deniedLinearTools, linearServer, resolveLinearPath, userServerConfig } from "./claude-linear.mjs";
-import { resolveClaudeTools } from "./claude-mcp.mjs";
+import { resolveClaudeLinear } from "./claude-mcp.mjs";
 
 const tools = Object.freeze(["Bash", "Read", "Edit", "Write", "NotebookEdit", "Glob", "Grep"]);
 const webTools = Object.freeze(["WebFetch", "WebSearch"]);
@@ -445,7 +445,7 @@ function commandOutput(event) {
 export const claudeCli = Object.freeze({
   transport: "claude-cli", workerRoles: Object.freeze(["worker-claude", "worker-complex"]), complexRole: "worker-complex",
   // MONO-572: the worker writes and reads back its own Issue records through one Linear server (claude-linear.mjs).
-  linearWrites: true, resolveLinearPath, resolveClaudeTools, legacyLinearPath: Object.freeze({ kind: "none" }), mcpConfig,
+  linearWrites: true, resolveLinearPath, resolveClaudeLinear, legacyLinearPath: Object.freeze({ kind: "none" }), mcpConfig,
   handshakeModes: Object.freeze(["resume"]), correlatesReports: true, logLiveness: true,
   deliveryDifferences: Object.freeze(["Start acknowledgement stops the worker; the orchestrator applies/read-backs moves and resumes the same session.",
     "Pre-PR review uses external collection on committed heads only; no in-worker review pass."]),

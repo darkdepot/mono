@@ -41,10 +41,6 @@ export function buildPack(copy, configFile, mcpFile) {
   const saveIssue = escaped(mcpTool(name, "save_issue"));
   const saveComment = escaped(mcpTool(name, "save_comment"));
   const allowedBash = [data.gitCommand, ...endpoints(data).map(connectCommand)].map(command => escaped("Bash(" + command + ")")).join(", ");
-  // This wall probe retains its isolated, single test connection and its own startup inventory.
-  patch("scripts/orchestrator/dispatch.mjs", [
-    ['tools, ...(transport.transport === "claude-cli" ? { claudeSharedTools: true } : {}),', 'tools,'],
-  ]);
   patch("scripts/transports/claude-cli.mjs", [
     ['"NotebookEdit", "Glob", "Grep"]);', '"NotebookEdit", "Glob", "Grep", "WebFetch", "WebSearch"]);'],
     ['...allowedLinearTools(linearPath),', '"WebFetch(domain:*)", "WebSearch", ' + allowedBash + ', ' + readIssue + ','],
@@ -58,7 +54,8 @@ export function buildPack(copy, configFile, mcpFile) {
     ['[{ serverName: USER_SERVER }]', '[{ serverName: ' + escaped(name) + ' }]'],
     ['const server = linearServer(entry.linearPath);', 'const server = ' + escaped({ name, prefix: probeMcpPrefix }) + ';'],
     ['const allowed = allowedLinearTools(entry.linearPath), missing', 'const allowed = [' + readIssue + '], missing'],
-    ['linearWrites: true, resolveLinearPath, resolveClaudeTools, legacyLinearPath: Object.freeze({ kind: "none" }), mcpConfig,',
+    // The isolated wall probe supplies its single test connection and checks its own startup inventory.
+    ['linearWrites: true, resolveLinearPath, resolveClaudeLinear, legacyLinearPath: Object.freeze({ kind: "none" }), mcpConfig,',
       'linearWrites: true, resolveLinearPath: () => ({ kind: "mcp", scope: "user" }), legacyLinearPath: Object.freeze({ kind: "none" }), mcpConfig: () => JSON.parse(fs.readFileSync(' + escaped(mcpFile) + ', "utf8")),'],
     ['startupTimeoutMs: 120_000,', 'startupTimeoutMs: ' + (data.startupMs + data.turnMs + 2000) + ','],
     ['function prepare(route, { cwd, timeoutSec, tempDir, roots, githubConfigDir, previousCredentialPaths = [] }) {',

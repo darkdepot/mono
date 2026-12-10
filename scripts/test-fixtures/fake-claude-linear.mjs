@@ -13,4 +13,6 @@ if (command === "mcp" && sub === "get") {
   if (state === "crash") { console.error("fixture crash with https://secret.example/token"); process.exit(3); }
   if (state === "absent") { console.error(`No MCP server named "${name}". Configured servers: fixture`); process.exit(1); }
   console.log(`${name}:\n  Scope: ${name === "linear" ? spec.userScope : "claude.ai config"}\n  Status: ${status[state]}`);
+} else if (process.argv.includes("mcp") && process.argv.includes("list")) {
+  if (spec.connector !== "absent") console.log(`${spec.connectorName ?? "claude.ai Linear"}: https://mcp.linear.app/mcp (HTTP) - ${status[spec.connector]}`);
 } else { console.error(`fake claude: unexpected ${process.argv.slice(2).join(" ")}`); process.exit(2); }

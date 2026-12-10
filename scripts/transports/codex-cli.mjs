@@ -111,6 +111,14 @@ export function codexToolUrls(tools, { cwd, env = process.env, bin = env.MONO_CO
   return tools.map(tool => pinServerAddress(tool, servers));
 }
 
+export function sharedToolUrls(tools, context, transport) {
+  try { return codexToolUrls(tools, context); }
+  catch (error) {
+    if (transport !== "claude-cli") throw error;
+    return tools.map(pinToolAddress);
+  }
+}
+
 export function codexFoundTools(tools, { cwd, env = process.env }) {
   const servers = readCodexMcpServers({ cwd, env, bin: env.MONO_CODEX_PROBE_BIN || "codex" });
   return foundTools(tools, servers).map(tool => tool.name);
