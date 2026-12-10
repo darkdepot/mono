@@ -1288,6 +1288,40 @@ test("host verification omits orchestrator environment in the real sandbox", asy
   }
 });
 
+test("verify.mjs isolates step environments when the gate passes live state through", t => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-verify-env-"));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const bin = path.join(scratch, "bin");
+  fs.mkdirSync(bin);
+  // Run the real verification runner with fixture executables in place of its suites.
+  const step = `#!/bin/sh
+printf '%s\\t%s\\t%s\\t%s\\t%s\\n' "\${MONO_REVIEW_PROCESSES_FILE+x}" "\${MONO_WORKFLOW_STATE_ROOT+x}" "$MONO_HOST_SLOTS_DIR" "$MONO_HOST_SLOTS" "$MONO_VERIFY_JOBS" >> "$TMPDIR/steps"
+`;
+  for (const cmd of ["node", "git"]) fs.writeFileSync(path.join(bin, cmd), step, { mode: 0o700 });
+  const liveSlots = path.join(scratch, "live-slots");
+  const env = {
+    ...process.env,
+    PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+    TMPDIR: scratch,
+    MONO_REVIEW_PROCESSES_FILE: path.join(scratch, "review-processes.json"),
+    MONO_WORKFLOW_STATE_ROOT: path.join(scratch, "live-state"),
+    MONO_HOST_SLOTS_DIR: liveSlots,
+    MONO_HOST_SLOTS: "3",
+    MONO_VERIFY_JOBS: "1",
+  };
+  delete env.GITHUB_BASE_REF;
+  execFileSync(process.execPath, [fileURLToPath(new URL("./verify.mjs", import.meta.url))], { env });
+
+  const steps = fs.readFileSync(path.join(scratch, "steps"), "utf8").trimEnd().split("\n");
+  assert.ok(steps.length > 1, "the runner launched multiple steps");
+  for (const row of steps) {
+    const [reviewProcesses, workflowState, slots, capacity, jobs] = row.split("\t");
+    assert.deepEqual([reviewProcesses, workflowState, capacity, jobs], ["", "", "3", "1"]);
+    assert.equal(path.dirname(slots), scratch);
+    assert.notEqual(slots, liveSlots);
+  }
+});
+
 async function gitEnvironmentFixture(run) {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "gate-git-env-"));
   const saved = { ...process.env };
