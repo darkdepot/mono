@@ -5789,7 +5789,7 @@ function checkModelPolicy(base) {
 function validateModelPolicyFixtures() {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-model-policy-"));
   try {
-    for (const name of ["skills", "agents", "references", "templates", "scripts", "evals/code-review", "AGENTS.md", "README.md", "HANDBOOK.md", "UPGRADING.md"]) {
+    for (const name of ["skills", "agents", "references", "templates", "scripts", "evals/code-review", "AGENTS.md", "README.md", "HANDBOOK.md", "UPGRADING.md", "VERSION"]) {
       fs.cpSync(path.join(root, name), path.join(scratch, name), { recursive: true });
     }
     const script = path.join(scratch, "scripts/validate-workflow.mjs");
