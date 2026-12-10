@@ -346,6 +346,9 @@ Rules:
   append one dated ledger entry with the line and its source. Use the source
   and line position to avoid counting a reread. Once a week, group entries for
   the same problem and give each repeat and its count in «Среда за неделю».
+  Before counting, read the last weekly summary's cutoff from the ledger,
+  including after a resume. After sending the summary, append a dated entry
+  identifying the last ledger entry considered, even if nothing recurred.
 - Keep user-facing output in the project config language (Russian by
   default). Ledger and mailbox stay English. Keep the «Решил сам:» label and
   the reported «Среда:» lines in their original language.
