@@ -82,7 +82,7 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
     const video = process.platform === 'darwin' ? args.at(-1) : args.at(-2).match(/'([^']+)'$/)[1];
     fs.copyFileSync(video, process.platform === 'darwin' ? args[1] : args.at(-1));
   `);
-  executable('codex', `
+  executable('codex-native', `
     const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path');
     const args = process.argv.slice(2);
     if (args[0] === 'debug') {
@@ -113,10 +113,11 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
     const launch = read(path.join(state, 'task-launch.json'));
     const short = launch.kind === 'no-behavior';
     if (publication) {
-      assert.throws(() => fs.writeSync(3, 'lock descriptor must be read-only'), /EBADF/);
       const body = fs.readFileSync('body.md', 'utf8');
       invocation.prompt = fs.readFileSync(0, 'utf8');
-      fs.writeFileSync(${JSON.stringify(publisherCalls)}, JSON.stringify({ ...invocation, body }));
+      const callFile = ${JSON.stringify(publisherCalls)};
+      fs.writeFileSync(callFile + '.new', JSON.stringify({ ...invocation, body }));
+      fs.renameSync(callFile + '.new', callFile);
       assert.match(invocation.prompt, /До записи прочитай все страницы list_comments и ресурсы get_issue/);
       assert.match(invocation.prompt, /После записи прочитай list_comments и get_issue заново/);
       if (publisher === 'refusal' || publisher === 'refusal nonzero') {
@@ -125,7 +126,7 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
         process.exit(publisher === 'refusal' ? 0 : 9);
       }
       if (publisher === 'hold') {
-        const end = Date.now() + 5000;
+        const end = Date.now() + 30000;
         while (!fs.existsSync(${JSON.stringify(path.join(root, 'release-publisher'))}) && Date.now() < end)
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
       }
@@ -138,8 +139,10 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
         fs.writeFileSync(file, JSON.stringify(records));
         if (publisher === 'lost comment response') process.exit(8);
         if (publisher === 'crash host') {
-          process.kill(process.ppid, 'SIGKILL');
-          const end = Date.now() + 7000;
+          const owner = Number(fs.readFileSync(${JSON.stringify(path.join(root, 'publication-host.pid'))}, 'utf8'));
+          assert.ok(Number.isInteger(owner) && owner > 1);
+          process.kill(owner, 'SIGKILL');
+          const end = Date.now() + 30000;
           while (!fs.existsSync(${JSON.stringify(path.join(root, 'release-publisher'))}) && Date.now() < end)
             Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
           process.exit(10);
@@ -199,6 +202,15 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
     console.log(JSON.stringify({ type: 'thread.started', thread_id: thread }));
     console.log(JSON.stringify({ type: 'turn.completed' }));
   `);
+  // Model the npm launcher and preserve only stdio across the native entry.
+  if (typeof process.execve === 'function') {
+    executable('codex', `
+      process.execve(process.execPath, [process.execPath, ${JSON.stringify(path.join(bin, 'codex-native'))},
+        ...process.argv.slice(2)], process.env);
+    `);
+  } else {
+    fs.chmodSync(write('bin/codex', '#!/bin/sh\nexec 3<&-\nexec "${0%/*}/codex-native" "$@"\n'), 0o700);
+  }
   const auth = write('auth/auth.json', {});
   if (publisher === 'app only') write('auth/cache/codex_apps_tools/linear.json', {
     tools: ['linear.save_comment', 'linear.save_issue'].map(name => ({ connector_name: 'Linear', connector_id: 'test', tool: { name } })),
@@ -554,8 +566,8 @@ test('MONO-669: missing Linear MCP and app-only Linear refuse before a launch or
 test('MONO-669: effective configuration must retain authorized Linear and disable other servers and apps', t => {
   for (const [publisher, reason] of [['linear vanished', /no linear MCP server/], ['auth lost', /reports auth not_logged_in/],
     ['other survives', /still enabled after launch overrides/], ['apps survive', /apps are not confirmed disabled/]]) {
-    const f = fixture(t, { publisher });
-    const result = success(f.launch());
+    const f = fixture(t, { publisher, kind: 'no-behavior' });
+    const result = success(f.launch({}, ['--video-omission-reason', 'Comments only']));
     assert.match(result.publication.reason, /не опубликовано/);
     assert.match(result.publication.reason, reason);
     assert.ok(!fs.existsSync(f.publisherCalls));
@@ -611,7 +623,7 @@ test('MONO-669: retry refuses while an earlier publisher is still alive', async 
   const worker = spawn(process.execPath, f.retryArgs(launch.id), { env: f.env, stdio: 'ignore' });
   const exit = once(worker, 'close');
   try {
-    const deadline = Date.now() + 4000;
+    const deadline = Date.now() + 15000;
     while (f.read(f.publisherCalls).cwd === ready && Date.now() < deadline) await delay(15);
     assert.notEqual(f.read(f.publisherCalls).cwd, ready);
     const overlap = f.retry(launch.id);
@@ -625,10 +637,11 @@ test('MONO-669: retry refuses while an earlier publisher is still alive', async 
   assert.equal(f.read(f.linearFile).attachments.length, 1);
 });
 
-test('MONO-669: crash recovery checks surviving publishers before filling missing resources', async t => {
+test('MONO-669: crash recovery waits for native Codex after its entry point closes extra descriptors', async t => {
   const f = fixture(t, { publisher: 'crash host' });
   const worker = spawn(process.execPath, f.launchArgs, { env: f.env, stdio: 'ignore' });
   const ended = once(worker, 'close');
+  f.write('publication-host.pid', String(worker.pid));
   let id;
   try {
     assert.deepEqual(await ended, [null, 'SIGKILL']);
@@ -657,8 +670,8 @@ test('MONO-669: crash recovery checks surviving publishers before filling missin
 
 test('MONO-669: the saved pass survives a publisher refusal and preserves its reason', t => {
   for (const publisher of ['refusal', 'refusal nonzero']) {
-    const f = fixture(t, { publisher });
-    const outcome = success(f.launch());
+    const f = fixture(t, { publisher, kind: 'no-behavior' });
+    const outcome = success(f.launch({}, ['--video-omission-reason', 'Comments only']));
     assert.equal(outcome.publication.reason, 'не опубликовано: комментарий этого запуска отличается от сохранённого тела');
     assert.equal(reportCertificate(f.read(outcome.reportFile)).verdict, 'passed');
     assert.match(f.gate().reason, /не опубликовано/);

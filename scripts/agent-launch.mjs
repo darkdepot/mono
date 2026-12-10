@@ -2,7 +2,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { checkSettingsModels } from './login-preflight.mjs';
@@ -685,7 +686,16 @@ export function requireQaCodexLinear(cwd) {
   return resolveLinearPath({ cwd, env: codexPublicationEnvironment(), mcpOnly: true });
 }
 
-export function runCodexQaPublication(turn, temp, lockFd) {
+// Keep the read-only lock in a host process that waits for Codex. The npm entry
+// point can execve the native binary and close every descriptor except 0–2.
+const publicationSupervisor = `
+const { spawnSync } = require('node:child_process');
+const [bin, ...args] = JSON.parse(process.argv[1]);
+const result = spawnSync(bin, args, { stdio: ['inherit', 'ignore', 'ignore'], timeout: 600000 });
+process.exitCode = result.status ?? (result.error?.code === 'ETIMEDOUT' ? 124 : 1);
+`;
+
+export async function runCodexQaPublication(turn, temp, lockFd) {
   const { dir, launch } = turn;
   const env = codexPublicationEnvironment(temp);
   const probe = { bin: 'codex', env, cwd: dir };
@@ -705,12 +715,15 @@ export function runCodexQaPublication(turn, temp, lockFd) {
   const { listed } = restrictCodexMcp({ ...probe, servers, allowed: new Set(['linear']), flags });
   resolveLinearPath({ ...probe, servers: listed, mcpOnly: true });
   requireCodexAppsDisabled({ ...probe, flags });
-  const result = spawnSync(probe.bin, [...flags, 'exec', '--json', '--ignore-rules', '--skip-git-repo-check', '-'], {
-    cwd: dir, env, input: qaPublicationPrompt(turn, { codex: true }),
-    // Codex inherits a read-only lock descriptor, so it holds the turn even if its launcher dies.
-    stdio: ['pipe', 'ignore', 'ignore', lockFd], timeout: 10 * 60 * 1000,
+  const command = [probe.bin, ...flags, 'exec', '--json', '--ignore-rules', '--skip-git-repo-check', '-'];
+  const supervisor = spawn(process.execPath, ['--input-type=commonjs', '-e', publicationSupervisor, JSON.stringify(command)], {
+    cwd: dir, env, detached: true, stdio: ['pipe', 'ignore', 'ignore', lockFd],
   });
-  if (result.status !== 0) throw new Error(`ход публикации Codex завершился с ошибкой (${result.error?.code ?? result.signal ?? result.status})`);
+  supervisor.stdin.on('error', () => {});
+  const closed = once(supervisor, 'close');
+  supervisor.stdin.end(qaPublicationPrompt(turn, { codex: true }));
+  const [code, signal] = await closed;
+  if (code !== 0) throw new Error(`ход публикации Codex завершился с ошибкой (${signal ?? code})`);
 }
 
 async function runSecondVoice(options) {

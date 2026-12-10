@@ -220,7 +220,7 @@ if (isMain(import.meta.url)) {
         process.stdout.write(formatQaPublication(publication));
       } else if (command === 'publish-gpt') {
         if (!publication.launchId) throw new Error('missing --launch-id');
-        const result = publishGptQa(publication);
+        const result = await publishGptQa(publication);
         console.log(JSON.stringify(result));
         if (result.reason) process.exitCode = 1;
       } else if (command === 'publication-claude-begin' || command === 'publication-claude-end') {

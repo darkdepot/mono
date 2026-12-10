@@ -2032,7 +2032,8 @@ test('MONO-676: watcher delivers deferred Ship with its original boundary and De
   fs.mkdirSync(path.dirname(log), { recursive: true });
   fs.writeFileSync(log, JSON.stringify({ type: 'thread.started', thread_id: 'fixture' }) + '\n');
   openHostRun(evidenceRoot, collectionId, otherPins);
-  const entry = manage(f, 1, { certificate, observed: false, publish: true });
+  // Keep the earlier phase publications ordered before Ship, even on a coarse clock.
+  const entry = manage(f, 1, { certificate, observed: false, publish: true, publishedAt: new Date(T).toISOString() });
   const pins = path.join(f.root, 'dispatch', `${issue}-a1`, 'pins.json');
   atomicJson(pins, { baseRef: 'origin/main' });
   atomicJson(path.join(f.root, 'workers.json'), {
@@ -2047,7 +2048,8 @@ test('MONO-676: watcher delivers deferred Ship with its original boundary and De
   const watch = () => {
     const result = spawnSync(process.execPath, [
       fileURLToPath(new URL('./watch-workers.mjs', import.meta.url)), '--root', f.root, '--once',
-    ], { encoding: 'utf8' });
+    ], { encoding: 'utf8', timeout: 30_000 });
+    assert.ifError(result.error);
     assert.equal(result.status, 0, result.stdout + result.stderr);
     return result.stdout;
   };
@@ -2060,7 +2062,9 @@ test('MONO-676: watcher delivers deferred Ship with its original boundary and De
   const at = Date.parse(published.publishedAt), remarkTime = new Date(at + 1).toISOString();
   const remark = { ...pr437, created_at: remarkTime, updated_at: remarkTime };
   f.mutate(s => { s.clock = at + 2; s.reviewComments = [remark]; });
-  assert.equal(settleHostRun(evidenceRoot, collectionId, otherPins).touched, null);
+  const settlement = settleHostRun(evidenceRoot, collectionId, otherPins);
+  assert.equal(settlement.touched, null);
+  assert.equal(settlement.pending, false);
   const settled = watch();
   assert.match(settled, new RegExp(`EVENT:report ${issue}`));
   assert.match(settled, new RegExp(`EVENT:green ${issue}`));
@@ -2218,6 +2222,49 @@ test('MONO-677: reply recovery after ' + scenario, t => {
   assert.ok(marked()[0].body.includes('publication=' + pending.token));
   assert.equal(record.publicationDigest, digest(marked()[0].body));
 });
+
+for (const sendState of ['rejected', 'not-started', 'started']) {
+  for (const change of ['edited', 'deleted']) {
+    test(`MONO-692: ${sendState} reply after its remark was ${change}`, async t => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-reply-'));
+      t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+      const f = lateFixture(), binding = { root, issue: 'MONO-692', attempt: 1, pr: 437, repo: 'darkdepot/mono' };
+      const file = replyJournalFile(binding), reason = 'Проверено замечание.';
+      const { root: _, ...scope } = binding;
+      const oldReply = { id: pr437.node_id, textDigest: digest(pr437.body), kind: 'safe' };
+      const before = { ...scope, replies: [], pending: { reply: oldReply, onHead: H, reason, token: 'old-token', authorId: 1, sendState } };
+      atomicJson(file, before);
+      const next = { ...pr437, node_id: 'next-remark' };
+      f.data.reviewComments.push(next);
+      const edited = { ...pr437, body: 'Updated concern', updated_at: isoLate(500) };
+      const load = () => ({ ...f, grants: [path.join(root, 'reports')] });
+      const json = (...args) => args[1] === 'user' ? lateOwner.user : [f.data.issueComments];
+      let posts = 0;
+      const post = (...args) => {
+        posts++;
+        f.data.issueComments.push({ node_id: 'new-reply', user: lateOwner.user, body: args.at(-1).slice('body='.length), created_at: isoLate(1_000) });
+      };
+      const reply = id => publishLateReply(binding, { id, kind: 'safe', reason }, { load, json, post });
+      await assert.rejects(reply(next.node_id), /different reply has a pending publication/);
+      f.data.reviewComments = change === 'edited' ? [edited, next] : [next];
+      const target = change === 'edited' ? edited : next;
+      if (sendState === 'started') {
+        await assert.rejects(reply(next.node_id), /different reply has a pending publication/);
+        await assert.rejects(reply(oldReply.id), /outcome unknown/);
+        assert.equal(posts, 0);
+        assert.deepEqual(readJson(file), before);
+      } else {
+        await assert.rejects(reply('absent'), /late PR remark not found/);
+        assert.deepEqual(readJson(file), before);
+        const record = await reply(target.node_id);
+        assert.deepEqual(record.reply, { id: target.node_id, textDigest: digest(target.body), kind: 'safe' });
+        assert.equal(posts, 1);
+        assert.doesNotMatch(f.data.issueComments[0].body, /old-token/);
+        assert.deepEqual(readJson(file), { ...scope, replies: [record] });
+      }
+    });
+  }
+}
 
 test('MONO-623: reply publication reads GitHub back and journals the exact response even when POST loses its response', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-reply-'));

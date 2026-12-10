@@ -82,6 +82,9 @@ test("small fix start binds the latest approval to permission, risk and the conf
   assert.throws(() => check("standard", { ...approval, body: approval.body.replace(permission, permission + "-other") }), /Разрешение/u);
   writeConfig(undefined);
   assert.throws(() => check(), /orchestration\.smallFixes\.permission/u);
+  const owner = ownerApprovalComment('owner-fixture', '2026-12-02T11:00:00.000Z', 'fresh-owner', fingerprint);
+  assert.equal(check('standard', approval, [owner]).approval, owner.id);
+  assert.throws(() => check('standard', approval, [{ ...owner, author: { id: 'stranger' } }]), /author stranger/u);
   writeConfig(permission);
   refresh(body, commentId + "-copy");
   assert.throws(() => check(), /fresh.*comments/u);
@@ -95,6 +98,7 @@ test("small fix start binds the latest approval to permission, risk and the conf
   const certificateOffset = body.lastIndexOf("mono-qa certificate");
   refresh(body.slice(0, certificateOffset) + body.slice(certificateOffset).replace("ready", "changed"));
   assert.throws(() => check(), /Linear certificate digest differs/u);
+  assert.equal(check('standard', approval, [owner]).approval, owner.id);
   refresh("Новая вводная\n\n" + body + "\n\n```text\nПояснение изменилось.\n```");
   assert.equal(check().approval, approval.id);
   const stop = { ...approval, id: "stop", createdAt: "2026-12-02T11:00:00.000Z", body: "Решение владельца: остановить." };

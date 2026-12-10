@@ -266,13 +266,13 @@ function finishQa({ identity, config, opened, expected, expectedFile, output, sh
     verdict: reportCertificate(JSON.parse(bytes)).verdict };
 }
 
-export function publishGptQa(identity) {
+export async function publishGptQa(identity) {
   try {
-    return withGptQaPublication(identity, (turn, lockFd) => {
+    return await withGptQaPublication(identity, async (turn, lockFd) => {
       const temp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'mono-qa-publish-'));
       try {
         let executionError;
-        try { runCodexQaPublication(turn, temp, lockFd); }
+        try { await runCodexQaPublication(turn, temp, lockFd); }
         catch (error) { executionError = error; }
         return readQaPublicationSubmission(turn, executionError);
       } finally {
@@ -364,7 +364,7 @@ export async function launchGptQa(identity, options) {
         shipCertificate: ship?.certificate, refusal, inputsFile });
       return { ...opened, ...finished, session, inputsFile };
     });
-    return { ...completed, publication: publishGptQa({ ...identity, launchId: completed.launch.id }) };
+    return { ...completed, publication: await publishGptQa({ ...identity, launchId: completed.launch.id }) };
   } catch (error) {
     if (error.message.startsWith('qa (')) throw error;
     throw new Error(`qa (${route.model}): ${error.message}`, { cause: error });
