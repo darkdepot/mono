@@ -111,6 +111,24 @@ export function codexToolUrls(tools, { cwd, env = process.env, bin = env.MONO_CO
   return tools.map(tool => pinServerAddress(tool, servers));
 }
 
+export function sharedToolUrls(tools, context, transport) {
+  try { return codexToolUrls(tools, context); }
+  catch (error) {
+    if (transport !== "claude-cli") throw error;
+    return tools.map(pinToolAddress);
+  }
+}
+
+export function codexFoundTools(tools, { cwd, env = process.env }) {
+  const servers = readCodexMcpServers({ cwd, env, bin: env.MONO_CODEX_PROBE_BIN || "codex" });
+  return foundTools(tools, servers).map(tool => tool.name);
+}
+
+function foundTools(tools, servers) {
+  return tools.filter(tool => tool.command || servers.some(server => server.enabled && server.name === tool.name &&
+    matchesToolAddress(tool, server.transport)));
+}
+
 function pinServerAddress(tool, servers) {
   if (tool.command || tool.url || tool.urlDigest) return pinToolAddress(tool);
   const transport = servers.find(server => server.name === tool.name)?.transport;
@@ -137,8 +155,7 @@ async function prepareInvocation(entry, options, env, bin = process.env.MONO_COD
   const servers = readCodexMcpServers(probe);
   const toolAdditions = entry.toolAdditions?.map(tool => pinServerAddress(tool, servers));
   const tools = entry.tools && [...entry.tools, ...(toolAdditions ?? [])];
-  const found = tools?.filter(tool => tool.command || servers.some(server => server.enabled && server.name === tool.name &&
-    matchesToolAddress(tool, server.transport)));
+  const found = tools && foundTools(tools, servers);
   const mcpServers = found?.map(tool => tool.name) ?? entry.mcpServers ??
     (options.resume ? LEGACY_MCP_SERVERS : null);
   const missingMcpServers = tools?.filter(tool => !found.includes(tool)).map(tool => tool.name) ?? [];

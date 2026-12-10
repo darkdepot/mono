@@ -92,6 +92,9 @@ test('every worker transport declares its delivery capability; a transport witho
     const env = { PATH: process.env.PATH, HOME: dir, MONO_CLAUDE_PROBE_BIN: fake, MONO_FAKE_CLAUDE_LINEAR: JSON.stringify({ connector: 'absent' }) };
     assert.match(deliveryReadiness('claude-cli', { cwd: dir, env }).reason, /^claude-cli cannot deliver on this computer: linear-unavailable: no Linear connection/);
     assert.deepEqual(deliveryReadiness('claude-cli', { cwd: dir, env: { ...env, MONO_FAKE_CLAUDE_LINEAR: '{}' } }), { ok: true });
+    const config = { orchestration: { tools: { allow: [{ name: 'linear', url: 'https://mcp.linear.app/mcp' }] } } };
+    assert.deepEqual(deliveryReadiness('claude-cli', { cwd: dir, config,
+      env: { ...env, MONO_FAKE_CLAUDE_LINEAR: '{"connectorName":"claude.ai Team Issues"}' } }), { ok: true });
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 

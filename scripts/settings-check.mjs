@@ -600,7 +600,7 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
   try { workers = workerAssignments(config, packRoot); }
   catch (error) { result.errors.push(error.message); }
   const deliveries = [...new Set(workers.map(({ name }) => name))]
-    .map(transport => ({ transport, ...(host?.delivery ?? deliveryReadiness)(transport, { cwd: repo, env }) }));
+    .map(transport => ({ transport, ...(host?.delivery ?? deliveryReadiness)(transport, { cwd: repo, env, config, packRoot }) }));
   if (deliveries.length) result.delivery = deliveries[0];
   if (deliveries.length > 1) result.complexDelivery = deliveries[1];
   const unavailable = deliveries.filter(({ ok }) => !ok).map(({ transport, reason }) => {
@@ -677,7 +677,7 @@ export async function settingsChoose({ repo, values, unless, packRoot = OWN_ROOT
         const transports = new Set(workerAssignments(current, packRoot).map(({ name }) => name));
         for (const name of transports) {
           if (['claude-code-desktop', 'fallback'].includes(name)) continue;
-          const ready = (host?.delivery ?? deliveryReadiness)(name, { cwd: repo, env });
+          const ready = (host?.delivery ?? deliveryReadiness)(name, { cwd: repo, env, config: current, packRoot });
           if (!ready.ok) throw choiceRefusal(ready.reason);
         }
       }
