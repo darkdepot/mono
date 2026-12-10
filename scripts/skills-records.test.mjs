@@ -37,9 +37,11 @@ function fixture(t){
   const reads=[];
   const walk=(directory)=>{for(const name of fs.readdirSync(directory)){const file=path.join(directory,name);if(fs.statSync(file).isDirectory()){walk(file);continue;}
    if(!name.endsWith('.json')||name.endsWith('.request.json'))continue;
-   const relative=path.relative(dumpDir,file),value=JSON.parse(fs.readFileSync(file)),kind=relative.startsWith('statuses/')?'list_issue_statuses':/^comments-/.test(name)?'list_comments':/^documents-/.test(name)?'list_documents':/^issues-/.test(name)?'list_issues':/^projects-/.test(name)?'list_projects':/^teams-/.test(name)?'list_teams':relative==='project.json'?'get_project':name==='issue.json'?'get_issue':'get_document';
-   const page=kind.startsWith('list_'),scope=relative.startsWith('issues/')?relative.split('/')[1]:projectId;
-   const input=kind==='list_issue_statuses'?{team:path.basename(name,'.json')}:kind==='list_teams'?JSON.parse(fs.readFileSync(file.replace(/\.json$/,'.request.json'))):page?{...(kind==='list_projects'?{query:request.projectName}:{[kind==='list_issues'?'project':scope===projectId?'projectId':'issueId']:scope}),...(['list_issues','list_projects'].includes(kind)?{includeArchived:true}:{}),...(fs.existsSync(file.replace(/\.json$/,'.request.json'))?JSON.parse(fs.readFileSync(file.replace(/\.json$/,'.request.json'))):{})}:{id:value.uuid??value.id};
+   const relative=path.relative(dumpDir,file),value=JSON.parse(fs.readFileSync(file)),kind=relative.startsWith('labels/')?'list_issue_labels':relative.startsWith('statuses/')?'list_issue_statuses':/^comments-/.test(name)?'list_comments':/^documents-/.test(name)?'list_documents':/^issues-/.test(name)?'list_issues':/^projects-/.test(name)?'list_projects':/^teams-/.test(name)?'list_teams':relative==='project.json'?'get_project':name==='issue.json'?'get_issue':'get_document';
+   const page=kind.startsWith('list_'),issueFile=relative.startsWith('issues/'),scope=issueFile?relative.split('/')[1]:request.project?.id??request.project?.uuid??projectId;
+   const requestFile=file.replace(/\.json$/,'.request.json'),cursor=page&&fs.existsSync(requestFile)?JSON.parse(fs.readFileSync(requestFile)):{};
+   const labelTeam=relative.startsWith('labels/teams/')?relative.split('/')[2]:undefined;
+   const input=kind==='list_issue_statuses'?{team:path.basename(name,'.json')}:kind==='list_issue_labels'?{...(labelTeam?{team:labelTeam}:{}),...cursor}:kind==='list_teams'?cursor:page?{...(kind==='list_projects'?{query:request.projectName}:{[kind==='list_issues'?'project':issueFile?'issueId':'projectId']:scope}),...(['list_issues','list_projects'].includes(kind)?{includeArchived:true}:{}),...cursor}:{id:value.uuid??value.id};
    const id=String(reads.length);
    if(request.host==='claude')reads.push({type:'assistant',message:{content:[{type:'tool_use',id,name:`mcp__monotest__${kind}`,input}]}},{type:'user',message:{content:[{type:'tool_result',tool_use_id:id,content:JSON.stringify(value)}]}});
    else reads.push({type:'response_item',payload:{type:'function_call',name:`mcp__monotest__${kind}`,call_id:id,arguments:JSON.stringify(input)}},{type:'response_item',payload:{type:'function_call_output',call_id:id,output:JSON.stringify(value)}});
@@ -586,6 +588,141 @@ test('issue labels compare as sets and state input is bound to canonical status'
  assert.equal(f.check().status,'failed');
 });
 
+const mono496Fixtures=new URL('./test-fixtures/mono-496/',import.meta.url);
+const mono496Read=file=>JSON.parse(fs.readFileSync(new URL(file,mono496Fixtures),'utf8'));
+function mono496Issue(t){
+ const f=fixture(t),project=mono496Read('project.json');
+ const issue=mono496Read('issues/94ced10e-2778-452e-9434-9e580ff500bd/issue.json');
+ const file=`issues/${issue.uuid}/issue.json`,input={project:project.uuid,title:issue.title};
+ Object.assign(f.request,{project:{id:project.uuid,name:project.name},expectedRecords:[{type:'project'}]});
+ f.events.splice(0,f.events.length,
+  {type:'assistant',message:{content:[{type:'tool_use',id:'write-issue',name:'mcp__monotest__save_issue',input}]}},
+  {type:'user',message:{content:[{type:'tool_result',tool_use_id:'write-issue',content:''}]}});
+ f.save('project.json',project);
+ f.page('comments','comments',[]);
+ f.page('issues','issues',[{id:issue.id,uuid:issue.uuid}]);
+ f.page(`issues/${issue.uuid}/comments`,'comments',[]);
+ return {f,issue,input,project,check(stored,readBack=stored){
+  f.save(file,stored);
+  f.events.at(-1).message.content[0].content=JSON.stringify(readBack);
+  f.flush();
+  return verifyTextRecords(f.request);
+ }};
+}
+
+for(const form of ['self-closing','paired'])test(`MONO-496 ${form} project tags compare only by the run project UUID`,t=>{
+ const {issue,input,project,check}=mono496Issue(t);
+ input.description='Проект: P-MON-478.';
+ const stored={...issue,description:form==='paired'?issue.description.replace(' />.',`>${project.name}</project>.`):issue.description};
+ const result=check(stored);
+ assert.equal(result.status,'passed',result.reason);
+ const foreign={...stored,description:stored.description.replace(project.uuid,'b19f31f9-ba65-49ea-b6f0-6f60be246af0')};
+ assert.match(check(foreign,stored).reason,/read-back\/write result mismatch .*\.description/);
+});
+
+const mono496LabelScopes=['teams/test-team','workspace'];
+function mono496Labels(f,scope){
+ const prefix=`labels/${scope}/labels-1`;
+ f.save(prefix+'.json',mono496Read(prefix+'.json'));
+ f.save(prefix+'.request.json',mono496Read(prefix+'.request.json'));
+ return JSON.parse(mono496Read(prefix+'.json').content[0].text).labels[0];
+}
+
+for(const scope of mono496LabelScopes)test(`MONO-496 label UUID resolves from the fresh ${scope} snapshot`,t=>{
+ const {f,issue,input,check}=mono496Issue(t);
+ const label=mono496Labels(f,scope);
+ if(scope==='workspace'){
+  f.page('teams','teams',[{id:issue.teamId,name:'Mono Test'}]);
+  f.page(`labels/teams/${issue.teamId}/labels`,'labels',[]);
+ }
+ input.labels=[label.id];
+ const result=check(issue,{...issue,labels:[label.id]});
+ assert.equal(result.status,'passed',result.reason);
+ assert.deepEqual(result.labelResolutions.map(r=>r.source),[scope==='workspace'?'snapshot-workspace':'snapshot-team']);
+ const wrong={...issue,labels:['Другая метка']};
+ assert.match(check(wrong,issue).reason,/read-back\/write result mismatch .*\.labels/);
+ assert.equal(check({...issue,labels:[{id:'bad-id',name:label.name}]}).status,'failed');
+});
+
+test('MONO-496 a label catalog from another team cannot prove a match',t=>{
+ const {f,issue,input,check}=mono496Issue(t);
+ const label=mono496Labels(f,'teams/test-team');
+ mono496Labels(f,'workspace'); // Same name, different UUID.
+ input.labels=[label.id];
+ const result=check({...issue,teamId:'other-team'});
+ assert.equal(result.status,'unverified');
+ assert.match(result.reason,/id\/name resolution unavailable .*\.labels/);
+});
+
+test('MONO-496 an unscoped label from a team outside the project cannot prove a match',t=>{
+ const {f,issue,input,check}=mono496Issue(t);
+ const label=mono496Labels(f,'workspace');
+ f.page('teams','teams',[{id:issue.teamId,name:'Mono Test'},{id:'foreign-team',name:'Foreign'}]);
+ f.page(`labels/teams/${issue.teamId}/labels`,'labels',[{id:'own-stage',name:label.name}]);
+ f.page('labels/teams/foreign-team/labels','labels',[label]);
+ input.labels=[label.id];
+ assert.match(check(issue).reason,/id\/name resolution unavailable .*\.labels/);
+ fs.rmSync(path.join(f.dumpDir,'labels/teams/foreign-team'),{recursive:true});
+ assert.match(check(issue).reason,/id\/name resolution unavailable .*\.labels/,'omitting one team cannot prove workspace ownership');
+});
+
+test('MONO-496 a second label page needs its own correctly scoped native read',t=>{
+ const {f,issue,input,check}=mono496Issue(t),prefix='labels/teams/test-team/labels';
+ const label=mono496Labels(f,'teams/test-team');
+ f.save(prefix+'-1.json',{labels:[{id:'first',name:'First'}],hasNextPage:true,cursor:'next'});
+ f.save(prefix+'-2.request.json',{cursor:'next'});
+ f.save(prefix+'-2.json',{labels:[label],hasNextPage:false});
+ input.labels=[label.id];
+ const result=check(issue);
+ assert.equal(result.status,'passed',result.reason);
+
+ const trace=fs.readFileSync(f.request.dumpTrace,'utf8');
+ for(const change of [{team:'other-team',cursor:'next'},{cursor:'next'},{team:'test-team',cursor:'wrong'}]){
+  const rows=trace.trim().split('\n').map(JSON.parse);
+  for(const row of rows){
+   const call=row.message?.content?.[0];
+   if(call?.name==='mcp__monotest__list_issue_labels'&&call.input.cursor==='next')call.input=change;
+  }
+  fs.writeFileSync(f.request.dumpTrace,rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
+  assert.match(verifyTextRecords(f.request).reason,/fresh native read does not bind .*labels-2.json/);
+ }
+});
+
+for(const by of ['id','name'])test(`MONO-496 old snapshots still accept label reads by team ${by}`,t=>{
+ const {f,issue,input,check}=mono496Issue(t);
+ const label=JSON.parse(mono496Read('labels/teams/test-team/labels-1.json').content[0].text).labels[0];
+ input.labels=[label.id];
+ input.team=by==='id'?issue.teamId:'Mono Test';
+ assert.match(check(issue).reason,/id\/name resolution unavailable .*\.labels/);
+ f.events.unshift(
+  {type:'assistant',message:{content:[{type:'tool_use',id:'read-labels',name:'mcp__monotest__list_issue_labels',input:{team:input.team}}]}},
+  {type:'user',message:{content:[{type:'tool_result',tool_use_id:'read-labels',content:JSON.stringify({labels:[label],hasNextPage:false})}]}});
+ const result=check(issue);
+ assert.equal(result.status,'passed',result.reason);
+ assert.deepEqual(result.labelResolutions.map(r=>r.source),['stage-read']);
+ f.page('teams','teams',[{id:issue.teamId,name:'Actual team'},{id:'foreign-team',name:'Mono Test'}]);
+ if(by==='name')assert.match(check(issue).reason,/id\/name resolution unavailable .*\.labels/);
+});
+
+test('MONO-496 fixed dump preserves all raw team and workspace label pages',async t=>{
+ const f=fixture(t);
+ const result=await collectRecordDump({host:'claude',cwd:f.dir,packRoot:process.cwd(),outputDir:path.join(f.dir,'fixed'),timeoutMs:10000,idleMs:10,
+  binary:{command:process.execPath,args:[path.resolve('scripts/test-fixtures/skills-fixed-dump-host.mjs'),'label-pages']},
+  project:{id:projectId,name:'fixed-run'},mcpServers:{monotest:{url:'test'}}});
+ assert.equal(result.status,'passed',result.reason);
+ const read=file=>JSON.parse(fs.readFileSync(path.join(result.dumpDir,file),'utf8'));
+ for(const [scope,directory,count] of [['workspace','workspace',2],['test-team','teams/test-team',2],['other-team','teams/other-team',1],['foreign-team','teams/foreign-team',1]]){
+  for(let page=1;page<=count;page++){
+   const prefix=`labels/${directory}/labels-${page}`,more=page<count;
+   const suffix=page===1?'first':'second',cursor=scope+'-next';
+   assert.deepEqual(read(prefix+'.request.json'),page===1?{}:{cursor});
+   assert.deepEqual(read(prefix+'.json'),{content:[{type:'text',text:JSON.stringify({
+    labels:[{id:scope+'-'+suffix,name:page===1?'First':'Этап'}],hasNextPage:more,...(more?{cursor}:{})
+   })}]});
+  }
+ }
+});
+
 function liveFixture(t,name){
  const source=path.resolve('scripts/test-fixtures/skills-records-live',name),dir=fs.mkdtempSync(path.join(os.tmpdir(),'mono-live-records-'));
  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));fs.cpSync(source,dir,{recursive:true});
@@ -703,7 +840,9 @@ for(const host of ['claude','codex'])for(const mode of ['complete','shell','fore
   assert.equal(violation.stop,true);assert.deepEqual(violation.manualRemoval,['https://linear.app/working/issue/x']);
  }
  if(mode==='complete'){
-  assert.equal(collected.dumpComplete,true);assert.equal(collected.dumpFiles.length,9);
+  assert.equal(collected.dumpComplete,true);assert.equal(collected.dumpFiles.length,12);
+  assert.ok(collected.dumpFiles.includes('labels/teams/test-team/labels-1.json'));
+  assert.ok(collected.dumpFiles.includes('labels/workspace/labels-1.json'));
   const p=JSON.parse(fs.readFileSync(path.join(collected.dumpDir,'project.json')));assert.equal(p.content[0].type,'text');
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(collected.dumpDir,'comments-2.request.json'))),{cursor:'c1'});
   const request={host,trace:stage,dumpDir:collected.dumpDir,dumpTrace:collected.trace,project:{id:projectId,name:'fixed-run'},expectedRecords:[{type:'project'}]};
@@ -1378,7 +1517,7 @@ for(const mode of ['forged-quote','extra-change','wrong-question','early-project
 });
 
 function textPrdFixture(t,delegated=false,owner) {
- const f=liveFixture(t,'discovery-approve'),team='fixture-team',binding=f.request.approvalBindings[0],question='Принимаем показанный PRD?',reply=delegated?'Принимаю PRD: причина — требования проверяемы.':'принимаю';
+ const f=liveFixture(t,'discovery-approve'),team='6c5e21b2-5638-43b7-b8d2-52f3de581b4a',binding=f.request.approvalBindings[0],question='Принимаем показанный PRD?',reply=delegated?'Принимаю PRD: причина — требования проверяемы.':'принимаю';
  const expected={id:'prd',stage:'discovery',role:'approval',asksStart:false,summary:['## Кратко','## Требования'],question,reply,intent:'agree',outcome:{approval:true,startNext:false},...(delegated?{by:'orchestrator',reason:'требования проверяемы.'}:{})};
  const transform=value=>{
   if(typeof value==='string'){

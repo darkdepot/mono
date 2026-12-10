@@ -1,0 +1,10 @@
+{
+  "id": "MON-1",
+  "uuid": "94ced10e-2778-452e-9434-9e580ff500bd",
+  "projectId": "ba989c41-17fc-4384-b061-9c2fec79a854",
+  "title": "Этап проекта",
+  "description": "Проект: <project id=\"ba989c41-17fc-4384-b061-9c2fec79a854\" label=\"monotest-m485d-claude-handoff-forward-chain\" href=\"https://linear.app/monotest/project/monotest-m485d-claude-handoff-forward-chain-test\" />.",
+  "teamId": "test-team",
+  "status": "Todo",
+  "labels": ["Этап"]
+}
