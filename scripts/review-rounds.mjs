@@ -4,8 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { spawnSync } from "node:child_process";
-import { atomicJson, canonical, digest, readJson, lockTreeDead, syncDir, processStart, processTable, resolvedLocation, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
+import { atomicJson, canonical, digest, readJson, lockTreeDead, syncDir, processStart, processTable, resolvedLocation, tryDescriptorLock, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
 import { greptileModeAtBase, readBaseConfig } from "./settings.mjs";
 import { acceptedScreenRemarks, addRemarks, screenRoundStatus } from "./qa-remarks.mjs";
 import { compareScreens, readScreenDesign, screenCaptureDigest, screenHoldingDetails, screenRemarkIssues, selectedScreenFiles } from "./qa-screen.mjs";
@@ -407,28 +406,16 @@ function reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories,
 // At most one host run per orchestrator root: while another marker is open or unrecovered the run is refused
 // (EHOSTRUN) before its snapshot, so no snapshot ever holds another run's plant and no settlement can put one back.
 export class HostRunBusy extends Error { constructor(message) { super(message); this.code = "EHOSTRUN"; } }
-const directoryFlock = `import fcntl, sys
-try:
-    fcntl.flock(3, getattr(fcntl, sys.argv[1]) | fcntl.LOCK_NB)
-except BlockingIOError:
-    sys.exit(75)`;
 
 // Share the host-run launch boundary with read-only workers. The child locks the inherited open file description;
 // closing the parent's descriptor releases it even if a GitHub command fails. Keep launch.lock for host writes.
 export function withHostRunLock(root, action, { exclusive = false } = {}) {
   const fd = fs.openSync(root, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY);
   try {
-    const linux = process.platform === "linux";
-    const command = linux ? "flock" : "python3";
-    const args = linux ? [exclusive ? "-x" : "-s", "-n", "-E", "75", "3"]
-      : ["-I", "-S", "-c", directoryFlock, exclusive ? "LOCK_EX" : "LOCK_SH"];
-    const lock = spawnSync(command, args, {
-      stdio: ["ignore", "ignore", "pipe", fd], encoding: "utf8", timeout: 5000,
-    });
-    if (lock.status === 75) throw new HostRunBusy(exclusive
+    if (!tryDescriptorLock(fd, { exclusive, label: "on-demand Greptile" }))
+      throw new HostRunBusy(exclusive
       ? "host verification launch waits for Ship's Greptile decision; request this head again after it ends"
       : "Greptile decision waits for host verification to settle");
-    if (lock.status !== 0) throw new Error(`on-demand Greptile requires ${linux ? "util-linux flock" : "python3 with fcntl"} for the host verification lock: ${lock.error?.message ?? (lock.stderr.trim() || lock.signal)}`);
     return action();
   } finally { fs.closeSync(fd); }
 }

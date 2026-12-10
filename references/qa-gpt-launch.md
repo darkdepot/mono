@@ -87,6 +87,9 @@ node <pack>/scripts/orchestrator/qa.mjs publish-gpt \
   --root <state> --issue <KEY> --head <SHA> --scope task --launch-id <id>
 ```
 
-Повтор возможен после завершения предыдущего хода. Оркестратор независимо читает
-Linear и вызывает [подтверждение](orchestration-delivery.md#qa-publication).
-Тогда допуск решает по вердикту.
+Повтор возможен после завершения предыдущего публикатора, даже если команда
+потеряла ответ или была прервана. Блокировку держат хост и процесс Codex.
+Код причины отказа в
+`publication.json` возвращается оркестратору как объяснение. Для допуска
+оркестратор независимо читает Linear и вызывает
+[подтверждение](orchestration-delivery.md#qa-publication).

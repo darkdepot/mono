@@ -113,11 +113,17 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
     const launch = read(path.join(state, 'task-launch.json'));
     const short = launch.kind === 'no-behavior';
     if (publication) {
+      assert.throws(() => fs.writeSync(3, 'lock descriptor must be read-only'), /EBADF/);
       const body = fs.readFileSync('body.md', 'utf8');
       invocation.prompt = fs.readFileSync(0, 'utf8');
       fs.writeFileSync(${JSON.stringify(publisherCalls)}, JSON.stringify({ ...invocation, body }));
       assert.match(invocation.prompt, /До записи прочитай все страницы list_comments и ресурсы get_issue/);
       assert.match(invocation.prompt, /После записи прочитай list_comments и get_issue заново/);
+      if (publisher === 'refusal' || publisher === 'refusal nonzero') {
+        assert.match(invocation.prompt, /comment-body-mismatch/);
+        fs.writeFileSync('publication.json', JSON.stringify({ launchId: launch.id, reason: 'comment-body-mismatch' }));
+        process.exit(publisher === 'refusal' ? 0 : 9);
+      }
       if (publisher === 'hold') {
         const end = Date.now() + 5000;
         while (!fs.existsSync(${JSON.stringify(path.join(root, 'release-publisher'))}) && Date.now() < end)
@@ -131,6 +137,13 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
         records.comments.push(comment);
         fs.writeFileSync(file, JSON.stringify(records));
         if (publisher === 'lost comment response') process.exit(8);
+        if (publisher === 'crash host') {
+          process.kill(process.ppid, 'SIGKILL');
+          const end = Date.now() + 7000;
+          while (!fs.existsSync(${JSON.stringify(path.join(root, 'release-publisher'))}) && Date.now() < end)
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+          process.exit(10);
+        }
       }
       assert.equal(comment.body, body);
       const title = short ? null : path.basename(launch.mainVideo);
@@ -585,6 +598,9 @@ test('MONO-669: an existing publication directory refuses without reusing its co
   assert.match(JSON.parse(refused.stdout).reason, /не опубликовано.*EEXIST/);
   assert.equal(fs.readFileSync(path.join(second, 'body.md'), 'utf8'), 'existing');
   assert.equal(f.read(f.linearFile).attachments.length, 0);
+  fs.writeFileSync(f.publisherMode, 'ready');
+  assert.equal(success(f.retry(launch.id)).attachmentId, 'attachment-from-publisher');
+  assert.equal(path.basename(f.read(f.publisherCalls).cwd), 'publish-' + launch.id + '-3');
 });
 
 test('MONO-669: retry refuses while an earlier publisher is still alive', async t => {
@@ -607,4 +623,44 @@ test('MONO-669: retry refuses while an earlier publisher is still alive', async 
   }
   assert.equal(f.read(f.linearFile).comments.length, 1);
   assert.equal(f.read(f.linearFile).attachments.length, 1);
+});
+
+test('MONO-669: crash recovery checks surviving publishers before filling missing resources', async t => {
+  const f = fixture(t, { publisher: 'crash host' });
+  const worker = spawn(process.execPath, f.launchArgs, { env: f.env, stdio: 'ignore' });
+  const ended = once(worker, 'close');
+  let id;
+  try {
+    assert.deepEqual(await ended, [null, 'SIGKILL']);
+    ({ id } = f.read(path.join(f.dir, 'task-launch.json')));
+    assert.equal(f.read(f.linearFile).comments.length, 1);
+    assert.equal(f.read(f.linearFile).attachments.length, 0);
+    const refused = f.retry(id);
+    assert.equal(refused.status, 1);
+    assert.match(JSON.parse(refused.stdout).reason, /уже публикует/);
+  } finally {
+    f.write('release-publisher', '');
+  }
+  fs.writeFileSync(f.publisherMode, 'ready');
+  const deadline = Date.now() + 5000;
+  let retry;
+  do {
+    await delay(30);
+    retry = f.retry(id);
+  } while (retry.status === 1 && retry.stdout.includes('уже публикует') && Date.now() < deadline);
+  assert.deepEqual(success(retry), {
+    launchId: id, commentId: 'comment-from-publisher', attachmentId: 'attachment-from-publisher',
+  });
+  assert.equal(f.read(f.linearFile).comments.length, 1);
+  assert.equal(f.read(f.linearFile).attachments.length, 1);
+});
+
+test('MONO-669: the saved pass survives a publisher refusal and preserves its reason', t => {
+  for (const publisher of ['refusal', 'refusal nonzero']) {
+    const f = fixture(t, { publisher });
+    const outcome = success(f.launch());
+    assert.equal(outcome.publication.reason, 'не опубликовано: комментарий этого запуска отличается от сохранённого тела');
+    assert.equal(reportCertificate(f.read(outcome.reportFile)).verdict, 'passed');
+    assert.match(f.gate().reason, /не опубликовано/);
+  }
 });

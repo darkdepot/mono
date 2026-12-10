@@ -685,7 +685,7 @@ export function requireQaCodexLinear(cwd) {
   return resolveLinearPath({ cwd, env: codexPublicationEnvironment(), mcpOnly: true });
 }
 
-export function runCodexQaPublication(turn, temp) {
+export function runCodexQaPublication(turn, temp, lockFd) {
   const { dir, launch } = turn;
   const env = codexPublicationEnvironment(temp);
   const probe = { bin: 'codex', env, cwd: dir };
@@ -707,7 +707,8 @@ export function runCodexQaPublication(turn, temp) {
   requireCodexAppsDisabled({ ...probe, flags });
   const result = spawnSync(probe.bin, [...flags, 'exec', '--json', '--ignore-rules', '--skip-git-repo-check', '-'], {
     cwd: dir, env, input: qaPublicationPrompt(turn, { codex: true }),
-    stdio: ['pipe', 'ignore', 'ignore'], timeout: 10 * 60 * 1000,
+    // Codex inherits a read-only lock descriptor, so it holds the turn even if its launcher dies.
+    stdio: ['pipe', 'ignore', 'ignore', lockFd], timeout: 10 * 60 * 1000,
   });
   if (result.status !== 0) throw new Error(`ход публикации Codex завершился с ошибкой (${result.error?.code ?? result.signal ?? result.status})`);
 }

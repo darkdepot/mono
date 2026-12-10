@@ -8,7 +8,7 @@ import { agentRoute, prepareAgentLaunch, requireQaCodexLinear, runCodexQa, runCo
 import { atomicJson, digest, processTable, readJson } from './runtime.mjs';
 import { CHOICES_FILE, readBaseConfig, readGateConfig, withQaChoices } from './settings.mjs';
 import { validateQaConfig } from './qa-recipe.mjs';
-import { QA_HEAD, beginQaPublication, endQaPublication, qaPassFolder, checkReportForLaunch, readQaPublicationSubmission } from './qa-publication.mjs';
+import { QA_HEAD, qaPassFolder, checkReportForLaunch, readQaPublicationSubmission, withGptQaPublication } from './qa-publication.mjs';
 import { openQaPass, publishPassFile, settlePass } from './qa-progress.mjs';
 import { withTaskMutex, withTerminalRecipeMutex } from './qa-mutex.mjs';
 import { QA_MARKER, reportCertificate, validateQaCertificate } from './qa-certificate.mjs';
@@ -268,16 +268,17 @@ function finishQa({ identity, config, opened, expected, expectedFile, output, sh
 
 export function publishGptQa(identity) {
   try {
-    const turn = beginQaPublication(identity, { family: 'gpt' });
-    let temp;
-    try {
-      temp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'mono-qa-publish-'));
-      runCodexQaPublication(turn, temp);
-      return readQaPublicationSubmission(turn);
-    } finally {
-      endQaPublication(identity, { family: 'gpt', token: turn.token });
-      if (temp) fs.rmSync(temp, { recursive: true, force: true });
-    }
+    return withGptQaPublication(identity, (turn, lockFd) => {
+      const temp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'mono-qa-publish-'));
+      try {
+        let executionError;
+        try { runCodexQaPublication(turn, temp, lockFd); }
+        catch (error) { executionError = error; }
+        return readQaPublicationSubmission(turn, executionError);
+      } finally {
+        fs.rmSync(temp, { recursive: true, force: true });
+      }
+    });
   } catch (error) {
     return { launchId: identity.launchId, reason: `не опубликовано: ${error.message}` };
   }

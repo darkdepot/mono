@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { atomicJson, syncDir } from './runtime.mjs';
+import { atomicJson, syncDir, tryDescriptorLock } from './runtime.mjs';
 import { QA_MARKER, reportCertificate, validateQaCertificate } from './qa-certificate.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
 
@@ -12,6 +12,16 @@ export const QA_LINEAR_TOOLS = Object.freeze([
   'save_comment', 'list_comments', 'get_issue', 'prepare_attachment_upload', 'create_attachment_from_upload',
 ]);
 const RUN_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const publicationRefusals = Object.freeze({
+  'duplicate-comment': 'в Linear несколько комментариев этого запуска',
+  'comment-body-mismatch': 'комментарий этого запуска отличается от сохранённого тела',
+  'duplicate-attachment': 'в Linear несколько вложений с именем главного видео',
+  'linear-read-failed': 'не удалось прочитать комментарий или ресурсы задачи в Linear',
+  'comment-write-failed': 'не удалось подтвердить запись комментария в Linear',
+  'attachment-upload-failed': 'не удалось загрузить главное видео по подписанной ссылке',
+  'attachment-create-failed': 'не удалось подтвердить создание вложения главного видео',
+  'linear-readback-mismatch': 'обратное чтение Linear не подтвердило публикацию',
+});
 const text = value => typeof value === 'string' && value.trim().length > 0;
 const need = (ok, message) => { if (!ok) throw new Error(message); };
 export const publicationDigest = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
@@ -153,19 +163,36 @@ export function beginQaPublication(identity, { family, agentId } = {}) {
       'публикация требует исходного тестировщика');
     const file = publicationTurnFile(identity);
     const prior = readOptional(file);
+    need(!prior || (Number.isSafeInteger(prior.turn) && prior.turn > 0 && prior.family === family),
+      'неверная отметка публикации');
     need(!prior?.active, 'тестировщик уже публикует этот запуск');
     need(!prior?.agentId || prior.agentId === agentId, 'публикацию продолжает исходный помощник Claude');
     const body = formatQaPublication(identity);
     const turn = (prior?.turn ?? 0) + 1;
     const dir = path.join(path.dirname(file), `publish-${launch.id}-${turn}`);
+    const state = { turn, family, active: null, ...(agentId ? { agentId } : {}) };
+    // Reserve the number before preparing the turn. An incomplete directory can never be reused.
+    atomicJson(file, state);
     fs.mkdirSync(dir, { mode: 0o700 });
     const bodyFile = path.join(dir, 'body.md');
     const resultFile = path.join(dir, 'publication.json');
-    const token = crypto.randomUUID();
+    const token = family === 'claude' ? crypto.randomUUID() : null;
     fs.writeFileSync(bodyFile, body, { flag: 'wx', mode: 0o600 });
-    atomicJson(file, { turn, family, active: token, ...(agentId ? { agentId } : {}) });
+    if (token) atomicJson(file, { ...state, active: token });
     return { launch, turn, dir, token, bodyFile, resultFile };
   });
+}
+
+export function withGptQaPublication(identity, action) {
+  const launch = readQaLaunch(identity);
+  need(launch.family === 'gpt', 'публикация требует исходного тестировщика GPT');
+  const { O_CREAT, O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+  const fd = fs.openSync(publicationTurnFile(identity) + '.lock', O_CREAT | O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0o600);
+  try {
+    need(fs.fstatSync(fd).isFile(), 'отметка публикации должна быть обычным файлом');
+    need(tryDescriptorLock(fd, { exclusive: true, label: 'QA publication lock' }), 'тестировщик уже публикует этот запуск');
+    return action(beginQaPublication(identity, { family: 'gpt' }), fd);
+  } finally { fs.closeSync(fd); }
 }
 
 export function endQaPublication(identity, { family, token }) {
@@ -178,8 +205,11 @@ export function endQaPublication(identity, { family, token }) {
   });
 }
 
-export function readQaPublicationSubmission({ resultFile, launch }) {
+export function readQaPublicationSubmission({ resultFile, launch }, executionError) {
   const result = readOptional(resultFile);
+  if (result?.launchId === launch.id && typeof result.reason === 'string' && Object.hasOwn(publicationRefusals, result.reason))
+    throw new Error(publicationRefusals[result.reason]);
+  if (executionError) throw executionError;
   need(result?.launchId === launch.id && text(result.commentId),
     'ход не вернул id проверенного запуска и комментария');
   if (launch.mainVideo === null) {
@@ -210,7 +240,11 @@ export function qaPublicationPrompt({ launch, bodyFile, resultFile }, { codex = 
     'Если ответ save_comment потерян, перечитай list_comments и используй найденный id. Если запись не видна или чтение не удалось, заверши ход с причиной. Следующий ход начнёт со сверки.',
     'После записи прочитай list_comments и get_issue заново. Сверь точное тело и, если назначено видео, вложение в ресурсах.',
     `Верни JSON ${JSON.stringify(result)}${codex ? ` в файл ${JSON.stringify(resultFile)}` : ' оркестратору'} только после успешного чтения. Подтверждение пишет оркестратор.`,
-    'При отказе сообщи причину. Исключи подписанные URL и заголовки из результата и сообщений.',
+    ...(codex ? [
+      `При отказе запиши в ${JSON.stringify(resultFile)} JSON только с launchId (${launch.id}) и reason из списка ниже.`,
+      ...Object.entries(publicationRefusals).map(([code, reason]) => `${code} — ${reason}.`),
+    ] : ['При отказе сообщи причину оркестратору.']),
+    'Исключи подписанные URL и заголовки из результата и сообщений.',
   ].join('\n');
 }
 
