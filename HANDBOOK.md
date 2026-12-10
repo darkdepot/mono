@@ -1423,9 +1423,11 @@ before anything runs, no round spent; a retired attempt's marker is settled by t
 next opening; every settlement holds launch.lock and re-reads the marker; a
 collection with a host run reads the contract and retries again only after its run
 opened); a resume writing one waits for every host run and, with a retry, for the
-attempt's round in flight. There is no extra round (MONO-512): after the limit the
-line names the exits and the orchestrator merges by the rule, splits the Issue or
-changes approach in a new attempt.
+attempt's round in flight. After two strict rounds, the gate warns when review
+has not converged. Open non-dangerous findings go into required successors and
+the ready work proceeds through Ship and Deploy. Fix any open gate-bypass,
+security or data finding and request another round in the same attempt. Failed
+checks and open owner remarks still hold landing.
 Refusals are receipts too and reach the worker as a `gate preflight: fail:`
 line. With pin `screenCheck` the attempt's first round waits for the host's
 screen check of the same head; waiting and mismatches spend no round. Every review role and
@@ -1958,7 +1960,8 @@ the tag; after installation its run gets `packResult` with every place verified,
 which gives «выкатили и проверили». Closed ordinary pack PR runs keep their waiting outcome.
 Owner lines and Issue closeout use [output](skills/deploy/references/output.md);
 project update only for proven delivery uses its short [rule](skills/deploy/references/project-update.md).
-Deploy's entire reading union is capped at **13,000 bytes** by read-budget.mjs.
+Deploy's entire reading union has a **13,000-byte** budget. Verification warns
+when the measured reading exceeds it.
 Design now synchronizes its main product file from verified released screens;
 Deploy does not alter design memory.
 

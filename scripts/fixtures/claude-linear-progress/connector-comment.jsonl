@@ -1,0 +1,6 @@
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_01XZGG4jZwtfBUuxX8kgEkoW","name":"mcp__claude_ai_Linear__list_comments","input":{"issueId":"MONO-900"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01XZGG4jZwtfBUuxX8kgEkoW","content":[{"type":"text","text":"{\"comments\":[],\"hasNextPage\":false}"}]}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_01QE8cvzMJbaDnSnzrvTF2nX","name":"mcp__claude_ai_Linear__save_comment","input":{"issueId":"MONO-900","body":"Linear connector probe"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01QE8cvzMJbaDnSnzrvTF2nX","content":[{"type":"text","text":"{\"id\":\"4994fc52-1df5-452c-9a25-bb5bd8d140a9\",\"body\":\"Linear connector probe\"}"}]}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_01FzT7bNTvnJ6Ab37Lyrh25H","name":"mcp__claude_ai_Linear__list_comments","input":{"issueId":"MONO-900"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01FzT7bNTvnJ6Ab37Lyrh25H","content":[{"type":"text","text":"{\"comments\":[{\"id\":\"4994fc52-1df5-452c-9a25-bb5bd8d140a9\",\"body\":\"Linear connector probe\"}],\"hasNextPage\":false}"}]}]}}

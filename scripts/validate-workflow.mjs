@@ -199,28 +199,28 @@ function validateReadBudgetFixtures() {
       require(budget.within_ceiling, "small corpus must pass");
     });
     write("references/large.md", "x".repeat(READ_BUDGET_MAX_BYTES));
+    write("skills/deploy/SKILL.md", "# Deploy fixture\n");
     for (const [label, text] of [
       ["mandatory", base.replace("Read when:", "3. `references/large.md`\n\nRead when:")],
       ["conditional", base + "- `references/large.md` — even if never true.\n"],
       ["inline", base + "\nBefore proceeding, read\n[large](../../references/large.md).\n"],
       ["plain-path", base + "\nFollow references/large.md.\n"],
       ["inline-tier", base + "\nRead when: `references/large.md` — condition.\n"],
-    ]) fixture(`${label} addition is red with composition`, () => {
+    ]) fixture(`${label} overrun succeeds in verification and retains the composition`, () => {
       write("skills/preflight/SKILL.md", text);
-      const result = spawnSync(process.execPath, [path.join(root, "scripts/read-budget.mjs"), "--root", scratch, "--json"], { encoding: "utf8" });
-      require(result.status === 1, `expected red, got ${result.status}: ${result.stderr}`);
+      const result = spawnSync(process.execPath, [path.join(root, "scripts/read-budget.mjs"), "--root", scratch, "--advisory", "--json"], { encoding: "utf8" });
+      require(result.status === 0, `expected advisory success, got ${result.status}: ${result.stderr}`);
       const budget = JSON.parse(result.stdout);
-      require(!budget.within_ceiling && budget.files.some((entry) => entry.path === "references/large.md"), "red output omitted composition");
+      require(!budget.within_ceiling && budget.files.some((entry) => entry.path === "references/large.md"), "overrun omitted from the measured composition");
       write("skills/preflight/SKILL.md", base);
     });
     fixture("verification warns on a read-budget overrun and succeeds", () => {
-      write("skills/deploy/SKILL.md", "# Deploy fixture\n");
       write("skills/preflight/SKILL.md", base + "- `references/large.md` — even if never true.\n");
       const result = spawnSync(process.execPath, [path.join(root, "scripts/read-budget.mjs"), "--root", scratch, "--advisory"], { encoding: "utf8" });
       write("skills/preflight/SKILL.md", base);
       require(result.status === 0 && /^Read budget: .*WARNING$/m.test(result.stdout), "verification must print the overrun without failing");
     });
-    fixture("nested conditional addition is red", () => {
+    fixture("nested conditional addition is counted in the overrun", () => {
       write("references/nested.md", "Read when:\n- `references/large.md` — conditional.\n");
       require(!measureReadBudget(scratch).within_ceiling, "nested condition omitted");
       write("references/nested.md", "Read `references/shared.md`.\n");

@@ -213,6 +213,59 @@ test('MONO-623: a Linear write counts only with a matching read-back', () => {
   assert.equal(confirmedLinearWrites([write, call('list_comments', { comments: [comment] })].join('\n'), ISSUE).length, 1);
 });
 
+function claudeLinearExchange(name, id, input, output) {
+  return [
+    { type: 'assistant', message: { content: [{ type: 'tool_use', id, name, input }] } },
+    { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content: [{ type: 'text', text: JSON.stringify(output) }] }] } },
+  ].map(event => JSON.stringify(event)).join('\n') + '\n';
+}
+
+for (const readBack of ['matching', 'missing', 'stale'])
+test(`MONO-678: recorded Claude connector comment with ${readBack} read-back between identical deaths`, () => {
+  const f = fixture();
+  try {
+    f.round(1, []);
+    const log = path.join(f.root, 'claude.jsonl');
+    const failure = JSON.stringify({ type: 'error', message: 'HTTP 429 Too Many Requests' }) + '\n';
+    const death = (pid, logOffset, now) => recordWorkerDeath(f.root, { issue: ISSUE, attempt: 1, pid, log, logOffset }, now);
+    fs.writeFileSync(log, failure);
+    assert.equal(death(1, 0, 1000).retryAt, 61_000);
+
+    const recorded = fs.readFileSync(new URL('./fixtures/claude-linear-progress/connector-comment.jsonl', import.meta.url), 'utf8');
+    const events = recorded.trimEnd().split('\n');
+    if (readBack === 'missing') events.pop();
+    if (readBack === 'stale') {
+      const event = JSON.parse(events.at(-1));
+      const content = event.message.content[0].content[0];
+      const result = JSON.parse(content.text);
+      result.comments[0].body = 'Old comment';
+      content.text = JSON.stringify(result);
+      events[events.length - 1] = JSON.stringify(event);
+    }
+    fs.appendFileSync(log, events.join('\n') + '\n' + failure);
+    const second = death(2, Buffer.byteLength(failure), 62_000);
+    assert.equal(second.cause, 'rate-limit');
+    assert.equal(second.retryAt, readBack === 'matching' ? 362_000 : null);
+  } finally { f.cleanup(); }
+});
+
+test('MONO-678: issue read-back accepts a UUID with the matching Linear identifier', () => {
+  const issue = { id: '4994fc52-1df5-452c-9a25-bb5bd8d140a9', identifier: ISSUE, status: 'In Review', updatedAt: '2026-12-10T12:00:00Z' };
+  const write = (result) => claudeLinearExchange('mcp__linear__save_issue', 'write', { id: ISSUE, state: issue.status }, result);
+  const read = (result) => claudeLinearExchange('mcp__linear__get_issue', 'read', { id: ISSUE }, result);
+  const legacy = { id: ISSUE, status: issue.status, updatedAt: issue.updatedAt };
+  const confirmed = confirmedLinearWrites(write(issue) + read(issue), ISSUE);
+  assert.equal(confirmed.length, 1);
+  assert.deepEqual(confirmed, confirmedLinearWrites(write(legacy) + read(legacy), ISSUE));
+  assert.deepEqual(confirmed, confirmedLinearWrites(write(issue) + read(legacy), ISSUE));
+  for (const mismatch of [
+    { identifier: 'MONO-901' },
+    { id: '1b655064-eb34-489c-b99a-5c4ad60623dd' },
+    { status: 'In Progress' },
+    { updatedAt: '2026-12-10T12:01:00Z' },
+  ]) assert.deepEqual(confirmedLinearWrites(write(issue) + read({ ...issue, ...mismatch }), ISSUE), []);
+});
+
 test('several blocking bugs on one item in one pass are not a returned blocker (MONO-505)', () => {
   const qa = n => ({ kind: 'qa', at: `2026-11-27T0${n}:00:00Z`, stalled: true, blockers: [1, 2, 3].map(() => ({ id: 'qa:AC-1', critical: true })) });
   assert.equal(progressStop([qa(1)]), null);
