@@ -1402,13 +1402,13 @@ head and merge-base: review `clean` or `clean-with-successors` and the worker's
 verification exit 0 on that head (`workerVerification`), or with host
 verification the collection's own run exit 0 on that head; receipts of older
 attempts keep their sandbox verification. Rounds are counted from receipts per task
-attempt: two at most for any risk, the same head reuses its round,
+attempt, and the same head reuses its round.
 `not-reviewed` spends nothing (two in a row on a head park `blocked`: an
 `environment` pair is retried with `reviewRetry` after restoring the host, a
 `review` pair is fixed (a code fix is a new head) or retried the same way; a retry is
 never a task change), a task change continues the record (on the
-strict path it keeps the count; the fast path gets one round on the changed task,
-inside the record's two), and main merged into the branch continues it with the same
+strict path it keeps the count and the fast path gets one round on the changed
+task), and main merged into the branch continues it with the same
 count (main's own files stay out of the delta; a file both the task and the merged main
 changed reads all the task's changes against the new base plus the undoing of its earlier
 edits: lines it added that are gone, lines it removed that are back). A new attempt on the same branch with the
@@ -1423,9 +1423,11 @@ before anything runs, no round spent; a retired attempt's marker is settled by t
 next opening; every settlement holds launch.lock and re-reads the marker; a
 collection with a host run reads the contract and retries again only after its run
 opened); a resume writing one waits for every host run and, with a retry, for the
-attempt's round in flight. There is no extra round (MONO-512): after the limit the
-line names the exits and the orchestrator merges by the rule, splits the Issue or
-changes approach in a new attempt.
+attempt's round in flight. After two strict rounds, the gate warns when review
+has not converged. Open non-dangerous findings go into required successors and
+the ready work proceeds through Ship and Deploy. Fix any open gate-bypass,
+security or data finding and request another round in the same attempt. Failed
+checks and open owner remarks still hold landing.
 Refusals are receipts too and reach the worker as a `gate preflight: fail:`
 line. With pin `screenCheck` the attempt's first round waits for the host's
 screen check of the same head; waiting and mismatches spend no round. Every review role and
@@ -1958,7 +1960,8 @@ the tag; after installation its run gets `packResult` with every place verified,
 which gives «выкатили и проверили». Closed ordinary pack PR runs keep their waiting outcome.
 Owner lines and Issue closeout use [output](skills/deploy/references/output.md);
 project update only for proven delivery uses its short [rule](skills/deploy/references/project-update.md).
-Deploy's entire reading union is capped at **13,000 bytes** by read-budget.mjs.
+Deploy's entire reading union has a **13,000-byte** budget. Verification warns
+when the measured reading exceeds it.
 Design now synchronizes its main product file from verified released screens;
 Deploy does not alter design memory.
 

@@ -38,9 +38,8 @@ and draft exit use the same policy.
    without a round. Never weaken tests.
 5. Finish the quiet period and gates; pending CI is never green.
 
-Evidence and quiet clocks (`orchestration.delivery`) are separate from the bot
-limit; bot waiting can extend the evidence deadline through its thirty minutes and
-quiet pause; CI/read failures still expire.
+The evidence warning and quiet period (`orchestration.delivery`) run separately
+from the bot's thirty-minute reply window.
 
 ## Authorized Ship Fix
 
@@ -61,8 +60,10 @@ gh api repos/<owner>/<repo>/pulls/<n>/reviews --jq '.[] | select(.state=="PENDIN
 
 Installed gate.mjs ship --request <json> decides green: stable head, sealed preflight,
 pre-ship review/readiness, docs, CI, bot, no open threads/drafts/change requests/
-unaddressed remarks, quiet pause, merge state. Rules 403/404: unavailable. Other
-reads retry to the evidence deadline, then park.
+unaddressed remarks, quiet pause, merge state. Rules 403/404 are treated as
+unavailable. When evidence is still pending at `evidenceLimitSec`, the gate
+warns and keeps waiting. It repeats the warning at that interval and passes only
+with complete evidence.
 
 Linear gets the full certificate with replies/successors and exactly one
 «Бот: ответил|молчал|нет» from the gate's bot outcome. Record «Вызовов Greptile:

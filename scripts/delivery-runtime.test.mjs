@@ -1,6 +1,7 @@
 import './test-fixtures/host-slots-isolation.mjs';
 import { atomicJson, packLayout, canonical } from './runtime.mjs';
 import { copyPluginFixture, writeWatcherFixture } from './plugin-fixture.mjs';
+import { DELIVERY_SKILLS, READ_BUDGET_MAX_BYTES } from './read-budget.mjs';
 import assert from "node:assert/strict";
 import { ideaDispatchFixture, ideaAttemptFixture } from './fixtures/idea-dispatch.mjs';
 import fs from "node:fs";
@@ -77,6 +78,19 @@ await admitCollection(root,{issue:entry.issue,attempt:1,request:{...request,coll
   };
 }
 
+test("standalone read-budget CLI exits nonzero only in strict mode on an oversized fixture", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-read-budget-cli-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const skill of [...DELIVERY_SKILLS, "deploy"]) write(path.join(root, "skills", skill, "SKILL.md"), "Read now:\n1. `AGENTS.md`\n");
+  write(path.join(root, "AGENTS.md"), "x".repeat(READ_BUDGET_MAX_BYTES));
+  const args = [path.join(checkout, "scripts/read-budget.mjs"), "--root", root];
+  const strict = run(process.execPath, args, root);
+  assert.equal(strict.status, 1, strict.stderr);
+  assert.match(strict.stdout, /^Read budget: .*FAIL$/m);
+  const advisory = pass(run(process.execPath, [...args, "--advisory"], root));
+  assert.match(advisory.stdout, /^Read budget: .*WARNING$/m);
+});
+
 test("clean installed runtime: tool evidence, spawn/resume, halt, attempts and durable ack", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-delivery-installed-"));
   guardScratch(root);
@@ -93,8 +107,8 @@ test("clean installed runtime: tool evidence, spawn/resume, halt, attempts and d
       pass(run(process.execPath, [path.join(runtime, script), "--help"], root, env));
     }
     assert.ok(fs.existsSync(path.join(skills, "skills/deliver/SKILL.md")));
-    const budget = jsonFromRun(pass(run(process.execPath, [path.join(runtime, "read-budget.mjs"), "--json"], root, env)));
-    assert.ok(budget.within_ceiling && budget.ceiling_bytes === 99_882);
+    const budget = jsonFromRun(pass(run(process.execPath, [path.join(runtime, "read-budget.mjs"), "--advisory", "--json"], root, env)));
+    assert.equal(budget.ceiling_bytes, 99_882);
     assert.ok(budget.files.some(file => file.path === "skills/deliver/SKILL.md"));
     assert.ok(budget.files.some(file => file.path === "references/worker-contract.md"));
     fs.mkdirSync(repo); pass(run("git", ["init", "-b", "delivery"], repo, env));

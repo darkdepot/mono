@@ -28,21 +28,23 @@ function toolData(content) {
 export function confirmedLinearWrites(log, issue) {
   const writes = new Map(), confirmed = new Set(), claudeCalls = new Map();
   function observe(tool, result) {
-    const key = tool.split(/[._]/).slice(-2).join('_');
+    const key = tool.toLowerCase().split(/[._]/).slice(-2).join('_');
     if (!result) return;
     if (key === 'save_comment' && result.id && typeof result.body === 'string') {
       writes.set(result.id, { body: result.body });
-    } else if (key === 'save_issue' && result.id === issue && result.status) {
-      writes.set(result.id, { status: result.status, updatedAt: result.updatedAt ?? null });
+    } else if (key === 'save_issue' && (result.identifier ?? result.id) === issue && result.status) {
+      writes.set(issue, { id: result.id, status: result.status, updatedAt: result.updatedAt ?? null });
     } else if (key === 'list_comments') {
       for (const item of result.comments ?? (Array.isArray(result) ? result : [])) {
         if (typeof item.body === 'string' && writes.get(item.id)?.body === item.body)
           confirmed.add(digest([item.id, item.body]));
       }
-    } else if (key === 'get_issue' && result.id === issue) {
-      const write = writes.get(result.id);
-      if (write?.status && write.status === result.status && (!result.updatedAt || result.updatedAt === write.updatedAt))
-        confirmed.add(digest([result.id, write.status, write.updatedAt]));
+    } else if (key === 'get_issue' && (result.identifier ?? result.id) === issue) {
+      const write = writes.get(issue);
+      if (write?.id && result.id && write.status === result.status &&
+          (write.id === result.id || write.id === issue || result.id === issue) &&
+          (!result.updatedAt || result.updatedAt === write.updatedAt))
+        confirmed.add(digest([issue, write.status, write.updatedAt]));
     }
   }
   for (const line of log.split('\n')) {
@@ -52,7 +54,7 @@ export function confirmedLinearWrites(log, issue) {
       observe(item.tool, item.result?.structured_content ?? toolData(item.result?.content));
     } else if (event?.type === 'assistant') {
       for (const call of event.message?.content ?? []) {
-        if (call.type === 'tool_use' && /^mcp__[^ ]*linear[^ ]*__(?:save_(?:issue|comment)|get_issue|list_comments)$/.test(call.name))
+        if (call.type === 'tool_use' && /^mcp__[^ ]*linear[^ ]*__(?:save_(?:issue|comment)|get_issue|list_comments)$/i.test(call.name))
           claudeCalls.set(call.id, call);
       }
     } else if (event?.type === 'user') {

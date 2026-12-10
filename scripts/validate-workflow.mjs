@@ -106,7 +106,7 @@ function validateReadBudgetFixtures() {
     require(measureReadBudget(root, { skills: ["idea"] }).files.some(entry => entry.path === initiativeContext),
       "Idea initiative context must remain a discoverable conditional input");
     const total = expected.reduce((sum, file) => sum + fs.statSync(path.join(root, file)).size, 0);
-    require(budget.bytes === total && total <= 20_480, "Idea actual mandatory total differs or exceeds 20 KB");
+    require(budget.bytes === total, "Idea actual mandatory byte total differs");
     const stage = read("skills/idea/SKILL.md");
     const launches = [...stage.matchAll(/```json\n([\s\S]*?)\n```/g)].map(match => JSON.parse(match[1]));
     const definitions = {
@@ -128,7 +128,7 @@ function validateReadBudgetFixtures() {
     require(JSON.stringify(budget.files.map(entry => entry.path).sort()) === JSON.stringify(expected),
       "Initiative mandatory file set must exclude the conditional Linear record and project rules");
     const total = expected.reduce((sum, file) => Buffer.byteLength(read(file)) + sum, 0);
-    require(budget.bytes === total && total <= 20_480, "Initiative actual mandatory total differs or exceeds 20 KB");
+    require(budget.bytes === total, "Initiative actual mandatory byte total differs");
   });
   fixture("Research actual mandatory inputs and byte total", () => {
     const expected = ["skills/research/SKILL.md", "skills/research/references/run.md"].sort();
@@ -136,7 +136,7 @@ function validateReadBudgetFixtures() {
     require(JSON.stringify(budget.files.map(entry => entry.path).sort()) === JSON.stringify(expected),
       "Research mandatory file set differs from the stage and its run reference");
     const total = expected.reduce((sum, file) => sum + fs.statSync(path.join(root, file)).size, 0);
-    require(budget.bytes === total && total <= 20_480, "Research actual mandatory total differs or exceeds 20 KB");
+    require(budget.bytes === total, "Research actual mandatory byte total differs");
   });
   fixture("Discovery actual mandatory inputs and byte total", () => {
     const expected = ["skills/discovery/SKILL.md", "skills/discovery/references/run.md", "skills/discovery/references/examples.md"].sort();
@@ -144,7 +144,7 @@ function validateReadBudgetFixtures() {
     require(JSON.stringify(budget.files.map(entry => entry.path).sort()) === JSON.stringify(expected),
       "Discovery mandatory file set differs from the stage, its entry reference and examples");
     const total = expected.reduce((sum, file) => sum + fs.statSync(path.join(root, file)).size, 0);
-    require(budget.bytes === total && total <= 20_480, "Discovery actual mandatory total differs or exceeds 20 KB");
+    require(budget.bytes === total, "Discovery actual mandatory byte total differs");
   });
   fixture("Design actual mandatory inputs and byte total", () => {
     const expected = ["skills/design/SKILL.md", "skills/design/references/run.md"].sort();
@@ -152,7 +152,7 @@ function validateReadBudgetFixtures() {
     require(JSON.stringify(budget.files.map(entry => entry.path).sort()) === JSON.stringify(expected),
       "Design mandatory inputs must exclude conditional drawing, memory and approval references");
     const total = expected.reduce((sum, name) => sum + Buffer.byteLength(read(name)), 0);
-    require(budget.bytes === total && total <= 20_480, "Design actual mandatory total differs or exceeds 20 KB");
+    require(budget.bytes === total, "Design actual mandatory byte total differs");
   });
   fixture("Tech Evaluation actual mandatory inputs and byte total", () => {
     const expected = ["skills/tech-evaluation/SKILL.md", "skills/tech-evaluation/references/run.md", "skills/tech-evaluation/references/examples.md"].sort();
@@ -160,7 +160,7 @@ function validateReadBudgetFixtures() {
     require(JSON.stringify(budget.files.map(entry => entry.path).sort()) === JSON.stringify(expected),
       "Tech Evaluation mandatory file set differs from the stage, its entry reference and examples");
     const total = expected.reduce((sum, name) => sum + Buffer.byteLength(read(name)), 0);
-    require(budget.bytes === total && total <= 20_480, "Tech Evaluation actual mandatory total differs or exceeds 20 KB");
+    require(budget.bytes === total, "Tech Evaluation actual mandatory byte total differs");
   });
   fixture("Handoff actual mandatory inputs and byte total", () => {
     const expected = ["skills/handoff/SKILL.md", "skills/handoff/references/run.md", "skills/handoff/references/examples.md"].sort();
@@ -168,7 +168,7 @@ function validateReadBudgetFixtures() {
     require(JSON.stringify(budget.files.map(entry => entry.path).sort()) === JSON.stringify(expected),
       "Handoff mandatory file set differs from the stage, its entry reference and examples");
     const total = expected.reduce((sum, file) => sum + fs.statSync(path.join(root, file)).size, 0);
-    require(budget.bytes === total && total <= 20_480, "Handoff actual mandatory total differs or exceeds 20 KB");
+    require(budget.bytes === total, "Handoff actual mandatory byte total differs");
   });
   fixture("Issue actual mandatory inputs and byte total", () => {
     const expected = ["skills/issue/SKILL.md", "skills/issue/references/run.md"].sort();
@@ -176,7 +176,7 @@ function validateReadBudgetFixtures() {
     require(JSON.stringify(budget.files.map(entry => entry.path).sort()) === JSON.stringify(expected),
       "Issue mandatory file set differs from the stage and its entry reference");
     const total = expected.reduce((sum, file) => sum + Buffer.byteLength(read(file)), 0);
-    require(budget.bytes === total && total <= 20_480, "Issue actual mandatory total differs or exceeds 20 KB");
+    require(budget.bytes === total, "Issue actual mandatory byte total differs");
   });
   fixture("Implement actual mandatory inputs and byte total", () => {
     const expected = ["skills/implement/SKILL.md", "skills/implement/references/start.md", "references/execution-quality.md"].sort();
@@ -184,7 +184,7 @@ function validateReadBudgetFixtures() {
     require(JSON.stringify(budget.files.map(entry => entry.path).sort()) === JSON.stringify(expected),
       "Implement mandatory file set differs from the stage, startup and engineering rules");
     const total = expected.reduce((sum, name) => sum + Buffer.byteLength(read(name)), 0);
-    require(budget.bytes === total && total <= 20_480, "Implement actual mandatory total differs or exceeds 20 KB");
+    require(budget.bytes === total, "Implement actual mandatory byte total differs");
   });
   try {
     write("AGENTS.md", "# fixture\n");
@@ -199,28 +199,28 @@ function validateReadBudgetFixtures() {
       require(budget.within_ceiling, "small corpus must pass");
     });
     write("references/large.md", "x".repeat(READ_BUDGET_MAX_BYTES));
+    write("skills/deploy/SKILL.md", "# Deploy fixture\n");
     for (const [label, text] of [
       ["mandatory", base.replace("Read when:", "3. `references/large.md`\n\nRead when:")],
       ["conditional", base + "- `references/large.md` — even if never true.\n"],
       ["inline", base + "\nBefore proceeding, read\n[large](../../references/large.md).\n"],
       ["plain-path", base + "\nFollow references/large.md.\n"],
       ["inline-tier", base + "\nRead when: `references/large.md` — condition.\n"],
-    ]) fixture(`${label} addition is red with composition`, () => {
+    ]) fixture(`${label} overrun succeeds in verification and retains the composition`, () => {
       write("skills/preflight/SKILL.md", text);
-      const result = spawnSync(process.execPath, [path.join(root, "scripts/read-budget.mjs"), "--root", scratch, "--json"], { encoding: "utf8" });
-      require(result.status === 1, `expected red, got ${result.status}: ${result.stderr}`);
+      const result = spawnSync(process.execPath, [path.join(root, "scripts/read-budget.mjs"), "--root", scratch, "--advisory", "--json"], { encoding: "utf8" });
+      require(result.status === 0, `expected advisory success, got ${result.status}: ${result.stderr}`);
       const budget = JSON.parse(result.stdout);
-      require(!budget.within_ceiling && budget.files.some((entry) => entry.path === "references/large.md"), "red output omitted composition");
+      require(!budget.within_ceiling && budget.files.some((entry) => entry.path === "references/large.md"), "overrun omitted from the measured composition");
       write("skills/preflight/SKILL.md", base);
     });
     fixture("verification warns on a read-budget overrun and succeeds", () => {
-      write("skills/deploy/SKILL.md", "# Deploy fixture\n");
       write("skills/preflight/SKILL.md", base + "- `references/large.md` — even if never true.\n");
       const result = spawnSync(process.execPath, [path.join(root, "scripts/read-budget.mjs"), "--root", scratch, "--advisory"], { encoding: "utf8" });
       write("skills/preflight/SKILL.md", base);
       require(result.status === 0 && /^Read budget: .*WARNING$/m.test(result.stdout), "verification must print the overrun without failing");
     });
-    fixture("nested conditional addition is red", () => {
+    fixture("nested conditional addition is counted in the overrun", () => {
       write("references/nested.md", "Read when:\n- `references/large.md` — conditional.\n");
       require(!measureReadBudget(scratch).within_ceiling, "nested condition omitted");
       write("references/nested.md", "Read `references/shared.md`.\n");
