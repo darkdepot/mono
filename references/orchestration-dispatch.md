@@ -699,8 +699,10 @@ separate from the policy target:
   The host probe saw TLS certificate failures through the sandbox proxy on some
   sites with both wildcard and explicit domains. Node's built-in `fetch` can
   bypass proxy environment variables and fail DNS in the sandbox. Use the
-  observed error when recording a limitation. Bind internal temp storage to a
-  short granted root with user, project and local setting sources disabled.
+  observed error when recording a limitation. Keep the worktree and writable
+  roots outside Claude's session scratch directory, where sandbox writes are
+  denied. Grant a separate short path for Claude's internal temporary files.
+  The worker starts with user, project and local setting sources disabled.
   Resume regenerates settings from attempt pins, keeps the same session/model and
   refuses a live writer. Never adopt current project settings. Startup uses stop/resume:
   the worker writes its gate acknowledgement and stops; the orchestrator applies
