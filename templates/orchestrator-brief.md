@@ -127,6 +127,9 @@ never has to ask for a human version.
 Мелкие починки:
 - <Что восстанавливаем и почему> — <ссылка на отчёт тестировщика>. (<ISSUE-KEY>)
 
+Среда за неделю:
+- <Какая проблема повторилась> — <число> раз. <Чем мешала и как справились>.
+
 Проверил вживую: <что именно и как>. Не проверял: <что и с каким последствием, если там что-то поехало>.
 
 Следующий контакт: <когда и по какому поводу>. Раньше — только если понадобится твоё решение.
@@ -143,6 +146,10 @@ In the first status of each day in the owner's time zone, include «Мелкие
 with every delegated small fix approved since the preceding morning report.
 Use one line per fix with the reason, source and Issue key. Write «нет», if empty.
 Omit this block from subsequent statuses that day.
+
+Include «Среда за неделю» once a week in the owner's status. Count ledger
+entries since the previous weekly summary. Give one line per repeated
+problem and write «Повторов нет» if nothing recurred.
 
 Rules that bind every status:
 

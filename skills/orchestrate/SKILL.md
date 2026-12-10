@@ -342,9 +342,16 @@ Rules:
   with cause/binding and actual recovery recorded in the ledger (Heartbeat in
   `references/orchestration-delivery.md`).
 - Keep the ledger free of secrets and routine polling/no-change wakeup entries.
+- For each «Среда:» line read in a worker comment, a stage result or a QA report,
+  append one dated ledger entry with the line and its source. Use the source
+  and line position to avoid counting a reread. Once a week, group entries for
+  the same problem and give each repeat and its count in «Среда за неделю».
+  Before counting, read the last weekly summary's cutoff from the ledger,
+  including after a resume. After sending the summary, append a dated entry
+  identifying the last ledger entry considered, even if nothing recurred.
 - Keep user-facing output in the project config language (Russian by
-  default); ledger and mailbox stay English except the fixed «Решил сам:»
-  term.
+  default). Ledger and mailbox stay English. Keep the «Решил сам:» label and
+  the reported «Среда:» lines in their original language.
 - Owner-facing output is product language: statuses, period reports, wave
   reports, and briefs name work by what the product now does for its user,
   never by Issue key, stage, wave slice code, or mechanism as the subject

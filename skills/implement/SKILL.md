@@ -51,6 +51,8 @@ Summary, включая blocked/needs-human: 2–3 строки; нет отчё
    Отпечаток только помощником worker-contract, команда в доказательстве критерия.
 3. Все «Готово, когда» в `criteria`, «Как проверить» дословно в `verification_items`.
    Отчёт по worker-contract, `phase_result` строка.
+   Сбой среды можно отметить в `environment_problems` полями `what`, `impact`,
+   `workaround`. В комментарии появится строка «Среда: …». Отметка не требует остановки.
 
 ## Остановка
 

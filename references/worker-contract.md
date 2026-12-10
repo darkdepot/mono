@@ -183,7 +183,11 @@ broken never becomes unverified. Screen without browser: summary «экран в
 host report on the same head. Tiny text-only: exactly 3 summary lines (result /
 verbatim «поведение не меняется» with reason and check boundary / Preflight
 handoff), evidence excluded.
-Issue comment: summary → «Не проверено» → «Найдена поломка» → evidence
+Optional `environment_problems` entries have nonempty single-line strings
+`what`, `impact`, `workaround`. Each appears as «Среда: что случилось; чем
+мешало; как обошли». Invalid entries warn and are omitted from the comment.
+The report can still be published with its original verdict.
+Issue comment: summary → optional environment lines → «Не проверено» → «Найдена поломка» → evidence
 (criteria, significant-state table before edits, exclusions, decisions).
 implemented-needs-preflight: all done:true/no broken; otherwise or on no progress:
 blocked, save state.
@@ -213,6 +217,7 @@ denied: <worktree>/.orchestrator/<ISSUE-KEY>-mono-deliver.json. English JSON.
   "summary":"<lines>",
   "criteria":[{"criterion":"<text>","done":true,"outcome":"confirmed","proof":"<proof>","result":"<result>","head":"<sha>","worktree_fingerprint":"<sha256>"}],
   "not_built":[],"not_verified":[],"changed_files":[],
+  "environment_problems":[{"what":"<event>","impact":"<effect>","workaround":"<workaround>"}],
   "tests":{"run":"<cmd>","result":"<result>"},
   "verification_items":[{"item":"<item>","status":"pass | deferred | not-run","evidence":"<reason/owner>"}],
   "question":"<str|null>","recommendation":"<str|null>","linear_mutations_pending":[],

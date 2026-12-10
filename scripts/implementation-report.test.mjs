@@ -418,6 +418,52 @@ test('approved-list deliberate removal of English support makes the English regr
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('implementation publication keeps environment notes optional and warns without dropping valid notes', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-environment-report-'));
+  try {
+    const base = report(root);
+    const cli = (command, args) => spawnSync(process.execPath, [
+      path.resolve('scripts/delivery-state.mjs'), command, ...args,
+    ], { encoding: 'utf8' });
+    let sequence = base.sequence;
+    const publish = (name, candidate) => {
+      const input = path.join(root, `${name}.json`);
+      const output = path.join(root, 'reports', `${name}.json`);
+      fs.writeFileSync(input, JSON.stringify({ ...candidate, sequence: sequence++ }));
+      const saved = cli('publish', ['--report', input, '--output', output]);
+      assert.equal(saved.status, 0, saved.stderr);
+      const comment = cli('comment', ['--report', output]);
+      assert.equal(comment.status, 0, comment.stderr);
+      return { warnings: saved.stderr, body: comment.stdout };
+    };
+
+    const legacy = publish('legacy', base);
+    assert.equal(legacy.warnings, '');
+    assert.doesNotMatch(legacy.body, /^Среда:/mu);
+    assert.deepEqual(publish('empty', { ...base, environment_problems: [] }), legacy);
+
+    const network = { what: ' Сбой DNS ', impact: 'Список не загрузился', workaround: 'Повторил запрос' };
+    const clock = { what: 'Машина уснула', impact: 'Прогон прервался', workaround: 'Продолжил после пробуждения' };
+    const networkLine = 'Среда: Сбой DNS; Список не загрузился; Повторил запрос';
+    const clockLine = 'Среда: Машина уснула; Прогон прервался; Продолжил после пробуждения';
+    const valid = publish('valid', { ...base, environment_problems: [network, clock] });
+    assert.equal(valid.warnings, '');
+    assert.ok(valid.body.includes(`\n\n${networkLine}\n\n${clockLine}\n\n`));
+    assert.equal(valid.body.replace(`\n\n${networkLine}\n\n${clockLine}`, ''), legacy.body);
+
+    const mixed = publish('mixed', {
+      ...base, environment_problems: [null, { ...network, impact: ' ' }, network, { ...clock, what: 'Сон\nмашины' }],
+    });
+    assert.deepEqual(mixed.warnings.trim().split('\n').map(line => line.match(/environment_problems\[\d+\]/u)?.[0]),
+      ['environment_problems[0]', 'environment_problems[1]', 'environment_problems[3]']);
+    assert.equal(mixed.body.replace(`\n\n${networkLine}`, ''), legacy.body);
+
+    const malformed = publish('malformed', { ...base, environment_problems: network });
+    assert.match(malformed.warnings, /warning: environment_problems must be an array/u);
+    assert.equal(malformed.body, legacy.body);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('implementation comment opens with the outcome for people and folds the machine fields last (MONO-559)', () => {
   const report = JSON.parse(fs.readFileSync('scripts/fixtures/short-code-report.json', 'utf8'));
   const body = implementationComment(report).payload.body, lines = body.split('\n'), fold = lines.indexOf('>>> **Для агента**');
