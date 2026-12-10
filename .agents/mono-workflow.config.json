@@ -6,14 +6,22 @@
     "linear": "Russian",
     "repo": "English"
   },
-  "artifactRoots": ["plans"],
+  "artifactRoots": [
+    "plans"
+  ],
   "workflows": {
     "implementation": null,
     "ship": "gstack ship",
     "documentation": null,
     "reviewFeedback": "compound-engineering:ce-resolve-pr-feedback"
   },
-  "deploy": {"targets": [{"kind": "pack"}]},
+  "deploy": {
+    "targets": [
+      {
+        "kind": "pack"
+      }
+    ]
+  },
   "prerequisites": {
     "autoreviewHelper": true
   },
@@ -29,10 +37,20 @@
     },
     "smallFixes": {
       "permission": "https://linear.app/darkdepot/project/mono-bez-lishnih-zapretov-26c169f8a490#comment-8cb6fb5f-0ea3-4dc7-a410-3f8cd65404f3"
+    },
+    "ship": {
+      "greptile": {
+        "mode": "on-demand",
+        "audience": "internal",
+        "securityReview": "declined"
+      }
     }
   },
   "landing": {
-    "serialPaths": ["CHANGELOG.md", "VERSION"],
+    "serialPaths": [
+      "CHANGELOG.md",
+      "VERSION"
+    ],
     "changelog": {
       "fragmentDir": "changelog.d",
       "target": "CHANGELOG.md",
@@ -216,7 +234,10 @@
     ],
     "skills": {
       "indexFile": "evals/scenarios/index.json",
-      "hosts": ["claude", "codex"],
+      "hosts": [
+        "claude",
+        "codex"
+      ],
       "perChange": false
     },
     "beforeMerge": false
