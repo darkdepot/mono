@@ -2780,8 +2780,15 @@ stage budget is one hour; text checks retain the full native trace.
 Run `node --test scripts/skills-{owner,run,trace,probe,proof}.test.mjs`.
 MONO-291 release/window regressions: `node --test scripts/skills-release.test.mjs
 scripts/skills-records.test.mjs scripts/skills-process.test.mjs scripts/skills-catalog.test.mjs`.
-The fixed dump includes raw team status lists and resolves exact UUID/name pairs;
-another status of the same type is a mismatch. Claude tool discovery, synthetic
+The fixed dump includes raw team status lists and resolves exact UUID/name pairs.
+It records every page of issue labels for the project teams and the workspace
+under `labels/`, with a cursor request alongside each raw response. A label ID
+can resolve through the issue's team, the workspace, or a scoped native read
+completed by the stage before its write. The record verdict identifies the source
+of each resolution. Old dumps still use the stage's native reads when present.
+The text comparison resolves a Linear project tag to the project key only when
+the tag's ID equals the UUID in the run's `project.json`.
+Claude tool discovery, synthetic
 skill timestamps, rendered Linear chips/links and driver-initiated 137/143 exits
 have paired regression controls. These fixtures do not certify live client screens,
 ordinary-session isolation, measured per-change cost or release acceptance.

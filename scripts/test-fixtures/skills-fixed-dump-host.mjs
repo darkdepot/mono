@@ -9,13 +9,18 @@ const id=nativeIssue?.projectId??'00000000-0000-4000-8000-000000000001',stamp='2
 function result(tool,input){
  if(tool==='save_project')return {id:'foreign',url:'https://linear.app/working/issue/x'};
  if(tool==='get_workspace')return {name:'Mono Test'};
- if(tool==='get_project')return {uuid:id,name:'fixed-run',description:'Exact project',url:'https://linear.app/monotest/project/fixed',...(mode==='native-no-team-project'?{teams:[{id:'test-team',name:'Mono Test'}]}:{})};
+ if(tool==='get_project')return {uuid:id,name:'fixed-run',description:'Exact project',url:'https://linear.app/monotest/project/fixed',...(mode==='native-no-team-project'?{teams:[{id:'test-team',name:'Mono Test'}]}:mode==='label-pages'?{teams:[{id:'test-team',name:'Mono Test'},{id:'other-team',name:'Other'}]}:{})};
  if(tool==='list_comments')return {comments:input.issueId?[]:[{id:input.cursor?'c2':'c1',body:'comment',createdAt:stamp,updatedAt:stamp}],hasNextPage:!input.issueId&&!input.cursor,...(!input.issueId&&!input.cursor?{cursor:'c1'}:{})};
  if(tool==='list_documents')return {documents:[{id:'doc'}],hasNextPage:false};
  if(tool==='get_document')return {id:'doc',projectId:id,title:'Document',content:'Full text'};
  if(tool==='list_issues')return {issues:[nativeIssue??{id:'MON-1',uuid:'issue'}],hasNextPage:false};
  if(tool==='list_teams')return {teams:[{id:'test-team',name:'Mono Test'},...(mode==='native-no-team-many'?[{id:'other-team',name:'Other'}]:[])],hasNextPage:false};
  if(tool==='list_issue_statuses')return nativeIssue?nativeIssue.stateHistory.map(r=>r.state):[{id:'done',name:'Done',type:'completed'}];
+ if(tool==='list_issue_labels'){
+  const scope=input.team??'workspace';
+  const more=mode==='label-pages'&&scope!=='other-team'&&!input.cursor;
+  return {labels:[{id:scope+(input.cursor?'-second':'-first'),name:input.cursor?'Этап':'First'}],hasNextPage:more,...(more?{cursor:scope+'-next'}:{})};
+ }
  if(tool==='get_issue')return nativeIssue??{id:'MON-1',uuid:'issue',projectId:id,teamId:'test-team',title:'Task',description:'Full task',status:'Done',labels:[]};
  throw new Error('unexpected fixed tool');
 }

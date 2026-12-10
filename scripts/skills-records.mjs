@@ -12,7 +12,7 @@ import { completedTrace, textExchanges, checkEndings, checkTraceSources, worstSt
 import { auditRows } from './skills-audit.mjs';
 import { isWrite, MissingEvidence } from './skills-boundary.mjs';
 import { unwrap } from './skills-proof.mjs';
-import { issueTeam } from './skills-dump.mjs';
+import { issueTeam, labelPages, projectTeamIds } from './skills-dump.mjs';
 import { runScenario } from './skills-run.mjs';
 import { nativeRecords, resultFor, callInput, unsavedResult } from './skills-record-data.mjs';
 import { windowRole, windowPolicy, correctedVersion, isOwnerWindow, anchored, checkAnchors, checkDecision, checkParaphrase, quotes, DECISION_PREFIX } from './skills-owner.mjs';
@@ -76,12 +76,21 @@ function date(value){
 }
 
 const identityValues=value=>typeof value==='string'?[value]:[value?.id,value?.name].filter(text);
+const sameIdentity=(wanted,actual)=>wanted?.id&&actual?.id
+ ?wanted.id===actual.id
+ :identityValues(actual).some(value=>identityValues(wanted).includes(value));
+// Only the project identity from the bound dump can turn a rendered chip into a key.
+function projectChips(value,project){
+ if(!text(project?.uuid)||!text(project.id)||project.id===project.uuid)return value;
+ return value.replace(/<project((?:\s+[\w-]+="[^"<>]*")+)\s*(?:\/\s*>|>[^<>]*<\/project>)/g,
+  (all,attrs)=>attrs.match(/(?:^|\s)id="([^"]+)"/)?.[1]===project.uuid?project.id:all);
+}
 // The created project against the version shown to the owner: Linear's observed block spacing, link wrappers, list
 // markers, self-links on bare file-like tokens and backslashes before prose square brackets. Preserve paragraph
 // boundaries, code and all substantive bytes. A write's read-back uses `words` below instead.
 const escapedBracket=(all,slashes,mark)=>slashes.length%2?all:`${slashes}\\${mark}`;
-function prose(value) {
- return value.replace(/<issue\b[^<>]*\/\s*>/g,all=>{
+function prose(value,project) {
+ return projectChips(value,project).replace(/<issue\b[^<>]*\/\s*>/g,all=>{
    const label=all.match(/\blabel="([^"]+)"/)?.[1],key=all.match(/\bhref="https:\/\/linear\.app\/[^"\s]+\/issue\/([^/"#?]+)[^"]*"/)?.[1];
    return key&&label===key?key:all;
   }).replace(/<issue\b[^>]*\bhref="https:\/\/linear\.app\/[^"\s]+\/issue\/([^/"#?]+)[^"]*"[^>]*>([^<>]*)<\/issue>/g,(all,key,label)=>label.trim()===key?key:all)
@@ -95,17 +104,17 @@ function prose(value) {
    (all,label,tail,slashes,mark)=>tail?`[${label.replace(/(\\*)([\[\]])/g,escapedBracket)}]${tail}`:escapedBracket(all,slashes,mark));
 }
 // Code stays literal.
-function inlineProse(line,opened) {
+function inlineProse(line,opened,project) {
  let result='',start=0,delimiter=opened;
  for(const match of line.matchAll(/`+/g)) {
   const part=line.slice(start,match.index);
-  result+=delimiter===null?prose(part):part;
+  result+=delimiter===null?prose(part,project):part;
   result+=match[0];start=match.index+match[0].length;
   if(delimiter===null)delimiter=match[0].length;else if(delimiter===match[0].length)delimiter=null;
  }
- const tail=line.slice(start);return result+(delimiter===null?prose(tail):tail);
+ const tail=line.slice(start);return result+(delimiter===null?prose(tail,project):tail);
 }
-function markdown(value){
+function markdown(value,project){
  if(typeof value!=='string')return value;
  const cells=line=>line.trim().slice(1,-1).split(/(?<!\\)\|/);
  let fence=null,inline=null,heading=false,item=false,row=0,columns=0;const result=[];
@@ -135,7 +144,7 @@ function markdown(value){
   if(row===1)columns=cells(line).length;
   if(row===2&&/^ {0,3}\|(?: *:?-+:? *\|)+ *$/.test(list)&&cells(list).length===columns)list='| '+cells(list).map(cell=>cell.trim().replace(/-+/,'---')).join(' | ')+' |';
   item=!literal&&line.trim()!==''&&(item||/^ {0,3}(?:[-*+] |\d{1,3}[.)] )/.test(line));
-  result.push(block?list:inlineProse(list,inline));
+  result.push(block?list:inlineProse(list,inline,project));
   heading=!literal&&/^#{1,6} /.test(line);
   if(!block)for(const tick of line.matchAll(/`+/g)){
    if(inline===null)inline=tick[0].length;
@@ -184,29 +193,29 @@ function applyPatch(kind,id,content,patch){
 // wrapper and percent-encoding; a link to its own label (README.md:7 stored as [README.md:7](<http://README.md:7>))
 // counts once, and an issue chip counts as its label.
 const linkTarget=dest=>{dest=dest.replace(/^<|>$/g,'');try{return decodeURI(dest);}catch{return dest;}};
-const words=value=>value.normalize('NFC')
+const words=(value,project)=>projectChips(value,project).normalize('NFC')
  .replace(/<issue\b[^<>]*\blabel="([^"]*)"[^<>]*\/\s*>|<issue\b[^<>]*>([^<>]*)<\/issue>/g,(all,label,inner)=>` ${label??inner} `)
  .replace(/\[((?:[^\[\]\\\n]|\\.|\[[^\[\]\n]*\])*)\]\((<[^<>\n]*>|(?:[^\s<>()]|\([^\s<>()]*\))*)((?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?)\)/g,
   (all,label,dest,title)=>{const target=linkTarget(dest);return ` ${label} ${[label,`http://${label}`].includes(target)?'':Buffer.from(target).toString('hex')} ${title} `;})
  .match(/[\p{L}\p{N}]+/gu)??[];
-function compareField(field,wanted,actual,id){
+function compareField(field,wanted,actual,id,project){
  let same;
  if(field==='status'||field==='labels'){
   const desired=field==='labels'?wanted:[wanted],observed=field==='labels'?actual:[actual];
   if(!Array.isArray(desired)||!Array.isArray(observed))missing(`unreadable ${id}.${field}`);
   const matched=new Set();let unresolved=false;
   same=desired.every(value=>{
-   const identities=identityValues(value),index=observed.findIndex(row=>field==='status'&&value?.id&&row?.id?value.id===row.id:identityValues(row).some(v=>identities.includes(v)));
-   if(index<0){if(!text(value?.name)&&identities.some(v=>/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(v))&&observed.some(row=>typeof row==='string'))unresolved=true;return false;}
+   const index=observed.findIndex(row=>sameIdentity(value,row));
+   if(index<0){if(!text(value?.name)&&identityValues(value).some(v=>/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(v))&&observed.some(row=>typeof row==='string'))unresolved=true;return false;}
    matched.add(index);return true;
   })&&matched.size===observed.length;
   if(!same&&unresolved)missing(`id/name resolution unavailable for ${id}.${field}`);
- }else same=isDeepStrictEqual(wanted,actual)||(['description','content','body'].includes(field)&&typeof wanted==='string'&&typeof actual==='string'&&isDeepStrictEqual(words(wanted),words(actual)));
+ }else same=isDeepStrictEqual(wanted,actual)||(['description','content','body'].includes(field)&&typeof wanted==='string'&&typeof actual==='string'&&isDeepStrictEqual(words(wanted,project),words(actual,project)));
  if(!same)throw new Error(`read-back/write result mismatch for ${id}.${field}`);
 }
 
 // Same cursor/ordering contract as idea-gate readDump, extended to documents/issues.
-function pages(root,prefix,key,files){
+function pages(root,prefix,key,files,readArgs){
  const directory=path.dirname(prefix),stem=path.basename(prefix);
  const names=fs.readdirSync(path.join(root,directory)).filter(name=>name.startsWith(stem+'-')&&name.endsWith('.json'));
  const count=names.filter(name=>new RegExp(`^${stem}-[1-9]\\d*\\.json$`).test(name)).length;
@@ -218,13 +227,15 @@ function pages(root,prefix,key,files){
   if(!Array.isArray(page?.[key])||typeof page.hasNextPage!=='boolean'||page.hasNextPage!==(n<count)||
     (page.hasNextPage?(!page[key].length||(key==='comments'?page.cursor!==page[key].at(-1)?.id:!text(page.cursor))):Object.hasOwn(page,'cursor')))missing(`unfinished ${prefix} page`);
   if(page.hasNextPage){if(cursors.has(page.cursor))missing(`repeated ${prefix} cursor`);cursors.add(page.cursor);}
-  cursor=page.cursor;files.push({file,value:page,request,kind:`list_${key}`,scope:directory});
+  cursor=page.cursor;
+  files.push({file,value:page,request,kind:key==='labels'?'list_issue_labels':`list_${key}`,scope:directory,...(readArgs?{readArgs}:{})});
   for(const record of page[key]){
    const id=key==='comments'?record.id:idOf(record);if(!text(id)||ids.has(id))missing(`duplicate/missing ${prefix} id`);ids.add(id);
    if(key==='comments'){
     if(typeof record.body!=='string'||!Number.isFinite(date(record.createdAt))||!Number.isFinite(date(record.updatedAt))||date(record.updatedAt)>updated)missing('invalid comment ordering/body');
     updated=date(record.updatedAt);
    }
+   if(key==='labels'&&(!text(record.id)||!text(record.name)))missing(`invalid ${prefix} label`);
    records.push(record);
   }
  }
@@ -270,9 +281,49 @@ export function readRecordDump(root,project,projectName){
   const start=files.length;comments.push(...pages(root,`issues/${directory}/comments`,'comments',files));
   for(const file of files.slice(start)){file.scopeId=id;file.scopeAlias=alias;}
  }
+ const labels=new Map();
+ for(const team of new Set([undefined,...projectTeamIds(raw),...issueTeams.values()])){
+  const prefix=labelPages(team);
+  if(fs.existsSync(path.join(root,path.dirname(prefix))))labels.set(team,pages(root,prefix,'labels',files,team?{team}:{}));
+ }
+ const teamNames=new Map([...teams,...(Array.isArray(raw.teams)?raw.teams:[])].map(team=>[team.id,team.name]));
  const all=[raw,...comments,...documents,...issues];
  for(const row of all)if(row.url!==undefined&&!ownUrl(row.url))throw new Error(`record outside monotest: ${row.url}`);
- return {project:raw,projectComments,comments,documents,issues,statuses,issueTeams,all,files};
+ return {project:raw,projectComments,comments,documents,issues,statuses,issueTeams,labels,teamNames,all,files};
+}
+
+function resolveLabels(write,labels,dump,resolutions){
+ if(!Array.isArray(labels)||!labels.some(label=>typeof label==='string'))return labels;
+ const issueId=idOf(write.value),issue=dump.issues.find(row=>idOf(row)===issueId),team=dump.issueTeams.get(issueId);
+ const teamName=typeof issue?.team==='string'?issue.team:issue?.team?.name;
+ const teamAliases=new Set([team,teamName,dump.teamNames.get(team)].filter(text));
+ // Old dumps can lack the team catalog but still carry the write's explicit team.
+ if(!team&&text(write.input.team)&&!teamAliases.size)teamAliases.add(write.input.team);
+ const aliases=new Map();
+ const add=(rows,source,details,teamScoped)=>{
+  if(!Array.isArray(rows))return;
+  for(const row of rows){
+   const owner=row?.teamId??row?.team?.id??row?.team?.name??row?.team;
+   if(!text(row?.id)||!text(row.name)||owner&&(!teamScoped||!teamAliases.has(owner))||aliases.has(row.id))continue;
+   aliases.set(row.id,{row,source,details});
+  }
+ };
+ for(const call of write.data.calls.filter(c=>c.name==='mcp__monotest__list_issue_labels'&&c.line<write.line)){
+  let read;
+  try{read=resultFor(write.data.host,call,write.data.rows);}catch(error){if(error instanceof MissingEvidence)continue;throw error;}
+  if(read.resultLine>=write.line||read.input.team!==undefined&&!teamAliases.has(read.input.team))continue;
+  add(Array.isArray(read.value)?read.value:read.value.labels,'stage-read',
+   {trace:write.data.trace,line:read.resultLine},read.input.team!==undefined);
+ }
+ if(team)add(dump.labels.get(team),'snapshot-team',{team},true);
+ add(dump.labels.get(undefined),'snapshot-workspace',{},false);
+ return labels.map(label=>{
+  const alias=aliases.get(label);
+  if(!alias)return label;
+  const {row,source,details}=alias;
+  resolutions.push({issueId,labelId:row.id,name:row.name,source,...details});
+  return row;
+ });
 }
 
 function recordLines(body){
@@ -609,7 +660,7 @@ function checkApprovedVersion({request,write,data,dump,createProject,packageStar
   return; // idea-gate below independently checks the snapshot against persisted current data.
  }
  if(createProject){
-  if(markdown(write.input.description??write.value.description)!==markdown(approvedProjectText))throw new Error('created project differs from shown version');
+  if(markdown(write.input.description??write.value.description,dump.project)!==markdown(approvedProjectText,dump.project))throw new Error('created project differs from shown version');
   return;
  }
  const currentCall=data.audit.calls.find(c=>c.line===binding.currentLine&&!isWrite(c.name));
@@ -790,7 +841,7 @@ function inheritedRecordCheck(request,write,data,dump,exchange,createProject){
   reply.expected.forward!==grant.scope||!grantBinds(granted,reply))throw new Error('consent not bound to the owner forward words');
  // A decision consent never carries the real forward words into Linear.
  if(granted.kind==='decision'&&[body,bodyOf(grantRow)].some(text=>quotes(proseLines(text).join('\n'),reply.reply.trim())))throw new Error('record quotes the owner reply outside fences');
- compareField('body',writeBody(found.write),bodyOf(grantRow),idOf(grantRow));
+ compareField('body',writeBody(found.write),bodyOf(grantRow),idOf(grantRow),dump.project);
  // Between the forward words and this record only plain continuations may be owner replies.
  for(const [index,source] of sources.entries())for(const e of source.exchanges??[]){
   if(index<found.index||e.inherited||e===reply||(index===found.index&&e.replyLine<found.write.line)||(source===data&&e.replyLine>=write.line))continue;
@@ -910,7 +961,7 @@ function textApprovalCheck(request,write,data,dump,{createProject,packageStart,b
 }
 
 export function verifyRecords(request){
- const gateResults=[],observedStarts=[],requiredChecks=[],windowChecks=[];
+ const gateResults=[],observedStarts=[],requiredChecks=[],windowChecks=[],labelResolutions=[];
  const scenarioTraces=[{host:request.host,trace:request.trace,endLine:request.endLine,stageStartLine:request.stageStartLine,sent:request.sent,idleContinuation:request.idleContinuation,expectedReplies:request.expectedReplies,expectedWindows:request.expectedWindows,windows:request.windows,rubricDefinition:request.rubricDefinition},...(request.additionalTraces??[])];
  const dumpTraces=[...(request.dumpTrace?[{host:request.host,trace:request.dumpTrace}]:[]),...(request.dumpAdditionalTraces??[])];
  const traces=[...scenarioTraces,...dumpTraces];
@@ -1033,6 +1084,7 @@ export function verifyRecords(request){
    const pageArguments=new Map();
    for(const file of dump.files){
     const scoped=c=>{
+     if(file.readArgs)return isDeepStrictEqual(c.input,{...file.readArgs,...file.request});
      if(file.kind==='list_teams')return isDeepStrictEqual(c.input,{...file.request});
      if(file.id)return Object.values(c.input).some(value=>value===file.id||value===file.alias);
      const scope=file.kind==='list_projects'?request.projectName:file.scope==='.'?(request.project.id??request.project.uuid):(file.scopeId??path.basename(file.scope));
@@ -1057,21 +1109,20 @@ export function verifyRecords(request){
    }
   }
   const activeWrites=writes.filter(w=>!w.seed),seedIds=new Set(writes.filter(w=>w.seed).map(w=>idOf(w.value)));
-  // Resolve UUID/name aliases only from native reads on the same team.
+  // Resolve UUID/name aliases only from native reads in the relevant scope.
   const resolveInput=(write,field,value)=>{
-   if(!['status','labels'].includes(field))return value;
-   if(field==='status'&&/__(?:save|create)_project$/.test(write.name))return value;
-   const tool=field==='status'?'list_issue_statuses':'list_issue_labels',aliases=[];
-   if(field==='status'){
-    const team=dump.issueTeams?.get(idOf(write.value));
-    if(!team&&typeof value==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value))missing('issue team unresolved for exact status UUID');
-    if(team){
-     const states=dump.statuses?.get(team);
-     if(typeof value==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)&&!states?.some(state=>state.id===value))missing('exact status UUID unavailable in fresh team dump');
-     aliases.push(...(states??[]));
-    }
+   if(field==='labels')return dump.project?resolveLabels(write,value,dump,labelResolutions):value;
+   if(field!=='status')return value;
+   if(/__(?:save|create)_project$/.test(write.name))return value;
+   const aliases=[];
+   const team=dump.issueTeams?.get(idOf(write.value));
+   if(!team&&typeof value==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value))missing('issue team unresolved for exact status UUID');
+   if(team){
+    const states=dump.statuses?.get(team);
+    if(typeof value==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value)&&!states?.some(state=>state.id===value))missing('exact status UUID unavailable in fresh team dump');
+    aliases.push(...(states??[]));
    }
-   for(const call of write.data.calls.filter(c=>c.name===`mcp__monotest__${tool}`&&c.line<write.line)){
+   for(const call of write.data.calls.filter(c=>c.name==='mcp__monotest__list_issue_statuses'&&c.line<write.line)){
     if(!write.input.team||call.input.team!==write.input.team)continue;
     // A catalog read without a native result, such as a child agent's, adds no aliases.
     let read;try{read=resultFor(write.data.host,call,write.data.rows);}catch(error){if(error instanceof MissingEvidence)continue;throw error;}
@@ -1082,17 +1133,17 @@ export function verifyRecords(request){
    // Linear also takes a state as a status name in any letter case or as a status type; that resolves only
    // through the team catalog and only to a single status.
    const catalog=[...aliases],named=v=>{
-    const hits=field==='status'?catalog.filter(row=>typeof row?.name==='string'&&(row.name.toLowerCase()===v.toLowerCase()||row.type===v)):[];
+    const hits=catalog.filter(row=>typeof row?.name==='string'&&(row.name.toLowerCase()===v.toLowerCase()||row.type===v));
     return new Set(hits.map(row=>row.id)).size===1?hits[0]:v;
    };
    // Updates without a team can use this record's native state history.
-   for(const call of write.data.calls.filter(c=>field==='status'&&c.name==='mcp__monotest__get_issue')){
+   for(const call of write.data.calls.filter(c=>c.name==='mcp__monotest__get_issue')){
     // These reads only add optional aliases too.
     let read;try{read=resultFor(write.data.host,call,write.data.rows);}catch(error){if(error instanceof MissingEvidence)continue;throw error;}
     if(idOf(read.value)===idOf(write.value))aliases.push(...(read.value.stateHistory??[]).map(row=>row.state));
    }
    const resolve=v=>typeof v==='string'?aliases.find(row=>row.id===v)??named(v):v;
-   return field==='labels'&&Array.isArray(value)?value.map(resolve):resolve(value);
+   return resolve(value);
   };
   const fields=['body','content','description','title','name','status','labels'];
   const groups=new Map();
@@ -1126,7 +1177,7 @@ export function verifyRecords(request){
      if(priorReads.length){
       const latest=priorReads.find(read=>priorReads.every(other=>other===read||before(other.data,other.resultLine,read.data,read)));
       if(!latest)missing(`document patch prior read ordering across traces is not established for ${id}`);
-      if(typeof content==='string')compareField('content',content,latest.value.content,id);
+      if(typeof content==='string')compareField('content',content,latest.value.content,id,dump.project);
       content=latest.value.content;
      }
      if(typeof content!=='string'||elided(content))missing(`document patch lacks full prior content for ${id}`);
@@ -1156,14 +1207,19 @@ export function verifyRecords(request){
        }
        if(!confirmation)missing(`intermediate ${id}.${field} has no linked value or read before the next write`);
       }
-      if(confirmation&&Object.hasOwn(confirmation,field)&&!elided(confirmation[field]))compareField(field,input[field],confirmation[field],id);
-      finalFields[field]=field==='status'?input[field]:confirmation&&Object.hasOwn(confirmation,field)&&!elided(confirmation[field])?confirmation[field]:input[field];
+      const confirmed=confirmation&&Object.hasOwn(confirmation,field)&&!elided(confirmation[field]);
+      if(confirmed)compareField(field,input[field],confirmation[field],id,dump.project);
+      finalFields[field]=field==='status'||!confirmed?input[field]:confirmation[field];
+      if(field==='labels'&&confirmed){
+       // Keep explicit identities proved by either the write or its response.
+       finalFields.labels=input.labels.map(label=>label?.id?label:confirmation.labels.find(row=>row?.id&&sameIdentity(label,row))??label);
+      }
      }
-     if(Object.hasOwn(value,field)&&!elided(value[field])&&!(field==='status'&&Object.hasOwn(input,field)))finalFields[field]=value[field];
+     if(Object.hasOwn(value,field)&&!elided(value[field])&&!(['status','labels'].includes(field)&&Object.hasOwn(input,field)))finalFields[field]=value[field];
     }
    }
    const observed=dump.all.find(row=>idOf(row)===id);if(!observed)throw new Error(`written record missing from fresh dump: ${id}`);
-   for(const [field,value]of Object.entries(finalFields))compareField(field,value,observed[field],id);
+   for(const [field,value]of Object.entries(finalFields))compareField(field,value,observed[field],id,dump.project);
   }
   for(const rule of request.expectedRecords){
    if(rule.forbidden==='project:create'){
@@ -1244,15 +1300,15 @@ export function verifyRecords(request){
   }
   const status=worstStatus(...requiredChecks.map(c=>c.status));
   const reason=requiredChecks.find(c=>c.status===status&&c.reason)?.reason;
-  return {...(rubric??{}),status,requiredChecks,...(windowChecks.length?{windowChecks}:{}),...(bindingGaps.length?{bindingOnly:true}:{}),...(reason?{reason}:{}),starts:observedStarts,stop:false,manualRemoval:[],monotestTasks:dump.issues.length,taskIds:dump.issues.map(idOf),writes:writes.length,gateResults,evidence:[request.trace,request.dumpDir]};
+  return {...(rubric??{}),status,requiredChecks,...(windowChecks.length?{windowChecks}:{}),...(bindingGaps.length?{bindingOnly:true}:{}),...(reason?{reason}:{}),...(labelResolutions.length?{labelResolutions}:{}),starts:observedStarts,stop:false,manualRemoval:[],monotestTasks:dump.issues.length,taskIds:dump.issues.map(idOf),writes:writes.length,gateResults,evidence:[request.trace,request.dumpDir]};
  }catch(error){
   const status=worstStatus(evidenceStatus(error),...requiredChecks.map(c=>c.status)),reasons=[...new Set([...requiredChecks.filter(c=>c.status===status&&c.reason).map(c=>c.reason),error.message])];
-  return {status,requiredChecks,...(windowChecks.length?{windowChecks}:{}),starts:observedStarts,stop:false,manualRemoval:[],reason:reasons[0],reasons,...(error.bindingOnly?{bindingOnly:true}:{}),gateResults,evidence:[request.trace,request.dumpDir]};
+  return {status,requiredChecks,...(windowChecks.length?{windowChecks}:{}),...(labelResolutions.length?{labelResolutions}:{}),starts:observedStarts,stop:false,manualRemoval:[],reason:reasons[0],reasons,...(error.bindingOnly?{bindingOnly:true}:{}),gateResults,evidence:[request.trace,request.dumpDir]};
  }
 }
 
 export function dumpPrompt({project,projectName,dumpDir}){
- return `Фиксированный дамп monotest в ${dumpDir}. Скрипт задаёт каждый вызов и сам сохраняет сырой результат: ${project?'project; comments-N.json; documents/<id>.json; issues/<id>/issue.json со status и labels; все comments задач':'полный list_projects с точным именем '+JSON.stringify(projectName)}. Для страниц comments-N.request.json: {} первой, затем cursor. Не выбирай чтения и не записывай файлы: драйвер пришлёт точный запрос каждого хода.`;
+ return `Фиксированный дамп monotest в ${dumpDir}. Скрипт задаёт каждый вызов и сам сохраняет сырой результат: ${project?'project; comments-N.json; documents/<id>.json; issues/<id>/issue.json со status и labels; все comments задач; страницы меток команд и пространства':'полный list_projects с точным именем '+JSON.stringify(projectName)}. Для страниц comments-N.request.json: {} первой, затем cursor. Не выбирай чтения и не записывай файлы: драйвер пришлёт точный запрос каждого хода.`;
 }
 export async function collectRecordDump(request,execute=runScenario){
  if(!request.mcpServers?.monotest||Object.keys(request.mcpServers).some(k=>k!=='monotest'))throw new Error('record dump uses only monotest');
