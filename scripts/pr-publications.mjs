@@ -68,16 +68,21 @@ export async function publishLateReply(binding, input, { json = ghJson, post = g
     const reason = input.reason.trim().replaceAll('<', '&lt;').replaceAll('@', '&#64;');
     const different = 'a different reply has a pending publication; repeat its pr-publications.mjs reply command to reconcile';
     let pending = state.pending;
-    if (pending) {
-      requireThat(pending.reply.id === input.id && pending.reply.kind === input.kind && pending.reply.head === input.head &&
-        pending.reason === reason && pending.authorId === viewer.id, different);
-    }
+    const sameIntent = !pending || (pending.reply.id === input.id && pending.reply.kind === input.kind && pending.reply.head === input.head &&
+      pending.reason === reason && pending.authorId === viewer.id);
     // An unknown outcome is reconciled using the saved remark text, even if
     // the original remark changed or disappeared. Only a new POST needs it live.
     const canSend = !pending || pending.sendState === 'not-started' || pending.sendState === 'rejected';
+    if (!canSend) requireThat(sameIntent, different);
     if (canSend) {
       const fixed = remark => verifiesLateFix(receipt, remark, data.snapshot.head);
       const { remarks, danger } = lateRemarks(data, { publications, journal, hasWrite, fixed });
+      // Check the raw read-back too: a remark can fall outside the late window without being edited or deleted.
+      const currentComments = [...data.issueComments, ...(data.reviewBodies ?? data.snapshot.reviews ?? []),
+        ...(data.reviewComments ?? []), ...(data.snapshot.threads ?? []).flatMap(thread => thread.comments ?? [])];
+      const stale = pending && !currentComments.some(comment => commentId(comment) === pending.reply.id &&
+        digest(comment.body ?? '') === pending.reply.textDigest);
+      requireThat(sameIntent || stale, different);
       const remark = remarks.find(item => item.id === input.id && (item.comment || input.kind !== 'dangerous'));
       requireThat(remark, 'late PR remark not found');
       requireThat(input.kind !== 'safe' || !danger.has(remark.id), 'dangerous remark requires reply --class fixed on a newly reviewed green Ship head');
@@ -85,10 +90,19 @@ export async function publishLateReply(binding, input, { json = ghJson, post = g
         publications.some(item => item.head === input.head && item.at >= remark.at) && fixed(remark)),
       'fix requires green Ship on a new head and a review round that verified this remark from «Изменение задачи»');
       const reply = { id: remark.id, textDigest: remark.textDigest, kind: input.kind, ...(input.head ? { head: input.head } : {}) };
-      if (pending) requireThat(canonical(pending.reply) === canonical(reply), different);
+      if (pending && (!sameIntent || canonical(pending.reply) !== canonical(reply))) {
+        requireThat(stale, different);
+        pending = undefined;
+      }
       const existing = journal.findLast(row => canonical(row.reply) === canonical(reply) && row.at >= remark.at &&
         data.issueComments.some(comment => commentId(comment) === row.commentId && digest(comment.body) === row.publicationDigest));
-      if (existing) return existing;
+      if (existing) {
+        if (!pending && state.pending) {
+          delete state.pending;
+          atomicJson(file, state);
+        }
+        return existing;
+      }
       if (!pending) {
         const target = remark.comment;
         pending = { reply, onHead: remark.head, reason, token: randomUUID(), authorId: viewer.id, sendState: 'not-started',
@@ -133,7 +147,8 @@ export async function publishLateReply(binding, input, { json = ghJson, post = g
 }
 
 async function main() {
-  const usage = 'pr-publications.mjs reply --root ROOT --issue KEY --attempt N --repo OWNER/REPO --pr N --remark ID --class safe|dangerous|fixed [--head SHA] --reason TEXT';
+  const usage = 'pr-publications.mjs reply --root ROOT --issue KEY --attempt N --repo OWNER/REPO --pr N --remark ID --class safe|dangerous|fixed [--head SHA] --reason TEXT\n' +
+    'A valid reply replaces a proven-unsent pending reply if its original remark changed or was deleted.';
   try {
     const [command, ...rest] = process.argv.slice(2), args = flags(rest);
     if (args.help || command === '--help' || !command) console.log(usage);

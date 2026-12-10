@@ -135,7 +135,9 @@ export function verifyIssueOnlyOwner(lane, commentsFile, configFile, { root, sou
       fs.writeFileSync(file, JSON.stringify({ body: comment.body, author: { id: comment.author?.id ?? "" } }));
       let verified;
       try {
-        verified = JSON.parse(execFileSync(process.execPath, [RESOLVER(), "--verify-owner", file, "--config", configFile, ...sourceArgs],
+        // Older decisions establish the principal. Only the active approval needs current delegation proof.
+        const mode = comment === latest ? ["--verify-owner", file, ...sourceArgs] : ["--verify-owner-identity", file];
+        verified = JSON.parse(execFileSync(process.execPath, [RESOLVER(), ...mode, "--config", configFile],
           { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })).owner;
       } catch (error) { throw refuse(String(error.stderr || error.message).trim()); }
       if (owner !== null && verified !== owner) throw refuse(`it names another owner ${verified} than the earlier decision's ${owner}`);

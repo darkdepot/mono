@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { qaDeliveryState } from './qa-gate.mjs';
 import { openQaPass, publishPassFile, settlePass, startPass } from './qa-progress.mjs';
-import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS } from './qa-publication.mjs';
+import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS, verifyQaCommentPublication } from './qa-publication.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
 import { atomicJson } from './runtime.mjs';
 import { recordLegacyQaPublications } from './qa-setup.mjs';
@@ -105,6 +105,25 @@ test('only a read-back body and a separately downloaded matching file can confir
   atomicJson(f.files.report, { ...report, mainVideo: otherVideo });
   fs.writeFileSync(evidence.bodyFile, formatQaPublication(f));
   assert.throws(() => confirmQaPublication({ ...f, ...evidence }), /main video path differs/);
+});
+
+test('MONO-692: unrelated fences and certificate examples do not affect confirmed QA blocks', t => {
+  const f = fixture(t), opened = f.open();
+  save(f, opened);
+  const evidence = readback(f, opened.launch);
+  const body = fs.readFileSync(evidence.bodyFile, 'utf8');
+  confirmQaPublication({ ...f, ...evidence });
+  const example = '```text\nmono-qa certificate\n{"issue":"TEST-1","head":"invalid","scope":"task"}\n```';
+  // The first block is empty, and the second contains a longer inline backtick run.
+  const extra = '```\n```\n\n```text title=Example\nExample with ```` inline backticks\n```\n\n~~~\n```\n~~~';
+  const middle = body.indexOf('\n\n```\nmono-qa certificate');
+  assert.ok(middle > 0);
+  for (const changed of [example + '\n\n' + body, extra + '\n\n' + body,
+    body.slice(0, middle) + '\n\n' + example + body.slice(middle) + '\n\n```text\nUnclosed note']) {
+    verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body: changed });
+    fs.writeFileSync(evidence.bodyFile, changed);
+    assert.equal(confirmQaPublication({ ...f, ...evidence }).launchId, opened.launch.id);
+  }
 });
 
 test('a replacement run on the same head cannot confirm the previous run', t => {

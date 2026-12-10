@@ -136,41 +136,53 @@ export function formatQaPublication({ root, issue, head, scope }) {
   return `${fence(reportText)}\n\n${fence(report.certificate)}`;
 }
 
-function readFences(body, expectedBlocks = 2) {
-  need(typeof body === 'string' && !body.includes('\r'), 'Linear comment body with LF is required');
+function readFences(body) {
+  need(typeof body === 'string', 'Linear comment body with LF is required');
   const blocks = [];
   let open;
-  for (const line of body.matchAll(/^(`{3,})([\w+-]*)[ \t]*$/gm)) {
-    if (!open) open = line;
-    else if (!line[2] && line[1].length >= open[1].length) {
+  for (const line of body.matchAll(/^ {0,3}(`{3,}|~{3,})([^\r\n]*)(\r?)$/gm)) {
+    if (!open) {
+      if (line[1][0] === '~' || !line[2].includes('`')) open = line;
+    } else if (!line[2].trim() && line[1][0] === open[1][0] && line[1].length >= open[1].length) {
       const start = open.index + open[0].length + 1;
-      need(line.index > start && body[line.index - 1] === '\n', 'empty publication fence');
       const value = body.slice(start, line.index - 1);
-      need(longestBackticks(value) < open[1].length, 'publication fence is shorter than its content requires');
-      blocks.push(value);
+      if (open[1][0] === '`' && value && !open[3] && !line[3] && !value.includes('\r') && longestBackticks(value) < open[1].length)
+        blocks.push(value);
       open = undefined;
     }
   }
-  need(!open && (expectedBlocks === null || blocks.length === expectedBlocks),
-    'Linear comment must contain two fences, report then certificate');
   return blocks;
 }
 
 export function verifyQaCommentPublication({ root, issue, commentId, body }) {
-  const blocks = readFences(body, null);
-  const certificates = blocks.filter(block => block.startsWith(QA_MARKER + '\n'));
-  need(certificates.length === 1, 'expected one QA certificate block');
-  const [certificate] = certificates;
-  const { issue: certifiedIssue, head, scope } = reportCertificate({ certificate });
-  need(certifiedIssue === issue, `QA certificate does not name ${issue}`);
-  const paths = files(root, issue, head, scope);
-  const confirmation = readOptional(paths.confirmation);
-  need(confirmation?.commentId === commentId, 'matching publication confirmation is missing');
-  const reportText = blocks.slice(0, blocks.indexOf(certificate)).find(block => publicationDigest(block) === confirmation.report);
-  need(reportText, 'Linear report digest differs from the confirmation');
-  need(confirmation.certificate === publicationDigest(certificate), 'Linear certificate digest differs from the confirmation');
-  const launch = readQaLaunch({ root, issue, head, scope, launchId: confirmation.launchId });
-  checkReportLaunch(JSON.parse(reportText), launch);
+  const blocks = readFences(body);
+  let mismatch = 'expected a QA certificate block with a matching publication confirmation';
+  for (const [index, certificate] of blocks.entries()) {
+    if (!certificate.startsWith(QA_MARKER + '\n')) continue;
+    let head, scope, confirmation;
+    try {
+      const parsed = reportCertificate({ certificate });
+      if (parsed.issue !== issue) continue;
+      ({ head, scope } = parsed);
+      confirmation = readOptional(files(root, issue, head, scope).confirmation);
+    } catch { continue; }
+    if (confirmation?.commentId !== commentId) continue;
+    if (confirmation.certificate !== publicationDigest(certificate)) {
+      mismatch = 'Linear certificate digest differs from the confirmation';
+      continue;
+    }
+    const reportText = blocks.slice(0, index).find(block => publicationDigest(block) === confirmation.report);
+    if (!reportText) {
+      mismatch = 'Linear report digest differs from the confirmation';
+      continue;
+    }
+    try {
+      const launch = readQaLaunch({ root, issue, head, scope, launchId: confirmation.launchId });
+      checkReportLaunch(JSON.parse(reportText), launch);
+      return;
+    } catch (error) { mismatch = error.message; }
+  }
+  throw new Error(mismatch);
 }
 
 function videoDigest(file, label) {
@@ -203,14 +215,16 @@ export function confirmQaPublication(input) {
       checkLaunch(launch, input, paths.dir);
       need(text(commentId), 'Linear comment id is required');
       need(text(bodyFile), 'Linear comment body file is required');
-      const [postedReport, postedCertificate] = readFences(readUtf8(bodyFile));
-      checkReportLaunch(JSON.parse(postedReport), launch);
       const bytes = fs.readFileSync(paths.report);
       const report = JSON.parse(bytes);
       checkReportLaunch(report, launch);
       const hashes = reportPublicationDigests(report, bytes);
-      need(publicationDigest(postedReport) === hashes.report, 'Linear report digest differs from the saved report');
-      need(publicationDigest(postedCertificate) === hashes.certificate, 'Linear certificate digest differs from the saved certificate');
+      const blocks = readFences(readUtf8(bodyFile));
+      need(blocks.length >= 2, 'Linear comment must contain two fences with LF, report then certificate');
+      const reportIndex = blocks.findIndex(block => publicationDigest(block) === hashes.report);
+      need(reportIndex >= 0, 'Linear report digest differs from the saved report');
+      need(blocks.slice(reportIndex + 1).some(block => publicationDigest(block) === hashes.certificate),
+        'Linear certificate digest differs from the saved certificate');
       let attachment = null;
       if (launch.mainVideo === null) {
         need(attachmentId === undefined && downloadedFile === undefined, 'no-behavior launch has no main video attachment');
