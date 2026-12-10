@@ -145,9 +145,9 @@ async function prepareDispatch(args, cleanup = {}) {
   const actualBranch = git(worktree, "branch", "--show-current");
   if (actualBranch !== branch) throw new Error("existing dispatch worktree has another branch");
   let tools = configuredTools.map(pinToolAddress);
-  if (transport.transport === "codex-cli") {
-    try { tools = codexToolUrls(configuredTools, { cwd: worktree }); }
-    catch (error) { recordLaunchRefusal(args.root, issue, attempt, error); throw error; }
+  try { tools = codexToolUrls(configuredTools, { cwd: worktree }); }
+  catch (error) {
+    if (transport.transport !== "claude-cli") { recordLaunchRefusal(args.root, issue, attempt, error); throw error; }
   }
   const product = productId(config); // MONO-528: the same id as `sim-seats.mjs hold --config`
   if (!product) throw new Error("product slug required");
@@ -167,7 +167,7 @@ async function prepareDispatch(args, cleanup = {}) {
   const mode = shipBotMode(baseConfig);
   const pins = { ...gate, release, modelRoutes, shipBotChecks: shipBotChecks(baseConfig), ...(mode === null ? {} : { shipBotMode: mode }), product, root: args.root, skillsRoot, evidenceRoot, verification, baseRef: "origin/main", handshake, profile,
     risk, critical, afk, openDecisions, workerWritableRoots: roots, packageKind: seam.package_kind,
-    tools,
+    tools, ...(transport.transport === "claude-cli" ? { claudeSharedTools: true } : {}),
     // From BASE, immutable for the attempt: the collection runs the full verification on the host.
     ...(deliveryConfig(baseConfig).hostVerification ? { hostVerification: true } : {}) };
   atomicJson(gateFile, gate); atomicJson(movesFile, moves);

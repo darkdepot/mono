@@ -660,12 +660,18 @@ in every generated dispatch and registry entry, with unknown values kept
 separate from the policy target:
 
 - `claude-cli`: managed launch and resume through installed spawn/resume scripts.
-  The worker writes and reads back its own Issue records through one Linear
-  server, chosen before attempt registration (MONO-572, `claude-linear.mjs`):
-  the user's connected `linear` server (user or local scope, handed over as a
-  private strict `--mcp-config` file) or else the connected «claude.ai Linear»
-  connector (managed `allowedMcpServers` admits only its URL, because strict MCP
-  drops connectors). Neither: refuse, no attempt spent; a resume keeps its path.
+  New attempts use the same pinned `orchestration.tools` list as Codex.
+  Mono matches user or local Claude definitions by name and checks any pinned
+  address. A claude.ai connection can match a pinned address under a different
+  display name. When a point has no address or local definition, its matching
+  claude.ai connection supplies the address. Mono passes local definitions,
+  including Paper when configured, and the pack's isolated headless Playwright
+  through a private explicit `--mcp-config` file. The settings allow exactly
+  the matched definitions and connector addresses. Claude connector launches
+  omit `--strict-mcp-config` because it drops claude.ai connections.
+  Missing optional names appear in the launch record and the worker prompt.
+  A difference from the Codex inventory is a hint. Older attempts keep their
+  recorded Linear path and settings.
   The immutable BASE selects this transport and role; incompatible role, pairing,
   provider endpoint or credential reference refuses before attempt registration.
   Only native Anthropic subscription login is supported. Before each launch,
@@ -677,20 +683,24 @@ separate from the policy target:
   sources unreadable. Redact stdout/stderr before storing either stream.
   The CLI's own native session storage is owner-only and lies outside this journal-redaction boundary.
   Submit the task on stdin with print/stream-json, pinned session/model/effort.
-  Success requires matching init session/model, dontAsk, no key source, exactly
-  the chosen Linear server connected with every allowed Linear tool (read Issue,
-  comments, statuses; `save_comment`, `save_issue`; only these are allowed, known
-  others denied by name, a new one refused per call by dontAsk), only built-in tools with an explicit policy, and a first successful assistant
-  response within 120 seconds. Retain refused attempts/logs and name the action.
+  Success requires matching init session/model, dontAsk, no key source, every
+  matched server connected and a first successful assistant response within 120
+  seconds. A foreign server, a disconnected match or a broken Linear tool set
+  refuses a new launch before registration and names the server or tool.
+  For Linear the worker can read its Issue, comments and statuses and call
+  `save_comment` and `save_issue`. A resume retains its agreed Linear path.
   Record requested effort separately from observed model and subscription login.
   Generate managed-settings/<KEY>-a<N>.json inside orchestrator control from the
   same canonical grants check used at launch/resume. File-tool Edit permissions
   and Bash sandbox writes use that set; protected control/evidence/pack paths
-  remain denied through symlinks. Require sandbox availability, forbid unsandboxed
-  commands, allow only GitHub domains and the system certificate service, and deny
-  WebFetch/WebSearch. Bind internal temp storage to a short granted root; refuse
-  long paths and deny ungranted system fallbacks. Only the Linear server, no Chrome, closed built-in tools, no user,
-  project or local setting sources. The Bash timeout exceeds a review round.
+  remain denied through symlinks. Require sandbox availability and keep
+  `allowLocalBinding: false`. New shared-list launches allow network domains
+  with `*` and allow WebFetch and WebSearch. The browser uses a separate profile.
+  The host probe saw TLS certificate failures through the sandbox proxy on some
+  sites with both wildcard and explicit domains. Node's built-in `fetch` can
+  bypass proxy environment variables and fail DNS in the sandbox. Use the
+  observed error when recording a limitation. Bind internal temp storage to a
+  short granted root with user, project and local setting sources disabled.
   Resume regenerates settings from attempt pins, keeps the same session/model and
   refuses a live writer. Never adopt current project settings. Startup uses stop/resume:
   the worker writes its gate acknowledgement and stops; the orchestrator applies

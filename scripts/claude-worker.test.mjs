@@ -81,6 +81,15 @@ test("Claude adapter pins stdin, session, model, effort, and closed tool sources
 const cliStub = String.raw`#!/usr/bin/env node
 const fs = require("fs"), path = require("path");
 const args = process.argv.slice(2), value = key => args.includes(key) ? args[args.indexOf(key) + 1] : null;
+const inventory = {
+  "claude.ai Linear": "https://mcp.linear.app/mcp",
+  "claude.ai Renamed Wonder": "https://wonder.example.invalid/mcp",
+  "claude.ai Unlisted": "https://unlisted.example.invalid/mcp",
+};
+if (args.includes("list") && args.includes("mcp")) {
+  for (const [name, url] of Object.entries(inventory)) console.log(name + ": " + url + " (HTTP) - ✔ Connected");
+  process.exit(0);
+}
 if (args[0] === "mcp" && args[1] === "get") {
   // MONO-572 Linear path probe: linear.json in the stub folder, default a connected claude.ai Linear connector only.
   const file = path.join(__dirname, "linear.json");
@@ -104,7 +113,9 @@ process.stdin.on("end", () => {
   const { mode, holdLock } = task;
   if (holdLock) fs.writeFileSync(holdLock, JSON.stringify({ pid: process.ppid, lockId: "held-by-another-launch" }));
   const session = value("--session-id") || value("--resume");
-  fs.writeFileSync(path.join(process.cwd(), "observed.json"), JSON.stringify({args, input, envKeys: Object.keys(process.env),
+  const observation = mode.startsWith("shared-") ? path.join(path.dirname(value("--settings")), "observed.json")
+    : path.join(process.cwd(), "observed.json");
+  fs.writeFileSync(observation, JSON.stringify({args, input, envKeys: Object.keys(process.env),
     tmpdir:process.env.TMPDIR, claudeTmpdir:process.env.CLAUDE_CODE_TMPDIR,
     journalIdentity:process.env.MONO_WORKER_JOURNAL_IDENTITY,
     githubConfigDir:process.env.GH_CONFIG_DIR, githubConfigMode:fs.statSync(process.env.GH_CONFIG_DIR).mode & 0o777,
@@ -119,9 +130,19 @@ process.stdin.on("end", () => {
   if (mode === "unknown-tool") init.tools.push("NewNetworkTool");
   // The managed settings decide the Linear server and its tools, as Claude does: allowed ones listed, denied ones removed.
   const settings = JSON.parse(fs.readFileSync(value("--settings"), "utf8"));
-  const linear = settings.allowedMcpServers?.[0]?.serverUrl ? "claude.ai Linear" : settings.allowedMcpServers?.[0]?.serverName ?? null;
-  if (linear) init.mcp_servers.push({name:linear,status:"connected"});
-  init.tools.push(...settings.permissions.allow.filter(tool => tool.startsWith("mcp__")));
+  if (mode.startsWith("shared-")) {
+    const privateConfig = JSON.parse(fs.readFileSync(value("--mcp-config"), "utf8"));
+    const allowed = settings.allowedMcpServers;
+    const names = Object.keys(privateConfig.mcpServers).filter(name => allowed.some(rule => rule.serverName === name));
+    for (const [name, url] of Object.entries(inventory)) if (allowed.some(rule => rule.serverUrl === url)) names.push(name);
+    for (const name of names) init.mcp_servers.push({name,status:mode === "shared-disconnected-" + name ? "failed" : "connected"});
+    if (mode === "shared-foreign") init.mcp_servers.push({name:"unlisted-connector",status:"connected"});
+    init.tools = value("--tools").split(",");
+  } else {
+    const linear = settings.allowedMcpServers?.[0]?.serverUrl ? "claude.ai Linear" : settings.allowedMcpServers?.[0]?.serverName ?? null;
+    if (linear) init.mcp_servers.push({name:linear,status:"connected"});
+  }
+  init.tools.push(...settings.permissions.allow.filter(tool => tool.startsWith("mcp__") && tool.split("__").length === 3));
   if (mode === "new-linear-tool") init.tools.push("mcp__claude_ai_Linear__brand_new_tool");
   if (mode === "foreign-mcp-tool") init.tools.push("mcp__fixture__tool");
   if (mode === "missing-linear-tool") init.tools = init.tools.filter(tool => tool !== "mcp__claude_ai_Linear__save_issue");
@@ -225,6 +246,67 @@ async function fixture(run, { auth, config, missingTool = false, shortWindow = f
     fs.rmSync(scratch, { recursive: true, force: true });
   }
 }
+
+test("Claude and Codex launch from the shared MCP list", async () => {
+  await fixture(async ({ root, request, pack, start, registry }) => {
+    const pin = url => crypto.createHash("sha256").update(url).digest("hex");
+    const tools = [{ name: "linear" }, { name: "paper" },
+      { name: "wonder", urlDigest: pin("https://wonder.example.invalid/mcp") },
+      { name: "missing" }, { name: "codex-only" },
+      { name: "playwright", command: "npx", args: ["fixture", "--isolated"] }];
+    const idea = ideaAttemptFixture(path.join(root, "dispatch/snapshot"), request.issue);
+    const file = path.join(root, "dispatch", "pins.json");
+    write(file, { ...request, idea, claudeSharedTools: true, tools });
+    request.pins = { file, digest: pin(fs.readFileSync(file)) };
+    write(path.join(process.env.HOME, ".claude.json"), { mcpServers: {
+      paper: { command: "/fixture/paper", args: ["local"] }, unlisted: { command: "/fixture/unlisted" },
+    } });
+    process.env.MONO_CODEX_PROBE_BIN = path.join(pack, "scripts/test-fixtures/fake-codex-linear.mjs");
+    process.env.MONO_FAKE_CODEX_LINEAR = JSON.stringify({ servers: [
+      ...["paper", "codex-only", "unlisted"].map(name => ({ name, enabled: true, transport: { type: "stdio" } })),
+      { name: "wonder", enabled: true, transport: { type: "streamable_http", url: "https://wonder.example.invalid/mcp" } },
+    ] });
+
+    for (const [mode, reason] of [
+      ["shared-foreign", /unexpected MCP server: unlisted-connector/],
+      ["shared-disconnected-paper", /paper.*not connected/],
+      ["shared-disconnected-claude.ai Linear", /linear.*not connected/],
+    ]) {
+      await assert.rejects(start(mode), reason);
+      assert.deepEqual(registry(), {});
+      assert.equal(fs.existsSync(path.join(root, "attempts.json")), false);
+      const refusal = JSON.parse(fs.readFileSync(path.join(root, "launch-refusals", "MONO-999-a1.json")));
+      assert.match(refusal.action, reason);
+      assert.equal(refusal.attempt_registered, false);
+    }
+
+    await start("shared-connected");
+    const entry = registry()[request.issue];
+    const policy = JSON.parse(fs.readFileSync(entry.settingsFile));
+    const managed = JSON.parse(fs.readFileSync(entry.mcpConfigFile));
+    const observed = JSON.parse(fs.readFileSync(path.join(path.dirname(entry.settingsFile), "observed.json")));
+    assert.deepEqual(entry.mcpServers, ["linear", "paper", "wonder", "playwright"]);
+    assert.deepEqual(entry.missingMcpServers, ["missing", "codex-only"]);
+    assert.deepEqual(Object.keys(managed.mcpServers), ["paper", "playwright"]);
+    assert.deepEqual(managed.mcpServers.paper, { command: "/fixture/paper", args: ["local"] });
+    assert.deepEqual(policy.allowedMcpServers, [{ serverUrl: "https://mcp.linear.app/mcp" }, { serverName: "paper" },
+      { serverUrl: "https://wonder.example.invalid/mcp" }, { serverName: "playwright" }]);
+    assert.deepEqual(policy.sandbox.network.allowedDomains, ["*"]);
+    assert.equal(policy.sandbox.network.allowLocalBinding, false);
+    assert.ok(policy.permissions.allow.includes("WebSearch") && policy.permissions.allow.includes("WebFetch"));
+    assert.ok(observed.args.includes("--mcp-config") && observed.args.includes("--no-chrome"));
+    assert.match(observed.input, /MCP servers unavailable at startup.*missing, codex-only/);
+    assert.match(observed.input, /MCP list differs.*Only Codex: codex-only/);
+
+    const codex = workerTransport("codex-cli");
+    const { record, invocation } = await codex.prepareInvocation({ ...entry, linearPath: null, network_access: true, model_launch: {
+      model_parameter: "fixture-model", effort_parameter: "high",
+    } }, { roots: request.workerWritableRoots, reportsDir: path.join(root, "reports"), prompt: "fixture", catalogFile: path.join(root, "codex-models.json") }, process.env);
+    assert.deepEqual(record.mcpServers.filter(name => name !== "codex-only"), entry.mcpServers);
+    assert.deepEqual(record.missingMcpServers, ["missing"]);
+    assert.match(invocation.args.at(-1), /MCP servers unavailable at startup.*missing/);
+  });
+});
 
 for (const resume of [false, true]) test(`Claude managed permissions on ${resume ? "resume" : "launch"}`, async t => {
   await fixture(async ({ start, registry, root, request, runtime }) => {

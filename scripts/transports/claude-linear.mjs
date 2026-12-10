@@ -40,6 +40,7 @@ const probeKeys = ["HOME", "USER", "LOGNAME", "PATH", "SHELL", "LANG", "LC_ALL",
 
 // The server the worker sees, under its name in Claude's init event and its tool prefix.
 export function linearServer(linearPath) {
+  if (linearPath?.server) return linearPath.server;
   if (linearPath?.kind === "connector") return { name: CONNECTOR_NAME, prefix: "mcp__claude_ai_Linear__" };
   if (linearPath?.kind === "mcp") return { name: USER_SERVER, prefix: `mcp__${USER_SERVER}__` };
   return null;
@@ -80,15 +81,17 @@ function projectPlaces(cwd) {
 }
 // The `linear` server definition as Claude Code keeps it in ~/.claude.json: local scope (under the project path) wins
 // over user scope (top level), as in Claude Code. It goes to the worker through a 0600 file, never argv or workers.json.
-export function userServerDefinition({ cwd = process.cwd(), home = os.homedir() } = {}) {
-  let config; try { config = JSON.parse(fs.readFileSync(path.join(home, ".claude.json"), "utf8")); } catch { return null; }
-  for (const place of projectPlaces(cwd)) {
-    const server = config?.projects?.[place]?.mcpServers?.[USER_SERVER];
-    if (server) return { scope: "local", server };
-  }
-  const server = config?.mcpServers?.[USER_SERVER];
-  return server ? { scope: "user", server } : null;
+export function userServerLookup({ cwd = process.cwd(), home = os.homedir() } = {}) {
+  let config; try { config = JSON.parse(fs.readFileSync(path.join(home, ".claude.json"), "utf8")); } catch { return () => null; }
+  const local = [...projectPlaces(cwd)].map(place => config?.projects?.[place]?.mcpServers);
+  return name => {
+    const project = local.find(servers => Object.hasOwn(servers ?? {}, name) && servers[name]);
+    if (project) return { scope: "local", server: project[name] };
+    const server = Object.hasOwn(config?.mcpServers ?? {}, name) ? config.mcpServers[name] : null;
+    return server ? { scope: "user", server } : null;
+  };
 }
+export const userServerDefinition = context => userServerLookup(context)(USER_SERVER);
 export function userServerConfig({ cwd = process.cwd(), home = os.homedir(), scope } = {}) {
   const found = userServerDefinition({ cwd, home });
   return found && found.scope === scope ? found.server : null;
@@ -109,7 +112,7 @@ function projectShadow(cwd) {
 }
 const scopeOf = text => /^User config/i.test(text) ? "user" : /^Local config/i.test(text) ? "local" : null;
 
-function probeEnvironment(env) {
+export function probeEnvironment(env) {
   const probe = Object.fromEntries(probeKeys.filter(key => typeof env[key] === "string").map(key => [key, env[key]]));
   probe.USER ||= os.userInfo().username; // Claude finds its login in the Keychain by USER
   probe.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
