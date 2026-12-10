@@ -12,7 +12,7 @@ import { atomicJson, canonical, digest, readJson, identity, IDENTITY_FIELDS, wit
 import { configParseDeath } from "../transports/codex-linear.mjs";
 import { workerDeaths } from "./worker-deaths.mjs";
 import { validatePhase, requirePredecessors } from "../delivery-state.mjs";
-import { readLedger, inFlight, admissionFor, admitRound, requestDigest, validRoundRequest } from "../review-rounds.mjs";
+import { readLedger, inFlight, admissionFor, admitRound, requestDigest, validRoundRequest, collectionReceiptFiles } from "../review-rounds.mjs";
 import { checkIdea, IDEA_GATE_DEFAULT_SINCE } from '../idea-gate.mjs';
 import { readConfigFile, choicesBeside, withQaChoices } from '../settings.mjs';
 
@@ -343,7 +343,7 @@ const requestMismatch = (field, expected) => { throw new Error(`collection reque
 
 // Gate-side admission comparison: reads registry/dispatch/admission/history.
 // No launch lock, admission record or worker phase is created here.
-export function checkCollectionRequest(request) {
+export function checkCollectionRequest(request, { checkHistory = true } = {}) {
   const root = request.pins?.file ? path.dirname(path.dirname(path.dirname(request.pins.file))) : request.root;
   const registryFile = path.join(root, "workers.json");
   if (!fs.existsSync(registryFile) && !request.pins) {
@@ -376,8 +376,7 @@ export function checkCollectionRequest(request) {
   if (request.collect !== false && request.collect !== true) requestMismatch("collect", false);
   if(request.collect===true) {
     if(!admission)requestMismatch('admission','collector admission of the round request before collection');
-    if(collectionExecuted(pins,request.collectionId))
-      throw new Error('collection already executed; reconcile the same request with collect:false');
+    if (checkHistory) assertCollectionNotExecuted(request);
   }
   return pins;
 }
@@ -395,10 +394,9 @@ export function pinnedShipPolicy(request) {
     ...(pins.shipBotMode === 'own' ? { effectiveGreptileMode: greptileModeAtBase('own',
       () => readBaseConfig(request.worktree, pins.base, '.greptile/config.json')) } : {}) };
 }
-function collectionExecuted(pins,collectionId) {
-  const history=path.join(pins.evidenceRoot,'history');
-  return (fs.existsSync(history)?fs.readdirSync(history).filter(n=>n.endsWith('.json')):[])
-    .some(name=>readJson(path.join(history,name)).receipt?.collectionId===collectionId);
+export function assertCollectionNotExecuted(request) {
+  if (collectionReceiptFiles(request.evidenceRoot, request.collectionId, request.pins).length)
+    throw new Error('collection already executed; reconcile the same request with collect:false');
 }
 
 // The collector's admission transaction, serialized on launch.lock. A round request is
@@ -438,9 +436,14 @@ export function admitUnderLock(root, round, reportsDir = path.join(root, "report
 // review round reads it with the Issue; pins, risk and grants never change within an attempt.
 const taskChangesFile = pinsDirectory => path.join(pinsDirectory, "task-changes.json");
 const LINEAR_URL = /^https:\/\/linear\.app\/\S+$/u;
+export function requireControlDirectory(directory) {
+  const stat = fs.lstatSync(directory, { throwIfNoEntry: false });
+  if (stat && !stat.isDirectory()) throw new Error(`invalid attempt directory: ${directory}`);
+}
 export function taskChanges(pinsDirectory) {
+  requireControlDirectory(pinsDirectory);
   const file = taskChangesFile(pinsDirectory);
-  if (!fs.existsSync(file)) return [];
+  if (!fs.lstatSync(file, { throwIfNoEntry: false })) return [];
   const changes = readJson(file);
   if (!Array.isArray(changes) || changes.some((change, index) => change?.number !== index + 1 ||
       !LINEAR_URL.test(change.url ?? "") || typeof change.text !== "string" || !change.text.trim()))
@@ -463,8 +466,9 @@ const validRetry = (retry, index) => retry?.number === index + 1 && typeof retry
   Object.keys(retry).every(key => ["number", "recordedAt", "void"].includes(key)) &&
   (retry.void === undefined || (typeof retry.void === "string" && retry.void.trim() !== ""));
 export function reviewRetries(pinsDirectory) {
+  requireControlDirectory(pinsDirectory);
   const file = reviewRetriesFile(pinsDirectory);
-  if (!fs.existsSync(file)) return [];
+  if (!fs.lstatSync(file, { throwIfNoEntry: false })) return [];
   const retries = readJson(file);
   if (!Array.isArray(retries) || !retries.every(validRetry)) throw new Error("invalid review-retries.json");
   return retries;

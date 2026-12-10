@@ -1,5 +1,5 @@
 import './test-fixtures/host-slots-isolation.mjs';
-import { packLayout, canonical } from './runtime.mjs';
+import { atomicJson, packLayout, canonical } from './runtime.mjs';
 import { copyPluginFixture, writeWatcherFixture } from './plugin-fixture.mjs';
 import assert from "node:assert/strict";
 import { ideaDispatchFixture, ideaAttemptFixture } from './fixtures/idea-dispatch.mjs';
@@ -777,6 +777,9 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     else process.env.MONO_FAKE_CODEX_LINEAR = oldMcpProbe;
     if (livePid) { try { process.kill(livePid, "SIGTERM"); } catch { /* already exited */ } }
     // MONO-463: detached worker children never outlive the test.
+    // Retire the fixture entry so its collector exits before the scratch tree disappears.
+    const registryFile = path.join(state, "workers.json");
+    if (fs.existsSync(registryFile)) atomicJson(registryFile, {});
     const leaked = await reapScratch(root, { graceMs: 20_000 });
     fs.rmSync(root, { recursive: true, force: true });
     if (passed) assert.deepEqual(leaked.map(row => row.command), [], "no fixture child outlives its test");

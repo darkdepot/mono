@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { atomicJson, canonical, digest, readJson, lockTreeDead, syncDir, processTable, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
+import { atomicJson, canonical, digest, readJson, lockTreeDead, syncDir, processStart, processTable, resolvedLocation, withLockSync, REVIEW_PRODUCER } from "./runtime.mjs";
 import { greptileModeAtBase, readBaseConfig } from "./settings.mjs";
 import { acceptedScreenRemarks, addRemarks, screenRoundStatus } from "./qa-remarks.mjs";
 import { compareScreens, readScreenDesign, screenCaptureDigest, screenHoldingDetails, screenRemarkIssues, selectedScreenFiles } from "./qa-screen.mjs";
@@ -16,12 +16,44 @@ export const roundRequestName = (issue, attempt) => `${issue}-round-a${attempt}.
 export const roundsDirectory = (root, issue, attempt) => path.join(root, "consumed", `${issue}-a${attempt}`, "rounds");
 export const collectorLock = (root, issue, attempt) => path.join(root, "reports", `${issue}-collector-a${attempt}.lock`);
 export const requestDigest = request => digest({ ...request, collect: false });
+export function receiptMatchesCollection(receipt, collectionId, pins) {
+  return !!receipt && receipt.collectionId === collectionId && canonical(receipt.pins ?? null) === canonical(pins ?? null);
+}
+export function directoryEntries(directory) {
+  try { return fs.readdirSync(directory); }
+  catch (error) { if (error.code === "ENOENT") return []; throw error; }
+}
+export function collectionReceiptFiles(evidenceRoot, collectionId, pins) {
+  const history = path.join(evidenceRoot, "history");
+  return directoryEntries(history).filter(name => name.endsWith(".json"))
+    .map(name => path.join(history, name))
+    .filter(file => fs.lstatSync(file).isFile() && receiptMatchesCollection(readJson(file).receipt, collectionId, pins));
+}
 // Host verification (pinned hostVerification): the marker exists while the collection's host run may still
 // write; a receipt for that collection is untrusted until the gate removes it after its evidence check.
 // The marker holds the run's process group and the evidence snapshot taken before it started, so the
 // gate (normal end) and collector recovery (gate died mid-run) settle the same way.
 export const hostRunMarker = (evidenceRoot, collectionId) =>
   path.join(evidenceRoot, "verification", `${collectionId.replace(/[^A-Za-z0-9.-]+/g, "-")}.running`);
+function readRunRecord(file) {
+  try {
+    const record = readJson(file);
+    if (!record || typeof record !== "object" || Array.isArray(record)) throw new Error(`invalid record: ${file}`);
+    return record;
+  }
+  catch (error) { if (error.code === "ENOENT") return null; throw error; }
+}
+export function ownsHostRun(evidenceRoot, collectionId, pinsFile) {
+  const state = readRunRecord(hostRunMarker(evidenceRoot, collectionId));
+  return !!state && state.collectionId === collectionId && state.pinsFile === pinsFile;
+}
+export function receiptHasOpenHostRun(evidenceRoot, receipt) {
+  const marker = hostRunMarker(evidenceRoot, receipt?.collectionId ?? "");
+  try {
+    const state = readRunRecord(marker);
+    return !!state && (!state.pinsFile || (state.collectionId === receipt?.collectionId && state.pinsFile === receipt?.pins?.file));
+  } catch { return true; }
+}
 // The clean checkout of the request's committed head that the host run executes in (a repository of its own, never
 // the worker's working copy). Derived like the marker, so recovery never removes a path read from a file.
 export const hostRunCheckout = (evidenceRoot, collectionId) => hostRunMarker(evidenceRoot, collectionId).replace(/\.running$/, ".checkout");
@@ -36,66 +68,184 @@ const attemptOf = (receiptPins, pinsFile) => typeof receiptPins === "string" && 
 const issueOf = file => /^([A-Z][A-Z0-9]*-[1-9][0-9]*)-a[1-9][0-9]*$/.exec(path.basename(path.dirname(file)))?.[1];
 const issueOfAttempt = (receiptPins, pinsFile) => typeof receiptPins === "string" && path.dirname(path.dirname(receiptPins)) === path.dirname(path.dirname(pinsFile)) &&
   !!issueOf(pinsFile) && issueOf(receiptPins) === issueOf(pinsFile);
-// Receipts a host run could plant or edit: history (append-only for every attempt) and the head receipts.
-// While the run is going only this attempt's collection writes receipts bound to its pins, so a changed
-// history file, or a new or changed receipt bound to these pins, means the run touched the evidence.
-// Head receipts of other attempts may be replaced legitimately meanwhile and are not judged.
+// A host run covers every pinned history directory. No collection writes history until the marker closes.
+// The mutable head receipts still belong to their individual attempts. Legacy snapshots use the original
+// history scope and preserve only bytes they actually captured.
 // MONO-483: the attempt's host-owned control files beside the launch pins (task-changes.json, review-retries.json)
 // are judged too: the run has host rights, and a planted task change or review retry would steer the review gate.
 const CONTROL_FILES = ["task-changes.json", "task-changes-editorial.json", "review-retries.json",
   "late-pr-replies.json", "worker-deaths.json", "green-ship.json"];
+const isForeignHead = record => record?.ours === false && record.history === false && !record.cache;
 // The filename reserves this host-owned record even if a run supplies invalid JSON or another binding.
 const GREPTILE_DECISION_FILE = /^[a-f0-9]{40}\.greptile-[a-f0-9]{64}\.json$/;
+const accessDenied = error => error.code === "EACCES" || error.code === "EPERM";
+// The caller supplies only readable history from this head file's evidence root.
+// Snapshot ownership is deliberately ignored: covered history is protected regardless of its pins.
+export function foreignHeadSources(file, error, pinsFile, history) {
+  const head = path.basename(file, ".json");
+  if (!accessDenied(error) || !/^[a-f0-9]{40}$/u.test(head)) return [];
+  const matching = history.filter(({ receipt }) => receipt?.head === head);
+  if (matching.some(({ receipt }) => attemptOf(receipt.pins?.file, pinsFile))) return [];
+  return matching.filter(({ receipt }) => typeof receipt.pins?.file === "string" && path.isAbsolute(receipt.pins.file));
+}
 // Control files whose entries a refused startup may void during the run: each is restored under its own lock.
 const VOIDABLE = { "review-retries.json": "review-retries.lock" };
 // MONO-482 review: the run's host rights reach every attempt of the root, so the control files of every attempt
 // directory under dispatch/ are judged (a later attempt's directory created during the run too), not only its own.
-const attemptDirectories = pinsFile => {
+const attemptDirectories = (pinsFile, reader) => {
   const own = path.dirname(pinsFile), dispatch = path.dirname(own);
-  let names = [];
-  try { names = fs.readdirSync(dispatch); } catch {}
-  const dirs = names.map(name => path.join(dispatch, name)).filter(dir => { try { return fs.lstatSync(dir).isDirectory(); } catch { return false; } });
+  const stat = reader.stat(dispatch);
+  if (stat && !stat.isDirectory()) { reader.invalidDirectory(dispatch); return []; }
+  if (!stat) return [];
+  const dirs = reader.names(dispatch).map(name => path.join(dispatch, name));
   return [...new Set([own, ...dirs])].sort();
 };
 const controlLabel = (file, pinsFile) => path.dirname(file) === path.dirname(pinsFile) ? path.basename(file) : `${path.basename(path.dirname(file))}/${path.basename(file)}`;
-export function evidenceSnapshot(evidenceRoot, pinsFile) {
-  const files = [];
-  for (const directory of attemptDirectories(pinsFile)) for (const name of CONTROL_FILES) {
-    const file = path.join(directory, name);
-    let bytes; try { if (!fs.lstatSync(file).isFile()) { files.push([file, { hash: "irregular", ours: true, history: false, control: true }]); continue; } bytes = fs.readFileSync(file); } catch { continue; }
-    files.push([file, { hash: crypto.createHash("sha256").update(bytes).digest("hex"), ours: true, history: false, control: true, bytes: bytes.toString("base64") }]);
+
+function evidenceReader({ onError, onRepair, onDirectory, known = new Map(), classifyUnreadableHeads = false } = {}) {
+  const knownChildren = new Map();
+  for (const [file, record] of known) {
+    const paths = record.control ? [file, path.dirname(file)] : [file];
+    for (const candidate of paths) {
+      const directory = path.dirname(candidate);
+      if (!knownChildren.has(directory)) knownChildren.set(directory, new Set());
+      knownChildren.get(directory).add(path.basename(candidate));
+    }
   }
-  files.push(...reviewGroupsSnapshot(evidenceRoot, pinsFile));
-  for (const directory of [evidenceRoot, path.join(evidenceRoot, "history")]) {
-    if (!fs.existsSync(directory)) continue;
-    for (const name of fs.readdirSync(directory).filter(name => name.endsWith(".json"))) {
-      const file = path.join(directory, name);
-      const history = directory === path.join(evidenceRoot, "history");
-      const decision = !history && GREPTILE_DECISION_FILE.test(name);
-      let bytes;
-      try {
-        if (!fs.lstatSync(file).isFile()) {
-          if (decision) files.push([file, { hash: "irregular", ours: true, history, decision }]);
-          continue;
+  const failed = (file, error) => {
+    if (!onError) throw error;
+    onError(file, error);
+  };
+  return {
+    classifyUnreadableHeads,
+    skippedHead(file) { return known.get(file)?.foreignHistoryHashes !== undefined; },
+    invalidDirectory(file) { failed(file, new Error(`invalid evidence directory: ${file}`)); },
+    stat(file, covered = true) {
+      let stat;
+      try { stat = fs.lstatSync(file, { throwIfNoEntry: false }); }
+      catch (error) { failed(file, error); return null; }
+      if (covered && stat?.isDirectory() && stat.uid === process.getuid?.()) onDirectory?.(file, stat.mode & 0o7777);
+      if (onRepair && (covered || known.get(file)?.ours) && stat && stat.uid === process.getuid?.()) {
+        // A hard-linked file may also name an inode outside the snapshot.
+        const currentMode = stat.mode & 0o7777;
+        if (stat.isFile() && (currentMode & 0o400)) return stat;
+        const mode = stat.isDirectory() ? 0o700 : stat.isFile() && stat.nlink === 1 ? 0o600 : 0;
+        if ((currentMode & mode) !== mode) {
+          try {
+            fs.chmodSync(file, currentMode | mode);
+            // A directory we could already read and traverse only needed temporary write access.
+            onRepair(file, stat.isDirectory() && (currentMode & 0o500) === 0o500 ? currentMode : undefined);
+          }
+          catch (error) { failed(file, error); }
         }
-        bytes = fs.readFileSync(file);
-      } catch { continue; }
-      let ours = decision;
-      if (!decision) {
-        try { const pins = JSON.parse(bytes).receipt?.pins?.file; ours = attemptOf(pins, pinsFile) || (history && issueOfAttempt(pins, pinsFile)); } catch {}
       }
-      files.push([file, { hash: crypto.createHash("sha256").update(bytes).digest("hex"), ours, history,
-        ...(decision ? { decision } : {}), ...(ours ? { bytes: bytes.toString("base64") } : {}) }]);
+      return stat;
+    },
+    names(directory) {
+      try { return fs.readdirSync(directory); }
+      catch (error) {
+        failed(directory, error);
+        // The folder remains unresolved. Its known entries can still be checked by name.
+        return [...(knownChildren.get(directory) ?? [])];
+      }
+    },
+    bytes(file, skipReadError) {
+      try { return fs.readFileSync(file); }
+      catch (error) {
+        if (!(isForeignHead(known.get(file)) && accessDenied(error)) && !skipReadError?.(error)) failed(file, error);
+        return null;
+      }
+    },
+  };
+}
+
+export function evidenceSnapshot(evidenceRoot, pinsFile, historyDirectories = null, reader = evidenceReader()) {
+  const files = [];
+  for (const directory of attemptDirectories(pinsFile, reader)) {
+    const stat = reader.stat(directory);
+    if (!stat) continue;
+    if (!stat.isDirectory()) {
+      if (directory === path.dirname(pinsFile) || issueOf(path.join(directory, "pins.json"))) {
+        files.push([directory, { hash: "irregular", ours: true, attemptDirectory: true }]);
+      }
+      continue;
+    }
+    for (const name of CONTROL_FILES) {
+      const file = path.join(directory, name), stat = reader.stat(file);
+      if (!stat) continue;
+      const bytes = stat.isFile() ? reader.bytes(file) : null;
+      files.push([file, { ...snapshotBytes(stat, bytes, true), ours: true, history: false, control: true }]);
+    }
+  }
+  if (reader.stat(evidenceRoot)?.isDirectory()) files.push(...reviewGroupsSnapshot(evidenceRoot, pinsFile, reader));
+  const ownHistory = path.join(evidenceRoot, "history"), historyReceipts = [];
+  const historyLocations = new Set(historyDirectories ?? [ownHistory]);
+  for (const directory of new Set([...historyLocations, evidenceRoot])) {
+    if (historyLocations.has(directory)) {
+      const parent = path.dirname(directory), parentStat = reader.stat(parent);
+      if (parentStat && !parentStat.isDirectory()) reader.invalidDirectory(parent);
+      if (!parentStat?.isDirectory()) continue;
+    }
+    const stat = reader.stat(directory);
+    if (!stat) continue;
+    const history = historyLocations.has(directory), coveredHistory = history && historyDirectories !== null;
+    if (!stat.isDirectory()) { reader.invalidDirectory(directory); continue; }
+    for (const name of reader.names(directory).filter(name => name.endsWith(".json"))) {
+      const file = path.join(directory, name);
+      const decision = !history && GREPTILE_DECISION_FILE.test(name);
+      const entry = reader.stat(file, decision || coveredHistory);
+      if (!entry || (!entry.isFile() && !decision && !coveredHistory && !reader.skippedHead(file))) continue;
+      let foreignHistoryHashes;
+      const classify = reader.classifyUnreadableHeads && !history && !decision ? error => {
+        const sources = foreignHeadSources(file, error, pinsFile, historyReceipts);
+        if (!sources.length) return false;
+        foreignHistoryHashes = [...new Set(sources.map(source => source.hash))];
+        return true;
+      } : undefined;
+      const bytes = entry.isFile() ? reader.bytes(file, classify) : null;
+      let ours = decision || coveredHistory;
+      const indexHistory = reader.classifyUnreadableHeads && directory === ownHistory;
+      let receipt;
+      if (bytes && (!ours || indexHistory)) {
+        try { receipt = JSON.parse(bytes)?.receipt; } catch {}
+      }
+      if (!ours && receipt) {
+        const pins = receipt.pins?.file;
+        ours = attemptOf(pins, pinsFile) || (history && issueOfAttempt(pins, pinsFile));
+      }
+      const snapshot = snapshotBytes(entry, bytes, ours);
+      if (indexHistory && receipt) historyReceipts.push({ receipt, hash: snapshot.hash });
+      files.push([file, { ...snapshot, ours, history, ...(decision ? { decision } : {}),
+        ...(foreignHistoryHashes ? { foreignHistoryHashes } : {}) }]);
     }
   }
   return files;
+}
+
+function snapshotBytes(stat, bytes, keepBytes) {
+  if (!bytes) return { hash: stat.isFile() ? "unreadable" : "irregular" };
+  return { hash: crypto.createHash("sha256").update(bytes).digest("hex"),
+    ...(keepBytes ? { bytes: bytes.toString("base64"), mode: stat.mode & 0o7777 } : {}) };
+}
+
+function restoreFileMode(file, mode) {
+  if (mode === undefined) return; // Legacy marks did not record permissions.
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile()) throw new Error(`invalid evidence file: ${file}`);
+  if ((stat.mode & 0o7777) === mode) return;
+  if (stat.nlink !== 1) throw new Error(`linked evidence file: ${file}`);
+  fs.chmodSync(file, mode);
 }
 // The snapshot of review-retries.json goes back under its own lock, but a void the current file
 // carries for the same entry is kept: a void only narrows what an entry may do (a refused startup may void it during the host run).
 function restoreVoidable(file, bytes) {
   withLockSync(path.join(path.dirname(file), VOIDABLE[path.basename(file)]), () => {
     const old = JSON.parse(Buffer.from(bytes, "base64").toString("utf8"));
-    let current = []; try { current = fs.lstatSync(file).isFile() ? JSON.parse(fs.readFileSync(file, "utf8")) : []; } catch {}
+    let current = [];
+    if (fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) {
+      try { current = readJson(file); }
+      catch (error) { if (!(error instanceof SyntaxError) && error.code !== "ENOENT") throw error; }
+    }
     const voided = new Map((Array.isArray(current) ? current : []).filter(item => typeof item?.void === "string").map(item => [`${item.number}@${item.recordedAt}`, item.void]));
     const restored = Array.isArray(old) ? old.map(item => voided.has(`${item?.number}@${item?.recordedAt}`) && item.void === undefined ? { ...item, void: voided.get(`${item.number}@${item.recordedAt}`) } : item) : old;
     fs.rmSync(file, { recursive: true, force: true });
@@ -103,41 +253,153 @@ function restoreVoidable(file, bytes) {
     if (canonical(restored) === canonical(old)) fs.writeFileSync(file, Buffer.from(bytes, "base64"), { flag: "wx" }); else atomicJson(file, restored);
   });
 }
-// Puts this attempt's earlier receipts back and quarantines new ones bound to it; returns what changed.
-export function evidenceTouched(snapshot, evidenceRoot, pinsFile) {
-  const before = new Map(snapshot), after = new Map(evidenceSnapshot(evidenceRoot, pinsFile)), touched = [];
+// Restore earlier evidence and quarantine additions within the scope recorded by the marker.
+export function evidenceTouched(snapshot, evidenceRoot, pinsFile, historyDirectories = null) {
+  return reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories).touched;
+}
+
+function reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories, afterRestore) {
+  if (historyDirectories) evidenceRoot = resolvedLocation(evidenceRoot);
+  const touched = [];
+  const before = new Map(), directoryModes = new Map();
+  for (const [file, record] of snapshot) {
+    if (record.hash === "directory") directoryModes.set(file, record.mode);
+    else before.set(file, record);
+  }
+  const failures = new Set(), repaired = new Set(), directoryModesToRestore = new Map();
+  const reader = evidenceReader({
+    known: before,
+    onError: file => failures.add(file),
+    onDirectory(file, mode) {
+      const original = directoryModes.get(file);
+      if (original !== undefined && original !== mode && !directoryModesToRestore.has(file)) directoryModesToRestore.set(file, original);
+    },
+    onRepair(file, mode) {
+      if (mode === undefined || directoryModesToRestore.has(file)) repaired.add(file);
+      else directoryModesToRestore.set(file, mode);
+    },
+  });
+  const restore = (file, action) => {
+    try { action(); failures.delete(file); } catch { failures.add(file); }
+  };
+  const verification = path.join(evidenceRoot, "verification");
+  if (directoryModes.has(verification) && reader.stat(evidenceRoot)?.isDirectory()) {
+    const stat = reader.stat(verification);
+    if (stat && !stat.isDirectory()) reader.invalidDirectory(verification);
+  }
+  // Repair the parent before visiting a history folder, including when one pinned root is another root's history.
+  const histories = [...(historyDirectories ?? [])].sort((left, right) => left.length - right.length);
+  for (const directory of histories) {
+    if (!reader.stat(path.dirname(directory))?.isDirectory()) continue;
+    const stat = reader.stat(directory);
+    if (stat && !stat.isDirectory()) {
+      touched.push(path.relative(evidenceRoot, directory));
+      restore(directory, () => quarantine(path.dirname(directory), directory));
+    }
+  }
+  const after = new Map(evidenceSnapshot(evidenceRoot, pinsFile, historyDirectories, reader));
+  const quarantineRecord = (file, record) => quarantine(record.history && historyDirectories ? path.dirname(path.dirname(file)) : evidenceRoot, file);
+  function quarantine(root, file) {
+    const rootStat = reader.stat(root), directory = path.join(root, "quarantine");
+    if (rootStat && !rootStat.isDirectory()) throw new Error(`quarantine root unavailable: ${root}`);
+    const stat = reader.stat(directory);
+    if ((stat && !stat.isDirectory()) || failures.has(directory)) throw new Error(`quarantine unavailable: ${directory}`);
+    quarantineEvidence(root, file);
+  }
   // MONO-494 review: saved review groups of every attempt are discarded on any change, never put back: a missing cache
   // only costs a rerun, a planted one would pass unreviewed work. This attempt's (or an irregular entry) is touched evidence.
   const label = file => path.relative(evidenceRoot, file);
+  const remove = file => fs.rmSync(file, { recursive: true, force: true });
+  // Move only the irregular entry before recovering controls. Its target may hold unrelated data.
+  for (const [file, now] of after) {
+    if (!now.attemptDirectory) continue;
+    touched.push(label(file));
+    restore(file, () => quarantine(evidenceRoot, file));
+  }
   for (const [file, old] of before) {
     if (!old.cache) continue;
     const now = after.get(file);
     if (now?.hash === old.hash && old.hash !== "irregular") continue;
-    fs.rmSync(file, { recursive: true, force: true });
+    restore(file, () => remove(file));
     if (old.ours || now?.ours || old.hash === "irregular" || now?.hash === "irregular" || !now) touched.push(label(file));
   }
   for (const [file, now] of after) {
     if (!now.cache || before.has(file)) continue;
-    fs.rmSync(file, { recursive: true, force: true });
+    restore(file, () => remove(file));
     if (now.ours || now.hash === "irregular") touched.push(label(file));
   }
   for (const [file, old] of before) {
-    if (old.cache) continue;
+    if (old.cache || old.attemptDirectory) continue;
     const now = after.get(file);
-    if (now?.hash === old.hash || (!old.history && !old.control && !old.decision && !now?.ours)) continue;
+    // A head skipped at opening has no saved bytes. Compare against the history
+    // fingerprints captured at opening, never against history read during settlement.
+    if (old.foreignHistoryHashes) {
+      if ((now?.hash === "unreadable" && !failures.has(file)) || old.foreignHistoryHashes.includes(now?.hash)) continue;
+      touched.push(label(file));
+      if (now) restore(file, () => quarantineRecord(file, now));
+      continue;
+    }
+    if (now?.hash === old.hash) {
+      if (now.mode !== old.mode || repaired.has(file)) restore(file, () => restoreFileMode(file, old.mode));
+      continue;
+    }
+    const unreadableOwnReceipt = old.ours && now?.hash === "unreadable";
+    if (!(old.history || old.control || old.decision || now?.ours || unreadableOwnReceipt)) continue;
     touched.push(old.control ? controlLabel(file, pinsFile) : path.relative(evidenceRoot, file));
-    if (old.control && VOIDABLE[path.basename(file)] && old.bytes !== undefined) restoreVoidable(file, old.bytes);
-    else if (old.ours && old.bytes !== undefined) { fs.rmSync(file, { recursive: true, force: true }); fs.writeFileSync(file, Buffer.from(old.bytes, "base64"), { flag: "wx" }); }
-    else if (old.control || old.decision) fs.rmSync(file, { recursive: true, force: true });
-    else if (now?.ours) quarantineEvidence(evidenceRoot, file);
+    const voidable = old.control && VOIDABLE[path.basename(file)];
+    if (voidable && failures.has(file)) continue; // Leave the marker open until any current voids can be preserved.
+    restore(file, () => {
+      const parent = path.dirname(file), stat = fs.lstatSync(parent, { throwIfNoEntry: false });
+      if (stat && !stat.isDirectory()) throw new Error(`invalid evidence directory: ${parent}`);
+      if (old.ours && old.bytes !== undefined) {
+        if (voidable) restoreVoidable(file, old.bytes);
+        else {
+          if (!stat && old.history && historyDirectories) {
+            const firstCreated = fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
+            if (firstCreated) {
+              // Keep the new folders writable until all receipts have been restored.
+              for (let directory = parent; ; directory = path.dirname(directory)) {
+                const mode = directoryModes.get(directory);
+                if (mode !== undefined) directoryModesToRestore.set(directory, mode);
+                if (directory === firstCreated) break;
+              }
+            }
+          }
+          remove(file);
+          fs.writeFileSync(file, Buffer.from(old.bytes, "base64"), { flag: "wx" });
+        }
+        restoreFileMode(file, old.mode);
+      } else if (old.control || old.decision) remove(file);
+      else if (now?.ours) quarantineRecord(file, now);
+    });
   }
   for (const [file, now] of after) {
-    if (now.cache || before.has(file) || !now.ours) continue;
+    if (now.cache || now.attemptDirectory || before.has(file) || !now.ours) continue;
     // A control file created during the run is moved aside into the evidence quarantine.
     touched.push(now.control ? controlLabel(file, pinsFile) : path.relative(evidenceRoot, file));
-    if (now.control && now.bytes === undefined) fs.rmSync(file, { recursive: true, force: true }); else quarantineEvidence(evidenceRoot, file);
+    restore(file, () => {
+      if (now.control && now.bytes === undefined) remove(file); else quarantineRecord(file, now);
+    });
   }
-  return touched.length ? `evidence changed during host verification: ${touched.join(", ")}` : null;
+  for (const file of repaired) {
+    if (before.get(file)?.mode !== undefined) continue;
+    if ((before.has(file) || after.has(file)) && !(before.get(file)?.ours || after.get(file)?.ours)) continue;
+    touched.push(label(file));
+  }
+  try {
+    if (!failures.size) afterRestore?.(restore);
+  } finally {
+    // Restore children first so restoring a parent cannot block access to them.
+    for (const [directory, mode] of [...directoryModesToRestore].sort(([left], [right]) => right.length - left.length)) {
+      try {
+        if (!fs.lstatSync(directory).isDirectory()) throw new Error(`invalid evidence directory: ${directory}`);
+        fs.chmodSync(directory, mode);
+      } catch { failures.add(directory); }
+    }
+  }
+  for (const file of failures) touched.push(`${label(file)} (unavailable)`);
+  return { touched: touched.length ? `evidence changed during host verification: ${[...new Set(touched)].join(", ")}` : null,
+    incomplete: failures.size > 0 };
 }
 // MONO-482 review: the marker and its snapshot are written under the root's launch.lock, the lock every resume that
 // writes a control file holds from its check to its write; such a resume refuses while any host run of the root is
@@ -173,18 +435,80 @@ export function withHostRunLock(root, action, { exclusive = false } = {}) {
 
 function dispatchPinPaths(root) {
   const dispatch = path.join(root, "dispatch");
-  return (fs.existsSync(dispatch) ? fs.readdirSync(dispatch) : []).map(name => path.join(dispatch, name, "pins.json"));
+  return directoryEntries(dispatch).map(name => path.join(dispatch, name, "pins.json")).filter(issueOf);
+}
+
+function evidenceRoots(root) {
+  const roots = new Set();
+  for (const pinsFile of dispatchPinPaths(root)) {
+    const evidenceRoot = readRunRecord(pinsFile)?.evidenceRoot;
+    if (typeof evidenceRoot === "string" && path.isAbsolute(evidenceRoot)) roots.add(evidenceRoot);
+  }
+  return roots;
+}
+
+export class RoundWaiting extends Error {}
+const collectionRunFile = pinsFile => path.join(hostRunRoot(pinsFile), "consumed", path.basename(path.dirname(pinsFile)), "collection-running.json");
+function collectionIsRunning(run) {
+  try {
+    return [run.owner, run.gate].some(identity => identity && !lockTreeDead(identity));
+  } catch { return true; }
+}
+function runningCollection(root, conflicts) {
+  const consumed = path.join(root, "consumed");
+  return directoryEntries(consumed)
+    .filter(name => /^[A-Z][A-Z0-9]*-\d+-a[1-9][0-9]*$/.test(name))
+    .map(name => readRunRecord(path.join(consumed, name, "collection-running.json")))
+    .find(run => run && conflicts(run) && collectionIsRunning(run));
+}
+
+// The collector reserves the attempt from its first history read through receipt reconciliation.
+// A released gate can hold the reservation after its collector exits. The direct gate entry point
+// reserves on its own, or joins the collector that registered its process before release.
+export function beginCollection(pins, collectionId, hostVerification, { gate = false } = {}) {
+  const pinsFile = pins.file, root = hostRunRoot(pinsFile), file = collectionRunFile(pinsFile);
+  const procStart = processStart(process.pid);
+  if (!procStart) throw new Error("collection process incarnation unavailable");
+  const run = { pins, collectionId, hostVerification, owner: { pid: process.pid, procStart, processGroup: process.pid }, gate: null };
+  return withLockSync(path.join(root, "launch.lock"), () => {
+    const previous = readRunRecord(file);
+    if (gate && previous?.gate?.pid === process.pid && previous.gate.procStart === procStart &&
+        previous.collectionId === collectionId && canonical(previous.pins) === canonical(pins)) return null;
+    let markers;
+    try {
+      settleRetiredHostRunsSync(root);
+      markers = hostRunsInProgress(root);
+    } catch (error) {
+      if (error.code === "EHOSTRUN") throw new RoundWaiting(error.message);
+      throw error;
+    }
+    const foreign = markers.find(marker => {
+      try { return readRunRecord(marker)?.pinsFile !== pinsFile; } catch { return true; }
+    });
+    if (foreign) throw new RoundWaiting(`host verification ${path.basename(foreign, ".running")} waiting for another attempt to settle`);
+    const active = runningCollection(root, other => other.pins.file === pinsFile || hostVerification || other.hostVerification);
+    if (active) throw new RoundWaiting(`collection ${active.collectionId} waiting for ${path.basename(path.dirname(active.pins.file))} to finish`);
+    atomicJson(file, run);
+    return {
+      registerGate(identity) { run.gate = identity; atomicJson(file, run); },
+      end(keepGate) {
+        if (keepGate && run.gate) atomicJson(file, { ...run, owner: null });
+        else fs.rmSync(file, { force: true });
+      },
+    };
+  });
 }
 
 export const needsGreptileDecision = pins => greptileModeAtBase(pins.shipBotMode,
   () => readBaseConfig(pins.worktree, pins.base, ".greptile/config.json")) === "on-demand";
 
 function hostRunNeedsShipLock(root) {
-  return dispatchPinPaths(root).some(file => {
-    if (!fs.existsSync(file)) return false;
-    try { return needsGreptileDecision(readJson(file)); }
-    catch { return true; }
-  });
+  try {
+    return dispatchPinPaths(root).some(file => {
+      const pins = readRunRecord(file);
+      return pins && needsGreptileDecision(pins);
+    });
+  } catch { return true; }
 }
 
 export function openHostRun(evidenceRoot, collectionId, pinsFile, options) {
@@ -194,13 +518,36 @@ export function openHostRun(evidenceRoot, collectionId, pinsFile, options) {
     const open = hostRunsInProgress(root);
     if (open.length) throw new HostRunBusy(`host verification ${path.basename(open[0], ".running")} is running or unrecovered in this orchestrator root; ` +
       "nothing ran and no round is spent, request this head again after it ends");
+    const collecting = runningCollection(root, run => run.pins.file !== pinsFile);
+    if (collecting) throw new HostRunBusy(`collection ${collecting.collectionId} is running for another attempt; ` +
+      "nothing ran and no round is spent, request this head again after it ends");
+    const snapshotRoot = resolvedLocation(evidenceRoot);
+    const coveredRoots = new Set([snapshotRoot, ...Array.from(evidenceRoots(root), resolvedLocation)]);
+    const historyDirectories = Array.from(coveredRoots, directory => path.join(directory, "history"));
     fs.mkdirSync(path.dirname(marker), { recursive: true });
-    atomicJson(marker, { collectionId, pinsFile, group: null, startedAt: new Date().toISOString(), snapshot: evidenceSnapshot(evidenceRoot, pinsFile) });
+    const startedAt = new Date().toISOString();
+    // Record modes alongside file snapshots so settlement can distinguish an existing read-only directory from lost access.
+    const directories = new Map();
+    const reader = evidenceReader({
+      classifyUnreadableHeads: true,
+      onDirectory: (file, mode) => directories.set(file, { hash: "directory", mode }),
+    });
+    reader.stat(path.join(snapshotRoot, "verification"));
+    const snapshot = evidenceSnapshot(snapshotRoot, pinsFile, historyDirectories, reader);
+    for (const [file] of snapshot) directories.delete(file);
+    const state = { collectionId, pinsFile, group: null, startedAt, historyDirectories,
+      snapshot: snapshot.concat([...directories]) };
+    atomicJson(marker, state);
+    options?.onOpen?.(state);
     return marker;
   };
   // The launch lock keeps an undispatched reader from starting before an unguarded marker becomes visible.
   return withLockSync(path.join(root, "launch.lock"), () => hostRunNeedsShipLock(root)
     ? withHostRunLock(root, openMarker, { exclusive: true }) : openMarker(), options);
+}
+function retiredHostRun(root, registry, pinsFile) {
+  const named = typeof pinsFile === "string" && /^([A-Z][A-Z0-9]*-\d+)-a([1-9][0-9]*)$/u.exec(path.basename(path.dirname(pinsFile)));
+  return named && hostRunRoot(pinsFile) === root && registry[named[1]]?.attempt !== Number(named[2]);
 }
 // A marker is recovered by its attempt's collector (recoverHostRun once its gate is dead). An attempt no longer in the
 // registry has no collector left: the next opening settles its marker here, under launch.lock. Only a marker that names
@@ -210,8 +557,7 @@ export function settleRetiredHostRunsSync(root) {
   try { registry = readJson(path.join(root, "workers.json")); } catch { return; }
   for (const marker of hostRunsInProgress(root)) {
     let state; try { state = readJson(marker); } catch { continue; }
-    const named = typeof state.pinsFile === "string" && /^([A-Z][A-Z0-9]*-\d+)-a([1-9][0-9]*)$/u.exec(path.basename(path.dirname(state.pinsFile)));
-    if (!named || path.dirname(path.dirname(path.dirname(state.pinsFile))) !== root || registry[named[1]]?.attempt === Number(named[2])) continue;
+    if (!retiredHostRun(root, registry, state.pinsFile)) continue;
     if (state.group !== null) {
       // Like stopHostGroup: a live leader with another start identity means the run's group ended and its id was reused.
       let live = true;
@@ -222,20 +568,22 @@ export function settleRetiredHostRunsSync(root) {
       if (live) continue;
     }
     const evidenceRoot = path.dirname(path.dirname(marker));
-    removeHostCheckout(evidenceRoot, state.collectionId);
-    evidenceTouched(state.snapshot ?? [], evidenceRoot, state.pinsFile);
-    fs.rmSync(marker, { force: true });
+    const checkout = hostRunCheckout(evidenceRoot, state.collectionId);
+    const settled = reconcileEvidence(state.snapshot ?? [], evidenceRoot, state.pinsFile, state.historyDirectories,
+      restore => restore(checkout, () => removeHostCheckout(evidenceRoot, state.collectionId)));
+    if (!settled.incomplete) fs.rmSync(marker, { force: true });
   }
 }
 // The host-run markers of every attempt of the root (each attempt's pinned evidence root).
 export function hostRunsInProgress(root) {
-  const roots = new Set(), markers = [];
-  for (const pinsFile of dispatchPinPaths(root)) {
-    try { const evidenceRoot = readJson(pinsFile).evidenceRoot; if (typeof evidenceRoot === "string" && path.isAbsolute(evidenceRoot)) roots.add(evidenceRoot); } catch {}
-  }
-  for (const evidenceRoot of roots) {
-    const directory = path.join(evidenceRoot, "verification");
-    for (const name of fs.existsSync(directory) ? fs.readdirSync(directory).filter(name => name.endsWith(".running")).sort() : []) markers.push(path.join(directory, name));
+  const markers = [];
+  try {
+    for (const evidenceRoot of evidenceRoots(root)) {
+      const directory = path.join(evidenceRoot, "verification");
+      for (const name of directoryEntries(directory).filter(name => name.endsWith(".running")).sort()) markers.push(path.join(directory, name));
+    }
+  } catch (error) {
+    throw new HostRunBusy(`host verification markers unavailable; wait for evidence access to be restored: ${error.message}`);
   }
   return markers;
 }
@@ -257,12 +605,12 @@ export async function stopHostGroup(group, procStart = null) {
 // Collector recovery after a gate that died during its host run: stop the group (or refuse while it may live),
 // remove the head checkout, settle the evidence against the stored snapshot, quarantine anything left for this
 // collection, drop the marker.
-export async function recoverHostRun(evidenceRoot, collectionId, pinsFile, { afterStop } = {}) {
-  if (!fs.existsSync(hostRunMarker(evidenceRoot, collectionId))) return null;
+export async function recoverHostRun(evidenceRoot, collectionId, pinsFile, { afterStop, binding, markerState } = {}) {
+  const state = markerState ?? readRunRecord(hostRunMarker(evidenceRoot, collectionId));
+  if (!state || state.collectionId !== collectionId || (state.pinsFile ?? pinsFile) !== pinsFile) return null;
   // The gate snapshots the resolved evidence root: a request path through a symlink must compare the same files.
   evidenceRoot = fs.realpathSync(evidenceRoot);
   const marker = hostRunMarker(evidenceRoot, collectionId);
-  const state = readJson(marker);
   // A marker without a group was written before the run was released: nothing ran.
   if (state.group !== null) {
     // The gate registers a group only with its start identity; without one no group is ever signalled.
@@ -270,39 +618,84 @@ export async function recoverHostRun(evidenceRoot, collectionId, pinsFile, { aft
     if (failure) throw new Error(`host verification group of ${collectionId} not confirmed stopped: ${failure}`);
   }
   afterStop?.();
-  // MONO-482 review: every settlement of a marker (the gate's own end, this recovery, a retired attempt's) holds the
-  // root's launch.lock and re-reads the marker: one settled meanwhile is never settled again from a stale snapshot.
-  return settleUnderLock(hostRunRoot(pinsFile), marker, current => {
-    if (canonical(current) !== canonical(state)) return null;
-    removeHostCheckout(evidenceRoot, collectionId);
-    const touched = evidenceTouched(state.snapshot ?? [], evidenceRoot, pinsFile);
-    for (const directory of [evidenceRoot, path.join(evidenceRoot, "history")]) if (fs.existsSync(directory))
-      for (const name of fs.readdirSync(directory).filter(name => name.endsWith(".json"))) {
-        let id = null; try { id = readJson(path.join(directory, name)).receipt?.collectionId; } catch {}
-        if (id === collectionId) quarantineEvidence(evidenceRoot, path.join(directory, name));
-      }
+  // Cold recovery rechecks the marker under launch.lock so it cannot reapply a snapshot
+  // after another process has already restored it.
+  const settle = () => {
+    const snapshot = state.snapshot ?? [];
+    const foreignHeads = new Set(snapshot.filter(([, record]) => isForeignHead(record)).map(([file]) => file));
+    const { touched, incomplete } = reconcileEvidence(snapshot, evidenceRoot, pinsFile, state.historyDirectories, () => {
+      removeHostCheckout(evidenceRoot, collectionId);
+      for (const directory of [evidenceRoot, path.join(evidenceRoot, "history")])
+        for (const name of directoryEntries(directory).filter(name => name.endsWith(".json"))) {
+          const file = path.join(directory, name);
+          let receipt;
+          try { if (fs.lstatSync(file).isFile()) receipt = readJson(file).receipt; }
+          catch (error) {
+            if (error.code === "ENOENT" || error instanceof SyntaxError ||
+                (foreignHeads.has(file) && ["EACCES", "EPERM"].includes(error.code))) continue;
+            throw error;
+          }
+          if (binding ? receiptMatchesCollection(receipt, collectionId, binding) :
+            receipt?.collectionId === collectionId && receipt.pins?.file === pinsFile) quarantineEvidence(evidenceRoot, file);
+        }
+    });
+    if (incomplete) {
+      if (markerState) atomicJson(marker, state);
+      throw new Error(touched);
+    }
     fs.rmSync(marker, { force: true });
     return touched ?? "host run interrupted";
-  });
+  };
+  const root = hostRunRoot(pinsFile);
+  // The owning collector has waited for this gate to die and still holds its collection
+  // reservation. A checkpoint received directly from that gate survives marker changes.
+  if (markerState) return withLockSync(path.join(root, "launch.lock"), settle);
+  return settleUnderLock(root, marker, current => canonical(current) === canonical(state) ? settle() : null);
 }
 const hostRunRoot = pinsFile => path.dirname(path.dirname(path.dirname(pinsFile)));
-// Runs action(marker state) under the root's launch.lock only while the marker still exists; null when it is gone.
+// Cold recovery rechecks that it still owns the marker after stopping the group.
 function settleUnderLock(root, marker, action) {
   return withLockSync(path.join(root, "launch.lock"), () => {
-    let current; try { current = readJson(marker); } catch { return null; }
-    return action(current);
+    const current = readRunRecord(marker);
+    return current ? action(current) : null;
   });
 }
-// The gate's own end of its host run: under launch.lock, while its marker still exists, put back touched evidence,
-// let the caller re-read what it decides from (with the run's single slot still held), then drop the marker unless
-// a group may still live. {gone: true} when the marker was settled by someone else.
-export function settleHostRun(evidenceRoot, collectionId, pinsFile, { keepMarker = false, reread } = {}) {
-  const marker = hostRunMarker(evidenceRoot, collectionId);
-  return settleUnderLock(hostRunRoot(pinsFile), marker, state => {
-    const touched = evidenceTouched(state.snapshot ?? [], evidenceRoot, pinsFile);
-    const read = reread?.();
-    if (!keepMarker) fs.rmSync(marker, { force: true });
-    return { touched, read };
+// The live gate has the original snapshot. The disk marker is only an integrity check;
+// a changed or missing marker cannot authorize skipping settlement or replace the snapshot.
+export function settleHostRun(evidenceRoot, collectionId, pinsFile, { keepMarker = false, reread, markerState } = {}) {
+  const root = hostRunRoot(pinsFile), marker = hostRunMarker(evidenceRoot, collectionId);
+  const unavailable = message => ({ touched: `evidence changed during host verification: marker unavailable: ${message}` });
+  if (reread && !markerState) return { ...unavailable("missing live snapshot"), pending: true };
+  return withLockSync(path.join(root, "launch.lock"), () => {
+    let current, markerError, inaccessible = false;
+    try {
+      const stat = fs.lstatSync(marker, { throwIfNoEntry: false });
+      if (stat && !stat.isFile()) markerError = `not a regular file: ${marker}`;
+      else if (stat) current = readRunRecord(marker);
+      if (!current) markerError ??= `missing ${marker}`;
+      else if (markerState && canonical(current) !== canonical(markerState)) markerError = `changed ${marker}`;
+    } catch (error) {
+      markerError = error.message;
+      inaccessible = true;
+    }
+    const state = markerState ?? current;
+    if (!state) return inaccessible ? unavailable(markerError) : { gone: true };
+    if (state.collectionId !== collectionId || state.pinsFile !== pinsFile) return null;
+    const checkout = hostRunCheckout(evidenceRoot, collectionId);
+    const retain = keepMarker || inaccessible;
+    const { touched, incomplete } = reconcileEvidence(state.snapshot ?? [], evidenceRoot, pinsFile, state.historyDirectories,
+      restore => { if (!keepMarker) restore(checkout, () => removeHostCheckout(evidenceRoot, collectionId)); });
+    const read = incomplete || markerError ? undefined : reread?.();
+    let pending = retain || incomplete;
+    try {
+      if (!pending) fs.rmSync(marker, { force: true });
+      else if (markerError) atomicJson(marker, state);
+    } catch (error) {
+      pending = true;
+      markerError = [markerError, error.message].filter(Boolean).join("; ");
+    }
+    if (markerError) return { ...(touched ? { touched: `${touched}; marker unavailable: ${markerError}` } : unavailable(markerError)), pending };
+    return { touched, read, pending };
   }) ?? { gone: true };
 }
 
@@ -656,13 +1049,12 @@ export function writeScreenCheckRequest(root, issue, attempt, { head, collection
 // Completed (spent) review rounds of this attempt in the receipt history; unreadable files are not rounds.
 export function spentRounds(evidenceRoot, pinsFile) {
   const history = path.join(evidenceRoot, "history");
-  if (!fs.existsSync(history)) return 0;
-  return fs.readdirSync(history).filter(name => name.endsWith(".json")).filter(name => {
+  return directoryEntries(history).filter(name => name.endsWith(".json")).filter(name => {
     try {
       const file = path.join(history, name), stat = fs.lstatSync(file);
       const receipt = stat.isFile() && !stat.isSymbolicLink() ? readJson(file).receipt : null;
       return receipt?.producer === REVIEW_PRODUCER && attemptOf(receipt.pins?.file, pinsFile) && receipt.review?.spent === true;
-    } catch { return false; }
+    } catch (error) { if (["EACCES", "EPERM"].includes(error.code)) throw error; return false; }
   }).length;
 }
 // What holds the attempt's first round: null when it may run, otherwise {state: waiting|mismatches, reason}.
@@ -813,14 +1205,15 @@ export const reviewGroupsDirectory = evidenceRoot => path.join(evidenceRoot, "re
 const lstat = file => { try { return fs.lstatSync(file); } catch { return null; } };
 // Every attempt's saved groups (MONO-482 style, like the control files of every attempt): the directory and each file
 // must be regular, never a symlink; an irregular entry is recorded so a host run that swaps one in is caught.
-function reviewGroupsSnapshot(evidenceRoot, pinsFile) {
-  const directory = reviewGroupsDirectory(evidenceRoot), stat = lstat(directory);
+function reviewGroupsSnapshot(evidenceRoot, pinsFile, reader) {
+  const directory = reviewGroupsDirectory(evidenceRoot), stat = reader.stat(directory);
   if (!stat) return [];
   if (!stat.isDirectory() || stat.isSymbolicLink()) return [[directory, { hash: "irregular", ours: true, cache: true }]];
-  return fs.readdirSync(directory).map(name => {
-    const file = path.join(directory, name), entry = lstat(file);
+  return reader.names(directory).map(name => {
+    const file = path.join(directory, name), entry = reader.stat(file);
     if (!entry?.isFile()) return [file, { hash: "irregular", ours: true, cache: true }];
-    const bytes = fs.readFileSync(file);
+    const bytes = reader.bytes(file);
+    if (!bytes) return [file, { hash: "unreadable", ours: true, cache: true }];
     let ours = false; try { ours = attemptOf(JSON.parse(bytes).pinsFile, pinsFile); } catch {}
     return [file, { hash: crypto.createHash("sha256").update(bytes).digest("hex"), ours, cache: true }];
   });
@@ -828,16 +1221,15 @@ function reviewGroupsSnapshot(evidenceRoot, pinsFile) {
 // MONO-494 review: host verification runs worker code with host rights, which could plant saved answers anywhere the
 // host can write. Instead of guarding the cache against it, reuse is off whenever host verification is in play: this
 // attempt's pins or any attempt of the orchestrator root (every registry entry's pins file and every dispatch pins
-// file), read under the root's launch.lock. Anything unreadable counts as on. Isolating host verification is MONO-489.
+// file), read under the root's launch.lock. Anything unreadable counts as on.
 export function hostVerificationInRoot(root, pins = null) {
   if (pins?.hostVerification === true) return true;
   if (!root) return false;
   try {
     return withLockSync(path.join(root, "launch.lock"), () => {
-      const files = new Set(), registry = path.join(root, "workers.json"), dispatch = path.join(root, "dispatch");
-      if (fs.existsSync(registry)) for (const entry of Object.values(readJson(registry) ?? {})) if (typeof entry?.pins?.file === "string") files.add(entry.pins.file);
-      for (const name of fs.existsSync(dispatch) ? fs.readdirSync(dispatch) : []) files.add(path.join(dispatch, name, "pins.json"));
-      return [...files].some(file => fs.existsSync(file) && readJson(file)?.hostVerification === true);
+      const files = new Set(dispatchPinPaths(root)), registry = path.join(root, "workers.json");
+      for (const entry of Object.values(readRunRecord(registry) ?? {})) if (typeof entry?.pins?.file === "string") files.add(entry.pins.file);
+      return [...files].some(file => readRunRecord(file)?.hostVerification === true);
     });
   } catch { return true; }
 }

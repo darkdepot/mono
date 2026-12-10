@@ -6,14 +6,14 @@ import { fileURLToPath } from "node:url";
 import { execFileSync, spawnSync, spawn } from "node:child_process";
 import { atomicJson, canonical, digest, readJson, flags, identity, isMain, processStart, deliveryConfig, shipBotChecks, shipBotMode, withLock, resolvedLocation, validateEvidenceGrants, resolveRole, resolveWorkerRole, baseModelConfig, attemptModelConfig, validateLanding, ownFragment, changedPaths, packLayout, verificationEnvironment, WORKER_ROLES, REVIEW_PRODUCER, REVIEW_ROUND_ROLES } from "./runtime.mjs";
 import { selectWorkerAttempt } from "./worker-transport.mjs";
-import { checkCollectionRequest, pinnedShipPolicy, verifyIdeaArtifact, effectivePins, collectionPinsBinding, sha256File, taskChanges, reviewRetries } from "./orchestrator/command-state.mjs";
+import { checkCollectionRequest, assertCollectionNotExecuted, pinnedShipPolicy, verifyIdeaArtifact, effectivePins, collectionPinsBinding, sha256File, taskChanges, reviewRetries } from "./orchestrator/command-state.mjs";
 
 import { runReviewRound, prRemarkFindings, blocksReviewLanding, ROUND_LIMIT } from './code-review.mjs';
 import { greptileCertificateLines } from './ship-certificate.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { withHostSlot } from './host-slots.mjs';
 import { createHostVerificationTemp, hostVerificationSandbox, probeHostVerificationSandbox } from './host-verification-sandbox.mjs';
-import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, reviewGroupStore, needsGreptileDecision, withHostRunLock } from './review-rounds.mjs';
+import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptMatchesCollection, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
 
 export { reviewEnvironment } from "./model-environment.mjs";
 import { packDefaults, readBaseConfig } from './settings.mjs';
@@ -299,18 +299,17 @@ const failureLines = text => text.split("\n").filter(line => /^\s*(FAIL\b|not ok
 const GIT_ROUTING = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX"];
 // MONO-507: the run first takes a machine-wide host slot (shared with review roles); the wait is outside its duration.
 // A gate stopped by SIGINT/SIGTERM ends the detached verification group before its slot is released.
-export async function runHostVerification(verification, repo, head, evidenceRoot, collectionId, pinsFile) {
-  return withHostSlot({ label: `host verification ${collectionId}` }, slot => runHostVerificationInSlot(verification, repo, head, evidenceRoot, collectionId, pinsFile, slot));
+export async function runHostVerification(verification, repo, head, evidenceRoot, collectionId, pinsFile, onMarker) {
+  return withHostSlot({ label: `host verification ${collectionId}` }, slot => runHostVerificationInSlot(verification, repo, head, evidenceRoot, collectionId, pinsFile, slot, onMarker));
 }
-async function runHostVerificationInSlot({ command, args }, repo, head, evidenceRoot, collectionId, pinsFile, slot) {
+async function runHostVerificationInSlot({ command, args }, repo, head, evidenceRoot, collectionId, pinsFile, slot, onMarker) {
   const marker = hostRunMarker(evidenceRoot, collectionId), log = marker.replace(/\.running$/, ".log"), checkout = hostRunCheckout(evidenceRoot, collectionId);
   // MONO-482 review: one host run per orchestrator root; another open run refuses this one before anything runs.
-  try { openHostRun(evidenceRoot, collectionId, pinsFile); }
+  let opened;
+  try { openHostRun(evidenceRoot, collectionId, pinsFile, { onOpen: state => { opened = state; onMarker?.(state); } }); }
   catch (error) { if (error.code === "EHOSTRUN") return { command, args, host: true, head, exitCode: null, busy: error.message }; throw error; }
   const fd = fs.openSync(log, "w", 0o644);
   const startedAt = Date.now();
-  // The checkout goes only once nothing of the run can still use it; otherwise recovery removes it after the group stop.
-  let stopped = false;
   let tempRoot;
   // The wrapper leads the group and runs the command only after "go": the group is durable in the marker first,
   // and a gate that dies before that closes stdin, so nothing unregistered runs.
@@ -341,7 +340,8 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
       probeHostVerificationSandbox(sandbox, { cwd: checkout, env });
     } catch (cause) {
       const error = `${preparing} failed: ${cause.message}`;
-      fs.writeSync(fd, error + "\n"); stopped = true;
+      fs.writeSync(fd, error + "\n");
+      removeHostCheckout(evidenceRoot, collectionId);
       return { command, args, host: true, head, exitCode: 1, error, durationMs: Date.now() - startedAt, log, tail: error };
     }
     let group = null, registered = null;
@@ -356,22 +356,29 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
         group = child.pid; slot.setStop(() => { try { process.kill(-group, "SIGKILL"); } catch {} });
         const procStart = processStart(group);
         if (!procStart) throw new Error("verification group incarnation unavailable");
-        atomicJson(marker, { ...readJson(marker), group, procStart });
-        registered = true; child.stdin.end("go\n");
+        const state = { ...opened, group, procStart };
+        atomicJson(marker, state);
+        onMarker?.(state);
+        const release = () => { registered = true; child.stdin.end("go\n"); };
+        const refuse = cause => { registered = cause.message; child.stdin.destroy(); };
+        // A collector can retain the checkpoint if the gate dies. The host command has no IPC channel.
+        if (globalThis.monoHostRunCheckpoint) globalThis.monoHostRunCheckpoint(state).then(release, refuse);
+        else release();
       } catch (cause) { child.stdin.destroy(); registered = cause.message; }
     });
     fs.closeSync(fd);
     // Descendants left by the command could still write evidence: the whole group ends before the evidence check.
     const descendants = group ? await stopHostGroup(group) : null;
     slot.setStop(null);
-    stopped = !descendants;
-    const text = fs.readFileSync(log, "utf8");
-    return { command, args, host: true, head, exitCode: registered === true ? exitCode ?? 1 : 1, ...(error ? { error } : {}),
+    let text, logError;
+    try { text = fs.readFileSync(log, "utf8"); }
+    catch (cause) { text = logError = `host verification log unavailable: ${cause.message}`; }
+    return { command, args, host: true, head, exitCode: registered === true && !logError ? exitCode ?? 1 : 1,
+      ...((logError ?? error) ? { error: logError ?? error } : {}),
       ...(registered !== true ? { error: `verification group registration failed: ${registered}` } : {}), ...(descendants ? { descendants } : {}),
       durationMs: Date.now() - startedAt, log, tail: (failureLines(text) || text).slice(-4000) };
   } finally {
     try { fs.closeSync(fd); } catch {}
-    if (stopped) removeHostCheckout(evidenceRoot, collectionId);
     if (tempRoot) fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 }
@@ -507,32 +514,40 @@ const receiptWork = review => review.workCauses ?? [reasonCause(review.reason)].
 const attemptKey = pinsFile => /^([A-Z][A-Z0-9]*-[1-9][0-9]*)-a([1-9][0-9]*)$/.exec(path.basename(path.dirname(pinsFile ?? '')));
 export function sourceReceipts(evidenceRoot, pinsFile, current) {
   const own = attemptKey(pinsFile), history = path.join(evidenceRoot, "history");
-  if (!own || !fs.existsSync(history)) return [];
+  if (!own) return [];
   const pinsOf = new Map();
   const sameBranch = file => {
-    if (!pinsOf.has(file)) { try { regularEvidence(file); const read = readJson(file); pinsOf.set(file, read.worktree === current.worktree && read.branch === current.branch); } catch { pinsOf.set(file, false); } }
+    if (!pinsOf.has(file)) {
+      try {
+        regularEvidence(file);
+        const read = readJson(file);
+        pinsOf.set(file, read.worktree === current.worktree && read.branch === current.branch);
+      } catch (error) {
+        if (["EACCES", "EPERM"].includes(error.code)) throw error;
+        pinsOf.set(file, false);
+      }
+    }
     return pinsOf.get(file);
   };
-  return fs.readdirSync(history).filter(name => name.endsWith(".json")).flatMap(name => {
+  return directoryEntries(history).filter(name => name.endsWith(".json")).flatMap(name => {
     try {
       regularEvidence(path.join(history, name));
       const receipt = readJson(path.join(history, name)).receipt, file = receipt?.pins?.file, key = attemptKey(file);
       const earlier = key && path.dirname(path.dirname(file)) === path.dirname(path.dirname(pinsFile)) && key[1] === own[1] && Number(key[2]) < Number(own[2]);
       return earlier && receipt.producer === REVIEW_PRODUCER && receipt.review?.spent === true && receipt.risk === current.risk &&
-        (receipt.critical ?? null) === (current.critical ?? null) && !fs.existsSync(hostRunMarker(evidenceRoot, receipt.collectionId ?? "")) &&
+        (receipt.critical ?? null) === (current.critical ?? null) && !receiptHasOpenHostRun(evidenceRoot, receipt) &&
         sameBranch(file) ? [receipt] : [];
-    } catch { return []; }
+    } catch (error) { if (["EACCES", "EPERM"].includes(error.code)) throw error; return []; }
   }).sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)));
 }
 function receiptHistory(evidenceRoot, pinsFile) {
   const history = path.join(evidenceRoot, "history");
-  if (!fs.existsSync(history)) return [];
-  return fs.readdirSync(history).filter(name => name.endsWith(".json")).flatMap(name => {
+  return directoryEntries(history).filter(name => name.endsWith(".json")).flatMap(name => {
     try {
       regularEvidence(path.join(history, name));
       const envelope = readJson(path.join(history, name));
       return sameAttempt(envelope.receipt?.pins?.file, pinsFile) ? [envelope.receipt] : [];
-    } catch { return []; }
+    } catch (error) { if (["EACCES", "EPERM"].includes(error.code)) throw error; return []; }
   });
 }
 
@@ -597,7 +612,7 @@ function attemptContext(request, pins, head, base) {
   if (!pins || !request.pins) return { contract, contractDigest, history: null };
   const pinnedIssue = /^([A-Z][A-Z0-9]*-[1-9][0-9]*)-a[1-9][0-9]*$/.exec(path.basename(path.dirname(request.pins.file)))?.[1];
   const file = path.join(pins.fullSnapshot?.directory ?? path.join(path.dirname(request.pins.file), "snapshot"), `issue-${pinnedIssue}.md`);
-  if (!pinnedIssue || !fs.existsSync(file)) return { contract, contractDigest, history: null };
+  if (!pinnedIssue || !fs.lstatSync(file, { throwIfNoEntry: false })) return { contract, contractDigest, history: null };
   contract = fs.readFileSync(file, "utf8");
   // Delivered task changes («Изменение задачи» comment plus resume) narrow or correct the task:
   // the reviewer reads them with the Issue. Resume records them append-only beside the launch pins.
@@ -615,7 +630,18 @@ function attemptContext(request, pins, head, base) {
 }
 export async function verifyPreflight(request, live = null, allowPending = false) {
   requireThat(!Object.hasOwn(request, 'greptileDecision'), 'worker Greptile decision requires collector decide');
-  const pins = checkCollectionRequest(request);
+  const pins = checkCollectionRequest(request, { checkHistory: false });
+  if (request.collect !== true) return verifyPreflightBound(request, pins, live, allowPending);
+  const running = beginCollection(request.pins, request.collectionId, pins.hostVerification === true, { gate: true });
+  try {
+    if (running && ownsHostRun(request.evidenceRoot, request.collectionId, request.pins.file))
+      throw new RoundWaiting("the collector must recover this collection's interrupted host verification before a gate can resume it");
+    assertCollectionNotExecuted(request);
+    return await verifyPreflightBound(request, pins, live, allowPending);
+  } finally { running?.end(false); }
+}
+
+async function verifyPreflightBound(request, pins, live, allowPending) {
   if (live) {
     requireThat(request.head === live.head, "preflight request does not match live PR head");
     requireThat(/^[a-f0-9]{40}$/.test(live.baseRefOid ?? ""), "live PR base unavailable");
@@ -682,15 +708,21 @@ export async function verifyPreflight(request, live = null, allowPending = false
     // evidenceRoot is outside every worker grant (checked above), so its regular files are the receipts.
     const readReceipt = file => {
       regularEvidence(file); const read = readJson(file).receipt;
-      requireThat(!fs.existsSync(hostRunMarker(evidenceRoot, read?.collectionId ?? "")), "host verification of this collection did not finish; request a new collection");
+      if (pins && !receiptMatchesCollection(read, request.collectionId, request.pins)) return null;
+      requireThat(!receiptHasOpenHostRun(evidenceRoot, read), "host verification of this collection did not finish; request a new collection");
       return read;
     };
     if (!pins) receipt = readReceipt(receiptFile);
-    else if (fs.existsSync(receiptFile)) receipt = readReceipt(receiptFile);
-    if (pins && receipt?.collectionId !== request.collectionId) {
-      const history = path.join(evidenceRoot, "history");
-      const matches = fs.existsSync(history) ? fs.readdirSync(history).filter(name => name.endsWith(".json"))
-        .map(name => path.join(history, name)).filter(file => readJson(file).receipt?.collectionId === request.collectionId) : [];
+    else {
+      try {
+        if (fs.lstatSync(receiptFile, { throwIfNoEntry: false })) receipt = readReceipt(receiptFile);
+      } catch (error) {
+        // A mutable head receipt is only a shortcut. A pinned collection can use sealed history.
+        if (!["EACCES", "EPERM"].includes(error.code)) throw error;
+      }
+    }
+    if (pins && !receipt) {
+      const matches = collectionReceiptFiles(evidenceRoot, request.collectionId, request.pins);
       requireThat(matches.length <= 1, "multiple history receipts for collectionId");
       if (matches.length) { verifiedReceiptFile = matches[0]; receipt = readReceipt(verifiedReceiptFile); }
       else receipt = null;
@@ -759,16 +791,19 @@ export async function verifyPreflight(request, live = null, allowPending = false
     // this head. Waiting and mismatches are refusals: no round, no reviewer, no host run, never a not-reviewed.
     const hold = () => screenCheckHold({ pins, binding: request.pins, spent: prior.spent, head });
     let screen = hold();
+    let markerState;
     // Skipped only where the answer is the blocked refusal anyway (not-reviewed twice, no stored round to reuse).
     if (hostVerify && !screen && (prior.reuse || prior.notReviewed < 2)) {
-      verification = await runHostVerification(request.verification, repo, head, evidenceRoot, request.collectionId, request.pins.file);
+      verification = await runHostVerification(request.verification, repo, head, evidenceRoot, request.collectionId,
+        request.pins.file, state => { markerState = state; });
     }
     if (hostVerify && verification.busy === undefined && verification.host === true) {
-      // Settled under launch.lock while the marker still exists: touched evidence is put back or quarantined, then the
+      // Settled under launch.lock from the live snapshot: touched evidence is put back or quarantined, then the
       // contract and history are read again with the root's only host-run slot still held (MONO-482 review: no decision
       // from a control file read before this run opened); a group that may still live keeps the marker.
-      const settled = settleHostRun(evidenceRoot, request.collectionId, request.pins.file, { keepMarker: !!verification.descendants,
+      const settled = settleHostRun(evidenceRoot, request.collectionId, request.pins.file, { markerState, keepMarker: !!verification.descendants,
         reread: () => { try { return { value: attemptContext(request, pins, head, base) }; } catch (error) { return { error: error.message }; } } });
+      if (!settled.gone && !settled.pending) await globalThis.monoHostRunCheckpoint?.(null);
       const touched = settled.gone ? 'host verification was settled by recovery before this collection ended' : settled.touched ?? verification.descendants ?? settled.read.error ?? null;
       if (touched) { consistency.passed = false; consistency.error = touched; }
       else {
