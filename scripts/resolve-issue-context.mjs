@@ -99,6 +99,7 @@ function usage(exitCode = 2) {
   console.error("  --session-user <id>     Linear user ID of the session recording the approval (get_user me)");
   console.error("  --verify-owner <path>   Linear approval comment JSON {body, author.id}; prints the verified owner or exits 1");
   console.error("     Small fixes also require --risk tiny|standard --root <delivery-root> --source-comments <fresh list_comments JSON>");
+  console.error("  --verify-owner-identity <path>   Check the principal of a superseded decision only");
   console.error("  --marker-approval <path> Comment text; prints {marker, approval} of its latest real marker (exits 1 on a broken one)");
   console.error("  --help, -h              Show this help and exit");
   process.exit(exitCode);
@@ -125,8 +126,9 @@ function parseArgs(argv) {
       args.ownerPrincipal = true;
     } else if (arg === "--session-user") {
       args.sessionUser = argv[++index] || "";
-    } else if (arg === "--verify-owner") {
+    } else if (arg === "--verify-owner" || arg === "--verify-owner-identity") {
       args.verifyOwner = argv[++index] || "";
+      args.verifyOwnerIdentity = arg === "--verify-owner-identity";
     } else if (["--risk", "--root", "--source-comments"].includes(arg)) {
       args[arg.slice(2)] = argv[++index] || "";
     } else if (arg === "--marker-approval") {
@@ -775,7 +777,7 @@ function verifyOwner(args) {
   const configured = configuredOwner(args.config);
   const recorded = lines[0];
   if (orchestrator) {
-    verifySmallFix(args, visible);
+    if (!args.verifyOwnerIdentity) verifySmallFix(args, visible);
     if (!recorded || !visible.includes(`Owner principal: ${recorded}`))
       violation("owner mismatch: small fix requires Owner principal");
   }

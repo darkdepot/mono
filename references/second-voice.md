@@ -46,10 +46,15 @@ visible line «противовес той же семьи» in the stage docume
 comment or package record, as directed by the stage. Confirm the line during
 read-back.
 
-For mandatory checks, hold the applicable approval and writes when the
-conclusion is missing or raises a blocker.
-Send the corrected draft and blocker disposition to a fresh Second Voice
-session within the stage's review limits. Proceed once its conclusion on that
-version is `approve`. For advisory checks, identify the check as advisory in
-the stage record and explain how each blocker was addressed or remains a limit
-on the recommendation. The stage or orchestrator owns the record and read-back.
+For a mandatory approval countercheck, a missing conclusion holds approval.
+If disagreement remains after a second `block`, the orchestrator decides and
+records the reason and the reviewer's disagreement in the approval comment.
+
+For mandatory pre-write package review, a missing conclusion or blocker holds
+the write. Send the corrected draft and blocker disposition to a fresh Second
+Voice session within the package review limits. Proceed once its conclusion on
+the corrected version is `approve`.
+
+For advisory checks, identify the check as advisory in the stage record and
+explain how each blocker was addressed or remains a limit on the recommendation.
+The stage or orchestrator owns the record and read-back.
