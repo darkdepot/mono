@@ -14,11 +14,11 @@ function result(tool,input){
  if(tool==='list_documents')return {documents:[{id:'doc'}],hasNextPage:false};
  if(tool==='get_document')return {id:'doc',projectId:id,title:'Document',content:'Full text'};
  if(tool==='list_issues')return {issues:[nativeIssue??{id:'MON-1',uuid:'issue'}],hasNextPage:false};
- if(tool==='list_teams')return {teams:[{id:'test-team',name:'Mono Test'},...(mode==='native-no-team-many'?[{id:'other-team',name:'Other'}]:[])],hasNextPage:false};
+ if(tool==='list_teams')return {teams:[{id:'test-team',name:'Mono Test'},...(mode==='native-no-team-many'?[{id:'other-team',name:'Other'}]:[]),...(mode==='label-pages'?[{id:'foreign-team',name:'Foreign'}]:[])],hasNextPage:false};
  if(tool==='list_issue_statuses')return nativeIssue?nativeIssue.stateHistory.map(r=>r.state):[{id:'done',name:'Done',type:'completed'}];
  if(tool==='list_issue_labels'){
   const scope=input.team??'workspace';
-  const more=mode==='label-pages'&&scope!=='other-team'&&!input.cursor;
+  const more=mode==='label-pages'&&['workspace','test-team'].includes(scope)&&!input.cursor;
   return {labels:[{id:scope+(input.cursor?'-second':'-first'),name:input.cursor?'Этап':'First'}],hasNextPage:more,...(more?{cursor:scope+'-next'}:{})};
  }
  if(tool==='get_issue')return nativeIssue??{id:'MON-1',uuid:'issue',projectId:id,teamId:'test-team',title:'Task',description:'Full task',status:'Done',labels:[]};

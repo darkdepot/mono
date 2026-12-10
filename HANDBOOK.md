@@ -2784,7 +2784,9 @@ The fixed dump includes raw team status lists and resolves exact UUID/name pairs
 It records every page of issue labels for the project teams and the workspace
 under `labels/`, with a cursor request alongside each raw response. A label ID
 can resolve through the issue's team, the workspace, or a scoped native read
-completed by the stage before its write. The record verdict identifies the source
+completed by the stage before its write. When an unfiltered response omits label
+ownership, the dump checks each workspace team's catalog to establish which labels
+are workspace-wide. The record verdict identifies the source
 of each resolution. Old dumps still use the stage's native reads when present.
 The text comparison resolves a Linear project tag to the project key only when
 the tag's ID equals the UUID in the run's `project.json`.

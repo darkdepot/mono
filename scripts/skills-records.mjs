@@ -12,7 +12,7 @@ import { completedTrace, textExchanges, checkEndings, checkTraceSources, worstSt
 import { auditRows } from './skills-audit.mjs';
 import { isWrite, MissingEvidence } from './skills-boundary.mjs';
 import { unwrap } from './skills-proof.mjs';
-import { issueTeam, labelPages, projectTeamIds } from './skills-dump.mjs';
+import { issueTeam, labelOwner, labelPages, projectTeamIds } from './skills-dump.mjs';
 import { runScenario } from './skills-run.mjs';
 import { nativeRecords, resultFor, callInput, unsavedResult } from './skills-record-data.mjs';
 import { windowRole, windowPolicy, correctedVersion, isOwnerWindow, anchored, checkAnchors, checkDecision, checkParaphrase, quotes, DECISION_PREFIX } from './skills-owner.mjs';
@@ -252,7 +252,8 @@ export function readRecordDump(root,project,projectName){
  const raw=rawRead(path.join(root,'project.json')),files=[{file:'project.json',value:raw,kind:'get_project',id:project.id??project.uuid}];
  if(!text(raw?.uuid)||raw.uuid!==(project.id??project.uuid)||raw.name!==project.name||!ownUrl(raw.url)||(typeof raw.description!=='string'||elided(raw.description)))missing('project read-back identity incomplete');
  const projectComments=pages(root,'comments','comments',files),comments=[...projectComments],documents=[],issues=[],statuses=new Map(),issueTeams=new Map();
- const teams=fs.existsSync(path.join(root,'teams-1.json'))?pages(root,'teams','teams',files):[];
+ const hasTeamInventory=fs.existsSync(path.join(root,'teams-1.json'));
+ const teams=hasTeamInventory?pages(root,'teams','teams',files):[];
  const refs=pages(root,'documents','documents',files);
  for(const ref of refs){
   const id=idOf(ref);if(!/^[A-Za-z0-9-]+$/.test(id))missing('invalid document id');
@@ -282,29 +283,45 @@ export function readRecordDump(root,project,projectName){
   for(const file of files.slice(start)){file.scopeId=id;file.scopeAlias=alias;}
  }
  const labels=new Map();
- for(const team of new Set([undefined,...projectTeamIds(raw),...issueTeams.values()])){
+ const labelTeams=new Set([...projectTeamIds(raw),...issueTeams.values(),...teams.map(team=>team.id)]);
+ for(const team of [undefined,...labelTeams]){
   const prefix=labelPages(team);
   if(fs.existsSync(path.join(root,path.dirname(prefix))))labels.set(team,pages(root,prefix,'labels',files,team?{team}:{}));
+ }
+ const workspaceLabels=new Set();
+ const completeScopes=hasTeamInventory&&[...labelTeams].every(team=>labels.has(team));
+ const teamLabelIds=completeScopes?new Set([...labelTeams].flatMap(team=>labels.get(team).map(row=>row.id))):null;
+ for(const row of labels.get(undefined)??[]){
+  const owner=labelOwner(row);
+  if(owner===null||owner===undefined&&teamLabelIds&&!teamLabelIds.has(row.id))workspaceLabels.add(row.id);
  }
  const teamNames=new Map([...teams,...(Array.isArray(raw.teams)?raw.teams:[])].map(team=>[team.id,team.name]));
  const all=[raw,...comments,...documents,...issues];
  for(const row of all)if(row.url!==undefined&&!ownUrl(row.url))throw new Error(`record outside monotest: ${row.url}`);
- return {project:raw,projectComments,comments,documents,issues,statuses,issueTeams,labels,teamNames,all,files};
+ return {project:raw,projectComments,comments,documents,issues,statuses,issueTeams,labels,workspaceLabels,teamNames,all,files};
 }
 
 function resolveLabels(write,labels,dump,resolutions){
  if(!Array.isArray(labels)||!labels.some(label=>typeof label==='string'))return labels;
  const issueId=idOf(write.value),issue=dump.issues.find(row=>idOf(row)===issueId),team=dump.issueTeams.get(issueId);
- const teamName=typeof issue?.team==='string'?issue.team:issue?.team?.name;
- const teamAliases=new Set([team,teamName,dump.teamNames.get(team)].filter(text));
- // Old dumps can lack the team catalog but still carry the write's explicit team.
- if(!team&&text(write.input.team)&&!teamAliases.size)teamAliases.add(write.input.team);
+ const teamName=dump.teamNames.get(team)??(typeof issue?.team==='string'?issue.team:issue?.team?.name);
+ const teamAliases=new Set([team,teamName].filter(text));
+ const writeTeam=write.input.team;
+ // A historical write can name the team when its read-back carried only the ID.
+ const otherTeam=[...dump.teamNames].some(([id,name])=>id!==team&&(id===writeTeam||name===writeTeam));
+ const differentId=team&&writeTeam!==team&&typeof writeTeam==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(writeTeam);
+ if(!teamName&&text(writeTeam)&&!otherTeam&&!differentId)teamAliases.add(writeTeam);
+ const ownLabels=dump.labels.get(team)??[];
  const aliases=new Map();
  const add=(rows,source,details,teamScoped)=>{
   if(!Array.isArray(rows))return;
   for(const row of rows){
-   const owner=row?.teamId??row?.team?.id??row?.team?.name??row?.team;
-   if(!text(row?.id)||!text(row.name)||owner&&(!teamScoped||!teamAliases.has(owner))||aliases.has(row.id))continue;
+   if(!text(row?.id)||!text(row.name)||aliases.has(row.id))continue;
+   const owner=labelOwner(row);
+   const applicable=owner===null||(owner===undefined
+    ?teamScoped||dump.workspaceLabels.has(row.id)||source==='stage-read'&&team&&ownLabels.some(label=>label.id===row.id)
+    :teamScoped&&teamAliases.has(owner));
+   if(!applicable)continue;
    aliases.set(row.id,{row,source,details});
   }
  };
@@ -315,7 +332,7 @@ function resolveLabels(write,labels,dump,resolutions){
   add(Array.isArray(read.value)?read.value:read.value.labels,'stage-read',
    {trace:write.data.trace,line:read.resultLine},read.input.team!==undefined);
  }
- if(team)add(dump.labels.get(team),'snapshot-team',{team},true);
+ if(team)add(ownLabels,'snapshot-team',{team},true);
  add(dump.labels.get(undefined),'snapshot-workspace',{},false);
  return labels.map(label=>{
   const alias=aliases.get(label);

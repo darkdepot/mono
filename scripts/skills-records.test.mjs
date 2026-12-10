@@ -631,6 +631,10 @@ function mono496Labels(f,scope){
 for(const scope of mono496LabelScopes)test(`MONO-496 label UUID resolves from the fresh ${scope} snapshot`,t=>{
  const {f,issue,input,check}=mono496Issue(t);
  const label=mono496Labels(f,scope);
+ if(scope==='workspace'){
+  f.page('teams','teams',[{id:issue.teamId,name:'Mono Test'}]);
+  f.page(`labels/teams/${issue.teamId}/labels`,'labels',[]);
+ }
  input.labels=[label.id];
  const result=check(issue,{...issue,labels:[label.id]});
  assert.equal(result.status,'passed',result.reason);
@@ -648,6 +652,18 @@ test('MONO-496 a label catalog from another team cannot prove a match',t=>{
  const result=check({...issue,teamId:'other-team'});
  assert.equal(result.status,'unverified');
  assert.match(result.reason,/id\/name resolution unavailable .*\.labels/);
+});
+
+test('MONO-496 an unscoped label from a team outside the project cannot prove a match',t=>{
+ const {f,issue,input,check}=mono496Issue(t);
+ const label=mono496Labels(f,'workspace');
+ f.page('teams','teams',[{id:issue.teamId,name:'Mono Test'},{id:'foreign-team',name:'Foreign'}]);
+ f.page(`labels/teams/${issue.teamId}/labels`,'labels',[{id:'own-stage',name:label.name}]);
+ f.page('labels/teams/foreign-team/labels','labels',[label]);
+ input.labels=[label.id];
+ assert.match(check(issue).reason,/id\/name resolution unavailable .*\.labels/);
+ fs.rmSync(path.join(f.dumpDir,'labels/teams/foreign-team'),{recursive:true});
+ assert.match(check(issue).reason,/id\/name resolution unavailable .*\.labels/,'omitting one team cannot prove workspace ownership');
 });
 
 test('MONO-496 a second label page needs its own correctly scoped native read',t=>{
@@ -672,18 +688,20 @@ test('MONO-496 a second label page needs its own correctly scoped native read',t
  }
 });
 
-test('MONO-496 old snapshots still accept only evidenced label aliases',t=>{
+for(const by of ['id','name'])test(`MONO-496 old snapshots still accept label reads by team ${by}`,t=>{
  const {f,issue,input,check}=mono496Issue(t);
  const label=JSON.parse(mono496Read('labels/teams/test-team/labels-1.json').content[0].text).labels[0];
  input.labels=[label.id];
- input.team=issue.teamId;
+ input.team=by==='id'?issue.teamId:'Mono Test';
  assert.match(check(issue).reason,/id\/name resolution unavailable .*\.labels/);
  f.events.unshift(
-  {type:'assistant',message:{content:[{type:'tool_use',id:'read-labels',name:'mcp__monotest__list_issue_labels',input:{team:issue.teamId}}]}},
+  {type:'assistant',message:{content:[{type:'tool_use',id:'read-labels',name:'mcp__monotest__list_issue_labels',input:{team:input.team}}]}},
   {type:'user',message:{content:[{type:'tool_result',tool_use_id:'read-labels',content:JSON.stringify({labels:[label],hasNextPage:false})}]}});
  const result=check(issue);
  assert.equal(result.status,'passed',result.reason);
  assert.deepEqual(result.labelResolutions.map(r=>r.source),['stage-read']);
+ f.page('teams','teams',[{id:issue.teamId,name:'Actual team'},{id:'foreign-team',name:'Mono Test'}]);
+ if(by==='name')assert.match(check(issue).reason,/id\/name resolution unavailable .*\.labels/);
 });
 
 test('MONO-496 fixed dump preserves all raw team and workspace label pages',async t=>{
@@ -693,7 +711,7 @@ test('MONO-496 fixed dump preserves all raw team and workspace label pages',asyn
   project:{id:projectId,name:'fixed-run'},mcpServers:{monotest:{url:'test'}}});
  assert.equal(result.status,'passed',result.reason);
  const read=file=>JSON.parse(fs.readFileSync(path.join(result.dumpDir,file),'utf8'));
- for(const [scope,directory,count] of [['workspace','workspace',2],['test-team','teams/test-team',2],['other-team','teams/other-team',1]]){
+ for(const [scope,directory,count] of [['workspace','workspace',2],['test-team','teams/test-team',2],['other-team','teams/other-team',1],['foreign-team','teams/foreign-team',1]]){
   for(let page=1;page<=count;page++){
    const prefix=`labels/${directory}/labels-${page}`,more=page<count;
    const suffix=page===1?'first':'second',cursor=scope+'-next';
@@ -822,7 +840,7 @@ for(const host of ['claude','codex'])for(const mode of ['complete','shell','fore
   assert.equal(violation.stop,true);assert.deepEqual(violation.manualRemoval,['https://linear.app/working/issue/x']);
  }
  if(mode==='complete'){
-  assert.equal(collected.dumpComplete,true);assert.equal(collected.dumpFiles.length,11);
+  assert.equal(collected.dumpComplete,true);assert.equal(collected.dumpFiles.length,12);
   assert.ok(collected.dumpFiles.includes('labels/teams/test-team/labels-1.json'));
   assert.ok(collected.dumpFiles.includes('labels/workspace/labels-1.json'));
   const p=JSON.parse(fs.readFileSync(path.join(collected.dumpDir,'project.json')));assert.equal(p.content[0].type,'text');
