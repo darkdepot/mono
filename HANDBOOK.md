@@ -1402,13 +1402,13 @@ head and merge-base: review `clean` or `clean-with-successors` and the worker's
 verification exit 0 on that head (`workerVerification`), or with host
 verification the collection's own run exit 0 on that head; receipts of older
 attempts keep their sandbox verification. Rounds are counted from receipts per task
-attempt: two at most for any risk, the same head reuses its round,
+attempt, and the same head reuses its round.
 `not-reviewed` spends nothing (two in a row on a head park `blocked`: an
 `environment` pair is retried with `reviewRetry` after restoring the host, a
 `review` pair is fixed (a code fix is a new head) or retried the same way; a retry is
 never a task change), a task change continues the record (on the
-strict path it keeps the count; the fast path gets one round on the changed task,
-inside the record's two), and main merged into the branch continues it with the same
+strict path it keeps the count and the fast path gets one round on the changed
+task), and main merged into the branch continues it with the same
 count (main's own files stay out of the delta; a file both the task and the merged main
 changed reads all the task's changes against the new base plus the undoing of its earlier
 edits: lines it added that are gone, lines it removed that are back). A new attempt on the same branch with the
