@@ -4,10 +4,11 @@ import { test } from "node:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { evaluateShip, validatePreflight, advanceEvidence, botRemarkDigest, reviewHistory, roundWork, blockedTwice, roundOutcome, reviewContext, sourceReceipts, roundLimit, ROUND_LIMIT } from "./gate.mjs";
+import { evaluateShip, validatePreflight, advanceEvidence, botRemarkDigest, reviewHistory, roundWork, blockedTwice, roundOutcome, reviewContext, sourceReceipts, roundLimit, ROUND_LIMIT, runHostVerification } from "./gate.mjs";
 import { REVIEW_PRODUCER, digest } from "./runtime.mjs";
-import { hostRunMarker } from "./review-rounds.mjs";
+import { hostRunMarker, settleHostRun } from "./review-rounds.mjs";
 import { installReviewClis, setReview, reviewCalls, reviewFinding, reviewVerdict } from "./test-fixtures/review-clis.mjs";
 import { ideaDispatchFixture } from './fixtures/idea-dispatch.mjs';
 import { ideaBinding } from './orchestrator/command-state.mjs';
@@ -1233,6 +1234,100 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
       fs.rmSync(scratch, { recursive: true, force: true });
     }
   });
+});
+
+test("host verification omits orchestrator environment in the real sandbox", async t => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-host-env-"));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const repo = path.join(scratch, "repo"), evidence = path.join(scratch, "evidence");
+  fs.mkdirSync(repo);
+  const probeTemp = fs.mkdtempSync(path.join(scratch, "probe-"));
+  if (!usableHostVerificationSandbox(t, repo, probeTemp)) return;
+
+  const git = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  git("init", "--quiet");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "fixture");
+  const head = git("rev-parse", "HEAD"), pins = path.join(scratch, "dispatch", "MONO-688-a1", "pins.json");
+  fs.mkdirSync(path.dirname(pins), { recursive: true });
+  fs.writeFileSync(pins, JSON.stringify({ evidenceRoot: evidence }));
+
+  const processes = path.join(scratch, "review-processes.json");
+  const settings = { MONO_HOST_SLOTS: "64", MONO_VERIFY_JOBS: "3" };
+  const inherited = {
+    MONO_REVIEW_PROCESSES_FILE: processes,
+    MONO_HOST_SLOTS_WAIT_FILE: path.join(scratch, "slot-wait.json"),
+    MONO_WORKER_JOURNAL_IDENTITY: "{}",
+    MONO_HOST_SLOTS_DIR: process.env.MONO_HOST_SLOTS_DIR,
+    MONO_WORKFLOW_STATE_ROOT: scratch,
+    MONO_SIM_SEATS_DIR: path.join(scratch, "sim-seats"),
+    MONO_ORCHESTRATOR_ROOT: scratch,
+    MONO_ATTEMPT: "fixture-attempt",
+    ...settings,
+  };
+  const keys = Object.keys(inherited), saved = keys.map(key => [key, process.env[key]]);
+  Object.assign(process.env, inherited);
+  t.after(() => {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  const command = { command: process.execPath, args: ["-e", `
+    const selected = Object.fromEntries(process.argv.slice(1).map(key => [key, process.env[key]]));
+    console.log(JSON.stringify(selected));
+    if (selected.MONO_REVIEW_PROCESSES_FILE)
+      require("node:fs").appendFileSync(selected.MONO_REVIEW_PROCESSES_FILE, "verification wrote here");
+  `, ...keys] };
+
+  const original = "collector process record\n";
+  for (const [round, existing] of [[1, false], [2, true]]) {
+    if (existing) fs.writeFileSync(processes, original);
+    const id = `preflight-collect:${head}:${round}`;
+    try {
+      const result = await runHostVerification(command, repo, head, evidence, id, pins);
+      const log = fs.readFileSync(result.log, "utf8");
+      assert.equal(result.exitCode, 0, log);
+      assert.deepEqual(JSON.parse(log), settings);
+      if (existing) assert.equal(fs.readFileSync(processes, "utf8"), original);
+      else assert.equal(fs.existsSync(processes), false);
+    } finally {
+      settleHostRun(evidence, id, pins);
+    }
+  }
+});
+
+test("verify.mjs isolates step environments when the gate passes live state through", t => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-verify-env-"));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const bin = path.join(scratch, "bin");
+  fs.mkdirSync(bin);
+  // Run the real verification runner with fixture executables in place of its suites.
+  const step = `#!/bin/sh
+printf '%s\\t%s\\t%s\\t%s\\t%s\\n' "\${MONO_REVIEW_PROCESSES_FILE+x}" "\${MONO_WORKFLOW_STATE_ROOT+x}" "$MONO_HOST_SLOTS_DIR" "$MONO_HOST_SLOTS" "$MONO_VERIFY_JOBS" >> "$TMPDIR/steps"
+`;
+  for (const cmd of ["node", "git"]) fs.writeFileSync(path.join(bin, cmd), step, { mode: 0o700 });
+  const liveSlots = path.join(scratch, "live-slots");
+  const env = {
+    ...process.env,
+    PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+    TMPDIR: scratch,
+    MONO_REVIEW_PROCESSES_FILE: path.join(scratch, "review-processes.json"),
+    MONO_WORKFLOW_STATE_ROOT: path.join(scratch, "live-state"),
+    MONO_HOST_SLOTS_DIR: liveSlots,
+    MONO_HOST_SLOTS: "3",
+    MONO_VERIFY_JOBS: "1",
+  };
+  delete env.GITHUB_BASE_REF;
+  execFileSync(process.execPath, [fileURLToPath(new URL("./verify.mjs", import.meta.url))], { env });
+
+  const steps = fs.readFileSync(path.join(scratch, "steps"), "utf8").trimEnd().split("\n");
+  assert.ok(steps.length > 1, "the runner launched multiple steps");
+  for (const row of steps) {
+    const [reviewProcesses, workflowState, slots, capacity, jobs] = row.split("\t");
+    assert.deepEqual([reviewProcesses, workflowState, capacity, jobs], ["", "", "3", "1"]);
+    assert.equal(path.dirname(slots), scratch);
+    assert.notEqual(slots, liveSlots);
+  }
 });
 
 async function gitEnvironmentFixture(run) {

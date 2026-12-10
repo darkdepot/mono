@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { verificationEnvironment } from "./runtime.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_JOBS = 4;
@@ -30,6 +31,7 @@ function parseArgs(argv) {
 }
 
 parseArgs(process.argv.slice(2));
+const verificationEnv = verificationEnvironment();
 
 // In CI (GITHUB_BASE_REF set, base ref fetched) the working tree is clean, so a
 // bare `git diff --check` is a no-op; check the committed PR range instead.
@@ -37,7 +39,7 @@ function whitespaceCheckArgs() {
   const baseRef = process.env.GITHUB_BASE_REF;
   if (baseRef) {
     try {
-      execFileSync("git", ["rev-parse", "--verify", `origin/${baseRef}`], { cwd: root, stdio: "ignore" });
+      execFileSync("git", ["rev-parse", "--verify", `origin/${baseRef}`], { cwd: root, env: verificationEnv, stdio: "ignore" });
       return ["diff", "--check", `origin/${baseRef}...HEAD`];
     } catch {
       // base ref not fetched — fall back to the working-tree check
@@ -106,19 +108,12 @@ const steps = [
 // MONO-507: test steps use their own host slots, never the real ones live reviews hold.
 const hostSlotsDir = fs.mkdtempSync(path.join(os.tmpdir(), "mono-verify-host-slots-"));
 process.on("exit", () => fs.rmSync(hostSlotsDir, { recursive: true, force: true }));
-const requestedJobs = Number(process.env.MONO_VERIFY_JOBS);
+const requestedJobs = Number(verificationEnv.MONO_VERIFY_JOBS);
 const jobs = Number.isInteger(requestedJobs) && requestedJobs > 0
   ? requestedJobs
   : Math.max(1, Math.min(DEFAULT_JOBS, Math.floor(os.availableParallelism() / 2)));
-
-// Verification steps use fixture logins, slots and process records.
-const stepEnv = {
-  ...process.env,
-  MONO_CLAUDE_LOGIN_CHECK: "off",
-  MONO_HOST_SLOTS_DIR: hostSlotsDir,
-  MONO_HOST_SLOTS: process.env.MONO_HOST_SLOTS ?? "64",
-};
-delete stepEnv.MONO_REVIEW_PROCESSES_FILE;
+// Checks use isolated slots and never run the real Claude login probe.
+const stepEnv = { ...verificationEnv, MONO_CLAUDE_LOGIN_CHECK: "off", MONO_HOST_SLOTS_DIR: hostSlotsDir, MONO_HOST_SLOTS: verificationEnv.MONO_HOST_SLOTS ?? "64" };
 
 function runStep(step) {
   return new Promise((resolve) => {
