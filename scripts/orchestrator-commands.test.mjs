@@ -39,7 +39,7 @@ function smallFixFixture(root, fingerprint) {
   const report = fixtureReport(qa, { launch, verdict: "failed" });
   const bodyFile = path.join(root, "qa-comment.md"), downloadedFile = path.join(root, "download.cast");
   write(path.join(qa.dir, "task-report.json"), report);
-  const body = formatQaPublication(qa);
+  const body = formatQaPublication({ ...qa, launchId: launch.id });
   write(bodyFile, body);
   writeFixtureVideo(qa.mainVideo);
   fs.copyFileSync(qa.mainVideo, downloadedFile);

@@ -8,13 +8,14 @@ import { acceptScreenRemark, polishRemarks, readRemarks } from '../qa-remarks.mj
 import { validateShipCertificate } from '../ship-certificate.mjs';
 import { writeScreenCheck, writeScreenItems, writeScreenFindings, writeLiveRun } from '../review-rounds.mjs';
 import { startPass, openQaPass, recordStep, pausePass, settlePass, openPassReason, newRulesBuild, progressFile, publishPassFile } from '../qa-progress.mjs';
-import { confirmQaPublication, formatQaPublication, readQaLaunch } from '../qa-publication.mjs';
+import { beginQaPublication, confirmQaPublication, endQaPublication, formatQaPublication, qaPublicationPrompt, readQaLaunch } from '../qa-publication.mjs';
 import { checkOwnerQaSession, prepareAgentLaunch, verifyClaudeQaLog } from '../agent-launch.mjs';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
 import { compareScreenComposition } from '../qa-screen.mjs';
-import { launchGptQa } from '../qa-gpt-launch.mjs';
+import { launchGptQa, publishGptQa } from '../qa-gpt-launch.mjs';
+import { withTaskMutex } from '../qa-mutex.mjs';
 
 // Read-only deploy preparation; the caller supplies the freshly read PR head.
 // MONO-532 (R9): the attempt (issue and head) decides the earlier order, against the host's own records.
@@ -124,6 +125,18 @@ async function launchClaudeQa(identity, args) {
     model: route.model, effort: route.effort, recordingExtension, videoOmissionReason });
 }
 
+function beginClaudeQaPublication(identity, { agentId, log }) {
+  return withTaskMutex(identity.root, identity.issue, () => {
+    const launch = readQaLaunch(identity);
+    if (!launch.agent) throw new Error(`qa (${launch.model}): запись запуска не относится к помощнику Claude`);
+    verifyClaudeQaLog(log, agentId, launch);
+    const open = openPassReason(identity.root, identity.issue, identity.head, identity.scope);
+    if (open) throw new Error(open);
+    const turn = beginQaPublication(identity, { family: 'claude', agentId });
+    return { launchId: launch.id, agentId, turn: turn.turn, token: turn.token, prompt: qaPublicationPrompt(turn) };
+  });
+}
+
 if (isMain(import.meta.url)) {
   try {
     const [command, ...argv] = process.argv.slice(2);
@@ -143,7 +156,10 @@ if (isMain(import.meta.url)) {
       ' | launch-claude --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> --definition <file> --name <agent> --session-started <ISO> (--recording cast|webm|mp4 | --video-omission-reason <text>)' +
       ' | launch-gpt --root <root> --issue <KEY> --head <SHA> [--scope task|project] --repo <checkout> --config <file> --expected <json> --issue-file <markdown> [--ship-report <file>] [--video-omission-reason <text>]' +
       ' | verify-claude --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --agent-id <id> --log <jsonl>' +
-      ' | publication-body --root <root> --issue <KEY> --head <SHA> [--scope task|project]' +
+      ' | publication-body --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id>' +
+      ' | publish-gpt --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id>' +
+      ' | publication-claude-begin --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --agent-id <id> --log <jsonl>' +
+      ' | publication-claude-end --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --token <token>' +
       ' | confirm-publication --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --comment-id <id> --body-file <file> [--attachment-id <id> --downloaded-file <path>] [--ship-report <file>]' +
       ' | polish-remarks --root <root> --sources <file: [{issue, head}] merged source builds> [--noise-only true]' +
       ' | close-polish --root <root> --config <file> --issue <KEY> --head <current main SHA> --repo <owner/name>';
@@ -181,21 +197,41 @@ if (isMain(import.meta.url)) {
       for (const key of ['root', 'issue', 'head']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       if (['start', 'settle'].includes(argv[0]) && !args.config) throw new Error(`${usage}\nmissing --config`);
       console.log(JSON.stringify(progress(argv[0], args)));
-    } else if (['open', 'check-owner', 'launch-claude', 'launch-gpt', 'verify-claude', 'publication-body', 'confirm-publication'].includes(command)) {
+    } else if (['open', 'check-owner', 'launch-claude', 'launch-gpt', 'verify-claude', 'publication-body',
+      'publish-gpt', 'publication-claude-begin', 'publication-claude-end', 'confirm-publication'].includes(command)) {
       const flags = {
         open: ['config', 'family', 'model', 'effort', 'main-video', 'video-omission-reason'],
         'check-owner': ['config', 'family', 'model', 'effort', 'launch-id'],
         'launch-claude': ['config', 'definition', 'name', 'session-started', 'recording', 'video-omission-reason'],
         'launch-gpt': ['config', 'repo', 'expected', 'issue-file', 'ship-report', 'video-omission-reason'],
         'verify-claude': ['launch-id', 'agent-id', 'log'],
-        'publication-body': [],
+        'publication-body': ['launch-id'],
+        'publish-gpt': ['launch-id'],
+        'publication-claude-begin': ['launch-id', 'agent-id', 'log'],
+        'publication-claude-end': ['launch-id', 'token'],
         'confirm-publication': ['launch-id', 'comment-id', 'body-file', 'attachment-id', 'downloaded-file', 'ship-report'],
       };
       allowedFlags(args, ['root', 'issue', 'head', 'scope', ...flags[command]]);
       for (const key of ['root', 'issue', 'head']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       const identity = { root: path.resolve(args.root), issue: args.issue, head: args.head, scope: args.scope ?? 'task' };
-      if (command === 'publication-body') process.stdout.write(formatQaPublication(identity));
-      else if (command === 'open' || command === 'check-owner') {
+      const publication = { ...identity, launchId: args['launch-id'] };
+      if (command === 'publication-body') {
+        if (!publication.launchId) throw new Error('missing --launch-id');
+        process.stdout.write(formatQaPublication(publication));
+      } else if (command === 'publish-gpt') {
+        if (!publication.launchId) throw new Error('missing --launch-id');
+        const result = publishGptQa(publication);
+        console.log(JSON.stringify(result));
+        if (result.reason) process.exitCode = 1;
+      } else if (command === 'publication-claude-begin' || command === 'publication-claude-end') {
+        for (const key of flags[command]) if (!args[key]) throw new Error(`missing --${key}`);
+        try {
+          const result = command === 'publication-claude-begin'
+            ? beginClaudeQaPublication(publication, { agentId: args['agent-id'], log: args.log })
+            : endQaPublication(publication, { family: 'claude', token: args.token });
+          console.log(JSON.stringify(result));
+        } catch (error) { throw new Error(`не опубликовано: ${error.message}`, { cause: error }); }
+      } else if (command === 'open' || command === 'check-owner') {
         if (!args.config) throw new Error(`${usage}\nmissing --config`);
         const launch = command === 'check-owner' ? readQaLaunch({ ...identity, launchId: args['launch-id'] }) : undefined;
         const session = { family: args.family, model: args.model, effort: args.effort };

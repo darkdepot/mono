@@ -4,11 +4,11 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { agentRoute, prepareAgentLaunch, runCodexQa } from './agent-launch.mjs';
+import { agentRoute, prepareAgentLaunch, requireQaCodexLinear, runCodexQa, runCodexQaPublication } from './agent-launch.mjs';
 import { atomicJson, digest, processTable, readJson } from './runtime.mjs';
 import { CHOICES_FILE, readBaseConfig, readGateConfig, withQaChoices } from './settings.mjs';
 import { validateQaConfig } from './qa-recipe.mjs';
-import { QA_HEAD, qaPassFolder, checkReportForLaunch } from './qa-publication.mjs';
+import { QA_HEAD, beginQaPublication, endQaPublication, qaPassFolder, checkReportForLaunch, readQaPublicationSubmission } from './qa-publication.mjs';
 import { openQaPass, publishPassFile, settlePass } from './qa-progress.mjs';
 import { withTaskMutex, withTerminalRecipeMutex } from './qa-mutex.mjs';
 import { QA_MARKER, reportCertificate, validateQaCertificate } from './qa-certificate.mjs';
@@ -266,9 +266,29 @@ function finishQa({ identity, config, opened, expected, expectedFile, output, sh
     verdict: reportCertificate(JSON.parse(bytes)).verdict };
 }
 
+export function publishGptQa(identity) {
+  try {
+    const turn = beginQaPublication(identity, { family: 'gpt' });
+    let temp;
+    try {
+      temp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'mono-qa-publish-'));
+      runCodexQaPublication(turn, temp);
+      return readQaPublicationSubmission(turn);
+    } finally {
+      endQaPublication(identity, { family: 'gpt', token: turn.token });
+      if (temp) fs.rmSync(temp, { recursive: true, force: true });
+    }
+  } catch (error) {
+    return { launchId: identity.launchId, reason: `не опубликовано: ${error.message}` };
+  }
+}
+
 export async function launchGptQa(identity, options) {
   const launchOptions = { role: 'qa', host: 'claude-code', delegated: true, file: options.config, expectedEngine: 'codex' };
   const route = await prepareAgentLaunch(launchOptions);
+  const repo = fs.realpathSync(options.repo);
+  try { requireQaCodexLinear(repo); }
+  catch (error) { throw new Error(`qa (${route.model}): не опубликовано: ${error.message}`, { cause: error }); }
   const workspace = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'mono-qa-gpt-'));
   const started = Date.now();
   let deadline = started + 120 * 60 * 1000;
@@ -278,7 +298,7 @@ export async function launchGptQa(identity, options) {
     return left;
   };
   try {
-    const repo = fs.realpathSync(options.repo), { root, issue, head, scope } = identity;
+    const { root, issue, head, scope } = identity;
     const dir = qaPassFolder(root, issue, head);
     const input = readJson(options.expected);
     if (input.recheck) deadline = started + 60 * 60 * 1000;
@@ -314,7 +334,7 @@ export async function launchGptQa(identity, options) {
     const expectedInput = { ...input, evidenceRoot: dir, recipeDigest, hostRunner: 'gpt' };
     if (ship) expectedInput.shipCertificate = ship.certificate;
     else delete expectedInput.shipCertificate;
-    return await withTerminalRecipeMutex(root, async () => {
+    const completed = await withTerminalRecipeMutex(root, async () => {
       const opened = openQaPass({ ...identity, config, expectedInput, family: 'gpt', model: route.model, effort: route.effort,
         ...(short ? { videoOmissionReason: options['video-omission-reason'] } : { recordingExtension: 'cast' }) });
       const expected = readJson(expectedFile);
@@ -343,6 +363,7 @@ export async function launchGptQa(identity, options) {
         shipCertificate: ship?.certificate, refusal, inputsFile });
       return { ...opened, ...finished, session, inputsFile };
     });
+    return { ...completed, publication: publishGptQa({ ...identity, launchId: completed.launch.id }) };
   } catch (error) {
     if (error.message.startsWith('qa (')) throw error;
     throw new Error(`qa (${route.model}): ${error.message}`, { cause: error });

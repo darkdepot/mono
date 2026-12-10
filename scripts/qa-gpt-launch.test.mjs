@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
 import { writeQaFixtureInputs } from './fixtures/qa-publication.mjs';
 import { qaDeliveryState } from './qa-gate.mjs';
-import { confirmQaPublication, formatQaPublication } from './qa-publication.mjs';
+import { confirmQaPublication } from './qa-publication.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { withTerminalRecipeMutex } from './qa-mutex.mjs';
 import { groupHasLiveMembers, signalProcessGroup } from './qa-gpt-launch.mjs';
@@ -19,7 +19,8 @@ const login = path.join(import.meta.dirname, 'test-fixtures/fake-login-probe.mjs
 const { model, effort } = packDefaults().models.roles.qa.gpt;
 const issueBody = '# Что сделать\n\nТочный текст задачи.\n\n# Исключение\n\nПоследняя оговорка меняет вердикт.\n';
 
-function fixture(t, { mode = 'terminal', drift = false, choices = false, tester = 'passed', kind, qaMode = 'ship', kinded, recipeStart } = {}) {
+function fixture(t, { mode = 'terminal', drift = false, choices = false, tester = 'passed', kind, qaMode = 'ship',
+  kinded, recipeStart, publisher = 'ready' } = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-gpt-qa-test-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const repo = path.join(root, 'repo'), bin = path.join(root, 'bin');
@@ -60,6 +61,10 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
   const f = writeQaFixtureInputs({ root, issue: 'TEST-585', base, head, mode: qaMode, kind, kinded });
   const expectedFile = write('expected.json', f.expected), issueFile = write('issue.md', issueBody);
   const modelCalls = path.join(root, 'codex-call.json');
+  const publisherMode = write('publisher-mode', publisher);
+  const publisherCalls = path.join(root, 'publisher-call.json');
+  const publisherProbes = path.join(root, 'publisher-probes.jsonl');
+  const linearFile = path.join(root, 'linear.json');
   executable('asciinema', `
     const fs = require('node:fs'), { spawn } = require('node:child_process');
     const args = process.argv.slice(2);
@@ -85,9 +90,62 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
       process.exit(0);
     }
     const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+    const publisher = fs.readFileSync(${JSON.stringify(publisherMode)}, 'utf8');
+    const publication = args.includes('sandbox_workspace_write.network_access=true');
+    const invocation = { args, cwd: process.cwd(), temp: process.env.TMPDIR, home: process.env.CODEX_HOME };
+    const linear = { name: 'linear', enabled: true, transport: { type: 'streamable_http' }, auth_status: 'o_auth' };
+    if (args.includes('mcp')) {
+      if (publication) fs.appendFileSync(${JSON.stringify(publisherProbes)}, JSON.stringify(invocation) + '\\n');
+      const other = { name: 'other-server', enabled: publisher === 'other survives' ||
+        !args.some(arg => arg.startsWith('mcp_servers.other-server=') && arg.includes('enabled=false')), transport: { type: 'stdio' } };
+      if (publication && publisher === 'auth lost') linear.auth_status = 'not_logged_in';
+      console.log(JSON.stringify([
+        ...(['missing', 'app only'].includes(publisher) || (publication && publisher === 'linear vanished') ? [] : [linear]), other,
+      ]));
+      process.exit(0);
+    }
+    if (args.includes('features')) {
+      if (publication) fs.appendFileSync(${JSON.stringify(publisherProbes)}, JSON.stringify(invocation) + '\\n');
+      console.log('apps stable ' + (!publication || publisher === 'apps survive'));
+      process.exit(0);
+    }
     const state = ${JSON.stringify(f.dir)}, tester = ${JSON.stringify(tester)};
     const launch = read(path.join(state, 'task-launch.json'));
     const short = launch.kind === 'no-behavior';
+    if (publication) {
+      const body = fs.readFileSync('body.md', 'utf8');
+      invocation.prompt = fs.readFileSync(0, 'utf8');
+      fs.writeFileSync(${JSON.stringify(publisherCalls)}, JSON.stringify({ ...invocation, body }));
+      assert.match(invocation.prompt, /До записи прочитай все страницы list_comments и ресурсы get_issue/);
+      assert.match(invocation.prompt, /После записи прочитай list_comments и get_issue заново/);
+      if (publisher === 'hold') {
+        const end = Date.now() + 5000;
+        while (!fs.existsSync(${JSON.stringify(path.join(root, 'release-publisher'))}) && Date.now() < end)
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      }
+      const file = ${JSON.stringify(linearFile)};
+      const records = fs.existsSync(file) ? read(file) : { comments: [], attachments: [] };
+      let comment = records.comments.find(row => row.launchId === launch.id);
+      if (!comment) {
+        comment = { launchId: launch.id, id: 'comment-from-publisher', body };
+        records.comments.push(comment);
+        fs.writeFileSync(file, JSON.stringify(records));
+        if (publisher === 'lost comment response') process.exit(8);
+      }
+      assert.equal(comment.body, body);
+      const title = short ? null : path.basename(launch.mainVideo);
+      let attachment = records.attachments.find(row => row.title === title);
+      if (!short && !attachment) {
+        assert.ok(invocation.prompt.includes(title));
+        attachment = { title, id: 'attachment-from-publisher', bytes: fs.readFileSync(launch.mainVideo, 'base64') };
+        records.attachments.push(attachment);
+        fs.writeFileSync(file, JSON.stringify(records));
+      }
+      if (publisher === 'lost final response') process.exit(9);
+      fs.writeFileSync('publication.json', JSON.stringify({ launchId: launch.id, commentId: comment.id,
+        ...(attachment ? { attachmentId: attachment.id } : {}) }));
+      process.exit(0);
+    }
     const progress = short ? null : read(path.join(state, 'task-progress.json'));
     assert.ok(short || progress.closedAt === null);
     const expected = read(path.join(state, 'task-expected.json'));
@@ -107,6 +165,7 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
       { type: 'event_msg', payload: { type: 'task_started', turn_id: turn } },
       { type: 'turn_context', payload: { turn_id: turn, model: launch.model, effort: tester === 'wrong effort' ? 'low' : launch.effort } },
       ...(tester === 'helper' ? [{ type: 'response_item', payload: { type: 'function_call', namespace: 'collaboration', name: 'spawn_agent' } }] : []),
+      ...(tester === 'mcp' ? [{ type: 'response_item', payload: { type: 'function_call', namespace: 'mcp__linear', name: 'get_issue' } }] : []),
       { type: 'event_msg', payload: { type: 'task_complete', turn_id: turn } },
     ];
     const sessions = path.join(process.env.CODEX_HOME, 'sessions');
@@ -128,9 +187,13 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
     console.log(JSON.stringify({ type: 'turn.completed' }));
   `);
   const auth = write('auth/auth.json', {});
+  if (publisher === 'app only') write('auth/cache/codex_apps_tools/linear.json', {
+    tools: ['linear.save_comment', 'linear.save_issue'].map(name => ({ connector_name: 'Linear', connector_id: 'test', tool: { name } })),
+  });
   const env = { ...process.env, PATH: bin + path.delimiter + process.env.PATH, CODEX_HOME: path.dirname(auth),
     MONO_LOGIN_PROBE_BIN: login, OPENAI_API_KEY: 'fixture-key' };
-  const launchArgs = [qa, 'launch-gpt', '--root', root, '--issue', f.issue, '--head', head,
+  const common = ['--root', root, '--issue', f.issue, '--head', head];
+  const launchArgs = [qa, 'launch-gpt', ...common,
     '--repo', repo, '--config', cfg, '--expected', expectedFile, '--issue-file', issueFile,
     ...(qaMode === 'ship' ? ['--ship-report', f.shipReport] : [])];
   const launch = (overrides = {}, extra = []) => spawnSync(process.execPath, [...launchArgs, ...extra],
@@ -138,13 +201,19 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
   const read = name => JSON.parse(fs.readFileSync(name, 'utf8'));
   const gate = () => qaDeliveryState({ ...f, config });
   const confirm = ({ launch }) => {
-    const bodyFile = write('body.md', formatQaPublication(f));
+    const linear = read(linearFile);
+    const comment = linear.comments.find(row => row.launchId === launch.id);
+    const bodyFile = write('body.md', comment.body);
     const downloadedFile = path.join(root, 'download.cast');
-    if (launch.mainVideo) fs.copyFileSync(launch.mainVideo, downloadedFile);
-    return confirmQaPublication({ ...f, launchId: launch.id, commentId: 'readback-comment', bodyFile,
-      ...(launch.mainVideo ? { attachmentId: 'readback-attachment', downloadedFile } : {}) });
+    const attachment = linear.attachments.find(row => row.title === path.basename(launch.mainVideo ?? ''));
+    if (attachment) fs.writeFileSync(downloadedFile, Buffer.from(attachment.bytes, 'base64'));
+    return confirmQaPublication({ ...f, launchId: launch.id, commentId: comment.id, bodyFile,
+      ...(attachment ? { attachmentId: attachment.id, downloadedFile } : {}) });
   };
-  return { ...f, launch, launchArgs, read, gate, confirm, modelCalls, base, repo, cfg, env, write };
+  const retryArgs = id => [qa, 'publish-gpt', ...common, '--launch-id', id];
+  const retry = id => spawnSync(process.execPath, retryArgs(id), { encoding: 'utf8', env });
+  return { ...f, launch, launchArgs, common, retry, retryArgs, read, gate, confirm, modelCalls, base, repo, cfg, env, write,
+    publisherMode, publisherCalls, publisherProbes, linearFile };
 }
 
 test('MONO-666: EPERM means a recorded group with no live members has exited', () => {
@@ -315,6 +384,36 @@ test('MONO-585: terminal QA executes main recipe, opens a bounded Codex session 
   assert.ok(!call.home.startsWith(call.cwd + path.sep) && !call.home.startsWith(call.temp + path.sep));
   assert.equal(fs.readFileSync(call.inputs.recipe.resultsFile, 'utf8'), 'install[0]\t0\nready.command\t0\nstart\t0\n');
   assert.match(fs.readFileSync(call.inputs.recipe.transcript, 'utf8'), /install exact ; \$literal[\s\S]*start exact with a ' and a \$literal/);
+  const publishing = f.read(f.publisherCalls);
+  assert.equal(publishing.home, f.env.CODEX_HOME);
+  assert.equal(path.dirname(publishing.cwd), f.dir);
+  assert.equal(path.basename(publishing.cwd), 'publish-' + outcome.launch.id + '-1');
+  assert.deepEqual(publishing.args.filter(arg => arg.includes('.approval_mode=')), [
+    'save_comment', 'list_comments', 'get_issue', 'prepare_attachment_upload', 'create_attachment_from_upload',
+  ].map(tool => 'mcp_servers.linear.tools.' + tool + '.approval_mode="approve"'));
+  for (const flag of ['features.apps=false', 'agents.enabled=false', 'features.multi_agent=false',
+    'features.multi_agent_v2=false', 'web_search="disabled"', 'sandbox_workspace_write.network_access=true',
+    'sandbox_workspace_write.exclude_slash_tmp=true', 'sandbox_workspace_write.exclude_tmpdir_env_var=true',
+    'mcp_servers.other-server={command="false",enabled=false}', 'model="' + model + '"', 'model_reasoning_effort="' + effort + '"'])
+    assert.ok(publishing.args.includes(flag), flag);
+  for (const flag of ['--ignore-user-config', 'mcp_servers={}', 'mcp_servers.linear.enabled=false', 'resume'])
+    assert.ok(!publishing.args.includes(flag), flag);
+  const writeRoots = publishing.args.find(arg => arg.startsWith('sandbox_workspace_write.writable_roots='));
+  assert.deepEqual(JSON.parse(writeRoots.split('=')[1]), [publishing.cwd, publishing.temp]);
+  assert.ok(writeRoots.includes('mono-qa-publish-'));
+  const probes = fs.readFileSync(f.publisherProbes, 'utf8').trimEnd().split('\n').map(JSON.parse);
+  assert.equal(probes.length, 2);
+  for (const probe of probes) {
+    assert.equal(probe.cwd, publishing.cwd);
+    assert.equal(probe.home, publishing.home);
+    assert.equal(probe.temp, publishing.temp);
+    const subcommand = probe.args.includes('mcp') ? 'mcp' : 'features';
+    assert.deepEqual(probe.args.slice(0, probe.args.indexOf(subcommand)), publishing.args.slice(0, publishing.args.indexOf('exec')));
+  }
+  assert.deepEqual(outcome.publication, { launchId: outcome.launch.id, commentId: 'comment-from-publisher', attachmentId: 'attachment-from-publisher' });
+  const actual = f.read(f.linearFile);
+  assert.deepEqual(Buffer.from(actual.attachments[0].bytes, 'base64'), fs.readFileSync(outcome.launch.mainVideo));
+  assert.equal(actual.comments[0].body, publishing.body);
   assert.match(f.gate().reason, /не опубликовано/);
   assert.equal(f.confirm(outcome).launchId, outcome.launch.id);
   assert.equal(f.gate().state, 'passed');
@@ -331,6 +430,10 @@ test('MONO-585: a changed QA block cannot replace host steps or produce passed',
   assert.equal(cert.verdict, 'unverified');
   assert.equal(cert.items[0].outcome, 'unverified');
   assert.match(cert.items[0].reason, /отличается от origin\/main/);
+  const body = f.read(f.publisherCalls).body;
+  const [savedReport, savedCertificate] = [...body.matchAll(/^```\n([\s\S]+?)\n```$/gm)].map(match => match[1]);
+  assert.equal(savedReport, fs.readFileSync(outcome.reportFile, 'utf8'));
+  assert.equal(savedCertificate, f.read(outcome.reportFile).certificate);
   f.confirm(outcome);
   assert.match(f.gate().reason, /QA unverified/);
 });
@@ -371,7 +474,7 @@ test('MONO-585: unsupported expectations remain unverified and stop the gate aft
 
 test('MONO-585: stopped turns and invalid certificates leave no accepted report', t => {
   for (const [tester, reason] of [
-    ['helper', /тестировщик вызвал помощника/], ['wrong effort', /не подтвердил модель и усилие/],
+    ['helper', /тестировщик вызвал помощника/], ['mcp', /тестировщик вызвал MCP/], ['wrong effort', /не подтвердил модель и усилие/],
     ['bad expectation', /expectation text or source changed/],
   ]) {
     const f = fixture(t, { tester });
@@ -410,6 +513,8 @@ test('MONO-585: a short no-behavior run closes with the agreed reason and no att
   const result = success(f.launch({}, ['--video-omission-reason', 'Comments only']));
   assert.equal(result.progress, null);
   assert.equal(result.launch.mainVideo, null);
+  assert.deepEqual(result.publication, { launchId: result.launch.id, commentId: 'comment-from-publisher' });
+  assert.deepEqual(f.read(f.linearFile).attachments, []);
   assert.equal(f.confirm(result).attachment, null);
   assert.equal(f.gate().state, 'passed');
 });
@@ -420,4 +525,86 @@ test('MONO-585: given-version checks only the assigned history and cannot supply
   assert.equal(f.read(outcome.inputsFile).checkedHead, f.head);
   assert.equal(outcome.progress.pass, 1);
   assert.equal(reportCertificate(f.read(outcome.reportFile)).gateEligible, false);
+});
+
+test('MONO-669: missing Linear MCP and app-only Linear refuse before a launch or recipe', t => {
+  for (const publisher of ['missing', 'app only']) {
+    const f = fixture(t, { publisher });
+    const result = f.launch();
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /linear-unavailable: the linear MCP server is not usable.*no linear MCP server/);
+    assert.ok(!fs.existsSync(path.join(f.dir, 'task-launch.json')));
+    assert.ok(!fs.existsSync(f.modelCalls));
+  }
+});
+
+test('MONO-669: effective configuration must retain authorized Linear and disable other servers and apps', t => {
+  for (const [publisher, reason] of [['linear vanished', /no linear MCP server/], ['auth lost', /reports auth not_logged_in/],
+    ['other survives', /still enabled after launch overrides/], ['apps survive', /apps are not confirmed disabled/]]) {
+    const f = fixture(t, { publisher });
+    const result = success(f.launch());
+    assert.match(result.publication.reason, /не опубликовано/);
+    assert.match(result.publication.reason, reason);
+    assert.ok(!fs.existsSync(f.publisherCalls));
+    assert.equal(reportCertificate(f.read(result.reportFile)).verdict, 'passed');
+    assert.match(f.gate().reason, /не опубликовано/);
+  }
+});
+
+test('MONO-669: retry uses saved bytes and fills missing resources after lost responses', t => {
+  for (const [publisher, attachmentsBefore] of [['lost comment response', 0], ['lost final response', 1]]) {
+    const f = fixture(t, { publisher });
+    const opened = success(f.launch());
+    assert.match(opened.publication.reason, /не опубликовано/);
+    const report = fs.readFileSync(opened.reportFile), checking = fs.readFileSync(f.modelCalls);
+    const before = f.read(f.linearFile);
+    assert.equal(before.comments.length, 1);
+    assert.equal(before.attachments.length, attachmentsBefore);
+    fs.writeFileSync(f.publisherMode, 'ready');
+    assert.deepEqual(success(f.retry(opened.launch.id)), {
+      launchId: opened.launch.id, commentId: before.comments[0].id, attachmentId: 'attachment-from-publisher',
+    });
+    const after = f.read(f.linearFile);
+    assert.deepEqual(after.comments, before.comments);
+    assert.equal(after.attachments.length, 1);
+    if (attachmentsBefore) assert.deepEqual(after.attachments, before.attachments);
+    assert.deepEqual(fs.readFileSync(opened.reportFile), report);
+    assert.deepEqual(fs.readFileSync(f.modelCalls), checking);
+    assert.match(f.gate().reason, /не опубликовано/);
+  }
+});
+
+test('MONO-669: an existing publication directory refuses without reusing its contents', t => {
+  const f = fixture(t, { publisher: 'lost comment response' });
+  const { launch } = success(f.launch());
+  const second = path.join(f.dir, 'publish-' + launch.id + '-2');
+  fs.mkdirSync(second);
+  fs.writeFileSync(path.join(second, 'body.md'), 'existing');
+  const refused = f.retry(launch.id);
+  assert.equal(refused.status, 1);
+  assert.match(JSON.parse(refused.stdout).reason, /не опубликовано.*EEXIST/);
+  assert.equal(fs.readFileSync(path.join(second, 'body.md'), 'utf8'), 'existing');
+  assert.equal(f.read(f.linearFile).attachments.length, 0);
+});
+
+test('MONO-669: retry refuses while an earlier publisher is still alive', async t => {
+  const f = fixture(t, { publisher: 'lost comment response' });
+  const { launch } = success(f.launch());
+  const ready = f.read(f.publisherCalls).cwd;
+  fs.writeFileSync(f.publisherMode, 'hold');
+  const worker = spawn(process.execPath, f.retryArgs(launch.id), { env: f.env, stdio: 'ignore' });
+  const exit = once(worker, 'close');
+  try {
+    const deadline = Date.now() + 4000;
+    while (f.read(f.publisherCalls).cwd === ready && Date.now() < deadline) await delay(15);
+    assert.notEqual(f.read(f.publisherCalls).cwd, ready);
+    const overlap = f.retry(launch.id);
+    assert.equal(overlap.status, 1);
+    assert.match(JSON.parse(overlap.stdout).reason, /уже публикует/);
+  } finally {
+    f.write('release-publisher', '');
+    assert.deepEqual(await exit, [0, null]);
+  }
+  assert.equal(f.read(f.linearFile).comments.length, 1);
+  assert.equal(f.read(f.linearFile).attachments.length, 1);
 });

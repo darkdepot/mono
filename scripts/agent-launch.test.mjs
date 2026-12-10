@@ -8,6 +8,9 @@ import { agentRoute, prepareAgentLaunch, renderAgentDefinition, verifyAgentModel
 import { lintResearchDraft } from './idea-gate.mjs';
 import { codeScoutReads, codeScoutServer } from './scout-code-tools.mjs';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
+import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
+import { openQaPass, publishPassFile, settlePass } from './qa-progress.mjs';
+import { qaDeliveryState } from './qa-gate.mjs';
 
 const root = path.join(import.meta.dirname, '..');
 const launcher = path.join(import.meta.dirname, 'agent-launch.mjs');
@@ -87,8 +90,10 @@ const qaHead = 'a'.repeat(40);
 const qaIssue = 'TEST-1';
 const qaChoice = { engine: 'claude', model: other, effort: 'low' };
 const qaAgent = 'mono-fixture-qa';
+const qaLinearTools = ['save_comment', 'list_comments', 'get_issue', 'prepare_attachment_upload', 'create_attachment_from_upload'];
+const qaTools = server => qaLinearTools.map(tool => 'mcp__' + server + '__' + tool);
 const qaSource = fs.readFileSync(path.join(root, 'templates/qa-agent.md'), 'utf8')
-  .replace('{{product}}', 'fixture').replace('{{tools}}', 'Read, Bash, mcp__paper__get_basic_info');
+  .replace('{{product}}', 'fixture').replace('{{tools}}', ['Read', 'Bash', 'mcp__paper__get_basic_info', ...qaTools('linear')].join(', '));
 
 function qaCommands(t) {
   const f = workspace(t);
@@ -225,6 +230,70 @@ test('QA attests the native Claude helper and rejects a wrong model, fallback or
   refusal(verify(response), /qa .*нет id текущего запуска/);
   refusal(verify(prompt, response, { type: 'system', subtype: 'model_refusal_fallback' }), /qa .*запрошенная модель отклонена/);
   refusal(verify(prompt, { ...response, effort: 'high' }), /qa .*усилие не совпадает/);
+});
+
+test('MONO-669: QA render names each missing Linear publication tool and accepts either server alias', t => {
+  const f = qaCommands(t);
+  const render = source => f.run(launcher, 'render', '--role', 'qa', '--host', claudeHost, '--config', f.file,
+    '--definition', f.write('draft.md', source));
+  for (const tool of qaLinearTools) refusal(render(qaSource.replace(', mcp__linear__' + tool, '')), new RegExp('Linear: ' + tool));
+  refusal(render(qaSource.replace('mcp__linear__save_comment', 'mcp__claude_ai_Linear__save_comment')), /Linear: save_comment/);
+  for (const source of [qaSource, qaSource.replaceAll('mcp__linear__', 'mcp__claude_ai_Linear__')]) {
+    const result = render(source);
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(result.stdout.includes(source.split('\n').find(line => line.startsWith('tools: '))));
+  }
+});
+
+test('MONO-669: Claude publication serializes continuation and never confirms an agent submission', t => {
+  const f = qaCommands(t);
+  const pass = writeQaFixtureInputs({ root: f.dir, issue: qaIssue, head: qaHead, base: 'b'.repeat(40) });
+  const opened = openQaPass({ ...pass, family: 'claude', agent: qaAgent, model: other, effort: 'low', recordingExtension: 'cast' });
+  const { launch } = opened;
+  writeFixtureVideo(launch.mainVideo);
+  publishPassFile({ ...pass, part: 'report', value: fixtureReport({ ...pass, mainVideo: launch.mainVideo }, opened) });
+  assert.equal(settlePass(pass).action, 'closed');
+  const submit = (action, ...args) => f.run(qa, action, ...f.common, '--launch-id', launch.id, ...args);
+  const log = agentId => f.write('agent-' + agentId + '.jsonl', [
+    { agentId, sessionId: 'session', type: 'user', message: { content: 'mono-qa launch: ' + launch.id } },
+    { agentId, sessionId: 'session', type: 'assistant', message: { model: other } },
+  ].map(row => JSON.stringify(row)).join('\n'));
+  const begin = agentId => submit('publication-claude-begin', '--agent-id', agentId, '--log', log(agentId));
+  const end = token => submit('publication-claude-end', '--token', token);
+  const first = success(begin('agent-a'));
+  assert.equal(first.agentId, 'agent-a');
+  assert.equal(first.launchId, launch.id);
+  assert.match(first.prompt, /До записи прочитай все страницы list_comments и ресурсы get_issue/);
+  assert.ok(first.prompt.includes(path.basename(launch.mainVideo)));
+  assert.ok(!first.prompt.includes(first.token));
+  const bodyAt = turn => fs.readFileSync(path.join(pass.dir, 'publish-' + launch.id + '-' + turn, 'body.md'), 'utf8');
+  const linear = { comments: [{ id: 'comment', body: bodyAt(1) }], attachments: [] };
+  refusal(begin('agent-a'), /уже публикует/);
+  refusal(end('wrong'), /нет активного хода/);
+  const fakeConfirmation = { launchId: launch.id, commentId: 'comment', attachmentId: 'video' };
+  for (const folder of [f.dir, path.join(pass.dir, 'publish-' + launch.id + '-1')])
+    fs.writeFileSync(path.join(folder, 'task-publication.json'), JSON.stringify(fakeConfirmation));
+  assert.match(qaDeliveryState(pass).reason, /не опубликовано/);
+  success(end(first.token));
+  refusal(begin('agent-b'), /исходный помощник/);
+  const retry = success(begin('agent-a'));
+  assert.equal(retry.turn, 2);
+  assert.equal(bodyAt(2), linear.comments[0].body);
+  assert.match(retry.prompt, /Публикуй только недостающие/);
+  linear.attachments.push({ id: 'video', bytes: fs.readFileSync(launch.mainVideo) });
+  // A delayed end for the first turn cannot release the active retry.
+  refusal(end(first.token), /нет активного хода/);
+  refusal(begin('agent-a'), /уже публикует/);
+  success(end(retry.token));
+  assert.match(qaDeliveryState(pass).reason, /не опубликовано/);
+  assert.equal(linear.comments.length, 1);
+  assert.equal(linear.attachments.length, 1);
+  const [comment] = linear.comments, [attachment] = linear.attachments;
+  const download = path.join(f.dir, 'download.cast');
+  fs.writeFileSync(download, attachment.bytes);
+  success(submit('confirm-publication', '--comment-id', comment.id, '--body-file', f.write('readback.md', comment.body),
+    '--attachment-id', attachment.id, '--downloaded-file', download));
+  assert.equal(qaDeliveryState(pass).state, 'passed');
 });
 
 test('three scout definitions get the scout model and effort while preserving tool denials', async t => {

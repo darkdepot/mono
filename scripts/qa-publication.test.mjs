@@ -38,7 +38,7 @@ function save(f, opened, verdict = 'passed') {
 
 function readback(f, launch) {
   const bodyFile = path.join(f.root, 'readback.md'), downloadedFile = path.join(f.root, 'download.cast');
-  fs.writeFileSync(bodyFile, formatQaPublication(f));
+  fs.writeFileSync(bodyFile, formatQaPublication({ ...f, launchId: launch.id }));
   if (!f.short) fs.copyFileSync(f.mainVideo, downloadedFile);
   return { launchId: launch.id, commentId: 'comment-from-linear', bodyFile,
     ...(f.short ? {} : { attachmentId: 'attachment-from-linear', downloadedFile }) };
@@ -103,7 +103,7 @@ test('only a read-back body and a separately downloaded matching file can confir
   assert.match(f.gate().reason, /не опубликовано/);
   const otherVideo = path.join(f.dir, 'other.cast');
   atomicJson(f.files.report, { ...report, mainVideo: otherVideo });
-  fs.writeFileSync(evidence.bodyFile, formatQaPublication(f));
+  assert.throws(() => formatQaPublication({ ...f, launchId: opened.launch.id }), /main video path differs/);
   assert.throws(() => confirmQaPublication({ ...f, ...evidence }), /main video path differs/);
 });
 
@@ -114,10 +114,21 @@ test('a replacement run on the same head cannot confirm the previous run', t => 
   const priorReceipt = confirmQaPublication({ ...f, ...evidence });
   const second = f.open('gpt');
   assert.notEqual(second.launch.id, first.launch.id);
+  const body = (...args) => cli('./orchestrator/qa.mjs', 'publication-body', '--root', f.root,
+    '--issue', f.issue, '--head', f.head, ...args);
+  assert.equal(body().status, 1);
+  const stale = body('--launch-id', first.launch.id);
+  assert.equal(stale.status, 1);
+  assert.equal(stale.stdout, '');
+  assert.match(stale.stderr, /id не совпадает/);
+  const unsaved = body('--launch-id', second.launch.id);
+  assert.equal(unsaved.status, 1);
+  assert.match(unsaved.stderr, /report launch id differs/);
   assert.throws(() => confirmQaPublication({ ...f, ...evidence }), /different launch/);
   assert.throws(() => confirmQaPublication({ ...f, ...evidence, launchId: second.launch.id }), /report launch id differs/);
   assert.equal(fs.existsSync(f.files.publication), false);
   save(f, second);
+  assert.equal(body('--launch-id', second.launch.id).status, 0);
   atomicJson(f.files.publication, priorReceipt);
   assert.match(f.gate().reason, /не опубликовано/);
   const current = readback(f, second.launch);
@@ -160,8 +171,9 @@ test('only a checked short certificate and recorded omission reason allow confir
   assert.throws(() => behavior.open('claude', { mainVideo: null, videoOmissionReason: 'no video' }), /behavior pass requires/);
   const bad = behavior.open();
   save(behavior, bad);
+  const readBack = readback(behavior, bad.launch);
   atomicJson(behavior.files.launch, { ...bad.launch, mainVideo: null, videoOmissionReason: 'no video' });
-  assert.throws(() => confirmQaPublication({ ...behavior, ...readback(behavior, bad.launch) }), /behavior pass requires/);
+  assert.throws(() => confirmQaPublication({ ...behavior, ...readBack }), /behavior pass requires/);
 });
 
 test('a short Claude helper report must carry the launch video omission reason', t => {
@@ -171,11 +183,14 @@ test('a short Claude helper report must carry the launch video omission reason',
   const report = fixtureReport(f, opened);
   const cert = reportCertificate(report);
   const withReason = reason => ({ ...report, certificate: `${QA_MARKER}\n${JSON.stringify({ ...cert, reason })}` });
+  publishPassFile({ ...f, part: 'report', value: withReason(reason) });
+  const readBack = readback(f, opened.launch);
   for (const value of [undefined, 'Different reason']) {
     const wrong = withReason(value);
     assert.throws(() => publishPassFile({ ...f, part: 'report', value: wrong }), /video omission reason differs/);
     atomicJson(f.files.report, wrong);
-    assert.throws(() => confirmQaPublication({ ...f, ...readback(f, opened.launch) }), /не опубликовано.*video omission reason differs/);
+    assert.throws(() => formatQaPublication({ ...f, launchId: opened.launch.id }), /video omission reason differs/);
+    assert.throws(() => confirmQaPublication({ ...f, ...readBack }), /не опубликовано.*video omission reason differs/);
     assert.equal(fs.existsSync(f.files.publication), false);
   }
   publishPassFile({ ...f, part: 'report', value: withReason(reason) });

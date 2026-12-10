@@ -840,7 +840,7 @@ test('MONO-650 manual publication and attachment removal agree in QA preparation
     assert.deepEqual(runFiles(deploy), []);
   };
   await expectRefused();
-  const formatted = cli('publication-body');
+  const formatted = cli('publication-body', '--launch-id', run.launch.id);
   assert.equal(formatted.status, 0, formatted.stderr);
   const body = path.join(f.root, 'comment-readback.md'), downloaded = path.join(f.root, 'download.cast');
   fs.writeFileSync(body, formatted.stdout); fs.copyFileSync(f.mainVideo, downloaded);
@@ -879,7 +879,7 @@ function releasePublication(deploy, issue = deploy.request.issue, head = deploy.
   const bodyFile = path.join(f.dir, 'comment-readback.md');
   const input = { ...f, launchId: opened.launch.id, commentId: 'comment-id', bodyFile };
   const confirm = () => {
-    fs.writeFileSync(bodyFile, formatQaPublication(f));
+    fs.writeFileSync(bodyFile, formatQaPublication(input));
     confirmQaPublication(input);
   };
   const withdraw = () => {
@@ -1045,7 +1045,7 @@ for (const completeAtInstall of [true, false]) {
       const retry = openQaPass({ ...f, family: 'claude', model: 'fixture', effort: 'high', mainVideo: null, videoOmissionReason: 'Comments only' });
       publishPassFile({ ...f, part: 'report', value: fixtureReport(f, retry) });
       const bodyFile = path.join(f.root, 'comment-readback.md');
-      fs.writeFileSync(bodyFile, formatQaPublication(f));
+      fs.writeFileSync(bodyFile, formatQaPublication({ ...f, launchId: retry.launch.id }));
       confirmQaPublication({ ...f, launchId: retry.launch.id, commentId: 'comment-id', bodyFile });
     }
     assert.equal(prepare().state, 'passed');
