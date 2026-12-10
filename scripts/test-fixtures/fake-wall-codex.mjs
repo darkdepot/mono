@@ -38,7 +38,10 @@ if ((args.includes("mcp") && args.includes("list")) || catalog) {
     name, enabled: !args.some(arg => arg.startsWith("mcp_servers." + name + "=") && arg.includes("enabled=false")),
     transport: { type: "stdio" },
   }));
-  if (catalog) await serveMcpStatus(servers.filter(server => server.enabled).map(server => server.name));
+  if (catalog) {
+    const active = servers.filter(server => server.enabled).map(server => server.name);
+    await serveMcpStatus(active, { linearName: active[0] });
+  }
   else out(servers);
   process.exit(0);
 }

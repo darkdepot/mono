@@ -18,7 +18,7 @@ import { enableLoginProbe } from "../login-preflight.mjs";
 import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot } from '../idea-gate.mjs';
 import { SCREEN_HOST_CONFLICT, screenHostConflict } from '../qa-recipe.mjs';
 import { qaRecipeSource } from '../qa-gate.mjs';
-import { orchestrationTools, overlayChoices, productId, readBaseConfig, withQaChoices, CHOICES_FILE } from '../settings.mjs';
+import { orchestrationTools, overlayChoices, pinToolAddress, productId, readBaseConfig, withQaChoices, CHOICES_FILE } from '../settings.mjs';
 import { codexToolUrls } from '../transports/codex-cli.mjs';
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
@@ -144,7 +144,7 @@ async function prepareDispatch(args, cleanup = {}) {
   };
   const actualBranch = git(worktree, "branch", "--show-current");
   if (actualBranch !== branch) throw new Error("existing dispatch worktree has another branch");
-  let tools = configuredTools;
+  let tools = configuredTools.map(pinToolAddress);
   if (transport.transport === "codex-cli") {
     try { tools = codexToolUrls(configuredTools, { cwd: worktree }); }
     catch (error) { recordLaunchRefusal(args.root, issue, attempt, error); throw error; }

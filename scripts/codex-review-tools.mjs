@@ -14,10 +14,8 @@ export function decodeChildBytes(value) {
   catch { throw new Error('child process output unreadable: non-UTF8 stream'); }
 }
 
-export function writeCodexReviewCatalog(model, { cwd, env }) {
-  // Model metadata can override feature flags. Retain the native models and
-  // instructions while disabling selectors that reopen tools.
-  const result = spawnSync('codex', ['debug', 'models', '--bundled'], {
+export function readCodexModelCatalog({ cwd, env, bin = 'codex', bundled = true }) {
+  const result = spawnSync(bin, ['debug', 'models', ...(bundled ? ['--bundled'] : [])], {
     cwd, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 30000, maxBuffer: 16 * 1024 * 1024,
   });
   if (result.status !== 0 || result.error) throw new Error('installed Codex model catalog unavailable');
@@ -25,6 +23,14 @@ export function writeCodexReviewCatalog(model, { cwd, env }) {
   decodeChildBytes(result.stderr);
   let catalog;
   try { catalog = JSON.parse(source); } catch { throw new Error('installed Codex model catalog unreadable'); }
+  if (!Array.isArray(catalog.models)) throw new Error('installed Codex model catalog unreadable');
+  return catalog;
+}
+
+export function writeCodexReviewCatalog(model, { cwd, env }) {
+  // Model metadata can override feature flags. Retain the native models and
+  // instructions while disabling selectors that reopen tools.
+  const catalog = readCodexModelCatalog({ cwd, env });
   if (!catalog.models?.some(entry => entry.slug === model)) throw new Error('native model missing from installed catalog');
   for (const entry of catalog.models) Object.assign(entry, { apply_patch_tool_type: null, experimental_supported_tools: [],
     tool_mode: 'direct', multi_agent_version: 'disabled', node_repl_disabled: true, supports_search_tool: false });

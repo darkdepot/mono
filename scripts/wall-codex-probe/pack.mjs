@@ -197,7 +197,7 @@ export async function reviewSession({ bin, directory, env, authFile, input, time
   const copy = path.join(directory, "review-pack"), scratch = path.join(directory, "reviewer");
   const patch = buildProbePack(copy);
   patch("scripts/codex-review-tools.mjs", [
-    ["spawnSync('codex', ['debug'", `spawnSync(${JSON.stringify(bin)}, ['debug'`],
+    ["bin = 'codex', bundled = true", `bin = ${JSON.stringify(bin)}, bundled = true`],
     ["'-c', 'features.multi_agent=false', '-c', 'features.hooks=false',", "'-c', 'features.multi_agent=false',"],
   ]);
   patch("scripts/code-review.mjs", [

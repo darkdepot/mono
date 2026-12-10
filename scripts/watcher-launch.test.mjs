@@ -113,7 +113,7 @@ test('Codex MCP launch pins BASE, resumes with that list, and backfills legacy a
     f.env.CODEX_HOME = 'fixture-codex-home';
     pulse(f.root); pass(f.dispatch());
     const entry = f.entry(), pinned = read(entry.pins.file);
-    assert.deepEqual(pinned.tools, [{ name: 'linear', url: 'https://mcp.linear.app/mcp' }, { name: 'qa-tools' }]);
+    assert.deepEqual(pinned.tools, [{ name: 'linear', urlDigest: createHash('sha256').update('https://mcp.linear.app/mcp').digest('hex') }, { name: 'qa-tools' }]);
     assert.deepEqual(entry.mcpServers, ['linear', 'qa-tools']);
     assert.deepEqual(entry.disabledMcpServers, ['paper']);
     assert.equal(readCalls().filter(call => call.args.includes('app-server')).length, 1);

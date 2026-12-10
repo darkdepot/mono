@@ -31,7 +31,12 @@ export async function codexMcpStatus({ bin, cwd, env, flags }) {
           const { name, tools, toolsError } = server ?? {};
           if (typeof name !== "string" || !name || !tools || typeof tools !== "object" || Array.isArray(tools))
             return controls.stop("invalid MCP catalog entry");
-          servers.set(name, !toolsError && server.serverCapabilities !== null && Object.keys(tools).length > 0);
+          const prefix = `mcp__${name}__`;
+          servers.set(name, toolsError || server.serverCapabilities === null ? [] :
+            Object.entries(tools).map(([key, tool]) => {
+              const toolName = typeof tool?.name === "string" ? tool.name : key;
+              return toolName.startsWith(prefix) ? toolName.slice(prefix.length) : toolName;
+            }));
         }
         if (nextCursor == null) return controls.complete();
         cursors.add(nextCursor);

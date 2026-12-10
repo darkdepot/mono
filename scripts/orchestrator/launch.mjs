@@ -173,6 +173,11 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
   }
   const transport = workerTransport(entry.transport) ?? workerTransport("codex-cli");
   const invocationOptions = { reportsDir: path.join(root, "reports"), roots, prompt, resume };
+  if (entry.tools && transport.prepareInvocation) {
+    const directory = path.join(root, "managed-settings");
+    validateEvidenceGrants(directory, roots, "managed settings");
+    invocationOptions.catalogFile = path.join(directory, entry.issue + "-a" + entry.attempt + ".codex-models.json");
+  }
   const env = transport.environment(entry.modelRoutes?.roles[entry.model_policy.role], process.env,
     { ...prepared, tempDir: temporaryDirectory(transport, entry, roots), linearPath: entry.linearPath });
   let resolved;

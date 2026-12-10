@@ -1,8 +1,11 @@
 import { createInterface } from "node:readline";
 
-export async function serveMcpStatus(names, { failedDiscovery = [], disabled = [], pageSize = names.length || 1 } = {}) {
+const linearDefaults = ["get_issue", "list_comments", "save_comment", "save_issue"];
+export async function serveMcpStatus(names, { failedDiscovery = [], disabled = [], pageSize = names.length || 1,
+  linearName = "linear", linearTools = linearDefaults } = {}) {
   const rows = names.map(name => failedDiscovery.includes(name) ?
-    { name, tools: {}, toolsError: "fixture startup failed" } : { name, tools: { probe: {} } });
+    { name, tools: {}, toolsError: "fixture startup failed" } :
+    { name, tools: Object.fromEntries((name === linearName ? linearTools : ["probe"]).map(tool => [tool, { name: tool }])) });
   rows.push(...disabled.map(name => ({ name, tools: {}, serverCapabilities: null })));
   for await (const line of createInterface({ input: process.stdin })) {
     const { id, method, params } = JSON.parse(line);

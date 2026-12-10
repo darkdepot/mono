@@ -626,12 +626,14 @@ recorded launch pins; do not resolve new policy values for an existing thread.
   provide a fresh list. The watcher bounds incomplete startup independently.
   Dispatch takes `orchestration.tools` from BASE and pins the shared server list.
   It reads `orchestration.codex.mcpServers` when the shared key is absent.
-  Codex matches configured server names and pinned HTTP addresses, then checks
-  tool discovery with its app-server under the worker's flags. Codex apps and
-  plugins are disabled on shared-list attempts. Unavailable optional MCP
+  Codex matches configured server names and fingerprints of their full HTTP
+  addresses. The pins carry no URL credentials. It checks tool discovery with
+  its app-server under the worker's flags. Codex apps, plugins and the
+  built-in `node_repl` are disabled on shared-list attempts. Unavailable optional MCP
   servers are named in `missingMcpServers` and in the worker's report prompt.
-  Their absence leaves the attempt running with the available tools. Linear
-  MCP is required for Issue writes. The pack supplies isolated, headless
+  Their absence leaves the attempt running with the available tools. Codex
+  checks the mandatory Linear reads and writes before registering an attempt.
+  The pack supplies isolated, headless
   Chromium for `playwright`.
   To add a tool at the owner's request, pass `addTool` with `{name, reason}` to
   resume. Mono saves the addition with that attempt's launch settings. Later

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 import { atomicJson } from './runtime.mjs';
 import { codexCli, codexToolUrls, linearArgs } from './transports/codex-cli.mjs';
 import { orchestrationTools, toolConfigWarning } from './settings.mjs';
@@ -32,6 +33,7 @@ function home({ tools = ['linear.save_comment', 'linear.save_issue', 'linear.get
 const resolve = (spec, codexHome, recorded, cwd) => resolveLinearPath({ recorded, cwd,
   env: { ...process.env, MONO_CODEX_PROBE_BIN: fake, MONO_FAKE_CODEX_LINEAR: JSON.stringify(spec), CODEX_HOME: codexHome } });
 const appPath = (extra = {}) => ({ kind: 'app', connectorId: APP, ...extra });
+const urlDigest = url => createHash('sha256').update(url).digest('hex');
 
 test('the pack MCP list is the default, extend adds names, and replace keeps Linear', () => {
   const defaults = ['linear', 'context7', 'exa', 'figma', 'wonder', 'paper', 'playwright'];
@@ -59,17 +61,35 @@ test('shared pins admit only matching configured servers and force the headless 
   const tools = orchestrationTools(config);
   const env = { ...process.env, CODEX_HOME: '.', MONO_FAKE_CODEX_LINEAR: JSON.stringify({ servers }) };
   assert.deepEqual(codexToolUrls(tools, { cwd: dir, env, bin: fake }), [
-    { name: 'linear', url: 'https://mcp.linear.app/mcp' }, ...tools.slice(1),
+    { name: 'linear', urlDigest: urlDigest('https://mcp.linear.app/mcp') }, ...tools.slice(1, -1),
+    { name: 'context7', urlDigest: urlDigest('https://expected.example/mcp') },
   ]);
   const entry = { worktree: dir, tools, network_access: true, model_launch: { model_parameter: 'm', effort_parameter: 'medium' } };
   const { invocation, record } = await codexCli.prepareInvocation(entry,
-    { reportsDir: '/r', roots: [dir], prompt: 'p', resume: false }, env, fake);
+    { reportsDir: '/r', roots: [dir], prompt: 'p', resume: false, catalogFile: path.join(dir, 'models.json') }, env, fake);
   assert.deepEqual(record.mcpServers, ['linear', 'paper', 'playwright']);
   assert.deepEqual(record.missingMcpServers, ['missing', 'context7']);
   assert.deepEqual(record.disabledMcpServers, ['context7', 'node_repl']);
   assert.ok(invocation.args.includes('mcp_servers.playwright={command="npx",args=["-y","@playwright/mcp@0.0.86","--isolated","--headless","--browser","chromium"],default_tools_approval_mode="approve",startup_timeout_sec=120}'));
   assert.ok(invocation.args.includes('--disable') && invocation.args.includes('apps'));
   assert.ok(invocation.args.includes('sandbox_workspace_write.network_access=true'));
+  const metadata = JSON.parse(fs.readFileSync(path.join(dir, 'models.json'), 'utf8')).models.find(model => model.slug === 'm');
+  assert.equal(metadata.node_repl_disabled, true);
+  assert.equal(metadata.multi_agent_version, 'v2');
+});
+
+test('Codex tool pins bind an HTTP endpoint without copying URL credentials', t => {
+  const dir = home();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const endpoint = 'https://fixture.example/private-token-fragment?key=fixture-secret';
+  const env = { ...process.env, MONO_FAKE_CODEX_LINEAR: JSON.stringify({ servers: [
+    { name: 'remote-docs', enabled: true, transport: { type: 'streamable_http', url: endpoint } },
+  ] }) };
+  const configured = [{ name: 'remote-docs' }, { name: 'product-api', url: endpoint }];
+  const pinned = codexToolUrls(configured, { cwd: dir, env, bin: fake });
+  assert.deepEqual(pinned, [{ name: 'remote-docs', urlDigest: urlDigest(endpoint) },
+    { name: 'product-api', urlDigest: urlDigest(endpoint) }]);
+  assert.doesNotMatch(JSON.stringify(pinned), /fixture-secret|private-token-fragment/);
 });
 
 test('shared Codex launches and resumes disable plugin-only MCP servers', async t => {
@@ -82,7 +102,7 @@ test('shared Codex launches and resumes disable plugin-only MCP servers', async 
   }) };
   for (const resume of [false, true]) {
     const { invocation, record } = await codexCli.prepareInvocation(entry,
-      { reportsDir: '/r', roots: [dir], prompt: 'p', resume }, env, fake);
+      { reportsDir: '/r', roots: [dir], prompt: 'p', resume, catalogFile: path.join(dir, 'models.json') }, env, fake);
     assert.ok(invocation.args.some((arg, i, args) => arg === '--disable' && args[i + 1] === 'plugins'));
     assert.deepEqual(record.mcpServers, ['linear']);
   }
@@ -92,7 +112,8 @@ test('shared Codex launches and resumes disable plugin-only MCP servers', async 
   assert.ok(catalog.every(args => args.some((arg, i) => arg === '--disable' && args[i + 1] === 'plugins')));
   const ignored = { ...env, MONO_FAKE_CODEX_LINEAR: JSON.stringify({ plugins: ['data'], ignorePluginDisable: true }) };
   await assert.rejects(codexCli.prepareInvocation(entry,
-    { reportsDir: '/r', roots: [dir], prompt: 'p', resume: false }, ignored, fake), /startup exposed an unlisted server: "data"/);
+    { reportsDir: '/r', roots: [dir], prompt: 'p', resume: false, catalogFile: path.join(dir, 'models.json') },
+    ignored, fake), /startup exposed an unlisted server: "data"/);
 });
 
 test('a configured server with failed tool discovery is named in the launch record and report prompt', async t => {
@@ -108,11 +129,15 @@ test('a configured server with failed tool discovery is named in the launch reco
     servers, failedDiscovery: ['figma'], pageSize: 1,
   }) };
   const { invocation, record } = await codexCli.prepareInvocation(entry,
-    { reportsDir: '/r', roots: [dir], prompt: 'p', resume: false }, env, fake);
+    { reportsDir: '/r', roots: [dir], prompt: 'p', resume: false, catalogFile: path.join(dir, 'models.json') }, env, fake);
   assert.deepEqual(record.missingMcpServers, ['figma']);
   assert.deepEqual(record.mcpServers, ['linear', 'paper']);
   assert.match(invocation.args.at(-1), /report.*figma/i);
   assert.ok(invocation.args.includes('mcp_servers.figma={url="http://127.0.0.1:9/",enabled=false}'));
+  const readOnly = { ...env, MONO_FAKE_CODEX_LINEAR: JSON.stringify({ servers, linearTools: ['get_issue', 'list_comments'] }) };
+  await assert.rejects(codexCli.prepareInvocation(entry,
+    { reportsDir: '/r', roots: [dir], prompt: 'p', resume: false, catalogFile: path.join(dir, 'models.json') },
+    readOnly, fake), /linear-unavailable:.*save_comment.*save_issue/);
 });
 
 test('Codex launch and resume probe the exact worker config and disable only enabled unlisted servers', async t => {

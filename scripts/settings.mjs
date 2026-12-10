@@ -89,6 +89,11 @@ export function toolConfigWarning(config) {
     return 'orchestration.codex.mcpServers is ignored because orchestration.tools is set';
 }
 
+export const toolUrlDigest = url => crypto.createHash('sha256').update(url).digest('hex');
+export function pinToolAddress({ url, ...tool }) {
+  return typeof url === 'string' ? { ...tool, urlDigest: toolUrlDigest(url) } : tool;
+}
+
 export function orchestrationTools(config = {}, packRoot = OWN_ROOT) {
   const { tools, codex } = config.orchestration ?? {};
   if (tools === undefined && codex !== undefined && !object(codex)) throw new Error('orchestration.codex must be an object');
