@@ -21,6 +21,7 @@ import { greenShipHistory, recordGreenShip, lateRemarks, replyBody, replyJournal
 import { publishLateReply } from './pr-publications.mjs';
 import { openHostRun, settleHostRun } from './review-rounds.mjs';
 import { sha256File } from './orchestrator/command-state.mjs';
+import { publishPhase } from './delivery-state.mjs';
 
 const H = 'a'.repeat(40), M = 'b'.repeat(40), F = 'c'.repeat(40), FM = 'd'.repeat(40), OLD = 'e'.repeat(40);
 const T = Date.parse('2026-11-15T10:00:00Z');
@@ -1361,7 +1362,7 @@ test('MONO-529 review 3: an ungated merge keeps the tester outcome apart; an ope
 
 // MONO-542: a managed Issue (key in attempts.json) with a registered attempt whose Ship is green on `head`.
 const retireScript = fileURLToPath(new URL('./orchestrator/retire.mjs', import.meta.url));
-function manage(f, attempt, { head = H, certificate = cert(head), ship = true, observed = true, publishedAt = new Date().toISOString() } = {}) {
+function manage(f, attempt, { head = H, certificate = cert(head), ship = true, observed = true, publishedAt = new Date().toISOString(), publish = false } = {}) {
   const issue = f.request.issue, identity = { packVersion: 'fixture', surfaceRevision: 4 };
   const worktree = path.join(f.root, 'worktree'); fs.mkdirSync(worktree, { recursive: true });
   const entry = { issue, attempt, stage: 'mono-deliver', worktree, pid: null, spawned_at: '2020-01-01T00:00:00Z', ...identity };
@@ -1370,10 +1371,13 @@ function manage(f, attempt, { head = H, certificate = cert(head), ship = true, o
   if (ship) {
     const history = greenShipHistory({ root: f.root, worktree, issue, attempt, repo: f.request.repo, pr: 1 });
     const base = { ...identity, issue, attempt, stage: 'mono-deliver', sequence: history.length + 1, kind: 'phase', head, publishedAt };
-    const capsule = phase => ({ phase, head, decisions: [], writable_roots: [f.root] });
+    const writable_roots = publish ? [worktree, reports] : [f.root];
+    const capsule = phase => ({ phase, head, decisions: [], writable_roots });
     for (const phase of ['code', 'preflight']) atomicJson(path.join(reports, `${issue}-phase-${phase}.json`), { ...base, phase, capsule: capsule(phase) });
     const report = { ...base, phase: 'ship', status: 'green', certificate, capsule: capsule('ship') };
-    atomicJson(path.join(reports, `${issue}-phase-ship.json`), report);
+    const file = path.join(reports, `${issue}-phase-ship.json`);
+    if (publish) publishPhase(report, file);
+    else atomicJson(file, report);
     if (observed) recordGreenShip({ root: f.root, worktree }, report);
   }
   const workers = path.join(f.root, 'workers.json'), attempts = path.join(f.root, 'attempts.json');
@@ -2010,6 +2014,67 @@ test('MONO-623: the Ship observer waits for host verification of another attempt
   assert.equal(settleHostRun(evidenceRoot, collectionId, otherPins).touched, null);
   assert.equal(first.length, 1);
   assert.deepEqual(publications(), first);
+});
+
+test('MONO-676: watcher delivers deferred Ship with its original boundary and Deploy holds the late bot remark', async t => {
+  const f = fixture(t), issue = f.request.issue, certificate = `${cert(H)}\nБот: ответил`;
+  const other = 'MONO-999', evidenceRoot = path.join(f.root, 'evidence');
+  const otherPins = path.join(f.root, 'dispatch', `${other}-a1`, 'pins.json');
+  atomicJson(otherPins, { evidenceRoot });
+  const collectionId = `preflight-collect:${F}:1`;
+  const log = path.join(f.root, 'logs', `${issue}-mono-deliver-a1.jsonl`);
+  fs.mkdirSync(path.dirname(log), { recursive: true });
+  fs.writeFileSync(log, JSON.stringify({ type: 'thread.started', thread_id: 'fixture' }) + '\n');
+  openHostRun(evidenceRoot, collectionId, otherPins);
+  const entry = manage(f, 1, { certificate, observed: false, publish: true });
+  const pins = path.join(f.root, 'dispatch', `${issue}-a1`, 'pins.json');
+  atomicJson(pins, { baseRef: 'origin/main' });
+  atomicJson(path.join(f.root, 'workers.json'), {
+    [issue]: { ...entry, transport: 'codex-cli', log, pid: process.pid, pins: { file: pins, digest: sha256File(pins) } },
+    [other]: { attempt: 1, transport: 'fallback', pins: { file: otherPins, digest: sha256File(otherPins) } },
+  });
+  const shipFile = path.join(f.root, 'reports', `${issue}-phase-ship.json`);
+  const published = readJson(shipFile);
+  atomicJson(path.join(f.root, 'reports', `${issue}-mono-deliver.json`), published);
+  const binding = { root: f.root, issue, attempt: 1, repo: f.request.repo, pr: 1 };
+  const publications = () => greenShipHistory({ ...binding, worktree: entry.worktree });
+  const watch = () => {
+    const result = spawnSync(process.execPath, [
+      fileURLToPath(new URL('./watch-workers.mjs', import.meta.url)), '--root', f.root, '--once',
+    ], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    return result.stdout;
+  };
+  const greenEvent = new RegExp(`EVENT:(?:report|green) ${issue}`);
+  const pending = watch();
+  assert.deepEqual(publications(), []);
+  assert.doesNotMatch(pending, greenEvent, 'a final report must not trigger Deploy before its history is recorded');
+  await assert.rejects(f.call('merge', { workerAttempt: 1, certificate }), /green Ship publication unconfirmed/);
+
+  const at = Date.parse(published.publishedAt), remarkTime = new Date(at + 1).toISOString();
+  const remark = { ...pr437, created_at: remarkTime, updated_at: remarkTime };
+  f.mutate(s => { s.clock = at + 2; s.reviewComments = [remark]; });
+  assert.equal(settleHostRun(evidenceRoot, collectionId, otherPins).touched, null);
+  const settled = watch();
+  assert.match(settled, new RegExp(`EVENT:report ${issue}`));
+  assert.match(settled, new RegExp(`EVENT:green ${issue}`));
+  assert.deepEqual(publications(), [{ head: H, at, repo: binding.repo, pr: binding.pr, sequence: 1 }]);
+  publishPhase({ ...published, sequence: 2 }, shipFile);
+  watch();
+  assert.deepEqual(publications().map(item => item.at), [at, Date.parse(readJson(shipFile).publishedAt)]);
+  assert.ok(Date.parse(readJson(shipFile).publishedAt) > Date.parse(remarkTime));
+  const merge = () => f.call('merge', { workerAttempt: 1, certificate });
+  await assert.rejects(merge(), new RegExp(`new remarks after Ship: ${remark.node_id}.*pr-publications`));
+  assert.equal(merges(f), 0);
+  const reply = spawnSync(process.execPath, [
+    fileURLToPath(new URL('./pr-publications.mjs', import.meta.url)), 'reply',
+    '--root', f.root, '--issue', issue, '--attempt', '1', '--repo', binding.repo, '--pr', '1',
+    '--remark', remark.node_id, '--class', 'safe', '--reason', 'Замечание проверено.',
+  ], { encoding: 'utf8' });
+  assert.equal(reply.status, 0, reply.stderr);
+  assert.deepEqual(readJson(replyJournalFile(binding)).replies, [JSON.parse(reply.stdout)]);
+  await merge();
+  assert.equal(merges(f), 1);
 });
 
 test('MONO-623: the reply command classifies a late owner remark after repeat Ship parks', t => {

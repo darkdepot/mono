@@ -1476,6 +1476,9 @@ and continues to hold the slot for a gate that may still be alive. Opening host
 verification while another attempt is collecting returns `EHOSTRUN`. Request
 the same head with a new collection number once the other collection finishes.
 Dispatch refuses to publish new pins while a host marker is open or unrecovered.
+The watcher saves green Ship history after any open host marker settles and
+then announces the green result. The first publication time on the head sets
+the cutoff for late PR remarks, even when history was saved later.
 
 The receipt records `verification {host: true, head, exitCode, log, tail}`
 (the tail prefers failing lines); a host run counts only with `head` equal to
