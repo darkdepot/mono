@@ -2112,7 +2112,8 @@ test('MONO-623: the reply command classifies a late owner remark after repeat Sh
   assert.match(fixed.stderr, /not green for this attempt/);
 });
 
-for (const scenario of ['403 rejection', 'delayed read-back', 'missing after 502', 'legacy pending', 'death before send marker'])
+for (const scenario of ['403 rejection', 'delayed read-back', 'missing after 502', 'legacy pending', 'death before send marker',
+  'gh spawn refusal', 'edited remark', 'deleted remark'])
 test('MONO-677: reply recovery after ' + scenario, t => {
   const f = fixture(t), entry = manage(f, 1, { publishedAt: isoLate(-1_000) });
   const pinsFile = path.join(f.root, 'dispatch', entry.issue + '-a1', 'pins.json');
@@ -2136,6 +2137,7 @@ test('MONO-677: reply recovery after ' + scenario, t => {
   const posts = () => f.read().calls.filter(call => call.includes('POST'));
   const marked = () => f.read().comments.filter(comment => comment.body.includes('mono:ship-reply publication='));
   const readJournal = () => readJson(journal);
+  const remarkChanged = ['edited remark', 'deleted remark'].includes(scenario);
   if (scenario === 'legacy pending') {
     atomicJson(journal, { ...scope, replies: [], pending: {
       reply: { id: remark.node_id, textDigest: digest(remark.body), kind: 'safe' }, onHead: H,
@@ -2159,7 +2161,21 @@ test('MONO-677: reply recovery after ' + scenario, t => {
     ].join('\n'));
     assert.equal(reply(['--import', hook]).signal, 'SIGKILL');
     assert.equal(posts().length, 0);
-  } else if (scenario !== 'delayed read-back') {
+  } else if (scenario === 'gh spawn refusal') {
+    const hook = path.join(f.root, 'spawn-refusal.mjs');
+    fs.writeFileSync(hook, [
+      "import childProcess from 'node:child_process';",
+      "import { syncBuiltinESMExports } from 'node:module';",
+      'const run = childProcess.execFileSync;',
+      'childProcess.execFileSync = (file, args, options) => run(file, args,',
+      '  file === "gh" && args.includes("POST") ? { ...options, env: { PATH: "/nonexistent/mono-677" } } : options);',
+      'syncBuiltinESMExports();'
+    ].join('\n'));
+    const refused = reply(['--import', hook]);
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /gh could not start.*POST did not run/);
+    assert.equal(posts().length, 0);
+  } else if (scenario !== 'delayed read-back' && !remarkChanged) {
     const refused = reply();
     assert.equal(refused.status, 1);
     assert.match(refused.stderr, scenario === '403 rejection' ? /GitHub rejected.*HTTP 403/ : /outcome unknown/);
@@ -2173,7 +2189,11 @@ test('MONO-677: reply recovery after ' + scenario, t => {
     assert.match(uncertain.stderr, /outcome unknown/);
     assert.equal(posts().length, 1);
     assert.equal(marked().length, 0);
-    f.mutate(s => { s.comments.push(s.delayedReply); delete s.delayedReply; });
+    f.mutate(s => {
+      if (scenario === 'edited remark') s.comments[0] = { ...remark, body: 'Updated concern', updated_at: isoLate(3_000) };
+      if (scenario === 'deleted remark') s.comments = [];
+      s.comments.push(s.delayedReply); delete s.delayedReply;
+    });
   }
   const pending = readJournal().pending;
   const other = reply([], 'Другая причина.');
@@ -2191,7 +2211,8 @@ test('MONO-677: reply recovery after ' + scenario, t => {
   assert.equal(retried.status, 0, retried.stderr);
   const record = JSON.parse(retried.stdout);
   assert.deepEqual(readJournal(), { ...scope, replies: [record] });
-  assert.deepEqual(JSON.parse(reply().stdout), record);
+  if (!remarkChanged) assert.deepEqual(JSON.parse(reply().stdout), record);
+  assert.equal(record.reply.textDigest, digest(remark.body), 'recovery confirms the original publication');
   assert.equal(posts().length, scenario === '403 rejection' ? 2 : 1);
   assert.equal(marked().length, 1);
   assert.ok(marked()[0].body.includes('publication=' + pending.token));
