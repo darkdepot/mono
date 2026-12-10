@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { setTimeout as wait } from "node:timers/promises";
+import { serveMcpStatus } from "./fake-codex-mcp-status.mjs";
 
 const args = process.argv.slice(2);
 const home = process.env.CODEX_HOME;
@@ -30,12 +31,15 @@ if (args.includes("debug")) {
   process.exit(0);
 }
 if (args.includes("login")) { console.log("Logged in using ChatGPT"); process.exit(0); }
-if (args.includes("mcp") && args.includes("list")) {
+const catalog = args.at(-2) === "app-server" && args.at(-1) === "--stdio";
+if ((args.includes("mcp") && args.includes("list")) || catalog) {
   const config = fs.readFileSync(path.join(home, "config.toml"), "utf8");
-  out([...config.matchAll(/^\[mcp_servers\."(.*?)"\]$/gm)].map(([, name]) => ({
+  const servers = [...config.matchAll(/^\[mcp_servers\."(.*?)"\]$/gm)].map(([, name]) => ({
     name, enabled: !args.some(arg => arg.startsWith("mcp_servers." + name + "=") && arg.includes("enabled=false")),
     transport: { type: "stdio" },
-  })));
+  }));
+  if (catalog) await serveMcpStatus(servers.filter(server => server.enabled).map(server => server.name));
+  else out(servers);
   process.exit(0);
 }
 if (args[0] !== "exec" || !args.includes("--json")) process.exit(2);

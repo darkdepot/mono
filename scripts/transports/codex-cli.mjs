@@ -4,6 +4,7 @@ import { reviewEnvironment } from "../model-environment.mjs";
 import { zeroUsage, addUsage, finalizeUsage } from "../token-usage.mjs";
 import { readJsonLines } from "./journal.mjs";
 import { LINEAR_APP_WRITE_TOOLS, readCodexMcpServers, resolveLinearPath } from "./codex-linear.mjs";
+import { codexMcpStatus } from "./codex-mcp-status.mjs";
 import { orchestrationTools, isMcpServerName } from "../settings.mjs";
 
 const unavailable = reason => `unavailable: ${reason}`;
@@ -107,7 +108,7 @@ export function codexToolUrls(tools, { cwd, env = process.env, bin = env.MONO_CO
   });
 }
 
-function prepareInvocation(entry, options, env, bin = process.env.MONO_CODEX_PROBE_BIN || "codex") {
+async function prepareInvocation(entry, options, env, bin = process.env.MONO_CODEX_PROBE_BIN || "codex") {
   const probe = { bin, env, cwd: entry.worktree };
   const servers = readCodexMcpServers(probe);
   const tools = entry.tools && [...entry.tools, ...(entry.toolAdditions ?? [])];
@@ -128,11 +129,12 @@ function prepareInvocation(entry, options, env, bin = process.env.MONO_CODEX_PRO
     const type = transport?.type;
     if (type !== "stdio" && type !== "streamable_http")
       throw new Error(`Codex MCP server ${name} has unsupported transport ${JSON.stringify(type) ?? "(missing)"}`);
-    if (enabled) disabled.set(name, type === "stdio" ? '{command="false",enabled=false}' : '{url="http://127.0.0.1:9/",enabled=false}');
+    if (enabled) disabled.set(name, disabledServer(type));
   }
   const recorded = options.resume ? entry.linearPath ?? { kind: "mcp" } : null;
   const linearPath = resolveLinearPath({ ...probe, servers, recorded, mcpOnly: Boolean(tools) });
   const flags = workerFlags({ ...entry, linearPath }, options.roots);
+  if (tools) flags.push("--disable", "plugins");
   for (const { name, command, args } of found ?? []) {
     if (command) flags.push("-c", `mcp_servers.${name}={command=${JSON.stringify(command)},args=${JSON.stringify(args)},default_tools_approval_mode="approve",startup_timeout_sec=120}`);
   }
@@ -148,8 +150,32 @@ function prepareInvocation(entry, options, env, bin = process.env.MONO_CODEX_PRO
         (tool.command !== transport?.command || JSON.stringify(tool.args) !== JSON.stringify(transport.args))))
       throw new Error(`Codex MCP server ${tool.name} does not match its pinned definition after launch overrides`);
   }
-  return { invocation: invocation(entry, { ...options, flags }),
+  if (!tools) return { invocation: invocation(entry, { ...options, flags }),
     record: { linearPath, mcpServers, missingMcpServers, disabledMcpServers: [...disabled.keys()] } };
+
+  const catalog = await codexMcpStatus({ ...probe, flags });
+  // Codex also lists disabled definitions, with no discovered tools.
+  const unexpected = [...catalog].find(([name, ready]) => ready && !allowed.has(name));
+  if (unexpected) throw new Error(`Codex MCP startup exposed an unlisted server: ${JSON.stringify(unexpected[0])}`);
+  if (!catalog.get("linear"))
+    throw new Error("linear-unavailable: the required MCP server exposes no tools at startup");
+  for (const { name, transport } of effective) {
+    if (catalog.get(name)) continue;
+    const config = disabledServer(transport?.type);
+    flags.push("-c", `mcp_servers.${name}=${config}`);
+    disabled.set(name, config);
+  }
+  const available = mcpServers.filter(name => catalog.get(name));
+  const missing = tools.filter(({ name }) => !catalog.get(name)).map(({ name }) => name);
+  const prompt = missing.length ?
+    `${options.prompt}\n\nMCP servers unavailable at startup. Name these in your Issue report and continue this attempt with the tools available: ${missing.join(", ")}.` :
+    options.prompt;
+  return { invocation: invocation(entry, { ...options, prompt, flags }),
+    record: { linearPath, mcpServers: available, missingMcpServers: missing, disabledMcpServers: [...disabled.keys()] } };
+}
+
+function disabledServer(type) {
+  return type === "stdio" ? '{command="false",enabled=false}' : '{url="http://127.0.0.1:9/",enabled=false}';
 }
 
 function waitingCommand(entry, issue, attempt) {

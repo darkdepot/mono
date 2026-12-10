@@ -2200,7 +2200,7 @@ The shared MCP list defaults to `linear`, `context7`, `exa`, `figma`, `wonder`, 
 
 `mode: "extend"` is the default. `mode: "replace"` keeps `linear` and the product entries. Entries accept names or `{name, url}`. Names use ASCII letters, digits, underscores and hyphens. `orchestration.codex.mcpServers` still works. The config check warns when both keys are present and `orchestration.tools` wins.
 
-Each attempt pins its list from BASE and records configured HTTP addresses for Codex. Launch records name the matched, missing and disabled servers. The pack supplies `playwright` with an isolated Chromium profile. Codex uses its configured Linear MCP server and disables its built-in apps. The flags apply to the worker process only.
+Each attempt pins its list from BASE and records configured HTTP addresses for Codex. Launch records name servers with discoverable tools, missing servers and disabled servers. The pack supplies `playwright` with an isolated, headless Chromium profile. New attempts use the configured Linear MCP server with Codex apps and plugins disabled for the worker process.
 
 On the owner's request, the orchestrator can pass `addTool: {name, reason}` on resume. It applies to the current attempt and later resumes of that attempt. For a permanent addition, merge a product settings PR. Subsequent attempts read the updated list from BASE.
 

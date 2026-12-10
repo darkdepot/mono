@@ -129,7 +129,7 @@
   "tools": [
     { "name": "linear" }, { "name": "context7" }, { "name": "exa" },
     { "name": "figma" }, { "name": "wonder" }, { "name": "paper" },
-    { "name": "playwright", "command": "npx", "args": ["-y", "@playwright/mcp@0.0.86", "--isolated", "--browser", "chromium"] }
+    { "name": "playwright", "command": "npx", "args": ["-y", "@playwright/mcp@0.0.86", "--isolated", "--headless", "--browser", "chromium"] }
   ],
   "qa": {
     "beforeMerge": true,

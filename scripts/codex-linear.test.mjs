@@ -45,7 +45,7 @@ test('the pack MCP list is the default, extend adds names, and replace keeps Lin
   assert.match(toolConfigWarning(both), /orchestration\.codex\.mcpServers.*orchestration\.tools/);
 });
 
-test('shared pins admit only matching configured servers and force the isolated browser definition', t => {
+test('shared pins admit only matching configured servers and force the headless isolated browser definition', async t => {
   const dir = home();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const servers = [
@@ -62,17 +62,60 @@ test('shared pins admit only matching configured servers and force the isolated 
     { name: 'linear', url: 'https://mcp.linear.app/mcp' }, ...tools.slice(1),
   ]);
   const entry = { worktree: dir, tools, network_access: true, model_launch: { model_parameter: 'm', effort_parameter: 'medium' } };
-  const { invocation, record } = codexCli.prepareInvocation(entry,
+  const { invocation, record } = await codexCli.prepareInvocation(entry,
     { reportsDir: '/r', roots: [dir], prompt: 'p', resume: false }, env, fake);
   assert.deepEqual(record.mcpServers, ['linear', 'paper', 'playwright']);
   assert.deepEqual(record.missingMcpServers, ['missing', 'context7']);
   assert.deepEqual(record.disabledMcpServers, ['context7', 'node_repl']);
-  assert.ok(invocation.args.includes('mcp_servers.playwright={command="npx",args=["-y","@playwright/mcp@0.0.86","--isolated","--browser","chromium"],default_tools_approval_mode="approve",startup_timeout_sec=120}'));
+  assert.ok(invocation.args.includes('mcp_servers.playwright={command="npx",args=["-y","@playwright/mcp@0.0.86","--isolated","--headless","--browser","chromium"],default_tools_approval_mode="approve",startup_timeout_sec=120}'));
   assert.ok(invocation.args.includes('--disable') && invocation.args.includes('apps'));
   assert.ok(invocation.args.includes('sandbox_workspace_write.network_access=true'));
 });
 
-test('Codex launch and resume probe the exact worker config and disable only enabled unlisted servers', t => {
+test('shared Codex launches and resumes disable plugin-only MCP servers', async t => {
+  const dir = home(), callsFile = path.join(dir, 'calls.jsonl');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const entry = { worktree: dir, thread_id: 't', tools: [{ name: 'linear' }],
+    model_launch: { model_parameter: 'm', effort_parameter: 'medium' } };
+  const env = { ...process.env, CODEX_HOME: '.', MONO_FAKE_CODEX_LINEAR: JSON.stringify({
+    callsFile, plugins: ['data', 'codex_security'],
+  }) };
+  for (const resume of [false, true]) {
+    const { invocation, record } = await codexCli.prepareInvocation(entry,
+      { reportsDir: '/r', roots: [dir], prompt: 'p', resume }, env, fake);
+    assert.ok(invocation.args.some((arg, i, args) => arg === '--disable' && args[i + 1] === 'plugins'));
+    assert.deepEqual(record.mcpServers, ['linear']);
+  }
+  const calls = fs.readFileSync(callsFile, 'utf8').trim().split('\n').map(line => JSON.parse(line).args);
+  const catalog = calls.filter(args => args.includes('app-server'));
+  assert.equal(catalog.length, 2);
+  assert.ok(catalog.every(args => args.some((arg, i) => arg === '--disable' && args[i + 1] === 'plugins')));
+  const ignored = { ...env, MONO_FAKE_CODEX_LINEAR: JSON.stringify({ plugins: ['data'], ignorePluginDisable: true }) };
+  await assert.rejects(codexCli.prepareInvocation(entry,
+    { reportsDir: '/r', roots: [dir], prompt: 'p', resume: false }, ignored, fake), /startup exposed an unlisted server: "data"/);
+});
+
+test('a configured server with failed tool discovery is named in the launch record and report prompt', async t => {
+  const dir = home();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const entry = { worktree: dir, tools: [{ name: 'linear' }, { name: 'figma' }, { name: 'paper' }],
+    model_launch: { model_parameter: 'm', effort_parameter: 'medium' } };
+  const servers = [
+    { name: 'figma', enabled: true, transport: { type: 'streamable_http', url: 'https://figma.example/mcp' } },
+    { name: 'paper', enabled: true, transport: { type: 'stdio' } },
+  ];
+  const env = { ...process.env, CODEX_HOME: '.', MONO_FAKE_CODEX_LINEAR: JSON.stringify({
+    servers, failedDiscovery: ['figma'], pageSize: 1,
+  }) };
+  const { invocation, record } = await codexCli.prepareInvocation(entry,
+    { reportsDir: '/r', roots: [dir], prompt: 'p', resume: false }, env, fake);
+  assert.deepEqual(record.missingMcpServers, ['figma']);
+  assert.deepEqual(record.mcpServers, ['linear', 'paper']);
+  assert.match(invocation.args.at(-1), /report.*figma/i);
+  assert.ok(invocation.args.includes('mcp_servers.figma={url="http://127.0.0.1:9/",enabled=false}'));
+});
+
+test('Codex launch and resume probe the exact worker config and disable only enabled unlisted servers', async t => {
   const dir = home(), callsFile = path.join(dir, 'calls.jsonl');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const servers = [
@@ -92,7 +135,7 @@ test('Codex launch and resume probe the exact worker config and disable only ena
     const env = { ...process.env, CODEX_HOME: '.', MONO_FAKE_CODEX_LINEAR: JSON.stringify({
       mcp: linearPath.kind === 'mcp' ? 'ok' : 'not_logged_in', servers, callsFile,
     }) };
-    const { invocation, record } = codexCli.prepareInvocation({ ...entry, ...(resume ? { linearPath } : {}) },
+    const { invocation, record } = await codexCli.prepareInvocation({ ...entry, ...(resume ? { linearPath } : {}) },
       { reportsDir: '/r', roots: [dir], prompt: 'p', resume }, env, fake);
     assert.deepEqual(record.mcpServers, entry.mcpServers);
     assert.deepEqual(record.disabledMcpServers, ['local-extra', 'remote_extra']);

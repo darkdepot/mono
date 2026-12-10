@@ -176,7 +176,7 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
   const env = transport.environment(entry.modelRoutes?.roles[entry.model_policy.role], process.env,
     { ...prepared, tempDir: temporaryDirectory(transport, entry, roots), linearPath: entry.linearPath });
   let resolved;
-  try { resolved = transport.prepareInvocation?.(entry, invocationOptions, env); }
+  try { resolved = await transport.prepareInvocation?.(entry, invocationOptions, env); }
   catch (error) {
     if (!resume) recordLaunchRefusal(root, entry.issue, entry.attempt, error);
     throw error;

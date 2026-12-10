@@ -71,6 +71,7 @@ function patchWorker(patch, configFile, input, report) {
     ['const linear = linearArgs(entry.linearPath), disable', 'const linear = ["--disable", "apps"], disable'],
     ['  const servers = readCodexMcpServers(probe);', `  if (!judgeAvailable(${JSON.stringify(configFile)})) throw new Error("wall probe judge unavailable before role spawn");\n  const servers = readCodexMcpServers(probe);`],
     ['mcpServers.includes("linear")', `mcpServers.includes(${JSON.stringify(input.linear.name)})`],
+    ['catalog.get("linear")', `catalog.get(${JSON.stringify(input.linear.name)})`],
     ['  const recorded = options.resume ? entry.linearPath ?? { kind: "mcp" } : null;\n  const linearPath = resolveLinearPath({ ...probe, servers, recorded, mcpOnly: Boolean(tools) });',
       `  if (!servers.some(server => server.name === ${JSON.stringify(input.linear.name)} && server.enabled)) throw new Error("test Linear MCP is unavailable");\n  const linearPath = { kind: "mcp", scope: "user" };`],
     ['args.push(...flags, prompt);', `args.push(...flags, ...${JSON.stringify(flags)}, ${JSON.stringify(fixtureAssignment(input.linear, report))});`],
