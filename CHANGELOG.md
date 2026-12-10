@@ -6,6 +6,11 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 
 ## [Unreleased]
 
+## [0.68.1] - 2026-12-10
+
+<!-- fragment: MONO-688 sha256:e1f4939e33712d556560b24414ad0be424566c4e974d3098d1eb666e57df84be -->
+- Проверка на машине и шаги полной проверки Mono больше не наследуют служебные пути работающего оркестратора и идентификатор попытки.
+
 ## [0.68.0] - 2026-12-10
 
 <!-- fragment: MONO-623 sha256:36fcd7fc5fb3d45c700aa746aae3c1899820a76b9ecfe8c00154374ff3e64873 -->
