@@ -113,10 +113,11 @@ test('Codex MCP launch pins BASE, resumes with that list, and backfills legacy a
     f.env.CODEX_HOME = 'fixture-codex-home';
     pulse(f.root); pass(f.dispatch());
     const entry = f.entry(), pinned = read(entry.pins.file);
-    assert.deepEqual(pinned.mcpServers, ['linear', 'qa-tools']);
-    assert.deepEqual(entry.mcpServers, pinned.mcpServers);
+    assert.deepEqual(pinned.tools, [{ name: 'linear', url: 'https://mcp.linear.app/mcp' }, { name: 'qa-tools' }]);
+    assert.deepEqual(entry.mcpServers, ['linear', 'qa-tools']);
     assert.deepEqual(entry.disabledMcpServers, ['paper']);
-    assert.equal(readCalls().length, 2);
+    assert.equal(readCalls().filter(call => call.args.includes('app-server')).length, 1);
+    assert.equal(readCalls().length, 4);
     assert.ok(readCalls().every(call => call.cwd === entry.worktree && call.codexHome === f.env.CODEX_HOME));
     await stopped(entry.pid);
     editPolicy(path.join(entry.worktree, '.agents', 'mono-workflow.config.json'));
@@ -133,17 +134,19 @@ test('Codex MCP launch pins BASE, resumes with that list, and backfills legacy a
 
     setServers();
     pass(resume());
-    assert.deepEqual(f.entry().mcpServers, pinned.mcpServers);
+    assert.deepEqual(f.entry().mcpServers, ['linear', 'qa-tools']);
     assert.deepEqual(f.entry().disabledMcpServers, ['paper']);
-    assert.equal(readCalls().length, 2);
+    assert.equal(readCalls().filter(call => call.args.includes('app-server')).length, 1);
+    assert.equal(readCalls().length, 3);
     await stopped(f.entry().pid);
 
     // Simulate the same registry and pins from a pack that did not record MCP access.
     const legacy = f.entry();
-    delete pinned.mcpServers;
+    delete pinned.tools;
     atomicJson(entry.pins.file, pinned);
     legacy.pins.digest = createHash('sha256').update(fs.readFileSync(entry.pins.file)).digest('hex');
     delete legacy.mcpServers;
+    delete legacy.tools;
     delete legacy.disabledMcpServers;
     atomicJson(path.join(f.root, 'workers.json'), { [f.issue]: legacy });
     setServers();

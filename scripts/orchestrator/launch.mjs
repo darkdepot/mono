@@ -330,7 +330,7 @@ export function checkSpawnAvailability(request) {
   const warnings = [attemptLimitWarning(cap), stop && `warning: progressStop: ${stop}`].filter(Boolean);
   return { file, registry, attemptsFile, attempts, used, cap, uncounted, warnings };
 }
-function recordLaunchRefusal(root, issue, attempt, error) {
+export function recordLaunchRefusal(root, issue, attempt, error) {
   atomicJson(path.join(root, "launch-refusals", `${issue}-a${attempt}.json`),
     { issue, status: "refused", action: error.message, attempt_registered: false });
 }

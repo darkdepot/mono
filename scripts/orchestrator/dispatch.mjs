@@ -12,7 +12,7 @@ import { copyChainSnapshot } from './chain-snapshot.mjs';
 import { preapplyManifest, preapplyMandate, applyPreapply } from "./preapply.mjs";
 import { fetchMain, requireAuthor, prepareWorktree, mergeBaseOnLaunch, rollbackLaunchMerge, launchTreeChanges, removeCreatedWorktree, onBranch } from "./launch-merge.mjs";
 import { deliveryCapability, selectWorkerAttempt } from "../worker-transport.mjs";
-import { spawnWorker, approachChange } from "./launch.mjs";
+import { spawnWorker, approachChange, recordLaunchRefusal } from "./launch.mjs";
 import { enableLoginProbe } from "../login-preflight.mjs";
 import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot } from '../idea-gate.mjs';
 import { SCREEN_HOST_CONFLICT, screenHostConflict } from '../qa-recipe.mjs';
@@ -143,7 +143,11 @@ async function prepareDispatch(args, cleanup = {}) {
   };
   const actualBranch = git(worktree, "branch", "--show-current");
   if (actualBranch !== branch) throw new Error("existing dispatch worktree has another branch");
-  const tools = transport.transport === "codex-cli" ? codexToolUrls(configuredTools, { cwd: worktree }) : configuredTools;
+  let tools = configuredTools;
+  if (transport.transport === "codex-cli") {
+    try { tools = codexToolUrls(configuredTools, { cwd: worktree }); }
+    catch (error) { recordLaunchRefusal(args.root, issue, attempt, error); throw error; }
+  }
   const product = productId(config); // MONO-528: the same id as `sim-seats.mjs hold --config`
   if (!product) throw new Error("product slug required");
   const evidenceRoot = settings.evidenceRoot ?? path.join(os.homedir(), ".mono-agent-workflow/evidence", product);

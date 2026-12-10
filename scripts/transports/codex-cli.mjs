@@ -5,7 +5,10 @@ import { zeroUsage, addUsage, finalizeUsage } from "../token-usage.mjs";
 import { readJsonLines } from "./journal.mjs";
 import { LINEAR_APP_WRITE_TOOLS, readCodexMcpServers, resolveLinearPath } from "./codex-linear.mjs";
 import { codexMcpStatus } from "./codex-mcp-status.mjs";
-import { orchestrationTools, isMcpServerName } from "../settings.mjs";
+import { isMcpServerName } from "../settings.mjs";
+
+// Attempts from before MCP pins keep the defaults they could run with.
+const LEGACY_MCP_SERVERS = ["linear", "context7", "exa", "figma", "wonder", "paper", "node_repl", "codex_app"];
 
 const unavailable = reason => `unavailable: ${reason}`;
 
@@ -115,7 +118,7 @@ async function prepareInvocation(entry, options, env, bin = process.env.MONO_COD
   const found = tools?.filter(tool => tool.command || servers.some(server => server.enabled && server.name === tool.name &&
     (tool.url === undefined || server.transport?.url === tool.url)));
   const mcpServers = found?.map(tool => tool.name) ?? entry.mcpServers ??
-    (options.resume ? orchestrationTools().filter(tool => !tool.command).map(tool => tool.name) : null);
+    (options.resume ? LEGACY_MCP_SERVERS : null);
   const missingMcpServers = tools?.filter(tool => !found.includes(tool)).map(tool => tool.name) ?? [];
   if (!Array.isArray(mcpServers) || !mcpServers.every(isMcpServerName))
     throw new Error("invalid Codex MCP allowlist pin");

@@ -776,9 +776,9 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     if (oldMcpProbe === undefined) delete process.env.MONO_FAKE_CODEX_LINEAR;
     else process.env.MONO_FAKE_CODEX_LINEAR = oldMcpProbe;
     if (livePid) { try { process.kill(livePid, "SIGTERM"); } catch { /* already exited */ } }
-    fs.rmSync(root, { recursive: true, force: true });
     // MONO-463: detached worker children never outlive the test.
     const leaked = await reapScratch(root, { graceMs: 20_000 });
+    fs.rmSync(root, { recursive: true, force: true });
     if (passed) assert.deepEqual(leaked.map(row => row.command), [], "no fixture child outlives its test");
   }
 });
