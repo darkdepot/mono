@@ -8,7 +8,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, canonical, digest, readJson, flags, isMain, attemptModelConfig, shipBotMode, shipBotChecks, stateRoot, resolvedLocation } from './runtime.mjs';
 import { ignoresGreptileCheck, lateFixReceipt, readShipSnapshot, shipPolicyAtBase } from './gate.mjs';
-import { effectivePins, pinnedShipPolicy } from './orchestrator/command-state.mjs';
+import { effectivePins, pinnedShipPolicy, deliveryTiming } from './orchestrator/command-state.mjs';
 import { CONFIG_FILE } from './settings.mjs';
 import { runRemarkCheck, remarkDigest } from './code-review.mjs';
 
@@ -373,7 +373,9 @@ async function main(argv) {
     const worktree = path.resolve(args.worktree), file = u6File(path.resolve(args['state-file']), args.head);
     // MONO-548: in a delivery the checker is the one the attempt pinned, run by the attempt's pack; by hand, the base's.
     const pinned = args.pins ? readJson(path.resolve(args.pins)) : null, routes = pinned?.modelRoutes;
+    const issue = args.pins && path.basename(path.dirname(args.pins)).replace(/-a[1-9]\d*$/u, '');
     const result = await runRemarkCheck({ worktree, base: args.base, head: args.head, remarks,
+      delivery: issue && pinned?.root ? deliveryTiming(pinned.root, issue) : undefined,
       config: attemptModelConfig(worktree, routes?.base ?? args.base, { choices: !routes || routes.choices === true }).config,
       ...(routes?.roles?.['code-review'] && routes.roles['code-review-checker'] ? { roles: routes.roles } : {}),
       ...(pinned?.packRoot ? { packRoot: pinned.packRoot } : {}) });

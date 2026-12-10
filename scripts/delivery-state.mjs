@@ -8,6 +8,8 @@ export { qaDeliveryState } from './qa-gate.mjs';
 import path from "node:path";
 import { atomicJson, canonical, digest, readJson, identity, IDENTITY_FIELDS, isMain, flags, deliveryConfig } from "./runtime.mjs";
 import { waitForRound } from "./review-rounds.mjs";
+import { awakeWindow, powerEvents } from "./qa-sleep.mjs";
+import { elapsed } from "./timing.mjs";
 
 import { workerTransport } from "./worker-transport.mjs";
 
@@ -132,7 +134,7 @@ export function publishPhase(report, output, root = path.dirname(path.dirname(ou
   atomicJson(output, published);
   return published;
 }
-export async function waitForGateAck({ root, issue, attempt, ack, moves, config }, { now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), warn = console.error } = {}) {
+export async function waitForGateAck({ root, issue, attempt, ack, moves, config }, { now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), warn = console.error, journal = powerEvents } = {}) {
   if (!path.isAbsolute(root ?? "") || !path.isAbsolute(ack ?? "") ||
       !/^[A-Z][A-Z0-9]*-\d+$/.test(issue) || !Number.isInteger(attempt) || attempt < 1 || !Array.isArray(moves))
     throw new Error("invalid gate-ack wait request");
@@ -149,7 +151,7 @@ export async function waitForGateAck({ root, issue, attempt, ack, moves, config 
   if (own.issue !== issue || own.phase !== "gate" || own.status !== "gates-passed") throw new Error("invalid own gate-ack");
   const { ackWaitSec, pollSec } = deliveryConfig(config);
   const interval = ackWaitSec * 1000;
-  let deadline = ackMtime + interval;
+  let warnedAt = ackMtime;
   const file = path.join(root, "consumed", `${issue}-gate-ack-a${attempt}.json`);
   while (true) {
     if (fs.existsSync(file)) {
@@ -164,11 +166,13 @@ export async function waitForGateAck({ root, issue, attempt, ack, moves, config 
       return record;
     }
     const time = now();
-    if (time >= deadline) {
-      warn(`warning: ackWaitSec (${ackWaitSec}s) exceeded; waiting for lifecycle read-back`);
-      deadline = time + interval;
+    const events = time - warnedAt >= interval ? journal() : null;
+    const remaining = interval - awakeWindow(warnedAt, time, events).ms;
+    if (remaining <= 0) {
+      warn(`warning: ackWaitSec (${ackWaitSec}s) exceeded; waiting for lifecycle read-back; ${awakeWindow(ackMtime, time, events).text}`);
+      warnedAt = time;
     }
-    await sleep(Math.min(pollSec * 1000, deadline - time));
+    await sleep(Math.min(pollSec * 1000, remaining > 0 ? remaining : interval));
   }
 }
 if (isMain(import.meta.url)) {
@@ -194,10 +198,12 @@ if (isMain(import.meta.url)) {
       console.log(JSON.stringify(record));
       console.log("delivery-state wait-ack: pass");
     } else if (command === "wait-round") {
+      const start = fs.statSync(args.request).mtimeMs;
+      console.error(`delivery-state wait-round: waiting; ${elapsed(start, Date.now())}`);
       const result = await waitForRound(args.request);
       console.log(JSON.stringify(result));
       if (result.status !== "done") throw new Error(`review round ${result.status}: ${result.reason ?? "see the collector log"}`);
-      console.log("delivery-state wait-round: pass");
+      console.log(`delivery-state wait-round: pass; ${elapsed(start, Date.now())}`);
     } else {
       const report = readJson(args.report);
       if (command === "publish") publishPhase(report, args.output, args.root);

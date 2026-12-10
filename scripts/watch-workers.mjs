@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { powerEvents, awakeWindow } from './qa-sleep.mjs';
 
 // External heartbeat for `mono:orchestrate` (references/orchestration-delivery.md,
 // "## Heartbeat"). Watches one orchestrator mailbox root and prints one
@@ -219,9 +220,9 @@ function warnOnce(message) {
   console.error(`watch-workers: ${message}`);
 }
 
-function emitEvent(event, issueKey, detail, dedupKey, nowMs) {
+function emitEvent(event, issueKey, detail, dedupKey, nowMs, repeatSec = args.repeatSec) {
   const last = emittedAt.get(dedupKey);
-  if (last !== undefined && nowMs - last < args.repeatSec * 1000) return;
+  if (last !== undefined && nowMs - last < repeatSec * 1000) return;
   emittedAt.set(dedupKey, nowMs);
   lastEventAtMs = nowMs;
   console.log(`${new Date(nowMs).toISOString()} EVENT:${event} ${issueKey} ${detail}`);
@@ -909,14 +910,21 @@ function emitDeliveryWarnings(entry, gateAck, nowMs) {
   if (entry?.stage !== "mono-deliver") return;
   let config;
   try { config = deliveryConfig(entry.config ?? args.config); } catch { config = deliveryConfig(); }
-  if (gateAck?.status === "gates-passed" && nowMs >= gateAck.stat.mtimeMs + config.ackWaitSec * 1000)
-    emitEvent("warning", entry.issue, "ackWaitSec exceeded; waiting for lifecycle read-back", `ack-warning:${entry.issue}:${entry.attempt}`, nowMs);
+  if (gateAck?.status === "gates-passed") {
+    const start = gateAck.stat.mtimeMs, key = `ack-warning:${entry.issue}:${entry.attempt}`;
+    const since = Math.max(start, emittedAt.get(key) ?? start), interval = config.ackWaitSec * 1000;
+    if (nowMs - since >= interval) {
+      const events = powerEvents();
+      if (awakeWindow(since, nowMs, events).ms >= interval)
+        emitEvent("warning", entry.issue, `ackWaitSec exceeded; waiting for lifecycle read-back; ${awakeWindow(start, nowMs, events).text}`, key, nowMs, 0);
+    }
+  }
   const file = path.join(args.root, "reports", `${entry.issue}-ship-wait-a${entry.attempt}.json`);
   let state;
   try {
     state = JSON.parse(fs.readFileSync(file, "utf8"));
     if (state?.until >= nowMs && (state.reason !== LIVE_RUN_WAIT || state.limitExceeded === true) && writerPidState(entry) === "alive")
-      emitEvent("warning", entry.issue, "evidenceLimitSec exceeded; waiting for Ship evidence", `ship-warning:${entry.issue}:${entry.attempt}`, nowMs);
+      emitEvent("warning", entry.issue, `evidenceLimitSec exceeded; waiting for Ship evidence${state.timing ? `; ${state.timing}` : ""}`, `ship-warning:${entry.issue}:${entry.attempt}`, nowMs);
   } catch {}
   try { emitLiveRun(entry, state, nowMs); } catch (error) { warnOnce(`live-run ${entry.issue}: ${error.message}`); }
   if (entry.pins) {

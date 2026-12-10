@@ -1094,10 +1094,15 @@ A gate proves only its stated boundary. `mono:review` returns quality/risk findi
 | Independent QA before merge | On by default (`qa.beforeMerge`). Connected products require current-head task QA with confirmed publication or an unchanged install snapshot pair. Held final work also requires project QA matching the current build. Ship green precedes this gate. Without a recipe merge carries «тестировщик ещё не настроен» and the agent composes one (`scripts/qa-setup.mjs`). `"qa": {"beforeMerge": false}` turns it off, recipe or not: QA runs on request and before a release |
 | Deploy verification and live QA | Certified change was merged and delivered to the target; acceptance was checked where consumed, with explicit evidence or a permitted recorded skip |
 
-Ship also requires recorded valid outcomes for pre-ship review, readiness, and documentation. Apply only the repository's accepted check exceptions. Pending or unknown evidence is not success; terminal failures stop the gate. A new head invalidates its old proof. The gate accumulates evidence on the current head, waits the configured quiet interval after events, and stops at its deadline rather than waiting forever.
+Ship also requires recorded valid outcomes for pre-ship review, readiness, and documentation. Apply only the repository's accepted check exceptions. Pending or unknown evidence is not success; terminal failures stop the gate. A new head invalidates its old proof. The gate accumulates evidence on the current head and waits through the configured quiet interval after events.
 
 Ship clocks come from `orchestration.delivery`: `pollSec` 10, `quietSec` 120 and
 `evidenceLimitSec` 7200 by default, all positive seconds.
+The evidence and acknowledgment limits warn while the wait continues. Those
+windows and the Ship quiet interval count awake time using the power log, with
+a wall-time fallback when the log is unavailable. The worker and helper
+prompts report their UTC start, elapsed time, and applicable attempt and review
+round. See [Monitoring Protocol](references/orchestration-delivery.md#monitoring-protocol).
 
 The installed `gate.mjs ship --request <json>` passes only an open stable head with
 sealed head/merge-base preflight, passed pre-ship review and readiness, docs run,
@@ -1106,8 +1111,8 @@ replied, timed out or absent, no unresolved threads, own drafts, change requests
 unaddressed remarks, and a finished quiet pause. Merge state must be MERGEABLE/CLEAN,
 or UNSTABLE only for accepted failures; UNKNOWN and empty rollups are awaited.
 A bot check still running after the bot outcome is settled does not block. A
-rules API 403/404 is unavailable, not success; other reads retry to the evidence
-deadline and their expiry parks.
+rules API 403/404 is unavailable, not success; other reads keep retrying while
+the gate is waiting.
 
 Configure PR bots with `orchestration.ship.botChecks`: unique names, default
 `["Greptile Review"]`, or `[]` when a product with no Greptile choice wants no

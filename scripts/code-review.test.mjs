@@ -456,6 +456,16 @@ test('AE1: completed covered clean first round stops without checker and prints 
  assert.equal(record.outcome,'clean');assert.equal(record.rounds.length,1);assert.equal(runner.calls.length,1);
  for(const field of ['Проверено:','Найдено:','Осталось:','Можно идти дальше'])assert.ok(formatReviewReport(record).includes(field));
  assert.equal(record.round.costs[0].usage.input_tokens,12);
+ assert.match(runner.calls[0].prompt, /^Сроки помощника .*срок 600 с.*попытки нет/u);
+});
+test('MONO-684 reviewer and checker receive the delivery attempt and its round', async t => {
+  const f = fixture(t), runner = responder({ findings: [sample], verdicts: [verdict()] });
+  const delivery = { start: '2026-01-01T00:00:00Z', counted: 2, cap: 3, round: 2, limit: 2 };
+  const result = await runReviewRound({ ...f.request, risk: 'risky', delivery }, runner);
+  assert.notEqual(result.outcome, 'not-reviewed');
+  assert.deepEqual([...new Set(runner.calls.map(call => call.role))], ['code-review', 'code-review-checker']);
+  for (const { prompt } of runner.calls)
+    assert.match(prompt, /^Сроки помощника .*срок 600 с.*2026-01-01T00:00:00.000Z.*попытка 2 из 3, круг 2 из 2/u);
 });
 test('C1: checker instructions forbid visible damage and downstream safeguards as danger exemptions within 4 KiB',()=>{
  const prompt=fs.readFileSync(path.join(packRoot,'skills/code-review/checker.md'),'utf8');

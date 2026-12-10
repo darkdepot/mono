@@ -97,7 +97,6 @@ construct a replacement request from the error text.
 - Approach change for this attempt: {{approach_change}} (do this differently from the previous attempt)
 - Blocked protocol: follow the stage and worker contract; report failed/skipped
   verification, never wave it through.
-- Delivery budget: {{budget}} (guidance, not a gate)
 
 ## Engine
 

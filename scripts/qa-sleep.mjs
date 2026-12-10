@@ -7,6 +7,7 @@
 // the machine left full wake. Without a readable journal the fallback is a gap of more than 10 minutes between
 // adjacent steps after which the stand does not answer; a long step that succeeded is not sleep.
 import { spawnSync } from "node:child_process";
+import { elapsed } from "./timing.mjs";
 
 export const SLEEP_GAP_MS = 10 * 60 * 1000;
 const LINE = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) ([+-])(\d{2})(\d{2}) (.*)$/;
@@ -45,6 +46,32 @@ const time = value => typeof value === "number" ? value : Date.parse(value);
 export function sleepInJournal(events, from, to) {
   const start = time(from), end = time(to);
   return events.find(event => event.type === "Sleep" && event.at >= start && event.at <= end) ?? null;
+}
+
+export function sleepDuration(events, from, to) {
+  const start = time(from), end = time(to);
+  let asleep = null, slept = 0;
+  const overlap = wake => Math.max(0, Math.min(end, wake) - Math.max(start, asleep));
+  for (const event of events) {
+    if (event.at > end) break;
+    if (event.type === "Sleep") asleep ??= event.at;
+    // A maintenance DarkWake does not restore full wake.
+    if (event.type === "Wake" && asleep !== null) {
+      slept += overlap(event.at);
+      asleep = null;
+    }
+  }
+  return slept + (asleep === null ? 0 : overlap(end));
+}
+
+export function powerEvents() {
+  const log = readPmsetLog((command, args, options) => spawnSync(command, args, { ...options, timeout: 10_000 }));
+  return log === null ? null : parsePmsetLog(log);
+}
+
+export function awakeWindow(from, to, events) {
+  const ms = Math.max(0, to - from - (events ? sleepDuration(events, from, to) : 0));
+  return { ms, text: elapsed(from, to, ms) + (events === null ? " (сон не учтён: журнал питания недоступен)" : "") };
 }
 
 // Fallback without a journal: adjacent steps more than 10 minutes apart where the step after the gap found the

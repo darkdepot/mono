@@ -5,6 +5,8 @@ import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { agentRoute, prepareAgentLaunch, runCodexQa } from './agent-launch.mjs';
+import { deliveryTiming } from './orchestrator/command-state.mjs';
+import { helperTiming } from './timing.mjs';
 import { atomicJson, digest, processTable, readJson } from './runtime.mjs';
 import { CHOICES_FILE, readBaseConfig, readGateConfig, withQaChoices } from './settings.mjs';
 import { validateQaConfig } from './qa-recipe.mjs';
@@ -203,9 +205,10 @@ export async function collectRecipe({ recipe, copy, temp, host, video, timeLeft 
   return { record, played, converted, steps: Object.fromEntries(steps), resultsFile, playback, transcript };
 }
 
-function testerPrompt({ launch, progress, options, copy, expectedFile, inputsFile, output, issueBody }) {
+function testerPrompt({ launch, progress, options, copy, expectedFile, inputsFile, output, issueBody, timing }) {
   return [
     `mono-qa launch: ${launch.id}`,
+    timing,
     `Задача ${launch.issue}, scope ${launch.scope}, head ${launch.head}, проход ${progress?.pass ?? 'no-behavior'}.`,
     `Модель ${launch.model}, усилие ${launch.effort}. Скилл mono:qa: ${path.join(packRoot, 'skills/qa/SKILL.md')}`,
     `До действий прочитай ожидания оркестратора: ${expectedFile}`,
@@ -335,8 +338,10 @@ export async function launchGptQa(identity, options) {
       requireInput(latest.model === route.model && latest.effort === route.effort && latest.engine === route.engine,
         'маршрут изменился до запуска Codex');
       const log = path.join(host, 'codex.jsonl');
+      const timing = helperTiming({ start: started, seconds: (deadline - started) / 1000,
+        delivery: scope === 'task' ? deliveryTiming(root, issue) : undefined });
       const session = runCodexQa(route, { workspace, output, temp, log, timeout: timeLeft(),
-        prompt: testerPrompt({ ...opened, options, copy, expectedFile, inputsFile, output, issueBody }) });
+        prompt: testerPrompt({ ...opened, options, copy, expectedFile, inputsFile, output, issueBody, timing }) });
       const refusal = recipeChanged ? { recipeChanged, reason: 'Блок qa проверенной версии отличается от origin/main.' }
         : recipe?.record ? { reason: 'Терминальный рецепт завершился с ненулевым кодом.' } : null;
       const finished = finishQa({ identity, config, opened, expected, expectedFile, output,

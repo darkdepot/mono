@@ -14,6 +14,8 @@ import { hostRunsInProgress, settleRetiredHostRunsSync, inFlight, readLedger, st
 import { checkLogins, checkModels } from "../login-preflight.mjs";
 import { isMcpServerName, orchestrationTools } from "../settings.mjs";
 import { codexFoundTools, sharedToolUrls } from "../transports/codex-cli.mjs";
+import { deliveryTiming } from "./command-state.mjs";
+import { roundLimit, workerTiming } from "../timing.mjs";
 
 function releasePin(request) {
   if (!request.pins) return false;
@@ -453,13 +455,13 @@ export async function spawnWorker(request, preparation = {}) {
   const launched = await withLock(path.join(request.root, "launch.lock"), async () => {
     guard(request.root);
     requireWatcher(request.root);
-    const { file, registry, attemptsFile, attempts, used, uncounted, warnings } = checkSpawnAvailability(request);
+    const { file, registry, attemptsFile, attempts, used, cap, uncounted, warnings } = checkSpawnAvailability(request);
       for (const warning of warnings) console.error(warning);
     try {
       await preparation.beforeStart?.();
       startGate(request, { beforeSpawn: true });
       if (!path.isAbsolute(request.dispatchFile ?? "")) throw new Error("absolute dispatch file required");
-      const prompt = fs.readFileSync(request.dispatchFile, "utf8");
+      const dispatch = fs.readFileSync(request.dispatchFile, "utf8");
       const model_policy = { role: request.role, ...modelRoutes.roles[request.role] };
       if (!Array.isArray(request.writable_roots) || request.writable_roots.some(p => !path.isAbsolute(p))) throw new Error("explicit writable roots required");
       fs.mkdirSync(path.join(request.root, "reports"), { recursive: true });
@@ -510,7 +512,8 @@ export async function spawnWorker(request, preparation = {}) {
         ...(typeof request.config === 'string' ? { config: path.resolve(request.config) } : {}),
         packVersion: request.packVersion, sourceCommit: request.sourceCommit, surfaceRevision: request.surfaceRevision,
         packRoot: request.packRoot,
-        skillsRoot: request.skillsRoot, spawned_at: new Date().toISOString(), last_activity_at: null, log, dispatchFile: request.dispatchFile,
+        skillsRoot: request.skillsRoot, spawned_at: new Date().toISOString(), risk: pinned?.risk ?? request.risk,
+        last_activity_at: null, log, dispatchFile: request.dispatchFile,
         modelRoutes, model_policy, model_launch, model: model_policy.model, effort: model_policy.effort,
         writable_roots: roots, workerWritableRoots: roots, evidenceRoot: resolvedLocation(request.evidenceRoot), network_access: true, lifecycle_moves: request.lifecycle_moves,
         collectionRetries: deliveryConfig(request.config).collectionRetries,
@@ -524,7 +527,9 @@ export async function spawnWorker(request, preparation = {}) {
       if (gates.length) entry.gates = gates;
       if (prepared?.credentialPaths) entry.githubCredentialPaths = prepared.credentialPaths;
       if (prepared?.githubConfigDir) entry.githubConfigDir = prepared.githubConfigDir;
-      try { return { entry, ...await launchTransport(request.root, entry, prompt, false, prepared, { beforeSpawn() {
+      const timing = workerTiming({ start: entry.spawned_at, counted: cap.counted + Number(!uncounted),
+        cap: cap.limit, round: 1, limit: roundLimit(entry.risk) });
+      try { return { entry, ...await launchTransport(request.root, entry, `${timing}\n\n${dispatch}`, false, prepared, { beforeSpawn() {
         attempts[request.issue] = attempt; atomicJson(attemptsFile, attempts);
         if (uncounted) { const { all, list } = uncountedAttempts(request.root, request.issue);
           atomicJson(uncountedFile(request.root), { ...all, [request.issue]: [...list, { attempt, reason: uncounted, recordedAt: entry.spawned_at }] }); }
@@ -607,7 +612,8 @@ export async function resumeWorker(request) {
     // A dead writer may have emitted its thread id before the launcher registered it.
     const threadId = entry.thread_id ?? await readCodexThread(entry, transport);
     const context = threadId ? resumeText : `${fs.readFileSync(entry.dispatchFile, "utf8")}\n\n${resumeText}`;
-    const prompt = `${context}\n\n${RESUME_RECONCILIATION}`;
+    const timing = deliveryTiming(request.root, entry.issue, { entry, next: true });
+    const prompt = [timing && workerTiming(timing), context, RESUME_RECONCILIATION].filter(Boolean).join('\n\n');
     if (request.taskChange !== undefined && !entry.pins) throw new Error("taskChange requires a pinned attempt");
     if (request.reviewRetry && !entry.pins) throw new Error("reviewRetry requires a pinned attempt");
     // MONO-482 review: a resume that writes a control file beside the pins waits for every host verification run of the
