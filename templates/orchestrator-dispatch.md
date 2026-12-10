@@ -194,6 +194,8 @@ statuses: write them through Linear MCP (`save_comment`, `save_issue`) and read
 each back before advancing (worker-contract Linear Writes). The orchestrator
 writes only the start move and «Изменение задачи». Certificate text occurs once
 in its comment.
+Name any missing tool or network access and its impact in the Issue report.
+Continue the same attempt with the work the available tools permit.
 
 ## Mailbox
 

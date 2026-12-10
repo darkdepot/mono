@@ -12,13 +12,14 @@ import { copyChainSnapshot } from './chain-snapshot.mjs';
 import { preapplyManifest, preapplyMandate, applyPreapply } from "./preapply.mjs";
 import { fetchMain, requireAuthor, prepareWorktree, mergeBaseOnLaunch, rollbackLaunchMerge, launchTreeChanges, removeCreatedWorktree, onBranch } from "./launch-merge.mjs";
 import { deliveryCapability, selectWorkerAttempt } from "../worker-transport.mjs";
-import { spawnWorker, approachChange } from "./launch.mjs";
+import { spawnWorker, approachChange, recordLaunchRefusal } from "./launch.mjs";
 import { hostRunsInProgress, settleRetiredHostRunsSync } from "../review-rounds.mjs";
 import { enableLoginProbe } from "../login-preflight.mjs";
 import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot } from '../idea-gate.mjs';
 import { SCREEN_HOST_CONFLICT, screenHostConflict } from '../qa-recipe.mjs';
 import { qaRecipeSource } from '../qa-gate.mjs';
-import { codexMcpServers, overlayChoices, productId, readBaseConfig, withQaChoices, CHOICES_FILE } from '../settings.mjs';
+import { orchestrationTools, overlayChoices, pinToolAddress, productId, readBaseConfig, withQaChoices, CHOICES_FILE } from '../settings.mjs';
+import { codexToolUrls } from '../transports/codex-cli.mjs';
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
 const q = value => `'${String(value).replaceAll("'", "'\\''")}'`;
@@ -134,7 +135,7 @@ async function prepareDispatch(args, cleanup = {}) {
   if (!transport.handshakeModes.includes(handshake)) throw new Error(transport.transport + " requires handshake " + transport.handshakeModes.join(" or "));
   const capability = deliveryCapability(transport.transport); // MONO-572: the transport's declared delivery capability
   if (!capability.ok) throw new Error(capability.reason + "; set orchestration.transport to codex-cli on BASE");
-  const mcpServers = transport.transport === "codex-cli" ? codexMcpServers(overlayChoices(baseConfig, baseChoices), packRoot) : undefined;
+  const configuredTools = orchestrationTools(overlayChoices(baseConfig, baseChoices), packRoot);
   requireAuthor(fs.existsSync(worktree) ? worktree : repo); // MONO-543: before the first change, even when no commit follows
   const createdWorktree = prepareWorktree(repo, worktree, branch, base);
   cleanup.run = () => {
@@ -143,6 +144,11 @@ async function prepareDispatch(args, cleanup = {}) {
   };
   const actualBranch = git(worktree, "branch", "--show-current");
   if (actualBranch !== branch) throw new Error("existing dispatch worktree has another branch");
+  let tools = configuredTools.map(pinToolAddress);
+  if (transport.transport === "codex-cli") {
+    try { tools = codexToolUrls(configuredTools, { cwd: worktree }); }
+    catch (error) { recordLaunchRefusal(args.root, issue, attempt, error); throw error; }
+  }
   const product = productId(config); // MONO-528: the same id as `sim-seats.mjs hold --config`
   if (!product) throw new Error("product slug required");
   const evidenceRoot = settings.evidenceRoot ?? path.join(os.homedir(), ".mono-agent-workflow/evidence", product);
@@ -161,7 +167,7 @@ async function prepareDispatch(args, cleanup = {}) {
   const mode = shipBotMode(baseConfig);
   const pins = { ...gate, release, modelRoutes, shipBotChecks: shipBotChecks(baseConfig), ...(mode === null ? {} : { shipBotMode: mode }), product, root: args.root, skillsRoot, evidenceRoot, verification, baseRef: "origin/main", handshake, profile,
     risk, critical, afk, openDecisions, workerWritableRoots: roots, packageKind: seam.package_kind,
-    ...(mcpServers ? { mcpServers } : {}),
+    tools,
     // From BASE, immutable for the attempt: the collection runs the full verification on the host.
     ...(deliveryConfig(baseConfig).hostVerification ? { hostVerification: true } : {}) };
   atomicJson(gateFile, gate); atomicJson(movesFile, moves);

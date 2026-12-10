@@ -17,7 +17,7 @@ import { atomicJson, engineFamily, explicitWorkerRoute, isMain, processTable, re
   stateRoot, validateModels, withLockSync, workerTransportConflict, workerTransportName, WORKER_ROLES } from './runtime.mjs';
 import { CHOICES_FILE, CONFIG_FILE, GREPTILE_MODES, SETTINGS_DEFAULTS_FILE, SETTINGS_LOCK_OPTIONS, deprecatedFields, isOldShape, overlayChoices,
   choicePlan, modelChoiceRole, packDefaults, productId, readSettings, resolveAliases, roleRoute, sameSettingsBytes, settingsLockFile,
-  settingsSnapshot, shipBotMode, SETTINGS_HOSTS as HOSTS,
+  settingsSnapshot, shipBotMode, toolConfigWarning, SETTINGS_HOSTS as HOSTS,
   workerChoiceWarnings, writeFileAtomic, writeFileBytesAtomic } from './settings.mjs';
 import { greptileBranchOffer, readGreptileConfig } from './greptile-settings.mjs';
 import { claudeProfiles, cwdOf, installRecord, installed, pluginCopies } from './pack-install.mjs';
@@ -611,6 +611,8 @@ export async function settingsCheck({ repo, packRoot = OWN_ROOT, home, env = pro
   const models = await startupModels(config, { sessionHost, roles, workers, packRoot, env, host });
   result.errors.push(...models.errors);
   result.warnings = models.warnings;
+  const toolsWarning = toolConfigWarning(merged);
+  if (toolsWarning) result.warnings.push(toolsWarning);
   const [ordinary, complex] = workers;
   if (ordinary?.name === 'claude-cli' && complex?.name === 'codex-cli' && complex.fallback)
     result.warnings.push('сложная попытка пойдёт через Codex; чтобы работать без Codex, выберите worker-complex на Claude');

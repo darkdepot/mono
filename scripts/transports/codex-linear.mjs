@@ -159,12 +159,16 @@ function appState(bin, env, cwd, codexHome) {
 // a running attempt launched with) is kept: a resume never switches paths and refuses when its own path is gone.
 // An app path notes whether a linear MCP server exists, so the worker turns it off. Throws "linear-unavailable: ...".
 export function resolveLinearPath({ env = process.env, recorded = null, cwd = process.cwd(),
-  bin = env.MONO_CODEX_PROBE_BIN || "codex", servers } = {}) {
+  bin = env.MONO_CODEX_PROBE_BIN || "codex", servers, mcpOnly = false } = {}) {
   const codexHome = env.CODEX_HOME ? path.resolve(cwd, env.CODEX_HOME) : path.join(os.homedir(), ".codex");
   const probeEnv = { ...env }; delete probeEnv.MONO_ATTEMPT; delete probeEnv.MONO_CODEX_PROBE_BIN;
   try { servers ??= readCodexMcpServers({ bin, env: probeEnv, cwd }); }
   catch (error) { throw new Error(`linear-unavailable: cannot read the Codex Linear setup: ${error.message}`); }
   const mcp = mcpState(servers);
+  if (mcpOnly) {
+    if (mcp.usable) return { kind: "mcp" };
+    throw new Error(`linear-unavailable: the linear MCP server is not usable${refusalTail(mcp, {})}; restore it and retry`);
+  }
   // The app is looked at only when the MCP server cannot serve (or the attempt launched through the app).
   const app = (recorded ? recorded.kind === "app" : !mcp.usable) ? appState(bin, probeEnv, cwd, codexHome) : null;
   if (app?.error) throw new Error(`linear-unavailable: cannot read the Codex Linear setup: ${app.error}`);

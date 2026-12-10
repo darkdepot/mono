@@ -1196,7 +1196,7 @@ On the short path, gates check registered pins before returning `pending` (exit 
 Scripts do not write to Linear; the worker and the orchestrator use their own Linear MCP connectors. The collector started with the attempt handles round requests; `.agents/`
 pre-application uses `dispatch.mjs --preapply` under a recorded owner mandate, with a separate commit before start gates and artifact-owner repair before a new launch. Manifests use path/`sha256` list items with column-zero `text` fences, allowing nested item indentation and blank lines as serialized by Linear.
 
-The delivery worker is the sole writer of its Issue's reports, comments and statuses. It uses its dispatched snapshot as Linear context, writes through Linear MCP (`save_comment`, `save_issue`; the codex-cli launch pre-approves only these, as the MONO-449 probe found, on the logged-in `linear` server or else on Codex's built-in Linear app, MONO-509; the claude-cli launch allows only them and the reads of its Issue, comments and statuses, on the user's `linear` server or else the claude.ai Linear connector, MONO-572; with neither it refuses before the attempt counts) and reads each write back before advancing. Before a write it looks for an existing comment or status so a resume does not duplicate it. The orchestrator writes only the handshake start moves and the «Изменение задачи» comment, and no longer queues or confirms worker writes. The worker keeps drift-before-ready, ready-certificate-before-formal-review and In-Review-after-ready ordering. A worker transport that cannot deliver on this computer is refused when it is chosen (`settings.mjs choose`) and named by `settings-check.mjs`, not at launch; `project-config.mjs --check` refuses only a transport that declares no delivery.
+The delivery worker is the sole writer of its Issue's reports, comments and statuses. It uses its dispatched snapshot as Linear context, writes through Linear MCP (`save_comment`, `save_issue`; the codex-cli launch pre-approves only these, as the MONO-449 probe found, on the logged-in `linear` server; older attempts retain their recorded Linear app path; the claude-cli launch allows only them and the reads of its Issue, comments and statuses, on the user's `linear` server or else the claude.ai Linear connector, MONO-572; with neither it refuses before the attempt counts) and reads each write back before advancing. Before a write it looks for an existing comment or status so a resume does not duplicate it. The orchestrator writes only the handshake start moves and the «Изменение задачи» comment, and no longer queues or confirms worker writes. The worker keeps drift-before-ready, ready-certificate-before-formal-review and In-Review-after-ready ordering. A worker transport that cannot deliver on this computer is refused when it is chosen (`settings.mjs choose`) and named by `settings-check.mjs`, not at launch; `project-config.mjs --check` refuses only a transport that declares no delivery.
 
 Resume the same context and phase from its capsule with the round request, decisions, head and writable roots. Recheck pack identity on every resume. A head change never drops pending obligations.
 
@@ -1347,7 +1347,7 @@ before choosing Claude Code:
 | Start confirmation | Waits in place for the orchestrator's read-back under `handshake: wait`, or exits and resumes | Always stops after writing its gate acknowledgement; the orchestrator applies and reads back the moves, then resumes the same session. `wait` is refused |
 | Subscription | Its own provider subscription | Shared with the orchestrator, so an exhausted subscription stops both. A named limitation, not a defect |
 | CLIs on the collector host | Codex and Claude, both logged in by subscription | The same: the review pair spans both families |
-| Linear for its own records | The logged-in `linear` server, else Codex's built-in Linear app | The user's connected `linear` server, else the claude.ai Linear connector; only reads of its Issue, comments and statuses plus `save_comment` and `save_issue` |
+| Linear for its own records | The logged-in `linear` server. Older attempts retain their recorded path | The user's connected `linear` server, else the claude.ai Linear connector; only reads of its Issue, comments and statuses plus `save_comment` and `save_issue` |
 | MCP servers | The product's allowlist from BASE, pinned per attempt. Launch and resume check which servers the worker will see and disable enabled servers outside the list for that run | Only the selected Linear connection |
 
 Review rounds still wait in place on both workers, and a missing
@@ -2218,23 +2218,21 @@ in config, dispatch, registry or receipts. Resumes keep their original pins.
 
 The owner approves a product deploy block once; the block adds version proof and checks to guarded merge without another approval, and a product without one merges unverified. Mono alone uses delegated package approval. Configure targets with at most five fields (kind included), unknown fields fail. No block is inferred from repository files. Configure `orchestration.transport` and `maxParallelWorkers` (default 3) when needed. Delivery settings default (values in the defaults file) to a 120-second quiet interval, 7,200-second evidence limit, 10-second polling, 420-second acknowledgement wait, one collection retry and at most three counted attempts per task (fixed, with no raise; an `attemptCap` left in the config is ignored). Every product has the issue-only lane without a switch (`issueOnlyLane.enabled` is ignored); optional `issueOnlyLane.ownerPrincipal` pins the approving owner, otherwise the Linear user of the approving session owns it. Plugin compatibility and helper policy: [guide](references/install.md).
 
-Codex delivery workers use a pack MCP allowlist for coding work: `linear`, `context7`, `exa`, `figma`, `wonder`, `paper`, `node_repl` and `codex_app`. The product can extend it in `.agents/mono-workflow.config.json`:
+The shared MCP list defaults to `linear`, `context7`, `exa`, `figma`, `wonder`, `paper` and `playwright`. Codex workers use this list. A product can extend it in `.agents/mono-workflow.config.json`.
 
 ```json
 {
   "orchestration": {
-    "codex": {
-      "mcpServers": { "allow": ["product-docs"] }
-    }
+    "tools": { "allow": ["product-docs"] }
   }
 }
 ```
 
-`mode: "extend"` is the default. `mode: "replace"` uses the product list plus `linear`. The Linear write path still selects the server or the built-in Linear app. Server names accept ASCII letters, digits, underscores and hyphens. Each dispatch pins the effective list from BASE, including any policy saved to the legacy choices file. Resumes reuse that list.
+`mode: "extend"` is the default. `mode: "replace"` keeps `linear` and the product entries. Entries accept names or `{name, url}`. Names use ASCII letters, digits, underscores and hyphens. `orchestration.codex.mcpServers` still works. The config check warns when both keys are present and `orchestration.tools` wins.
 
-A direct launch without dispatch pins resolves the same product settings from BASE and records the resulting list. A resumed attempt that predates the recorded allowlist uses the pack defaults and records them. The launch record lists the effective allowlist and the servers Mono disabled. Unreadable BASE settings, a failed server inventory or a server still enabled outside the list refuse launch before an attempt counts. The flags apply to that worker process only.
+Each attempt pins its list from BASE. Codex pins fingerprints of configured HTTP addresses so the launch can match endpoints without copying their URLs into the task. Launch records name servers with discoverable tools, missing servers and disabled servers. The pack supplies `playwright` with an isolated, headless Chromium profile. New attempts check that Linear MCP provides the required read and write tools. They disable Codex apps, plugins and the built-in `node_repl`.
 
-Access to servers such as Vercel, Expo and Sentry requires an explicit product setting. If a worker stops because its Issue needs a server outside the list, the orchestrator adds that server to the product's `allow` and records the reason in the change. The updated list applies to a new attempt dispatched from a BASE with that setting.
+On the owner's request, the orchestrator can pass `addTool: {name, reason}` on resume. It applies to the current attempt and later resumes of that attempt. For a permanent addition, merge a product settings PR. Subsequent attempts read the updated list from BASE.
 
 The optional `workflows."qa"` setting selects live-sweep browser automation;
 absent or null uses the available runtime tool. `qaAuth` accepts `cookie-import`,

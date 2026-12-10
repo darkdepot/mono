@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { deliveryConfig, shipBotMode, validateModels, validateLanding, isMain } from "./runtime.mjs";
-import { CHOICES_FILE, codexMcpServers, deprecatedFields, overlayChoices, sectionLabel, smallFixPermission, unknownSections, validateDesignConfig } from "./settings.mjs";
+import { CHOICES_FILE, orchestrationTools, toolConfigWarning, deprecatedFields, overlayChoices, sectionLabel, smallFixPermission, unknownSections, validateDesignConfig } from "./settings.mjs";
 import { settingsView, renderText } from "./settings-show.mjs";
 import { preapplyMandate } from "./orchestrator/preapply.mjs";
 import { validateIdeaGate, validateResearchGate } from "./idea-gate.mjs";
@@ -328,7 +328,7 @@ export function validateConfig(config, failures) {
       try { preapplyMandate(config); } catch (error) { failures.push(error.message); }
       try { smallFixPermission(config); } catch (error) { failures.push(error.message); }
       try { deliveryConfig(config); } catch (error) { failures.push(`Project config orchestration.delivery: ${error.message}`); }
-      try { codexMcpServers(config); } catch (error) { failures.push(`Project config ${error.message}`); }
+      try { orchestrationTools(config); } catch (error) { failures.push(`Project config ${error.message}`); }
       try { shipBotMode(config); } catch (error) { failures.push(`Project config ${error.message}`); }
     }
   }
@@ -437,6 +437,8 @@ function checkProject(repo) {
     if (checked) validateConfig(checked, failures);
     // Deprecated fields are accepted with one warning line each; pairingAccepted and issueOnlyLane.enabled quietly.
     if (checked && typeof checked === "object" && !Array.isArray(checked)) {
+      const warning = toolConfigWarning(checked);
+      if (warning) warnings.push(`Warning: ${warning}`);
       for (const { field, kind } of deprecatedFields(checked)) {
         if (kind !== "silent") warnings.push(`Warning: ${field} is deprecated${kind === "humanText" ? "; its text stays until you move it" : ""}`);
       }

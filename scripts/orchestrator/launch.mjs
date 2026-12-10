@@ -12,7 +12,8 @@ import { effectivePins, attemptState, recordTaskChange, dropTaskChange, recordRe
 import { ensureCollector } from "./collector.mjs";
 import { hostRunsInProgress, settleRetiredHostRunsSync, inFlight, readLedger } from "../review-rounds.mjs";
 import { checkLogins, checkModels } from "../login-preflight.mjs";
-import { codexMcpServers } from "../settings.mjs";
+import { isMcpServerName, orchestrationTools } from "../settings.mjs";
+import { codexToolUrls } from "../transports/codex-cli.mjs";
 
 function releasePin(request) {
   if (!request.pins) return false;
@@ -172,10 +173,15 @@ async function launchTransport(root, entry, prompt, resume, prepared, lifecycle 
   }
   const transport = workerTransport(entry.transport) ?? workerTransport("codex-cli");
   const invocationOptions = { reportsDir: path.join(root, "reports"), roots, prompt, resume };
+  if (entry.tools && transport.prepareInvocation) {
+    const directory = path.join(root, "managed-settings");
+    validateEvidenceGrants(directory, roots, "managed settings");
+    invocationOptions.catalogFile = path.join(directory, entry.issue + "-a" + entry.attempt + ".codex-models.json");
+  }
   const env = transport.environment(entry.modelRoutes?.roles[entry.model_policy.role], process.env,
     { ...prepared, tempDir: temporaryDirectory(transport, entry, roots), linearPath: entry.linearPath });
   let resolved;
-  try { resolved = transport.prepareInvocation?.(entry, invocationOptions, env); }
+  try { resolved = await transport.prepareInvocation?.(entry, invocationOptions, env); }
   catch (error) {
     if (!resume) recordLaunchRefusal(root, entry.issue, entry.attempt, error);
     throw error;
@@ -329,7 +335,7 @@ export function checkSpawnAvailability(request) {
   const warnings = [attemptLimitWarning(cap), stop && `warning: progressStop: ${stop}`].filter(Boolean);
   return { file, registry, attemptsFile, attempts, used, cap, uncounted, warnings };
 }
-function recordLaunchRefusal(root, issue, attempt, error) {
+export function recordLaunchRefusal(root, issue, attempt, error) {
   atomicJson(path.join(root, "launch-refusals", `${issue}-a${attempt}.json`),
     { issue, status: "refused", action: error.message, attempt_registered: false });
 }
@@ -381,16 +387,15 @@ export async function spawnWorker(request, preparation = {}) {
       const roots = effectiveGrants(request, request.root);
       // MONO-509: the Linear write path is settled before anything of the attempt exists; a refusal spends nothing.
       // MONO-516: so are the CLI logins of the pinned roles, each in the profile it will run with.
-      let linearPath, mcpServers;
+      let linearPath, tools = pinned?.tools;
       try {
         if (logins.refusal) throw new Error(logins.refusal);
         if (models.refusal) throw new Error(models.refusal);
         // Codex resolves Linear from the same server list and environment it uses to prepare the invocation.
         if (transport.prepareInvocation) {
-          mcpServers = pinned?.mcpServers;
-          if (mcpServers === undefined) {
+          if (tools === undefined && pinned?.mcpServers === undefined) {
             const { config } = attemptModelConfig(request.worktree, request.base);
-            mcpServers = codexMcpServers(config, request.packRoot);
+            tools = codexToolUrls(orchestrationTools(config, request.packRoot), { cwd: request.worktree });
           }
         } else linearPath = transport.resolveLinearPath?.({ cwd: request.worktree });
       }
@@ -432,7 +437,8 @@ export async function spawnWorker(request, preparation = {}) {
         capsule: { phase: "code", head: worktreeGit(request.worktree, ["HEAD"]),
           open_queue: [], decisions: [], writable_roots: roots } };
       if (linearPath) entry.linearPath = linearPath;
-      if (mcpServers !== undefined) entry.mcpServers = mcpServers;
+      if (tools !== undefined) entry.tools = tools;
+      if (pinned?.mcpServers !== undefined) entry.mcpServers = pinned.mcpServers;
       entry.loginTargets = logins.records;
       if (gates.length) entry.gates = gates;
       if (prepared?.credentialPaths) entry.githubCredentialPaths = prepared.credentialPaths;
@@ -444,7 +450,7 @@ export async function spawnWorker(request, preparation = {}) {
         registry[request.issue] = entry; atomicJson(file, registry);
         appendLog(log, { type: "mono.launch", timestamp: entry.spawned_at, issue: entry.issue, attempt, modelRoutes, model_policy, model_launch,
           model: entry.model, effort: entry.effort, ...(uncounted ? { uncounted } : {}), ...(request.approach ? { approach: request.approach } : {}),
-          ...(entry.mcpServers ? { mcpServers: entry.mcpServers, disabledMcpServers: entry.disabledMcpServers } : {}),
+          ...(entry.mcpServers ? { mcpServers: entry.mcpServers, missingMcpServers: entry.missingMcpServers, disabledMcpServers: entry.disabledMcpServers } : {}),
           ...(sameFamily ? { sameFamilyReview: sameFamily } : {}) });
       } }) }; }
       catch (error) { if (!registry[request.issue]) fs.unlinkSync(log); throw error; }
@@ -475,7 +481,7 @@ async function readCodexThread(entry, transport) {
   } finally { input.destroy(); }
 }
 
-// Resume carries text only: a task change («Изменение задачи» comment, taskChange = its link), a review retry
+// Resume can carry an attempt-local tool addition, a task change («Изменение задачи» comment, taskChange = its link), a review retry
 // (reviewRetry: true, after restoring the environment or fixing the cause of a not-reviewed streak) or recovery input.
 // Risk, critical and grants come from the immutable launch pins; changing them is a new attempt on the same branch.
 export async function resumeWorker(request) {
@@ -483,7 +489,10 @@ export async function resumeWorker(request) {
   // MONO-516: logins are checked before the shared launch lock against the registered pins; under it the pins must be unchanged.
   const pinned = readJson(path.join(request.root, "workers.json"))[request.issue];
   const logins = await checkLogins(pinned?.modelRoutes, pinned?.model_policy?.role, { transport: pinned?.transport });
-  const extra = Object.keys(request).filter(key => !["root", "issue", "resumeFile", "taskChange", "reviewRetry"].includes(key));
+  const extra = Object.keys(request).filter(key => !["root", "issue", "resumeFile", "taskChange", "reviewRetry", "addTool"].includes(key));
+  const addition = request.addTool;
+  if (addition !== undefined && (!isMcpServerName(addition?.name) || typeof addition.reason !== "string" || !addition.reason.trim()))
+    throw new Error("addTool requires an MCP server name and a reason");
   if (extra.length) throw new Error(`resume takes only root, issue, resumeFile, taskChange and reviewRetry; ${extra.join(", ")}: a risk or grant change is a new attempt on the same branch${extra.includes("extraRound") ? "; request the next collection with gate.mjs preflight" : ""}`);
   if (request.reviewRetry !== undefined && request.reviewRetry !== true) throw new Error("reviewRetry must be true when given");
   if (request.reviewRetry && request.taskChange !== undefined)
@@ -551,7 +560,16 @@ export async function resumeWorker(request) {
       recorded: entry.linearPath ?? transport.legacyLinearPath ?? { kind: "mcp" }, cwd: entry.worktree });
     const updated = { ...entry, thread_id: threadId, ...(linearPath ? { linearPath } : {}), loginTargets: logins.records,
       capsule: { ...entry.capsule, writable_roots: roots }, writable_roots: roots, workerWritableRoots: roots };
+    if (pins?.tools !== undefined) updated.tools = pins.tools;
     if (transport.prepareInvocation && pins?.mcpServers !== undefined) updated.mcpServers = pins.mcpServers;
+    if (addition && (!transport.prepareInvocation || !updated.tools))
+      throw new Error("addTool requires a Codex attempt with a shared tool list");
+    const additions = entry.toolAdditions ?? [];
+    const newTool = addition && ![...updated.tools, ...additions].some(tool => tool.name === addition.name);
+    if (newTool) {
+      const definition = orchestrationTools({}, entry.packRoot).find(tool => tool.name === addition.name);
+      updated.toolAdditions = [...additions, { ...definition, name: addition.name, reason: addition.reason.trim() }];
+    }
     if (prepared?.credentialPaths) updated.githubCredentialPaths = [...new Set([...(entry.githubCredentialPaths ?? []), ...prepared.credentialPaths])];
     let change = null, retry = null;
     return { entry: updated, retry: () => retry, ...await launchTransport(request.root, updated, prompt, true, prepared, { beforeSpawn() {
@@ -562,9 +580,16 @@ export async function resumeWorker(request) {
       const registryFile = path.join(request.root, "workers.json");
       const registry = readJson(registryFile); registry[request.issue] = updated;
       atomicJson(registryFile, registry);
+      if (updated.tools && transport.prepareInvocation)
+        appendLog(entry.log, { type: "mono.tools", attempt: entry.attempt, mcpServers: updated.mcpServers,
+          missingMcpServers: updated.missingMcpServers, disabledMcpServers: updated.disabledMcpServers, toolAdditions: updated.toolAdditions });
     }, onRefusal() {
       if (change) dropTaskChange(path.dirname(entry.pins.file), change);
       if (retry) dropReviewRetry(path.dirname(entry.pins.file), retry);
+      if (newTool) {
+        const file = path.join(request.root, "workers.json"), registry = readJson(file);
+        registry[entry.issue] = entry; atomicJson(file, registry);
+      }
     } }) };
   });
   if (launched.waiting) return launched;

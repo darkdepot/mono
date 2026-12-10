@@ -4,9 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 import { atomicJson } from './runtime.mjs';
-import { codexCli, linearArgs } from './transports/codex-cli.mjs';
-import { codexMcpServers } from './settings.mjs';
+import { codexCli, codexToolUrls, linearArgs } from './transports/codex-cli.mjs';
+import { orchestrationTools, toolConfigWarning } from './settings.mjs';
 import { resolveLinearPath, configParseDeath, configValues } from './transports/codex-linear.mjs';
 import { checkSpawnAvailability } from './orchestrator/launch.mjs';
 import { uncountedReason, attemptCapState } from './orchestrator/command-state.mjs';
@@ -32,17 +33,114 @@ function home({ tools = ['linear.save_comment', 'linear.save_issue', 'linear.get
 const resolve = (spec, codexHome, recorded, cwd) => resolveLinearPath({ recorded, cwd,
   env: { ...process.env, MONO_CODEX_PROBE_BIN: fake, MONO_FAKE_CODEX_LINEAR: JSON.stringify(spec), CODEX_HOME: codexHome } });
 const appPath = (extra = {}) => ({ kind: 'app', connectorId: APP, ...extra });
+const urlDigest = url => createHash('sha256').update(url).digest('hex');
 
 test('the pack MCP list is the default, extend adds names, and replace keeps Linear', () => {
-  const defaults = ['linear', 'context7', 'exa', 'figma', 'wonder', 'paper', 'node_repl', 'codex_app'];
-  const configured = (allow, mode) => ({ orchestration: { codex: { mcpServers: { allow, mode } } } });
-  assert.deepEqual(codexMcpServers(), defaults);
-  assert.deepEqual(codexMcpServers(configured(['context7', 'product_docs'])), [...defaults, 'product_docs']);
-  assert.deepEqual(codexMcpServers(configured(['product_docs', 'linear', 'product_docs'], 'replace')), ['linear', 'product_docs']);
-  assert.deepEqual(codexMcpServers(configured(['other'], 'replace')), ['linear', 'other']);
+  const defaults = ['linear', 'context7', 'exa', 'figma', 'wonder', 'paper', 'playwright'];
+  const names = config => orchestrationTools(config).map(tool => tool.name);
+  const legacy = { allow: ['context7', 'product_docs'] };
+  assert.deepEqual(names(), defaults);
+  assert.deepEqual(names({ orchestration: { codex: { mcpServers: legacy } } }), [...defaults, 'product_docs']);
+  assert.deepEqual(names({ orchestration: { tools: legacy } }), [...defaults, 'product_docs']);
+  const both = { orchestration: { codex: { mcpServers: legacy }, tools: { allow: ['other', 'linear', 'other'], mode: 'replace' } } };
+  assert.deepEqual(names(both), ['linear', 'other']);
+  assert.match(toolConfigWarning(both), /orchestration\.codex\.mcpServers.*orchestration\.tools/);
 });
 
-test('Codex launch and resume probe the exact worker config and disable only enabled unlisted servers', t => {
+test('shared pins admit only matching configured servers and force the headless isolated browser definition', async t => {
+  const dir = home();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const servers = [
+    { name: 'paper', enabled: true, transport: { type: 'stdio' } },
+    { name: 'context7', enabled: true, transport: { type: 'streamable_http', url: 'https://different.example/mcp' } },
+    { name: 'node_repl', enabled: true, transport: { type: 'stdio' } },
+    { name: 'playwright', enabled: true, transport: { type: 'stdio', command: 'attach-to-owner' } },
+  ];
+  const config = { orchestration: { tools: { mode: 'replace',
+    allow: ['paper', 'playwright', 'missing', { name: 'context7', url: 'https://expected.example/mcp' }] } } };
+  const tools = orchestrationTools(config);
+  const env = { ...process.env, CODEX_HOME: '.', MONO_FAKE_CODEX_LINEAR: JSON.stringify({ servers }) };
+  assert.deepEqual(codexToolUrls(tools, { cwd: dir, env, bin: fake }), [
+    { name: 'linear', urlDigest: urlDigest('https://mcp.linear.app/mcp') }, ...tools.slice(1, -1),
+    { name: 'context7', urlDigest: urlDigest('https://expected.example/mcp') },
+  ]);
+  const entry = { worktree: dir, tools, network_access: true, model_launch: { model_parameter: 'm', effort_parameter: 'medium' } };
+  const { invocation, record } = await codexCli.prepareInvocation(entry,
+    { reportsDir: '/r', roots: [dir], prompt: 'p', resume: false, catalogFile: path.join(dir, 'models.json') }, env, fake);
+  assert.deepEqual(record.mcpServers, ['linear', 'paper', 'playwright']);
+  assert.deepEqual(record.missingMcpServers, ['missing', 'context7']);
+  assert.deepEqual(record.disabledMcpServers, ['context7', 'node_repl']);
+  assert.ok(invocation.args.includes('mcp_servers.playwright={command="npx",args=["-y","@playwright/mcp@0.0.86","--isolated","--headless","--browser","chromium"],default_tools_approval_mode="approve",startup_timeout_sec=120}'));
+  assert.ok(invocation.args.includes('--disable') && invocation.args.includes('apps'));
+  assert.ok(invocation.args.includes('sandbox_workspace_write.network_access=true'));
+  const metadata = JSON.parse(fs.readFileSync(path.join(dir, 'models.json'), 'utf8')).models.find(model => model.slug === 'm');
+  assert.equal(metadata.node_repl_disabled, true);
+  assert.equal(metadata.multi_agent_version, 'v2');
+});
+
+test('Codex tool pins bind an HTTP endpoint without copying URL credentials', t => {
+  const dir = home();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const endpoint = 'https://fixture.example/private-token-fragment?key=fixture-secret';
+  const env = { ...process.env, MONO_FAKE_CODEX_LINEAR: JSON.stringify({ servers: [
+    { name: 'remote-docs', enabled: true, transport: { type: 'streamable_http', url: endpoint } },
+  ] }) };
+  const configured = [{ name: 'remote-docs' }, { name: 'product-api', url: endpoint }];
+  const pinned = codexToolUrls(configured, { cwd: dir, env, bin: fake });
+  assert.deepEqual(pinned, [{ name: 'remote-docs', urlDigest: urlDigest(endpoint) },
+    { name: 'product-api', urlDigest: urlDigest(endpoint) }]);
+  assert.doesNotMatch(JSON.stringify(pinned), /fixture-secret|private-token-fragment/);
+});
+
+test('shared Codex launches and resumes disable plugin-only MCP servers', async t => {
+  const dir = home(), callsFile = path.join(dir, 'calls.jsonl');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const entry = { worktree: dir, thread_id: 't', tools: [{ name: 'linear' }],
+    model_launch: { model_parameter: 'm', effort_parameter: 'medium' } };
+  const env = { ...process.env, CODEX_HOME: '.', MONO_FAKE_CODEX_LINEAR: JSON.stringify({
+    callsFile, plugins: ['data', 'codex_security'],
+  }) };
+  for (const resume of [false, true]) {
+    const { invocation, record } = await codexCli.prepareInvocation(entry,
+      { reportsDir: '/r', roots: [dir], prompt: 'p', resume, catalogFile: path.join(dir, 'models.json') }, env, fake);
+    assert.ok(invocation.args.some((arg, i, args) => arg === '--disable' && args[i + 1] === 'plugins'));
+    assert.deepEqual(record.mcpServers, ['linear']);
+  }
+  const calls = fs.readFileSync(callsFile, 'utf8').trim().split('\n').map(line => JSON.parse(line).args);
+  const catalog = calls.filter(args => args.includes('app-server'));
+  assert.equal(catalog.length, 2);
+  assert.ok(catalog.every(args => args.some((arg, i) => arg === '--disable' && args[i + 1] === 'plugins')));
+  const ignored = { ...env, MONO_FAKE_CODEX_LINEAR: JSON.stringify({ plugins: ['data'], ignorePluginDisable: true }) };
+  await assert.rejects(codexCli.prepareInvocation(entry,
+    { reportsDir: '/r', roots: [dir], prompt: 'p', resume: false, catalogFile: path.join(dir, 'models.json') },
+    ignored, fake), /startup exposed an unlisted server: "data"/);
+});
+
+test('a configured server with failed tool discovery is named in the launch record and report prompt', async t => {
+  const dir = home();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const entry = { worktree: dir, tools: [{ name: 'linear' }, { name: 'figma' }, { name: 'paper' }],
+    model_launch: { model_parameter: 'm', effort_parameter: 'medium' } };
+  const servers = [
+    { name: 'figma', enabled: true, transport: { type: 'streamable_http', url: 'https://figma.example/mcp' } },
+    { name: 'paper', enabled: true, transport: { type: 'stdio' } },
+  ];
+  const env = { ...process.env, CODEX_HOME: '.', MONO_FAKE_CODEX_LINEAR: JSON.stringify({
+    servers, failedDiscovery: ['figma'], pageSize: 1,
+  }) };
+  const { invocation, record } = await codexCli.prepareInvocation(entry,
+    { reportsDir: '/r', roots: [dir], prompt: 'p', resume: false, catalogFile: path.join(dir, 'models.json') }, env, fake);
+  assert.deepEqual(record.missingMcpServers, ['figma']);
+  assert.deepEqual(record.mcpServers, ['linear', 'paper']);
+  assert.match(invocation.args.at(-1), /report.*figma/i);
+  assert.ok(invocation.args.includes('mcp_servers.figma={url="http://127.0.0.1:9/",enabled=false}'));
+  const readOnly = { ...env, MONO_FAKE_CODEX_LINEAR: JSON.stringify({ servers, linearTools: ['get_issue', 'list_comments'] }) };
+  await assert.rejects(codexCli.prepareInvocation(entry,
+    { reportsDir: '/r', roots: [dir], prompt: 'p', resume: false, catalogFile: path.join(dir, 'models.json') },
+    readOnly, fake), /linear-unavailable:.*save_comment.*save_issue/);
+});
+
+test('Codex launch and resume probe the exact worker config and disable only enabled unlisted servers', async t => {
   const dir = home(), callsFile = path.join(dir, 'calls.jsonl');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const servers = [
@@ -62,7 +160,7 @@ test('Codex launch and resume probe the exact worker config and disable only ena
     const env = { ...process.env, CODEX_HOME: '.', MONO_FAKE_CODEX_LINEAR: JSON.stringify({
       mcp: linearPath.kind === 'mcp' ? 'ok' : 'not_logged_in', servers, callsFile,
     }) };
-    const { invocation, record } = codexCli.prepareInvocation({ ...entry, ...(resume ? { linearPath } : {}) },
+    const { invocation, record } = await codexCli.prepareInvocation({ ...entry, ...(resume ? { linearPath } : {}) },
       { reportsDir: '/r', roots: [dir], prompt: 'p', resume }, env, fake);
     assert.deepEqual(record.mcpServers, entry.mcpServers);
     assert.deepEqual(record.disabledMcpServers, ['local-extra', 'remote_extra']);

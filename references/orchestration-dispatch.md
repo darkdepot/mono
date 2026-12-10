@@ -624,6 +624,20 @@ recorded launch pins; do not resolve new policy values for an existing thread.
   null-thread entry live. Register pid promptly, then thread once observed.
   Keep startup gate list while waiting or same-attempt recovery; new attempts
   provide a fresh list. The watcher bounds incomplete startup independently.
+  Dispatch takes `orchestration.tools` from BASE and pins the shared server list.
+  It reads `orchestration.codex.mcpServers` when the shared key is absent.
+  Codex matches configured server names and fingerprints of their full HTTP
+  addresses. The pins carry no URL credentials. It checks tool discovery with
+  its app-server under the worker's flags. Codex apps, plugins and the
+  built-in `node_repl` are disabled on shared-list attempts. Unavailable optional MCP
+  servers are named in `missingMcpServers` and in the worker's report prompt.
+  Their absence leaves the attempt running with the available tools. Codex
+  checks the mandatory Linear reads and writes before registering an attempt.
+  The pack supplies isolated, headless
+  Chromium for `playwright`.
+  To add a tool at the owner's request, pass `addTool` with `{name, reason}` to
+  resume. Mono saves the addition with that attempt's launch settings. Later
+  resumes reuse it and a new attempt reads BASE again.
   Resume preserves launch pins and appends the same log, refuses a live writer
   and incompatible surface revisions, uses cwd plus sandbox/network writable-root overrides (sandbox_workspace_write.network_access).
   Reconcile a crash before another resume; never silently retry a possibly live

@@ -1,5 +1,5 @@
 import './test-fixtures/host-slots-isolation.mjs';
-import { packLayout, canonical } from './runtime.mjs';
+import { atomicJson, packLayout, canonical } from './runtime.mjs';
 import { copyPluginFixture, writeWatcherFixture } from './plugin-fixture.mjs';
 import assert from "node:assert/strict";
 import { ideaDispatchFixture, ideaAttemptFixture } from './fixtures/idea-dispatch.mjs';
@@ -776,9 +776,12 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     if (oldMcpProbe === undefined) delete process.env.MONO_FAKE_CODEX_LINEAR;
     else process.env.MONO_FAKE_CODEX_LINEAR = oldMcpProbe;
     if (livePid) { try { process.kill(livePid, "SIGTERM"); } catch { /* already exited */ } }
-    fs.rmSync(root, { recursive: true, force: true });
     // MONO-463: detached worker children never outlive the test.
+    // Retire the fixture entry so its collector exits before the scratch tree disappears.
+    const registryFile = path.join(state, "workers.json");
+    if (fs.existsSync(registryFile)) atomicJson(registryFile, {});
     const leaked = await reapScratch(root, { graceMs: 20_000 });
+    fs.rmSync(root, { recursive: true, force: true });
     if (passed) assert.deepEqual(leaked.map(row => row.command), [], "no fixture child outlives its test");
   }
 });
@@ -834,15 +837,14 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
     const alias = path.join(root, "linked-alias"); fs.symlinkSync(worktree, alias);
     const commonReal = path.join(root, "common-real"); fs.renameSync(common, commonReal); fs.symlinkSync(commonReal, common);
     const canonicalExpected = [worktree, mailbox, commonReal, path.join(commonReal, "worktrees/linked")].sort();
-    // MONO-509: without a usable Linear path the launch refuses before the attempt exists; with only the built-in
-    // Linear app it keeps apps on and approves just the app's two write tools.
+    // Shared tool pins require Linear MCP. A cached app alone cannot admit a new attempt.
     const codexHome = path.join(root, "codex-home"), appId = "asdk_app_69a089a326dc8191b32a3f2553f5be2c";
     process.env.CODEX_HOME = codexHome;
     const cache = () => write(path.join(codexHome, "cache/codex_apps_tools/fixture.json"), { tools: ["linear.save_comment", "linear.save_issue", "linear.get_issue"]
       .map(name => ({ connector_id: appId, connector_name: "Linear", tool: { name } })) });
-    for (const [spec, message] of [[{ mcp: "absent" }, /linear-unavailable: no Linear connection/],
-      [{ mcp: "not_logged_in" }, /linear-unavailable: Linear not authorized/],
-      [{ mcp: "absent", apps: false, cache: true }, /linear-unavailable: Linear writes disabled by Codex config: features\.apps is off/]]) {
+    for (const [spec, message] of [[{ mcp: "absent" }, /linear-unavailable: the linear MCP server is missing/],
+      [{ mcp: "not_logged_in" }, /linear-unavailable: the linear MCP server is not usable/],
+      [{ mcp: "absent", cache: true }, /linear-unavailable: the linear MCP server is missing/]]) {
       if (spec.cache) cache();
       process.env.MONO_FAKE_CODEX_LINEAR = JSON.stringify(spec);
       await assert.rejects(spawnWorker({ ...request, worktree: alias }), message);
@@ -868,16 +870,22 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
     assert.ok(seen.some(probe => probe.engine === "claude" && probe.profile === loginProfile), "the Claude login is probed in the review roles' profile");
     assert.ok(seen.every(probe => probe.locked === false), "login probes run before the shared launch lock is taken");
     process.env.MONO_FAKE_LOGIN = JSON.stringify({});
-    const appGrant = `apps.${appId}.tools={"linear.save_comment"={approval_mode="approve"},"linear.save_issue"={approval_mode="approve"}}`;
-    const appPath = args => { assert.ok(!args.includes("--disable"), "apps stay on for the Linear app");
-      assert.ok(!args.some(arg => arg.startsWith("mcp_servers.")), "no linear server keys without the server");
-      assert.deepEqual(args.filter(arg => arg.startsWith("apps.")), [`apps.${appId}.default_tools_approval_mode="auto"`, appGrant]); };
+    const oneOff = { name: "product-help", reason: "Owner requested it for this attempt" };
+    const listed = { name: oneOff.name, enabled: true, transport: { type: "streamable_http", url: "https://docs.example/mcp" } };
+    const oneOffPin = { ...oneOff, urlDigest: crypto.createHash("sha256").update(listed.transport.url).digest("hex") };
+    const figma = { name: "figma", enabled: true, transport: { type: "streamable_http", url: "https://figma.example/mcp" } };
+    process.env.MONO_FAKE_CODEX_LINEAR = JSON.stringify({ servers: [listed, figma], failedDiscovery: ["figma"], plugins: ["data"] });
     await spawnWorker({ ...request, worktree: alias });
     const entry = json(path.join(state, "workers.json"))[request.issue];
     // The attempt records each checked profile as its roles see it; the watcher checks exactly these.
     assert.deepEqual(entry.loginTargets.map(({ engine, configDir, uses }) => ({ engine, configDir, uses })),
       [{ engine: "codex", configDir: codexHome, uses: ["code-review", "worker-default"] }, { engine: "claude", configDir: loginProfile, uses: ["code-review-checker", "remark-check"] }]);
-    assert.deepEqual(entry.linearPath, { kind: "app", connectorId: appId }); appPath(starts().at(-1).args);
+    assert.deepEqual(entry.linearPath, { kind: "mcp" });
+    assert.ok(starts().at(-1).args.includes(`mcp_servers.${oneOff.name}={url="http://127.0.0.1:9/",enabled=false}`));
+    const launch = jsonFromRun({ stdout: fs.readFileSync(entry.log, "utf8").split("\n")[0] });
+    assert.deepEqual(launch.mcpServers, ["linear", "playwright"]);
+    assert.deepEqual(launch.missingMcpServers, ["context7", "exa", "figma", "wonder", "paper"]);
+    assert.match(starts().at(-1).args.at(-1), /report.*figma/i);
     for (const actual of [entry.writable_roots, entry.workerWritableRoots, entry.capsule.writable_roots]) assert.deepEqual(actual, canonicalExpected);
     const argsRoots = args => JSON.parse(args.find(a => a.startsWith("sandbox_workspace_write.writable_roots=")).split("=").slice(1).join("="));
     assert.deepEqual(argsRoots(starts().at(-1).args), canonicalExpected);
@@ -907,13 +915,11 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
     fs.writeFileSync(path.join(worktree, 'foreign-unfinished.txt'), 'foreign unstaged work survives interruption\n');
     pass(run('git', ['add', 'own-unfinished.txt'], worktree, env));
     const interruptedDiff = pass(run('git', ['diff', '--binary', 'HEAD'], worktree, env)).stdout;
-    // A resume keeps the launch's Linear path: with the app gone it refuses even though the MCP server is back.
-    process.env.MONO_FAKE_CODEX_LINEAR = JSON.stringify({ mcp: "ok", apps: false });
-    await assert.rejects(resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile }), /linear-unavailable: this attempt writes Linear through the Linear app .*features\.apps is off/);
-    assert.equal(starts().length, 1);
-    // An entry from before MONO-509 launched on the MCP path (apps disabled) and never resumes onto the app.
+    // Both shared and older MCP attempts refuse an app-only resume.
     process.env.MONO_FAKE_CODEX_LINEAR = JSON.stringify({ mcp: "absent" });
-    const pinned = json(path.join(state, "workers.json")), legacy = structuredClone(pinned); delete legacy[request.issue].linearPath;
+    await assert.rejects(resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile, addTool: oneOff }), /linear-unavailable/);
+    const pinned = json(path.join(state, "workers.json")), legacy = structuredClone(pinned);
+    delete legacy[request.issue].linearPath; delete legacy[request.issue].tools;
     write(path.join(state, "workers.json"), legacy);
     await assert.rejects(resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile }), /this attempt writes Linear through the linear MCP server, which is no longer usable/);
     write(path.join(state, "workers.json"), pinned); assert.equal(starts().length, 1);
@@ -924,10 +930,12 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
     assert.deepEqual(json(path.join(state, "workers.json")), pinned); assert.equal(starts().length, 1);
     assert.ok(fs.readFileSync(seenFile, "utf8").trim().split("\n").map(JSON.parse).every(probe => probe.locked === false), "resume probes before the lock too");
     process.env.MONO_FAKE_LOGIN = JSON.stringify({});
-    await resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile });
+    process.env.MONO_FAKE_CODEX_LINEAR = JSON.stringify({ servers: [listed, figma] });
+    await resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile, addTool: oneOff });
     for (const name of ["MONO_FAKE_LOGIN", "CLAUDE_CONFIG_DIR"]) delete process.env[name];
     for (let i = 0; i < 100 && starts().length < 2; i++) await new Promise(resolve => setTimeout(resolve, 10));
-    assert.equal(starts().length, 2); appPath(starts().at(-1).args);
+    assert.equal(starts().length, 2);
+    assert.ok(starts().at(-1).args.includes("--disable"));
     assert.deepEqual(argsRoots(starts().at(-1).args), canonicalExpected);
     assert.deepEqual(starts().at(-1).credentialDigests, credentialDigests);
     assert.equal(fs.readFileSync(path.join(worktree, 'own-unfinished.txt'), 'utf8'), 'own staged work survives interruption\n');
@@ -937,6 +945,10 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
     fs.unlinkSync(path.join(worktree, 'own-unfinished.txt'));
     fs.unlinkSync(path.join(worktree, 'foreign-unfinished.txt'));
     const resumed = json(path.join(state, "workers.json"))[request.issue];
+    assert.deepEqual(resumed.toolAdditions, [oneOffPin]);
+    assert.ok(resumed.mcpServers.includes(oneOff.name));
+    assert.ok(resumed.mcpServers.includes("figma"));
+    assert.ok(!resumed.missingMcpServers.includes("figma"));
     assert.equal(resumed.packVersion, pins.packVersion);
     assert.equal(resumed.sourceCommit, pins.sourceCommit);
     for (const actual of [resumed.writable_roots, resumed.workerWritableRoots, resumed.capsule.writable_roots]) assert.deepEqual(actual, canonicalExpected);
@@ -944,6 +956,17 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
     assert.equal(process.env.GIT_DIR, path.join(second, ".git"));
     delete process.env.GIT_DIR;
     await new Promise(resolve => setTimeout(resolve, 100));
+    await resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile });
+    assert.ok(json(path.join(state, "workers.json"))[request.issue].mcpServers.includes(oneOff.name));
+    await new Promise(resolve => setTimeout(resolve, 100));
+    process.env.MONO_FAKE_CODEX_LINEAR = JSON.stringify({ servers: [
+      { ...listed, transport: { ...listed.transport, url: "https://changed.example/mcp" } }, figma,
+    ] });
+    await resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile });
+    const movedEndpoint = json(path.join(state, "workers.json"))[request.issue];
+    assert.deepEqual(movedEndpoint.toolAdditions, [oneOffPin]);
+    assert.ok(movedEndpoint.missingMcpServers.includes(oneOff.name));
+    assert.ok(!movedEndpoint.mcpServers.includes(oneOff.name));
     const regularExpected = [second, mailbox, path.join(second, ".git")].sort();
     const regularHead = pass(run("git", ["rev-parse", "HEAD"], second, env)).stdout.trim();
     await spawnWorker({ ...request, issue: "MONO-996", worktree: second, branch: "other", base: regularHead, workerWritableRoots: regularExpected });
@@ -987,6 +1010,13 @@ const r=cp.spawnSync(${JSON.stringify(realGit)},a,{stdio:'inherit'});process.exi
     registry[request.issue].worktree = empty; write(path.join(state, "workers.json"), registry);
     await assert.rejects(resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile }), /Cannot read worktree Git/);
     assert.equal(starts().length, count);
+    delete registry[request.issue]; // Retirement leaves the attempt count and removes the active entry.
+    write(path.join(state, "workers.json"), registry);
+    await spawnWorker({ ...request, worktree: alias });
+    const fresh = json(path.join(state, "workers.json"))[request.issue];
+    assert.equal(fresh.attempt, 2);
+    assert.equal(fresh.toolAdditions, undefined);
+    assert.ok(!fresh.mcpServers.includes(oneOff.name));
 
   } finally {
     for (const key of Object.keys(process.env)) if (!(key in oldEnv)) delete process.env[key];

@@ -83,21 +83,42 @@ export function smallFixPermission(config) {
   return permission;
 }
 
-export function codexMcpServers(config = {}, packRoot = OWN_ROOT) {
-  const codex = config.orchestration?.codex;
-  if (codex !== undefined && !object(codex)) throw new Error('orchestration.codex must be an object');
-  const policy = codex?.mcpServers, field = 'orchestration.codex.mcpServers';
-  const defaults = packDefaults(packRoot).codex.mcpServers;
+export function toolConfigWarning(config) {
+  const orchestration = config?.orchestration;
+  if (orchestration?.tools !== undefined && orchestration.codex?.mcpServers !== undefined)
+    return 'orchestration.codex.mcpServers is ignored because orchestration.tools is set';
+}
+
+export const toolUrlDigest = url => crypto.createHash('sha256').update(url).digest('hex');
+export function pinToolAddress({ url, ...tool }) {
+  return typeof url === 'string' ? { ...tool, urlDigest: toolUrlDigest(url) } : tool;
+}
+
+export function orchestrationTools(config = {}, packRoot = OWN_ROOT) {
+  const { tools, codex } = config.orchestration ?? {};
+  if (tools === undefined && codex !== undefined && !object(codex)) throw new Error('orchestration.codex must be an object');
+  const policy = tools === undefined ? codex?.mcpServers : tools;
+  const field = tools === undefined ? 'orchestration.codex.mcpServers' : 'orchestration.tools';
+  const pack = packDefaults(packRoot);
+  const defaults = pack.tools ?? pack.codex.mcpServers.map(name => ({ name }));
   if (policy === undefined) return defaults;
   if (!object(policy)) throw new Error(`${field} must be an object`);
+  if (!Array.isArray(policy.allow)) throw new Error(`${field}.allow must be a list`);
   const { allow, mode = 'extend' } = policy;
-  if (!Array.isArray(allow) || allow.some(name => typeof name !== 'string')) throw new Error(`${field}.allow must be a list of strings`);
-  for (const name of allow) {
-    if (!isMcpServerName(name)) throw new Error(`${field}.allow has invalid name ${JSON.stringify(name)}; use letters A–Z, digits, _ or -`);
+  if (mode !== 'extend' && mode !== 'replace') throw new Error(`${field}.mode must be extend or replace`);
+  const byName = new Map((mode === 'extend' ? defaults : [{ name: 'linear' }]).map(tool => [tool.name, tool]));
+  for (const item of allow) {
+    const tool = typeof item === 'string' ? { name: item } : item;
+    if (!object(tool) || Object.keys(tool).some(key => !['name', 'url'].includes(key)))
+      throw new Error(`${field}.allow must be a list of strings or {name, url} entries`);
+    if (!isMcpServerName(tool.name)) throw new Error(`${field}.allow has invalid name ${JSON.stringify(tool.name)}`);
+    const { name, url } = tool;
+    if (url !== undefined && (typeof url !== 'string' || !/^https?:\/\/\S+$/u.test(url) || !URL.canParse(url) || name === 'playwright'))
+      throw new Error(`${field}.allow has an invalid URL for ${name}`);
+    const definition = defaults.find(tool => tool.name === name && tool.command);
+    if (url !== undefined || !byName.has(name)) byName.set(name, definition ?? tool);
   }
-  if (mode === 'extend') return [...new Set([...defaults, ...allow])];
-  if (mode === 'replace') return [...new Set(['linear', ...allow])];
-  throw new Error(`${field}.mode must be extend or replace`);
+  return [...byName.values()];
 }
 
 // Bots Ship waits for: the product's orchestration.ship.botChecks, otherwise the pack's.

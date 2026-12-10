@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import * as runtime from './runtime.mjs';
 
 const risks = ['tiny', 'standard', 'deep', 'risky', 'riskyCritical'];
-test('Codex MCP settings accept an allowlist and reject invalid names and modes', t => {
+test('shared MCP settings validate both keys and warn when the newer key wins', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-mcp-config-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, '.agents'));
@@ -27,6 +27,12 @@ test('Codex MCP settings accept an allowlist and reject invalid names and modes'
     assert.equal(result.status, reason ? 1 : 0, `${JSON.stringify(mcpServers)}: ${result.stderr}`);
     if (reason) assert.match(result.stderr, reason);
   }
+  config.orchestration.codex.mcpServers = { allow: 'ignored' };
+  config.orchestration.tools = { allow: [{ name: 'docs', url: 'https://docs.example/mcp' }] };
+  fs.writeFileSync(path.join(root, '.agents/mono-workflow.config.json'), JSON.stringify(config));
+  const result = spawnSync(process.execPath, ['scripts/project-config.mjs', '--repo', root, '--check'], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Warning: orchestration\.codex\.mcpServers is ignored because orchestration\.tools is set/);
 });
 
 test('deploy config is opt-in, strict per target, and legacy approval is ignored', t => {
