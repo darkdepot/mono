@@ -72,6 +72,17 @@ export function deliveryConfig(source, packRoot = OWN_ROOT) {
 
 export const isMcpServerName = name => typeof name === 'string' && /^[A-Za-z0-9_-]+$/u.test(name);
 
+export function smallFixPermission(config) {
+  const settings = config?.orchestration?.smallFixes;
+  if (settings === undefined) return undefined;
+  if (!object(settings)) throw new Error('orchestration.smallFixes must be an object');
+  const { permission } = settings;
+  if (permission !== undefined && (typeof permission !== 'string' ||
+      !/^https:\/\/linear\.app\/[\w-]+\/[\w-]+\/[^\s<>/?#]+(?:\/[^\s<>/?#]+)*(?:#[\w-]+)?$/u.test(permission)))
+    throw new Error('orchestration.smallFixes.permission must be a full Linear record URL');
+  return permission;
+}
+
 export function codexMcpServers(config = {}, packRoot = OWN_ROOT) {
   const codex = config.orchestration?.codex;
   if (codex !== undefined && !object(codex)) throw new Error('orchestration.codex must be an object');

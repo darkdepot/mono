@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicJson, syncDir } from './runtime.mjs';
-import { reportCertificate, validateQaCertificate } from './qa-certificate.mjs';
+import { QA_MARKER, reportCertificate, validateQaCertificate } from './qa-certificate.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
 
 export const QA_KEY = /^[A-Z][A-Z0-9]*-\d+$/;
@@ -136,7 +136,7 @@ export function formatQaPublication({ root, issue, head, scope }) {
   return `${fence(reportText)}\n\n${fence(report.certificate)}`;
 }
 
-function readFences(body) {
+function readFences(body, expectedBlocks = 2) {
   need(typeof body === 'string' && !body.includes('\r'), 'Linear comment body with LF is required');
   const blocks = [];
   let open;
@@ -151,8 +151,26 @@ function readFences(body) {
       open = undefined;
     }
   }
-  need(!open && blocks.length === 2, 'Linear comment must contain two fences, report then certificate');
+  need(!open && (expectedBlocks === null || blocks.length === expectedBlocks),
+    'Linear comment must contain two fences, report then certificate');
   return blocks;
+}
+
+export function verifyQaCommentPublication({ root, issue, commentId, body }) {
+  const blocks = readFences(body, null);
+  const certificates = blocks.filter(block => block.startsWith(QA_MARKER + '\n'));
+  need(certificates.length === 1, 'expected one QA certificate block');
+  const [certificate] = certificates;
+  const { issue: certifiedIssue, head, scope } = reportCertificate({ certificate });
+  need(certifiedIssue === issue, `QA certificate does not name ${issue}`);
+  const paths = files(root, issue, head, scope);
+  const confirmation = readOptional(paths.confirmation);
+  need(confirmation?.commentId === commentId, 'matching publication confirmation is missing');
+  const reportText = blocks.slice(0, blocks.indexOf(certificate)).find(block => publicationDigest(block) === confirmation.report);
+  need(reportText, 'Linear report digest differs from the confirmation');
+  need(confirmation.certificate === publicationDigest(certificate), 'Linear certificate digest differs from the confirmation');
+  const launch = readQaLaunch({ root, issue, head, scope, launchId: confirmation.launchId });
+  checkReportLaunch(JSON.parse(reportText), launch);
 }
 
 function videoDigest(file, label) {

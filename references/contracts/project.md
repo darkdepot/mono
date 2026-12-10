@@ -187,7 +187,10 @@ may start Research and work, answer stages
 and approve their shown versions with reasons, including irreversible decisions
 and changes to earlier owner decisions. Every `by=orchestrator` approval requires
 an independent read-only countercheck and its model/version verdict outside fences
-in the same comment. Taste-memory consent and first-product exemplars stay with
+in the same comment. Use at most two countercheck rounds. Round two only checks
+the first round's objections. Move new topics to open questions or a follow-up.
+The orchestrator decides remaining disagreements and records the reason and
+the reviewer's disagreement in the approval. Taste-memory consent and first-product exemplars stay with
 the owner; their later words reopen approvals. Merge/release policy stays configured.
 
 Narrow mode «веди до Handoff»: a Project comment with the owner's decision line

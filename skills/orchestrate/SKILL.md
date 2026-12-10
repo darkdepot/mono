@@ -157,11 +157,15 @@ Workflow states:
      Carry it to owner; require their Idea agreement in words, confirmed record and fresh check.
      Never approve that snapshot through your reply or work-start comment.
    - Research start `by=orchestrator` is not approval: reason only, no second model.
-     Before orchestrator approvals/work start require a successful foreground read-only
-     countercheck in `references/orchestration-stages.md`: text/version/reason; verdict/model/version outside fences in the same comment;
-     changed text/reason needs recheck. After a blocker, require a fresh
-     `approve` on the corrected version before approving. Explain the blocker
-     and continue other Projects while waiting for a conclusion.
+     Before orchestrator approvals/work start run the foreground read-only
+     countercheck in `references/orchestration-stages.md`. Use at most two rounds.
+     The second checks first-round objections only. Route new topics to open
+     questions or a follow-up. Decide remaining disagreements and record them
+     with your reason, verdict, model and version outside fences.
+   - Use `mono:issue` for delegated small fixes under `orchestration.smallFixes.permission`
+     with confirmed QA publication. Bring ordinary issue-only work to the owner.
+     In the first report of their local day list all such approvals since the
+     prior morning report under «Мелкие починки».
    - Send each stage's R1 result to owner with «Утвердил сам, потому что…»;
      first lines «Решил за тебя: …, потому что …».
 3. `handoff`
