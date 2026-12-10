@@ -43,6 +43,7 @@ export function recordGreenShip({ root, worktree, grants }, report) {
   const lock = validateEvidenceGrants(path.join(root, 'launch.lock'), roots, 'green Ship history lock');
   withLockSync(lock, () => {
     // The host snapshot covers every attempt's Ship history in this root.
+    // On the next watcher scan, use the same report's publication time.
     need(!hostRunsInProgress(root).length, 'waiting for host verification to settle before recording green Ship');
     const history = readGreenShip(file);
     if (!history.some(item => item.sequence === publication.sequence))

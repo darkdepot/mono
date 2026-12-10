@@ -1392,8 +1392,10 @@ function scan() {
     // Both events go out; the consumer branches on the ack's status.
     checkGateAck(attemptLog, gateAck, nowMs);
     emitDeliveryWarnings(registryEntry, gateAck, nowMs);
-    checkReport(log, report, nowMs);
     const waitingOnPhase = checkPhase(attemptLog, registryEntry, nowMs);
+    // Both report and green events can start landing. A blocked history write
+    // leaves the phase unannounced so the next scan retries its publishedAt.
+    if (!waitingOnPhase?.awaitingGreenShip || report?.report.status !== "green") checkReport(log, report, nowMs);
     if (!waitingOnPhase?.awaitingGreenShip) checkStop(attemptLog, registryEntry, report, waitingOnPhase?.latest ?? null, nowMs);
     if (!waitingOnPhase?.waiting) checkLog(attemptLog, gateAck, report, registry, nowMs, waitingOnPhase?.pending);
   }
