@@ -354,7 +354,17 @@ function reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories,
       if (old.ours && old.bytes !== undefined) {
         if (voidable) restoreVoidable(file, old.bytes);
         else {
-          if (old.history && historyDirectories) fs.mkdirSync(parent, { recursive: true });
+          if (!stat && old.history && historyDirectories) {
+            const firstCreated = fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
+            if (firstCreated) {
+              // Keep the new folders writable until all receipts have been restored.
+              for (let directory = parent; ; directory = path.dirname(directory)) {
+                const mode = directoryModes.get(directory);
+                if (mode !== undefined) directoryModesToRestore.set(directory, mode);
+                if (directory === firstCreated) break;
+              }
+            }
+          }
           remove(file);
           fs.writeFileSync(file, Buffer.from(old.bytes, "base64"), { flag: "wx" });
         }

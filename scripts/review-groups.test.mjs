@@ -401,6 +401,35 @@ test('MONO-489: an unchanged read-only history directory keeps its mode and pass
   assert.equal(fs.existsSync(marker), false);
 });
 
+test('settlement restores the saved modes of recreated history directories', t => {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-recreated-history-')));
+  const evidence = path.join(scratch, 'evidence'), history = path.join(evidence, 'history');
+  const nested = path.join(history, 'history'), receipt = path.join(nested, 'receipt.json');
+  const pins = path.join(scratch, 'root/dispatch/MONO-1-a1/pins.json');
+  const peer = path.join(scratch, 'root/dispatch/MONO-2-a1/pins.json');
+  t.after(() => {
+    if (fs.existsSync(nested)) fs.chmodSync(nested, 0o700);
+    fs.rmSync(scratch, { recursive: true, force: true });
+  });
+  for (const file of [pins, peer, receipt]) fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(pins, JSON.stringify({ evidenceRoot: evidence }));
+  fs.writeFileSync(peer, JSON.stringify({ evidenceRoot: history }));
+  fs.writeFileSync(receipt, '{}\n');
+  fs.chmodSync(history, 0o750);
+  fs.chmodSync(nested, 0o555);
+  const id = `preflight-collect:${'a'.repeat(40)}:1`;
+  const marker = openHostRun(evidence, id, pins);
+  fs.chmodSync(nested, 0o700);
+  fs.rmSync(history, { recursive: true });
+
+  const settled = settleHostRun(evidence, id, pins);
+  assert.match(settled.touched, /evidence changed during host verification/);
+  assert.equal(fs.existsSync(marker), false);
+  assert.equal(fs.readFileSync(receipt, 'utf8'), '{}\n');
+  assert.equal(fs.statSync(history).mode & 0o777, 0o750);
+  assert.equal(fs.statSync(nested).mode & 0o777, 0o555);
+});
+
 test('MONO-489: settlement retains the marker when history remains unreadable and still restores readable evidence', t => {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-history-list-error-')));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
