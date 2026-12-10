@@ -1182,7 +1182,8 @@ it lets the next collection on the same head run a round and changes neither the
 contract nor the round count. Resume carries no grants or network override; a risk, critical or
 grant change is a new attempt on the same branch. Only `dispatch.mjs
 --approach-changed <reason>` counts toward its advisory threshold of three.
-A worker death of any cause is recorded beside the attempt pins. Resume in the
+A worker death of any cause, including before Codex emits
+`thread.started`, is recorded beside the attempt pins. Resume in the
 same attempt at the watcher time (1, 5 or 15 minutes, then every 15). A second
 identical failure without progress parks with the resume, retry and retire
 commands. See [attempts and progress](references/orchestration-delivery.md#monitoring-protocol). Registry changes and collector
@@ -1479,6 +1480,11 @@ Dispatch refuses to publish new pins while a host marker is open or unrecovered.
 The watcher saves green Ship history after any open host marker settles and
 then announces the green result. The first publication time on the head sets
 the cutoff for late PR remarks, even when history was saved later.
+Repeat the same `pr-publications.mjs reply` command after a rejected or interrupted
+send. It can send again after an explicit GitHub rejection or a saved intent
+that never reached the send step. If the outcome is unknown, including older
+pending records, it looks for the marked reply and keeps the intent pending
+until it can confirm the publication.
 
 The receipt records `verification {host: true, head, exitCode, log, tail}`
 (the tail prefers failing lines); a host run counts only with `head` equal to

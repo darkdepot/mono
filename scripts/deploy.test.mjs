@@ -70,7 +70,13 @@ if(name==='gh') {
  if(endpoint?.includes('/rules/')) send(s.requiredRules || []);
  if(endpoint?.endsWith('/reviews')) send([s.reviews]);
  if(endpoint?.includes('/issues/')&&endpoint.endsWith('/comments')&&a.includes('POST')) {
+  if(s.replyFailure){
+   const status=s.replyFailure; delete s.replyFailure; write();
+   if(a.includes('--include')) console.log('HTTP/2.0 '+status+'\\r\\n\\r\\n');
+   fail('gh: reply failed (HTTP '+status+')');
+  }
   const reply={node_id:'fixture-reply',user:{login:'owner',id:1},body:a.at(-1).slice('body='.length),created_at:new Date(s.clock).toISOString()};
+  if(s.replyDelayed){delete s.replyDelayed; s.delayedReply=reply; fail('connection reset');}
   s.comments.push(reply); send(reply);
  }
  if(endpoint?.endsWith('/comments')) send([endpoint.includes('/issues/')?s.comments:s.reviewComments]);
@@ -2106,6 +2112,92 @@ test('MONO-623: the reply command classifies a late owner remark after repeat Sh
   assert.match(fixed.stderr, /not green for this attempt/);
 });
 
+for (const scenario of ['403 rejection', 'delayed read-back', 'missing after 502', 'legacy pending', 'death before send marker'])
+test('MONO-677: reply recovery after ' + scenario, t => {
+  const f = fixture(t), entry = manage(f, 1, { publishedAt: isoLate(-1_000) });
+  const pinsFile = path.join(f.root, 'dispatch', entry.issue + '-a1', 'pins.json');
+  atomicJson(pinsFile, { baseRef: 'origin/main' });
+  atomicJson(path.join(f.root, 'workers.json'), { [entry.issue]: { ...entry, pins: { file: pinsFile, digest: sha256File(pinsFile) } } });
+  const remark = { ...lateOwner, created_at: isoLate(0), updated_at: isoLate(0) };
+  f.mutate(s => {
+    s.clock = Date.parse(isoLate(2_000));
+    s.comments.push(remark);
+    if (scenario === '403 rejection') s.replyFailure = 403;
+    if (scenario === 'missing after 502') s.replyFailure = 502;
+  });
+  const scope = { issue: entry.issue, attempt: 1, repo: f.request.repo, pr: 1 };
+  const journal = replyJournalFile({ root: f.root, ...scope });
+  const reason = 'Проверен комментарий владельца.';
+  const reply = (nodeArgs = [], why = reason) => spawnSync(process.execPath, [
+    ...nodeArgs, fileURLToPath(new URL('./pr-publications.mjs', import.meta.url)), 'reply',
+    '--root', f.root, '--issue', scope.issue, '--attempt', '1', '--repo', scope.repo, '--pr', '1',
+    '--remark', remark.node_id, '--class', 'safe', '--reason', why
+  ], { encoding: 'utf8' });
+  const posts = () => f.read().calls.filter(call => call.includes('POST'));
+  const marked = () => f.read().comments.filter(comment => comment.body.includes('mono:ship-reply publication='));
+  const readJournal = () => readJson(journal);
+  if (scenario === 'legacy pending') {
+    atomicJson(journal, { ...scope, replies: [], pending: {
+      reply: { id: remark.node_id, textDigest: digest(remark.body), kind: 'safe' }, onHead: H,
+      reason, token: 'legacy-token', authorId: 1
+    } });
+  } else if (scenario === 'death before send marker') {
+    // Model each CLI as its own process group, including on sandboxed test runners.
+    fs.writeFileSync(path.join(f.root, 'ps'), [
+      '#!' + process.execPath,
+      'const pid = process.ppid, start = "Mon Jan 1 00:00:00 2024";',
+      'console.log(process.argv.includes("-axo") ? pid + " 1 " + pid + " S " + start : start);'
+    ].join('\n') + '\n', { mode: 0o755 });
+    const hook = path.join(f.root, 'crash.mjs');
+    fs.writeFileSync(hook, [
+      "import fs from 'node:fs';",
+      'const rename = fs.renameSync, journal = ' + JSON.stringify(journal) + ';',
+      'fs.renameSync = (src, dest) => {',
+      '  if (dest === journal && fs.existsSync(journal)) process.kill(process.pid, "SIGKILL");',
+      '  rename(src, dest);',
+      '};'
+    ].join('\n'));
+    assert.equal(reply(['--import', hook]).signal, 'SIGKILL');
+    assert.equal(posts().length, 0);
+  } else if (scenario !== 'delayed read-back') {
+    const refused = reply();
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, scenario === '403 rejection' ? /GitHub rejected.*HTTP 403/ : /outcome unknown/);
+    assert.equal(posts().length, 1);
+    assert.equal(marked().length, 0);
+  } else {
+    // The server stored the comment but lost the POST response. Hide it from the first GET.
+    f.mutate(s => { s.replyDelayed = true; });
+    const uncertain = reply();
+    assert.equal(uncertain.status, 1);
+    assert.match(uncertain.stderr, /outcome unknown/);
+    assert.equal(posts().length, 1);
+    assert.equal(marked().length, 0);
+    f.mutate(s => { s.comments.push(s.delayedReply); delete s.delayedReply; });
+  }
+  const pending = readJournal().pending;
+  const other = reply([], 'Другая причина.');
+  assert.equal(other.status, 1);
+  assert.match(other.stderr, /different reply has a pending publication/);
+  const retried = reply();
+  if (scenario === 'legacy pending' || scenario === 'missing after 502') {
+    assert.equal(retried.status, 1);
+    assert.match(retried.stderr, /outcome unknown/);
+    assert.deepEqual(readJournal(), { ...scope, replies: [], pending });
+    assert.equal(posts().length, scenario === 'legacy pending' ? 0 : 1);
+    assert.equal(marked().length, 0);
+    return;
+  }
+  assert.equal(retried.status, 0, retried.stderr);
+  const record = JSON.parse(retried.stdout);
+  assert.deepEqual(readJournal(), { ...scope, replies: [record] });
+  assert.deepEqual(JSON.parse(reply().stdout), record);
+  assert.equal(posts().length, scenario === '403 rejection' ? 2 : 1);
+  assert.equal(marked().length, 1);
+  assert.ok(marked()[0].body.includes('publication=' + pending.token));
+  assert.equal(record.publicationDigest, digest(marked()[0].body));
+});
+
 test('MONO-623: reply publication reads GitHub back and journals the exact response even when POST loses its response', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-reply-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -2125,7 +2217,7 @@ test('MONO-623: reply publication reads GitHub back and journals the exact respo
     return [structuredClone(f.data.issueComments)];
   };
   const input = { id: pr437.node_id, kind: 'dangerous', reason: 'Причина с проверкой.' };
-  const reply = await publishLateReply(binding, input, { load, json });
+  const reply = await publishLateReply(binding, input, { load, json, post: json });
   assert.equal(reply.reply.kind, 'dangerous');
   assert.deepEqual(readJson(replyJournalFile(binding)).replies, [reply]);
   assert.deepEqual(await publishLateReply(binding, input, { load, json }), reply);
@@ -2145,7 +2237,7 @@ test('MONO-623: reply publication reads GitHub back and journals the exact respo
     record: { rounds: [{ head: F, number: 2, findingKeys: [key] }],
       findings: [{ key, status: 'closed', firstSeenHead: H, lastCheckedHead: F }] } } };
   assert.deepEqual(f.open(receipt), [input.id], 'deleting dangerous feedback never closes it');
-  const fix = await publishLateReply(binding, { ...input, kind: 'fixed', head: F }, { load, json });
+  const fix = await publishLateReply(binding, { ...input, kind: 'fixed', head: F }, { load, json, post: json });
   f.journal.push(fix);
   assert.deepEqual(f.open(receipt), []);
   assert.deepEqual(f.open({ ...receipt, prRemarks: [{ ...remark, body: 'А другой текст.' }] }), [input.id]);

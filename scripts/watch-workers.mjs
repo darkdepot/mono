@@ -932,6 +932,13 @@ function checkLog(log, gateAck, report, registry, nowMs, phasePending = false) {
     commandObservations.set(log.filePath, command);
   }
 
+  if (transport.transport === "codex-cli" && registryEntry?.thread_id === null &&
+      pidState === "dead" && inspection.scanComplete && !inspection.hasThreadStarted &&
+      isCorrelatedDeliveryLog(log, registryEntry)) {
+    emitDeath("spawn-fail", log.issue, "writer exited before thread.started (" + log.name + ")", registryEntry, log.filePath, nowMs);
+    return;
+  }
+
   // The producer barrier intentionally exposes an inactive registry entry
   // before Codex can emit thread.started. Any output without a valid
   // thread.started remains bounded startup — empty, partial, contamination,
@@ -1151,8 +1158,9 @@ function checkRegistry(registry, nowMs) {
     }
     if (!hasReadableLog) {
       const inactiveGateEntry = isInactiveGateRegistryEntry(entry);
-      if (!inactiveGateEntry && writerPidState(entry) !== "alive") {
-        emitDeath("dead", issueKey, "registry entry has no live log file", entry, logPath, nowMs);
+      const pidState = writerPidState(entry);
+      if (pidState === "dead" || (!inactiveGateEntry && pidState !== "alive")) {
+        emitDeath(inactiveGateEntry ? "spawn-fail" : "dead", issueKey, "registry entry has no readable attempt log", entry, logPath, nowMs);
         continue;
       }
       emitEvent(

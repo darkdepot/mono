@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { atomicJson, REVIEW_PRODUCER } from './runtime.mjs';
 import { checkSpawnAvailability } from './orchestrator/launch.mjs';
 import { uncountedFile } from './orchestrator/command-state.mjs';
-import { confirmedLinearWrites, DEATH_EXITS, recordWorkerDeath, RESUME_RECONCILIATION } from './orchestrator/worker-deaths.mjs';
+import { confirmedLinearWrites, DEATH_EXITS, recordWorkerDeath, RESUME_RECONCILIATION, workerDeaths } from './orchestrator/worker-deaths.mjs';
 import { QA_MARKER } from './qa-certificate.mjs';
 import { validatePreflight, progressStop } from './gate.mjs';
 
@@ -146,6 +146,60 @@ test(`MONO-623: ${cause} resumes after one minute and parks on recurrence withou
     f.setUsed(4);
     assert.equal(f.spawnCheck().cap.counted, 3);
     assert.match(RESUME_RECONCILIATION, /найди уже сделанное/);
+  } finally { f.cleanup(); }
+});
+
+for (const progress of ['none', 'commit', 'report', 'Linear', 'different cause'])
+test('MONO-677: watcher records deaths before thread.started with ' + progress, () => {
+  const f = fixture();
+  try {
+    f.round(1, []);
+    const log = path.join(f.root, 'logs', ISSUE + '-mono-deliver-a1.jsonl'), worktree = path.join(f.root, 'worktree');
+    fs.mkdirSync(path.dirname(log), { recursive: true });
+    fs.mkdirSync(worktree);
+    const git = (...args) => execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', ...args], { cwd: worktree });
+    git('init', '-q'); git('commit', '-qm', 'start', '--allow-empty');
+    const watcher = fileURLToPath(new URL('./watch-workers.mjs', import.meta.url));
+    const failure = JSON.stringify({ type: 'error', message: 'HTTP 429 Too Many Requests' }) + '\n';
+    const entry = { issue: ISSUE, stage: 'mono-deliver', transport: 'codex-cli', attempt: 1, packVersion: 'test', surfaceRevision: 6,
+      thread_id: null, spawned_at: new Date(Date.now() - 300_000).toISOString(), gates: ['identity'], log, worktree };
+    const scan = (pid, logOffset) => {
+      atomicJson(path.join(f.root, 'workers.json'), { [ISSUE]: { ...entry, pid, logOffset } });
+      const result = spawnSync(process.execPath, [watcher, '--root', f.root, '--once'], { encoding: 'utf8' });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout;
+    };
+    const exitedPid = () => spawnSync(process.execPath, ['-e', 'process.exit(1)']).pid;
+    fs.writeFileSync(log, failure);
+    const firstPid = exitedPid();
+    assert.match(scan(firstPid, 0), /EVENT:spawn-fail .*cause=rate-limit; resume.mjs on the same attempt at /);
+    const [first] = workerDeaths(f.root, ISSUE, 1);
+    assert.equal(first.retryAt - first.at, 60_000);
+    scan(firstPid, 0);
+    assert.deepEqual(workerDeaths(f.root, ISSUE, 1), [first]);
+
+    if (progress === 'commit') git('commit', '-qm', 'progress', '--allow-empty');
+    if (progress === 'report') atomicJson(path.join(f.root, 'reports', ISSUE + '-phase-code.json'), { issue: ISSUE, attempt: 1 });
+    if (progress === 'Linear') {
+      const event = (tool, result) => JSON.stringify({ type: 'item.completed', item: { type: 'mcp_tool_call',
+        server: 'linear', status: 'completed', tool, result: { structured_content: result } } }) + '\n';
+      const issue = { id: ISSUE, status: 'In Review' };
+      fs.appendFileSync(log, event('save_issue', issue) + event('get_issue', issue));
+    }
+    const logOffset = fs.statSync(log).size;
+    if (progress !== 'different cause') fs.appendFileSync(log, failure);
+    const second = scan(exitedPid(), logOffset);
+    const deaths = workerDeaths(f.root, ISSUE, 1);
+    assert.equal(deaths.length, 2);
+    if (progress === 'none') {
+      assert.match(second, /EVENT:parked .*reason=needs-decision cause=rate-limit repeated without progress/);
+      assert.equal(deaths[1].retryAt, null);
+    } else {
+      assert.doesNotMatch(second, /EVENT:parked/);
+      assert.match(second, /EVENT:spawn-fail .*resume.mjs on the same attempt at /);
+      assert.equal(deaths[1].retryAt - deaths[1].at, 300_000);
+    }
+    assert.equal(deaths[1].cause, progress === 'different cause' ? 'other' : 'rate-limit');
   } finally { f.cleanup(); }
 });
 

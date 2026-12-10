@@ -46,7 +46,7 @@ export function readPrPublications(repo, number, { includeReviews = false } = {}
 
 // This command runs at the orchestrator, with the same attempt write boundary
 // as review retries. The protected intent makes a lost POST response recoverable.
-export async function publishLateReply(binding, input, { json = ghJson, load } = {}) {
+export async function publishLateReply(binding, input, { json = ghJson, post = gh, load } = {}) {
   const { hostRunsInProgress } = await import('./review-rounds.mjs');
   const { REPLY_LABELS, clipRemark, commentId, lateRemarks, replyBody, replyJournalFile, replyJournal, verifiesLateFix } = await import('./late-pr-remarks.mjs');
   requireThat(path.isAbsolute(binding.root) && /^[A-Z][A-Z0-9]*-[1-9]\d*$/.test(binding.issue) &&
@@ -81,21 +81,35 @@ export async function publishLateReply(binding, input, { json = ghJson, load } =
 
     const base = replyBody({ ...reply, reason });
     const target = remark.comment;
-    const pending = state.pending ?? { reply, onHead: remark.head, reason, token: randomUUID(), authorId: viewer.id,
+    const pending = state.pending ?? { reply, onHead: remark.head, reason, token: randomUUID(), authorId: viewer.id, sendState: 'not-started',
       ...(input.kind === 'dangerous' ? { remark: { source: remark.source, at: remark.at, body: clipRemark(target.body, 4000),
         file: target.path, line: target.line ?? target.original_line } } : {}) };
     requireThat(canonical(pending.reply) === canonical(reply) && pending.reason === reason && pending.authorId === viewer.id,
       'a different reply has a pending publication; repeat its pr-publications.mjs reply command to reconcile');
     const body = `${base}\n<!-- mono:ship-reply publication=${pending.token} -->`;
-    if (!state.pending) {
-      atomicJson(file, { ...state, pending });
-      try { json('api', '--method', 'POST', `repos/${binding.repo}/issues/${binding.pr}/comments`, '-f', `body=${body}`); }
-      catch { /* A lost response is settled by reading the publication. */ }
+    if (!state.pending) atomicJson(file, { ...state, pending });
+    // A legacy pending record carries no evidence about whether the POST ran.
+    if (pending.sendState === 'not-started' || pending.sendState === 'rejected') {
+      atomicJson(file, { ...state, pending: { ...pending, sendState: 'started' } });
+      const endpoint = 'repos/' + binding.repo + '/issues/' + binding.pr + '/comments';
+      try { post('api', '--include', '--method', 'POST', endpoint, '-f', 'body=' + body); }
+      catch (error) {
+        // An HTTP client error is a rejection. A timeout or server error can
+        // still have left a comment behind.
+        const status = /^HTTP\/[\d.]+ (4\d\d)\b/.exec(error.stdout ?? '')?.[1];
+        if (status && status !== '408' && status !== '499') {
+          atomicJson(file, { ...state, pending: { ...pending, sendState: 'rejected' } });
+          throw new Error('GitHub rejected reply publication (HTTP ' + status + '); repeat the same pr-publications.mjs reply command to send it');
+        }
+      }
     }
-    const posted = readPrIssueComments(binding.repo, binding.pr, json)
-      .filter(comment => comment.user?.id === viewer.id && comment.body === body);
+    const unknown = 'reply publication outcome unknown; pending retained; repeat the same pr-publications.mjs reply command to read it back';
+    let comments;
+    try { comments = readPrIssueComments(binding.repo, binding.pr, json); }
+    catch (error) { throw new Error(unknown + ' (PR comments could not be read)', { cause: error }); }
+    const posted = comments.filter(comment => comment.user?.id === pending.authorId && comment.body === body);
     requireThat(posted.length === 1 && commentId(posted[0]) && Number.isFinite(Date.parse(posted[0].created_at)),
-      'reply publication unconfirmed; repeat the same pr-publications.mjs reply command to read it back');
+      unknown + ' (expected one matching publication, found ' + posted.length + ')');
     const record = { reply, onHead: pending.onHead, authorId: viewer.id, commentId: commentId(posted[0]),
       at: Date.parse(posted[0].created_at), publicationDigest: digest(body), ...(pending.remark ? { remark: pending.remark } : {}) };
     delete state.pending;
