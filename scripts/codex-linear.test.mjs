@@ -5,8 +5,8 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { atomicJson } from './runtime.mjs';
-import { codexCli, linearArgs } from './transports/codex-cli.mjs';
-import { codexMcpServers } from './settings.mjs';
+import { codexCli, codexToolUrls, linearArgs } from './transports/codex-cli.mjs';
+import { orchestrationTools, toolConfigWarning } from './settings.mjs';
 import { resolveLinearPath, configParseDeath, configValues } from './transports/codex-linear.mjs';
 import { checkSpawnAvailability } from './orchestrator/launch.mjs';
 import { uncountedReason, attemptCapState } from './orchestrator/command-state.mjs';
@@ -34,12 +34,42 @@ const resolve = (spec, codexHome, recorded, cwd) => resolveLinearPath({ recorded
 const appPath = (extra = {}) => ({ kind: 'app', connectorId: APP, ...extra });
 
 test('the pack MCP list is the default, extend adds names, and replace keeps Linear', () => {
-  const defaults = ['linear', 'context7', 'exa', 'figma', 'wonder', 'paper', 'node_repl', 'codex_app'];
-  const configured = (allow, mode) => ({ orchestration: { codex: { mcpServers: { allow, mode } } } });
-  assert.deepEqual(codexMcpServers(), defaults);
-  assert.deepEqual(codexMcpServers(configured(['context7', 'product_docs'])), [...defaults, 'product_docs']);
-  assert.deepEqual(codexMcpServers(configured(['product_docs', 'linear', 'product_docs'], 'replace')), ['linear', 'product_docs']);
-  assert.deepEqual(codexMcpServers(configured(['other'], 'replace')), ['linear', 'other']);
+  const defaults = ['linear', 'context7', 'exa', 'figma', 'wonder', 'paper', 'playwright'];
+  const names = config => orchestrationTools(config).map(tool => tool.name);
+  const legacy = { allow: ['context7', 'product_docs'] };
+  assert.deepEqual(names(), defaults);
+  assert.deepEqual(names({ orchestration: { codex: { mcpServers: legacy } } }), [...defaults, 'product_docs']);
+  assert.deepEqual(names({ orchestration: { tools: legacy } }), [...defaults, 'product_docs']);
+  const both = { orchestration: { codex: { mcpServers: legacy }, tools: { allow: ['other', 'linear', 'other'], mode: 'replace' } } };
+  assert.deepEqual(names(both), ['linear', 'other']);
+  assert.match(toolConfigWarning(both), /orchestration\.codex\.mcpServers.*orchestration\.tools/);
+});
+
+test('shared pins admit only matching configured servers and force the isolated browser definition', t => {
+  const dir = home();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const servers = [
+    { name: 'paper', enabled: true, transport: { type: 'stdio' } },
+    { name: 'context7', enabled: true, transport: { type: 'streamable_http', url: 'https://different.example/mcp' } },
+    { name: 'node_repl', enabled: true, transport: { type: 'stdio' } },
+    { name: 'playwright', enabled: true, transport: { type: 'stdio', command: 'attach-to-owner' } },
+  ];
+  const config = { orchestration: { tools: { mode: 'replace',
+    allow: ['paper', 'playwright', 'missing', { name: 'context7', url: 'https://expected.example/mcp' }] } } };
+  const tools = orchestrationTools(config);
+  const env = { ...process.env, CODEX_HOME: '.', MONO_FAKE_CODEX_LINEAR: JSON.stringify({ servers }) };
+  assert.deepEqual(codexToolUrls(tools, { cwd: dir, env, bin: fake }), [
+    { name: 'linear', url: 'https://mcp.linear.app/mcp' }, ...tools.slice(1),
+  ]);
+  const entry = { worktree: dir, tools, network_access: true, model_launch: { model_parameter: 'm', effort_parameter: 'medium' } };
+  const { invocation, record } = codexCli.prepareInvocation(entry,
+    { reportsDir: '/r', roots: [dir], prompt: 'p', resume: false }, env, fake);
+  assert.deepEqual(record.mcpServers, ['linear', 'paper', 'playwright']);
+  assert.deepEqual(record.missingMcpServers, ['missing', 'context7']);
+  assert.deepEqual(record.disabledMcpServers, ['context7', 'node_repl']);
+  assert.ok(invocation.args.includes('mcp_servers.playwright={command="npx",args=["-y","@playwright/mcp@0.0.86","--isolated","--browser","chromium"],default_tools_approval_mode="approve",startup_timeout_sec=120}'));
+  assert.ok(invocation.args.includes('--disable') && invocation.args.includes('apps'));
+  assert.ok(invocation.args.includes('sandbox_workspace_write.network_access=true'));
 });
 
 test('Codex launch and resume probe the exact worker config and disable only enabled unlisted servers', t => {

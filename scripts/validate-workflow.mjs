@@ -6736,6 +6736,7 @@ const ISSUE_RECOVERY_CASES = [
 ];
 
 const MACHINE_TOKENS = new Set([
+  "orchestration.tools", "orchestration.codex.mcpServers", "addTool", "missingMcpServers",
   "references/linear-links.md",
   "requireQaPassed",
   "scripts/deploy.mjs",
@@ -7345,6 +7346,8 @@ function validateDocumentSkeleton() {
 // MONO-549 (U16): orchestrator start and every stage entry with a person run the settings check, through its
 // reference or (implement, inside the delivery read budget) the command itself; later releases keep the marker (U17).
 function validateSettingsCheckEntries() {
+  for (const token of ["orchestration.tools", "orchestration.codex.mcpServers", "addTool", "missingMcpServers"])
+    assertIncludes("references/orchestration-dispatch.md", token);
   assertIncludes("references/settings-check.md", "scripts/settings-check.mjs");
   assertIncludes("scripts/settings-defaults.json", "\"fullSet\": true");
   const modes = packDefaults().greptileModes;

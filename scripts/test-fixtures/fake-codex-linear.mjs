@@ -14,6 +14,13 @@ if (command === "mcp" && sub === "list") {
   const servers = spec.mcp === "absent" ? [] : [{ name: "linear", enabled: spec.mcp !== "disabled", disabled_reason: null,
     transport: { type: "streamable_http", url: "https://mcp.linear.app/mcp" }, auth_status: ["ok", "disabled"].includes(spec.mcp) ? "o_auth" : spec.mcp }];
   servers.push(...(spec.servers ?? []));
+  const browserOverride = args.find(arg => arg.startsWith('mcp_servers.playwright={command="npx",'));
+  if (browserOverride) {
+    const index = servers.findIndex(server => server.name === 'playwright');
+    const browser = { name: 'playwright', enabled: true, transport: { type: 'stdio', command: 'npx',
+      args: JSON.parse(/args=(\[[^\]]*\])/.exec(browserOverride)[1]) } };
+    if (index < 0) servers.push(browser); else servers[index] = browser;
+  }
   for (const server of servers) {
     if (spec.ignoreDisable === server.name) continue;
     const prefix = `mcp_servers.${server.name}`;

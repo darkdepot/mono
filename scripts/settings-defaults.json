@@ -126,9 +126,11 @@
     "ackWaitSec": 420,
     "hostVerification": false
   },
-  "codex": {
-    "mcpServers": ["linear", "context7", "exa", "figma", "wonder", "paper", "node_repl", "codex_app"]
-  },
+  "tools": [
+    { "name": "linear" }, { "name": "context7" }, { "name": "exa" },
+    { "name": "figma" }, { "name": "wonder" }, { "name": "paper" },
+    { "name": "playwright", "command": "npx", "args": ["-y", "@playwright/mcp@0.0.86", "--isolated", "--browser", "chromium"] }
+  ],
   "qa": {
     "beforeMerge": true,
     "seats": 1

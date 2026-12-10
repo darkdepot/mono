@@ -41,6 +41,6 @@ export function deliveryCapability(name) {
 export function deliveryReadiness(name, { cwd = process.cwd(), env = process.env } = {}) {
   const capability = deliveryCapability(name);
   if (!capability.ok) return capability;
-  try { workerTransport(name).resolveLinearPath?.({ cwd, env }); return { ok: true }; }
+  try { workerTransport(name).resolveLinearPath?.({ cwd, env, mcpOnly: name === "codex-cli" }); return { ok: true }; }
   catch (error) { return { ok: false, reason: `${name} cannot deliver on this computer: ${error.message}` }; }
 }

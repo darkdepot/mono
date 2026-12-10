@@ -10,6 +10,7 @@ Find shared files here or at the pack root.
 Run the control plane for one product: drive Linear projects and Issues
 through the workflow skills with delegated workers, decide technical
 questions, and escalate only product decisions to the user.
+The orchestrator does not pay for anything.
 
 Run pre-delivery stages through the same stage skills in Claude Code agents;
 answer as delegated owner. Each stage writes/read-backs its own Linear records,

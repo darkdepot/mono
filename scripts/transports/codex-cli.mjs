@@ -4,7 +4,7 @@ import { reviewEnvironment } from "../model-environment.mjs";
 import { zeroUsage, addUsage, finalizeUsage } from "../token-usage.mjs";
 import { readJsonLines } from "./journal.mjs";
 import { LINEAR_APP_WRITE_TOOLS, readCodexMcpServers, resolveLinearPath } from "./codex-linear.mjs";
-import { codexMcpServers, isMcpServerName } from "../settings.mjs";
+import { orchestrationTools, isMcpServerName } from "../settings.mjs";
 
 const unavailable = reason => `unavailable: ${reason}`;
 
@@ -98,12 +98,29 @@ function invocation(entry, { reportsDir, roots, prompt, resume, flags = workerFl
   return { command: "codex", args };
 }
 
+export function codexToolUrls(tools, { cwd, env = process.env, bin = env.MONO_CODEX_PROBE_BIN || "codex" }) {
+  const servers = readCodexMcpServers({ bin, env, cwd });
+  return tools.map(tool => {
+    if (tool.command || tool.url) return tool;
+    const transport = servers.find(server => server.name === tool.name)?.transport;
+    return transport?.type === "streamable_http" && typeof transport.url === "string" ? { ...tool, url: transport.url } : tool;
+  });
+}
+
 function prepareInvocation(entry, options, env, bin = process.env.MONO_CODEX_PROBE_BIN || "codex") {
-  const mcpServers = options.resume && entry.mcpServers === undefined ? codexMcpServers() : entry.mcpServers;
-  if (!Array.isArray(mcpServers) || !mcpServers.every(isMcpServerName) || !mcpServers.includes("linear"))
-    throw new Error("invalid Codex MCP allowlist pin");
-  const allowed = new Set(mcpServers), probe = { bin, env, cwd: entry.worktree };
+  const probe = { bin, env, cwd: entry.worktree };
   const servers = readCodexMcpServers(probe);
+  const tools = entry.tools && [...entry.tools, ...(entry.toolAdditions ?? [])];
+  const found = tools?.filter(tool => tool.command || servers.some(server => server.enabled && server.name === tool.name &&
+    (tool.url === undefined || server.transport?.url === tool.url)));
+  const mcpServers = found?.map(tool => tool.name) ?? entry.mcpServers ??
+    (options.resume ? orchestrationTools().filter(tool => !tool.command).map(tool => tool.name) : null);
+  const missingMcpServers = tools?.filter(tool => !found.includes(tool)).map(tool => tool.name) ?? [];
+  if (!Array.isArray(mcpServers) || !mcpServers.every(isMcpServerName))
+    throw new Error("invalid Codex MCP allowlist pin");
+  if (!mcpServers.includes("linear"))
+    throw new Error("linear-unavailable: the linear MCP server is missing, disabled or does not match its pinned URL");
+  const allowed = new Set(mcpServers);
   const disabled = new Map();
   for (const { name, enabled, transport } of servers) {
     if (allowed.has(name)) continue;
@@ -114,13 +131,25 @@ function prepareInvocation(entry, options, env, bin = process.env.MONO_CODEX_PRO
     if (enabled) disabled.set(name, type === "stdio" ? '{command="false",enabled=false}' : '{url="http://127.0.0.1:9/",enabled=false}');
   }
   const recorded = options.resume ? entry.linearPath ?? { kind: "mcp" } : null;
-  const linearPath = resolveLinearPath({ ...probe, servers, recorded });
+  const linearPath = resolveLinearPath({ ...probe, servers, recorded, mcpOnly: Boolean(tools) });
   const flags = workerFlags({ ...entry, linearPath }, options.roots);
+  for (const { name, command, args } of found ?? []) {
+    if (command) flags.push("-c", `mcp_servers.${name}={command=${JSON.stringify(command)},args=${JSON.stringify(args)},default_tools_approval_mode="approve",startup_timeout_sec=120}`);
+  }
   for (const [name, config] of disabled) flags.push("-c", `mcp_servers.${name}=${config}`);
-  const remaining = readCodexMcpServers({ ...probe, flags }).find(server => server.enabled && !allowed.has(server.name));
+  const effective = readCodexMcpServers({ ...probe, flags }).filter(server => server.enabled);
+  const remaining = effective.find(server => !allowed.has(server.name));
   if (remaining) throw new Error(`Codex MCP server ${JSON.stringify(remaining.name)} is still enabled after launch overrides`);
+  const omitted = tools && mcpServers.find(name => !effective.some(server => server.name === name));
+  if (omitted) throw new Error(`Codex MCP server ${omitted} is missing after launch overrides`);
+  for (const tool of found ?? []) {
+    const { transport } = effective.find(server => server.name === tool.name);
+    if ((tool.url && tool.url !== transport?.url) || (tool.command &&
+        (tool.command !== transport?.command || JSON.stringify(tool.args) !== JSON.stringify(transport.args))))
+      throw new Error(`Codex MCP server ${tool.name} does not match its pinned definition after launch overrides`);
+  }
   return { invocation: invocation(entry, { ...options, flags }),
-    record: { linearPath, mcpServers, disabledMcpServers: [...disabled.keys()] } };
+    record: { linearPath, mcpServers, missingMcpServers, disabledMcpServers: [...disabled.keys()] } };
 }
 
 function waitingCommand(entry, issue, attempt) {
