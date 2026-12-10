@@ -130,7 +130,7 @@ process.stdin.on("end", () => {
   if (mode === "unknown-tool") init.tools.push("NewNetworkTool");
   // The managed settings decide the Linear server and its tools, as Claude does: allowed ones listed, denied ones removed.
   const settings = JSON.parse(fs.readFileSync(value("--settings"), "utf8"));
-  if (mode.startsWith("shared-")) {
+  if (settings.sandbox.network.allowedDomains.includes("*")) {
     const privateConfig = JSON.parse(fs.readFileSync(value("--mcp-config"), "utf8"));
     const allowed = settings.allowedMcpServers;
     const names = Object.keys(privateConfig.mcpServers).filter(name => allowed.some(rule => rule.serverName === name));
@@ -744,7 +744,8 @@ test("installed dispatch prepares Claude delivery: its worker writes its own Iss
     assert.equal(result.status, 0, result.stderr);
     const entry = registry()["MONO-999"];
     assert.equal(entry.transport, "claude-cli");
-    assert.deepEqual(entry.linearPath, { kind: "connector" });
+    assert.deepEqual(entry.linearPath, { kind: "connector", server: { name: "claude.ai Linear", prefix: "mcp__claude_ai_Linear__" } });
+    assert.deepEqual(entry.mcpServers, ["linear", "playwright"]);
     assert.equal(entry.startup.status, "ready");
     assert.equal(JSON.parse(fs.readFileSync(path.join(root, "attempts.json"), "utf8"))["MONO-999"], 1);
   });
