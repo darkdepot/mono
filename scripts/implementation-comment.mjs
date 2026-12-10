@@ -9,6 +9,24 @@ import { preCaptureStop } from './delivery-criteria.mjs';
 // of backticks they carry. Nothing parses this body; the saved report stays the evidence.
 const AGENT_FOLD = '>>> **Для агента**';
 
+export function environmentProblemLines(problems, warn = () => {}) {
+  if (problems === undefined) return [];
+  if (!Array.isArray(problems)) {
+    warn('warning: environment_problems must be an array');
+    return [];
+  }
+  const lines = [];
+  for (const [index, problem] of problems.entries()) {
+    const fields = [problem?.what, problem?.impact, problem?.workaround];
+    if (fields.some(value => typeof value !== 'string' || !value.trim() || /[\r\n\u2028\u2029]/u.test(value))) {
+      warn(`warning: environment_problems[${index}] requires nonempty single-line what, impact and workaround strings`);
+      continue;
+    }
+    lines.push(`Среда: ${fields.map(value => value.trim()).join('; ')}`);
+  }
+  return lines;
+}
+
 // A technical question goes to the orchestrator, so only needs-human names the owner.
 function ownerNeed(report, first) {
   if (report.phase_result === 'needs-human')
@@ -22,7 +40,8 @@ export function implementationComment(report) {
   const [first, ...rest] = report.summary.split('\n'), owner = ownerNeed(report, first);
   const human = [owner ? `${first} ${owner}` : first, ...rest,
     ...(report.question ? [`Вопрос: ${report.question}`] : []),
-    ...(report.recommendation ? [`Рекомендация: ${report.recommendation}`] : []), '', 'Не проверено',
+    ...(report.recommendation ? [`Рекомендация: ${report.recommendation}`] : []),
+    ...environmentProblemLines(report.environment_problems).flatMap(line => ['', line]), '', 'Не проверено',
     ...report.not_verified.map(x => `- ${x.what}: ${x.why}. Риск: ${x.risk}`), '', 'Найдена поломка',
     ...report.criteria.filter(x => x.outcome === 'broken').map(x => `- ${x.criterion}: ${x.result}`), '', 'Доказательства',
     ...(refusal ? [`Остановка до захвата: ${refusal.reason}`,

@@ -6039,6 +6039,10 @@ const STRING_PINS = [
   ["skills/qa/SKILL.md", "given-version"],
   ["templates/qa-output.md", "expectedItems"],
   ["templates/qa-output.md", "taskCriteria"],
+  ["templates/qa-output.md", "Среда:"],
+  ["templates/stage-agent.md", "Среда:"],
+  ["templates/orchestrator-brief.md", "Среда за неделю:"],
+  ["references/worker-contract.md", "environment_problems"],
   ["references/lifecycle.md", "mono-tech: approved"],
   ["references/lifecycle.md", "mono-tech-page"],
   ["skills/check/references/before-work.md", "next="],
@@ -6731,6 +6735,7 @@ const ISSUE_RECOVERY_CASES = [
 ];
 
 const MACHINE_TOKENS = new Set([
+  "environment_problems", "Среда:", "Среда за неделю:",
   "orchestration.tools", "orchestration.codex.mcpServers", "addTool", "missingMcpServers",
   "references/linear-links.md",
   "requireQaPassed",

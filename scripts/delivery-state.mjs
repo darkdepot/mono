@@ -12,7 +12,7 @@ import { waitForRound } from "./review-rounds.mjs";
 import { workerTransport } from "./worker-transport.mjs";
 
 import { captureCriteria, requireApprovedCriteria, preCaptureStop } from "./delivery-criteria.mjs";
-import { implementationComment, implementationExit } from './implementation-comment.mjs';
+import { environmentProblemLines, implementationComment, implementationExit } from './implementation-comment.mjs';
 export { captureCriteria } from "./delivery-criteria.mjs";
 
 export const PHASES = ["code", "preflight", "ship"];
@@ -66,6 +66,7 @@ function validateImplementationReport(report) {
     if (report.phase_result === "implemented-needs-preflight" && (!item.done || item.outcome === "broken"))
       error("broken or unfinished work must be blocked");
   }
+  environmentProblemLines(report.environment_problems, console.warn);
 }
 // The review decision journal and its pilot are gone; nothing reads these fields.
 function refuseDecisionEntries(report) {
@@ -198,9 +199,10 @@ if (isMain(import.meta.url)) {
       if (result.status !== "done") throw new Error(`review round ${result.status}: ${result.reason ?? "see the collector log"}`);
       console.log("delivery-state wait-round: pass");
     } else {
-      const report = validatePhase(readJson(args.report));
+      const report = readJson(args.report);
       if (command === "publish") publishPhase(report, args.output, args.root);
       else if (command === "comment") {
+        validatePhase(report);
         if (!implementationExit(report)) throw new Error("comment requires a code exit report");
         process.stdout.write(implementationComment(report).payload.body + "\n");
       } else throw new Error(`unknown command ${command}`);
