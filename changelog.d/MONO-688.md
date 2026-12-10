@@ -1,0 +1,1 @@
+- MONO-688. Host verification and Mono's verification steps no longer inherit live orchestrator paths or attempt identity.
