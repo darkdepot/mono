@@ -5,7 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
 import { atomicJson, canonical, digest, readJson, isMain, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, REVIEW_PRODUCER } from "../runtime.mjs";
 import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, pinnedShipPolicy, retireFiles } from "./command-state.mjs";
-import { readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, beginCollection, collectionReceiptFiles, RoundWaiting } from "../review-rounds.mjs";
+import { readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting } from "../review-rounds.mjs";
 
 import { greptileDecisionBinding, greptileDecisionInput, publishGreptileDecision } from '../greptile-ship.mjs';
 import { ghJson, pushesTo } from '../pr-publications.mjs';
@@ -290,6 +290,7 @@ async function runRound(options, entry, admission) {
   let running;
   try {
     const pins = effectivePins(entry);
+    if (pins.liveRun === true) writeLiveRunRequest(admission.request.head, entry.pins, admission.collectionId);
     running = beginCollection(admission.request.pins, admission.collectionId, pins.hostVerification === true);
     let evidence, keepGate = false;
     try { evidence = await collection(options, entry, admission, pins, running); }

@@ -43,7 +43,9 @@ comments/certificates, worker snapshot/Linear Writes rules.
    first request: `scripts/ship-pr.mjs open` (draft, once; title: templates/pr-body.md). Later: `push`,
    then `remarks`; all fixed this attempt go in the request's `prRemarks`. Run the pinned
    gate.mjs preflight collect:false, publish its returned request, wait, rerun.
-5. Behavior change: live-run the main scenario before the first round. Follow
+5. Behavior change: live-run the main scenario before the first round. For
+   an orchestrator live run with pin `liveRun`, collect as soon as the code report
+   is ready. Ship waits for that head's result. Follow
    the gate line per references/review-admission.md; `needs-decision:`/`blocked:`
    → park. No broad/release-sensitive rewrites or weakened tests.
 6. Reclassify fixes. Pass needs review clean|clean-with-successors and

@@ -35,6 +35,7 @@ export function renderDispatch(template, values) {
   if (values.landing_paths === undefined) source = source.replace(/<!-- landing:start -->[\s\S]*?<!-- landing:end -->\s*/u, "");
   if (values.transport !== "claude-cli") source = source.replace(/<!-- claude-delivery:start -->[\s\S]*?<!-- claude-delivery:end -->\s*/u, "");
   if (values.host_verification !== true) source = source.replace(/<!-- host-verification:start -->[\s\S]*?<!-- host-verification:end -->\s*/u, "");
+  if (values.live_run !== true) source = source.replace(/<!-- live-run:start -->[\s\S]*?<!-- live-run:end -->\s*/u, "");
   const rendered = source.replace(/\{\{([^{}]*)\}\}/gu, (_, key) => {
     if (!Object.hasOwn(values, key) || values[key] === undefined || values[key] === null || String(values[key]).trim() === "")
       throw new Error(`unfilled dispatch placeholder: ${key}`);
@@ -64,7 +65,7 @@ export async function dispatch(args) {
 
 async function prepareDispatch(args, cleanup = {}) {
   allowedFlags(args, ["issue", "root", "config", "snapshot", "risk", "critical", "profile", "handshake", "role", "reason", "full-snapshot", "preapply",
-    "skills-root", "moves", "gates", "open-decisions", "verification", "worker-writable-roots", "release", "approach-changed", "owner-comments", "source-comments"]);
+    "skills-root", "moves", "gates", "open-decisions", "verification", "worker-writable-roots", "release", "approach-changed", "owner-comments", "source-comments", "live-run"]);
   // MONO-505: a new attempt after a stalled pass names what changes in the approach.
   const approach = args["approach-changed"] === undefined ? undefined : { changed: true, reason: String(args["approach-changed"]) };
   approachChange(approach);
@@ -167,6 +168,7 @@ async function prepareDispatch(args, cleanup = {}) {
   const pins = { ...gate, release, modelRoutes, shipBotChecks: shipBotChecks(baseConfig), ...(mode === null ? {} : { shipBotMode: mode }), product, root: args.root, skillsRoot, evidenceRoot, verification, baseRef: "origin/main", handshake, profile,
     risk, critical, afk, openDecisions, workerWritableRoots: roots, packageKind: seam.package_kind,
     tools,
+    ...(args["live-run"] === true ? { liveRun: true } : {}),
     // From BASE, immutable for the attempt: the collection runs the full verification on the host.
     ...(deliveryConfig(baseConfig).hostVerification ? { hostVerification: true } : {}) };
   atomicJson(gateFile, gate); atomicJson(movesFile, moves);
@@ -220,7 +222,7 @@ async function prepareDispatch(args, cleanup = {}) {
     baseRef: pins.baseRef, evidenceRoot, modelRoutes: pins.modelRoutes, verification: pins.verification, risk: pins.risk, critical: pins.critical,
     workerWritableRoots: pins.workerWritableRoots, idea: pins.idea, pins: { file: pinsFile, digest: pinsDigest }, collect: false };
   const values = { issue, title: body.split("\n")[0].replace(/^#+\s*/u, ""), attempt, handshake, profile, pins_file: pinsFile, pins_digest: pinsDigest,
-    collection_request: JSON.stringify(collectionRequest, null, 2), host_verification: pins.hostVerification === true,
+    collection_request: JSON.stringify(collectionRequest, null, 2), host_verification: pins.hostVerification === true, live_run: pins.liveRun === true,
     gate_request: gateFile, runtime_scripts: path.resolve(directory, ".."), product, evidence_root: evidenceRoot, model_routes: JSON.stringify(modelRoutes),
     preflight_pins: JSON.stringify(pins), writable_roots: JSON.stringify(roots),
     round_request: path.join(args.root, "reports", `${issue}-round-a${attempt}.json`),
@@ -285,8 +287,8 @@ async function prepareDispatch(args, cleanup = {}) {
 if (isMain(import.meta.url)) {
   enableLoginProbe(); // MONO-516: the real CLI login probe runs only from the entry points
   try {
-    const args = commandFlags(process.argv.slice(2), ["preapply", "full-snapshot"]);
-    if (args.help) console.log("Usage: dispatch.mjs --issue KEY --root DIR --config FILE --snapshot DIR [--risk tiny|standard|deep|risky] [--critical TEXT] [--profile short|full] [--handshake wait|resume] [--role worker-default|worker-complex|worker-claude --reason TEXT] [--preapply] [--full-snapshot] [--release true|false] [--approach-changed REASON]\nExplicit facts: --moves JSON --open-decisions N --verification JSON [--gates JSON] [--skills-root DIR] [--worker-writable-roots JSON]. Facts may use orchestration.dispatch config defaults. --preapply applies approved .agents/ bytes under a configured mandate before start gates. Project repo derives from the config path; worktree .worktrees/KEY and branch mono/key start at origin/main; an existing branch gets the pinned base merged as a merge commit at launch, or a refusal that changes nothing. Issue-only uses issue-only.json with marker/label/fingerprint/config/ownerApproval/seam; no Project docs; --owner-comments FILE (a fresh list_comments read of the Issue) re-verifies the owner's latest approval with resolve-issue-context --verify-owner, or the task does not start. For delegated small fixes also pass --source-comments FILE (a fresh list_comments read of the source Issue). Every pre-spawn refusal leaves attempts unregistered.");
+    const args = commandFlags(process.argv.slice(2), ["preapply", "full-snapshot", "live-run"]);
+    if (args.help) console.log("Usage: dispatch.mjs --issue KEY --root DIR --config FILE --snapshot DIR [--risk tiny|standard|deep|risky] [--critical TEXT] [--profile short|full] [--handshake wait|resume] [--role worker-default|worker-complex|worker-claude --reason TEXT] [--preapply] [--full-snapshot] [--live-run] [--release true|false] [--approach-changed REASON]\nExplicit facts: --moves JSON --open-decisions N --verification JSON [--gates JSON] [--skills-root DIR] [--worker-writable-roots JSON]. Facts may use orchestration.dispatch config defaults. --preapply applies approved .agents/ bytes under a configured mandate before start gates. Project repo derives from the config path; worktree .worktrees/KEY and branch mono/key start at origin/main; an existing branch gets the pinned base merged as a merge commit at launch, or a refusal that changes nothing. Issue-only uses issue-only.json with marker/label/fingerprint/config/ownerApproval/seam; no Project docs; --owner-comments FILE (a fresh list_comments read of the Issue) re-verifies the owner's latest approval with resolve-issue-context --verify-owner, or the task does not start. For delegated small fixes also pass --source-comments FILE (a fresh list_comments read of the source Issue). Every pre-spawn refusal leaves attempts unregistered.");
     else console.log(JSON.stringify(await dispatch(args)));
   } catch (error) { console.error(`dispatch: ${error.message}`); process.exitCode = 1; }
 }

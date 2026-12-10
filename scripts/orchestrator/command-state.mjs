@@ -390,6 +390,7 @@ export function pinnedShipPolicy(request) {
   const config = pins.shipBotChecks === undefined ? (pins.base ? baseModelConfig(request.worktree, pins.base) : {}) :
     { orchestration: { ship: { botChecks: pins.shipBotChecks } } };
   return { botChecks: shipBotChecks(config), botUnavailable: null,
+    ...(pins.liveRun === true ? { liveRun: true } : {}),
     ...(pins.shipBotMode === undefined ? {} : { shipBotMode: pins.shipBotMode }),
     ...(pins.shipBotMode === 'own' ? { effectiveGreptileMode: greptileModeAtBase('own',
       () => readBaseConfig(request.worktree, pins.base, '.greptile/config.json')) } : {}) };

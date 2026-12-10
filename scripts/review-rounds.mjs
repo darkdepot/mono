@@ -705,19 +705,24 @@ export function settleHostRun(evidenceRoot, collectionId, pinsFile, { keepMarker
 // outside the evidence root a host verification run is judged on. Only the host writes it (`qa.mjs screen-check`).
 export const SCREEN_OUTCOMES = ["passed", "mismatches"];
 // The ledger directory resolved under the real orchestrator root; a symlink anywhere below it is refused.
-function screenCheckDir(pinsFile, create = false) {
+function attemptLedgerDir(pinsFile, ledger, create = false, label = ledger) {
   const attemptDir = path.basename(path.dirname(pinsFile));
   if (!/^[A-Z][A-Z0-9]*-\d+-a[1-9][0-9]*$/.test(attemptDir) || path.basename(path.dirname(path.dirname(pinsFile))) !== "dispatch")
-    throw new Error("screen check: pins must be the registered <root>/dispatch/KEY-aN/pins.json");
+    throw new Error(`${label}: pins must be the registered <root>/dispatch/KEY-aN/pins.json`);
   let dir = fs.realpathSync(path.dirname(path.dirname(path.dirname(pinsFile))));
-  for (const part of ["consumed", attemptDir, "screen-check"]) {
+  for (const part of ["consumed", attemptDir, ledger]) {
     dir = path.join(dir, part);
     let stat = null; try { stat = fs.lstatSync(dir); } catch {}
-    if (!stat) { if (!create) return null; fs.mkdirSync(dir, { mode: 0o700 }); stat = fs.lstatSync(dir); }
-    if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(`screen check: symlink or non-directory in the result path: ${dir}`);
+    if (!stat) {
+      if (!create) return null;
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      stat = fs.lstatSync(dir);
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error(`${label}: symlink or non-directory in the result path: ${dir}`);
   }
   return dir;
 }
+const screenCheckDir = (pinsFile, create) => attemptLedgerDir(pinsFile, "screen-check", create, "screen check");
 export const screenCheckFile = (pinsFile, head, create = false) => { const dir = screenCheckDir(pinsFile, create); return dir && path.join(dir, `${head}.json`); };
 // The approved mockup lives in the attempt's dispatch snapshot (design.json and design/*.png beside the pins), not in
 // the commit: its digest binds a result to the images it was checked against.
@@ -1045,6 +1050,66 @@ export function writeScreenCheckRequest(root, issue, attempt, { head, collection
   if (prior?.head !== head || prior?.collectionId !== collectionId)
     atomicJson(note, { issue, attempt, head, collectionId, pins, requestedAt: now });
   return note;
+}
+
+export const LIVE_RUN_WAIT = "живой прогон";
+const LIVE_RUN_OUTCOMES = ["passed", "failed"];
+const liveRunSha = /^[a-f0-9]{40}$/u;
+const liveRunReport = /^https:\/\/linear\.app\/[^/\s]+\/issue\/([^/#\s]+)(?:\/[^/#\s]+)?#comment-[\w-]+$/u;
+
+function liveRunFile(binding, head, ledger, create = false) {
+  if (!liveRunSha.test(head ?? "")) throw new Error("live-run: head must be a full commit SHA");
+  if (path.basename(binding.file) !== "pins.json") throw new Error("live-run: expected dispatch pins.json");
+  const dir = attemptLedgerDir(binding.file, ledger, create);
+  return dir && path.join(dir, `${head}.json`);
+}
+
+export function readLiveRun(head, binding) {
+  try {
+    const result = readRegular(liveRunFile(binding, head, "live-run"));
+    return result?.head === head && canonical(result.pins) === canonical(binding) && Number.isFinite(Date.parse(result.recordedAt)) &&
+      LIVE_RUN_OUTCOMES.includes(result.outcome) && liveRunReport.exec(result.report)?.[1] === issueOf(binding.file) &&
+      (result.outcome !== "failed" || nonEmpty(result.reason)) ? result : null;
+  } catch { return null; }
+}
+
+// The collector requests a run independently of the round. A result may arrive as the note is being written.
+export function writeLiveRunRequest(head, binding, collectionId) {
+  if (readLiveRun(head, binding)) return;
+  const file = liveRunFile(binding, head, "live-run-request", true);
+  if (!readRegular(file)) atomicJson(file, { head, pins: binding, collectionId, requestedAt: new Date().toISOString() });
+  if (readLiveRun(head, binding)) fs.rmSync(file, { force: true });
+}
+
+export function liveRunRequestHeads(binding) {
+  const dir = attemptLedgerDir(binding.file, "live-run-request");
+  if (!dir) return [];
+  return directoryEntries(dir).flatMap(name => {
+    const head = /^([a-f0-9]{40})\.json$/u.exec(name)?.[1];
+    if (!head) return [];
+    const note = readRegular(path.join(dir, name));
+    return note?.head === head && canonical(note.pins) === canonical(binding) ? [head] : [];
+  });
+}
+
+export function writeLiveRun({ head, outcome, report, reason, replace }, binding) {
+  if (!LIVE_RUN_OUTCOMES.includes(outcome)) throw new Error("live-run: outcome must be passed or failed");
+  const issue = issueOf(binding.file);
+  if (!issue || liveRunReport.exec(report)?.[1] !== issue)
+    throw new Error("live-run: report must link to the Linear issue comment for this attempt");
+  if ((outcome === "failed" || replace) && !nonEmpty(reason)) throw new Error("live-run: --reason required for failed or --replace");
+  const file = liveRunFile(binding, head, "live-run", true);
+  return withLockSync(`${file}.lock`, () => {
+    const prior = readRegular(file);
+    if (Boolean(prior) !== Boolean(replace)) throw new Error(prior ?
+      "live-run: result already recorded; use --replace with a reason" : "live-run: no result on this head to replace");
+    const { history = [], ...previous } = prior ?? {};
+    atomicJson(file, { head, outcome, report, reason: reason?.trim() ?? null, pins: binding, recordedAt: new Date().toISOString(),
+      history: prior ? [...history, previous] : [] });
+    const note = liveRunFile(binding, head, "live-run-request");
+    if (note) fs.rmSync(note, { force: true });
+    return file;
+  });
 }
 // Completed (spent) review rounds of this attempt in the receipt history; unreadable files are not rounds.
 export function spentRounds(evidenceRoot, pinsFile) {

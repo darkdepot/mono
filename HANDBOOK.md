@@ -24,9 +24,11 @@ delivery, deploy and release, product prod scripts, user data and migrations,
 security, public API and review-gate changes `risky`. The strict path warns
 after two rounds. Everything else, `deep` included, takes the fast
 path with one round, after which the worker fixes and the final head passes on
-its full verification without another round. A behavior change gets a live run
-of its main scenario before the first round (pack skills and stages: the
-orchestrator in the test Linear workspace). A task change («Изменение задачи»)
+its full verification without another round. Run a behavior change's main
+scenario before the first round. For pack skills and stages run by the
+orchestrator in the test Linear workspace, `dispatch.mjs --live-run` lets review
+start with the host run pending. [Ship waits for the result on its head](references/orchestration-delivery.md#live-run).
+A task change («Изменение задачи»)
 keeps the strict path's count and gives the fast path one more round, even on an
 unchanged head. Only round 1 of the first attempt reads the whole change; every
 other round, after a task change or in a new attempt on the same branch (its record
@@ -1430,7 +1432,9 @@ security or data finding and request another round in the same attempt. Failed
 checks and open owner remarks still hold landing.
 Refusals are receipts too and reach the worker as a `gate preflight: fail:`
 line. With pin `screenCheck` the attempt's first round waits for the host's
-screen check of the same head; waiting and mismatches spend no round. Every review role and
+screen check of the same head; waiting and mismatches spend no round. The optional
+`liveRun` pin lets the first round proceed while the orchestrator runs the
+scenario on the host. Ship requires the recorded result on the same head. Every review role and
 host verification takes one of the machine's shared slots first (`scripts/host-slots.mjs`:
 `host-slots/` under the state root, `MONO_HOST_SLOTS`, default 2, for every orchestrator on
 the host; a dead owner's slot is reclaimed); the wait is outside the role timer, the role's
