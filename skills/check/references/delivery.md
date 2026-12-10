@@ -15,8 +15,8 @@
 `--label` передавай только после чтения точной метки `issue-only`, а
 `--approval-verified` — только после выхода 0 у
 `node <корень>/scripts/resolve-issue-context.mjs --verify-owner <комментарий одобрения JSON> --config <путь к конфигу>`
-(автор равен строке `Owner principal:` и заданному `ownerPrincipal`; оркестратор
-не утверждает); порядок — в
+(автор равен строке `Owner principal:` и заданному `ownerPrincipal`). Для мелкой
+починки передай также `--risk`, `--root` и `--source-comments`; порядок — в
 `<корень>/skills/issue/references/decisions.md`, раздел «Запись и доверие».
 
 В эту ветку входи только для задачи без родительского проекта, разрешившейся в

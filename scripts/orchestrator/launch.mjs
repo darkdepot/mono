@@ -346,7 +346,8 @@ export async function spawnWorker(request, preparation = {}) {
   const pinned = launch.pins ? readJson(launch.pins.file) : null;
   if (pinned) {
     if (pinned.packageKind === "issue-only")
-      verifyIssueOnlyOwner(readJson(path.join(pinned.idea?.path ?? "", "issue-only.json")), request.ownerComments, request.config);
+      verifyIssueOnlyOwner(readJson(path.join(pinned.idea?.path ?? "", "issue-only.json")), request.ownerComments, request.config,
+        { root: request.root, sourceComments: request.sourceComments, risk: pinned.risk });
   } else {
     // A request without pins cannot step around an issue-only dispatch prepared for this issue's next attempt.
     const attemptsFile = path.join(request.root, "attempts.json");

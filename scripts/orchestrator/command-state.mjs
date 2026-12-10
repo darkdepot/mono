@@ -84,7 +84,7 @@ const plainLines = body => {
   }
   return lines;
 };
-const DECISION_LINE = /^ {0,3}(?:Решение владельца:[ \t]*\S|Владелец: ответил «|Owner principal:|Старт:)/u;
+const DECISION_LINE = /^ {0,3}(?:Решение (?:владельца|оркестратора):[ \t]*\S|Владелец: ответил «|Owner principal:|Старт:)/u;
 const RESOLVER = () => fileURLToPath(new URL("../resolve-issue-context.mjs", import.meta.url));
 // A broken marker block is a marker that approves nothing (fail closed).
 function markerOf(body, directory) {
@@ -94,7 +94,7 @@ function markerOf(body, directory) {
   catch { return { marker: true, approval: "" }; }
   finally { fs.rmSync(file, { force: true }); }
 }
-export function verifyIssueOnlyOwner(lane, commentsFile, configFile) {
+export function verifyIssueOnlyOwner(lane, commentsFile, configFile, { root, sourceComments, risk } = {}) {
   if (!path.isAbsolute(commentsFile ?? "")) throw new Error("issue-only start requires --owner-comments: an absolute file with a fresh list_comments read of the Issue");
   const read = readJson(commentsFile), comments = Array.isArray(read) ? read : read?.comments;
   if (!Array.isArray(comments)) throw new Error("owner approval: --owner-comments must hold the Issue's comments");
@@ -123,12 +123,19 @@ export function verifyIssueOnlyOwner(lane, commentsFile, configFile) {
       if (approval !== fingerprint) throw deny(`the latest marker (comment ${marker.id ?? "without id"}) approves ${approval || "nothing"}, not ${fingerprint}`);
     }
     let owner = null;
+    const laneRisk = lane?.seam?.risk_class;
+    const approvalRisk = ["tiny", "standard"].includes(laneRisk) ? (risk ?? laneRisk) : laneRisk;
+    const sourceArgs = [
+      ...(approvalRisk ? ["--risk", approvalRisk] : []),
+      ...(root ? ["--root", root] : []),
+      ...(sourceComments ? ["--source-comments", sourceComments] : []),
+    ];
     for (const comment of decisions) {
       const refuse = reason => new Error(`owner approval not verified on the fresh read (comment ${comment.id ?? "without id"}): ${reason}; the task does not start`);
       fs.writeFileSync(file, JSON.stringify({ body: comment.body, author: { id: comment.author?.id ?? "" } }));
       let verified;
       try {
-        verified = JSON.parse(execFileSync(process.execPath, [RESOLVER(), "--verify-owner", file, "--config", configFile],
+        verified = JSON.parse(execFileSync(process.execPath, [RESOLVER(), "--verify-owner", file, "--config", configFile, ...sourceArgs],
           { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })).owner;
       } catch (error) { throw refuse(String(error.stderr || error.message).trim()); }
       if (owner !== null && verified !== owner) throw refuse(`it names another owner ${verified} than the earlier decision's ${owner}`);

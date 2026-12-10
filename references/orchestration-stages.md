@@ -141,8 +141,8 @@ carry its text to the owner as is. You never answer it, delegated work included.
 
 Research start `by=orchestrator` is not approval: reason, no second model.
 Before each orchestrator approval (PRD/renewals/Design callbacks, mockup, tech page,
-package repair) and work start, run the [Second Voice launch](second-voice.md)
-read-only on the foreground. Require a successful conclusion with no blocker. It alone checks Discovery,
+package repair, delegated small fix) and work start, run the [Second Voice launch](second-voice.md)
+read-only in the foreground. Use the conclusion to check the proposed approval. It alone checks Discovery,
 Design or Tech Evaluation versions; stage agents run no second model. Give result, exact approved text/version
 (tech page with the Tech Spec draft, sources and scout report; ask what is
 excess, which case is uncovered, any hidden owner decision, what breaks nearby,
@@ -162,16 +162,17 @@ minor correction per `references/owner-dialog.md`, without another check round.
 The approved version is the shown text plus only those fixes; bind the approval
 to the corrected updatedAt/hash. In that same comment outside fences keep verdict,
 model, reviewed version and «Поправки по формулировке: было → стало» with each fix.
-Any substance objection or other text/reason change requires another round.
-In a Project expecting one Issue reject a blocker only by source refutation
-proving it wrong; “it was so before” is not refutation. Only the owner approves issue-only.
-Explain objections without approving. For a repeated objection, put the
-decision and its grounds back to the checker. One-Issue blockers still require
-source refutation. A blocker or missing conclusion holds the approval. After
-a blocker, require a fresh `approve` on the corrected version. Retry
-a failed response at most once on the same route. On a launch refusal report
-the reason and continue other Projects. The package dialogue below has its
-own rounds.
+Use at most two rounds. The second checks only whether objections from the first
+were addressed. Move new topics to open questions in the approved artifact or
+a follow-up Issue. If disagreement remains after round two, the orchestrator
+decides and records the reason and the reviewer's disagreement in the approval
+comment. A failed response may be retried once within the same two rounds. If no
+conclusion is available, report the reason and continue other Projects. The
+package dialogue below has its own rounds.
+
+For an issue-only approval, apply the [delegated small-fix rule](issue-only-lane.md#delegated-small-fix).
+The orchestrator checks that the fix restores the approved criterion within
+scope and records its reason. Other issue-only work waits for the owner.
 
 ### Second Voice
 

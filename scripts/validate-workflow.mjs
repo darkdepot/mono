@@ -768,7 +768,7 @@ function validateArtifactContractParity() {
       contractPath: "references/contracts/project.md",
       ledgerSourcePath: "references/contracts/project.md",
       templatePath: "templates/project.md",
-      contractFingerprint: "a77b81a21121c8eff286a25a127a610ce9c4cdcfe042d93623a9c38c8daa1793",
+      contractFingerprint: "0360fe724caed235c1820e2c69d138e595dd0a2c48005cd61a6fc9fa4d5f3b4e",
       contractConsumers: [
         "skills/initiative/SKILL.md",
         "skills/idea/SKILL.md",
@@ -804,7 +804,7 @@ function validateArtifactContractParity() {
       contractPath: "references/contracts/issue.md",
       ledgerSourcePath: "references/contracts/issue.md",
       templatePath: "templates/issue.md",
-      contractFingerprint: "d049e07601a9fac141a36d3512ec427047f33e5e096595e28d232a9c9f2ba691",
+      contractFingerprint: "6ebbcef5e3517cae210b921cd20340b9295759b69aa2370415f1d89b3706ce08",
       contractConsumers: ["skills/issue/SKILL.md", "skills/handoff/SKILL.md"],
     },
   };

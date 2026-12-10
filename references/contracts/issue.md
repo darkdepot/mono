@@ -43,8 +43,11 @@ eligible.
 In the `mono:issue` branch, apply the
 [issue-only lane contract](../issue-only-lane.md) in full for its authoring
 modes, mutation limits, renewal path, routing exception, absent Project
-artifacts, and project-first fallback. The protocol is incorporated by
-reference and is not restated here.
+artifacts, and project-first fallback. The owner approves ordinary work.
+Under `orchestration.smallFixes.permission`, the orchestrator may approve a tiny
+or standard fix within the approved scope and criterion, sourced from a confirmed
+QA publication, with no new access, irreversible action or product decision.
+A later owner stop or revocation controls start.
 
 ## IS-006 — Linear-facing language
 
