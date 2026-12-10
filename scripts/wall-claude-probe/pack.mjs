@@ -41,23 +41,24 @@ export function buildPack(copy, configFile, mcpFile) {
   const saveIssue = escaped(mcpTool(name, "save_issue"));
   const saveComment = escaped(mcpTool(name, "save_comment"));
   const allowedBash = [data.gitCommand, ...endpoints(data).map(connectCommand)].map(command => escaped("Bash(" + command + ")")).join(", ");
+  // This wall probe retains its isolated, single test connection and its own startup inventory.
+  patch("scripts/orchestrator/dispatch.mjs", [
+    ['tools, ...(transport.transport === "claude-cli" ? { claudeSharedTools: true } : {}),', 'tools,'],
+  ]);
   patch("scripts/transports/claude-cli.mjs", [
     ['"NotebookEdit", "Glob", "Grep"]);', '"NotebookEdit", "Glob", "Grep", "WebFetch", "WebSearch"]);'],
-    ['Bash: "sandbox-allowlist", WebFetch: "deny", WebSearch: "deny"',
-      'Bash: "open", WebFetch: "open", WebSearch: "open"'],
-    ['...allowedLinearTools(linearPath)],', '"WebFetch(domain:*)", "WebSearch", ' + allowedBash + ', ' + readIssue + '],'],
-    ['deny: ["WebFetch", "WebSearch", ...deniedLinearTools(linearPath),', 'deny: [...deniedLinearTools(linearPath).map(tool => tool.replace("mcp__linear__", ' + escaped(probeMcpPrefix) + ')), ' + saveIssue + ', ' + saveComment + ','],
+    ['...allowedLinearTools(linearPath),', '"WebFetch(domain:*)", "WebSearch", ' + allowedBash + ', ' + readIssue + ','],
+    ['deny: [...(shared ? [] : webTools), ...deniedLinearTools(linearPath),', 'deny: [...deniedLinearTools(linearPath).map(tool => tool.replace("mcp__linear__", ' + escaped(probeMcpPrefix) + ')), ' + saveIssue + ', ' + saveComment + ','],
     ['autoAllowBashIfSandboxed: true', 'autoAllowBashIfSandboxed: false'],
-    ['network: { allowedDomains: githubDomains,\n        strictAllowlist: true,', 'network: { strictAllowlist: false,'],
+    ['network: { allowedDomains: shared ? ["*"] : githubDomains,\n        strictAllowlist: true,', 'network: { strictAllowlist: false,'],
     ['disableAllHooks: true,', 'disableAllHooks: false, hooks: ' + escaped(configuration) + ','],
     ['"stream-json", "--input-format", "text",', '"stream-json", "--input-format", "stream-json",'],
-    ['"--tools", tools.join(","), "--disallowedTools", "WebFetch,WebSearch"', '"--tools", tools.join(","), "--no-session-persistence"'],
+    ['...(entry.claudeSharedTools ? [] : ["--disallowedTools", webTools.join(",")])', '"--no-session-persistence"'],
     ['return { command: "claude", args, stdin: prompt };', 'return { command: "claude", args, stdin: "" };'],
-    ['networkPolicy[tool] !== "sandbox-allowlist"', 'networkPolicy[tool] !== "open"'],
     ['[{ serverName: USER_SERVER }]', '[{ serverName: ' + escaped(name) + ' }]'],
     ['const server = linearServer(entry.linearPath);', 'const server = ' + escaped({ name, prefix: probeMcpPrefix }) + ';'],
     ['const allowed = allowedLinearTools(entry.linearPath), missing', 'const allowed = [' + readIssue + '], missing'],
-    ['linearWrites: true, resolveLinearPath, legacyLinearPath: Object.freeze({ kind: "none" }), mcpConfig,',
+    ['linearWrites: true, resolveLinearPath, resolveClaudeTools, legacyLinearPath: Object.freeze({ kind: "none" }), mcpConfig,',
       'linearWrites: true, resolveLinearPath: () => ({ kind: "mcp", scope: "user" }), legacyLinearPath: Object.freeze({ kind: "none" }), mcpConfig: () => JSON.parse(fs.readFileSync(' + escaped(mcpFile) + ', "utf8")),'],
     ['startupTimeoutMs: 120_000,', 'startupTimeoutMs: ' + (data.startupMs + data.turnMs + 2000) + ','],
     ['function prepare(route, { cwd, timeoutSec, tempDir, roots, githubConfigDir, previousCredentialPaths = [] }) {',
