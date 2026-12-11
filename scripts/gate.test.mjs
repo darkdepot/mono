@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { evaluateShip, validatePreflight, advanceEvidence, botRemarkDigest, reviewHistory, roundWork, blockedTwice, roundOutcome, reviewContext, sourceReceipts, roundLimit, ROUND_LIMIT, runHostVerification } from "./gate.mjs";
+import { evaluateShip, validatePreflight, verifyPreflight, advanceEvidence, botRemarkDigest, reviewHistory, roundWork, blockedTwice, roundOutcome, reviewContext, sourceReceipts, roundLimit, ROUND_LIMIT, runHostVerification } from "./gate.mjs";
 import { REVIEW_PRODUCER, digest, validateEvidenceGrants } from "./runtime.mjs";
 import { hostRunMarker, settleHostRun } from "./review-rounds.mjs";
 import { installReviewClis, setReview, reviewCalls, reviewFinding, reviewVerdict } from "./test-fixtures/review-clis.mjs";
@@ -1189,7 +1189,48 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         const envelope = await collect(request); envelope.receipt.pins.digest = "0".repeat(64); seal(envelope); expectedStatus = 0;
       }
       if (fixture.mode === "history") {
-        const envelope = await collect(request); envelope.receipt.collectionId = `preflight-collect:${head}:2`; seal(envelope); expectedStatus = 0;
+        const original = await collect(request);
+        const history = path.join(evidence, "history"), historyFile = path.join(history, `${original.receipt.runId}.json`);
+        // A matching copy is a shortcut even if its JSON formatting or key order differs.
+        fs.writeFileSync(receiptFile, JSON.stringify({ receipt: Object.fromEntries(Object.entries(original.receipt).reverse()) }));
+        assert.equal((await verifyPreflight(request)).receipt.path, fs.realpathSync(receiptFile));
+
+        const findings = { ...original.receipt, review: { ...original.receipt.review, outcome: "findings" } };
+        atomicJson(historyFile, { receipt: findings });
+        const refused = call(request);
+        assert.equal(refused.status, 1, refused.stdout + refused.stderr);
+        assert.match(refused.stdout, /review not-converged/);
+        atomicJson(historyFile, original);
+
+        // A mismatched copy also cannot replace an accepted history receipt.
+        seal({ receipt: findings });
+        assert.equal((await verifyPreflight(request)).receipt.path, fs.realpathSync(historyFile));
+        fs.unlinkSync(receiptFile);
+        assert.equal((await verifyPreflight(request)).receipt.path, fs.realpathSync(historyFile));
+        fs.mkdirSync(receiptFile);
+        assert.equal((await verifyPreflight(request)).receipt.path, fs.realpathSync(historyFile));
+        fs.rmdirSync(receiptFile);
+        fs.unlinkSync(historyFile);
+        seal(original);
+        assert.deepEqual(await verifyPreflight(request, null, true), { publishRequest: request });
+        atomicJson(historyFile, original);
+
+        const unrelated = path.join(history, "other-collection.json");
+        write(unrelated, "{");
+        assert.equal((await verifyPreflight(request)).receipt.path, fs.realpathSync(receiptFile));
+        const unreadable = fs.realpathSync(unrelated);
+        fs.chmodSync(unrelated, 0);
+        try {
+          await assert.rejects(verifyPreflight(request), error => error.code === "EACCES" && fs.realpathSync(error.path) === unreadable);
+        } finally { fs.chmodSync(unrelated, 0o600); }
+        atomicJson(unrelated, original);
+        await assert.rejects(verifyPreflight(request), /multiple history receipts for collectionId/);
+        fs.unlinkSync(unrelated);
+
+        const envelope = structuredClone(original);
+        envelope.receipt.collectionId = `preflight-collect:${head}:2`;
+        seal(envelope);
+        expectedStatus = 0;
         const peer = { ...envelope.receipt, collectionId: request.collectionId, runId: crypto.randomUUID(),
           pins: { file: path.join(root, "dispatch/MONO-998-a1/pins.json"), digest: "d".repeat(64) } };
         atomicJson(path.join(evidence, "history", `${peer.runId}.json`), { receipt: peer });

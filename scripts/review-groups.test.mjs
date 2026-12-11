@@ -401,6 +401,144 @@ test('MONO-489: an unchanged read-only history directory keeps its mode and pass
   assert.equal(fs.existsSync(marker), false);
 });
 
+function headReceiptFixture(t) {
+  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-head-receipt-')));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const root = path.join(scratch, 'root'), evidence = path.join(scratch, 'evidence'), otherEvidence = path.join(scratch, 'other');
+  const pins = path.join(root, 'dispatch/MONO-1-a1/pins.json'), peer = path.join(root, 'dispatch/MONO-2-a1/pins.json');
+  for (const [file, evidenceRoot] of [[pins, evidence], [peer, otherEvidence]]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ evidenceRoot }));
+    fs.mkdirSync(path.join(evidenceRoot, 'history'), { recursive: true });
+  }
+  const head = 'a'.repeat(40), id = `preflight-collect:${head}:1`;
+  return { pins, peer, evidence, otherEvidence, head, id };
+}
+
+for (const change of ['removed', 'directory', 'foreign pins', 'no pins']) {
+  test(`MONO-662: restores an own head receipt after ${change}`, t => {
+    const { pins, peer, evidence, head, id } = headReceiptFixture(t);
+    const file = path.join(evidence, `${head}.json`);
+    const saved = JSON.stringify({ receipt: { head, collectionId: id, pins: { file: pins } } }) + '\n';
+    fs.writeFileSync(file, saved);
+    fs.chmodSync(file, 0o440);
+    openHostRun(evidence, id, pins);
+
+    fs.unlinkSync(file);
+    if (change === 'directory') {
+      fs.mkdirSync(file);
+      fs.writeFileSync(path.join(file, 'sentinel'), 'keep');
+    } else if (change !== 'removed') {
+      const replacement = change === 'foreign pins' ? { head, pins: { file: peer } } : { head };
+      fs.writeFileSync(file, JSON.stringify({ receipt: replacement }));
+    }
+
+    assert.match(settleHostRun(evidence, id, pins).touched ?? '', new RegExp(`evidence changed.*${head}\\.json`));
+    assert.equal(fs.readFileSync(file, 'utf8'), saved);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o440);
+    if (change === 'directory') {
+      const [quarantined] = fs.readdirSync(path.join(evidence, 'quarantine'));
+      assert.ok(quarantined.endsWith(`-${head}.json`));
+      assert.equal(fs.readFileSync(path.join(evidence, 'quarantine', quarantined, 'sentinel'), 'utf8'), 'keep');
+    }
+  });
+}
+
+test('MONO-662: settlement fails when a covered directory with a new owner refuses its saved mode', t => {
+  const { pins, evidence, otherEvidence, id } = headReceiptFixture(t);
+  const history = path.join(otherEvidence, 'history');
+  fs.chmodSync(history, 0o700);
+  const marker = openHostRun(evidence, id, pins);
+  fs.chmodSync(history, 0o755);
+
+  // Model a replacement directory owned by a different user, without requiring chown privileges.
+  const lstat = fs.lstatSync, chmod = fs.chmodSync;
+  const owner = t.mock.method(fs, 'lstatSync', (file, ...args) => {
+    const stat = lstat(file, ...args);
+    if (file === history) stat.uid = process.getuid() + 1;
+    return stat;
+  });
+  const refused = t.mock.method(fs, 'chmodSync', (file, mode) => {
+    if (file === history) throw Object.assign(new Error('fixture chmod denied'), { code: 'EPERM' });
+    return chmod(file, mode);
+  });
+  try {
+    const result = settleHostRun(evidence, id, pins);
+    assert.match(result.touched ?? '', /other\/history \(unavailable\)/);
+    assert.equal(result.pending, true);
+    assert.equal(fs.existsSync(marker), true);
+    assert.equal(refused.mock.callCount(), 1);
+  } finally {
+    refused.mock.restore();
+    owner.mock.restore();
+  }
+  assert.equal(settleHostRun(evidence, id, pins).pending, false);
+  assert.equal(fs.statSync(history).mode & 0o777, 0o700);
+});
+
+for (const location of ['own root', 'another pinned root']) {
+  for (const change of ['edited', 'removed', 'directory', 'new']) {
+    test(`MONO-662: rejects a foreign head receipt ${change} in ${location}`, t => {
+      const { pins, peer, evidence, otherEvidence, id } = headReceiptFixture(t);
+      const directory = location === 'own root' ? evidence : otherEvidence;
+      const head = 'b'.repeat(40), file = path.join(directory, `${head}.json`);
+      const history = path.join(directory, 'history', 'peer.json');
+      const saved = JSON.stringify({ receipt: { head, pins: { file: peer }, review: { outcome: 'findings' } } });
+      fs.writeFileSync(history, saved);
+      if (change !== 'new') fs.writeFileSync(file, saved);
+      const marker = openHostRun(evidence, id, pins);
+      const record = JSON.parse(fs.readFileSync(marker)).snapshot.find(([entry]) => entry === file)?.[1];
+      assert.equal(record?.bytes, undefined, 'the peer copy is never saved for restoration');
+
+      if (change === 'removed' || change === 'directory') fs.unlinkSync(file);
+      if (change === 'directory') fs.mkdirSync(file);
+      if (change === 'edited') fs.appendFileSync(file, '\n');
+      if (change === 'new') fs.writeFileSync(file, saved);
+
+      const result = settleHostRun(evidence, id, pins);
+      assert.match(result.touched ?? '', new RegExp(`evidence changed.*${head}\\.json`));
+      assert.equal(result.pending, false);
+      assert.equal(fs.existsSync(file), false);
+      assert.equal(fs.readFileSync(history, 'utf8'), saved);
+      const quarantine = path.join(directory, 'quarantine');
+      assert.equal(fs.existsSync(quarantine), change !== 'removed');
+      if (change !== 'removed') {
+        const [moved] = fs.readdirSync(quarantine);
+        assert.ok(moved.endsWith(`-${head}.json`));
+        if (change === 'directory') assert.ok(fs.statSync(path.join(quarantine, moved)).isDirectory());
+        else assert.equal(fs.readFileSync(path.join(quarantine, moved), 'utf8'), saved + (change === 'edited' ? '\n' : ''));
+      }
+    });
+  }
+}
+
+test('MONO-662: ordinary JSON and filenames without a head receipt stay outside peer copy checks', t => {
+  const { pins, peer, evidence, otherEvidence, id } = headReceiptFixture(t);
+  openHostRun(evidence, id, pins);
+  const notes = JSON.stringify({ receipt: { pins: { file: peer } }, note: 'ordinary JSON' });
+  const receipts = [evidence, otherEvidence].flatMap(directory => [
+    [path.join(directory, 'notes.json'), notes],
+    [path.join(directory, `${'b'.repeat(40)}.json`), '{"note":"no receipt"}'],
+  ]);
+  for (const [file, bytes] of receipts) fs.writeFileSync(file, bytes);
+  assert.equal(settleHostRun(evidence, id, pins).touched, null);
+  for (const [file, bytes] of receipts) assert.equal(fs.readFileSync(file, 'utf8'), bytes);
+});
+
+test('MONO-662: an older marker keeps its original scope for head copies', t => {
+  const { pins, peer, evidence, otherEvidence, id } = headReceiptFixture(t);
+  const marker = openHostRun(evidence, id, pins);
+  const legacy = JSON.parse(fs.readFileSync(marker));
+  delete legacy.headDirectories;
+  fs.writeFileSync(marker, JSON.stringify(legacy));
+  const file = path.join(otherEvidence, `${'b'.repeat(40)}.json`);
+  const saved = JSON.stringify({ receipt: { pins: { file: peer } } });
+  fs.writeFileSync(file, saved);
+
+  assert.equal(settleHostRun(evidence, id, pins).touched, null);
+  assert.equal(fs.readFileSync(file, 'utf8'), saved);
+});
+
 test('settlement restores the saved modes of recreated history directories', t => {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-recreated-history-')));
   const evidence = path.join(scratch, 'evidence'), history = path.join(evidence, 'history');
@@ -461,35 +599,22 @@ test('MONO-489: settlement retains the marker when history remains unreadable an
   assert.equal(fs.existsSync(marker), false);
 });
 
-test('MONO-489: an unreadable foreign head receipt does not keep settlement open', t => {
-  const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-foreign-head-mode-')));
-  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
-  const root = path.join(scratch, 'root'), evidence = path.join(scratch, 'evidence');
-  const pins = path.join(root, 'dispatch/MONO-1-a1/pins.json'), peer = path.join(root, 'dispatch/MONO-2-a1/pins.json');
-  for (const file of [pins, peer]) {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify({ evidenceRoot: evidence }));
-  }
-  fs.mkdirSync(evidence);
+test('MONO-662: a previously readable foreign head that loses read access is quarantined', t => {
+  const { pins, peer, evidence, id } = headReceiptFixture(t);
   const foreign = path.join(evidence, `${'b'.repeat(40)}.json`);
   const saved = JSON.stringify({ receipt: { pins: { file: peer } } });
   fs.writeFileSync(foreign, saved);
-  const id = `preflight-collect:${'a'.repeat(40)}:1`;
   const marker = openHostRun(evidence, id, pins);
   fs.chmodSync(foreign, 0);
-  const read = fs.readFileSync;
-  const mock = t.mock.method(fs, 'readFileSync', (file, ...args) => {
-    if (file === foreign && !(fs.statSync(file).mode & 0o400)) throw Object.assign(new Error('fixture read denied'), { code: 'EACCES' });
-    return read(file, ...args);
-  });
-  try {
-    assert.equal(settleHostRun(evidence, id, pins).touched, null);
-    assert.equal(fs.existsSync(marker), false);
-    assert.deepEqual(hostRunsInProgress(root), []);
-    assert.equal(fs.statSync(foreign).mode & 0o777, 0);
-  } finally { mock.mock.restore(); }
-  fs.chmodSync(foreign, 0o600);
-  assert.equal(fs.readFileSync(foreign, 'utf8'), saved);
+  assert.match(settleHostRun(evidence, id, pins).touched ?? '', /evidence changed.*b{40}\.json/);
+  assert.equal(fs.existsSync(marker), false);
+  assert.equal(fs.existsSync(foreign), false);
+  const quarantine = path.join(evidence, 'quarantine');
+  const [entry] = fs.readdirSync(quarantine);
+  const file = path.join(quarantine, entry);
+  assert.equal(fs.statSync(file).mode & 0o777, 0);
+  fs.chmodSync(file, 0o600);
+  assert.equal(fs.readFileSync(file, 'utf8'), saved);
 });
 
 function unreadableHeadFixture(t, ownership = 'foreign') {
@@ -537,19 +662,22 @@ for (const folder of ['verification', 'history']) {
   });
 }
 
-for (const change of ['identical bytes', 'different formatting', 'removed', 'non-file']) {
+for (const change of ['still unreadable', 'identical bytes', 'different formatting', 'removed', 'non-file']) {
   test(`MONO-661: settlement checks a skipped head that is now ${change}`, t => {
     const { evidence, pins, file, id, saved } = unreadableHeadFixture(t);
     openHostRun(evidence, id, pins);
     if (change === 'removed' || change === 'non-file') {
       fs.rmSync(file);
       if (change === 'non-file') fs.mkdirSync(file);
-    } else {
+    } else if (change !== 'still unreadable') {
       fs.chmodSync(file, 0o600);
       if (change === 'different formatting') fs.writeFileSync(file, saved + '\n');
     }
     const { touched } = settleHostRun(evidence, id, pins);
-    if (change === 'identical bytes') {
+    if (change === 'still unreadable') {
+      assert.equal(touched, null);
+      assert.equal(fs.statSync(file).mode & 0o777, 0);
+    } else if (change === 'identical bytes') {
       assert.equal(touched, null);
       assert.equal(fs.readFileSync(file, 'utf8'), saved);
     } else {
