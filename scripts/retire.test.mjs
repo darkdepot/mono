@@ -7,6 +7,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { atomicJson, processStart, readJson, withLock } from "./runtime.mjs";
 import { retireState, retireFiles } from "./orchestrator/command-state.mjs";
+import { groupState, stopAttempt } from "./orchestrator/retire.mjs";
 import { guardScratch, processTableAvailable, reapScratch } from "./test-fixtures/fixture-processes.mjs";
 
 const script = path.resolve("scripts/orchestrator/retire.mjs");
@@ -19,6 +20,82 @@ const gone = async pid => { for (let i = 0; i < 60 && alive(pid); i++) await sle
 const FAKE = 4999990, FAKE_START = "Mon Jan  1 00:00:00 2024";
 // A collector is confirmed only by a command that names its attempt, as the real one does.
 const collectorArgs = ["collector.mjs", "start", "--root", "ROOT", "--issue", ISSUE, "--attempt", "1", "--foreground"];
+
+const T0 = Date.UTC(2024, 0, 1);
+const reviewerRecord = { pid: FAKE, group: FAKE, procStart: FAKE_START, procStartEpoch: T0 };
+const member = (offset, fields = {}) => ({
+  pid: FAKE + 1, group: FAKE, state: "S", procStart: new Date(T0 + offset).toISOString(),
+  procStartEpoch: T0 + offset, command: "group fixture", ...fields
+});
+
+test("MONO-660 marks a leaderless group stopped only when every live member is proven foreign", async t => {
+  const stopped = { ...reviewerRecord, stoppedEpoch: T0 + 60_500 };
+  const late = member(3_600_000);
+  const cases = [
+    ["reused group an hour after the stop", stopped, [late], "stopped"],
+    ["no stop stamp", reviewerRecord, [late], "unconfirmed"],
+    ["same second", stopped, [member(60_000)], "unconfirmed"],
+    ["next second", stopped, [member(61_000)], "stopped"],
+    ["start predates the leader", reviewerRecord, [member(-1000)], "stopped"],
+    ["still has a possible descendant", stopped, [late, member(5000, { pid: FAKE + 2 })], "unconfirmed"],
+    ["unknown start epoch", stopped, [member(61_000, { procStartEpoch: null })], "unconfirmed"],
+    ["only a zombie", reviewerRecord, [member(5000, { state: "Z+" })], "stopped"],
+    ["live recorded leader", stopped, [member(0, { pid: FAKE })], "live"],
+    ["live pid reused outside the group", reviewerRecord, [member(3_600_000, { pid: FAKE, group: FAKE + 2 }), late], "stopped"]
+  ];
+  for (const [name, record, rows, expected] of cases) {
+    await t.test(name, () => assert.equal(groupState(record, rows), expected));
+  }
+});
+
+test("MONO-660 retire reads reviewer stamps from the started file and never signals foreign members", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-retire-group-state-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const started = path.join(root, "consumed", `${ISSUE}-a1`, "collections", "round.json");
+  const writeReviewer = reviewer => atomicJson(started, { reviewers: [reviewer] });
+  const stamped = { ...reviewerRecord, stoppedEpoch: T0 + 60_000 };
+  const late = member(3_600_000, { command: "unrelated app" });
+  let rows = [late];
+  const kill = t.mock.method(process, "kill", () => { rows = []; return true; });
+  const stop = () => stopAttempt(root, ISSUE, 1, {}, { readProcessTable: () => rows });
+  const stopped = [`reviewer round ${FAKE}`];
+
+  writeReviewer(stamped);
+  assert.deepEqual(await stop(), stopped);
+  writeReviewer(reviewerRecord);
+  await assert.rejects(stop(), error => {
+    assert.match(error.message, /identity not confirmed/u);
+    assert.ok(error.message.includes(`pid=${late.pid} start="${late.procStart}" command="unrelated app"`));
+    return true;
+  });
+
+  writeReviewer(stamped);
+  const sameSecond = member(60_000, { pid: FAKE + 2, command: "possible descendant" });
+  const noEpoch = member(61_000, { pid: FAKE + 3, procStartEpoch: null, command: "unknown start" });
+  rows = [late, sameSecond, noEpoch, member(-1000, { pid: FAKE + 4, command: "older process" }),
+    member(1000, { pid: FAKE + 5, state: "Z", command: "zombie" })];
+  await assert.rejects(stop(), error => {
+    assert.match(error.message, /identity not confirmed/u);
+    for (const row of [sameSecond, noEpoch]) {
+      assert.ok(error.message.includes(`pid=${row.pid} start="${row.procStart}" command="${row.command}"`));
+    }
+    assert.doesNotMatch(error.message, /unrelated app|older process|zombie/u);
+    return true;
+  });
+
+  rows = [member(61_000)];
+  assert.deepEqual(await stop(), stopped);
+  writeReviewer(reviewerRecord);
+  rows = [member(-1000)];
+  assert.deepEqual(await stop(), stopped);
+  rows = [member(3_600_000, { pid: FAKE, group: FAKE + 2 }), late];
+  assert.deepEqual(await stop(), stopped);
+  assert.equal(kill.mock.callCount(), 0);
+
+  rows = [member(0, { pid: FAKE }), member(5000)];
+  assert.deepEqual(await stop(), stopped);
+  assert.deepEqual(kill.mock.calls.map(call => call.arguments), [[-FAKE, "SIGTERM"]]);
+});
 
 function fixture(t) {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-retire-"));

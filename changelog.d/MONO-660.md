@@ -1,0 +1,1 @@
+Retirement now skips reviewer groups whose live members are proven foreign and lists the pid, start and command of members that still hold up retirement. Closed reviewer roles record when their group is observed empty.

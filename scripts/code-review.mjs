@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { digest, atomicJson, readJson, processStart, processStartEpoch, resolveRole, reviewFamilies, runtimePackRoot, isMain, baseModelConfig, validateLanding, ownFragment as fragmentOf, NETWORK_SIGNS, stderrInfraCause, streamFailureCause } from './runtime.mjs';
+import { digest, atomicJson, readJson, processStart, processStartEpoch, processTable, resolveRole, reviewFamilies, runtimePackRoot, isMain, baseModelConfig, validateLanding, ownFragment as fragmentOf, NETWORK_SIGNS, stderrInfraCause, streamFailureCause } from './runtime.mjs';
 export { NETWORK_SIGNS };
 import { ensureClaudeLogin, claudeLoginFailure, LOGIN_FAILURE_REASON } from './claude-login.mjs';
 import { acquireHostSlot, SLOT_POLL_MS } from './host-slots.mjs';
@@ -462,7 +462,26 @@ child.once('exit',(code,signal)=>process.exit(code??(signal?128:1)));if(rest.len
 process.stdin.on('data',d=>{if(child){child.stdin.write(d);return;}head=Buffer.concat([head,d]);const i=head.indexOf(10);
 if(i<0)return;if(head.subarray(0,i).toString()!=='go')process.exit(1);start(head.subarray(i+1));});
 process.stdin.on('end',()=>{if(!child)process.exit(1);child.stdin.end();});`;
-export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeoutMs / 1000 } = {}) {
+async function markReviewerStopped(file, reviewer, readProcessTable) {
+  const deadline = performance.now() + 2000;
+  while (readProcessTable().some(row => row.group === reviewer.group && !row.state.startsWith('Z'))) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return;
+    await pauseFor(Math.min(100, remaining));
+    if (performance.now() >= deadline) return;
+  }
+  const stoppedEpoch = Date.now();
+  const stoppedAt = new Date(stoppedEpoch).toISOString();
+  withReviewerLock(`${file}.lock`, () => {
+    const started = readJson(file);
+    const index = (started.reviewers ?? []).findIndex(row => row.pid === reviewer.pid && row.procStart === reviewer.procStart &&
+      row.procStartEpoch === reviewer.procStartEpoch && row.at === reviewer.at);
+    if (index < 0) return;
+    started.reviewers[index] = { ...started.reviewers[index], stoppedAt, stoppedEpoch };
+    atomicJson(file, started);
+  });
+}
+export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeoutMs / 1000, readProcessTable = processTable } = {}) {
   return new Promise((resolve, reject) => {
       // MONO-542: under a collector's check the role starts behind a release token, like the gate itself: the group
       // leader waits for "go" and only then starts the role executable, so a reviewer runs only once it is recorded.
@@ -471,6 +490,7 @@ export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeou
         ? spawn(process.execPath, ['-e', RELEASED_ROLE, JSON.stringify([invocation.command, ...invocation.args])], { cwd: invocation.cwd, env: invocation.env, stdio: ['pipe', 'pipe', 'pipe'], detached: true })
         : spawn(invocation.command, invocation.args, { cwd: invocation.cwd, env: invocation.env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
       const stdout = [], stderr = [];
+      let reviewer;
       // timedOut: the role timer fired; outputLimit: the role wrote more than its output bounds. Both kill the role.
       let stdoutBytes = 0, stderrBytes = 0, timedOut = false, outputLimit = false, interrupted = false, unregistered = null;
       const kill = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} };
@@ -485,8 +505,10 @@ export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeou
       child.stderr.on('data', data => { stderrBytes += data.length; if (stderrBytes > 1024 * 1024) { outputLimit = true; kill(); } else stderr.push(data); });
       child.stdin.on('error', error => { if (error.code !== 'EPIPE') reject(new Error('role process input failed')); });
       child.once('error', () => { cleanup(); reject(new Error('role process could not start')); });
-      child.once('close', code => { cleanup(); kill();
+      child.once('close', async code => { cleanup(); kill();
         if (unregistered) { reject(new Error(`reviewer process registration failed: ${unregistered}; no response admitted`)); return; }
+        // A missed observation or write leaves the original registration and role result intact.
+        if (reviewer) await markReviewerStopped(processes, reviewer, readProcessTable).catch(() => {});
         try {
           const result = { stdout: decodeChildBytes(Buffer.concat(stdout)), stderr: decodeChildBytes(Buffer.concat(stderr)) };
           if (interrupted) throw Object.assign(new Error('review interrupted; role process group stopped'), { rawAnswer: result.stdout });
@@ -501,10 +523,12 @@ export function runInvocation(invocation, prompt, timeoutMs, { limitSec = timeou
       if (processes) try {
         const procStart = processStart(child.pid);
         if (!procStart) throw new Error('reviewer start identity unavailable');
+        const registration = { pid: child.pid, procStart, procStartEpoch: processStartEpoch(child.pid), group: child.pid, at: new Date().toISOString() };
         withReviewerLock(`${processes}.lock`, () => {
           const started = readJson(processes);
-          atomicJson(processes, { ...started, reviewers: [...(started.reviewers ?? []), { pid: child.pid, procStart, procStartEpoch: processStartEpoch(child.pid), group: child.pid, at: new Date().toISOString() }] });
+          atomicJson(processes, { ...started, reviewers: [...(started.reviewers ?? []), registration] });
         });
+        reviewer = registration;
         child.stdin.write('go\n');
       } catch (error) { unregistered = error.message; kill(); child.stdin.destroy(); return; }
       child.stdin.end(prompt);

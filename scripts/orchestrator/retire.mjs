@@ -87,23 +87,32 @@ export function checkMode(options, entry) {
 }
 
 // ---- processes (U3) --------------------------------------------------------------------------------------
-// A group is stopped when no live member carries its id. A live leader with the recorded start identity that leads
-// the recorded group confirms it; a live pid with another start identity is not ours (our group is gone, its id can
-// only be reused once it is empty); a dead leader with a live group, or a leader outside the recorded group, cannot
-// be confirmed.
 // Start identity: the UTC epoch when both sides have it (a different TZ never looks like pid reuse), else the ps text.
 const sameIdentity = (row, record) => Number.isFinite(record.procStartEpoch) && Number.isFinite(row.procStartEpoch)
   ? row.procStartEpoch === record.procStartEpoch : sameStart(row.procStart, record.procStart);
+const isLive = row => !row.state.startsWith("Z");
+function possibleMembers(record, live, leader) {
+  // ps reports whole seconds. A start in the same second as the empty-group observation is ambiguous.
+  const stoppedSecond = Math.floor(record.stoppedEpoch / 1000) * 1000;
+  return live.filter(row => row.group === record.group && (leader || !Number.isFinite(row.procStartEpoch) ||
+    !(Number.isFinite(record.procStartEpoch) && row.procStartEpoch < record.procStartEpoch ||
+      Number.isFinite(record.stoppedEpoch) && row.procStartEpoch > stoppedSecond)));
+}
+function memberDetails(record, table) {
+  const live = table.filter(isLive);
+  const members = possibleMembers(record, live, live.find(row => row.pid === record.pid));
+  return members.map(row => `; pid=${row.pid} start=${JSON.stringify(row.procStart ?? row.procStartEpoch ?? null)} command=${JSON.stringify(row.command ?? "")}`).join("");
+}
 // Every recorded group is led by its recorded pid (all of them are spawned detached).
 export function groupState(record, table) {
-  const live = table.filter(row => !row.state.startsWith("Z"));
+  const live = table.filter(isLive);
   const leader = live.find(row => row.pid === record.pid);
   if (leader) {
     if (!record.procStart || record.pid !== record.group) return "unconfirmed";
-    if (!sameIdentity(leader, record)) return "stopped";
+    if (!sameIdentity(leader, record)) return "stopped"; // The kernel can reuse this pid only once the group ends.
     return leader.group === record.group ? "live" : "unconfirmed";
   }
-  return live.some(row => row.group === record.group) ? "unconfirmed" : "stopped";
+  return possibleMembers(record, live).length ? "unconfirmed" : "stopped";
 }
 // A record known only from the worker-writable reports/ (a collector lock without its host-owned record, the gate of a
 // reconciliation run) is confirmed only when the live process's arguments name the given path of this root or attempt.
@@ -124,7 +133,7 @@ function attemptProcesses(root, issue, attempt, entry) {
     const started = readJson(file), id = path.basename(file, ".json");
     if (started.gate) add(gateRecord(`gate ${id}`, started.gate));
     for (const reviewer of started.reviewers ?? []) add({ name: `reviewer ${id} ${reviewer.pid}`, pid: reviewer.pid, procStart: reviewer.procStart ?? null,
-      procStartEpoch: reviewer.procStartEpoch ?? null, group: reviewer.group ?? reviewer.pid });
+      procStartEpoch: reviewer.procStartEpoch ?? null, group: reviewer.group ?? reviewer.pid, stoppedEpoch: reviewer.stoppedEpoch });
   }
   // The collector publishes its identity in the attempt directory when it becomes ready; its lock lives in reports/.
   const hostFile = path.join(root, "consumed", `${issue}-a${attempt}`, "collector.json");
@@ -145,14 +154,13 @@ function collectorHolder(root, issue, attempt) {
   const file = collectorLock(root, issue, attempt);
   return fs.existsSync(file) ? readJson(file) : null;
 }
-const table = () => { try { return processTable(); } catch (error) { refuse(`process table unavailable: ${error.message}`); } };
 const until = async (done, ms) => {
   const deadline = Date.now() + ms;
   while (!done()) { if (Date.now() >= deadline) return false; await new Promise(resolve => setTimeout(resolve, 100)); }
   return true;
 };
 // Every signal follows a fresh identity check of the same group; an identity that stops being confirmed is never signalled.
-async function stopGroup(record, signals = ["SIGTERM", "SIGKILL"]) {
+async function stopGroup(record, table, signals = ["SIGTERM", "SIGKILL"]) {
   const { graceMs, killMs } = waits();
   for (const [index, signal] of signals.entries()) {
     const state = groupState(record, table());
@@ -167,7 +175,8 @@ async function stopGroup(record, signals = ["SIGTERM", "SIGKILL"]) {
 // collectorStop, so its own cleanup never touches reports/ and it launches no new gate), then gates, then reviewers
 // read again after the gates are gone, host checks and the worker. Passes repeat until one finds nothing live, so a
 // process registered meanwhile (a collector started by an earlier resume, a reviewer of a dying gate) is caught too.
-export async function stopAttempt(root, issue, attempt, entry) {
+export async function stopAttempt(root, issue, attempt, entry, { readProcessTable = processTable } = {}) {
+  const table = () => { try { return readProcessTable(); } catch (error) { refuse(`process table unavailable: ${error.message}`); } };
   const stopped = new Map();
   const state = (record, rows) => record.host ? hostState(record, rows) : groupState(record, rows);
   const named = () => stopped.size ? `; stopped: ${[...stopped.keys()].join(", ")}` : "";
@@ -181,7 +190,10 @@ export async function stopAttempt(root, issue, attempt, entry) {
     for (const record of live) {
       if (record.host ? !Number.isSafeInteger(record.group) || record.group <= 0 || !record.procStart :
         !Number.isSafeInteger(record.pid) || record.pid <= 0 || !Number.isSafeInteger(record.group) || record.group <= 0) refuse(`${record.name}: identity unavailable`);
-      if (state(record, rows) === "unconfirmed" || !referenced(record, rows)) refuse(`${record.name} ${record.pid ?? record.group}: identity not confirmed${named()}`);
+      if (state(record, rows) === "unconfirmed" || !referenced(record, rows)) {
+        const details = record.host ? "" : memberDetails(record, rows);
+        refuse(`${record.name} ${record.pid ?? record.group}: identity not confirmed${details}${named()}`);
+      }
     }
     for (const record of live) {
       let done;
@@ -196,11 +208,14 @@ export async function stopAttempt(root, issue, attempt, entry) {
             if (error instanceof CollectorChanged) { if (collectorHolder(root, issue, attempt)) refuse(`collector: ${error.message}${named()}`); }
             else if (groupState(record, table()) !== "stopped") refuse(`collector: ${error.message}${named()}`);
           }
-        done = await stopGroup(record, record.collector ? ["SIGKILL"] : undefined);
+        done = await stopGroup(record, table, record.collector ? ["SIGKILL"] : undefined);
       }
       if (first) { first = false; crashPoint("after-first-stop"); }
       // A later record may depend on this one being gone (gates after the collector, reviewers after their gate).
-      if (!done) refuse(`not stopped within the wait: ${record.name}${named()}`);
+      if (!done) {
+        const details = record.host ? "" : memberDetails(record, table());
+        refuse(`not stopped within the wait: ${record.name}${details}${named()}`);
+      }
       stopped.set(record.name, "stopped");
     }
   }
