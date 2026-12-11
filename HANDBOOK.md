@@ -1510,22 +1510,30 @@ the reviewed head:
   tail, fixes and requests again (the same head with the next collection number
   for a flaky run);
 - if the head, base, worktree or protected evidence changes during the run,
-  the collection fails its consistency check. The snapshot records the history
-  folders of all pinned evidence roots. Changed or deleted receipts in those
-  folders are restored byte for byte, and new receipts go to the corresponding
-  evidence root's `quarantine/`. An older marker settles the history it covered.
-  Settlement regains owner access to covered paths it owns and puts back the
-  original modes of saved files and directories. An unchanged read-only
-  directory keeps its mode after settlement and the consistency check passes.
+  the collection fails its consistency check. The snapshot covers receipt
+  history and head copies in each pinned evidence root. Settlement restores
+  changed or deleted history receipts and the current attempt's head receipts
+  byte for byte with their saved modes. An irregular entry replacing one of
+  the attempt's head receipts goes to quarantine before restoration.
+  A readable foreign head copy that changes, disappears or is newly created
+  fails the check. Copies still present at settlement go to the corresponding
+  evidence root's `quarantine/`, as do new history receipts. Older markers
+  settle within their recorded scope. Settlement restores saved directory modes
+  and fails if a mode cannot be restored. An unchanged read-only directory
+  keeps its mode after settlement and the consistency check passes.
   Control-file readers require a real attempt directory. Settlement quarantines
-  an irregular directory entry itself. It skips unreadable head receipts already
-  identified as another attempt's, outside the history folders. An unreadable
-  head can also be skipped at opening when the same root's history ties it
-  exclusively to other attempts, and if it becomes readable, settlement
-  requires an exact byte match with one of those history receipts. If evidence or
+  an irregular directory entry itself. An unreadable head can be skipped at
+  opening when the same root's history ties it exclusively to other attempts.
+  If it becomes readable, settlement requires an exact byte match with one of
+  those history receipts. If evidence or
   the marker is inaccessible, the live gate restores what it can from its
   original snapshot and leaves the marker open for recovery. Other collections
   wait until marker access is restored and settlement finishes.
+
+When checking a pinned collection, Preflight and Ship read the result from
+that collection's receipt history. They can cite the mutable head copy when it
+matches the history receipt canonically. A head copy alone cannot establish a
+result.
 
 The worker runs focused checks, reports the full verification as deferred to the
 round and requests without `workerVerification`; it never parks for it.

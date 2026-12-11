@@ -15,7 +15,7 @@ import { greptileCertificateLines } from './ship-certificate.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { withHostSlot } from './host-slots.mjs';
 import { createHostVerificationTemp, hostVerificationSandbox, probeHostVerificationSandbox } from './host-verification-sandbox.mjs';
-import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, readLiveRun, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptMatchesCollection, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
+import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, readLiveRun, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
 
 export { reviewEnvironment } from "./model-environment.mjs";
 import { packDefaults, readBaseConfig } from './settings.mjs';
@@ -544,14 +544,8 @@ export function sourceReceipts(evidenceRoot, pinsFile, current) {
   }).sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)));
 }
 function receiptHistory(evidenceRoot, pinsFile) {
-  const history = path.join(evidenceRoot, "history");
-  return directoryEntries(history).filter(name => name.endsWith(".json")).flatMap(name => {
-    try {
-      regularEvidence(path.join(history, name));
-      const envelope = readJson(path.join(history, name));
-      return sameAttempt(envelope.receipt?.pins?.file, pinsFile) ? [envelope.receipt] : [];
-    } catch (error) { if (["EACCES", "EPERM"].includes(error.code)) throw error; return []; }
-  });
+  return receiptHistoryEntries(evidenceRoot).flatMap(({ receipt }) =>
+    sameAttempt(receipt.pins?.file, pinsFile) ? [receipt] : []);
 }
 
 export function lateFixReceipt(pins, entries, head) {
@@ -710,26 +704,23 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
   if (request.collect === false) {
     // evidenceRoot is outside every worker grant (checked above), so its regular files are the receipts.
     const readReceipt = file => {
-      regularEvidence(file); const read = readJson(file).receipt;
-      if (pins && !receiptMatchesCollection(read, request.collectionId, request.pins)) return null;
-      requireThat(!receiptHasOpenHostRun(evidenceRoot, read), "host verification of this collection did not finish; request a new collection");
-      return read;
+      regularEvidence(file);
+      return readJson(file).receipt;
     };
     if (!pins) receipt = readReceipt(receiptFile);
     else {
-      try {
-        if (fs.lstatSync(receiptFile, { throwIfNoEntry: false })) receipt = readReceipt(receiptFile);
-      } catch (error) {
-        // A mutable head receipt is only a shortcut. A pinned collection can use sealed history.
-        if (!["EACCES", "EPERM"].includes(error.code)) throw error;
-      }
-    }
-    if (pins && !receipt) {
+      // The head copy can name the result only if it agrees with this attempt's history.
       const matches = collectionReceiptFiles(evidenceRoot, request.collectionId, request.pins);
       requireThat(matches.length <= 1, "multiple history receipts for collectionId");
-      if (matches.length) { verifiedReceiptFile = matches[0]; receipt = readReceipt(verifiedReceiptFile); }
-      else receipt = null;
+      if (matches.length) {
+        verifiedReceiptFile = matches[0];
+        receipt = readReceipt(verifiedReceiptFile);
+        let copy;
+        try { copy = readReceipt(receiptFile); } catch {} // A missing or damaged shortcut leaves the history receipt in use.
+        if (copy && canonical(copy) === canonical(receipt)) verifiedReceiptFile = receiptFile;
+      }
     }
+    if (receipt || !pins) requireThat(!receiptHasOpenHostRun(evidenceRoot, receipt), "host verification of this collection did not finish; request a new collection");
     if (!receipt) {
       requireThat(allowPending, "missing or stale review receipt/head/base");
       // Refuse here, before the worker publishes a request that could only be refused.

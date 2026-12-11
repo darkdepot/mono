@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { evaluateShip, validatePreflight, advanceEvidence, botRemarkDigest, reviewHistory, roundWork, blockedTwice, roundOutcome, reviewContext, sourceReceipts, roundLimit, ROUND_LIMIT, runHostVerification } from "./gate.mjs";
+import { evaluateShip, validatePreflight, verifyPreflight, advanceEvidence, botRemarkDigest, reviewHistory, roundWork, blockedTwice, roundOutcome, reviewContext, sourceReceipts, roundLimit, ROUND_LIMIT, runHostVerification } from "./gate.mjs";
 import { REVIEW_PRODUCER, digest, validateEvidenceGrants } from "./runtime.mjs";
 import { hostRunMarker, settleHostRun } from "./review-rounds.mjs";
 import { installReviewClis, setReview, reviewCalls, reviewFinding, reviewVerdict } from "./test-fixtures/review-clis.mjs";
@@ -653,6 +653,7 @@ const code=Number(read('verify-exit')??0);if(code)console.log('FAIL fixture step
       };
       const collect = async (value, expected = 0) => { await admit(value); const r = call({ ...value, collect: true }); assert.equal(r.status, expected, r.stdout + r.stderr); return JSON.parse(fs.readFileSync(receiptFile, "utf8")); };
       const seal = envelope => atomicJson(receiptFile, envelope);
+      const historyReceiptFile = receipt => path.join(evidence, "history", `${receipt.runId}.json`);
       if (fixture.mode === "compatibility") {
         delete request.reviewDatasetDigest;
         if (!fixture.populated) delete request.reviewDataset;
@@ -689,8 +690,11 @@ const code=Number(read('verify-exit')??0);if(code)console.log('FAIL fixture step
         const envelope = await collect(request);
         if (fixture.mode !== 'idea-old-no-pin') assert.deepEqual(envelope.receipt.idea, pins.idea, 'signed receipt binds the saved idea');
         else assert.equal(Object.hasOwn(envelope.receipt, 'idea'), false, 'old attempt remains field-free');
-        if (fixture.mode === 'idea-missing-receipt') { delete envelope.receipt.idea; seal(envelope); }
-        if (fixture.mode === 'idea-other-project-receipt') { envelope.receipt.idea.projectId = '11111111-1111-1111-1111-111111111111'; seal(envelope); }
+        if (fixture.mode === 'idea-missing-receipt' || fixture.mode === 'idea-other-project-receipt') {
+          if (fixture.mode === 'idea-missing-receipt') delete envelope.receipt.idea;
+          else envelope.receipt.idea.projectId = '11111111-1111-1111-1111-111111111111';
+          atomicJson(historyReceiptFile(envelope.receipt), envelope);
+        }
         if (fixture.mode === 'idea-tamper') {
           const projectFile = path.join(pins.idea.path, 'idea/project.json'), project = JSON.parse(fs.readFileSync(projectFile));
           project.status = 'Delivery'; project.body += '\n## Additional section\nLater change.\n';
@@ -772,10 +776,11 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
           return spawnSync(process.execPath, ['scripts/gate.mjs', 'ship', '--request', file], { env, encoding: 'utf8' }); };
         let shipped = ship(); assert.match(shipped.stdout, /fail: checks not created on head/, shipped.stdout + shipped.stderr);
         assert.equal(JSON.parse(fs.readFileSync(stateFile)).preflightReceipt.runId, receipt.runId, 'ship read the signed review receipt');
-        const sealed = fs.readFileSync(stored(second)), old = JSON.parse(sealed); old.receipt.producer = 'gate-autoreview-v2';
-        atomicJson(stored(second), old);
+        const receiptHistory = historyReceiptFile(receipt);
+        const sealed = fs.readFileSync(receiptHistory), old = JSON.parse(sealed); old.receipt.producer = 'gate-autoreview-v2';
+        atomicJson(receiptHistory, old);
         for (const refused of [ship(), call(withRemarks(at(second)))]) { assert.equal(refused.status, 1); assert.match(refused.stdout, /old receipt format/); }
-        fs.writeFileSync(stored(second), sealed);
+        fs.writeFileSync(receiptHistory, sealed);
         // Without the worker's verification of this head the signed round does not pass; the same head with it does, without a new round.
         const calls2 = reviewCalls(bin).length, { workerVerification: _, ...unverified } = withRemarks(at(second, 2));
         await admit(unverified); const missing = call({ ...unverified, collect: true });
@@ -971,9 +976,11 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
           [runsBefore, reviewsBefore, 'refused', false, false]);
         fs.rmSync(otherMarker);
         // The pin decides: a receipt without the host run (older sandbox form) never passes a pinned attempt.
-        const stored = path.join(evidence, `${fixed}.json`), passing = JSON.parse(fs.readFileSync(history + '/' + fs.readdirSync(history).find(name => JSON.parse(fs.readFileSync(path.join(history, name))).receipt.collectionId === `preflight-collect:${fixed}:1`)));
+        const receiptHistory = path.join(history, fs.readdirSync(history).find(name =>
+          JSON.parse(fs.readFileSync(path.join(history, name))).receipt.collectionId === `preflight-collect:${fixed}:1`));
+        const passing = JSON.parse(fs.readFileSync(receiptHistory));
         passing.receipt.verification = { ...pins.verification, exitCode: 0, sandbox: { mode: 'workspace-write', probed: true } };
-        atomicJson(stored, passing);
+        atomicJson(receiptHistory, passing);
         const sandboxed = call(at(fixed)); assert.equal(sandboxed.status, 1); assert.match(sandboxed.stdout, /host verification missing on this head/);
         return;
       }
@@ -1189,7 +1196,48 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         const envelope = await collect(request); envelope.receipt.pins.digest = "0".repeat(64); seal(envelope); expectedStatus = 0;
       }
       if (fixture.mode === "history") {
-        const envelope = await collect(request); envelope.receipt.collectionId = `preflight-collect:${head}:2`; seal(envelope); expectedStatus = 0;
+        const original = await collect(request);
+        const historyFile = historyReceiptFile(original.receipt), history = path.dirname(historyFile);
+        // A matching copy is a shortcut even if its JSON formatting or key order differs.
+        fs.writeFileSync(receiptFile, JSON.stringify({ receipt: Object.fromEntries(Object.entries(original.receipt).reverse()) }));
+        assert.equal((await verifyPreflight(request)).receipt.path, fs.realpathSync(receiptFile));
+
+        const findings = { ...original.receipt, review: { ...original.receipt.review, outcome: "findings" } };
+        atomicJson(historyFile, { receipt: findings });
+        const refused = call(request);
+        assert.equal(refused.status, 1, refused.stdout + refused.stderr);
+        assert.match(refused.stdout, /review not-converged/);
+        atomicJson(historyFile, original);
+
+        // A mismatched copy also cannot replace an accepted history receipt.
+        seal({ receipt: findings });
+        assert.equal((await verifyPreflight(request)).receipt.path, fs.realpathSync(historyFile));
+        fs.unlinkSync(receiptFile);
+        assert.equal((await verifyPreflight(request)).receipt.path, fs.realpathSync(historyFile));
+        fs.mkdirSync(receiptFile);
+        assert.equal((await verifyPreflight(request)).receipt.path, fs.realpathSync(historyFile));
+        fs.rmdirSync(receiptFile);
+        fs.unlinkSync(historyFile);
+        seal(original);
+        assert.deepEqual(await verifyPreflight(request, null, true), { publishRequest: request });
+        atomicJson(historyFile, original);
+
+        const unrelated = path.join(history, "other-collection.json");
+        write(unrelated, "{");
+        assert.equal((await verifyPreflight(request)).receipt.path, fs.realpathSync(receiptFile));
+        const unreadable = fs.realpathSync(unrelated);
+        fs.chmodSync(unrelated, 0);
+        try {
+          await assert.rejects(verifyPreflight(request), error => error.code === "EACCES" && fs.realpathSync(error.path) === unreadable);
+        } finally { fs.chmodSync(unrelated, 0o600); }
+        atomicJson(unrelated, original);
+        await assert.rejects(verifyPreflight(request), /multiple history receipts for collectionId/);
+        fs.unlinkSync(unrelated);
+
+        const envelope = structuredClone(original);
+        envelope.receipt.collectionId = `preflight-collect:${head}:2`;
+        seal(envelope);
+        expectedStatus = 0;
         const peer = { ...envelope.receipt, collectionId: request.collectionId, runId: crypto.randomUUID(),
           pins: { file: path.join(root, "dispatch/MONO-998-a1/pins.json"), digest: "d".repeat(64) } };
         atomicJson(path.join(evidence, "history", `${peer.runId}.json`), { receipt: peer });

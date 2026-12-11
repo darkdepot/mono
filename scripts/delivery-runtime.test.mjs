@@ -447,8 +447,9 @@ console.log(JSON.stringify(result));
       write(launchPins, { ...boundPins, ...legacyFields });
       const binding = { file: launchPins, digest: crypto.createHash("sha256").update(fs.readFileSync(launchPins)).digest("hex") };
       write(registryFile, { "MONO-998": { ...pins, issue: "MONO-998", attempt: 1, stage: "mono-deliver", worktree: repo, pins: binding, pinsVersion: 0 } });
-      const oldReceipt = { ...envelope.receipt, idea, pins: binding, reviewDataset: populated ? { source: archive, archive,
+      const oldReceipt = { ...envelope.receipt, runId: crypto.randomUUID(), idea, pins: binding, reviewDataset: populated ? { source: archive, archive,
         version: 1, digest: legacyFields.reviewDatasetDigest, copy: ".orchestrator/review-dataset-old.md" } : null };
+      write(path.join(history, `${oldReceipt.runId}.json`), { receipt: oldReceipt });
       saveFixtureReceipt(oldReceipt);
       const oldRequest = { ...preflight, idea, pins: binding, reviewDatasetVersion: legacyFields.reviewDatasetVersion,
         ...(populated ? { reviewDataset: archive } : {}) };
