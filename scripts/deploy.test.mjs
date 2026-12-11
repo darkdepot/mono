@@ -79,9 +79,19 @@ if(name==='gh') {
   if(s.replyDelayed){delete s.replyDelayed; s.delayedReply=reply; fail('connection reset');}
   s.comments.push(reply); send(reply);
  }
- if(endpoint?.endsWith('/comments')) send([endpoint.includes('/issues/')?s.comments:s.reviewComments]);
+ if(endpoint?.endsWith('/comments')) {
+  if(endpoint.includes('/pulls/')) {
+   if(s.reviewCommentsError) fail(s.reviewCommentsError);
+   if(s.finalReadProbe && !s.merged) s.finalReadLocked = fs.existsSync(path.join(path.dirname(file),'launch.lock'));
+  }
+  send([endpoint.includes('/issues/')?s.comments:s.reviewComments]);
+ }
  if(endpoint?.endsWith('/commits')) send([s.commitHistory||[]]);
  if(endpoint?.endsWith('/files')) { if(s.filesError) fail('PR file list unavailable'); send([s.files]); }
+ if(endpoint?.includes('/check-runs') && !s.merged && s.onLandingCheck) {
+  const { state, journal } = s.onLandingCheck; delete s.onLandingCheck; Object.assign(s, state);
+  if(journal) { fs.mkdirSync(path.dirname(journal.file),{recursive:true}); fs.writeFileSync(journal.file,JSON.stringify(journal.value)); }
+ }
  if(endpoint?.endsWith('/commits/main')) send({sha:s.main});
  if(endpoint?.includes('/commits/v')) send({sha:s.tags?.[endpoint.split('/').at(-1)]||s.branches?.[endpoint.split('/').at(-1)]||'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'});
  if(endpoint?.includes('/git/ref/tags/')) { const v=s.tags?.[endpoint.split('/').at(-1)]; if(!v) fail('HTTP 404: Not Found'); send({ref:'refs/tags/'+endpoint.split('/').at(-1),object:typeof v==='string'?{type:'commit',sha:v}:{type:'tag',sha:v.tag}}); }
@@ -1868,6 +1878,71 @@ function addReply(data, journal, comment, kind, { head, at = 1_000, save = true 
   if (save) journal.push({ reply, onHead: H, commentId: published.node_id, authorId: 1, at: Date.parse(published.created_at), publicationDigest: digest(body) });
   return published;
 }
+
+test('MONO-673: a bot remark arriving during the main check prevents merge and names its GitHub id', async t => {
+  const f = fixture(t, [{ kind: 'pack' }]);
+  guarded(f);
+  manage(f, 1, { publishedAt: isoLate(-1_000) });
+  f.mutate(s => { s.onLandingCheck = { state: { reviewComments: [pr437] } }; });
+
+  await assert.rejects(f.call('merge', { workerAttempt: 1 }), new RegExp(`new remarks after Ship: ${pr437.node_id}`));
+  assert.equal(merges(f), 0);
+});
+
+test('MONO-673: an owner thread opened during the main check blocks a managed merge', async t => {
+  const f = fixture(t, [{ kind: 'pack' }]);
+  guarded(f);
+  manage(f, 1, { publishedAt: isoLate(1_000) });
+  const comment = { id: lateOwner.node_id, author: lateOwner.user, body: lateOwner.body, publishedAt: lateOwner.created_at };
+  f.mutate(s => { s.onLandingCheck = { state: { threads: [{ id: 'owner-thread', isResolved: false, comments: [comment] }] } }; });
+
+  await assert.rejects(f.call('merge', { workerAttempt: 1 }), /unresolved review thread/);
+  assert.equal(merges(f), 0);
+});
+
+test('MONO-673: a manual Ship also rechecks after the main check', async t => {
+  const f = fixture(t, [{ kind: 'pack' }]);
+  guarded(f);
+  f.mutate(s => { s.onLandingCheck = { state: { reviewComments: [pr437] } }; });
+
+  await assert.rejects(f.call('merge'), new RegExp(`new remarks after Ship: ${pr437.node_id}`));
+  assert.equal(merges(f), 0);
+});
+
+test('MONO-673: a bot remark and its journaled safe reply can arrive together before merge', async t => {
+  const f = fixture(t, [{ kind: 'pack' }]);
+  guarded(f);
+  manage(f, 1, { publishedAt: isoLate(-1_000) });
+  const binding = { root: f.root, issue: f.request.issue, attempt: 1, repo: f.request.repo, pr: 1 };
+  const replies = [], data = { issueComments: [] };
+  const comment = addReply(data, replies, pr437, 'safe');
+  f.mutate(s => { s.onLandingCheck = { state: { reviewComments: [pr437], comments: [...s.comments, comment], finalReadProbe: true },
+    journal: { file: replyJournalFile(binding), value: { ...binding, replies } } }; });
+
+  assert.equal((await f.call('merge', { workerAttempt: 1 })).state, 'merged');
+  const { calls, finalReadLocked } = f.read();
+  const main = calls.findIndex(call => call.some(arg => arg.includes(`/commits/${M}/check-runs`)));
+  const merge = calls.findIndex(call => call[1] === 'pr' && call[2] === 'merge');
+  const remarks = calls.flatMap((call, i) => call.includes('repos/test/product/pulls/1/comments') ? [i] : []);
+  assert.equal(remarks.length, 2);
+  assert.ok(remarks[0] < main && main < remarks[1] && remarks[1] < merge);
+  assert.equal(finalReadLocked, true);
+});
+
+test('MONO-673: a failed final read waits with the GitHub reason and can retry the same head', async t => {
+  const f = fixture(t, [{ kind: 'pack' }]);
+  guarded(f);
+  manage(f, 1, { publishedAt: isoLate(-1_000) });
+  f.mutate(s => { s.onLandingCheck = { state: { reviewCommentsError: 'gh: connection reset' } }; });
+
+  const result = await f.call('merge', { workerAttempt: 1 });
+  assert.equal(result.state, 'waiting-remarks');
+  assert.match(result.lines[0], /final PR remarks read failed:.*connection reset/s);
+  assert.equal(merges(f), 0);
+  f.mutate(s => { delete s.reviewCommentsError; });
+  assert.equal((await f.call('merge', { workerAttempt: 1 })).state, 'merged');
+  assert.equal(merges(f), 1);
+});
 
 function lateFixture(comment = pr437) {
   const data = { snapshot: { viewer: 'owner', head: H, reviews: [], threads: [], botComments: [] },
