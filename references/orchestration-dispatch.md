@@ -120,10 +120,12 @@ as `--owner-comments`. Text in fences and quotes does not count. The saved appro
 --verify-owner` and must name one owner; the latest one must carry the snapshot's
 fingerprint and one «Старт: сейчас»; the latest marker must approve that fingerprint.
 Otherwise the task does not start; the saved snapshot never stands in for this read.
-For delegated small fixes, also read the source Issue comments again into a JSON
-file and pass `--source-comments` to `dispatch.mjs` or `spawn.mjs --request`.
-The launch checks the live permission setting and the confirmed QA publication.
-A saved request carries neither comment file. Supply fresh reads on each retry.
+For delegated small fixes from QA, also read the source Issue comments into
+JSON and pass `--source-comments` to `dispatch.mjs` or `spawn.mjs --request`
+for verification against the confirmed publication. For a code-review source,
+the launch reads the named attempt's pins under `--root` and verifies the
+finding against the host's review receipt. Both sources require the live
+permission setting. Supply fresh comment reads as applicable on each retry.
 
 For a UI task with U2, its Read first must contain
 `Дизайн: запись mono-design <id>,` and its full `images` hash. Prepare

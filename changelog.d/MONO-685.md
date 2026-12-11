@@ -1,0 +1,1 @@
+- MONO-685: Delegated small fixes can cite a safe code-review successor when the host receipt for the named attempt verifies its key, title and file.

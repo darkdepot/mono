@@ -60,21 +60,29 @@ and `--approval-verified`.
 
 ## Delegated small fix
 
-The orchestrator may approve a focused fix found by QA on approved work. The fix
+The orchestrator may approve a focused fix found by QA or code review on approved work. The fix
 restores an existing acceptance criterion within the approved scope and requires
 no new access, irreversible action or product decision. Only `tiny` and `standard`
 qualify. The owner grants standing permission through a Linear record whose URL
-is set in `orchestration.smallFixes.permission`. With no permission, or for findings
-from code review, bring the Issue to the owner for approval.
+is set in `orchestration.smallFixes.permission`. Bring work outside this permission
+to the owner for approval.
 
 The [existing approval sequence](../skills/issue/references/decisions.md) defines
 the record. Run the orchestrator's approval countercheck before writing it.
 Keep the fingerprint, `Старт: сейчас` and `Owner principal:`; record
 `by=orchestrator` and use the delegated decision and evidence lines from that sequence.
-Verify against the current product config, the fresh source Issue comments and
-the source QA publication confirmation in the delivery root. The read must match
-the published comment ID and both QA block digests. A later owner stop or
-revocation still wins.
+Verify against the current product config and the declared source:
+
+- QA requires fresh source Issue comments (`--source-comments`). The read must
+  match the published comment ID and both QA block digests in its publication confirmation.
+- Code review requires the host's `gate-review-v3` receipt in `history/<runId>.json`
+  under the evidence root identified by the named attempt's pins. Its `pins.file`
+  must match those pins, and its consistency check must pass. The finding must
+  be in `receipt.review.successors` as a single key or grouped member, with
+  `dangerMaximum` strictly `false`. Match its
+  title and file to the visible `Находка:` line. Both paths derive from `--root`.
+
+A later owner stop or revocation still wins.
 
 ## The Context Contract (the seam)
 

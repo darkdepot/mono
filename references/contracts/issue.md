@@ -45,8 +45,11 @@ In the `mono:issue` branch, apply the
 modes, mutation limits, renewal path, routing exception, absent Project
 artifacts, and project-first fallback. The owner approves ordinary work.
 Under `orchestration.smallFixes.permission`, the orchestrator may approve a tiny
-or standard fix within the approved scope and criterion, sourced from a confirmed
-QA publication, with no new access, irreversible action or product decision.
+or standard fix within the approved scope and criterion, with no new access,
+irreversible action or product decision. The source is a confirmed QA publication
+or a finding with `dangerMaximum` strictly `false` among the successors in the
+host review receipt for the named attempt. A review approval names the finding's
+title and file for verification against that receipt.
 A later owner stop or revocation controls start.
 
 ## IS-006 — Linear-facing language
