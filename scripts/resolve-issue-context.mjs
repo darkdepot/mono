@@ -25,6 +25,7 @@ import path from "node:path";
 import process from "node:process";
 import { readConfigFile, smallFixPermission } from "./settings.mjs";
 import { verifyQaCommentPublication } from "./qa-publication.mjs";
+import { readJson, REVIEW_PRODUCER, validateEvidenceGrants } from "./runtime.mjs";
 
 const MARKER_LINE = "mono-issue-only marker";
 // A real marker line stands alone with 0-3 spaces of indentation. A 4+-space (or
@@ -98,7 +99,9 @@ function usage(exitCode = 2) {
   console.error("  --owner-principal       Print the owner ID for the approval comment: ownerPrincipal, else --session-user");
   console.error("  --session-user <id>     Linear user ID of the session recording the approval (get_user me)");
   console.error("  --verify-owner <path>   Linear approval comment JSON {body, author.id}; prints the verified owner or exits 1");
-  console.error("     Small fixes also require --risk tiny|standard --root <delivery-root> --source-comments <fresh list_comments JSON>");
+  console.error("     Small fixes also require --risk tiny|standard --root <delivery-root> (absolute)");
+  console.error("     QA sources require --source-comments <absolute fresh list_comments JSON>");
+  console.error("     Review sources use Источник: <KEY> a<N> квитанция <runId> находка <finding key> and Находка: <title> (<file>)");
   console.error("  --verify-owner-identity <path>   Check the principal of a superseded decision only");
   console.error("  --marker-approval <path> Comment text; prints {marker, approval} of its latest real marker (exits 1 on a broken one)");
   console.error("  --help, -h              Show this help and exit");
@@ -696,18 +699,42 @@ function ownerPrincipal(args) {
   return session;
 }
 
-// Verify one Linear approval comment. The `Owner principal:` line (outside
-// fences) must name the comment author; with a configured principal both must
-// equal it, and a new-format approval carries the owner decision line
-// («Решение владельца: …») or the older owner-words line. An approval
-// without the line (written before it existed) is accepted only from the
-// configured principal; its words stay the caller's check as before. An
-// Orchestrator attribution requires the small-fix decision and fresh QA proof.
-// The approval comment is never the marker comment.
+function reviewSmallFixFinding(root, [, issue, attempt, runId, key]) {
+  if (!path.isAbsolute(root ?? "")) throw new Error("review source requires an absolute --root");
+  const pinsFile = path.join(root, "dispatch", `${issue}-a${attempt}`, "pins.json");
+  let pins;
+  try { pins = readJson(pinsFile); }
+  catch (error) { throw new Error(`pins.json for ${issue} a${attempt}: ${error.code ?? error.message}`); }
+  if (typeof pins?.evidenceRoot !== "string" || !path.isAbsolute(pins.evidenceRoot))
+    throw new Error("pins.evidenceRoot must be an absolute path");
+  const evidenceRoot = validateEvidenceGrants(pins?.evidenceRoot,
+    [root, ...(pins?.worktree ? [pins.worktree] : []), ...(pins?.workerWritableRoots ?? [])], "pins.evidenceRoot");
+  const historyFile = path.join(evidenceRoot, "history", `${runId}.json`);
+  let receipt;
+  try {
+    if (fs.realpathSync(historyFile) !== historyFile) throw new Error("path resolves outside its named history entry");
+    ({ receipt } = readJson(historyFile));
+  } catch (error) {
+    throw new Error(`history/${runId}.json in pins.evidenceRoot: ${error.code ?? error.message}`);
+  }
+  if (receipt?.producer !== REVIEW_PRODUCER) throw new Error(`receipt.producer must be ${REVIEW_PRODUCER}`);
+  if (receipt.runId !== runId) throw new Error("receipt.runId must match the named receipt");
+  if (receipt.pins?.file !== pinsFile) throw new Error("receipt.pins.file must match the named Issue and attempt");
+  const { successors, record } = receipt.review ?? {};
+  if (!Array.isArray(successors) || !successors.some(item => item?.key === key || (Array.isArray(item?.keys) && item.keys.includes(key))))
+    throw new Error("finding key is absent from receipt.review.successors");
+  const findings = Array.isArray(record?.findings) ? record.findings.filter(item => item?.key === key) : [];
+  if (findings.length !== 1) throw new Error("finding key must occur once in receipt.review.record.findings");
+  const [finding] = findings;
+  if (["closed", "rejected"].includes(finding.status)) throw new Error("finding status is closed or rejected");
+  if (finding.dangerMaximum !== false) throw new Error("finding dangerMaximum must be false");
+  return finding;
+}
+
 function verifySmallFix(args, lines) {
   const field = name => {
     const values = lines.filter(line => line.startsWith(name + ":")).map(line => line.slice(name.length + 1).trim());
-    if (values.length !== 1 || !values[0]) violation(`small fix: ${name} must appear once and be nonempty`);
+    if (values.length !== 1 || !values[0]) violation(`small fix: ${name}: must appear once and be nonempty`);
     return values[0];
   };
   const decision = lines.filter(line => line.startsWith("Решение оркестратора:"));
@@ -721,8 +748,22 @@ function verifySmallFix(args, lines) {
   try { configured = smallFixPermission(readConfig(args.config)); } catch (error) { violation(error.message); }
   if (!configured || permission !== configured)
     violation("small fix: Разрешение must match the configured orchestration.smallFixes.permission");
+  const review = /^([A-Z][A-Z0-9]*-\d+)[ \t]+a([1-9]\d*)[ \t]+квитанция[ \t]+([\w-]+)[ \t]+находка[ \t]+(\S+)$/u.exec(source);
+  if (review) {
+    let finding;
+    try { finding = reviewSmallFixFinding(args.root, review); }
+    catch (error) { violation(`small fix: Источник: ${error.message}`); }
+    const detail = field("Находка");
+    const file = ` (${finding.file})`;
+    if (detail !== finding.title + file) {
+      const mismatch = detail.endsWith(file) ? "title" : detail.startsWith(finding.title + " (") ? "file" : "title/file";
+      violation(`small fix: Находка: ${mismatch} must match the receipt as <title> (<file>)`);
+    }
+    return;
+  }
   const match = /^([A-Z][A-Z0-9]*-\d+)[ \t]+https:\/\/linear\.app\/[\w-]+\/issue\/([^\s/?#]+)(?:\/[^\s/?#]+)?#comment-([\w-]+)$/u.exec(source);
-  if (!match || match[1] !== match[2]) violation(`small fix: Источник URL must name a comment on the declared Issue (${source})`);
+  if (!match || match[1] !== match[2])
+    violation(`small fix: Источник: expected a review receipt and finding key, or a Linear comment URL on the declared Issue (${source})`);
   const [, issue, , id] = match;
   if (!path.isAbsolute(args["source-comments"] ?? "") || !path.isAbsolute(args.root ?? ""))
     violation("small fix: Источник requires absolute --source-comments and --root paths");
@@ -737,6 +778,8 @@ function verifySmallFix(args, lines) {
   }
 }
 
+// Verify the decision comment, whose principal must match the author and any
+// configured owner. Delegated decisions also require current small-fix proof.
 function verifyOwner(args) {
   let comment;
   try {

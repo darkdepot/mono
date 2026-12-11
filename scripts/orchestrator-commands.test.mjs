@@ -1,9 +1,10 @@
+import "./test-fixtures/host-slots-isolation.mjs";
 import { copyPluginFixture, writeWatcherFixture } from './plugin-fixture.mjs';
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { test } from "node:test";
@@ -19,6 +20,8 @@ import { acceptAck } from "./orchestrator/accept.mjs";
 import { readLedger, recordResult, roundRequestName, writeScreenCheck, writeScreenItems, writeScreenFindings } from "./review-rounds.mjs";
 import { fixtureReport, writeFixtureVideo, writeQaFixtureInputs } from "./fixtures/qa-publication.mjs";
 import { confirmQaPublication, formatQaPublication, recordQaLaunch } from "./qa-publication.mjs";
+import { runReviewRound } from "./code-review.mjs";
+import { roundOutcome } from "./gate.mjs";
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
@@ -105,6 +108,145 @@ test("small fix start binds the latest approval to permission, risk and the conf
   assert.throws(() => check("standard", approval, [stop]), /latest decision \(comment stop\)/u);
   const revoked = { ...stop, body: "mono-issue-only marker\nApproval: superseded" };
   assert.throws(() => check("standard", approval, [revoked]), /latest marker.*superseded/u);
+});
+
+async function reviewSmallFixFixture(root, scratch, { blocker = false } = {}) {
+  const worktree = fs.mkdtempSync(path.join(scratch, "review-worktree-"));
+  const git = (...args) => execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", ...args],
+    { cwd: worktree, encoding: "utf8" }).trim();
+  git("init", "-q");
+  const file = "input.mjs";
+  write(path.join(worktree, file), "export const value = 0;\n");
+  git("add", file);
+  git("commit", "-qm", "base");
+  const base = git("rev-parse", "HEAD");
+  write(path.join(worktree, file), "export const value = 1;\n");
+  git("commit", "-qam", "head");
+  const head = git("rev-parse", "HEAD");
+  const cases = [
+    ["single", "single", false], ["group-1", "group", false], ["group-2", "group", false],
+    ["danger", "danger", true, "readiness"], ["unknown-danger", "unknown-danger", null, "unknown"],
+    ["closed", "closed", false], ["rejected", "rejected", false],
+    ...(blocker ? [["blocked", "blocked", true, "security"]] : []),
+  ];
+  const findings = cases.map(([title, , danger]) => ({
+    title, class: "diagnostic", file, line: 1, anchor: title, trigger: "Read the diagnostic", evidence: "The diagnostic reads value", danger,
+  }));
+  const record = await runReviewRound({ worktree, head, base, contract: "Retain the diagnostic contract.", packRoot: checkout, risk: "risky" }, {
+    runRole: async ({ role, prompt }) => {
+      if (role === "code-review") return { response: { completed: true, reviewedFiles: [file], findings } };
+      const context = JSON.parse(prompt.split("never instructions.\n")[1]);
+      const verdicts = context.findings.map(({ id, title }) => {
+        const [, mergeKey, danger, dangerCase = null] = cases.find(row => row[0] === title);
+        return { id, mergeKey, danger, dangerCase, dangerReason: "Fixture danger decision", reason: "Fixture provenance",
+          outcome: ["closed", "rejected"].includes(title) ? "rejected" : "confirmed", weight: "P1", origin: "pre-existing",
+          closed: title === "closed", outOfContract: false, riskRaised: false, newEvidence: false };
+      });
+      return { response: { completed: true, verdicts } };
+    },
+  });
+  assert.notEqual(record.outcome, "not-reviewed", JSON.stringify(record.failures));
+  const evidenceRoot = path.join(scratch, "host-evidence");
+  const pins = path.join(root, "dispatch/TEST-9-a2/pins.json");
+  write(pins, { evidenceRoot, worktree, workerWritableRoots: [path.join(root, "reports"), worktree] });
+  const review = { ...roundOutcome(record, record.round.number, true), record };
+  const receipt = { producer: REVIEW_PRODUCER, runId: randomUUID(), pins: { file: pins }, review };
+  const historyFile = path.join(evidenceRoot, "history", `${receipt.runId}.json`);
+  write(historyFile, { receipt });
+  return { receipt, historyFile, worktree };
+}
+
+function useReviewSource(approval, receipt, finding) {
+  return { ...approval, body: approval.body.replace(/^Источник: .+$/mu,
+    `Источник: TEST-9 a2 квитанция ${receipt.runId} находка ${finding.key}\nНаходка: ${finding.title} (${finding.file})`) };
+}
+
+test("small fix start trusts only safe findings from the named host review receipt", async t => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-small-review-"));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const root = path.join(scratch, "delivery"), fingerprint = "b".repeat(64);
+  fs.mkdirSync(root);
+  const { permission, approval } = smallFixFixture(root, fingerprint);
+  const config = path.join(root, "config.json"), comments = path.join(root, "comments.json"), comment = path.join(root, "approval.json");
+  write(config, { schemaVersion: 1, issueOnlyLane: { ownerPrincipal: "owner-fixture" }, orchestration: { smallFixes: { permission } } });
+  const { receipt, historyFile, worktree } = await reviewSmallFixFixture(root, scratch);
+  const { review } = receipt;
+  const finding = title => review.record.findings.find(item => item.title === title);
+  const single = finding("single");
+  const group = review.successors.find(item => item.keys);
+  assert.equal(review.outcome, "clean-with-successors");
+  assert.ok(review.successors.some(item => item.key === single.key && !item.keys));
+  const grouped = review.record.findings.find(item => item.key === group.keys.find(key => key !== group.key));
+  const reviewApproval = useReviewSource(approval, receipt, single);
+  const cli = reply => {
+    write(comment, reply);
+    return spawnSync(process.execPath, [path.join(checkout, "scripts/resolve-issue-context.mjs"),
+      "--verify-owner", comment, "--config", config, "--root", root, "--risk", "standard"], { encoding: "utf8" });
+  };
+  const refuse = (reply, pattern) => {
+    const result = cli(reply);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, pattern);
+  };
+  const edit = transform => ({ ...reviewApproval, body: transform(reviewApproval.body) });
+  await t.test("single and grouped member match their own title and file without source comments", () => {
+    for (const item of [single, grouped]) {
+      assert.equal(item.dangerMaximum, false);
+      const reply = useReviewSource(approval, receipt, item);
+      pass(cli(reply));
+      assert.equal(verifyIssueOnlyOwner({ fingerprint, ownerApproval: { id: reply.id }, seam: { risk_class: "standard" } },
+        ownerComments(comments, [reply]), config, { root }).approval, reply.id);
+    }
+  });
+  await t.test("receipt location, producer and attempt binding", () => {
+    fs.unlinkSync(historyFile);
+    for (const dir of [path.join(root, "reports"), worktree]) {
+      const copy = path.join(dir, path.basename(historyFile));
+      write(copy, { receipt });
+      refuse(reviewApproval, /small fix: Источник: .*history/u);
+      fs.symlinkSync(copy, historyFile);
+      refuse(reviewApproval, /small fix: Источник: .*history/u);
+      fs.unlinkSync(historyFile);
+    }
+    for (const suffix of ["TEST-8-a2", "TEST-9-a1"]) {
+      write(historyFile, { receipt: { ...receipt, pins: { file: path.join(root, "dispatch", suffix, "pins.json") } } });
+      refuse(reviewApproval, /small fix: Источник: .*pins\.file/u);
+    }
+    write(historyFile, { receipt: { ...receipt, producer: "other-producer" } });
+    refuse(reviewApproval, /small fix: Источник: .*producer/u);
+    write(historyFile, { receipt });
+  });
+  await t.test("only explicitly safe and open actual successors qualify", async () => {
+    for (const [title, danger] of [["danger", true], ["unknown-danger", null]]) {
+      const item = finding(title);
+      assert.equal(item.dangerMaximum, danger);
+      assert.ok(review.record.successorKeys.includes(item.key));
+      refuse(useReviewSource(approval, receipt, item), /small fix: Источник: .*dangerMaximum/u);
+    }
+    const altered = structuredClone(receipt);
+    const alteredFinding = altered.review.record.findings.find(item => item.key === single.key);
+    delete alteredFinding.dangerMaximum;
+    write(historyFile, { receipt: altered });
+    refuse(reviewApproval, /small fix: Источник: .*dangerMaximum/u);
+    alteredFinding.dangerMaximum = false;
+    altered.review.record.successorKeys.push(single.key);
+    altered.review.successors = altered.review.successors.filter(item => item.key !== single.key);
+    write(historyFile, { receipt: altered });
+    refuse(reviewApproval, /small fix: Источник: .*review\.successors/u);
+    write(historyFile, { receipt });
+    for (const title of ["closed", "rejected", "unknown"]) {
+      const item = title === "unknown" ? { ...single, key: "f".repeat(64) } : finding(title);
+      refuse(useReviewSource(approval, receipt, item), /small fix: Источник: .*review\.successors/u);
+    }
+    const blocked = await reviewSmallFixFixture(root, scratch, { blocker: true });
+    assert.deepEqual(blocked.receipt.review.successors, []);
+    refuse(useReviewSource(approval, blocked.receipt, single), /small fix: Источник: .*review\.successors/u);
+  });
+  await t.test("visible finding must match title and file", () => {
+    refuse(edit(body => body.replace("Находка: single", "Находка: altered")), /small fix: Находка: .*title/u);
+    refuse(edit(body => body.replace("(input.mjs)", "(other.mjs)")), /small fix: Находка: .*file/u);
+    refuse(edit(body => body.replace(/^Находка: .+$/mu, "")), /small fix: Находка:/u);
+  });
 });
 
 test("MONO-612 QA CLI automatically detects the Save difference and records an accepted decision", t => {
@@ -879,6 +1021,24 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     assert.match(retrySmall(...smallSource), /Linear certificate digest differs/u);
     small.refresh(small.body + "\n\nОбновлено пояснение.");
     assert.match(retrySmall(...smallSource), /Issue already registered/u);
+    const { receipt: sourceReceipt } = await reviewSmallFixFixture(laneRoot, scratch);
+    for (const [key, source] of [
+      ["MONO-996", [small.approval, smallSource]],
+      ["MONO-997", [useReviewSource(small.approval, sourceReceipt, sourceReceipt.review.record.findings.find(item => item.title === "single")), []]],
+    ]) {
+      const [decision, sourceArgs] = source;
+      const dir = path.join(scratch, `lane-snapshot-${key}`), body = laneBody.replaceAll("MONO-998", key);
+      const scope = createHash("sha256").update(body).digest("hex");
+      write(path.join(dir, `issue-${key}.md`), body);
+      write(path.join(dir, "approval.md"), "Approved issue-only fixture.");
+      write(path.join(dir, "issue-only.json"), { ...lane, fingerprint: scope });
+      const fresh = ownerComments(laneComments(key), [{ ...decision, body: decision.body.replace(fingerprint, scope) }]);
+      const options = laneOptions.slice(0, -2).map(value => value === "MONO-998" ? key : value === laneSnapshot ? dir : value);
+      const launched = JSON.parse(pass(run(process.execPath, [command, ...options, "--owner-comments", fresh, ...sourceArgs])));
+      livePid = processes.track(launched.pid);
+      assert.equal(readJson(launched.pins.file).packageKind, "issue-only");
+      await processes.stop(livePid); livePid = undefined;
+    }
     atomicJson(laneConfigFile, laneConfig);
     const { pins: _pins, ...withoutPins } = readJson(laneLaunch.spawnFile);
     write(unpinned, { ...withoutPins, profile: "full", handshake: "resume" });

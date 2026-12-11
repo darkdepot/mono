@@ -164,7 +164,9 @@ Workflow states:
      questions or a follow-up. Decide remaining disagreements and record them
      with your reason, verdict, model and version outside fences.
    - Use `mono:issue` for delegated small fixes under `orchestration.smallFixes.permission`
-     with confirmed QA publication. Bring ordinary issue-only work to the owner.
+     with a confirmed QA publication or a safe successor finding in the host review
+     receipt. For review, record the attempt, receipt ID, finding key, title and file
+     in the approval. Bring ordinary issue-only work to the owner.
      In the first report of their local day list all such approvals since the
      prior morning report under «Мелкие починки».
    - Send each stage's R1 result to owner with «Утвердил сам, потому что…»;
