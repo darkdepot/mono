@@ -204,7 +204,8 @@ test('MONO-486 (b): the checker input is bounded: duplicate diff once, evidence 
   }
   const runner = recorder(answer), record = await runReviewRound(request, { ...runner, promptLimits: { claude: 2000 } });
   assert.equal(record.outcome, 'not-reviewed'); assert.equal(runner.calls.filter(call => call.role === 'code-review-checker').length, 0);
-  assert.match(record.failures.at(-1).reason, /code-review-checker input of \d+ bytes is over the claude input limit of 2000 bytes even with evidence cut/);
+  const shortage = /code-review-checker input of \d+ bytes is over the claude input limit of (\d+) bytes even with evidence cut/.exec(record.failures.at(-1).reason);
+  assert.ok(shortage && Number(shortage[1]) > 0 && Number(shortage[1]) < 2000, record.failures.at(-1).reason);
 });
 
 test('MONO-486 (b): a finding in a file whose own diff is over the checker limit keeps only the hunk lines around it, in round one and round two', async t => {
@@ -247,7 +248,11 @@ test('MONO-486 review fix: the remark check of an oversize change goes in file g
   let calls = 0;
   await assert.rejects(runRemarkCheck({ worktree: f.worktree, head: f.request.head, base: f.request.base, remarks: [remark('B1')], packRoot },
     { runRole: async () => { calls++; return { response: { completed: true, verdicts: [] } }; }, promptLimits: { claude: 300000 } }),
-  /file (alpha|beta|gamma)\.mjs: one diff hunk of \d+ bytes does not fit the claude input limit of 300000 bytes for remark-check; the change cannot be split further/);
+  error => {
+    const shortage = /file (alpha|beta|gamma)\.mjs: one diff hunk of \d+ bytes does not fit the claude input limit of (\d+) bytes for remark-check; the change cannot be split further/.exec(error.message);
+    assert.ok(shortage && Number(shortage[2]) > 0 && Number(shortage[2]) < 300000, error.message);
+    return true;
+  });
   assert.equal(calls, 0);
 });
 

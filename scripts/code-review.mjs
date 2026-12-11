@@ -12,6 +12,7 @@ import { acquireHostSlot, SLOT_POLL_MS } from './host-slots.mjs';
 import { CODEX_REVIEW_TOOL_OVERRIDES, decodeChildBytes, writeCodexReviewCatalog } from './codex-review-tools.mjs';
 
 import { namesRemark } from './pr-publications.mjs';
+import { ROUND_LIMIT, helperTiming } from './timing.mjs';
 
 export const DANGER_CASES = ['data', 'security', 'gate-bypass', 'gate-stall', 'silent-result', 'readiness', 'unknown'];
 const text = value => typeof value === 'string' && value.trim().length > 0;
@@ -20,7 +21,7 @@ const requireValue = (ok, message) => { if (!ok) throw new Error(message); };
 export const STRICT_DANGER = ['data', 'security', 'gate-bypass'];
 const maximumDanger = (...values) => values.includes(true) ? true : values.some(value => value !== false) ? null : false;
 // The strict path starts advising after two rounds. The fast path spends one round per contract.
-export const ROUND_LIMIT = 2;
+export { ROUND_LIMIT };
 export const blocksReviewLanding = finding => STRICT_DANGER.includes(finding.dangerCase) ||
   (finding.class === 'pr-remark' && ['owner', 'ci'].includes(finding.source));
 const WEIGHTS = ['P0', 'P1', 'P2', 'P3'];
@@ -926,6 +927,8 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
   // MONO-483: facts for diagnosis, not a threshold: host load at the start and end of the round and whether the host slept.
   const gap = (wall, mono) => (clock.wall() - wall) - (clock.mono() - mono) > SLEEP_GAP_MS;
   const roundWall = clock.wall(), roundMono = clock.mono(), loadStart = load();
+  const timing = () => helperTiming({ start: roundWall, delivery: input.delivery, seconds: ROLE_TIMEOUT_SEC }) + '\n\n';
+  const timingBytes = promptSize(timing()) + 16; // The elapsed minutes can grow while roles queue.
   const host = () => ({ start: loadStart, end: load(), slept: gap(roundWall, roundMono) });
   // roleFailure: the round stopped because a role failed both attempts (not on coverage, input size or the tree).
   let exported, roleFailure = false, reviewPair;
@@ -1081,7 +1084,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     const limitFor = role => {
       const engine = roles[role].engine, own = promptLimits?.[engine];
       // A caller may only lower a limit (tests); the engine's own ceiling is never raised.
-      return Math.min(PROMPT_LIMITS[engine] ?? 0, Number.isSafeInteger(own) && own > 0 ? own : Infinity);
+      return Math.min(PROMPT_LIMITS[engine] ?? 0, Number.isSafeInteger(own) && own > 0 ? own : Infinity) - timingBytes;
     };
     const build = (role, extra) => promptFor(packRoot, role, { ...context, ...extra, unreviewedFiles: [...unreviewedFiles] });
     const call = async (role, prompt, parse, group = null, onAnswer = null) => {
@@ -1095,7 +1098,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
         try {
           result = await inHostSlot(role, secondMs, () => {
             started = Date.now(); wall = clock.wall(); mono = clock.mono();
-            return runRole({ role, route: roles[role], worktree: exported.root, packRoot, prompt, ensureLogin, ...timeout, ...(login ? { login } : {}) });
+            return runRole({ role, route: roles[role], worktree: exported.root, packRoot, prompt: timing() + prompt, ensureLogin, ...timeout, ...(login ? { login } : {}) });
           });
           answered = true;
           costs.push({ ...cost, attempt, elapsedMs: result?.elapsedMs ?? null, usage: result?.usage ?? null, boundary: result?.boundary ?? null });
@@ -1356,6 +1359,8 @@ export function parseRemarkCheck(value, remarks) {
 // The digest of what was checked: the remark's own text, never a value the worker supplies.
 export const remarkDigest = remark => digest([remark.id, remark.source, remark.title, remark.body, remark.urgent, remark.head]);
 export async function runRemarkCheck(input, { runRole = executeRole, ensureLogin = ensureClaudeLogin, promptLimits = {}, secondMs = 1000 } = {}) {
+  const start = Date.now();
+  const timing = () => helperTiming({ start, delivery: input.delivery, seconds: ROLE_TIMEOUT_SEC }) + '\n\n';
   const { worktree, head, base, remarks = [], config = {}, packRoot = runtimePackRoot() } = input;
   requireValue(path.isAbsolute(worktree ?? '') && /^[a-f0-9]{40}$/.test(head) && /^[a-f0-9]{40}$/.test(base), 'absolute worktree and immutable head/base required');
   requireValue(Array.isArray(remarks) && remarks.length > 0 && remarks.length <= 100, 'remarks required');
@@ -1377,8 +1382,8 @@ export async function runRemarkCheck(input, { runRole = executeRole, ensureLogin
   try {
     exported = exportReviewTree(worktree, head, binary);
     const context = { worktree: exported.root, head, base, diff: changed.parts.map(part => part.diff).join(''), binaryFiles: [...binary], remarks };
-    const own = promptLimits?.[route.engine], limit = Math.min(PROMPT_LIMITS[route.engine] ?? 0, Number.isSafeInteger(own) && own > 0 ? own : Infinity);
-    const launch = (prompt, login) => inHostSlot('remark-check', secondMs, () => runRole({ role: 'remark-check', route, worktree: exported.root, packRoot, prompt, ensureLogin, ...timeout, ...(login ? { login } : {}) }));
+    const own = promptLimits?.[route.engine], limit = Math.min(PROMPT_LIMITS[route.engine] ?? 0, Number.isSafeInteger(own) && own > 0 ? own : Infinity) - promptSize(timing()) - 16;
+    const launch = (prompt, login) => inHostSlot('remark-check', secondMs, () => runRole({ role: 'remark-check', route, worktree: exported.root, packRoot, prompt: timing() + prompt, ensureLogin, ...timeout, ...(login ? { login } : {}) }));
     const run = async prompt => {
       requireValue(promptSize(prompt) <= limit, `remark-check input of ${promptSize(prompt)} bytes is over the ${route.engine} input limit of ${limit} bytes`);
       // Only a login failure is retried here: one login refresh, one relaunch.

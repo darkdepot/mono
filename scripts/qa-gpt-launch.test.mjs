@@ -283,6 +283,8 @@ const success = run => {
 
 test('MONO-585: terminal QA executes main recipe, opens a bounded Codex session and publishes through existing gate', t => {
   const f = fixture(t);
+  f.write('attempts.json', { [f.issue]: 1 });
+  f.write('workers.json', { [f.issue]: { stage: 'mono-deliver', spawned_at: '2026-01-01T00:00:00Z', risk: 'risky' } });
   const outcome = success(f.launch());
   const call = f.read(f.modelCalls);
   assert.equal(call.launch.model, model);
@@ -291,6 +293,7 @@ test('MONO-585: terminal QA executes main recipe, opens a bounded Codex session 
   assert.equal(outcome.session.effort, effort);
   assert.equal(f.read(path.join(f.dir, 'task-progress.json')).closedBy, 'certificate');
   assert.ok(call.prompt.endsWith(issueBody));
+  assert.match(call.prompt, /срок 7200 с.*2026-01-01T00:00:00.000Z.*попытка 1 из 3, круг 1 из 2/u);
   assert.ok(call.prompt.includes('skills/qa/SKILL.md'));
   assert.ok(call.prompt.includes('проход 1'));
   assert.equal(outcome.launch.id, call.launch.id);

@@ -142,12 +142,28 @@ test('wait-ack binds consumption to own ack, attempt and every dispatched move',
     fs.renameSync(ack, tombstone);
     const warnings = [];
     let polls = 0, now = before + 2000;
-    assert.deepEqual(await waitForGateAck(request, { now: () => now, warn: line => warnings.push(line), sleep: async () => {
+    assert.deepEqual(await waitForGateAck(request, { now: () => now, journal: () => null, warn: line => warnings.push(line), sleep: async () => {
       now += 2000;
       if (++polls === 3) put(consumed, record);
     } }), record);
     assert.equal(warnings.length, 3);
-    assert.ok(warnings.every(line => line.includes('ackWaitSec') && line.includes('waiting')));
+    assert.ok(warnings.every(line => /ackWaitSec.*начало .*Z, прошло 0 мин.*сон не учтён/u.test(line)));
+    fs.unlinkSync(consumed);
+    warnings.length = 0;
+    const start = fs.statSync(tombstone).mtimeMs;
+    const journal = () => [
+      { type: 'Sleep', at: start - 1000 }, { type: 'Wake', at: start + 1000 },
+      { type: 'Sleep', at: start + 2000 }, { type: 'Wake', at: start + 3000 },
+    ];
+    now = start + 3999;
+    let delay;
+    await waitForGateAck(request, { now: () => now, journal, warn: line => warnings.push(line), sleep: async ms => {
+      if (delay === undefined) { delay = ms; assert.deepEqual(warnings, []); now += ms; }
+      else put(consumed, record);
+    } });
+    assert.equal(delay, 1);
+    assert.equal(warnings.length, 1);
+    assert.doesNotMatch(warnings[0], /сон не учтён/u);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 

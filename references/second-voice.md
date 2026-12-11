@@ -19,6 +19,7 @@ alongside the draft in the stage scratch directory.
 ```bash
 node "<pack>/scripts/agent-launch.mjs" second-voice --host "<claude-code|codex>" \
   --author-family "<claude|gpt>" --config "<repo>/.agents/mono-workflow.config.json" \
+  --work-started "<stage-or-approval-start-ISO>" \
   --prompt "<prompt-file>" --log "<new-log.jsonl>" > "<new-result.json>"
 ```
 
@@ -31,6 +32,14 @@ delegation. Its rollout is copied next to the stream log. Keep the command on th
 required by the stage. Each review process gets 600 seconds. Allow extra time
 for route checks before launch. If the host yields while the command is
 running, wait for that command to finish.
+
+Pass the original stage start for package and page reviews, or the start of
+the approval for its countercheck. Keep it across rounds. Pass
+`--round <number> --round-limit 3` for package review and `--round <number>
+--round-limit 2` for counterchecks. The task shows the helper's UTC start and
+600-second limit, time since the case started and «попытки нет». For a delivery
+helper pass its context using `--delivery-root` and `--delivery-issue` as well.
+Without a case start the prompt reports elapsed time from helper launch.
 
 Keep the exit status and read the result file, including exit 1 with a blocker.
 The JSON carries the `verdict`, objections in `conclusion`, model and session

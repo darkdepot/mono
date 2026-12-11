@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { helperTiming } from './timing.mjs';
+import { deliveryTiming } from './orchestrator/command-state.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -475,10 +477,11 @@ function runClaudePrint(route, options, args, prefix = '', permissions = null) {
   const log = fs.openSync(options.log, 'wx', 0o600);
   const id = randomUUID();
   const printArgs = ['-p', '--verbose', '--output-format', 'stream-json', '--session-id', id, '--effort', route.effort, ...args];
+  const timeout = route.role === 'second-voice' ? SECOND_VOICE_TIMEOUT_MS : 300_000;
   let result;
   try {
-    result = spawnSync('claude', printArgs, { cwd: options.cwd, env, input: prefix + prompt, encoding: 'utf8',
-      timeout: route.role === 'second-voice' ? SECOND_VOICE_TIMEOUT_MS : 300_000, maxBuffer: 16 * 1024 * 1024 });
+    result = spawnSync('claude', printArgs, { cwd: options.cwd, env, input: launchTiming(options, timeout) + prefix + prompt, encoding: 'utf8',
+      timeout, maxBuffer: 16 * 1024 * 1024 });
     fs.writeFileSync(log, result.stdout ?? '');
   } finally {
     fs.closeSync(log);
@@ -583,6 +586,12 @@ function codexArguments(route, catalogFile, sandbox) {
     ...U1_CODEX_FEATURES.flatMap(name => ['--disable', name])];
 }
 
+function launchTiming(options, timeout) {
+  const { 'work-started': start, 'delivery-root': root, 'delivery-issue': issue } = options;
+  const delivery = root && issue ? deliveryTiming(root, issue) : undefined;
+  return helperTiming({ start, delivery, seconds: timeout / 1000, round: Number(options.round), limit: Number(options['round-limit']) }) + '\n\n';
+}
+
 function runCodexVoice(route, options) {
   const { cwd, log } = options;
   const env = isolatedCodexEnvironment(cwd);
@@ -595,7 +604,7 @@ function runCodexVoice(route, options) {
   const fd = fs.openSync(log, 'wx', 0o600);
   let result;
   try {
-    result = spawnSync('codex', args, { cwd, env, input: conclusionInstructions + prompt, encoding: 'utf8',
+    result = spawnSync('codex', args, { cwd, env, input: launchTiming(options, SECOND_VOICE_TIMEOUT_MS) + conclusionInstructions + prompt, encoding: 'utf8',
       timeout: SECOND_VOICE_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 });
     fs.writeFileSync(fd, result.stdout ?? '');
   } finally { fs.closeSync(fd); }
@@ -689,6 +698,7 @@ async function runSecondVoice(options) {
 async function main(argv) {
   const [command, ...args] = argv;
   const flags = ['role', 'host', 'kind', 'config', 'definition', 'name', 'session-started', 'log', 'transcript', 'turn', 'prompt', 'task', 'mcp-config', 'author-family'];
+  flags.push('work-started', 'round', 'round-limit', 'delivery-root', 'delivery-issue');
   const { values } = parseArgs({ args, options: { ...Object.fromEntries(flags.map(flag => [flag, { type: 'string' }])),
     delegated: { type: 'boolean' }, native: { type: 'boolean' } } });
   const options = { ...values, file: values.config };

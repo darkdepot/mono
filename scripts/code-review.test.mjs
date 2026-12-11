@@ -128,7 +128,7 @@ test('remark check: a fresh read-only pass on the checker engine confirms or sen
  const calls=[];const runRole=async request=>{calls.push(request);return {response:{completed:true,verdicts:[{id:'B1',verdict:'confirmed',reason:'summary only'},{id:'T2',verdict:'needs-fix',reason:'name misleads'}]},elapsedMs:5,usage:null};};
  const result=await runRemarkCheck({worktree:f.worktree,head:f.request.head,base:f.request.base,remarks,packRoot},{runRole});
  assert.equal(calls.length,1);assert.equal(calls[0].role,'remark-check');assert.equal(calls[0].route.engine,resolveReviewRoles({},packRoot)['code-review-checker'].engine);
- assert.match(calls[0].prompt,/^# PR remark check/);assert.match(calls[0].prompt,/Greptile summary/);
+ assert.match(calls[0].prompt,/^Сроки помощника .*срок 600 с.*\n\n# PR remark check/u);assert.match(calls[0].prompt,/Greptile summary/);
  assert.deepEqual(result.verdicts.map(v=>v.verdict),['confirmed','needs-fix']);assert.deepEqual(result.remarks,remarks.map(remark=>({id:remark.id,digest:remarkDigest(remark),decision:remark.decision})));assert.equal(result.head,f.request.head);
  await assert.rejects(runRemarkCheck({worktree:f.worktree,head:f.request.head,base:f.request.base,remarks,packRoot},{runRole:async()=>({response:{completed:true,verdicts:[{id:'B1',verdict:'confirmed',reason:'r'}]}})}),/remark without verdict/);
  await assert.rejects(runRemarkCheck({worktree:f.worktree,head:f.request.head,base:f.request.base,packRoot},{runRole}),/remarks required/);
@@ -456,6 +456,16 @@ test('AE1: completed covered clean first round stops without checker and prints 
  assert.equal(record.outcome,'clean');assert.equal(record.rounds.length,1);assert.equal(runner.calls.length,1);
  for(const field of ['Проверено:','Найдено:','Осталось:','Можно идти дальше'])assert.ok(formatReviewReport(record).includes(field));
  assert.equal(record.round.costs[0].usage.input_tokens,12);
+ assert.match(runner.calls[0].prompt, /^Сроки помощника .*срок 600 с.*попытки нет/u);
+});
+test('MONO-684 reviewer and checker receive the delivery attempt and its round', async t => {
+  const f = fixture(t), runner = responder({ findings: [sample], verdicts: [verdict()] });
+  const delivery = { start: '2026-01-01T00:00:00Z', counted: 2, cap: 3, round: 2, limit: 2 };
+  const result = await runReviewRound({ ...f.request, risk: 'risky', delivery }, runner);
+  assert.notEqual(result.outcome, 'not-reviewed');
+  assert.deepEqual([...new Set(runner.calls.map(call => call.role))], ['code-review', 'code-review-checker']);
+  for (const { prompt } of runner.calls)
+    assert.match(prompt, /^Сроки помощника .*срок 600 с.*2026-01-01T00:00:00.000Z.*попытка 2 из 3, круг 2 из 2/u);
 });
 test('C1: checker instructions forbid visible damage and downstream safeguards as danger exemptions within 4 KiB',()=>{
  const prompt=fs.readFileSync(path.join(packRoot,'skills/code-review/checker.md'),'utf8');

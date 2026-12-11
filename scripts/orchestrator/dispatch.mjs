@@ -229,7 +229,7 @@ async function prepareDispatch(args, cleanup = {}) {
     wait_round: `node ${q(path.join(directory, "../delivery-state.mjs"))} wait-round --request ${q(path.join(args.root, "reports", `${issue}-round-a${attempt}.json`))}`,
     worktree, branch, pack_version: installed.packVersion, source_commit: installed.sourceCommit ?? "not provided (plugin)", pack_root: packRoot, surface_revision: installed.surfaceRevision,
     outcome: section(body, "Что сделать", true), verification_items: section(body, "Как проверить", true), constraints: section(body, "Ключевые контракты") || section(body, "Что не входит", true),
-    budget: settings.budget ?? "~4 hours", transport: transport.transport, delivery_skill: layout.skill("deliver"), identity_command: identityCommand,
+    transport: transport.transport, delivery_skill: layout.skill("deliver"), identity_command: identityCommand,
     mailbox: path.join(args.root, "reports"), fallback: path.join(worktree, ".orchestrator"),
     project_brief: brief, prd: extracts.prd, spec: extracts.spec, issue_body: body, approval, marker: lane?.marker ?? "n/a (project-first)", label: lane?.label ?? "n/a (project-first)",
     fingerprint: issueOnly ? lane.fingerprint : "n/a (project-first)", issue_only_config: lane?.config ?? "n/a (project-first)", owner_approval: lane?.ownerApproval ?? "n/a (project-first)",

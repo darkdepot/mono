@@ -111,8 +111,8 @@ if (args.includes("auth")) {
 }
 let input = ""; process.stdin.on("data", chunk => input += chunk);
 process.stdin.on("end", () => {
-  // Only the fixture's first line is JSON. Claude receives the entire prompt as text.
-  const [control] = input.split("\n", 1);
+  // The fixture control is the first line of the task body, after the timing line.
+  const [control] = input.replace(/^Сроки попытки[^\n]*\n\n/u, "").split("\n", 1);
   const task = control.startsWith("{") ? JSON.parse(control) : { mode: "success" };
   // MONO-483 review: take the shared launch.lock as if another issue's launch held it.
   const { mode, holdLock } = task;
@@ -453,7 +453,8 @@ test("managed Claude launch and resume use pinned identity, rights, and credenti
     await runtime.resumeWorker({ root, issue: request.issue, resumeFile });
     entry = registry()["MONO-999"];
     const resumed = JSON.parse(fs.readFileSync(path.join(repo, "observed.json")));
-    assert.equal(resumed.input.split("\n", 1)[0], fs.readFileSync(resumeFile, "utf8"));
+    assert.match(resumed.input, /^Сроки попытки.*попытка 1 из 3/u);
+    assert.equal(resumed.input.split("\n\n")[1], fs.readFileSync(resumeFile, "utf8"));
     assert.match(resumed.input, /найди уже сделанное и сверь результат/u);
     assert.equal(resumed.tempPrepared, true);
     assert.equal(resumed.githubConfigDir, observed.githubConfigDir);

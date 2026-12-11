@@ -6093,7 +6093,6 @@ const STRING_PINS = [
   ["templates/orchestrator-dispatch.md","{{attempt}}"],
   ["templates/orchestrator-dispatch.md","{{base}}"],
   ["templates/orchestrator-dispatch.md","{{branch}}"],
-  ["templates/orchestrator-dispatch.md","{{budget}}"],
   ["templates/orchestrator-dispatch.md","{{round_request}}"],
   ["templates/orchestrator-dispatch.md","{{wait_round}}"],
   ["templates/orchestrator-dispatch.md","{{constraints}}"],

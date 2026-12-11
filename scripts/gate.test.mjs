@@ -861,7 +861,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         // The orchestrator restored the network and resumed the worker with reviewRetry: the next collection on the same head runs a round.
         setReview(bin, { failRole: null });
         recordReviewRetry(attempt);
-        receipt = await round(at(offline, 3), 1, /fail: review not-converged \(round 1 of 2\)/);
+        receipt = await round(at(offline, 3), 1, /fail: review not-converged \(round 1 of 1\)/);
         assert.deepEqual([receipt.review.spent, receipt.review.round, receipt.review.contractDigest], [true, 1, contractDigest], 'a review retry keeps the contract');
         assert.ok(receipt.review.host && receipt.review.record && !Object.hasOwn(receipt.review.record, 'host'), 'host facts sit on the review, not in the stage record');
         assert.equal(fs.existsSync(changes), false, 'no task change was recorded');
@@ -869,7 +869,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         // The fast path gets no extra round from a retry: the fixed head passes on the worker's verification, no role runs.
         recordReviewRetry(attempt);
         const fixed = commit('export const fixed = 1;\n'), before = reviewCalls(bin).length;
-        receipt = await round(at(fixed), 0, /pass: review clean \(round 1 of 2\), fixes after it confirmed by the worker's full verification/);
+        receipt = await round(at(fixed), 0, /pass: review clean \(round 1 of 1\), fixes after it confirmed by the worker's full verification/);
         assert.deepEqual([reviewCalls(bin).length, receipt.review.spent], [before, false]);
         return;
       }
@@ -916,12 +916,12 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         assert.deepEqual([reviewCalls(bin).length, receipt.review.spent, receipt.consistency.passed, git('status', '--porcelain')], [0, false, true, '']);
         fs.unlinkSync(path.join(scratch, 'verify-probe'));
         // The same head again (a flaky run): the verification reruns, then the round runs.
-        receipt = await round(at(first, 3), 1, /fail: review not-converged \(round 1 of 2\); fix and request the final head; the collection runs the full verification on the host/);
+        receipt = await round(at(first, 3), 1, /fail: review not-converged \(round 1 of 1\); fix and request the final head; the collection runs the full verification on the host/);
         assert.deepEqual([runs().length, receipt.review.spent, receipt.verification.exitCode], [3, true, 0]);
         // Fast path: the fixed head passes on the host verification without a second round.
         const fixed = commit('export const fixed = 1;\n'), calls = reviewCalls(bin).length;
         assert.equal(call(at(fixed)).status, 2, 'the spent round still admits the fixed head for host verification');
-        receipt = await round(at(fixed), 0, /pass: review clean \(round 1 of 2\), fixes after it confirmed by the full verification on the host, and host verification verified on head/);
+        receipt = await round(at(fixed), 0, /pass: review clean \(round 1 of 1\), fixes after it confirmed by the full verification on the host, and host verification verified on head/);
         assert.deepEqual([reviewCalls(bin).length, receipt.review.spent, receipt.review.hostVerified, receipt.workerVerification], [calls, false, true, undefined]);
         // A write beside the checkout is denied before a receipt can be planted. Snapshot
         // quarantine and restoration are exercised directly in review-rounds.test.mjs.
@@ -938,7 +938,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         assert.equal(call(at(fixed, 3)).status, 2, 'no planted receipt answers the next collection');
         // A descendant the command leaves behind is stopped with its group before it can use the log fd.
         write(path.join(scratch, 'verify-child'), '1');
-        receipt = await round(at(fixed, 3), 0, /pass: review clean \(round 1 of 2\)/);
+        receipt = await round(at(fixed, 3), 0, /pass: review clean \(round 1 of 1\)/);
         await new Promise(resolve => setTimeout(resolve, 2500));
         assert.doesNotMatch(fs.readFileSync(receipt.verification.log, 'utf8'), /late descendant output/);
         fs.unlinkSync(path.join(scratch, 'verify-child'));
@@ -1016,7 +1016,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
           fs.unlinkSync(path.join(scratch, 'verify-screen'));
           // The result lives in the host-owned ledger, not in evidenceRoot: nothing a host run is judged on, nothing to quarantine.
           assert.equal(fs.existsSync(path.join(evidence, 'screen-check')), false);
-          receipt = await round(at(first, 3), 0, /pass: review clean \(round 1 of 2\) and host verification verified on head; screen check on the host passed on this head \(report .*#comment-screen-passed\)$/m);
+          receipt = await round(at(first, 3), 0, /pass: review clean \(round 1 of 1\) and host verification verified on head; screen check on the host passed on this head \(report .*#comment-screen-passed\); начало .*Z, прошло \d+ мин$/m);
           assert.deepEqual([runs().length, reviewers(), receipt.review.spent], [2, 1, true]);
           return;
         }
@@ -1059,16 +1059,16 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         receipt = await round(at(second, 2), 1, /fail: not-reviewed: .*no round spent, request this head once more/);
         setReview(bin, { loggedOut: null });
         // The round's line carries the host's result for this head: the worker cannot read evidenceRoot.
-        receipt = await round(at(second, 3), 1, /fail: review not-converged \(round 1 of 2\).*; screen check on the host passed on this head \(report .*#comment-screen-passed\)$/m);
+        receipt = await round(at(second, 3), 1, /fail: review not-converged \(round 1 of 1\).*; начало .*Z, прошло \d+ мин; screen check on the host passed on this head \(report .*#comment-screen-passed\)$/m);
         assert.deepEqual([receipt.review.spent, reviewers(), receipt.screenCheck.head], [true, 1, second]);
         // From the first spent round on no screen check is needed: the fixed head passes on the worker's verification.
         const third = commit('export const third = 3;\n');
-        await round(at(third), 0, /pass: review clean \(round 1 of 2\), fixes after it confirmed by the worker's full verification/);
+        await round(at(third), 0, /pass: review clean \(round 1 of 1\), fixes after it confirmed by the worker's full verification/);
         // A task change after the spent round gets its round without a screen check either.
         const url = 'https://linear.app/darkdepot/issue/MONO-999/x#comment-7';
         recordTaskChange(path.dirname(pinsFile), url, `Изменение задачи: ${url}\nRound the result.`);
         setReview(bin, { findings: [], verdict: reviewVerdict({ outcome: 'rejected', closed: true }) });
-        await round(at(third, 2), 0, /pass: review clean \(round 2 of 2\) and verification verified on head/);
+        await round(at(third, 2), 0, /pass: review clean \(round 2\) and verification verified on head/);
         assert.equal(reviewers(), 2);
         return;
       }
@@ -1085,7 +1085,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         };
         setReview(bin, { findings: [reviewFinding('input.mjs', { anchor: 'First leftover', title: 'First leftover' })] });
         const first = commit('export const one = 1;\n');
-        let receipt = await round(at(first), 1, /fail: review not-converged \(round 1 of 2\); fix, run the full verification on the final head and request it with workerVerification/);
+        let receipt = await round(at(first), 1, /fail: review not-converged \(round 1 of 1\); fix, run the full verification on the final head and request it with workerVerification/);
         assert.deepEqual([receipt.review.spent, receipt.review.limit], [true, 1]);
         const fixed = commit('export const fixed = 1;\n'), calls = reviewCalls(bin).length, spent = /fail: review round spent \(1 of 1 on this task attempt\); fix, run the full verification/;
         for (const workerVerification of [undefined, { head: first, exitCode: 0 }, { head: fixed, exitCode: 1 }]) {
@@ -1093,7 +1093,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         }
         const malformed = call(at(fixed, 1, { workerVerification: { head: fixed, exitCode: 0, note: 'x' } })); assert.equal(malformed.status, 1); assert.match(malformed.stdout, /workerVerification must be/);
         const verified = at(fixed, 1, { workerVerification: { head: fixed, exitCode: 0 } });
-        receipt = await round(verified, 0, /pass: review clean \(round 1 of 2\), fixes after it confirmed by the worker's full verification, and verification verified on head/);
+        receipt = await round(verified, 0, /pass: review clean \(round 1 of 1\), fixes after it confirmed by the worker's full verification, and verification verified on head/);
         assert.equal(reviewCalls(bin).length, calls, 'no second round on the fast path');
         assert.deepEqual([receipt.review.spent, receipt.workerVerification, receipt.review.workerVerification], [false, verified.workerVerification, verified.workerVerification]);
         const unbound = call(at(fixed, 1, { workerVerification: undefined })); assert.equal(unbound.status, 1); assert.match(unbound.stdout, /collection request mismatch: admission; expected "the admitted round request for collectionId"/);
@@ -1106,16 +1106,16 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         changeTask(1); setReview(bin, { findings: [], verdict: reviewVerdict({ outcome: 'rejected', closed: true }) });
         const stale = call(verified); assert.equal(stale.status, 1); assert.match(stale.stdout, /the task changed after this review round/);
         let before = reviewers();
-        receipt = await round(at(fixed, 2), 0, /pass: review clean \(round 2 of 2\) and verification verified on head/);
+        receipt = await round(at(fixed, 2), 0, /pass: review clean \(round 2\) and verification verified on head/);
         assert.equal(reviewers() - before, 1, 'the task change gets one review round on the unchanged head');
         assert.deepEqual([receipt.review.spent, receipt.review.round, receipt.review.record.rounds.length, receipt.review.record.rounds.at(-1).scope, receipt.review.record.rounds.at(-1).reviewedFiles],
           [true, 2, 2, 'fixes-and-open-findings', ['input.mjs']], 'MONO-502: the round after a task change stays narrow (the stub reviewer lists input.mjs)');
         assert.equal(receipt.review.contractDigest, digest(`# MONO-999\n\nFixture task contract.\n\n\n## Изменение задачи 1 (https://linear.app/darkdepot/issue/MONO-999/x#comment-1)\nИзменение задачи: https://linear.app/darkdepot/issue/MONO-999/x#comment-1\nRound 1: round the result.`));
         before = reviewers();
-        await round(at(fixed, 3), 0, /pass: review clean \(round 2 of 2\)/);
+        await round(at(fixed, 3), 0, /pass: review clean \(round 2\)/);
         const afterChange = commit('export const afterChange = 1;\n');
         const spentAgain = call(at(afterChange, 1, { workerVerification: undefined })); assert.equal(spentAgain.status, 1); assert.match(spentAgain.stdout, spent);
-        await round(at(afterChange), 0, /pass: review clean \(round 2 of 2\), fixes after it confirmed by the worker's full verification/);
+        await round(at(afterChange), 0, /pass: review clean \(round 2\), fixes after it confirmed by the worker's full verification/);
         assert.equal(reviewers(), before, 'no second round without another task change');
         changeTask(2); before = reviewers();
         setReview(bin, { findings: [reviewFinding('input.mjs', { anchor: 'Fast pass', title: 'Fast pass', weight: 'P1' })] });
@@ -1126,11 +1126,11 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         // the worker-verified head; a P1 stands and blocks the round.
         fresh(); setReview(bin, { findings: [reviewFinding('input.mjs', { anchor: 'Minor', title: 'Minor', weight: 'P2' })] });
         const minorHead = commit('export const minor = 1;\n'), checkers = () => reviewCalls(bin).filter(role => role === 'checker').length, checked = checkers();
-        await round(at(minorHead), 0, /pass: review clean-with-successors \(round 1 of 2\).*successor candidates: P2 input\.mjs:1 Minor$/m);
+        await round(at(minorHead), 0, /pass: review clean-with-successors \(round 1 of 1\).*successor candidates: P2 input\.mjs:1 Minor; начало .*Z, прошло \d+ мин$/m);
         const minorFix = commit('export const minorFix = 1;\n');
-        await round(at(minorFix), 0, /pass: review clean-with-successors \(round 1 of 2\), fixes after it confirmed by the worker's full verification.*successor candidates: P2 input\.mjs:1 Minor$/m);
+        await round(at(minorFix), 0, /pass: review clean-with-successors \(round 1 of 1\), fixes after it confirmed by the worker's full verification.*successor candidates: P2 input\.mjs:1 Minor; начало .*Z, прошло \d+ мин$/m);
         fresh(); setReview(bin, { findings: [reviewFinding('input.mjs', { anchor: 'Serious', title: 'Serious', weight: 'P1' })] });
-        await round(at(commit('export const serious = 1;\n')), 1, /fail: review not-converged \(round 1 of 2\); fix, run the full verification.*1 open: P1 input\.mjs:1 Serious/);
+        await round(at(commit('export const serious = 1;\n')), 1, /fail: review not-converged \(round 1 of 1\); fix, run the full verification.*1 open: P1 input\.mjs:1 Serious/);
         assert.equal(checkers(), checked, 'no checker on the fast path');
         return;
       }
@@ -1390,7 +1390,7 @@ test('ship-bot-policy: worker fields cannot remove or replace trusted bot requir
   assert.throws(() => validateShipBotPolicy({ botUnavailable: 'different reason' }, unavailable), /bot/);
 });
 
-test('ship-next-attempt-after-fix: new gate window retains task bot outcome across heads and restart', async () => {
+test('ship-next-attempt-after-fix: new gate window retains task bot outcome across heads and restart', async t => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ship-next-'));
   try {
     const scripts = path.join(scratch, 'scripts');
@@ -1404,7 +1404,8 @@ test('ship-next-attempt-after-fix: new gate window retains task bot outcome acro
     assert.ok(source.includes(call), 'fixture must replace Greptile publication before loading the gate');
     source = source.replace(call, 'await request.fixtureCall({ head, reason, oncePerPr: !decisionMode })');
     fs.writeFileSync(gate, source);
-    const { shipGate } = await import(pathToFileURL(gate));
+    const { shipGate: gateShip } = await import(pathToFileURL(gate));
+    const shipGate = (request, options = { journal: () => null }) => gateShip(request, options);
     const { atomicJson } = await import('./runtime.mjs');
     const root = path.join(scratch, 'root'), worktree = path.join(scratch, 'worktree'), issue = 'MONO-162';
     const file = path.join(root, 'dispatch', `${issue}-a1`, 'pins.json');
@@ -1439,6 +1440,24 @@ test('ship-next-attempt-after-fix: new gate window retains task bot outcome acro
     assert.deepEqual(fs.readFileSync(request.stateFile), previous);
     assert.equal(JSON.parse(fs.readFileSync(next.stateFile)).head, nextHead);
     assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'workers.json')))[issue].attempt, 1);
+    await t.test('MONO-684 evidence and quiet clocks count the remaining 30 seconds after wake', async t => {
+      const saved = JSON.parse(fs.readFileSync(next.stateFile));
+      const start = Date.now() - 189_000;
+      let now = start + 189_000;
+      t.mock.method(Date, 'now', () => now);
+      const warnings = t.mock.method(console, 'error', () => {});
+      const journal = () => [
+        { type: 'Sleep', at: start - 10_000 }, { type: 'Wake', at: start + 10_000 },
+        { type: 'Sleep', at: start + 100_000 }, { type: 'Wake', at: start + 160_000 },
+      ];
+      atomicJson(config, { orchestration: { delivery: { quietSec: 120, evidenceLimitSec: 120 } } });
+      atomicJson(next.stateFile, { ...saved, startedAt: start, lastEventAt: start, evidenceWarnAt: start + 120_000 });
+      await assert.rejects(shipGate({ ...next, watch: false }, { journal }), /quiet period pending.*прошло 1 мин/u);
+      assert.equal(warnings.mock.callCount(), 0);
+      now += 1000;
+      assert.match(await shipGate({ ...next, watch: false }, { journal }), /quiet period passed.*прошло 2 мин/u);
+      assert.match(warnings.mock.calls[0].arguments[0], /evidenceLimitSec.*начало .*Z, прошло 2 мин/u);
+    });
     snapshot.checks.pop(); atomicJson(request.fixtureSnapshot, snapshot);
     atomicJson(config, { orchestration: { delivery: { quietSec: 0.001, pollSec: 0.005,
       collectionTimeoutSec: 0.005, confirmationTimeoutSec: 0.01, evidenceLimitSec: 0.6 } } });
