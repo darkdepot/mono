@@ -2249,10 +2249,10 @@ const live=pid=>{try{
 }catch(error){if(error.code==='ESRCH')return false;throw error}};
 const file=${JSON.stringify(startFile)},gate=fs.existsSync(file)?JSON.parse(fs.readFileSync(file)).gate:null;
 for(const row of [gate, state.descendant?{pid:state.descendant,processGroup:state.group}:null].filter(Boolean))
- if(live(row.pid))console.log(row.pid+' 1 '+row.processGroup+' S fixture-start');
-if(process.argv.at(-1)==='pid=,ppid=,pgid=,stat=,lstart='){
+ if(live(row.pid))console.log(row.pid+' 1 '+row.processGroup+' S '+process.getuid()+' fixture-start');
+if(process.argv.at(-1)==='pid=,ppid=,pgid=,stat=,uid=,lstart='){
  const group=Number(execFileSync('python3',['-I','-S','-c','import os;print(os.getpgrp())'],{encoding:'utf8'}).trim());
- console.log(process.pid+' '+process.ppid+' '+group+' S fixture-start');
+ console.log(process.pid+' '+process.ppid+' '+group+' S '+process.getuid()+' fixture-start');
 }
 `);
     const admit = async () => (await admitCollection(f.options.root, round)).admission;

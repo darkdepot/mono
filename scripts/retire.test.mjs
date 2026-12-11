@@ -41,7 +41,7 @@ if (p >= 0 && Number(args[p + 1]) === ${FAKE}) { console.log(${JSON.stringify(FA
 try { process.stdout.write(execFileSync(real, args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, env: { ...process.env, RETIRE_PS_STUB: "1" } })); }
 catch (error) { process.stdout.write(error.stdout ?? ""); process.exit(error.status ?? 1); }
 const format = args[args.indexOf("-axo") + 1];
-if (args.includes("-axo")) console.log(format === "pid=,ppid=,pgid=,stat=,lstart=" ? "${FAKE} 1 ${FAKE} S ${FAKE_START}" : format === "pid=,lstart=" ? "${FAKE} ${FAKE_START}" : "${FAKE} fake");
+if (args.includes("-axo")) console.log(format === "pid=,ppid=,pgid=,stat=,uid=,lstart=" ? "${FAKE} 1 ${FAKE} S " + process.getuid() + " ${FAKE_START}" : format === "pid=,lstart=" ? "${FAKE} ${FAKE_START}" : "${FAKE} fake");
 `);
   fs.chmodSync(path.join(bin, "ps"), 0o755);
   const start = (file = "sleeper.mjs", args = []) => {

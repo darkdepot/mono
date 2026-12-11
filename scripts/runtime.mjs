@@ -147,7 +147,7 @@ export function processTable() {
   // Preserve the existing caller-locale start identity, including legacy
   // records. Isolate the probe so group observers never see their own child.
   // Read commands separately so date parsing cannot consume argv.
-  const output = execFileSync("ps", ["-axo", "pid=,ppid=,pgid=,stat=,lstart="], { detached: true, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const output = execFileSync("ps", ["-axo", "pid=,ppid=,pgid=,stat=,uid=,lstart="], { detached: true, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   let commands;
   if (process.platform === "darwin") {
     const pids = output.trim().split("\n").filter(Boolean).map(line => Number(line.trim().split(/\s+/)[0]));
@@ -176,10 +176,10 @@ export function processTable() {
     return [Number(match[1]), startEpoch(match[2])];
   }));
   return output.trim().split("\n").filter(Boolean).map(line => {
-    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.+)$/.exec(line);
+    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\d+)\s+(.+)$/.exec(line);
     if (!match) throw new Error("process tree unavailable");
-    return { pid: Number(match[1]), ppid: Number(match[2]), group: Number(match[3]), state: match[4], procStart: match[5].trim(),
-      procStartEpoch: epochs.get(Number(match[1])) ?? null, command: commands.get(Number(match[1])) ?? "" };
+    return { pid: Number(match[1]), ppid: Number(match[2]), group: Number(match[3]), state: match[4], procStart: match[6].trim(),
+      procStartEpoch: epochs.get(Number(match[1])) ?? null, command: commands.get(Number(match[1])) ?? "", uid: Number(match[5]) };
   });
 }
 // Darwin ps can consume environment entries when initial arguments are empty.
