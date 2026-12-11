@@ -56,11 +56,8 @@ const tokenName = (value, tokens) => typeof value === 'string' && owns(tokens, v
 function visitLayoutFields(layout, tokens, visit) {
   for (const [key, value] of Object.entries(object(layout) ? layout : {})) {
     if (key.endsWith('_token') && owns(layout, key.slice(0, -6))) continue;
-    if (object(value)) {
-      visitLayoutFields(value, tokens, visit);
-    } else {
-      visit(layout[`${key}_token`] ?? tokenName(value, tokens), value);
-    }
+    visit(layout[`${key}_token`] ?? tokenName(value, tokens), value);
+    if (object(value)) visitLayoutFields(value, tokens, visit);
   }
 }
 
@@ -152,8 +149,9 @@ export function compareScreenComposition(expected, actual, { paper = false } = {
       differences.push({ point: `unavailable_states/${state}`, kind: 'visible', description: 'Сборка не подтвердила, что состояние недоступно.' });
   if (paper) {
     const groupTokens = new Set(), otherTokens = new Set(), buildLiterals = [];
-    const expectedLayout = node => visitLayoutFields(node.layout, expected.tokens, ref => {
-      if (ref) (node.kind === 'group' ? groupTokens : otherTokens).add(ref);
+    const expectedLayout = node => visitLayoutFields(node.layout, expected.tokens, (ref, value) => {
+      if (ref && (!object(value) || object(expected.tokens[ref])))
+        (node.kind === 'group' ? groupTokens : otherTokens).add(ref);
     });
     const buildLayout = node => visitLayoutFields(node.layout, actual.tokens, (ref, value) => {
       if (!ref) buildLiterals.push(value);
