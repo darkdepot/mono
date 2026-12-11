@@ -526,6 +526,13 @@ export function writeChoice(repo, values, { unless } = {}) {
 function parseValue(text) {
   try { return JSON.parse(text); } catch { return text; }
 }
+export function modelRolesInChoice(values) {
+  return Object.entries(values).flatMap(([field, value]) => {
+    if (field === 'models') return Object.keys(value?.roles ?? {});
+    if (field === 'models.roles') return Object.keys(value ?? {});
+    return field.startsWith('models.roles.') ? [field.split('.')[2]] : [];
+  });
+}
 // runtime.mjs imports this module, so its isMain is not ready at this module's top level.
 // The command runs after this module is evaluated: the delivery check imports modules that import this one (MONO-572).
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) setImmediate(async () => {
@@ -549,13 +556,8 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(file
     } else if (command === 'choose') {
       if (!options.repo) throw new Error('choose requires --repo DIR --set FIELD=VALUE');
       const roles = packDefaults().models.roles;
-      for (const [field, value] of Object.entries(sets)) {
-        const touched = field === 'models' ? Object.keys(value?.roles ?? {})
-          : field === 'models.roles' ? Object.keys(value ?? {})
-            : field.startsWith('models.roles.') ? [field.split('.')[2]] : [];
-        for (const role of touched) {
-          if (roles[role]?.legacyFor) throw Object.assign(new Error(`choice: ${role} is a legacy role; use ${roles[role].legacyFor}`), { code: 'CHOICE_REFUSED' });
-        }
+      for (const role of modelRolesInChoice(sets)) {
+        if (roles[role]?.legacyFor) throw Object.assign(new Error(`choice: ${role} is a legacy role; use ${roles[role].legacyFor}`), { code: 'CHOICE_REFUSED' });
       }
       // MONO-531 (U8): --if-unset writes nothing when a field already has a value (main file or choices); the
       // refusal names that value, so a second Design session keeps the first answer instead of replacing it.

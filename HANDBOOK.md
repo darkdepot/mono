@@ -922,7 +922,8 @@ JSON с машинным кодом. Скрипт не обращается в L
 [role:scout](references/model-policy.md#roles) из настроек продукта. Из Codex
 разведчик на GPT идёт встроенным субагентом, точная модель Claude идёт через
 `claude -p`. То же в сессии владельца Claude Code для полного имени модели Claude.
-GPT-разведчик под Claude Code до выпуска его вида получает отказ.
+Запуск разведчика на GPT под Claude Code останавливается с причиной
+«вынесено в отдельный проект».
 В CLI-сеансе кодовый разведчик читает историю Git и PR через два инструмента
 пака. Аргументы Git и GitHub CLI формирует пак, доступ к Bash закрыт.
 Ошибка инструмента в записи Claude или в проверяемом ходе Codex останавливает
@@ -2059,7 +2060,8 @@ The settings view names the six stage roles from Idea through Handoff. Each
 shows the pack's Claude model and high effort by default. The defaults file
 also holds a GPT route for each stage for the later rollout. The save checks
 that every local Mono reader understands a stage role before writing its
-choice. The first release refuses explicit GPT choices for stages and scouts.
+choice. Saving an explicit GPT choice for a stage or scout returns
+«вынесено в отдельный проект».
 Second Voice defaults to GPT in Claude Code and Claude in Codex. Use
 `worker-default` and `second-voice` for new choices. Old role names can still
 supply the Claude model. Saving warns when review roles share a family or the
@@ -2067,7 +2069,9 @@ Second Voice shares the author's family.
 [Model policy](references/model-policy.md#roles) lists the defaults and launch boundaries.
 
 `settings.mjs choose` and `settings-check.mjs apply` validate each changed
-model route using the two files' effective settings. The catalog and login
+model route using the two files' effective settings. A rewrite also checks
+existing explicit GPT choices for stages, scouts and QA against launch policy.
+The catalog and login
 probes run before the settings lock. The save checks that both files still
 match the probed inputs. A login probe that cannot confirm its result allows
 saving with a warning. The startup check shows the same model and login
@@ -2550,7 +2554,7 @@ credential-read limitation and required live boundary tests.
 ## Validation
 
 Run the [Codex GPT rights probe](scripts/fixtures/codex-gpt-rights-probe/README.md)
-on the orchestrator host before every release. It exercises `exec` and `exec resume`
+on the orchestrator host before releasing stages or scouts on GPT. It exercises `exec` and `exec resume`
 in a disposable directory and reports rights separately for GPT stages and code,
 Linear, and web scouts. The recorded stage result leaves its startup admission
 unconfirmed. A resumed process must supply fresh evidence for its own turn.

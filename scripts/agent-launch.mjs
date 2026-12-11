@@ -15,7 +15,7 @@ import { engineFamily, isMain, stderrInfraCause, streamFailureCause } from './ru
 import { U1_CODEX_FEATURES } from './codex-gpt-rights-evidence.mjs';
 import { CODEX_REVIEW_TOOL_OVERRIDES, writeCodexReviewCatalog } from './codex-review-tools.mjs';
 import { codeScoutReads, codeScoutServer } from './scout-code-tools.mjs';
-import { gptQaModeRefusal } from './qa-recipe.mjs';
+import { GPT_DEFERRED_REASON, gptQaModeRefusal } from './qa-recipe.mjs';
 import { QA_LINEAR_TOOLS, qaPublicationPrompt } from './qa-publication.mjs';
 import { readCodexMcpServers, requireCodexAppsDisabled, resolveLinearPath, restrictCodexMcp } from './transports/codex-linear.mjs';
 
@@ -95,7 +95,7 @@ function launchMode({ role, kind, host, delegated }, route) {
     return 'claude-agent';
   }
   if (role !== 'scout') {
-    if (route.engine === 'codex') reject(role, route, 'этапы на GPT ещё не выпущены');
+    if (route.engine === 'codex') reject(role, route, GPT_DEFERRED_REASON);
     if (host !== 'claude-code') reject(role, route, 'этапы делегированного проекта идут в Claude Code');
     return 'claude-agent';
   }
@@ -105,9 +105,10 @@ function launchMode({ role, kind, host, delegated }, route) {
   }
   if (host === 'codex') return 'codex-agent';
   if (!packDefaults(packRoot).models.claudeCodeGptScoutKinds.includes(kind)) {
-    reject(role, route, 'разведчик на GPT под Claude Code ещё не выпущен');
+    reject(role, route, GPT_DEFERRED_REASON);
   }
-  // MONO-586 owns the isolated Codex launch and its per-process rights check.
+  // The owner moved isolated GPT scout launches to a separate project.
+  // https://linear.app/darkdepot/project/svobodnyj-vybor-modelej-6c78c2949125#comment-d8977af2-9391-4a9d-aa14-b251a827295b
   reject(role, route, 'для этого вида не установлен запуск GPT под Claude Code');
 }
 
