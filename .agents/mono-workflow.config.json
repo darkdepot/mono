@@ -9,21 +9,12 @@
   "artifactRoots": [
     "plans"
   ],
-  "workflows": {
-    "implementation": null,
-    "ship": "gstack ship",
-    "documentation": null,
-    "reviewFeedback": "compound-engineering:ce-resolve-pr-feedback"
-  },
   "deploy": {
     "targets": [
       {
         "kind": "pack"
       }
     ]
-  },
-  "prerequisites": {
-    "autoreviewHelper": true
   },
   "orchestration": {
     "transport": "codex-cli",
@@ -41,7 +32,7 @@
     "ship": {
       "greptile": {
         "mode": "on-demand",
-        "audience": "internal",
+        "audience": "external",
         "securityReview": "declined"
       }
     }
@@ -63,7 +54,6 @@
     "install": "wave-drain"
   },
   "issueOnlyLane": {
-    "enabled": true,
     "ownerPrincipal": "c7fe3bbe-1fbc-4f33-8758-6743528076f3"
   },
   "models": {
@@ -75,145 +65,15 @@
       },
       "worker-complex": {
         "engine": "codex",
-        "model": "gpt-6.2-sol",
+        "model": "gpt-6.2-astra",
         "effort": "xhigh"
       },
       "second-voice": {
         "engine": "codex",
         "model": "gpt-6.2-astra",
         "effort": "high"
-      },
-      "autoreview": {
-        "engine": "codex",
-        "model": "gpt-6.1-sol",
-        "effortByRisk": {
-          "tiny": "low",
-          "standard": "medium",
-          "deep": "high",
-          "risky": "high",
-          "riskyCritical": "xhigh"
-        }
       }
-    },
-    "pairingAccepted": [
-      {
-        "producer": {
-          "role": "worker-default",
-          "engine": "codex",
-          "model": "gpt-6.2-sol",
-          "effort": "high",
-          "provider": {
-            "id": "openai",
-            "endpoint": null
-          },
-          "credentialEnv": null
-        },
-        "reviewer": {
-          "engine": "codex",
-          "model": "gpt-6.1-sol",
-          "effortByRisk": {
-            "tiny": "low",
-            "standard": "medium",
-            "deep": "high",
-            "risky": "high",
-            "riskyCritical": "xhigh"
-          },
-          "provider": {
-            "id": "openai",
-            "endpoint": null
-          },
-          "credentialEnv": null
-        },
-        "riskClasses": [
-          "tiny",
-          "standard",
-          "deep",
-          "risky",
-          "riskyCritical"
-        ],
-        "linearDecision": "https://linear.app/darkdepot/issue/MONO-499#comment-1f3ac152-2bd2-482d-8030-59300e6cd1ee",
-        "by": "orchestrator",
-        "date": "2026-11-27"
-      },
-      {
-        "producer": {
-          "role": "worker-complex",
-          "engine": "codex",
-          "model": "gpt-6.2-sol",
-          "effort": "xhigh",
-          "provider": {
-            "id": "openai",
-            "endpoint": null
-          },
-          "credentialEnv": null
-        },
-        "reviewer": {
-          "engine": "codex",
-          "model": "gpt-6.1-sol",
-          "effortByRisk": {
-            "tiny": "low",
-            "standard": "medium",
-            "deep": "high",
-            "risky": "high",
-            "riskyCritical": "xhigh"
-          },
-          "provider": {
-            "id": "openai",
-            "endpoint": null
-          },
-          "credentialEnv": null
-        },
-        "riskClasses": [
-          "tiny",
-          "standard",
-          "deep",
-          "risky",
-          "riskyCritical"
-        ],
-        "linearDecision": "https://linear.app/darkdepot/issue/MONO-499#comment-1f3ac152-2bd2-482d-8030-59300e6cd1ee",
-        "by": "orchestrator",
-        "date": "2026-11-27"
-      },
-      {
-        "producer": {
-          "role": "worker-claude",
-          "engine": "claude",
-          "model": "claude-opus-5-5",
-          "effort": "high",
-          "provider": {
-            "id": "anthropic",
-            "endpoint": null
-          },
-          "credentialEnv": null
-        },
-        "reviewer": {
-          "engine": "codex",
-          "model": "gpt-6.1-sol",
-          "effortByRisk": {
-            "tiny": "low",
-            "standard": "medium",
-            "deep": "high",
-            "risky": "high",
-            "riskyCritical": "xhigh"
-          },
-          "provider": {
-            "id": "openai",
-            "endpoint": null
-          },
-          "credentialEnv": null
-        },
-        "riskClasses": [
-          "tiny",
-          "standard",
-          "deep",
-          "risky",
-          "riskyCritical"
-        ],
-        "linearDecision": "https://linear.app/darkdepot/issue/MONO-499#comment-1f3ac152-2bd2-482d-8030-59300e6cd1ee",
-        "by": "orchestrator",
-        "date": "2026-11-27"
-      }
-    ]
+    }
   },
   "qa": {
     "mode": "terminal",
