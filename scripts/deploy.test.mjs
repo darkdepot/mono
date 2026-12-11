@@ -2240,7 +2240,7 @@ test('MONO-677: reply recovery after ' + scenario, t => {
     fs.writeFileSync(path.join(f.root, 'ps'), [
       '#!' + process.execPath,
       'const pid = process.ppid, start = "Mon Jan 1 00:00:00 2024";',
-      'console.log(process.argv.includes("-axo") ? pid + " 1 " + pid + " S " + start : start);'
+      'console.log(process.argv.includes("-axo") ? pid + " 1 " + pid + " S " + process.getuid() + " " + start : start);'
     ].join('\n') + '\n', { mode: 0o755 });
     const hook = path.join(f.root, 'crash.mjs');
     fs.writeFileSync(hook, [

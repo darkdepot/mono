@@ -41,7 +41,7 @@ const withFixture = async run => {
     const events = [instance, init, call];
     const journal = values => put(log, values.map(value => JSON.stringify(value)).join("\n") + "\n");
     const bin = path.join(root, "bin");
-    put(path.join(bin, "ps"), `#!/usr/bin/env node\nconsole.log(process.argv.includes('-axo') ? '${process.pid} 1 ${process.pid} S fixture-start' : 'fixture-start');\n`);
+    put(path.join(bin, "ps"), `#!/usr/bin/env node\nconsole.log(process.argv.includes('-axo') ? '${process.pid} 1 ${process.pid} S ${process.getuid()} fixture-start' : 'fixture-start');\n`);
     fs.chmodSync(path.join(bin, "ps"), 0o700);
     fs.symlinkSync(process.execPath, path.join(bin, "node"));
     put(path.join(root, "control.json"), { state: "active" });

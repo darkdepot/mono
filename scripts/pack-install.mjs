@@ -179,7 +179,14 @@ function codexRef(place) {
   return JSON.parse(refs[0][1]);
 }
 function codexEntries(place, env) {
-  const entries = JSON.parse(run('codex', ['plugin', 'list', '--json'], { env: { ...env, CODEX_HOME: place.place } })).installed;
+  const list = () => run('codex', ['plugin', 'list', '--json'], { env: { ...env, CODEX_HOME: place.place } });
+  let output;
+  try { output = list(); }
+  catch (error) {
+    if (error.code !== 'ETIMEDOUT' && (error.code || error.signal !== 'SIGTERM')) throw error;
+    output = list();
+  }
+  const entries = JSON.parse(output).installed;
   if (!Array.isArray(entries)) throw new Error('Codex installed list unavailable');
   return entries;
 }
@@ -197,8 +204,9 @@ export function installed(place, env) {
   });
 }
 function inspect(place, expected, env, pins = true) {
+  let entries = [];
   try {
-    const entries = installed(place, env);
+    entries = installed(place, env);
     if (!entries.length) throw new Error('plugin not installed');
     if (pins && place.kind === 'codex' && codexRef(place) !== expected.tag) throw new Error('Codex config ref differs');
     if (pins && place.kind === 'claude') {
@@ -215,8 +223,6 @@ function inspect(place, expected, env, pins = true) {
     }
     return { ...place, expected: expected.version, actual: [...new Set(entries.map(row => row.version))].join(','), folders: entries.map(row => row.installPath), verified: true };
   } catch (error) {
-    let entries = [];
-    try { entries = installed(place, env); } catch { /* reported as unverifiable */ }
     return { ...place, expected: expected.version, actual: entries.map(row => row.version).join(',') || null,
       folders: entries.map(row => row.installPath).filter(folder => path.isAbsolute(folder ?? '')), verified: false, error: error.message };
   }
@@ -399,10 +405,19 @@ export async function installPack(input, overrides = {}) {
   const options = { home: os.homedir(), env: process.env, profiles: [], removePlaces: [], watcherConfigs: {}, ...input };
   const host = { processes: processTable, cwdOf, restartWatcher, verifyDrain, closeDrain, ...overrides };
   const processes = host.processes;
+  const uid = process.getuid();
   host.processes = () => {
     try {
       const rows = processes();
-      if (!Array.isArray(rows) || rows.some(row => !row.state?.startsWith('Z') && !row.command?.trim())) throw new Error('process commands unavailable');
+      if (!Array.isArray(rows)) throw new Error('process commands unavailable');
+      const unknown = rows.filter(row => (row.uid === undefined || row.uid === uid) && !row.state?.startsWith('Z') && !row.command?.trim());
+      if (unknown.length) {
+        const current = processes();
+        if (!Array.isArray(current) || unknown.some(row => current.some(next =>
+          next.pid === row.pid && (!row.procStart || !next.procStart || next.procStart === row.procStart)))) {
+          throw new Error('process commands unavailable');
+        }
+      }
       return rows;
     } catch (error) { throw Object.assign(error, { waiting: true }); }
   };
@@ -472,7 +487,12 @@ export async function installPack(input, overrides = {}) {
       for (const dir of roots) {
         const workers = readJson(path.join(dir, 'workers.json'));
         if (!workers || typeof workers !== 'object' || Array.isArray(workers)) throw new Error(`invalid product registry: ${dir}`);
-        const value = readJson(path.join(dir, 'control.json'));
+        let value;
+        try { value = readJson(path.join(dir, 'control.json')); }
+        catch (error) {
+          if (error.code !== 'ENOENT' || dir === root) throw error;
+          throw new Error(`missing control.json in ${dir}: remove the directory if it was only a trial, or restore control.json for the product`);
+        }
         if (!value || typeof value !== 'object' || Array.isArray(value) || !['active', 'draining', 'idle'].includes(value.state) ||
             value.halt !== undefined && typeof value.halt !== 'boolean') throw new Error(`invalid product control: ${dir}`);
       }

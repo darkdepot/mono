@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import childProcess, { execFileSync, spawnSync } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
-import { atomicJson } from './runtime.mjs';
+import { atomicJson, processTable } from './runtime.mjs';
 import { installPack } from './pack-install.mjs';
 import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS } from './qa-publication.mjs';
 import { openQaPass, publishPassFile, recordStep, settlePass } from './qa-progress.mjs';
@@ -105,6 +106,10 @@ if(tool==='claude') {
   const ref=args[args.indexOf('--ref')+1];fs.mkdirSync(profile,{recursive:true,verbatimSymlinks:true});fs.writeFileSync(path.join(profile,'config.toml'),'[marketplaces.mono-marketplace]\\nsource_type = "git"\\nsource = "https://github.com/darkdepot/mono.git"\\nref = "'+ref+'"\\n');process.exit(0);
  }
  if(args[1]==='list'){
+  const listFault=process.env.PACK_CODEX_LIST_FAULT;
+  if(listFault?.startsWith('timeout')){setTimeout(()=>{},5000);return}
+  if(listFault==='invalid-json'){console.log('{');process.exit(0)}
+  if(listFault==='refused'){console.error('fixture Codex refusal');process.exit(19)}
   let list=[];if(fs.existsSync(path.join(profile,'config.toml'))){const folder=installed();if(fs.existsSync(folder))list=[{pluginId:'mono@mono-marketplace',enabled:true,version:fs.readFileSync(path.join(folder,'VERSION'),'utf8').trim(),source:{source:'local',path:folder}}]}
   if(fault.codexLocal)list.push({pluginId:'mono@mono-dev',version:'0.0.0',source:{source:'local',path:'/local/codex-mono'}});
   console.log(JSON.stringify({installed:list}));process.exit(0);
@@ -136,7 +141,7 @@ if(tool==='claude') {
 const a=process.argv.slice(2),stamp='Mon Jan  1 00:00:00 2024';
 const group=process.env.PACK_REAL_GROUPS?require('child_process').execFileSync('/usr/bin/python3',['-I','-S','-c','import os,sys; print(os.getpgid(int(sys.argv[1])))',String(process.ppid)],{encoding:'utf8'}).trim():process.ppid;
 if(a.includes('-p')) {try{process.kill(Number(a[a.indexOf('-p')+1]),0);console.log(stamp)}catch{process.exit(1)}}
-else if(a.join(' ').includes('ppid='))console.log(process.ppid+' 1 '+group+' S '+stamp);
+else if(a.join(' ').includes('ppid='))console.log(process.ppid+' 1 '+group+' S '+process.getuid()+' '+stamp);
 else if(a.join(' ').includes('lstart='))console.log(process.ppid+' '+stamp);
 else console.log(process.ppid+' node');
 `;
@@ -160,6 +165,19 @@ function addClaudeProfile(f, place, tag = 'v1.0.0') {
   atomicJson(path.join(place, 'plugins/known_marketplaces.json'), { 'mono-marketplace': entry });
   atomicJson(path.join(place, 'plugins/installed_plugins.json'), { plugins: { 'mono@mono-marketplace': [{ scope: 'user', installPath: folder, version: prior.version, gitCommitSha: prior.sha }] } });
 }
+
+test('processTable reports the current process uid and start identity', t => {
+  let rows;
+  try { rows = processTable(); }
+  catch (error) {
+    if (error.code === 'EPERM' || error.code === 'EACCES') return t.skip('sandbox does not allow ps');
+    throw error;
+  }
+  const self = rows.find(row => row.pid === process.pid);
+  assert.equal(self?.uid, process.getuid());
+  assert.equal(self.ppid, process.ppid);
+  assert.ok(self.procStart);
+});
 
 test('installs the released version in every auto-discovered profile and Codex; verifies fresh sessions before unhalt', async t => {
   const f = fixture(t), result = await f.run();
@@ -218,6 +236,94 @@ test('live or paused holders wait without installing; dead entries are named and
     assert.deepEqual(result.holders.map(h => [h.product, h.issue, h.state]), [['mono', 'MONO-900', state]]);
     assert.deepEqual(fs.readFileSync(registry), bytes);
     if (state !== 'dead') assert.ok(!f.calls().some(c => ['update', 'add'].includes(c.args[1])));
+  });
+});
+
+test('admission waits only for unconfirmed live processes of the installing user', async t => {
+  const own = { pid: 12345, procStart: 'Mon Jan  1 00:00:00 2024', uid: process.getuid(), command: '', state: 'S' };
+  for (const [scenario, snapshots, expected] of [
+    ['other user', [[{ ...own, uid: own.uid + 1 }]], 'admitted'],
+    ['zombie', [[{ ...own, state: 'Z' }]], 'admitted'],
+    ['exited', [[own], []], 'admitted'],
+    ['reused pid', [[own], [{ ...own, procStart: 'Mon Jan  1 00:00:01 2024' }]], 'admitted'],
+    ['same process', [[own], [{ ...own, command: 'now visible' }]], 'waiting'],
+    ['old fixture row', [[{ ...own, uid: undefined }], [{ ...own, uid: undefined }]], 'waiting'],
+    ['repeat failed', [[own], new Error('second process table unavailable')], 'waiting'],
+    ['repeat invalid', [[own], null], 'waiting'],
+  ]) await t.test(scenario, async t => {
+    const f = fixture(t);
+    let reads = 0;
+    f.host.processes = () => {
+      const rows = snapshots[reads++];
+      if (rows instanceof Error) throw rows;
+      return rows;
+    };
+    const result = await f.run({ checkAdmission: true });
+    assert.equal(result.outcome, expected, JSON.stringify(result));
+    assert.equal(result.code, expected === 'waiting' ? 2 : 0);
+    assert.equal(reads, snapshots.length);
+    if (expected === 'waiting') assert.match(result.reason, /process commands unavailable|second process table unavailable/);
+    assert.ok(!f.calls().some(row => ['update', 'install', 'add'].includes(row.args[1])));
+  });
+});
+
+test('an unreadable command of another user still counts toward holder liveness', async t => {
+  const f = fixture(t);
+  const packRoot = path.join(f.env.CODEX_HOME, 'plugins/cache/mono-marketplace/mono/1.0.0');
+  atomicJson(path.join(f.root, 'workers.json'), {
+    'MONO-900': { issue: 'MONO-900', attempt: 1, packRoot, pid: 12345, processGroup: 12345 },
+  });
+  f.host.processes = () => [{ pid: 12346, group: 12345, uid: process.getuid() + 1, command: '', state: 'S' }];
+  const result = await f.run();
+  assert.equal(result.outcome, 'waiting', JSON.stringify(result));
+  assert.deepEqual(result.holders.map(row => [row.issue, row.state]), [['MONO-900', 'live']]);
+  assert.ok(!f.calls().some(row => ['update', 'install', 'add'].includes(row.args[1])));
+});
+
+test('Codex list retries a timeout once per read and inspect keeps the first error', async t => {
+  for (const [scenario, faults, expectedCalls, expectedOutcome, reason] of [
+    ['first call times out', ['timeout'], 4, 'admitted', null],
+    ['timeout reported by signal', ['timeout-signal'], 4, 'admitted', null],
+    ['second timeout outside inspect', ['timeout', 'timeout'], 3, 'stopped', /ETIMEDOUT/],
+    ['first timeout inside inspect', [null, null, 'timeout'], 4, 'admitted', null],
+    ['second timeout inside inspect', [null, null, 'timeout', 'timeout'], 4, 'admitted', /ETIMEDOUT/],
+    ['parse error inside inspect', [null, null, 'invalid-json'], 3, 'admitted', /JSON|Unexpected/],
+    ['Codex refusal inside inspect', [null, null, 'refused'], 3, 'admitted', /fixture Codex refusal/],
+  ]) await t.test(scenario, async t => {
+    const f = fixture(t);
+    fs.writeFileSync(path.join(f.env.CODEX_HOME, 'config.toml'),
+      '[marketplaces.mono-marketplace]\nsource_type = "git"\nsource = "https://github.com/darkdepot/mono.git"\nref = "v1.0.0"\n');
+    const listArgs = ['plugin', 'list', '--json'];
+    const original = childProcess.execFileSync;
+    let calls = 0;
+    t.mock.method(childProcess, 'execFileSync', (file, args, options) => {
+      if (file !== 'codex' || args.join(' ') !== listArgs.join(' ')) return original(file, args, options);
+      assert.equal(options.timeout, 120_000);
+      const fault = faults[calls++];
+      try {
+        return original(file, args, { ...options,
+          ...(fault?.startsWith('timeout') ? { timeout: 500 } : {}),
+          env: { ...options.env, PACK_CODEX_LIST_FAULT: fault ?? '' },
+        });
+      } catch (error) {
+        if (fault === 'timeout-signal' && error.code === 'ETIMEDOUT') delete error.code;
+        throw error;
+      }
+    });
+    syncBuiltinESMExports();
+    t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+    const result = await f.run({ tag: 'v1.0.0', checkAdmission: true });
+    assert.equal(result.outcome, expectedOutcome, JSON.stringify(result));
+    const codex = result.places.find(place => place.kind === 'codex');
+    if (expectedOutcome === 'stopped') assert.match(result.reason, reason);
+    else if (reason) {
+      assert.equal(codex.verified, false);
+      assert.match(codex.error, reason);
+    } else {
+      assert.equal(codex.actual, '1.0.0');
+      assert.equal(codex.verified, true);
+    }
+    assert.equal(f.calls().filter(row => row.tool === 'codex' && row.args.join(' ') === listArgs.join(' ')).length, expectedCalls);
   });
 });
 
@@ -589,6 +695,10 @@ test('bootstrap never repairs missing or corrupt state in another product', asyn
     else fs.rmSync(path.join(other, missing + '.json'));
     const result = await f.run();
     assert.equal(result.outcome, 'stopped');
+    if (missing === 'control') {
+      assert.ok(result.reason.includes(other));
+      assert.match(result.reason, /remove the directory.*restore control\.json/);
+    }
     if (missing === 'corrupt') assert.equal(fs.readFileSync(path.join(other, 'workers.json'), 'utf8'), '{');
     else assert.equal(fs.existsSync(path.join(other, missing + '.json')), false);
     assert.equal(f.calls().length, 0);
