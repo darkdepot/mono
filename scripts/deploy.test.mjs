@@ -56,7 +56,7 @@ if(name==='gh') {
   if(s.mergeLost){ s.mergeLost=false; s.merged=true; fail('connection reset'); } s.merged=true; send({}); }
  const endpoint=a.find(x=>x.startsWith('repos/'));
  if(a[1]==='graphql') {
-  if(s.advanceOnSnapshot&&!s.advanced){s.clock+=600001;s.advanced=true;}
+  if(s.advanceOnSnapshot&&!s.advanced){s.clock+=s.advanceOnSnapshot===true?600001:s.advanceOnSnapshot;s.advanced=true;}
   if(s.writeOnSnapshot&&!s.wroteOnSnapshot){fs.writeFileSync(s.writeOnSnapshot.file,s.writeOnSnapshot.body);s.wroteOnSnapshot=true;}
   const q=a.find(x=>x.startsWith('query='));
   if(q.includes('reviewThreads')) send({data:{repository:{pullRequest:{reviewThreads:conn(s.threads)}}}});
@@ -1942,6 +1942,16 @@ test('MONO-673: a failed final read waits with the GitHub reason and can retry t
   f.mutate(s => { delete s.reviewCommentsError; });
   assert.equal((await f.call('merge', { workerAttempt: 1 })).state, 'merged');
   assert.equal(merges(f), 1);
+});
+
+test('MONO-673: an AFK browser approval expiring during the final read prevents merge', async t => {
+  const f = fixture(t);
+  guarded(f);
+  f.mutate(s => { s.onLandingCheck = { state: { advanceOnSnapshot: 2_000 } }; });
+
+  const result = await f.call('merge', { afk: true, browserReady: { id: 'old', at: T - 599_000 } });
+  assert.equal(result.state, 'waiting-morning');
+  assert.equal(merges(f), 0);
 });
 
 function lateFixture(comment = pr437) {

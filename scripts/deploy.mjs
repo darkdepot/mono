@@ -376,9 +376,14 @@ export async function runDeploy(command, request, clock = {}) {
       }
       const other = runs.map(({ row }) => row).find(row => row.head !== request.head && !row.closedAt);
       need(!other, 'another deploy run is open');
+      const browserApprovalFresh = mark => {
+        const at = stamp(mark?.at), time = now();
+        return Number.isFinite(at) && at <= time && time - at <= 600_000;
+      };
+      const browserWait = { state: 'waiting-morning', outcome: null, reason: 'browser with Vercel login not ready' };
       const browserReady = target => {
         const current = domain(target), mark = Array.isArray(request.browserReady) ? request.browserReady.find(mark => mark.target === target.index) : request.browserReady;
-        if (!mark || mark.id !== current.id || !Number.isFinite(stamp(mark.at)) || now() - stamp(mark.at) > 600_000 || stamp(mark.at) > now()) return false;
+        if (mark?.id !== current.id || !browserApprovalFresh(mark)) return false;
         target.browserReady = mark; return true;
       };
       if (!run) {
@@ -401,7 +406,7 @@ export async function runDeploy(command, request, clock = {}) {
         const rb = rollback(target);
         if (target.recipe.kind === 'vercel') {
           await flagMatches(target, !rb || rb.phase === 'awaiting-prod');
-          if (request.afk && !pr.merged && !browserReady(target)) return { state: 'waiting-morning', outcome: null, reason: 'browser with Vercel login not ready' };
+          if (request.afk && !pr.merged && !browserReady(target)) return browserWait;
         }
         if (rb) {
           need(request.fix === rb.issue && request.issue === rb.issue, 'product on rollback; only recorded repair Issue allowed');
@@ -416,6 +421,7 @@ export async function runDeploy(command, request, clock = {}) {
       const bindRepairs = () => { for (const { target, rb, attempt } of repairs) { rb.fix = attempt; save(rollbackFile(target), rb); } };
       if (pr.merged) bindRepairs();
       if (!pr.merged) {
+        const afkWebTargets = request.afk ? run.targets.filter(target => target.recipe.kind === 'vercel') : [];
         const snapshot = readShipSnapshot(request.repo, binding.pr, Infinity, binding.bot ? 0 : null);
         need(snapshot.head === request.head && snapshot.state === 'OPEN', 'head changed; back to Ship');
         const bots = binding.bot ? shipBotChecks(config) : [];
@@ -433,7 +439,7 @@ export async function runDeploy(command, request, clock = {}) {
           const record = readJson(path.join(request.root, 'landing/guard', `${tip}.json`));
           need(guard.code === 0 || (guard.code === 1 && record.corrective?.issue === request.issue), 'landing tip is red; corrective authorization required');
         }
-        if (request.afk && run.targets.some(target => target.recipe.kind === 'vercel' && !browserReady(target))) return { state: 'waiting-morning', outcome: null, reason: 'browser with Vercel login not ready' };
+        if (afkWebTargets.some(target => !browserReady(target))) return browserWait;
         // MONO-529 (finding 6): QA is read again right before the merge; a pass started or settled on this SHA since the
         // first check holds it, and gate.json keeps the lists of this last check. The task mutexes of every task the gate
         // may consult (this task and its project's tasks) are held from that check through `gh pr merge`, so no host
@@ -441,7 +447,7 @@ export async function runDeploy(command, request, clock = {}) {
         let lateGated = false, lateDigest = null;
         const late = underQaMutex(snapshot => {
           // Waiting for a busy task must not outlive the browser approval of an AFK merge.
-          if (request.afk && run.targets.some(target => target.recipe.kind === 'vercel' && !browserReady(target))) return { state: 'waiting-morning', outcome: null, reason: 'browser with Vercel login not ready' };
+          if (afkWebTargets.some(target => !browserReady(target))) return browserWait;
           lateGated = gated(); lateDigest = recipeDigest();
           const refusal = qaRefusal(snapshot);
           if (!refusal && lateGated) keepQaAdmission(snapshot);
@@ -473,6 +479,7 @@ export async function runDeploy(command, request, clock = {}) {
             }
             need(sameHead, 'head changed or PR closed; back to Ship');
             need(!refusal, refusal);
+            if (afkWebTargets.some(target => !browserApprovalFresh(target.browserReady))) return browserWait;
             cli('gh', ['pr', 'merge', String(binding.pr), '--repo', request.repo, '--squash', '--match-head-commit', request.head]);
           });
           if (waiting) return waiting;
