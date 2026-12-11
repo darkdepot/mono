@@ -132,7 +132,10 @@ commands take `--root <state> --issue <KEY> --head <SHA> [--scope task|project]`
    settles progress when present. The report carries the launch id and video path.
 3. The tester publishes every verdict, including `failed` and `unverified`.
    GPT uses its separate publication turn. On Claude, continue the same helper
-   by id with the task from `publication-claude-begin`. In an owner session,
+   by id with the task from `publication-claude-begin`. After the pass closes,
+   that command verifies the model and the complete report returned in the
+   helper's session journal. It records the verdict next to the launch and
+   removes any previous publication confirmation for that launch. In an owner session,
    the tester saves, publishes and reads back within that session. Use
    `publication-body --launch-id <id>` for the comment body.
    It emits the saved report and certificate in two backtick fences, with each
@@ -157,7 +160,9 @@ commands take `--root <state> --issue <KEY> --head <SHA> [--scope task|project]`
    --downloaded-file <downloaded path>`. For `no-behavior`, omit the attachment
    flags and supply `--ship-report <file>` for Ship if the saved expectations
    lack the read-back Ship certificate. The command checks the short certificate
-   and recorded omission reason.
+   and recorded omission reason. For a Claude helper it also requires a matching
+   final verification of the helper and the saved report. The confirmation
+   binds the final verification's SHA-256, which admission checks again.
 
 A failed read-back or upload gives «не опубликовано». On a failed recheck of
 the same launch the command removes that launch's previous confirmation. To

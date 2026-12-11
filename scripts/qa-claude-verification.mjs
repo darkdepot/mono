@@ -1,0 +1,80 @@
+import fs from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
+import { verifyClaudeQaLog } from './agent-launch.mjs';
+import { qaPublicationTask, readFences } from './qa-publication.mjs';
+
+const incomplete = 'журнал не охватывает проверку';
+const differs = 'отчёт помощника и сохранённый различаются';
+
+function messageText(row) {
+  const content = row.message?.content;
+  if (typeof content === 'string') return content;
+  return Array.isArray(content)
+    ? content.filter(part => part?.type === 'text' && typeof part.text === 'string').map(part => part.text).join('\n')
+    : '';
+}
+
+function fencedReports(text) {
+  return readFences(text).flatMap(block => {
+    try {
+      const value = JSON.parse(block);
+      return value && (Object.hasOwn(value, 'launchId') || Object.hasOwn(value, 'certificate')) ? [value] : [];
+    } catch { return []; }
+  });
+}
+
+function returnedReport(rows, agentId, session, launch) {
+  let launched = false;
+  let checking = false;
+  let publishing = false;
+  let reports = [];
+  const launchMarker = `mono-qa launch: ${launch.id}`;
+  const checkMarker = `mono-qa check: ${launch.id}`;
+  const video = `mono-qa video: ${launch.mainVideo ?? launch.videoOmissionReason}`;
+  const publication = qaPublicationTask(launch);
+  for (const row of rows) {
+    if (row.agentId !== agentId || (row.session_id ?? row.sessionId) !== session) continue;
+    if (row.type === 'user') {
+      const body = messageText(row);
+      if (!body.trim()) continue; // Tool results are user-role records, not tasks.
+      const lines = body.split(/\r?\n/u);
+      const check = lines.some(line => line.startsWith('mono-qa check: '));
+      if (!launched) {
+        launched = lines[0] === launchMarker;
+      } else if (reports.length) {
+        if (check || (!publishing && !lines.includes(publication))) throw new Error(incomplete);
+        publishing = true;
+      } else if (check) {
+        checking = lines.includes(checkMarker) && lines.includes(video) && /\bmono:qa\b/u.test(body);
+      } else if (lines.includes(publication)) {
+        throw new Error(incomplete);
+      }
+    } else if (row.type === 'assistant' && checking && !publishing && row.message?.model !== '<synthetic>') {
+      const { content, stop_reason: stop } = row.message ?? {};
+      // Native transcripts can omit the stop reason. Require terminal text with closed fences
+      // and discard it if the assistant subsequently continues with tools or other text.
+      const terminal = (stop == null || stop === 'end_turn') &&
+        !(Array.isArray(content) && content.some(part => part?.type === 'tool_use' || part?.type === 'server_tool_use'));
+      reports = terminal ? fencedReports(messageText(row)) : [];
+    }
+  }
+  if (!reports.length) throw new Error(incomplete);
+  if (reports.length !== 1) throw new Error(differs);
+  return reports[0];
+}
+
+export function verifyClaudeQaPassLog(log, agentId, launch, report) {
+  let model = null;
+  try {
+    const transcript = fs.readFileSync(log, 'utf8');
+    const proof = verifyClaudeQaLog(log, agentId, launch);
+    if (fs.readFileSync(log, 'utf8') !== transcript) throw new Error('журнал изменился во время итоговой сверки');
+    model = proof.model;
+    const rows = transcript.split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
+    const returned = returnedReport(rows, agentId, proof.session, launch);
+    if (returned.launchId !== launch.id || !isDeepStrictEqual(returned, report)) throw new Error(differs);
+    return { model };
+  } catch (error) {
+    return { model, reason: error.code ? 'журнал запущенного помощника Claude прочитать не удалось' : error.message };
+  }
+}
