@@ -1153,6 +1153,8 @@ test('D1: native Claude auth retains Unix login identity without inheriting work
 });
 test('D2: Codex uses isolated auth-only home and rejects forbidden observed tool surfaces',async t=>{
  const scratch=fs.mkdtempSync(path.join(os.tmpdir(),'mono-isolation-test-'));t.after(()=>fs.rmSync(scratch,{recursive:true,force:true}));
+ const configHome=process.env.CODEX_HOME;process.env.CODEX_HOME=path.join(scratch,'source-home');
+ t.after(()=>{if(configHome===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=configHome;});
  const route=resolveReviewRoles({},packRoot)['code-review'];
  const schemaFile=path.join(packRoot,'skills/code-review/reviewer.schema.json');
  const invocation=roleInvocation('code-review',route,{scratch,worktree:os.tmpdir(),schemaFile});

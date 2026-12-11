@@ -1073,6 +1073,10 @@ if (engine === 'claude') {
   const proof = JSON.parse(fromLive.stdout);
   assert.equal(proof.model, next);
   assert.equal(proof.effort, effort);
+  f.write('catalog-spec.json', { bundled, offline: true });
+  const offline = run('codex', 'claude', 'approve');
+  assert.equal(offline.status, 0, offline.stderr);
+  assert.equal(JSON.parse(offline.stdout).model, next);
   const launched = fs.readFileSync(launches, 'utf8');
   const catalog = JSON.parse(launched.trim().split('\n').at(-1)).catalog;
   assert.deepEqual(catalog.models.map(row => [row.slug, row.tool_mode, row.multi_agent_version, row.node_repl_disabled]),

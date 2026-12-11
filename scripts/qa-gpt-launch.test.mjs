@@ -234,6 +234,7 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
     fs.chmodSync(write('bin/codex', '#!/bin/sh\nexec 3<&-\nexec "${0%/*}/codex-native" "$@"\n'), 0o700);
   }
   const auth = write('auth/auth.json', {});
+  if (catalogSpec?.offline) write('auth/models_cache.json', { models: catalogSpec.cached.models });
   if (publisher === 'app only') write('auth/cache/codex_apps_tools/linear.json', {
     tools: ['linear.save_comment', 'linear.save_issue'].map(name => ({ connector_name: 'Linear', connector_id: 'test', tool: { name } })),
   });
@@ -397,12 +398,12 @@ const success = run => {
   return JSON.parse(run.stdout);
 };
 
-test('a live-only model runs terminal QA and publishes with both catalogs restricted', t => {
+test('a live-only model runs terminal QA from a fresh offline cache and publishes with tools restricted', t => {
   const qaModel = 'gpt-fixture-live';
   const bundled = { models: [{ slug: model, supported_reasoning_levels: [{ effort }] }] };
   const live = { models: [{ slug: qaModel, supported_reasoning_levels: [{ effort }],
     tool_mode: 'code_mode_only', multi_agent_version: 'v2', supports_search_tool: true }] };
-  const f = fixture(t, { qaModel, catalogSpec: { bundled, live, cache: live } });
+  const f = fixture(t, { qaModel, catalogSpec: { bundled, offline: true, cached: live } });
   const { session } = success(f.launch());
   assert.equal(session.model, qaModel);
   assert.equal(session.effort, effort);

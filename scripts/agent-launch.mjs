@@ -13,7 +13,7 @@ import { checkSettingsModels } from './login-preflight.mjs';
 import { packDefaults, readSettings, roleRoute } from './settings.mjs';
 import { engineFamily, isMain, stderrInfraCause, streamFailureCause } from './runtime.mjs';
 import { U1_CODEX_FEATURES } from './codex-gpt-rights-evidence.mjs';
-import { CODEX_REVIEW_TOOL_OVERRIDES, writeCodexReviewCatalog } from './codex-review-tools.mjs';
+import { CODEX_REVIEW_TOOL_OVERRIDES, seedCodexModelCache, writeCodexReviewCatalog } from './codex-review-tools.mjs';
 import { codeScoutReads, codeScoutServer } from './scout-code-tools.mjs';
 import { GPT_DEFERRED_REASON, gptQaModeRefusal } from './qa-recipe.mjs';
 import { QA_LINEAR_TOOLS, qaPublicationPrompt } from './qa-publication.mjs';
@@ -589,10 +589,11 @@ const conclusionInstructions = [
 function isolatedCodexEnvironment(directory, temp) {
   const env = Object.fromEntries([...subscriptionEnv, 'CODEX_HOME'].filter(key => process.env[key] !== undefined)
     .map(key => [key, process.env[key]]));
-  const auth = path.join(env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'auth.json');
+  const sourceHome = env.CODEX_HOME || path.join(os.homedir(), '.codex');
   env.CODEX_HOME = path.join(directory, 'codex-home');
   fs.mkdirSync(env.CODEX_HOME, { mode: 0o700 });
-  fs.symlinkSync(auth, path.join(env.CODEX_HOME, 'auth.json'));
+  fs.symlinkSync(path.join(sourceHome, 'auth.json'), path.join(env.CODEX_HOME, 'auth.json'));
+  seedCodexModelCache(sourceHome, env.CODEX_HOME);
   if (temp) Object.assign(env, { TMPDIR: temp, TMP: temp, TEMP: temp });
   return env;
 }

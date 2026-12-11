@@ -9,7 +9,7 @@ import { digest, atomicJson, readJson, processStart, processStartEpoch, processT
 export { NETWORK_SIGNS };
 import { ensureClaudeLogin, claudeLoginFailure, LOGIN_FAILURE_REASON } from './claude-login.mjs';
 import { acquireHostSlot, SLOT_POLL_MS } from './host-slots.mjs';
-import { CODEX_REVIEW_TOOL_OVERRIDES, decodeChildBytes, writeCodexReviewCatalog } from './codex-review-tools.mjs';
+import { CODEX_REVIEW_TOOL_OVERRIDES, decodeChildBytes, seedCodexModelCache, writeCodexReviewCatalog } from './codex-review-tools.mjs';
 
 import { namesRemark } from './pr-publications.mjs';
 import { ROUND_LIMIT, helperTiming } from './timing.mjs';
@@ -323,10 +323,14 @@ export function roleInvocation(role, route, { scratch, worktree, schemaFile }) {
     role, engine: route.engine, family: route.provider.id, model: route.model, servedModel: null,
   } };
   if (route.engine === 'codex') {
+    const sourceHome = env.CODEX_HOME || path.join(os.homedir(), '.codex');
     const home = path.join(scratch, 'codex-home');
     fs.mkdirSync(home, { recursive: true, mode: 0o700 });
     const auth = path.join(home, 'auth.json');
-    if (!fs.existsSync(auth)) fs.symlinkSync(path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'auth.json'), auth);
+    if (!fs.existsSync(auth)) {
+      fs.symlinkSync(path.join(sourceHome, 'auth.json'), auth);
+      seedCodexModelCache(sourceHome, home);
+    }
     env.CODEX_HOME = home;
     const catalogFile = writeCodexReviewCatalog(route.model, route.effort, { cwd: scratch, env });
 

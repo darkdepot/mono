@@ -448,7 +448,7 @@ export async function spawnWorker(request, preparation = {}) {
   // is applied under it, with no second refresh.
   const logins = await checkLogins(modelRoutes, request.role, { transport: transport.transport });
   // MONO-548 (U5): the pinned models exist where they will run (the Codex catalog, the pack's Claude list); applied with the logins.
-  const models = checkModels(modelRoutes, { packRoot: request.packRoot });
+  const models = checkModels(modelRoutes, { packRoot: request.packRoot, transport: transport.transport });
   // U4: a worker and its code reviewer of one family are allowed and named in the launch record.
   const family = engineFamily(modelRoutes.roles[request.role]?.engine);
   const sameFamily = family && family === engineFamily(modelRoutes.roles["code-review"]?.engine) ? family : null;

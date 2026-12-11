@@ -21,6 +21,7 @@ const reviewer = roles['code-review'].gpt.model;
 const next = 'gpt-fixture-live';
 const bundled = { models: [row(current, ['high', 'medium']), row('bundled-only', ['high'])], source: 'bundled' };
 const live = { models: [row(current, ['high', 'xhigh'], 'live'), row(next, ['high'], 'live')], source: 'live' };
+const cachedLive = { models: live.models };
 
 function cli(t, { cached, ...spec }) {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-model-lists-'));
@@ -56,7 +57,7 @@ const cases = [
   ['bundled command failed', { live, cache: live }, next, 'high', live],
   ['both commands failed', {}, next, 'high', /списки моделей Codex недоступны/],
   ['offline fallback with stale cache', { bundled, live: bundled, cached: live }, next, 'high', /живой список недоступен/],
-  ['offline CLI returns its fresh cache', { bundled, live, cached: live }, next, 'high', live],
+  ['offline CLI returns its fresh cache', { bundled, offline: true, cached: live }, next, 'high', cachedLive],
   ['same slugs with different efforts', { bundled, live, cache: { models: [live.models[0], row(next, ['low'])] } },
     next, 'high', /живой список недоступен/],
   ['cache confirms live despite model order and instruction differences',
@@ -83,6 +84,25 @@ test('the worker before registration and the settings check use the same admissi
       assert.equal(logins, 1);
     }
   });
+});
+
+test('the Claude worker uses the default Codex catalog for the PR remark checker', async t => {
+  const { cwd, env } = cli(t, { bundled, offline: true, cached: live });
+  const home = path.join(cwd, 'unrelated-default-home');
+  const homeProfile = path.join(home, '.codex');
+  fs.mkdirSync(homeProfile, { recursive: true });
+  fs.writeFileSync(path.join(homeProfile, 'models_cache.json'), JSON.stringify(bundled));
+  env.HOME = home;
+  const role = 'code-review-checker', route = routeFor(next, 'high');
+  const roles = { [role]: route };
+  const login = async () => true;
+  const catalogOptions = { packRoot, env };
+  const check = (workerTransport) => checkModels({ roles, workerTransport }, catalogOptions).refusal;
+  const settings = transport => checkSettingsModels([[role, route]], { ...catalogOptions, transport, login });
+  assert.equal(check('codex-cli'), null);
+  assert.deepEqual((await settings('codex-cli')).errors, []);
+  assert.match(check('claude-cli'), /нет ни во встроенном, ни в живом списке/);
+  assert.match((await settings('claude-cli')).errors.join('\n'), /нет ни во встроенном, ни в живом списке/);
 });
 
 // These are the two pre-existing serializers and restrictions. Different instructions
@@ -135,11 +155,6 @@ test('the code reviewer validates the route and rewrites all selected catalog en
       if (priorHome === undefined) delete process.env.CODEX_HOME;
       else process.env.CODEX_HOME = priorHome;
     });
-    if (spec.cached) {
-      const isolated = path.join(cwd, 'codex-home');
-      fs.mkdirSync(isolated);
-      fs.cpSync(path.join(env.CODEX_HOME, 'models_cache.json'), path.join(isolated, 'models_cache.json'), { recursive: true });
-    }
     const invoke = () => roleInvocation('code-review', routeFor(model, effort),
       { scratch: cwd, worktree: cwd, schemaFile: 'unused.json' });
     const catalogFile = path.join(cwd, 'models.json');
@@ -147,8 +162,15 @@ test('the code reviewer validates the route and rewrites all selected catalog en
       assert.throws(invoke, expected);
       assert.ok(!fs.existsSync(catalogFile));
     } else {
-      assert.ok(invoke().args.includes(`model_catalog_json=${JSON.stringify(catalogFile)}`));
+      const command = invoke();
+      assert.ok(command.args.includes(`model_catalog_json=${JSON.stringify(catalogFile)}`));
       assert.equal(fs.readFileSync(catalogFile, 'utf8'), reviewBytes(expected));
+      if (spec.offline) {
+        const sourceCache = path.join(env.CODEX_HOME, 'models_cache.json');
+        const roleCache = path.join(command.env.CODEX_HOME, 'models_cache.json');
+        assert.ok(fs.lstatSync(roleCache).isFile(), 'the isolated role has its own cache file');
+        assert.deepEqual(fs.readFileSync(roleCache), fs.readFileSync(sourceCache));
+      }
     }
   });
 });

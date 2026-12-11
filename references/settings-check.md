@@ -49,7 +49,8 @@ models and the probe reports «живой список недоступен» fo
 from the bundled list. For Claude, the probe uses the pack's
 `models.claudeModels`. It then checks the subscription login for each
 profile used by the changed routes. A Claude CLI worker and the process that
-checks its PR remarks use the default profiles. Review route changes also
+checks its PR remarks use the default profiles, including the default Codex
+catalog when the PR remark checker runs on Codex. Review route changes also
 check the existing constraints for the reviewer and checker as a pair.
 An explicit `orchestration.transport` in the main settings file can conflict
 with the selected family of `worker-default` or `worker-complex`. A change

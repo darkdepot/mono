@@ -2242,6 +2242,8 @@ Mono confirms the live list by matching the model identifiers and supported
 reasoning levels against `models_cache.json` in the same Codex profile. When a
 model is in both lists, the live entry decides which efforts are supported. If
 the live list is unavailable, the bundled list can still admit a model.
+Checks use the profile of each role, including the PR remark checker.
+Isolated Codex sessions start with a private copy of their account's model cache.
 For launches that use a catalog file, Mono keeps the bundled file as the base
 when it contains the selected model. It substitutes the live entry if the effort
 is only available there and uses the live catalog as the base for live-only models.

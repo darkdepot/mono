@@ -176,25 +176,41 @@ const native = route => route?.provider?.endpoint === null && route.credentialEn
   ((route.engine === 'codex' && route.provider.id === 'openai') || (route.engine === 'claude' && route.provider.id === 'anthropic'));
 const efforts = route => route.effortByRisk ? [...new Set(Object.values(route.effortByRisk))] : [route.effort];
 
-function modelProblems(role, route, claudeModels, codex) {
+function catalogByProfile(read) {
+  const catalogs = new Map();
+  return source => {
+    const key = storeKey('codex', source);
+    if (!catalogs.has(key)) catalogs.set(key, read(source));
+    return catalogs.get(key);
+  };
+}
+
+function modelProblems(role, route, claudeModels, catalog, profiles) {
   if (route.engine === 'claude') {
     if (!Object.hasOwn(claudeModels, route.model)) return [`модель ${route.model} (${role}) неизвестна этой версии пака: проверь имя или обнови пак`];
     return efforts(route).filter(effort => !claudeModels[route.model].includes(effort))
       .map(effort => `глубина ${effort} модели ${route.model} (${role}) неизвестна этой версии пака: проверь имя или обнови пак`);
   }
-  return [...new Set(efforts(route).map(effort => codexModelProblem(codex, route.model, effort)).filter(Boolean))]
-    .map(problem => `${role} (${route.model}): ${problem}`);
+  const sources = new Map(profiles.map(([source]) => [storeKey('codex', source), source]));
+  return [...sources.values()].flatMap(source => {
+    const codex = catalog(source);
+    const profile = sources.size > 1 ? `, профиль ${target('codex', source, []).profile}` : '';
+    return [...new Set(efforts(route).map(effort => codexModelProblem(codex, route.model, effort)).filter(Boolean))]
+      .map(problem => `${role} (${route.model}${profile}): ${problem}`);
+  });
 }
 
-export function checkModels(modelRoutes, { packRoot, env = process.env, catalog = codexCatalog } = {}) {
+export function checkModels(modelRoutes, { packRoot, env = process.env, catalog = codexCatalog, transport = modelRoutes?.workerTransport } = {}) {
   const routes = Object.entries(modelRoutes?.roles ?? {}).filter(([, route]) => native(route));
   const claude = routes.filter(([, route]) => route.engine === 'claude');
   const codex = routes.filter(([, route]) => route.engine === 'codex');
   const known = claude.length ? packDefaults(packRoot).models.claudeModels ?? {} : {};
   const refused = claude.flatMap(([role, route]) => modelProblems(role, route, known));
   if (codex.length && (env.MONO_MODEL_CATALOG_BIN || (probeEnabled && !env.MONO_LOGIN_PROBE_BIN))) {
-    const found = catalog(env);
-    for (const [role, route] of codex) refused.push(...modelProblems(role, route, known, found));
+    const lookup = catalogByProfile(catalog);
+    for (const [role, route] of codex) {
+      refused.push(...modelProblems(role, route, known, lookup, loginProfiles(role, env, transport === 'claude-cli')));
+    }
   }
   return { refusal: refused.length ? `model-unavailable: ${refused.join('; ')}; the attempt is not registered` : null };
 }
@@ -203,7 +219,7 @@ export function checkModels(modelRoutes, { packRoot, env = process.env, catalog 
 export async function checkSettingsModels(routes, { packRoot, env = process.env, catalog = codexCatalog, login = probeLoginStatus, transport, claudeWorker = transport === 'claude-cli', launchHost } = {}) {
   const claudeModels = packDefaults(packRoot).models.claudeModels;
   const errors = [], warnings = [], pending = new Map();
-  let catalogs;
+  const lookup = catalogByProfile(catalog);
   for (const [role, route] of routes) {
     if (!['claude', 'codex'].includes(route.engine)) continue; // Legacy reviewer engines keep their existing routes.
     const engine = route.engine, name = PROFILE[engine][2], label = `${role} (${route.model})`;
@@ -216,11 +232,11 @@ export async function checkSettingsModels(routes, { packRoot, env = process.env,
       errors.push(`${label}: нужен вход по подписке, не по API-ключу`);
       continue;
     }
-    if (engine === 'codex') catalogs ??= catalog(env);
-    const issues = modelProblems(role, route, claudeModels, catalogs);
-    if (issues.length) { errors.push(...issues); continue; }
     const localWorker = engine === 'claude' && ['worker-default', 'worker-complex', 'worker-claude'].includes(role);
-    for (const [source, use] of loginProfiles(role, env, claudeWorker, localWorker)) {
+    const profiles = loginProfiles(role, env, claudeWorker, localWorker);
+    const issues = modelProblems(role, route, claudeModels, lookup, profiles);
+    if (issues.length) { errors.push(...issues); continue; }
+    for (const [source, use] of profiles) {
       const profile = target(engine, source, [use]);
       if (!pending.has(profile.key)) pending.set(profile.key, { result: login(engine, source), routes: new Map() });
       const selected = pending.get(profile.key).routes;

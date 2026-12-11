@@ -69,6 +69,17 @@ export function readCodexModelCatalog({ cwd = process.cwd(), env = process.env, 
     missing: bundled.missing && live.missing, diagnostic: bundled.problem ?? live.problem };
 }
 
+export function seedCodexModelCache(sourceHome, isolatedHome) {
+  const source = path.join(sourceHome, 'models_cache.json');
+  // Carry the cache alongside the same account's auth, with a private copy for
+  // Codex to refresh. The isolated role can still use the bundled list without it.
+  try {
+    if (fs.lstatSync(source).isFile()) {
+      fs.copyFileSync(source, path.join(isolatedHome, 'models_cache.json'), fs.constants.COPYFILE_EXCL);
+    }
+  } catch {}
+}
+
 const supportsEffort = (row, effort) => Array.isArray(row?.supported_reasoning_levels) &&
   row.supported_reasoning_levels.some(level => level?.effort === effort);
 
