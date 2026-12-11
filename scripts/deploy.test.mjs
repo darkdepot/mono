@@ -1887,6 +1887,7 @@ test('MONO-673: a bot remark arriving during the main check prevents merge and n
 
   await assert.rejects(f.call('merge', { workerAttempt: 1 }), new RegExp(`new remarks after Ship: ${pr437.node_id}`));
   assert.equal(merges(f), 0);
+  assert.deepEqual(runFiles(f), [], 'a refused merge must not reserve the deploy queue');
 });
 
 test('MONO-673: an owner thread opened during the main check blocks a managed merge', async t => {
@@ -1939,6 +1940,7 @@ test('MONO-673: a failed final read waits with the GitHub reason and can retry t
   assert.equal(result.state, 'waiting-remarks');
   assert.match(result.lines[0], /final PR remarks read failed:.*connection reset/s);
   assert.equal(merges(f), 0);
+  assert.deepEqual(runFiles(f), []);
   f.mutate(s => { delete s.reviewCommentsError; });
   assert.equal((await f.call('merge', { workerAttempt: 1 })).state, 'merged');
   assert.equal(merges(f), 1);
@@ -1952,6 +1954,7 @@ test('MONO-673: an AFK browser approval expiring during the final read prevents 
   const result = await f.call('merge', { afk: true, browserReady: { id: 'old', at: T - 599_000 } });
   assert.equal(result.state, 'waiting-morning');
   assert.equal(merges(f), 0);
+  assert.deepEqual(runFiles(f), []);
 });
 
 function lateFixture(comment = pr437) {

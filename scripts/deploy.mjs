@@ -461,8 +461,6 @@ export async function runDeploy(command, request, clock = {}) {
             // the merge: the tester decision and the recipe fingerprint must be the checked ones.
             refreshQa();
             need(gated() === lateGated && recipeDigest() === lateDigest, 'the tester settings changed since the QA check; repeat deploy merge');
-            bindRepairs();
-            persist(); // Immutable pre-merge rollback target is read back before gh writes.
             let sameHead, refusal;
             try {
               const snapshot = readShipSnapshot(request.repo, binding.pr, Infinity, binding.bot ? 0 : null);
@@ -480,6 +478,9 @@ export async function runDeploy(command, request, clock = {}) {
             need(sameHead, 'head changed or PR closed; back to Ship');
             need(!refusal, refusal);
             if (afkWebTargets.some(target => !browserApprovalFresh(target.browserReady))) return browserWait;
+            // Only a merge that passed the last checks reserves the deploy run and rollback target.
+            bindRepairs();
+            persist(); // Immutable pre-merge rollback target is read back before gh writes.
             cli('gh', ['pr', 'merge', String(binding.pr), '--repo', request.repo, '--squash', '--match-head-commit', request.head]);
           });
           if (waiting) return waiting;
