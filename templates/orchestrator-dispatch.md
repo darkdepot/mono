@@ -13,9 +13,11 @@ Copy `modelRoutes` unchanged into launch and every preflight request. Worker
 and review roles resolve from immutable BASE config; the worker diff never
 selects its own reviewer.
 
-For pre-application append a «Предприменённые изменения» block naming the
-verified orchestrator commit and its path/sha256 table before launch. The worker
-compares `git show <sha>` blobs to that block and the snapshot manifest at start.
+For pre-application append a «Предприменённые изменения» block before launch.
+Name the pinned launch base if both it and the merged task HEAD contain all
+approved bytes. Otherwise name the verified orchestrator commit for this Issue.
+Include the path/sha256 table. At start the worker compares `git show <sha>`
+blobs from the named revision to that block and the snapshot manifest.
 
 <!-- generator:end -->
 
