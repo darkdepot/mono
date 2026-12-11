@@ -1168,17 +1168,15 @@ test("MONO-489: a read-denied mutable head receipt does not block the peer's col
     atomicJson(otherPins, { evidenceRoot: f.evidenceRoot, hostVerification: true });
     const own = await f.signedHistory(f.request(1));
     const headReceipt = path.join(f.evidenceRoot, `${f.head}.json`);
-    atomicJson(headReceipt, readJson(own.receipt));
+    const history = readJson(own.receipt);
+    atomicJson(headReceipt, history);
     const id = f.request(2).collectionId;
-    openHostRun(f.evidenceRoot, id, otherPins);
     const fd = fs.openSync(headReceipt, "r");
     try {
+      // S17 starts with a copy the host cannot read and can identify from history.
       fs.chmodSync(headReceipt, 0);
+      openHostRun(f.evidenceRoot, id, otherPins);
       assert.equal(settleHostRun(f.evidenceRoot, id, otherPins).touched, null);
-      assert.equal(fs.statSync(headReceipt).mode & 0o777, 0);
-      const second = f.request(3).collectionId;
-      openHostRun(f.evidenceRoot, second, otherPins);
-      assert.equal(settleHostRun(f.evidenceRoot, second, otherPins).touched, null);
       const stat = fs.statSync(headReceipt);
       assert.equal(stat.mode & 0o777, 0);
       assert.equal(stat.ino, fs.fstatSync(fd).ino);
@@ -1189,6 +1187,8 @@ test("MONO-489: a read-denied mutable head receipt does not block the peer's col
     const { result } = readLedger(root, issue, attempt)[0];
     assert.equal(result.status, "done");
     assert.equal(result.receiptDigest, own.receiptDigest);
+    assert.deepEqual(readJson(headReceipt), history);
+    assert.deepEqual(readJson(own.receipt), history);
   });
 });
 
