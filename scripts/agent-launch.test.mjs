@@ -259,7 +259,9 @@ test('MONO-669: Claude publication serializes continuation and never confirms an
     { agentId, sessionId: 'session', type: 'assistant', message: { model: other } },
   ].map(row => JSON.stringify(row)).join('\n'));
   const begin = agentId => submit('publication-claude-begin', '--agent-id', agentId, '--log', log(agentId));
+  const active = agentId => submit('publication-claude-active', '--agent-id', agentId, '--log', log(agentId));
   const end = token => submit('publication-claude-end', '--token', token);
+  refusal(active('agent-a'), /нет активного хода/);
   const first = success(begin('agent-a'));
   assert.equal(first.agentId, 'agent-a');
   assert.equal(first.launchId, launch.id);
@@ -270,11 +272,16 @@ test('MONO-669: Claude publication serializes continuation and never confirms an
   const linear = { comments: [{ id: 'comment', body: bodyAt(1) }], attachments: [] };
   refusal(begin('agent-a'), /уже публикует/);
   refusal(end('wrong'), /нет активного хода/);
+  refusal(active('agent-b'), /исходный помощник/);
+  const recovered = success(active('agent-a'));
+  assert.deepEqual(recovered, { launchId: launch.id, agentId: 'agent-a', turn: 1, token: first.token });
+  refusal(begin('agent-a'), /уже публикует/);
   const fakeConfirmation = { launchId: launch.id, commentId: 'comment', attachmentId: 'video' };
   for (const folder of [f.dir, path.join(pass.dir, 'publish-' + launch.id + '-1')])
     fs.writeFileSync(path.join(folder, 'task-publication.json'), JSON.stringify(fakeConfirmation));
   assert.match(qaDeliveryState(pass).reason, /не опубликовано/);
-  success(end(first.token));
+  success(end(recovered.token));
+  refusal(active('agent-a'), /нет активного хода/);
   refusal(begin('agent-b'), /исходный помощник/);
   const retry = success(begin('agent-a'));
   assert.equal(retry.turn, 2);

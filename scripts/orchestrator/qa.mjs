@@ -8,7 +8,7 @@ import { acceptScreenRemark, polishRemarks, readRemarks } from '../qa-remarks.mj
 import { validateShipCertificate } from '../ship-certificate.mjs';
 import { writeScreenCheck, writeScreenItems, writeScreenFindings, writeLiveRun } from '../review-rounds.mjs';
 import { startPass, openQaPass, recordStep, pausePass, settlePass, openPassReason, newRulesBuild, progressFile, publishPassFile } from '../qa-progress.mjs';
-import { beginQaPublication, confirmQaPublication, endQaPublication, formatQaPublication, qaPublicationPrompt, readQaLaunch } from '../qa-publication.mjs';
+import { activeClaudeQaPublication, beginQaPublication, confirmQaPublication, endQaPublication, formatQaPublication, qaPublicationPrompt, readQaLaunch } from '../qa-publication.mjs';
 import { checkOwnerQaSession, prepareAgentLaunch, verifyClaudeQaLog } from '../agent-launch.mjs';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -125,13 +125,14 @@ async function launchClaudeQa(identity, args) {
     model: route.model, effort: route.effort, recordingExtension, videoOmissionReason });
 }
 
-function beginClaudeQaPublication(identity, { agentId, log }) {
+function claudeQaPublication(identity, { agentId, log }, { active }) {
   return withTaskMutex(identity.root, identity.issue, () => {
     const launch = readQaLaunch(identity);
     if (!launch.agent) throw new Error(`qa (${launch.model}): запись запуска не относится к помощнику Claude`);
     verifyClaudeQaLog(log, agentId, launch);
     const open = openPassReason(identity.root, identity.issue, identity.head, identity.scope);
     if (open) throw new Error(open);
+    if (active) return activeClaudeQaPublication(identity, agentId);
     const turn = beginQaPublication(identity, { family: 'claude', agentId });
     return { launchId: launch.id, agentId, turn: turn.turn, token: turn.token, prompt: qaPublicationPrompt(turn) };
   });
@@ -159,6 +160,7 @@ if (isMain(import.meta.url)) {
       ' | publication-body --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id>' +
       ' | publish-gpt --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id>' +
       ' | publication-claude-begin --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --agent-id <id> --log <jsonl>' +
+      ' | publication-claude-active --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --agent-id <id> --log <jsonl>' +
       ' | publication-claude-end --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --token <token>' +
       ' | confirm-publication --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --comment-id <id> --body-file <file> [--attachment-id <id> --downloaded-file <path>] [--ship-report <file>]' +
       ' | polish-remarks --root <root> --sources <file: [{issue, head}] merged source builds> [--noise-only true]' +
@@ -198,7 +200,7 @@ if (isMain(import.meta.url)) {
       if (['start', 'settle'].includes(argv[0]) && !args.config) throw new Error(`${usage}\nmissing --config`);
       console.log(JSON.stringify(progress(argv[0], args)));
     } else if (['open', 'check-owner', 'launch-claude', 'launch-gpt', 'verify-claude', 'publication-body',
-      'publish-gpt', 'publication-claude-begin', 'publication-claude-end', 'confirm-publication'].includes(command)) {
+      'publish-gpt', 'publication-claude-begin', 'publication-claude-active', 'publication-claude-end', 'confirm-publication'].includes(command)) {
       const flags = {
         open: ['config', 'family', 'model', 'effort', 'main-video', 'video-omission-reason'],
         'check-owner': ['config', 'family', 'model', 'effort', 'launch-id'],
@@ -208,6 +210,7 @@ if (isMain(import.meta.url)) {
         'publication-body': ['launch-id'],
         'publish-gpt': ['launch-id'],
         'publication-claude-begin': ['launch-id', 'agent-id', 'log'],
+        'publication-claude-active': ['launch-id', 'agent-id', 'log'],
         'publication-claude-end': ['launch-id', 'token'],
         'confirm-publication': ['launch-id', 'comment-id', 'body-file', 'attachment-id', 'downloaded-file', 'ship-report'],
       };
@@ -223,12 +226,13 @@ if (isMain(import.meta.url)) {
         const result = await publishGptQa(publication);
         console.log(JSON.stringify(result));
         if (result.reason) process.exitCode = 1;
-      } else if (command === 'publication-claude-begin' || command === 'publication-claude-end') {
+      } else if (['publication-claude-begin', 'publication-claude-active', 'publication-claude-end'].includes(command)) {
         for (const key of flags[command]) if (!args[key]) throw new Error(`missing --${key}`);
         try {
-          const result = command === 'publication-claude-begin'
-            ? beginClaudeQaPublication(publication, { agentId: args['agent-id'], log: args.log })
-            : endQaPublication(publication, { family: 'claude', token: args.token });
+          const result = command === 'publication-claude-end'
+            ? endQaPublication(publication, { family: 'claude', token: args.token })
+            : claudeQaPublication(publication, { agentId: args['agent-id'], log: args.log },
+              { active: command === 'publication-claude-active' });
           console.log(JSON.stringify(result));
         } catch (error) { throw new Error(`не опубликовано: ${error.message}`, { cause: error }); }
       } else if (command === 'open' || command === 'check-owner') {

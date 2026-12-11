@@ -125,6 +125,20 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
         fs.writeFileSync('publication.json', JSON.stringify({ launchId: launch.id, reason: 'comment-body-mismatch' }));
         process.exit(publisher === 'refusal' ? 0 : 9);
       }
+      const startupError = {
+        'startup auth': 'Error: Not logged in',
+        'startup config': 'Error loading config.toml',
+      }[publisher];
+      if (startupError) {
+        fs.writeSync(2, startupError + ' https://linear.invalid/upload?secret=do-not-expose\\n');
+        process.exit(7);
+      }
+      if (publisher === 'startup service') {
+        fs.writeSync(1, JSON.stringify({ type: 'turn.failed', error: {
+          message: 'unexpected status 529 Overloaded https://linear.invalid/upload?secret=do-not-expose',
+        } }) + '\\n');
+        process.exit(7);
+      }
       if (publisher === 'hold') {
         const end = Date.now() + 30000;
         while (!fs.existsSync(${JSON.stringify(path.join(root, 'release-publisher'))}) && Date.now() < end)
@@ -675,5 +689,20 @@ test('MONO-669: the saved pass survives a publisher refusal and preserves its re
     assert.equal(outcome.publication.reason, 'не опубликовано: комментарий этого запуска отличается от сохранённого тела');
     assert.equal(reportCertificate(f.read(outcome.reportFile)).verdict, 'passed');
     assert.match(f.gate().reason, /не опубликовано/);
+  }
+});
+
+test('MONO-669: publication returns a safe Codex startup reason without publishing raw output', t => {
+  for (const [publisher, reason] of [
+    ['startup auth', 'Codex не авторизован'],
+    ['startup config', 'Codex не принял конфигурацию публикации'],
+    ['startup service', 'модель Codex временно перегружена'],
+  ]) {
+    const f = fixture(t, { publisher, kind: 'no-behavior' });
+    const result = f.launch({}, ['--video-omission-reason', 'Comments only']);
+    const outcome = success(result);
+    assert.equal(outcome.publication.reason, 'не опубликовано: ' + reason);
+    assert.doesNotMatch(result.stdout + result.stderr, /do-not-expose|linear\.invalid/);
+    assert.equal(reportCertificate(f.read(outcome.reportFile)).verdict, 'passed');
   }
 });

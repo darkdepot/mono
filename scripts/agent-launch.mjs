@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { checkSettingsModels } from './login-preflight.mjs';
@@ -686,15 +687,6 @@ export function requireQaCodexLinear(cwd) {
   return resolveLinearPath({ cwd, env: codexPublicationEnvironment(), mcpOnly: true });
 }
 
-// Keep the read-only lock in a host process that waits for Codex. The npm entry
-// point can execve the native binary and close every descriptor except 0–2.
-const publicationSupervisor = `
-const { spawnSync } = require('node:child_process');
-const [bin, ...args] = JSON.parse(process.argv[1]);
-const result = spawnSync(bin, args, { stdio: ['inherit', 'ignore', 'ignore'], timeout: 600000 });
-process.exitCode = result.status ?? (result.error?.code === 'ETIMEDOUT' ? 124 : 1);
-`;
-
 export async function runCodexQaPublication(turn, temp, lockFd) {
   const { dir, launch } = turn;
   const env = codexPublicationEnvironment(temp);
@@ -716,14 +708,23 @@ export async function runCodexQaPublication(turn, temp, lockFd) {
   resolveLinearPath({ ...probe, servers: listed, mcpOnly: true });
   requireCodexAppsDisabled({ ...probe, flags });
   const command = [probe.bin, ...flags, 'exec', '--json', '--ignore-rules', '--skip-git-repo-check', '-'];
-  const supervisor = spawn(process.execPath, ['--input-type=commonjs', '-e', publicationSupervisor, JSON.stringify(command)], {
-    cwd: dir, env, detached: true, stdio: ['pipe', 'ignore', 'ignore', lockFd],
+  // The native Codex entry point can close extra descriptors during execve.
+  const script = fileURLToPath(new URL('./qa-publication-supervisor.mjs', import.meta.url));
+  const supervisor = spawn(process.execPath, [script, ...command], {
+    cwd: dir, env, detached: true, stdio: ['pipe', 'pipe', 'ignore', lockFd],
   });
+  let cause = '';
+  supervisor.stdout.setEncoding('utf8').on('data', chunk => { cause += chunk; });
   supervisor.stdin.on('error', () => {});
   const closed = once(supervisor, 'close');
   supervisor.stdin.end(qaPublicationPrompt(turn, { codex: true }));
   const [code, signal] = await closed;
-  if (code !== 0) throw new Error(`ход публикации Codex завершился с ошибкой (${signal ?? code})`);
+  if (code !== 0) {
+    const reasons = { ...codexErrors, auth: 'Codex не авторизован', config: 'Codex не принял конфигурацию публикации',
+      spawn: 'не удалось запустить Codex', timeout: 'истёк срок хода публикации Codex' };
+    const reason = Object.hasOwn(reasons, cause) ? reasons[cause] : `ход публикации Codex завершился с ошибкой (${signal ?? code})`;
+    throw new Error(reason);
+  }
 }
 
 async function runSecondVoice(options) {

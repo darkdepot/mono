@@ -183,6 +183,18 @@ export function beginQaPublication(identity, { family, agentId } = {}) {
   });
 }
 
+export function activeClaudeQaPublication(identity, agentId) {
+  return withTaskMutex(identity.root, identity.issue, () => {
+    const launch = readQaLaunch(identity);
+    const state = readOptional(publicationTurnFile(identity));
+    need(launch.family === 'claude' && launch.agent && text(agentId) && (!state || state.agentId === agentId),
+      'публикацию продолжает исходный помощник Claude');
+    need(state?.family === 'claude' && Number.isSafeInteger(state.turn) && state.turn > 0 && text(state.active),
+      'нет активного хода публикации Claude');
+    return { launchId: launch.id, agentId, turn: state.turn, token: state.active };
+  });
+}
+
 export async function withGptQaPublication(identity, action) {
   const launch = readQaLaunch(identity);
   need(launch.family === 'gpt', 'публикация требует исходного тестировщика GPT');
