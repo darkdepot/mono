@@ -6,10 +6,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { runReviewRound, manualReviewInput, runRemarkCheck, remarkDigest, prRemarkFindings, parseReviewer, parseChecker, findingKey, formatReviewReport, resolveReviewRoles, roleInvocation, subscriptionStatus, reviewGit, MAX_ANSWER_BYTES } from './code-review.mjs';
-import { requiredPairings, validateModels, digest, REVIEW_PRODUCER } from './runtime.mjs';
+import { runReviewRound, manualReviewInput, runRemarkCheck, remarkDigest, prRemarkFindings, parseReviewer, parseChecker, findingKey, formatReviewReport, resolveReviewRoles, roleInvocation, runInvocation, subscriptionStatus, reviewGit, MAX_ANSWER_BYTES } from './code-review.mjs';
+import { atomicJson, processTable, readJson, requiredPairings, validateModels, digest, REVIEW_PRODUCER } from './runtime.mjs';
 import { reviewHistory, roundOutcome } from './gate.mjs';
 import { scoreCheckerProbes } from './code-review-eval.mjs';
+import { stopAttempt } from './orchestrator/retire.mjs';
+import { processTableAvailable } from './test-fixtures/fixture-processes.mjs';
 const packRoot=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 let catalogBin, originalPath;
 before(()=>{
@@ -19,6 +21,70 @@ before(()=>{
  process.env.PATH=catalogBin+path.delimiter+originalPath;
 });
 after(()=>{process.env.PATH=originalPath;fs.rmSync(catalogBin,{recursive:true,force:true});});
+
+const hostOnly = processTableAvailable() ? false : 'process table unavailable (sandbox)';
+function reviewerFile(t) {
+ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-code-review-stop-'));
+ const issue = 'MONO-777';
+ const file = path.join(root, 'consumed', `${issue}-a1`, 'collections', 'round.json');
+ const prior = process.env.MONO_REVIEW_PROCESSES_FILE;
+ t.after(() => {
+  if (prior === undefined) delete process.env.MONO_REVIEW_PROCESSES_FILE;
+  else process.env.MONO_REVIEW_PROCESSES_FILE = prior;
+  fs.rmSync(root, { recursive: true, force: true });
+ });
+ atomicJson(file, { launches: 1 });
+ process.env.MONO_REVIEW_PROCESSES_FILE = file;
+ return { root, issue, file, role: script => ({ command: process.execPath, args: ['-e', script], cwd: root, env: process.env }) };
+}
+
+test('MONO-660 real reviewer stop stamps its emptied group and retire accepts later reuse without a signal', { skip: hostOnly }, async t => {
+ const { root, issue, file, role } = reviewerFile(t);
+ const invocation = role(`
+const { spawn } = require('node:child_process');
+const worker = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000); process.send("ready")'],
+  {stdio: ['ignore', 'ignore', 'ignore', 'ipc']});
+worker.once('message', () => process.stdout.write(String(worker.pid), () => process.exit(0)));
+`);
+ const { stdout } = await runInvocation(invocation, '', 10_000);
+ const descendant = Number(stdout);
+ const saved = readJson(file);
+ const [reviewer] = saved.reviewers;
+ assert.ok(Number.isSafeInteger(descendant) && descendant > 1 && descendant !== reviewer.pid);
+ assert.ok(!processTable().some(row => row.group === reviewer.group && !row.state.startsWith('Z')),
+  'the live background child acknowledged startup, and no live member remains after close');
+ assert.ok(reviewer.stoppedEpoch >= Date.parse(reviewer.at));
+ assert.equal(reviewer.stoppedAt, new Date(reviewer.stoppedEpoch).toISOString());
+ assert.equal(saved.launches, 1);
+
+ const kill = t.mock.method(process, 'kill', () => true);
+ const procStartEpoch = Math.floor(reviewer.stoppedEpoch / 1000) * 1000 + 3_600_000;
+ const foreign = { pid: descendant, group: reviewer.group, state: 'S', procStartEpoch,
+  procStart: new Date(procStartEpoch).toISOString(), command: 'unrelated app' };
+ assert.deepEqual(await stopAttempt(root, issue, 1, {}, { readProcessTable: () => [foreign] }),
+  [`reviewer round ${reviewer.pid}`]);
+ assert.equal(kill.mock.callCount(), 0);
+});
+
+test('MONO-660 a live or unreadable reviewer group never acquires a stop stamp', { skip: hostOnly }, async t => {
+ const { file, role } = reviewerFile(t);
+ const live = role('process.stdout.write("answer")');
+ let polls = 0;
+ assert.equal((await runInvocation(live, '', 10_000, { readProcessTable() {
+  polls++;
+  const [reviewer] = readJson(file).reviewers;
+  return [{ group: reviewer.group, state: 'S' }];
+ } })).stdout, 'answer');
+ assert.ok(polls > 1, 'waits for a live member before giving up');
+ assert.ok(!Object.hasOwn(readJson(file).reviewers[0], 'stoppedAt'));
+ assert.ok(!Object.hasOwn(readJson(file).reviewers[0], 'stoppedEpoch'));
+
+ const failed = role('process.stdout.write("raw answer"); process.exitCode = 7');
+ await assert.rejects(runInvocation(failed, '', 10_000, { readProcessTable() { throw new Error('ps unavailable'); } }),
+  error => error.message === 'role failed (7); no response admitted' && error.rawAnswer === 'raw answer');
+ assert.ok(!Object.hasOwn(readJson(file).reviewers[1], 'stoppedAt'));
+ assert.ok(!Object.hasOwn(readJson(file).reviewers[1], 'stoppedEpoch'));
+});
 // Authored control-flow fixture, not live danger gold. C33 removes this label to test legacy unknowns.
 const sample={danger:false,class:'missing-validation',file:'input.mjs',anchor:'return value',line:1,title:'Invalid input is accepted',trigger:'value is negative',evidence:'input.mjs returns value without validation'};
 const transcripts=JSON.parse(fs.readFileSync(path.join(packRoot,'evals/code-review/recorded-responses.json'),'utf8'));

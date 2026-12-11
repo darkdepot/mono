@@ -1262,10 +1262,13 @@ refuses.
   for the wave to close; a record only in `landing/pending-install.json` does not hold it, and `landing-drain verify`
   reads such a retired attempt's Ship from its receipt and `retired/` archive (issue, attempt and head must agree).
 - Another attempt or none in the registry: the summary of `a<N>`'s receipt or «not in the registry», exit 0, nothing changed.
-- Order: mode, stop, plan, move, receipt, entry removed last. Every process is identified before the first signal,
-  and every signal follows a fresh check. A group must be led by its recorded pid with the recorded start (the UTC
-  epoch when recorded); a dead leader or a pid taken by another process is stopped; a dead leader with a live group,
-  or a leader outside its group, is not confirmed. The worker comes from the registry. The collector comes from
+- Order: mode, stop, plan, move, receipt, entry removed last. Signals to worker, collector, gate and reviewer groups
+  require a fresh check that the recorded pid with the recorded start leads the group. An empty group or a live pid
+  reused with a different start counts as stopped. With the leader gone, each live member is foreign if its UTC
+  start precedes the leader's recorded UTC start, or if it starts after the recorded stop stamp rounded down to the
+  second. When all live members are foreign the group is stopped without signals. A member starting in the
+  stamp's second still needs other proof. An unconfirmed group lists the pid, start and command of each live member
+  whose identity remains unconfirmed. The worker comes from the registry. The collector comes from
   `consumed/KEY-aN/collector.json`, which it writes with its readiness under `launch.lock` (so it is either seen by
   retire or starts after it and finds no entry or a retire plan); a lock in `reports/` without that record, and the
   gate named only there, count only when the process arguments name this root or the attempt's request file. The
@@ -1273,7 +1276,10 @@ refuses.
   the check refuses before any signal; its own cleanup would change `reports/`, and it launches no new gate), then the gates and reviewers of its checks (the collector passes its started file
   `consumed/KEY-aN/collections/<id>.json` as `MONO_REVIEW_PROCESSES_FILE`; the review records pid, start and group of
   each reviewer there under a lock that a later reviewer reclaims from a dead holder by pid and start, and only then
-  releases it with a token, as the collector releases its gate), host checks
+  releases it with a token, as the collector releases its gate. After role close and SIGKILL, the review waits up
+  to two seconds for the group to have no live members, ignoring zombies. An empty observation adds
+  `stoppedAt` (ISO UTC) and `stoppedEpoch` (UTC milliseconds) to the matching registration under the same lock.
+  A live member or unreadable table leaves the stop stamp absent), host checks
   through `stopHostGroup`, then the worker; passes repeat until none is live. An unconfirmed identity, or a process
   still alive after the wait, gives «снятие не завершено» with its name and exit 2; the registry entry, reports,
   `attempts.json`, plan, archive and receipt are unchanged (process logs may show the stop) and a repeat finishes,
