@@ -149,6 +149,7 @@ export function compareScreenComposition(expected, actual, { paper = false } = {
       differences.push({ point: `unavailable_states/${state}`, kind: 'visible', description: 'Сборка не подтвердила, что состояние недоступно.' });
   if (paper) {
     const groupTokens = new Set(), otherTokens = new Set(), buildLiterals = [];
+    const unmatchedTextTokens = new Set();
     const expectedLayout = node => visitLayoutFields(node.layout, expected.tokens, (ref, value) => {
       if (ref && (!object(value) || object(expected.tokens[ref])))
         (node.kind === 'group' ? groupTokens : otherTokens).add(ref);
@@ -168,10 +169,15 @@ export function compareScreenComposition(expected, actual, { paper = false } = {
       if (index < got.length) compare(`texts/${index + 1}`, entry.value, got[index].value);
       const match = matches.get(entry.value)?.pop();
       if (match) fields(entry.node, match.node, entry.point, match.node.kind === 'instance');
+      else visitLayoutFields(entry.node.layout, expected.tokens, ref => {
+        if (ref) unmatchedTextTokens.add(ref);
+      });
     });
     for (const ref of groupTokens)
       if (!otherTokens.has(ref) && owns(expected.tokens, ref) && buildLiterals.some(value => isDeepStrictEqual(value, expected.tokens[ref])))
         observedAsValue.add(ref);
+    // A literal observed on another node cannot cover an unmatched text's token.
+    for (const ref of unmatchedTextTokens) observedAsValue.delete(ref);
   } else {
     order(expected.children, actual.children, 'children');
   }

@@ -143,6 +143,24 @@ test('Paper keeps a group token finding when unmatched design text also uses the
   }
 });
 
+test('Paper keeps a token finding when only one of two texts sharing the token matches', () => {
+  const approved = screen([group(1, [
+    textNode(1, 'Buy', { shadow: shadowToken }),
+    textNode(2, 'Details', { shadow: shadowToken }),
+  ], { shadow: shadowToken })], { [shadowToken]: shadow });
+  const build = screen([group(1, [
+    textNode(1, 'Buy', { shadow }),
+    textNode(2, 'Sell', { shadow }),
+  ], { shadow })]);
+
+  assert.deepEqual(comparePaper(approved, build), [
+    { point: 'texts/2', kind: 'visible', description: 'Ожидалось "Details". Получено "Sell".' },
+    missingShadow,
+  ]);
+  build.children[0].children[1].text = 'Details';
+  assert.deepEqual(comparePaper(approved, build), []);
+});
+
 test('Paper reports extra or missing texts without comparing a missing text to another node', () => {
   const approved = screen([textNode(1, 'Buy', { color: '#fff' })]);
   assert.deepEqual(comparePaper(approved, screen([])).map(row => row.point), ['texts/count']);
