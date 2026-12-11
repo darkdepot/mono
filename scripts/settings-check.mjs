@@ -281,6 +281,7 @@ function reviewWarnings(config, packRoot, hosts = HOSTS) {
 }
 
 const SCOUT_KINDS = ['code', 'linear', 'web'];
+const MODEL_SELECTION_FIELDS = ['model', 'engine', 'transport'];
 function workerAssignments(config, packRoot) {
   const explicitTransport = config.orchestration?.transport != null;
   return ['worker-default', 'worker-complex'].map(policyRole => {
@@ -302,7 +303,7 @@ function releaseCheck(role, route, config, models, errors, warnings) {
       return false;
     }
   }
-  if (route.engine !== models.families.gpt || !['model', 'engine', 'transport'].some(field => override?.[field] !== undefined)) return true;
+  if (route.engine !== models.families.gpt || !MODEL_SELECTION_FIELDS.some(field => override?.[field] !== undefined)) return true;
   if (models.unreleasedGptRoles?.includes(role)) {
     errors.add(`${role} (${route.model}): ${GPT_DEFERRED_REASON}`);
     return false;
@@ -312,6 +313,21 @@ function releaseCheck(role, route, config, models, errors, warnings) {
     if (waiting.length) warnings.add(`${role} (${route.model}): вызов из Claude Code остановится для видов: ${waiting.join(', ')}`);
   }
   return true;
+}
+
+function checkSavedGptChoice(role, config, host, packRoot, models, errors, warnings) {
+  const override = config.models?.roles?.[role];
+  const selection = Object.fromEntries(MODEL_SELECTION_FIELDS.filter(field => override?.[field] !== undefined)
+    .map(field => [field, override[field]]));
+  if (!Object.keys(selection).length) return;
+  let route;
+  try {
+    route = routeFor(role, { models: { roles: { [role]: selection } } }, host, packRoot, models);
+  } catch {
+    // Startup keeps reporting invalid selectors. Edits still get full route validation below.
+    return;
+  }
+  if (route.engine === models.families.gpt) releaseCheck(role, route, config, models, errors, warnings);
 }
 
 async function probeRoutes(routes, errors, warnings, { packRoot, env, host, claudeWorker }) {
@@ -327,14 +343,13 @@ async function checkChangedModels(before, after, options) {
   try {
     for (const warning of workerChoiceWarnings(before, after, options)) warnings.add(warning);
     if (rewrite || selectedRoles.includes('qa') || before.projectName !== after.projectName || before.qa?.mode !== after.qa?.mode) {
-      const qa = routeFor('qa', after, 'claude-code', packRoot, defaults);
-      releaseCheck('qa', qa, after, defaults, errors, warnings);
+      checkSavedGptChoice('qa', after, 'claude-code', packRoot, defaults, errors, warnings);
     }
     // A rewrite or a repeated choice can carry an explicit route over unchanged, without a model probe.
     for (const role of defaults.unreleasedGptRoles ?? []) {
       if (!Object.hasOwn(next, role) || (!rewrite && !selectedRoles.includes(role))) continue;
       for (const host of HOSTS) {
-        releaseCheck(role, routeFor(role, after, host, packRoot, defaults), after, defaults, errors, warnings);
+        checkSavedGptChoice(role, after, host, packRoot, defaults, errors, warnings);
       }
     }
     if (errors.size) throw new Error([...errors].join('; '));

@@ -933,6 +933,29 @@ test('MONO-711: rewrite refuses a saved GPT stage or scout route without changin
   }
 });
 
+test('MONO-711: rewrite preserves existing Claude route errors and still refuses a deferred GPT family', async t => {
+  const roles = Object.fromEntries(['qa', 'stage-research', 'scout']
+    .map(role => [role, { model: 'claude-latest', effort: 'invalid' }]));
+  const f = fixture(t, oldShape({ models: { roles } }));
+  const check = await settingsCheck({ ...f.options, roles: Object.keys(roles) });
+  for (const role of Object.keys(roles)) {
+    assert.match(check.errors.join('\n'), new RegExp(`${role}: unsupported effort`));
+  }
+  await settingsApply({ ...f.options, consent: check.consent, rewrite: true });
+  assert.deepEqual(f.read().models.roles, roles);
+  assert.deepEqual((await settingsCheck({ ...f.options, roles: Object.keys(roles) })).errors, check.errors);
+
+  const choices = path.join(f.repo, CHOICES_FILE);
+  const stored = JSON.stringify({ models: { roles: { 'stage-research': { model: 'gpt-latest', effort: 'invalid' } } } });
+  fs.writeFileSync(choices, stored);
+  const before = f.bytes();
+  const shown = await settingsCheck({ ...f.options, roles: [] });
+  await assert.rejects(settingsApply({ ...f.options, consent: shown.consent, rewrite: true }),
+    /stage-research .*вынесено в отдельный проект/);
+  assert.equal(f.bytes(), before);
+  assert.equal(fs.readFileSync(choices, 'utf8'), stored);
+});
+
 test('MONO-711: apply only offers legacy routes that can follow a pack alias', async t => {
   const roles = Object.fromEntries(['stage-idea', 'stage-research', 'stage-discovery', 'stage-design',
     'stage-tech-evaluation', 'stage-handoff', 'scout', 'qa'].map(role => [role, { model: model(role, 'gpt') }]));
