@@ -14,6 +14,7 @@ export const QA_LINEAR_TOOLS = Object.freeze([
   'save_comment', 'list_comments', 'get_issue', 'prepare_attachment_upload', 'create_attachment_from_upload',
 ]);
 const RUN_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const CLAUDE_VERIFICATION_VERSION = 1;
 const publicationRefusals = Object.freeze({
   'duplicate-comment': 'в Linear несколько комментариев этого запуска',
   'comment-body-mismatch': 'комментарий этого запуска отличается от сохранённого тела',
@@ -92,7 +93,7 @@ export function recordQaLaunch({ root, issue, head, scope, family, model, effort
       mainVideo = path.join(fs.realpathSync(root), relative);
   }
   const launch = { id: crypto.randomUUID(), issue, head, scope, kind, role: 'qa', family, model, effort, mainVideo, videoOmissionReason,
-    ...(agent === undefined ? {} : { agent }) };
+    ...(agent === undefined ? {} : { agent, claudeVerificationVersion: CLAUDE_VERIFICATION_VERSION }) };
   checkLaunch(launch, { issue, head, scope }, paths.dir);
   clearConfirmation(paths.confirmation);
   atomicJson(paths.launch, launch);
@@ -162,7 +163,13 @@ function claudeVerificationFile(dir, launchId) {
   return path.join(dir, `claude-verification-${launchId}.json`);
 }
 
+function requireClaudeLaunchVersion(launch) {
+  need(launch.claudeVerificationVersion === CLAUDE_VERIFICATION_VERSION,
+    'запуск помощника Claude сделан до итоговой сверки: повторите проход с новым запуском');
+}
+
 function recordClaudeVerification(identity, launch, prior, agentId, log) {
+  requireClaudeLaunchVersion(launch);
   const { root, issue, head, scope } = identity;
   const paths = files(root, issue, head, scope);
   const bytes = fs.readFileSync(paths.report);
@@ -184,6 +191,7 @@ function recordClaudeVerification(identity, launch, prior, agentId, log) {
 }
 
 function requireClaudeVerification(identity, launch, dir, reportDigest) {
+  requireClaudeLaunchVersion(launch);
   const file = claudeVerificationFile(dir, launch.id);
   need(fs.lstatSync(file, { throwIfNoEntry: false })?.isFile(), 'нет итоговой сверки помощника Claude');
   const bytes = fs.readFileSync(file);
@@ -232,6 +240,7 @@ export function activeClaudeQaPublication(identity, agentId) {
     const state = readOptional(publicationTurnFile(identity));
     need(launch.family === 'claude' && launch.agent && text(agentId) && (!state || state.agentId === agentId),
       'публикацию продолжает исходный помощник Claude');
+    requireClaudeLaunchVersion(launch);
     need(state?.family === 'claude' && Number.isSafeInteger(state.turn) && state.turn > 0 && text(state.active),
       'нет активного хода публикации Claude');
     return { launchId: launch.id, agentId, turn: state.turn, token: state.active };

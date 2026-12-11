@@ -42,7 +42,7 @@ function returnedReport(rows, agentId, session, launch) {
       if (!launched) {
         launched = lines[0] === launchMarker;
       } else if (reports.length) {
-        if (check || !lines.includes(publication)) throw new Error(incomplete);
+        if (check || (!publishing && !lines.includes(publication))) throw new Error(incomplete);
         publishing = true;
       } else if (check) {
         checking = lines.includes(checkMarker) && lines.includes(video) && /\bmono:qa\b/u.test(body);

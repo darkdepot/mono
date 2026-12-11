@@ -96,6 +96,29 @@ test('MONO-657: early Claude model checks and a legacy receipt do not attest a s
   assert.match(f.gate().reason, /не опубликовано.*нет итоговой сверки/);
 });
 
+test('MONO-657: a pre-upgrade Claude launch cannot gain final verification from a later assignment', t => {
+  const f = fixture(t), opened = f.open('claude', { model: 'sonnet', agent: 'mono-fixture-qa' });
+  const qa = claudeHelper(f, opened);
+  const report = save(f, opened);
+  const old = { ...opened.launch };
+  delete old.claudeVerificationVersion;
+  atomicJson(f.files.launch, old);
+  qa.journal(qa.reply('Итог прежнего прохода.'), qa.assignment, qa.finished(report));
+  const evidence = readback(f, opened.launch);
+  const legacy = { launchId: old.id, commentId: evidence.commentId,
+    report: publicationDigest(fs.readFileSync(f.files.report)), certificate: publicationDigest(report.certificate),
+    attachment: { id: evidence.attachmentId, sha256: publicationDigest(fs.readFileSync(f.mainVideo)) } };
+  atomicJson(f.files.publication, legacy);
+  assert.match(f.gate().reason, /не опубликовано.*повторите проход с новым запуском/);
+  const denied = qa.begin();
+  assert.equal(denied.status, 1, denied.stdout);
+  assert.match(denied.stderr, /повторите проход с новым запуском/);
+  assert.equal(fs.existsSync(qa.verification), false);
+  assert.equal(fs.existsSync(qa.turnFile), false);
+  assert.throws(() => confirmQaPublication({ ...f, ...evidence }), /повторите проход с новым запуском/);
+  assert.match(f.gate().reason, /не опубликовано/);
+});
+
 test('MONO-657: only the completed Claude check with its full fenced report covers the pass', t => {
   const f = fixture(t), opened = f.open('claude', { model: 'sonnet', agent: 'mono-fixture-qa' });
   const qa = claudeHelper(f, opened);
@@ -189,7 +212,8 @@ test('MONO-657: every new Claude check revokes the receipt, and a publication co
   const evidence = readback(f, opened.launch);
   const old = confirmQaPublication({ ...f, ...evidence });
   const publication = qa.message('user', `<teammate-message teammate_id="orchestrator">\n${turn.prompt}\n</teammate-message>`);
-  qa.journal(qa.assignment, final, publication, qa.reply('Опубликовал этот итог.'));
+  const followUp = qa.message('user', 'Верни id созданного вложения после восстановления Linear.');
+  qa.journal(qa.assignment, final, publication, qa.reply('Жду ответа Linear.'), followUp, qa.reply('Опубликовал этот итог.'));
   qa.beginAndEnd();
   assert.equal(fs.existsSync(f.files.publication), false);
   assert.match(f.gate().reason, /не опубликовано/);
