@@ -128,7 +128,7 @@ test('remark check: a fresh read-only pass on the checker engine confirms or sen
  const calls=[];const runRole=async request=>{calls.push(request);return {response:{completed:true,verdicts:[{id:'B1',verdict:'confirmed',reason:'summary only'},{id:'T2',verdict:'needs-fix',reason:'name misleads'}]},elapsedMs:5,usage:null};};
  const result=await runRemarkCheck({worktree:f.worktree,head:f.request.head,base:f.request.base,remarks,packRoot},{runRole});
  assert.equal(calls.length,1);assert.equal(calls[0].role,'remark-check');assert.equal(calls[0].route.engine,resolveReviewRoles({},packRoot)['code-review-checker'].engine);
- assert.match(calls[0].prompt,/^# PR remark check/);assert.match(calls[0].prompt,/Greptile summary/);
+ assert.match(calls[0].prompt,/^Сроки помощника .*срок 600 с.*\n\n# PR remark check/u);assert.match(calls[0].prompt,/Greptile summary/);
  assert.deepEqual(result.verdicts.map(v=>v.verdict),['confirmed','needs-fix']);assert.deepEqual(result.remarks,remarks.map(remark=>({id:remark.id,digest:remarkDigest(remark),decision:remark.decision})));assert.equal(result.head,f.request.head);
  await assert.rejects(runRemarkCheck({worktree:f.worktree,head:f.request.head,base:f.request.base,remarks,packRoot},{runRole:async()=>({response:{completed:true,verdicts:[{id:'B1',verdict:'confirmed',reason:'r'}]}})}),/remark without verdict/);
  await assert.rejects(runRemarkCheck({worktree:f.worktree,head:f.request.head,base:f.request.base,packRoot},{runRole}),/remarks required/);

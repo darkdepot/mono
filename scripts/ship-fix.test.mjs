@@ -82,7 +82,7 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
       }
       return JSON.parse(fs.readFileSync(path.join(evidence, `${value.head}.json`), 'utf8')).receipt;
     };
-    const limit = 2; // MONO-512: «round N of 2» counts per attempt on every path
+    const limit = risk === 'risky' ? 2 : 1;
 
     // Round 1 is clean; the PR leaves draft.
     setReview(bin, { findings: [], verdict: reviewVerdict({ outcome: 'rejected', closed: true }) });
