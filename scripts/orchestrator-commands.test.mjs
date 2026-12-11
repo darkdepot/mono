@@ -150,7 +150,8 @@ async function reviewSmallFixFixture(root, scratch, { blocker = false } = {}) {
   const pins = path.join(root, "dispatch/TEST-9-a2/pins.json");
   write(pins, { evidenceRoot, worktree, workerWritableRoots: [path.join(root, "reports"), worktree] });
   const review = { ...roundOutcome(record, record.round.number, true), record };
-  const receipt = { producer: REVIEW_PRODUCER, runId: randomUUID(), pins: { file: pins }, review };
+  const receipt = { producer: REVIEW_PRODUCER, runId: randomUUID(), pins: { file: pins },
+    consistency: { passed: true, error: null }, review };
   const historyFile = path.join(evidenceRoot, "history", `${receipt.runId}.json`);
   write(historyFile, { receipt });
   return { receipt, historyFile, worktree };
@@ -214,6 +215,8 @@ test("small fix start trusts only safe findings from the named host review recei
     }
     write(historyFile, { receipt: { ...receipt, producer: "other-producer" } });
     refuse(reviewApproval, /small fix: Источник: .*producer/u);
+    write(historyFile, { receipt: { ...receipt, consistency: { passed: false, error: "head or base changed during verification" } } });
+    refuse(reviewApproval, /small fix: Источник: .*consistency/u);
     write(historyFile, { receipt });
   });
   await t.test("only explicitly safe and open actual successors qualify", async () => {

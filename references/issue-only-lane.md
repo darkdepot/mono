@@ -77,8 +77,9 @@ Verify against the current product config and the declared source:
   match the published comment ID and both QA block digests in its publication confirmation.
 - Code review requires the host's `gate-review-v3` receipt in `history/<runId>.json`
   under the evidence root identified by the named attempt's pins. Its `pins.file`
-  must match those pins. The finding must be in `receipt.review.successors` as a
-  single key or grouped member, with `dangerMaximum` strictly `false`. Match its
+  must match those pins, and its consistency check must pass. The finding must
+  be in `receipt.review.successors` as a single key or grouped member, with
+  `dangerMaximum` strictly `false`. Match its
   title and file to the visible `Находка:` line. Both paths derive from `--root`.
 
 A later owner stop or revocation still wins.

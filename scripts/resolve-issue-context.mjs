@@ -720,6 +720,8 @@ function reviewSmallFixFinding(root, [, issue, attempt, runId, key]) {
   if (receipt?.producer !== REVIEW_PRODUCER) throw new Error(`receipt.producer must be ${REVIEW_PRODUCER}`);
   if (receipt.runId !== runId) throw new Error("receipt.runId must match the named receipt");
   if (receipt.pins?.file !== pinsFile) throw new Error("receipt.pins.file must match the named Issue and attempt");
+  if (receipt.consistency?.passed !== true || receipt.consistency.error !== null)
+    throw new Error("receipt.consistency must confirm a consistent review round");
   const { successors, record } = receipt.review ?? {};
   if (!Array.isArray(successors) || !successors.some(item => item?.key === key || (Array.isArray(item?.keys) && item.keys.includes(key))))
     throw new Error("finding key is absent from receipt.review.successors");
