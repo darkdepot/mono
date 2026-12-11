@@ -617,7 +617,7 @@ function runCodexVoice(route, options) {
   const env = isolatedCodexEnvironment(cwd);
   const schema = path.join(cwd, 'conclusion.json');
   fs.writeFileSync(schema, JSON.stringify(conclusionSchema));
-  const catalogFile = writeCodexReviewCatalog(route.model, { cwd, env });
+  const catalogFile = writeCodexReviewCatalog(route.model, route.effort, { cwd, env });
   const args = [...codexArguments(route, catalogFile, 'read-only'), '--output-schema', schema, '-'];
   const prompt = fs.readFileSync(options.prompt, 'utf8');
   if (!prompt.trim()) reject(route.role, route, 'файл задания пуст');
@@ -672,7 +672,7 @@ function verifyCodexExecution(result, route, env, log) {
 export function runCodexQa(route, { workspace, output, temp, log, prompt, timeout }) {
   const env = isolatedCodexEnvironment(workspace, temp);
   let catalogFile;
-  try { catalogFile = writeCodexReviewCatalog(route.model, { cwd: workspace, env }); }
+  try { catalogFile = writeCodexReviewCatalog(route.model, route.effort, { cwd: workspace, env }); }
   catch (error) { reject(route.role, route, error.message); }
   const args = [...codexArguments(route, catalogFile, 'workspace-write'), '--cd', output,
     '-c', 'sandbox_workspace_write.network_access=false',
@@ -701,7 +701,7 @@ export async function runCodexQaPublication(turn, temp, lockFd) {
   const { dir, launch } = turn;
   const env = codexPublicationEnvironment(temp);
   const probe = { bin: 'codex', env, cwd: dir };
-  const catalogFile = writeCodexReviewCatalog(launch.model, { cwd: dir, env });
+  const catalogFile = writeCodexReviewCatalog(launch.model, launch.effort, { cwd: dir, env });
   const flags = [
     '-c', `model=${JSON.stringify(launch.model)}`, '-c', `model_reasoning_effort=${JSON.stringify(launch.effort)}`,
     '-c', `model_catalog_json=${JSON.stringify(catalogFile)}`,

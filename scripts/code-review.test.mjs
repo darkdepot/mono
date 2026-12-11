@@ -17,7 +17,7 @@ let catalogBin, originalPath;
 before(()=>{
  catalogBin=fs.mkdtempSync(path.join(os.tmpdir(),'mono-recorded-catalog-'));originalPath=process.env.PATH;
  const model=resolveReviewRoles({},packRoot)['code-review'].model;
- fs.writeFileSync(path.join(catalogBin,'codex'),`#!${process.execPath}\nif(process.argv.slice(2).join(' ')!=='debug models --bundled')process.exit(98);console.log(JSON.stringify({models:[{slug:${JSON.stringify(model)},tool_mode:'code_mode_only',apply_patch_tool_type:'freeform',multi_agent_version:'v2'}]}));\n`,{mode:0o700});
+ fs.writeFileSync(path.join(catalogBin,'codex'),`#!${process.execPath}\nif(process.argv.slice(2).join(' ')!=='debug models --bundled')process.exit(98);console.log(JSON.stringify({models:[{slug:${JSON.stringify(model)},supported_reasoning_levels:[{effort:'high'}],tool_mode:'code_mode_only',apply_patch_tool_type:'freeform',multi_agent_version:'v2'}]}));\n`,{mode:0o700});
  process.env.PATH=catalogBin+path.delimiter+originalPath;
 });
 after(()=>{process.env.PATH=originalPath;fs.rmSync(catalogBin,{recursive:true,force:true});});
@@ -570,7 +570,7 @@ test('U5: a Claude fallback refuses even a complete answer from either role',asy
  emit({type:'result',subtype:'success',is_error:false,structured_output:input.includes('# Finding checker')?data.checker:data.reviewer,modelUsage:data.stream.modelUsage});});`;
  const codex=`#!/usr/bin/env node
  const fs=require('node:fs'),path=require('node:path'),data=JSON.parse(fs.readFileSync(path.join(__dirname,'fixture.json'),'utf8'));
- if(process.argv[2]==='debug'){console.log(JSON.stringify({models:[{slug:data.model,tool_mode:'code_mode_only',apply_patch_tool_type:'freeform',multi_agent_version:'v2'}]}));process.exit(0);}
+ if(process.argv[2]==='debug'){console.log(JSON.stringify({models:[{slug:data.model,supported_reasoning_levels:[{effort:'high'}],tool_mode:'code_mode_only',apply_patch_tool_type:'freeform',multi_agent_version:'v2'}]}));process.exit(0);}
  if(process.argv[2]==='login'){console.error('Logged in using ChatGPT');process.exit(0);}
  let input='';process.stdin.on('data',d=>input+=d);process.stdin.on('end',()=>{const value=input.startsWith('Boundary audit')?{tools:['exec_command','write_stdin'],mcpServers:[]}:input.includes('# Finding checker')?data.checker:data.reviewer;
  console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify(value)}}));console.log(JSON.stringify({type:'turn.completed'}));});`;
@@ -1093,7 +1093,7 @@ test('role permissions are separate from writer transport; new pairing names rev
 test('manual CLI uses shared function, leaves tree untouched, and cannot write Linear', t=>{
  const f=fixture(t),bin=fs.mkdtempSync(path.join(os.tmpdir(),'mono-role-bin-'));t.after(()=>fs.rmSync(bin,{recursive:true,force:true}));
  const requestFile=path.join(bin,'request.json');fs.writeFileSync(requestFile,JSON.stringify(f.request));
- const fake=`#!/usr/bin/env node\nif(process.argv[2]==='debug'){console.log(JSON.stringify({models:[{slug:${JSON.stringify(resolveReviewRoles({},packRoot)['code-review'].model)}}]}));process.exit(0); }\nif(process.argv[2]==='login'){console.error('Logged in using ChatGPT');process.exit(0);}\nlet input='';process.stdin.on('data',d=>input+=d);process.stdin.on('end',()=>{if(input.startsWith('Boundary audit')){console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify({tools:['exec_command','write_stdin'],mcpServers:[]})}}));console.log(JSON.stringify({type:'turn.completed'}));return;}console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify(${JSON.stringify(review())})}}));console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:1,output_tokens:1}}));});\n`;
+ const fake=`#!/usr/bin/env node\nif(process.argv[2]==='debug'){console.log(JSON.stringify({models:[{slug:${JSON.stringify(resolveReviewRoles({},packRoot)['code-review'].model)},supported_reasoning_levels:[{effort:'high'}]}]}));process.exit(0); }\nif(process.argv[2]==='login'){console.error('Logged in using ChatGPT');process.exit(0);}\nlet input='';process.stdin.on('data',d=>input+=d);process.stdin.on('end',()=>{if(input.startsWith('Boundary audit')){console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify({tools:['exec_command','write_stdin'],mcpServers:[]})}}));console.log(JSON.stringify({type:'turn.completed'}));return;}console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify(${JSON.stringify(review())})}}));console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:1,output_tokens:1}}));});\n`;
  fs.writeFileSync(path.join(bin,'codex'),fake,{mode:0o700});const before=f.git('status','--porcelain=v1');
  const result=spawnSync(process.execPath,[path.join(packRoot,'scripts/code-review.mjs'),'--request',requestFile],{cwd:bin,env:{...process.env,PATH:bin+path.delimiter+process.env.PATH},encoding:'utf8'});
  assert.equal(result.status,0,result.stderr+result.stdout);assert.match(result.stdout,/Можно идти дальше/);assert.equal(f.git('status','--porcelain=v1'),before);assert.equal(f.git('rev-parse','HEAD'),f.request.head);
@@ -1124,7 +1124,7 @@ test('manual requests cannot silently use the caller repository when worktree is
 test('interrupting manual review kills the running role and never retries it as a fresh paid call',async t=>{
  const f=fixture(t),bin=fs.mkdtempSync(path.join(os.tmpdir(),'mono-role-interrupt-'));t.after(()=>fs.rmSync(bin,{recursive:true,force:true}));
  const requestFile=path.join(bin,'request.json'),pidFile=path.join(bin,'role.pid');fs.writeFileSync(requestFile,JSON.stringify(f.request));
- fs.writeFileSync(path.join(bin,'codex'),`#!/usr/bin/env node\nif(process.argv[2]==='debug'){console.log(JSON.stringify({models:[{slug:${JSON.stringify(resolveReviewRoles({},packRoot)['code-review'].model)}}]}));process.exit(0); }\nif(process.argv[2]==='login'){console.error('Logged in using ChatGPT');process.exit(0);}\nrequire('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{},1000);\n`,{mode:0o700});
+ fs.writeFileSync(path.join(bin,'codex'),`#!/usr/bin/env node\nif(process.argv[2]==='debug'){console.log(JSON.stringify({models:[{slug:${JSON.stringify(resolveReviewRoles({},packRoot)['code-review'].model)},supported_reasoning_levels:[{effort:'high'}]}]}));process.exit(0); }\nif(process.argv[2]==='login'){console.error('Logged in using ChatGPT');process.exit(0);}\nrequire('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{},1000);\n`,{mode:0o700});
  const child=spawn(process.execPath,[path.join(packRoot,'scripts/code-review.mjs'),'--request',requestFile,'--json'],{cwd:bin,env:{...process.env,PATH:bin+path.delimiter+process.env.PATH},stdio:['ignore','pipe','pipe']});
  let stdout='';child.stdout.on('data',chunk=>stdout+=chunk);const finished=new Promise((resolve,reject)=>{child.once('error',reject);child.once('close',code=>resolve(code));});
  t.after(()=>{try{child.kill('SIGKILL');}catch{}if(fs.existsSync(pidFile)){try{process.kill(Number(fs.readFileSync(pidFile,'utf8')),'SIGKILL');}catch{}}});
@@ -1222,7 +1222,7 @@ test('D2: real transport refuses an unsafe probe and runtime tool/MCP drift, pre
  const modeFile=path.join(bin,'mode');
  const fake=`#!/usr/bin/env node
  const fs=require('node:fs');
- if(process.argv[2]==='debug'){console.log(JSON.stringify({models:[{slug:${JSON.stringify(resolveReviewRoles({},packRoot)['code-review'].model)},tool_mode:'code_mode_only',apply_patch_tool_type:'freeform',multi_agent_version:'v2'}]}));process.exit(0);}
+ if(process.argv[2]==='debug'){console.log(JSON.stringify({models:[{slug:${JSON.stringify(resolveReviewRoles({},packRoot)['code-review'].model)},supported_reasoning_levels:[{effort:'high'}],tool_mode:'code_mode_only',apply_patch_tool_type:'freeform',multi_agent_version:'v2'}]}));process.exit(0);}
  if(process.argv[2]==='login'){console.error('Logged in using ChatGPT');process.exit(0);}
  const mode=fs.readFileSync(${JSON.stringify(modeFile)},'utf8');let input='';process.stdin.on('data',d=>input+=d);process.stdin.on('end',()=>{
  const emit=text=>{console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify(text)}}));console.log(JSON.stringify({type:'turn.completed'}));};
@@ -1346,7 +1346,7 @@ test('C59: native role stdout and stderr decode complete UTF-8 bytes before pars
  fs.writeFileSync(path.join(bin,'data.json'),JSON.stringify({model:roles['code-review'].model,reviewer:review([sample],['input.mjs',file]),checker:{completed:true,verdicts:[verdict({reason:'Negative input still passes. Evidence: ж漢😀.mjs.'})]}}));
  const fake=`#!${process.execPath}
  const fs=require('node:fs'),path=require('node:path'),engine=path.basename(process.argv[1]),data=JSON.parse(fs.readFileSync(path.join(__dirname,'data.json'),'utf8'));
- if(process.argv[2]==='debug'){const mode=fs.readFileSync(path.join(__dirname,'mode'),'utf8');if(mode.startsWith('catalog-'))(mode.includes('stdout')?process.stdout:process.stderr).write(Buffer.from([0xff]));console.log(JSON.stringify({models:[{slug:data.model,tool_mode:'code_mode_only',apply_patch_tool_type:'freeform',multi_agent_version:'v2'}]}));process.exit(0);}
+ if(process.argv[2]==='debug'){const mode=fs.readFileSync(path.join(__dirname,'mode'),'utf8');if(mode.startsWith('catalog-'))(mode.includes('stdout')?process.stdout:process.stderr).write(Buffer.from([0xff]));console.log(JSON.stringify({models:[{slug:data.model,supported_reasoning_levels:[{effort:'high'}],tool_mode:'code_mode_only',apply_patch_tool_type:'freeform',multi_agent_version:'v2'}]}));process.exit(0);}
  if(process.argv[2]==='login'){console.error('Logged in using ChatGPT');process.exit(0);}
  if(process.argv.includes('auth')){console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty',subscriptionType:'max'}));process.exit(0);}
  let input='';process.stdin.on('data',d=>input+=d);process.stdin.on('end',async()=>{

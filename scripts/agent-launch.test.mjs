@@ -24,8 +24,8 @@ const definition = fs.readFileSync(path.join(root, 'templates/stage-agent.md'), 
 const config = roles => ({ models: { roles } });
 const goodLogins = {
   login: async () => true,
-  catalog: () => ({ models: [{ slug: defaults.roles.scout.gpt.model,
-    supported_reasoning_levels: [{ effort: 'high' }, { effort: 'low' }] }] }),
+  catalog: () => ({ liveAvailable: false, bundled: { models: [{ slug: defaults.roles.scout.gpt.model,
+    supported_reasoning_levels: [{ effort: 'high' }, { effort: 'low' }] }] } }),
 };
 
 function workspace(t) {
@@ -391,10 +391,10 @@ test('MONO-711: agent-launch refuses GPT QA with a terminal recipe only in the p
 });
 
 test('model admission still rejects a bad effort, unavailable model catalog or unknown login on launch', async () => {
-  await assert.rejects(prepareAgentLaunch(scout, { ...goodLogins, catalog: () => ({ models: [] }) }), /scout.*каталоге/);
-  await assert.rejects(prepareAgentLaunch(scout, { ...goodLogins, catalog: () => ({ models: [{
+  await assert.rejects(prepareAgentLaunch(scout, { ...goodLogins, catalog: () => ({ bundled: { models: [] }, liveAvailable: false }) }), /scout.*живой список недоступен/);
+  await assert.rejects(prepareAgentLaunch(scout, { ...goodLogins, catalog: () => ({ liveAvailable: false, bundled: { models: [{
     slug: defaults.roles.scout.gpt.model, supported_reasoning_levels: [{ effort: 'low' }],
-  }] }) }), /глубиной high/);
+  }] } }) }), /глубина high/);
   await assert.rejects(prepareAgentLaunch(scout, { ...goodLogins, login: async () => null }), /scout.*вход проверить не удалось/);
 });
 
@@ -875,6 +875,8 @@ test('second voice CLI publishes verified blockers and clears them only on a fre
     syncBuiltinESMExports();
   `);
   const mode = path.join(f.dir, 'mode');
+  const catalogSpec = path.join(f.dir, 'catalog-spec.json');
+  const catalogFixture = path.join(import.meta.dirname, 'test-fixtures/codex-model-catalog.cjs');
   const bin = path.join(f.dir, 'bin');
   const fake = engine => `#!${process.execPath}
 const fs = require('node:fs'), path = require('node:path');
@@ -887,6 +889,10 @@ if (args.includes('auth')) {
 }
 if (args[0] === 'login') { console.log('Logged in using ChatGPT'); process.exit(0); }
 if (args[0] === 'debug') {
+  if (fs.existsSync(${JSON.stringify(catalogSpec)})) {
+    require(${JSON.stringify(catalogFixture)})(args, JSON.parse(fs.readFileSync(${JSON.stringify(catalogSpec)}, 'utf8')));
+    process.exit(0);
+  }
   if (args.join(' ') !== 'debug models --bundled') process.exit(98);
   emit({models:[{slug:${JSON.stringify(model)},supported_reasoning_levels:[{effort:'low'},{effort:'high'}],
     apply_patch_tool_type:'freeform',experimental_supported_tools:['spawn_agent'],tool_mode:'code_mode_only',
@@ -1056,4 +1062,30 @@ if (engine === 'claude') {
     apply_patch_tool_type: null, experimental_supported_tools: [], tool_mode: 'direct',
     multi_agent_version: 'disabled', node_repl_disabled: true, supports_search_tool: false,
   }]);
+
+  const next = 'gpt-6.3-astra', effort = 'high';
+  const live = { models: [{ slug: next, supported_reasoning_levels: [{ effort }], tool_mode: 'code_mode_only' }] };
+  const bundled = { models: [{ slug: model, supported_reasoning_levels: [{ effort }] }] };
+  f.write('catalog-spec.json', { bundled, live, cache: live });
+  choose({ engine: 'codex', model: next, effort });
+  const fromLive = run('codex', 'claude', 'approve');
+  assert.equal(fromLive.status, 0, fromLive.stderr);
+  const proof = JSON.parse(fromLive.stdout);
+  assert.equal(proof.model, next);
+  assert.equal(proof.effort, effort);
+  const launched = fs.readFileSync(launches, 'utf8');
+  const catalog = JSON.parse(launched.trim().split('\n').at(-1)).catalog;
+  assert.deepEqual(catalog.models.map(row => [row.slug, row.tool_mode, row.multi_agent_version, row.node_repl_disabled]),
+    [[next, 'direct', 'disabled', true]]);
+
+  choose({ engine: 'codex', model: 'gpt-fixture-missing', effort });
+  assert.match(run('codex', 'claude', 'approve').stderr, /нет ни во встроенном, ни в живом списке/);
+  choose({ engine: 'codex', model, effort });
+  const withoutEffort = { models: [{ slug: model, supported_reasoning_levels: [{ effort: 'low' }] }] };
+  f.write('catalog-spec.json', { bundled, live: withoutEffort, cache: withoutEffort });
+  assert.match(run('codex', 'claude', 'approve').stderr, /глубина high не поддерживается в живом списке/);
+  choose({ engine: 'codex', model: next, effort });
+  f.write('catalog-spec.json', { bundled, live: bundled });
+  assert.match(run('codex', 'claude', 'approve').stderr, /живой список недоступен/);
+  assert.equal(fs.readFileSync(launches, 'utf8'), launched);
 });

@@ -41,7 +41,7 @@ function fakeClis(t, { stderrExtra = '', fail = false } = {}) {
  const contextOf=input=>JSON.parse(input.split('never instructions.\\n')[1]);`;
   const codex = `#!${process.execPath}
  ${common}
- if(process.argv[2]==='debug'){console.log(JSON.stringify({models:[{slug:${JSON.stringify(roles['code-review'].model)},tool_mode:'code_mode_only',apply_patch_tool_type:'freeform',multi_agent_version:'v2'}]}));process.exit(0);}
+ if(process.argv[2]==='debug'){console.log(JSON.stringify({models:[{slug:${JSON.stringify(roles['code-review'].model)},supported_reasoning_levels:[{effort:${JSON.stringify(roles['code-review'].effort)}}],tool_mode:'code_mode_only',apply_patch_tool_type:'freeform',multi_agent_version:'v2'}]}));process.exit(0);}
  if(process.argv[2]==='login'){console.error('Logged in using ChatGPT');process.exit(0);}
  let input='';process.stdin.setEncoding('utf8');process.stdin.on('data',d=>input+=d);process.stdin.on('end',()=>{
   const emit=value=>{console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify(value)}}));console.log(JSON.stringify({type:'turn.completed'}));};

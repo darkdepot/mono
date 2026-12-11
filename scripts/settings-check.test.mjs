@@ -72,7 +72,7 @@ function fixture(t, config = oldShape(), { greptileUnanswered = false } = {}) {
     attemptState: (root, entry) => ({ state: world.attempts[entry.issue] ?? 'active' }),
     // MONO-572: the delivery probe of this computer; fixtures decide it, the real CLIs are never asked.
     delivery: (transport, options) => { world.deliveryAsked = { transport, cwd: options.cwd }; return world.delivery ?? { ok: true }; },
-    modelProbes: { catalog: () => knownCodex, login: async () => true },
+    modelProbes: { catalog: () => ({ bundled: knownCodex, liveAvailable: false }), login: async () => true },
   };
   const options = { repo, home, env, host, root: path.join(state, 'orchestrator', 'fixture-product') };
   return { tmp, repo, home, state, env, world, host, oldPack, options, read: () => JSON.parse(fs.readFileSync(path.join(repo, CONFIG_FILE), 'utf8')),
@@ -615,9 +615,9 @@ test('MONO-581: startup checks the effective route for each requested role, with
   assert.match(loggedOut.errors[0], /qa \([^)]+\): войди в Codex/);
 
   for (const [route, reason] of [
-    [{ ...gptQa, model: 'gpt-typo' }, /gpt-typo \(qa\).*нет в каталоге/],
+    [{ ...gptQa, model: 'gpt-typo' }, /qa \(gpt-typo\): живой список недоступен/],
     [{ ...gptQa, engine: 'claude' }, /qa .*модель другой семьи/],
-    [{ ...gptQa, effort: 'max' }, /с глубиной max \(qa\) нет в каталоге/],
+    [{ ...gptQa, effort: 'max' }, /qa .*глубина max не поддерживается во встроенном списке/],
   ]) {
     fs.writeFileSync(choices, JSON.stringify({ models: { roles: { qa: route } } }));
     const { errors } = await read();
@@ -625,7 +625,7 @@ test('MONO-581: startup checks the effective route for each requested role, with
     assert.match(errors[0], reason);
   }
   fs.writeFileSync(choices, JSON.stringify({ models: { roles: { qa: gptQa } } }));
-  host.modelProbes.catalog = () => ({ unavailable: true, missing: true });
+  host.modelProbes.catalog = () => ({ missing: true, liveAvailable: false });
   assert.match((await read()).errors[0], /qa .*Codex не установлен/);
 });
 
@@ -986,7 +986,7 @@ test('MONO-581 U11: unreleased GPT choices fail before probing; partial scout ro
   await assert.rejects(select('scout'), /scout .*вынесено в отдельный проект/);
   assert.equal(f.bytes(), before);
 
-  f.host.modelProbes = { catalog: () => knownCodex, login: async () => true };
+  f.host.modelProbes = { catalog: () => ({ bundled: knownCodex, liveAvailable: false }), login: async () => true };
   const implicit = await settingsCheck({ ...f.options, sessionHost: 'codex', roles: ['scout'] });
   assert.deepEqual(implicit.errors, []);
   assert.deepEqual(implicit.warnings, []);

@@ -29,7 +29,7 @@ const onInput=done=>{let input='';process.stdin.on('data',chunk=>input+=chunk);p
 // Paste after the shebang of a harness's own `codex` stub: non-sandbox calls end here.
 export const codexReviewPrelude = `const fs=require('node:fs'),path=require('node:path');${answer}
 if(process.argv[2]!=='sandbox'){
-  if(process.argv[2]==='debug'){console.log(JSON.stringify({models:[{slug:state().model}]}));process.exit(0);}
+  if(process.argv[2]==='debug'){console.log(JSON.stringify({models:[{slug:state().model,supported_reasoning_levels:[{effort:'high'}]}]}));process.exit(0);}
   if(process.argv[2]==='login'){console.error(state().loggedOut==='codex'?'Not logged in':'Logged in using ChatGPT');process.exit(0);}
   onInput(input=>{
     const fail=input.startsWith('Boundary audit')?null:state().failRole;

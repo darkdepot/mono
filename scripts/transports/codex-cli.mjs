@@ -6,7 +6,7 @@ import { readJsonLines } from "./journal.mjs";
 import { LINEAR_APP_WRITE_TOOLS, disabledCodexServer, readCodexMcpServers, resolveLinearPath, restrictCodexMcp } from "./codex-linear.mjs";
 import { codexMcpStatus } from "./codex-mcp-status.mjs";
 import { isMcpServerName, pinToolAddress, toolUrlDigest } from "../settings.mjs";
-import { readCodexModelCatalog } from "../codex-review-tools.mjs";
+import { codexLaunchCatalog } from "../codex-review-tools.mjs";
 import { atomicJson } from "../runtime.mjs";
 
 // Attempts from before MCP pins keep the defaults they could run with.
@@ -141,10 +141,8 @@ function matchesToolAddress(tool, transport) {
   return tool.url === undefined || transport?.url === tool.url;
 }
 
-function workerCatalog(model, file, probe) {
-  let catalog = readCodexModelCatalog(probe);
-  if (!catalog.models.some(row => row.slug === model)) catalog = readCodexModelCatalog({ ...probe, bundled: false });
-  if (!catalog.models.some(row => row.slug === model)) throw new Error(`Codex model ${model} has no catalog entry for disabling the built-in node_repl`);
+function workerCatalog({ model_parameter: model, effort_parameter: effort }, file, probe) {
+  const catalog = codexLaunchCatalog(model, effort, probe);
   for (const row of catalog.models) row.node_repl_disabled = true;
   atomicJson(file, catalog);
   return `model_catalog_json=${JSON.stringify(file)}`;
@@ -167,7 +165,7 @@ async function prepareInvocation(entry, options, env, bin = process.env.MONO_COD
   const recorded = options.resume ? entry.linearPath ?? { kind: "mcp" } : null;
   const linearPath = resolveLinearPath({ ...probe, servers, recorded, mcpOnly: Boolean(tools) });
   const flags = workerFlags({ ...entry, linearPath }, options.roots);
-  if (tools) flags.push("--disable", "plugins", "-c", workerCatalog(entry.model_launch.model_parameter, options.catalogFile, probe));
+  if (tools) flags.push("--disable", "plugins", "-c", workerCatalog(entry.model_launch, options.catalogFile, probe));
   for (const { name, command, args } of found ?? []) {
     if (command) flags.push("-c", `mcp_servers.${name}={command=${JSON.stringify(command)},args=${JSON.stringify(args)},default_tools_approval_mode="approve",startup_timeout_sec=120}`);
   }

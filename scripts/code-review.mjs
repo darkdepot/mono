@@ -328,7 +328,7 @@ export function roleInvocation(role, route, { scratch, worktree, schemaFile }) {
     const auth = path.join(home, 'auth.json');
     if (!fs.existsSync(auth)) fs.symlinkSync(path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'auth.json'), auth);
     env.CODEX_HOME = home;
-    const catalogFile = writeCodexReviewCatalog(route.model, { cwd: scratch, env });
+    const catalogFile = writeCodexReviewCatalog(route.model, route.effort, { cwd: scratch, env });
 
     return { ...common, command: 'codex', args: ['exec', '--ignore-user-config', '--ignore-rules',
     '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only', '--cd', scratch, '--json',
