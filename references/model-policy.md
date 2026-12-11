@@ -37,6 +37,8 @@ QA binds family, model and effort to the launch. Under orchestration,
 Each tester publishes its own saved
 result. GPT publishes in a separate turn through the authorized `linear` MCP
 server. The orchestrator independently reads back and confirms the publication.
+For a Claude helper, confirmation and admission require a final model
+verification covering the same helper's completed report.
 Owner QA checks the active session before testing and confirms its own publication.
 For a gated pack release, install rechecks the release task's publication
 from the tagged checkout before replacing any installed version.

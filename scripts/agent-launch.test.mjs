@@ -251,12 +251,20 @@ test('MONO-669: Claude publication serializes continuation and never confirms an
   const opened = openQaPass({ ...pass, family: 'claude', agent: qaAgent, model: other, effort: 'low', recordingExtension: 'cast' });
   const { launch } = opened;
   writeFixtureVideo(launch.mainVideo);
-  publishPassFile({ ...pass, part: 'report', value: fixtureReport({ ...pass, mainVideo: launch.mainVideo }, opened) });
+  const report = fixtureReport({ ...pass, mainVideo: launch.mainVideo }, opened);
+  publishPassFile({ ...pass, part: 'report', value: report });
   assert.equal(settlePass(pass).action, 'closed');
   const submit = (action, ...args) => f.run(qa, action, ...f.common, '--launch-id', launch.id, ...args);
   const log = agentId => f.write('agent-' + agentId + '.jsonl', [
     { agentId, sessionId: 'session', type: 'user', message: { content: 'mono-qa launch: ' + launch.id } },
     { agentId, sessionId: 'session', type: 'assistant', message: { model: other } },
+    { agentId, sessionId: 'session', type: 'user', message: { content: [
+      `mono-qa check: ${launch.id}`, `mono-qa video: ${launch.mainVideo}`,
+      `Выполни mono:qa, проход ${opened.progress.pass}. Запуск: ${JSON.stringify(launch)}`,
+      `Ожидания: ${JSON.stringify(pass.expected)}`, 'Верни JSON отчёта целиком в заборе.',
+    ].join('\n') } },
+    { agentId, sessionId: 'session', type: 'assistant', message: { model: other, stop_reason: 'end_turn',
+      content: [{ type: 'text', text: '`````json\n' + JSON.stringify(report) + '\n`````' }] } },
   ].map(row => JSON.stringify(row)).join('\n'));
   const begin = agentId => submit('publication-claude-begin', '--agent-id', agentId, '--log', log(agentId));
   const active = agentId => submit('publication-claude-active', '--agent-id', agentId, '--log', log(agentId));

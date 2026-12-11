@@ -1,0 +1,1 @@
+- Dispatch reuses manifest bytes already present in both the launch base and the merged task head. The orchestrator's delivery guide lists its Issue writes and gives every wait a deadline for checking the process and log.

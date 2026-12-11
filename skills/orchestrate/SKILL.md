@@ -140,6 +140,7 @@ Workflow states:
      orchestrator session. Verify each agent’s model in its own session record.
    - One Project chain at a time: stage agents ask the same questions and show the
      same result as to owner; answer in words with a reason on that version.
+     While one code Issue is in flight, run non-code stages in parallel.
      Idea in your session: show the stage description verbatim as your final
      message, per references/owner-dialog.md — finish service
      work; the question carries your position and the decision at stake;
@@ -244,7 +245,7 @@ Workflow states:
      requires a new verified attempt, never same-attempt nudge.
    - The worker writes and reads back its own Issue reports, comments and
      statuses through Linear MCP; you neither queue nor confirm them (Delivery
-     Write Barriers). You write only start moves and «Изменение задачи».
+     Write Barriers). For worker delivery, the orchestrator writes handshake start moves, «Изменение задачи» (including screen-check mismatches, with no Issue comment for `passed`), «Живой прогон: …» and the tester's report with its certificate and main recording while the orchestrator owns that publication.
    - Consume phase, parked and green events AND poll phase files; validate the capsule. The
      collector starts with the attempt and takes the worker's round requests
      itself; if the launch result or the worker reports it stopped, restart it
@@ -264,6 +265,14 @@ Workflow states:
      Parked requires dictionary reason/text: read the worker's park comment back
      (a dead worker's you write) in this same turn, then route decide-or-escalate. A failed Linear write stays
      visible as pending, never reported applied.
+   - Set a deadline for every wait, including foreground commands that yield.
+     Use the helper's task deadline or launch timeout, the stage agent's launch
+     timeout or check-in time in its task, the worker's current protocol window,
+     and the host run's launch timeout or pack evidence window. At the deadline
+     check the current process by PID and the latest log update yourself.
+     With no live process, reconcile the result and restart or record a decision.
+     These deadlines are advisory and leave the existing gates in effect.
+     See [Monitoring Protocol](../../references/orchestration-delivery.md#monitoring-protocol).
    - For stall/dead/spawn-fail inspect latest state before healing. Startup ack
      pause is not death; reconcile unconsumed ack first. Wait consumption keeps
      suppression until log continues, at most one stallSec from fixed consumedAt.
@@ -316,7 +325,7 @@ Rules:
   it once, and publish it with
   `scripts/ship-pr.mjs body`, never a hand-edited description.
 - Delivery workers write and read back their own Issue reports, comments and
-  statuses; this session writes only their start moves and «Изменение задачи».
+  statuses. For this session's Issue writes, follow Delivery Write Barriers above.
   Stage sessions write and read back their own artifacts.
 - Never skip or weaken lifecycle gates; the orchestrator sequences gates, it
   does not replace them.

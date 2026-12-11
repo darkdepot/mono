@@ -132,7 +132,10 @@ commands take `--root <state> --issue <KEY> --head <SHA> [--scope task|project]`
    settles progress when present. The report carries the launch id and video path.
 3. The tester publishes every verdict, including `failed` and `unverified`.
    GPT uses its separate publication turn. On Claude, continue the same helper
-   by id with the task from `publication-claude-begin`. In an owner session,
+   by id with the task from `publication-claude-begin`. After the pass closes,
+   that command verifies the model and the complete report returned in the
+   helper's session journal. It records the verdict next to the launch and
+   removes any previous publication confirmation for that launch. In an owner session,
    the tester saves, publishes and reads back within that session. Use
    `publication-body --launch-id <id>` for the comment body.
    It emits the saved report and certificate in two backtick fences, with each
@@ -157,7 +160,9 @@ commands take `--root <state> --issue <KEY> --head <SHA> [--scope task|project]`
    --downloaded-file <downloaded path>`. For `no-behavior`, omit the attachment
    flags and supply `--ship-report <file>` for Ship if the saved expectations
    lack the read-back Ship certificate. The command checks the short certificate
-   and recorded omission reason.
+   and recorded omission reason. For a Claude helper it also requires a matching
+   final verification of the helper and the saved report. The confirmation
+   binds the final verification's SHA-256, which admission checks again.
 
 A failed read-back or upload gives «не опубликовано». On a failed recheck of
 the same launch the command removes that launch's previous confirmation. To
@@ -381,6 +386,26 @@ Round output and `wait-round` show UTC start and elapsed minutes. Evidence,
 acknowledgment and quiet windows subtract every overlapping sleep interval from
 the power log. After wake, only the remaining awake time counts toward silence.
 Without a readable log the windows use wall time and the output says so.
+
+Give each wait a deadline when it starts. Use the current attempt or launch
+and the time its window started.
+
+| Waiting for | Use this deadline |
+| --- | --- |
+| Helper | The deadline in its task, or the launcher timeout when the task gives none. |
+| Stage agent | The launcher timeout, or the check-in time given in the task for an interactive stage. |
+| Delivery worker or collector | The current protocol window, such as `ackWaitSec` or `stallSec` for a worker and `evidenceLimitSec` for a round. |
+| Host run | The run's task deadline or launcher timeout. Use `evidenceLimitSec` for a pinned live run without its own deadline. |
+
+At the deadline, check the current PID and process start time when available,
+and inspect the age and latest entry of its log or transcript. Do this even
+when a foreground command yielded or an event is still expected. If the
+process has exited, read its result or exit log and reconcile any writes, then
+restart the unfinished work or record the decision and next action. If it is
+alive and progressing, use the next deadline for the remaining wait. If it is
+alive with a stale log, inspect the stalled work and use the existing recovery
+path. A deadline is an advisory to inspect, with the same gates and evidence
+requirements.
 
 Do not steer progressing workers, raise proof mid-flight or intervene for polling
 alone. Intervene on reported questions/blockers, exhausted work, repeated failures
@@ -755,9 +780,9 @@ contract a product meets before it declares more than one seat:
 
 The worker is the sole writer of its Issue's reports, comments and statuses: it
 writes them through Linear MCP and reads each back before advancing. The
-orchestrator neither queues nor confirms them; it writes only the handshake start
-moves (`lifecycle_moves`) and «Изменение задачи». No report waits for the
-orchestrator.
+orchestrator neither queues nor confirms worker writes.
+
+For worker delivery, the orchestrator writes handshake start moves, «Изменение задачи» (including screen-check mismatches, with no Issue comment for `passed`), «Живой прогон: …» and the tester's report with its certificate and main recording while the orchestrator owns that publication.
 
 Poll phase reports as well as events; events accelerate, never prove application.
 Use installed `scripts/orchestrator/accept.mjs ack --root DIR --issue KEY

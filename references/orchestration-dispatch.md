@@ -800,14 +800,15 @@ attempt registration; refused pre-registration launches restore the owned commit
 and ledger entry under that lock. Stage approved ignored targets
 explicitly; transformed staged blobs refuse and restore files/index before commit.
 
-Commit `<KEY>: pre-applied .agents changes (orchestrator)` before start gates;
-render commit, paths and hashes in «Предприменённые изменения». Append a UTC
-`date -u` ledger entry `PREAPPLY <KEY> <sha> per mandate <url>`. Repeating the same
-manifest reuses its verified commit only when current HEAD also contains every
-approved blob, without another commit/entry. Pins, gate
-requests/receipts and `gate.mjs start` stay unchanged; review against origin/main
-includes the pre-applied commit. Workers compare commit blobs to the dispatch
-and manifest at start, then leave these files unchanged.
+If both the pinned launch base and HEAD after the launch merge contain all approved
+bytes, reuse the base. Name it in «Предприменённые изменения» with the paths and
+hashes, and append `PREAPPLY <KEY> base <base-sha> per mandate <url>` to the UTC
+ledger. If only HEAD matches, reuse a verified pre-application commit for this
+Issue or refuse. If HEAD differs, write the bytes and commit
+`<KEY>: pre-applied .agents changes (orchestrator)` before start gates. The commit
+path names its SHA in the task and in `PREAPPLY <KEY> <sha> per mandate <url>`.
+Workers compare the named revision's blobs to the dispatch and manifest at start,
+then leave these files unchanged.
 
 A review finding on manifest files parks blocked with exact replacement bytes.
 Project-first: mono:handoff repairs the Spec under repair-machine classification
