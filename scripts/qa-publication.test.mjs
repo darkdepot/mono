@@ -6,11 +6,12 @@ import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { qaDeliveryState } from './qa-gate.mjs';
 import { openQaPass, publishPassFile, settlePass, startPass } from './qa-progress.mjs';
-import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS, verifyQaCommentPublication } from './qa-publication.mjs';
+import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS, publicationDigest, verifyQaCommentPublication } from './qa-publication.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
 import { atomicJson } from './runtime.mjs';
 import { recordLegacyQaPublications } from './qa-setup.mjs';
 import { QA_MARKER, reportCertificate } from './qa-certificate.mjs';
+import { packDefaults } from './settings.mjs';
 
 const ISSUE = 'TEST-1', HEAD = 'a'.repeat(40), BASE = 'b'.repeat(40);
 const cli = (script, ...args) => spawnSync(process.execPath, [new URL(script, import.meta.url).pathname, ...args], { encoding: 'utf8' });
@@ -43,6 +44,195 @@ function readback(f, launch) {
   return { launchId: launch.id, commentId: 'comment-from-linear', bodyFile,
     ...(f.short ? {} : { attachmentId: 'attachment-from-linear', downloadedFile }) };
 }
+
+function claudeHelper(f, opened) {
+  const { launch } = opened;
+  const agentId = 'fixture-helper';
+  const model = `claude-${launch.model}-fixture`;
+  const log = path.join(f.root, 'agent-' + agentId + '.jsonl');
+  const run = (command, ...args) => cli('./orchestrator/qa.mjs', command,
+    '--root', f.root, '--issue', f.issue, '--head', f.head, '--scope', f.scope, '--launch-id', launch.id, ...args);
+  const message = (type, content, extra = {}) => ({ type, agentId, sessionId: 'fixture-session',
+    message: { content, ...(type === 'assistant' ? { model, stop_reason: 'end_turn' } : {}), ...extra } });
+  const reply = (content, extra) => message('assistant', [{ type: 'text', text: content }], extra);
+  const assignment = message('user', [{ type: 'text', text: [
+    `mono-qa check: ${launch.id}`, `mono-qa video: ${launch.mainVideo ?? launch.videoOmissionReason}`,
+    'Выполни mono:qa для проверенной версии. Верни полный JSON отчёта.',
+  ].join('\n') }]);
+  const finished = report => reply('\n`````json\n' + JSON.stringify(report) + '\n`````');
+  const started = [message('user', `mono-qa launch: ${launch.id}\nПодтверди запуск.`), reply('Готов')];
+  const journal = (...rows) => fs.writeFileSync(log, [...started, ...rows].map(row => JSON.stringify(row)).join('\n') + '\n');
+  const withLog = (command, id = agentId) => run(command, '--agent-id', id, '--log', log);
+  const begin = () => withLog('publication-claude-begin');
+  const beginAndEnd = () => {
+    const result = begin();
+    assert.equal(result.status, 0, result.stderr);
+    const turn = JSON.parse(result.stdout);
+    const end = run('publication-claude-end', '--token', turn.token);
+    assert.equal(end.status, 0, end.stderr);
+    return turn;
+  };
+  return { agentId, model, message, reply, assignment, finished, journal, withLog, begin, beginAndEnd,
+    verification: path.join(f.dir, `claude-verification-${launch.id}.json`),
+    turnFile: path.join(f.dir, `publish-${launch.id}.json`) };
+}
+
+test('MONO-657: early Claude model checks and a legacy receipt do not attest a saved QA pass', t => {
+  const f = fixture(t), opened = f.open('claude', { model: 'sonnet', agent: 'mono-fixture-qa' });
+  const qa = claudeHelper(f, opened);
+  qa.journal();
+  const early = qa.withLog('verify-claude');
+  assert.equal(early.status, 0, early.stderr);
+  assert.equal(fs.existsSync(qa.verification), false);
+  save(f, opened);
+  const evidence = readback(f, opened.launch);
+  assert.throws(() => confirmQaPublication({ ...f, ...evidence }), /не опубликовано.*нет итоговой сверки/);
+  assert.equal(fs.existsSync(f.files.publication), false);
+  const previous = { launchId: opened.launch.id, commentId: evidence.commentId,
+    report: publicationDigest(fs.readFileSync(f.files.report)),
+    certificate: publicationDigest(JSON.parse(fs.readFileSync(f.files.report)).certificate),
+    attachment: { id: evidence.attachmentId, sha256: publicationDigest(fs.readFileSync(f.mainVideo)) } };
+  atomicJson(f.files.publication, previous);
+  assert.match(f.gate().reason, /не опубликовано.*нет итоговой сверки/);
+});
+
+test('MONO-657: only the completed Claude check with its full fenced report covers the pass', t => {
+  const f = fixture(t), opened = f.open('claude', { model: 'sonnet', agent: 'mono-fixture-qa' });
+  const qa = claudeHelper(f, opened);
+  const report = save(f, opened);
+  const final = qa.finished(report);
+  const paused = qa.reply('Проход на паузе. Продолжу после восстановления стенда.');
+  for (const rows of [
+    [], [final], [qa.assignment], [qa.assignment, paused], [qa.assignment, qa.reply('Всё прошло')],
+    [qa.assignment, { ...final, message: { ...final.message, stop_reason: 'max_tokens' } }],
+    [qa.assignment, { ...final, sessionId: 'other-session' }],
+    [qa.assignment, final, qa.assignment],
+    [qa.assignment, final, qa.message('user', 'Выполни проверку ещё раз.')],
+    [{ ...qa.assignment, message: { content: qa.assignment.message.content[0].text.replace(opened.launch.mainVideo, '/other.cast') } }, final],
+    [qa.assignment, qa.message('user', [{ type: 'tool_result', content: final.message.content }])],
+    [qa.assignment, final, qa.message('assistant', [{ type: 'tool_use', name: 'Read' }])],
+  ]) {
+    qa.journal(...rows);
+    const denied = qa.begin();
+    assert.equal(denied.status, 1, denied.stdout);
+    assert.match(denied.stderr, /журнал не охватывает проверку|запись сессии Claude не подтвердила модель/);
+    assert.equal(JSON.parse(fs.readFileSync(qa.verification)).verdict, 'refused');
+    assert.match(f.gate().reason, /не опубликовано/);
+    assert.equal(fs.existsSync(qa.turnFile), false);
+  }
+  const resumed = qa.message('user', 'Стенд восстановлен. Продолжи этот проход.');
+  const nativeFinal = { ...final, message: { ...final.message, stop_reason: null } };
+  qa.journal(qa.assignment, paused, resumed, nativeFinal);
+  qa.beginAndEnd();
+  assert.equal(confirmQaPublication({ ...f, ...readback(f, opened.launch) }).launchId, opened.launch.id);
+  assert.equal(f.gate().state, 'passed');
+});
+
+test('MONO-657: the final Claude check requires JSON equality, including every verdict', t => {
+  for (const [saved, returned] of [['passed', 'failed'], ['failed', 'unverified'], ['unverified', 'passed']]) {
+    const f = fixture(t), opened = f.open('claude', { model: 'sonnet', agent: 'mono-fixture-qa' });
+    const qa = claudeHelper(f, opened);
+    const savedReport = save(f, opened, saved);
+    const otherVerdict = { ...savedReport, certificate: savedReport.certificate.replace(`"verdict": "${saved}"`, `"verdict": "${returned}"`) };
+    qa.journal(qa.assignment, qa.finished(otherVerdict));
+    const denied = qa.begin();
+    assert.equal(denied.status, 1, denied.stdout);
+    assert.match(denied.stderr, /отчёт помощника и сохранённый различаются/);
+    const verification = JSON.parse(fs.readFileSync(qa.verification));
+    assert.equal(verification.report, publicationDigest(fs.readFileSync(f.files.report)));
+    assert.equal(verification.verdict, 'refused');
+    assert.throws(() => confirmQaPublication({ ...f, ...readback(f, opened.launch) }), /отчёт помощника и сохранённый различаются/);
+    assert.match(f.gate().reason, /не опубликовано/);
+  }
+});
+
+test('MONO-657: the helper, report digest, launch and model route must match at confirmation and admission', t => {
+  const f = fixture(t), opened = f.open('claude', { model: 'sonnet', agent: 'mono-fixture-qa' });
+  const qa = claudeHelper(f, opened);
+  const report = save(f, opened);
+  qa.journal(qa.assignment, qa.finished(report));
+  qa.beginAndEnd();
+  const evidence = readback(f, opened.launch);
+  const receipt = confirmQaPublication({ ...f, ...evidence });
+  const verification = JSON.parse(fs.readFileSync(qa.verification));
+  const body = fs.readFileSync(evidence.bodyFile, 'utf8');
+  assert.equal(verification.verdict, 'matched');
+  assert.equal(verification.launchId, opened.launch.id);
+  assert.equal(verification.agentId, qa.agentId);
+  assert.equal(verification.model, qa.model);
+  assert.equal(verification.effort, opened.launch.effort);
+  assert.equal(receipt.claudeVerification, publicationDigest(fs.readFileSync(qa.verification)));
+  assert.equal(f.gate().state, 'passed');
+  verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body });
+  for (const [field, value, reason] of [
+    ['agentId', 'other-helper', /другому помощнику/],
+    ['report', 'c'.repeat(64), /другому сохранённому отчёту/],
+    ['launchId', 'another-launch', /другому запуску/],
+    ['requestedModel', 'opus', /другой модели или усилию/],
+  ]) {
+    atomicJson(qa.verification, { ...verification, [field]: value });
+    atomicJson(f.files.publication, receipt);
+    assert.match(f.gate().reason, /не опубликовано/);
+    assert.throws(() => verifyQaCommentPublication({ ...f, commentId: evidence.commentId, body }), reason);
+    assert.throws(() => confirmQaPublication({ ...f, ...evidence }), reason);
+    assert.equal(fs.existsSync(f.files.publication), false);
+  }
+});
+
+test('MONO-657: every new Claude check revokes the receipt, and a publication continuation preserves coverage', t => {
+  const f = fixture(t), opened = f.open('claude', { model: 'sonnet', agent: 'mono-fixture-qa' });
+  const qa = claudeHelper(f, opened);
+  const report = save(f, opened);
+  const final = qa.finished(Object.fromEntries(Object.entries(report).reverse()));
+  qa.journal(qa.assignment, final);
+  const turn = qa.beginAndEnd();
+  const evidence = readback(f, opened.launch);
+  const old = confirmQaPublication({ ...f, ...evidence });
+  const publication = qa.message('user', `<teammate-message teammate_id="orchestrator">\n${turn.prompt}\n</teammate-message>`);
+  qa.journal(qa.assignment, final, publication, qa.reply('Опубликовал этот итог.'));
+  qa.beginAndEnd();
+  assert.equal(fs.existsSync(f.files.publication), false);
+  assert.match(f.gate().reason, /не опубликовано/);
+  atomicJson(f.files.publication, old);
+  assert.match(f.gate().reason, /отпечаток итоговой сверки/);
+  const updated = confirmQaPublication({ ...f, ...evidence });
+  assert.notEqual(updated.claudeVerification, old.claudeVerification);
+  assert.equal(f.gate().state, 'passed');
+  qa.journal(qa.assignment, final, publication, qa.reply('Опубликовал этот итог.'), qa.assignment);
+  const repeatedCheck = qa.begin();
+  assert.equal(repeatedCheck.status, 1, repeatedCheck.stdout);
+  assert.match(repeatedCheck.stderr, /журнал не охватывает проверку/);
+  assert.equal(fs.existsSync(f.files.publication), false);
+  qa.journal(qa.assignment, final, publication, qa.reply('Опубликовал этот итог.'));
+  qa.beginAndEnd();
+  confirmQaPublication({ ...f, ...evidence });
+  const otherModel = packDefaults().models.roles['stage-research'].claude.model;
+  qa.journal(qa.assignment, { ...final, message: { ...final.message, model: otherModel } });
+  const denied = qa.begin();
+  assert.equal(denied.status, 1, denied.stdout);
+  assert.match(denied.stderr, /не подтвердила модель/);
+  assert.equal(JSON.parse(fs.readFileSync(qa.verification)).verdict, 'refused');
+  assert.equal(fs.existsSync(f.files.publication), false);
+  assert.throws(() => confirmQaPublication({ ...f, ...evidence }), /не подтвердила модель/);
+  assert.match(f.gate().reason, /не опубликовано/);
+});
+
+test('MONO-657: saved report and closed progress are prerequisites to final verification', t => {
+  const f = fixture(t), opened = f.open('claude', { model: 'sonnet', agent: 'mono-fixture-qa' });
+  const qa = claudeHelper(f, opened);
+  const report = fixtureReport(f, opened);
+  qa.journal(qa.assignment, qa.finished(report));
+  assert.equal(qa.begin().status, 1);
+  assert.equal(fs.existsSync(qa.verification), false);
+  writeFixtureVideo(f.mainVideo);
+  publishPassFile({ ...f, part: 'report', value: report });
+  const blocked = qa.begin();
+  assert.equal(blocked.status, 1, blocked.stdout);
+  assert.match(blocked.stderr, /pass 1 .* is not finished/);
+  assert.equal(fs.existsSync(qa.verification), false);
+  assert.equal(settlePass(f).action, 'closed');
+  qa.beginAndEnd();
+});
 
 for (const family of ['gpt', 'claude']) test(`${family} requires the current launch and matching published bytes`, t => {
   const f = fixture(t);
@@ -198,7 +388,7 @@ test('only a checked short certificate and recorded omission reason allow confir
 test('a short Claude helper report must carry the launch video omission reason', t => {
   const f = fixture(t, { kind: 'no-behavior' });
   const reason = 'No behavior changed in the checked diff';
-  const opened = f.open('claude', { agent: 'mono-fixture-qa', videoOmissionReason: reason });
+  const opened = f.open('claude', { model: 'sonnet', agent: 'mono-fixture-qa', videoOmissionReason: reason });
   const report = fixtureReport(f, opened);
   const cert = reportCertificate(report);
   const withReason = reason => ({ ...report, certificate: `${QA_MARKER}\n${JSON.stringify({ ...cert, reason })}` });
@@ -213,6 +403,9 @@ test('a short Claude helper report must carry the launch video omission reason',
     assert.equal(fs.existsSync(f.files.publication), false);
   }
   publishPassFile({ ...f, part: 'report', value: withReason(reason) });
+  const qa = claudeHelper(f, opened);
+  qa.journal(qa.assignment, qa.finished(withReason(reason)));
+  qa.beginAndEnd();
   assert.equal(confirmQaPublication({ ...f, ...readback(f, opened.launch) }).attachment, null);
   assert.equal(f.gate().state, 'passed');
 });

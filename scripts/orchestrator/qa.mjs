@@ -126,15 +126,17 @@ async function launchClaudeQa(identity, args) {
 }
 
 function claudeQaPublication(identity, { agentId, log }, { active }) {
+  if (!active) {
+    const turn = beginQaPublication(identity, { family: 'claude', agentId, log });
+    return { launchId: turn.launch.id, agentId, turn: turn.turn, token: turn.token, prompt: qaPublicationPrompt(turn) };
+  }
   return withTaskMutex(identity.root, identity.issue, () => {
     const launch = readQaLaunch(identity);
     if (!launch.agent) throw new Error(`qa (${launch.model}): запись запуска не относится к помощнику Claude`);
     verifyClaudeQaLog(log, agentId, launch);
     const open = openPassReason(identity.root, identity.issue, identity.head, identity.scope);
     if (open) throw new Error(open);
-    if (active) return activeClaudeQaPublication(identity, agentId);
-    const turn = beginQaPublication(identity, { family: 'claude', agentId });
-    return { launchId: launch.id, agentId, turn: turn.turn, token: turn.token, prompt: qaPublicationPrompt(turn) };
+    return activeClaudeQaPublication(identity, agentId);
   });
 }
 
