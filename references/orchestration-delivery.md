@@ -364,7 +364,8 @@ The start move needs its confirmed read-back.
 
 The worker's launch and resume prompts show the attempt's UTC start, elapsed
 minutes, counted attempt out of three and review round out of its path's limit.
-An initial launch without an approach change shows zero counted attempts.
+The first launch displays attempt one, even when it does not count toward the
+advisory limit. Continuing that attempt keeps the displayed number.
 The strict path advises after two rounds and the fast path after one.
 Round output and `wait-round` show UTC start and elapsed minutes. Evidence,
 acknowledgment and quiet windows subtract every overlapping sleep interval from

@@ -675,7 +675,7 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     assert.ok(!entry.workerWritableRoots.includes(state));
     assert.ok(argv.at(-1).includes(fs.readFileSync(dispatchFile, "utf8")));
     assert.ok(argv.at(-1).includes(`начало ${entry.spawned_at}`));
-    assert.match(argv.at(-1), /прошло 0 мин.*попытка 0 из 3.*круг 1 из 1/u);
+    assert.match(argv.at(-1), /прошло 0 мин.*попытка 1 из 3.*круг 1 из 1/u);
     assert.equal(JSON.parse(fs.readFileSync(entry.log, "utf8").split("\n")[0]).model, entry.model);
     await assert.rejects(resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile }), /still live/);
     write(path.join(state, "control.json"), { state: "active", halt: true });
@@ -761,7 +761,7 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     await new Promise(resolve => setTimeout(resolve, 100));
     const resumedArgs = json(capture);
     assert.ok(resumedArgs.at(-1).includes(`начало ${entry.spawned_at}`));
-    assert.match(resumedArgs.at(-1), /прошло \d+ мин.*попытка 0 из 3.*круг 1 из 1/u);
+    assert.match(resumedArgs.at(-1), /прошло \d+ мин.*попытка 1 из 3.*круг 1 из 1/u);
     assert.deepEqual(resumedArgs.slice(0, 3), ["exec", "resume", "fixture-thread"]);
     assert.ok(resumedArgs.includes(`model=${JSON.stringify(entry.model)}`));
     assert.ok(resumedArgs.includes('sandbox_workspace_write.network_access=true'));
@@ -1450,8 +1450,9 @@ test('scratch short launch pins profile, handshake, pins digest, version and pro
   } finally { process.env.PATH = oldPath; if (pid) { try { process.kill(pid, 'SIGTERM'); } catch {} } fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('MONO-623: Codex death before thread.started restarts the same attempt', async t => {
+test('MONO-623: Codex death before thread.started restarts the same attempt (MONO-684: starts and resumes attempt one)', async t => {
   const { spawnWorker, resumeWorker } = await import('./orchestrator/launch.mjs');
+  const { attemptCapState } = await import('./orchestrator/command-state.mjs');
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-early-codex-')));
   const state = path.join(root, 'state'), repo = path.join(root, 'repo'), bin = path.join(root, 'bin');
   const dispatchFile = path.join(root, 'dispatch.md'), resumeFile = path.join(root, 'resume.md');
@@ -1492,7 +1493,8 @@ setTimeout(() => process.exit(0), 10000);
   const registryFile = path.join(state, 'workers.json');
   const failed = json(registryFile)[issue];
   assert.equal(failed.thread_id, null);
-  assert.ok(json(capture).at(-1).includes(`начало ${failed.spawned_at}, прошло 0 мин, попытка 0 из 3, круг 1 из 2`));
+  assert.match(json(capture).at(-1), /попытка 1 из 3, круг 1 из 2/u);
+  assert.ok(json(capture).at(-1).includes(`начало ${failed.spawned_at}, прошло 0 мин`));
   const resumed = await resumeWorker({ root: state, issue, resumeFile });
   pid = resumed.pid;
   assert.equal(resumed.thread_id, 'replacement-thread');
@@ -1502,9 +1504,10 @@ setTimeout(() => process.exit(0), 10000);
   assert.deepEqual(current.modelRoutes, failed.modelRoutes);
   assert.deepEqual(current.workerWritableRoots, failed.workerWritableRoots);
   assert.equal(json(path.join(state, 'attempts.json'))[issue], 1);
+  assert.equal(attemptCapState(state, issue).counted, 0);
   const args = json(capture);
   assert.ok(args.at(-1).includes(`начало ${failed.spawned_at}`));
-  assert.match(args.at(-1), /прошло \d+ мин, попытка 0 из 3, круг 1 из 2/u);
+  assert.match(args.at(-1), /прошло \d+ мин, попытка 1 из 3, круг 1 из 2/u);
   assert.deepEqual(args.slice(0, 2), ['exec', '--json']);
   assert.match(args.at(-1), /fixture original task and attempt[\s\S]*fixture continue after failure[\s\S]*найди уже сделанное/);
 

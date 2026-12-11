@@ -7,7 +7,7 @@ export const elapsed = (start, now, milliseconds = now - timestamp(start)) =>
   `начало ${new Date(start).toISOString()}, прошло ${minutes(milliseconds)} мин`;
 
 const reviewRound = ({ round, limit }) => round && limit ? `, круг ${round} из ${limit}` : '';
-const attempt = ({ counted, cap }) => `попытка ${counted} из ${cap}`;
+const attempt = ({ counted, cap }) => `попытка ${Math.max(1, counted)} из ${cap}`;
 
 export function workerTiming(delivery, now = Date.now()) {
   const clock = Number.isFinite(timestamp(delivery.start)) ? elapsed(delivery.start, now) : 'начало попытки неизвестно';
