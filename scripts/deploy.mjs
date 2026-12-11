@@ -75,7 +75,7 @@ const filesIn = directory => fs.existsSync(directory) ? fs.readdirSync(directory
 // and Ship's own publications are deliberately excluded from new remarks.
 // MONO-532: the review bots Deploy recognizes are the pack's (settings-defaults.json), never a list of its own.
 const recognizedBots = () => packDefaults().reviewBots.recognized;
-export function afterShip({ snapshot, issueComments, reviewComments, pr, reviewBodies = snapshot.reviews }, head, ignoreBots = false, botChecks = recognizedBots()) {
+function manualShipRemarks({ snapshot, issueComments, reviewComments, pr, reviewBodies = snapshot.reviews }, head, ignoreBots = false, botChecks = recognizedBots()) {
   const ship = comment => !!snapshot.viewer && (comment.user?.login ?? comment.author?.login) === snapshot.viewer && comment.body?.includes(SHIP_MARKER);
   const body = authorPart(pr.body);
   const bodyPublication = body?.head === head && body.publishedAt ? { ...pr, updated_at: body.publishedAt } : null;
@@ -88,12 +88,46 @@ export function afterShip({ snapshot, issueComments, reviewComments, pr, reviewB
   need(Number.isFinite(boundary), 'latest Ship publication time missing; republish Ship body');
   const reviewBot = user => isReviewBot(user, [...new Set([...botChecks, ...recognizedBots()])], [...(snapshot.checks ?? []), ...(snapshot.ciHistory ?? []).flatMap(item => item.checks)]);
   const threads = snapshot.threads.filter(thread => !ignoreBots || !reviewBot(thread.comments?.[0]?.author));
-  need(threads.every(thread => thread.isResolved === true), 'unresolved review thread');
+  if (threads.some(thread => thread.isResolved !== true)) return { unresolved: true, open: [] };
   const threadComments = new Set(threads.flatMap(thread => thread.comments.map(comment => comment.id)));
   const inline = reviewComments.filter(comment => !threadComments.has(comment.node_id) || comment.user?.type === 'Bot' || reviewBot(comment.user));
   const comments = [...issueComments, ...reviewBodies, ...inline];
   if (pr.body && !ship(pr)) comments.push(pr);
-  return comments.filter(comment => comment.body?.trim() && !ship(comment) && time(comment) > boundary);
+  return { unresolved: false, open: comments.filter(comment => comment.body?.trim() && !ship(comment) && time(comment) > boundary) };
+}
+
+export function afterShip(...args) {
+  const { unresolved, open } = manualShipRemarks(...args);
+  need(!unresolved, 'unresolved review thread');
+  return open;
+}
+
+function mergeRemarkRefusal(prData, request, binding, entry, bots) {
+  if (!entry) {
+    const { unresolved, open } = manualShipRemarks(prData, request.head, !!binding.bot, bots);
+    if (unresolved) return 'unresolved review thread';
+    if (!open.length) return null;
+    const ids = open.map(commentId).filter(Boolean);
+    return ids.length ? `new remarks after Ship: ${ids.join(', ')}` : 'new remarks after Ship';
+  }
+  const context = { root: request.root, issue: request.issue, worktree: entry.worktree, attempt: entry.attempt, repo: request.repo, pr: binding.pr };
+  const pins = entry.pins ? effectivePins(entry) : null;
+  const grants = pins?.workerWritableRoots ?? [entry.worktree, path.join(request.root, 'reports')];
+  const publications = greenShipHistory({ ...context, grants });
+  if (!publications.some(item => item.head === request.head))
+    return 'green Ship publication unconfirmed; run watch-workers.mjs --root ROOT --once after publishing the green Ship report';
+  const journal = replyJournal(context, grants);
+  const fixes = journal.some(row => row.reply.kind === 'fixed') && pins ? lateFixReceipt(pins, entry.pins, request.head) : null;
+  const hasWrite = writeAccess(request.repo);
+  const { remarks } = lateRemarks(prData, { publications, journal, hasWrite,
+    fixed: remark => verifiesLateFix(fixes, remark, request.head) });
+  const { snapshot } = prData;
+  const late = new Set(remarks.map(remark => remark.id));
+  if (snapshot.threads.some(thread => !thread.isResolved && thread.comments.some(comment =>
+    !late.has(commentId(comment)) && !isShipReply(comment, snapshot.viewer) && hasWrite(comment.author?.login))))
+    return 'unresolved review thread; resolve the owner thread and run gate.mjs ship';
+  const open = remarks.filter(remark => !remark.closed);
+  return open.length ? `new remarks after Ship: ${open.map(remark => remark.id ?? 'unknown id').join(', ')}; use pr-publications.mjs reply (dangerous: resume.mjs with «Изменение задачи», gate.mjs preflight and ship, then reply fixed)` : null;
 }
 
 // An interrupted action is never replayed merely because its result is absent.
@@ -342,9 +376,14 @@ export async function runDeploy(command, request, clock = {}) {
       }
       const other = runs.map(({ row }) => row).find(row => row.head !== request.head && !row.closedAt);
       need(!other, 'another deploy run is open');
+      const browserApprovalFresh = mark => {
+        const at = stamp(mark?.at), time = now();
+        return Number.isFinite(at) && at <= time && time - at <= 600_000;
+      };
+      const browserWait = { state: 'waiting-morning', outcome: null, reason: 'browser with Vercel login not ready' };
       const browserReady = target => {
         const current = domain(target), mark = Array.isArray(request.browserReady) ? request.browserReady.find(mark => mark.target === target.index) : request.browserReady;
-        if (!mark || mark.id !== current.id || !Number.isFinite(stamp(mark.at)) || now() - stamp(mark.at) > 600_000 || stamp(mark.at) > now()) return false;
+        if (mark?.id !== current.id || !browserApprovalFresh(mark)) return false;
         target.browserReady = mark; return true;
       };
       if (!run) {
@@ -367,7 +406,7 @@ export async function runDeploy(command, request, clock = {}) {
         const rb = rollback(target);
         if (target.recipe.kind === 'vercel') {
           await flagMatches(target, !rb || rb.phase === 'awaiting-prod');
-          if (request.afk && !pr.merged && !browserReady(target)) return { state: 'waiting-morning', outcome: null, reason: 'browser with Vercel login not ready' };
+          if (request.afk && !pr.merged && !browserReady(target)) return browserWait;
         }
         if (rb) {
           need(request.fix === rb.issue && request.issue === rb.issue, 'product on rollback; only recorded repair Issue allowed');
@@ -382,6 +421,7 @@ export async function runDeploy(command, request, clock = {}) {
       const bindRepairs = () => { for (const { target, rb, attempt } of repairs) { rb.fix = attempt; save(rollbackFile(target), rb); } };
       if (pr.merged) bindRepairs();
       if (!pr.merged) {
+        const afkWebTargets = request.afk ? run.targets.filter(target => target.recipe.kind === 'vercel') : [];
         const snapshot = readShipSnapshot(request.repo, binding.pr, Infinity, binding.bot ? 0 : null);
         need(snapshot.head === request.head && snapshot.state === 'OPEN', 'head changed; back to Ship');
         const bots = binding.bot ? shipBotChecks(config) : [];
@@ -390,34 +430,16 @@ export async function runDeploy(command, request, clock = {}) {
         need((snapshot.mergeStateStatus === 'CLEAN' && pr.mergeable_state === 'clean') ||
           (excludedBot && snapshot.mergeable === 'MERGEABLE' && snapshot.mergeStateStatus === 'UNSTABLE' && pr.mergeable_state === 'unstable'), 'merge state is not clean');
         need(snapshot.checks.filter(check => !waived(check)).every(check => check.head === request.head && (check.__typename === 'StatusContext' ? check.state === 'SUCCESS' : check.status === 'COMPLETED' && ['SUCCESS', 'NEUTRAL', 'SKIPPED'].includes(check.conclusion))), 'checks unfinished or red');
-        const prData = { snapshot, ...readPrPublications(request.repo, binding.pr, { includeReviews: true }) };
-        if (entry) {
-          const context = { root: request.root, issue: request.issue, worktree: entry.worktree, attempt: entry.attempt, repo: request.repo, pr: binding.pr };
-          const pins = entry.pins ? effectivePins(entry) : null;
-          const grants = pins?.workerWritableRoots ?? [entry.worktree, path.join(request.root, 'reports')];
-          const publications = greenShipHistory({ ...context, grants });
-          need(publications.some(item => item.head === request.head), 'green Ship publication unconfirmed; run watch-workers.mjs --root ROOT --once after publishing the green Ship report');
-          const journal = replyJournal(context, grants);
-          const fixes = journal.some(row => row.reply.kind === 'fixed') && pins ? lateFixReceipt(pins, entry.pins, request.head) : null;
-          const hasWrite = writeAccess(request.repo);
-          const { remarks } = lateRemarks(prData, { publications, journal, hasWrite,
-            fixed: remark => verifiesLateFix(fixes, remark, request.head) });
-          const late = new Set(remarks.map(remark => remark.id));
-          need(!snapshot.threads.some(thread => !thread.isResolved && thread.comments.some(comment =>
-            !late.has(commentId(comment)) && !isShipReply(comment, snapshot.viewer) && hasWrite(comment.author?.login))),
-          'unresolved review thread; resolve the owner thread and run gate.mjs ship');
-          const open = remarks.filter(remark => !remark.closed);
-          need(!open.length, `new remarks after Ship: ${open.map(remark => remark.id ?? 'unknown id').join(', ')}; use pr-publications.mjs reply (dangerous: resume.mjs with «Изменение задачи», gate.mjs preflight and ship, then reply fixed)`);
-        } else {
-          need(!afterShip(prData, request.head, !!binding.bot, bots).length, 'new remarks after Ship');
-        }
+        const readPublications = () => readPrPublications(request.repo, binding.pr, { includeReviews: true });
+        const refusal = mergeRemarkRefusal({ snapshot, ...readPublications() }, request, binding, entry, bots);
+        need(!refusal, refusal);
         if (config.landing?.validation) {
           const tip = gh(`repos/${request.repo}/commits/main`).sha;
           const guard = await landingCheck({ root: request.root, config: request.config, repo: request.repo, sha: tip });
           const record = readJson(path.join(request.root, 'landing/guard', `${tip}.json`));
           need(guard.code === 0 || (guard.code === 1 && record.corrective?.issue === request.issue), 'landing tip is red; corrective authorization required');
         }
-        if (request.afk && run.targets.some(target => target.recipe.kind === 'vercel' && !browserReady(target))) return { state: 'waiting-morning', outcome: null, reason: 'browser with Vercel login not ready' };
+        if (afkWebTargets.some(target => !browserReady(target))) return browserWait;
         // MONO-529 (finding 6): QA is read again right before the merge; a pass started or settled on this SHA since the
         // first check holds it, and gate.json keeps the lists of this last check. The task mutexes of every task the gate
         // may consult (this task and its project's tasks) are held from that check through `gh pr merge`, so no host
@@ -425,7 +447,7 @@ export async function runDeploy(command, request, clock = {}) {
         let lateGated = false, lateDigest = null;
         const late = underQaMutex(snapshot => {
           // Waiting for a busy task must not outlive the browser approval of an AFK merge.
-          if (request.afk && run.targets.some(target => target.recipe.kind === 'vercel' && !browserReady(target))) return { state: 'waiting-morning', outcome: null, reason: 'browser with Vercel login not ready' };
+          if (afkWebTargets.some(target => !browserReady(target))) return browserWait;
           lateGated = gated(); lateDigest = recipeDigest();
           const refusal = qaRefusal(snapshot);
           if (!refusal && lateGated) keepQaAdmission(snapshot);
@@ -433,16 +455,35 @@ export async function runDeploy(command, request, clock = {}) {
         }, () => {
           // MONO-542: the attempt is checked again right before the merge, under launch.lock (which every attempt
           // registration holds) through `gh pr merge`, so no first attempt registers between the check and the merge.
-          withLockSync(path.join(request.root, 'launch.lock'), () => {
-            requireCurrentAttempt(request);
+          const waiting = withLockSync(path.join(request.root, 'launch.lock'), () => {
+            const currentAttempt = requireCurrentAttempt(request);
             // MONO-532: the settings lock holds since the QA check; a change made without it (an edit by hand) still stops
             // the merge: the tester decision and the recipe fingerprint must be the checked ones.
             refreshQa();
             need(gated() === lateGated && recipeDigest() === lateDigest, 'the tester settings changed since the QA check; repeat deploy merge');
+            let sameHead, refusal;
+            try {
+              const snapshot = readShipSnapshot(request.repo, binding.pr, Infinity, binding.bot ? 0 : null);
+              const current = { snapshot, ...readPublications() };
+              const { pr } = current;
+              if (!SHA.test(pr?.head?.sha ?? '') || !['open', 'closed'].includes(pr.state) ||
+                !['OPEN', 'CLOSED', 'MERGED'].includes(snapshot.state)) throw new Error('PR head or state incomplete in GitHub response');
+              sameHead = snapshot.head === request.head && snapshot.state === 'OPEN' && pr.head.sha === request.head && pr.state === 'open';
+              if (sameHead) refusal = mergeRemarkRefusal(current, request, binding, currentAttempt, bots);
+            } catch (error) {
+              const detail = (error.stderr?.toString().trim() || error.message).replace(/\s+/g, ' ');
+              const reason = `final PR remarks read failed: ${detail}; repeat deploy merge`;
+              return { state: 'waiting-remarks', outcome: null, reason, lines: [reason] };
+            }
+            need(sameHead, 'head changed or PR closed; back to Ship');
+            need(!refusal, refusal);
+            if (afkWebTargets.some(target => !browserApprovalFresh(target.browserReady))) return browserWait;
+            // Only a merge that passed the last checks reserves the deploy run and rollback target.
             bindRepairs();
             persist(); // Immutable pre-merge rollback target is read back before gh writes.
             cli('gh', ['pr', 'merge', String(binding.pr), '--repo', request.repo, '--squash', '--match-head-commit', request.head]);
           });
+          if (waiting) return waiting;
           confirmMerge(); // before the state mutex is released: no snapshot read in between can predate the advance
           return null;
         });
