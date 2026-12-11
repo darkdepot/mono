@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { atomicJson, engineFamily, explicitWorkerRoute, isMain, processTable, readJson, resolveWorkerRole, REVIEW_ROUND_ROLES,
   stateRoot, validateModels, withLockSync, workerTransportConflict, workerTransportName, WORKER_ROLES } from './runtime.mjs';
 import { CHOICES_FILE, CONFIG_FILE, GREPTILE_MODES, SETTINGS_DEFAULTS_FILE, SETTINGS_LOCK_OPTIONS, deprecatedFields, isOldShape, overlayChoices,
-  choicePlan, modelChoiceRole, packDefaults, productId, readSettings, resolveAliases, roleRoute, sameSettingsBytes, settingsLockFile,
+  choicePlan, modelChoiceRole, modelRolesInChoice, packDefaults, productId, readSettings, resolveAliases, roleRoute, sameSettingsBytes, settingsLockFile,
   settingsSnapshot, shipBotMode, toolConfigWarning, SETTINGS_HOSTS as HOSTS,
   workerChoiceWarnings, writeFileAtomic, writeFileBytesAtomic } from './settings.mjs';
 import { greptileBranchOffer, readGreptileConfig } from './greptile-settings.mjs';
@@ -27,7 +27,7 @@ import { validateConfig } from './project-config.mjs';
 import { ROLE_LABELS } from './settings-show.mjs';
 import { deliveryReadiness, workerTransport } from './worker-transport.mjs';
 import { checkSettingsModels } from './login-preflight.mjs';
-import { gptQaModeRefusal } from './qa-recipe.mjs';
+import { GPT_DEFERRED_REASON, gptQaModeRefusal } from './qa-recipe.mjs';
 
 const OWN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // The full-set marker (S12): a pack whose defaults file carries it reads a rewritten file. Later releases keep it (U17).
@@ -304,7 +304,7 @@ function releaseCheck(role, route, config, models, errors, warnings) {
   }
   if (route.engine !== models.families.gpt || !['model', 'engine', 'transport'].some(field => override?.[field] !== undefined)) return true;
   if (models.unreleasedGptRoles?.includes(role)) {
-    errors.add(`${role} (${route.model}): ${role === 'scout' ? 'разведчики' : 'этапы'} на GPT ещё не выпущены`);
+    errors.add(`${role} (${route.model}): ${GPT_DEFERRED_REASON}`);
     return false;
   }
   if (role === 'scout' && models.claudeCodeGptScoutKinds) {
@@ -320,16 +320,24 @@ async function probeRoutes(routes, errors, warnings, { packRoot, env, host, clau
 }
 
 async function checkChangedModels(before, after, options) {
-  const { packRoot } = options, defaults = packDefaults(packRoot).models;
+  const { packRoot, rewrite, selectedRoles = [] } = options, defaults = packDefaults(packRoot).models;
   const errors = new Set(), warnings = reviewWarnings(after, packRoot), changed = [];
   const previous = before.models?.roles ?? {}, next = after.models?.roles ?? {};
   let claudeWorker;
   try {
     for (const warning of workerChoiceWarnings(before, after, options)) warnings.add(warning);
-    if ((options.rewriteQa || before.qa?.mode !== after.qa?.mode) && gptQaModeRefusal(after)) {
+    if (rewrite || selectedRoles.includes('qa') || before.projectName !== after.projectName || before.qa?.mode !== after.qa?.mode) {
       const qa = routeFor('qa', after, 'claude-code', packRoot, defaults);
-      if (!releaseCheck('qa', qa, after, defaults, errors, warnings)) throw new Error([...errors].join('; '));
+      releaseCheck('qa', qa, after, defaults, errors, warnings);
     }
+    // A rewrite or a repeated choice can carry an explicit route over unchanged, without a model probe.
+    for (const role of defaults.unreleasedGptRoles ?? []) {
+      if (!Object.hasOwn(next, role) || (!rewrite && !selectedRoles.includes(role))) continue;
+      for (const host of HOSTS) {
+        releaseCheck(role, routeFor(role, after, host, packRoot, defaults), after, defaults, errors, warnings);
+      }
+    }
+    if (errors.size) throw new Error([...errors].join('; '));
     if (isDeepStrictEqual(before.models, after.models)) return [...warnings];
     claudeWorker = workerAssignments({ ...after, orchestration: { transport: options.transport } }, packRoot)
       .some(({ name }) => name === 'claude-cli');
@@ -670,7 +678,7 @@ export async function settingsChoose({ repo, values, unless, packRoot = OWN_ROOT
       const { file, current, before, after } = choicePlan(input, values, { unless, packRoot });
       const beforeTransport = input.main.orchestration?.transport;
       const transport = file === input.mainFile ? current.orchestration?.transport : beforeTransport;
-      const warnings = await checkChangedModels(before, after, { ...options, beforeTransport, transport });
+      const warnings = await checkChangedModels(before, after, { ...options, beforeTransport, transport, selectedRoles: modelRolesInChoice(values) });
       // Dispatch reads only the main-file transport. Keep the MONO-572 Linear probe outside the lock.
       if (Object.hasOwn(values, 'orchestration.transport') || Object.hasOwn(values, 'orchestration')) {
         if (file !== input.mainFile) throw choiceRefusal('orchestration.transport is read from the main settings file; rewrite the file to the new shape first (settings-check.mjs)');
@@ -796,7 +804,7 @@ export async function settingsApply({ repo, consent, rewrite = false, follow = [
   for (const role of latest) for (const host of HOSTS) roleRoute(role, plan.after, { host, packRoot });
   const output = serialize(plan.after);
   const saved = await checkedSettingsWrite(input, async () => {
-    const warnings = await checkChangedModels(plan.merged, plan.after, { ...options, rewriteQa: true, transport: plan.after.orchestration?.transport });
+    const warnings = await checkChangedModels(plan.merged, plan.after, { ...options, rewrite: true, transport: plan.after.orchestration?.transport });
     const readers = state();
     if (!readers.ok) throw waitError('переписать', readers);
     checkStageReaders(input.main, plan.after, { ...options, config: input.main });

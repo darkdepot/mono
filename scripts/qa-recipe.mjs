@@ -82,12 +82,20 @@ export function qaRecipeMode(config) {
   const source = qaRecipeSource(config);
   if (source === 'config') return config.qa.mode;
   if (source !== 'registry') return null;
+  return registryRecipeMode(config.projectName);
+}
+
+function registryRecipeMode(product) {
   const lines = fs.readFileSync(QA_REGISTRY, 'utf8').split('\n');
-  const heading = lines.slice(0, lines.indexOf(`<!-- mono-qa product: ${config.projectName} -->`)).reverse().find(line => /^## /.test(line));
+  const heading = lines.slice(0, lines.indexOf(`<!-- mono-qa product: ${product} -->`)).reverse().find(line => /^## /.test(line));
   return /^## (web|terminal|mobile):/.exec(heading ?? '')?.[1] ?? null;
 }
 
+export const GPT_DEFERRED_REASON = 'вынесено в отдельный проект';
+
 export function gptQaModeRefusal(config) {
-  if (['web', 'mobile'].includes(qaRecipeMode(config)))
-    return 'тестировщик на GPT для web и mobile ещё не выпущен';
+  const source = qaRecipeSource(config);
+  const mode = source === 'config' ? config.qa.mode : source === 'registry' ? registryRecipeMode(config.projectName) : null;
+  if (mode === 'web' || mode === 'mobile') return `тестирование на GPT для web и mobile ${GPT_DEFERRED_REASON}`;
+  if (source === 'registry') return 'рецепт QA есть только в реестре пака, перенеси рецепт в конфиг продукта';
 }

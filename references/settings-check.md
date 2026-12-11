@@ -76,11 +76,19 @@ Mono uses the existing read-only subscription probes.
 | Codex | `codex login status` | `Logged in using ChatGPT`, exit 0 (observed in 0.172.0). |
 | Claude | `claude --safe-mode --setting-sources '' auth status --json` | `loggedIn: true`, `authMethod: claude.ai`, exit 0 (observed in 2.1.335). |
 
-`models.unreleasedGptRoles` lists roles whose explicit GPT choice is refused.
-The first release lists the six stage roles and `scout`. The scout continues
-to follow its host by default, including GPT in Codex. When scout GPT becomes
-selectable, the save warns about the kinds whose calls from Claude Code will
-stop. `models.claudeCodeGptScoutKinds` lists the released kinds and starts empty.
+`models.unreleasedGptRoles` lists the six stage roles and `scout`. A save
+refuses an explicit GPT choice for those roles with «вынесено в отдельный
+проект». A rewrite also checks saved choices in the effective settings of
+both files, including choices whose routes stay the same. The scout follows
+its host by default, including GPT in Codex. Owner-led stages in Codex run
+in the host session. `models.claudeCodeGptScoutKinds` is empty. Run the
+[GPT rights probe](../scripts/fixtures/codex-gpt-rights-probe/README.md)
+before releasing stages or scouts on GPT.
+
+GPT QA for `web` and `mobile` receives the same refusal. For a recipe found
+only in the pack registry, a GPT choice receives «перенеси рецепт в конфиг
+продукта». A terminal recipe in the effective product settings allows saving
+the GPT choice. [Launch](qa-gpt-launch.md) requires that recipe on `origin/main`.
 
 ## Greptile
 

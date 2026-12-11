@@ -357,8 +357,29 @@ test('U11: unreleased GPT scout kinds stop on the Claude host before a login or 
   for (const kind of ['code', 'linear', 'web']) {
     await assert.rejects(prepareAgentLaunch({ ...scout, kind, host: claudeHost, file },
       { login: unexpected, catalog: unexpected }), error =>
-      error.message.includes(`scout (${model}): разведчик на GPT под Claude Code ещё не выпущен`));
+      error.message === `scout (${model}): вынесено в отдельный проект`);
   }
+});
+
+test('MONO-711: agent-launch refuses an explicit GPT stage route on both hosts', t => {
+  const f = workspace(t);
+  const file = f.write(CONFIG_FILE, config({}));
+  f.write(CHOICES_FILE, config({ [stage.role]: { model: 'gpt-latest' } }));
+  for (const host of [claudeHost, 'codex']) {
+    const result = spawnSync(process.execPath, [launcher, 'check', '--role', stage.role,
+      '--host', host, '--config', file, '--delegated'], { encoding: 'utf8' });
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(result.stderr.trim(), `${stage.role} (${defaults.roles[stage.role].gpt.model}): вынесено в отдельный проект`);
+  }
+});
+
+test('MONO-711: agent-launch refuses GPT QA with a terminal recipe only in the pack registry', t => {
+  const f = workspace(t);
+  const file = f.write(CONFIG_FILE, { projectName: 'Mono Agent Workflow', ...config({ qa: { model: 'gpt-latest' } }) });
+  const result = spawnSync(process.execPath, [launcher, 'check', '--role', 'qa',
+    '--host', claudeHost, '--config', file, '--delegated'], { encoding: 'utf8' });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /^qa \(.+\): рецепт QA есть только в реестре пака, перенеси рецепт в конфиг продукта\n$/);
 });
 
 test('model admission still rejects a bad effort, unavailable model catalog or unknown login on launch', async () => {

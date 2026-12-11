@@ -25,13 +25,16 @@ Defaults live in `scripts/settings-defaults.json`. Link roles to `#roles`.
 | `stage-tech-evaluation` | `claude-opus-5-5` | `high` | Tech Evaluation | Owner. |
 | `stage-handoff` | `claude-opus-5-5` | `high` | Handoff | Owner. |
 
-`idea-helper` and `scout` default to the host. See [stage and scout launches](scout-launch.md).
+`idea-helper` and `scout` default to the host. An explicit GPT choice for a stage
+or scout is refused with «вынесено в отдельный проект». Owner-led stages in
+Codex run in the host session. See [stage and scout launches](scout-launch.md).
 Tool errors in the selected Codex turn or Claude session stop scouts, as do
 unfinished MCP or web calls in that Codex turn.
 
 QA binds family, model and effort to the launch. Under orchestration,
 [Claude](qa-claude-launch.md) uses a helper and [GPT](qa-gpt-launch.md) uses
-`qa.mjs launch-gpt` for terminal recipes. Each tester publishes its own saved
+`qa.mjs launch-gpt` for terminal recipes in the product config on `origin/main`.
+Each tester publishes its own saved
 result. GPT publishes in a separate turn through the authorized `linear` MCP
 server. The orchestrator independently reads back and confirms the publication.
 Owner QA checks the active session before testing and confirms its own publication.
@@ -87,7 +90,8 @@ the conclusion.
 
 ## Launch evidence
 
-[GPT rights probe](../scripts/fixtures/codex-gpt-rights-probe/README.md) runs before release.
+Run the [GPT rights probe](../scripts/fixtures/codex-gpt-rights-probe/README.md)
+before releasing stages or scouts on GPT.
 
 | Transport | Model | Effort | Served model |
 | --- | --- | --- | --- |

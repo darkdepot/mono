@@ -530,8 +530,8 @@ test('MONO-585: stopped turns and invalid certificates leave no accepted report'
 
 test('MONO-585: unsupported mode, missing model and missing login stop before opening or running a pass', t => {
   const modes = [
-    [{ mode: 'web' }, {}, /тестировщик на GPT для web и mobile ещё не выпущен/],
-    [{ mode: 'mobile' }, {}, /тестировщик на GPT для web и mobile ещё не выпущен/],
+    [{ mode: 'web' }, {}, /qa \(.*\): тестирование на GPT для web и mobile вынесено в отдельный проект/],
+    [{ mode: 'mobile' }, {}, /qa \(.*\): тестирование на GPT для web и mobile вынесено в отдельный проект/],
     [{}, { codex: false }, /qa \(.*\).*войди в Codex/],
     [{}, {}, /модели gpt-fixture-missing \(qa\) нет в каталоге/],
   ];

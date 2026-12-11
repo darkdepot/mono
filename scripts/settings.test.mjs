@@ -610,6 +610,36 @@ test('MONO-581 AE1: choose checks the QA model, program and subscription and pre
   assert.deepEqual(JSON.parse(fs.readFileSync(choices)).models.roles.qa, { engine: 'codex', model: qa, effort: 'high' });
 });
 
+test('MONO-711: CLI choose refuses GPT for each stage and scout in either settings file', t => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-deferred-'));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(repo, '.agents'));
+  const main = path.join(repo, CONFIG_FILE), choices = path.join(repo, CHOICES_FILE);
+  const roles = ['stage-idea', 'stage-research', 'stage-discovery', 'stage-design', 'stage-tech-evaluation', 'stage-handoff', 'scout'];
+  const choose = role => spawnSync(process.execPath, ['scripts/settings.mjs', 'choose', '--repo', repo,
+    '--set', `models.roles.${role}.model=gpt-latest`], { encoding: 'utf8' });
+  for (const [settings, otherSettings] of [[main, choices], [choices, main]]) {
+    fs.rmSync(choices, { force: true });
+    fs.writeFileSync(main, '{}\n');
+    for (const role of roles) {
+      const before = [main, choices].map(file => fs.existsSync(file) ? fs.readFileSync(file) : null);
+      const result = choose(role);
+      assert.equal(result.status, 3, result.stderr);
+      assert.equal(result.stderr.trim(), `choice: ${role} (${model(role, 'gpt')}): вынесено в отдельный проект`);
+      assert.deepEqual([main, choices].map(file => fs.existsSync(file) ? fs.readFileSync(file) : null), before);
+
+      // Retrying an already stored choice must also refuse when the effective route would stay the same.
+      const stored = JSON.stringify({ models: { roles: { [role]: { model: 'gpt-latest' } } } }) + '\n';
+      fs.writeFileSync(settings, stored);
+      const repeated = choose(role);
+      assert.equal(repeated.status, 3, repeated.stderr);
+      assert.equal(repeated.stderr, result.stderr);
+      assert.equal(fs.readFileSync(settings, 'utf8'), stored);
+      assert.deepEqual(fs.existsSync(otherSettings) ? fs.readFileSync(otherSettings) : null, before[settings === main ? 1 : 0]);
+    }
+  }
+});
+
 test('MONO-645: CLI choose uses the main transport, refuses a new conflict in either worker and permits repairs', t => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-settings-worker-'));
   t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
