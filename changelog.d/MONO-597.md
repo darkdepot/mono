@@ -1,1 +1,0 @@
-- MONO-597: Configure Greptile review for Mono to run on demand and disable automatic reviews.

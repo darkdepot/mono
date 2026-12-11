@@ -1,1 +1,0 @@
-- MONO-667: Fix macOS pack admission for system processes with unreadable commands, retry a Codex plugin-list timeout once, and explain how to resolve missing control state in a neighboring product root.
