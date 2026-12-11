@@ -2026,6 +2026,82 @@ if(isMain(import.meta.url)){ const args=process.argv.slice(2), request=path.join
       const { resumeWorker } = await import("./orchestrator/launch.mjs");
       await assert.rejects(resumeWorker({ root, issue: "MONO-997", resumeFile: path.join(root, "absent.md"), preapply: true }), /a risk or grant change is a new attempt/u);
     });
+    const preapplyCommit = git(worktree, "log", "--format=%H", "--fixed-strings",
+      "--grep=MONO-997: pre-applied .agents changes (orchestrator)").split("\n").at(-1);
+    setSpec(good);
+    const launchWithManifest = issue => {
+      const launchOptions = [...options];
+      launchOptions[launchOptions.indexOf("--issue") + 1] = issue;
+      write(path.join(snapshot, `issue-${issue}.md`), body);
+      ideaDispatchFixture(snapshot, issue);
+      return run(process.execPath, [...launchOptions, "--preapply"]);
+    };
+    const addTask = (issue, ref) => {
+      const directory = path.join(repo, ".worktrees", issue);
+      git(repo, "worktree", "add", "-b", `mono/${issue.toLowerCase()}`, directory, ref);
+      return directory;
+    };
+    const ledger = () => fs.readFileSync(path.join(root, "ledger.md"), "utf8");
+
+    await t.test("preapply-head-only-bytes-from-another-task-require-own-commit", () => {
+      const other = "MONO-995", directory = addTask(other, base);
+      git(directory, "cherry-pick", preapplyCommit);
+      const head = git(directory, "rev-parse", "HEAD");
+      const attempts = fs.readFileSync(path.join(root, "attempts.json"), "utf8");
+      const refused = launchWithManifest(other);
+      assert.notEqual(refused.status, 0);
+      assert.match(refused.stderr, /preapply identical bytes have no matching orchestrator commit/u);
+      assert.equal(git(directory, "rev-parse", "HEAD"), head);
+      assert.equal(fs.readFileSync(path.join(root, "attempts.json"), "utf8"), attempts);
+      assert.ok(!ledger().includes(`PREAPPLY ${other} `));
+    });
+    const next = "MONO-994", nextTree = addTask(next, base);
+    write(path.join(nextTree, "next.txt"), "existing branch work\n");
+    git(nextTree, "add", "next.txt"); git(nextTree, "commit", "-m", "existing branch work");
+    write(config, rawConfig);
+    git(repo, "merge", "--squash", preapplyCommit);
+    git(repo, "commit", "-m", "Squash first task"); git(repo, "push", "origin", "main");
+    const squashBase = git(repo, "rev-parse", "HEAD");
+    assert.equal(run("git", ["merge-base", "--is-ancestor", preapplyCommit, squashBase], repo).status, 1);
+
+    await t.test("preapply-base-reuse-late-refusal-reverts-merge-and-ledger-entry", () => {
+      const head = git(nextTree, "rev-parse", "HEAD");
+      const attempts = fs.readFileSync(path.join(root, "attempts.json"), "utf8");
+      const previousLedger = ledger(), log = path.join(root, `logs/${next}-mono-deliver-a1.jsonl`);
+      write(log, "existing log fixture\n");
+      try {
+        const refused = launchWithManifest(next);
+        assert.notEqual(refused.status, 0);
+        assert.match(refused.stderr, /EEXIST/u);
+        assert.equal(git(nextTree, "rev-parse", "HEAD"), head);
+        assert.equal(fs.readFileSync(path.join(root, "attempts.json"), "utf8"), attempts);
+        assert.equal(ledger(), previousLedger);
+      } finally { fs.unlinkSync(log); }
+    });
+    await t.test("preapply-squashed-bytes-reuse-launch-base-through-merge", async () => {
+      const launched = JSON.parse(pass(launchWithManifest(next))); pid = processes.track(launched.pid);
+      assert.equal(git(nextTree, "rev-parse", "HEAD^2"), squashBase);
+      assert.equal(git(nextTree, "log", "--format=%s", `${squashBase}..HEAD`, "--", target), "");
+      assert.ok(ledger().includes(`PREAPPLY ${next} base ${squashBase} per mandate ${input.mandate}`));
+      assert.ok(fs.readFileSync(launched.dispatchFile, "utf8").includes(`База запуска: ${squashBase}`));
+      assert.equal(fs.readFileSync(path.join(nextTree, target), "utf8"), bytes);
+      assert.equal(fs.readFileSync(path.join(nextTree, opaquePath), "utf8"), opaqueBytes);
+      await processes.stop(pid); pid = null; atomicJson(path.join(root, "workers.json"), {});
+    });
+    await t.test("preapply-branch-divergence-overrides-matching-base", async () => {
+      const other = "MONO-993", directory = addTask(other, squashBase);
+      write(path.join(directory, target), rawConfig);
+      git(directory, "commit", "-am", "change approved bytes on branch");
+      const launched = JSON.parse(pass(launchWithManifest(other))); pid = processes.track(launched.pid);
+      const head = git(directory, "rev-parse", "HEAD");
+      assert.equal(git(directory, "log", "-1", "--format=%s"), `${other}: pre-applied .agents changes (orchestrator)`);
+      assert.ok(ledger().includes(`PREAPPLY ${other} ${head} per mandate ${input.mandate}`));
+      assert.ok(!ledger().includes(`PREAPPLY ${other} base `));
+      assert.ok(fs.readFileSync(launched.dispatchFile, "utf8").includes(`Коммит: ${head}`));
+      assert.equal(fs.readFileSync(path.join(directory, target), "utf8"), bytes);
+      assert.equal(fs.readFileSync(path.join(directory, opaquePath), "utf8"), opaqueBytes);
+      await processes.stop(pid); pid = null;
+    });
   } finally {
     processes.track(pid); processes.registry(path.join(root, "workers.json"));
     try { await processes.cleanup(); } finally { fs.rmSync(scratch, { recursive: true, force: true }); }

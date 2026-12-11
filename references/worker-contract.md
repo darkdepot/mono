@@ -32,8 +32,9 @@ node '<pack-root>/scripts/verify-pack-state.mjs' identity \
 
 ## Pre-applied files
 
-At start match `git show <sha>` blobs to dispatch commit/files/sha256 and Issue
-manifest; never edit. Findings: `blocked`, exact replacement bytes; artifact owner
+At start match `git show <sha>` blobs from the named launch base or pre-application
+commit to the dispatch paths and hashes and the Issue manifest. Leave the files
+as dispatched. Findings: `blocked`, exact replacement bytes; artifact owner
 (handoff: Spec/record; mono:issue renews issue-only) repairs, then NEW dispatch;
 never a repaired manifest via resume.
 
@@ -128,9 +129,10 @@ report/chat omit human lead.
 
 ## Linear Writes
 
-Sole writer of own Issue reports/comments/statuses via Linear MCP `save_comment`/
-`save_issue` (codex-cli: MCP or app; claude-cli: user server or connector; only these); orchestrator only start moves
-(handshake `lifecycle_moves`) and «Изменение задачи». First after handshake: one
+The worker is the sole writer of its own Issue reports/comments/statuses via Linear MCP `save_comment`/
+`save_issue` (codex-cli: MCP or app, claude-cli: user server or connector). For worker delivery, the orchestrator writes handshake start moves, «Изменение задачи» (including screen-check mismatches, with no Issue comment for `passed`), «Живой прогон: …» and the tester's report with its certificate and main recording while the orchestrator owns that publication.
+
+First after handshake: one
 Linear MCP read; failure/denial parks blocked before code. Before a write find the
 existing comment/status, write only missing; after, read back (`list_comments`/
 `get_issue`), advance only on match. Code exit comment: `delivery-state.mjs comment

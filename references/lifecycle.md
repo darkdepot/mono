@@ -270,7 +270,7 @@ Required:
 - Launch task identifies the owner. Stage records/read-backs itself and returns
   its selected transition; orchestrator starts the next session, not the stage.
 - Delivery workers write and read back their own Issue reports, comments and
-  statuses; the orchestrator writes only start moves and «Изменение задачи».
+  statuses. For worker delivery, the orchestrator writes handshake start moves, «Изменение задачи» (including screen-check mismatches, with no Issue comment for `passed`), «Живой прогон: …» and the tester's report with its certificate and main recording while the orchestrator owns that publication.
   Pre-delivery stage agents write their own records.
 - Idea always waits for owner agreement in words. Delegated Projects per PC-019 allow autonomous
   Research/work start and approvals with reason/countercheck; ordinary Projects do not.

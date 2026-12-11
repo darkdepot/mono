@@ -81,7 +81,7 @@ export function preapplyMandate(config) {
   return mandate;
 }
 
-export function applyPreapply(worktree, issue, manifest) {
+export function applyPreapply(worktree, issue, manifest, base) {
   const git = (...args) => execFileSync("git", ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args], { cwd: worktree, encoding: "utf8" });
   if (git("status", "--porcelain", "--untracked-files=all").trim()) throw new Error("preapply working tree is dirty");
   const names = new Set(manifest.entries.map(entry => entry.path));
@@ -100,16 +100,22 @@ export function applyPreapply(worktree, issue, manifest) {
   }
   const title = `${issue}: pre-applied .agents changes (orchestrator)`;
   const identical = manifest.entries.every(entry => fs.existsSync(path.join(worktree, entry.path)) && hash(fs.readFileSync(path.join(worktree, entry.path))) === entry.sha256);
-  const headMatches = identical && manifest.entries.every(entry => {
-    try { return hash(execFileSync("git", ["show", `HEAD:${entry.path}`], { cwd: worktree, stdio: ["ignore", "pipe", "pipe"] })) === entry.sha256; }
+  const matchesBlob = (revision, entry) => {
+    try { return hash(execFileSync("git", ["cat-file", "blob", `${revision}:${entry.path}`], { cwd: worktree, stdio: ["ignore", "pipe", "pipe"] })) === entry.sha256; }
     catch (error) { if (error.status !== 128) throw error; return false; }
-  });
+  };
+  const headMatches = identical && manifest.entries.every(entry => matchesBlob("HEAD", entry));
+  const files = manifest.entries.map(({ path, sha256 }) => ({ path, sha256 }));
   if (headMatches) {
+    if (base && manifest.entries.every(entry =>
+      /^100(?:644|755) blob /u.test(git("--literal-pathspecs", "ls-tree", base, "--", entry.path)) && matchesBlob(base, entry))) {
+      return { commit: base, created: false, fromBase: true, files };
+    }
     for (const sha of git("log", "--format=%H", "--fixed-strings", `--grep=${title}`).trim().split("\n").filter(Boolean)) {
       if (git("log", "-1", "--format=%s", sha).trim() !== title) continue;
-      const files = git("diff-tree", "--no-commit-id", "--name-only", "-r", "-z", sha).split("\0").filter(Boolean).sort();
-      if (!files.length || files.some(file => !names.has(file))) continue;
-      if (manifest.entries.every(entry => hash(execFileSync("git", ["show", `${sha}:${entry.path}`], { cwd: worktree })) === entry.sha256)) return { commit: sha, created: false, files: manifest.entries.map(({ path, sha256 }) => ({ path, sha256 })) };
+      const changedFiles = git("diff-tree", "--no-commit-id", "--name-only", "-r", "-z", sha).split("\0").filter(Boolean);
+      if (!changedFiles.length || changedFiles.some(file => !names.has(file))) continue;
+      if (manifest.entries.every(entry => matchesBlob(sha, entry))) return { commit: sha, created: false, files };
     }
     throw new Error("preapply identical bytes have no matching orchestrator commit");
   }
@@ -143,5 +149,5 @@ export function applyPreapply(worktree, issue, manifest) {
     restoreFiles();
     throw error;
   }
-  return { commit: git("rev-parse", "HEAD").trim(), created: true, restoreFiles, files: manifest.entries.map(({ path, sha256 }) => ({ path, sha256 })) };
+  return { commit: git("rev-parse", "HEAD").trim(), created: true, restoreFiles, files };
 }
