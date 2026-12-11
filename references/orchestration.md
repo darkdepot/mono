@@ -23,8 +23,8 @@ left context after compaction is read again when its condition holds.
 - Owner: approves Idea, ordinary projectless Issues through `mono:issue`, first-product exemplars and new taste-memory rules;
   may reopen any approval by speaking in the orchestrator chat.
 - Orchestrator: one product session; dispatch, monitoring, technical decisions,
-  ledger and deploy. Writes only start moves and «Изменение задачи» for delivery
-  workers, which write and read back their own Issue records. Stage agents write their own records.
+  ledger and deploy. For worker delivery, the orchestrator writes handshake start moves, «Изменение задачи» (including screen-check mismatches, with no Issue comment for `passed`), «Живой прогон: …» and the tester's report with its certificate and main recording while the orchestrator owns that publication.
+  Delivery workers write and read back their own Issue records. Stage agents write their own records.
 - Stage agent: one stage, its own dialogue and tools, confirmed record and selected
   transition returned to the orchestrator. Never starts the next stage or stage agents.
 - Worker: one Issue, `mono:deliver` phases under the AFK contract; writes and reads back its own Issue reports, comments and statuses through Linear MCP, no other Linear writes.

@@ -243,21 +243,21 @@ async function prepareDispatch(args, cleanup = {}) {
     landing_fragments: ownFragment(landing, issue) ? `\`${landing.changelog.fragmentDir}\`; своя запись \`${ownFragment(landing, issue)}\` всегда в границах задачи, чужие записи нет` : "не задан", landing_release: String(release) });
   const template = fs.readFileSync(layout.template("orchestrator-dispatch.md"), "utf8");
   fs.writeFileSync(dispatchFile, renderDispatch(template, values));
-  let originalHead, preapplied = null, preapplyLine = null, launchMerge = null, rollbackNote = null;
+  let originalHead, preapplied = null, preapplyLine = null, preapplyLedgerAdded = false, launchMerge = null, rollbackNote = null;
   const ledgerFile = path.join(args.root, "ledger.md");
   const beforeStart = () => {
     // MONO-543: fresh main joins an existing branch as a merge commit before pre-application; a refusal changes nothing.
     launchMerge = mergeBaseOnLaunch({ worktree, branch, base, issue, attempt });
     if (launchMerge.commit) fs.appendFileSync(dispatchFile, `\n## Влитый main\n\nЗапуск влил базу ${base} коммитом слияния ${launchMerge.commit}.\n`);
     originalHead = git(worktree, "rev-parse", "HEAD");
-    preapplied = manifest ? applyPreapply(worktree, issue, manifest) : null;
-    preapplyLine = preapplied ? `PREAPPLY ${issue} ${preapplied.commit} per mandate ${mandate}` : null;
+    preapplied = manifest ? applyPreapply(worktree, issue, manifest, base) : null;
+    preapplyLine = preapplied ? `PREAPPLY ${issue} ${preapplied.fromBase ? "base " : ""}${preapplied.commit} per mandate ${mandate}` : null;
     if (preapplied && (!fs.existsSync(ledgerFile) || !fs.readFileSync(ledgerFile, "utf8").split("\n").some(line => line.endsWith(` ${preapplyLine}`)))) {
       const stamp = execFileSync("date", ["-u", "+%Y-%m-%dT%H:%M:%SZ"], { encoding: "utf8" }).trim();
       const fd = fs.openSync(path.join(args.root, "ledger.md"), "a");
-      try { fs.writeSync(fd, `- ${stamp} ${preapplyLine}\n`); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      try { fs.writeSync(fd, `- ${stamp} ${preapplyLine}\n`); preapplyLedgerAdded = true; fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     }
-    if (preapplied) fs.appendFileSync(dispatchFile, `\n## Предприменённые изменения\n\nКоммит: ${preapplied.commit}\n\n| path | sha256 |\n| --- | --- |\n${preapplied.files.map(file => `| ${file.path} | ${file.sha256} |`).join("\n")}\n`);
+    if (preapplied) fs.appendFileSync(dispatchFile, `\n## Предприменённые изменения\n\n${preapplied.fromBase ? "База запуска" : "Коммит"}: ${preapplied.commit}\n\n| path | sha256 |\n| --- | --- |\n${preapplied.files.map(file => `| ${file.path} | ${file.sha256} |`).join("\n")}\n`);
     const gateOutput = run("../gate.mjs", ["start", "--request", gateFile, "--before-spawn", "true"]);
     if (!gateOutput.includes("gate start: pass")) throw new Error(gateOutput.trim());
   };
@@ -265,9 +265,13 @@ async function prepareDispatch(args, cleanup = {}) {
   const onRefusal = () => {
     const used = fs.existsSync(attemptsFile) ? readJson(attemptsFile)[issue] ?? 0 : 0;
     if (used >= attempt) return;
-    if (preapplied?.created && onBranch(worktree, branch) && git(worktree, "rev-parse", "HEAD") === preapplied.commit && !launchTreeChanges(worktree, launchMerge).length) {
+    const revertPreapply = preapplied?.created && onBranch(worktree, branch) &&
+      git(worktree, "rev-parse", "HEAD") === preapplied.commit && !launchTreeChanges(worktree, launchMerge).length;
+    if (revertPreapply) {
       git(worktree, "reset", "--hard", originalHead);
       preapplied.restoreFiles();
+    }
+    if (preapplyLedgerAdded && (revertPreapply || preapplied.fromBase)) {
       try { if (fs.existsSync(ledgerFile)) fs.writeFileSync(ledgerFile, fs.readFileSync(ledgerFile, "utf8").split("\n").filter(line => !line.endsWith(` ${preapplyLine}`)).join("\n")); }
       catch (error) { rollbackNote = `ledger entry ${preapplyLine} not removed: ${error.message}`; }
     }
@@ -288,7 +292,7 @@ if (isMain(import.meta.url)) {
   enableLoginProbe(); // MONO-516: the real CLI login probe runs only from the entry points
   try {
     const args = commandFlags(process.argv.slice(2), ["preapply", "full-snapshot", "live-run"]);
-    if (args.help) console.log("Usage: dispatch.mjs --issue KEY --root DIR --config FILE --snapshot DIR [--risk tiny|standard|deep|risky] [--critical TEXT] [--profile short|full] [--handshake wait|resume] [--role worker-default|worker-complex|worker-claude --reason TEXT] [--preapply] [--full-snapshot] [--live-run] [--release true|false] [--approach-changed REASON]\nExplicit facts: --moves JSON --open-decisions N --verification JSON [--gates JSON] [--skills-root DIR] [--worker-writable-roots JSON]. Facts may use orchestration.dispatch config defaults. --preapply applies approved .agents/ bytes under a configured mandate before start gates. Project repo derives from the config path; worktree .worktrees/KEY and branch mono/key start at origin/main; an existing branch gets the pinned base merged as a merge commit at launch, or a refusal that changes nothing. Issue-only uses issue-only.json with marker/label/fingerprint/config/ownerApproval/seam; no Project docs; --owner-comments FILE (a fresh list_comments read of the Issue) re-verifies the owner's latest approval with resolve-issue-context --verify-owner, or the task does not start. For delegated small fixes also pass --source-comments FILE (a fresh list_comments read of the source Issue). Every pre-spawn refusal leaves attempts unregistered.");
+    if (args.help) console.log("Usage: dispatch.mjs --issue KEY --root DIR --config FILE --snapshot DIR [--risk tiny|standard|deep|risky] [--critical TEXT] [--profile short|full] [--handshake wait|resume] [--role worker-default|worker-complex|worker-claude --reason TEXT] [--preapply] [--full-snapshot] [--live-run] [--release true|false] [--approach-changed REASON]\nExplicit facts: --moves JSON --open-decisions N --verification JSON [--gates JSON] [--skills-root DIR] [--worker-writable-roots JSON]. Facts may use orchestration.dispatch config defaults. --preapply applies approved .agents/ bytes under a configured mandate before start gates. Project repo derives from the config path; worktree .worktrees/KEY and branch mono/key start at origin/main; an existing branch gets the pinned base merged as a merge commit at launch, or a refusal that changes nothing. Issue-only uses issue-only.json with marker/label/fingerprint/config/ownerApproval/seam; no Project docs; --owner-comments FILE (a fresh list_comments read of the Issue) re-verifies the owner's latest approval with resolve-issue-context --verify-owner, or the task does not start. For a delegated small fix from a tester report, pass --source-comments FILE (a fresh list_comments read of the source Issue). For a code-review finding, name the source Issue, attempt, host review receipt and finding key in the approval. --source-comments is only for tester reports. Every pre-spawn refusal leaves attempts unregistered.");
     else console.log(JSON.stringify(await dispatch(args)));
   } catch (error) { console.error(`dispatch: ${error.message}`); process.exitCode = 1; }
 }

@@ -1,6 +1,6 @@
 # Delivery rationale
 
-Package approval and implementation-start approval carry different consequences. Snapshot-based orchestration keeps one writer per record: the worker writes and reads back its own Issue reports, comments and statuses through Linear MCP (the MONO-449 probe proved this for codex-cli), while the orchestrator applies start moves. A queue with per-write confirmation cost hours of waiting without catching defects. Lifecycle-dependent gates still need the explicit dispatch handshake.
+Package approval and implementation-start approval carry different consequences. Snapshot-based orchestration keeps one writer per record: the worker writes and reads back its own Issue reports, comments and statuses through Linear MCP (the MONO-449 probe proved this for codex-cli). For worker delivery, the orchestrator writes handshake start moves, «Изменение задачи» (including screen-check mismatches, with no Issue comment for `passed`), «Живой прогон: …» and the tester's report with its certificate and main recording while the orchestrator owns that publication. A queue with per-write confirmation cost hours of waiting without catching defects. Lifecycle-dependent gates still need the explicit dispatch handshake.
 
 Attempt-numbered acknowledgements bind gates to their writer; time ordering alone cannot separate overlapping attempts. The orchestrator's durable consumption journal handles crash recovery and duplicate delivery, while workers need only acknowledgement, pause and applied-state obligations.
 

@@ -13,9 +13,11 @@ Copy `modelRoutes` unchanged into launch and every preflight request. Worker
 and review roles resolve from immutable BASE config; the worker diff never
 selects its own reviewer.
 
-For pre-application append a «Предприменённые изменения» block naming the
-verified orchestrator commit and its path/sha256 table before launch. The worker
-compares `git show <sha>` blobs to that block and the snapshot manifest at start.
+For pre-application append a «Предприменённые изменения» block before launch.
+Name the pinned launch base if both it and the merged task HEAD contain all
+approved bytes. Otherwise name the verified orchestrator commit for this Issue.
+Include the path/sha256 table. At start the worker compares `git show <sha>`
+blobs from the named revision to that block and the snapshot manifest.
 
 <!-- generator:end -->
 
@@ -195,9 +197,8 @@ report-before-stop, unchanged gates and stage-owned branch. Generate
 profile-required redundancy from that source verbatim; do not invent a second
 AFK contract. You are the sole writer of this Issue's reports, comments and
 statuses: write them through Linear MCP (`save_comment`, `save_issue`) and read
-each back before advancing (worker-contract Linear Writes). The orchestrator
-writes only the start move and «Изменение задачи». Certificate text occurs once
-in its comment.
+each back before advancing (worker-contract Linear Writes). For worker delivery, the orchestrator writes handshake start moves, «Изменение задачи» (including screen-check mismatches, with no Issue comment for `passed`), «Живой прогон: …» and the tester's report with its certificate and main recording while the orchestrator owns that publication.
+Certificate text occurs once in its comment.
 Name any missing tool or network access and its impact in the Issue report.
 Continue the same attempt with the work the available tools permit.
 
