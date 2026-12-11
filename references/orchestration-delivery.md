@@ -34,9 +34,9 @@ worker's copy. Use [Claude launch](qa-claude-launch.md) for Claude or
 [`qa.mjs launch-gpt`](qa-gpt-launch.md) for GPT on a terminal recipe. Give the
 tester the task, approved PRD/design, current PR head, confirmed
 ship certificate, current main as test-merge base and recipe. Save its expectation
-list before actions. The orchestrator publishes the saved QA report, certificate
-and main recording on the checked issue for either tester family and verifies
-the read-back. The project pass also publishes its report in the Project.
+list before actions. The tester publishes the saved QA report, certificate and
+main recording on the checked issue. The orchestrator reads them back and
+confirms the publication. The project pass also publishes its report in the Project.
 Worker self-assessment cannot replace this pass. With recipe
 `earlyStart: true` (off by default) launch as soon as the code phase report is
 confirmed and the PR head is published, before green ship; the certificate is
@@ -130,19 +130,29 @@ commands take `--root <state> --issue <KEY> --head <SHA> [--scope task|project]`
    `launch-gpt` validates, saves and settles its own result. With Claude or
    owner QA, the host uses `publish --part report --file <report.json>` and
    settles progress when present. The report carries the launch id and video path.
-3. For either family the orchestrator publishes every verdict, including
-   `failed` and `unverified`. In an owner session, the tester performs the same
-   save, publish and read-back. Use `publication-body` for the comment body.
+3. The tester publishes every verdict, including `failed` and `unverified`.
+   GPT uses its separate publication turn. On Claude, continue the same helper
+   by id with the task from `publication-claude-begin`. In an owner session,
+   the tester saves, publishes and reads back within that session. Use
+   `publication-body --launch-id <id>` for the comment body.
    It emits the saved report and certificate in two backtick fences, with each
    fence longer than any backtick run inside. Preserve LF and every byte of
    content, including trailing newlines. The main video goes into the checked
    issue's resources as a file. For `terminal` attach the full check's `.cast`.
    The owner's 07.12.2026 approval covers this upload to the checked issue in
    the product's Linear in both workflows. [Owner approval](https://linear.app/darkdepot/project/svobodnyj-vybor-modelej-6c78c2949125#comment-46e8edaa-c4b7-4eb3-bd42-e5f389ef4960)
-4. Use the [attachment upload procedure](qa-recipes.md#linear-что-проверено-при-загрузке).
-   Read the comment back from Linear and write its body verbatim to a file.
-   Read the issue's resources back and download the main attachment to a separate
-   file. Run `confirm-publication --launch-id <id> --comment-id <id>
+4. The tester checks the existing comment for this launch id and the issue
+   resources for the assigned filename. Write only missing items. Use the
+   [attachment upload procedure](qa-recipes.md#linear-что-проверено-при-загрузке)
+   and keep the filename as the resource title for subsequent lookups. The
+   tester reads both records back and returns the launch, comment and attachment
+   ids. For `no-behavior` return only the launch and comment ids. On failure,
+   repeat publication with the same tester after the previous publisher exits.
+5. Under orchestration, the orchestrator reads the comment and issue independently
+   through its Linear connection. In an owner session the tester uses its own
+   read-back. Write the exact comment body to a file and download the main
+   attachment to a separate file. Only this read-back goes into
+   `confirm-publication --launch-id <id> --comment-id <id>
    --body-file <read-back body> --attachment-id <read-back id>
    --downloaded-file <downloaded path>`. For `no-behavior`, omit the attachment
    flags and supply `--ship-report <file>` for Ship if the saved expectations

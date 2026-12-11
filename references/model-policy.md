@@ -31,9 +31,10 @@ unfinished MCP or web calls in that Codex turn.
 
 QA binds family, model and effort to the launch. Under orchestration,
 [Claude](qa-claude-launch.md) uses a helper and [GPT](qa-gpt-launch.md) uses
-`qa.mjs launch-gpt` for terminal recipes. GPT writes to its launch subdirectory.
-The orchestrator publishes and confirms the result. Owner QA checks the
-active session before testing and publishes its own result.
+`qa.mjs launch-gpt` for terminal recipes. Each tester publishes its own saved
+result. GPT publishes in a separate turn through the authorized `linear` MCP
+server. The orchestrator independently reads back and confirms the publication.
+Owner QA checks the active session before testing and confirms its own publication.
 For a gated pack release, install rechecks the release task's publication
 from the tagged checkout before replacing any installed version.
 [QA publication](orchestration-delivery.md#qa-publication)

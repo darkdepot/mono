@@ -3,7 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { packDefaults, hasPackDefaults, readBaseConfig, resolveAliases, modelChoiceRole, overlayChoices, CHOICES_FILE, TRANSPORT_ENGINES, shipBotChecks as settingsShipBotChecks, deliveryConfig as settingsDeliveryConfig } from "./settings.mjs";
 
 export const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
@@ -369,6 +369,28 @@ export function withLockSync(file, action, { tries = 50, delayMs = 100 } = {}) {
     try { if (readJson(file).lockId === holder.lockId) fs.unlinkSync(file); } catch {}
   }
 }
+
+const descriptorFlock = `import fcntl, sys
+try:
+    fcntl.flock(3, getattr(fcntl, sys.argv[1]) | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(75)`;
+
+// An inherited descriptor names the same open file description. The lock is
+// released when its last copy closes, including on process exit.
+export function tryDescriptorLock(fd, { exclusive = false, label = "file lock" } = {}) {
+  const linux = process.platform === "linux";
+  const command = linux ? "flock" : "python3";
+  const args = linux ? [exclusive ? "-x" : "-s", "-n", "-E", "75", "3"]
+    : ["-I", "-S", "-c", descriptorFlock, exclusive ? "LOCK_EX" : "LOCK_SH"];
+  const lock = spawnSync(command, args, {
+    stdio: ["ignore", "ignore", "pipe", fd], encoding: "utf8", timeout: 5000,
+  });
+  if (lock.status === 75) return false;
+  if (lock.status !== 0) throw new Error(`${label} requires ${linux ? "util-linux flock" : "python3 with fcntl"}: ${lock.error?.message ?? (lock.stderr.trim() || lock.signal)}`);
+  return true;
+}
+
 export async function withLock(file, action, { reclaim = false } = {}) {
   durableDirectory(path.dirname(file));
   if (reclaim && fs.existsSync(file)) reclaimLock(file);

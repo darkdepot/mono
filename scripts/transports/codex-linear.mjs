@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { isMcpServerName } from "../settings.mjs";
 
 // MONO-509: which Linear a codex-cli worker writes through, decided before the attempt is registered.
 // mcp: the user's `linear` MCP server (enabled, authorized): grants go to it and built-in apps stay off (MONO-460).
@@ -33,6 +34,38 @@ export function readCodexMcpServers({ bin, env, cwd, flags = [] }) {
       throw new Error(`codex mcp list returned an invalid entry for server ${JSON.stringify(server?.name) ?? "(unnamed)"}`);
   }
   return servers;
+}
+
+export function disabledCodexServer(type) {
+  return type === "stdio" ? '{command="false",enabled=false}' : '{url="http://127.0.0.1:9/",enabled=false}';
+}
+
+export function restrictCodexMcp({ bin, env, cwd, servers, allowed, flags }) {
+  const disabled = new Map();
+  for (const { name, enabled, transport } of servers) {
+    if (allowed.has(name)) continue;
+    if (!isMcpServerName(name)) throw new Error(`codex mcp list reported an invalid server name: ${JSON.stringify(name)}`);
+    const type = transport?.type;
+    if (type !== "stdio" && type !== "streamable_http")
+      throw new Error(`Codex MCP server ${name} has unsupported transport ${JSON.stringify(type) ?? "(missing)"}`);
+    if (enabled) disabled.set(name, disabledCodexServer(type));
+  }
+  for (const [name, config] of disabled) flags.push("-c", `mcp_servers.${name}=${config}`);
+  const listed = readCodexMcpServers({ bin, env, cwd, flags });
+  const effective = listed.filter(server => server.enabled);
+  const remaining = effective.find(server => !allowed.has(server.name));
+  if (remaining) throw new Error(`Codex MCP server ${JSON.stringify(remaining.name)} is still enabled after launch overrides`);
+  return { listed, effective, disabled };
+}
+
+function codexAppsFeature({ bin, env, cwd, flags = [] }) {
+  const features = probe(bin, [...flags, "features", "list"], env, cwd);
+  if (!features.ok) throw new Error(`codex features list failed: ${features.error}`);
+  return features.stdout.split("\n").map(line => line.trim().split(/\s+/)).find(cells => cells[0] === "apps")?.at(-1);
+}
+
+export function requireCodexAppsDisabled(probeOptions) {
+  if (codexAppsFeature(probeOptions) !== "false") throw new Error("Codex apps are not confirmed disabled after launch overrides");
 }
 
 // A minimal TOML reader for config.toml: dotted keys (quoted parts stay whole), strings, booleans, numbers, simple
@@ -131,10 +164,10 @@ function appState(bin, env, cwd, codexHome) {
   if (complete.length > 1) return { usable: false, absent: true, note: `several Linear app connectors in the cache (${complete.join(", ")})` };
   const id = complete[0];
   if (!CONNECTOR_ID.test(id)) return { usable: false, absent: true, note: `unexpected Linear connector id ${JSON.stringify(id)}` };
-  const features = probe(bin, ["features", "list"], env, cwd);
-  if (!features.ok) return { error: `codex features list failed: ${features.error}` };
-  const apps = features.stdout.split("\n").map(line => line.trim().split(/\s+/)).find(cells => cells[0] === "apps");
-  if (!apps || apps.at(-1) !== "true") return { usable: false, disabled: "features.apps is off while the Linear app connector is present" };
+  let apps;
+  try { apps = codexAppsFeature({ bin, env, cwd }); }
+  catch (error) { return { error: error.message }; }
+  if (apps !== "true") return { usable: false, disabled: "features.apps is off while the Linear app connector is present" };
   let config = new Map();
   try { config = configValues(fs.readFileSync(path.join(codexHome, "config.toml"), "utf8")); } catch {}
   for (const [key, value] of config)

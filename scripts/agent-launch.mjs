@@ -4,7 +4,9 @@ import { deliveryTiming } from './orchestrator/command-state.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { checkSettingsModels } from './login-preflight.mjs';
@@ -14,6 +16,8 @@ import { U1_CODEX_FEATURES } from './codex-gpt-rights-evidence.mjs';
 import { CODEX_REVIEW_TOOL_OVERRIDES, writeCodexReviewCatalog } from './codex-review-tools.mjs';
 import { codeScoutReads, codeScoutServer } from './scout-code-tools.mjs';
 import { gptQaModeRefusal } from './qa-recipe.mjs';
+import { QA_LINEAR_TOOLS, qaPublicationPrompt } from './qa-publication.mjs';
+import { readCodexMcpServers, requireCodexAppsDisabled, resolveLinearPath, restrictCodexMcp } from './transports/codex-linear.mjs';
 
 const packRoot = path.resolve(import.meta.dirname, '..');
 const kinds = ['code', 'linear', 'web'];
@@ -41,6 +45,20 @@ export function renderAgentDefinition(text, route) {
   // Leave permissions and body alone.
   const other = lines.filter(line => !/^(model|effort):/u.test(line));
   return ['---', ...other, 'model: ' + route.model, 'effort: ' + route.effort, '---', body].join('\n');
+}
+
+function requireQaLinearTools(fields) {
+  const byServer = new Map();
+  for (const tool of (fields.get('tools') ?? '').split(',').map(name => name.trim())) {
+    const match = /^mcp__([\w-]+)__([a-z_]+)$/u.exec(tool);
+    if (!match || !QA_LINEAR_TOOLS.includes(match[2])) continue;
+    const [, server, name] = match;
+    if (!byServer.has(server)) byServer.set(server, new Set());
+    byServer.get(server).add(name);
+  }
+  const mostComplete = [...byServer.values()].sort((a, b) => b.size - a.size)[0];
+  const missing = QA_LINEAR_TOOLS.filter(name => !mostComplete?.has(name));
+  if (missing.length) throw new Error(`не хватает инструментов одного подключения Linear: ${missing.join(', ')}`);
 }
 
 export function agentRoute({ role, host, file }) {
@@ -104,6 +122,7 @@ function checkDefinition(options, route) {
         !/^[A-Za-z][\w-]*(?:,\s*[A-Za-z][\w-]*)*$/u.test(fields.get('tools') ?? ''))) {
       throw new Error('тестировщику нужен точный список инструментов хоста без новых подключений и разрешений');
     }
+    if (options.role === 'qa') requireQaLinearTools(fields);
     const started = Date.parse(options['session-started']);
     if (!Number.isFinite(started) || stat.mtimeMs >= started) {
       throw new Error('нет подтверждения, что определение загружено в этой сессии');
@@ -666,6 +685,57 @@ export function runCodexQa(route, { workspace, output, temp, log, prompt, timeou
   return proof;
 }
 
+function codexPublicationEnvironment(temp) {
+  const env = Object.fromEntries(subscriptionEnv.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]]));
+  env.CODEX_HOME = path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
+  if (temp) Object.assign(env, { TMPDIR: temp, TMP: temp, TEMP: temp });
+  return env;
+}
+
+export function requireQaCodexLinear(cwd) {
+  return resolveLinearPath({ cwd, env: codexPublicationEnvironment(), mcpOnly: true });
+}
+
+export async function runCodexQaPublication(turn, temp, lockFd) {
+  const { dir, launch } = turn;
+  const env = codexPublicationEnvironment(temp);
+  const probe = { bin: 'codex', env, cwd: dir };
+  const catalogFile = writeCodexReviewCatalog(launch.model, { cwd: dir, env });
+  const flags = [
+    '-c', `model=${JSON.stringify(launch.model)}`, '-c', `model_reasoning_effort=${JSON.stringify(launch.effort)}`,
+    '-c', `model_catalog_json=${JSON.stringify(catalogFile)}`,
+    '-c', 'sandbox_mode="workspace-write"', '-c', 'sandbox_workspace_write.network_access=true',
+    '-c', 'sandbox_workspace_write.exclude_tmpdir_env_var=true', '-c', 'sandbox_workspace_write.exclude_slash_tmp=true',
+    '-c', `sandbox_workspace_write.writable_roots=${JSON.stringify([dir, temp])}`,
+    '-c', 'approval_policy="never"', '-c', 'project_doc_max_bytes=0', '-c', 'web_search="disabled"',
+    ...CODEX_REVIEW_TOOL_OVERRIDES,
+    '-c', `mcp_servers.linear.enabled_tools=${JSON.stringify(QA_LINEAR_TOOLS)}`,
+    ...QA_LINEAR_TOOLS.flatMap(tool => ['-c', `mcp_servers.linear.tools.${tool}.approval_mode="approve"`]),
+  ];
+  const servers = readCodexMcpServers(probe);
+  const { listed } = restrictCodexMcp({ ...probe, servers, allowed: new Set(['linear']), flags });
+  resolveLinearPath({ ...probe, servers: listed, mcpOnly: true });
+  requireCodexAppsDisabled({ ...probe, flags });
+  const command = [probe.bin, ...flags, 'exec', '--json', '--ignore-rules', '--skip-git-repo-check', '-'];
+  // The native Codex entry point can close extra descriptors during execve.
+  const script = fileURLToPath(new URL('./qa-publication-supervisor.mjs', import.meta.url));
+  const supervisor = spawn(process.execPath, [script, ...command], {
+    cwd: dir, env, detached: true, stdio: ['pipe', 'pipe', 'ignore', lockFd],
+  });
+  let cause = '';
+  supervisor.stdout.setEncoding('utf8').on('data', chunk => { cause += chunk; });
+  supervisor.stdin.on('error', () => {});
+  const closed = once(supervisor, 'close');
+  supervisor.stdin.end(qaPublicationPrompt(turn, { codex: true }));
+  const [code, signal] = await closed;
+  if (code !== 0) {
+    const reasons = { ...codexErrors, auth: 'Codex не авторизован', config: 'Codex не принял конфигурацию публикации',
+      spawn: 'не удалось запустить Codex', timeout: 'истёк срок хода публикации Codex' };
+    const reason = Object.hasOwn(reasons, cause) ? reasons[cause] : `ход публикации Codex завершился с ошибкой (${signal ?? code})`;
+    throw new Error(reason);
+  }
+}
+
 async function runSecondVoice(options) {
   if (!options.file) throw new Error('second-voice: укажите конфиг продукта через --config');
   const launch = { ...options, role: 'second-voice' };
@@ -706,7 +776,9 @@ async function main(argv) {
     case 'render': {
       const route = agentRoute(options);
       if (route.engine !== 'claude') reject(options.role, route, 'определения Claude требуют модель Claude');
-      process.stdout.write(renderAgentDefinition(fs.readFileSync(options.definition, 'utf8'), route));
+      const source = fs.readFileSync(options.definition, 'utf8');
+      if (options.role === 'qa') requireQaLinearTools(definitionParts(source).fields);
+      process.stdout.write(renderAgentDefinition(source, route));
       break;
     }
     case 'check':
