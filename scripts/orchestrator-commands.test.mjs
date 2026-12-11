@@ -543,7 +543,7 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     for (const script of ["dispatch", "accept", "collector"]) pass(run(process.execPath, [path.join(runtime, `orchestrator/${script}.mjs`), "--help"]));
     write(path.join(bin, "codex"), '#!/usr/bin/env node\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"fixture-thread"}));setInterval(()=>{},1000);\n'); fs.chmodSync(path.join(bin, "codex"), 0o700);
     // The collector started with the attempt reads its own process group from the table.
-    write(path.join(bin, "ps"), "#!/usr/bin/env node\nconsole.log(process.argv.includes('-axo')?process.ppid+' 1 '+process.ppid+' S fixture-start':'fixture-start');\n"); fs.chmodSync(path.join(bin, "ps"), 0o700);
+    write(path.join(bin, "ps"), "#!/usr/bin/env node\nconsole.log(process.argv.includes('-axo')?process.ppid+' 1 '+process.ppid+' S '+process.getuid()+' fixture-start':'fixture-start');\n"); fs.chmodSync(path.join(bin, "ps"), 0o700);
     atomicJson(path.join(root, "control.json"), { state: "active", halt: false }); atomicJson(path.join(root, "workers.json"), {}); writeWatcherFixture(root, env);
     git("init", "-b", "main");
     const origin = path.join(scratch, "origin.git"); pass(run("git", ["init", "--bare", origin])); git("remote", "add", "origin", origin);
@@ -1032,7 +1032,7 @@ test("collector locks retain incarnation and reclaim only dead isolated process 
   const file = path.join(dir, "head.collect.lock");
   const oldPath = process.env.PATH;
   write(path.join(dir, "ps"), `#!/usr/bin/env node
-if (process.argv.includes("-axo")) console.log("${process.pid} 1 ${process.pid} S fixture-start"); else console.log("fixture-start");
+if (process.argv.includes("-axo")) console.log("${process.pid} 1 ${process.pid} S ${process.getuid()} fixture-start"); else console.log("fixture-start");
 `); fs.chmodSync(path.join(dir, "ps"), 0o700); process.env.PATH = `${dir}:${oldPath}`;
   try {
     await withLock(file, async () => {
@@ -1088,7 +1088,7 @@ async function collectorAttentionFixture(runFixture, plugin = false, extraPins =
     atomicJson(registry, { [issue]: entry });
     atomicJson(path.join(root, "reports", `${issue}-phase-code.json`), phase("code", 1));
     const bin = path.join(scratch, "bin");
-    write(path.join(bin, "ps"), "#!" + process.execPath + "\nconsole.log(process.argv.includes('-axo')?process.ppid+' 1 '+process.ppid+' S fixture-start':'fixture-start');\n"); fs.chmodSync(path.join(bin, "ps"), 0o700);
+    write(path.join(bin, "ps"), "#!" + process.execPath + "\nconsole.log(process.argv.includes('-axo')?process.ppid+' 1 '+process.ppid+' S '+process.getuid()+' fixture-start':'fixture-start');\n"); fs.chmodSync(path.join(bin, "ps"), 0o700);
     process.env.PATH = `${bin}:${oldPath}`;
     if (plugin) write(path.join(pins.packRoot, 'VERSION'), '0.22.0\n');
     write(plugin ? path.join(pins.packRoot, 'scripts/gate.mjs') : path.join(skillsRoot, "scripts/gate.mjs"), "console.log('gate preflight: pass: fixture admission');\n");
@@ -1510,7 +1510,7 @@ const found=new Map([[process.ppid,{pid:process.ppid,processGroup:process.ppid}]
 for(const file of JSON.parse(fs.readFileSync(process.env.MONO_FIXTURE_ROWS))) if(fs.existsSync(file)) {
  const holder=JSON.parse(fs.readFileSync(file)); for(const row of [holder,holder.gate,...(holder.descendants??[])].filter(Boolean)) if(live(row.pid)) found.set(row.pid,row);
 }
-for(const row of found.values()) console.log(row.pid+' 1 '+row.processGroup+' S fixture-start');
+for(const row of found.values()) console.log(row.pid+' 1 '+row.processGroup+' S '+process.getuid()+' fixture-start');
 `); fs.chmodSync(path.join(bin, "ps"), 0o700);
     process.env.PATH = `${bin}:${oldPath}`; process.env.MONO_FIXTURE_ROWS = rows;
     atomicJson(modeFile, { crash: false }); atomicJson(countFile, { collections: 0 });

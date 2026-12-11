@@ -81,7 +81,7 @@ function fixture(t, commandScript = script) {
     GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid" };
   // macOS worker sandbox denies ps. Substitute that OS boundary while real
   // process.kill, file locks, Git repositories and report confirmation run.
-  fs.writeFileSync(path.join(bin, "ps"), '#!/usr/bin/env node\nconsole.log(process.argv.includes("-axo") ? `${process.ppid} 1 ${process.ppid} S fixture start` : "fixture start");\n');
+  fs.writeFileSync(path.join(bin, "ps"), '#!/usr/bin/env node\nconsole.log(process.argv.includes("-axo") ? `${process.ppid} 1 ${process.ppid} S ${process.getuid()} fixture start` : "fixture start");\n');
   fs.chmodSync(path.join(bin, "ps"), 0o755);
   const git = (...args) => { const r = spawnSync("git", args, { cwd: repo, env, encoding: "utf8" }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
   git("init", "-b", "main"); git("remote", "add", "origin", "https://github.com/owner/repo.git");
