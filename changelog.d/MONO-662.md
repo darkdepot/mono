@@ -1,0 +1,1 @@
+Host verification restores the attempt's head receipt and saved directory modes. Changed, missing, or new foreign head receipts fail settlement, and any changed or new copy still present goes to quarantine. Preflight and Ship use the pinned collection's history as the source of the review result.

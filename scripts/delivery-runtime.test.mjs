@@ -240,7 +240,7 @@ test("clean installed runtime: tool evidence, spawn/resume, halt, attempts and d
     assert.equal(envelope.receipt.base, head);
     setReview(bin, { findings: blocking });
     write(gateRequest, { ...preflight, collect: true });
-    assert.match(preflightCall().stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\)$/);
+    assert.match(preflightCall().stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\); начало .*Z, прошло \d+ мин$/u);
     setReview(bin, { findings: [] });
     write(receiptFile, envelope); write(gateRequest, preflight); pass(preflightCall());
     // Request pins describe the worker boundary; they never become collector grants.
@@ -251,12 +251,12 @@ test("clean installed runtime: tool evidence, spawn/resume, halt, attempts and d
     write(gateRequest, { ...preflight, collect: true });
     const findingResult = preflightCall();
     assert.equal(findingResult.status, 1);
-    assert.match(findingResult.stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\)$/);
+    assert.match(findingResult.stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\); начало .*Z, прошло \d+ мин$/u);
     const failedReview = json(receiptFile).receipt;
     assert.deepEqual([failedReview.review.outcome, failedReview.review.spent, failedReview.verification.exitCode], ["not-converged", true, null], "no verification after an unaccepted review");
     setReview(bin, { findings: [] });
     write(gateRequest, preflight);
-    assert.match(preflightCall().stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\)$/);
+    assert.match(preflightCall().stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\); начало .*Z, прошло \d+ мин$/u);
     write(receiptFile, envelope);
     const tree = pass(run("git", ["rev-parse", "HEAD^{tree}"], repo, env)).stdout.trim();
     const alternate = pass(run("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit-tree", tree, "-m", "alternate"], repo, env)).stdout.trim();
@@ -447,8 +447,9 @@ console.log(JSON.stringify(result));
       write(launchPins, { ...boundPins, ...legacyFields });
       const binding = { file: launchPins, digest: crypto.createHash("sha256").update(fs.readFileSync(launchPins)).digest("hex") };
       write(registryFile, { "MONO-998": { ...pins, issue: "MONO-998", attempt: 1, stage: "mono-deliver", worktree: repo, pins: binding, pinsVersion: 0 } });
-      const oldReceipt = { ...envelope.receipt, idea, pins: binding, reviewDataset: populated ? { source: archive, archive,
+      const oldReceipt = { ...envelope.receipt, runId: crypto.randomUUID(), idea, pins: binding, reviewDataset: populated ? { source: archive, archive,
         version: 1, digest: legacyFields.reviewDatasetDigest, copy: ".orchestrator/review-dataset-old.md" } : null };
+      write(path.join(history, `${oldReceipt.runId}.json`), { receipt: oldReceipt });
       saveFixtureReceipt(oldReceipt);
       const oldRequest = { ...preflight, idea, pins: binding, reviewDatasetVersion: legacyFields.reviewDatasetVersion,
         ...(populated ? { reviewDataset: archive } : {}) };
@@ -673,7 +674,9 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     assert.equal(argv[argv.indexOf('--disable') + 1], 'apps', 'built-in apps stay off so Linear goes through the linear server');
     assert.equal(argv[argv.indexOf('--add-dir') + 1], mailbox);
     assert.ok(!entry.workerWritableRoots.includes(state));
-    assert.equal(argv.at(-1), fs.readFileSync(dispatchFile, "utf8"));
+    assert.ok(argv.at(-1).includes(fs.readFileSync(dispatchFile, "utf8")));
+    assert.ok(argv.at(-1).includes(`начало ${entry.spawned_at}`));
+    assert.match(argv.at(-1), /прошло 0 мин.*попытка 1 из 3.*круг 1 из 1/u);
     assert.equal(JSON.parse(fs.readFileSync(entry.log, "utf8").split("\n")[0]).model, entry.model);
     await assert.rejects(resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile }), /still live/);
     write(path.join(state, "control.json"), { state: "active", halt: true });
@@ -758,6 +761,8 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     assert.equal(resumedEntry.network_access, true);
     await new Promise(resolve => setTimeout(resolve, 100));
     const resumedArgs = json(capture);
+    assert.ok(resumedArgs.at(-1).includes(`начало ${entry.spawned_at}`));
+    assert.match(resumedArgs.at(-1), /прошло \d+ мин.*попытка 1 из 3.*круг 1 из 1/u);
     assert.deepEqual(resumedArgs.slice(0, 3), ["exec", "resume", "fixture-thread"]);
     assert.ok(resumedArgs.includes(`model=${JSON.stringify(entry.model)}`));
     assert.ok(resumedArgs.includes('sandbox_workspace_write.network_access=true'));
@@ -1446,8 +1451,9 @@ test('scratch short launch pins profile, handshake, pins digest, version and pro
   } finally { process.env.PATH = oldPath; if (pid) { try { process.kill(pid, 'SIGTERM'); } catch {} } fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('MONO-623: Codex death before thread.started restarts the same attempt', async t => {
+test('MONO-623: Codex death before thread.started restarts the same attempt (MONO-684: starts and resumes attempt one)', async t => {
   const { spawnWorker, resumeWorker } = await import('./orchestrator/launch.mjs');
+  const { attemptCapState } = await import('./orchestrator/command-state.mjs');
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-early-codex-')));
   const state = path.join(root, 'state'), repo = path.join(root, 'repo'), bin = path.join(root, 'bin');
   const dispatchFile = path.join(root, 'dispatch.md'), resumeFile = path.join(root, 'resume.md');
@@ -1470,11 +1476,11 @@ test('MONO-623: Codex death before thread.started restarts the same attempt', as
   write(path.join(bin, 'codex'), `#!/usr/bin/env node
 ${ownerWatchdog()}
 const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify(process.argv.slice(2)));
 if (!fs.existsSync(${JSON.stringify(marker)})) {
   fs.writeFileSync(${JSON.stringify(marker)}, 'started');
   process.exit(1);
 }
-fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify(process.argv.slice(2)));
 console.log(JSON.stringify({type:'thread.started',thread_id:'replacement-thread'}));
 setTimeout(() => process.exit(0), 10000);
 `);
@@ -1482,12 +1488,14 @@ setTimeout(() => process.exit(0), 10000);
   process.env.PATH = bin + path.delimiter + oldPath;
   writeWatcherFixture(state);
   const request = { root: state, issue, worktree: repo, branch: 'delivery', base, packRoot: checkout, skillsRoot: checkout,
-    ...packLayout(checkout).identity(), role: 'worker-default', dispatchFile, evidenceRoot: path.join(root, 'evidence'), writable_roots: [],
+    ...packLayout(checkout).identity(), role: 'worker-default', risk: 'risky', dispatchFile, evidenceRoot: path.join(root, 'evidence'), writable_roots: [],
     workerWritableRoots: [repo, path.join(repo, '.git'), path.join(state, 'reports')], lifecycle_moves: [] };
   await assert.rejects(spawnWorker(request), /exited before thread.started/);
   const registryFile = path.join(state, 'workers.json');
   const failed = json(registryFile)[issue];
   assert.equal(failed.thread_id, null);
+  assert.match(json(capture).at(-1), /попытка 1 из 3, круг 1 из 2/u);
+  assert.ok(json(capture).at(-1).includes(`начало ${failed.spawned_at}, прошло 0 мин`));
   const resumed = await resumeWorker({ root: state, issue, resumeFile });
   pid = resumed.pid;
   assert.equal(resumed.thread_id, 'replacement-thread');
@@ -1497,7 +1505,10 @@ setTimeout(() => process.exit(0), 10000);
   assert.deepEqual(current.modelRoutes, failed.modelRoutes);
   assert.deepEqual(current.workerWritableRoots, failed.workerWritableRoots);
   assert.equal(json(path.join(state, 'attempts.json'))[issue], 1);
+  assert.equal(attemptCapState(state, issue).counted, 0);
   const args = json(capture);
+  assert.ok(args.at(-1).includes(`начало ${failed.spawned_at}`));
+  assert.match(args.at(-1), /прошло \d+ мин, попытка 1 из 3, круг 1 из 2/u);
   assert.deepEqual(args.slice(0, 2), ['exec', '--json']);
   assert.match(args.at(-1), /fixture original task and attempt[\s\S]*fixture continue after failure[\s\S]*найди уже сделанное/);
 
@@ -1692,8 +1703,18 @@ test('watcher shares configured clocks and bounds wait continuation after consum
     silence(481);
     const past = new Date(Date.now() - 421_000); fs.utimesSync(ackFile, past, past);
     const warning = pass(watch()).stdout;
-    assert.match(warning, /EVENT:warning MONO-993 ackWaitSec exceeded/);
+    assert.match(warning, /EVENT:warning MONO-993 ackWaitSec exceeded.*начало .*Z, прошло \d+ мин/u);
     assert.doesNotMatch(warning, /EVENT:(stall|dead|parked)/);
+    if (process.platform === 'darwin') {
+      const pmset = path.join(root, 'bin', 'pmset'), start = past.getTime();
+      const stamp = offset => new Date(start + offset * 1000).toISOString().slice(0, 19).replace('T', ' ') + ' +0000';
+      const journal = [[-10, 'Sleep'], [10, 'Wake'], [250, 'Sleep'], [260, 'Wake']]
+        .map(([offset, type]) => stamp(offset) + ' ' + type + '\tfixture').join('\n');
+      fs.writeFileSync(pmset, "#!/bin/sh\ncat <<'EOF'\n" + journal + "\nEOF\n", { mode: 0o700 });
+      assert.doesNotMatch(pass(watch()).stdout, /ackWaitSec exceeded/u);
+      fs.writeFileSync(pmset, '#!/bin/sh\nexit 1\n');
+      assert.match(pass(watch()).stdout, /ackWaitSec exceeded.*сон не учтён/u);
+    }
     fs.renameSync(ackFile, applied);
     for (const age of [0, 100, 119]) {
       registry({ gates: undefined, last_wait: { pid: entry.pid, procStart: entry.procStart, thread_id: entry.thread_id, gateAckDigest: crypto.createHash('sha256').update('fixture').digest('hex'), consumedAt: new Date(Date.now() - age * 1000).toISOString() } });

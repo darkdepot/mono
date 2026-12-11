@@ -839,7 +839,7 @@ test('second voice CLI publishes verified blockers and clears them only on a fre
     const spawn = childProcess.spawnSync;
     childProcess.spawnSync = (command, args, options) => {
       if (args.includes('-p') || args[0] === 'exec') {
-        fs.appendFileSync(${JSON.stringify(timeouts)}, JSON.stringify({ command, timeout: options.timeout }) + '\\n');
+        fs.appendFileSync(${JSON.stringify(timeouts)}, JSON.stringify({ command, timeout: options.timeout, line: options.input.split("\\n")[0] }) + '\\n');
       }
       return spawn(command, args, options);
     };
@@ -927,7 +927,8 @@ if (engine === 'claude') {
   const run = (host, family, state) => {
     f.write('mode', state);
     return spawnSync(process.execPath, ['--import', observeTimeout, launcher, 'second-voice', '--host', host,
-      '--author-family', family, '--config', file, '--prompt', prompt, '--log', path.join(f.dir, `run-${++runs}.jsonl`)], {
+      '--author-family', family, '--config', file, '--prompt', prompt, '--log', path.join(f.dir, `run-${++runs}.jsonl`),
+      ...(runs === 1 ? ['--work-started', '2026-01-01T00:00:00Z', '--round', '2', '--round-limit', '3'] : [])], {
       cwd: f.dir, encoding: 'utf8', env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH,
         CODEX_HOME: path.dirname(auth), CLAUDE_CONFIG_DIR: f.dir, MONO_LOGIN_PROBE_BIN: '', MONO_MODEL_CATALOG_BIN: '' },
     });
@@ -1008,8 +1009,10 @@ if (engine === 'claude') {
     'claude', 'claude', 'claude', 'claude', 'claude', 'claude', 'claude',
     'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex',
   ]);
-  assert.deepEqual(fs.readFileSync(timeouts, 'utf8').trim().split('\n').map(JSON.parse),
-    calls.map(call => ({ command: call.engine, timeout: 600_000 })));
+  const clocks = fs.readFileSync(timeouts, 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(clocks.map(({ line, ...call }) => call), calls.map(call => ({ command: call.engine, timeout: 600_000 })));
+  assert.match(clocks[0].line, /начало .*Z, срок 600 с.*2026-01-01T00:00:00.000Z, прошло [1-9]\d* мин, попытки нет, круг 2 из 3/u);
+  assert.match(clocks.at(-1).line, /срок 600 с.*прошло 0 мин, попытки нет.*начало дела не передано/u);
   assert.ok(calls[0].args.includes('--strict-mcp-config'));
   const args = calls.at(-1).args;
   for (const flag of ['--ignore-user-config', 'read-only', 'web_search="disabled"', 'apps', 'goals', 'multi_agent',

@@ -8,7 +8,7 @@ import { validateQaConfig } from './qa-recipe.mjs';
 import { qaDeliveryState as readGate, qaRecipeDigest, qaRecipeSource, requireQaPassed as requireGate, closePolish as closeGate, writeHostState, advanceHostState, keepConfirmedGate } from './qa-gate.mjs';
 import { startPass, recordStep, pausePass, settlePass, progressFile, newRulesBuild, publishPassFile } from './qa-progress.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
-import { parsePmsetLog, detectSleep, readPmsetLog, sleepByGap } from './qa-sleep.mjs';
+import { parsePmsetLog, detectSleep, readPmsetLog, sleepByGap, awakeWindow } from './qa-sleep.mjs';
 import { readRemarks, transferCertificateRemarks, polishRemarks, addRemarks, applyRemarkOutcomes, acceptScreenRemark, screenRoundStatus } from './qa-remarks.mjs';
 import { screenDesignFixture } from './test-fixtures/qa-screen.mjs';
 import { pinLegacyQaFixtureReports } from './test-fixtures/qa-publication.mjs';
@@ -991,6 +991,24 @@ test('MONO-521 pmset journal: only Sleep, Wake and DarkWake lines, local time wi
   // A failed or unavailable pmset call is «no journal», never «no sleep».
   assert.equal(readPmsetLog(() => ({ status: 1, stdout: '' })), null);
   assert.equal(readPmsetLog(() => ({ status: null, error: new Error('ENOBUFS'), stdout: 'partial' })), null);
+});
+
+test('MONO-684 windows subtract all overlapping sleep and retain the awake time before sleep', () => {
+  const start = Date.parse('2026-12-10T00:01:00Z');
+  const events = parsePmsetLog([
+    '2026-12-10 00:00:50 +0000 Sleep\tEntering Sleep state',
+    '2026-12-10 00:01:10 +0000 Wake\tWake from Sleep',
+    '2026-12-10 00:02:40 +0000 Sleep\tEntering Sleep state',
+    '2026-12-10 00:03:00 +0000 DarkWake\tMaintenance',
+    '2026-12-10 00:03:10 +0000 Sleep\tEntering Sleep state',
+    '2026-12-10 00:03:40 +0000 Wake\tWake from Sleep',
+  ].join('\n'));
+  assert.equal(awakeWindow(start, start + 160_000, events).ms, 90_000);
+  assert.equal(awakeWindow(start + 10_000, start + 189_000, events).ms, 119_000);
+  assert.equal(awakeWindow(start + 10_000, start + 190_000, events).ms, 120_000);
+  assert.equal(awakeWindow(start, start + 130_000, events).ms, 90_000);
+  assert.match(awakeWindow(start, start + 130_000, null).text, /сон не учтён/u);
+  assert.equal(awakeWindow(start, start + 130_000, null).ms, 130_000);
 });
 
 test('MONO-521 sleep without a journal: a gap over 10 minutes followed by a stand failure; a long successful step is not sleep', t => {

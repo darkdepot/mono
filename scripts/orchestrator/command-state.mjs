@@ -12,9 +12,10 @@ import { atomicJson, canonical, digest, readJson, identity, IDENTITY_FIELDS, wit
 import { configParseDeath } from "../transports/codex-linear.mjs";
 import { workerDeaths } from "./worker-deaths.mjs";
 import { validatePhase, requirePredecessors } from "../delivery-state.mjs";
-import { readLedger, inFlight, admissionFor, admitRound, requestDigest, validRoundRequest, collectionReceiptFiles } from "../review-rounds.mjs";
+import { readLedger, inFlight, admissionFor, admitRound, requestDigest, validRoundRequest, collectionReceiptFiles, spentRounds } from "../review-rounds.mjs";
 import { checkIdea, IDEA_GATE_DEFAULT_SINCE } from '../idea-gate.mjs';
 import { readConfigFile, choicesBeside, withQaChoices } from '../settings.mjs';
+import { roundLimit } from '../timing.mjs';
 
 export function dispatchIdea(directory, config, issue, lane = null) {
   let project = null;
@@ -553,6 +554,20 @@ export function attemptCapState(root, issue) {
   if (!Number.isInteger(used) || used < 0) throw new Error("invalid attempt registry");
   const uncounted = uncountedAttempts(root, issue).list.filter(item => item.attempt <= used).length, counted = used - uncounted;
   return { issue, used, counted, uncounted, limit: ATTEMPT_LIMIT, exhausted: counted >= ATTEMPT_LIMIT };
+}
+
+// Read-only timing for an existing attempt. Older or unavailable telemetry is advisory.
+export function deliveryTiming(root, issue, { entry, round, next = false } = {}) {
+  try {
+    entry ??= readJson(path.join(root, 'workers.json'))[issue];
+    if (entry?.stage !== 'mono-deliver') return;
+    const pins = entry.pins && effectivePins(entry);
+    const { counted, limit: cap } = attemptCapState(root, issue);
+    const evidenceRoot = pins?.evidenceRoot ?? entry.evidenceRoot;
+    const spent = entry.pins && evidenceRoot && round === undefined ? spentRounds(evidenceRoot, entry.pins.file) : 0;
+    return { start: entry.spawned_at, counted, cap, round: round ?? Math.max(1, spent + Number(next)),
+      limit: roundLimit(pins?.risk ?? entry.risk) };
+  } catch { return undefined; }
 }
 // MONO-542: the retire files of an attempt, outside every worker grant. The plan is written before the first move;
 // until it has completedAt, resume and deploy of that attempt refuse. The receipt marks a retired attempt.

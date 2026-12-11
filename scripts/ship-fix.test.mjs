@@ -82,7 +82,7 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
       }
       return JSON.parse(fs.readFileSync(path.join(evidence, `${value.head}.json`), 'utf8')).receipt;
     };
-    const limit = 2; // MONO-512: «round N of 2» counts per attempt on every path
+    const limit = risk === 'risky' ? 2 : 1;
 
     // Round 1 is clean; the PR leaves draft.
     setReview(bin, { findings: [], verdict: reviewVerdict({ outcome: 'rejected', closed: true }) });
@@ -124,8 +124,8 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
     const fixRequest = at(fixed, { prRemarks });
     const receipt = round(fixRequest, risk === 'risky'
       ? /pass: review clean \(round 2 of 2\) and verification verified on head/
-      : host ? /pass: review clean \(round 1 of 2\), fixes after it confirmed by the full verification on the host/
-      : /pass: review clean \(round 1 of 2\), fixes after it confirmed by the worker's full verification/);
+      : host ? /pass: review clean \(round 1 of 1\), fixes after it confirmed by the full verification on the host/
+      : /pass: review clean \(round 1 of 1\), fixes after it confirmed by the worker's full verification/);
     assert.deepEqual(receipt.prRemarks, prRemarks);
     if (risk === 'risky') assert.ok(reviewCalls(bin).length > reviewersAfterRound1, 'the strict path spends its next round on the fix');
     else {

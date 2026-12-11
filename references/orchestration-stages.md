@@ -116,7 +116,7 @@ effort mismatch and reports `effort: null` when Claude did not record it.
 An interactive Agent uses
 its own transcript. For a print-mode startup probe with a neutral prompt, run
 `agent-launch.mjs stage-probe` with the same role, definition, name and session
-options as `check`, plus `--prompt <file> --log <new-jsonl>`. It explicitly passes
+options as `check`, plus `--prompt <file> --log <new-jsonl> --work-started <stage-start-ISO>`. It explicitly passes
 the resolved `--effort` to `claude -p --agent`, reads the model from `init` and
 the response, and checks any recorded effort in the transcript from the same launch.
 For later verification, use the saved stream with `verify --transcript <file>`.

@@ -6,14 +6,16 @@ import { fileURLToPath } from "node:url";
 import { execFileSync, spawnSync, spawn } from "node:child_process";
 import { atomicJson, canonical, digest, readJson, flags, identity, isMain, processStart, deliveryConfig, shipBotChecks, shipBotMode, withLock, resolvedLocation, validateEvidenceGrants, resolveRole, resolveWorkerRole, baseModelConfig, attemptModelConfig, validateLanding, ownFragment, changedPaths, packLayout, verificationEnvironment, WORKER_ROLES, REVIEW_PRODUCER, REVIEW_ROUND_ROLES } from "./runtime.mjs";
 import { selectWorkerAttempt } from "./worker-transport.mjs";
-import { checkCollectionRequest, assertCollectionNotExecuted, pinnedShipPolicy, verifyIdeaArtifact, effectivePins, collectionPinsBinding, sha256File, taskChanges, reviewRetries } from "./orchestrator/command-state.mjs";
+import { checkCollectionRequest, assertCollectionNotExecuted, pinnedShipPolicy, verifyIdeaArtifact, effectivePins, collectionPinsBinding, sha256File, taskChanges, reviewRetries, deliveryTiming } from "./orchestrator/command-state.mjs";
 
 import { runReviewRound, prRemarkFindings, blocksReviewLanding, ROUND_LIMIT } from './code-review.mjs';
+import { roundLimit, elapsed, timestamp } from './timing.mjs';
+import { powerEvents, awakeWindow } from './qa-sleep.mjs';
 import { greptileCertificateLines } from './ship-certificate.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { withHostSlot } from './host-slots.mjs';
 import { createHostVerificationTemp, hostVerificationSandbox, probeHostVerificationSandbox } from './host-verification-sandbox.mjs';
-import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, readLiveRun, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptMatchesCollection, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
+import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, readLiveRun, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
 
 export { reviewEnvironment } from "./model-environment.mjs";
 import { packDefaults, readBaseConfig } from './settings.mjs';
@@ -155,7 +157,7 @@ export function verifyModelPins(request, base) {
 }
 // The strict path advises at ROUND_LIMIT. The fast path verifies fixes after one round per contract.
 export { ROUND_LIMIT };
-export const roundLimit = risk => risk === 'risky' ? ROUND_LIMIT : 1;
+export { roundLimit };
 const ACCEPTED = ['clean', 'clean-with-successors'];
 const findingLine = finding => `${finding.weight} ${finding.file}:${finding.line} ${finding.title}`;
 // The worker fixes from this line alone: it may not be able to read the receipt.
@@ -263,17 +265,18 @@ function reviewRefusal(review, host = false, risk = undefined) {
   // The collector reads the last 64 KiB of gate output: keep the line inside it and say what was left out.
   const limit = review.limit ?? ROUND_LIMIT;
   const strict = strictPath(risk, limit);
-  const all = openDefects(review.record).map(openLine), round = roundText(review.round, review.attemptLimit ?? limit, strict), open = [];
+  const all = openDefects(review.record).map(openLine), round = roundText(review.round, review.startedAt ? limit : review.attemptLimit ?? limit, strict), open = [];
   for (const line of all) { if (open.join('; ').length + line.length > 40000) break; open.push(line); }
   const list = `${all.length} open: ${open.join('; ')}${open.length < all.length ? `; ${all.length - open.length} more in the next round` : ''}`;
   const safetyFix = leftover(review.record).some(blocksReviewLanding);
-  if (!strict && !safetyFix) return `review not-converged (${round}); ${host ? HOST_FAST_FIX : FAST_FIX}; ${list}`;
+  if (!strict && !safetyFix) return `review not-converged (${round}); ${host ? HOST_FAST_FIX : FAST_FIX}; ${list}${roundElapsed(review)}`;
   const hint = review.warning ? `${review.warning}; ` : strict && review.round >= ROUND_LIMIT ? `warning: review has not converged after ${ROUND_LIMIT} rounds; ` : '';
-  return `${hint}review not-converged (${round}); fix and request the next round with gate.mjs preflight; ${list}`;
+  return `${hint}review not-converged (${round}); fix and request the next round with gate.mjs preflight; ${list}${roundElapsed(review)}`;
 }
 // Strictness comes from the pinned risk (older receipts without it: from their limit, the fast path has one round).
 const strictPath = (risk, limit) => risk === undefined ? limit > 1 : risk === 'risky';
 const roundText = (round, limit, strict) => round <= limit ? `round ${round} of ${limit}` : `round ${round}${strict ? ` (advisory threshold ${limit})` : ''}`;
+const roundElapsed = review => Number.isFinite(timestamp(review.startedAt)) ? `; ${elapsed(review.startedAt, Date.now())}` : '';
 // MONO-505: what the orchestrator picks itself, records with «Решил сам:» and reports to the owner without a question;
 // MONO-512: also the way out after the last not-converged round, never another round.
 export const EXITS = "pick an exit yourself, record it with «Решил сам:» and tell the owner (no question): merge what is done (behind a flag if incomplete) " +
@@ -410,8 +413,8 @@ export function validatePreflight(receipt, head, base) {
   requireThat(!worker || (worker.head === head && worker.exitCode === 0), "worker verification is not on this head");
   const fixes = receipt.review.hostVerified ? ', fixes after it confirmed by the full verification on the host,' : worker ? ', fixes after it confirmed by the worker\'s full verification,' : '';
   const limit = receipt.review.limit ?? ROUND_LIMIT;
-  return `review ${receipt.review.outcome} (${roundText(receipt.review.round, receipt.review.attemptLimit ?? limit, strictPath(receipt.risk, limit))})${fixes} and ${host ? 'host ' : ''}verification verified on head` +
-    (successors.length ? `; successor candidates: ${successors.map(item => item.line).join('; ')}` : '') + screen + sizeNote(receipt) + (receipt.review.warning ? `; ${receipt.review.warning}` : '');
+  return `review ${receipt.review.outcome} (${roundText(receipt.review.round, receipt.review.startedAt ? limit : receipt.review.attemptLimit ?? limit, strictPath(receipt.risk, limit))})${fixes} and ${host ? 'host ' : ''}verification verified on head` +
+    (successors.length ? `; successor candidates: ${successors.map(item => item.line).join('; ')}` : '') + screen + sizeNote(receipt) + (receipt.review.warning ? `; ${receipt.review.warning}` : '') + roundElapsed(receipt.review);
 }
 // MONO-505: a task is about SIZE_BUDGET; past 1.5 times it, or after more than two task changes, the collection marks the
 // receipt oversized and the line says so: a signal for the orchestrator (merge what is done, split the rest), never a block.
@@ -541,14 +544,8 @@ export function sourceReceipts(evidenceRoot, pinsFile, current) {
   }).sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)));
 }
 function receiptHistory(evidenceRoot, pinsFile) {
-  const history = path.join(evidenceRoot, "history");
-  return directoryEntries(history).filter(name => name.endsWith(".json")).flatMap(name => {
-    try {
-      regularEvidence(path.join(history, name));
-      const envelope = readJson(path.join(history, name));
-      return sameAttempt(envelope.receipt?.pins?.file, pinsFile) ? [envelope.receipt] : [];
-    } catch (error) { if (["EACCES", "EPERM"].includes(error.code)) throw error; return []; }
-  });
+  return receiptHistoryEntries(evidenceRoot).flatMap(({ receipt }) =>
+    sameAttempt(receipt.pins?.file, pinsFile) ? [receipt] : []);
 }
 
 export function lateFixReceipt(pins, entries, head) {
@@ -707,26 +704,23 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
   if (request.collect === false) {
     // evidenceRoot is outside every worker grant (checked above), so its regular files are the receipts.
     const readReceipt = file => {
-      regularEvidence(file); const read = readJson(file).receipt;
-      if (pins && !receiptMatchesCollection(read, request.collectionId, request.pins)) return null;
-      requireThat(!receiptHasOpenHostRun(evidenceRoot, read), "host verification of this collection did not finish; request a new collection");
-      return read;
+      regularEvidence(file);
+      return readJson(file).receipt;
     };
     if (!pins) receipt = readReceipt(receiptFile);
     else {
-      try {
-        if (fs.lstatSync(receiptFile, { throwIfNoEntry: false })) receipt = readReceipt(receiptFile);
-      } catch (error) {
-        // A mutable head receipt is only a shortcut. A pinned collection can use sealed history.
-        if (!["EACCES", "EPERM"].includes(error.code)) throw error;
-      }
-    }
-    if (pins && !receipt) {
+      // The head copy can name the result only if it agrees with this attempt's history.
       const matches = collectionReceiptFiles(evidenceRoot, request.collectionId, request.pins);
       requireThat(matches.length <= 1, "multiple history receipts for collectionId");
-      if (matches.length) { verifiedReceiptFile = matches[0]; receipt = readReceipt(verifiedReceiptFile); }
-      else receipt = null;
+      if (matches.length) {
+        verifiedReceiptFile = matches[0];
+        receipt = readReceipt(verifiedReceiptFile);
+        let copy;
+        try { copy = readReceipt(receiptFile); } catch {} // A missing or damaged shortcut leaves the history receipt in use.
+        if (copy && canonical(copy) === canonical(receipt)) verifiedReceiptFile = receiptFile;
+      }
     }
+    if (receipt || !pins) requireThat(!receiptHasOpenHostRun(evidenceRoot, receipt), "host verification of this collection did not finish; request a new collection");
     if (!receipt) {
       requireThat(allowPending, "missing or stale review receipt/head/base");
       // Refuse here, before the worker publishes a request that could only be refused.
@@ -762,6 +756,7 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
     const older = leftover(last?.record).filter(finding => finding.origin === 'pre-existing' || finding.outOfContract);
     const successors = last?.successors?.length ? last.successors : roundOutcome({ outcome: 'clean', findings: older }, ROUND_LIMIT).successors;
     return { outcome: successors.length ? 'clean-with-successors' : 'clean', spent: false, round: prior.spent, successors,
+      ...(last?.startedAt ? { startedAt: last.startedAt } : {}),
       record: last?.record ?? null, ...(hostVerify ? { hostVerified: true } : { workerVerification: workerCheck }) };
   }
   const unchanged = () => {
@@ -827,7 +822,9 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
       // MONO-494: answers of groups finished by an earlier collection on this head and contract; only missing groups run.
       // Off whenever this attempt or any attempt of the root has host verification (reviewGroupStore).
       const groupStore = contractDigest ? reviewGroupStore(evidenceRoot, { head, base, contractDigest, pinsFile: request.pins?.file ?? null }, { root: request.root, pins }) : null;
-      const record = await runReviewRound({ worktree: repo, head, base, contract, risk: request.critical ? 'riskyCritical' : request.risk,
+      const startedAt = new Date().toISOString();
+      const delivery = pinnedIssue ? deliveryTiming(request.root, pinnedIssue, { round: prior.spent + 1 }) : undefined;
+      const record = await runReviewRound({ worktree: repo, head, base, contract, delivery, risk: request.critical ? 'riskyCritical' : request.risk,
         config: attemptModelConfig(repo, request.modelRoutes?.base ?? base, { choices: request.modelRoutes?.choices === true }).config, packRoot: path.resolve(scriptDir, '..'), roundLimit: ROUND_LIMIT,
         // MONO-548: the round runs the roles this attempt pinned (verified above); legacy pins resolve them on the pinned base.
         ...(REVIEW_ROUND_ROLES.every(role => request.modelRoutes?.roles?.[role]) ? { roles: request.modelRoutes.roles } : {}), ...(prior.record ? { stageRecord: prior.record } : {}),
@@ -847,7 +844,7 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
           ...(repeated ? { streakCause: prior.notReviewedCause === 'environment' && cause === 'environment' ? 'environment' : 'review',
             causes: [...new Set([...prior.notReviewedCauses, ...roleCauses])], streakWork: [...new Set([...prior.notReviewedWork, ...work])] } : {}),
           successors: [], record: null, failures: record.failures.slice(-6), costs, ...(record.reviewPair ? { reviewPair: record.reviewPair } : {}), ...(host ? { host } : {}) }
-        : { ...roundOutcome(record, prior.spent + 1, strict), spent: true, round: prior.spent + 1, record: stageRecord, ...(host ? { host } : {}) };
+        : { ...roundOutcome(record, prior.spent + 1, strict), spent: true, round: prior.spent + 1, startedAt, record: stageRecord, ...(host ? { host } : {}) };
     }
     // A task change keeps the attempt count and records the reviewed additions.
     review.contractDigest = contractDigest; review.limit = limit; review.attemptLimit = ROUND_LIMIT;
@@ -1153,7 +1150,7 @@ export function shipPolicyAtBase(worktree, head, baseRef, base = null) {
   return { botChecks: shipBotChecks(config), botUnavailable: null, ...(mode === null ? {} : { shipBotMode: mode }),
     ...(mode === 'own' ? { effectiveGreptileMode: greptileModeAtBase(mode, () => readBaseConfig(worktree, base, '.greptile/config.json')) } : {}) };
 }
-export async function shipGate(request) {
+export async function shipGate(request, { journal = powerEvents } = {}) {
   const config = deliveryConfig(request.config);
   requireThat(request.preflight?.collect === false, "ship requires preflight collect:false request");
   const { worktree, head, baseRef, modelRoutes } = request.preflight;
@@ -1178,26 +1175,29 @@ export async function shipGate(request) {
   const botScope = { repo: request.repo, number: request.number };
   let bot = fs.existsSync(botFile) ? readJson(botFile) : null;
   requireThat(!bot || canonical(bot.scope) === canonical(botScope), 'bot state belongs to another PR/attempt');
-  const interval = config.evidenceLimitSec * 1000, evidenceDeadline = previous.startedAt + interval;
-  let warnAt = previous.evidenceWarnAt ?? evidenceDeadline;
+  const interval = config.evidenceLimitSec * 1000;
+  let warnedAt = (previous.evidenceWarnAt ?? previous.startedAt + interval) - interval;
   const waitFile = request.preflight.pins?.file ? path.join(request.preflight.root, 'reports',
     `${path.basename(path.dirname(request.preflight.pins.file)).replace(/-a([1-9]\d*)$/, '-ship-wait-a$1')}.json`) : null;
   while (true) {
     const time = Date.now();
-    if (time >= warnAt) {
-      console.error(`warning: evidenceLimitSec (${config.evidenceLimitSec}s) exceeded; waiting for Ship evidence`);
-      warnAt = time + interval;
-      previous = { ...previous, evidenceWarnAt: warnAt };
+    const events = time - previous.startedAt >= interval ? journal() : null;
+    const evidence = awakeWindow(previous.startedAt, time, events);
+    const limitExceeded = evidence.ms >= interval;
+    if (limitExceeded && awakeWindow(warnedAt, time, events).ms >= interval) {
+      console.error(`warning: evidenceLimitSec (${config.evidenceLimitSec}s) exceeded; waiting for Ship evidence; ${evidence.text}`);
+      warnedAt = time;
+      previous = { ...previous, evidenceWarnAt: warnedAt + interval };
       atomicJson(request.stateFile, previous);
     }
     const readDeadline = time + 120_000;
     try {
       const liveRun = trusted.liveRun ? readLiveRun(head, request.preflight.pins) : null;
       const liveRunPending = trusted.liveRun && !liveRun;
-      if (waitFile && (liveRunPending || time >= evidenceDeadline)) {
+      if (waitFile && (liveRunPending || limitExceeded)) {
         atomicJson(waitFile, { issue: path.basename(waitFile).split('-ship-wait-')[0], attempt: request.attempt,
-          until: time + Math.max(config.pollSec * 2_000, 120_000), head,
-          ...(liveRunPending ? { reason: LIVE_RUN_WAIT, pins: request.preflight.pins, limitExceeded: time >= evidenceDeadline } : {}) });
+          until: time + Math.max(config.pollSec * 2_000, 120_000), head, timing: evidence.text,
+          ...(liveRunPending ? { reason: LIVE_RUN_WAIT, pins: request.preflight.pins, limitExceeded } : {}) });
       } else if (waitFile && trusted.liveRun && previous.pendingReason?.startsWith(LIVE_RUN_WAIT)) {
         fs.rmSync(waitFile, { force: true });
       }
@@ -1263,17 +1263,20 @@ export async function shipGate(request) {
       }) : snapshot;
       const state = { ...advanceEvidence(previous, { ...shipSnapshot, preflightReceipt: proof.receipt, judgment, policy, decision, outcome,
         ...(liveRun ? { liveRun } : {}) }, now),
-        scope, preflightReceipt: proof.receipt, rules: snapshot.rules, bot, greptileWait, evidenceWarnAt: warnAt };
+        scope, preflightReceipt: proof.receipt, rules: snapshot.rules, bot, greptileWait, evidenceWarnAt: warnedAt + interval };
       atomicJson(request.stateFile, state); previous = state;
       evaluateShip(shipSnapshot, judgment, { ...policy, botOutcome: outcome });
       // A green bot check from before this attempt is not a reply: keep waiting until the window settles it.
       if (!outcome) throw Object.assign(new ShipPending('bot reply not seen in this attempt'), { botWaiting: true });
-      if (now - state.lastEventAt >= config.quietSec * 1000) {
+      const quietMs = config.quietSec * 1000;
+      const quiet = awakeWindow(state.lastEventAt, now,
+        request.watch !== true || now - state.lastEventAt >= quietMs ? journal() : null);
+      if (quiet.ms >= quietMs) {
         if (liveRun && canonical(readLiveRun(head, request.preflight.pins)) !== canonical(liveRun)) continue;
         if (waitFile) fs.rmSync(waitFile, { force: true });
-        return `current-head evidence complete and quiet period passed; Бот: ${outcome}; preflight receipt: ${proof.receipt.path}; ${greptileCertificateLines(publications).join('; ')}`;
+        return `current-head evidence complete and quiet period passed; Бот: ${outcome}; preflight receipt: ${proof.receipt.path}; ${greptileCertificateLines(publications).join('; ')}; ${quiet.text}`;
       }
-      requireThat(request.watch === true, "current-head evidence quiet period pending");
+      requireThat(request.watch === true, `current-head evidence quiet period pending; ${quiet.text}`);
     } catch (error) {
       if (!(error instanceof ShipPending || error instanceof HostRunBusy)) {
         if (waitFile) fs.rmSync(waitFile, { force: true });

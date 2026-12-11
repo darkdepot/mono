@@ -85,6 +85,64 @@ test('Paper cannot use a coincidental layout literal to confirm a token also use
   assert.deepEqual(comparePaper(approved, build).map(row => row.point), ['texts/1', 'tokens/space/4']);
 });
 
+const shadow = { x: 0, y: 2, blur: 4, color: '#000' };
+const shadowToken = 'shadow/md';
+const shadowGroup = (layout, tokens = {}) => screen([group(1, [textNode(1, 'Buy')], layout)], tokens);
+const missingShadow = {
+  point: 'tokens/shadow/md', kind: 'visible',
+  description: 'Ожидалось {"x":0,"y":2,"blur":4,"color":"#000"}. Получено отсутствует.',
+};
+
+test('Paper confirms an object token named in a group layout from an equal unnamed build object', () => {
+  const approved = shadowGroup({ shadow: shadowToken }, { [shadowToken]: shadow });
+  assert.deepEqual(comparePaper(approved, shadowGroup({ shadow })), []);
+  assert.deepEqual(comparePaper(approved, shadowGroup({ shadow: { color: '#000', blur: 4, y: 2, x: 0 } })), []);
+});
+
+test('Paper finds object token references in adjacent fields and nested group layouts', () => {
+  const tokens = { [shadowToken]: shadow, 'space/4': 16 };
+  const build = shadowGroup({ effects: { shadow, padding: 16 } });
+  for (const effects of [
+    { shadow: shadowToken, padding: 'space/4' },
+    { shadow, shadow_token: shadowToken, padding: 'space/4' },
+  ]) {
+    const approved = shadowGroup({ effects }, tokens);
+    assert.deepEqual(comparePaper(approved, build), []);
+  }
+});
+
+test('Paper keeps the token finding for changed, extended, missing or named build objects', () => {
+  const approved = shadowGroup({ shadow: shadowToken }, { [shadowToken]: shadow });
+  for (const layout of [
+    { shadow: { ...shadow, blur: 8 } },
+    { shadow: { ...shadow, inset: false } },
+    {},
+    { shadow, shadow_token: 'shadow/other' },
+  ]) {
+    assert.deepEqual(comparePaper(approved, shadowGroup(layout)), [missingShadow]);
+  }
+});
+
+test('Paper compares a declared build token by its dictionary value even with an equal layout object', () => {
+  const approved = shadowGroup({ shadow: shadowToken }, { [shadowToken]: shadow });
+  const build = shadowGroup({ shadow }, { [shadowToken]: { ...shadow, blur: 8 } });
+  assert.deepEqual(comparePaper(approved, build), [
+    { point: 'tokens/shadow/md/blur', kind: 'visible', description: 'Ожидалось 4. Получено 8.' },
+  ]);
+});
+
+test('Paper keeps a group token finding when unmatched design text also uses the token', () => {
+  for (const layout of [{ shadow: shadowToken }, { shadow, shadow_token: shadowToken }]) {
+    const approved = screen([group(1, [textNode(1, 'Buy', layout)], { shadow: shadowToken })],
+      { [shadowToken]: shadow });
+    const build = screen([group(1, [textNode(1, 'Sell')], { shadow })]);
+    assert.deepEqual(comparePaper(approved, build), [
+      { point: 'texts/1', kind: 'visible', description: 'Ожидалось "Buy". Получено "Sell".' },
+      missingShadow,
+    ]);
+  }
+});
+
 test('Paper reports extra or missing texts without comparing a missing text to another node', () => {
   const approved = screen([textNode(1, 'Buy', { color: '#fff' })]);
   assert.deepEqual(comparePaper(approved, screen([])).map(row => row.point), ['texts/count']);

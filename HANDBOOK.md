@@ -1033,8 +1033,10 @@ Handoff keeps an Issue to one screen or one flow, about 400 changed lines or 25 
 [мелкую починку](references/issue-only-lane.md#delegated-small-fix) по
 `orchestration.smallFixes.permission`. Она восстанавливает утверждённый критерий
 без расширения объёма, новых доступов, необратимого действия или нового
-продуктового решения. При запуске сверяются свежий комментарий исходной задачи
-и подтверждение публикации отчёта тестировщика.
+продуктового решения. Для отчёта тестировщика при запуске сверяются свежий
+комментарий исходной задачи и подтверждение публикации. Для ревью по пинам
+исходной попытки сверяется квитанция хоста: находка должна уйти наследником,
+иметь `dangerMaximum` строго `false` и совпадать со строкой «Находка» в одобрении.
 Одобрение со строкой несёт решение владельца: строку «Решение владельца: …» с начала
 строки вне заборов и цитат или прежнюю «Владелец: ответил «…»»; обе действительны и
 для проверки старта перед диспатчем, обычная фраза о владельце решением не считается.
@@ -1096,10 +1098,15 @@ A gate proves only its stated boundary. `mono:review` returns quality/risk findi
 | Independent QA before merge | On by default (`qa.beforeMerge`). Connected products require current-head task QA with confirmed publication or an unchanged install snapshot pair. Held final work also requires project QA matching the current build. Ship green precedes this gate. Without a recipe merge carries «тестировщик ещё не настроен» and the agent composes one (`scripts/qa-setup.mjs`). `"qa": {"beforeMerge": false}` turns it off, recipe or not: QA runs on request and before a release |
 | Deploy verification and live QA | Certified change was merged and delivered to the target; acceptance was checked where consumed, with explicit evidence or a permitted recorded skip |
 
-Ship also requires recorded valid outcomes for pre-ship review, readiness, and documentation. Apply only the repository's accepted check exceptions. Pending or unknown evidence is not success; terminal failures stop the gate. A new head invalidates its old proof. The gate accumulates evidence on the current head, waits the configured quiet interval after events, and stops at its deadline rather than waiting forever.
+Ship also requires recorded valid outcomes for pre-ship review, readiness, and documentation. Apply only the repository's accepted check exceptions. Pending or unknown evidence is not success; terminal failures stop the gate. A new head invalidates its old proof. The gate accumulates evidence on the current head and waits through the configured quiet interval after events.
 
 Ship clocks come from `orchestration.delivery`: `pollSec` 10, `quietSec` 120 and
 `evidenceLimitSec` 7200 by default, all positive seconds.
+The evidence and acknowledgment limits warn while the wait continues. Those
+windows and the Ship quiet interval count awake time using the power log, with
+a wall-time fallback when the log is unavailable. The worker and helper
+prompts report their UTC start, elapsed time, and applicable attempt and review
+round. See [Monitoring Protocol](references/orchestration-delivery.md#monitoring-protocol).
 
 The installed `gate.mjs ship --request <json>` passes only an open stable head with
 sealed head/merge-base preflight, passed pre-ship review and readiness, docs run,
@@ -1108,8 +1115,8 @@ replied, timed out or absent, no unresolved threads, own drafts, change requests
 unaddressed remarks, and a finished quiet pause. Merge state must be MERGEABLE/CLEAN,
 or UNSTABLE only for accepted failures; UNKNOWN and empty rollups are awaited.
 A bot check still running after the bot outcome is settled does not block. A
-rules API 403/404 is unavailable, not success; other reads retry to the evidence
-deadline and their expiry parks.
+rules API 403/404 is unavailable, not success; other reads keep retrying while
+the gate is waiting.
 
 Configure PR bots with `orchestration.ship.botChecks`: unique names, default
 `["Greptile Review"]`, or `[]` when a product with no Greptile choice wants no
@@ -1505,22 +1512,30 @@ the reviewed head:
   tail, fixes and requests again (the same head with the next collection number
   for a flaky run);
 - if the head, base, worktree or protected evidence changes during the run,
-  the collection fails its consistency check. The snapshot records the history
-  folders of all pinned evidence roots. Changed or deleted receipts in those
-  folders are restored byte for byte, and new receipts go to the corresponding
-  evidence root's `quarantine/`. An older marker settles the history it covered.
-  Settlement regains owner access to covered paths it owns and puts back the
-  original modes of saved files and directories. An unchanged read-only
-  directory keeps its mode after settlement and the consistency check passes.
+  the collection fails its consistency check. The snapshot covers receipt
+  history and head copies in each pinned evidence root. Settlement restores
+  changed or deleted history receipts and the current attempt's head receipts
+  byte for byte with their saved modes. An irregular entry replacing one of
+  the attempt's head receipts goes to quarantine before restoration.
+  A readable foreign head copy that changes, disappears or is newly created
+  fails the check. Copies still present at settlement go to the corresponding
+  evidence root's `quarantine/`, as do new history receipts. Older markers
+  settle within their recorded scope. Settlement restores saved directory modes
+  and fails if a mode cannot be restored. An unchanged read-only directory
+  keeps its mode after settlement and the consistency check passes.
   Control-file readers require a real attempt directory. Settlement quarantines
-  an irregular directory entry itself. It skips unreadable head receipts already
-  identified as another attempt's, outside the history folders. An unreadable
-  head can also be skipped at opening when the same root's history ties it
-  exclusively to other attempts, and if it becomes readable, settlement
-  requires an exact byte match with one of those history receipts. If evidence or
+  an irregular directory entry itself. An unreadable head can be skipped at
+  opening when the same root's history ties it exclusively to other attempts.
+  If it becomes readable, settlement requires an exact byte match with one of
+  those history receipts. If evidence or
   the marker is inaccessible, the live gate restores what it can from its
   original snapshot and leaves the marker open for recovery. Other collections
   wait until marker access is restored and settlement finishes.
+
+When checking a pinned collection, Preflight and Ship read the result from
+that collection's receipt history. They can cite the mutable head copy when it
+matches the history receipt canonically. A head copy alone cannot establish a
+result.
 
 The worker runs focused checks, reports the full verification as deferred to the
 round and requests without `workerVerification`; it never parks for it.

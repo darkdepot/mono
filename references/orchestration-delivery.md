@@ -372,6 +372,16 @@ Configured `evidenceLimitSec` (7200 seconds), `ackWaitSec` (420 seconds) and
 repeats the advisory. Ship needs complete evidence and the quiet interval.
 The start move needs its confirmed read-back.
 
+The worker's launch and resume prompts show the attempt's UTC start, elapsed
+minutes, counted attempt out of three and review round out of its path's limit.
+The first launch displays attempt one, even when it does not count toward the
+advisory limit. Continuing that attempt keeps the displayed number.
+The strict path advises after two rounds and the fast path after one.
+Round output and `wait-round` show UTC start and elapsed minutes. Evidence,
+acknowledgment and quiet windows subtract every overlapping sleep interval from
+the power log. After wake, only the remaining awake time counts toward silence.
+Without a readable log the windows use wall time and the output says so.
+
 Do not steer progressing workers, raise proof mid-flight or intervene for polling
 alone. Intervene on reported questions/blockers, exhausted work, repeated failures
 without progress, gross scope divergence or unsafe mutation; inspect latest state

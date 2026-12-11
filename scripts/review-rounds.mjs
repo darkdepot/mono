@@ -22,11 +22,23 @@ export function directoryEntries(directory) {
   try { return fs.readdirSync(directory); }
   catch (error) { if (error.code === "ENOENT") return []; throw error; }
 }
-export function collectionReceiptFiles(evidenceRoot, collectionId, pins) {
+export function receiptHistoryEntries(evidenceRoot) {
   const history = path.join(evidenceRoot, "history");
-  return directoryEntries(history).filter(name => name.endsWith(".json"))
-    .map(name => path.join(history, name))
-    .filter(file => fs.lstatSync(file).isFile() && receiptMatchesCollection(readJson(file).receipt, collectionId, pins));
+  return directoryEntries(history).filter(name => name.endsWith(".json")).flatMap(name => {
+    const file = path.join(history, name);
+    try {
+      if (!fs.lstatSync(file).isFile()) return [];
+      const receipt = readJson(file)?.receipt;
+      return receipt ? [{ file, receipt }] : [];
+    } catch (error) {
+      if (accessDenied(error)) throw error;
+      return [];
+    }
+  });
+}
+export function collectionReceiptFiles(evidenceRoot, collectionId, pins) {
+  return receiptHistoryEntries(evidenceRoot).filter(({ receipt }) => receiptMatchesCollection(receipt, collectionId, pins))
+    .map(({ file }) => file);
 }
 // Host verification (pinned hostVerification): the marker exists while the collection's host run may still
 // write; a receipt for that collection is untrusted until the gate removes it after its evidence check.
@@ -67,23 +79,23 @@ const attemptOf = (receiptPins, pinsFile) => typeof receiptPins === "string" && 
 const issueOf = file => /^([A-Z][A-Z0-9]*-[1-9][0-9]*)-a[1-9][0-9]*$/.exec(path.basename(path.dirname(file)))?.[1];
 const issueOfAttempt = (receiptPins, pinsFile) => typeof receiptPins === "string" && path.dirname(path.dirname(receiptPins)) === path.dirname(path.dirname(pinsFile)) &&
   !!issueOf(pinsFile) && issueOf(receiptPins) === issueOf(pinsFile);
-// A host run covers every pinned history directory. No collection writes history until the marker closes.
-// The mutable head receipts still belong to their individual attempts. Legacy snapshots use the original
-// history scope and preserve only bytes they actually captured.
+// A host run covers history and head receipts in every pinned evidence root. No other collection writes
+// there until the marker closes. Legacy snapshots settle only the directories they covered.
 // MONO-483: the attempt's host-owned control files beside the launch pins (task-changes.json, review-retries.json)
 // are judged too: the run has host rights, and a planted task change or review retry would steer the review gate.
 const CONTROL_FILES = ["task-changes.json", "task-changes-editorial.json", "review-retries.json",
   "late-pr-replies.json", "worker-deaths.json", "green-ship.json"];
-const isForeignHead = record => record?.ours === false && record.history === false && !record.cache;
+const HEAD_RECEIPT_FILE = /^[a-f0-9]{40}\.json$/i;
+const isForeignHead = record => record?.foreignHead === true || record?.foreignHistoryHashes !== undefined;
 // The filename reserves this host-owned record even if a run supplies invalid JSON or another binding.
 const GREPTILE_DECISION_FILE = /^[a-f0-9]{40}\.greptile-[a-f0-9]{64}\.json$/;
 const accessDenied = error => error.code === "EACCES" || error.code === "EPERM";
 // The caller supplies only readable history from this head file's evidence root.
 // Snapshot ownership is deliberately ignored: covered history is protected regardless of its pins.
 export function foreignHeadSources(file, error, pinsFile, history) {
-  const head = path.basename(file, ".json");
-  if (!accessDenied(error) || !/^[a-f0-9]{40}$/u.test(head)) return [];
-  const matching = history.filter(({ receipt }) => receipt?.head === head);
+  if (!accessDenied(error) || !HEAD_RECEIPT_FILE.test(path.basename(file))) return [];
+  const head = path.basename(file).slice(0, -5).toLowerCase();
+  const matching = history.filter(({ receipt }) => typeof receipt?.head === "string" && receipt.head.toLowerCase() === head);
   if (matching.some(({ receipt }) => attemptOf(receipt.pins?.file, pinsFile))) return [];
   return matching.filter(({ receipt }) => typeof receipt.pins?.file === "string" && path.isAbsolute(receipt.pins.file));
 }
@@ -117,13 +129,13 @@ function evidenceReader({ onError, onRepair, onDirectory, known = new Map(), cla
   };
   return {
     classifyUnreadableHeads,
-    skippedHead(file) { return known.get(file)?.foreignHistoryHashes !== undefined; },
+    knownForeignHead(file) { return isForeignHead(known.get(file)); },
     invalidDirectory(file) { failed(file, new Error(`invalid evidence directory: ${file}`)); },
     stat(file, covered = true) {
       let stat;
       try { stat = fs.lstatSync(file, { throwIfNoEntry: false }); }
       catch (error) { failed(file, error); return null; }
-      if (covered && stat?.isDirectory() && stat.uid === process.getuid?.()) onDirectory?.(file, stat.mode & 0o7777);
+      if (covered && stat?.isDirectory()) onDirectory?.(file, stat);
       if (onRepair && (covered || known.get(file)?.ours) && stat && stat.uid === process.getuid?.()) {
         // A hard-linked file may also name an inode outside the snapshot.
         const currentMode = stat.mode & 0o7777;
@@ -158,7 +170,7 @@ function evidenceReader({ onError, onRepair, onDirectory, known = new Map(), cla
   };
 }
 
-export function evidenceSnapshot(evidenceRoot, pinsFile, historyDirectories = null, reader = evidenceReader()) {
+export function evidenceSnapshot(evidenceRoot, pinsFile, historyDirectories = null, reader = evidenceReader(), headDirectories = [evidenceRoot]) {
   const files = [];
   for (const directory of attemptDirectories(pinsFile, reader)) {
     const stat = reader.stat(directory);
@@ -177,9 +189,9 @@ export function evidenceSnapshot(evidenceRoot, pinsFile, historyDirectories = nu
     }
   }
   if (reader.stat(evidenceRoot)?.isDirectory()) files.push(...reviewGroupsSnapshot(evidenceRoot, pinsFile, reader));
-  const ownHistory = path.join(evidenceRoot, "history"), historyReceipts = [];
-  const historyLocations = new Set(historyDirectories ?? [ownHistory]);
-  for (const directory of new Set([...historyLocations, evidenceRoot])) {
+  const historyReceipts = new Map();
+  const historyLocations = new Set(historyDirectories ?? [path.join(evidenceRoot, "history")]);
+  for (const directory of new Set([...historyLocations, ...headDirectories])) {
     if (historyLocations.has(directory)) {
       const parent = path.dirname(directory), parentStat = reader.stat(parent);
       if (parentStat && !parentStat.isDirectory()) reader.invalidDirectory(parent);
@@ -189,34 +201,40 @@ export function evidenceSnapshot(evidenceRoot, pinsFile, historyDirectories = nu
     if (!stat) continue;
     const history = historyLocations.has(directory), coveredHistory = history && historyDirectories !== null;
     if (!stat.isDirectory()) { reader.invalidDirectory(directory); continue; }
-    for (const name of reader.names(directory).filter(name => name.endsWith(".json"))) {
+    const peerRoot = !history && directory !== evidenceRoot;
+    const indexHistory = reader.classifyUnreadableHeads && history;
+    const receipts = indexHistory ? [] : historyReceipts.get(path.join(directory, "history")) ?? [];
+    for (const name of reader.names(directory)) {
+      const head = !history && HEAD_RECEIPT_FILE.test(name);
+      if (peerRoot ? !head : !name.endsWith(".json")) continue;
       const file = path.join(directory, name);
       const decision = !history && GREPTILE_DECISION_FILE.test(name);
       const entry = reader.stat(file, decision || coveredHistory);
-      if (!entry || (!entry.isFile() && !decision && !coveredHistory && !reader.skippedHead(file))) continue;
+      if (!entry || (!entry.isFile() && !decision && !coveredHistory && !reader.knownForeignHead(file))) continue;
       let foreignHistoryHashes;
-      const classify = reader.classifyUnreadableHeads && !history && !decision ? error => {
-        const sources = foreignHeadSources(file, error, pinsFile, historyReceipts);
+      const classify = reader.classifyUnreadableHeads && head ? error => {
+        const sources = foreignHeadSources(file, error, pinsFile, receipts);
         if (!sources.length) return false;
         foreignHistoryHashes = [...new Set(sources.map(source => source.hash))];
         return true;
       } : undefined;
       const bytes = entry.isFile() ? reader.bytes(file, classify) : null;
       let ours = decision || coveredHistory;
-      const indexHistory = reader.classifyUnreadableHeads && directory === ownHistory;
       let receipt;
       if (bytes && (!ours || indexHistory)) {
         try { receipt = JSON.parse(bytes)?.receipt; } catch {}
       }
-      if (!ours && receipt) {
-        const pins = receipt.pins?.file;
-        ours = attemptOf(pins, pinsFile) || (history && issueOfAttempt(pins, pinsFile));
-      }
+      const binding = receipt?.pins?.file;
+      if (!ours && receipt) ours = attemptOf(binding, pinsFile) || (history && issueOfAttempt(binding, pinsFile));
+      const foreignHead = head && !ours && typeof binding === "string" && path.isAbsolute(binding);
+      if (peerRoot && !ours && !foreignHead && !foreignHistoryHashes && !reader.knownForeignHead(file)) continue;
       const snapshot = snapshotBytes(entry, bytes, ours);
-      if (indexHistory && receipt) historyReceipts.push({ receipt, hash: snapshot.hash });
+      if (indexHistory && receipt) receipts.push({ receipt, hash: snapshot.hash });
       files.push([file, { ...snapshot, ours, history, ...(decision ? { decision } : {}),
+        ...(foreignHead ? { foreignHead } : {}),
         ...(foreignHistoryHashes ? { foreignHistoryHashes } : {}) }]);
     }
+    if (indexHistory) historyReceipts.set(directory, receipts);
   }
   return files;
 }
@@ -254,10 +272,10 @@ function restoreVoidable(file, bytes) {
 }
 // Restore earlier evidence and quarantine additions within the scope recorded by the marker.
 export function evidenceTouched(snapshot, evidenceRoot, pinsFile, historyDirectories = null) {
-  return reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories).touched;
+  return reconcileEvidence(snapshot, evidenceRoot, pinsFile, { historyDirectories }).touched;
 }
 
-function reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories, afterRestore) {
+function reconcileEvidence(snapshot, evidenceRoot, pinsFile, { historyDirectories, headDirectories }, afterRestore) {
   if (historyDirectories) evidenceRoot = resolvedLocation(evidenceRoot);
   const touched = [];
   const before = new Map(), directoryModes = new Map();
@@ -269,9 +287,9 @@ function reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories,
   const reader = evidenceReader({
     known: before,
     onError: file => failures.add(file),
-    onDirectory(file, mode) {
+    onDirectory(file, stat) {
       const original = directoryModes.get(file);
-      if (original !== undefined && original !== mode && !directoryModesToRestore.has(file)) directoryModesToRestore.set(file, original);
+      if (original !== undefined && original !== (stat.mode & 0o7777) && !directoryModesToRestore.has(file)) directoryModesToRestore.set(file, original);
     },
     onRepair(file, mode) {
       if (mode === undefined || directoryModesToRestore.has(file)) repaired.add(file);
@@ -296,8 +314,13 @@ function reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories,
       restore(directory, () => quarantine(path.dirname(directory), directory));
     }
   }
-  const after = new Map(evidenceSnapshot(evidenceRoot, pinsFile, historyDirectories, reader));
-  const quarantineRecord = (file, record) => quarantine(record.history && historyDirectories ? path.dirname(path.dirname(file)) : evidenceRoot, file);
+  const after = new Map(evidenceSnapshot(evidenceRoot, pinsFile, historyDirectories ?? null, reader, headDirectories));
+  const quarantineRecord = (file, record) => {
+    const directory = path.dirname(file);
+    const root = record.history && historyDirectories ? path.dirname(directory)
+      : !record.history && !record.control && HEAD_RECEIPT_FILE.test(path.basename(file)) ? directory : evidenceRoot;
+    quarantine(root, file);
+  };
   function quarantine(root, file) {
     const rootStat = reader.stat(root), directory = path.join(root, "quarantine");
     if (rootStat && !rootStat.isDirectory()) throw new Error(`quarantine root unavailable: ${root}`);
@@ -335,15 +358,21 @@ function reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories,
     if (old.foreignHistoryHashes) {
       if ((now?.hash === "unreadable" && !failures.has(file)) || old.foreignHistoryHashes.includes(now?.hash)) continue;
       touched.push(label(file));
-      if (now) restore(file, () => quarantineRecord(file, now));
+      if (now) restore(file, () => quarantineRecord(file, old));
       continue;
     }
     if (now?.hash === old.hash) {
       if (now.mode !== old.mode || repaired.has(file)) restore(file, () => restoreFileMode(file, old.mode));
       continue;
     }
+    const ownHead = old.ours && !old.history && !old.control && !old.decision && old.bytes !== undefined;
+    if (!ownHead && (isForeignHead(old) || isForeignHead(now))) {
+      touched.push(label(file));
+      if (now) restore(file, () => quarantineRecord(file, isForeignHead(old) ? old : now));
+      continue;
+    }
     const unreadableOwnReceipt = old.ours && now?.hash === "unreadable";
-    if (!(old.history || old.control || old.decision || now?.ours || unreadableOwnReceipt)) continue;
+    if (!(old.history || old.control || old.decision || ownHead || now?.ours || unreadableOwnReceipt)) continue;
     touched.push(old.control ? controlLabel(file, pinsFile) : path.relative(evidenceRoot, file));
     const voidable = old.control && VOIDABLE[path.basename(file)];
     if (voidable && failures.has(file)) continue; // Leave the marker open until any current voids can be preserved.
@@ -364,7 +393,9 @@ function reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories,
               }
             }
           }
-          remove(file);
+          const entry = ownHead ? fs.lstatSync(file, { throwIfNoEntry: false }) : null;
+          if (entry && !entry.isFile()) quarantineRecord(file, old);
+          else remove(file);
           fs.writeFileSync(file, Buffer.from(old.bytes, "base64"), { flag: "wx" });
         }
         restoreFileMode(file, old.mode);
@@ -373,7 +404,7 @@ function reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories,
     });
   }
   for (const [file, now] of after) {
-    if (now.cache || now.attemptDirectory || before.has(file) || !now.ours) continue;
+    if (now.cache || now.attemptDirectory || before.has(file) || (!now.ours && !isForeignHead(now))) continue;
     // A control file created during the run is moved aside into the evidence quarantine.
     touched.push(now.control ? controlLabel(file, pinsFile) : path.relative(evidenceRoot, file));
     restore(file, () => {
@@ -393,6 +424,7 @@ function reconcileEvidence(snapshot, evidenceRoot, pinsFile, historyDirectories,
       try {
         if (!fs.lstatSync(directory).isDirectory()) throw new Error(`invalid evidence directory: ${directory}`);
         fs.chmodSync(directory, mode);
+        if ((fs.lstatSync(directory).mode & 0o7777) !== mode) throw new Error(`directory mode not restored: ${directory}`);
       } catch { failures.add(directory); }
     }
   }
@@ -517,12 +549,15 @@ export function openHostRun(evidenceRoot, collectionId, pinsFile, options) {
     const directories = new Map();
     const reader = evidenceReader({
       classifyUnreadableHeads: true,
-      onDirectory: (file, mode) => directories.set(file, { hash: "directory", mode }),
+      onDirectory(file, stat) {
+        if (stat.uid === process.getuid?.()) directories.set(file, { hash: "directory", mode: stat.mode & 0o7777 });
+      },
     });
     reader.stat(path.join(snapshotRoot, "verification"));
-    const snapshot = evidenceSnapshot(snapshotRoot, pinsFile, historyDirectories, reader);
+    const headDirectories = [...coveredRoots];
+    const snapshot = evidenceSnapshot(snapshotRoot, pinsFile, historyDirectories, reader, headDirectories);
     for (const [file] of snapshot) directories.delete(file);
-    const state = { collectionId, pinsFile, group: null, startedAt, historyDirectories,
+    const state = { collectionId, pinsFile, group: null, startedAt, historyDirectories, headDirectories,
       snapshot: snapshot.concat([...directories]) };
     atomicJson(marker, state);
     options?.onOpen?.(state);
@@ -556,7 +591,7 @@ export function settleRetiredHostRunsSync(root) {
     }
     const evidenceRoot = path.dirname(path.dirname(marker));
     const checkout = hostRunCheckout(evidenceRoot, state.collectionId);
-    const settled = reconcileEvidence(state.snapshot ?? [], evidenceRoot, state.pinsFile, state.historyDirectories,
+    const settled = reconcileEvidence(state.snapshot ?? [], evidenceRoot, state.pinsFile, state,
       restore => restore(checkout, () => removeHostCheckout(evidenceRoot, state.collectionId)));
     if (!settled.incomplete) fs.rmSync(marker, { force: true });
   }
@@ -610,7 +645,7 @@ export async function recoverHostRun(evidenceRoot, collectionId, pinsFile, { aft
   const settle = () => {
     const snapshot = state.snapshot ?? [];
     const foreignHeads = new Set(snapshot.filter(([, record]) => isForeignHead(record)).map(([file]) => file));
-    const { touched, incomplete } = reconcileEvidence(snapshot, evidenceRoot, pinsFile, state.historyDirectories, () => {
+    const { touched, incomplete } = reconcileEvidence(snapshot, evidenceRoot, pinsFile, state, () => {
       removeHostCheckout(evidenceRoot, collectionId);
       for (const directory of [evidenceRoot, path.join(evidenceRoot, "history")])
         for (const name of directoryEntries(directory).filter(name => name.endsWith(".json"))) {
@@ -670,7 +705,7 @@ export function settleHostRun(evidenceRoot, collectionId, pinsFile, { keepMarker
     if (state.collectionId !== collectionId || state.pinsFile !== pinsFile) return null;
     const checkout = hostRunCheckout(evidenceRoot, collectionId);
     const retain = keepMarker || inaccessible;
-    const { touched, incomplete } = reconcileEvidence(state.snapshot ?? [], evidenceRoot, pinsFile, state.historyDirectories,
+    const { touched, incomplete } = reconcileEvidence(state.snapshot ?? [], evidenceRoot, pinsFile, state,
       restore => { if (!keepMarker) restore(checkout, () => removeHostCheckout(evidenceRoot, collectionId)); });
     const read = incomplete || markerError ? undefined : reread?.();
     let pending = retain || incomplete;

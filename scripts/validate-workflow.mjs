@@ -804,7 +804,7 @@ function validateArtifactContractParity() {
       contractPath: "references/contracts/issue.md",
       ledgerSourcePath: "references/contracts/issue.md",
       templatePath: "templates/issue.md",
-      contractFingerprint: "6ebbcef5e3517cae210b921cd20340b9295759b69aa2370415f1d89b3706ce08",
+      contractFingerprint: "9f9e943aff69fd885c6c038e444e5042e3528f870e0cbf654b4daded15633de2",
       contractConsumers: ["skills/issue/SKILL.md", "skills/handoff/SKILL.md"],
     },
   };
@@ -6093,7 +6093,6 @@ const STRING_PINS = [
   ["templates/orchestrator-dispatch.md","{{attempt}}"],
   ["templates/orchestrator-dispatch.md","{{base}}"],
   ["templates/orchestrator-dispatch.md","{{branch}}"],
-  ["templates/orchestrator-dispatch.md","{{budget}}"],
   ["templates/orchestrator-dispatch.md","{{round_request}}"],
   ["templates/orchestrator-dispatch.md","{{wait_round}}"],
   ["templates/orchestrator-dispatch.md","{{constraints}}"],
@@ -6245,6 +6244,10 @@ const STRING_PINS = [
   ["skills/issue/SKILL.md","--emit-fingerprint"],
   ["skills/issue/references/decisions.md","--issue <issue-body> --emit-fingerprint"],
   ["skills/issue/references/decisions.md","--issue <live-issue-body> --emit-fingerprint"],
+  ["skills/issue/references/decisions.md","Находка:"],
+  ["references/issue-only-lane.md","receipt.review.successors"],
+  ["skills/check/references/delivery.md","--source-comments"],
+  ["references/orchestration-dispatch.md","--source-comments"],
   ["skills/issue/SKILL.md","--approval-verified"],
   ["references/orchestration.md","mono:check issue"],
   ["skills/issue/SKILL.md","scripts/resolve-issue-context.mjs"],
@@ -6735,6 +6738,7 @@ const ISSUE_RECOVERY_CASES = [
 ];
 
 const MACHINE_TOKENS = new Set([
+  "Находка:", "receipt.review.successors", "--source-comments",
   "environment_problems", "Среда:", "Среда за неделю:",
   "orchestration.tools", "orchestration.codex.mcpServers", "addTool", "missingMcpServers",
   "references/linear-links.md",
