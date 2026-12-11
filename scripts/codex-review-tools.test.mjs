@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { checkModels, checkSettingsModels } from './login-preflight.mjs';
 import { codexCli } from './transports/codex-cli.mjs';
 import { roleInvocation } from './code-review.mjs';
+import { packDefaults } from './settings.mjs';
 
 const packRoot = path.resolve(import.meta.dirname, '..');
 const fixture = path.join(import.meta.dirname, 'test-fixtures/codex-model-catalog.cjs');
@@ -14,8 +15,10 @@ const routeFor = (model, effort) => ({ engine: 'codex', model, effort, provider:
 const row = (slug, efforts, base_instructions = 'bundled') => ({
   slug, supported_reasoning_levels: efforts.map(effort => ({ effort })), base_instructions,
 });
-const current = 'gpt-6.2-sol';
-const next = 'gpt-6.3-astra';
+const { roles } = packDefaults().models;
+const current = roles['worker-default'].gpt.model;
+const reviewer = roles['code-review'].gpt.model;
+const next = 'gpt-fixture-live';
 const bundled = { models: [row(current, ['high', 'medium']), row('bundled-only', ['high'])], source: 'bundled' };
 const live = { models: [row(current, ['high', 'xhigh'], 'live'), row(next, ['high'], 'live')], source: 'live' };
 
@@ -94,13 +97,13 @@ const reviewBytes = catalog => JSON.stringify({
   })),
 });
 
-const oldModels = { models: [row(current, ['high']), row('gpt-6.1-sol', ['high'])], source: 'bundled' };
-const oldModelsLive = { models: [row(current, ['high'], 'live'), row('gpt-6.1-sol', ['high'], 'live')], source: 'live' };
+const oldModels = { models: [row(current, ['high']), row(reviewer, ['high'])], source: 'bundled' };
+const oldModelsLive = { models: [row(current, ['high'], 'live'), row(reviewer, ['high'], 'live')], source: 'live' };
 const workingLists = { bundled: oldModels, live: oldModelsLive, cache: oldModelsLive };
 const launchCases = [
   ...cases,
-  ['preserve gpt-6.2-sol bytes', workingLists, current, 'high', oldModels],
-  ['preserve gpt-6.1-sol bytes', workingLists, 'gpt-6.1-sol', 'high', oldModels],
+  [`preserve worker ${current} bytes`, workingLists, current, 'high', oldModels],
+  [`preserve reviewer ${reviewer} bytes`, workingLists, reviewer, 'high', oldModels],
 ];
 
 test('worker invocation puts the selected catalog on disk with restrictions for every entry', async t => {

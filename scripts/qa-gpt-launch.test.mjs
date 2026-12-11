@@ -398,7 +398,7 @@ const success = run => {
 };
 
 test('a live-only model runs terminal QA and publishes with both catalogs restricted', t => {
-  const qaModel = 'gpt-6.3-astra';
+  const qaModel = 'gpt-fixture-live';
   const bundled = { models: [{ slug: model, supported_reasoning_levels: [{ effort }] }] };
   const live = { models: [{ slug: qaModel, supported_reasoning_levels: [{ effort }],
     tool_mode: 'code_mode_only', multi_agent_version: 'v2', supports_search_tool: true }] };

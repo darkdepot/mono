@@ -1063,7 +1063,7 @@ if (engine === 'claude') {
     multi_agent_version: 'disabled', node_repl_disabled: true, supports_search_tool: false,
   }]);
 
-  const next = 'gpt-6.3-astra', effort = 'high';
+  const next = 'gpt-fixture-live', effort = 'high';
   const live = { models: [{ slug: next, supported_reasoning_levels: [{ effort }], tool_mode: 'code_mode_only' }] };
   const bundled = { models: [{ slug: model, supported_reasoning_levels: [{ effort }] }] };
   f.write('catalog-spec.json', { bundled, live, cache: live });
