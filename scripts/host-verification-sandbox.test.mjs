@@ -64,10 +64,11 @@ test("fixture skips namespace ENOSPC while surfacing an unrelated disk error", t
   syncBuiltinESMExports();
   try {
     const skips = [], fixture = { skip: reason => skips.push(reason) };
-    assert.equal(usableHostVerificationSandbox(fixture, checkout, tempRoot), null);
+    assert.throws(() => usableHostVerificationSandbox(fixture, checkout, tempRoot, true), /Creating new namespace failed/);
+    assert.equal(usableHostVerificationSandbox(fixture, checkout, tempRoot, false), null);
     assert.match(skips[0], /Creating new namespace failed: No space left on device/);
     stderr = "bwrap: Can't create directory: No space left on device";
-    assert.throws(() => usableHostVerificationSandbox(fixture, checkout, tempRoot), /Can't create directory/);
+    assert.throws(() => usableHostVerificationSandbox(fixture, checkout, tempRoot, false), /Can't create directory/);
     assert.equal(skips.length, 1);
   } finally {
     mock.mock.restore();

@@ -21,7 +21,7 @@ env:
 jobs:
   part:
     name: verify ${{ matrix.machine }}/12
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -35,7 +35,9 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
-      - run: >-
+      - env:
+          MONO_REQUIRE_HOST_SANDBOX: "1"
+        run: >-
           node scripts/verify.mjs --machine "${{ matrix.machine }}/$MACHINES"
           --report "$RUNNER_TEMP/verify/part-${{ matrix.machine }}.json"
           --timings "$RUNNER_TEMP/verify/timings-${{ matrix.machine }}"

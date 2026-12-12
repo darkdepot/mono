@@ -1,0 +1,1 @@
+- MONO-755: Run the twelve verification parts on standard GitHub-hosted Ubuntu ARM64 runners and require the Linux sandbox tests to run in CI.
