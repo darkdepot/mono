@@ -58,8 +58,8 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
     const split = splits.get(machines);
     const heavy = split.units.filter(unit => busy.includes(unit.id));
     assert.equal(new Set(heavy.map(unit => unit.machine)).size, busy.length);
-    const long = split.units.filter(unit => !busy.includes(unit.id) && unit.weight >= 35);
-    assert.ok(long.length > 0);
+    const long = split.units.filter(unit => unit.step === "orchestrator-commands" && unit.weight >= 35);
+    assert.deepEqual(long.map(unit => unit.id).sort(), ["orchestrator-commands-1", "orchestrator-commands-3", "orchestrator-commands-7"]);
     assert.ok(long.every(unit => split.parallelism[unit.machine - 1] === 3));
     assert.equal(split.parallelism.filter(value => value === 4).length, machines - busy.length - long.length);
     for (const unit of heavy) {
