@@ -5,7 +5,7 @@ import path from 'node:path';
 import childProcess, { execFileSync, spawnSync } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { pathToFileURL } from 'node:url';
-import { test } from './test-fixtures/shard.mjs';
+import { after, test } from './test-fixtures/shard.mjs';
 import { atomicJson, processTable } from './runtime.mjs';
 import { installPack } from './pack-install.mjs';
 import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS } from './qa-publication.mjs';
@@ -14,21 +14,11 @@ import { fixtureReport, writeFixtureVideo, writeQaFixtureInputs } from './fixtur
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
 const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
-function fixture(t, { qaPublication = false, tagInstaller = false } = {}) {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pack-install-'));
-  t.after(() => {
-    const pulse = path.join(tmp, 'products/mono/watcher.json');
-    if (fs.existsSync(pulse)) {
-      const pid = read(pulse).pid;
-      if (Number.isSafeInteger(pid) && pid > 0) { try { process.kill(pid, 'SIGTERM'); } catch { /* already exited */ } }
-    }
-    fs.rmSync(tmp, { recursive: true, force: true });
-  });
-  const home = path.join(tmp, 'home'), repo = path.join(tmp, 'repo'), root = path.join(tmp, 'products/mono'), bin = path.join(tmp, 'bin');
-  for (const dir of [home, repo, root, bin]) fs.mkdirSync(dir, { recursive: true });
-  const env = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: '', CODEX_HOME: path.join(home, '.codex'), PATH: `${bin}${path.delimiter}${process.env.PATH}`,
-    PACK_FIXTURE: tmp, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
-  const git = (...args) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+const gitAt = (repo, env) => (...args) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+function buildReleases(tmp, env, { qaPublication, tagInstaller }) {
+  const repo = path.join(tmp, 'repo');
+  fs.mkdirSync(repo);
+  const git = gitAt(repo, env);
   git('init', '-q');
   fs.mkdirSync(path.join(repo, 'skills/ship'), { recursive: true });
   fs.mkdirSync(path.join(repo, 'scripts'), { recursive: true });
@@ -53,6 +43,46 @@ const pulse=()=>fs.writeFileSync(path.join(root,'watcher.json'),JSON.stringify({
     execFileSync('tar', ['-xf', '-','-C', folder], { input: execFileSync('git', ['archive', `v${version}`], { cwd: repo, env, maxBuffer: 16 * 1024 * 1024 }) });
     releases[`v${version}`] = { folder, version, sha: git('rev-parse', 'HEAD') };
   }
+  return releases;
+}
+
+// Only the common two-tag history is identical. Keep the template private
+// and copy the complete repository (including refs) and extracted archives.
+// A test may rewrite tags, edit releases or remove a file in its own copy.
+let seed;
+after(() => { if (seed) fs.rmSync(seed.path, { recursive: true, force: true }); });
+function fixtureReleases(tmp, env, options) {
+  if (options.qaPublication || options.tagInstaller) return buildReleases(tmp, env, options);
+  if (!seed) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pack-releases-'));
+    try {
+      seed = { path: dir, releases: buildReleases(dir, env, options) };
+    } catch (error) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      throw error;
+    }
+  }
+  fs.cpSync(seed.path, tmp, { recursive: true, verbatimSymlinks: true });
+  return Object.fromEntries(Object.entries(seed.releases).map(([tag, release]) =>
+    [tag, { ...release, folder: path.join(tmp, release.version) }]));
+}
+
+function fixture(t, { qaPublication = false, tagInstaller = false } = {}) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-pack-install-'));
+  t.after(() => {
+    const pulse = path.join(tmp, 'products/mono/watcher.json');
+    if (fs.existsSync(pulse)) {
+      const pid = read(pulse).pid;
+      if (Number.isSafeInteger(pid) && pid > 0) { try { process.kill(pid, 'SIGTERM'); } catch { /* already exited */ } }
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  const home = path.join(tmp, 'home'), repo = path.join(tmp, 'repo'), root = path.join(tmp, 'products/mono'), bin = path.join(tmp, 'bin');
+  for (const dir of [home, root, bin]) fs.mkdirSync(dir, { recursive: true });
+  const env = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: '', CODEX_HOME: path.join(home, '.codex'), PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+    PACK_FIXTURE: tmp, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
+  const git = gitAt(repo, env);
+  const releases = fixtureReleases(tmp, env, { qaPublication, tagInstaller });
   atomicJson(path.join(tmp, 'releases.json'), releases);
   atomicJson(path.join(tmp, 'fault.json'), {});
   atomicJson(path.join(root, 'control.json'), { state: 'idle', custom: 'preserve' });
@@ -1420,4 +1450,22 @@ test('round 3: archived outgoing wave does not block a partly completed rollback
   assert.equal(result.outcome, 'rolled-back', JSON.stringify(result)); assert.equal(verifies, 1);
   assert.ok(result.places.every(row => row.actual === '1.0.0' && row.verified));
   assert.deepEqual(read(path.join(f.root, 'control.json')), { state: 'idle', custom: 'preserve' });
+});
+
+test('pack release fixtures isolate Git tags, archives, executable modes and relative links', t => {
+  const first = fixture(t);
+  first.git('tag', '-f', 'v1.1.0', 'v1.0.0');
+  fs.writeFileSync(path.join(first.repo, 'VERSION'), 'changed');
+  fs.writeFileSync(path.join(first.releases['v1.1.0'].folder, 'VERSION'), 'changed');
+  first.releases['v1.1.0'].sha = 'changed';
+  const second = fixture(t);
+  const { folder, sha } = second.releases['v1.1.0'];
+  assert.equal(second.git('rev-parse', 'v1.1.0'), sha);
+  assert.notEqual(sha, second.git('rev-parse', 'v1.0.0'));
+  assert.equal(second.git('status', '--porcelain'), '');
+  for (const dir of [second.repo, folder]) {
+    assert.equal(fs.readFileSync(path.join(dir, 'VERSION'), 'utf8'), '1.1.0\n');
+    assert.equal(fs.readlinkSync(path.join(dir, 'version-link')), 'VERSION');
+    assert.ok(fs.statSync(path.join(dir, 'executable')).mode & 0o100);
+  }
 });

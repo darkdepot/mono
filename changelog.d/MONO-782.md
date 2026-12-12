@@ -1,0 +1,1 @@
+- MONO-782: Pack installation tests prepare a shared two-tag template once per process and use private copies of the repository and archives for each scenario.
