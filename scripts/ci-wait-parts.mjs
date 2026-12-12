@@ -44,6 +44,16 @@ export function decide(jobs, machines) {
   return { state: "pending", reasons: [] };
 }
 
+// Spend the first minute's polling budget near completion. Even if every
+// response is instantaneous we issue at most 1 + floor(elapsed / 2000) polls.
+export function nextPoll(elapsed, polls, completed, machines) {
+  const normal = Math.min(10000, Math.max(2000, elapsed / 30));
+  if (elapsed >= 60000 || completed === null) return normal;
+  if (completed === 0 && elapsed < 24000) return 4000;
+  if (completed < Math.ceil(machines * 0.75)) return normal;
+  return Math.max(600, polls * 2000 - elapsed);
+}
+
 async function latestJobs({ api, repo, run, token }) {
   const jobs = [];
   for (let page = 1; page <= 10; page += 1) {
@@ -77,10 +87,14 @@ async function main(argv) {
     return 2;
   }
   const started = Date.now();
-  let lastError = null;
+  let lastError = null, polls = 0;
   while (Date.now() - started < timeoutSec * 1000) {
+    let completed = null;
+    polls++;
     try {
-      const verdict = decide(await latestJobs(context), machines);
+      const jobs = await latestJobs(context);
+      const verdict = decide(jobs, machines);
+      completed = jobs.filter(job => job.name.startsWith("verify ") && job.status === "completed").length;
       lastError = null;
       if (verdict.state === "done") {
         console.log(`All ${machines} parts passed after ${((Date.now() - started) / 1000).toFixed(1)}s of waiting.`);
@@ -96,9 +110,7 @@ async function main(argv) {
       if (error.message !== lastError) console.log(`waiting: ${error.message}`);
       lastError = error.message;
     }
-    // Poll often while parts are short, less often on long runs to stay inside the API budget.
-    const elapsed = Date.now() - started;
-    await sleep(Math.min(10000, Math.max(2000, elapsed / 30)));
+    await sleep(nextPoll(Date.now() - started, polls, completed, machines));
   }
   console.log(`Verification parts unfinished after ${timeoutSec}s${lastError ? ` (last error: ${lastError})` : ""}.`);
   return 1;

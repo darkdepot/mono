@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { decide, partNames } from "./ci-wait-parts.mjs";
+import { decide, nextPoll, partNames } from "./ci-wait-parts.mjs";
 
 const verify = fileURLToPath(new URL("./verify.mjs", import.meta.url));
 const SHA = "0123456789abcdef0123456789abcdef01234567";
@@ -155,6 +155,21 @@ test("the final job waits for every part and stops on the first red, cancelled, 
   assert.deepEqual(missing, { state: "failed", reasons: ["verify 2/2: missing from the run"] });
   assert.equal(decide([job("validate", "in_progress"), job("verify 1/2", "completed", "success"), job("verify 2/2", "completed", "success"), job("verify 3/3", "completed", "success")], 2).state, "failed");
   assert.equal(decide([job("validate", "in_progress"), job("verify 1/2", "completed", "success"), job("verify 1/2", "completed", "success"), job("verify 2/2", "completed", "success")], 2).state, "failed");
+});
+
+test("the final job polls faster near completion within the original request budget", () => {
+  assert.equal(nextPoll(40000, 16, 12, 16), 600);
+  assert.equal(nextPoll(40000, 16, null, 16), 2000);
+  assert.equal(nextPoll(90000, 36, 15, 16), 3000);
+  assert.equal(nextPoll(600000, 40, 15, 16), 10000);
+  for (const nearEnd of [0, 8000, 30000, 50000]) {
+    for (let elapsed = 0, polls = 1; elapsed <= 60000; polls++) {
+      assert.ok(polls <= 1 + Math.floor(elapsed / 2000));
+      const delay = nextPoll(elapsed, polls, elapsed >= nearEnd ? 15 : 0, 16);
+      assert.ok(delay >= 600);
+      elapsed += delay;
+    }
+  }
 });
 
 test("the shard helper splits a test file so the shards run every test exactly once", (t) => {
