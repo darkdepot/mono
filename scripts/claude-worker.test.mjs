@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
 import { copyPluginFixture, writeWatcherFixture } from "./plugin-fixture.mjs";
 import { workerTransport } from "./worker-transport.mjs";
-import { requiredPairings, resolvedLocation } from "./runtime.mjs";
+import { requiredPairings, resolvedLocation, workerDeathCause } from "./runtime.mjs";
 import { LINEAR_TOOLS, OTHER_LINEAR_TOOLS } from "./transports/claude-linear.mjs";
 process.env.MONO_LOGIN_PROBE_BIN ??= new URL('./test-fixtures/fake-login-probe.mjs', import.meta.url).pathname; // MONO-516: never the real CLI login
 
@@ -54,6 +54,43 @@ for (const encoding of ["literal", "base64", "uri"]) {
     }
   }
 }
+
+test("Claude worker journals SIGTERM and exits with a signal-derived failure status", async t => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "claude-journal-"));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const runner = fileURLToPath(new URL("./transports/claude-runner.mjs", import.meta.url));
+  const env = { ...process.env };
+  delete env.MONO_WORKER_JOURNAL_IDENTITY;
+  for (const [name, ending, status, expectedDiagnostic] of [
+    ["signal", 'process.kill(process.pid, "SIGTERM")', 143, "\nClaude CLI terminated by signal SIGTERM\n"],
+    ["ordinary exit", "process.exit(1)", 1, ""],
+  ]) {
+    await t.test(name, () => {
+      const log = path.join(scratch, name + ".jsonl");
+      const diagnostic = path.join(scratch, name + ".stderr.log");
+      const event = { type: "result", is_error: true, api_error_status: 429 };
+      const child = `require("node:fs").writeSync(1, ${JSON.stringify(JSON.stringify(event))}); ${ending};`;
+      const result = spawnSync(process.execPath, [runner, log, diagnostic, process.execPath, "-e", child],
+        { env, input: "", encoding: "utf8", timeout: 10_000 });
+      const journal = workerTransport("claude-cli").readLog(log);
+      assert.deepEqual(journal.errors, []);
+      assert.deepEqual(journal.events.map(({ value }) => value), [event]);
+      assert.equal(workerDeathCause(log), "rate-limit");
+      assert.equal(fs.readFileSync(diagnostic, "utf8"), expectedDiagnostic);
+      assert.equal(result.signal, null);
+      assert.equal(result.status, status, result.stderr);
+    });
+  }
+  await t.test("signal keeps the last partial credential redacted", () => {
+    const log = path.join(scratch, "partial.jsonl");
+    const diagnostic = path.join(scratch, "partial.stderr.log");
+    const child = 'require("node:fs").writeSync(2, process.env.GH_TOKEN.slice(0, -1)); process.kill(process.pid, "SIGTERM");';
+    const result = spawnSync(process.execPath, [runner, log, diagnostic, process.execPath, "-e", child],
+      { env: { ...env, GH_TOKEN: "fixture-token" }, input: "", encoding: "utf8", timeout: 10_000 });
+    assert.equal(result.status, 143, result.stderr);
+    assert.match(fs.readFileSync(diagnostic, "utf8"), /^\[REDACTED\]\n[^\n]*SIGTERM/u);
+  });
+});
 
 test("Claude adapter pins stdin, session, model, effort, and closed tool sources", () => {
   const transport = workerTransport("claude-cli");

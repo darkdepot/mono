@@ -480,8 +480,9 @@ function claudePrintFailure(result, launchArgs) {
   // tool output or authentication details.
   const option = /^(?:error:\s*)?(?:unknown|unrecognized) (?:option|flag) ['"]?(--[a-z-]+)\b/imu.exec(result.stderr ?? '')?.[1];
   if (launchArgs.includes(option)) return `Claude Code не поддерживает параметр ${option}`;
-  return result.error ? `ошибка запуска Claude Code (${result.error.code ?? 'неизвестная причина'})` :
-    result.status !== 0 ? `Claude Code вернул код ${result.status}` : 'Claude Code не вернул итог запуска';
+  if (result.error) return `ошибка запуска Claude Code (${result.error.code ?? 'неизвестная причина'})`;
+  if (result.signal) return `Claude Code остановлен сигналом ${result.signal}`;
+  return result.status !== 0 ? `Claude Code вернул код ${result.status}` : 'Claude Code не вернул итог запуска';
 }
 
 function runClaudePrint(route, options, args, prefix = '', permissions = null) {
@@ -637,10 +638,11 @@ function runCodexVoice(route, options) {
 
 function verifyCodexExecution(result, route, env, log) {
   const cause = streamFailureCause(result.stdout) ?? stderrInfraCause(result.stderr);
-  if (result.status !== 0 || cause) {
-    const reason = codexErrors[cause] ??
-      (result.error ? `ошибка запуска Codex (${result.error.code})` : `Codex вернул код ${result.status}`);
-    reject(route.role, route, reason);
+  if (cause) reject(route.role, route, codexErrors[cause]);
+  if (result.status !== 0) {
+    if (result.error) reject(route.role, route, `ошибка запуска Codex (${result.error.code})`);
+    if (result.signal) reject(route.role, route, `Codex остановлен сигналом ${result.signal}`);
+    reject(route.role, route, `Codex вернул код ${result.status}`);
   }
   const events = parseLog(result.stdout);
   const threads = events.filter(event => event.type === 'thread.started');

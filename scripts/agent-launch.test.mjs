@@ -854,6 +854,47 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.G
   assert.equal(JSON.parse(verify.stdout).effort, 'medium');
 });
 
+test('second voice CLI reports SIGTERM for both engines and preserves ordinary exit codes', async t => {
+  for (const [engine, host, label] of [['claude', claudeHost, 'Claude Code'], ['codex', 'codex', 'Codex']]) {
+    await t.test(engine, t => {
+      const f = workspace(t);
+      const model = defaults.roles['second-voice'][engine === 'claude' ? 'claude' : 'gpt'].model;
+      const catalog = { models: [{ slug: model, supported_reasoning_levels: [{ effort: 'low' }] }] };
+      const binary = f.write('bin/' + engine, `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args.includes('auth')) {
+  console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' }));
+} else if (args[0] === 'login') {
+  console.log('Logged in using ChatGPT');
+} else if (args[0] === 'debug') {
+  console.log(${JSON.stringify(JSON.stringify(catalog))});
+} else if (require('node:fs').readFileSync(0, 'utf8').includes('stop with SIGTERM')) {
+  process.kill(process.pid, 'SIGTERM');
+} else {
+  process.exit(1);
+}
+`);
+      fs.chmodSync(binary, 0o700);
+      const file = f.write(CONFIG_FILE, config({}));
+      f.write(CHOICES_FILE, config({ 'second-voice': { engine, model, effort: 'low' } }));
+      const auth = f.write('codex-home/auth.json', {});
+      for (const [promptText, reason] of [['stop with SIGTERM', 'остановлен сигналом SIGTERM'], ['exit with code 1', 'вернул код 1']]) {
+        const prompt = f.write('prompt.md', promptText);
+        const result = spawnSync(process.execPath, [launcher, 'second-voice', '--host', host,
+          '--author-family', engine === 'claude' ? 'gpt' : 'claude', '--config', file, '--prompt', prompt,
+          '--log', path.join(f.dir, promptText + '.jsonl')], {
+          cwd: f.dir, encoding: 'utf8', timeout: 10_000,
+          env: { ...process.env, PATH: path.dirname(binary) + path.delimiter + process.env.PATH,
+            CODEX_HOME: path.dirname(auth), CLAUDE_CONFIG_DIR: f.dir, MONO_LOGIN_PROBE_BIN: '', MONO_MODEL_CATALOG_BIN: '' },
+        });
+        assert.equal(result.status, 1, result.stderr);
+        assert.equal(result.stdout, '');
+        assert.ok(result.stderr.trimEnd().endsWith(`${label} ${reason}`), result.stderr);
+      }
+    });
+  }
+});
+
 test('second voice CLI publishes verified blockers and clears them only on a fresh approved conclusion', t => {
   const f = workspace(t);
   const auth = f.write('codex-home/auth.json', {});
