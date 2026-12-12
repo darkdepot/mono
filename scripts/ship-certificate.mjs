@@ -1,6 +1,6 @@
 // Human-readable counts. The Deploy contract still consumes only the Бот line.
 export function greptileCertificateLines({ calls, unmarked }, wait, decision) {
-  const start = Date.parse(decision?.firstCleanAt), end = wait?.answeredAt ?? wait?.deadline;
+  const start = Date.parse(decision?.firstCleanAt), end = wait?.idleEnd ?? wait?.answeredAt ?? wait?.deadline;
   const idle = !decision ? 'не мерили' : !calls.length ? 'не звали'
     : Number.isFinite(start) && Number.isFinite(end) ? `${Math.max(0, Math.round((end - start) / 60_000))} мин` : 'не мерили';
   return [`Вызовов Greptile: ${calls.length}, причины в PR`,

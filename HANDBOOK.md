@@ -1145,7 +1145,8 @@ comment or Greptile review can answer an on-demand call.
 
 The certificate adds the human lines for the count of calls and any unmarked
 mentions, with `Бот: ответил|молчал|нет` for Deploy. Installed Deploy with that
-line ignores pending bot checks and late bot feedback. Mandatory CI and owner
+line skips bot waits. Managed PRs keep the separate late remark check.
+Urgent Greptile fixes go to the checker even on the fast path. Mandatory CI and owner
 remarks still block. Keep bot checks outside branch-required CI. See
 [Greptile decisions](references/orchestration-delivery.md#greptile-decisions).
 
@@ -1954,7 +1955,7 @@ from `scripts/settings-defaults.json` (`reviewBots`), none are listed in
 `--request FILE`. It locks one open run per product in landing/deploy, records
 pre-merge rollback target and action intentions with read-backs, and uses raw PR
 publications after the latest Ship marker on the same head; a `Бот:` certificate
-waives only bot waits/late bot remarks. QA beforeMerge and
+waives bot waits. Managed attempts still check late PR remarks. QA beforeMerge and
 landing tip remain merge gates. After merging it waits up to 8 minutes outside
 the lock for the main check on the merge commit; `waiting-validation` means repeat
 the same call. The ledger gets a DEPLOY line only when run state changes. It never uses auto-merge. Manual pack PRs without

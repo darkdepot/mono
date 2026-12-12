@@ -1449,7 +1449,7 @@ test('ship-next-attempt-after-fix: new gate window retains task bot outcome acro
     const gate = path.join(scripts, 'gate.mjs');
     // Isolate GitHub and sealed-preflight I/O; run the actual window/state loop.
     let source = fs.readFileSync(gate, 'utf8');
-    source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode });', 'const snapshot = readJson(request.fixtureSnapshot);');
+    source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode, managed: decisionMode && !!request.preflight.pins });', 'const snapshot = readJson(request.fixtureSnapshot);');
     source = source.replace('const proof = await verifyPreflight(request.preflight, snapshot);', 'const proof = { receipt: { path: "fixture-sealed-proof" } };');
     const call = 'await publishGreptileCall(callArgs)';
     assert.ok(source.includes(call), 'fixture must replace Greptile publication before loading the gate');
@@ -1881,6 +1881,7 @@ test('on-demand Greptile waits for an exact-head reply to the latest call and pr
   assert.equal(greptileCallWait(repeated, snapshot, next.at + GREPTILE_WINDOW_MS - 1).outcome, null);
   assert.equal(greptileCallWait(repeated, snapshot, next.at + GREPTILE_WINDOW_MS).outcome, 'ответил');
   assert.equal(greptileCallWait(repeated, { checks: [] }, next.at + GREPTILE_WINDOW_MS).outcome, 'молчал');
+  assert.equal(greptileCallWait(repeated, { checks: [] }, next.at + GREPTILE_WINDOW_MS).idleEnd, at + GREPTILE_WINDOW_MS);
   assert.equal(greptileCallWait(first, snapshot, next.at).outcome, 'ответил', 'skip on a new head creates no call');
   assert.deepEqual(greptileCallWait({ calls: [] }, snapshot, next.at), { deadline: null, outcome: 'нет' });
 });
@@ -1922,7 +1923,7 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   fs.cpSync(path.dirname(fileURLToPath(import.meta.url)), scripts, { recursive: true });
   const gate = path.join(scripts, 'gate.mjs');
   let source = fs.readFileSync(gate, 'utf8');
-  source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode });',
+  source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode, managed: decisionMode && !!request.preflight.pins });',
     'const snapshot = request.snapshot();');
   source = source.replace('const proof = await verifyPreflight(request.preflight, snapshot);', 'const proof = { receipt: { path: "fixture-sealed-proof" } };');
   const callSource = 'publishGreptileCall(callArgs)';
@@ -1989,6 +1990,8 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   await assert.rejects(shipGate(req), /waits for host verification/);
   assert.equal(comments.length, 1, 'Ship did not publish after another host verification started');
   settleHostRun(evidenceRoot, otherRun, otherAttempt);
+  await assert.rejects(shipGate({ ...req, github: () => { throw new Error('failed before POST'); } }), /failed before POST/);
+  assert.ok(!JSON.parse(fs.readFileSync(stateFile)).greptilePublishingHead);
   loseCallResponse = true;
   await assert.rejects(shipGate(req), /lost GitHub POST response/);
   assert.match(comments[1].body, /@greptileai review .*\n\nПричина: Изменение ворот/);
@@ -2068,4 +2071,17 @@ test('MONO-623: the second round sends unclassified P1 and out-of-contract findi
       assert.equal(roundOutcome({ ...record, findings: open }, 3, true).outcome, 'not-converged');
     }
   }
+});
+
+test('MONO-780: a disposition or resolved thread alone cannot clear an urgent Greptile remark', () => {
+  const user = { login: 'greptile-apps[bot]' }, body = 'P1: data loss', id = 'P1-review';
+  const comment = { user, id, body, updatedAt: '2026-12-11T00:00:00Z' };
+  const snapshot = { ...sample(), botComments: [comment] }, policy = { shipBotMode: 'on-demand' };
+  const decision = outcome => ({ ...judgment(), botRemarks: [{ id, commentDigest: botRemarkDigest(comment), outcome, evidence: 'details' }] });
+  assert.throws(() => evaluateShip(snapshot, decision('deferred'), policy, () => true), /urgent Greptile/);
+  assert.throws(() => evaluateShip(snapshot, decision('fixed'), policy, () => false), /urgent Greptile/);
+  assert.doesNotThrow(() => evaluateShip(snapshot, decision('fixed'), policy, key => key === id));
+  const thread = { id, isResolved: true, comments: [{ body, author: user }, { body: '<!-- mono:ship --> fixed', id: 'reply', publishedAt: comment.updatedAt }] };
+  assert.throws(() => evaluateShip({ ...sample(), threads: [thread] },
+    { ...judgment(), closures: [{ threadId: id, replyId: 'reply' }] }, policy, () => false), /urgent Greptile thread/);
 });

@@ -182,11 +182,15 @@ export function lateRemarks({ snapshot, issueComments = [], reviewComments = [],
 // head. A carried/reused finding, unchecked closure or unrelated task change
 // cannot establish a fix for this text.
 export function verifiesLateFix(receipt, remark, head) {
+  return !!receipt?.review?.taskChanges?.some(change => namesRemark(change.text, remark.id)) &&
+    verifiesRemarkFix(receipt, remark, head);
+}
+
+export function verifiesRemarkFix(receipt, remark, head) {
   const review = receipt?.review, record = review?.record;
   if (receipt?.head !== head || !(Date.parse(receipt.recordedAt) >= remark.at) || !['clean', 'clean-with-successors'].includes(review?.outcome) ||
       !record?.rounds?.some(round => round.head === head && round.number === review.round)) return false;
   if (record.findings?.some(finding => !['closed', 'rejected'].includes(finding.status) && blocksReviewLanding(finding))) return false;
-  if (!review.taskChanges?.some(change => namesRemark(change.text, remark.id))) return false;
   const input = receipt.prRemarks?.find(item => item.id === remark.id && (!remark.source || item.source === remark.source));
   if (!input || input.head === head) return false;
   const body = remark.comment ? clipRemark(remark.comment.body, 4000) : remark.body;

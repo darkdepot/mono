@@ -2783,7 +2783,7 @@ function decisionFixture(t, number = 596, setup = () => ({ head: 'a'.repeat(40),
   execFileSync('git', ['remote', 'add', 'origin', `https://github.com/${repo}.git`], { cwd: worktree });
   const { head, base } = setup(worktree);
   const pins = { root, base, branch, evidenceRoot, worktree, workerWritableRoots: [worktree],
-    shipBotChecks: [], shipBotMode: 'on-demand' };
+    shipRepo: repo, shipBotChecks: [], shipBotMode: 'on-demand' };
   atomicJson(file, pins);
   const binding = { file, digest: createHash('sha256').update(fs.readFileSync(file)).digest('hex') };
   const entry = { issue, attempt, worktree, branch, stage: 'mono-deliver', packVersion: 'test', surfaceRevision: 6, pins: binding };
@@ -2808,6 +2808,7 @@ function decisionFixture(t, number = 596, setup = () => ({ head: 'a'.repeat(40),
       return pr;
     },
     verify: (actual, live) => {
+      assert.equal(fs.existsSync(path.join(root, 'launch.lock')), false);
       assert.deepEqual(actual, request);
       assert.deepEqual(live, { head, baseRefOid: base });
       assert.equal(fs.existsSync(path.join(evidenceRoot, `${head}.json`)), false, 'only history is available');
@@ -2839,10 +2840,7 @@ test('collector decide binds a late decision to the admitted head and records on
   atomicJson(marker, { collectionId: request.collectionId });
   await assert.rejects(decideGreptile(fixture, io), /waits for host verification/);
   fs.unlinkSync(marker);
-  const [published] = await Promise.all([
-    decideGreptile(fixture, io),
-    assert.rejects(decideGreptile(fixture, io, true), /operation locked/),
-  ]);
+  const published = await decideGreptile(fixture, io);
   assert.equal(published.commentId, 1);
   assert.equal(comments.length, 1);
   assert.match(comments[0].body, /Причина: Риск в воротах Ship/);
@@ -2917,6 +2915,12 @@ test('MONO-780: a clean PR triggers one collector decision, even after a lost PO
   assert.equal(comments.length, 0);
   atomicJson(path.join(evidenceRoot, 'history/clean.json'), { receipt: { head, base: request.base } });
   const clean = finish(request, 'gate preflight: pass: reviewed');
+  const remote = repo => execFileSync('git', ['remote', 'set-url', 'origin', `https://github.com/${repo}.git`], { cwd: request.worktree });
+  remote('other/repo');
+  const noAccess = t.mock.fn(io.json);
+  await collectOnce(options, { ...io, json: noAccess });
+  assert.equal(noAccess.mock.callCount(), 0);
+  remote(repo);
   const read = () => readGreptileDecision(request, repo, number, greptilePublications(comments, 'leader'));
   await collectOnce(options, { ...io, json: () => [] });
   assert.equal(read(), null);
@@ -2927,7 +2931,11 @@ test('MONO-780: a clean PR triggers one collector decision, even after a lost PO
   } });
   assert.equal(comments.length, 1);
   assert.equal(read(), null);
+  const prior = { user: { login: 'leader' }, created_at: new Date().toISOString(),
+    body: `<!-- mono:ship -->\n@greptileai review ${request.base}` };
+  comments.push(prior);
   await collectOnce({ ...options }, io);
+  comments.pop();
   assert.equal(read().action, 'call');
   assert.equal(read().origin, 'auto');
   assert.equal(read().firstCleanAt, clean.recordedAt);
@@ -2956,8 +2964,14 @@ test('MONO-780: Ship rechecks PR-wide calls under lock and only manual risk can 
   assert.equal(greptileCallReason({ snapshot: { head }, policy: { shipBotMode: 'on-demand' },
     publications: publications(), decision: decision() }), null);
   const second = { ...args.binding, attempt: 'MONO-596-a2' };
-  await publishGreptileDecision({ ...args, binding: second, ...risk }, io);
-  await assert.rejects(publishGreptileDecision({ ...args, binding: second, automatic: true }, io), /already recorded/);
+  const retry = { ...args, binding: second, automatic: true };
+  await assert.rejects(publishGreptileDecision({ ...args, binding: second, ...risk }, { json: (...params) => {
+    const response = io.json(...params);
+    if (params.includes('POST')) throw new Error('lost manual POST');
+    return response;
+  } }), /lost manual POST/);
+  assert.equal((await publishGreptileDecision(retry, io)).reason, risk.reason);
+  await assert.rejects(publishGreptileDecision(retry, io), /already recorded/);
   request.pins.file = request.pins.file.replace('-a1/', '-a2/');
   assert.equal(decision().origin, 'manual');
   const file = decisionFile(evidenceRoot, second);
@@ -2968,6 +2982,8 @@ test('MONO-780: Ship rechecks PR-wide calls under lock and only manual risk can 
   assert.equal((await call(risk.reason)).posted, true);
   assert.equal((await call(risk.reason)).posted, false);
   assert.equal(publications().calls.length, 2);
+  assert.equal(greptilePublications(comments, 'other', 'author', who => who === 'leader').calls.length, 2);
+  assert.equal(greptilePublications(comments, 'other', 'author').calls.length, 0);
   const third = { ...args.binding, attempt: 'MONO-596-a3' };
   await assert.rejects(publishGreptileDecision({ ...args, binding: third, ...risk }, io), /already called/);
   const reuse = await publishGreptileDecision({ ...args, binding: third, automatic: true }, io);
@@ -2991,6 +3007,13 @@ test('MONO-780: release #514 skips, manifest skill, reference and #513 code coun
   });
   atomicJson(path.join(evidenceRoot, 'history/clean.json'), { receipt: { head, base } });
   recordResult(root, issue, attempt, admitRound(root, issue, attempt, request), { status: 'done', gate: 'gate preflight: pass: reviewed' });
+  const { decideGreptile } = await import('./orchestrator/collector.mjs');
+  const options = { root, issue, attempt, repo: request.shipRepo, number: 514, head };
+  const race = await Promise.allSettled([
+    decideGreptile(options, io, true),
+    decideGreptile({ ...options, decision: 'call', reason: 'Риск изменения правил' }, io),
+  ]);
+  assert.deepEqual(race.map(result => result.status), ['fulfilled', 'rejected']);
   await collectOnce({ root, issue, attempt }, io);
   const publications = greptilePublications(comments, 'leader');
   assert.equal(publications.decisions.length, 1);

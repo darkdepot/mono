@@ -10,6 +10,7 @@ import { extractSnapshot, section } from "./snapshot.mjs";
 import { copyDesignSnapshot } from "./design-snapshot.mjs";
 import { copyChainSnapshot } from './chain-snapshot.mjs';
 import { preapplyManifest, preapplyMandate, applyPreapply } from "./preapply.mjs";
+import { githubRepo } from '../pr-publications.mjs';
 import { fetchMain, requireAuthor, prepareWorktree, mergeBaseOnLaunch, rollbackLaunchMerge, launchTreeChanges, removeCreatedWorktree, onBranch } from "./launch-merge.mjs";
 import { deliveryCapability, selectWorkerAttempt } from "../worker-transport.mjs";
 import { spawnWorker, approachChange, recordLaunchRefusal, unresolvedStartup } from "./launch.mjs";
@@ -165,7 +166,8 @@ async function prepareDispatch(args, cleanup = {}) {
   const modelFile = path.join(output, "model-request.json"); atomicJson(modelFile, { ...gate, role, transport: transport.transport, modelReason: reason });
   const modelRoutes = JSON.parse(run("spawn.mjs", ["--pins", modelFile]));
   const mode = shipBotMode(baseConfig);
-  const pins = { ...gate, release, modelRoutes, shipBotChecks: shipBotChecks(baseConfig), ...(mode === null ? {} : { shipBotMode: mode }), product, root: args.root, skillsRoot, evidenceRoot, verification, baseRef: "origin/main", handshake, profile,
+  const shipRepo = githubRepo(git(repo, 'remote', 'get-url', 'origin'));
+  const pins = { ...gate, ...(shipRepo ? { shipRepo } : {}), release, modelRoutes, shipBotChecks: shipBotChecks(baseConfig), ...(mode === null ? {} : { shipBotMode: mode }), product, root: args.root, skillsRoot, evidenceRoot, verification, baseRef: "origin/main", handshake, profile,
     risk, critical, afk, openDecisions, workerWritableRoots: roots, packageKind: seam.package_kind,
     tools,
     ...(args["live-run"] === true ? { liveRun: true } : {}),

@@ -850,13 +850,15 @@ Auto-review and legacy products that expect Greptile keep the existing wait
 from green mandatory CI and get one call from Ship if Greptile is silent. The
 other configured bots keep the green-CI clock.
 
-In on-demand mode the collector finds the open PR for the attempt branch
+In on-demand mode dispatch pins the GitHub repository as `shipRepo`.
+The collector finds the open PR for the attempt branch in that repository
 and verifies the latest passing collection on its current head against the
 live PR and base. It retries missing decisions on subsequent passes, including
 after restart. Under the PR publication lock it checks all attempts' calls,
-posts the marked decision, and saves its binding, publication and author IDs,
+saves a pending decision before posting, then records the binding, publication and author IDs,
 origin (`auto` or `manual`) and first clean result time in `evidenceRoot`.
-An older file without origin is manual. The host verification
+A pending file cannot authorize a call. Recovery finishes the same decision
+when the comment is already visible. An older file without origin is manual. The host verification
 snapshot protects these files. Ship reads the decision under the lock that
 serializes the start of host verification. It checks again under that lock at
 draft exit and at publication of the call. The lock uses a read-only descriptor
@@ -885,7 +887,8 @@ per call. A later skip preserves the earlier answer and idle time. Greptile's
 security check is advisory and cannot answer a call. Use normal quiescence
 for upgrade or rollback. Previous packs keep the files and resume manual decisions.
 
-Timely P1 is fixed in the PR. P2 is fixed or answered in `botRemarks`.
+An urgent Greptile finding needs a verified fix in the next round, even
+on the fast path. Keep the original head and text in `prRemarks`. P2 is fixed or answered in `botRemarks`.
 The worker follows the same ship-fix path for failed CI, with a new gate
 attempt/stateFile/head/proof and preserved previous state. The automatic bot
 clock in `reports/<Issue>-a<attempt>-ship-bot.json` survives those changes.

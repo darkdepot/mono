@@ -1254,6 +1254,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     const lateFix = finding => finding.class === 'pr-remark' && serious(finding) &&
       contract.split('\n\n## Изменение задачи ').slice(1).some(change => namesRemark(change, finding.anchor.split(' ').at(-1)));
     const toCheck = findings.filter(finding => lateFix(finding) ||
+      (input.checkBotRemarks && finding.class === 'pr-remark' && finding.source === 'bot' && serious(finding)) ||
       (risk.startsWith('risky') && (serious(finding) || routed(finding) || rejudge.has(finding.key))));
     const existsAt = (revision, file, blobOnly = true) => git(worktree, ['ls-tree', '-z', revision, '--', file]).split('\0')
       .some(row => row.slice(row.indexOf('\t') + 1) === file && (!blobOnly || row.includes(' blob ')));

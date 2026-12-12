@@ -1335,6 +1335,8 @@ test('MONO-780: only successful gate results start the clock, in attempt order a
   finish(1, 'fail');
   const first = finish(2, 'pass');
   const next = finish(3, 'pass', 'd'.repeat(40));
-  admitRound(...args, request(root, 4));
-  assert.deepEqual(cleanRounds(readLedger(...args)).map(item => item.result), [first, next]);
+  const recovered = recordResult(...args, admitRound(...args, request(root, 4)),
+    { status: 'done', gate: 'gate preflight: fail: fetch unavailable', cleanReceipt: true });
+  admitRound(...args, request(root, 5));
+  assert.deepEqual(cleanRounds(readLedger(...args)).map(item => item.result), [first, next, recovered]);
 });

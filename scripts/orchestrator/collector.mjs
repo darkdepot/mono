@@ -5,11 +5,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
 import { atomicJson, changedPaths, canonical, digest, readJson, isMain, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, REVIEW_PRODUCER } from "../runtime.mjs";
 import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, pinnedShipPolicy, retireFiles } from "./command-state.mjs";
-import { cleanRounds, needsGreptileDecision, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting } from "../review-rounds.mjs";
+import { cleanRounds, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting } from "../review-rounds.mjs";
 
 import { readBaseConfig } from '../settings.mjs';
 import { decisionFile, greptileDecisionBinding, greptileDecisionInput, publishGreptileDecision } from '../greptile-ship.mjs';
-import { ghJson, githubRepo, pushesTo } from '../pr-publications.mjs';
+import { ghJson, pushesTo } from '../pr-publications.mjs';
 
 export function releaseTextOnly(worktree, base, head) {
   return changedPaths(worktree, base, head).every(file => {
@@ -33,32 +33,38 @@ export async function decideGreptile(options, { json = ghJson, verify } = {}, au
   const decision = automatic ? null : greptileDecisionInput(options.decision, options.reason);
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? '') || !Number.isSafeInteger(number) || number < 1 || !/^[a-f0-9]{40}$/.test(head ?? ''))
     throw new Error('collector decide requires --repo, --pr and --head');
-  return withLock(path.join(root, 'launch.lock'), async () => {
+  if (hostRunsInProgress(root).length) throw new Error('Greptile decision waits for host verification to settle');
+  const entry = registryEntry(root, issue, attempt), pins = effectivePins(entry);
+  const origin = originUrl(entry.worktree);
+  if (!pushesTo(origin, repo) || (automatic && repo !== pins.shipRepo)) throw new Error('PR repository differs from this attempt origin');
+  validateEvidenceGrants(pins.evidenceRoot, [pins.worktree, pins.root, ...pins.workerWritableRoots]);
+  const clean = cleanRounds(readLedger(root, issue, attempt));
+  const request = clean.findLast(({ admission }) => admission.request.head === head)?.admission.request;
+  if (!request) throw new Error('no clean review receipt for this PR head in this attempt');
+  const policy = pinnedShipPolicy(request);
+  if ((policy.effectiveGreptileMode ?? policy.shipBotMode) !== 'on-demand') throw new Error('decide requires Greptile on-demand');
+  const checkPr = (pr, base = pr.base?.sha) => {
+    if (pr.state !== 'open' || pr.head?.sha !== head || pr.head.ref !== pins.branch ||
+        pr.head.repo?.full_name?.toLowerCase() !== repo.toLowerCase() || pr.base?.sha !== base)
+      throw new Error('PR branch, head or base differs from this attempt');
+  };
+  const pr = json('api', `repos/${repo}/pulls/${number}`);
+  checkPr(pr);
+  // Verify the admitted request by collection ID, even if a later receipt replaced the mutable head file.
+  const checkReceipt = verify ?? (await import('../gate.mjs')).verifyPreflight;
+  const proof = await checkReceipt(request, { head, baseRefOid: pr.base.sha });
+  const releaseOnly = automatic && releaseTextOnly(entry.worktree, readJson(proof.receipt.path).receipt.base, head);
+  return publishGreptileDecision({ repo, number, head, ...decision, evidenceRoot: pins.evidenceRoot,
+    firstCleanAt: clean[0].result.recordedAt, automatic, releaseOnly, binding: greptileDecisionBinding(request, repo, number) },
+  { json, beforeWrite: current => {
+    checkPr(current, pr.base.sha);
+    const currentEntry = registryEntry(root, issue, attempt);
+    if (currentEntry.pins.digest !== entry.pins.digest || !pushesTo(originUrl(entry.worktree), repo))
+      throw new Error('attempt changed before Greptile publication');
+  }, guard: publish => withHostRunLock(root, () => {
     if (hostRunsInProgress(root).length) throw new Error('Greptile decision waits for host verification to settle');
-    const entry = registryEntry(root, issue, attempt), pins = effectivePins(entry);
-    const origin = originUrl(entry.worktree);
-    if (!pushesTo(origin, repo)) throw new Error('PR repository differs from this attempt origin');
-    validateEvidenceGrants(pins.evidenceRoot, [pins.worktree, pins.root, ...pins.workerWritableRoots]);
-    const clean = cleanRounds(readLedger(root, issue, attempt));
-    const request = clean.findLast(({ admission }) => admission.request.head === head)?.admission.request;
-    if (!request) throw new Error('no clean review receipt for this PR head in this attempt');
-    const policy = pinnedShipPolicy(request);
-    if ((policy.effectiveGreptileMode ?? policy.shipBotMode) !== 'on-demand') throw new Error('decide requires Greptile on-demand');
-    const checkPr = (pr, base = pr.base?.sha) => {
-      if (pr.state !== 'open' || pr.head?.sha !== head || pr.head.ref !== pins.branch ||
-          pr.head.repo?.full_name?.toLowerCase() !== repo.toLowerCase() || pr.base?.sha !== base)
-        throw new Error('PR branch, head or base differs from this attempt');
-    };
-    const pr = json('api', `repos/${repo}/pulls/${number}`);
-    checkPr(pr);
-    // Verify the admitted request by collection ID, even if a later receipt replaced the mutable head file.
-    const checkReceipt = verify ?? (await import('../gate.mjs')).verifyPreflight;
-    const proof = await checkReceipt(request, { head, baseRefOid: pr.base.sha });
-    const releaseOnly = automatic && releaseTextOnly(entry.worktree, readJson(proof.receipt.path).receipt.base, head);
-    return publishGreptileDecision({ repo, number, head, ...decision, evidenceRoot: pins.evidenceRoot,
-      firstCleanAt: clean[0].result.recordedAt, automatic, releaseOnly, binding: greptileDecisionBinding(request, repo, number) },
-    { json, beforeWrite: current => checkPr(current, pr.base.sha) });
-  });
+    return publish();
+  }) });
 }
 
 const lockPath = ({ root, issue, attempt }) => collectorLock(root, issue, attempt);
@@ -299,7 +305,15 @@ async function collection(options, entry, admission, pins, running) {
     catch (error) { if (error instanceof GateAlive) throw error; throw new Error(`receipt reconciliation failed: ${error.message}`); }
   }, { reclaim: true });
   log(options, `reconciled ${admission.collectionId} from ${found.file}`);
-  return { receipt: found.file, receiptDigest: digest(found.envelope), gate };
+  // A transient fetch error during reconciliation must not bury a good history receipt.
+  // Before publication verifyPreflight still revalidates the full live binding.
+  let cleanReceipt = false;
+  if (needsGreptileDecision(pins) && !gate.startsWith('gate preflight: pass:')) {
+    const { validatePreflight } = await import('../gate.mjs');
+    const { receipt } = found.envelope;
+    try { validatePreflight(receipt, request.head, receipt.base); cleanReceipt = true; } catch { /* refused receipt */ }
+  }
+  return { receipt: found.file, receiptDigest: digest(found.envelope), gate, cleanReceipt };
 }
 async function runRound(options, entry, admission) {
   if (admission.refusal !== null && admission.refusal !== undefined) {
@@ -337,27 +351,28 @@ export async function collectOnce(options, io = {}) {
   if (!clean.length) return;
   const latest = clean.at(-1).admission.collectionId;
   const known = decided.get(options);
-  if (known?.latest === latest && Date.now() < known.until && fs.existsSync(known.file)) return;
+  if (known?.latest === latest && Date.now() < known.until && (!known.file || fs.existsSync(known.file))) return;
   const entry = registryEntry(root, issue, attempt);
   if (!entry.pins) return;
   const pins = effectivePins(entry);
   if (!needsGreptileDecision(pins)) return;
   try {
-    const repo = githubRepo(originUrl(entry.worktree));
-    if (!repo) throw new Error('GitHub origin unavailable');
+    const repo = pins.shipRepo;
+    if (!repo || !pushesTo(originUrl(entry.worktree), repo)) throw new Error('GitHub origin differs from dispatch');
+    const idle = () => decided.set(options, { latest, until: Date.now() + (known?.latest === latest ? 15_000 : 0) });
     const prs = (io.json ?? ghJson)('pr', 'list', '--repo', repo, '--head', pins.branch, '--state', 'open',
       '--json', 'number,headRefOid,isCrossRepository').filter(pr => !pr.isCrossRepository);
-    if (!prs.length) return;
+    if (!prs.length) return idle();
     if (prs.length !== 1) throw new Error('ambiguous open PR for attempt branch');
     const [{ number, headRefOid: head }] = prs;
     const request = clean.findLast(({ admission }) => admission.request.head === head)?.admission.request;
-    if (!request) return;
+    if (!request) return idle();
     const file = decisionFile(pins.evidenceRoot, greptileDecisionBinding(request, repo, number));
-    if (!fs.existsSync(file)) {
+    if (!fs.existsSync(file) || readJson(file).pending) {
       const result = await decideGreptile({ root, issue, attempt, repo, number, head }, io, true);
       log(options, `Greptile #${number} ${head}: ${result.action}`);
     }
-    if (request.collectionId === latest) decided.set(options, { file, latest, until: Date.now() + 30_000 });
+    decided.set(options, { file, latest, until: Date.now() + 30_000 });
   } catch (error) {
     attention(options, 'Greptile', error.message);
   }

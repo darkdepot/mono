@@ -164,6 +164,9 @@ test('PR remarks enter the round as open findings; a fix closes only when the ch
  const [seeded]=prRemarkFindings([remark()]);
  const fixed=await runReviewRound({...f.request,remarks:[remark()]},responder({verdicts:[verdict({outcome:'rejected',closed:true,reason:'The new guard rejects negative input.'})]}));
  assert.deepEqual([fixed.outcome,fixed.findings[0].key,fixed.findings[0].status],['clean',seeded.key,'closed'],'a verified fix closes the bot remark');
+ const fast=await runReviewRound({...f.request,risk:'standard',checkBotRemarks:true,remarks:[remark()]},responder({verdicts:[verdict({outcome:'rejected',closed:true})]}));
+ assert.equal(fast.findings[0].status,'closed');
+ assert.notEqual(fast.findings[0].unchecked,true);
  const dismissed=await runReviewRound({...f.request,remarks:[remark()]},responder({verdicts:[verdict({outcome:'rejected',closed:false})]}));
  assert.equal(dismissed.outcome,'not-converged','a remark sent as fixed is not dismissed in the round; that is the read-only pass\'s job');
  const runner=responder({verdicts:[verdict()]}),open=await runReviewRound({...f.request,remarks:[remark()]},runner);

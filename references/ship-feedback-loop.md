@@ -71,9 +71,14 @@ Linear gets the full certificate with replies/successors and exactly one
 N, причины в PR» and the separate count of unmarked mentions when present.
 Copy `Простой Greptile` to the certificate and report. Round minutes from
 the first clean result of the calling attempt to the first timely answer
-or window end, with a minimum of zero. Use «не звали» for no call and
+or the end of that first window, with a minimum of zero. A later manual
+retry does not extend that interval. Use «не звали» for no call and
 «не мерили» without collection timing.
-Deploy uses the machine line to waive bot checks and later bot remarks. The
+Deploy uses the machine line to waive bot waits. Managed PRs still require
+[late remark checks](orchestration-delivery.md#late-pr-remarks-before-merge).
+Before green, include an urgent Greptile finding in `prRemarks` with its original
+head and text. Ship requires a checked fix on a new head, even on the fast path.
+The
 Greptile app identifies its checks, including security, for ready, Ship and Deploy.
 CI and owner remarks remain gates.
 
