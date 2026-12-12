@@ -32,7 +32,24 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # This repository has no package install. On a cache hit avoid starting
+      # npm and Yarn to print their versions on every machine.
+      - name: Find a complete Node 22 installation on the runner
+        id: node
+        shell: bash
+        run: |
+          arch=$(printf '%s' "$RUNNER_ARCH" | tr 'A-Z' 'a-z')
+          while IFS= read -r dir; do
+            [[ -f "$dir.complete" && -x "$dir/bin/node" ]] || continue
+            version=$("$dir/bin/node" -p 'process.versions.node + "/" + process.arch') || continue
+            [[ $version =~ ^22\.[0-9]+\.[0-9]+/$arch$ ]] || continue
+            echo "Using Node $version"
+            echo "$dir/bin" >> "$GITHUB_PATH"
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            break
+          done < <(printf '%s\n' "$RUNNER_TOOL_CACHE"/node/22.*/"$arch" | sort -Vr)
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: steps.node.outputs.found != 'true'
         with:
           node-version: 22
       - env:
