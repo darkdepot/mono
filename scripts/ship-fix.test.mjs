@@ -3,7 +3,7 @@ import './test-fixtures/host-slots-isolation.mjs';
 // fix, round per path, reply/resolve, next ship-gate attempt. No undo, park, task change or orchestrator turn.
 // Drives the real preflight and ship gates through their CLI; GitHub is a fake `gh` reading gh-state.json.
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test } from './test-fixtures/shard.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';

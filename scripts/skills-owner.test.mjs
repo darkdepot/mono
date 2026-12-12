@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { test } from 'node:test';
+import { test } from './test-fixtures/shard.mjs';
 import { windowReply } from './test-fixtures/legacy-window-owner.mjs';
 import { correctedVersion } from './skills-owner.mjs';
 import { windowReply as currentWindowReply } from './skills-owner.mjs';

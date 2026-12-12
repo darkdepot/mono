@@ -1,6 +1,6 @@
 import './test-fixtures/host-slots-isolation.mjs';
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test } from "./test-fixtures/shard.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";

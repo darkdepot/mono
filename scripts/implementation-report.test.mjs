@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { test } from 'node:test';
+import { test } from './test-fixtures/shard.mjs';
 import { captureCriteria, publishPhase, validatePhase } from './delivery-state.mjs';
 import { implementationComment } from './implementation-comment.mjs';
 import { acceptanceCriteria } from './delivery-criteria.mjs';

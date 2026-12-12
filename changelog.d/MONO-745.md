@@ -1,0 +1,1 @@
+- MONO-745: the heaviest pack checks (deploy, installation, delivery runtime, code review, skills, Codex wall probe) split by individual tests into separate processes; GitHub spreads them over 12 machines and a local run over the available cores. A split check fails unless its shards saw the same tests and together ran each one exactly once.

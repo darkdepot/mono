@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawnSync, execFileSync } from 'node:child_process';
-import { test } from 'node:test';
+import { test } from './test-fixtures/shard.mjs';
 import { createFixture, treeFingerprint, scenarios } from '../evals/implement/fixture.mjs';
 import { admissionFailures, gradeBehavior } from '../evals/implement/grade.mjs';
 

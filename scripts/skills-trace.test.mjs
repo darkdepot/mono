@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { test } from 'node:test';
+import { test } from './test-fixtures/shard.mjs';
 import { checkTrace as textTrace } from './skills-trace.mjs';
 import { checkTrace as windowTrace } from './test-fixtures/legacy-window-trace.mjs';
 const checkTrace=request=>request.expectedReplies?textTrace(request):windowTrace(request);

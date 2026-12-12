@@ -17,7 +17,17 @@ function fixture(t, { failing = null, sha = SHA } = {}) {
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
   const bin = path.join(scratch, "bin");
   fs.mkdirSync(bin);
-  fs.writeFileSync(path.join(bin, "node"), `#!/bin/sh\n${failing ? `case "$*" in *${failing}*) echo "fixture failure" >&2; exit 1;; esac\n` : ""}exit 0\n`, { mode: 0o700 });
+  // Each test file of a sharded check reports five tests and keeps its share.
+  const shardReport = `if [ -n "$MONO_TEST_SHARD_REPORT" ]; then
+k=\${MONO_TEST_SHARD%/*}; n=\${MONO_TEST_SHARD#*/}; total=\${FIXTURE_SHARD_TOTAL:-5}; kept=0; i=0
+while [ $i -lt $total ]; do if [ $((i % n)) -eq $((k - 1)) ]; then kept=$((kept + 1)); fi; i=$((i + 1)); done
+mkdir -p "$MONO_TEST_SHARD_REPORT"
+for file in "$@"; do case "$file" in *.test.mjs)
+printf '{"file":"%s","shard":"%s","total":%d,"kept":%d}' "$file" "$MONO_TEST_SHARD" "$total" "$kept" > "$MONO_TEST_SHARD_REPORT/$(basename "$file").$$.json";;
+esac; done
+fi
+`;
+  fs.writeFileSync(path.join(bin, "node"), `#!/bin/sh\n${failing ? `case "$*" in *${failing}*) echo "fixture failure" >&2; exit 1;; esac\n` : ""}${shardReport}exit 0\n`, { mode: 0o700 });
   fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh\nif [ "$1" = rev-parse ]; then echo ${sha}; fi\nexit 0\n`, { mode: 0o700 });
   const env = { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, TMPDIR: scratch, MONO_VERIFY_JOBS: "2" };
   delete env.GITHUB_BASE_REF;
@@ -75,6 +85,18 @@ test("a red, missing, duplicated, foreign or re-planned part fails the collectio
     const file = path.join(dir, `part-${machine}.json`);
     fs.writeFileSync(file, JSON.stringify(change(JSON.parse(fs.readFileSync(file, "utf8")))));
   };
+  // Edits the shard report of the first deploy shard wherever it ran.
+  const editShard = (dir, change) => {
+    for (const name of fs.readdirSync(dir)) {
+      const file = path.join(dir, name);
+      const report = JSON.parse(fs.readFileSync(file, "utf8"));
+      const unit = report.units.find((candidate) => candidate.id === "deploy-1");
+      if (!unit) continue;
+      const shards = unit.shards.map(change).filter(Boolean);
+      unit.shards = shards;
+      fs.writeFileSync(file, JSON.stringify(report));
+    }
+  };
   const cases = {
     red: [(dir) => rewrite(dir, 2, (report) => ({ ...report, units: report.units.map((unit, index) => index ? unit : { ...unit, ok: false }) })), /: failed/],
     missing: [(dir) => fs.rmSync(path.join(dir, "part-3.json")), /machine 3\/3: report missing/],
@@ -85,6 +107,10 @@ test("a red, missing, duplicated, foreign or re-planned part fails the collectio
     "machine twice": [(dir) => fs.writeFileSync(path.join(dir, "part-x.json"), fs.readFileSync(path.join(dir, "part-1.json"))), /reported twice/],
     "unknown check": [(dir) => rewrite(dir, 1, (report) => ({ ...report, units: [...report.units, { id: "invented", ok: true, ms: 1 }] })), /invented: not in the plan/],
     garbage: [(dir) => fs.writeFileSync(path.join(dir, "part-2.json"), "{"), /unreadable report/],
+    "shard kept too little": [(dir) => editShard(dir, (report) => ({ ...report, kept: report.kept - 1 })), /shards kept \d+ of 5 tests/],
+    "shard saw other tests": [(dir) => editShard(dir, (report) => ({ ...report, total: 6 })), /registered (5 vs 6|6 vs 5) tests/],
+    "shard did not split": [(dir) => editShard(dir, () => null), /no shard report/],
+    "shard ran as another": [(dir) => editShard(dir, (report) => ({ ...report, shard: "1/1" })), /ran as shard 1\/1/],
   };
   for (const [name, [edit, message]] of Object.entries(cases)) {
     const result = variant(name.replace(/ /g, "-"), edit);
@@ -101,13 +127,13 @@ test("a red, missing, duplicated, foreign or re-planned part fails the collectio
 test("a failing check fails its part and its report", (t) => {
   const { scratch, run } = fixture(t, { failing: "scripts/deploy.test.mjs" });
   const plan = listPlan(run, 2);
-  const machine = plan.units.find((unit) => unit.id === "deploy").machine;
+  const machine = plan.units.find((unit) => unit.id === "deploy-1").machine;
   const report = path.join(scratch, "part.json");
   const result = run("--machine", `${machine}/2`, "--report", report);
   assert.equal(result.status, 1);
-  assert.match(result.stdout, /FAIL node --test deploy/);
+  assert.match(result.stdout, /FAIL node --test deploy \[1\/12\]/);
   assert.match(result.stdout, /fixture failure/);
-  assert.equal(JSON.parse(fs.readFileSync(report, "utf8")).units.find((unit) => unit.id === "deploy").ok, false);
+  assert.equal(JSON.parse(fs.readFileSync(report, "utf8")).units.find((unit) => unit.id === "deploy-1").ok, false);
 });
 
 test("the final job waits for every part and stops on the first red, cancelled, skipped or missing one", () => {
@@ -124,4 +150,35 @@ test("the final job waits for every part and stops on the first red, cancelled, 
   assert.deepEqual(missing, { state: "failed", reasons: ["verify 2/2: missing from the run"] });
   assert.equal(decide([job("validate", "in_progress"), job("verify 1/2", "completed", "success"), job("verify 2/2", "completed", "success"), job("verify 3/3", "completed", "success")], 2).state, "failed");
   assert.equal(decide([job("validate", "in_progress"), job("verify 1/2", "completed", "success"), job("verify 1/2", "completed", "success"), job("verify 2/2", "completed", "success")], 2).state, "failed");
+});
+
+test("the shard helper splits a test file so the shards run every test exactly once", (t) => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-shard-helper-"));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const helper = new URL("./test-fixtures/shard.mjs", import.meta.url).href;
+  const file = path.join(scratch, "sample.test.mjs");
+  fs.writeFileSync(file, `import { test } from ${JSON.stringify(helper)};
+for (let index = 0; index < 7; index += 1) test(\`case \${index}\`, (t) => t.test("nested", () => {}));
+`);
+  const names = (shard) => {
+    const env = { ...process.env, MONO_TEST_SHARD_REPORT: path.join(scratch, "reports", shard || "all") };
+    if (shard) env.MONO_TEST_SHARD = shard; else delete env.MONO_TEST_SHARD;
+    delete env.NODE_TEST_CONTEXT; // run as a top-level node --test, not as this runner's child
+    env.MONO_TEST_SHARD_REPORT = path.join(scratch, "reports", (shard || "all").replace("/", "-"));
+    const result = spawnSync(process.execPath, ["--test", "--test-reporter=tap", file], { cwd: scratch, env, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    const [report] = fs.readdirSync(env.MONO_TEST_SHARD_REPORT).map((name) => JSON.parse(fs.readFileSync(path.join(env.MONO_TEST_SHARD_REPORT, name), "utf8")));
+    return { ran: [...result.stdout.matchAll(/^ok \d+ - (case \d+)$/gm)].map((match) => match[1]), report };
+  };
+  const all = names("");
+  assert.equal(all.ran.length, 7);
+  assert.deepEqual(all.report, { file: "sample.test.mjs", shard: null, total: 7, kept: 7 });
+  const shards = ["1/3", "2/3", "3/3"].map(names);
+  assert.deepEqual(shards.flatMap((shard) => shard.ran).sort(), all.ran.sort());
+  assert.deepEqual(shards.map((shard) => shard.report.kept), [3, 2, 2]);
+  assert.ok(shards.every((shard) => shard.report.total === 7));
+  const badEnv = { ...process.env, MONO_TEST_SHARD: "4/3" };
+  delete badEnv.NODE_TEST_CONTEXT;
+  const bad = spawnSync(process.execPath, ["--test", file], { cwd: scratch, env: badEnv, encoding: "utf8" });
+  assert.notEqual(bad.status, 0, "an impossible shard fails instead of running nothing");
 });

@@ -118,16 +118,18 @@ function sessionAuditTestStep() {
 }
 
 const steps = [
-  { id: "deploy", weight: 492, label: "node --test deploy", cmd: "node", cmdArgs: ["--test", "scripts/deploy.test.mjs"] },
+  { id: "deploy", weight: 437, shards: 12, label: "node --test deploy", cmd: "node", cmdArgs: ["--test", "scripts/deploy.test.mjs"] },
   // A green run still shows both budget lines: bytes, ceiling and what remains.
   { id: "read-budget", weight: 1, label: "node scripts/read-budget.mjs", cmd: "node", cmdArgs: ["scripts/read-budget.mjs", "--advisory"], echo: /^(?:Read budget|Deploy):/ },
-  { id: "pack-install", weight: 146, label: "node --test pack installation", cmd: "node", cmdArgs: ["--test", "scripts/pack-install.test.mjs"] },
+  { id: "pack-install", weight: 137, shards: 4, label: "node --test pack installation", cmd: "node", cmdArgs: ["--test", "scripts/pack-install.test.mjs"] },
   { id: "codex-gpt-rights", weight: 10, label: "node --test Codex GPT rights probe", cmd: "node", cmdArgs: ["--test", "scripts/codex-gpt-rights-probe.test.mjs"] },
   { id: "wall-channels", weight: 5, label: "node --test wall channels probe", cmd: "node", cmdArgs: ["--test", "scripts/wall-channels-probe.test.mjs"] },
   { id: "wall-claude", weight: 27, label: "node --test Claude wall probe", cmd: "node", cmdArgs: ["--test", "scripts/wall-claude-probe.test.mjs"] },
-  { id: "wall-codex", weight: 88, label: "node --test Codex wall probe", cmd: "node", cmdArgs: ["--test", "scripts/wall-codex-probe.test.mjs"] },
-  { id: "code-review", weight: 100, label: "node --test code review rounds and dataset", cmd: "node", cmdArgs: ["--test", "scripts/code-review.test.mjs", "scripts/code-review-eval.test.mjs", "scripts/code-review-real.test.mjs", "scripts/code-review-login.test.mjs", "scripts/code-review-chunked.test.mjs", "scripts/code-review-cause.test.mjs", "scripts/host-slots.test.mjs", "scripts/review-groups.test.mjs", "scripts/claude-login.test.mjs", "scripts/login-preflight.test.mjs"] },
-  { id: "skills", weight: 65, label: "node --test skills probe samples", cmd: "node", cmdArgs: ["--test", "scripts/skills-probe.test.mjs", "scripts/skills-owner.test.mjs", "scripts/skills-run.test.mjs", "scripts/skills-trace.test.mjs", "scripts/skills-proof.test.mjs", "scripts/skills-records.test.mjs", "scripts/skills-process.test.mjs", "scripts/skills-catalog.test.mjs", "scripts/skills-dialogue.test.mjs", "scripts/skills-window-roles.test.mjs", "scripts/skills-release.test.mjs"] },
+  { id: "wall-codex", weight: 123, shards: 4, label: "node --test Codex wall probe", cmd: "node", cmdArgs: ["--test", "scripts/wall-codex-probe.test.mjs"] },
+  { id: "code-review", weight: 117, shards: 4, label: "node --test code review rounds and dataset", cmd: "node", cmdArgs: ["--test", "scripts/code-review.test.mjs", "scripts/code-review-eval.test.mjs", "scripts/code-review-real.test.mjs", "scripts/code-review-login.test.mjs", "scripts/code-review-chunked.test.mjs", "scripts/code-review-cause.test.mjs", "scripts/host-slots.test.mjs", "scripts/review-groups.test.mjs", "scripts/login-preflight.test.mjs"] },
+  // Kept whole until MONO-713 settles its timing fixes in this file.
+  { id: "claude-login", weight: 10, label: "node --test Claude login", cmd: "node", cmdArgs: ["--test", "scripts/claude-login.test.mjs"] },
+  { id: "skills", weight: 66, shards: 3, label: "node --test skills probe samples", cmd: "node", cmdArgs: ["--test", "scripts/skills-probe.test.mjs", "scripts/skills-owner.test.mjs", "scripts/skills-run.test.mjs", "scripts/skills-trace.test.mjs", "scripts/skills-proof.test.mjs", "scripts/skills-records.test.mjs", "scripts/skills-process.test.mjs", "scripts/skills-catalog.test.mjs", "scripts/skills-dialogue.test.mjs", "scripts/skills-window-roles.test.mjs", "scripts/skills-release.test.mjs"] },
   { id: "sim-seats", weight: 43, label: "node --test simulator seats", cmd: "node", cmdArgs: ["--test", "--test-timeout=120000", "scripts/sim-seats.test.mjs"] },
   { id: "qa", weight: 35, label: "node --test QA fixtures", cmd: "node", cmdArgs: ["--test", "scripts/qa-screen.test.mjs", "scripts/qa-certificate.test.mjs", "scripts/qa-evals.test.mjs", "scripts/ship-evals.test.mjs", "scripts/qa-gate.test.mjs", "scripts/qa-setup.test.mjs", "scripts/qa-publication.test.mjs", "scripts/qa-gpt-launch.test.mjs"] },
   { id: "whitespace", weight: 1, label: `git ${whitespaceArgs.join(" ")}`, cmd: "git", cmdArgs: whitespaceArgs },
@@ -145,19 +147,36 @@ const steps = [
   { id: "agent-launch", weight: 12, label: "node --test stage and scout launch", cmd: "node", cmdArgs: ["--test", "scripts/agent-launch.test.mjs"] },
   { id: "idea-gates", weight: 19, label: "node --test idea gate fixtures", cmd: "node", cmdArgs: ["--test", "scripts/idea-gate.test.mjs", "scripts/idea-record.test.mjs", "scripts/research-gate.test.mjs", "scripts/tech-gate.test.mjs", "scripts/initiative-gate.test.mjs", "scripts/route-gate.test.mjs", "scripts/design-gate.test.mjs", "scripts/polish-gate.test.mjs"] },
   { id: "watcher-launch", weight: 54, label: "node --test watcher launch fixtures", cmd: "node", cmdArgs: ["--test", "scripts/watcher-launch.test.mjs", "scripts/design-snapshot.test.mjs", "scripts/chain-snapshot.test.mjs", "scripts/start-dispatch.test.mjs"] },
-  { id: "delivery-runtime", weight: 237, label: "node --test delivery runtime fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=4", "scripts/changelog-assemble.test.mjs", "scripts/landing-guard.test.mjs", "scripts/landing-drain.test.mjs", "scripts/project-config.test.mjs", "scripts/gate.test.mjs", "scripts/host-verification-sandbox.test.mjs", "scripts/collection-retry.test.mjs", "scripts/landing.test.mjs", "scripts/fixture-processes.test.mjs", "scripts/delivery-state.test.mjs", "scripts/review-rounds.test.mjs", "scripts/implementation-report.test.mjs", "scripts/implement-evals.test.mjs", "scripts/delivery-runtime.test.mjs", "scripts/orchestrator-commands.test.mjs", "scripts/retire.test.mjs", "scripts/attempt-cap.test.mjs", "scripts/codex-linear.test.mjs", "scripts/plugin-layout.test.mjs", "scripts/wave-cost.test.mjs", "scripts/ship-pr.test.mjs", "scripts/ship-fix.test.mjs"] },
-  { id: "claude-worker", weight: 109, label: "node --test Claude worker fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=1", "scripts/claude-worker.test.mjs", "scripts/claude-delivery.test.mjs", "scripts/claude-linear.test.mjs"] },
-  { id: "validate-workflow", weight: 261, label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },
+  { id: "delivery-runtime", weight: 300, shards: 6, label: "node --test delivery runtime fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=4", "scripts/changelog-assemble.test.mjs", "scripts/landing-guard.test.mjs", "scripts/landing-drain.test.mjs", "scripts/project-config.test.mjs", "scripts/gate.test.mjs", "scripts/host-verification-sandbox.test.mjs", "scripts/collection-retry.test.mjs", "scripts/landing.test.mjs", "scripts/fixture-processes.test.mjs", "scripts/delivery-state.test.mjs", "scripts/review-rounds.test.mjs", "scripts/implementation-report.test.mjs", "scripts/implement-evals.test.mjs", "scripts/delivery-runtime.test.mjs", "scripts/orchestrator-commands.test.mjs", "scripts/retire.test.mjs", "scripts/attempt-cap.test.mjs", "scripts/codex-linear.test.mjs", "scripts/plugin-layout.test.mjs", "scripts/wave-cost.test.mjs", "scripts/ship-pr.test.mjs", "scripts/ship-fix.test.mjs"] },
+  { id: "claude-worker", weight: 87, label: "node --test Claude worker fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=1", "scripts/claude-worker.test.mjs", "scripts/claude-delivery.test.mjs", "scripts/claude-linear.test.mjs"] },
+  { id: "validate-workflow", weight: 296, label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },
   sessionAuditTestStep(),
 ];
 
-// Each check has a stable id and a weight: its median seconds on a GitHub
-// Ubuntu runner (validate runs 10–12.12.2026). Weights only balance the plan;
+// Each check has a stable id and a weight: its seconds on a GitHub Ubuntu
+// runner (validate runs of 12.12.2026). Weights only balance the plan;
 // a stale weight makes a part slower, never drops a check.
 for (const [index, step] of steps.entries()) {
   if (!/^[a-z0-9][a-z0-9-]*$/.test(step.id ?? "") || !(step.weight > 0)) throw new Error(`check ${index} needs an id and a weight`);
   if (steps.findIndex((other) => other.id === step.id) !== index) throw new Error(`duplicate check id ${step.id}`);
+  if (step.shards !== undefined && !(Number.isInteger(step.shards) && step.shards > 1)) throw new Error(`check ${step.id}: shards must be an integer above 1`);
 }
+
+// A check with `shards: n` runs as n separate processes; each keeps every n-th
+// top-level test of its files (scripts/test-fixtures/shard.mjs) and records
+// what it kept, so --collect can prove the n parts covered every test once.
+// A shard pays the file's start-up again: SHARD_OVERHEAD seconds in the plan.
+const SHARD_OVERHEAD = 2;
+const units = steps.flatMap((step) => step.shards === undefined
+  ? [{ ...step, step: step.id }]
+  : Array.from({ length: step.shards }, (_, index) => ({
+    ...step,
+    id: `${step.id}-${index + 1}`,
+    step: step.id,
+    label: `${step.label} [${index + 1}/${step.shards}]`,
+    weight: Math.round((step.weight / step.shards + SHARD_OVERHEAD) * 10) / 10,
+    shard: { k: index + 1, n: step.shards },
+  })));
 
 // The plan splits the checks between machines: heaviest first, each to the
 // least loaded of PLAN_QUEUES queues per machine (a GitHub runner has 4 vCPU,
@@ -165,7 +184,7 @@ for (const [index, step] of steps.entries()) {
 // machine count, so every part and the final check compute the same split.
 const PLAN_QUEUES = 2;
 function plan(machines = 1) {
-  const order = [...steps].sort((left, right) => right.weight - left.weight || left.id.localeCompare(right.id));
+  const order = [...units].sort((left, right) => right.weight - left.weight || left.id.localeCompare(right.id));
   // queues[m] holds the machine's queue loads; ties go to the lighter machine
   // so the heaviest checks land on different machines.
   const queues = Array.from({ length: machines }, () => Array.from({ length: PLAN_QUEUES }, () => 0));
@@ -181,11 +200,49 @@ function plan(machines = 1) {
     loads[loads.indexOf(Math.min(...loads))] += step.weight;
     machineOf.set(step.id, best + 1);
   }
-  const units = order.map((step) => ({ id: step.id, label: step.label, weight: step.weight, machine: machineOf.get(step.id) }));
+  const planned = order.map((unit) => ({
+    id: unit.id, label: unit.label, weight: unit.weight, machine: machineOf.get(unit.id),
+    ...(unit.shard ? { step: unit.step, shard: `${unit.shard.k}/${unit.shard.n}`, files: unit.cmdArgs.filter((arg) => arg.endsWith(".test.mjs")).length } : {}),
+  }));
   const digest = crypto.createHash("sha256")
-    .update(JSON.stringify({ machines, queues: PLAN_QUEUES, units: units.map((unit) => [unit.id, unit.machine]) }))
+    .update(JSON.stringify({ machines, queues: PLAN_QUEUES, units: planned.map((unit) => [unit.id, unit.machine]) }))
     .digest("hex");
-  return { machines, digest, units };
+  return { machines, digest, units: planned };
+}
+
+// Every shard of a check must report each of the check's files with the same
+// registration count, and together the shards must keep each test once.
+function shardProblems(plannedUnits, seenUnits) {
+  const problems = [];
+  const shardGroups = new Map();
+  for (const unit of plannedUnits.filter((planned) => planned.shard)) {
+    if (!shardGroups.has(unit.step)) shardGroups.set(unit.step, []);
+    shardGroups.get(unit.step).push(unit);
+  }
+  for (const [step, group] of shardGroups) {
+    const files = new Map();
+    for (const unit of group) {
+      const seen = seenUnits.get(unit.id);
+      if (!seen?.ok) continue;
+      const reports = Array.isArray(seen.shards) ? seen.shards : [];
+      if (!reports.length) problems.push(`check ${unit.id}: no shard report, its tests did not split`);
+      for (const report of reports) {
+        if (report.shard !== unit.shard) problems.push(`check ${unit.id}: ${report.file} ran as shard ${report.shard}`);
+        if (!files.has(report.file)) files.set(report.file, []);
+        files.get(report.file).push({ unit: unit.id, total: report.total, kept: report.kept });
+      }
+    }
+    if (group.some((unit) => !seenUnits.get(unit.id)?.ok)) continue;
+    if (files.size !== group[0].files) problems.push(`check ${step}: ${files.size} of ${group[0].files} test files reported a shard split`);
+    for (const [file, parts] of files) {
+      const totals = new Set(parts.map((part) => part.total));
+      const kept = parts.reduce((sum, part) => sum + part.kept, 0);
+      if (parts.length !== group.length) problems.push(`check ${step}: ${file} reported by ${parts.length} of ${group.length} shards`);
+      else if (totals.size !== 1) problems.push(`check ${step}: ${file} registered ${[...totals].join(" vs ")} tests in different shards`);
+      else if (kept !== parts[0].total) problems.push(`check ${step}: ${file} shards kept ${kept} of ${parts[0].total} tests`);
+    }
+  }
+  return problems;
 }
 
 function headSha() {
@@ -244,6 +301,7 @@ if (options.collect) {
     else if (seen.ok !== true) problems.push(`check ${unit.id} (${unit.label}): failed`);
   }
   for (const id of seenUnits.keys()) if (!expected.units.some((unit) => unit.id === id)) problems.push(`check ${id}: not in the plan`);
+  problems.push(...shardProblems(expected.units, seenUnits));
   const timed = [...seenUnits.values()].filter((unit) => Number.isFinite(unit.ms)).sort((left, right) => right.ms - left.ms);
   for (const unit of timed) console.log(`${(unit.ms / 1000).toFixed(1).padStart(7)}s  machine ${unit.machine}  ${unit.id}`);
   if (problems.length) {
@@ -259,7 +317,7 @@ const currentPlan = plan(options.machines ?? 1);
 const selected = options.machine === undefined
   ? currentPlan.units
   : currentPlan.units.filter((unit) => unit.machine === options.machine);
-const byId = new Map(steps.map((step) => [step.id, step]));
+const byId = new Map(units.map((unit) => [unit.id, unit]));
 
 // Steps do not depend on each other, so they run side by side, heaviest
 // first; a step keeps its own --test-concurrency for the files inside it.
@@ -274,6 +332,21 @@ const jobs = Number.isInteger(requestedJobs) && requestedJobs > 0
 // Checks use isolated slots and never run the real Claude login probe.
 const stepEnv = { ...verificationEnv, MONO_CLAUDE_LOGIN_CHECK: "off", MONO_HOST_SLOTS_DIR: hostSlotsDir, MONO_HOST_SLOTS: verificationEnv.MONO_HOST_SLOTS ?? "64" };
 if (options.timings) fs.mkdirSync(options.timings, { recursive: true });
+const shardReports = fs.mkdtempSync(path.join(os.tmpdir(), "mono-verify-shards-"));
+process.on("exit", () => fs.rmSync(shardReports, { recursive: true, force: true }));
+
+function readShardReports(dir) {
+  let names = [];
+  try { names = fs.readdirSync(dir).filter((name) => name.endsWith(".json")).sort(); } catch { return []; }
+  return names.flatMap((name) => {
+    try {
+      const report = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"));
+      return [{ file: String(report.file), shard: report.shard, total: report.total, kept: report.kept }];
+    } catch {
+      return [];
+    }
+  });
+}
 
 // --timings adds a JUnit reporter next to the usual one; node --test options
 // must come before the test files.
@@ -287,12 +360,15 @@ function runStep(step) {
   return new Promise((resolve) => {
     const out = [], err = [];
     const started = Date.now();
-    const child = spawn(step.cmd, commandArgs(step), { cwd: root, env: stepEnv, stdio: ["ignore", "pipe", "pipe"] });
+    const reportDir = step.shard ? path.join(shardReports, step.id) : null;
+    const env = step.shard ? { ...stepEnv, MONO_TEST_SHARD: `${step.shard.k}/${step.shard.n}`, MONO_TEST_SHARD_REPORT: reportDir } : stepEnv;
+    const child = spawn(step.cmd, commandArgs(step), { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
     child.stdout.on("data", (chunk) => out.push(chunk));
     child.stderr.on("data", (chunk) => err.push(chunk));
     const finish = (ok, extra = "") => resolve({
       ok,
       ms: Date.now() - started,
+      ...(reportDir ? { shards: readShardReports(reportDir) } : {}),
       output: [Buffer.concat(out).toString().trimEnd(), Buffer.concat(err).toString().trimEnd(), extra].filter(Boolean).join("\n"),
     });
     child.on("error", (error) => finish(false, String(error)));
@@ -310,7 +386,7 @@ async function worker() {
   while (queue.length) {
     const step = queue.shift();
     const result = await runStep(step);
-    results.push({ id: step.id, ok: result.ok, ms: result.ms });
+    results.push({ id: step.id, ok: result.ok, ms: result.ms, ...(result.shards ? { shards: result.shards } : {}) });
     console.log(`${result.ok ? "PASS" : "FAIL"} ${step.label} (${(result.ms / 1000).toFixed(1)}s)`);
     if (result.ok) {
       if (step.echo) for (const line of result.output.split("\n")) if (step.echo.test(line)) console.log(`  ${line}`);
@@ -323,6 +399,13 @@ async function worker() {
 
 await Promise.all(Array.from({ length: Math.min(jobs, selected.length) }, worker));
 
+// A local run of the whole plan proves the shard split the same way --collect does.
+if (options.machine === undefined) {
+  for (const problem of shardProblems(currentPlan.units, new Map(results.map((result) => [result.id, result])))) {
+    console.log(`FAIL ${problem}`);
+    failures.push(problem);
+  }
+}
 const where = options.machine === undefined ? "" : `, machine ${options.machine}/${options.machines}`;
 if (options.report) {
   fs.mkdirSync(path.dirname(options.report), { recursive: true });
