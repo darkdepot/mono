@@ -21,7 +21,7 @@ env:
 jobs:
   part:
     name: verify ${{ matrix.machine }}/12
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     strategy:
       fail-fast: false
