@@ -99,9 +99,10 @@ function exact(value, keys) {
 }
 // raw: exact bytes (blobs, identity reads). Otherwise text: Git path listings are
 // decoded leniently because names are raw bytes; file content must be valid UTF-8.
-function readGit(worktree, env, options, args, raw = false, outputFd = null, allowedStatuses = [0]) {
+function readGit(worktree, env, options, args, raw = false, outputFd = null,
+  { allowedStatuses = [0], input, maxBuffer = 32 * 1024 * 1024 } = {}) {
   const captured = spawnSync('git', [...options, ...args], {
-    cwd: worktree, env, stdio: ['ignore', outputFd ?? 'pipe', 'pipe'], maxBuffer: 32 * 1024 * 1024,
+    cwd: worktree, env, input, stdio: [input === undefined ? 'ignore' : 'pipe', outputFd ?? 'pipe', 'pipe'], maxBuffer,
   });
   if (captured.error || !allowedStatuses.includes(captured.status)) {
     const detail = captured.stderr?.toString('utf8').trim().split('\n').at(-1).slice(0, 300);
@@ -176,12 +177,10 @@ function binarySourceFile(fd) {
 const EXPORT_BATCH_BYTES = 1024 * 1024;
 const EXPORT_BATCH_FILES = 256;
 function readExportBatch(worktree, policy, batch, write) {
-  const result = spawnSync('git', [...policy.args, 'cat-file', '--batch'], {
-    cwd: worktree, env: policy.env, input: batch.map(entry => entry.oid + '\n').join(''),
+  const data = readGit(worktree, policy.env, policy.args, ['cat-file', '--batch'], true, null, {
+    input: batch.map(entry => entry.oid + '\n').join(''),
     maxBuffer: EXPORT_BATCH_BYTES + EXPORT_BATCH_FILES * 64,
   });
-  requireValue(!result.error && result.status === 0, 'Git command failed: git cat-file --batch');
-  const data = result.stdout;
   let offset = 0;
   for (const entry of batch) {
     const header = Buffer.from(`${entry.oid} blob ${entry.size}\n`);
@@ -716,7 +715,7 @@ function pinnedDiff(worktree, base, head, files) {
       if (sides.some(side => side.value === null)) { binary.push(file); continue; }
       const [before, after] = sides, left = path.join(scratch, 'before'), right = path.join(scratch, 'after');
       fs.writeFileSync(left, before.value); fs.writeFileSync(right, after.value);
-      const output = readGit(scratch, policy.env, policy.args, ['diff', '--no-index', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--unified=3', '--', before.exists ? left : '/dev/null', after.exists ? right : '/dev/null'], false, null, [0, 1]);
+      const output = readGit(scratch, policy.env, policy.args, ['diff', '--no-index', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--unified=3', '--', before.exists ? left : '/dev/null', after.exists ? right : '/dev/null'], false, null, { allowedStatuses: [0, 1] });
       let inHunk = false;
       const body = output.split('\n').flatMap(line => {
         if (line.startsWith('@@ ')) inHunk = true;
@@ -1100,7 +1099,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
         try { merged = readGit(scratch, policy.env, policy.args, ['merge-file', '-p', '--', ft, fo, fm]); } catch { /* conflicts: count lines below */ }
         if (merged !== null) {
           fs.writeFileSync(fe, merged);
-          const diff = readGit(scratch, policy.env, policy.args, ['diff', '--no-index', '--no-color', '--no-ext-diff', '--no-textconv', '--unified=0', '--', fe, fn], false, null, [0, 1]);
+          const diff = readGit(scratch, policy.env, policy.args, ['diff', '--no-index', '--no-color', '--no-ext-diff', '--no-textconv', '--unified=0', '--', fe, fn], false, null, { allowedStatuses: [0, 1] });
           let inHunk = false;
           for (const row of diff.split('\n')) {
             if (row.startsWith('@@')) { inHunk = true; continue; }
