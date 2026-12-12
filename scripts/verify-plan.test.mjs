@@ -57,8 +57,8 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
   assert.equal(new Set(busy.map(unit => unit.machine)).size, 4);
   assert.ok(busy.every(unit => ci.parallelism[unit.machine - 1] === 2));
   assert.equal(ci.parallelism.filter(value => value === 3).length, 8);
-  assert.deepEqual(ci.units.filter(unit => unit.step === "watcher-launch").map(unit => unit.shard).sort(), ["1/2", "2/2"]);
-  for (const [step, count, files] of [["orchestrator-commands", 7, 1], ["delivery-runtime", 6, 21], ["code-review", 7, 9]]) {
+  for (const [step, count, files] of [["orchestrator-commands", 7, 1], ["delivery-runtime", 6, 21], ["code-review", 7, 9],
+    ["watcher-launch", 3, 4], ["wall-codex", 5, 1], ["pack-install", 7, 1]]) {
     const group = ci.units.filter(unit => unit.step === step);
     assert.deepEqual(group.map(unit => unit.shard).sort(), Array.from({ length: count }, (_, index) => `${index + 1}/${count}`));
     assert.ok(group.every(unit => unit.files === files));
