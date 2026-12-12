@@ -13,10 +13,14 @@ import { measureReadBudget, readingPaths, READ_BUDGET_MAX_BYTES, DELIVERY_SKILLS
 import { RUSSIAN_STAGES, isRussianStage } from "./russian-stages.mjs";
 import { renderAgentDefinition } from "./agent-launch.mjs";
 import { loadCatalog } from './skills-catalog.mjs';
+import { shardSections } from './test-fixtures/shard.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Fixture watchers and roles never read the real Claude login or start the real CLI.
 process.env.MONO_CLAUDE_LOGIN_CHECK = "off";
+// Only this process records section timings; nested validator runs must not overwrite them.
+const SECTION_TIMINGS = process.env.MONO_SECTION_TIMINGS;
+delete process.env.MONO_SECTION_TIMINGS;
 const validationStateRoot = fs.mkdtempSync(
   path.join(os.tmpdir(), "mono-workflow-validator-state-")
 );
@@ -7685,7 +7689,7 @@ function validateAe6Fixtures() {
       });
     }, "Expansion destination: dictionary mismatch");
     negative("arbitrary sentence pin", () => change("scripts/validate-workflow.mjs", (text) => text.replace(
-      "\nvalidateDocumentSkeleton();", '\nassertIncludes("README.md", "This arbitrary sentence must never become a pin.");\nvalidateDocumentSkeleton();')), "String pin outside MACHINE_TOKENS");
+      "\n  validateDocumentSkeleton();", '\n  assertIncludes("README.md", "This arbitrary sentence must never become a pin.");\n  validateDocumentSkeleton();')), "String pin outside MACHINE_TOKENS");
     negative("contract edited without fingerprint refresh", () => change("references/contracts/issue.md", (text) => text + "\nFixture edit.\n"), "fingerprint");
     negative("field donated by nested section", () => change("references/issue-only-lane.md", (text) => text.replace(
       "Expansion destination: separate-follow-up-project", "#### Nested fixture\n\nExpansion destination: separate-follow-up-project")), "Expansion destination: missing or duplicate field");
@@ -7776,45 +7780,49 @@ if (process.argv.includes("--issue-recovery-only")) {
   console.log("Issue recovery validation passed."); process.exit(0);
 }
 
-if (!process.argv.includes("--ae6-fixtures") && !process.argv.includes("--document-skeleton-only") && !process.argv.includes("--model-policy-only") && !process.argv.includes("--model-policy-fixtures")) { validateReadBudget(); validateReadBudgetFixtures(); }
-failures.push(...checkModelPolicy(root));
-if (!process.argv.includes("--ae6-fixtures") && !process.argv.includes("--document-skeleton-only") && !process.argv.includes("--model-policy-only") && failures.length === 0) validateModelPolicyFixtures();
-if (process.argv.includes("--model-policy-only") || process.argv.includes("--model-policy-fixtures")) {
-  if (failures.length) { console.error(failures.join("\n")); process.exit(1); }
-  console.log("Model policy validation passed.");
-  process.exit(0);
-}
+// Partial modes run their own subset in the original order and always exit.
+const PARTIAL_MODES = ["--ae6-fixtures", "--document-skeleton-only", "--model-policy-only", "--model-policy-fixtures"];
+if (PARTIAL_MODES.some((flag) => process.argv.includes(flag))) {
+  if (!process.argv.includes("--ae6-fixtures") && !process.argv.includes("--document-skeleton-only") && !process.argv.includes("--model-policy-only") && !process.argv.includes("--model-policy-fixtures")) { validateReadBudget(); validateReadBudgetFixtures(); }
+  failures.push(...checkModelPolicy(root));
+  if (!process.argv.includes("--ae6-fixtures") && !process.argv.includes("--document-skeleton-only") && !process.argv.includes("--model-policy-only") && failures.length === 0) validateModelPolicyFixtures();
+  if (process.argv.includes("--model-policy-only") || process.argv.includes("--model-policy-fixtures")) {
+    if (failures.length) { console.error(failures.join("\n")); process.exit(1); }
+    console.log("Model policy validation passed.");
+    process.exit(0);
+  }
 
-failures.push(...checkPlugin(root));
-validatePluginAgents();
-validateStageDelegation();
-validateStageDialogueRules();
-validateLandingSurface();
-validateDocumentSkeleton();
-validateCheckModeDeclaration();
-validateDocumentBoundaries();
-validateCostCommandStructure();
-validateMachineShapes();
-if (process.argv.includes("--document-skeleton-only") || process.argv.includes("--ae6-fixtures")) {
-  validateSkills();
-  validateReadFirstTierContract();
-  validateProjectUpdateSurface();
-
-
-
-
-
+  failures.push(...checkPlugin(root));
+  validatePluginAgents();
+  validateStageDelegation();
+  validateStageDialogueRules();
+  validateLandingSurface();
+  validateDocumentSkeleton();
+  validateCheckModeDeclaration();
+  validateDocumentBoundaries();
+  validateCostCommandStructure();
+  validateMachineShapes();
+  if (process.argv.includes("--document-skeleton-only") || process.argv.includes("--ae6-fixtures")) {
+    validateSkills();
+    validateReadFirstTierContract();
+    validateProjectUpdateSurface();
 
 
-  validateArtifactContractParity();
-  validateRepairAndRoutingContract();
-  validateRegistryGateContract();
-  validateCostTemplateFields();
-  validateStatusTemplateFields();
-  if (failures.length) { console.error(failures.join("\n")); process.exit(1); }
-  if (process.argv.includes("--ae6-fixtures")) validateAe6Fixtures();
-  if (failures.length) { console.error(failures.join("\n")); process.exit(1); }
-  console.log("Document skeleton validation passed."); process.exit(0);
+
+
+
+
+
+    validateArtifactContractParity();
+    validateRepairAndRoutingContract();
+    validateRegistryGateContract();
+    validateCostTemplateFields();
+    validateStatusTemplateFields();
+    if (failures.length) { console.error(failures.join("\n")); process.exit(1); }
+    if (process.argv.includes("--ae6-fixtures")) validateAe6Fixtures();
+    if (failures.length) { console.error(failures.join("\n")); process.exit(1); }
+    console.log("Document skeleton validation passed."); process.exit(0);
+  }
 }
 
 function validateRecordReadbackFixtures() {
@@ -7826,41 +7834,58 @@ function validateRecordReadbackFixtures() {
   }
 }
 
-// Partial modes above intentionally do not load the scenario corpus.
-try { loadCatalog(path.join(root, 'evals/scenarios/index.json')); }
-catch (error) { failures.push(error.message); }
-validateRecordReadbackFixtures();
-
-validateSkills();
-validateReadFirstTierContract();
-validateProjectUpdateSurface();
-
-
-
-validateRetiredAdapterReferenceAllowlist();
-
-
-
-
-validateArtifactContractParity();
-validateRepairAndRoutingContract();
-validateLandingBehavior();
-validateProjectConfigBehavior();
-validateIssueOnlyLaneBehavior();
-validateIssueOwnerFixtures();
-validateIssueDecisionSteps();
-validateIssueRecoveryStates();
-validateWatcherContaminationBehavior();
-await validateWatcherInactiveGateSpawnBehavior();
-await validateWatcherV3Behavior();
-validateWatcherGateAckBehavior();
-validateGateAckSuppressionPredicate();
-validateCompactionContract();
-validateRegistryGateContract();
-validateCostTemplateFields();
-validateWaveCostBehavior();
-validateAe6Fixtures();
-validateStatusTemplateFields();
+// The full validation is a list of independent sections. Under MONO_TEST_SHARD
+// (scripts/verify.mjs splits this check) a process runs its weighted share and
+// records it, so the run can prove every section ran exactly once. Weights are
+// seconds on a GitHub runner; MONO_SECTION_TIMINGS=<file> records actual ones.
+const SECTIONS = [
+  ["read-budget", 2, () => { validateReadBudget(); validateReadBudgetFixtures(); }],
+  // Fixtures assume a policy that already passes its own check.
+  ["model-policy", 60, () => { const before = failures.length; failures.push(...checkModelPolicy(root)); if (failures.length === before) validateModelPolicyFixtures(); }],
+  ["plugin", 2, () => failures.push(...checkPlugin(root))],
+  ["plugin-agents", 2, validatePluginAgents],
+  ["stage-delegation", 2, validateStageDelegation],
+  ["stage-dialogue", 2, validateStageDialogueRules],
+  ["landing-surface", 2, validateLandingSurface],
+  ["document-skeleton", 2, validateDocumentSkeleton],
+  ["check-mode", 2, validateCheckModeDeclaration],
+  ["document-boundaries", 2, validateDocumentBoundaries],
+  ["cost-command", 2, validateCostCommandStructure],
+  ["machine-shapes", 2, validateMachineShapes],
+  // Partial modes above intentionally do not load the scenario corpus.
+  ["scenario-catalog", 2, () => { try { loadCatalog(path.join(root, "evals/scenarios/index.json")); } catch (error) { failures.push(error.message); } }],
+  ["record-readback", 5, validateRecordReadbackFixtures],
+  ["skills", 5, validateSkills],
+  ["read-first-tier", 2, validateReadFirstTierContract],
+  ["project-update", 2, validateProjectUpdateSurface],
+  ["retired-adapters", 2, validateRetiredAdapterReferenceAllowlist],
+  ["artifact-parity", 2, validateArtifactContractParity],
+  ["repair-routing", 2, validateRepairAndRoutingContract],
+  ["landing-behavior", 20, validateLandingBehavior],
+  ["project-config-behavior", 20, validateProjectConfigBehavior],
+  ["issue-only-lane", 10, validateIssueOnlyLaneBehavior],
+  ["issue-owner", 10, validateIssueOwnerFixtures],
+  ["issue-decision", 5, validateIssueDecisionSteps],
+  ["issue-recovery", 5, validateIssueRecoveryStates],
+  ["watcher-contamination", 10, validateWatcherContaminationBehavior],
+  ["watcher-inactive-gate", 10, validateWatcherInactiveGateSpawnBehavior],
+  ["watcher-v3", 10, validateWatcherV3Behavior],
+  ["watcher-gate-ack", 10, validateWatcherGateAckBehavior],
+  ["gate-ack-suppression", 2, validateGateAckSuppressionPredicate],
+  ["compaction", 2, validateCompactionContract],
+  ["registry-gate", 2, validateRegistryGateContract],
+  ["cost-template", 2, validateCostTemplateFields],
+  ["wave-cost", 10, validateWaveCostBehavior],
+  ["ae6", 20, validateAe6Fixtures],
+  ["status-template", 2, validateStatusTemplateFields],
+];
+const sectionTimings = {};
+for (const { name, run } of shardSections(SECTIONS.map(([name, weight, run]) => ({ name, weight, run })))) {
+  const started = Date.now();
+  await run();
+  sectionTimings[name] = Date.now() - started;
+}
+if (SECTION_TIMINGS) fs.writeFileSync(SECTION_TIMINGS, `${JSON.stringify(sectionTimings, null, 2)}\n`);
 
 if (failures.length > 0) {
   console.error("Mono workflow validation failed:");

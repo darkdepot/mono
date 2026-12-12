@@ -149,7 +149,7 @@ const steps = [
   { id: "watcher-launch", weight: 54, label: "node --test watcher launch fixtures", cmd: "node", cmdArgs: ["--test", "scripts/watcher-launch.test.mjs", "scripts/design-snapshot.test.mjs", "scripts/chain-snapshot.test.mjs", "scripts/start-dispatch.test.mjs"] },
   { id: "delivery-runtime", weight: 300, shards: 6, label: "node --test delivery runtime fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=4", "scripts/changelog-assemble.test.mjs", "scripts/landing-guard.test.mjs", "scripts/landing-drain.test.mjs", "scripts/project-config.test.mjs", "scripts/gate.test.mjs", "scripts/host-verification-sandbox.test.mjs", "scripts/collection-retry.test.mjs", "scripts/landing.test.mjs", "scripts/fixture-processes.test.mjs", "scripts/delivery-state.test.mjs", "scripts/review-rounds.test.mjs", "scripts/implementation-report.test.mjs", "scripts/implement-evals.test.mjs", "scripts/delivery-runtime.test.mjs", "scripts/orchestrator-commands.test.mjs", "scripts/retire.test.mjs", "scripts/attempt-cap.test.mjs", "scripts/codex-linear.test.mjs", "scripts/plugin-layout.test.mjs", "scripts/wave-cost.test.mjs", "scripts/ship-pr.test.mjs", "scripts/ship-fix.test.mjs"] },
   { id: "claude-worker", weight: 87, label: "node --test Claude worker fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=1", "scripts/claude-worker.test.mjs", "scripts/claude-delivery.test.mjs", "scripts/claude-linear.test.mjs"] },
-  { id: "validate-workflow", weight: 296, label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },
+  { id: "validate-workflow", weight: 304, shards: 8, label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },
   sessionAuditTestStep(),
 ];
 
@@ -202,7 +202,7 @@ function plan(machines = 1) {
   }
   const planned = order.map((unit) => ({
     id: unit.id, label: unit.label, weight: unit.weight, machine: machineOf.get(unit.id),
-    ...(unit.shard ? { step: unit.step, shard: `${unit.shard.k}/${unit.shard.n}`, files: unit.cmdArgs.filter((arg) => arg.endsWith(".test.mjs")).length } : {}),
+    ...(unit.shard ? { step: unit.step, shard: `${unit.shard.k}/${unit.shard.n}`, files: unit.cmdArgs.filter((arg) => arg.endsWith(".mjs")).length } : {}),
   }));
   const digest = crypto.createHash("sha256")
     .update(JSON.stringify({ machines, queues: PLAN_QUEUES, units: planned.map((unit) => [unit.id, unit.machine]) }))
@@ -365,7 +365,9 @@ function runStep(step) {
     const out = [], err = [];
     const started = Date.now();
     const reportDir = step.shard ? path.join(shardReports, step.id) : null;
-    const env = step.shard ? { ...stepEnv, MONO_TEST_SHARD: `${step.shard.k}/${step.shard.n}`, MONO_TEST_SHARD_REPORT: reportDir } : stepEnv;
+    const env = step.shard ? { ...stepEnv, MONO_TEST_SHARD: `${step.shard.k}/${step.shard.n}`, MONO_TEST_SHARD_REPORT: reportDir } : { ...stepEnv };
+    // A script that splits into named sections records their seconds next to the test timings.
+    if (options.timings) env.MONO_SECTION_TIMINGS = path.join(options.timings, `${step.id}.sections.json`);
     const child = spawn(step.cmd, commandArgs(step), { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
     child.stdout.on("data", (chunk) => out.push(chunk));
     child.stderr.on("data", (chunk) => err.push(chunk));
