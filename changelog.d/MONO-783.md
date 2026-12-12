@@ -1,0 +1,1 @@
+- MONO-783: Validation distributes QA launches, simulator seats and Claude worker scenarios across shorter test groups while keeping each concurrency test intact.

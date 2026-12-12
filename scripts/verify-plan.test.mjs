@@ -41,7 +41,7 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
   const { run } = fixture(t);
   const whole = listPlan(run, 1);
   assert.ok(whole.units.length > 20, "the plan lists the checks");
-  const splits = new Map([3, 4, 6, 12, 16, 40].map((machines) => [machines, listPlan(run, machines)]));
+  const splits = new Map([3, 4, 6, 12, 14, 16, 17, 40].map((machines) => [machines, listPlan(run, machines)]));
   for (const [machines, split] of splits) {
     assert.deepEqual(split.units.map((unit) => unit.id).sort(), whole.units.map((unit) => unit.id).sort());
     assert.ok(split.units.every((unit) => Number.isInteger(unit.machine) && unit.machine >= 1 && unit.machine <= machines));
@@ -50,15 +50,24 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
   assert.notEqual(splits.get(3).digest, splits.get(4).digest);
   const ci = splits.get(12);
   const claude = ci.units.filter(unit => unit.step === "claude-worker");
-  assert.deepEqual(claude.map(unit => unit.shard).sort(), ["1/3", "2/3", "3/3"]);
+  assert.deepEqual(claude.map(unit => unit.shard).sort(), ["1/4", "2/4", "3/4", "4/4"]);
   assert.ok(claude.every(unit => unit.files === 3));
   assert.ok(ci.units.every(unit => Number.isFinite(unit.weight) && unit.weight > 0));
-  const busy = ci.units.filter(unit => ["delivery-runtime-2", "delivery-runtime-3", "qa", "validate-workflow-3"].includes(unit.id));
-  assert.equal(new Set(busy.map(unit => unit.machine)).size, 4);
-  assert.ok(busy.every(unit => ci.parallelism[unit.machine - 1] === 2));
-  assert.equal(ci.parallelism.filter(value => value === 3).length, 8);
+  const busy = ["delivery-runtime-2", "delivery-runtime-3", "validate-workflow-3", "validate-workflow-5"];
+  for (const machines of [12, 14, 16, 17]) {
+    const split = splits.get(machines);
+    const heavy = split.units.filter(unit => busy.includes(unit.id));
+    assert.equal(new Set(heavy.map(unit => unit.machine)).size, busy.length);
+    assert.equal(split.parallelism.filter(value => value === 3).length, machines - busy.length);
+    for (const unit of heavy) {
+      assert.equal(split.parallelism[unit.machine - 1], 2);
+      const [first, second] = split.units.filter(other => other.machine === unit.machine);
+      assert.equal(first.id, unit.id);
+      assert.doesNotMatch(second.id, /^(?:delivery-runtime|code-review|skills)-/);
+    }
+  }
   for (const [step, count, files] of [["orchestrator-commands", 7, 1], ["delivery-runtime", 6, 21], ["code-review", 7, 9],
-    ["watcher-launch", 3, 4], ["wall-codex", 5, 1], ["pack-install", 7, 1]]) {
+    ["watcher-launch", 3, 4], ["wall-codex", 5, 1], ["pack-install", 7, 1], ["sim-seats", 3, 1], ["qa-gpt-launch", 2, 1]]) {
     const group = ci.units.filter(unit => unit.step === step);
     assert.deepEqual(group.map(unit => unit.shard).sort(), Array.from({ length: count }, (_, index) => `${index + 1}/${count}`));
     assert.ok(group.every(unit => unit.files === files));
