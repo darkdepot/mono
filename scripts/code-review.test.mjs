@@ -1418,3 +1418,57 @@ test('review git reads treat a colon-led file name literally', t => {
 test('an already parsed role answer over the size limit is unreadable', () => {
  assert.throws(()=>parseReviewer({findings:[],padding:'x'.repeat(MAX_ANSWER_BYTES)}),/over size limit/);
 });
+
+test('pinned export batches exact blobs and rejects damaged replies before calling a role', async t => {
+ const f = fixture(t);
+ const files = new Map([
+  ['a file', Buffer.alloc(550000, 0x61)], ['b\nfile', Buffer.alloc(550000, 0x62)],
+  ['empty', Buffer.alloc(0)], ['empty-copy', Buffer.alloc(0)], ['text', Buffer.from('текст\n\n')],
+ ]);
+ for (const [name, bytes] of files) fs.writeFileSync(path.join(f.worktree, name), bytes);
+ fs.writeFileSync(path.join(f.worktree, 'binary'), Buffer.from([0, 10, 255]));
+ f.git('add', '.'); f.git('commit', '-qm', 'batch inputs');
+ const base = f.git('rev-parse', 'HEAD');
+ fs.appendFileSync(path.join(f.worktree, 'input.mjs'), '// change\n');
+ f.git('add', '.'); f.git('commit', '-qm', 'change');
+ const input = { ...f.request, risk: 'standard', base, head: f.git('rev-parse', 'HEAD') };
+ const { default: cp } = await import('node:child_process');
+ const { syncBuiltinESMExports } = await import('node:module');
+ const original = cp.spawnSync, batches = [];
+ let corrupt, calls = 0;
+ const mock = t.mock.method(cp, 'spawnSync', (cmd, args, options) => {
+  const result = original(cmd, args, options);
+  if (cmd === 'git' && args.at(-1) === '--batch' && args.at(-2) === 'cat-file') {
+   batches.push(options.input);
+   if (corrupt) corrupt(result);
+  }
+  return result;
+ });
+ syncBuiltinESMExports();
+ try {
+  const runRole = async request => {
+   calls++;
+   for (const [name, bytes] of files) assert.deepEqual(fs.readFileSync(path.join(request.worktree, name)), bytes);
+   assert.equal(fs.existsSync(path.join(request.worktree, 'binary')), false);
+   return { response: review([]) };
+  };
+  const good = await runReviewRound(input, { runRole });
+  assert.equal(good.outcome, 'clean', JSON.stringify(good.failures));
+  assert.equal(calls, 1);
+  assert.equal(batches.length, 2);
+  for (const ids of batches) assert.match(ids, /^(?:[a-f0-9]{40}\n)+$/);
+  for (const [damage, reason] of [
+   [r => { r.status = 1; }, /Git command failed/],
+   [r => { r.stdout[0] = 0; }, /unexpected pinned blob header/],
+   [r => { r.stdout = r.stdout.subarray(0, -1); }, /incomplete pinned blob/],
+   [r => { r.stdout[r.stdout.length - 2] ^= 1; }, /pinned blob content mismatch/],
+   [r => { r.stdout = Buffer.concat([r.stdout, Buffer.from('\n')]); }, /trailing pinned blob data/],
+  ]) {
+   corrupt = damage;
+   const bad = await runReviewRound(input, { runRole });
+   assert.equal(bad.outcome, 'not-reviewed');
+   assert.match(bad.failures.at(-1).reason, reason);
+   assert.equal(calls, 1);
+  }
+ } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+});
