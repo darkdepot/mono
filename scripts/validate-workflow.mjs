@@ -5813,38 +5813,45 @@ function checkModelPolicy(base) {
   return errors;
 }
 
+// Split only the long file. Companion commands run whole and have their own
+// state roots. Wait for every child before scratch cleanup, even on failure.
+async function runFixtureShards(cwd, file, count, flags, companions) {
+  const run = promisify(execFile);
+  const start = async (args, shard) => {
+    const dir = fs.mkdtempSync(path.join(validationStateRoot, "fixture-"));
+    const reports = path.join(dir, "reports");
+    const env = { ...process.env, MONO_WORKFLOW_STATE_ROOT: dir };
+    if (shard) Object.assign(env, { MONO_TEST_SHARD: shard, MONO_TEST_SHARD_REPORT: reports });
+    await run(process.execPath, ["--test", ...args], { cwd, env });
+    if (!shard) return;
+    const files = fs.readdirSync(reports);
+    if (files.length !== 1) throw new Error(`${file} ${shard}: expected one shard report`);
+    const report = JSON.parse(fs.readFileSync(path.join(reports, files[0]), "utf8"));
+    if (report.file !== file || report.shard !== shard || !Number.isInteger(report.total) || report.total <= 0)
+      throw new Error(`${file} ${shard}: invalid shard report`);
+    return report;
+  };
+  const parts = Array.from({ length: count }, (_, index) => start([...flags, file], `${index + 1}/${count}`));
+  const results = await Promise.allSettled([...parts, ...companions.map(args => start(args))]);
+  for (const result of results) if (result.status === "rejected") throw result.reason;
+  const reports = results.slice(0, count).map(result => result.value);
+  const total = reports[0].total;
+  if (reports.some((report, index) => report.total !== total || report.kept !== Math.ceil((total - index) / count)) ||
+      reports.reduce((sum, report) => sum + report.kept, 0) !== total)
+    throw new Error(`${file}: inconsistent fixture counts`);
+  console.log(`PASS ${file}: ${total} registrations across ${count} shards`);
+}
+
 // The model consumers run on a clean copy of the pack, independently of the
 // policy mutations. Keep the direct --model-policy-fixtures path whole.
 async function validateModelConsumers(scratch, split) {
+  const launch = ["--test-name-pattern=launch pins resolve BASE", "scripts/delivery-runtime.test.mjs"];
   if (!split) {
     runNode(["--test", "scripts/project-config.test.mjs", "scripts/gate.test.mjs"], { cwd: scratch });
+    runNode(["--test", ...launch], { cwd: scratch });
   } else {
-    const count = 3;
-    const gate = "scripts/gate.test.mjs";
-    const run = promisify(execFile);
-    const parts = Array.from({ length: count }, async (_, index) => {
-      const shard = `${index + 1}/${count}`;
-      const dir = path.join(validationStateRoot, `model-gate-${index + 1}`);
-      // Each shard gets a private workflow state root, as in separate runs.
-      fs.mkdirSync(dir);
-      const reports = path.join(dir, "reports");
-      await run(process.execPath, ["--test", gate], { cwd: scratch, env: {
-        ...process.env, MONO_WORKFLOW_STATE_ROOT: dir, MONO_TEST_SHARD: shard, MONO_TEST_SHARD_REPORT: reports,
-      } });
-      const files = fs.readdirSync(reports);
-      if (files.length !== 1) throw new Error(`model gate ${shard}: expected one shard report`);
-      const report = JSON.parse(fs.readFileSync(path.join(reports, files[0]), "utf8"));
-      if (report.file !== gate || report.shard !== shard || !Number.isInteger(report.total) || report.total <= 0 ||
-          report.kept !== Math.ceil((report.total - index) / count)) throw new Error(`model gate ${shard}: invalid shard report`);
-      return report.total;
-    });
-    // Wait for every child before removing its checkout, even on failure.
-    const results = await Promise.allSettled(parts);
-    for (const result of results) if (result.status === "rejected") throw result.reason;
-    if (new Set(results.map(result => result.value)).size !== 1) throw new Error("model gate: inconsistent fixture counts");
-    runNode(["--test", "scripts/project-config.test.mjs"], { cwd: scratch });
+    await runFixtureShards(scratch, "scripts/gate.test.mjs", 4, [], [["scripts/project-config.test.mjs"], launch]);
   }
-  runNode(["--test", "--test-name-pattern=launch pins resolve BASE", "scripts/delivery-runtime.test.mjs"], { cwd: scratch });
   console.log("PASS model role consumers: config, gate and immutable BASE launch pins");
 }
 
@@ -7466,8 +7473,13 @@ function validateLandingSurface() {
   if (documentSection(read("AGENTS.md"), "Change Discipline") === null) fail("AGENTS: missing Change Discipline section");
   assertIncludes("AGENTS.md", "changelog.d/<ISSUE-KEY>.md");
 }
-function validateLandingBehavior() {
-  try { runNode(["--test", "--test-name-pattern=landing", "scripts/project-config.test.mjs", "scripts/landing.test.mjs", "scripts/changelog-assemble.test.mjs", "scripts/landing-guard.test.mjs", "scripts/landing-drain.test.mjs"]); }
+async function validateLandingBehavior() {
+  const flags = ["--test-name-pattern=landing"];
+  try {
+    await runFixtureShards(root, "scripts/landing-drain.test.mjs", 2, flags, [
+      [...flags, "scripts/project-config.test.mjs", "scripts/landing.test.mjs", "scripts/changelog-assemble.test.mjs", "scripts/landing-guard.test.mjs"],
+    ]);
+  }
   catch (error) { fail(`landing named scratch fixtures: ${error.message}`); }
 }
 function validateCheckModeDeclaration() {
