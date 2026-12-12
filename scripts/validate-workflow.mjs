@@ -450,6 +450,34 @@ function stageTemplateFaults(text) {
   } catch { faults.push("stage template helper hook malformed"); }
   return faults;
 }
+// The standalone hook reads only argv and stdin. Keep observations private
+// to one scratch copy and one AE6 call. A change to the executable, cases,
+// or their harness runs the whole CLI matrix again.
+function stageHookCases(base, observed = null) {
+  const hook = path.join(base, "templates/stage-helper-hook.mjs");
+  const cases = [
+    ["allowed scout", ["mono-product-discovery-code"], {tool_input:{subagent_type:"mono-product-discovery-code"}}, 0],
+    ["foreign scout", ["mono-product-discovery-code"], {tool_input:{subagent_type:"mono-other-code"}}, 2],
+    ["Explore denied", ["mono-product-discovery-code"], {tool_input:{subagent_type:"Explore"}}, 2],
+    ["general-purpose denied", ["mono-product-discovery-code"], {tool_input:{subagent_type:"general-purpose"}}, 2],
+    ["missing type", ["mono-product-discovery-code"], {tool_input:{}}, 2],
+    ["empty allowlist", [], {tool_input:{subagent_type:"Explore"}}, 2],
+    ["wildcard denied", ["*"], {tool_input:{subagent_type:"Explore"}}, 2],
+    ["malformed input", ["mono-product-discovery-code"], "{", 2],
+  ];
+  const digest = createHash("sha256").update(fs.readFileSync(hook))
+    .update(JSON.stringify([hook, process.execPath, cases, stageHookCases.toString()])).digest("hex");
+  if (observed?.digest === digest && observed.results?.length === cases.length)
+    return { cases, digest, results: observed.results };
+  const results = cases.map(([, names, input]) => {
+    const { status, stderr } = spawnSync(process.execPath, [hook, ...names], {
+      cwd: base, input: typeof input === "string" ? input : JSON.stringify(input), encoding: "utf8",
+    });
+    return { status, stderr };
+  });
+  return { cases, digest, results };
+}
+
 function validateStageDelegation() {
   const launchReference = "second-voice.md";
   requireMachineToken(launchReference);
@@ -465,19 +493,13 @@ function validateStageDelegation() {
     ["missing hook path", text.replace("{{hook_path}}", "relative-hook")],
     ["unknown field", text.replace("---\n", "---\npermissionMode: bypassPermissions\n")],
   ]) if (!stageTemplateFaults(altered).length) fail(`stage template ${label} fixture passed`);
-  const hook = path.join(root, "templates/stage-helper-hook.mjs");
-  const cases = [
-    ["allowed scout", ["mono-product-discovery-code"], {tool_input:{subagent_type:"mono-product-discovery-code"}}, 0],
-    ["foreign scout", ["mono-product-discovery-code"], {tool_input:{subagent_type:"mono-other-code"}}, 2],
-    ["Explore denied", ["mono-product-discovery-code"], {tool_input:{subagent_type:"Explore"}}, 2],
-    ["general-purpose denied", ["mono-product-discovery-code"], {tool_input:{subagent_type:"general-purpose"}}, 2],
-    ["missing type", ["mono-product-discovery-code"], {tool_input:{}}, 2],
-    ["empty allowlist", [], {tool_input:{subagent_type:"Explore"}}, 2],
-    ["wildcard denied", ["*"], {tool_input:{subagent_type:"Explore"}}, 2],
-    ["malformed input", ["mono-product-discovery-code"], "{", 2],
-  ];
-  for (const [label, names, input, status] of cases) {
-    const result = spawnSync(process.execPath, [hook, ...names], {input: typeof input === "string" ? input : JSON.stringify(input), encoding:"utf8"});
+  // Only AE6's inner document checks receive an observation of this exact
+  // hook. Always re-evaluate the assertions, even on an unchanged copy.
+  const observed = process.argv.includes("--document-skeleton-only") && process.argv.includes("--ae6-hook-observations")
+    ? JSON.parse(fs.readFileSync(0, "utf8")) : null;
+  const { cases, results } = stageHookCases(root, observed);
+  for (const [index, [label, , , status]] of cases.entries()) {
+    const result = results[index];
     if (result.status !== status || (status === 2 && !result.stderr.trim())) fail(`stage helper hook fixture: ${label}`);
   }
   // Skeleton replaces the deleted mode-heading and provenance pins. Meaning
@@ -7632,7 +7654,14 @@ function validateAe6Fixtures(mode = "all") {
     for (const [name, before] of originals) fs.writeFileSync(file(name), before);
     originals.clear();
   }
-  const check = () => runNode([file("scripts/validate-workflow.mjs"), "--document-skeleton-only"], { cwd: scratch });
+  let hookObservations;
+  const check = () => {
+    hookObservations ??= stageHookCases(scratch);
+    const { digest, results } = hookObservations;
+    return runNode([file("scripts/validate-workflow.mjs"), "--document-skeleton-only", "--ae6-hook-observations"], {
+      cwd: scratch, input: JSON.stringify({ digest, results }), stdio: ["pipe", "pipe", "pipe"],
+    });
+  };
   function negative(label, mutate, expected) {
     const before = failures.length;
     try { mutate(); expectCommandFailure(label, check, expected); }
@@ -7670,6 +7699,8 @@ function validateAe6Fixtures(mode = "all") {
     restore(); check();
     if (mode === "reworded") return;
     console.log("PASS AE6 equivalent prose: skill, lane and cost rewordings green");
+    negative("changed helper hook refuses an allowed scout", () => change("templates/stage-helper-hook.mjs",
+      text => text + '\nprocess.exit(2);\n'), "stage helper hook fixture: allowed scout");
     for (const field of ["head", "phase_result"]) negative(`worker report missing top-level ${field}`,
       () => change("references/worker-contract.md", text => text.replace(new RegExp(`^  "${field}":\\s*[^\\n]+\\n`, "m"), "")),
       "worker report: missing mandatory machine field");
