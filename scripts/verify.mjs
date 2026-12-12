@@ -212,7 +212,9 @@ function plan(machines = 1) {
 
 // Every shard of a check must report each of the check's files with the same
 // registration count, and together the shards must keep each test once.
-function shardProblems(plannedUnits, seenUnits) {
+// strict: a shard without a report is a problem too. A local run passes
+// strict=false: such a shard ran its whole file, a duplicate but no gap.
+function shardProblems(plannedUnits, seenUnits, { strict = true } = {}) {
   const problems = [];
   const shardGroups = new Map();
   for (const unit of plannedUnits.filter((planned) => planned.shard)) {
@@ -221,18 +223,20 @@ function shardProblems(plannedUnits, seenUnits) {
   }
   for (const [step, group] of shardGroups) {
     const files = new Map();
+    let missingReports = false;
     for (const unit of group) {
       const seen = seenUnits.get(unit.id);
       if (!seen?.ok) continue;
       const reports = Array.isArray(seen.shards) ? seen.shards : [];
-      if (!reports.length) problems.push(`check ${unit.id}: no shard report, its tests did not split`);
+      if (!reports.length && strict) problems.push(`check ${unit.id}: no shard report, its tests did not split`);
+      if (!reports.length) missingReports = true;
       for (const report of reports) {
         if (report.shard !== unit.shard) problems.push(`check ${unit.id}: ${report.file} ran as shard ${report.shard}`);
         if (!files.has(report.file)) files.set(report.file, []);
         files.get(report.file).push({ unit: unit.id, total: report.total, kept: report.kept });
       }
     }
-    if (group.some((unit) => !seenUnits.get(unit.id)?.ok)) continue;
+    if (group.some((unit) => !seenUnits.get(unit.id)?.ok) || (missingReports && !strict)) continue;
     if (files.size !== group[0].files) problems.push(`check ${step}: ${files.size} of ${group[0].files} test files reported a shard split`);
     for (const [file, parts] of files) {
       const totals = new Set(parts.map((part) => part.total));
@@ -401,7 +405,7 @@ await Promise.all(Array.from({ length: Math.min(jobs, selected.length) }, worker
 
 // A local run of the whole plan proves the shard split the same way --collect does.
 if (options.machine === undefined) {
-  for (const problem of shardProblems(currentPlan.units, new Map(results.map((result) => [result.id, result])))) {
+  for (const problem of shardProblems(currentPlan.units, new Map(results.map((result) => [result.id, result])), { strict: false })) {
     console.log(`FAIL ${problem}`);
     failures.push(problem);
   }
