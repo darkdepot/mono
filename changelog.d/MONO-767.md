@@ -1,0 +1,1 @@
+- MONO-767: Watcher and orchestrator launch tests query process metadata without starting Node for each synthetic response.
