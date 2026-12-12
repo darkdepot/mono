@@ -1,6 +1,7 @@
 // Keep a real executable on PATH for every gh/vercel request. Only the mock
 // response generator is reused. It runs off the test thread because the code
 // under test blocks that thread in execFileSync. No TCP listener or network.
+import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -77,6 +78,17 @@ async function startCli(shipFile) {
     fs.rmdirSync(dir);
     return fallback;
   }
+  // Ask the host Perl for its native constants and sockaddr once per server.
+  // Every client still gets a separate process, without reloading Socket.
+  const address = spawnSync('/usr/bin/perl', ['-MSocket', '-e',
+    'print join(" ", AF_UNIX, SOCK_STREAM, unpack("H*", sockaddr_un($ARGV[0])))', '--', socket],
+    { encoding: 'utf8' });
+  const packed = address.status === 0 && /^(\d+) (\d+) ((?:[0-9a-f]{2})+)$/.exec(address.stdout);
+  if (!packed) {
+    fs.rmdirSync(dir);
+    return fallback;
+  }
+  const [, family, type, hex] = packed;
   const { port1, port2 } = new MessageChannel();
   const worker = new Worker(new URL(import.meta.url), {
     workerData: { fixtureSocket: socket, shipFile, registration: port2 }, transferList: [port2],
@@ -96,9 +108,8 @@ async function startCli(shipFile) {
   // NUL separates arguments without shell parsing or losing empty strings.
   // The socket lives in this process's private (0700) temp directory.
   const script = `#!/usr/bin/perl
-use Socket;
-socket(my $s, AF_UNIX, SOCK_STREAM, 0) or die $!;
-connect($s, sockaddr_un(pack("H*", "${Buffer.from(socket).toString('hex')}"))) or die $!;
+socket(my $s, ${family}, ${type}, 0) or die $!;
+connect($s, pack("H*", "${hex}")) or die $!;
 my $input = join("\\0", $ENV{MONO_DEPLOY_FIXTURE}, $0, @ARGV);
 while (length($input)) {
   my $n = syswrite($s, $input) or die $!;

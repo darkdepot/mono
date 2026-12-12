@@ -1,0 +1,1 @@
+- MONO-775: Deploy and Ship fixtures prepare the native socket address once while retaining separate command processes and the standalone fallback.
