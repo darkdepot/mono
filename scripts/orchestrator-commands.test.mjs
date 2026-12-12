@@ -6,7 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { spawn, spawnSync, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
 import { test } from "./test-fixtures/shard.mjs";
 import { screenDesignFixture } from "./test-fixtures/qa-screen.mjs";
 import { extractSnapshot, references, section } from "./orchestrator/snapshot.mjs";
@@ -1841,18 +1842,41 @@ test("collector startup timeout stops its detached child before reporting failur
 });
 
 
-test("preapply AE12 named contracts on installed scratch", async t => {
+test("preapply AE12 named contracts on installed scratch", { concurrency: 2 }, async t => {
+  // Keep a single shard registration. Each group owns its installed copy,
+  // bare remote, worktree and worker registry. Only the groups overlap.
+  await Promise.all([
+    t.test("AE12 early refusals", group => runPreapplyAE12(group, { refusalsOnly: true })),
+    t.test("AE12 ordered rollback and recovery", group => runPreapplyAE12(group, { refusalsOnly: false })),
+  ]);
+});
+
+async function runPreapplyAE12(t, { refusalsOnly }) {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-preapply-ae12-"));
   const skills = path.join(scratch, "skills"), repo = path.join(scratch, "repo"), root = path.join(scratch, "orchestrator"), bin = path.join(scratch, "bin");
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`,
     GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid" };
   const processes = fixtureProcesses();
-  const run = (cmd, args, cwd = checkout) => {
-    const result = spawnSync(cmd, args, { cwd, env, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+  const commandOptions = { env, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 };
+  const runGit = (cwd, ...args) => {
+    const result = spawnSync("git", args, { ...commandOptions, cwd });
     processes.registry(path.join(root, "workers.json"));
     return result;
   };
-  const git = (cwd, ...args) => pass(run("git", args, cwd));
+  const git = (cwd, ...args) => pass(runGit(cwd, ...args));
+  const execute = promisify(execFile);
+  const cli = async args => {
+    try {
+      const { stdout, stderr } = await execute(process.execPath, args, { ...commandOptions, cwd: checkout });
+      return { status: 0, stdout, stderr };
+    } catch (error) {
+      // Only a normal nonzero exit can be an expected refusal.
+      if (!Number.isInteger(error.code)) throw error;
+      return { status: error.code, stdout: error.stdout, stderr: error.stderr };
+    } finally {
+      processes.registry(path.join(root, "workers.json"));
+    }
+  };
   const input = JSON.parse(fixture("preapply-ae12.json"));
   let pid;
   try {
@@ -1886,86 +1910,91 @@ test("preapply AE12 named contracts on installed scratch", async t => {
     setSpec(good);
     const writable = path.join(scratch, "writable.json"), temp = path.join(scratch, "worker-temp"); fs.mkdirSync(temp); write(writable, [temp]);
     const options = [path.join(runtime, "orchestrator/dispatch.mjs"), "--issue", "MONO-997", "--root", root, "--config", config, "--snapshot", snapshot, "--worker-writable-roots", writable];
-    const refusal = (pattern, flags = ["--preapply"]) => {
-      const result = run(process.execPath, [...options, ...flags]); if (result.status === 0) processes.track(JSON.parse(result.stdout).pid); assert.notEqual(result.status, 0, result.stdout); assert.match(result.stderr, pattern);
+    const refusal = async (pattern, flags = ["--preapply"]) => {
+      const result = await cli([...options, ...flags]); if (result.status === 0) processes.track(JSON.parse(result.stdout).pid); assert.notEqual(result.status, 0, result.stdout); assert.match(result.stderr, pattern);
       assert.equal(git(worktree, "rev-parse", "HEAD"), base); assert.equal(fs.existsSync(path.join(root, "attempts.json")), false); assert.deepEqual(readJson(path.join(root, "workers.json")), {});
       assert.equal(fs.readFileSync(path.join(worktree, target), "utf8"), rawConfig);
       assert.equal(fs.existsSync(path.join(worktree, opaquePath)), false);
     };
-    await t.test("preapply-flag-required", () => { setSpec(good); refusal(/--preapply/u, []); });
-    await t.test("preapply-mandate-required", () => { delete policy.orchestration.preapply; write(config, policy); refusal(/mandate/u); policy.orchestration.preapply = { mandate: input.mandate }; write(config, policy); });
-    for (const [name, value, pattern] of [
-      ["preapply-outside-agents", manifest("other.json", bytes), /path/u],
-      ["preapply-parent-traversal", manifest(".agents/../outside", bytes), /path/u],
-      ["preapply-nonregular", manifest(".agents", bytes), /path|regular/u],
-      ["preapply-directory-target", manifest(".agents/directory", bytes), /regular/u],
-      ["preapply-hash-mismatch", manifest(target, bytes, "0".repeat(64)), /sha256/u],
-      ["preapply-table-form-refused", `| path | sha256 |\n| --- | --- |\n| ${target} | ${hash(bytes)} |\n\n    - \`${target}\`\n\`\`\`text\n${bytes}\`\`\`\n`, /path|manifest/u],
-      ["preapply-malformed-second-item", manifest(target, bytes) + manifest(opaquePath, opaqueBytes, "invalid").replace("    -", "  -"), /path|sha256/u],
-      ["preapply-malformed-second-extra-space", manifest(target, bytes) + manifest(opaquePath, opaqueBytes, "invalid").replace("    - ", "  -  "), /path|sha256/u],
-      ["preapply-malformed-second-tab", manifest(target, bytes) + manifest(opaquePath, opaqueBytes, "invalid").replace("    - ", "  -\t"), /path|sha256/u],
-      ["preapply-malformed-second-star-spacing", manifest(target, bytes) + manifest(opaquePath, opaqueBytes, "invalid").replace("    - ", "  *  "), /path|sha256/u],
-      ["preapply-duplicate-path", manifest(target, bytes) + manifest(target, bytes).replace("    -", "  -"), /duplicate|repeated/u],
-      ["preapply-truncated-hash", manifest(target, bytes) + manifest(opaquePath, opaqueBytes, "a".repeat(63)).replace("    -", "  -"), /path|sha256/u],
-      ["preapply-missing-sha256", manifest(target, bytes) + manifest(opaquePath, opaqueBytes).replace("sha256 ", "").replace("    -", "  -"), /path|sha256/u],
-      ["preapply-unclosed-path", manifest(target, bytes) + manifest(opaquePath, opaqueBytes).replace(`${opaquePath}\``, opaquePath).replace("    -", "  -"), /path|sha256/u],
-      ["preapply-fence-without-path", good.replace(`    - \`${target}\` sha256 \`${hash(bytes)}\`\n`, ""), /path/u],
-      ["preapply-path-without-fence", manifest(target, bytes).replace(/```text\n[\s\S]*?```\n/u, ""), /fence/u],
-      ["preapply-indented-fence", good.replaceAll("```", " ```"), /column|indent/u],
-      ["preapply-four-space-fence", good.replaceAll("```", "    ```"), /column|indent/u],
-      ["preapply-multiple-candidates", good + "  - Предприменение:\n" + good, /multiple/u],
-    ]) await t.test(name, () => { setSpec(value); refusal(pattern); });
-    await t.test("preapply-dirty-tree", () => { setSpec(good); const dirty = path.join(worktree, "dirty"); write(dirty, "dirty"); refusal(/dirty/u); fs.unlinkSync(dirty); });
-    await t.test("preapply-conflicting-file-parent", () => {
-      const prefix = ".agents/new-file", child = prefix + "/child";
-      const value = good + manifest(prefix, "one\n") + manifest(child, "two\n");
-      setSpec(value); refusal(/regular|parent/u);
-      assert.equal(fs.existsSync(path.join(worktree, prefix)), false);
-    });
-    await t.test("preapply-paused-launch-no-commit", () => { setSpec(good); atomicJson(path.join(root, "control.json"), { state: "paused", halt: true }); try { refusal(/halt|paused/u); } finally { git(worktree, "reset", "--hard", base); atomicJson(path.join(root, "control.json"), { state: "active", halt: false }); } });
-    await t.test("preapply-late-refusal-rolls-back-commit-and-ledger", () => {
+    if (refusalsOnly) {
+      await t.test("preapply-flag-required", async () => { setSpec(good); await refusal(/--preapply/u, []); });
+      await t.test("preapply-mandate-required", async () => { delete policy.orchestration.preapply; write(config, policy); await refusal(/mandate/u); policy.orchestration.preapply = { mandate: input.mandate }; write(config, policy); });
+      for (const [name, value, pattern] of [
+        ["preapply-outside-agents", manifest("other.json", bytes), /path/u],
+        ["preapply-parent-traversal", manifest(".agents/../outside", bytes), /path/u],
+        ["preapply-nonregular", manifest(".agents", bytes), /path|regular/u],
+        ["preapply-directory-target", manifest(".agents/directory", bytes), /regular/u],
+        ["preapply-hash-mismatch", manifest(target, bytes, "0".repeat(64)), /sha256/u],
+        ["preapply-table-form-refused", `| path | sha256 |\n| --- | --- |\n| ${target} | ${hash(bytes)} |\n\n    - \`${target}\`\n\`\`\`text\n${bytes}\`\`\`\n`, /path|manifest/u],
+        ["preapply-malformed-second-item", manifest(target, bytes) + manifest(opaquePath, opaqueBytes, "invalid").replace("    -", "  -"), /path|sha256/u],
+        ["preapply-malformed-second-extra-space", manifest(target, bytes) + manifest(opaquePath, opaqueBytes, "invalid").replace("    - ", "  -  "), /path|sha256/u],
+        ["preapply-malformed-second-tab", manifest(target, bytes) + manifest(opaquePath, opaqueBytes, "invalid").replace("    - ", "  -\t"), /path|sha256/u],
+        ["preapply-malformed-second-star-spacing", manifest(target, bytes) + manifest(opaquePath, opaqueBytes, "invalid").replace("    - ", "  *  "), /path|sha256/u],
+        ["preapply-duplicate-path", manifest(target, bytes) + manifest(target, bytes).replace("    -", "  -"), /duplicate|repeated/u],
+        ["preapply-truncated-hash", manifest(target, bytes) + manifest(opaquePath, opaqueBytes, "a".repeat(63)).replace("    -", "  -"), /path|sha256/u],
+        ["preapply-missing-sha256", manifest(target, bytes) + manifest(opaquePath, opaqueBytes).replace("sha256 ", "").replace("    -", "  -"), /path|sha256/u],
+        ["preapply-unclosed-path", manifest(target, bytes) + manifest(opaquePath, opaqueBytes).replace(`${opaquePath}\``, opaquePath).replace("    -", "  -"), /path|sha256/u],
+        ["preapply-fence-without-path", good.replace(`    - \`${target}\` sha256 \`${hash(bytes)}\`\n`, ""), /path/u],
+        ["preapply-path-without-fence", manifest(target, bytes).replace(/```text\n[\s\S]*?```\n/u, ""), /fence/u],
+        ["preapply-indented-fence", good.replaceAll("```", " ```"), /column|indent/u],
+        ["preapply-four-space-fence", good.replaceAll("```", "    ```"), /column|indent/u],
+        ["preapply-multiple-candidates", good + "  - Предприменение:\n" + good, /multiple/u],
+      ]) await t.test(name, async () => { setSpec(value); await refusal(pattern); });
+      await t.test("preapply-dirty-tree", async () => { setSpec(good); const dirty = path.join(worktree, "dirty"); write(dirty, "dirty"); await refusal(/dirty/u); fs.unlinkSync(dirty); });
+      await t.test("preapply-conflicting-file-parent", async () => {
+        const prefix = ".agents/new-file", child = prefix + "/child";
+        const value = good + manifest(prefix, "one\n") + manifest(child, "two\n");
+        setSpec(value); await refusal(/regular|parent/u);
+        assert.equal(fs.existsSync(path.join(worktree, prefix)), false);
+      });
+      return;
+    }
+
+    // The remaining cases build on earlier commits, attempts and ledger entries.
+    await t.test("preapply-paused-launch-no-commit", async () => { setSpec(good); atomicJson(path.join(root, "control.json"), { state: "paused", halt: true }); try { await refusal(/halt|paused/u); } finally { git(worktree, "reset", "--hard", base); atomicJson(path.join(root, "control.json"), { state: "active", halt: false }); } });
+    await t.test("preapply-late-refusal-rolls-back-commit-and-ledger", async () => {
       setSpec(good); const log = path.join(root, "logs/MONO-997-mono-deliver-a1.jsonl"); write(log, "existing log fixture\n");
-      try { refusal(/EEXIST/u); assert.equal(fs.readFileSync(path.join(root, "ledger.md"), "utf8").includes("PREAPPLY"), false); }
+      try { await refusal(/EEXIST/u); assert.equal(fs.readFileSync(path.join(root, "ledger.md"), "utf8").includes("PREAPPLY"), false); }
       finally { fs.unlinkSync(log); fs.rmSync(path.join(root, "ledger.md"), { force: true }); }
     });
-    await t.test("preapply-late-refusal-preserves-existing-ignored-bytes", () => {
+    await t.test("preapply-late-refusal-preserves-existing-ignored-bytes", async () => {
       const name = ".agents/ignored.txt", original = "existing local ignored bytes\n", replacement = "approved replacement\n";
       const value = good + manifest(name, replacement);
       const file = path.join(worktree, name), log = path.join(root, "logs/MONO-997-mono-deliver-a1.jsonl"); write(file, original); write(log, "existing log fixture\n");
-      try { setSpec(value); refusal(/EEXIST/u); assert.equal(fs.readFileSync(file, "utf8"), original); }
+      try { setSpec(value); await refusal(/EEXIST/u); assert.equal(fs.readFileSync(file, "utf8"), original); }
       finally { fs.unlinkSync(log); fs.rmSync(file, { force: true }); fs.rmSync(path.join(root, "ledger.md"), { force: true }); }
     });
-    await t.test("preapply-transformed-staging-no-mutation", () => {
+    await t.test("preapply-transformed-staging-no-mutation", async () => {
       const name = ".agents/filtered.txt", raw = "$Id: expanded-token $\n";
       const value = good + manifest(name, raw);
-      try { setSpec(value); refusal(/staged|blob|transform/u);
+      try { setSpec(value); await refusal(/staged|blob|transform/u);
         assert.equal(fs.existsSync(path.join(worktree, name)), false); assert.equal(git(worktree, "status", "--porcelain"), "");
       } finally { git(worktree, "reset", "--hard", base); atomicJson(path.join(root, "workers.json"), {}); }
     });
-    await t.test("preapply-symlink", () => {
+    await t.test("preapply-symlink", async () => {
       const link = path.join(worktree, ".agents/link"); fs.symlinkSync(config, link); git(worktree, "add", ".agents/link"); git(worktree, "commit", "-m", "link fixture");
       const linkHead = git(worktree, "rev-parse", "HEAD"); setSpec(manifest(".agents/link", bytes));
-      const result = run(process.execPath, [...options, "--preapply"]); assert.notEqual(result.status, 0); assert.match(result.stderr, /symbolic|symlink/u); assert.equal(git(worktree, "rev-parse", "HEAD"), linkHead);
+      const result = await cli([...options, "--preapply"]); assert.notEqual(result.status, 0); assert.match(result.stderr, /symbolic|symlink/u); assert.equal(git(worktree, "rev-parse", "HEAD"), linkHead);
       assert.equal(fs.existsSync(path.join(root, "attempts.json")), false); git(worktree, "reset", "--hard", base);
     });
     await t.test("preapply-AE12-commit-before-start-gate", async () => {
-      setSpec(good); const launched = JSON.parse(pass(run(process.execPath, [...options, "--preapply"]))); pid = processes.track(launched.pid);
+      setSpec(good); const launched = JSON.parse(pass(await cli([...options, "--preapply"]))); pid = processes.track(launched.pid);
       const head = git(worktree, "rev-parse", "HEAD"); assert.notEqual(head, base);
       assert.equal(git(worktree, "log", "-1", "--format=%s"), "MONO-997: pre-applied .agents changes (orchestrator)");
       assert.equal(fs.readFileSync(path.join(worktree, target), "utf8"), bytes);
       assert.equal(fs.readFileSync(path.join(worktree, opaquePath), "utf8"), opaqueBytes);
-      assert.match(pass(run(process.execPath, [path.join(runtime, "gate.mjs"), "start", "--request", launched.gateFile])), /gate start: pass/u);
+      assert.match(pass(await cli([path.join(runtime, "gate.mjs"), "start", "--request", launched.gateFile])), /gate start: pass/u);
       assert.ok(fs.readFileSync(launched.dispatchFile, "utf8").includes(head)); assert.ok(fs.readFileSync(launched.dispatchFile, "utf8").includes(hash(bytes)));
       assert.ok(fs.readFileSync(path.join(root, "ledger.md"), "utf8").includes(`PREAPPLY MONO-997 ${head} per mandate ${input.mandate}`));
       assert.ok(fs.readFileSync(path.join(launched.snapshot, "issue-MONO-997.md"), "utf8").endsWith(`# Предприменение\n${good}`));
       await processes.stop(pid); pid = null; atomicJson(path.join(root, "workers.json"), {});
       // Idempotence is observed even when a later dispatch refusal prevents another worker.
       atomicJson(path.join(root, "control.json"), { state: "paused", halt: true });
-      const retry = run(process.execPath, [...options, "--preapply"]); assert.notEqual(retry.status, 0); assert.equal(git(worktree, "rev-parse", "HEAD"), head);
+      const retry = await cli([...options, "--preapply"]); assert.notEqual(retry.status, 0); assert.equal(git(worktree, "rev-parse", "HEAD"), head);
       assert.equal(fs.readFileSync(path.join(root, "ledger.md"), "utf8").split("PREAPPLY").length - 1, 1);
       fs.writeFileSync(path.join(root, "ledger.md"), "");
       atomicJson(path.join(root, "control.json"), { state: "active", halt: false });
-      const recovered = JSON.parse(pass(run(process.execPath, [...options, "--preapply"]))); pid = processes.track(recovered.pid);
+      const recovered = JSON.parse(pass(await cli([...options, "--preapply"]))); pid = processes.track(recovered.pid);
       assert.equal(git(worktree, "rev-parse", "HEAD"), head);
       assert.ok(fs.readFileSync(path.join(root, "ledger.md"), "utf8").includes(`PREAPPLY MONO-997 ${head} per mandate ${input.mandate}`));
       await processes.stop(pid); pid = null; atomicJson(path.join(root, "workers.json"), {});
@@ -1973,32 +2002,32 @@ test("preapply AE12 named contracts on installed scratch", async t => {
     await t.test("preapply-repaired-manifest-new-commit", async () => {
       const previous = git(worktree, "rev-parse", "HEAD"), repairedBytes = bytes.replace("AE12 applied", "AE12 repaired");
       const repaired = good.replace(hash(bytes), hash(repairedBytes)).replace(bytes, repairedBytes);
-      setSpec(repaired); const launched = JSON.parse(pass(run(process.execPath, [...options, "--preapply"]))); pid = processes.track(launched.pid);
+      setSpec(repaired); const launched = JSON.parse(pass(await cli([...options, "--preapply"]))); pid = processes.track(launched.pid);
       const repairedHead = git(worktree, "rev-parse", "HEAD"); assert.notEqual(repairedHead, previous);
       assert.equal(fs.readFileSync(path.join(worktree, target), "utf8"), repairedBytes);
       await processes.stop(pid); pid = null; atomicJson(path.join(root, "workers.json"), {});
-      const retry = JSON.parse(pass(run(process.execPath, [...options, "--preapply"]))); pid = processes.track(retry.pid);
+      const retry = JSON.parse(pass(await cli([...options, "--preapply"]))); pid = processes.track(retry.pid);
       assert.equal(git(worktree, "rev-parse", "HEAD"), repairedHead);
       await processes.stop(pid); pid = null; atomicJson(path.join(root, "workers.json"), {});
     });
     await t.test("preapply-full-materialized-snapshot-retry", async () => {
-      const launched = JSON.parse(pass(run(process.execPath, [...options, "--preapply", "--full-snapshot"]))); pid = processes.track(launched.pid);
+      const launched = JSON.parse(pass(await cli([...options, "--preapply", "--full-snapshot"]))); pid = processes.track(launched.pid);
       const head = git(worktree, "rev-parse", "HEAD"), materialized = fs.readFileSync(path.join(launched.snapshot, "issue-MONO-997.md"), "utf8");
       await processes.stop(pid); pid = null; atomicJson(path.join(root, "workers.json"), {});
       const retryOptions = [...options]; retryOptions[retryOptions.indexOf("--snapshot") + 1] = launched.snapshot;
-      const retried = JSON.parse(pass(run(process.execPath, [...retryOptions, "--preapply", "--full-snapshot"]))); pid = processes.track(retried.pid);
+      const retried = JSON.parse(pass(await cli([...retryOptions, "--preapply", "--full-snapshot"]))); pid = processes.track(retried.pid);
       assert.equal(git(worktree, "rev-parse", "HEAD"), head);
       assert.equal(fs.readFileSync(path.join(retried.snapshot, "issue-MONO-997.md"), "utf8"), materialized);
       await processes.stop(pid); pid = null; atomicJson(path.join(root, "workers.json"), {});
       const attempts = fs.readFileSync(path.join(root, "attempts.json"), "utf8");
       write(path.join(retried.snapshot, "issue-MONO-997.md"), materialized.replace("AE12 repaired", "AE12 forged"));
       retryOptions[retryOptions.indexOf("--snapshot") + 1] = retried.snapshot;
-      const refused = run(process.execPath, [...retryOptions, "--preapply", "--full-snapshot"]);
+      const refused = await cli([...retryOptions, "--preapply", "--full-snapshot"]);
       assert.notEqual(refused.status, 0); assert.match(refused.stderr, /sha256|materialized/u);
       assert.equal(git(worktree, "rev-parse", "HEAD"), head); assert.equal(fs.readFileSync(path.join(root, "attempts.json"), "utf8"), attempts);
       const approvedBytes = bytes.replace("AE12 applied", "AE12 repaired"), forgedBytes = approvedBytes.replace("AE12 repaired", "AE12 forged");
       write(path.join(retried.snapshot, "issue-MONO-997.md"), materialized.replace(approvedBytes, forgedBytes).replace(hash(approvedBytes), hash(forgedBytes)));
-      const divergent = run(process.execPath, [...retryOptions, "--preapply", "--full-snapshot"]);
+      const divergent = await cli([...retryOptions, "--preapply", "--full-snapshot"]);
       assert.notEqual(divergent.status, 0); assert.match(divergent.stderr, /materialized.*differs/u);
       assert.equal(git(worktree, "rev-parse", "HEAD"), head); assert.equal(fs.readFileSync(path.join(root, "attempts.json"), "utf8"), attempts);
     });
@@ -2009,7 +2038,7 @@ test("preapply AE12 named contracts on installed scratch", async t => {
 if(isMain(import.meta.url)){ const args=process.argv.slice(2), request=path.join(path.dirname(args[args.indexOf("--request")+1]),"spawn.json"); const other=spawnSync(process.execPath,[${JSON.stringify(path.join(runtime, "orchestrator/spawn.mjs"))},"--request",request],{encoding:"utf8"}); fs.writeFileSync(${JSON.stringify(probe)},JSON.stringify({status:other.status,stderr:other.stderr})); if(other.status===0)process.kill(JSON.parse(other.stdout).pid,"SIGTERM"); process.stdout.write(execFileSync(process.execPath,[${JSON.stringify(backup)},...args],{encoding:"utf8"})); }
 `);
       try {
-        const launched = JSON.parse(pass(run(process.execPath, [...options, "--preapply"]))); pid = processes.track(launched.pid);
+        const launched = JSON.parse(pass(await cli([...options, "--preapply"]))); pid = processes.track(launched.pid);
         const other = readJson(probe); assert.notEqual(other.status, 0); assert.match(other.stderr, /operation locked/u);
         await processes.stop(pid); pid = null; atomicJson(path.join(root, "workers.json"), {});
       } finally { write(gate, original); fs.rmSync(backup, { force: true }); }
@@ -2028,7 +2057,7 @@ if(isMain(import.meta.url)){ const args=process.argv.slice(2), request=path.join
       laneOptions[laneOptions.indexOf("--snapshot") + 1] = laneSnapshot;
       const principal = readJson(laneOptions[laneOptions.indexOf("--config") + 1]).issueOnlyLane?.ownerPrincipal ?? "owner-fixture";
       laneOptions.push("--owner-comments", ownerComments(path.join(scratch, "issue-only-comments.json"), [ownerApprovalComment(principal, undefined, undefined, hash(laneBody))]));
-      const launched = JSON.parse(pass(run(process.execPath, [...laneOptions, "--preapply"]))); pid = processes.track(launched.pid);
+      const launched = JSON.parse(pass(await cli([...laneOptions, "--preapply"]))); pid = processes.track(launched.pid);
       assert.equal(fs.readFileSync(path.join(launched.snapshot, "issue-MONO-996.md"), "utf8"), laneBody);
       assert.equal(fs.readFileSync(path.join(repo, ".worktrees/MONO-996", target), "utf8"), bytes);
       assert.equal(git(path.join(repo, ".worktrees/MONO-996"), "show", `HEAD:${ignored}`), ignoredBytes.trimEnd());
@@ -2046,7 +2075,7 @@ if(isMain(import.meta.url)){ const args=process.argv.slice(2), request=path.join
       launchOptions[launchOptions.indexOf("--issue") + 1] = issue;
       write(path.join(snapshot, `issue-${issue}.md`), body);
       ideaDispatchFixture(snapshot, issue);
-      return run(process.execPath, [...launchOptions, "--preapply"]);
+      return cli([...launchOptions, "--preapply"]);
     };
     const addTask = (issue, ref) => {
       const directory = path.join(repo, ".worktrees", issue);
@@ -2055,12 +2084,12 @@ if(isMain(import.meta.url)){ const args=process.argv.slice(2), request=path.join
     };
     const ledger = () => fs.readFileSync(path.join(root, "ledger.md"), "utf8");
 
-    await t.test("preapply-head-only-bytes-from-another-task-require-own-commit", () => {
+    await t.test("preapply-head-only-bytes-from-another-task-require-own-commit", async () => {
       const other = "MONO-995", directory = addTask(other, base);
       git(directory, "cherry-pick", preapplyCommit);
       const head = git(directory, "rev-parse", "HEAD");
       const attempts = fs.readFileSync(path.join(root, "attempts.json"), "utf8");
-      const refused = launchWithManifest(other);
+      const refused = await launchWithManifest(other);
       assert.notEqual(refused.status, 0);
       assert.match(refused.stderr, /preapply identical bytes have no matching orchestrator commit/u);
       assert.equal(git(directory, "rev-parse", "HEAD"), head);
@@ -2074,15 +2103,15 @@ if(isMain(import.meta.url)){ const args=process.argv.slice(2), request=path.join
     git(repo, "merge", "--squash", preapplyCommit);
     git(repo, "commit", "-m", "Squash first task"); git(repo, "push", "origin", "main");
     const squashBase = git(repo, "rev-parse", "HEAD");
-    assert.equal(run("git", ["merge-base", "--is-ancestor", preapplyCommit, squashBase], repo).status, 1);
+    assert.equal(runGit(repo, "merge-base", "--is-ancestor", preapplyCommit, squashBase).status, 1);
 
-    await t.test("preapply-base-reuse-late-refusal-reverts-merge-and-ledger-entry", () => {
+    await t.test("preapply-base-reuse-late-refusal-reverts-merge-and-ledger-entry", async () => {
       const head = git(nextTree, "rev-parse", "HEAD");
       const attempts = fs.readFileSync(path.join(root, "attempts.json"), "utf8");
       const previousLedger = ledger(), log = path.join(root, `logs/${next}-mono-deliver-a1.jsonl`);
       write(log, "existing log fixture\n");
       try {
-        const refused = launchWithManifest(next);
+        const refused = await launchWithManifest(next);
         assert.notEqual(refused.status, 0);
         assert.match(refused.stderr, /EEXIST/u);
         assert.equal(git(nextTree, "rev-parse", "HEAD"), head);
@@ -2091,7 +2120,7 @@ if(isMain(import.meta.url)){ const args=process.argv.slice(2), request=path.join
       } finally { fs.unlinkSync(log); }
     });
     await t.test("preapply-squashed-bytes-reuse-launch-base-through-merge", async () => {
-      const launched = JSON.parse(pass(launchWithManifest(next))); pid = processes.track(launched.pid);
+      const launched = JSON.parse(pass(await launchWithManifest(next))); pid = processes.track(launched.pid);
       assert.equal(git(nextTree, "rev-parse", "HEAD^2"), squashBase);
       assert.equal(git(nextTree, "log", "--format=%s", `${squashBase}..HEAD`, "--", target), "");
       assert.ok(ledger().includes(`PREAPPLY ${next} base ${squashBase} per mandate ${input.mandate}`));
@@ -2104,7 +2133,7 @@ if(isMain(import.meta.url)){ const args=process.argv.slice(2), request=path.join
       const other = "MONO-993", directory = addTask(other, squashBase);
       write(path.join(directory, target), rawConfig);
       git(directory, "commit", "-am", "change approved bytes on branch");
-      const launched = JSON.parse(pass(launchWithManifest(other))); pid = processes.track(launched.pid);
+      const launched = JSON.parse(pass(await launchWithManifest(other))); pid = processes.track(launched.pid);
       const head = git(directory, "rev-parse", "HEAD");
       assert.equal(git(directory, "log", "-1", "--format=%s"), `${other}: pre-applied .agents changes (orchestrator)`);
       assert.ok(ledger().includes(`PREAPPLY ${other} ${head} per mandate ${input.mandate}`));
@@ -2118,7 +2147,7 @@ if(isMain(import.meta.url)){ const args=process.argv.slice(2), request=path.join
     processes.track(pid); processes.registry(path.join(root, "workers.json"));
     try { await processes.cleanup(); } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
   }
-});
+}
 
 // MONO-543 (U1, U2): a new attempt on an existing task branch merges the pinned base itself, or refuses and changes nothing.
 test("MONO-543 AE1 AE2: launch merge of fresh main on real git with a bare remote", async t => {
