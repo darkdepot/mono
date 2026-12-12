@@ -1773,6 +1773,8 @@ from this summary.
 
 ## Plugin Installation
 
+Use [Codex CLI 0.177.3 or later](references/install.md#compatibility) for the pack's default GPT model.
+
 For Design, connect the selected Paper, Wonder or Figma tools in the stage session;
 see [Design tool setup](references/install.md#design-tools-mono-319). Rebuild
 stage-agent allowlists and start fresh sessions after changes.

@@ -26,7 +26,7 @@ const pair = role => ({ producer: { role, engine: 'codex', model: model('worker-
 const knownCodex = { models: [...new Set([
   ...Object.values(defaults.models.roles).filter(role => role.gpt).map(role => role.gpt.model),
   ...Object.values(defaults.models.legacyNames).flatMap(names => names.gpt ?? []),
-  'gpt-fixture-race',
+  'gpt-fixture-race', 'gpt-fixture-product',
 ])]
   .map(slug => ({ slug, supported_reasoning_levels: ['low', 'medium', 'high', 'xhigh'].map(effort => ({ effort })) })) };
 const fakeLogin = path.join(OWN, 'scripts/test-fixtures/fake-login-probe.mjs');
@@ -163,9 +163,9 @@ test('AE2: a role written with the standard model is a separate item and stays p
 
 test('AE5: older names in the pack list get the alias offer, another name of the family does not; a «нет» holds for the release', async t => {
   // The pack's list of older names for the role and family (two older releases of the line), its current model, and
-  // another model of the same family that is the product's own choice (the second voice's model).
+  // another model of the same family that is the product's own choice.
   const legacy = defaults.models.legacyNames['worker-default'].gpt, [older, old] = [legacy[0], legacy.at(-1)];
-  const current = model('worker-default', 'gpt'), other = model('second-voice', 'gpt');
+  const current = model('worker-default', 'gpt'), other = 'gpt-fixture-product';
   assert.ok(older !== old && ![older, old, other].includes(current) && !legacy.includes(other));
   const config = oldShape();
   config.models.roles['worker-default'].model = older;
@@ -173,6 +173,7 @@ test('AE5: older names in the pack list get the alias offer, another name of the
   config.models.roles['idea-helper'] = { engine: 'codex', model: other, effort: 'high' };
   assert.equal(model('idea-helper', 'gpt'), current);
   assert.ok(defaults.models.legacyNames['worker-complex'].gpt.includes(old));
+  assert.ok(!defaults.models.legacyNames['idea-helper'].gpt.includes(other));
   const f = fixture(t, config);
   const offers = legacyOffers(config).map(offer => [offer.role, offer.model, offer.alias, offer.packModel]);
   assert.deepEqual(offers, [['worker-default', older, 'gpt-latest', current], ['worker-complex', old, 'gpt-latest', model('worker-complex', 'gpt')]]);

@@ -94,7 +94,7 @@ function resolveCodexModel(catalogs, model, effort) {
   const liveRow = liveAvailable ? live.models.find(row => row.slug === model) : undefined;
   const selected = liveRow ?? bundledRow;
   if (!selected) {
-    if (!liveAvailable) return { problem: 'живой список недоступен, модели нет во встроенном списке Codex' };
+    if (!liveAvailable) return { problem: 'живой список недоступен, модели нет во встроенном списке Codex — обнови Codex' };
     return { problem: bundled ? 'модели нет ни во встроенном, ни в живом списке Codex' : 'модели нет в живом списке Codex' };
   }
   if (!supportsEffort(selected, effort)) {
