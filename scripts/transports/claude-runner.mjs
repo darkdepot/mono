@@ -2,6 +2,7 @@
 // both streams are redacted before any bytes reach an orchestrator journal.
 import fs from "node:fs";
 import { spawn } from "node:child_process";
+import { constants } from "node:os";
 import { StringDecoder } from "node:string_decoder";
 import { processStart } from "../runtime.mjs";
 
@@ -25,7 +26,17 @@ function sink(file) {
   };
   return {
     write(chunk) { pending += decoder.write(chunk); flush(false); },
-    end() { pending += decoder.end(); flush(true); fs.fsyncSync(fd); fs.closeSync(fd); },
+    end(trailer = "") {
+      pending += decoder.end();
+      // Redact a partial credential at the end of the child stream before adding a trailer.
+      flush(true);
+      if (trailer) {
+        pending = trailer;
+        flush(true);
+      }
+      fs.fsyncSync(fd);
+      fs.closeSync(fd);
+    },
   };
 }
 const out = sink(log), err = sink(diagnostic);
@@ -40,7 +51,12 @@ const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] });
 child.stdout.on("data", chunk => out.write(chunk));
 child.stderr.on("data", chunk => err.write(chunk));
 child.on("error", () => err.write(Buffer.from("Claude CLI launch failed; inspect installation\n")));
-child.on("close", code => { out.end(); err.end(); process.exitCode = code ?? 1; });
+child.on("close", (code, signal) => {
+  out.end();
+  // The orchestrator uses the last stdout event to classify worker failures.
+  err.end(signal ? `\nClaude CLI terminated by signal ${signal}\n` : "");
+  process.exitCode = signal ? 128 + constants.signals[signal] : code ?? 1;
+});
 process.stdin.pipe(child.stdin);
 child.stdin.on("error", error => { if (error.code !== "EPIPE") child.kill("SIGTERM"); });
 process.on("SIGTERM", () => child.kill("SIGTERM"));
