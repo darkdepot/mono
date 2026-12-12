@@ -28,7 +28,8 @@ const H = 'a'.repeat(40), M = 'b'.repeat(40), F = 'c'.repeat(40), FM = 'd'.repea
 const T = Date.parse('2026-11-15T10:00:00Z');
 const vercelFixture = name => JSON.parse(fs.readFileSync(new URL(`./fixtures/vercel/${name}.json`, import.meta.url))).response;
 const threadsFixture = JSON.parse(fs.readFileSync(new URL('./fixtures/claude-pr-replies/attempt-2/session-out/07-threads-after.json', import.meta.url)));
-const web = { kind: 'vercel', paths: ['src/**'], domain: 'probe.vercel.app', team: 'team_probe', check: 'node health.mjs' };
+const healthCheck = './probe health';
+const web = { kind: 'vercel', paths: ['src/**'], domain: 'probe.vercel.app', team: 'team_probe', check: healthCheck };
 const cert = (head, issue = 'MONO-423') => `mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${head}\nPR: https://github.com/test/product/pull/1`;
 const connection = nodes => ({ nodes, pageInfo: { hasNextPage: false, endCursor: null } });
 let cli;
@@ -45,8 +46,7 @@ function fixture(t, targets = [web], { legacyQa = true } = {}) {
   const initial = { clock: T, head: H, merge: M, merged: false, files: [{ filename: 'src/a.js', patch: '+hello' }], comments: [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${H}`, created_at: new Date(T - 1000).toISOString() }], reviewComments: [], reviews: [], checks: [{ __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { commit: { oid: H } } }], threads: [], domain: baseline, deployments: { old: baseline, new: fresh }, project, main: M, comparisons: {}, calls: [], health: 0, local: { copyCommit: OLD, processCommit: OLD, startedAt: T - 10000, installing: false, restoring: false }, saved: OLD };
   fs.writeFileSync(file, JSON.stringify(initial));
   fs.writeFileSync(config, JSON.stringify({ projectName: 'Проба', deploy: { targets }, qa: { mode: 'terminal', install: [], start: 'true', ready: { command: 'true', identity: 'copy' }, data: { source: 'synthetic', description: 'fixture' }, forbiddenActions: ['no real writes'], beforeMerge: false } }));
-  for (const name of ['gh', 'vercel']) { fs.writeFileSync(path.join(root, name), cli.script); fs.chmodSync(path.join(root, name), 0o755); }
-  fs.writeFileSync(path.join(root, 'health.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p));s.calls.push(['health',...process.argv.slice(2)]);const code=s.rejectHealthArgs&&process.argv.length>2?1:(s.healthByCommit?.[s.local.processCommit]??s.health);if(s.localAfterHealth)s.local=s.localAfterHealth;fs.writeFileSync(p,JSON.stringify(s));process.exit(code);`);
+  for (const name of ['gh', 'vercel', 'probe']) { fs.writeFileSync(path.join(root, name), cli.script); fs.chmodSync(path.join(root, name), 0o755); }
   fs.writeFileSync(path.join(root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));}else if(!s.localUnknown){if(verb==='install')s.saved=s.local.processCommit;s.local={copyCommit:sha,processCommit:sha,startedAt:s.clock,installing:false,restoring:false};}fs.writeFileSync(p,JSON.stringify(s));`);
   const env = { PATH: process.env.PATH, MONO_DEPLOY_FIXTURE: process.env.MONO_DEPLOY_FIXTURE };
   process.env.PATH = root + path.delimiter + env.PATH; process.env.MONO_DEPLOY_FIXTURE = file;
@@ -150,7 +150,7 @@ for(const verb of ['repeat','rollback','promote','install','restore'])for(const 
  if(fact==='unknown')await assert.rejects(call(),/Stop without repeating/);else assert.deepEqual(await call(),{confirmed:true});assert.equal(executed,fact==='not-executed'?1:0);assert.ok(saved||fact==='unknown');
 });
 test('local install proves running process; red health restores; repair installs and archives rollback',async t=>{
- const local={kind:'local',command:'node local.mjs',check:'node health.mjs'};const f=fixture(t,[local]);await f.call('merge');f.mutate(s=>s.healthByCommit={[M]:1,[OLD]:0});assert.equal((await f.call('local',{repairIssue:'MONO-424'})).outcome,'откатили');assert.equal(f.read().local.processCommit,OLD);await f.call('outcome');
+ const local={kind:'local',command:'node local.mjs',check:healthCheck};const f=fixture(t,[local]);await f.call('merge');f.mutate(s=>s.healthByCommit={[M]:1,[OLD]:0});assert.equal((await f.call('local',{repairIssue:'MONO-424'})).outcome,'откатили');assert.equal(f.read().local.processCommit,OLD);await f.call('outcome');
  f.request.head=F;f.request.issue='MONO-424';f.request.certificate=cert(F,'MONO-424');f.mutate(s=>{s.head=F;s.merge=FM;s.main=FM;s.merged=false;s.health=0;s.checks[0].checkSuite.commit.oid=F;s.comments=[{user:{login:'owner'},body:`<!-- mono:ship --> ${F}`,created_at:new Date(s.clock).toISOString()}];});await f.call('merge',{fix:'MONO-424'});assert.equal((await f.call('local')).state,'awaiting-local-scenario');assert.equal(fs.existsSync(f.rbFile()),true);await f.check('scenario','green',FM,'local');assert.equal((await f.call('local')).state,'proven');assert.equal(f.read().local.processCommit,FM);assert.equal(fs.existsSync(f.rbFile()),false);
 });
 
@@ -178,7 +178,7 @@ for(const fact of ['occurred','unknown'])test(`U7 web rollback interrupted ${fac
  const f=fixture(t);await f.badNew();f.editRun(run=>{run.intents[`${run.targets[0].key}:rollback`]={action:'rollback',target:'old',at:T};});f.mutate(s=>{if(fact==='occurred'){s.domain=s.deployments.old;s.project.autoAssignCustomDomains=false;}});const r=await f.call('rollback',{repairIssue:'MONO-424'});assert.equal(r.state,fact==='occurred'?'rolled-back':'stopped');assert.equal(f.read().calls.filter(c=>c[1]==='rollback').length,0);
 });
 for(const fact of ['occurred','not-executed','unknown'])test(`U7 actual local pending install ${fact}`,async t=>{
- const f=fixture(t,[{kind:'local',command:'node local.mjs',check:'node health.mjs'}]);await f.call('merge');f.editRun(run=>{run.targets[0].baseline={...f.read().local,id:OLD};run.intents[`${run.targets[0].key}:install`]={action:'install',target:M,at:T};});f.mutate(s=>{if(fact==='occurred')s.local={copyCommit:M,processCommit:M,startedAt:T,installing:false,restoring:false};if(fact==='unknown'){s.local.installing=true;s.localUnknown=true;}});const r=await f.call('local');assert.equal(r.state,fact==='unknown'?'stopped':'proven');assert.equal(f.read().calls.filter(c=>c[0]==='local'&&c[1]==='install').length,fact==='not-executed'?1:0);
+ const f=fixture(t,[{kind:'local',command:'node local.mjs',check:healthCheck}]);await f.call('merge');f.editRun(run=>{run.targets[0].baseline={...f.read().local,id:OLD};run.intents[`${run.targets[0].key}:install`]={action:'install',target:M,at:T};});f.mutate(s=>{if(fact==='occurred')s.local={copyCommit:M,processCommit:M,startedAt:T,installing:false,restoring:false};if(fact==='unknown'){s.local.installing=true;s.localUnknown=true;}});const r=await f.call('local');assert.equal(r.state,fact==='unknown'?'stopped':'proven');assert.equal(f.read().calls.filter(c=>c[0]==='local'&&c[1]==='install').length,fact==='not-executed'?1:0);
 });
 for(const installed of ['installed','rolled-back','waiting','stopped'])test(`pack result ${installed} translates without inventing outcome`,async t=>{
  const f=fixture(t,[{kind:'pack'}]);await f.call('merge');f.mutate(s=>s.tags={'v0.2.0':M});const r=await f.call('outcome',{packResult:{outcome:installed,places:[{place:'test-profile',verified:true,expected:'0.2.0',actual:'0.2.0'}],holders:installed==='waiting'?[{pid:123,reason:'active'}]:[]}});assert.equal(r.outcome,installed==='installed'?'выкатили и проверили':installed==='rolled-back'?'откатили':null);assert.equal(!!f.savedRun().closedAt,!['waiting','stopped'].includes(installed));
@@ -187,7 +187,7 @@ test('CLI request surface returns JSON and does not merge when block is invalid'
  const f=fixture(t);fs.writeFileSync(f.config,JSON.stringify({projectName:'test',deploy:{}}));const input=path.join(f.root,'request.json');fs.writeFileSync(input,JSON.stringify(f.request));const result=spawnSync(process.execPath,['scripts/deploy.mjs','merge','--request',input],{encoding:'utf8'});assert.equal(result.status,1);assert.match(result.stderr,/deploy:/);assert.equal(f.read().calls.length,0);
 });
 for(const fact of ['occurred','not-executed','unknown'])test(`U7 actual local pending restore ${fact}`,async t=>{
- const f=fixture(t,[{kind:'local',command:'node local.mjs',check:'node health.mjs'}]);await f.call('merge');
+ const f=fixture(t,[{kind:'local',command:'node local.mjs',check:healthCheck}]);await f.call('merge');
  const before={copyCommit:M,processCommit:M,startedAt:T,installing:false,restoring:false};
  f.editRun(run=>{const target=run.targets[0];target.baseline={...f.read().local,id:OLD};target.proof={...before,id:M};target.restoreFrom=before;run.intents[`${target.key}:restore`]={action:'restore',target:OLD,at:T};});
  f.mutate(s=>{s.local=fact==='occurred'?{...before,copyCommit:OLD,processCommit:OLD}:before;if(fact==='unknown'){s.local.restoring=true;s.localUnknown=true;}});
@@ -197,7 +197,7 @@ test('one browser failure never authorizes rollback',async t=>{
  const f=fixture(t);f.mutate(s=>s.health=1);await f.prove();f.mutate(s=>s.health=0);await f.check('quick','red','new');await f.check('quick','green','old');await assert.rejects(f.call('rollback'),/red twice/);assert.equal(f.read().calls.some(c=>c[1]==='rollback'),false);
 });
 test('new local files with old running process do not prove installation',async t=>{
- const f=fixture(t,[{kind:'local',command:'node local.mjs',check:'node health.mjs'}]);await f.call('merge');f.editRun(run=>{run.targets[0].baseline={...f.read().local,id:OLD};run.intents[`${run.targets[0].key}:install`]={action:'install',target:M,at:T};});f.mutate(s=>{s.local.copyCommit=M;s.local.startedAt=T;s.localUnknown=true;});const r=await f.call('local');assert.equal(r.state,'stopped');assert.equal(r.outcome,null);assert.equal(f.read().calls.filter(c=>c[0]==='local'&&c[1]==='install').length,0);
+ const f=fixture(t,[{kind:'local',command:'node local.mjs',check:healthCheck}]);await f.call('merge');f.editRun(run=>{run.targets[0].baseline={...f.read().local,id:OLD};run.intents[`${run.targets[0].key}:install`]={action:'install',target:M,at:T};});f.mutate(s=>{s.local.copyCommit=M;s.local.startedAt=T;s.localUnknown=true;});const r=await f.call('local');assert.equal(r.state,'stopped');assert.equal(r.outcome,null);assert.equal(f.read().calls.filter(c=>c[0]==='local'&&c[1]==='install').length,0);
 });
 test('fixtures preserve recorded GitHub resolved thread and published COMMENTED review shapes',()=>{
  const thread=threadsFixture.data.repository.pullRequest.reviewThreads.nodes[0];const review=JSON.parse(fs.readFileSync(new URL('./fixtures/claude-pr-replies/attempt-2/session-out/04-review-state.json',import.meta.url)));
@@ -255,7 +255,7 @@ test('review: STAGED repair is not described as production in browser Stop',asyn
  const f=fixture(t);await f.repair();const r=await f.check('quick','unavailable','fix','browser',1,{reason:'browser lost',who:'owner'});assert.match(r.lines[1],/прод сейчас на прошлой версии/);
 });
 test('review: local scenario repeated red restores the saved running version',async t=>{
- const f=fixture(t,[{kind:'local',command:'node local.mjs',check:'node health.mjs'}]);await f.call('merge');await f.call('local');for(const attempt of [1,2])await f.check('scenario','red',M,'local',attempt);assert.equal((await f.call('local',{repairIssue:'MONO-424'})).state,'rolled-back');assert.equal(f.read().local.processCommit,OLD);
+ const f=fixture(t,[{kind:'local',command:'node local.mjs',check:healthCheck}]);await f.call('merge');await f.call('local');for(const attempt of [1,2])await f.check('scenario','red',M,'local',attempt);assert.equal((await f.call('local',{repairIssue:'MONO-424'})).state,'rolled-back');assert.equal(f.read().local.processCommit,OLD);
 });
 test('review: unavailable real-data scenario with available browser is unverified, not a missing-browser Stop',async t=>{
  const f=fixture(t);await f.prove();await f.check('quick');await f.check('scenario','unavailable','new','browser',1,{reason:'real data needs owner',who:'owner by 2026-11-16',browserAvailable:true});assert.equal((await f.call('outcome')).outcome,'выкатили, не проверено');
@@ -264,16 +264,16 @@ test('review: two affected web targets accept two fresh browser marks',async t=>
  const f=fixture(t,[web,{...web,domain:'second.vercel.app'}]);f.mutate(s=>{s.secondDomain={...s.domain,id:'old2',url:'old2.vercel.app'};s.deployments.old2=s.secondDomain;});assert.equal((await f.call('merge',{afk:true,browserReady:[{target:0,id:'old',at:T},{target:1,id:'old2',at:T}]})).state,'merged');
 });
 test('review: local target also waits for landing validation of its exact merge commit',async t=>{
- const f=fixture(t,[{kind:'local',command:'node local.mjs',check:'node health.mjs'}]);const c=JSON.parse(fs.readFileSync(f.config));c.landing={validation:{check:'validate',timeoutSec:1}};fs.writeFileSync(f.config,JSON.stringify(c));await f.call('merge');assert.ok(f.savedRun().landing);assert.ok(f.read().calls.some(call=>call.some(arg=>arg.includes(`/commits/${M}/check-runs`))));
+ const f=fixture(t,[{kind:'local',command:'node local.mjs',check:healthCheck}]);const c=JSON.parse(fs.readFileSync(f.config));c.landing={validation:{check:'validate',timeoutSec:1}};fs.writeFileSync(f.config,JSON.stringify(c));await f.call('merge');assert.ok(f.savedRun().landing);assert.ok(f.read().calls.some(call=>call.some(arg=>arg.includes(`/commits/${M}/check-runs`))));
 });
 test('review: local repair retains rollback until its scenario and restores on repeated red',async t=>{
- const f=fixture(t,[{kind:'local',command:'node local.mjs',check:'node health.mjs'}]);await f.call('merge');f.mutate(s=>s.healthByCommit={[M]:1,[OLD]:0});await f.call('local',{repairIssue:'MONO-424'});await f.call('outcome');f.request.head=F;f.request.issue='MONO-424';f.request.certificate=cert(F,'MONO-424');f.mutate(s=>{s.head=F;s.merge=FM;s.main=FM;s.merged=false;s.checks[0].checkSuite.commit.oid=F;s.comments=[{user:{login:'owner'},body:`<!-- mono:ship --> ${F}`,created_at:new Date(s.clock).toISOString()}];});await f.call('merge',{fix:'MONO-424'});assert.equal((await f.call('local')).state,'awaiting-local-scenario');assert.ok(fs.existsSync(f.rbFile()));await f.check('scenario','red',FM,'local',1);assert.equal((await f.call('local')).state,'awaiting-local-scenario-repeat');await f.check('scenario','red',FM,'local',2);assert.equal((await f.call('local')).state,'stopped');assert.equal(f.read().local.processCommit,OLD);assert.ok(fs.existsSync(f.rbFile()));
+ const f=fixture(t,[{kind:'local',command:'node local.mjs',check:healthCheck}]);await f.call('merge');f.mutate(s=>s.healthByCommit={[M]:1,[OLD]:0});await f.call('local',{repairIssue:'MONO-424'});await f.call('outcome');f.request.head=F;f.request.issue='MONO-424';f.request.certificate=cert(F,'MONO-424');f.mutate(s=>{s.head=F;s.merge=FM;s.main=FM;s.merged=false;s.checks[0].checkSuite.commit.oid=F;s.comments=[{user:{login:'owner'},body:`<!-- mono:ship --> ${F}`,created_at:new Date(s.clock).toISOString()}];});await f.call('merge',{fix:'MONO-424'});assert.equal((await f.call('local')).state,'awaiting-local-scenario');assert.ok(fs.existsSync(f.rbFile()));await f.check('scenario','red',FM,'local',1);assert.equal((await f.call('local')).state,'awaiting-local-scenario-repeat');await f.check('scenario','red',FM,'local',2);assert.equal((await f.call('local')).state,'stopped');assert.equal(f.read().local.processCommit,OLD);assert.ok(fs.existsSync(f.rbFile()));
 });
 test('U4 literal: missing original build permits immediate one repeat',async t=>{
  const f=fixture(t);await f.call('merge');await f.call('prove');const run=f.savedRun();assert.equal(run.intents[`${run.targets[0].key}:retry`].at,run.mergedAt);
 });
 test('local check contract: health command does not receive an empty deployment URL',async t=>{
- const f=fixture(t,[{kind:'local',command:'node local.mjs',check:'node health.mjs'}]);f.mutate(s=>s.rejectHealthArgs=true);await f.call('merge');assert.equal((await f.call('local')).state,'proven');
+ const f=fixture(t,[{kind:'local',command:'node local.mjs',check:healthCheck}]);f.mutate(s=>s.rejectHealthArgs=true);await f.call('merge');assert.equal((await f.call('local')).state,'proven');
 });
 test('review: red domain task scenario remains unverified when own URL turns green',async t=>{
  const f=fixture(t);await f.prove();await f.check('scenario','red','new','domain');await f.check('quick');await f.check('scenario');const r=await f.call('outcome');assert.equal(r.outcome,'выкатили, не проверено');assert.equal(r.followups[0].kind,'discrepancy');assert.ok(f.savedRun().targets[0].checks.some(c=>c.surface==='domain'&&c.kind==='scenario'&&c.result==='red'));
@@ -283,7 +283,7 @@ test('round3: a domain-only scenario cannot claim verified web delivery',async t
  const f=fixture(t);await f.prove();await f.check('scenario','green','new','domain');await assert.rejects(f.call('outcome'),/own URL|browser/);assert.equal(f.savedRun().closedAt,undefined);
 });
 test('round3: failed merge validation blocks local install before any command',async t=>{
- const f=fixture(t,[{kind:'local',command:'node local.mjs',check:'node health.mjs'}]);const c=JSON.parse(fs.readFileSync(f.config));c.landing={validation:{check:'validate',timeoutSec:1}};fs.writeFileSync(f.config,JSON.stringify(c));await f.call('merge');f.mutate(s=>s.landingRed=true);await f.call('merge');const count=f.read().calls.filter(call=>call[0]==='local').length;assert.equal((await f.call('local')).state,'waiting-validation');assert.equal(f.read().calls.filter(call=>call[0]==='local').length,count);
+ const f=fixture(t,[{kind:'local',command:'node local.mjs',check:healthCheck}]);const c=JSON.parse(fs.readFileSync(f.config));c.landing={validation:{check:'validate',timeoutSec:1}};fs.writeFileSync(f.config,JSON.stringify(c));await f.call('merge');f.mutate(s=>s.landingRed=true);await f.call('merge');const count=f.read().calls.filter(call=>call[0]==='local').length;assert.equal((await f.call('local')).state,'waiting-validation');assert.equal(f.read().calls.filter(call=>call[0]==='local').length,count);
 });
 test('round3: restored browser with unavailable owner data clears only browser Stop',async t=>{
  const f=fixture(t);await f.prove();await f.check('quick');await f.check('scenario','unavailable','new','browser',1,{reason:'browser absent',who:'owner'});await f.check('scenario','unavailable','new','browser',1,{reason:'owner data needed',who:'owner by tomorrow',browserAvailable:true});assert.equal(f.savedRun().stop,undefined);assert.equal((await f.call('outcome')).outcome,'выкатили, не проверено');
@@ -297,7 +297,7 @@ test('round3: browser readiness is fresh at the actual merge after slow GitHub r
 });
 
 for (const state of ['missing', 'null', 'no-code', 'red', 'other-sha']) test(`attempt2: ${state} landing result cannot authorize delivery`, async t => {
- const f=fixture(t,[{kind:'local',command:'node local.mjs',check:'node health.mjs'}]);
+ const f=fixture(t,[{kind:'local',command:'node local.mjs',check:healthCheck}]);
  const cfg=JSON.parse(fs.readFileSync(f.config));cfg.landing={validation:{check:'validate',timeoutSec:1}};fs.writeFileSync(f.config,JSON.stringify(cfg));
  await f.call('merge');
  f.editRun(run=>{if(state==='missing')delete run.landing;else if(state==='null')run.landing=null;else if(state==='no-code')run.landing={sha:M};else run.landing={code:state==='red'?1:0,sha:state==='other-sha'?OLD:M};});
@@ -332,7 +332,7 @@ test('round1-a2: fresh rollback refuses a different live build before any action
  const f=fixture(t);await f.badNew();f.mutate(s=>s.domain={...s.deployments.new,id:'unrelated'});const r=await f.call('rollback');assert.equal(r.state,'stopped');assert.equal(r.outcome,null);assert.match(r.reason,/production.*changed/i);assert.equal(f.read().calls.some(c=>c[1]==='rollback'),false);assert.equal(fs.existsSync(f.rbFile()),false);
 });
 for(const kind of ['web','local'])test(`round1-a2: outcome refuses stale ${kind} version proof`,async t=>{
- const f=fixture(t,kind==='web'?[web]:[{kind:'local',command:'node local.mjs',check:'node health.mjs'}]);
+ const f=fixture(t,kind==='web'?[web]:[{kind:'local',command:'node local.mjs',check:healthCheck}]);
  if(kind==='web'){await f.prove();await f.check('quick');await f.check('scenario');f.mutate(s=>s.domain=s.deployments.old);}
  else{await f.call('merge');await f.call('local');await f.call('check',{kind:'scenario',result:'green',id:M,surface:'local',attempt:1});f.mutate(s=>s.local.processCommit=OLD);}
  await assert.rejects(f.call('outcome'),/current.*version|production.*changed/i);assert.equal(f.savedRun().closedAt,undefined);
@@ -373,7 +373,7 @@ for(const state of ['changed','unreadable'])test(`round2-a2: rollback outcome re
  const f=fixture(t);await f.badNew();await f.call('rollback',{repairIssue:'MONO-424'});f.mutate(s=>{if(state==='changed')s.domain=s.deployments.new;else s.unread=true;});if(state==='changed'){await assert.rejects(f.call('outcome'),/current production version/);assert.equal(f.savedRun().closedAt,undefined);}else{const r=await f.call('outcome');assert.equal(r.outcome,'выкатили, не проверено');assert.equal(r.targets[0].versionProven,false);assert.match(r.targets[0].reason,/На проде подтвердить не смог/);assert.equal(r.projectUpdateAllowed,false);}
 });
 test('round2-a2: local rollback outcome requires the restored process still running',async t=>{
- const f=fixture(t,[{kind:'local',command:'node local.mjs',check:'node health.mjs'}]);await f.call('merge');f.mutate(s=>s.healthByCommit={[M]:1,[OLD]:0});assert.equal((await f.call('local')).state,'rolled-back');f.mutate(s=>s.local.processCommit=M);await assert.rejects(f.call('outcome'),/current local version/);assert.equal(f.savedRun().closedAt,undefined);
+ const f=fixture(t,[{kind:'local',command:'node local.mjs',check:healthCheck}]);await f.call('merge');f.mutate(s=>s.healthByCommit={[M]:1,[OLD]:0});assert.equal((await f.call('local')).state,'rolled-back');f.mutate(s=>s.local.processCommit=M);await assert.rejects(f.call('outcome'),/current local version/);assert.equal(f.savedRun().closedAt,undefined);
 });
 test('round2-a2: failed outcome records the freshly confirmed old build without new-version proof',async t=>{
  const f=fixture(t);await f.call('merge');await f.call('prove');const r=await f.call('outcome');assert.equal(r.outcome,'выкатка упала, прод на старой версии');assert.equal(r.targets[0].proof,'old');assert.equal(r.targets[0].versionProven,false);
@@ -456,7 +456,7 @@ for(const patch of [undefined,null,''])test(`a3-r2 F4/F8: missing migration patc
  assert.equal(f.read().calls.some(c=>c[1]==='pr'&&c[2]==='merge'),false);
 });
 for(const failure of ['truncated','unreadable','invalid'])test(`a3-r2 F5: ${failure} PR file list considers all targets and refuses merge`,async t=>{
- const targets=[{...web,paths:['web/**']},{kind:'none',paths:['mobile/**'],reason:'mobile unverified'},{kind:'local',paths:['desktop/**'],command:'node local.mjs',check:'node health.mjs'}];
+ const targets=[{...web,paths:['web/**']},{kind:'none',paths:['mobile/**'],reason:'mobile unverified'},{kind:'local',paths:['desktop/**'],command:'node local.mjs',check:healthCheck}];
  const f=fixture(t,targets);f.mutate(s=>{s.files=[{filename:'docs/readme.md',patch:'+doc'}];if(failure==='truncated')s.changedFiles=3001;if(failure==='unreadable')s.filesError=true;if(failure==='invalid')s.files=[{patch:'+unknown path'}];});
  const result=await f.call('merge');assert.equal(result.state,'blocked');assert.equal(result.outcome,null);
  assert.deepEqual(result.targets,[0,1,2]);assert.match(result.reason,/file list.*(incomplete|unavailable)/i);assert.ok(result.lines.some(line=>line.includes(result.reason)));
@@ -464,7 +464,7 @@ for(const failure of ['truncated','unreadable','invalid'])test(`a3-r2 F5: ${fail
  assert.equal(f.read().calls.some(c=>c[0]==='vercel'||c[0]==='local'),false);
 });
 for(const change of ['restart','new-build'])test(`a3-r2 F10: local ${change} needs a fresh scenario and accepts new attempt one`,async t=>{
- const f=fixture(t,[{kind:'local',command:'node local.mjs',check:'node health.mjs'}]);await f.call('merge');await f.call('local');await f.check('scenario','green',M,'local');
+ const f=fixture(t,[{kind:'local',command:'node local.mjs',check:healthCheck}]);await f.call('merge');await f.call('local');await f.check('scenario','green',M,'local');
  const next=change==='restart'?M:F;f.mutate(s=>{s.clock++;s.local={...s.local,copyCommit:next,processCommit:next,startedAt:s.clock};if(next!==M)s.comparisons[`${M}...${next}`]={status:'ahead',files:[]};});
  await assert.rejects(f.call('outcome'),/current local version/);await f.call('local');
  await assert.rejects(f.call('outcome'),/scenario/);assert.equal(f.savedRun().closedAt,undefined);
@@ -473,10 +473,10 @@ for(const change of ['restart','new-build'])test(`a3-r2 F10: local ${change} nee
  assert.equal(f.read().calls.filter(c=>c[0]==='local'&&c[1]==='install').length,1);
 });
 test('a3-r2 F10: rerunning local for the same process retains its scenario',async t=>{
- const f=fixture(t,[{kind:'local',command:'node local.mjs',check:'node health.mjs'}]);await f.call('merge');await f.call('local');await f.check('scenario','green',M,'local');await f.call('local');assert.equal((await f.call('outcome')).outcome,'выкатили и проверили');
+ const f=fixture(t,[{kind:'local',command:'node local.mjs',check:healthCheck}]);await f.call('merge');await f.call('local');await f.check('scenario','green',M,'local');await f.call('local');assert.equal((await f.call('outcome')).outcome,'выкатили и проверили');
 });
 test('a3-r2 F10: old red attempt cannot combine with one red on restarted process',async t=>{
- const f=fixture(t,[{kind:'local',command:'node local.mjs',check:'node health.mjs'}]);await f.call('merge');await f.call('local');await f.check('scenario','red',M,'local',2);
+ const f=fixture(t,[{kind:'local',command:'node local.mjs',check:healthCheck}]);await f.call('merge');await f.call('local');await f.check('scenario','red',M,'local',2);
  f.mutate(s=>{s.clock++;s.local.startedAt=s.clock;});await f.call('local');await f.check('scenario','red',M,'local',1);
  assert.equal((await f.call('local')).state,'awaiting-local-scenario-repeat');assert.equal(f.read().calls.some(c=>c[0]==='local'&&c[1]==='restore'),false);
 });
@@ -637,7 +637,7 @@ for (const error of ['spawnSync vercel ETIMEDOUT', 'Error: No existing credentia
   const f = fixture(t); f.mutate(s => s.vercelError = error); await assert.rejects(f.call('merge'), /Vercel CLI не вошёл в аккаунт или не отвечает: войди \(`vercel login`\) и повтори/); assert.equal(f.read().merged, false);
 });
 test('new local restore refuses when the installed version changed after before', async t => {
-  const f = fixture(t, [{ kind: 'local', command: 'node local.mjs', check: 'node health.mjs' }]); await f.call('merge');
+  const f = fixture(t, [{ kind: 'local', command: 'node local.mjs', check: healthCheck }]); await f.call('merge');
   f.mutate(s => { s.health = 1; s.localAfterHealth = { copyCommit: F, processCommit: F, startedAt: T, installing: false, restoring: false }; });
   const r = await f.call('local'); assert.equal(r.state, 'stopped'); assert.match(r.reason, /локальная версия изменилась; откат не делаю/); assert.equal(f.read().calls.some(c => c[0] === 'local' && c[1] === 'restore'), false);
 });
@@ -752,7 +752,7 @@ function qaGate(f, issue, head, { green = false, fullPass } = {}) {
 const runFiles = f => fs.existsSync(path.join(f.root, 'landing/deploy')) ? fs.readdirSync(path.join(f.root, 'landing/deploy')).filter(name => name.endsWith('.json')) : [];
 
 test('MONO-650 manual publication and attachment removal agree in QA preparation and Deploy', async t => {
-  const local = { kind: 'local', command: 'node local.mjs', check: 'node health.mjs' };
+  const local = { kind: 'local', command: 'node local.mjs', check: healthCheck };
   const deploy = fixture(t, [web, local], { legacyQa: false });
   const f = writeQaFixtureInputs({ root: deploy.root, issue: deploy.request.issue, head: H, base: OLD });
   const config = readJson(deploy.config);
@@ -831,7 +831,7 @@ function releasePublication(deploy, issue = deploy.request.issue, head = deploy.
   return { confirm, withdraw };
 }
 
-const localRelease = { kind: 'local', command: 'node local.mjs', check: 'node health.mjs' };
+const localRelease = { kind: 'local', command: 'node local.mjs', check: healthCheck };
 
 test('MONO-650 rechecks publication before replaying a local install confirmed not executed', async t => {
   const f = fixture(t, [localRelease], { legacyQa: false });
@@ -2358,6 +2358,13 @@ test('deploy CLI fixtures preserve raw arguments, status and both output streams
     const command = path.join(f.root, 'gh');
     fs.writeFileSync(command, script);
     const run = argv => spawnSync(command, argv, { encoding: 'utf8' });
+    const probe = path.join(f.root, 'probe');
+    fs.writeFileSync(probe, script);
+    f.mutate(state => { state.rejectHealthArgs = true; state.healthByCommit = { [OLD]: 3 }; });
+    assert.equal(spawnSync(probe, ['health', '']).status, 1);
+    assert.deepEqual(f.read().calls.at(-1), ['health', '']);
+    assert.equal(spawnSync(probe, ['health']).status, 3);
+    assert.deepEqual(f.read().calls.at(-1), ['health']);
     const ok = run(args);
     assert.equal(ok.status, 0, ok.stderr);
     assert.deepEqual(f.read().calls.at(-1), ['gh', ...args]);

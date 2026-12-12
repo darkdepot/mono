@@ -1,0 +1,1 @@
+- MONO-784: Deploy tests run the health command in its own process using the existing fixture worker for responses.

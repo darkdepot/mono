@@ -6,8 +6,17 @@ import { execFileSync } from 'node:child_process';
 
 export function deployReply(file, cwd, name, a) {
   const s = JSON.parse(fs.readFileSync(file));
-  s.calls.push([name, ...a]);
   const write = () => fs.writeFileSync(file, JSON.stringify(s));
+  if (name === 'probe') {
+    const [action, ...args] = a;
+    if (action !== 'health') throw new Error('unexpected deploy probe');
+    s.calls.push([action, ...args]);
+    const status = s.rejectHealthArgs && args.length ? 1 : (s.healthByCommit?.[s.local.processCommit] ?? s.health);
+    if (s.localAfterHealth) s.local = s.localAfterHealth;
+    write();
+    return { status, out: '', err: '' };
+  }
+  s.calls.push([name, ...a]);
   const send = value => {
     write();
     return { status: 0, out: JSON.stringify(value) + '\n', err: '' };
