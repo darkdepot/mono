@@ -2611,6 +2611,12 @@ node scripts/verify.mjs
 ```
 
 The entry point includes `git diff --check`, syntax checks, artifact/workflow checks and isolated plugin runtime fixtures.
+Every check has a stable id and a weight (median seconds on a GitHub runner). `--list --machines <n>` prints the
+plan that splits the checks between n machines; `--machine <i>/<n> --report <file>` runs one part and writes its
+result. GitHub runs the parts as `verify <i>/<n>` jobs side by side. The final `validate` job starts with them,
+waits for every part and passes only when `--collect` finds one green report per machine for this exact commit
+and plan, covering every check once. A red, cancelled, skipped or missing part fails `validate`, the only check
+merge and release read. Without options the same checks run on the local machine.
 A green run also prints both reading budgets from `scripts/read-budget.mjs` (delivery and Deploy): bytes, ceiling and remaining bytes.
 Its session-audit step runs every `*.test.mjs` of the project skill `.claude/skills/session-audit/scripts/` (not part of the pack) on synthetic fixtures without listing the files.
 It also runs the recorded code-review round and evaluation fixtures:
