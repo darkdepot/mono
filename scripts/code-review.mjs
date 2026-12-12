@@ -171,6 +171,32 @@ function binarySourceFile(fd) {
   }
   try { decoder.decode(); return false; } catch { return true; }
 }
+// cat-file --batch reads only object IDs. Match its binary frames against the
+// pinned tree, including empty blobs and payloads containing newlines or NUL.
+const EXPORT_BATCH_BYTES = 1024 * 1024;
+const EXPORT_BATCH_FILES = 256;
+function readExportBatch(worktree, policy, batch, write) {
+  const result = spawnSync('git', [...policy.args, 'cat-file', '--batch'], {
+    cwd: worktree, env: policy.env, input: batch.map(entry => entry.oid + '\n').join(''),
+    maxBuffer: EXPORT_BATCH_BYTES + EXPORT_BATCH_FILES * 64,
+  });
+  requireValue(!result.error && result.status === 0, 'Git command failed: git cat-file --batch');
+  const data = result.stdout;
+  let offset = 0;
+  for (const entry of batch) {
+    const header = Buffer.from(`${entry.oid} blob ${entry.size}\n`);
+    requireValue(data.subarray(offset, offset + header.length).equals(header), 'unexpected pinned blob header');
+    offset += header.length;
+    const end = offset + entry.size;
+    requireValue(data[end] === 10, 'incomplete pinned blob');
+    const bytes = data.subarray(offset, end);
+    const oid = crypto.createHash('sha1').update(`blob ${entry.size}\0`).update(bytes).digest('hex');
+    requireValue(oid === entry.oid, 'pinned blob content mismatch');
+    write(entry, bytes);
+    offset = end + 1;
+  }
+  requireValue(offset === data.length, 'unexpected trailing pinned blob data');
+}
 // Export pinned blobs directly: archive attributes must not hide or rewrite files.
 // Symlinks become their target text, never links into the host filesystem.
 // Binary blobs (NUL or non-UTF-8) are not role inputs and are left out, as are
@@ -180,13 +206,8 @@ function exportReviewTree(worktree, head, skipped = new Set()) {
   const symlinks = [], directories = new Set([root]);
   try {
     const policy = gitReadPolicy(worktree);
-    const entries = readGit(worktree, policy.env, policy.args, ['ls-tree', '-r', '-z', '--full-tree', head]).split('\0').filter(Boolean);
-    for (const entry of entries) {
-      const match = /^(100644|100755|120000) blob ([a-f0-9]{40})\t([\s\S]+)$/.exec(entry);
-      requireValue(match, 'unsupported pinned tree entry');
-      const [, mode, oid, name] = match, file = path.resolve(root, name);
-      requireValue(file.startsWith(root + path.sep) && !name.split('/').some(part => part.toLowerCase() === '.git'), 'unsafe pinned tree path');
-      if (skipped.has(name)) continue;
+    const entries = readGit(worktree, policy.env, policy.args, ['ls-tree', '-r', '-l', '-z', '--full-tree', head]).split('\0').filter(Boolean);
+    const write = ({ mode, oid, name, file }, bytes) => {
       const parent = path.dirname(file);
       fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
       for (let dir = parent; dir.startsWith(root); dir = path.dirname(dir)) {
@@ -195,12 +216,32 @@ function exportReviewTree(worktree, head, skipped = new Set()) {
       const fd = fs.openSync(file, 'wx+', 0o400);
       let binary = false;
       try {
-        // The blob streams straight into its file; the binary check reads it in chunks.
-        readGit(worktree, policy.env, policy.args, ['cat-file', 'blob', oid], false, fd);
+        if (bytes === undefined) readGit(worktree, policy.env, policy.args, ['cat-file', 'blob', oid], false, fd);
+        else fs.writeFileSync(fd, bytes);
         binary = binarySourceFile(fd);
       } finally { fs.closeSync(fd); if (binary) fs.unlinkSync(file); }
       if (!binary && mode === '120000') symlinks.push(name);
+    };
+    const batch = [];
+    let total = 0;
+    const flush = () => {
+      if (batch.length) readExportBatch(worktree, policy, batch, write);
+      batch.length = 0;
+      total = 0;
+    };
+    for (const entry of entries) {
+      const match = /^(100644|100755|120000) blob ([a-f0-9]{40}) +(\d+)\t([\s\S]+)$/.exec(entry);
+      requireValue(match, 'unsupported pinned tree entry');
+      const [, mode, oid, length, name] = match, file = path.resolve(root, name);
+      requireValue(file.startsWith(root + path.sep) && !name.split('/').some(part => part.toLowerCase() === '.git'), 'unsafe pinned tree path');
+      if (skipped.has(name)) continue;
+      const size = Number(length), blob = { mode, oid, name, file, size };
+      if (batch.length === EXPORT_BATCH_FILES || total + size > EXPORT_BATCH_BYTES) flush();
+      // Large objects still stream directly from Git into their private file.
+      if (size > EXPORT_BATCH_BYTES) write(blob);
+      else { batch.push(blob); total += size; }
     }
+    flush();
     for (const dir of [...directories].sort((a, b) => b.length - a.length)) fs.chmodSync(dir, 0o500);
     return { root, symlinks };
   } catch (error) { removeReviewTree(root); throw error; }
