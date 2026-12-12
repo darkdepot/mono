@@ -1,0 +1,1 @@
+- MONO-771: Split validation across 16 standard GitHub runners, keeping one final check for all parts of the same commit.
