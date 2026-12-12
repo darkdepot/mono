@@ -137,13 +137,26 @@ if(tool==='claude') {
   const options = { root, repo, tag: 'v1.1.0', config, home, env, profiles: [], removePlaces: [] };
   const events = [];
   const host = { processes: () => [], restartWatcher: async folder => { events.push(folder); assert.equal(read(path.join(root, 'control.json')).halt, true); } };
-  const ps = `#!${process.execPath}
-const a=process.argv.slice(2),stamp='Mon Jan  1 00:00:00 2024';
-const group=process.env.PACK_REAL_GROUPS?require('child_process').execFileSync('/usr/bin/python3',['-I','-S','-c','import os,sys; print(os.getpgid(int(sys.argv[1])))',String(process.ppid)],{encoding:'utf8'}).trim():process.ppid;
-if(a.includes('-p')) {try{process.kill(Number(a[a.indexOf('-p')+1]),0);console.log(stamp)}catch{process.exit(1)}}
-else if(a.join(' ').includes('ppid='))console.log(process.ppid+' 1 '+group+' S '+process.getuid()+' '+stamp);
-else if(a.join(' ').includes('lstart='))console.log(process.ppid+' '+stamp);
-else console.log(process.ppid+' node');
+  const ps = `#!/bin/bash
+stamp='Mon Jan  1 00:00:00 2024'
+group=$PPID
+if [[ -n "$PACK_REAL_GROUPS" ]]; then
+  group=$(/usr/bin/python3 -I -S -c 'import os,sys; print(os.getpgid(int(sys.argv[1])))' "$PPID") || exit 1
+fi
+args="$*"
+while (( $# )); do
+  if [[ "$1" == -p ]]; then
+    kill -0 "$2" 2>/dev/null || exit 1
+    echo "$stamp"
+    exit 0
+  fi
+  shift
+done
+case "$args" in
+  *ppid=*) echo "$PPID 1 $group S $UID $stamp" ;;
+  *lstart=*) echo "$PPID $stamp" ;;
+  *) echo "$PPID node" ;;
+esac
 `;
   fs.writeFileSync(path.join(bin, 'ps'), ps); fs.chmodSync(path.join(bin, 'ps'), 0o755);
   const runner = path.join(tmp, 'runner.mjs');
@@ -165,6 +178,17 @@ function addClaudeProfile(f, place, tag = 'v1.0.0') {
   atomicJson(path.join(place, 'plugins/known_marketplaces.json'), { 'mono-marketplace': entry });
   atomicJson(path.join(place, 'plugins/installed_plugins.json'), { plugins: { 'mono@mono-marketplace': [{ scope: 'user', installPath: folder, version: prior.version, gitCommitSha: prior.sha }] } });
 }
+
+test('pack ps fixture distinguishes live and missing processes and returns the parent row', t => {
+  const { env } = fixture(t);
+  const ps = (...args) => spawnSync('ps', args, { env, encoding: 'utf8' });
+  const stamp = 'Mon Jan  1 00:00:00 2024';
+  assert.equal(ps('-p', String(process.pid), '-o', 'lstart=').stdout.trim(), stamp);
+  assert.equal(ps('-p', '2147483647', '-o', 'lstart=').status, 1);
+  assert.equal(ps('-ww', '-axo', 'pid=,ppid=,pgid=,stat=,uid=,lstart=').stdout.trim(),
+    `${process.pid} 1 ${process.pid} S ${process.getuid()} ${stamp}`);
+  assert.equal(ps('-axo', 'pid=,lstart=').stdout.trim(), `${process.pid} ${stamp}`);
+});
 
 test('processTable reports the current process uid and start identity', t => {
   let rows;

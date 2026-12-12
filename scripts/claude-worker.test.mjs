@@ -263,7 +263,14 @@ async function fixture(run, { auth, config, missingTool = false, shortWindow = f
     for (const [name, target] of [["node", process.execPath], ["git", "/usr/bin/git"], ["date", "/bin/date"]]) fs.symlinkSync(target, path.join(bin, name));
     // Process metadata is also a stub: worker sandboxes may deny the real ps.
     // A distinct PID still gives a distinct incarnation in launch/resume tests.
-    write(path.join(bin, "ps"), '#!/usr/bin/env node\nconsole.log("fixture-start-" + process.argv[process.argv.indexOf("-p") + 1]);\n');
+    write(path.join(bin, "ps"), `#!/bin/bash
+while (( $# )); do
+  if [[ "$1" == -p ]]; then echo "fixture-start-\${2-undefined}"; exit 0; fi
+  shift
+done
+# Without -p, the previous Node fixture used process.argv[0].
+echo 'fixture-start-${process.execPath.replaceAll("'", "'\\''")}'
+`);
     fs.chmodSync(path.join(bin, "ps"), 0o700);
     Object.assign(process.env, { HOME: path.join(scratch, "home"), PATH: bin, FIXTURE_GH_INPUT: secret,
       GH_CONFIG_DIR: path.join(scratch, "github-config"), XDG_CONFIG_HOME: path.join(scratch, "xdg"),
