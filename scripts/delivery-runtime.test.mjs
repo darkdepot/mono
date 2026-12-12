@@ -92,7 +92,12 @@ test("standalone read-budget CLI exits nonzero only in strict mode on an oversiz
   assert.match(advisory.stdout, /^Read budget: .*WARNING$/m);
 });
 
-test("clean installed runtime: tool evidence, spawn/resume, halt, attempts and durable ack", async t => {
+// Each path installs a clean pack, obtains a real receipt from the collector
+// and reads it through the installed gate before changing the fixture.
+test("clean installed runtime: tool evidence, spawn/resume, halt, attempts and durable ack", t => installedRuntime(t, false));
+test("clean installed runtime: Ship checks receipts, remote bases and live GitHub evidence", t => installedRuntime(t, true));
+
+async function installedRuntime(t, ship) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-delivery-installed-"));
   guardScratch(root);
   const skills = path.join(root, "skills"), state = path.join(root, "orchestrator"), repo = path.join(root, "repo"), bin = path.join(root, "bin");
@@ -209,6 +214,18 @@ test("clean installed runtime: tool evidence, spawn/resume, halt, attempts and d
     assert.deepEqual(reviewCalls(bin), ["reviewer", "reviewer"], "the gate ran the review round itself: a risky first round adds the ordinary pass");
     assert.equal(Object.hasOwn(envelope, "signature"), false, "receipts are trusted by the write boundary, not a signature");
     write(gateRequest, preflight); pass(preflightCall());
+    const tree = pass(run("git", ["rev-parse", "HEAD^{tree}"], repo, env)).stdout.trim();
+    const alternate = pass(run("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit-tree", tree, "-m", "alternate"], repo, env)).stdout.trim();
+    const baseRef = "refs/heads/review-base";
+    pass(run("git", ["update-ref", baseRef, head], repo, env));
+    if (ship) {
+      assert.equal(fs.existsSync(monitorMarker), false);
+      pass(run("git", ["config", "--unset", "core.fsmonitor"], repo, env));
+      await checkInstalledShip(t, { root, runtime, repo, env, state, bin, head, pins, tree, alternate,
+        preflight, gateRequest, preflightCall, receiptFile, envelope, fsmonitor, monitorMarker });
+      passed = true;
+      return;
+    }
     const defaultModelRoutes = resolveModelRoutes(repo, head, 'worker-default');
     write(gateRequest, { ...preflight, modelRoutes: defaultModelRoutes, collect: true }); pass(preflightCall());
     assert.deepEqual(json(receiptFile).receipt.modelRoutes, defaultModelRoutes);
@@ -259,10 +276,6 @@ test("clean installed runtime: tool evidence, spawn/resume, halt, attempts and d
     write(gateRequest, preflight);
     assert.match(preflightCall().stdout.trim(), /^gate preflight: fail: review not-converged \(round 1 of 2\); fix and request the next round with gate.mjs preflight; 1 open: P2 tracked\.txt:1 Invalid input is accepted \(when: value is negative; why: The changed line accepts the value\.\); начало .*Z, прошло \d+ мин$/u);
     write(receiptFile, envelope);
-    const tree = pass(run("git", ["rev-parse", "HEAD^{tree}"], repo, env)).stdout.trim();
-    const alternate = pass(run("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit-tree", tree, "-m", "alternate"], repo, env)).stdout.trim();
-    const baseRef = "refs/heads/review-base";
-    pass(run("git", ["update-ref", baseRef, head], repo, env));
     write(receiptFile, envelope); write(gateRequest, preflight);
     const retry = { ...preflight, collectionId: `preflight-collect:${head}:2` };
     write(gateRequest, retry);
@@ -324,270 +337,6 @@ test("clean installed runtime: tool evidence, spawn/resume, halt, attempts and d
     write(gateRequest, { ...preflight, evidenceRoot: alias });
     assert.match(preflightCall().stdout, /fail: evidenceRoot must be outside/);
     write(gateRequest, preflight); pass(preflightCall());
-
-
-    const github = { headRefOid: head, state: "OPEN", mergeStateStatus: "CLEAN", mergeable: "MERGEABLE", baseRefName: "main", baseRefOid: head, baseRef: { branchProtectionRule: null } };
-    const checks = [
-      { __typename: "CheckRun", name: "validate", status: "COMPLETED", conclusion: "SUCCESS", checkSuite: { commit: { oid: head } } },
-      { __typename: "StatusContext", context: "Devin Review", state: "SUCCESS", createdAt: "2026-09-14T20:17:00Z" },
-      { __typename: "CheckRun", name: "Greptile Review", status: "COMPLETED", conclusion: "SUCCESS", checkSuite: { commit: { oid: head } } },
-    ];
-    const githubFile = path.join(root, "github.json"); write(githubFile, { github, checks });
-    const cli = await startShipCli(githubFile);
-    t.after(() => cli.close());
-    write(path.join(bin, "gh"), cli.script);
-    fs.chmodSync(path.join(bin, "gh"), 0o700);
-    const judgmentFile = path.join(root, "judgment.json"), config = path.join(root, "config.json");
-    write(judgmentFile, { head, preShipReview: "выполнено", readinessCheck: "пройдена", documentation: "без изменений", closures: [], botRemarks: [] });
-    write(config, { orchestration: { delivery: { quietSec: 0.01, pollSec: 0.01, evidenceLimitSec: 30 } } });
-    const shipRequest = { preflight, repo: "fixture/repo", number: 87, attempt: 1, stateFile: path.join(root, "ship-state.json"), judgmentFile, config, watch: true };
-    write(gateRequest, shipRequest);
-    const shipCall = () => run(process.execPath, [path.join(runtime, "gate.mjs"), "ship", "--request", gateRequest], root, env);
-    // Exercise proof failures before even opening the worker judgment file.
-    const proofRequest = { ...shipRequest, judgmentFile: path.join(root, "absent-judgment.json") };
-    write(gateRequest, { ...proofRequest, preflight: undefined });
-    assert.match(shipCall().stdout, /fail: ship requires preflight collect:false/);
-    write(gateRequest, { ...proofRequest, preflight: { ...preflight, collect: true } });
-    assert.match(shipCall().stdout, /fail: ship requires preflight collect:false/);
-    write(gateRequest, proofRequest);
-    fs.unlinkSync(receiptFile);
-    assert.match(shipCall().stdout, /fail: .*ENOENT.*\.json/);
-    // U13 absence must fail ship before judgment without a publishRequest.
-    const registryFile = path.join(state, "workers.json"), registryBefore = fs.existsSync(registryFile) ? fs.readFileSync(registryFile) : null;
-    const launchPins = path.join(state, "dispatch/MONO-998-a1/pins.json");
-    const idea = ideaAttemptFixture(path.join(path.dirname(launchPins), 'snapshot'), 'MONO-998');
-    const boundPins = { ...preflight, idea };
-    write(launchPins, boundPins);
-    const pinsBinding = { file: launchPins, digest: crypto.createHash("sha256").update(fs.readFileSync(launchPins)).digest("hex") };
-    write(registryFile, { "MONO-998": { ...pins, issue: "MONO-998", attempt: 1, stage: "mono-deliver", worktree: repo, pins: pinsBinding, pinsVersion: 0 } });
-    const history = path.join(preflight.evidenceRoot, "history"), savedHistory = history + ".saved";
-    fs.renameSync(history, savedHistory);
-    try {
-      write(gateRequest, { ...proofRequest, preflight: { ...preflight, idea, pins: pinsBinding } });
-      const missing = shipCall(); assert.equal(missing.status, 1); assert.match(missing.stdout, /missing or stale review receipt/u);
-      assert.ok(!missing.stdout.includes("publishRequest") && !missing.stdout.includes("pending"));
-    } finally {
-      fs.renameSync(savedHistory, history);
-      if (registryBefore) fs.writeFileSync(registryFile, registryBefore); else fs.unlinkSync(registryFile);
-    }
-    write(gateRequest, proofRequest);
-    write(receiptFile, envelope);
-    write(githubFile, { github: { ...github, headRefOid: alternate }, checks });
-    assert.match(shipCall().stdout, /fail: preflight request does not match live PR head/);
-    write(githubFile, { github: { ...github, baseRefOid: alternate }, checks });
-    assert.equal(shipCall().status, 1, "unrelated base history refuses");
-    write(githubFile, { github, checks });
-    // The fixture collector owns evidenceRoot; write invalid outputs to test semantic validation too.
-    const saveFixtureReceipt = receipt => write(receiptFile, { receipt });
-    for (const [change, reason] of [
-      [r => { r.head = alternate; }, /missing or stale review receipt\/head\/base/],
-      [r => { r.base = alternate; }, /missing or stale review receipt\/head\/base/],
-      [r => { r.producer = "gate-autoreview-v2"; }, /old receipt format/],
-      [r => { r.review.outcome = "not-converged"; }, /review not-converged \(round 1 of 2\)/],
-      [r => { r.verification.exitCode = 1; }, /verification failed on the reviewed head/],
-      [r => { r.workerVerification.exitCode = 1; }, /receipt workerVerification differs from the request/],
-    ]) {
-      const invalid = structuredClone(envelope.receipt); change(invalid); saveFixtureReceipt(invalid);
-      assert.match(shipCall().stdout, reason);
-    }
-    write(receiptFile, envelope);
-    write(gateRequest, shipRequest);
-    const greenShip = pass(shipCall());
-    assert.match(greenShip.stdout, /^gate ship: pass:/);
-    assert.ok(greenShip.stdout.includes(`preflight receipt: ${fs.realpathSync(receiptFile)}`));
-    assert.equal(json(shipRequest.stateFile).preflightReceipt.path, fs.realpathSync(receiptFile));
-    assert.equal(json(shipRequest.stateFile).preflightReceipt.runId, envelope.receipt.runId);
-
-    // U1: actual installed CLI releases a composed silent bot check at first-green +30m.
-    const silentState = path.join(root, 'silent-bot-state.json');
-    const botClock = path.join(root, 'ship-bot-fixture-repo-87.json');
-    const initialBot = fs.readFileSync(botClock);
-    fs.unlinkSync(botClock); // independent synthetic attempt clock, not a production reset
-    const greenAt = Date.now() - 1_800_001;
-    const silentChecks = checks.map(c => c.name === 'Greptile Review'
-      ? { ...c, status: 'IN_PROGRESS', conclusion: null }
-      : { ...c, completedAt: new Date(greenAt).toISOString(), createdAt: new Date(greenAt).toISOString() });
-    write(githubFile, { github, checks: silentChecks });
-    write(gateRequest, { ...shipRequest, stateFile: silentState });
-    const silent = pass(shipCall()); assert.match(silent.stdout, /Бот: молчал/);
-    assert.equal(json(silentState).bot.startedAt, greenAt);
-    assert.match(pass(shipCall()).stdout, /Бот: молчал/, 'restart never reopens waiting');
-    fs.writeFileSync(botClock, initialBot); write(githubFile, { github, checks });
-
-    // AC4: ship also reads both historical signed receipt shapes under registered pins.
-    for (const populated of [false, true]) {
-      const archive = path.join(preflight.evidenceRoot, "datasets/old.v1.md"); write(archive, "Old archived context.\n");
-      const legacyFields = { reviewDataset: populated ? archive : null, reviewDatasetVersion: populated ? 1 : 0,
-        reviewDatasetDigest: populated ? crypto.createHash("sha256").update(fs.readFileSync(archive)).digest("hex") : null };
-      write(launchPins, { ...boundPins, ...legacyFields });
-      const binding = { file: launchPins, digest: crypto.createHash("sha256").update(fs.readFileSync(launchPins)).digest("hex") };
-      write(registryFile, { "MONO-998": { ...pins, issue: "MONO-998", attempt: 1, stage: "mono-deliver", worktree: repo, pins: binding, pinsVersion: 0 } });
-      const oldReceipt = { ...envelope.receipt, runId: crypto.randomUUID(), idea, pins: binding, reviewDataset: populated ? { source: archive, archive,
-        version: 1, digest: legacyFields.reviewDatasetDigest, copy: ".orchestrator/review-dataset-old.md" } : null };
-      write(path.join(history, `${oldReceipt.runId}.json`), { receipt: oldReceipt });
-      saveFixtureReceipt(oldReceipt);
-      const oldRequest = { ...preflight, idea, pins: binding, reviewDatasetVersion: legacyFields.reviewDatasetVersion,
-        ...(populated ? { reviewDataset: archive } : {}) };
-      const compatibilityShip = { ...shipRequest, preflight: oldRequest, stateFile: path.join(root, `old-shape-${populated}.json`) };
-      write(gateRequest, compatibilityShip); assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
-    }
-    if (registryBefore) fs.writeFileSync(registryFile, registryBefore); else fs.unlinkSync(registryFile);
-    write(receiptFile, envelope);
-
-    for (const status of [403, 404]) {
-      const unavailable = { ...shipRequest, stateFile: path.join(root, `rules-${status}.json`) };
-      write(gateRequest, unavailable);
-      write(githubFile, { github: { ...github, baseRefName: "release/stable" }, checks, rulesStatus: status });
-      assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
-      assert.deepEqual(json(unavailable.stateFile).rules, { available: false, reason: `rules unavailable on this plan/visibility (HTTP ${status})` });
-      write(gateRequest, { ...unavailable, watch: false, policy: { requiredChecks: ["required-missing"] } });
-      assert.match(shipCall().stdout, /required check required-missing absent or pending/);
-    }
-    for (const status of [401, 500]) {
-      const unavailable = { ...shipRequest, stateFile: path.join(root, `rules-refuse-${status}.json`), watch: false };
-      write(gateRequest, unavailable); write(githubFile, { github, checks, rulesStatus: status });
-      assert.ok(shipCall().stdout.includes(`gate ship: fail: GitHub read unavailable (HTTP ${status})`));
-      write(gateRequest, { ...unavailable, stateFile: path.join(root, `rules-recover-${status}.json`), watch: true });
-      write(githubFile, { github, checks, rulesStatus: status, rulesFailuresLeft: 1 });
-      assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
-    }
-    const errorConfig = path.join(root, "rules-timeout-config.json");
-    // Preserve the first HTTP failure until expiry, rather than race another
-    // process startup in the final millisecond of this deliberately short window.
-    write(errorConfig, { orchestration: { delivery: { quietSec: 0.01, pollSec: 1, evidenceLimitSec: 1 } } });
-    const errorState = path.join(root, "rules-timeout.json");
-    const { evidenceWarnAt: _, ...lastEvidence } = json(shipRequest.stateFile);
-    write(errorState, { ...lastEvidence, startedAt: Date.now() - 7201_000 });
-    write(gateRequest, { ...shipRequest, config: errorConfig, stateFile: errorState, watch: false });
-    write(githubFile, { github, checks, rulesStatus: 500 });
-    const failedRead = shipCall();
-    assert.match(failedRead.stdout, /GitHub read unavailable/);
-    assert.match(failedRead.stderr, /warning: evidenceLimitSec/);
-    assert.match(json(errorState).pendingReason, /HTTP 500/);
-    write(githubFile, { github, checks });
-    // A remote base can advance without changing the reviewed diff or PR head.
-    const remoteRepo = path.join(root, "base-remote.git");
-    pass(run("git", ["init", "--bare", remoteRepo], root, env));
-    pass(run("git", ["remote", "add", "origin", remoteRepo], repo, env));
-    pass(run("git", ["push", "origin", `${head}:refs/heads/main`], repo, env));
-    const remotePreflight = { ...preflight, baseRef: "origin/main" };
-    // Fetch needs the trusted global rewrite; reads must keep executable config disabled.
-    const rewriteConfig = path.join(root, "fetch-global-config"), rewriteURL = "mono-fixture://base";
-    write(rewriteConfig, `[url "${remoteRepo}"]\n  insteadOf = ${rewriteURL}\n[core]\n  fsmonitor = ${JSON.stringify(fsmonitor)}\n`);
-    pass(run("git", ["remote", "set-url", "origin", rewriteURL], repo, env));
-    const fetchEnv = { ...env, GIT_CONFIG_GLOBAL: rewriteConfig };
-    pass(run("git", ["-c", "core.fsmonitor=false", "config", "core.fsmonitor", fsmonitor], repo, env));
-    write(gateRequest, remotePreflight);
-    const credentialedCall = installedAdmissionFixture(runtime, gateRequest, root, fetchEnv);
-    const credentialedPreflight = collect => {
-      write(gateRequest, { ...remotePreflight, collect });
-      return credentialedCall();
-    };
-    pass(credentialedPreflight(false));
-    pass(credentialedPreflight(true));
-    assert.equal(fs.existsSync(monitorMarker), false, "global and local fsmonitor remain disabled for reads/fetch");
-    pass(run("git", ["-c", "core.fsmonitor=false", "config", "--unset", "core.fsmonitor"], repo, env));
-    write(receiptFile, envelope);
-    write(gateRequest, remotePreflight);
-    assert.match(preflightCall().stdout, /gate preflight: fail: base fetch failed/);
-    const failedFetch = { ...shipRequest, preflight: remotePreflight, stateFile: path.join(root, "fetch-refusal.json"), watch: false };
-    write(gateRequest, failedFetch);
-    assert.match(shipCall().stdout, /gate ship: fail: base fetch failed/);
-    const fetchWait = { ...failedFetch, config: errorConfig, stateFile: path.join(root, "fetch-pending.json"), watch: false };
-    write(gateRequest, fetchWait);
-    assert.match(shipCall().stdout, /gate ship: fail: base fetch failed/);
-    assert.match(json(fetchWait.stateFile).pendingReason, /base fetch failed/);
-    pass(run("git", ["remote", "set-url", "origin", remoteRepo], repo, env));
-
-    const advanced = pass(run("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-      "commit-tree", tree, "-p", head, "-m", "base advanced"], repo, env)).stdout.trim();
-    pass(run("git", ["push", "origin", `${advanced}:refs/heads/main`], repo, env));
-    assert.equal(pass(run("git", ["rev-parse", "origin/main"], repo, env)).stdout.trim(), advanced);
-    pass(run("git", ["update-ref", "refs/remotes/origin/main", head], repo, env)); // Simulate a stale tracking ref.
-    write(gateRequest, remotePreflight); pass(preflightCall());
-    assert.equal(pass(run("git", ["rev-parse", "origin/main"], repo, env)).stdout.trim(), advanced, "collect:false refreshes the remote base");
-    write(githubFile, { github: { ...github, baseRefOid: advanced }, checks });
-    write(gateRequest, { ...shipRequest, preflight: remotePreflight, stateFile: path.join(root, "advanced-base.json") });
-    assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
-    // A captured base may no longer be reachable from the ref fetched after a force-push.
-    const captured = pass(run("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-      "commit-tree", tree, "-p", advanced, "-m", "captured before force-push"], remoteRepo, env)).stdout.trim();
-    assert.notEqual(run("git", ["cat-file", "-e", captured], repo, env).status, 0);
-    write(githubFile, { github: { ...github, baseRefOid: captured }, checks });
-    write(gateRequest, { ...shipRequest, preflight: remotePreflight, stateFile: path.join(root, "captured-base.json") });
-    assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
-    pass(run("git", ["cat-file", "-e", captured], repo, env));
-    write(githubFile, { github: { ...github, baseRefOid: advanced }, checks });
-    write(gateRequest, { ...remotePreflight, collect: true }); pass(preflightCall());
-    assert.equal(json(receiptFile).receipt.base, head, "collector records merge-base, not advanced tip");
-    write(receiptFile, envelope);
-    const rebased = pass(run("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-      "commit-tree", tree, "-p", advanced, "-m", "rebased head"], repo, env)).stdout.trim();
-    pass(run("git", ["update-ref", "refs/heads/delivery", rebased], repo, env));
-    write(githubFile, { github: { ...github, headRefOid: rebased, baseRefOid: advanced }, checks });
-    write(gateRequest, { ...shipRequest, preflight: { ...remotePreflight, head: rebased, collectionId: `preflight-collect:${rebased}:1` },
-      stateFile: path.join(root, "rebased-head.json") });
-    assert.match(shipCall().stdout, /fail: .*ENOENT.*\.json/, "new head has no receipt");
-    pass(run("git", ["update-ref", "refs/heads/delivery", head], repo, env));
-    write(githubFile, { github, checks });
-    const oneShotState = path.join(root, "one-shot-checks.json");
-    write(gateRequest, { ...shipRequest, watch: false, stateFile: oneShotState });
-    write(githubFile, { github, checks: [] });
-    assert.match(shipCall().stdout, /fail: checks not created/);
-    write(githubFile, { github: { ...github, mergeStateStatus: "UNKNOWN" }, checks });
-    assert.match(shipCall().stdout, /fail: mergeability pending/);
-    write(githubFile, { github, checks });
-    const clock = json(oneShotState); clock.startedAt = Date.now() - 31_000; delete clock.evidenceWarnAt; write(oneShotState, clock);
-    const afterExpiry = shipCall();
-    assert.match(afterExpiry.stderr, /warning: evidenceLimitSec/);
-    assert.match(afterExpiry.stdout, /current-head evidence quiet period pending/);
-    assert.match(pass(shipCall()).stdout, /gate ship: pass/);
-
-    const nonBlocking = { ...shipRequest, stateFile: path.join(root, "accepted-red.json"),
-      policy: { nonBlockingChecks: [{ name: "validate", reason: "repository accepts this optional check" }] } };
-    write(githubFile, { github: { ...github, mergeStateStatus: "UNSTABLE" }, checks: checks.map(c => c.name === "validate" ? { ...c, conclusion: "FAILURE" } : c) });
-    write(gateRequest, nonBlocking);
-    assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
-    write(gateRequest, { ...shipRequest, stateFile: path.join(root, "unaccepted-red.json") });
-    assert.match(shipCall().stdout, /gate ship: fail: check validate not green/);
-    write(gateRequest, { ...shipRequest, stateFile: path.join(root, "blocked-green.json") });
-    write(githubFile, { github: { ...github, mergeStateStatus: "BLOCKED" }, checks });
-    assert.match(shipCall().stdout, /gate ship: fail: merge state is not clean/);
-    for (const pendingMode of ["empty", "check", "unstable", "unknown", "unknown-green", "blocked"]) {
-      write(gateRequest, { ...shipRequest, stateFile: path.join(root, `wait-${pendingMode}.json`) });
-      write(githubFile, { github, checks, pendingMode, pendingReads: 1 });
-      assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
-      assert.equal(json(githubFile).pendingReads, 0);
-    }
-    // An expired evidence window warns and remains pending until the required evidence arrives.
-    write(config, { orchestration: { delivery: { quietSec: 0.01, pollSec: 0.01, evidenceLimitSec: 5 } } });
-    for (const state of ["BLOCKED", "UNKNOWN"]) {
-      const pendingChecks = state === "UNKNOWN" ? [] : checks.map(c => c.name === "validate" ? { ...c, status: "IN_PROGRESS", conclusion: null } : c);
-      write(githubFile, { github: { ...github, mergeStateStatus: state, mergeable: state === "UNKNOWN" ? "UNKNOWN" : "MERGEABLE" }, checks: pendingChecks });
-      const waiting = { ...shipRequest, policy: { requiredChecks: ["validate"] }, stateFile: path.join(root, `one-shot-${state}.json`), watch: false };
-      write(gateRequest, waiting);
-      const oneShot = shipCall(); assert.equal(oneShot.status, 1);
-      assert.match(oneShot.stdout, /gate ship: fail: (check validate pending on head|checks not created on head)/);
-      const { evidenceWarnAt: _, ...after } = json(waiting.stateFile);
-      write(waiting.stateFile, { ...after, startedAt: Date.now() - 31_000 });
-      const warned = shipCall();
-      assert.match(warned.stderr, /warning: evidenceLimitSec/);
-      assert.doesNotMatch(warned.stdout, /gate ship: pass:/);
-    }
-    for (const unknown of [{ mergeable: "UNKNOWN" }, { mergeStateStatus: "UNKNOWN" }]) {
-      const waiting = { ...shipRequest, stateFile: path.join(root, `complete-${Object.keys(unknown)[0]}.json`), watch: false };
-      write(githubFile, { github: { ...github, ...unknown }, checks });
-      write(gateRequest, waiting);
-      assert.match(shipCall().stdout, /gate ship: fail: mergeability pending/);
-      const { evidenceWarnAt: _, ...after } = json(waiting.stateFile);
-      write(waiting.stateFile, { ...after, startedAt: Date.now() - 31_000 });
-      const warned = shipCall();
-      assert.match(warned.stderr, /warning: evidenceLimitSec/);
-      assert.doesNotMatch(warned.stdout, /gate ship: pass:/);
-    }
-    write(gateRequest, { ...shipRequest, stateFile: path.join(root, "wait-red.json") });
-    write(githubFile, { github, checks: checks.map(c => c.name === "validate" ? { ...c, conclusion: "FAILURE" } : c) });
-    assert.match(shipCall().stdout, /fail: check validate not green/);
 
     write(path.join(state, "control.json"), { state: "active", halt: false }); writeWatcherFixture(state, env); write(path.join(state, "workers.json"), {});
     const capture = path.join(root, "codex-args.json"), threadReady = path.join(root, "thread-ready");
@@ -778,7 +527,273 @@ const wait=setInterval(()=>{if(fs.existsSync(${JSON.stringify(threadReady)})){cl
     fs.rmSync(root, { recursive: true, force: true });
     if (passed) assert.deepEqual(leaked.map(row => row.command), [], "no fixture child outlives its test");
   }
-});
+}
+
+async function checkInstalledShip(t, { root, runtime, repo, env, state, bin, head, pins, tree, alternate,
+  preflight, gateRequest, preflightCall, receiptFile, envelope, fsmonitor, monitorMarker }) {
+  const github = { headRefOid: head, state: "OPEN", mergeStateStatus: "CLEAN", mergeable: "MERGEABLE", baseRefName: "main", baseRefOid: head, baseRef: { branchProtectionRule: null } };
+  const checks = [
+    { __typename: "CheckRun", name: "validate", status: "COMPLETED", conclusion: "SUCCESS", checkSuite: { commit: { oid: head } } },
+    { __typename: "StatusContext", context: "Devin Review", state: "SUCCESS", createdAt: "2026-09-14T20:17:00Z" },
+    { __typename: "CheckRun", name: "Greptile Review", status: "COMPLETED", conclusion: "SUCCESS", checkSuite: { commit: { oid: head } } },
+  ];
+  const githubFile = path.join(root, "github.json"); write(githubFile, { github, checks });
+  const cli = await startShipCli(githubFile);
+  t.after(() => cli.close());
+  write(path.join(bin, "gh"), cli.script);
+  fs.chmodSync(path.join(bin, "gh"), 0o700);
+  const judgmentFile = path.join(root, "judgment.json"), config = path.join(root, "config.json");
+  write(judgmentFile, { head, preShipReview: "выполнено", readinessCheck: "пройдена", documentation: "без изменений", closures: [], botRemarks: [] });
+  write(config, { orchestration: { delivery: { quietSec: 0.01, pollSec: 0.01, evidenceLimitSec: 30 } } });
+  const shipRequest = { preflight, repo: "fixture/repo", number: 87, attempt: 1, stateFile: path.join(root, "ship-state.json"), judgmentFile, config, watch: true };
+  write(gateRequest, shipRequest);
+  const shipCall = () => run(process.execPath, [path.join(runtime, "gate.mjs"), "ship", "--request", gateRequest], root, env);
+  // Exercise proof failures before even opening the worker judgment file.
+  const proofRequest = { ...shipRequest, judgmentFile: path.join(root, "absent-judgment.json") };
+  write(gateRequest, { ...proofRequest, preflight: undefined });
+  assert.match(shipCall().stdout, /fail: ship requires preflight collect:false/);
+  write(gateRequest, { ...proofRequest, preflight: { ...preflight, collect: true } });
+  assert.match(shipCall().stdout, /fail: ship requires preflight collect:false/);
+  write(gateRequest, proofRequest);
+  fs.unlinkSync(receiptFile);
+  assert.match(shipCall().stdout, /fail: .*ENOENT.*\.json/);
+  // U13 absence must fail ship before judgment without a publishRequest.
+  const registryFile = path.join(state, "workers.json"), registryBefore = fs.existsSync(registryFile) ? fs.readFileSync(registryFile) : null;
+  const launchPins = path.join(state, "dispatch/MONO-998-a1/pins.json");
+  const idea = ideaAttemptFixture(path.join(path.dirname(launchPins), 'snapshot'), 'MONO-998');
+  const boundPins = { ...preflight, idea };
+  write(launchPins, boundPins);
+  const pinsBinding = { file: launchPins, digest: crypto.createHash("sha256").update(fs.readFileSync(launchPins)).digest("hex") };
+  write(registryFile, { "MONO-998": { ...pins, issue: "MONO-998", attempt: 1, stage: "mono-deliver", worktree: repo, pins: pinsBinding, pinsVersion: 0 } });
+  const history = path.join(preflight.evidenceRoot, "history"), savedHistory = history + ".saved";
+  fs.renameSync(history, savedHistory);
+  try {
+    write(gateRequest, { ...proofRequest, preflight: { ...preflight, idea, pins: pinsBinding } });
+    const missing = shipCall(); assert.equal(missing.status, 1); assert.match(missing.stdout, /missing or stale review receipt/u);
+    assert.ok(!missing.stdout.includes("publishRequest") && !missing.stdout.includes("pending"));
+  } finally {
+    fs.renameSync(savedHistory, history);
+    if (registryBefore) fs.writeFileSync(registryFile, registryBefore); else fs.unlinkSync(registryFile);
+  }
+  write(gateRequest, proofRequest);
+  write(receiptFile, envelope);
+  write(githubFile, { github: { ...github, headRefOid: alternate }, checks });
+  assert.match(shipCall().stdout, /fail: preflight request does not match live PR head/);
+  write(githubFile, { github: { ...github, baseRefOid: alternate }, checks });
+  assert.equal(shipCall().status, 1, "unrelated base history refuses");
+  write(githubFile, { github, checks });
+  // The fixture collector owns evidenceRoot; write invalid outputs to test semantic validation too.
+  const saveFixtureReceipt = receipt => write(receiptFile, { receipt });
+  for (const [change, reason] of [
+    [r => { r.head = alternate; }, /missing or stale review receipt\/head\/base/],
+    [r => { r.base = alternate; }, /missing or stale review receipt\/head\/base/],
+    [r => { r.producer = "gate-autoreview-v2"; }, /old receipt format/],
+    [r => { r.review.outcome = "not-converged"; }, /review not-converged \(round 1 of 2\)/],
+    [r => { r.verification.exitCode = 1; }, /verification failed on the reviewed head/],
+    [r => { r.workerVerification.exitCode = 1; }, /receipt workerVerification differs from the request/],
+  ]) {
+    const invalid = structuredClone(envelope.receipt); change(invalid); saveFixtureReceipt(invalid);
+    assert.match(shipCall().stdout, reason);
+  }
+  write(receiptFile, envelope);
+  write(gateRequest, shipRequest);
+  const greenShip = pass(shipCall());
+  assert.match(greenShip.stdout, /^gate ship: pass:/);
+  assert.ok(greenShip.stdout.includes(`preflight receipt: ${fs.realpathSync(receiptFile)}`));
+  assert.equal(json(shipRequest.stateFile).preflightReceipt.path, fs.realpathSync(receiptFile));
+  assert.equal(json(shipRequest.stateFile).preflightReceipt.runId, envelope.receipt.runId);
+
+  // U1: actual installed CLI releases a composed silent bot check at first-green +30m.
+  const silentState = path.join(root, 'silent-bot-state.json');
+  const botClock = path.join(root, 'ship-bot-fixture-repo-87.json');
+  const initialBot = fs.readFileSync(botClock);
+  fs.unlinkSync(botClock); // independent synthetic attempt clock, not a production reset
+  const greenAt = Date.now() - 1_800_001;
+  const silentChecks = checks.map(c => c.name === 'Greptile Review'
+    ? { ...c, status: 'IN_PROGRESS', conclusion: null }
+    : { ...c, completedAt: new Date(greenAt).toISOString(), createdAt: new Date(greenAt).toISOString() });
+  write(githubFile, { github, checks: silentChecks });
+  write(gateRequest, { ...shipRequest, stateFile: silentState });
+  const silent = pass(shipCall()); assert.match(silent.stdout, /Бот: молчал/);
+  assert.equal(json(silentState).bot.startedAt, greenAt);
+  assert.match(pass(shipCall()).stdout, /Бот: молчал/, 'restart never reopens waiting');
+  fs.writeFileSync(botClock, initialBot); write(githubFile, { github, checks });
+
+  // AC4: ship also reads both historical signed receipt shapes under registered pins.
+  for (const populated of [false, true]) {
+    const archive = path.join(preflight.evidenceRoot, "datasets/old.v1.md"); write(archive, "Old archived context.\n");
+    const legacyFields = { reviewDataset: populated ? archive : null, reviewDatasetVersion: populated ? 1 : 0,
+      reviewDatasetDigest: populated ? crypto.createHash("sha256").update(fs.readFileSync(archive)).digest("hex") : null };
+    write(launchPins, { ...boundPins, ...legacyFields });
+    const binding = { file: launchPins, digest: crypto.createHash("sha256").update(fs.readFileSync(launchPins)).digest("hex") };
+    write(registryFile, { "MONO-998": { ...pins, issue: "MONO-998", attempt: 1, stage: "mono-deliver", worktree: repo, pins: binding, pinsVersion: 0 } });
+    const oldReceipt = { ...envelope.receipt, runId: crypto.randomUUID(), idea, pins: binding, reviewDataset: populated ? { source: archive, archive,
+      version: 1, digest: legacyFields.reviewDatasetDigest, copy: ".orchestrator/review-dataset-old.md" } : null };
+    write(path.join(history, `${oldReceipt.runId}.json`), { receipt: oldReceipt });
+    saveFixtureReceipt(oldReceipt);
+    const oldRequest = { ...preflight, idea, pins: binding, reviewDatasetVersion: legacyFields.reviewDatasetVersion,
+      ...(populated ? { reviewDataset: archive } : {}) };
+    const compatibilityShip = { ...shipRequest, preflight: oldRequest, stateFile: path.join(root, `old-shape-${populated}.json`) };
+    write(gateRequest, compatibilityShip); assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
+  }
+  if (registryBefore) fs.writeFileSync(registryFile, registryBefore); else fs.unlinkSync(registryFile);
+  write(receiptFile, envelope);
+
+  for (const status of [403, 404]) {
+    const unavailable = { ...shipRequest, stateFile: path.join(root, `rules-${status}.json`) };
+    write(gateRequest, unavailable);
+    write(githubFile, { github: { ...github, baseRefName: "release/stable" }, checks, rulesStatus: status });
+    assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
+    assert.deepEqual(json(unavailable.stateFile).rules, { available: false, reason: `rules unavailable on this plan/visibility (HTTP ${status})` });
+    write(gateRequest, { ...unavailable, watch: false, policy: { requiredChecks: ["required-missing"] } });
+    assert.match(shipCall().stdout, /required check required-missing absent or pending/);
+  }
+  for (const status of [401, 500]) {
+    const unavailable = { ...shipRequest, stateFile: path.join(root, `rules-refuse-${status}.json`), watch: false };
+    write(gateRequest, unavailable); write(githubFile, { github, checks, rulesStatus: status });
+    assert.ok(shipCall().stdout.includes(`gate ship: fail: GitHub read unavailable (HTTP ${status})`));
+    write(gateRequest, { ...unavailable, stateFile: path.join(root, `rules-recover-${status}.json`), watch: true });
+    write(githubFile, { github, checks, rulesStatus: status, rulesFailuresLeft: 1 });
+    assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
+  }
+  const errorConfig = path.join(root, "rules-timeout-config.json");
+  // Preserve the first HTTP failure until expiry, rather than race another
+  // process startup in the final millisecond of this deliberately short window.
+  write(errorConfig, { orchestration: { delivery: { quietSec: 0.01, pollSec: 1, evidenceLimitSec: 1 } } });
+  const errorState = path.join(root, "rules-timeout.json");
+  const { evidenceWarnAt: _, ...lastEvidence } = json(shipRequest.stateFile);
+  write(errorState, { ...lastEvidence, startedAt: Date.now() - 7201_000 });
+  write(gateRequest, { ...shipRequest, config: errorConfig, stateFile: errorState, watch: false });
+  write(githubFile, { github, checks, rulesStatus: 500 });
+  const failedRead = shipCall();
+  assert.match(failedRead.stdout, /GitHub read unavailable/);
+  assert.match(failedRead.stderr, /warning: evidenceLimitSec/);
+  assert.match(json(errorState).pendingReason, /HTTP 500/);
+  write(githubFile, { github, checks });
+  // A remote base can advance without changing the reviewed diff or PR head.
+  const remoteRepo = path.join(root, "base-remote.git");
+  pass(run("git", ["init", "--bare", remoteRepo], root, env));
+  pass(run("git", ["remote", "add", "origin", remoteRepo], repo, env));
+  pass(run("git", ["push", "origin", `${head}:refs/heads/main`], repo, env));
+  const remotePreflight = { ...preflight, baseRef: "origin/main" };
+  // Fetch needs the trusted global rewrite; reads must keep executable config disabled.
+  const rewriteConfig = path.join(root, "fetch-global-config"), rewriteURL = "mono-fixture://base";
+  write(rewriteConfig, `[url "${remoteRepo}"]\n  insteadOf = ${rewriteURL}\n[core]\n  fsmonitor = ${JSON.stringify(fsmonitor)}\n`);
+  pass(run("git", ["remote", "set-url", "origin", rewriteURL], repo, env));
+  const fetchEnv = { ...env, GIT_CONFIG_GLOBAL: rewriteConfig };
+  pass(run("git", ["-c", "core.fsmonitor=false", "config", "core.fsmonitor", fsmonitor], repo, env));
+  write(gateRequest, remotePreflight);
+  const credentialedCall = installedAdmissionFixture(runtime, gateRequest, root, fetchEnv);
+  const credentialedPreflight = collect => {
+    write(gateRequest, { ...remotePreflight, collect });
+    return credentialedCall();
+  };
+  pass(credentialedPreflight(false));
+  pass(credentialedPreflight(true));
+  assert.equal(fs.existsSync(monitorMarker), false, "global and local fsmonitor remain disabled for reads/fetch");
+  pass(run("git", ["-c", "core.fsmonitor=false", "config", "--unset", "core.fsmonitor"], repo, env));
+  write(receiptFile, envelope);
+  write(gateRequest, remotePreflight);
+  assert.match(preflightCall().stdout, /gate preflight: fail: base fetch failed/);
+  const failedFetch = { ...shipRequest, preflight: remotePreflight, stateFile: path.join(root, "fetch-refusal.json"), watch: false };
+  write(gateRequest, failedFetch);
+  assert.match(shipCall().stdout, /gate ship: fail: base fetch failed/);
+  const fetchWait = { ...failedFetch, config: errorConfig, stateFile: path.join(root, "fetch-pending.json"), watch: false };
+  write(gateRequest, fetchWait);
+  assert.match(shipCall().stdout, /gate ship: fail: base fetch failed/);
+  assert.match(json(fetchWait.stateFile).pendingReason, /base fetch failed/);
+  pass(run("git", ["remote", "set-url", "origin", remoteRepo], repo, env));
+
+  const advanced = pass(run("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+    "commit-tree", tree, "-p", head, "-m", "base advanced"], repo, env)).stdout.trim();
+  pass(run("git", ["push", "origin", `${advanced}:refs/heads/main`], repo, env));
+  assert.equal(pass(run("git", ["rev-parse", "origin/main"], repo, env)).stdout.trim(), advanced);
+  pass(run("git", ["update-ref", "refs/remotes/origin/main", head], repo, env)); // Simulate a stale tracking ref.
+  write(gateRequest, remotePreflight); pass(preflightCall());
+  assert.equal(pass(run("git", ["rev-parse", "origin/main"], repo, env)).stdout.trim(), advanced, "collect:false refreshes the remote base");
+  write(githubFile, { github: { ...github, baseRefOid: advanced }, checks });
+  write(gateRequest, { ...shipRequest, preflight: remotePreflight, stateFile: path.join(root, "advanced-base.json") });
+  assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
+  // A captured base may no longer be reachable from the ref fetched after a force-push.
+  const captured = pass(run("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+    "commit-tree", tree, "-p", advanced, "-m", "captured before force-push"], remoteRepo, env)).stdout.trim();
+  assert.notEqual(run("git", ["cat-file", "-e", captured], repo, env).status, 0);
+  write(githubFile, { github: { ...github, baseRefOid: captured }, checks });
+  write(gateRequest, { ...shipRequest, preflight: remotePreflight, stateFile: path.join(root, "captured-base.json") });
+  assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
+  pass(run("git", ["cat-file", "-e", captured], repo, env));
+  write(githubFile, { github: { ...github, baseRefOid: advanced }, checks });
+  write(gateRequest, { ...remotePreflight, collect: true }); pass(preflightCall());
+  assert.equal(json(receiptFile).receipt.base, head, "collector records merge-base, not advanced tip");
+  write(receiptFile, envelope);
+  const rebased = pass(run("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+    "commit-tree", tree, "-p", advanced, "-m", "rebased head"], repo, env)).stdout.trim();
+  pass(run("git", ["update-ref", "refs/heads/delivery", rebased], repo, env));
+  write(githubFile, { github: { ...github, headRefOid: rebased, baseRefOid: advanced }, checks });
+  write(gateRequest, { ...shipRequest, preflight: { ...remotePreflight, head: rebased, collectionId: `preflight-collect:${rebased}:1` },
+    stateFile: path.join(root, "rebased-head.json") });
+  assert.match(shipCall().stdout, /fail: .*ENOENT.*\.json/, "new head has no receipt");
+  pass(run("git", ["update-ref", "refs/heads/delivery", head], repo, env));
+  write(githubFile, { github, checks });
+  const oneShotState = path.join(root, "one-shot-checks.json");
+  write(gateRequest, { ...shipRequest, watch: false, stateFile: oneShotState });
+  write(githubFile, { github, checks: [] });
+  assert.match(shipCall().stdout, /fail: checks not created/);
+  write(githubFile, { github: { ...github, mergeStateStatus: "UNKNOWN" }, checks });
+  assert.match(shipCall().stdout, /fail: mergeability pending/);
+  write(githubFile, { github, checks });
+  const clock = json(oneShotState); clock.startedAt = Date.now() - 31_000; delete clock.evidenceWarnAt; write(oneShotState, clock);
+  const afterExpiry = shipCall();
+  assert.match(afterExpiry.stderr, /warning: evidenceLimitSec/);
+  assert.match(afterExpiry.stdout, /current-head evidence quiet period pending/);
+  assert.match(pass(shipCall()).stdout, /gate ship: pass/);
+
+  const nonBlocking = { ...shipRequest, stateFile: path.join(root, "accepted-red.json"),
+    policy: { nonBlockingChecks: [{ name: "validate", reason: "repository accepts this optional check" }] } };
+  write(githubFile, { github: { ...github, mergeStateStatus: "UNSTABLE" }, checks: checks.map(c => c.name === "validate" ? { ...c, conclusion: "FAILURE" } : c) });
+  write(gateRequest, nonBlocking);
+  assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
+  write(gateRequest, { ...shipRequest, stateFile: path.join(root, "unaccepted-red.json") });
+  assert.match(shipCall().stdout, /gate ship: fail: check validate not green/);
+  write(gateRequest, { ...shipRequest, stateFile: path.join(root, "blocked-green.json") });
+  write(githubFile, { github: { ...github, mergeStateStatus: "BLOCKED" }, checks });
+  assert.match(shipCall().stdout, /gate ship: fail: merge state is not clean/);
+  for (const pendingMode of ["empty", "check", "unstable", "unknown", "unknown-green", "blocked"]) {
+    write(gateRequest, { ...shipRequest, stateFile: path.join(root, `wait-${pendingMode}.json`) });
+    write(githubFile, { github, checks, pendingMode, pendingReads: 1 });
+    assert.match(pass(shipCall()).stdout, /^gate ship: pass:/);
+    assert.equal(json(githubFile).pendingReads, 0);
+  }
+  // An expired evidence window warns and remains pending until the required evidence arrives.
+  write(config, { orchestration: { delivery: { quietSec: 0.01, pollSec: 0.01, evidenceLimitSec: 5 } } });
+  for (const state of ["BLOCKED", "UNKNOWN"]) {
+    const pendingChecks = state === "UNKNOWN" ? [] : checks.map(c => c.name === "validate" ? { ...c, status: "IN_PROGRESS", conclusion: null } : c);
+    write(githubFile, { github: { ...github, mergeStateStatus: state, mergeable: state === "UNKNOWN" ? "UNKNOWN" : "MERGEABLE" }, checks: pendingChecks });
+    const waiting = { ...shipRequest, policy: { requiredChecks: ["validate"] }, stateFile: path.join(root, `one-shot-${state}.json`), watch: false };
+    write(gateRequest, waiting);
+    const oneShot = shipCall(); assert.equal(oneShot.status, 1);
+    assert.match(oneShot.stdout, /gate ship: fail: (check validate pending on head|checks not created on head)/);
+    const { evidenceWarnAt: _, ...after } = json(waiting.stateFile);
+    write(waiting.stateFile, { ...after, startedAt: Date.now() - 31_000 });
+    const warned = shipCall();
+    assert.match(warned.stderr, /warning: evidenceLimitSec/);
+    assert.doesNotMatch(warned.stdout, /gate ship: pass:/);
+  }
+  for (const unknown of [{ mergeable: "UNKNOWN" }, { mergeStateStatus: "UNKNOWN" }]) {
+    const waiting = { ...shipRequest, stateFile: path.join(root, `complete-${Object.keys(unknown)[0]}.json`), watch: false };
+    write(githubFile, { github: { ...github, ...unknown }, checks });
+    write(gateRequest, waiting);
+    assert.match(shipCall().stdout, /gate ship: fail: mergeability pending/);
+    const { evidenceWarnAt: _, ...after } = json(waiting.stateFile);
+    write(waiting.stateFile, { ...after, startedAt: Date.now() - 31_000 });
+    const warned = shipCall();
+    assert.match(warned.stderr, /warning: evidenceLimitSec/);
+    assert.doesNotMatch(warned.stdout, /gate ship: pass:/);
+  }
+  write(gateRequest, { ...shipRequest, stateFile: path.join(root, "wait-red.json") });
+  write(githubFile, { github, checks: checks.map(c => c.name === "validate" ? { ...c, conclusion: "FAILURE" } : c) });
+  assert.match(shipCall().stdout, /fail: check validate not green/);
+}
 
 function jsonFromRun(result) { return JSON.parse(result.stdout); }
 
