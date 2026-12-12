@@ -179,6 +179,26 @@ test('processTable reports the current process uid and start identity', t => {
   assert.ok(self.procStart);
 });
 
+test('processTable accepts a negative uid such as macOS nobody (-2)', t => {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ps-negative-uid-'));
+  t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
+  // A system daemon running as nobody prints uid -2; one such row must not hide the whole table.
+  fs.writeFileSync(path.join(bin, 'ps'), `#!/usr/bin/env node
+const a = process.argv.slice(2).join(' ');
+const start = 'Sat Dec 12 10:00:00 2026';
+if (a.includes('pid=,ppid=')) console.log('  1 0 1 Ss -2 ' + start + '\\n  ${process.pid} 1 ${process.pid} S ${process.getuid()} ' + start);
+else console.log('  1 ' + start + '\\n  ${process.pid} ' + start);
+`);
+  fs.chmodSync(path.join(bin, 'ps'), 0o755);
+  const runtime = pathToFileURL(path.resolve('scripts/runtime.mjs')).href;
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e',
+    `import { processTable } from ${JSON.stringify(runtime)}; console.log(JSON.stringify(processTable().map(r => [r.pid, r.uid])));`],
+    { encoding: 'utf8', env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH } });
+  if (/EPERM|EACCES/.test(result.stderr)) return t.skip('sandbox does not allow the process probe');
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), [[1, -2], [process.pid, process.getuid()]]);
+});
+
 test('installs the released version in every auto-discovered profile and Codex; verifies fresh sessions before unhalt', async t => {
   const f = fixture(t), result = await f.run();
   assert.equal(result.outcome, 'installed', JSON.stringify(result));

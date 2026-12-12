@@ -1,1 +1,0 @@
-- MONO-733: Run Mono's code reviewer on gpt-6.3-astra; GPT models below 6.3 are no longer used in Mono's own settings.
