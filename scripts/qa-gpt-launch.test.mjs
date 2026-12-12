@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { test } from 'node:test';
+import { test } from './test-fixtures/shard.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
 import { writeQaFixtureInputs } from './fixtures/qa-publication.mjs';
