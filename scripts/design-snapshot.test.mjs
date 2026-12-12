@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { test } from 'node:test';
+import { test } from './test-fixtures/shard.mjs';
 import { copyDesignSnapshot } from './orchestrator/design-snapshot.mjs';
 import { screenCheckPinned } from './orchestrator/dispatch.mjs';
 import { compositionFixture, legacyImages } from './test-fixtures/design-gate.mjs';
