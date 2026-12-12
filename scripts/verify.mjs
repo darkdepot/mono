@@ -188,21 +188,29 @@ const units = steps.flatMap((step) => step.shards === undefined
 // them first on different runners and leave one of the three outer queues
 // free there. The plan never depends on the CPU count of the calculating host.
 const PLAN_QUEUES = 3;
-const busy = new Set(["delivery-runtime-2", "delivery-runtime-3", "qa", "validate-workflow-3"]);
+const busy = new Set(["delivery-runtime-2", "delivery-runtime-3", "qa", "validate-workflow-3", "validate-workflow-5"]);
+// Several files run concurrently inside one Node test step. When two runners
+// could both start it immediately, prefer the one launching fewer such groups.
+const nested = new Set(["delivery-runtime", "code-review", "skills", "session-audit", "idea-gates", "settings"]);
 function plan(machines = 1) {
   const order = [...units].sort((left, right) =>
     Number(busy.has(right.id)) - Number(busy.has(left.id)) ||
     right.weight - left.weight || left.id.localeCompare(right.id));
   const queues = Array.from({ length: machines }, () => Array(PLAN_QUEUES).fill(0));
+  const launching = Array(machines).fill(0);
   const total = (loads) => loads.reduce((sum, load) => sum + load, 0);
   const machineOf = new Map();
   for (const step of order) {
+    const parallel = busy.has(step.id) || nested.has(step.step);
     let best = 0;
     for (let machine = 1; machine < machines; machine += 1) {
       const [low, bestLow] = [Math.min(...queues[machine]), Math.min(...queues[best])];
-      if (low < bestLow || (low === bestLow && total(queues[machine]) < total(queues[best]))) best = machine;
+      if (low === 0 && bestLow === 0 && parallel && launching[machine] !== launching[best]) {
+        if (launching[machine] < launching[best]) best = machine;
+      } else if (low < bestLow || (low === bestLow && total(queues[machine]) < total(queues[best]))) best = machine;
     }
     const loads = queues[best];
+    if (parallel && Math.min(...loads) === 0) launching[best] += 1;
     if (busy.has(step.id) && total(loads) === 0) loads.pop();
     loads[loads.indexOf(Math.min(...loads))] += step.weight;
     machineOf.set(step.id, best + 1);
