@@ -1,0 +1,1 @@
+- MONO-773: Validation starts installed orchestrator scenarios independently and distributes review tests across seven shards with coverage reports.
