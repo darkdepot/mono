@@ -48,5 +48,27 @@ export function test(...args) {
   return undefined;
 }
 
+// Splits a script's named sections ({ name, weight, run }) the same way: under
+// MONO_TEST_SHARD=k/n the heaviest section goes to the lightest of n bins and
+// this process keeps bin k, in the original order. Each section counts as one
+// registration in the shard report.
+export function shardSections(sections) {
+  const names = new Set(sections.map((section) => section.name));
+  if (names.size !== sections.length || sections.some((section) => !(section.weight > 0))) throw new Error("sections need unique names and positive weights");
+  let mine = new Set(sections.map((section) => section.name));
+  if (shard) {
+    const bins = Array.from({ length: shard.n }, () => ({ load: 0, names: new Set() }));
+    for (const section of [...sections].sort((left, right) => right.weight - left.weight || left.name.localeCompare(right.name))) {
+      const bin = bins.reduce((best, candidate) => (candidate.load < best.load ? candidate : best));
+      bin.load += section.weight;
+      bin.names.add(section.name);
+    }
+    mine = bins[shard.k - 1].names;
+  }
+  total += sections.length;
+  kept += mine.size;
+  return sections.filter((section) => mine.has(section.name));
+}
+
 export const { before, after, beforeEach, afterEach, mock } = nodeTest;
 export default test;

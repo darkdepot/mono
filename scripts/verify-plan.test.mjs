@@ -182,3 +182,28 @@ for (let index = 0; index < 7; index += 1) test(\`case \${index}\`, (t) => t.tes
   const bad = spawnSync(process.execPath, ["--test", file], { cwd: scratch, env: badEnv, encoding: "utf8" });
   assert.notEqual(bad.status, 0, "an impossible shard fails instead of running nothing");
 });
+
+test("named sections split by weight so the shards run each section exactly once", (t) => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-shard-sections-"));
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const helper = new URL("./test-fixtures/shard.mjs", import.meta.url).href;
+  const script = path.join(scratch, "sections.mjs");
+  fs.writeFileSync(script, `import { shardSections } from ${JSON.stringify(helper)};
+const list = [["a", 50], ["b", 10], ["c", 30], ["d", 5], ["e", 5]].map(([name, weight]) => ({ name, weight, run: () => {} }));
+console.log(shardSections(list).map((section) => section.name).join(","));
+console.log(process.env.MONO_TEST_SHARD ?? "cleared");
+`);
+  const run = (shard) => {
+    const env = { ...process.env, MONO_TEST_SHARD: shard, MONO_TEST_SHARD_REPORT: path.join(scratch, shard.replace("/", "-")) };
+    const result = spawnSync(process.execPath, [script], { cwd: scratch, env, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    const [names, leaked] = result.stdout.trim().split("\n");
+    assert.equal(leaked, "cleared", "children never inherit the split");
+    const [report] = fs.readdirSync(env.MONO_TEST_SHARD_REPORT).map((name) => JSON.parse(fs.readFileSync(path.join(env.MONO_TEST_SHARD_REPORT, name), "utf8")));
+    return { names: names ? names.split(",") : [], report };
+  };
+  const shards = ["1/3", "2/3", "3/3"].map(run);
+  assert.deepEqual(shards.map((shard) => shard.names), [["a"], ["c"], ["b", "d", "e"]]);
+  assert.ok(shards.every((shard) => shard.report.total === 5));
+  assert.equal(shards.reduce((sum, shard) => sum + shard.report.kept, 0), 5);
+});
