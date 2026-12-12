@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { before, after, test } from './test-fixtures/shard.mjs';
-import { standalone, startDeployCli } from './test-fixtures/deploy-cli-worker.mjs';
+import { standalone, startDeployCli } from './test-fixtures/cli-worker.mjs';
 import { fileURLToPath } from 'node:url';
 import { runDeploy, performIntent, afterShip } from './deploy.mjs';
 import { affected } from './deploy-config.mjs';

@@ -1,0 +1,1 @@
+- MONO-760: The installed Ship test reuses its GitHub fixture handler while exercising each CLI request and every state transition.

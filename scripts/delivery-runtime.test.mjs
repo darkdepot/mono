@@ -11,6 +11,7 @@ import path from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { spawnSync, execFileSync } from "node:child_process";
 import { test } from "./test-fixtures/shard.mjs";
+import { startShipCli } from "./test-fixtures/cli-worker.mjs";
 import { installReviewClis, setReview, reviewCalls, reviewFinding } from "./test-fixtures/review-clis.mjs";
 import { guardScratch, ownerWatchdog, reapScratch } from "./test-fixtures/fixture-processes.mjs";
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
@@ -91,7 +92,7 @@ test("standalone read-budget CLI exits nonzero only in strict mode on an oversiz
   assert.match(advisory.stdout, /^Read budget: .*WARNING$/m);
 });
 
-test("clean installed runtime: tool evidence, spawn/resume, halt, attempts and durable ack", async () => {
+test("clean installed runtime: tool evidence, spawn/resume, halt, attempts and durable ack", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-delivery-installed-"));
   guardScratch(root);
   const skills = path.join(root, "skills"), state = path.join(root, "orchestrator"), repo = path.join(root, "repo"), bin = path.join(root, "bin");
@@ -332,36 +333,10 @@ test("clean installed runtime: tool evidence, spawn/resume, halt, attempts and d
       { __typename: "CheckRun", name: "Greptile Review", status: "COMPLETED", conclusion: "SUCCESS", checkSuite: { commit: { oid: head } } },
     ];
     const githubFile = path.join(root, "github.json"); write(githubFile, { github, checks });
-    write(path.join(bin, "gh"), `#!/usr/bin/env node
-const fs=require('node:fs');const a=process.argv.slice(2);const data=JSON.parse(fs.readFileSync(${JSON.stringify(githubFile)},'utf8'));
-const connection=nodes=>({nodes,pageInfo:{hasNextPage:false,endCursor:null}});const q=a.find(v=>v.startsWith('query='))||'';let result;
-if(a.includes('user'))result={login:'worker'};
-else if(a.includes('--slurp'))result=[[]];
-else if(a.some(v=>v.includes('/rules/branches/'))){
-if(a.some(v=>v.includes('%2F'))){console.error('branch slash must remain a path separator');process.exit(1);}
-if(data.rulesStatus){
-const status=data.rulesStatus;
-if(data.rulesFailuresLeft>0){data.rulesFailuresLeft--;if(!data.rulesFailuresLeft)delete data.rulesStatus;fs.writeFileSync(${JSON.stringify(githubFile)},JSON.stringify(data));}
-console.log(JSON.stringify({status:String(status),message:'fixture rules unavailable'}));console.error('gh: fixture rules unavailable (HTTP '+status+')');process.exit(1);
-}
-result=[];
-}
-else if(q.includes('statusCheckRollup')){
-let checks=data.checks;
-if(data.pendingReads>0){
-checks=data.pendingMode==='unknown-green'?checks:['empty','unknown'].includes(data.pendingMode)?[]:checks.map(c=>c.name==='validate'?{...c,status:'IN_PROGRESS',conclusion:null}:c);
-data.pendingReads--;data.pendingMerge=data.pendingMode==='blocked'?'BLOCKED':data.pendingMode==='unstable'?'UNSTABLE':['unknown','unknown-green'].includes(data.pendingMode)?'UNKNOWN':null;fs.writeFileSync(${JSON.stringify(githubFile)},JSON.stringify(data));
-}
-result={data:{repository:{object:{statusCheckRollup:{contexts:connection(checks)}}}}};
-}
-else if(q.includes('reviewThreads'))result={data:{repository:{pullRequest:{reviewThreads:connection([])}}}};
-else {
-let pr=data.pendingMerge?{...data.github,mergeStateStatus:data.pendingMerge,mergeable:data.pendingMerge==='UNKNOWN'?'UNKNOWN':data.github.mergeable}:data.github;
-if(data.pendingReads===0&&data.pendingMerge){delete data.pendingMerge;fs.writeFileSync(${JSON.stringify(githubFile)},JSON.stringify(data));}
-result={data:{repository:{pullRequest:pr}}};
-}
-console.log(JSON.stringify(result));
-`); fs.chmodSync(path.join(bin, "gh"), 0o700);
+    const cli = await startShipCli(githubFile);
+    t.after(() => cli.close());
+    write(path.join(bin, "gh"), cli.script);
+    fs.chmodSync(path.join(bin, "gh"), 0o700);
     const judgmentFile = path.join(root, "judgment.json"), config = path.join(root, "config.json");
     write(judgmentFile, { head, preShipReview: "выполнено", readinessCheck: "пройдена", documentation: "без изменений", closures: [], botRemarks: [] });
     write(config, { orchestration: { delivery: { quietSec: 0.01, pollSec: 0.01, evidenceLimitSec: 30 } } });

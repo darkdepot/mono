@@ -8,8 +8,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { MessageChannel, Worker, parentPort, receiveMessageOnPort, workerData } from 'node:worker_threads';
 import { deployReply } from './deploy-cli.mjs';
+import { shipReply } from './ship-cli.mjs';
 
-if (workerData?.deploySocket) {
+if (workerData?.fixtureSocket) {
   // Only the test thread can register fixture files. Drain the port before
   // each synchronous CLI call, independent of socket vs message event order.
   const files = new Map();
@@ -30,43 +31,55 @@ if (workerData?.deploySocket) {
     client.on('end', () => {
       const [key, script, ...args] = request.split('\0');
       try {
-        const { status, out, err } = deployReply(registeredFile(key), process.cwd(), path.basename(script), args);
+        const { status, out, err } = workerData.shipFile
+          ? shipReply(workerData.shipFile, args)
+          : deployReply(registeredFile(key), process.cwd(), path.basename(script), args);
         client.end([status, out, err].join('\0'));
       } catch (error) {
         client.end(['2', '', error.stack].join('\0'));
       }
     });
   });
-  server.listen(workerData.deploySocket, () => parentPort.postMessage('ready'));
+  server.listen(workerData.fixtureSocket, () => parentPort.postMessage('ready'));
 }
 
 // Restricted local verification can lack a Unix socket or a Perl interpreter.
 // In that case each command starts Node with the very same response generator.
-export const standalone = {
-  script: `#!/usr/bin/env node
+function standaloneCli(shipFile) {
+  const handler = shipFile ? 'shipReply' : 'deployReply';
+  const module = new URL(shipFile ? './ship-cli.mjs' : './deploy-cli.mjs', import.meta.url);
+  const params = shipFile ? JSON.stringify(shipFile) : 'process.env.MONO_DEPLOY_FIXTURE, process.cwd(), path.basename(process.argv[1])';
+  return {
+    script: `#!/usr/bin/env node
 const path = require('node:path');
-import(${JSON.stringify(new URL('./deploy-cli.mjs', import.meta.url).href)}).then(({ deployReply }) => {
-  const { status, out, err } = deployReply(process.env.MONO_DEPLOY_FIXTURE, process.cwd(), path.basename(process.argv[1]), process.argv.slice(2));
+import(${JSON.stringify(module.href)}).then(({ ${handler} }) => {
+  const { status, out, err } = ${handler}(${params}, process.argv.slice(2));
   process.stdout.write(out);
   process.stderr.write(err);
   process.exitCode = status;
 });
 `,
-  close() {},
-  register() {},
-};
+    close() {},
+    register() {},
+  };
+}
 
-export async function startDeployCli() {
-  if (!fs.existsSync('/usr/bin/perl')) return standalone;
+export const standalone = standaloneCli();
+export const startDeployCli = () => startCli();
+export const startShipCli = file => startCli(file);
+
+async function startCli(shipFile) {
+  const fallback = shipFile ? standaloneCli(shipFile) : standalone;
+  if (!fs.existsSync('/usr/bin/perl')) return fallback;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-deploy-cli-'));
   const socket = path.join(dir, 'cli.sock');
   if (Buffer.byteLength(socket) >= 100) {
     fs.rmdirSync(dir);
-    return standalone;
+    return fallback;
   }
   const { port1, port2 } = new MessageChannel();
   const worker = new Worker(new URL(import.meta.url), {
-    workerData: { deploySocket: socket, registration: port2 }, transferList: [port2],
+    workerData: { fixtureSocket: socket, shipFile, registration: port2 }, transferList: [port2],
   });
   const close = async () => {
     port1.close();
@@ -77,7 +90,7 @@ export async function startDeployCli() {
     await once(worker, 'message');
   } catch (error) {
     await close();
-    if (['EPERM', 'EACCES'].includes(error.code)) return standalone;
+    if (['EPERM', 'EACCES'].includes(error.code)) return fallback;
     throw error;
   }
   // NUL separates arguments without shell parsing or losing empty strings.
@@ -94,7 +107,7 @@ while (length($input)) {
 shutdown($s, 1) or die $!;
 local $/;
 my ($status, $out, $err) = split /\\0/, <$s>, 3;
-die "invalid deploy CLI reply" unless defined $err;
+die "invalid fixture CLI reply" unless defined $err;
 print STDOUT $out;
 print STDERR $err;
 exit $status;
