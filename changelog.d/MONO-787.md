@@ -1,0 +1,1 @@
+- MONO-787: Validation runs up to four independent groups per runner, retaining lower limits for long checks and nested workers.

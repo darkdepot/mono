@@ -185,10 +185,10 @@ const units = steps.flatMap((step) => step.shards === undefined
     shard: { k: index + 1, n: step.shards },
   })));
 
-// The busiest groups start several CPU-bound children on their own. Place
-// them first on different runners and leave one of the three outer queues
-// free there. The plan never depends on the CPU count of the calculating host.
-const PLAN_QUEUES = 3;
+// Start the busiest groups on separate runners. They already launch several
+// children, so give them one neighbour. Long individual checks get two.
+// The plan never depends on the CPU count of the calculating host.
+const PLAN_QUEUES = 4;
 const busy = new Set(["delivery-runtime-2", "delivery-runtime-3", "validate-workflow-3", "validate-workflow-5"]);
 // Several files run concurrently inside one Node test step. When two runners
 // could both start it immediately, prefer the one launching fewer such groups.
@@ -212,7 +212,10 @@ function plan(machines = 1) {
     }
     const loads = queues[best];
     if (parallel && Math.min(...loads) === 0) launching[best] += 1;
-    if (busy.has(step.id) && total(loads) === 0) loads.pop();
+    if (total(loads) === 0) {
+      if (busy.has(step.id)) loads.length = 2;
+      else if (step.weight >= 35) loads.length = 3;
+    }
     loads[loads.indexOf(Math.min(...loads))] += step.weight;
     machineOf.set(step.id, best + 1);
   }

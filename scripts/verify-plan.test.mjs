@@ -58,7 +58,10 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
     const split = splits.get(machines);
     const heavy = split.units.filter(unit => busy.includes(unit.id));
     assert.equal(new Set(heavy.map(unit => unit.machine)).size, busy.length);
-    assert.equal(split.parallelism.filter(value => value === 3).length, machines - busy.length);
+    const long = split.units.filter(unit => !busy.includes(unit.id) && unit.weight >= 35);
+    assert.ok(long.length > 0);
+    assert.ok(long.every(unit => split.parallelism[unit.machine - 1] === 3));
+    assert.equal(split.parallelism.filter(value => value === 4).length, machines - busy.length - long.length);
     for (const unit of heavy) {
       assert.equal(split.parallelism[unit.machine - 1], 2);
       const [first, second] = split.units.filter(other => other.machine === unit.machine);
