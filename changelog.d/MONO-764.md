@@ -1,0 +1,1 @@
+- MONO-764: Each AE6 scratch tree runs the eight helper hook cases once and rechecks their results for every document mutation. A changed hook runs the cases again.
