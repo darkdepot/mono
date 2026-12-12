@@ -1,5 +1,6 @@
 // Each invocation rereads its own fixture and appends the full argument vector.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
@@ -74,7 +75,14 @@ export function deployReply(file, cwd, name, a) {
    if(s.vercelError&&(!s.vercelErrorOn||a.includes(s.vercelErrorOn))) return fail(s.vercelError);
    if(a[0]==='rollback'||a[0]==='promote') { if(s.actionUnknown) return send({}); s.domain=s.deployments[a[1]]; s.project.autoAssignCustomDomains=a[0]==='promote'; s.project.targets.production=s.domain; return send({}); }
    const endpoint=a[1];
-   if(endpoint==='/v13/deployments' && a.includes('POST')) { s.retryBody=JSON.parse(fs.readFileSync(path.resolve(cwd,a[a.indexOf('--input')+1]))); const d={...s.deployments.new,id:'repeated',createdAt:s.clock,readyState:s.repeatState||'READY'}; s.deployments.repeated=d; s.project.latestDeployments=[d]; if(s.repeatDomain) s.domain=d; return send(d); }
+   if(endpoint==='/v13/deployments' && a.includes('POST')) {
+    const input = a[a.indexOf('--input') + 1];
+    const dir = path.basename(path.dirname(input));
+    const body = path.join(os.tmpdir(), dir, 'body.json');
+    if (!/^mono-deploy-[a-zA-Z0-9]{6}$/.test(dir) || input !== body ||
+        !fs.lstatSync(path.dirname(body)).isDirectory() || !fs.lstatSync(body).isFile()) return fail('unexpected deployment input');
+    s.retryBody = JSON.parse(fs.readFileSync(body));
+    const d={...s.deployments.new,id:'repeated',createdAt:s.clock,readyState:s.repeatState||'READY'}; s.deployments.repeated=d; s.project.latestDeployments=[d]; if(s.repeatDomain) s.domain=d; return send(d); }
    if(endpoint.startsWith('/v9/projects/')) {if(s.flagSequence?.length) s.project.autoAssignCustomDomains=s.flagSequence.shift(); return send(s.project);}
    if(endpoint.includes('/v13/deployments/probe.vercel.app')) {if(s.unread)return fail('login expired'); if(s.originalOnDomain&&s.retryBody)s.domain=s.deployments.new; return send(s.domain);}
    if(endpoint.includes('/v13/deployments/second.vercel.app')) return send(s.secondDomain);

@@ -38,6 +38,7 @@ after(async () => { await cli?.close(); });
 function fixture(t, targets = [web], { legacyQa = true } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-deploy-test-'));
   const file = path.join(root, 'fake.json'), config = path.join(root, 'config.json');
+  cli.register(file);
   const baseline = { ...vercelFixture('06-domain-read-before-rollback'), id: 'old', url: 'old.vercel.app', projectId: 'prj_probe', meta: { githubCommitSha: OLD }, gitSource: { sha: OLD } };
   const fresh = { ...vercelFixture('11-new-deploy-ready-staged'), id: 'new', url: 'new.vercel.app', projectId: 'prj_probe', readySubstate: 'PROMOTED', createdAt: T, meta: { githubCommitSha: M }, gitSource: { sha: M } };
   const project = { ...vercelFixture('05-project-before-rollback'), id: 'prj_probe', name: 'probe', link: { repoId: 123, productionBranch: 'main' }, latestDeployments: [], targets: { production: baseline } };
@@ -2342,6 +2343,16 @@ test('MONO-623: a review submitted on a new head before its Ship is early, and a
 
 test('deploy CLI fixtures preserve raw arguments, status and both output streams', t => {
   const f = fixture(t);
+  if (cli !== standalone) {
+    const foreign = path.join(f.root, 'foreign.json');
+    fs.copyFileSync(f.file, foreign);
+    const result = spawnSync(path.join(f.root, 'gh'), ['api', 'user'], {
+      encoding: 'utf8', env: { ...process.env, MONO_DEPLOY_FIXTURE: foreign },
+    });
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /unregistered deploy fixture/);
+    assert.deepEqual(JSON.parse(fs.readFileSync(foreign)).calls, []);
+  }
   const args = ['api', 'user', 'Привет\n$VAR', '', ''];
   for (const { script } of [cli, standalone]) {
     const command = path.join(f.root, 'gh');

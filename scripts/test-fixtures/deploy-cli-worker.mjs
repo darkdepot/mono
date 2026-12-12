@@ -6,19 +6,31 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { Worker, parentPort, workerData } from 'node:worker_threads';
+import { MessageChannel, Worker, parentPort, receiveMessageOnPort, workerData } from 'node:worker_threads';
 import { deployReply } from './deploy-cli.mjs';
 
 if (workerData?.deploySocket) {
+  // Only the test thread can register fixture files. Drain the port before
+  // each synchronous CLI call, independent of socket vs message event order.
+  const files = new Map();
+  function registeredFile(key) {
+    let entry;
+    while ((entry = receiveMessageOnPort(workerData.registration))) {
+      const file = entry.message;
+      files.set(file, file);
+    }
+    if (!files.has(key)) throw new Error('unregistered deploy fixture');
+    return files.get(key);
+  }
   const server = net.createServer({ allowHalfOpen: true }, client => {
     let request = '';
     client.setEncoding('utf8');
     client.on('data', chunk => { request += chunk; });
     client.on('error', () => client.destroy());
     client.on('end', () => {
-      const [file, cwd, script, ...args] = request.split('\0');
+      const [key, script, ...args] = request.split('\0');
       try {
-        const { status, out, err } = deployReply(file, cwd, path.basename(script), args);
+        const { status, out, err } = deployReply(registeredFile(key), process.cwd(), path.basename(script), args);
         client.end([status, out, err].join('\0'));
       } catch (error) {
         client.end(['2', '', error.stack].join('\0'));
@@ -41,6 +53,7 @@ import(${JSON.stringify(new URL('./deploy-cli.mjs', import.meta.url).href)}).the
 });
 `,
   close() {},
+  register() {},
 };
 
 export async function startDeployCli() {
@@ -51,8 +64,12 @@ export async function startDeployCli() {
     fs.rmdirSync(dir);
     return standalone;
   }
-  const worker = new Worker(new URL(import.meta.url), { workerData: { deploySocket: socket } });
+  const { port1, port2 } = new MessageChannel();
+  const worker = new Worker(new URL(import.meta.url), {
+    workerData: { deploySocket: socket, registration: port2 }, transferList: [port2],
+  });
   const close = async () => {
+    port1.close();
     await worker.terminate();
     fs.rmSync(dir, { recursive: true, force: true });
   };
@@ -67,10 +84,9 @@ export async function startDeployCli() {
   // The socket lives in this process's private (0700) temp directory.
   const script = `#!/usr/bin/perl
 use Socket;
-use Cwd;
 socket(my $s, AF_UNIX, SOCK_STREAM, 0) or die $!;
 connect($s, sockaddr_un(pack("H*", "${Buffer.from(socket).toString('hex')}"))) or die $!;
-my $input = join("\\0", $ENV{MONO_DEPLOY_FIXTURE}, getcwd(), $0, @ARGV);
+my $input = join("\\0", $ENV{MONO_DEPLOY_FIXTURE}, $0, @ARGV);
 while (length($input)) {
   my $n = syswrite($s, $input) or die $!;
   substr($input, 0, $n, "");
@@ -83,5 +99,5 @@ print STDOUT $out;
 print STDERR $err;
 exit $status;
 `;
-  return { script, close };
+  return { script, close, register: file => port1.postMessage(file) };
 }
