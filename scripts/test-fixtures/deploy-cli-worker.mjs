@@ -1,0 +1,103 @@
+// Keep a real executable on PATH for every gh/vercel request. Only the mock
+// response generator is reused. It runs off the test thread because the code
+// under test blocks that thread in execFileSync. No TCP listener or network.
+import { once } from 'node:events';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { MessageChannel, Worker, parentPort, receiveMessageOnPort, workerData } from 'node:worker_threads';
+import { deployReply } from './deploy-cli.mjs';
+
+if (workerData?.deploySocket) {
+  // Only the test thread can register fixture files. Drain the port before
+  // each synchronous CLI call, independent of socket vs message event order.
+  const files = new Map();
+  function registeredFile(key) {
+    let entry;
+    while ((entry = receiveMessageOnPort(workerData.registration))) {
+      const file = entry.message;
+      files.set(file, file);
+    }
+    if (!files.has(key)) throw new Error('unregistered deploy fixture');
+    return files.get(key);
+  }
+  const server = net.createServer({ allowHalfOpen: true }, client => {
+    let request = '';
+    client.setEncoding('utf8');
+    client.on('data', chunk => { request += chunk; });
+    client.on('error', () => client.destroy());
+    client.on('end', () => {
+      const [key, script, ...args] = request.split('\0');
+      try {
+        const { status, out, err } = deployReply(registeredFile(key), process.cwd(), path.basename(script), args);
+        client.end([status, out, err].join('\0'));
+      } catch (error) {
+        client.end(['2', '', error.stack].join('\0'));
+      }
+    });
+  });
+  server.listen(workerData.deploySocket, () => parentPort.postMessage('ready'));
+}
+
+// Restricted local verification can lack a Unix socket or a Perl interpreter.
+// In that case each command starts Node with the very same response generator.
+export const standalone = {
+  script: `#!/usr/bin/env node
+const path = require('node:path');
+import(${JSON.stringify(new URL('./deploy-cli.mjs', import.meta.url).href)}).then(({ deployReply }) => {
+  const { status, out, err } = deployReply(process.env.MONO_DEPLOY_FIXTURE, process.cwd(), path.basename(process.argv[1]), process.argv.slice(2));
+  process.stdout.write(out);
+  process.stderr.write(err);
+  process.exitCode = status;
+});
+`,
+  close() {},
+  register() {},
+};
+
+export async function startDeployCli() {
+  if (!fs.existsSync('/usr/bin/perl')) return standalone;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-deploy-cli-'));
+  const socket = path.join(dir, 'cli.sock');
+  if (Buffer.byteLength(socket) >= 100) {
+    fs.rmdirSync(dir);
+    return standalone;
+  }
+  const { port1, port2 } = new MessageChannel();
+  const worker = new Worker(new URL(import.meta.url), {
+    workerData: { deploySocket: socket, registration: port2 }, transferList: [port2],
+  });
+  const close = async () => {
+    port1.close();
+    await worker.terminate();
+    fs.rmSync(dir, { recursive: true, force: true });
+  };
+  try {
+    await once(worker, 'message');
+  } catch (error) {
+    await close();
+    if (['EPERM', 'EACCES'].includes(error.code)) return standalone;
+    throw error;
+  }
+  // NUL separates arguments without shell parsing or losing empty strings.
+  // The socket lives in this process's private (0700) temp directory.
+  const script = `#!/usr/bin/perl
+use Socket;
+socket(my $s, AF_UNIX, SOCK_STREAM, 0) or die $!;
+connect($s, sockaddr_un(pack("H*", "${Buffer.from(socket).toString('hex')}"))) or die $!;
+my $input = join("\\0", $ENV{MONO_DEPLOY_FIXTURE}, $0, @ARGV);
+while (length($input)) {
+  my $n = syswrite($s, $input) or die $!;
+  substr($input, 0, $n, "");
+}
+shutdown($s, 1) or die $!;
+local $/;
+my ($status, $out, $err) = split /\\0/, <$s>, 3;
+die "invalid deploy CLI reply" unless defined $err;
+print STDOUT $out;
+print STDERR $err;
+exit $status;
+`;
+  return { script, close, register: file => port1.postMessage(file) };
+}
