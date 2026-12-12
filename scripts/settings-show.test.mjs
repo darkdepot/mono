@@ -14,8 +14,7 @@ const own = path.resolve(import.meta.dirname, '..');
 const defaults = packDefaults();
 const model = (role, family) => defaults.models.roles[role][family].model;
 const effort = (role, family) => defaults.models.roles[role][family].effort;
-// A model the next pack releases for the code reviewer: another name from the defaults file.
-const nextReviewer = defaults.models.roles['worker-default'].gpt.model;
+const nextReviewer = 'gpt-fixture-review-next';
 const legacyWorker = defaults.models.legacyNames['worker-default'].gpt.at(-1);
 const pairings = config => ['autoreview', 'code-review'].flatMap(reviewerRole => runtime.requiredPairings(config, { reviewerRole }))
   .map(pair => ({ ...pair, linearDecision: 'https://linear.app/fixture/issue/FIX-1#comment-1', by: 'fixture', date: '2026-11-27' }));

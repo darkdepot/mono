@@ -142,6 +142,9 @@ Run the following from the verified tag copy:
 
 ## Compatibility
 
+Install Codex CLI 0.177.3 or later. Its bundled catalog includes the
+[pack's default GPT model](model-policy.md#roles) even when the live catalog is unavailable.
+
 Identity is `packVersion` from `VERSION`, positive integer `surfaceRevision` from
 `scripts/runtime.mjs`, and optional 40-hex `sourceCommit`. Revision 6 moves Linear writes to the worker; old attempts cannot resume on it.
 Start/resume accepts equal `surfaceRevision`; other version/commit values are

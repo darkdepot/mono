@@ -17,7 +17,7 @@ const OWN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const defaults = JSON.parse(fs.readFileSync(path.join(OWN, 'scripts/settings-defaults.json'), 'utf8'));
 const packModel = (role, family) => defaults.models.roles[role][family].model;
 // Model names come from the defaults file (validate-workflow keeps model ids out of scripts).
-const SOL = packModel('worker-default', 'gpt'), ASTRA = packModel('second-voice', 'gpt'), OPUS = packModel('worker-claude', 'claude');
+const WORKER = packModel('worker-default', 'gpt'), REVIEWER = 'gpt-fixture-reviewer', OPUS = packModel('worker-claude', 'claude');
 const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const env = { ...process.env, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, env, encoding: 'utf8' }).trim();
@@ -90,9 +90,9 @@ test('the choices file joins routes and pins from the same base; configDigest st
   const first = p.commit({ [CONFIG_FILE]: main });
   const early = resolveModelRoutes(p.repo, first, 'worker-default', { packRoot: own });
   // The pack writes a choice into the choices file (the main file stays byte for byte); the reviewer moves to another model.
-  const second = p.commit({ [CHOICES_FILE]: { models: { roles: { 'code-review': { model: ASTRA } } } } });
+  const second = p.commit({ [CHOICES_FILE]: { models: { roles: { 'code-review': { model: REVIEWER } } } } });
   const chosen = resolveModelRoutes(p.repo, second, 'worker-default', { packRoot: own });
-  assert.equal(chosen.roles['code-review'].model, ASTRA);
+  assert.equal(chosen.roles['code-review'].model, REVIEWER);
   assert.equal(chosen.configDigest, early.configDigest, 'producer and verifier bind the main file only');
   assert.equal(chosen.configDigest, attemptModelConfig(p.repo, second).configDigest);
   assert.equal(chosen.choices, true, 'new pins say they were built with the choices file');
@@ -109,11 +109,11 @@ test('the choices file joins routes and pins from the same base; configDigest st
   assert.doesNotThrow(() => verify(p.repo, early, own, second));
   assert.doesNotThrow(() => verify(p.repo, chosen, own, second));
   // The choice changes again after the launch: the pins still hold and the review runs the attempt's model.
-  const third = p.commit({ [CHOICES_FILE]: { models: { roles: { 'code-review': { model: SOL } } } } });
+  const third = p.commit({ [CHOICES_FILE]: { models: { roles: { 'code-review': { model: WORKER } } } } });
   assert.doesNotThrow(() => verify(p.repo, chosen, own, third));
   const now = attemptModelConfig(p.repo, third).config;
-  assert.equal(resolveReviewRoles(now, own)['code-review'].model, SOL, 'a new attempt would take the new choice');
-  assert.equal(resolveReviewRoles(now, own, chosen.roles)['code-review'].model, ASTRA, 'the attempt reviews on its own model');
+  assert.equal(resolveReviewRoles(now, own)['code-review'].model, WORKER, 'a new attempt would take the new choice');
+  assert.equal(resolveReviewRoles(now, own, chosen.roles)['code-review'].model, REVIEWER, 'the attempt reviews on its own model');
   // An alias in the choices file resolves like one in the main file.
   const fourth = p.commit({ [CHOICES_FILE]: { models: { roles: { 'worker-default': { model: 'gpt-latest' } } } } });
   assert.equal(resolveModelRoutes(p.repo, fourth, 'worker-default', { packRoot: own }).roles['worker-default'].model, packModel('worker-default', 'gpt'));
@@ -143,15 +143,15 @@ test('U5: models outside the Codex catalog or the pack\'s Claude list are refuse
   const broken = path.join(root, 'old-codex.mjs');
   fs.writeFileSync(broken, '#!/usr/bin/env node\nconsole.error("error: unrecognized subcommand debug"); process.exit(2);\n', { mode: 0o755 });
   fs.writeFileSync(catalog, `#!/usr/bin/env node
-console.log(JSON.stringify({ models: [{ slug: ${JSON.stringify(SOL)}, supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'high' }] }] }));
+console.log(JSON.stringify({ models: [{ slug: ${JSON.stringify(WORKER)}, supported_reasoning_levels: [{ effort: 'medium' }, { effort: 'high' }] }] }));
 `, { mode: 0o755 });
   const fixture = { ...process.env, MONO_MODEL_CATALOG_BIN: catalog };
   const check = (roles, extra = {}) => checkModels({ roles }, { packRoot: own, env: { ...fixture, ...extra } }).refusal;
-  assert.equal(check({ 'worker-default': route('codex', SOL, 'high'), 'code-review-checker': route('claude', OPUS, 'high') }), null);
+  assert.equal(check({ 'worker-default': route('codex', WORKER, 'high'), 'code-review-checker': route('claude', OPUS, 'high') }), null);
   assert.match(check({ 'worker-default': route('codex', 'gpt-fixture-missing', 'high') }),
-    /^model-unavailable: worker-default \(gpt-fixture-missing\): живой список недоступен, модели нет во встроенном списке Codex; the attempt is not registered$/);
-  assert.match(check({ 'code-review': route('codex', SOL, 'xhigh') }), new RegExp(`code-review \\(${escape(SOL)}\\): глубина xhigh не поддерживается во встроенном списке Codex`));
-  assert.match(check({ 'worker-default': route('codex', SOL, 'high') }, { MONO_MODEL_CATALOG_BIN: broken }), /встроенный и живой списки моделей Codex недоступны/);
+    /^model-unavailable: worker-default \(gpt-fixture-missing\): живой список недоступен, модели нет во встроенном списке Codex — обнови Codex; the attempt is not registered$/);
+  assert.match(check({ 'code-review': route('codex', WORKER, 'xhigh') }), new RegExp(`code-review \\(${escape(WORKER)}\\): глубина xhigh не поддерживается во встроенном списке Codex`));
+  assert.match(check({ 'worker-default': route('codex', WORKER, 'high') }, { MONO_MODEL_CATALOG_BIN: broken }), /встроенный и живой списки моделей Codex недоступны/);
   assert.match(check({ 'worker-claude': route('claude', 'claude-fixture-unknown', 'high') }), /модель claude-fixture-unknown \(worker-claude\) неизвестна этой версии пака: проверь имя или обнови пак/);
   assert.match(check({ 'worker-claude': route('claude', OPUS, 'turbo') }), new RegExp(`глубина turbo модели ${escape(OPUS)} \\(worker-claude\\) неизвестна этой версии пака`));
   // Every Claude name of the pack's own defaults and legacy names is on its list.

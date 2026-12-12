@@ -17,7 +17,7 @@ const row = (slug, efforts, base_instructions = 'bundled') => ({
 });
 const { roles } = packDefaults().models;
 const current = roles['worker-default'].gpt.model;
-const reviewer = roles['code-review'].gpt.model;
+const reviewer = 'gpt-fixture-reviewer';
 const next = 'gpt-fixture-live';
 const bundled = { models: [row(current, ['high', 'medium']), row('bundled-only', ['high'])], source: 'bundled' };
 const live = { models: [row(current, ['high', 'xhigh'], 'live'), row(next, ['high'], 'live')], source: 'live' };
@@ -50,7 +50,7 @@ const cases = [
   ['effort only in live', available, current, 'xhigh', liveEffort],
   ['effort only in bundled', available, current, 'medium', /глубин.*medium.*живом списке/],
   ['live command failed, bundled works', { bundled }, current, 'medium', bundled],
-  ['live command failed, unknown model', { bundled }, next, 'high', /живой список недоступен/],
+  ['live command failed, unknown model', { bundled }, next, 'high', /живой список недоступен, модели нет во встроенном списке Codex — обнови Codex/],
   ['live returned models without cache', { bundled, live }, next, 'high', /живой список недоступен/],
   ['live returned models with malformed cache', { bundled, live, cache: '{broken' }, next, 'high', /живой список недоступен/],
   ['live returned models with unreadable cache', { bundled, live, cached: 'unreadable' }, next, 'high', /живой список недоступен/],

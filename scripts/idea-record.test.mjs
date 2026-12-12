@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { checkIdea, ideaFingerprint, lintNotes, RESEARCH_GATE_DEFAULT_SINCE } from './idea-gate.mjs';
 import { resolveRole } from './runtime.mjs';
+import { packDefaults } from './settings.mjs';
 
 test('Research cutoff starts on the first full UTC day after release 0.33.0', () => {
   assert.equal(RESEARCH_GATE_DEFAULT_SINCE, '2026-10-19');
@@ -228,7 +229,8 @@ for (const host of ['claude-code', 'codex']) {
   }));
 }
 test('helper uses host scout defaults and role overrides without changing idea-helper', () => sandbox(root => {
-  for (const [host, model, effort] of [['claude-code', 'sonnet', 'medium'], ['codex', ['gpt', '6', 'luna'].join('-'), 'high']]) {
+  const scout = packDefaults().models.roles.scout;
+  for (const [host, model, effort] of [['claude-code', 'sonnet', 'medium'], ['codex', scout.gpt.model, 'high']]) {
     const result = cli(['helper', '--host', host]);
     assert.equal(result.status, 0, result.stdout + result.stderr);
     assert.equal(JSON.parse(result.stdout).model, model); assert.equal(JSON.parse(result.stdout).effort, effort);

@@ -460,11 +460,14 @@ test('a failed Claude login probe from the Codex sandbox does not tell a logged-
   }), /claude \/login/);
 });
 
-const codexScoutRoute = { ...agentRoute(scout), role: 'scout' };
-const codexToolError = error => error.message.startsWith(`scout (${codexScoutRoute.model}): инструмент Codex вернул ошибку`);
 const readRollout = (dir, name) => fs.readFileSync(path.join(root, 'scripts/fixtures', dir, name + '.jsonl'), 'utf8')
   .trim().split('\n').map(line => JSON.parse(line));
 const recordedTurns = events => events.filter(event => event.type === 'turn_context').map(event => event.payload.turn_id);
+
+// These journals share the model recorded before the pack changed its scout default.
+const recordedScout = readRollout('codex-gpt-scout-live', 'scout-code').find(event => event.type === 'turn_context');
+const codexScoutRoute = { ...agentRoute(scout), role: 'scout', model: recordedScout.payload.model };
+const codexToolError = error => error.message.startsWith(`scout (${codexScoutRoute.model}): инструмент Codex вернул ошибку`);
 
 test('Codex evidence uses the specified scout turn and compares both recorded fields in live journals', async t => {
   for (const name of ['scout-code', 'scout-linear', 'scout-web']) {

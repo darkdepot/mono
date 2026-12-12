@@ -12,7 +12,7 @@
         "defaultFamily": "gpt",
         "hostFamily": "other",
         "claude": { "model": "claude-opus-5-5", "effort": "high" },
-        "gpt": { "model": "gpt-6.2-astra", "effort": "high" }
+        "gpt": { "model": "gpt-6.3-astra", "effort": "high" }
       },
       "second-voice-alt": {
         "defaultFamily": "claude",
@@ -22,12 +22,12 @@
       "worker-default": {
         "defaultFamily": "gpt",
         "claude": { "model": "claude-opus-5-5", "effort": "high" },
-        "gpt": { "model": "gpt-6.2-sol", "effort": "high" }
+        "gpt": { "model": "gpt-6.3-astra", "effort": "high" }
       },
       "worker-complex": {
         "defaultFamily": "gpt",
         "claude": { "model": "claude-opus-5-5", "effort": "xhigh" },
-        "gpt": { "model": "gpt-6.2-sol", "effort": "xhigh" }
+        "gpt": { "model": "gpt-6.3-astra", "effort": "xhigh" }
       },
       "worker-claude": {
         "defaultFamily": "claude",
@@ -38,28 +38,28 @@
         "defaultFamily": "claude",
         "hostFamily": "same",
         "claude": { "model": "claude-opus-5-5", "effort": "high" },
-        "gpt": { "model": "gpt-6.2-sol", "effort": "high" }
+        "gpt": { "model": "gpt-6.3-astra", "effort": "high" }
       },
       "scout": {
         "defaultFamily": "claude",
         "hostFamily": "same",
         "claude": { "model": "sonnet", "effort": "medium" },
-        "gpt": { "model": "gpt-6-luna", "effort": "high" }
+        "gpt": { "model": "gpt-6.3-astra", "effort": "high" }
       },
       "qa": {
         "defaultFamily": "claude",
         "claude": { "model": "claude-opus-5-5", "effort": "high" },
-        "gpt": { "model": "gpt-6.2-sol", "effort": "high" }
+        "gpt": { "model": "gpt-6.3-astra", "effort": "high" }
       },
       "code-review": {
         "defaultFamily": "gpt",
         "claude": { "model": "claude-opus-5-5", "effort": "high" },
-        "gpt": { "model": "gpt-6.1-sol", "effort": "high" }
+        "gpt": { "model": "gpt-6.3-astra", "effort": "high" }
       },
       "code-review-checker": {
         "defaultFamily": "claude",
         "claude": { "model": "claude-opus-5-5", "effort": "high" },
-        "gpt": { "model": "gpt-6.1-sol", "effort": "high" }
+        "gpt": { "model": "gpt-6.3-astra", "effort": "high" }
       },
       "autoreview": {
         "defaultFamily": "claude",
@@ -71,27 +71,27 @@
       },
       "stage-idea": { "defaultFamily": "claude",
         "claude": { "model": "claude-opus-5-5", "effort": "high" },
-        "gpt": { "model": "gpt-6.2-sol", "effort": "high" }
+        "gpt": { "model": "gpt-6.3-astra", "effort": "high" }
       },
       "stage-research": { "defaultFamily": "claude",
         "claude": { "model": "claude-opus-5-5", "effort": "high" },
-        "gpt": { "model": "gpt-6.2-sol", "effort": "high" }
+        "gpt": { "model": "gpt-6.3-astra", "effort": "high" }
       },
       "stage-discovery": { "defaultFamily": "claude",
         "claude": { "model": "claude-opus-5-5", "effort": "high" },
-        "gpt": { "model": "gpt-6.2-sol", "effort": "high" }
+        "gpt": { "model": "gpt-6.3-astra", "effort": "high" }
       },
       "stage-design": { "defaultFamily": "claude",
         "claude": { "model": "claude-opus-5-5", "effort": "high" },
-        "gpt": { "model": "gpt-6.2-sol", "effort": "high" }
+        "gpt": { "model": "gpt-6.3-astra", "effort": "high" }
       },
       "stage-tech-evaluation": { "defaultFamily": "claude",
         "claude": { "model": "claude-opus-5-5", "effort": "high" },
-        "gpt": { "model": "gpt-6.2-sol", "effort": "high" }
+        "gpt": { "model": "gpt-6.3-astra", "effort": "high" }
       },
       "stage-handoff": { "defaultFamily": "claude",
         "claude": { "model": "claude-opus-5-5", "effort": "high" },
-        "gpt": { "model": "gpt-6.2-sol", "effort": "high" }
+        "gpt": { "model": "gpt-6.3-astra", "effort": "high" }
       }
     },
     "hostFamilies": { "claude-code": "claude", "codex": "gpt" },
@@ -105,15 +105,15 @@
       "sonnet": ["low", "medium", "high", "xhigh", "max"]
     },
     "legacyNames": {
-      "second-voice": { "gpt": ["gpt-6-astra", "gpt-6.1-sol"] },
+      "second-voice": { "gpt": ["gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra"] },
       "second-voice-alt": { "claude": ["claude-opus-5"] },
-      "worker-default": { "gpt": ["gpt-6-sol", "gpt-5.6-sol", "gpt-6.1-sol"] },
-      "worker-complex": { "gpt": ["gpt-6-astra", "gpt-6-sol", "gpt-5.6-sol", "gpt-6.1-sol"] },
+      "worker-default": { "gpt": ["gpt-6-sol", "gpt-5.6-sol", "gpt-6.1-sol", "gpt-6.2-sol"] },
+      "worker-complex": { "gpt": ["gpt-6-astra", "gpt-6-sol", "gpt-5.6-sol", "gpt-6.1-sol", "gpt-6.2-sol"] },
       "worker-claude": { "claude": ["claude-opus-5"] },
-      "idea-helper": { "gpt": ["gpt-6-sol", "gpt-5.6-sol", "gpt-6.1-sol"], "claude": ["claude-opus-5"] },
-      "qa": { "claude": ["claude-opus-5"] },
-      "code-review": { "gpt": ["gpt-6-sol", "gpt-5.6-sol"] },
-      "code-review-checker": { "claude": ["claude-opus-5"] },
+      "idea-helper": { "gpt": ["gpt-6-sol", "gpt-5.6-sol", "gpt-6.1-sol", "gpt-6.2-sol"], "claude": ["claude-opus-5"] },
+      "qa": { "gpt": ["gpt-6.2-sol"], "claude": ["claude-opus-5"] },
+      "code-review": { "gpt": ["gpt-6-sol", "gpt-5.6-sol", "gpt-6.1-sol"] },
+      "code-review-checker": { "gpt": ["gpt-6.1-sol"], "claude": ["claude-opus-5"] },
       "autoreview": { "claude": ["claude-opus-5"] }
     }
   },

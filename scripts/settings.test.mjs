@@ -106,20 +106,17 @@ test('MONO-580 keeps the byte representation of existing Mono routes, fingerprin
 const stages = ['idea', 'research', 'discovery', 'design', 'tech-evaluation', 'handoff'].map(stage => `stage-${stage}`);
 test('MONO-580 resolves each selectable role on both U14 families and keeps the orchestrator on Claude', () => {
   const opus = ['claude', 'opus', '5', '5'].join('-');
-  const astra = ['gpt', '6.2', 'astra'].join('-');
-  const sol = ['gpt', '6.2', 'sol'].join('-');
-  const review = ['gpt', '6.1', 'sol'].join('-');
-  const luna = ['gpt', '6', 'luna'].join('-');
+  const packGpt = model('worker-default', 'gpt');
   const expected = {
-    'second-voice': [opus, astra, 'high', 'high'],
-    'worker-default': [opus, sol, 'high', 'high'],
-    'worker-complex': [opus, sol, 'xhigh', 'xhigh'],
-    'idea-helper': [opus, sol, 'high', 'high'],
-    scout: ['sonnet', luna, 'medium', 'high'],
-    qa: [opus, sol, 'high', 'high'],
-    'code-review': [opus, review, 'high', 'high'],
-    'code-review-checker': [opus, review, 'high', 'high'],
-    ...Object.fromEntries(stages.map(role => [role, [opus, sol, 'high', 'high']])),
+    'second-voice': [opus, packGpt, 'high', 'high'],
+    'worker-default': [opus, packGpt, 'high', 'high'],
+    'worker-complex': [opus, packGpt, 'xhigh', 'xhigh'],
+    'idea-helper': [opus, packGpt, 'high', 'high'],
+    scout: ['sonnet', packGpt, 'medium', 'high'],
+    qa: [opus, packGpt, 'high', 'high'],
+    'code-review': [opus, packGpt, 'high', 'high'],
+    'code-review-checker': [opus, packGpt, 'high', 'high'],
+    ...Object.fromEntries(stages.map(role => [role, [opus, packGpt, 'high', 'high']])),
   };
   const selectable = Object.keys(defaults.models.roles).filter(role =>
     !defaults.models.roles[role].legacyFor && !['orchestrator', 'autoreview'].includes(role));
@@ -143,7 +140,7 @@ test('MONO-580 resolves each selectable role on both U14 families and keeps the 
       assert.deepEqual([engine, model, effort], ['claude', opus, 'high']);
     }
     assert.equal(runtime.resolveRole('orchestrator', {}, { host }).engine, 'claude');
-    for (const override of [{ model: 'gpt-latest' }, { engine: 'codex', model: sol }]) {
+    for (const override of [{ model: 'gpt-latest' }, { engine: 'codex', model: packGpt }]) {
       assert.throws(() => runtime.resolveRole('orchestrator', { models: { roles: { orchestrator: override } } }, { host }), /orchestrator/);
     }
   }
