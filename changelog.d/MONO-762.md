@@ -1,0 +1,1 @@
+- MONO-762: CI balances test shards by their measured runtimes and runs up to three groups per machine. Claude worker tests now report coverage across three shards.
