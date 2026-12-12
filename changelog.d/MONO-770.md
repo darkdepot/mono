@@ -1,0 +1,1 @@
+- MONO-770: The final validation check polls more frequently as the last parts finish, within the existing GitHub API request budget.
