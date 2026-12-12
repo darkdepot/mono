@@ -1,0 +1,1 @@
+- MONO-734: The wiki lives in `docs/`: twenty pages on what Mono is and how it works, with a check that keeps their counts, reference tables and source lists in step with the repository.

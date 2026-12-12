@@ -2537,6 +2537,8 @@ Bot-limit fixtures: `node --test scripts/gate.test.mjs scripts/deploy.test.mjs s
 
 Fixture children: worker and collector launches are detached, so a fixture that starts them guards its scratch directory with `scripts/test-fixtures/fixture-processes.mjs` (stub owner watchdog, a janitor for a killed test, and an after-test check that no process naming the directory survives); `node --test scripts/fixture-processes.test.mjs` covers the guards.
 
+Wiki: `node scripts/docs-check.mjs` checks the pages in `docs/` against the repository. It fails on missing frontmatter or source files, on a repo count that no longer matches (`--write` rewrites the counts), on a skill, reference or template without a row on its reference page, on a dead relative link, and on a page whose sources are not recorded in `docs/sources.lock.json`. A page names its sources in frontmatter as files, or as `file#anchor` for one section of a long file such as this handbook. A source that changed since the page was last read is only reported, on a green run too: read the page against it, fix the text if needed, then record it with `--stamp <page>`. `node --test scripts/docs-check.test.mjs` covers these cases on scratch copies.
+
 Pack installation fixtures: `node --test scripts/pack-install.test.mjs` uses fake Claude/Codex CLIs and temporary profiles; it covers interrupted installation, immutable rollback targets, holders, dual-file pins, tree proof, fresh-session discovery and the wave cycle.
 
 The recorded [Claude PR publication probe](references/worker-contract.md#claude-pr-probe)
