@@ -670,11 +670,15 @@ function verifyCodexExecution(result, route, env, log) {
   return { ...proof, session, transcript, events };
 }
 
-export function runCodexQa(route, { workspace, output, temp, log, prompt, timeout }) {
+export function prepareCodexQa(route, { workspace, temp }) {
   const env = isolatedCodexEnvironment(workspace, temp);
-  let catalogFile;
-  try { catalogFile = writeCodexReviewCatalog(route.model, route.effort, { cwd: workspace, env }); }
-  catch (error) { reject(route.role, route, error.message); }
+  try {
+    const catalogFile = writeCodexReviewCatalog(route.model, route.effort, { cwd: workspace, env });
+    return { env, catalogFile };
+  } catch (error) { reject(route.role, route, error.message); }
+}
+
+export function runCodexQa(route, { env, catalogFile, output, temp, log, prompt, timeout }) {
   const args = [...codexArguments(route, catalogFile, 'workspace-write'), '--cd', output,
     '-c', 'sandbox_workspace_write.network_access=false',
     '-c', 'sandbox_workspace_write.exclude_tmpdir_env_var=true',
