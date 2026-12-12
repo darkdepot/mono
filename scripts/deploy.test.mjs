@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { test } from './test-fixtures/shard.mjs';
+import { before, after, test } from './test-fixtures/shard.mjs';
+import { standalone, startDeployCli } from './test-fixtures/deploy-cli-worker.mjs';
 import { fileURLToPath } from 'node:url';
 import { runDeploy, performIntent, afterShip } from './deploy.mjs';
 import { affected } from './deploy-config.mjs';
@@ -30,6 +31,10 @@ const threadsFixture = JSON.parse(fs.readFileSync(new URL('./fixtures/claude-pr-
 const web = { kind: 'vercel', paths: ['src/**'], domain: 'probe.vercel.app', team: 'team_probe', check: 'node health.mjs' };
 const cert = (head, issue = 'MONO-423') => `mono-ship green certificate\nShip: green\nIssue(s): ${issue}\nHead SHA: ${head}\nPR: https://github.com/test/product/pull/1`;
 const connection = nodes => ({ nodes, pageInfo: { hasNextPage: false, endCursor: null } });
+let cli;
+before(async () => { cli = await startDeployCli(); });
+after(async () => { await cli?.close(); });
+
 function fixture(t, targets = [web], { legacyQa = true } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-deploy-test-'));
   const file = path.join(root, 'fake.json'), config = path.join(root, 'config.json');
@@ -39,82 +44,7 @@ function fixture(t, targets = [web], { legacyQa = true } = {}) {
   const initial = { clock: T, head: H, merge: M, merged: false, files: [{ filename: 'src/a.js', patch: '+hello' }], comments: [{ user: { login: 'owner' }, body: `<!-- mono:ship --> ${H}`, created_at: new Date(T - 1000).toISOString() }], reviewComments: [], reviews: [], checks: [{ __typename: 'CheckRun', name: 'validate', status: 'COMPLETED', conclusion: 'SUCCESS', checkSuite: { commit: { oid: H } } }], threads: [], domain: baseline, deployments: { old: baseline, new: fresh }, project, main: M, comparisons: {}, calls: [], health: 0, local: { copyCommit: OLD, processCommit: OLD, startedAt: T - 10000, installing: false, restoring: false }, saved: OLD };
   fs.writeFileSync(file, JSON.stringify(initial));
   fs.writeFileSync(config, JSON.stringify({ projectName: 'Проба', deploy: { targets }, qa: { mode: 'terminal', install: [], start: 'true', ready: { command: 'true', identity: 'copy' }, data: { source: 'synthetic', description: 'fixture' }, forbiddenActions: ['no real writes'], beforeMerge: false } }));
-  const fake = `#!/usr/bin/env node
-const fs = require('node:fs'), path = require('node:path');
-const file = process.env.MONO_DEPLOY_FIXTURE, s = JSON.parse(fs.readFileSync(file));
-const a = process.argv.slice(2), name=path.basename(process.argv[1]);
-s.calls.push([name,...a]);
-const write=()=>fs.writeFileSync(file,JSON.stringify(s));
-const send=v=>{write(); console.log(JSON.stringify(v)); process.exit(0);};
-const fail=m=>{write(); console.error(m); process.exit(1);};
-const conn=nodes=>({nodes,pageInfo:{hasNextPage:false,endCursor:null}});
-if(name==='gh') {
- if(a[0]==='pr' && a[1]==='merge') { if(a.includes('--auto') || !a.includes('--squash') || a.at(-1)!==s.head) fail('unsafe merge');
-  if(s.probeMutex){ try{ require('node:child_process').execFileSync(process.execPath,[s.probeScript,JSON.stringify(s.probeMutex)],{stdio:'ignore'}); s.probe='free'; }catch{ s.probe='held'; } }
-  if(s.mergeFail){ s.mergeFail=false; fail('merge refused'); }
-  if(s.mergeNoop){ s.mergeNoop=false; send({}); }
-  if(s.mergeLost){ s.mergeLost=false; s.merged=true; fail('connection reset'); } s.merged=true; send({}); }
- const endpoint=a.find(x=>x.startsWith('repos/'));
- if(a[1]==='graphql') {
-  if(s.advanceOnSnapshot&&!s.advanced){s.clock+=s.advanceOnSnapshot===true?600001:s.advanceOnSnapshot;s.advanced=true;}
-  if(s.writeOnSnapshot&&!s.wroteOnSnapshot){fs.writeFileSync(s.writeOnSnapshot.file,s.writeOnSnapshot.body);s.wroteOnSnapshot=true;}
-  const q=a.find(x=>x.startsWith('query='));
-  if(q.includes('reviewThreads')) send({data:{repository:{pullRequest:{reviewThreads:conn(s.threads)}}}});
-  if(q.includes('reviews(')) send({data:{repository:{pullRequest:{reviews:s.reviewPages?s.reviewPages[a.some(v=>v.startsWith('after='))?1:0]:conn(s.reviewBodies||s.reviews.map(r=>({...r,commit:{oid:r.commit_id},submittedAt:r.submitted_at,updatedAt:r.updated_at||r.submitted_at})))}}}});
-  if(q.includes('node(id:')) {const id=a.find(x=>x.startsWith('id=')).slice(3); send({data:{node:{comments:conn(s.threads.find(t=>t.id===id).comments)}}});}
-  if(q.includes('statusCheckRollup')) { const head=a.find(x=>x.startsWith('head=')).slice(5); send({data:{repository:{object:{committedDate:s.headStartedAt,statusCheckRollup:{contexts:conn(s.historicalChecks?.[head]||s.checks)}}}}}); }
-  send({data:{repository:{pullRequest:{headRefOid:s.head,state:s.merged?'MERGED':'OPEN',mergeStateStatus:s.mergeState||'CLEAN',mergeable:'MERGEABLE',baseRefName:'main',baseRefOid:s.main,baseRef:null}}}});
- }
- if(a[1]==='user') send({login:'owner',id:1});
- if(endpoint?.includes('/collaborators/')) send({permission:endpoint.includes('/owner/')?'write':'read'});
- if(endpoint?.includes('/rules/')) send(s.requiredRules || []);
- if(endpoint?.endsWith('/reviews')) send([s.reviews]);
- if(endpoint?.includes('/issues/')&&endpoint.endsWith('/comments')&&a.includes('POST')) {
-  if(s.replyFailure){
-   const status=s.replyFailure; delete s.replyFailure; write();
-   if(a.includes('--include')) console.log('HTTP/2.0 '+status+'\\r\\n\\r\\n');
-   fail('gh: reply failed (HTTP '+status+')');
-  }
-  const reply={node_id:'fixture-reply',user:{login:'owner',id:1},body:a.at(-1).slice('body='.length),created_at:new Date(s.clock).toISOString()};
-  if(s.replyDelayed){delete s.replyDelayed; s.delayedReply=reply; fail('connection reset');}
-  s.comments.push(reply); send(reply);
- }
- if(endpoint?.endsWith('/comments')) {
-  if(endpoint.includes('/pulls/')) {
-   if(s.reviewCommentsError) fail(s.reviewCommentsError);
-   if(s.finalReadProbe && !s.merged) s.finalReadLocked = fs.existsSync(path.join(path.dirname(file),'launch.lock'));
-  }
-  send([endpoint.includes('/issues/')?s.comments:s.reviewComments]);
- }
- if(endpoint?.endsWith('/commits')) send([s.commitHistory||[]]);
- if(endpoint?.endsWith('/files')) { if(s.filesError) fail('PR file list unavailable'); send([s.files]); }
- if(endpoint?.includes('/check-runs') && !s.merged && s.onLandingCheck) {
-  const { state, journal } = s.onLandingCheck; delete s.onLandingCheck; Object.assign(s, state);
-  if(journal) { fs.mkdirSync(path.dirname(journal.file),{recursive:true}); fs.writeFileSync(journal.file,JSON.stringify(journal.value)); }
- }
- if(endpoint?.endsWith('/commits/main')) send({sha:s.main});
- if(endpoint?.includes('/commits/v')) send({sha:s.tags?.[endpoint.split('/').at(-1)]||s.branches?.[endpoint.split('/').at(-1)]||'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'});
- if(endpoint?.includes('/git/ref/tags/')) { const v=s.tags?.[endpoint.split('/').at(-1)]; if(!v) fail('HTTP 404: Not Found'); send({ref:'refs/tags/'+endpoint.split('/').at(-1),object:typeof v==='string'?{type:'commit',sha:v}:{type:'tag',sha:v.tag}}); }
- if(endpoint?.includes('/git/tags/')) send({object:{type:'commit',sha:s.tagObjects[endpoint.split('/').at(-1)]}});
- if(endpoint?.includes('/compare/')) { const pair=endpoint.split('/compare/')[1]; send(s.comparisons[pair]||{status:pair.split('...')[0]===pair.split('...')[1]?'identical':'behind',files:[]}); }
- if(endpoint?.includes('/check-runs')) { if(s.checkDelay) s.clock+=s.checkDelay; if(s.merged&&s.landingPending>0&&s.landingPending--) send({total_count:1,check_runs:[{id:1,name:'validate',head_sha:s.main,status:'in_progress',conclusion:null}]}); send({total_count:1,check_runs:[{id:1,name:'validate',head_sha:s.main,status:'completed',conclusion:s.landingRed?'failure':'success',completed_at:new Date(s.clock).toISOString()}]}); }
- if(endpoint?.endsWith('/pulls/1')&&s.merged&&s.probeOnConfirm&&!s.confirmProbe){ try{ require('node:child_process').execFileSync(process.execPath,[s.probeScript,JSON.stringify(s.probeOnConfirm)],{stdio:'ignore'}); s.confirmProbe='free'; }catch{ s.confirmProbe='held'; } }
- if(endpoint?.endsWith('/pulls/1')) send({number:1,changed_files:Object.hasOwn(s,'changedFiles')?s.changedFiles:s.files.length,user:{login:'owner'},head:{sha:s.head},base:{ref:'main',repo:{full_name:'test/product'}},state:s.merged?'closed':'open',merged:s.merged,mergeable_state:(s.mergeState||'CLEAN').toLowerCase(),merged_at:s.merged?new Date(s.clock- (s.mergeAge||0)).toISOString():null,merge_commit_sha:s.merge});
- fail('unexpected gh '+JSON.stringify(a));
-}
-if(name==='vercel') {
- if(s.vercelError&&(!s.vercelErrorOn||a.includes(s.vercelErrorOn))) fail(s.vercelError);
- if(a[0]==='rollback'||a[0]==='promote') { if(s.actionUnknown) send({}); s.domain=s.deployments[a[1]]; s.project.autoAssignCustomDomains=a[0]==='promote'; s.project.targets.production=s.domain; send({}); }
- const endpoint=a[1];
- if(endpoint==='/v13/deployments' && a.includes('POST')) { s.retryBody=JSON.parse(fs.readFileSync(a[a.indexOf('--input')+1])); const d={...s.deployments.new,id:'repeated',createdAt:s.clock,readyState:s.repeatState||'READY'}; s.deployments.repeated=d; s.project.latestDeployments=[d]; if(s.repeatDomain) s.domain=d; send(d); }
- if(endpoint.startsWith('/v9/projects/')) {if(s.flagSequence?.length) s.project.autoAssignCustomDomains=s.flagSequence.shift(); send(s.project);}
- if(endpoint.includes('/v13/deployments/probe.vercel.app')) {if(s.unread)fail('login expired'); if(s.originalOnDomain&&s.retryBody)s.domain=s.deployments.new; send(s.domain);}
- if(endpoint.includes('/v13/deployments/second.vercel.app')) send(s.secondDomain);
- const id=endpoint.split('/').at(-1); if(s.deployments[id]) send(s.deployments[id]);
- fail('unexpected vercel '+JSON.stringify(a));
-}
-`;
-  for (const name of ['gh', 'vercel']) { fs.writeFileSync(path.join(root, name), fake); fs.chmodSync(path.join(root, name), 0o755); }
+  for (const name of ['gh', 'vercel']) { fs.writeFileSync(path.join(root, name), cli.script); fs.chmodSync(path.join(root, name), 0o755); }
   fs.writeFileSync(path.join(root, 'health.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p));s.calls.push(['health',...process.argv.slice(2)]);const code=s.rejectHealthArgs&&process.argv.length>2?1:(s.healthByCommit?.[s.local.processCommit]??s.health);if(s.localAfterHealth)s.local=s.localAfterHealth;fs.writeFileSync(p,JSON.stringify(s));process.exit(code);`);
   fs.writeFileSync(path.join(root, 'local.mjs'), `import fs from 'node:fs';const p=process.env.MONO_DEPLOY_FIXTURE,s=JSON.parse(fs.readFileSync(p)),[verb,sha]=process.argv.slice(2);s.calls.push(['local',verb,sha]);if(verb==='status'){console.log(JSON.stringify(s.local));}else if(!s.localUnknown){if(verb==='install')s.saved=s.local.processCommit;s.local={copyCommit:sha,processCommit:sha,startedAt:s.clock,installing:false,restoring:false};}fs.writeFileSync(p,JSON.stringify(s));`);
   const env = { PATH: process.env.PATH, MONO_DEPLOY_FIXTURE: process.env.MONO_DEPLOY_FIXTURE };
@@ -2408,4 +2338,24 @@ test('MONO-623: a review submitted on a new head before its Ship is early, and a
   assert.deepEqual(f.open(), []);
   f.data.reviewBodies[0].updated_at = isoLate(2_000);
   assert.deepEqual(f.open(), [lateOwner.node_id]);
+});
+
+test('deploy CLI fixtures preserve raw arguments, status and both output streams', t => {
+  const f = fixture(t);
+  const args = ['api', 'user', 'Привет\n$VAR', '', ''];
+  for (const { script } of [cli, standalone]) {
+    const command = path.join(f.root, 'gh');
+    fs.writeFileSync(command, script);
+    const run = argv => spawnSync(command, argv, { encoding: 'utf8' });
+    const ok = run(args);
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.deepEqual(f.read().calls.at(-1), ['gh', ...args]);
+    assert.deepEqual(JSON.parse(ok.stdout), { login: 'owner', id: 1 });
+    f.mutate(state => { state.replyFailure = 403; });
+    const bad = run(['api', '--include', 'repos/test/product/issues/1/comments', '-X', 'POST']);
+    assert.equal(bad.status, 1);
+    assert.equal(bad.stdout, 'HTTP/2.0 403\r\n\r\n\n');
+    assert.equal(bad.stderr, 'gh: reply failed (HTTP 403)\n');
+    assert.equal(f.read().replyFailure, undefined);
+  }
 });
