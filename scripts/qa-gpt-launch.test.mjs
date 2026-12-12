@@ -244,7 +244,7 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
   const launchArgs = [qa, 'launch-gpt', ...common,
     '--repo', repo, '--config', cfg, '--expected', expectedFile, '--issue-file', issueFile,
     ...(qaMode === 'ship' ? ['--ship-report', f.shipReport] : [])];
-  const launch = (overrides = {}, extra = []) => spawnSync(process.execPath, [...launchArgs, ...extra],
+  const launch = (overrides = {}, extra = [], nodeArgs = []) => spawnSync(process.execPath, [...nodeArgs, ...launchArgs, ...extra],
     { encoding: 'utf8', env: { ...env, MONO_FAKE_LOGIN: JSON.stringify(overrides) } });
   const read = name => JSON.parse(fs.readFileSync(name, 'utf8'));
   const gate = () => qaDeliveryState({ ...f, config });
@@ -398,6 +398,52 @@ const success = run => {
   return JSON.parse(run.stdout);
 };
 
+test('GPT QA uses the remaining time after the recipe and model catalog for both prompt and process', async t => {
+  for (const { recipeMinutes, remaining } of [
+    { recipeMinutes: 90, remaining: 28 },
+    { recipeMinutes: 119, remaining: 0 },
+  ]) {
+    await t.test(`full pass after a ${recipeMinutes}-minute recipe`, t => {
+      const f = fixture(t, { recipeStart: root => `touch '${path.join(root, 'recipe-complete')}'` });
+      const observed = path.join(f.root, 'observed-launch.json');
+      const clockStart = Date.UTC(2026, 0, 1);
+      const clock = f.write('observe-launch.mjs', `
+        import fs from 'node:fs';
+        import childProcess from 'node:child_process';
+        import { syncBuiltinESMExports } from 'node:module';
+        const recipeComplete = ${JSON.stringify(path.join(f.root, 'recipe-complete'))};
+        let catalogReads = 0;
+        Date.now = () => ${clockStart} + (fs.existsSync(recipeComplete) ? ${recipeMinutes} * 60_000 : 0) + catalogReads * 60_000;
+        const spawn = childProcess.spawnSync;
+        childProcess.spawnSync = (command, args, options) => {
+          if (command !== 'codex') return spawn(command, args, options);
+          if (args[0] === 'exec') fs.writeFileSync(${JSON.stringify(observed)}, JSON.stringify({
+            timeout: options.timeout, catalogReads,
+          }));
+          const result = spawn(command, args, options);
+          if (args[0] === 'debug' && args[1] === 'models' && fs.existsSync(recipeComplete)) catalogReads++;
+          return result;
+        };
+        syncBuiltinESMExports();
+      `);
+      const run = f.launch({}, [], ['--import', clock]);
+      if (remaining === 0) {
+        assert.notEqual(run.status, 0);
+        assert.match(run.stderr, /исчерпан лимит полного прохода/u);
+        assert.equal(fs.existsSync(observed), false);
+        return;
+      }
+      success(run);
+      const { prompt } = f.read(f.modelCalls);
+      const { timeout, catalogReads } = f.read(observed);
+      const [, seconds] = prompt.match(/Сроки помощника · .*?, срок ([\d.]+) с\./u);
+      assert.equal(Number(seconds), remaining * 60);
+      assert.equal(timeout, Number(seconds) * 1000);
+      assert.equal(catalogReads, 2);
+    });
+  }
+});
+
 test('a live-only model runs terminal QA from a fresh offline cache and publishes with tools restricted', t => {
   const qaModel = 'gpt-fixture-live';
   const bundled = { models: [{ slug: model, supported_reasoning_levels: [{ effort }] }] };
@@ -425,7 +471,7 @@ test('MONO-585: terminal QA executes main recipe, opens a bounded Codex session 
   assert.equal(outcome.session.effort, effort);
   assert.equal(f.read(path.join(f.dir, 'task-progress.json')).closedBy, 'certificate');
   assert.ok(call.prompt.endsWith(issueBody));
-  assert.match(call.prompt, /срок 7200 с.*2026-01-01T00:00:00.000Z.*попытка 1 из 3, круг 1 из 2/u);
+  assert.match(call.prompt, /С начала попытки · начало 2026-01-01T00:00:00.000Z.*попытка 1 из 3, круг 1 из 2/u);
   assert.ok(call.prompt.includes('skills/qa/SKILL.md'));
   assert.ok(call.prompt.includes('проход 1'));
   assert.equal(outcome.launch.id, call.launch.id);

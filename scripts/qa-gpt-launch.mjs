@@ -4,7 +4,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { agentRoute, prepareAgentLaunch, requireQaCodexLinear, runCodexQa, runCodexQaPublication } from './agent-launch.mjs';
+import { agentRoute, prepareAgentLaunch, prepareCodexQa, requireQaCodexLinear, runCodexQa, runCodexQaPublication } from './agent-launch.mjs';
 import { deliveryTiming } from './orchestrator/command-state.mjs';
 import { helperTiming } from './timing.mjs';
 import { atomicJson, digest, processTable, readJson } from './runtime.mjs';
@@ -296,8 +296,8 @@ export async function launchGptQa(identity, options) {
   const workspace = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'mono-qa-gpt-'));
   const started = Date.now();
   let deadline = started + 120 * 60 * 1000;
-  const timeLeft = () => {
-    const left = deadline - Date.now();
+  const timeLeft = (now = Date.now()) => {
+    const left = deadline - now;
     requireInput(left > 0, 'исчерпан лимит полного прохода');
     return left;
   };
@@ -359,9 +359,12 @@ export async function launchGptQa(identity, options) {
       requireInput(latest.model === route.model && latest.effort === route.effort && latest.engine === route.engine,
         'маршрут изменился до запуска Codex');
       const log = path.join(host, 'codex.jsonl');
-      const timing = helperTiming({ start: started, seconds: (deadline - started) / 1000,
-        delivery: scope === 'task' ? deliveryTiming(root, issue) : undefined });
-      const session = runCodexQa(route, { workspace, output, temp, log, timeout: timeLeft(),
+      const delivery = scope === 'task' ? deliveryTiming(root, issue) : undefined;
+      const prepared = prepareCodexQa(route, { workspace, temp });
+      const now = Date.now();
+      const timeout = timeLeft(now);
+      const timing = helperTiming({ now, start: started, seconds: timeout / 1000, delivery });
+      const session = runCodexQa(route, { ...prepared, output, temp, log, timeout,
         prompt: testerPrompt({ ...opened, options, copy, expectedFile, inputsFile, output, issueBody, timing }) });
       const refusal = recipeChanged ? { recipeChanged, reason: 'Блок qa проверенной версии отличается от origin/main.' }
         : recipe?.record ? { reason: 'Терминальный рецепт завершился с ненулевым кодом.' } : null;
