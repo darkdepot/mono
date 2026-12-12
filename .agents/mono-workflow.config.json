@@ -72,6 +72,11 @@
         "engine": "codex",
         "model": "gpt-6.3-astra",
         "effort": "high"
+      },
+      "code-review": {
+        "engine": "codex",
+        "model": "gpt-6.3-astra",
+        "effort": "high"
       }
     }
   },
