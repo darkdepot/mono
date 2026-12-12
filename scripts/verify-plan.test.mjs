@@ -53,6 +53,11 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
   assert.deepEqual(claude.map(unit => unit.shard).sort(), ["1/3", "2/3", "3/3"]);
   assert.ok(claude.every(unit => unit.files === 3));
   assert.ok(ci.units.every(unit => Number.isFinite(unit.weight) && unit.weight > 0));
+  const busy = ci.units.filter(unit => ["delivery-runtime-1", "delivery-runtime-2", "delivery-runtime-6", "validate-workflow-3"].includes(unit.id));
+  assert.equal(new Set(busy.map(unit => unit.machine)).size, 4);
+  assert.ok(busy.every(unit => ci.parallelism[unit.machine - 1] === 2));
+  assert.equal(ci.parallelism.filter(value => value === 3).length, 8);
+  assert.deepEqual(ci.units.filter(unit => unit.step === "watcher-launch").map(unit => unit.shard).sort(), ["1/2", "2/2"]);
   const six = splits.get(6);
   const heaviest = [...six.units].sort((left, right) => right.weight - left.weight).slice(0, 3);
   assert.equal(new Set(heaviest.map((unit) => unit.machine)).size, 3, "the three heaviest checks go to different machines");

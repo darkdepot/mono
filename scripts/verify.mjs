@@ -146,10 +146,10 @@ const steps = [
   { id: "settings", weight: 13, label: "node --test settings reader", cmd: "node", cmdArgs: ["--test", "scripts/settings.test.mjs", "scripts/settings-show.test.mjs", "scripts/settings-check.test.mjs", "scripts/design-tool.test.mjs", "scripts/codex-review-tools.test.mjs"] },
   { id: "agent-launch", weight: 14, label: "node --test stage and scout launch", cmd: "node", cmdArgs: ["--test", "scripts/agent-launch.test.mjs"] },
   { id: "idea-gates", weight: 13, label: "node --test idea gate fixtures", cmd: "node", cmdArgs: ["--test", "scripts/idea-gate.test.mjs", "scripts/idea-record.test.mjs", "scripts/research-gate.test.mjs", "scripts/tech-gate.test.mjs", "scripts/initiative-gate.test.mjs", "scripts/route-gate.test.mjs", "scripts/design-gate.test.mjs", "scripts/polish-gate.test.mjs"] },
-  { id: "watcher-launch", weight: 44, label: "node --test watcher launch fixtures", cmd: "node", cmdArgs: ["--test", "scripts/watcher-launch.test.mjs", "scripts/design-snapshot.test.mjs", "scripts/chain-snapshot.test.mjs", "scripts/start-dispatch.test.mjs"] },
-  { id: "delivery-runtime", weight: [45, 34, 26, 27, 18, 48], shards: 6, label: "node --test delivery runtime fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=4", "scripts/changelog-assemble.test.mjs", "scripts/landing-guard.test.mjs", "scripts/landing-drain.test.mjs", "scripts/project-config.test.mjs", "scripts/gate.test.mjs", "scripts/host-verification-sandbox.test.mjs", "scripts/collection-retry.test.mjs", "scripts/landing.test.mjs", "scripts/fixture-processes.test.mjs", "scripts/delivery-state.test.mjs", "scripts/review-rounds.test.mjs", "scripts/implementation-report.test.mjs", "scripts/implement-evals.test.mjs", "scripts/delivery-runtime.test.mjs", "scripts/orchestrator-commands.test.mjs", "scripts/retire.test.mjs", "scripts/attempt-cap.test.mjs", "scripts/codex-linear.test.mjs", "scripts/plugin-layout.test.mjs", "scripts/wave-cost.test.mjs", "scripts/ship-pr.test.mjs", "scripts/ship-fix.test.mjs"] },
-  { id: "claude-worker", weight: [17, 17, 17], shards: 3, label: "node --test Claude worker fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=1", "scripts/claude-worker.test.mjs", "scripts/claude-delivery.test.mjs", "scripts/claude-linear.test.mjs"] },
-  { id: "validate-workflow", weight: [40, 35, 41, 23, 30, 10, 13, 5], shards: 8, label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },
+  { id: "watcher-launch", weight: [20, 25], shards: 2, label: "node --test watcher launch fixtures", cmd: "node", cmdArgs: ["--test", "scripts/watcher-launch.test.mjs", "scripts/design-snapshot.test.mjs", "scripts/chain-snapshot.test.mjs", "scripts/start-dispatch.test.mjs"] },
+  { id: "delivery-runtime", weight: [40, 35, 28, 25, 19, 38], shards: 6, label: "node --test delivery runtime fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=4", "scripts/changelog-assemble.test.mjs", "scripts/landing-guard.test.mjs", "scripts/landing-drain.test.mjs", "scripts/project-config.test.mjs", "scripts/gate.test.mjs", "scripts/host-verification-sandbox.test.mjs", "scripts/collection-retry.test.mjs", "scripts/landing.test.mjs", "scripts/fixture-processes.test.mjs", "scripts/delivery-state.test.mjs", "scripts/review-rounds.test.mjs", "scripts/implementation-report.test.mjs", "scripts/implement-evals.test.mjs", "scripts/delivery-runtime.test.mjs", "scripts/orchestrator-commands.test.mjs", "scripts/retire.test.mjs", "scripts/attempt-cap.test.mjs", "scripts/codex-linear.test.mjs", "scripts/plugin-layout.test.mjs", "scripts/wave-cost.test.mjs", "scripts/ship-pr.test.mjs", "scripts/ship-fix.test.mjs"] },
+  { id: "claude-worker", weight: [26, 11, 16], shards: 3, label: "node --test Claude worker fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=1", "scripts/claude-worker.test.mjs", "scripts/claude-delivery.test.mjs", "scripts/claude-linear.test.mjs"] },
+  { id: "validate-workflow", weight: [27, 23, 37, 24, 30, 10, 13, 5], shards: 8, label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },
   sessionAuditTestStep(),
 ];
 
@@ -181,16 +181,16 @@ const units = steps.flatMap((step) => step.shards === undefined
     shard: { k: index + 1, n: step.shards },
   })));
 
-// The plan splits the checks between machines: heaviest first, each to the
-// least loaded of PLAN_QUEUES queues per machine (a GitHub runner has 4 vCPU,
-// so three checks leave room for nested file concurrency). The plan depends only on the code and the
-// machine count, so every part and the final check compute the same split.
+// The busiest groups start several CPU-bound children on their own. Place
+// them first on different runners and leave one of the three outer queues
+// free there. The plan never depends on the CPU count of the calculating host.
 const PLAN_QUEUES = 3;
+const busy = new Set(["delivery-runtime-1", "delivery-runtime-2", "delivery-runtime-6", "validate-workflow-3"]);
 function plan(machines = 1) {
-  const order = [...units].sort((left, right) => right.weight - left.weight || left.id.localeCompare(right.id));
-  // queues[m] holds the machine's queue loads; ties go to the lighter machine
-  // so the heaviest checks land on different machines.
-  const queues = Array.from({ length: machines }, () => Array.from({ length: PLAN_QUEUES }, () => 0));
+  const order = [...units].sort((left, right) =>
+    Number(busy.has(right.id)) - Number(busy.has(left.id)) ||
+    right.weight - left.weight || left.id.localeCompare(right.id));
+  const queues = Array.from({ length: machines }, () => Array(PLAN_QUEUES).fill(0));
   const total = (loads) => loads.reduce((sum, load) => sum + load, 0);
   const machineOf = new Map();
   for (const step of order) {
@@ -200,6 +200,7 @@ function plan(machines = 1) {
       if (low < bestLow || (low === bestLow && total(queues[machine]) < total(queues[best]))) best = machine;
     }
     const loads = queues[best];
+    if (busy.has(step.id) && total(loads) === 0) loads.pop();
     loads[loads.indexOf(Math.min(...loads))] += step.weight;
     machineOf.set(step.id, best + 1);
   }
@@ -207,10 +208,11 @@ function plan(machines = 1) {
     id: unit.id, label: unit.label, weight: unit.weight, machine: machineOf.get(unit.id),
     ...(unit.shard ? { step: unit.step, shard: `${unit.shard.k}/${unit.shard.n}`, files: unit.cmdArgs.filter((arg) => arg.endsWith(".mjs")).length } : {}),
   }));
+  const parallelism = queues.map(loads => loads.length);
   const digest = crypto.createHash("sha256")
-    .update(JSON.stringify({ machines, queues: PLAN_QUEUES, units: planned.map((unit) => [unit.id, unit.machine]) }))
+    .update(JSON.stringify({ machines, parallelism, units: planned.map((unit) => [unit.id, unit.machine]) }))
     .digest("hex");
-  return { machines, digest, units: planned };
+  return { machines, parallelism, digest, units: planned };
 }
 
 // Every shard of a check must report each of the check's files with the same
@@ -335,7 +337,7 @@ process.on("exit", () => fs.rmSync(hostSlotsDir, { recursive: true, force: true 
 const requestedJobs = Number(verificationEnv.MONO_VERIFY_JOBS);
 const jobs = Number.isInteger(requestedJobs) && requestedJobs > 0
   ? requestedJobs
-  : options.machine !== undefined ? Math.min(PLAN_QUEUES, os.availableParallelism())
+  : options.machine !== undefined ? Math.min(currentPlan.parallelism[options.machine - 1], os.availableParallelism())
   : Math.max(1, Math.min(DEFAULT_JOBS, Math.floor(os.availableParallelism() / 2)));
 // Checks use isolated slots and never run the real Claude login probe.
 const stepEnv = { ...verificationEnv, MONO_CLAUDE_LOGIN_CHECK: "off", MONO_HOST_SLOTS_DIR: hostSlotsDir, MONO_HOST_SLOTS: verificationEnv.MONO_HOST_SLOTS ?? "64" };
