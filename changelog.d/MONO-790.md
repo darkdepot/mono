@@ -1,0 +1,1 @@
+- MONO-790: AE12 runs early preapply refusals on a separate installed copy while rollback, retries and recovery retain their shared Git history.
