@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { test } from "node:test";
+import { test } from "./test-fixtures/shard.mjs";
 import crypto from "node:crypto";
 import { publishPhase, validatePhase } from "./delivery-state.mjs";
 import { admitRound, recordResult } from "./review-rounds.mjs";

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { test } from "node:test";
+import { test } from "./test-fixtures/shard.mjs";
 import { atomicJson, processStart, readJson, withLock } from "./runtime.mjs";
 import { retireState, retireFiles } from "./orchestrator/command-state.mjs";
 import { groupState, stopAttempt } from "./orchestrator/retire.mjs";

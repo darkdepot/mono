@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
-import { test } from 'node:test';
+import { test } from './test-fixtures/shard.mjs';
 import { guardScratch, ownerWatchdog, processTableAvailable, reapScratch, scratchProcesses } from './test-fixtures/fixture-processes.mjs';
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));

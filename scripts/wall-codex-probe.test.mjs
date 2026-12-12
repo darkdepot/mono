@@ -4,7 +4,7 @@ import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test from "./test-fixtures/shard.mjs";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { replay, render, run } from "./wall-codex-probe.mjs";

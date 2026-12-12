@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { test } from "node:test";
+import { test } from "./test-fixtures/shard.mjs";
 
 const script = path.resolve("scripts/changelog-assemble.mjs");
 const golden = JSON.parse(fs.readFileSync(new URL("./fixtures/changelog-u4/ordered.json", import.meta.url)));

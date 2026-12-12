@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { test } from 'node:test';
+import { test } from './test-fixtures/shard.mjs';
 import { auditRows } from './test-fixtures/legacy-window-audit.mjs';
 import { auditRows as productionAudit } from './skills-audit.mjs';
 import { nativeProof as textProof } from './skills-proof.mjs';

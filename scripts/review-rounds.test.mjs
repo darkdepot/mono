@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { test } from "node:test";
+import { test } from "./test-fixtures/shard.mjs";
 import { admitRound, recordResult, readLedger, inFlight, waitForRound, requestDigest, roundRequestName, collectorLock, hostRunMarker, hostRunCheckout, openHostRun, settleHostRun, evidenceSnapshot, evidenceTouched, recoverHostRun, writeScreenCheck, readScreenCheck, writeScreenItems, writeScreenFindings, readScreenItems, screenCheckHold } from "./review-rounds.mjs";
 import { acceptScreenRemark, readRemarks } from "./qa-remarks.mjs";
 import { screenDesignFixture } from "./test-fixtures/qa-screen.mjs";

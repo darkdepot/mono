@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { test } from "node:test";
+import { test } from "./test-fixtures/shard.mjs";
 import { atomicJson, changedPaths, withLock } from "./runtime.mjs";
 import { effectivePins, sha256File, admitCollection } from "./orchestrator/command-state.mjs";
 import { checkSpawnAvailability } from "./orchestrator/launch.mjs";

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { test } from "node:test";
+import { test } from "./test-fixtures/shard.mjs";
 import { withLock } from "./runtime.mjs";
 
 const script = path.resolve("scripts/orchestrator/landing-guard.mjs");

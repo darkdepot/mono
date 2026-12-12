@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { test } from 'node:test';
+import { test } from './test-fixtures/shard.mjs';
 import { probeClaude as readProbe } from './test-fixtures/legacy-window-probe.mjs';
 
 // These legacy probe fixtures deliberately check only current-turn text.

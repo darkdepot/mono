@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';import os from 'node:os';import path from 'node:path';
-import { test } from 'node:test';import { hostProcess } from './skills-process.mjs';
+import { test } from './test-fixtures/shard.mjs';import { hostProcess } from './skills-process.mjs';
 import childProcess from 'node:child_process';import {syncBuiltinESMExports} from 'node:module';
 
 function deferred(){let resolve;const promise=new Promise(r=>{resolve=r;});return {promise,resolve};}

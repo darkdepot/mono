@@ -2617,6 +2617,10 @@ result. GitHub runs the parts as `verify <i>/<n>` jobs side by side. The final `
 waits for every part and passes only when `--collect` finds one green report per machine for this exact commit
 and plan, covering every check once. A red, cancelled, skipped or missing part fails `validate`, the only check
 merge and release read. Without options the same checks run on the local machine.
+A heavy check can declare `shards: n`: it runs as n processes, and each keeps every n-th top-level test of its files
+through `scripts/test-fixtures/shard.mjs` (`MONO_TEST_SHARD=k/n`). Every shard records each file's test count and
+the tests it kept; the run fails unless all shards saw the same tests and together kept each one exactly once.
+A test file of a sharded check imports `test` from that helper instead of `node:test`.
 A green run also prints both reading budgets from `scripts/read-budget.mjs` (delivery and Deploy): bytes, ceiling and remaining bytes.
 Its session-audit step runs every `*.test.mjs` of the project skill `.claude/skills/session-audit/scripts/` (not part of the pack) on synthetic fixtures without listing the files.
 It also runs the recorded code-review round and evaluation fixtures:

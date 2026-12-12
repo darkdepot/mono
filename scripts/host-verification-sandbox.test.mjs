@@ -5,7 +5,7 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { test } from "./test-fixtures/shard.mjs";
 import { runHostVerification } from "./gate.mjs";
 import { createHostVerificationTemp, hostVerificationSandbox } from "./host-verification-sandbox.mjs";
 import { hostRunCheckout, settleHostRun } from "./review-rounds.mjs";

@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test from './test-fixtures/shard.mjs';
 import assert from 'node:assert/strict';
 import { loginTargets, checkLogin, checkModels, requireLogins, loginWatch, probeLogin, loginRecord, recordedTargets, loginAdvice } from './login-preflight.mjs';
 
