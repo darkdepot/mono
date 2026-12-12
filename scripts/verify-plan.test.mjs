@@ -22,7 +22,7 @@ function fixture(t, { failing = null, sha = SHA } = {}) {
 k=\${MONO_TEST_SHARD%/*}; n=\${MONO_TEST_SHARD#*/}; total=\${FIXTURE_SHARD_TOTAL:-5}; kept=0; i=0
 while [ $i -lt $total ]; do if [ $((i % n)) -eq $((k - 1)) ]; then kept=$((kept + 1)); fi; i=$((i + 1)); done
 mkdir -p "$MONO_TEST_SHARD_REPORT"
-for file in "$@"; do case "$file" in *.test.mjs)
+for file in "$@"; do case "$file" in *.mjs)
 printf '{"file":"%s","shard":"%s","total":%d,"kept":%d}' "$file" "$MONO_TEST_SHARD" "$total" "$kept" > "$MONO_TEST_SHARD_REPORT/$(basename "$file").$$.json";;
 esac; done
 fi
