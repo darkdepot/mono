@@ -41,13 +41,18 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
   const { run } = fixture(t);
   const whole = listPlan(run, 1);
   assert.ok(whole.units.length > 20, "the plan lists the checks");
-  const splits = new Map([3, 4, 6, 40].map((machines) => [machines, listPlan(run, machines)]));
+  const splits = new Map([3, 4, 6, 12, 40].map((machines) => [machines, listPlan(run, machines)]));
   for (const [machines, split] of splits) {
     assert.deepEqual(split.units.map((unit) => unit.id).sort(), whole.units.map((unit) => unit.id).sort());
     assert.ok(split.units.every((unit) => Number.isInteger(unit.machine) && unit.machine >= 1 && unit.machine <= machines));
   }
   assert.equal(listPlan(run, 6).digest, splits.get(6).digest, "same code and count give the same plan");
   assert.notEqual(splits.get(3).digest, splits.get(4).digest);
+  const ci = splits.get(12);
+  const claude = ci.units.filter(unit => unit.step === "claude-worker");
+  assert.deepEqual(claude.map(unit => unit.shard).sort(), ["1/3", "2/3", "3/3"]);
+  assert.ok(claude.every(unit => unit.files === 3));
+  assert.ok(ci.units.every(unit => Number.isFinite(unit.weight) && unit.weight > 0));
   const six = splits.get(6);
   const heaviest = [...six.units].sort((left, right) => right.weight - left.weight).slice(0, 3);
   assert.equal(new Set(heaviest.map((unit) => unit.machine)).size, 3, "the three heaviest checks go to different machines");

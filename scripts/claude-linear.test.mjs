@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { test } from 'node:test';
+import { test } from './test-fixtures/shard.mjs';
 import { execFileSync } from 'node:child_process';
 import { resolveLinearPath, definitionDigest, LINEAR_TOOLS, OTHER_LINEAR_TOOLS, allowedLinearTools, deniedLinearTools } from './transports/claude-linear.mjs';
 import { workerTransport, deliveryCapability, deliveryReadiness } from './worker-transport.mjs';
