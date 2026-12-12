@@ -1,1 +1,1 @@
-- MONO-710: Refresh Mono's own settings to the current file shape, run the complex worker on gpt-6.2-astra and mark on-demand Greptile as serving external users without Security Review.
+- MONO-710: Refresh Mono's own settings to the current file shape, run the default and complex workers and the GPT second voice on gpt-6.3-astra (MONO-730), and mark on-demand Greptile as serving external users without Security Review.

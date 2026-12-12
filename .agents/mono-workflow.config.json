@@ -60,17 +60,17 @@
     "roles": {
       "worker-default": {
         "engine": "codex",
-        "model": "gpt-6.2-sol",
+        "model": "gpt-6.3-astra",
         "effort": "high"
       },
       "worker-complex": {
         "engine": "codex",
-        "model": "gpt-6.2-astra",
+        "model": "gpt-6.3-astra",
         "effort": "xhigh"
       },
       "second-voice": {
         "engine": "codex",
-        "model": "gpt-6.2-astra",
+        "model": "gpt-6.3-astra",
         "effort": "high"
       }
     }
