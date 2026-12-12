@@ -176,7 +176,7 @@ export function processTable() {
     return [Number(match[1]), startEpoch(match[2])];
   }));
   return output.trim().split("\n").filter(Boolean).map(line => {
-    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\d+)\s+(.+)$/.exec(line);
+    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(-?\d+)\s+(.+)$/.exec(line);
     if (!match) throw new Error("process tree unavailable");
     return { pid: Number(match[1]), ppid: Number(match[2]), group: Number(match[3]), state: match[4], procStart: match[6].trim(),
       procStartEpoch: epochs.get(Number(match[1])) ?? null, command: commands.get(Number(match[1])) ?? "", uid: Number(match[5]) };

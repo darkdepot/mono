@@ -1,0 +1,1 @@
+- MONO-741: Read the process table when a system process runs with a negative uid, such as macOS `nobody` (-2); one such row no longer stops the collector.
