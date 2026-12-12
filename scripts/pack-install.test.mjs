@@ -1019,18 +1019,25 @@ test('MONO-650 revoking publication waits for replacement under the QA and setti
   const f = await releaseQa(t);
   f.confirm();
   const revokeScript = path.join(f.tmp, 'revoke.mjs'), resultFile = path.join(f.tmp, 'revocation-result.json');
+  // The replacement probe must still notice the very start of a result
+  // write under its locks. The reader needs the later, closed file.
+  const written = resultFile + '.done';
   const settingsLock = path.join(path.dirname(f.config), 'mono-workflow.settings.lock');
   fs.writeFileSync(revokeScript, `import fs from 'node:fs';
 import { confirmQaPublication } from ${JSON.stringify(new URL('./qa-publication.mjs', import.meta.url).href)};
 fs.writeFileSync(${JSON.stringify(path.join(f.tmp, 'revocation-started'))}, '');
 try { confirmQaPublication(${JSON.stringify(f.publication)}); }
-catch (error) { fs.writeFileSync(${JSON.stringify(resultFile)}, JSON.stringify(error.message)); }`);
+catch (error) {
+  fs.writeFileSync(${JSON.stringify(resultFile)}, JSON.stringify(error.message));
+  fs.writeFileSync(${JSON.stringify(written)}, '');
+}`);
   f.fault({ revokeScript, settingsLock });
   const installed = await f.runRelease();
   assert.equal(installed.outcome, 'installed', JSON.stringify(installed));
   assert.deepEqual(read(path.join(f.tmp, 'replacement-observed.json')), { started: true, settled: false, settingsLocked: true });
-  for (const until = Date.now() + 3000; !fs.existsSync(resultFile) && Date.now() < until;)
+  for (const until = Date.now() + 3000; !fs.existsSync(written) && Date.now() < until;)
     await new Promise(resolve => setTimeout(resolve, 20));
+  assert.ok(fs.existsSync(written), 'revocation result was not fully written');
   assert.match(read(resultFile), /attachment is missing/);
   stoppedBeforeReplacing(await f.runRelease(), /не опубликовано/, ['1.1.0', '1.1.0', '1.1.0']);
 });
