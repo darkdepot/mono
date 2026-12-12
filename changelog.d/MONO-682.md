@@ -1,0 +1,1 @@
+- MONO-682: GitHub runs the pack checks in parallel parts on several machines; the final `validate` check waits for every part and fails when any part is red, cancelled, skipped or missing, or when its result belongs to another commit or plan. `node scripts/verify.mjs` still runs every check locally and gains `--list`, `--machine <i>/<n>` and `--collect`.

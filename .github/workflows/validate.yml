@@ -8,9 +8,25 @@ on:
 permissions:
   contents: read
 
+# A new push to a PR replaces its unfinished run; every main commit keeps its run.
+concurrency:
+  group: validate-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# scripts/verify.mjs splits its checks between MACHINES parts; the matrix and
+# the part names below list the same count.
+env:
+  MACHINES: 6
+
 jobs:
-  validate:
+  part:
+    name: verify ${{ matrix.machine }}/6
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -19,4 +35,44 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
-      - run: node scripts/verify.mjs
+      - run: >-
+          node scripts/verify.mjs --machine "${{ matrix.machine }}/$MACHINES"
+          --report "$RUNNER_TEMP/verify/part-${{ matrix.machine }}.json"
+          --timings "$RUNNER_TEMP/verify/timings-${{ matrix.machine }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: verify-part-${{ matrix.machine }}
+          path: ${{ runner.temp }}/verify
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: warn
+
+  # The one check merge and release read. It starts with the parts, waits for
+  # all of them and then requires a green report from every planned check for
+  # this exact commit. A red, cancelled, skipped or missing part fails it.
+  validate:
+    name: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Wait for every part
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/ci-wait-parts.mjs --machines "$MACHINES"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: verify-part-*
+          path: ${{ runner.temp }}/parts
+          merge-multiple: true
+      - name: Require every planned check, once, green, on this commit
+        run: node scripts/verify.mjs --collect "$RUNNER_TEMP/parts" --machines "$MACHINES"

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { execFileSync, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,25 +13,72 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_JOBS = 4;
 
 function usage(exitCode = 2) {
-  console.error("Usage: node scripts/verify.mjs [--help|-h]");
+  console.error("Usage: node scripts/verify.mjs [--machine <i>/<n> [--report <file>]] [--timings <dir>]");
+  console.error("       node scripts/verify.mjs --list [--machines <n>]");
+  console.error("       node scripts/verify.mjs --collect <dir> --machines <n>");
   console.error("");
+  console.error("Without options every check runs on this machine.");
   console.error("Options:");
-  console.error("  --help, -h       Show this help and exit");
+  console.error("  --machine <i>/<n>  Run only the checks the plan assigns to machine i of n");
+  console.error("  --report <file>    With --machine: write the part result as JSON");
+  console.error("  --timings <dir>    Write per-test JUnit timings of node --test checks");
+  console.error("  --list             Print the plan as JSON (with --machines: the machine split)");
+  console.error("  --collect <dir>    Check that the part reports in <dir> cover the whole plan");
+  console.error("                     for this commit, once each, all green");
+  console.error("  --help, -h         Show this help and exit");
   process.exit(exitCode);
 }
 
+function parseCount(value, name) {
+  if (!/^[1-9][0-9]*$/.test(value ?? "")) { console.error(`${name} needs a positive integer`); usage(); }
+  return Number(value);
+}
+
 function parseArgs(argv) {
-  for (const arg of argv) {
+  const options = {};
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    const value = () => {
+      if (index + 1 >= argv.length) { console.error(`${arg} needs a value`); usage(); }
+      return argv[++index];
+    };
     if (arg === "--help" || arg === "-h") {
       usage(0);
+    } else if (arg === "--machine") {
+      const match = /^([1-9][0-9]*)\/([1-9][0-9]*)$/.exec(value());
+      if (!match || Number(match[1]) > Number(match[2])) { console.error("--machine needs <i>/<n> with 1 <= i <= n"); usage(); }
+      options.machine = Number(match[1]);
+      options.machines = Number(match[2]);
+    } else if (arg === "--machines") {
+      options.machinesFlag = parseCount(value(), "--machines");
+    } else if (arg === "--report") {
+      options.report = path.resolve(value());
+    } else if (arg === "--timings") {
+      options.timings = path.resolve(value());
+    } else if (arg === "--list") {
+      options.list = true;
+    } else if (arg === "--collect") {
+      options.collect = path.resolve(value());
     } else {
       console.error(`Unknown argument: ${arg}`);
       usage();
     }
   }
+  if (options.machinesFlag !== undefined) {
+    if (options.machine !== undefined) { console.error("--machines conflicts with --machine"); usage(); }
+    if (!options.list && !options.collect) { console.error("--machines needs --list or --collect"); usage(); }
+    options.machines = options.machinesFlag;
+  }
+  if (options.collect && !options.machines) { console.error("--collect needs --machines"); usage(); }
+  if (options.report && options.machine === undefined) { console.error("--report needs --machine"); usage(); }
+  if ([options.list, options.collect, options.machine !== undefined].filter(Boolean).length > 1) {
+    console.error("--list, --collect and --machine are separate modes");
+    usage();
+  }
+  return options;
 }
 
-parseArgs(process.argv.slice(2));
+const options = parseArgs(process.argv.slice(2));
 const verificationEnv = verificationEnvironment();
 
 // In CI (GITHUB_BASE_REF set, base ref fetched) the working tree is clean, so a
@@ -62,49 +110,160 @@ function sessionAuditTestStep() {
     files = [];
   }
   const label = "node --test session-audit skill";
+  const id = "session-audit", weight = 19;
   if (files.length === 0) {
-    return { label, cmd: "node", cmdArgs: ["-e", `console.error("no *.test.mjs in ${dir}"); process.exit(1);`] };
+    return { id, weight, label, cmd: "node", cmdArgs: ["-e", `console.error("no *.test.mjs in ${dir}"); process.exit(1);`] };
   }
-  return { label, cmd: "node", cmdArgs: ["--test", ...files.map((name) => path.posix.join(dir, name))] };
+  return { id, weight, label, cmd: "node", cmdArgs: ["--test", ...files.map((name) => path.posix.join(dir, name))] };
 }
 
 const steps = [
-  { label: "node --test deploy", cmd: "node", cmdArgs: ["--test", "scripts/deploy.test.mjs"] },
+  { id: "deploy", weight: 492, label: "node --test deploy", cmd: "node", cmdArgs: ["--test", "scripts/deploy.test.mjs"] },
   // A green run still shows both budget lines: bytes, ceiling and what remains.
-  { label: "node scripts/read-budget.mjs", cmd: "node", cmdArgs: ["scripts/read-budget.mjs", "--advisory"], echo: /^(?:Read budget|Deploy):/ },
-  { label: "node --test pack installation", cmd: "node", cmdArgs: ["--test", "scripts/pack-install.test.mjs"] },
-  { label: "node --test Codex GPT rights probe", cmd: "node", cmdArgs: ["--test", "scripts/codex-gpt-rights-probe.test.mjs"] },
-  { label: "node --test wall channels probe", cmd: "node", cmdArgs: ["--test", "scripts/wall-channels-probe.test.mjs"] },
-  { label: "node --test Claude wall probe", cmd: "node", cmdArgs: ["--test", "scripts/wall-claude-probe.test.mjs"] },
-  { label: "node --test Codex wall probe", cmd: "node", cmdArgs: ["--test", "scripts/wall-codex-probe.test.mjs"] },
-  { label: "node --test code review rounds and dataset", cmd: "node", cmdArgs: ["--test", "scripts/code-review.test.mjs", "scripts/code-review-eval.test.mjs", "scripts/code-review-real.test.mjs", "scripts/code-review-login.test.mjs", "scripts/code-review-chunked.test.mjs", "scripts/code-review-cause.test.mjs", "scripts/host-slots.test.mjs", "scripts/review-groups.test.mjs", "scripts/claude-login.test.mjs", "scripts/login-preflight.test.mjs"] },
-  { label: "node --test skills probe samples", cmd: "node", cmdArgs: ["--test", "scripts/skills-probe.test.mjs", "scripts/skills-owner.test.mjs", "scripts/skills-run.test.mjs", "scripts/skills-trace.test.mjs", "scripts/skills-proof.test.mjs", "scripts/skills-records.test.mjs", "scripts/skills-process.test.mjs", "scripts/skills-catalog.test.mjs", "scripts/skills-dialogue.test.mjs", "scripts/skills-window-roles.test.mjs", "scripts/skills-release.test.mjs"] },
-  { label: "node --test simulator seats", cmd: "node", cmdArgs: ["--test", "--test-timeout=120000", "scripts/sim-seats.test.mjs"] },
-  { label: "node --test QA fixtures", cmd: "node", cmdArgs: ["--test", "scripts/qa-screen.test.mjs", "scripts/qa-certificate.test.mjs", "scripts/qa-evals.test.mjs", "scripts/ship-evals.test.mjs", "scripts/qa-gate.test.mjs", "scripts/qa-setup.test.mjs", "scripts/qa-publication.test.mjs", "scripts/qa-gpt-launch.test.mjs"] },
-  { label: `git ${whitespaceArgs.join(" ")}`, cmd: "git", cmdArgs: whitespaceArgs },
-  { label: "node --check scripts/project-config.mjs", cmd: "node", cmdArgs: ["--check", "scripts/project-config.mjs"] },
-  { label: "node --check scripts/lint-mono-artifacts.mjs", cmd: "node", cmdArgs: ["--check", "scripts/lint-mono-artifacts.mjs"] },
-  { label: "node --check scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["--check", "scripts/validate-workflow.mjs"] },
-  { label: "node --check scripts/verify-pack-state.mjs", cmd: "node", cmdArgs: ["--check", "scripts/verify-pack-state.mjs"] },
-  { label: "node --check scripts/watch-workers.mjs", cmd: "node", cmdArgs: ["--check", "scripts/watch-workers.mjs"] },
-  { label: "node --check scripts/verify.mjs", cmd: "node", cmdArgs: ["--check", "scripts/verify.mjs"] },
-  { label: "node scripts/lint-mono-artifacts.mjs", cmd: "node", cmdArgs: ["scripts/lint-mono-artifacts.mjs"] },
-  { label: "node --test release notes fixtures", cmd: "node", cmdArgs: ["--test", "scripts/release-notes.test.mjs", "scripts/worktree-fingerprint.test.mjs"] },
-  { label: "node --test prose check", cmd: "node", cmdArgs: ["--test", "scripts/prose-check.test.mjs"] },
-  { label: "node --test settings reader", cmd: "node", cmdArgs: ["--test", "scripts/settings.test.mjs", "scripts/settings-show.test.mjs", "scripts/settings-check.test.mjs", "scripts/design-tool.test.mjs", "scripts/codex-review-tools.test.mjs"] },
-  { label: "node --test stage and scout launch", cmd: "node", cmdArgs: ["--test", "scripts/agent-launch.test.mjs"] },
-  { label: "node --test idea gate fixtures", cmd: "node", cmdArgs: ["--test", "scripts/idea-gate.test.mjs", "scripts/idea-record.test.mjs", "scripts/research-gate.test.mjs", "scripts/tech-gate.test.mjs", "scripts/initiative-gate.test.mjs", "scripts/route-gate.test.mjs", "scripts/design-gate.test.mjs", "scripts/polish-gate.test.mjs"] },
-  { label: "node --test watcher launch fixtures", cmd: "node", cmdArgs: ["--test", "scripts/watcher-launch.test.mjs", "scripts/design-snapshot.test.mjs", "scripts/chain-snapshot.test.mjs", "scripts/start-dispatch.test.mjs"] },
-  { label: "node --test delivery runtime fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=4", "scripts/changelog-assemble.test.mjs", "scripts/landing-guard.test.mjs", "scripts/landing-drain.test.mjs", "scripts/project-config.test.mjs", "scripts/gate.test.mjs", "scripts/host-verification-sandbox.test.mjs", "scripts/collection-retry.test.mjs", "scripts/landing.test.mjs", "scripts/fixture-processes.test.mjs", "scripts/delivery-state.test.mjs", "scripts/review-rounds.test.mjs", "scripts/implementation-report.test.mjs", "scripts/implement-evals.test.mjs", "scripts/delivery-runtime.test.mjs", "scripts/orchestrator-commands.test.mjs", "scripts/retire.test.mjs", "scripts/attempt-cap.test.mjs", "scripts/codex-linear.test.mjs", "scripts/plugin-layout.test.mjs", "scripts/wave-cost.test.mjs", "scripts/ship-pr.test.mjs", "scripts/ship-fix.test.mjs"] },
-  { label: "node --test Claude worker fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=1", "scripts/claude-worker.test.mjs", "scripts/claude-delivery.test.mjs", "scripts/claude-linear.test.mjs"] },
-  { label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },
+  { id: "read-budget", weight: 1, label: "node scripts/read-budget.mjs", cmd: "node", cmdArgs: ["scripts/read-budget.mjs", "--advisory"], echo: /^(?:Read budget|Deploy):/ },
+  { id: "pack-install", weight: 146, label: "node --test pack installation", cmd: "node", cmdArgs: ["--test", "scripts/pack-install.test.mjs"] },
+  { id: "codex-gpt-rights", weight: 10, label: "node --test Codex GPT rights probe", cmd: "node", cmdArgs: ["--test", "scripts/codex-gpt-rights-probe.test.mjs"] },
+  { id: "wall-channels", weight: 5, label: "node --test wall channels probe", cmd: "node", cmdArgs: ["--test", "scripts/wall-channels-probe.test.mjs"] },
+  { id: "wall-claude", weight: 27, label: "node --test Claude wall probe", cmd: "node", cmdArgs: ["--test", "scripts/wall-claude-probe.test.mjs"] },
+  { id: "wall-codex", weight: 88, label: "node --test Codex wall probe", cmd: "node", cmdArgs: ["--test", "scripts/wall-codex-probe.test.mjs"] },
+  { id: "code-review", weight: 100, label: "node --test code review rounds and dataset", cmd: "node", cmdArgs: ["--test", "scripts/code-review.test.mjs", "scripts/code-review-eval.test.mjs", "scripts/code-review-real.test.mjs", "scripts/code-review-login.test.mjs", "scripts/code-review-chunked.test.mjs", "scripts/code-review-cause.test.mjs", "scripts/host-slots.test.mjs", "scripts/review-groups.test.mjs", "scripts/claude-login.test.mjs", "scripts/login-preflight.test.mjs"] },
+  { id: "skills", weight: 65, label: "node --test skills probe samples", cmd: "node", cmdArgs: ["--test", "scripts/skills-probe.test.mjs", "scripts/skills-owner.test.mjs", "scripts/skills-run.test.mjs", "scripts/skills-trace.test.mjs", "scripts/skills-proof.test.mjs", "scripts/skills-records.test.mjs", "scripts/skills-process.test.mjs", "scripts/skills-catalog.test.mjs", "scripts/skills-dialogue.test.mjs", "scripts/skills-window-roles.test.mjs", "scripts/skills-release.test.mjs"] },
+  { id: "sim-seats", weight: 43, label: "node --test simulator seats", cmd: "node", cmdArgs: ["--test", "--test-timeout=120000", "scripts/sim-seats.test.mjs"] },
+  { id: "qa", weight: 35, label: "node --test QA fixtures", cmd: "node", cmdArgs: ["--test", "scripts/qa-screen.test.mjs", "scripts/qa-certificate.test.mjs", "scripts/qa-evals.test.mjs", "scripts/ship-evals.test.mjs", "scripts/qa-gate.test.mjs", "scripts/qa-setup.test.mjs", "scripts/qa-publication.test.mjs", "scripts/qa-gpt-launch.test.mjs"] },
+  { id: "whitespace", weight: 1, label: `git ${whitespaceArgs.join(" ")}`, cmd: "git", cmdArgs: whitespaceArgs },
+  { id: "check-project-config", weight: 1, label: "node --check scripts/project-config.mjs", cmd: "node", cmdArgs: ["--check", "scripts/project-config.mjs"] },
+  { id: "check-lint-artifacts", weight: 1, label: "node --check scripts/lint-mono-artifacts.mjs", cmd: "node", cmdArgs: ["--check", "scripts/lint-mono-artifacts.mjs"] },
+  { id: "check-validate-workflow", weight: 1, label: "node --check scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["--check", "scripts/validate-workflow.mjs"] },
+  { id: "check-verify-pack-state", weight: 1, label: "node --check scripts/verify-pack-state.mjs", cmd: "node", cmdArgs: ["--check", "scripts/verify-pack-state.mjs"] },
+  { id: "check-watch-workers", weight: 1, label: "node --check scripts/watch-workers.mjs", cmd: "node", cmdArgs: ["--check", "scripts/watch-workers.mjs"] },
+  { id: "check-verify", weight: 1, label: "node --check scripts/verify.mjs", cmd: "node", cmdArgs: ["--check", "scripts/verify.mjs"] },
+  { id: "lint-artifacts", weight: 1, label: "node scripts/lint-mono-artifacts.mjs", cmd: "node", cmdArgs: ["scripts/lint-mono-artifacts.mjs"] },
+  { id: "release-notes", weight: 3, label: "node --test release notes fixtures", cmd: "node", cmdArgs: ["--test", "scripts/release-notes.test.mjs", "scripts/worktree-fingerprint.test.mjs"] },
+  { id: "verify-plan", weight: 3, label: "node --test verification plan", cmd: "node", cmdArgs: ["--test", "scripts/verify-plan.test.mjs"] },
+  { id: "prose-check", weight: 1, label: "node --test prose check", cmd: "node", cmdArgs: ["--test", "scripts/prose-check.test.mjs"] },
+  { id: "settings", weight: 11, label: "node --test settings reader", cmd: "node", cmdArgs: ["--test", "scripts/settings.test.mjs", "scripts/settings-show.test.mjs", "scripts/settings-check.test.mjs", "scripts/design-tool.test.mjs", "scripts/codex-review-tools.test.mjs"] },
+  { id: "agent-launch", weight: 12, label: "node --test stage and scout launch", cmd: "node", cmdArgs: ["--test", "scripts/agent-launch.test.mjs"] },
+  { id: "idea-gates", weight: 19, label: "node --test idea gate fixtures", cmd: "node", cmdArgs: ["--test", "scripts/idea-gate.test.mjs", "scripts/idea-record.test.mjs", "scripts/research-gate.test.mjs", "scripts/tech-gate.test.mjs", "scripts/initiative-gate.test.mjs", "scripts/route-gate.test.mjs", "scripts/design-gate.test.mjs", "scripts/polish-gate.test.mjs"] },
+  { id: "watcher-launch", weight: 54, label: "node --test watcher launch fixtures", cmd: "node", cmdArgs: ["--test", "scripts/watcher-launch.test.mjs", "scripts/design-snapshot.test.mjs", "scripts/chain-snapshot.test.mjs", "scripts/start-dispatch.test.mjs"] },
+  { id: "delivery-runtime", weight: 237, label: "node --test delivery runtime fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=4", "scripts/changelog-assemble.test.mjs", "scripts/landing-guard.test.mjs", "scripts/landing-drain.test.mjs", "scripts/project-config.test.mjs", "scripts/gate.test.mjs", "scripts/host-verification-sandbox.test.mjs", "scripts/collection-retry.test.mjs", "scripts/landing.test.mjs", "scripts/fixture-processes.test.mjs", "scripts/delivery-state.test.mjs", "scripts/review-rounds.test.mjs", "scripts/implementation-report.test.mjs", "scripts/implement-evals.test.mjs", "scripts/delivery-runtime.test.mjs", "scripts/orchestrator-commands.test.mjs", "scripts/retire.test.mjs", "scripts/attempt-cap.test.mjs", "scripts/codex-linear.test.mjs", "scripts/plugin-layout.test.mjs", "scripts/wave-cost.test.mjs", "scripts/ship-pr.test.mjs", "scripts/ship-fix.test.mjs"] },
+  { id: "claude-worker", weight: 109, label: "node --test Claude worker fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=1", "scripts/claude-worker.test.mjs", "scripts/claude-delivery.test.mjs", "scripts/claude-linear.test.mjs"] },
+  { id: "validate-workflow", weight: 261, label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },
   sessionAuditTestStep(),
 ];
 
-// Steps do not depend on each other, so they run side by side; a step keeps
-// its own --test-concurrency for the files inside it. Those long steps start
-// first so the short ones fill the gaps. MONO_VERIFY_JOBS=1 brings back one
-// step at a time.
+// Each check has a stable id and a weight: its median seconds on a GitHub
+// Ubuntu runner (validate runs 10–12.12.2026). Weights only balance the plan;
+// a stale weight makes a part slower, never drops a check.
+for (const [index, step] of steps.entries()) {
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(step.id ?? "") || !(step.weight > 0)) throw new Error(`check ${index} needs an id and a weight`);
+  if (steps.findIndex((other) => other.id === step.id) !== index) throw new Error(`duplicate check id ${step.id}`);
+}
+
+// The plan splits the checks between machines: heaviest first, each to the
+// least loaded of PLAN_QUEUES queues per machine (a GitHub runner has 4 vCPU,
+// so two checks run side by side). The plan depends only on the code and the
+// machine count, so every part and the final check compute the same split.
+const PLAN_QUEUES = 2;
+function plan(machines = 1) {
+  const order = [...steps].sort((left, right) => right.weight - left.weight || left.id.localeCompare(right.id));
+  // queues[m] holds the machine's queue loads; ties go to the lighter machine
+  // so the heaviest checks land on different machines.
+  const queues = Array.from({ length: machines }, () => Array.from({ length: PLAN_QUEUES }, () => 0));
+  const total = (loads) => loads.reduce((sum, load) => sum + load, 0);
+  const machineOf = new Map();
+  for (const step of order) {
+    let best = 0;
+    for (let machine = 1; machine < machines; machine += 1) {
+      const [low, bestLow] = [Math.min(...queues[machine]), Math.min(...queues[best])];
+      if (low < bestLow || (low === bestLow && total(queues[machine]) < total(queues[best]))) best = machine;
+    }
+    const loads = queues[best];
+    loads[loads.indexOf(Math.min(...loads))] += step.weight;
+    machineOf.set(step.id, best + 1);
+  }
+  const units = order.map((step) => ({ id: step.id, label: step.label, weight: step.weight, machine: machineOf.get(step.id) }));
+  const digest = crypto.createHash("sha256")
+    .update(JSON.stringify({ machines, queues: PLAN_QUEUES, units: units.map((unit) => [unit.id, unit.machine]) }))
+    .digest("hex");
+  return { machines, digest, units };
+}
+
+function headSha() {
+  try {
+    return execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, env: verificationEnv, encoding: "utf8" }).trim();
+  } catch {
+    return null;
+  }
+}
+
+if (options.list) {
+  console.log(JSON.stringify(plan(options.machines ?? 1), null, 2));
+  process.exit(0);
+}
+
+// The final CI check: every part report must belong to this commit and this
+// plan, every machine reports once, every check of the plan appears exactly
+// once and passed. A missing, foreign, duplicated or red part fails the check.
+if (options.collect) {
+  const expected = plan(options.machines);
+  const sha = headSha();
+  const problems = [];
+  let files = [];
+  try {
+    files = fs.readdirSync(options.collect).filter((name) => name.endsWith(".json")).sort();
+  } catch (error) {
+    problems.push(`cannot read ${options.collect}: ${error.message}`);
+  }
+  const seenMachines = new Map();
+  const seenUnits = new Map();
+  for (const name of files) {
+    let report;
+    try {
+      report = JSON.parse(fs.readFileSync(path.join(options.collect, name), "utf8"));
+    } catch (error) {
+      problems.push(`${name}: unreadable report: ${error.message}`);
+      continue;
+    }
+    if (report?.schema !== 1) { problems.push(`${name}: unknown report schema`); continue; }
+    if (!sha || report.sha !== sha) problems.push(`${name}: commit ${report.sha} is not ${sha}`);
+    if (report.digest !== expected.digest || report.machines !== expected.machines) problems.push(`${name}: plan differs from this commit's plan`);
+    if (seenMachines.has(report.machine)) problems.push(`${name}: machine ${report.machine} reported twice`);
+    seenMachines.set(report.machine, name);
+    for (const unit of Array.isArray(report.units) ? report.units : []) {
+      if (seenUnits.has(unit.id)) problems.push(`${name}: check ${unit.id} also reported by ${seenUnits.get(unit.id).file}`);
+      seenUnits.set(unit.id, { ...unit, file: name, machine: report.machine });
+    }
+  }
+  for (let machine = 1; machine <= expected.machines; machine += 1) {
+    if (!seenMachines.has(machine)) problems.push(`machine ${machine}/${expected.machines}: report missing`);
+  }
+  for (const unit of expected.units) {
+    const seen = seenUnits.get(unit.id);
+    if (!seen) problems.push(`check ${unit.id} (${unit.label}): no result`);
+    else if (seen.machine !== unit.machine) problems.push(`check ${unit.id}: ran on machine ${seen.machine}, planned for ${unit.machine}`);
+    else if (seen.ok !== true) problems.push(`check ${unit.id} (${unit.label}): failed`);
+  }
+  for (const id of seenUnits.keys()) if (!expected.units.some((unit) => unit.id === id)) problems.push(`check ${id}: not in the plan`);
+  const timed = [...seenUnits.values()].filter((unit) => Number.isFinite(unit.ms)).sort((left, right) => right.ms - left.ms);
+  for (const unit of timed) console.log(`${(unit.ms / 1000).toFixed(1).padStart(7)}s  machine ${unit.machine}  ${unit.id}`);
+  if (problems.length) {
+    console.log(`Verification failed: ${problems.length} problem(s) across ${expected.machines} machines.`);
+    for (const problem of problems) console.log(`  ${problem}`);
+    process.exit(1);
+  }
+  console.log(`Verification passed (${expected.units.length} checks on ${expected.machines} machines, commit ${sha}).`);
+  process.exit(0);
+}
+
+const currentPlan = plan(options.machines ?? 1);
+const selected = options.machine === undefined
+  ? currentPlan.units
+  : currentPlan.units.filter((unit) => unit.machine === options.machine);
+const byId = new Map(steps.map((step) => [step.id, step]));
+
+// Steps do not depend on each other, so they run side by side, heaviest
+// first; a step keeps its own --test-concurrency for the files inside it.
+// MONO_VERIFY_JOBS=1 brings back one step at a time.
 // MONO-507: test steps use their own host slots, never the real ones live reviews hold.
 const hostSlotsDir = fs.mkdtempSync(path.join(os.tmpdir(), "mono-verify-host-slots-"));
 process.on("exit", () => fs.rmSync(hostSlotsDir, { recursive: true, force: true }));
@@ -114,15 +273,26 @@ const jobs = Number.isInteger(requestedJobs) && requestedJobs > 0
   : Math.max(1, Math.min(DEFAULT_JOBS, Math.floor(os.availableParallelism() / 2)));
 // Checks use isolated slots and never run the real Claude login probe.
 const stepEnv = { ...verificationEnv, MONO_CLAUDE_LOGIN_CHECK: "off", MONO_HOST_SLOTS_DIR: hostSlotsDir, MONO_HOST_SLOTS: verificationEnv.MONO_HOST_SLOTS ?? "64" };
+if (options.timings) fs.mkdirSync(options.timings, { recursive: true });
+
+// --timings adds a JUnit reporter next to the usual one; node --test options
+// must come before the test files.
+function commandArgs(step) {
+  if (!options.timings || step.cmd !== "node" || step.cmdArgs[0] !== "--test") return step.cmdArgs;
+  return ["--test", "--test-reporter=spec", "--test-reporter-destination=stdout",
+    "--test-reporter=junit", `--test-reporter-destination=${path.join(options.timings, `${step.id}.xml`)}`, ...step.cmdArgs.slice(1)];
+}
 
 function runStep(step) {
   return new Promise((resolve) => {
     const out = [], err = [];
-    const child = spawn(step.cmd, step.cmdArgs, { cwd: root, env: stepEnv, stdio: ["ignore", "pipe", "pipe"] });
+    const started = Date.now();
+    const child = spawn(step.cmd, commandArgs(step), { cwd: root, env: stepEnv, stdio: ["ignore", "pipe", "pipe"] });
     child.stdout.on("data", (chunk) => out.push(chunk));
     child.stderr.on("data", (chunk) => err.push(chunk));
     const finish = (ok, extra = "") => resolve({
       ok,
+      ms: Date.now() - started,
       output: [Buffer.concat(out).toString().trimEnd(), Buffer.concat(err).toString().trimEnd(), extra].filter(Boolean).join("\n"),
     });
     child.on("error", (error) => finish(false, String(error)));
@@ -131,8 +301,8 @@ function runStep(step) {
 }
 
 const failures = [];
-const isLong = (step) => step.cmdArgs.some((arg) => arg.startsWith("--test-concurrency="));
-const queue = [...steps].sort((left, right) => Number(isLong(right)) - Number(isLong(left)));
+const results = [];
+const queue = selected.map((unit) => byId.get(unit.id));
 
 // Each result prints as soon as its step ends, so a long step never hides a
 // finished one or delays a failure message.
@@ -140,7 +310,8 @@ async function worker() {
   while (queue.length) {
     const step = queue.shift();
     const result = await runStep(step);
-    console.log(`${result.ok ? "PASS" : "FAIL"} ${step.label}`);
+    results.push({ id: step.id, ok: result.ok, ms: result.ms });
+    console.log(`${result.ok ? "PASS" : "FAIL"} ${step.label} (${(result.ms / 1000).toFixed(1)}s)`);
     if (result.ok) {
       if (step.echo) for (const line of result.output.split("\n")) if (step.echo.test(line)) console.log(`  ${line}`);
       continue;
@@ -150,13 +321,20 @@ async function worker() {
   }
 }
 
-await Promise.all(Array.from({ length: Math.min(jobs, steps.length) }, worker));
+await Promise.all(Array.from({ length: Math.min(jobs, selected.length) }, worker));
 
-const total = steps.length;
+const where = options.machine === undefined ? "" : `, machine ${options.machine}/${options.machines}`;
+if (options.report) {
+  fs.mkdirSync(path.dirname(options.report), { recursive: true });
+  fs.writeFileSync(options.report, `${JSON.stringify({
+    schema: 1, sha: headSha(), digest: currentPlan.digest, machines: currentPlan.machines, machine: options.machine, units: results,
+  }, null, 2)}\n`);
+}
+const total = selected.length;
 if (failures.length === 0) {
-  console.log(`Verification passed (${total} checks).`);
+  console.log(`Verification passed (${total} checks${where}).`);
   process.exit(0);
 } else {
-  console.log(`Verification failed: ${failures.length} of ${total} checks failed.`);
+  console.log(`Verification failed: ${failures.length} of ${total} checks failed${where}.`);
   process.exit(1);
 }
