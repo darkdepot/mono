@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync, spawn } from "node:child_process";
-import { test } from "./test-fixtures/shard.mjs";
+import { after, test } from "./test-fixtures/shard.mjs";
 import { atomicJson, digest, processStart, withLock } from "./runtime.mjs";
 import * as state from "./orchestrator/command-state.mjs";
 import { checkSpawnAvailability, resumeWorker } from "./orchestrator/launch.mjs";
@@ -72,6 +72,37 @@ test('plugin update lists unknown entries and still checks later products', t =>
   fs.rmSync(unknownFile); fs.mkdirSync(unknownFile);
   assert.equal(run().status, 1, 'unreadable registry still refuses the update');
 });
+// Build the two commits once per test process. Copy the entire repository
+// (including .git) so even a changed remote, branch or index stays local.
+let seed;
+after(() => { if (seed) fs.rmSync(seed.path, { recursive: true, force: true }); });
+function copyRepository(repo, env) {
+  const gitAt = (cwd, ...args) => {
+    const result = spawnSync("git", args, { cwd, env, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  if (!seed) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mono-drain-seed-"));
+    try {
+      gitAt(dir, "init", "-b", "main");
+      gitAt(dir, "remote", "add", "origin", "https://github.com/owner/repo.git");
+      const commit = (name, message) => {
+        fs.writeFileSync(path.join(dir, name), name);
+        gitAt(dir, "add", ".");
+        gitAt(dir, "commit", "-m", message);
+        return gitAt(dir, "rev-parse", "HEAD");
+      };
+      seed = { path: dir, mergeSha: commit("first", "merged"), tip: commit("second", "tip") };
+    } catch (error) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      throw error;
+    }
+  }
+  fs.cpSync(seed.path, repo, { recursive: true });
+  return { git: (...args) => gitAt(repo, ...args), mergeSha: seed.mergeSha, tip: seed.tip };
+}
+
 function fixture(t, commandScript = script) {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-drain-"));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
@@ -81,12 +112,17 @@ function fixture(t, commandScript = script) {
     GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid" };
   // macOS worker sandbox denies ps. Substitute that OS boundary while real
   // process.kill, file locks, Git repositories and report confirmation run.
-  fs.writeFileSync(path.join(bin, "ps"), '#!/usr/bin/env node\nconsole.log(process.argv.includes("-axo") ? `${process.ppid} 1 ${process.ppid} S ${process.getuid()} fixture start` : "fixture start");\n');
+  fs.writeFileSync(path.join(bin, "ps"), `#!/bin/bash
+for arg do
+  if [[ "$arg" == -axo ]]; then
+    echo "$PPID 1 $PPID S $UID fixture start"
+    exit 0
+  fi
+done
+echo "fixture start"
+`);
   fs.chmodSync(path.join(bin, "ps"), 0o755);
-  const git = (...args) => { const r = spawnSync("git", args, { cwd: repo, env, encoding: "utf8" }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
-  git("init", "-b", "main"); git("remote", "add", "origin", "https://github.com/owner/repo.git");
-  fs.writeFileSync(path.join(repo, "first"), "first"); git("add", "."); git("commit", "-m", "merged"); const mergeSha = git("rev-parse", "HEAD");
-  fs.writeFileSync(path.join(repo, "second"), "second"); git("add", "."); git("commit", "-m", "tip"); const tip = git("rev-parse", "HEAD");
+  const { git, mergeSha, tip } = copyRepository(repo, env);
   const head = "a".repeat(40), issue = "MONO-901", config = path.join(repo, "config.json");
   atomicJson(config, { landing: { install: "wave-drain", validation: { check: "validate", timeoutSec: 1800 } } });
   const pinsFile = path.join(root, `dispatch/${issue}-a1/pins.json`);
@@ -120,6 +156,22 @@ else { console.error('unexpected GitHub endpoint: '+e); process.exit(71); }
   const run = (command, more = []) => spawnSync(process.execPath, args(command, more), { cwd: repo, env, encoding: "utf8" });
   return { scratch, root, repo, env, git, tip, mergeSha, head, issue, entry, workers, registry, report, reportFile, confirmFile, publish, predecessors, record, pending, mock, github, run, args, config };
 }
+
+test("landing fixtures keep Git changes private and report the requesting process", t => {
+  const first = fixture(t);
+  first.git("remote", "set-url", "origin", "https://github.com/fork/repo.git");
+  first.git("checkout", "-b", "local");
+  first.git("rm", "second");
+  const next = fixture(t);
+  assert.equal(next.git("remote", "get-url", "origin"), "https://github.com/owner/repo.git");
+  assert.equal(next.git("branch", "--show-current"), "main");
+  assert.equal(next.git("rev-parse", "HEAD"), first.tip);
+  assert.equal(next.git("rev-parse", "HEAD^"), first.mergeSha);
+  assert.equal(next.git("status", "--porcelain", "--untracked-files=no"), "");
+  const ps = (...args) => spawnSync("ps", args, { env: next.env, encoding: "utf8" }).stdout.trim();
+  assert.equal(ps("-p", String(process.pid), "-o", "lstart="), "fixture start");
+  assert.equal(ps("-ww", "-axo", "pid=,command="), `${process.pid} 1 ${process.pid} S ${process.getuid()} fixture start`);
+});
 
 function prFieldFixture(t, value) {
   const f = fixture(t);
