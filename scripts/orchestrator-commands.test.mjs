@@ -1852,6 +1852,7 @@ test("preapply AE12 named contracts on installed scratch", async t => {
     git(repo, "init", "-b", "main"); const origin = path.join(scratch, "origin.git"); git(scratch, "init", "--bare", origin); git(repo, "remote", "add", "origin", origin);
     const config = path.join(repo, ".agents/mono-workflow.config.json"), policy = readJson(path.join(checkout, ".agents/mono-workflow.config.json"));
     policy.orchestration.transport = "codex-cli";
+    if (policy.models) policy.models.roles = {}; // repo model choices may exist only in the live Codex list, absent on CI
     policy.ideaGate = { since: '2026-10-17' };
     policy.orchestration.preapply = { mandate: input.mandate };
     // MONO-505: a task has 3 counted attempts; this fixture's many attempts are recorded as uncounted (MONO-504).
