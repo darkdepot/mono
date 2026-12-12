@@ -6,9 +6,10 @@
 // MONO_CLAUDE_LOGIN_CHECK=off turns the real probe off.
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { packDefaults } from './settings.mjs';
 import { ensureClaudeLogin, inWorkerSandbox, keychainService } from './claude-login.mjs';
+import { codexModelProblem, readCodexModelCatalog } from './codex-review-tools.mjs';
 
 const PROFILE = { claude: ['CLAUDE_CONFIG_DIR', '.claude', 'Claude', 'claude /login'], codex: ['CODEX_HOME', '.codex', 'Codex', 'codex login'] };
 const PROBE_ARGS = { claude: ['--safe-mode', '--setting-sources', '', 'auth', 'status', '--json'], codex: ['login', 'status'] };
@@ -164,49 +165,52 @@ export function loginWatch({ check = checkLogin, report = () => {} } = {}) {
 }
 
 // MONO-548 (U5): the pinned models are checked where they will run, before the attempt is registered, beside the logins.
-// Codex: the installed program's own catalog (`codex debug models --bundled`): no model call, no key; it runs with the
-// login probe (the entry points, unless MONO_LOGIN_PROBE_BIN fakes it) or with MONO_MODEL_CATALOG_BIN as a fixture; a catalog
-// that does not answer in time
-// decides nothing. Claude: the pack's list in scripts/settings-defaults.json (models.claudeModels); the version of the
+// Codex: the bundled and signed-in catalog, with no model call or provider key. Claude: the pack's list
+// in scripts/settings-defaults.json (models.claudeModels); the version of the
 // installed Claude Code is not tracked, its refusal shows at the role's first run (runtime.mjs MODEL_CAUSE).
 export function codexCatalog(env = process.env) {
   const probeEnv = Object.fromEntries(PROBE_ENV.filter(name => env[name] !== undefined).map(name => [name, env[name]]));
-  const result = spawnSync(env.MONO_MODEL_CATALOG_BIN || 'codex', ['debug', 'models', '--bundled'], { cwd: os.tmpdir(), env: probeEnv,
-    stdio: ['ignore', 'pipe', 'pipe'], timeout: PROBE_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8' });
-  if (result.error?.code === 'ENOENT') return { unavailable: true, missing: true };
-  if (result.error?.code === 'ETIMEDOUT') return { unknown: true };
-  let catalog = null;
-  try { catalog = result.status === 0 ? JSON.parse(result.stdout) : null; } catch {}
-  return Array.isArray(catalog?.models) ? { models: catalog.models } : { unavailable: true };
+  return readCodexModelCatalog({ cwd: os.tmpdir(), env: probeEnv, bin: env.MONO_MODEL_CATALOG_BIN || 'codex' });
 }
 const native = route => route?.provider?.endpoint === null && route.credentialEnv === null &&
   ((route.engine === 'codex' && route.provider.id === 'openai') || (route.engine === 'claude' && route.provider.id === 'anthropic'));
 const efforts = route => route.effortByRisk ? [...new Set(Object.values(route.effortByRisk))] : [route.effort];
-const catalogUnavailable = 'каталог моделей установленного Codex недоступен (codex debug models --bundled): обнови Codex';
 
-function modelProblems(role, route, claudeModels, codex) {
+function catalogByProfile(read) {
+  const catalogs = new Map();
+  return source => {
+    const key = storeKey('codex', source);
+    if (!catalogs.has(key)) catalogs.set(key, read(source));
+    return catalogs.get(key);
+  };
+}
+
+function modelProblems(role, route, claudeModels, catalog, profiles) {
   if (route.engine === 'claude') {
     if (!Object.hasOwn(claudeModels, route.model)) return [`модель ${route.model} (${role}) неизвестна этой версии пака: проверь имя или обнови пак`];
     return efforts(route).filter(effort => !claudeModels[route.model].includes(effort))
       .map(effort => `глубина ${effort} модели ${route.model} (${role}) неизвестна этой версии пака: проверь имя или обнови пак`);
   }
-  if (!codex?.models) return [];
-  const entry = codex.models.find(model => model?.slug === route.model);
-  const levels = (entry?.supported_reasoning_levels ?? []).map(level => level?.effort);
-  return (entry ? efforts(route).filter(effort => !levels.includes(effort)) : [null])
-    .map(effort => `модели ${route.model}${effort ? ` с глубиной ${effort}` : ''} (${role}) нет в каталоге установленного Codex: обнови Codex или закрепи прежнюю модель в models.roles.${role}.model`);
+  const sources = new Map(profiles.map(([source]) => [storeKey('codex', source), source]));
+  return [...sources.values()].flatMap(source => {
+    const codex = catalog(source);
+    const profile = sources.size > 1 ? `, профиль ${target('codex', source, []).profile}` : '';
+    return [...new Set(efforts(route).map(effort => codexModelProblem(codex, route.model, effort)).filter(Boolean))]
+      .map(problem => `${role} (${route.model}${profile}): ${problem}`);
+  });
 }
 
-export function checkModels(modelRoutes, { packRoot, env = process.env, catalog = codexCatalog } = {}) {
+export function checkModels(modelRoutes, { packRoot, env = process.env, catalog = codexCatalog, transport = modelRoutes?.workerTransport } = {}) {
   const routes = Object.entries(modelRoutes?.roles ?? {}).filter(([, route]) => native(route));
   const claude = routes.filter(([, route]) => route.engine === 'claude');
   const codex = routes.filter(([, route]) => route.engine === 'codex');
   const known = claude.length ? packDefaults(packRoot).models.claudeModels ?? {} : {};
   const refused = claude.flatMap(([role, route]) => modelProblems(role, route, known));
   if (codex.length && (env.MONO_MODEL_CATALOG_BIN || (probeEnabled && !env.MONO_LOGIN_PROBE_BIN))) {
-    const found = catalog(env);
-    if (found.unavailable) for (const [role, route] of codex) refused.push(`${role} (${route.model}): ${found.missing ? 'Codex не установлен' : catalogUnavailable}`);
-    else for (const [role, route] of codex) refused.push(...modelProblems(role, route, known, found));
+    const lookup = catalogByProfile(catalog);
+    for (const [role, route] of codex) {
+      refused.push(...modelProblems(role, route, known, lookup, loginProfiles(role, env, transport === 'claude-cli')));
+    }
   }
   return { refusal: refused.length ? `model-unavailable: ${refused.join('; ')}; the attempt is not registered` : null };
 }
@@ -215,7 +219,7 @@ export function checkModels(modelRoutes, { packRoot, env = process.env, catalog 
 export async function checkSettingsModels(routes, { packRoot, env = process.env, catalog = codexCatalog, login = probeLoginStatus, transport, claudeWorker = transport === 'claude-cli', launchHost } = {}) {
   const claudeModels = packDefaults(packRoot).models.claudeModels;
   const errors = [], warnings = [], pending = new Map();
-  let bundled;
+  const lookup = catalogByProfile(catalog);
   for (const [role, route] of routes) {
     if (!['claude', 'codex'].includes(route.engine)) continue; // Legacy reviewer engines keep their existing routes.
     const engine = route.engine, name = PROFILE[engine][2], label = `${role} (${route.model})`;
@@ -228,16 +232,11 @@ export async function checkSettingsModels(routes, { packRoot, env = process.env,
       errors.push(`${label}: нужен вход по подписке, не по API-ключу`);
       continue;
     }
-    if (engine === 'codex') {
-      bundled ??= catalog(env);
-      if (bundled.missing) { errors.push(`${label}: ${name} не установлен`); continue; }
-      if (bundled.unavailable) { errors.push(`${label}: ${catalogUnavailable}`); continue; }
-      if (bundled.unknown) warnings.push(`${label}: каталог моделей проверить не удалось`);
-    }
-    const issues = modelProblems(role, route, claudeModels, bundled);
-    if (issues.length) { errors.push(...issues); continue; }
     const localWorker = engine === 'claude' && ['worker-default', 'worker-complex', 'worker-claude'].includes(role);
-    for (const [source, use] of loginProfiles(role, env, claudeWorker, localWorker)) {
+    const profiles = loginProfiles(role, env, claudeWorker, localWorker);
+    const issues = modelProblems(role, route, claudeModels, lookup, profiles);
+    if (issues.length) { errors.push(...issues); continue; }
+    for (const [source, use] of profiles) {
       const profile = target(engine, source, [use]);
       if (!pending.has(profile.key)) pending.set(profile.key, { result: login(engine, source), routes: new Map() });
       const selected = pending.get(profile.key).routes;

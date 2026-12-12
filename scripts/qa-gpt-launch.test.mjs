@@ -16,11 +16,12 @@ import { groupHasLiveMembers, signalProcessGroup } from './qa-gpt-launch.mjs';
 
 const qa = path.join(import.meta.dirname, 'orchestrator/qa.mjs');
 const login = path.join(import.meta.dirname, 'test-fixtures/fake-login-probe.mjs');
+const catalogFixture = path.join(import.meta.dirname, 'test-fixtures/codex-model-catalog.cjs');
 const { model, effort } = packDefaults().models.roles.qa.gpt;
 const issueBody = '# Что сделать\n\nТочный текст задачи.\n\n# Исключение\n\nПоследняя оговорка меняет вердикт.\n';
 
 function fixture(t, { mode = 'terminal', drift = false, choices = false, tester = 'passed', kind, qaMode = 'ship',
-  kinded, recipeStart, publisher = 'ready' } = {}) {
+  kinded, recipeStart, publisher = 'ready', qaModel = 'gpt-latest', catalogSpec } = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-gpt-qa-test-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const repo = path.join(root, 'repo'), bin = path.join(root, 'bin');
@@ -43,7 +44,8 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
     start: recipeStart?.(root) ?? (mode === 'terminal' ? "printf '%s\\n' \"start exact with a ' and a \\\$literal\"" : 'fixture $QA_PORT'),
     data: { source: 'synthetic', description: 'local fixture' }, forbiddenActions: ['external writes'],
     skills: { indexFile: 'evals/index.json', hosts: ['claude', 'codex'], perChange: false } };
-  const config = { projectName: 'QA Fixture', qa: { ...recipe, beforeMerge: true }, models: { roles: { qa: { model: 'gpt-latest' } } } };
+  const config = { projectName: 'QA Fixture', qa: { ...recipe, beforeMerge: true },
+    models: { roles: { qa: { engine: 'codex', model: qaModel } } } };
   git('init', '-b', 'main');
   const cfg = write(`repo/${CONFIG_FILE}`, choices ? { ...config, qa: { beforeMerge: true } } : config);
   if (choices) write(`repo/${CHOICES_FILE}`, { qa: recipe });
@@ -62,6 +64,8 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
   const expectedFile = write('expected.json', f.expected), issueFile = write('issue.md', issueBody);
   const modelCalls = path.join(root, 'codex-call.json');
   const publisherMode = write('publisher-mode', publisher);
+  const catalogSpecFile = path.join(root, 'catalog-spec.json');
+  if (catalogSpec) write('catalog-spec.json', catalogSpec);
   const publisherCalls = path.join(root, 'publisher-call.json');
   const publisherProbes = path.join(root, 'publisher-probes.jsonl');
   const linearFile = path.join(root, 'linear.json');
@@ -86,6 +90,10 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
     const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path');
     const args = process.argv.slice(2);
     if (args[0] === 'debug') {
+      if (fs.existsSync(${JSON.stringify(catalogSpecFile)})) {
+        require(${JSON.stringify(catalogFixture)})(args, JSON.parse(fs.readFileSync(${JSON.stringify(catalogSpecFile)}, 'utf8')));
+        process.exit(0);
+      }
       console.log(JSON.stringify({ models: [{ slug: ${JSON.stringify(model)}, supported_reasoning_levels: [{ effort: ${JSON.stringify(effort)} }] }] }));
       process.exit(0);
     }
@@ -112,11 +120,12 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
     const state = ${JSON.stringify(f.dir)}, tester = ${JSON.stringify(tester)};
     const launch = read(path.join(state, 'task-launch.json'));
     const short = launch.kind === 'no-behavior';
+    const catalog = read(JSON.parse(args.find(arg => arg.startsWith('model_catalog_json=')).split('=')[1]));
     if (publication) {
       const body = fs.readFileSync('body.md', 'utf8');
       invocation.prompt = fs.readFileSync(0, 'utf8');
       const callFile = ${JSON.stringify(publisherCalls)};
-      fs.writeFileSync(callFile + '.new', JSON.stringify({ ...invocation, body }));
+      fs.writeFileSync(callFile + '.new', JSON.stringify({ ...invocation, body, catalog }));
       fs.renameSync(callFile + '.new', callFile);
       assert.match(invocation.prompt, /До записи прочитай все страницы list_comments и ресурсы get_issue/);
       assert.match(invocation.prompt, /После записи прочитай list_comments и get_issue заново/);
@@ -186,7 +195,6 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
     assert.equal(git('rev-parse', 'HEAD'), inputs.checkedHead);
     assert.equal(git('remote', '-v'), '');
     assert.equal(fs.readFileSync(path.join(inputs.copy, 'product.txt'), 'utf8'), 'exact checked head');
-    const catalog = read(JSON.parse(args.find(arg => arg.startsWith('model_catalog_json=')).split('=')[1]));
     fs.writeFileSync(${JSON.stringify(modelCalls)}, JSON.stringify({ args, cwd: process.cwd(), temp: process.env.TMPDIR,
       launch, inputs, prompt, catalog, home: process.env.CODEX_HOME, keyReceived: Boolean(process.env.OPENAI_API_KEY) }));
     const thread = '12345678-9012-3456-7890-123456789012', turn = 'fixture-turn';
@@ -226,6 +234,7 @@ function fixture(t, { mode = 'terminal', drift = false, choices = false, tester 
     fs.chmodSync(write('bin/codex', '#!/bin/sh\nexec 3<&-\nexec "${0%/*}/codex-native" "$@"\n'), 0o700);
   }
   const auth = write('auth/auth.json', {});
+  if (catalogSpec?.offline) write('auth/models_cache.json', { models: catalogSpec.cached.models });
   if (publisher === 'app only') write('auth/cache/codex_apps_tools/linear.json', {
     tools: ['linear.save_comment', 'linear.save_issue'].map(name => ({ connector_name: 'Linear', connector_id: 'test', tool: { name } })),
   });
@@ -389,6 +398,21 @@ const success = run => {
   return JSON.parse(run.stdout);
 };
 
+test('a live-only model runs terminal QA from a fresh offline cache and publishes with tools restricted', t => {
+  const qaModel = 'gpt-fixture-live';
+  const bundled = { models: [{ slug: model, supported_reasoning_levels: [{ effort }] }] };
+  const live = { models: [{ slug: qaModel, supported_reasoning_levels: [{ effort }],
+    tool_mode: 'code_mode_only', multi_agent_version: 'v2', supports_search_tool: true }] };
+  const f = fixture(t, { qaModel, catalogSpec: { bundled, offline: true, cached: live } });
+  const { session } = success(f.launch());
+  assert.equal(session.model, qaModel);
+  assert.equal(session.effort, effort);
+  for (const call of [f.read(f.modelCalls), f.read(f.publisherCalls)]) {
+    assert.deepEqual(call.catalog.models.map(record => [record.slug, record.tool_mode, record.multi_agent_version, record.supports_search_tool]),
+      [[qaModel, 'direct', 'disabled', false]]);
+  }
+});
+
 test('MONO-585: terminal QA executes main recipe, opens a bounded Codex session and publishes through existing gate', t => {
   const f = fixture(t);
   f.write('attempts.json', { [f.issue]: 1 });
@@ -533,7 +557,7 @@ test('MONO-585: unsupported mode, missing model and missing login stop before op
     [{ mode: 'web' }, {}, /qa \(.*\): тестирование на GPT для web и mobile вынесено в отдельный проект/],
     [{ mode: 'mobile' }, {}, /qa \(.*\): тестирование на GPT для web и mobile вынесено в отдельный проект/],
     [{}, { codex: false }, /qa \(.*\).*войди в Codex/],
-    [{}, {}, /модели gpt-fixture-missing \(qa\) нет в каталоге/],
+    [{}, {}, /qa \(gpt-fixture-missing\): живой список недоступен/],
   ];
   for (const [options, login, reason] of modes) {
     const f = fixture(t, options);

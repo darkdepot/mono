@@ -10,9 +10,11 @@ const args = process.argv.slice(2);
 const [command, sub] = args.slice(-3);
 const catalog = args.at(-2) === "app-server" && args.at(-1) === "--stdio";
 if (args[0] === "debug" && args[1] === "models") {
+  if (args[2] !== "--bundled") process.exit(2);
   const { roles } = JSON.parse(fs.readFileSync(new URL("../settings-defaults.json", import.meta.url), "utf8")).models;
   const models = [...new Set(["m", "fixture-model", ...Object.values(roles).map(role => role.gpt?.model).filter(Boolean)])]
-    .map(slug => ({ slug, node_repl_disabled: false, multi_agent_version: "v2" }));
+    .map(slug => ({ slug, node_repl_disabled: false, multi_agent_version: "v2",
+      supported_reasoning_levels: ["low", "medium", "high", "xhigh", "max"].map(effort => ({ effort })) }));
   console.log(JSON.stringify({ models }));
 } else if ((command === "mcp" && sub === "list") || catalog) {
   if (spec.callsFile) fs.appendFileSync(spec.callsFile, JSON.stringify({ args, cwd: process.cwd(), codexHome: process.env.CODEX_HOME }) + "\n");

@@ -149,9 +149,9 @@ console.log(JSON.stringify({ models: [{ slug: ${JSON.stringify(SOL)}, supported_
   const check = (roles, extra = {}) => checkModels({ roles }, { packRoot: own, env: { ...fixture, ...extra } }).refusal;
   assert.equal(check({ 'worker-default': route('codex', SOL, 'high'), 'code-review-checker': route('claude', OPUS, 'high') }), null);
   assert.match(check({ 'worker-default': route('codex', 'gpt-fixture-missing', 'high') }),
-    /^model-unavailable: модели gpt-fixture-missing \(worker-default\) нет в каталоге установленного Codex: обнови Codex или закрепи прежнюю модель в models\.roles\.worker-default\.model; the attempt is not registered$/);
-  assert.match(check({ 'code-review': route('codex', SOL, 'xhigh') }), new RegExp(`модели ${escape(SOL)} с глубиной xhigh \\(code-review\\) нет в каталоге установленного Codex`));
-  assert.match(check({ 'worker-default': route('codex', SOL, 'high') }, { MONO_MODEL_CATALOG_BIN: broken }), /каталог моделей установленного Codex недоступен/);
+    /^model-unavailable: worker-default \(gpt-fixture-missing\): живой список недоступен, модели нет во встроенном списке Codex; the attempt is not registered$/);
+  assert.match(check({ 'code-review': route('codex', SOL, 'xhigh') }), new RegExp(`code-review \\(${escape(SOL)}\\): глубина xhigh не поддерживается во встроенном списке Codex`));
+  assert.match(check({ 'worker-default': route('codex', SOL, 'high') }, { MONO_MODEL_CATALOG_BIN: broken }), /встроенный и живой списки моделей Codex недоступны/);
   assert.match(check({ 'worker-claude': route('claude', 'claude-fixture-unknown', 'high') }), /модель claude-fixture-unknown \(worker-claude\) неизвестна этой версии пака: проверь имя или обнови пак/);
   assert.match(check({ 'worker-claude': route('claude', OPUS, 'turbo') }), new RegExp(`глубина turbo модели ${escape(OPUS)} \\(worker-claude\\) неизвестна этой версии пака`));
   // Every Claude name of the pack's own defaults and legacy names is on its list.

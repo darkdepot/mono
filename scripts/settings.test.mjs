@@ -586,14 +586,14 @@ test('MONO-581 AE1: choose checks the QA model, program and subscription and pre
     `models.roles.qa=${JSON.stringify({ engine: 'codex', model: qa, effort: 'high', ...route })}`],
   { encoding: 'utf8', env: { ...process.env, MONO_MODEL_CATALOG_BIN: catalog, MONO_FAKE_LOGIN: '{}', ...env } });
   const cases = [
-    [{ model: 'gpt-typo-qa' }, {}, /gpt-typo-qa \(qa\).*нет в каталоге/],
+    [{ model: 'gpt-typo-qa' }, {}, /qa \(gpt-typo-qa\): живой список недоступен/],
     [{}, { MONO_FAKE_LOGIN: '{"codex":false}' }, /qa .*войди в Codex/],
     [{}, { MONO_MODEL_CATALOG_BIN: path.join(repo, 'absent-codex') }, /qa .*Codex не установлен/],
     [{}, { MONO_FAKE_LOGIN: '{"codex":"api-key"}' }, /qa .*нужен вход по подписке/],
     [{ model: model('qa', 'claude') }, {}, /qa .*модель другой семьи/],
     [{ engine: 'claude' }, {}, /qa .*модель другой семьи/],
     [{ engine: 'claude', model: 'claude-unknown' }, {}, /claude-unknown \(qa\) неизвестна/],
-    [{ effort: 'medium' }, {}, /с глубиной medium \(qa\) нет в каталоге/],
+    [{ effort: 'medium' }, {}, /qa .*глубина medium не поддерживается во встроенном списке/],
     [{ effort: 'wrong-effort' }, {}, /qa: unsupported effort/],
   ];
   for (const [route, env, reason] of cases) {

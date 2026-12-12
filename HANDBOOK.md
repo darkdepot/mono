@@ -2226,7 +2226,7 @@ Second Voice and both code review roles require native subscriptions.
 [Second Voice launch](references/second-voice.md) checks the settings and starts
 a fresh session. A family match with the content author adds «противовес той же
 семьи» to the record for either verdict. In Codex, Second Voice uses the code
-reviewer's settings and bundled catalog rewrite to disable delegation. A helper
+reviewer's settings and catalog rewrite to disable delegation. A helper
 call in the checked turn, even unfinished, invalidates the conclusion.
 Orchestrator approval and mandatory package writes require an unblocked
 conclusion. After a blocker, a fresh
@@ -2236,10 +2236,18 @@ A worker and its code reviewer of one family are allowed; the launch result, its
 `mono.launch` log event and the dispatch ledger line name it (`sameFamilyReview`).
 
 Model availability is checked at launch beside the logins, before the attempt is
-registered, for every pinned native role. Codex: the model and effort must be in
-the installed program's own catalog (`codex debug models --bundled`, no model
-call, no key); otherwise «обнови Codex или закрепи прежнюю модель в
-`models.roles.<role>.model`». Claude: the pack does not track the Claude Code
+registered, for every pinned native role. Codex accepts models from the bundled
+list (`codex debug models --bundled`) and the account's live list (`codex debug models`).
+Mono confirms the live list by matching the model identifiers and supported
+reasoning levels against `models_cache.json` in the same Codex profile. When a
+model is in both lists, the live entry decides which efforts are supported. If
+the live list is unavailable, the bundled list can still admit a model.
+Checks use the profile of each role, including the PR remark checker.
+Isolated Codex sessions start with a private copy of their account's model cache.
+For launches that use a catalog file, Mono keeps the bundled file as the base
+when it contains the selected model. It substitutes the live entry if the effort
+is only available there and uses the live catalog as the base for live-only models.
+Claude: the pack does not track the Claude Code
 version; it checks the name and effort against its own list
 (`models.claudeModels` in the defaults file); an unknown name refuses with «модель
 X неизвестна этой версии пака: проверь имя или обнови пак». Neither refusal spends
