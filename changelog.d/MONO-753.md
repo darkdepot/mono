@@ -1,1 +1,0 @@
-- MONO-753: `deploy.mjs merge` reads the main `validate` check every 5 seconds instead of every 30 while it waits after a merge, so a green main is seen within seconds. The 8-minute bound and the landing guard are unchanged.

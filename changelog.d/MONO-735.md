@@ -1,1 +1,0 @@
-- MONO-735: All GPT roles now share the same default model and keep their reasoning effort. Install Codex CLI 0.177.3 or later. Products pinned to a previous default can opt into `gpt-latest` to follow future updates.

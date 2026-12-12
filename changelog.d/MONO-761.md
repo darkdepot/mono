@@ -1,1 +1,0 @@
-- MONO-761: Claude and pack installation tests use lightweight process metadata fixtures while keeping process and group identity checks.

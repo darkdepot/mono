@@ -1,1 +1,0 @@
-- MONO-758: Deploy fixtures run their GitHub and Vercel mock response handlers once per test process while keeping a separate CLI invocation for every request.

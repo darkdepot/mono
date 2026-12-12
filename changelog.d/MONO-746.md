@@ -1,1 +1,0 @@
-- MONO-746: `scripts/validate-workflow.mjs` runs as named sections; CI splits them over eight processes by weight and the run proves every section ran exactly once. Partial modes such as `--handbook-only` are unchanged.

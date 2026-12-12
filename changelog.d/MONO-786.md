@@ -1,1 +1,0 @@
-- MONO-786: Validation uses measured PR and main durations to balance all 88 checks across the existing 12 runners.

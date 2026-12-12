@@ -1,1 +1,0 @@
-- MONO-788: Review exports read small pinned blobs in bounded Git batches, verify each object and keep streaming large files directly to disk.

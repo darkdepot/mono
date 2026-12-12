@@ -1,1 +1,0 @@
-- MONO-757: Verify the original and reworded document trees separately and run the model consumer checks independently of policy mutations. Each gate collection fixture now runs as its own test.

@@ -1,1 +1,0 @@
-- MONO-781: Validation spreads test groups that start multiple Node processes across runners with available capacity.
