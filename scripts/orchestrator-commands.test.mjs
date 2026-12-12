@@ -1852,6 +1852,7 @@ test("preapply AE12 named contracts on installed scratch", async t => {
     git(repo, "init", "-b", "main"); const origin = path.join(scratch, "origin.git"); git(scratch, "init", "--bare", origin); git(repo, "remote", "add", "origin", origin);
     const config = path.join(repo, ".agents/mono-workflow.config.json"), policy = readJson(path.join(checkout, ".agents/mono-workflow.config.json"));
     policy.orchestration.transport = "codex-cli";
+    if (policy.models) policy.models.roles = {}; // repo model choices may exist only in the live Codex list, absent on CI
     policy.ideaGate = { since: '2026-10-17' };
     policy.orchestration.preapply = { mandate: input.mandate };
     // MONO-505: a task has 3 counted attempts; this fixture's many attempts are recorded as uncounted (MONO-504).
@@ -2131,6 +2132,7 @@ test("MONO-543 AE1 AE2: launch merge of fresh main on real git with a bare remot
     atomicJson(path.join(root, "control.json"), { state: "active", halt: false }); atomicJson(path.join(root, "workers.json"), {}); writeWatcherFixture(root, env);
     git(repo, "init", "-b", "main"); const origin = path.join(scratch, "origin.git"); git(scratch, "init", "--bare", origin); git(repo, "remote", "add", "origin", origin);
     const config = path.join(repo, ".agents/mono-workflow.config.json"), policy = readJson(path.join(checkout, ".agents/mono-workflow.config.json"));
+    if (policy.models) policy.models.roles = {}; // repo model choices may exist only in the live Codex list, absent on CI
     const mandate = JSON.parse(fixture("preapply-ae12.json")).mandate;
     Object.assign(policy, { ideaGate: { since: "2026-10-17" } });
     Object.assign(policy.orchestration, { transport: "codex-cli", preapply: { mandate },

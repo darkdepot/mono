@@ -40,7 +40,7 @@ test('deploy config is opt-in, strict per target, and legacy approval is ignored
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, '.agents'));
   const config = JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
-  delete config.workflows.deploy;
+  delete config.workflows?.deploy;
   config.deployApproval = 'obsolete and ignored';
   const vercel = { kind: 'vercel', paths: ['src/**', '*.json'], domain: 'example.vercel.app', team: 'team_x', check: 'node smoke.mjs' };
   const valid = [undefined, { targets: [{ kind: 'pack' }] }, { targets: [vercel, { kind: 'local', command: 'node local.mjs', check: 'node health.mjs' }, { kind: 'none', paths: ['mobile/**'], reason: 'мобильное Deploy пока не смотрит' }] }];

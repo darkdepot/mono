@@ -82,7 +82,7 @@ test('legacy workflows.implementation stays accepted by the real project config 
   const repo=createFixture('ae1-tiny');
   try {
     const config=JSON.parse(fs.readFileSync('.agents/mono-workflow.config.json'));
-    config.workflows.implementation='compound-engineering:ce-work';
+    config.workflows={...config.workflows,implementation:'compound-engineering:ce-work'};
     fs.mkdirSync(path.join(repo,'.agents'));
     fs.writeFileSync(path.join(repo,'.agents/mono-workflow.config.json'),JSON.stringify(config));
     const result=spawnSync(process.execPath,['scripts/project-config.mjs','--repo',repo,'--check'],{encoding:'utf8'});
