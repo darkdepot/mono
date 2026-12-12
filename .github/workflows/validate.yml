@@ -35,7 +35,11 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
-      - run: >-
+      # Child CLIs can reuse compiled Node modules within this job. Keep the
+      # cache out of the checkout and the reports uploaded to the final job.
+      - env:
+          NODE_COMPILE_CACHE: ${{ runner.temp }}/node-compile-cache
+        run: >-
           node scripts/verify.mjs --machine "${{ matrix.machine }}/$MACHINES"
           --report "$RUNNER_TEMP/verify/part-${{ matrix.machine }}.json"
           --timings "$RUNNER_TEMP/verify/timings-${{ matrix.machine }}"

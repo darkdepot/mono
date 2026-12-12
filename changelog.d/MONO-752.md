@@ -1,0 +1,1 @@
+- MONO-752: Child Node processes in each CI verification job reuse compiled modules in a temporary directory on that runner.
