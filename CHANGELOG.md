@@ -6,6 +6,22 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 
 ## [Unreleased]
 
+## [0.71.1] - 2026-12-12
+
+<!-- fragment: MONO-710 sha256:563429a10fa4f0fb7728b863100f201c001ff6408beda74b66d9a056cd7d5864 -->
+Собственные настройки Mono переведены на текущий вид файла. Обычный и сложный
+исполнители и второй голос GPT работают на gpt-6.3-astra. Greptile по вызову
+отмечен как обслуживающий внешних пользователей без Security Review.
+
+<!-- fragment: MONO-733 sha256:3777d69d081d32099c211cd02f0dcb1c17a356e03dc7159bd55cbe0cd3ed7019 -->
+Ревьюер кода Mono работает на gpt-6.3-astra. В собственных настройках Mono
+не осталось моделей GPT ниже 6.3.
+
+<!-- fragment: MONO-741 sha256:05535123b422b0045987d7d13ac0c1429b4d6b78913db6bbb6212490deae9c8e -->
+Таблица процессов читается, когда системный процесс работает с отрицательным
+uid, например `nobody` (-2) на macOS. Такая строка больше не останавливает
+сборщик проверок.
+
 ## [0.71.0] - 2026-12-12
 
 <!-- fragment: MONO-708 sha256:20993036b4f2f694106cd6de6c8f7dc7ef59b612da773de39acd3dbbc0457c67 -->
