@@ -15,7 +15,7 @@ import { runRemarkCheck, remarkDigest } from './code-review.mjs';
 import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER } from './pr-publications.mjs';
 import { clipRemark, commentId, greenShipHistory, lateRemarks, replyJournal, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { GREPTILE_CHECK, greptileModeAtBase, checkName, greptileAppCheck, greptileActivity, greptileDecisionInput,
-  withGreptileDecision, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
+  waitingForGreptile, withGreptileDecision, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
 
 export { pushesTo, readPrPublications, SHIP_MARKER };
 const requireThat = (condition, message) => { if (!condition) throw new Error(message); };
@@ -305,7 +305,7 @@ function manualOnly({ worktree, request, repo, number, pr }) {
 export function requireGreptileDecision(request, repo, number, snapshot, policy, ready = () => {}) {
   if (policy.shipBotMode !== 'on-demand') return ready();
   return withGreptileDecision(request, repo, number, snapshot.greptile ?? { decisions: [] }, decision => {
-    requireThat(decision, 'stays draft: ждёт решения ведущего о Greptile');
+    requireThat(decision, `stays draft: ${waitingForGreptile(request)}`);
     return ready();
   });
 }

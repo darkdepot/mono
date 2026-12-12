@@ -1,6 +1,10 @@
 // Human-readable counts. The Deploy contract still consumes only the Бот line.
-export function greptileCertificateLines({ calls, unmarked }) {
+export function greptileCertificateLines({ calls, unmarked }, wait, decision) {
+  const start = Date.parse(decision?.firstCleanAt), end = wait?.answeredAt ?? wait?.deadline;
+  const idle = !decision ? 'не мерили' : !calls.length ? 'не звали'
+    : Number.isFinite(start) && Number.isFinite(end) ? `${Math.max(0, Math.round((end - start) / 60_000))} мин` : 'не мерили';
   return [`Вызовов Greptile: ${calls.length}, причины в PR`,
+    `Простой Greptile: ${idle}`,
     ...(unmarked ? [`Упоминаний Greptile вне Ship: ${unmarked}`] : [])];
 }
 
@@ -48,6 +52,9 @@ export function validateShipCertificate(report, repo) {
   if (pr === undefined) throw new Error("ship certificate PR requires a GitHub PR URL or number");
   if (urlRepo && repo !== undefined && urlRepo !== repo) throw new Error("ship certificate repository mismatch");
   repo ??= urlRepo;
+  if (certificate.split("\n").some(line => line.startsWith("Простой Greptile:")) &&
+      !/^(?:не мерили|не звали|(?:0|[1-9]\d*) мин)$/.test(field("Простой Greptile")))
+    throw new Error("invalid ship certificate Greptile idle time");
   const botLines = certificate.split("\n").filter(line => line.startsWith("Бот:"));
   if (botLines.length) {
     if (botLines.length !== 1) throw new Error("ship certificate Бот ambiguous");

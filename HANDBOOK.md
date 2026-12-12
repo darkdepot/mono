@@ -1127,14 +1127,15 @@ bot. Dispatch pins names and the optional Greptile mode from the immutable
 base. `none` skips Greptile. `own` keeps auto-review unless the base's
 `.greptile/config.json` sets `autoReview: []`, which uses on-demand behavior.
 
-On demand, the leader records `call` or `skip` with a reason after clean
-review on the current SHA. The orchestrator uses `collector.mjs decide`.
-A manual leader uses `ship-pr.mjs decide`. Ready rechecks the decision at draft
-exit under the host verification launch lock. Ship uses the same lock at call
-publication. Ship posts one marked call with the reason and waits up to thirty
-minutes from it for an exact-SHA response. The first code review uses `call`,
-a text-only PR uses `skip`, and a repeat on a new head needs a named risk.
-A subsequent skip preserves a previous response.
+On demand, the collector records `call` on the first clean review of a managed
+code PR. Release text alone gets `skip`. Skills and references count as code.
+A call from any attempt makes later heads reuse its result. For a new risk,
+the orchestrator can use `collector.mjs decide` before the automatic decision
+on a new clean head. Each decision is final. Manual PRs without a collector
+still use `ship-pr.mjs decide`. Ready rechecks the decision at draft exit.
+Ship rechecks it and prior calls under lock before posting, waits up to thirty
+minutes from the call, and reports idle minutes from the caller's first clean
+result to the first timely reply or timeout.
 
 With auto-review and for other configured bots, the usual wait starts at first
 green mandatory CI and survives restarts or fixes. Ship calls auto-review

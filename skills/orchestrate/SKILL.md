@@ -292,15 +292,13 @@ Workflow states:
      brief; owner away: a non-blocking message, never a question window; work goes on.
      First-product exemplars carry proposed references and reasons.
 7. `deploy-and-closeout`
-   - For Greptile on demand (including `own` with empty `autoReview`), decide
-     after a clean receipt on the current PR head and before draft exit. Run
+   - For Greptile on demand (including `own` with empty `autoReview`), the
+     collector decides after clean review. Ship calls once per code PR after
+     draft exit. Only for a specific new risk, before the collector records
+     its decision on a new clean head, run
      `node <pack>/scripts/orchestrator/collector.mjs decide --root DIR --issue KEY
-     --attempt N --repo OWNER/REPO --pr N --head SHA --decision call|skip --reason TEXT`.
-     Use `call` for the first reviewed head of a PR with code. Use `skip` for
-     a text-only PR. After a fix, call again only if the reason names a concrete
-     new risk, such as a P1 fix. Otherwise record `skip` on the new head.
-     The collector publishes the decision in the PR. Ship publishes and counts
-     calls. See [delivery rules](../../references/orchestration-delivery.md#greptile-decisions).
+     --attempt N --repo OWNER/REPO --pr N --head SHA --decision call --reason TEXT`.
+     Name the risk. Decisions are final. See [delivery rules](../../references/orchestration-delivery.md#greptile-decisions).
    - Invoke `mono:deploy` in this product session after green Ship and green
      `mono:qa` of the same head per references/orchestration-delivery.md (QA may start
      earlier with `qa.earlyStart: true`). For every orchestrated Claude QA pass use

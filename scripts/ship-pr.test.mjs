@@ -92,6 +92,9 @@ test('remarks: bot threads, bot comments, failed CI on the head and owner instru
     ['ci', 'ci:validate', '(pr)', 1, false, false],
     ['ci', 'ci:deploy', '(pr)', 1, false, false],
   ]);
+  assert.match(readyBlockers({ head, remarks })[0], /T1/);
+  const [urgent] = prRemarkFindings(remarks.map(requestRemark));
+  assert.deepEqual([urgent.source, urgent.weight, urgent.firstSeenHead], ['bot', 'P1', older]);
   assert.doesNotMatch(remarks[0].body, /Fixed in abc/, 'Ship\'s own reply is not part of the remark');
   assert.equal(remarks[0].title, '**Gate lets stale work through**');
   assert.doesNotThrow(() => prRemarkFindings(remarks.map(requestRemark)), 'every remark is a valid collection request remark');

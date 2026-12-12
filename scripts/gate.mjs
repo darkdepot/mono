@@ -22,7 +22,7 @@ import { packDefaults, readBaseConfig } from './settings.mjs';
 import { readPrIssueComments, readPrPublications } from './pr-publications.mjs';
 import { greenShipHistory, lateRemarks, commentId, isShipReply, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { GREPTILE_CHECK, GREPTILE_WINDOW_MS, greptileAuthor, greptileAppCheck, greptileModeAtBase, checkName, greptilePublications,
-  readGreptileDecision, greptileCallReason, publishGreptileCall, greptileCallWait, combinedBotOutcome } from './greptile-ship.mjs';
+  waitingForGreptile, readGreptileDecision, greptileCallReason, publishGreptileCall, greptileCallWait, combinedBotOutcome } from './greptile-ship.mjs';
 // MONO-548: the built-in review bots come from the pack's defaults file: required for Ship and recognized.
 const BOTS = packDefaults().reviewBots;
 
@@ -1217,12 +1217,12 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
       const publications = snapshot.greptile ?? { decisions: [], calls: [], unmarked: 0 };
       const decision = decisionMode ? readGreptileDecision(request.preflight, request.repo, request.number, publications) : null;
       if (previous.greptilePublishingHead === head) {
-        const observed = publications.calls.findLast(call => call.head === head);
+        const observed = publications.calls.some(call => decision?.origin === 'auto' || call.head === head);
         if (!observed || decision?.action !== 'call')
           throw Object.assign(new ShipPending('bot Greptile call awaiting read-back'), { botWaiting: true });
         previous = { ...previous, greptilePublishingHead: null };
       }
-      if (decisionMode && !decision) throw new ShipPending('ждёт решения ведущего о Greptile');
+      if (decisionMode && !decision) throw new ShipPending(waitingForGreptile(request.preflight));
       const reason = greptileCallReason({ snapshot, policy, decision, publications, settled: bot?.outcome });
       if (reason) {
         requireThat(judgment?.head === head, "judgment missing or stale");
@@ -1274,7 +1274,7 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
       if (quiet.ms >= quietMs) {
         if (liveRun && canonical(readLiveRun(head, request.preflight.pins)) !== canonical(liveRun)) continue;
         if (waitFile) fs.rmSync(waitFile, { force: true });
-        return `current-head evidence complete and quiet period passed; Бот: ${outcome}; preflight receipt: ${proof.receipt.path}; ${greptileCertificateLines(publications).join('; ')}; ${quiet.text}`;
+        return `current-head evidence complete and quiet period passed; Бот: ${outcome}; preflight receipt: ${proof.receipt.path}; ${greptileCertificateLines(publications, greptileWait, launch ? decision : null).join('; ')}; ${quiet.text}`;
       }
       requireThat(request.watch === true, `current-head evidence quiet period pending; ${quiet.text}`);
     } catch (error) {

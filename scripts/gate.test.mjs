@@ -1863,6 +1863,14 @@ test('on-demand Greptile waits for an exact-head reply to the latest call and pr
   assert.equal(greptileCallWait(first, { ...github, reviews: [review] }, after).outcome, 'ответил');
   const inline = { user: review.user, commit_id: check.head_sha, body: 'Inline review', created_at: new Date(before).toISOString() };
   assert.equal(greptileCallWait(first, { ...github, inlineComments: [inline] }, after).outcome, 'ответил');
+  const { greptileCertificateLines } = await import('./ship-certificate.mjs');
+  const idle = (clean, data) => greptileCertificateLines(first, greptileCallWait(first, data, at + GREPTILE_WINDOW_MS),
+    { firstCleanAt: new Date(clean).toISOString() }).at(-1);
+  assert.equal(idle(at - 90 * 60_000, { checks: [replyCheck], inlineComments: [inline] }), 'Простой Greptile: 90 мин');
+  assert.equal(idle(after + 60_000, { checks: [replyCheck] }), 'Простой Greptile: 0 мин');
+  assert.equal(idle(at - 60_000, github), 'Простой Greptile: 31 мин');
+  assert.equal(greptileCertificateLines({ calls: [] }, {}, {}).at(-1), 'Простой Greptile: не звали');
+  assert.equal(greptileCertificateLines(first, {}).at(-1), 'Простой Greptile: не мерили');
   for (const wrong of [
     { ...inline, commit_id: 'c'.repeat(40) }, { ...inline, user: { login: 'github-actions[bot]' } },
     { ...inline, created_at: new Date(at - 1000).toISOString() }, { ...inline, body: 'Automatic reviews are disabled' },
@@ -1967,9 +1975,11 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   const req = { preflight, repo, number, attempt: 1, stateFile, judgmentFile, github,
     config: { orchestration: { delivery: { quietSec: 0.001, pollSec: 0.005, evidenceLimitSec: 60 } } },
     snapshot: () => ({ ...current, greptile: greptilePublications(comments, viewer) }) };
-  const decide = (action, reason) => publishGreptileDecision({ repo, number, head: current.head, action, reason, evidenceRoot,
+  const firstCleanAt = new Date(Date.now() - 40 * 60_000).toISOString();
+  const decide = (action, reason, automatic = false) => publishGreptileDecision({ repo, number, head: current.head, action, reason, evidenceRoot,
+    firstCleanAt: current.head === head && req.preflight.pins.file === file ? firstCleanAt : new Date().toISOString(), automatic,
     binding: greptileDecisionBinding(req.preflight, repo, number) }, { json: github });
-  await assert.rejects(shipGate(req), /ждёт решения ведущего/);
+  await assert.rejects(shipGate(req), /ждёт решения сбора ревью/);
   await decide('call', 'Изменение ворот');
   await assert.rejects(shipGate(req), /merge state is not clean/);
   assert.equal(comments.length, 1);
@@ -1993,7 +2003,8 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   assert.equal(comments.length, 2);
   const pending = readState();
   assert.match(pending.pendingReason, /^bot /, 'even a poll without watch records bot waiting');
-  call.created_at = new Date(Date.now() - 35 * 60_000).toISOString();
+  comments[0].created_at = firstCleanAt;
+  call.created_at = new Date(Date.parse(firstCleanAt) + 5 * 60_000).toISOString();
   const deadline = Date.parse(call.created_at) + 30 * 60_000;
   atomicJson(stateFile, { ...pending, botDeadline: deadline + 1000, greptileWait: { deadline, outcome: null } });
   current.inlineComments = [{ user: { login: 'greptile-apps[bot]' }, commit_id: head,
@@ -2012,7 +2023,7 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   assert.equal(comments.length, 4);
   comments[3].created_at = new Date(Date.now() - 30 * 60_000 - 1000).toISOString();
   // Recreate the earlier call with an earlier response to preserve ordering in the expired retry.
-  comments[1].created_at = new Date(Date.now() - 31 * 60_000).toISOString();
+  comments[1].created_at = new Date(Date.parse(firstCleanAt) + 9 * 60_000).toISOString();
   current.inlineComments[0].created_at = comments[1].created_at;
   assert.match(await shipGate({ ...req, watch: true }), /Бот: ответил.*Вызовов Greptile: 2/);
   const lastHead = 'c'.repeat(40);
@@ -2022,9 +2033,26 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   req.stateFile = path.join(scratch, 'ship-last.json');
   req.attempt = 3;
   atomicJson(judgmentFile, { ...judgment(), head: lastHead });
-  await decide('skip', 'Только тексты');
-  assert.match(await shipGate({ ...req, watch: true }), /Бот: ответил.*Вызовов Greptile: 2/);
+  const earlier = comments.splice(0);
+  await decide(null, null, true);
+  assert.match(comments[0].body, /action=call/);
+  comments.unshift(...earlier);
+  await assert.rejects(shipGate(req), /quiet period pending/);
+  const previous = JSON.parse(fs.readFileSync(req.stateFile, 'utf8'));
+  atomicJson(req.stateFile, { ...previous, greptilePublishingHead: lastHead });
+  assert.match(await shipGate(req), /Бот: ответил.*Вызовов Greptile: 2.*Простой Greptile: 9 мин/);
   assert.equal(comments.length, 5);
+  current.head = head;
+  current.checks[0].head = head;
+  req.preflight = { ...preflight, pins: { ...binding, file: otherAttempt } };
+  atomicJson(path.join(root, 'workers.json'), { [issue]: { issue, worktree: pins.worktree, stage: 'mono-deliver', attempt: 2,
+    packVersion: 'test', surfaceRevision: 6, pins: req.preflight.pins } });
+  atomicJson(judgmentFile, judgment());
+  req.stateFile = path.join(scratch, 'ship-retry.json');
+  await decide(null, null, true);
+  assert.match(comments.at(-1).body, /action=skip/);
+  assert.match(await shipGate({ ...req, watch: true }), /Бот: ответил.*Вызовов Greptile: 2.*Простой Greptile: 9 мин/);
+  assert.equal(comments.length, 6);
 });
 
 test('MONO-623: the second round sends unclassified P1 and out-of-contract findings to successors', () => {

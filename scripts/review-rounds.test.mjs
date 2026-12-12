@@ -1320,3 +1320,17 @@ test("MONO-629 host verification detects and restores an edited editorial journa
   assert.match(evidenceTouched(snapshot, f.evidenceRoot, f.pinsFile), /evidence changed during host verification: task-changes-editorial\.json/);
   assert.deepEqual(f.controls(), before);
 });
+
+test('MONO-780: only successful gate results start the clock, in attempt order across heads', async t => {
+  const { cleanRounds } = await import('./review-rounds.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-clean-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const args = [root, 'MONO-780', 1];
+  const finish = (n, gate, sha = head) => recordResult(...args, admitRound(...args, request(root, n, { head: sha })),
+    { status: 'done', gate: `gate preflight: ${gate}: result` });
+  finish(1, 'fail');
+  const first = finish(2, 'pass');
+  const next = finish(3, 'pass', 'd'.repeat(40));
+  admitRound(...args, request(root, 4));
+  assert.deepEqual(cleanRounds(readLedger(...args)).map(item => item.result), [first, next]);
+});

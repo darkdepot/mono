@@ -3,26 +3,44 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
-import { atomicJson, canonical, digest, readJson, isMain, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, REVIEW_PRODUCER } from "../runtime.mjs";
+import { atomicJson, changedPaths, canonical, digest, readJson, isMain, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, REVIEW_PRODUCER } from "../runtime.mjs";
 import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, pinnedShipPolicy, retireFiles } from "./command-state.mjs";
-import { readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting } from "../review-rounds.mjs";
+import { cleanRounds, needsGreptileDecision, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting } from "../review-rounds.mjs";
 
-import { greptileDecisionBinding, greptileDecisionInput, publishGreptileDecision } from '../greptile-ship.mjs';
-import { ghJson, pushesTo } from '../pr-publications.mjs';
+import { readBaseConfig } from '../settings.mjs';
+import { decisionFile, greptileDecisionBinding, greptileDecisionInput, publishGreptileDecision } from '../greptile-ship.mjs';
+import { ghJson, githubRepo, pushesTo } from '../pr-publications.mjs';
 
-export async function decideGreptile(options, { json = ghJson, verify } = {}) {
+export function releaseTextOnly(worktree, base, head) {
+  return changedPaths(worktree, base, head).every(file => {
+    if (['CHANGELOG.md', 'VERSION', 'UPGRADING.md'].includes(file) || file.startsWith('changelog.d/')) return true;
+    if (!['.claude-plugin/plugin.json', '.codex-plugin/plugin.json'].includes(file)) return false;
+    try {
+      const { version: before, ...old } = readBaseConfig(worktree, base, file) ?? {};
+      const { version: after, ...current } = readBaseConfig(worktree, head, file) ?? {};
+      return typeof before === 'string' && typeof after === 'string' && before !== after && canonical(old) === canonical(current);
+    } catch (error) {
+      if (error instanceof SyntaxError) return false;
+      throw error;
+    }
+  });
+}
+
+const originUrl = cwd => execFileSync('git', ['remote', 'get-url', 'origin'], { cwd, encoding: 'utf8' }).trim();
+
+export async function decideGreptile(options, { json = ghJson, verify } = {}, automatic = false) {
   const { root, issue, attempt, repo, number, head } = options;
-  const decision = greptileDecisionInput(options.decision, options.reason);
+  const decision = automatic ? null : greptileDecisionInput(options.decision, options.reason);
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? '') || !Number.isSafeInteger(number) || number < 1 || !/^[a-f0-9]{40}$/.test(head ?? ''))
     throw new Error('collector decide requires --repo, --pr and --head');
   return withLock(path.join(root, 'launch.lock'), async () => {
     if (hostRunsInProgress(root).length) throw new Error('Greptile decision waits for host verification to settle');
     const entry = registryEntry(root, issue, attempt), pins = effectivePins(entry);
-    const origin = execFileSync('git', ['remote', 'get-url', 'origin'], { cwd: entry.worktree, encoding: 'utf8' }).trim();
+    const origin = originUrl(entry.worktree);
     if (!pushesTo(origin, repo)) throw new Error('PR repository differs from this attempt origin');
     validateEvidenceGrants(pins.evidenceRoot, [pins.worktree, pins.root, ...pins.workerWritableRoots]);
-    const request = readLedger(root, issue, attempt).findLast(({ admission, result }) =>
-      admission.request.head === head && !admission.refusal && (!result || result.status === 'done'))?.admission.request;
+    const clean = cleanRounds(readLedger(root, issue, attempt));
+    const request = clean.findLast(({ admission }) => admission.request.head === head)?.admission.request;
     if (!request) throw new Error('no clean review receipt for this PR head in this attempt');
     const policy = pinnedShipPolicy(request);
     if ((policy.effectiveGreptileMode ?? policy.shipBotMode) !== 'on-demand') throw new Error('decide requires Greptile on-demand');
@@ -35,9 +53,11 @@ export async function decideGreptile(options, { json = ghJson, verify } = {}) {
     checkPr(pr);
     // Verify the admitted request by collection ID, even if a later receipt replaced the mutable head file.
     const checkReceipt = verify ?? (await import('../gate.mjs')).verifyPreflight;
-    await checkReceipt(request, { head, baseRefOid: pr.base.sha });
+    const proof = await checkReceipt(request, { head, baseRefOid: pr.base.sha });
+    const releaseOnly = automatic && releaseTextOnly(entry.worktree, readJson(proof.receipt.path).receipt.base, head);
     return publishGreptileDecision({ repo, number, head, ...decision, evidenceRoot: pins.evidenceRoot,
-      binding: greptileDecisionBinding(request, repo, number) }, { json, beforeWrite: current => checkPr(current, pr.base.sha) });
+      firstCleanAt: clean[0].result.recordedAt, automatic, releaseOnly, binding: greptileDecisionBinding(request, repo, number) },
+    { json, beforeWrite: current => checkPr(current, pr.base.sha) });
   });
 }
 
@@ -307,8 +327,43 @@ async function runRound(options, entry, admission) {
     log(options, `round ${admission.ordinal} ${admission.collectionId}: failed: ${error.message}`);
   }
 }
-// One pass: finish an admitted round first, then admit the worker's current round request.
-export async function collectOnce(options) {
+// Avoid polling GitHub every second for an already decided round. A new clean
+// collection, missing evidence or restart bypasses this hint immediately.
+const decided = new WeakMap();
+export async function collectOnce(options, io = {}) {
+  await collectRound(options);
+  const { root, issue, attempt } = options;
+  const clean = cleanRounds(readLedger(root, issue, attempt));
+  if (!clean.length) return;
+  const latest = clean.at(-1).admission.collectionId;
+  const known = decided.get(options);
+  if (known?.latest === latest && Date.now() < known.until && fs.existsSync(known.file)) return;
+  const entry = registryEntry(root, issue, attempt);
+  if (!entry.pins) return;
+  const pins = effectivePins(entry);
+  if (!needsGreptileDecision(pins)) return;
+  try {
+    const repo = githubRepo(originUrl(entry.worktree));
+    if (!repo) throw new Error('GitHub origin unavailable');
+    const prs = (io.json ?? ghJson)('pr', 'list', '--repo', repo, '--head', pins.branch, '--state', 'open',
+      '--json', 'number,headRefOid,isCrossRepository').filter(pr => !pr.isCrossRepository);
+    if (!prs.length) return;
+    if (prs.length !== 1) throw new Error('ambiguous open PR for attempt branch');
+    const [{ number, headRefOid: head }] = prs;
+    const request = clean.findLast(({ admission }) => admission.request.head === head)?.admission.request;
+    if (!request) return;
+    const file = decisionFile(pins.evidenceRoot, greptileDecisionBinding(request, repo, number));
+    if (!fs.existsSync(file)) {
+      const result = await decideGreptile({ root, issue, attempt, repo, number, head }, io, true);
+      log(options, `Greptile #${number} ${head}: ${result.action}`);
+    }
+    if (request.collectionId === latest) decided.set(options, { file, latest, until: Date.now() + 30_000 });
+  } catch (error) {
+    attention(options, 'Greptile', error.message);
+  }
+}
+
+async function collectRound(options) {
   // A prior pass can leave a gate or its host group alive. Retry its checkpoint before
   // reading the registry, which is not a witness to whether that host run finished.
   const checkpoint = hostCheckpoints.get(options);

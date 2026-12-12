@@ -174,6 +174,9 @@ test('rejects missing fields, foreign identity, duplicate/empty and incomplete i
   assert.throws(() => check(cert, { ...expected, expectedItems: [expected.expectedItems[0], {...expected.expectedItems[0], id:'C2'}] }), /incomplete/);
   assert.throws(() => check(cert, { ...expected, expectedItems: [expected.expectedItems[0], expected.expectedItems[0]] }), /unique expectation/);
   assert.throws(() => check(cert, { ...expected, taskCriteria: undefined }), /taskCriteria/);
+  const shipCertificate = expected.shipCertificate + '\nБот: ответил\nВызовов Greptile: 1, причины в PR\nПростой Greptile: 2 мин';
+  assert.doesNotThrow(() => check(cert, { ...expected, shipCertificate }));
+  assert.throws(() => check(cert, { ...expected, shipCertificate: shipCertificate.replace('2 мин', '-1 мин') }), /idle time/);
   assert.throws(() => check(cert, { ...expected, shipCertificate: undefined }), /ship certificate/);
 });
 

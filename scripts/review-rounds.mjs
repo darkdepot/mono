@@ -1222,6 +1222,10 @@ export function readLedger(root, issue, attempt) {
     return { admission, result };
   });
 }
+// A completed collection can still have a failing gate. Preserve ledger order across heads.
+export const cleanRounds = ledger => ledger.filter(({ admission, result }) =>
+  !admission.refusal && result?.status === "done" && result.gate?.startsWith("gate preflight: pass:"));
+
 export const inFlight = ledger => ledger.filter(item => !item.result);
 export function admissionFor(ledger, collectionId) {
   return ledger.find(item => item.admission.collectionId === collectionId) ?? null;

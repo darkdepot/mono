@@ -2772,19 +2772,16 @@ test("issue-only start reads the owner decision line beside the owner words line
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 });
 
-test('collector decide binds a late decision to the admitted head and records only the published comment', async t => {
-  const { decideGreptile } = await import('./orchestrator/collector.mjs');
-  const { admitRound, hostRunMarker, openHostRun, settleHostRun } = await import('./review-rounds.mjs');
-  const { greptilePublications, readGreptileDecision } = await import('./greptile-ship.mjs');
-  const { requireGreptileDecision } = await import('./ship-pr.mjs');
+function decisionFixture(t, number = 596, setup = () => ({ head: 'a'.repeat(40), base: 'b'.repeat(40) })) {
   const scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-decide-')));
   t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
   const root = path.join(scratch, 'root'), evidenceRoot = path.join(scratch, 'evidence'), worktree = path.join(scratch, 'work');
-  const issue = 'MONO-596', attempt = 1, head = 'a'.repeat(40), base = 'b'.repeat(40), repo = 'test/product', number = 596;
+  const issue = 'MONO-596', attempt = 1, repo = 'test/product';
   const branch = 'mono/mono-596', file = path.join(root, 'dispatch', `${issue}-a1/pins.json`);
-  fs.mkdirSync(evidenceRoot);
+  fs.mkdirSync(evidenceRoot); fs.mkdirSync(path.join(root, 'reports'), { recursive: true });
   execFileSync('git', ['init', '-q', worktree]);
   execFileSync('git', ['remote', 'add', 'origin', `https://github.com/${repo}.git`], { cwd: worktree });
+  const { head, base } = setup(worktree);
   const pins = { root, base, branch, evidenceRoot, worktree, workerWritableRoots: [worktree],
     shipBotChecks: [], shipBotMode: 'on-demand' };
   atomicJson(file, pins);
@@ -2796,8 +2793,12 @@ test('collector decide binds a late decision to the admitted head and records on
   const comments = [], pr = { state: 'open', draft: true, head: { sha: head, ref: branch, repo: { full_name: repo } }, base: { sha: base } };
   const io = {
     json: (...args) => {
+      if (args[0] === 'pr') {
+        assert.ok(args.includes(branch) && args.includes(repo) && args.includes('open'));
+        return [{ number, headRefOid: head, isCrossRepository: false }];
+      }
       if (args.includes('POST')) {
-        const comment = { id: 1, body: args.at(-1).slice('body='.length), user: { login: 'leader', id: 42 } };
+        const comment = { id: comments.length + 1, created_at: new Date().toISOString(), body: args.at(-1).slice('body='.length), user: { login: 'leader', id: 42 } };
         comments.push(comment);
         return comment;
       }
@@ -2811,14 +2812,24 @@ test('collector decide binds a late decision to the admitted head and records on
       assert.deepEqual(live, { head, baseRefOid: base });
       assert.equal(fs.existsSync(path.join(evidenceRoot, `${head}.json`)), false, 'only history is available');
       assert.equal(readJson(path.join(evidenceRoot, 'history/clean.json')).receipt.head, head);
+      return { receipt: { path: path.join(evidenceRoot, 'history/clean.json') } };
     },
   };
+  return { fixture, request, io, comments, pr, root, issue, attempt, head, base, repo, number, evidenceRoot, branch, pins };
+}
+
+test('collector decide binds a late decision to the admitted head and records only the published comment', async t => {
+  const { decideGreptile } = await import('./orchestrator/collector.mjs');
+  const { admitRound, hostRunMarker, openHostRun, settleHostRun } = await import('./review-rounds.mjs');
+  const { greptilePublications, readGreptileDecision } = await import('./greptile-ship.mjs');
+  const { requireGreptileDecision } = await import('./ship-pr.mjs');
+  const { fixture, request, io, comments, pr, root, issue, attempt, head, base, repo, number, evidenceRoot, branch, pins } = decisionFixture(t);
   await assert.rejects(decideGreptile(fixture, io), /no clean review receipt/);
   assert.throws(() => checkCollectionRequest({ ...request, greptileDecision: { action: 'call' } }), /greptileDecision/);
   const round = admitRound(root, issue, attempt, request);
   const receipt = path.join(evidenceRoot, 'history/clean.json');
   atomicJson(receipt, { receipt: { head } });
-  recordResult(root, issue, attempt, round, { status: 'done', receipt });
+  const clean = recordResult(root, issue, attempt, round, { status: 'done', receipt, gate: 'gate preflight: pass: reviewed' });
   await assert.rejects(decideGreptile({ ...fixture, reason: ' ' }, io), /nonempty reason/);
   pr.head.ref = 'foreign-branch';
   await assert.rejects(decideGreptile(fixture, io), /PR branch/);
@@ -2828,7 +2839,10 @@ test('collector decide binds a late decision to the admitted head and records on
   atomicJson(marker, { collectionId: request.collectionId });
   await assert.rejects(decideGreptile(fixture, io), /waits for host verification/);
   fs.unlinkSync(marker);
-  const published = await decideGreptile(fixture, io);
+  const [published] = await Promise.all([
+    decideGreptile(fixture, io),
+    assert.rejects(decideGreptile(fixture, io, true), /operation locked/),
+  ]);
   assert.equal(published.commentId, 1);
   assert.equal(comments.length, 1);
   assert.match(comments[0].body, /Причина: Риск в воротах Ship/);
@@ -2837,7 +2851,7 @@ test('collector decide binds a late decision to the admitted head and records on
   const publications = greptilePublications(comments, 'worker-uses-another-account');
   fs.chmodSync(root, 0o555);
   try {
-    assert.deepEqual(readGreptileDecision(request, repo, number, publications), { action: 'call', reason: fixture.reason });
+    assert.deepEqual(readGreptileDecision(request, repo, number, publications), { action: 'call', reason: fixture.reason, origin: 'manual', firstCleanAt: clean.recordedAt });
   } finally { fs.chmodSync(root, 0o755); }
   const otherAttempt = path.join(root, 'dispatch', `${issue}-a2/pins.json`);
   atomicJson(otherAttempt, pins);
@@ -2851,7 +2865,7 @@ test('collector decide binds a late decision to the admitted head and records on
     }
     return originalRead(name, ...args);
   });
-  assert.deepEqual(readGreptileDecision(request, repo, number, publications), { action: 'call', reason: fixture.reason });
+  assert.deepEqual(readGreptileDecision(request, repo, number, publications), { action: 'call', reason: fixture.reason, origin: 'manual', firstCleanAt: clean.recordedAt });
   intercept.mock.restore();
   assert.ok(triedToLaunch);
 
@@ -2874,4 +2888,124 @@ test('collector decide binds a late decision to the admitted head and records on
   assert.throws(() => readGreptileDecision(request, repo, number, greptilePublications([], 'leader')), /does not match host evidence/);
   await assert.rejects(decideGreptile(fixture, io), /already recorded/);
   assert.equal(comments.length, 1);
+});
+
+function commitChange(worktree) {
+  const git = (...args) => execFileSync('git', ['-C', worktree, ...args], { encoding: 'utf8' }).trim();
+  git('add', '.');
+  git('-c', 'user.name=fixture', '-c', 'user.email=test@example.com', 'commit', '-qm', 'change');
+  return git('rev-parse', 'HEAD');
+}
+
+test('MONO-780: a clean PR triggers one collector decision, even after a lost POST response and restart', async t => {
+  const { collectOnce } = await import('./orchestrator/collector.mjs');
+  const { admitRound } = await import('./review-rounds.mjs');
+  const { greptilePublications, readGreptileDecision } = await import('./greptile-ship.mjs');
+  const { request, io, comments, root, issue, attempt, head, repo, number, evidenceRoot } =
+    decisionFixture(t, 512, worktree => {
+      write(path.join(worktree, 'VERSION'), '0.70.0');
+      const base = commitChange(worktree);
+      for (const name of ['scripts/agent-launch.mjs', 'scripts/qa-gpt-launch.mjs', 'scripts/qa-gpt-launch.test.mjs', 'changelog.d/MONO-708.md'])
+        write(path.join(worktree, name), 'change');
+      return { base, head: commitChange(worktree) };
+    });
+  const options = { root, issue, attempt };
+  const finish = (req, gate) => recordResult(root, issue, attempt, admitRound(root, issue, attempt, req),
+    { status: 'done', gate, receipt: path.join(evidenceRoot, 'history/clean.json') });
+  finish({ ...request, collectionId: `preflight-collect:${head}:2` }, 'gate preflight: fail: findings');
+  await collectOnce(options, io);
+  assert.equal(comments.length, 0);
+  atomicJson(path.join(evidenceRoot, 'history/clean.json'), { receipt: { head, base: request.base } });
+  const clean = finish(request, 'gate preflight: pass: reviewed');
+  const read = () => readGreptileDecision(request, repo, number, greptilePublications(comments, 'leader'));
+  await collectOnce(options, { ...io, json: () => [] });
+  assert.equal(read(), null);
+  await collectOnce(options, { ...io, json: (...args) => {
+    const result = io.json(...args);
+    if (args.includes('POST')) throw new Error('lost decision POST response');
+    return result;
+  } });
+  assert.equal(comments.length, 1);
+  assert.equal(read(), null);
+  await collectOnce({ ...options }, io);
+  assert.equal(read().action, 'call');
+  assert.equal(read().origin, 'auto');
+  assert.equal(read().firstCleanAt, clean.recordedAt);
+  await collectOnce(options, io);
+  assert.equal(comments.length, 1);
+  assert.equal(readLedger(root, issue, attempt).length, 2);
+});
+
+test('MONO-780: Ship rechecks PR-wide calls under lock and only manual risk can repeat on a new head', async t => {
+  const { greptilePublications, greptileDecisionBinding, publishGreptileDecision, publishGreptileCall,
+    readGreptileDecision, decisionFile, greptileCallReason } = await import('./greptile-ship.mjs');
+  const { request, io, comments, head, base, repo, number, evidenceRoot, pr } = decisionFixture(t, 513);
+  pr.draft = false;
+  const publications = () => greptilePublications(comments, 'leader');
+  const oldCall = sha => ({ user: { login: 'leader' }, created_at: new Date().toISOString(),
+    body: `<!-- mono:ship -->\n@greptileai review ${sha}` });
+  const args = { repo, number, evidenceRoot, head, binding: greptileDecisionBinding(request, repo, number) };
+  const risk = { action: 'call', reason: 'Риск потери сигнала завершения процесса' };
+  const auto = await publishGreptileDecision({ ...args, automatic: true }, io);
+  const decision = () => readGreptileDecision(request, repo, number, publications());
+  assert.equal(auto.action, 'call');
+  await assert.rejects(publishGreptileDecision({ ...args, ...risk }, io), /already recorded/);
+  comments.push(oldCall(base)); // An earlier attempt published between decision and posting.
+  const call = reason => publishGreptileCall({ repo, number, head, reason, preflight: request }, io);
+  assert.equal((await call(auto.reason)).posted, false);
+  assert.equal(greptileCallReason({ snapshot: { head }, policy: { shipBotMode: 'on-demand' },
+    publications: publications(), decision: decision() }), null);
+  const second = { ...args.binding, attempt: 'MONO-596-a2' };
+  await publishGreptileDecision({ ...args, binding: second, ...risk }, io);
+  await assert.rejects(publishGreptileDecision({ ...args, binding: second, automatic: true }, io), /already recorded/);
+  request.pins.file = request.pins.file.replace('-a1/', '-a2/');
+  assert.equal(decision().origin, 'manual');
+  const file = decisionFile(evidenceRoot, second);
+  const legacy = readJson(file);
+  delete legacy.origin;
+  atomicJson(file, legacy);
+  assert.equal(decision().origin, 'manual');
+  assert.equal((await call(risk.reason)).posted, true);
+  assert.equal((await call(risk.reason)).posted, false);
+  assert.equal(publications().calls.length, 2);
+  const third = { ...args.binding, attempt: 'MONO-596-a3' };
+  await assert.rejects(publishGreptileDecision({ ...args, binding: third, ...risk }, io), /already called/);
+  const reuse = await publishGreptileDecision({ ...args, binding: third, automatic: true }, io);
+  assert.equal(reuse.action, 'skip');
+  assert.equal(reuse.reason, 'ответ на прежней версии сохраняется');
+});
+
+test('MONO-780: release #514 skips, manifest skill, reference and #513 code count as code', async t => {
+  const { collectOnce, releaseTextOnly } = await import('./orchestrator/collector.mjs');
+  const { admitRound } = await import('./review-rounds.mjs');
+  const { greptilePublications, greptileCallReason } = await import('./greptile-ship.mjs');
+  const manifests = ['.claude-plugin/plugin.json', '.codex-plugin/plugin.json'];
+  const { request, io, comments, root, issue, attempt, head, base, evidenceRoot } = decisionFixture(t, 514, work => {
+    for (const file of manifests) write(path.join(work, file), { version: '0.70.0', skills: './skills' });
+    for (const key of [708, 722, 723, 729]) write(path.join(work, 'changelog.d', `MONO-${key}.md`), 'entry');
+    const base = commitChange(work);
+    fs.rmSync(path.join(work, 'changelog.d'), { recursive: true });
+    for (const file of manifests) write(path.join(work, file), { version: '0.71.0', skills: './skills' });
+    for (const file of ['VERSION', 'CHANGELOG.md', 'UPGRADING.md']) write(path.join(work, file), '0.71.0');
+    return { base, head: commitChange(work) };
+  });
+  atomicJson(path.join(evidenceRoot, 'history/clean.json'), { receipt: { head, base } });
+  recordResult(root, issue, attempt, admitRound(root, issue, attempt, request), { status: 'done', gate: 'gate preflight: pass: reviewed' });
+  await collectOnce({ root, issue, attempt }, io);
+  const publications = greptilePublications(comments, 'leader');
+  assert.equal(publications.decisions.length, 1);
+  const [decision] = publications.decisions;
+  assert.deepEqual([decision.action, decision.reason], ['skip', 'только текст выпуска']);
+  assert.equal(greptileCallReason({ snapshot: { head }, decision, policy: { shipBotMode: 'on-demand' }, publications }), null);
+  const work = request.worktree;
+  for (const files of [[manifests[1]], ['references/ship-feedback-loop.md'],
+    ['scripts/agent-launch.mjs', 'scripts/agent-launch.test.mjs', 'scripts/claude-worker.test.mjs',
+      'scripts/transports/claude-runner.mjs', 'changelog.d/MONO-722.md']]) {
+    for (const file of files) write(path.join(work, file), { version: '0.71.1', skills: './changed' });
+    assert.equal(releaseTextOnly(work, head, commitChange(work)), false);
+    for (const file of files) {
+      if (manifests.includes(file)) write(path.join(work, file), { version: '0.71.0', skills: './skills' });
+      else fs.unlinkSync(path.join(work, file));
+    }
+  }
 });

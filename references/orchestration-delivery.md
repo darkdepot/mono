@@ -850,12 +850,13 @@ Auto-review and legacy products that expect Greptile keep the existing wait
 from green mandatory CI and get one call from Ship if Greptile is silent. The
 other configured bots keep the green-CI clock.
 
-In on-demand mode the orchestrator runs the host's
-`collector.mjs decide --root DIR --issue KEY --attempt N --repo OWNER/REPO
---pr N --head SHA --decision call|skip --reason TEXT` after a clean receipt,
-including a receipt already in history. The collector verifies the attempt and
-PR head, publishes the marked decision with its reason, and stores the binding,
-publication ID and GitHub author ID in `evidenceRoot`. The host verification
+In on-demand mode the collector finds the open PR for the attempt branch
+and verifies the latest passing collection on its current head against the
+live PR and base. It retries missing decisions on subsequent passes, including
+after restart. Under the PR publication lock it checks all attempts' calls,
+posts the marked decision, and saves its binding, publication and author IDs,
+origin (`auto` or `manual`) and first clean result time in `evidenceRoot`.
+An older file without origin is manual. The host verification
 snapshot protects these files. Ship reads the decision under the lock that
 serializes the start of host verification. It checks again under that lock at
 draft exit and at publication of the call. The lock uses a read-only descriptor
@@ -869,11 +870,20 @@ Use [Quiescence](install.md#quiescence) when first installing this change over a
 pack whose host verification does not share the lock. A host verification from
 such a pack can open while the new Ship holds the lock.
 
-The leader calls for code after clean review, skips text-only PRs, and calls
-again on a new reviewed head only for a named risk. Ready requires the decision.
-Ship publishes the call after draft exit, waits thirty minutes from that
-publication, and reports the outcome and call count. A later skip preserves
-an earlier answer. Greptile's security check is advisory and cannot answer a call.
+The collector chooses `skip` for any previous call on this PR, including
+the same head in another attempt. Otherwise only release text gets `skip`:
+`CHANGELOG.md`, `VERSION`, `UPGRADING.md`, `changelog.d/**` and version-only
+edits to `.claude-plugin/plugin.json` or `.codex-plugin/plugin.json`. All
+other changes, including Markdown skills and references, get `call`.
+
+Only a named risk warrants a repeat on a new clean head. Run
+`collector.mjs decide --root DIR --issue KEY --attempt N --repo OWNER/REPO
+--pr N --head SHA --decision call --reason TEXT` before the automatic decision.
+The first writer wins. Ship rechecks all calls under the PR lock after draft
+exit and suppresses a duplicate automatic call. It waits up to thirty minutes
+per call. A later skip preserves the earlier answer and idle time. Greptile's
+security check is advisory and cannot answer a call. Use normal quiescence
+for upgrade or rollback. Previous packs keep the files and resume manual decisions.
 
 Timely P1 is fixed in the PR. P2 is fixed or answered in `botRemarks`.
 The worker follows the same ship-fix path for failed CI, with a new gate
