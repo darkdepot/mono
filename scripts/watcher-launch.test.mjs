@@ -40,7 +40,7 @@ function fixture({ mcpServers, mcpChoices } = {}) {
   copyPluginFixture(pack);
   put(path.join(bin, 'codex'), '#!/usr/bin/env node\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"watcher-fixture"}));setInterval(()=>{},1000);\n');
   fs.chmodSync(path.join(bin, 'codex'), 0o700);
-  put(path.join(bin, 'ps'), `#!${process.execPath}\nconsole.log('fixture-start');\n`); fs.chmodSync(path.join(bin, 'ps'), 0o700);
+  put(path.join(bin, 'ps'), '#!/bin/sh\necho fixture-start\n'); fs.chmodSync(path.join(bin, 'ps'), 0o700);
   const policy = read(path.join(checkout, '.agents/mono-workflow.config.json'));
   if (policy.models) policy.models.roles = {}; // repo model choices may exist only in the live Codex list, absent on CI
   policy.orchestration.transport = 'codex-cli';

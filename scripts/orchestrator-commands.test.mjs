@@ -668,6 +668,18 @@ test("accept-rejected-incomplete-ack: rejection consumes without allowing applie
     });
 });
 
+// A real executable is invoked for every lock read. The process consuming
+// the table is its parent, including when a detached collector reads it.
+const callerPs = `#!/bin/bash
+for arg do
+  if [[ "$arg" == -axo ]]; then
+    echo "$PPID 1 $PPID S $UID fixture-start"
+    exit 0
+  fi
+done
+echo fixture-start
+`;
+
 test("installed command workflow on scratch: refusals, dispatch, ack, sessions, round admission and task change", async t => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-command-fixture-"));
   const skills = path.join(scratch, "skills"), root = path.join(scratch, "orchestrator"), repo = path.join(scratch, "repo"), bin = path.join(scratch, "bin"), temp = path.join(scratch, "worker-temp");
@@ -688,7 +700,7 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     for (const script of ["dispatch", "accept", "collector"]) pass(run(process.execPath, [path.join(runtime, `orchestrator/${script}.mjs`), "--help"]));
     write(path.join(bin, "codex"), '#!/usr/bin/env node\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"fixture-thread"}));setInterval(()=>{},1000);\n'); fs.chmodSync(path.join(bin, "codex"), 0o700);
     // The collector started with the attempt reads its own process group from the table.
-    write(path.join(bin, "ps"), "#!/usr/bin/env node\nconsole.log(process.argv.includes('-axo')?process.ppid+' 1 '+process.ppid+' S '+process.getuid()+' fixture-start':'fixture-start');\n"); fs.chmodSync(path.join(bin, "ps"), 0o700);
+    write(path.join(bin, "ps"), callerPs); fs.chmodSync(path.join(bin, "ps"), 0o700);
     atomicJson(path.join(root, "control.json"), { state: "active", halt: false }); atomicJson(path.join(root, "workers.json"), {}); writeWatcherFixture(root, env);
     git("init", "-b", "main");
     const origin = path.join(scratch, "origin.git"); pass(run("git", ["init", "--bare", origin])); git("remote", "add", "origin", origin);
@@ -1251,7 +1263,7 @@ async function collectorAttentionFixture(runFixture, plugin = false, extraPins =
     atomicJson(registry, { [issue]: entry });
     atomicJson(path.join(root, "reports", `${issue}-phase-code.json`), phase("code", 1));
     const bin = path.join(scratch, "bin");
-    write(path.join(bin, "ps"), "#!" + process.execPath + "\nconsole.log(process.argv.includes('-axo')?process.ppid+' 1 '+process.ppid+' S '+process.getuid()+' fixture-start':'fixture-start');\n"); fs.chmodSync(path.join(bin, "ps"), 0o700);
+    write(path.join(bin, "ps"), callerPs); fs.chmodSync(path.join(bin, "ps"), 0o700);
     process.env.PATH = `${bin}:${oldPath}`;
     if (plugin) write(path.join(pins.packRoot, 'VERSION'), '0.22.0\n');
     write(plugin ? path.join(pins.packRoot, 'scripts/gate.mjs') : path.join(skillsRoot, "scripts/gate.mjs"), "console.log('gate preflight: pass: fixture admission');\n");
