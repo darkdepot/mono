@@ -856,9 +856,10 @@ export async function runDeploy(command, request, clock = {}) {
     }
   });
   // Merge waits ≤8 min for the main check outside deploy.lock; a pause plus a bounded guard read (≤40 s) must fit.
+  // The main check takes about two minutes, so a short pause shows its result without a dead wait.
   let landing = command === 'merge' ? result.landing : null, waited = false;
-  while (landing?.code === 2 && now() + 70_000 <= started + 480_000) {
-    await sleep(30_000); waited = true; landing = await landingCheck({ root: request.root, repo: request.repo, sha: result.merge, config: request.config });
+  while (landing?.code === 2 && now() + 45_000 <= started + 480_000) {
+    await sleep(5_000); waited = true; landing = await landingCheck({ root: request.root, repo: request.repo, sha: result.merge, config: request.config });
   }
   if (waited) landing = await withLock(lock, () => { // Only the result write retakes the lock; a newer persisted result wins.
     const run = readJson(runFile), logged = phase(run);

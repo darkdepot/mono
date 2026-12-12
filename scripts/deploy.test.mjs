@@ -687,7 +687,7 @@ const guarded = (f, timeoutSec = 3600) => { const c = JSON.parse(fs.readFileSync
 test('merge waits for the main check inside one call, outside deploy.lock', async t => {
   const f = fixture(t, [{ kind: 'pack' }]); guarded(f); f.mutate(s => s.landingPending = 3); const pauses = [];
   const r = await runDeploy('merge', { ...f.request, target: 0 }, { now: () => f.read().clock, sleep: async ms => { assert.equal(fs.existsSync(path.join(f.root, 'deploy.lock')), false); pauses.push(ms); f.mutate(s => { s.clock += ms; }); } });
-  assert.equal(r.state, 'merged'); assert.equal(pauses.length, 3); assert.equal(f.savedRun().landing.code, 0);
+  assert.equal(r.state, 'merged'); assert.deepEqual(pauses, [5_000, 5_000, 5_000]); assert.equal(f.savedRun().landing.code, 0);
 });
 test('merge stops waiting after 8 minutes with waiting-validation and the repeat continues', async t => {
   const f = fixture(t, [{ kind: 'pack' }]); guarded(f); f.mutate(s => s.landingPending = 100);
