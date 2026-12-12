@@ -14,19 +14,20 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # scripts/verify.mjs splits its checks between MACHINES parts; the matrix and
-# the part names below list the same count.
+# the part names below list the same count. Three runs including the final
+# checks use 45 standard jobs.
 env:
-  MACHINES: 12
+  MACHINES: 14
 
 jobs:
   part:
-    name: verify ${{ matrix.machine }}/12
+    name: verify ${{ matrix.machine }}/14
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        machine: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        machine: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     steps:
       # The cold start of the cached Node binary and Git fetch are independent.
       # Keep the probe in runner temp, outside the checkout, and join it below.

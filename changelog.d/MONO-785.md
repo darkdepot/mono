@@ -1,0 +1,1 @@
+- MONO-785: Validation runs on 14 standard parts plus one final job with a report required from every part.
