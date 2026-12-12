@@ -542,13 +542,16 @@ test('review environment is built from the route', async () => {
   }
 });
 
-test("named collection fixtures through the gate CLI", async t => {
-  const fs = await import("node:fs"), path = await import("node:path"), os = await import("node:os"), crypto = await import("node:crypto");
-  const { spawnSync, spawn } = await import("node:child_process");
-  const { atomicJson, canonical, digest } = await import("./runtime.mjs");
-  const { sha256File, recordTaskChange, recordReviewRetry } = await import("./orchestrator/command-state.mjs");
-  const files = fs.readdirSync("scripts/fixtures").filter(name => /^(collection-u13|collection-idea|collection-review)-.*\.json$/u.test(name));
-  for (const name of files) await t.test(name, async t => {
+// Each named collection has its own repository, ledger and CLI. Register in
+// stable order so the shards can run these independent cases concurrently.
+{
+  const files = fs.readdirSync("scripts/fixtures").filter(name => /^(collection-u13|collection-idea|collection-review)-.*\.json$/u.test(name)).sort();
+  assert.ok(files.length, "no collection fixtures found");
+  for (const name of files) test(name, async t => {
+    const crypto = await import("node:crypto");
+    const { spawn } = await import("node:child_process");
+    const { atomicJson, canonical } = await import("./runtime.mjs");
+    const { sha256File, recordTaskChange, recordReviewRetry } = await import("./orchestrator/command-state.mjs");
     const fixture = JSON.parse(fs.readFileSync(path.join("scripts/fixtures", name), "utf8"));
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-u13-cli-"));
     try {
@@ -1282,7 +1285,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
       fs.rmSync(scratch, { recursive: true, force: true });
     }
   });
-});
+}
 
 test("host verification omits orchestrator environment in the real sandbox", async t => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-host-env-"));

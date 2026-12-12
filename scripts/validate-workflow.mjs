@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
+import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -5790,7 +5791,42 @@ function checkModelPolicy(base) {
   return errors;
 }
 
-function validateModelPolicyFixtures() {
+// The model consumers run on a clean copy of the pack, independently of the
+// policy mutations. Keep the direct --model-policy-fixtures path whole.
+async function validateModelConsumers(scratch, split) {
+  if (!split) {
+    runNode(["--test", "scripts/project-config.test.mjs", "scripts/gate.test.mjs"], { cwd: scratch });
+  } else {
+    const count = 3;
+    const gate = "scripts/gate.test.mjs";
+    const run = promisify(execFile);
+    const parts = Array.from({ length: count }, async (_, index) => {
+      const shard = `${index + 1}/${count}`;
+      const dir = path.join(validationStateRoot, `model-gate-${index + 1}`);
+      // Each shard gets a private workflow state root, as in separate runs.
+      fs.mkdirSync(dir);
+      const reports = path.join(dir, "reports");
+      await run(process.execPath, ["--test", gate], { cwd: scratch, env: {
+        ...process.env, MONO_WORKFLOW_STATE_ROOT: dir, MONO_TEST_SHARD: shard, MONO_TEST_SHARD_REPORT: reports,
+      } });
+      const files = fs.readdirSync(reports);
+      if (files.length !== 1) throw new Error(`model gate ${shard}: expected one shard report`);
+      const report = JSON.parse(fs.readFileSync(path.join(reports, files[0]), "utf8"));
+      if (report.file !== gate || report.shard !== shard || !Number.isInteger(report.total) || report.total <= 0 ||
+          report.kept !== Math.ceil((report.total - index) / count)) throw new Error(`model gate ${shard}: invalid shard report`);
+      return report.total;
+    });
+    // Wait for every child before removing its checkout, even on failure.
+    const results = await Promise.allSettled(parts);
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+    if (new Set(results.map(result => result.value)).size !== 1) throw new Error("model gate: inconsistent fixture counts");
+    runNode(["--test", "scripts/project-config.test.mjs"], { cwd: scratch });
+  }
+  runNode(["--test", "--test-name-pattern=launch pins resolve BASE", "scripts/delivery-runtime.test.mjs"], { cwd: scratch });
+  console.log("PASS model role consumers: config, gate and immutable BASE launch pins");
+}
+
+async function validateModelPolicyFixtures(mode = "all") {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-model-policy-"));
   try {
     for (const name of ["skills", "agents", "references", "templates", "scripts", "evals/code-review", "AGENTS.md", "README.md", "HANDBOOK.md", "UPGRADING.md", "VERSION"]) {
@@ -5799,6 +5835,10 @@ function validateModelPolicyFixtures() {
     const script = path.join(scratch, "scripts/validate-workflow.mjs");
     fs.mkdirSync(path.join(scratch, '.agents'), { recursive: true });
     fs.copyFileSync(path.join(root, '.agents/mono-workflow.config.json'), path.join(scratch, '.agents/mono-workflow.config.json'));
+    if (mode === "consumers") {
+      await validateModelConsumers(scratch, true);
+      return;
+    }
     const check = () => runNode([script, "--model-policy-only"], { cwd: scratch });
     const file = (name) => path.join(scratch, name);
     const originalPolicy = fs.readFileSync(file(MODEL_POLICY_PATH), "utf8");
@@ -5979,9 +6019,7 @@ function validateModelPolicyFixtures() {
     change("README.md", (text) => text + `\n${[...MODEL_ENUM_ALLOWLIST].join(" ")}\n`);
     check(); restore(); check();
     console.log("PASS model-policy enum allowlist");
-    runNode(["--test", "scripts/project-config.test.mjs", "scripts/gate.test.mjs"], { cwd: scratch });
-    runNode(["--test", "--test-name-pattern=launch pins resolve BASE", "scripts/delivery-runtime.test.mjs"], { cwd: scratch });
-    console.log("PASS model role consumers: config, gate and immutable BASE launch pins");
+    if (mode === "all") await validateModelConsumers(scratch, false);
     // Worker launch policy is exercised by the installed spawn/resume fixture in delivery-runtime.test.mjs; no shell-template prose pin.
     negative("AE4 route table outside the policy cell", () => change("references/readiness-gates.md",
       (text) => `${text}\n| \`tiny\` | [role:code-review](model-policy.md#roles) | \`high\` | Copied route. |\n`), "route rows outside the policy");
@@ -7579,7 +7617,7 @@ function validateDocumentBoundaries() {
   }
 }
 
-function validateAe6Fixtures() {
+function validateAe6Fixtures(mode = "all") {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-document-schema-"));
   const originals = new Map();
   const file = (name) => path.join(scratch, name);
@@ -7625,11 +7663,12 @@ function validateAe6Fixtures() {
     check();
     // Re-run the entire AE6 suite against already reworded documents. The
     // child still exercises every fixture; only recursive rehearsal stops.
-    if (!process.argv.includes("--ae6-reworded-tree")) {
+    if (mode !== "source" && !process.argv.includes("--ae6-reworded-tree")) {
       runNode([file("scripts/validate-workflow.mjs"), "--ae6-fixtures", "--ae6-reworded-tree"], { cwd: scratch });
       console.log("PASS AE6 reworded tree: complete AE6 suite green");
     }
     restore(); check();
+    if (mode === "reworded") return;
     console.log("PASS AE6 equivalent prose: skill, lane and cost rewordings green");
     for (const field of ["head", "phase_result"]) negative(`worker report missing top-level ${field}`,
       () => change("references/worker-contract.md", text => text.replace(new RegExp(`^  "${field}":\\s*[^\\n]+\\n`, "m"), "")),
@@ -7785,7 +7824,7 @@ const PARTIAL_MODES = ["--ae6-fixtures", "--document-skeleton-only", "--model-po
 if (PARTIAL_MODES.some((flag) => process.argv.includes(flag))) {
   if (!process.argv.includes("--ae6-fixtures") && !process.argv.includes("--document-skeleton-only") && !process.argv.includes("--model-policy-only") && !process.argv.includes("--model-policy-fixtures")) { validateReadBudget(); validateReadBudgetFixtures(); }
   failures.push(...checkModelPolicy(root));
-  if (!process.argv.includes("--ae6-fixtures") && !process.argv.includes("--document-skeleton-only") && !process.argv.includes("--model-policy-only") && failures.length === 0) validateModelPolicyFixtures();
+  if (!process.argv.includes("--ae6-fixtures") && !process.argv.includes("--document-skeleton-only") && !process.argv.includes("--model-policy-only") && failures.length === 0) await validateModelPolicyFixtures();
   if (process.argv.includes("--model-policy-only") || process.argv.includes("--model-policy-fixtures")) {
     if (failures.length) { console.error(failures.join("\n")); process.exit(1); }
     console.log("Model policy validation passed.");
@@ -7841,7 +7880,8 @@ function validateRecordReadbackFixtures() {
 const SECTIONS = [
   ["read-budget", 2, () => { validateReadBudget(); validateReadBudgetFixtures(); }],
   // Fixtures assume a policy that already passes its own check.
-  ["model-policy", 60, () => { const before = failures.length; failures.push(...checkModelPolicy(root)); if (failures.length === before) validateModelPolicyFixtures(); }],
+  ["model-policy", 23, async () => { const before = failures.length; failures.push(...checkModelPolicy(root)); if (failures.length === before) await validateModelPolicyFixtures("mutations"); }],
+  ["model-consumers", 25, () => validateModelPolicyFixtures("consumers")],
   ["plugin", 2, () => failures.push(...checkPlugin(root))],
   ["plugin-agents", 2, validatePluginAgents],
   ["stage-delegation", 2, validateStageDelegation],
@@ -7876,7 +7916,8 @@ const SECTIONS = [
   ["registry-gate", 2, validateRegistryGateContract],
   ["cost-template", 2, validateCostTemplateFields],
   ["wave-cost", 10, validateWaveCostBehavior],
-  ["ae6", 20, validateAe6Fixtures],
+  ["ae6", 35, () => validateAe6Fixtures("source")],
+  ["ae6-reworded", 38, () => validateAe6Fixtures("reworded")],
   ["status-template", 2, validateStatusTemplateFields],
 ];
 const sectionTimings = {};
