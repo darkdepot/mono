@@ -7689,7 +7689,7 @@ function validateAe6Fixtures() {
       });
     }, "Expansion destination: dictionary mismatch");
     negative("arbitrary sentence pin", () => change("scripts/validate-workflow.mjs", (text) => text.replace(
-      "\nvalidateDocumentSkeleton();", '\nassertIncludes("README.md", "This arbitrary sentence must never become a pin.");\nvalidateDocumentSkeleton();')), "String pin outside MACHINE_TOKENS");
+      "\n  validateDocumentSkeleton();", '\n  assertIncludes("README.md", "This arbitrary sentence must never become a pin.");\n  validateDocumentSkeleton();')), "String pin outside MACHINE_TOKENS");
     negative("contract edited without fingerprint refresh", () => change("references/contracts/issue.md", (text) => text + "\nFixture edit.\n"), "fingerprint");
     negative("field donated by nested section", () => change("references/issue-only-lane.md", (text) => text.replace(
       "Expansion destination: separate-follow-up-project", "#### Nested fixture\n\nExpansion destination: separate-follow-up-project")), "Expansion destination: missing or duplicate field");
