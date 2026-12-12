@@ -1,1 +1,0 @@
-- MONO-760: Installed Ship and worker tests each start with a real collected receipt and can run independently. Ship reuses its GitHub fixture handler across CLI requests.

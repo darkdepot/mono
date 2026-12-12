@@ -1,1 +1,0 @@
-- MONO-776: Validation spreads installation, Codex probe and watcher tests across more processes on the same runners and updates scheduling weights from GitHub timings.

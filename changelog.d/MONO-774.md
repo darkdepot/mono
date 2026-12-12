@@ -1,1 +1,0 @@
-- MONO-774: Workflow validation runs independent gate and landing fixtures concurrently in isolated state directories and verifies every shard report.

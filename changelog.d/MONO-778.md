@@ -1,1 +1,0 @@
-- MONO-778: Validation checks the cached Node 22 binary while Git fetches the checkout, keeping setup-node as the fallback.

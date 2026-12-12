@@ -1,1 +1,0 @@
-- MONO-763: Validation uses the runner's cached Node 22 after checking completeness, version and architecture. A cache miss still runs the pinned setup action.
