@@ -28,26 +28,38 @@ jobs:
       matrix:
         machine: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
+      # The cold start of the cached Node binary and Git fetch are independent.
+      # Keep the probe in runner temp, outside the checkout, and join it below.
+      - name: Start checking the runner's Node cache
+        id: probe
+        shell: bash
+        run: |
+          arch=$(printf '%s' "$RUNNER_ARCH" | tr 'A-Z' 'a-z')
+          (
+            while IFS= read -r dir; do
+              [[ -f "$dir.complete" && -x "$dir/bin/node" ]] || continue
+              version=$(timeout 30 "$dir/bin/node" -p 'process.versions.node + "/" + process.arch') || continue
+              [[ $version =~ ^22\.[0-9]+\.[0-9]+/$arch$ ]] || continue
+              printf '%s\n' "$dir/bin" > "$RUNNER_TEMP/mono-node-bin"
+              break
+            done < <(printf '%s\n' "$RUNNER_TOOL_CACHE"/node/22.*/"$arch" | sort -Vr)
+          ) </dev/null >/dev/null 2>&1 &
+          echo "pid=$!" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
           persist-credentials: false
-      # This repository has no package install. On a cache hit avoid starting
-      # npm and Yarn to print their versions on every machine.
-      - name: Find a complete Node 22 installation on the runner
+      - name: Use the verified Node 22 installation
         id: node
         shell: bash
+        env:
+          PROBE_PID: ${{ steps.probe.outputs.pid }}
         run: |
-          arch=$(printf '%s' "$RUNNER_ARCH" | tr 'A-Z' 'a-z')
-          while IFS= read -r dir; do
-            [[ -f "$dir.complete" && -x "$dir/bin/node" ]] || continue
-            version=$("$dir/bin/node" -p 'process.versions.node + "/" + process.arch') || continue
-            [[ $version =~ ^22\.[0-9]+\.[0-9]+/$arch$ ]] || continue
-            echo "Using Node $version"
-            echo "$dir/bin" >> "$GITHUB_PATH"
+          tail --pid="$PROBE_PID" -s 0.1 -f /dev/null
+          if [[ -s "$RUNNER_TEMP/mono-node-bin" ]]; then
+            cat "$RUNNER_TEMP/mono-node-bin" >> "$GITHUB_PATH"
             echo "found=true" >> "$GITHUB_OUTPUT"
-            break
-          done < <(printf '%s\n' "$RUNNER_TOOL_CACHE"/node/22.*/"$arch" | sort -Vr)
+          fi
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: steps.node.outputs.found != 'true'
         with:
