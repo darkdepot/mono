@@ -130,8 +130,9 @@ const steps = [
   // Kept whole until MONO-713 settles its timing fixes in this file.
   { id: "claude-login", weight: 1, label: "node --test Claude login", cmd: "node", cmdArgs: ["--test", "scripts/claude-login.test.mjs"] },
   { id: "skills", weight: [23, 22, 20], shards: 3, label: "node --test skills probe samples", cmd: "node", cmdArgs: ["--test", "scripts/skills-probe.test.mjs", "scripts/skills-owner.test.mjs", "scripts/skills-run.test.mjs", "scripts/skills-trace.test.mjs", "scripts/skills-proof.test.mjs", "scripts/skills-records.test.mjs", "scripts/skills-process.test.mjs", "scripts/skills-catalog.test.mjs", "scripts/skills-dialogue.test.mjs", "scripts/skills-window-roles.test.mjs", "scripts/skills-release.test.mjs"] },
-  { id: "sim-seats", weight: 28, label: "node --test simulator seats", cmd: "node", cmdArgs: ["--test", "--test-timeout=120000", "scripts/sim-seats.test.mjs"] },
-  { id: "qa", weight: 33, label: "node --test QA fixtures", cmd: "node", cmdArgs: ["--test", "scripts/qa-screen.test.mjs", "scripts/qa-certificate.test.mjs", "scripts/qa-evals.test.mjs", "scripts/ship-evals.test.mjs", "scripts/qa-gate.test.mjs", "scripts/qa-setup.test.mjs", "scripts/qa-publication.test.mjs", "scripts/qa-gpt-launch.test.mjs"] },
+  { id: "sim-seats", weight: [11, 9, 10], shards: 3, label: "node --test simulator seats", cmd: "node", cmdArgs: ["--test", "--test-timeout=120000", "scripts/sim-seats.test.mjs"] },
+  { id: "qa", weight: 10, label: "node --test QA fixtures", cmd: "node", cmdArgs: ["--test", "scripts/qa-screen.test.mjs", "scripts/qa-certificate.test.mjs", "scripts/qa-evals.test.mjs", "scripts/ship-evals.test.mjs", "scripts/qa-gate.test.mjs", "scripts/qa-setup.test.mjs", "scripts/qa-publication.test.mjs"] },
+  { id: "qa-gpt-launch", weight: [20, 15], shards: 2, label: "node --test QA GPT launch", cmd: "node", cmdArgs: ["--test", "scripts/qa-gpt-launch.test.mjs"] },
   { id: "whitespace", weight: 1, label: `git ${whitespaceArgs.join(" ")}`, cmd: "git", cmdArgs: whitespaceArgs },
   { id: "check-project-config", weight: 1, label: "node --check scripts/project-config.mjs", cmd: "node", cmdArgs: ["--check", "scripts/project-config.mjs"] },
   { id: "check-lint-artifacts", weight: 1, label: "node --check scripts/lint-mono-artifacts.mjs", cmd: "node", cmdArgs: ["--check", "scripts/lint-mono-artifacts.mjs"] },
@@ -151,7 +152,7 @@ const steps = [
   // Node queued this file behind shorter files even on an otherwise idle host.
   { id: "orchestrator-commands", weight: [33, 5, 33, 16, 7, 4, 37], shards: 7, label: "node --test orchestrator commands", cmd: "node", cmdArgs: ["--test", "scripts/orchestrator-commands.test.mjs"] },
   { id: "delivery-runtime", weight: [19, 30, 26, 22, 15, 10], shards: 6, label: "node --test delivery runtime fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=4", "scripts/changelog-assemble.test.mjs", "scripts/landing-guard.test.mjs", "scripts/landing-drain.test.mjs", "scripts/project-config.test.mjs", "scripts/gate.test.mjs", "scripts/host-verification-sandbox.test.mjs", "scripts/collection-retry.test.mjs", "scripts/landing.test.mjs", "scripts/fixture-processes.test.mjs", "scripts/delivery-state.test.mjs", "scripts/review-rounds.test.mjs", "scripts/implementation-report.test.mjs", "scripts/implement-evals.test.mjs", "scripts/delivery-runtime.test.mjs", "scripts/retire.test.mjs", "scripts/attempt-cap.test.mjs", "scripts/codex-linear.test.mjs", "scripts/plugin-layout.test.mjs", "scripts/wave-cost.test.mjs", "scripts/ship-pr.test.mjs", "scripts/ship-fix.test.mjs"] },
-  { id: "claude-worker", weight: [30, 10, 15], shards: 3, label: "node --test Claude worker fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=1", "scripts/claude-worker.test.mjs", "scripts/claude-delivery.test.mjs", "scripts/claude-linear.test.mjs"] },
+  { id: "claude-worker", weight: [7, 20, 13, 14], shards: 4, label: "node --test Claude worker fixtures", cmd: "node", cmdArgs: ["--test", "--test-concurrency=1", "scripts/claude-worker.test.mjs", "scripts/claude-delivery.test.mjs", "scripts/claude-linear.test.mjs"] },
   { id: "validate-workflow", weight: [26, 25, 28, 28, 31, 10, 13, 5], shards: 8, label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },
   sessionAuditTestStep(),
 ];
@@ -188,10 +189,10 @@ const units = steps.flatMap((step) => step.shards === undefined
 // them first on different runners and leave one of the three outer queues
 // free there. The plan never depends on the CPU count of the calculating host.
 const PLAN_QUEUES = 3;
-const busy = new Set(["delivery-runtime-2", "delivery-runtime-3", "qa", "validate-workflow-3", "validate-workflow-5"]);
+const busy = new Set(["delivery-runtime-2", "delivery-runtime-3", "validate-workflow-3", "validate-workflow-5"]);
 // Several files run concurrently inside one Node test step. When two runners
 // could both start it immediately, prefer the one launching fewer such groups.
-const nested = new Set(["delivery-runtime", "code-review", "skills", "session-audit", "idea-gates", "settings"]);
+const nested = new Set(["delivery-runtime", "code-review", "skills", "session-audit", "idea-gates", "settings", "qa"]);
 function plan(machines = 1) {
   const order = [...units].sort((left, right) =>
     Number(busy.has(right.id)) - Number(busy.has(left.id)) ||

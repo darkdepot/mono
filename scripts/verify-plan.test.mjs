@@ -50,10 +50,10 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
   assert.notEqual(splits.get(3).digest, splits.get(4).digest);
   const ci = splits.get(12);
   const claude = ci.units.filter(unit => unit.step === "claude-worker");
-  assert.deepEqual(claude.map(unit => unit.shard).sort(), ["1/3", "2/3", "3/3"]);
+  assert.deepEqual(claude.map(unit => unit.shard).sort(), ["1/4", "2/4", "3/4", "4/4"]);
   assert.ok(claude.every(unit => unit.files === 3));
   assert.ok(ci.units.every(unit => Number.isFinite(unit.weight) && unit.weight > 0));
-  const busy = ["delivery-runtime-2", "delivery-runtime-3", "qa", "validate-workflow-3", "validate-workflow-5"];
+  const busy = ["delivery-runtime-2", "delivery-runtime-3", "validate-workflow-3", "validate-workflow-5"];
   for (const machines of [12, 14, 16, 17]) {
     const split = splits.get(machines);
     const heavy = split.units.filter(unit => busy.includes(unit.id));
@@ -67,7 +67,7 @@ test("the plan puts every check on exactly one machine and is stable", (t) => {
     }
   }
   for (const [step, count, files] of [["orchestrator-commands", 7, 1], ["delivery-runtime", 6, 21], ["code-review", 7, 9],
-    ["watcher-launch", 3, 4], ["wall-codex", 5, 1], ["pack-install", 7, 1]]) {
+    ["watcher-launch", 3, 4], ["wall-codex", 5, 1], ["pack-install", 7, 1], ["sim-seats", 3, 1], ["qa-gpt-launch", 2, 1]]) {
     const group = ci.units.filter(unit => unit.step === step);
     assert.deepEqual(group.map(unit => unit.shard).sort(), Array.from({ length: count }, (_, index) => `${index + 1}/${count}`));
     assert.ok(group.every(unit => unit.files === files));
