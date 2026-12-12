@@ -1,0 +1,1 @@
+- MONO-749: The GPT second voice keeps its answer when a command inside its check exits nonzero, such as an empty search; unfinished commands and broken tools still reject it. The agent definition check names the missing `--definition` or a pack template without model and effort instead of a path error.

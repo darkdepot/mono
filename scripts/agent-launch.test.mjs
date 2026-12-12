@@ -85,6 +85,16 @@ test('settings drift rejects the loaded model and effort until a rebuilt definit
   assert.equal((await prepareAgentLaunch({ ...options, 'session-started': session() }, goodLogins)).model, other);
 });
 
+test('a missing definition or a pack template without model names the fix instead of a path error', async t => {
+  const f = workspace(t);
+  const file = f.write(CONFIG_FILE, config({}));
+  const name = 'mono-fixture-research';
+  await assert.rejects(prepareAgentLaunch({ ...stage, file }, goodLogins), /не передан файл определения: добавьте --definition/);
+  const template = f.write('template.md', `---\nname: ${name}\ndescription: fixture\n---\nbody\n`);
+  await assert.rejects(prepareAgentLaunch({ ...stage, file, definition: template, name, 'session-started': new Date(Date.now() + 60000).toISOString() }, goodLogins),
+    /в файле нет модели и усилия: это шаблон пака/);
+});
+
 const qa = path.join(import.meta.dirname, 'orchestrator/qa.mjs');
 const qaHead = 'a'.repeat(40);
 const qaIssue = 'TEST-1';
@@ -525,6 +535,22 @@ test('MONO-585: Codex QA rejects unfinished calls but accepts commands that ende
     codexEvent('item_completed', { item: { ...item, status: 'failed', exit_code: 1 } })), expectedCodexProof);
   assert.deepEqual(verifyQa(customCall, customOutput('[{"status":"fulfilled","value":{"session_id":42,"output":""}},' +
     '{"status":"fulfilled","value":{"session_id":42,"exit_code":1,"output":""}}]')), expectedCodexProof);
+});
+
+test('Codex second voice accepts finished commands that exited nonzero and still rejects broken tools', () => {
+  const verifyVoice = (...rows) => verifyAgentModel([taskStart(testTurn), turnContext, ...rows],
+    { ...codexScoutRoute, role: 'second-voice' }, { turn: testTurn });
+  const command = functionCall('exec_command');
+  const item = { type: 'CommandExecution', id: 'search' };
+  // An empty rg/grep exits 1; the review answer must survive it.
+  assert.deepEqual(verifyVoice(command, functionOutput(commandOutput(1))), expectedCodexProof);
+  assert.deepEqual(verifyVoice(codexEvent('item_started', { item }),
+    codexEvent('item_completed', { item: { ...item, status: 'failed', exit_code: 1 } })), expectedCodexProof);
+  assert.throws(() => verifyVoice(command, functionOutput(runningCommand)), /команда не завершилась/);
+  assert.throws(() => verifyVoice(codexEvent('item_completed', { item: { type: 'McpToolCall', status: 'failed', result: {} } })),
+    /McpToolCall завершился ошибкой/);
+  assert.throws(() => verifyVoice(codexEvent('item_completed', { item: { ...item, status: 'failed' } })),
+    /CommandExecution завершился ошибкой/);
 });
 
 test('Codex rejects each failed or unrecognized result in the selected turn', async t => {
@@ -971,7 +997,10 @@ if (engine === 'claude') {
     {type:'event_msg',payload:{type:'task_started',turn_id:turn}},
     {type:'turn_context',payload:{turn_id:turn,model:requested,effort}},
   ];
-  if (mode === 'tool-failed' || mode === 'helper-stream-failed-command') {
+  if (mode === 'tool-failed') {
+    log.push({type:'event_msg',payload:{type:'item_completed',turn_id:turn,item:{type:'CommandExecution',status:'failed'}}});
+  }
+  if (mode === 'search-empty' || mode === 'helper-stream-failed-command') {
     log.push({type:'event_msg',payload:{type:'item_completed',turn_id:turn,item:{type:'CommandExecution',status:'failed',exit_code:1}}});
   }
   if (mode.startsWith('helper-') && !mode.startsWith('helper-stream')) {
@@ -1068,6 +1097,9 @@ if (engine === 'claude') {
   assert.equal(toolFailure.status, 1);
   assert.equal(toolFailure.stdout, '');
   assert.match(toolFailure.stderr, /инструмент Codex вернул ошибку/u);
+  const emptySearch = run('codex', 'gpt', 'search-empty');
+  assert.equal(emptySearch.status, 0, emptySearch.stderr);
+  assert.ok(JSON.parse(emptySearch.stdout));
   for (const mode of ['helper-completed', 'helper-pending', 'helper-namespace', 'helper-qualified',
     'helper-stream', 'helper-stream-failed-command']) {
     const helper = run('codex', 'gpt', mode);
@@ -1083,7 +1115,7 @@ if (engine === 'claude') {
   const calls = fs.readFileSync(launches, 'utf8').trim().split('\n').map(JSON.parse);
   assert.deepEqual(calls.map(call => call.engine), [
     'claude', 'claude', 'claude', 'claude', 'claude', 'claude', 'claude',
-    'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex',
+    'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex',
   ]);
   const clocks = fs.readFileSync(timeouts, 'utf8').trim().split('\n').map(JSON.parse);
   assert.deepEqual(clocks.map(({ line, ...call }) => call), calls.map(call => ({ command: call.engine, timeout: 600_000 })));

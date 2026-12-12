@@ -113,9 +113,16 @@ function launchMode({ role, kind, host, delegated }, route) {
 }
 
 function checkDefinition(options, route) {
+  if (!options.definition || !options.name) {
+    reject(options.role, route, 'не передан файл определения: добавьте --definition <файл агента, загруженного в этой сессии> ' +
+      '--name <его имя> --session-started <ISO-время старта сессии>');
+  }
   try {
     const stat = fs.statSync(options.definition);
     const { fields } = definitionParts(fs.readFileSync(options.definition, 'utf8'));
+    if (!fields.has('model') || !fields.has('effort')) {
+      throw new Error('в файле нет модели и усилия: это шаблон пака, нужен собранный агент продукта с моделью и усилием из настроек');
+    }
     if (fields.get('name') !== options.name || fields.get('model') !== route.model || fields.get('effort') !== route.effort) {
       throw new Error('имя, модель или усилие разошлись с настройками');
     }
@@ -360,7 +367,10 @@ export function verifyAgentModel(events, route, { turn, native = false, transcri
       reject(route.role, route, route.role === 'qa' ? 'тестировщик вызвал помощника' : 'второе мнение вызвало помощника');
     }
     const qa = route.role === 'qa';
-    const failure = (qa && qaCodexToolRefusal(scoped, codexStream)) || codexTurnFailure(scoped, turn, { allowNonzero: qa });
+    // A finished read-only command may exit nonzero (an empty search exits 1); QA and the
+    // second voice judge from command output, so only unfinished or broken tool calls reject.
+    const allowNonzero = qa || route.role === 'second-voice';
+    const failure = (qa && qaCodexToolRefusal(scoped, codexStream)) || codexTurnFailure(scoped, turn, { allowNonzero });
     if (failure) reject(route.role, route, `инструмент Codex вернул ошибку: ${failure}`);
     return { model: context.model, effort: context.effort, turn };
   }
