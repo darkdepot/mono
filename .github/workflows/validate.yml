@@ -54,10 +54,22 @@ jobs:
           node-version: 22
       - env:
           MONO_REQUIRE_HOST_SANDBOX: "1"
-        run: >-
-          node scripts/verify.mjs --machine "${{ matrix.machine }}/$MACHINES"
-          --report "$RUNNER_TEMP/verify/part-${{ matrix.machine }}.json"
-          --timings "$RUNNER_TEMP/verify/timings-${{ matrix.machine }}"
+        shell: bash
+        run: |
+          # Only disposable fixtures go here. Keep the checkout and all reports
+          # on disk. No mounts or permission changes on the runner.
+          if [[ -w /dev/shm ]] && [[ $(stat -f -c %T /dev/shm) == tmpfs ]] &&
+             df -Pk /dev/shm | awk 'NR == 2 {exit ($4 < 2097152)}' &&
+             scratch=$(mktemp -d /dev/shm/mono.XXXXXX); then
+            trap 'rm -rf -- "$scratch"' EXIT
+            if cp /bin/true "$scratch/probe" && "$scratch/probe"; then
+              export TMPDIR="$scratch"
+              echo "Using tmpfs for disposable verification fixtures"
+            fi
+          fi
+          node scripts/verify.mjs --machine "${{ matrix.machine }}/$MACHINES" \
+            --report "$RUNNER_TEMP/verify/part-${{ matrix.machine }}.json" \
+            --timings "$RUNNER_TEMP/verify/timings-${{ matrix.machine }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
