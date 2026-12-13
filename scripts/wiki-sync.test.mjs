@@ -1340,9 +1340,15 @@ test("the file text run the way Framer runs it carries all twenty wiki pages and
   const session = w.session("as-framer");
   const run = () => new AsyncFunction("api", "fetch", program)(session.api, session.fetch);
   const first = await run();
-  assert.deepEqual([first.status, first.created, first.failures, first.published], ["updated", Object.keys(pages), [], true]);
+  // Records are added in reading order, the order of the pages, so the links to the record
+  // before and after follow it.
+  const orderOf = (file) => Number(/^order: (\d+)$/m.exec(pages[file])[1]);
+  const reading = Object.keys(pages).sort((x, y) => orderOf(x) - orderOf(y) || (x < y ? -1 : 1));
+  assert.notDeepEqual(reading, Object.keys(pages));
+  assert.deepEqual([first.status, first.created, first.failures, first.published], ["updated", reading, [], true]);
   await assertMatchesFiles(w, pages);
   assert.equal(w.records().length, 20);
+  assert.deepEqual(w.records().map((record) => record.slug), reading.map((file) => file.split("/").pop().replace(/[.]md$/, "").toLowerCase()));
   w.forget();
   const second = await run();
   assert.deepEqual([second.status, second.writes, second.published, second.failures], ["up-to-date", 0, false, []]);

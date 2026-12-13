@@ -712,6 +712,9 @@ return (async function wikiSync(testing) {
       if (entry.page === home && entry.fields.order !== 0) return stop("start-page-order", entry.page + ": the start page must have the order 0 and has " + entry.fields.order + "; nothing was written")
       if (entry.page !== home && entry.fields.order === 0) return stop("start-page-order", entry.page + ": the order 0 belongs to the start page " + home + " alone; nothing was written")
     }
+    // Pages go in reading order: the site links each record to the one added before and
+    // after it, so new records are added in the order of the pages, not of the list.
+    wanted.sort((a, b) => a.fields.order - b.fields.order || (a.page < b.page ? -1 : a.page > b.page ? 1 : 0))
 
     // 4. The site: the collection by name, its fields by name, the publishing state.
     const tree = framer.tree
