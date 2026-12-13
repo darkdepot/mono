@@ -5,7 +5,7 @@ return (async function wikiSync(testing) {
     branch: "wiki-sync-trial",
     docsDir: "docs",
     collection: "Wiki",
-    failReplaceOf: "",
+    failReplaceOf: "docs/stages/idea.md",
   }
 
   // The Mono wiki sync program. An agent carries this file from the repository into
