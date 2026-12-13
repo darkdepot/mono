@@ -269,7 +269,7 @@ function linked(ctx, entry, expected) {
       need(!ctx.main.events.slice(prior.length).some(e => e.type === 'disconnect'), 'подключение родителя изменилось');
     }
     const target = parentScope(ctx, prior, order);
-    const observations = target.create ? {} : parentReads(ctx.main.events, order.read,
+    const observations = parentReads(ctx.main.events, order.read,
       [call, ...continuations(ctx.main, call, entry.agent)]);
     return { target, call, parent: ctx.main, observations };
   }

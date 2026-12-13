@@ -108,6 +108,26 @@ export function linearScope(target, role, launch, publicationBody) {
   const otherComments = new Set(), otherProjects = new Set(), otherIssues = new Set(), otherDocuments = new Set();
   const issues = new Map(), documents = new Set(), comments = new Map(), labels = new Set();
   const threads = new Map();
+  // Both logs constrain identity. Only own reads add entries to issues
+  // and documents, which are the grants consulted by the write checks.
+  const issueKeys = new Map(), issueIds = new Map();
+  if (target.issueId) {
+    issueKeys.set(target.issueId, target.issue);
+    issueIds.set(target.issue, target.issueId);
+  }
+  const validTeam = data => data.id === team && data.key === 'MONO' && (!data.url || local(data.url, 'team'));
+  function validIssue(a, data) {
+    if (!issueKey(data.id) || !uuid(data.uuid) || ![data.id, data.uuid].includes(a.id) ||
+        data.projectId !== project || data.teamId !== team || !local(data.url, 'issue') ||
+        (issueKeys.has(data.uuid) && issueKeys.get(data.uuid) !== data.id) ||
+        (issueIds.has(data.id) && issueIds.get(data.id) !== data.uuid)) return false;
+    issueKeys.set(data.uuid, data.id);
+    issueIds.set(data.id, data.uuid);
+    return true;
+  }
+  const validDocument = (a, data) => uuid(data.id) && (!uuid(a.id) || data.id === a.id) &&
+    local(data.url, 'document') && (data.projectId ?? data.project?.id) === project &&
+    (!has(data, 'projectId') || data.projectId === project) && (!data.project?.id || data.project.id === project);
   function revoke(field, id) {
     for (const [key, ref] of comments) if (ref === field + '/' + id) {
       comments.delete(key);
@@ -149,6 +169,7 @@ export function linearScope(target, role, launch, publicationBody) {
     }
     need(data.uuid === project && (!key || data.id === key));
     if (!initial || data.teams != null) need(Array.isArray(data.teams) && data.teams.some(t => t.id === team));
+    key ??= data.id;
   };
   function checkReport() {
     if (!launch) return;
@@ -298,7 +319,7 @@ export function linearScope(target, role, launch, publicationBody) {
       }
     }
     if (op === 'get_team') {
-      need(data.id === team && data.key === 'MONO' && (!data.url || local(data.url, 'team')));
+      need(validTeam(data));
       teamConfirmed = true;
     } else if (op === 'save_project' && !has(a, 'id')) {
       checkProject(data, true);
@@ -309,15 +330,11 @@ export function linearScope(target, role, launch, publicationBody) {
       if (!qa && !issueOnly && !target.issueId && data.projectId !== project) {
         return foreignIssue(a, data);
       }
-      need(issueKey(data.id) && uuid(data.uuid) && [data.id, data.uuid].includes(a.id) &&
-        (!target.issueId || (data.id === target.issue && data.uuid === target.issueId)) &&
-        data.projectId === project && data.teamId === team && local(data.url, 'issue'));
+      need(validIssue(a, data) && (!target.issueId || (data.id === target.issue && data.uuid === target.issueId)));
       if (foreignIssueRefs.has(data.uuid) || foreignIssueRefs.has(data.id)) {
         need(!target.issueId);
         return;
       }
-      need(!issues.has(data.uuid) || issues.get(data.uuid) === data.id);
-      for (const [id, key] of issues) need(key !== data.id || id === data.uuid);
       otherIssues.delete(data.uuid);
       issues.set(data.uuid, data.id);
       if (issueOnly && !qa) confirmed = true;
@@ -336,9 +353,7 @@ export function linearScope(target, role, launch, publicationBody) {
       if ((data.projectId ?? data.project?.id) !== project) {
         return foreignDocument(a, data);
       }
-      need(uuid(data.id) && data.id === a.id && local(data.url, 'document'));
-      const owner = data.projectId ?? data.project?.id;
-      need(owner === project && (!data.project?.id || data.project.id === owner));
+      need(validDocument(a, data) && data.id === a.id);
       if (movedDocuments.has(data.id)) return;
       otherDocuments.delete(data.id);
       documents.add(data.id);
@@ -398,16 +413,20 @@ export function linearScope(target, role, launch, publicationBody) {
   // Retain only enough information about other assignments to skip
   // their completed history. Never skip a proposed action.
   function outside(op, a, data, current = true) {
-    if (op === 'get_project' && data.uuid !== project && uuid(data.uuid) && [data.id, data.uuid].includes(a.query)) {
-      otherProjects.add(data.uuid);
+    if (op === 'get_team') {
+      if (current && (['MONO', team].includes(a.query) || data.id === team)) need(validTeam(data));
+    } else if (op === 'get_project') {
+      if (current && project && (a.query === project || (key && a.query === key) || data.uuid === project)) {
+        checkProject(data, false);
+      } else if (data.uuid !== project && uuid(data.uuid) && [data.id, data.uuid].includes(a.query)) {
+        otherProjects.add(data.uuid);
+      }
     } else if (op === 'get_issue') {
-      if (current && (data.projectId !== project || data.teamId !== team || !local(data.url, 'issue') ||
-          ![data.id, data.uuid].includes(a.id) || !issueKey(data.id) || !uuid(data.uuid))) {
+      if (current && !validIssue(a, data)) {
         foreignIssue(a, data);
         need(!target.issueId || !(foreignIssueRefs.has(target.issueId) || foreignIssueRefs.has(target.issue)));
       } else if (uuid(data.uuid) && data.uuid !== target.issueId && !issues.has(data.uuid)) otherIssues.add(data.uuid);
-    } else if (op === 'get_document' && ((data.projectId ?? data.project?.id) !== project ||
-        (data.project?.id && data.project.id !== project))) {
+    } else if (op === 'get_document' && !validDocument(a, data)) {
       // A slug can identify the same UUID. Only overlapping reads can
       // revoke a current grant. Completed history only identifies old work.
       if (current) foreignDocument(a, data);
@@ -416,13 +435,18 @@ export function linearScope(target, role, launch, publicationBody) {
       for (const item of data.comments) if (uuid(item.id) && !comments.has(item.id)) otherComments.add(item.id);
     }
   }
+  function verifyParent(op, a, data) {
+    const count = issues.size + documents.size;
+    outside(op, a, data);
+    need(issues.size + documents.size === count, 'цель Linear изменилась до итоговой сверки');
+  }
   function unrelated(op, a) {
     return (op === 'save_comment' && !comments.has(a.id) && otherComments.has(a.id)) ||
       otherProjects.has(a.projectId ?? a.project ?? (op === 'save_project' ? a.id : null)) ||
       otherIssues.has(a.issueId ?? a.issue ?? (op === 'save_issue' ? a.id : null)) ||
       otherDocuments.has(a.documentId ?? (op === 'save_document' ? a.id : null));
   }
-  return { check, checkUpload, result, reference, outside, unrelated, destination, newTurn, invalidateRead, get pages() { return pages; }, initial: () => qa || issueOnly ? 'get_issue' : project ? 'get_project' : 'get_team',
+  return { check, checkUpload, result, reference, outside, verifyParent, unrelated, destination, newTurn, invalidateRead, get pages() { return pages; }, initial: () => qa || issueOnly ? 'get_issue' : project ? 'get_project' : 'get_team',
     ready: () => confirmed || (teamConfirmed && !attempted),
     target: () => confirmed && creating ? { project: key, projectId: project } : target };
 }

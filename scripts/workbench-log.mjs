@@ -166,6 +166,7 @@ function reconcileWrites(writes, uncertain, op, data, pages, launch) {
 // apply to that turn. These may revoke, never grant, a child's permission.
 export function parentReads(events, read, instructions) {
   const calls = new Map(), turns = [];
+  const relevant = new Set(['get_team', 'get_project', 'get_issue', 'get_document']);
   let started = false, observations = [];
   for (const event of events) {
     if (event === instructions[turns.length]) {
@@ -173,7 +174,7 @@ export function parentReads(events, read, instructions) {
       observations = [];
     }
     if (event.id === read) started = true;
-    if (event.name === linear + 'get_issue' || event.name === linear + 'get_document') calls.set(event.id, event);
+    if (event.name?.startsWith(linear) && relevant.has(event.name.slice(linear.length))) calls.set(event.id, event);
     const call = calls.get(event.tool_use_id);
     if (!started || !call || event.is_error) continue;
     let data;
@@ -351,6 +352,9 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
       }
     }
   }
+  // Include the parent's independent read-back after the last reply,
+  // especially when confirming the saved QA publication.
+  if (linked && complete) for (const observation of concurrent) scope.verifyParent(...observation);
   if (complete && !(mayGreet && !used)) {
     need(!failedReads.size || reconcile, 'не удалось подтвердить чтение QA. Повторите сверку');
     need(started && ready() && !pending.size && (!uncertain.size || reconcile && id === 'qa'), 'нет успешного чтения или завершения записи Linear. Сверьте состояние без повтора');

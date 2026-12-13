@@ -359,6 +359,12 @@ for (const profile of ['claude', 'claude-depot']) {
     f.action(use('readback', linear + 'get_project', { query: project }), record);
     f.action(use('update', linear + 'save_project', { id: project, summary: 'test' }), record);
     f.action(use('document', linear + 'save_document', { project, title: 'test' }), { id: other, url: 'https://linear.app/darkdepot/document/test', project: { id: project } });
+    const brief = { id: other, url: 'https://linear.app/darkdepot/document/test', project: { id: project } };
+    f.action(use('read-brief', linear + 'get_document', { id: other }), brief);
+    f.parent.push(use('move-brief', linear + 'get_document', { id: other }),
+      answer('move-brief', { ...brief, project: { id: team } }));
+    f.action(use('edit-brief', linear + 'save_document', { id: other }), null, /цель/);
+    f.parent.splice(-2);
     f.action(use('comment', linear + 'save_comment', { projectId: project, body: 'test' }), { id: other });
     f.finish();
     ok(f.after());
@@ -709,6 +715,15 @@ for (const profile of ['claude', 'claude-depot']) {
     f.child.push(reply(JSON.stringify({ launchId: started.id, commentId: other, attachmentId })));
     f.sync();
     ok(command('publication-claude-end', '--token', turn.token));
+    ok(confirm());
+    for (const change of [{ projectId: other }, { teamId: other }, { id: 'MONO-2' }, { uuid: team }]) {
+      f.parent.push(use('independent', linear + 'get_issue', { id: task.id }), answer('independent', { ...task, ...change }));
+      f.sync();
+      assert.notEqual(confirm().status, 0, 'parent disagrees with the QA issue identity');
+      f.parent.splice(-2);
+    }
+    f.parent.push(use('independent', linear + 'get_issue', { id: task.id }), answer('independent', task));
+    f.sync();
     ok(confirm());
     assert.equal(f.stats.writes, 3);
   });
@@ -1240,4 +1255,48 @@ for (const profile of ['claude', 'claude-depot']) test(profile + ' a continuatio
       f.parent.splice(baseline);
     }
   }
+});
+
+for (const profile of ['claude', 'claude-depot']) test(profile + ' parent and stage must agree on project, team, issue aliases and workspace', t => {
+  const f = fixture(t, profile);
+  const doc = { id: other, url: 'https://linear.app/darkdepot/document/doc', projectId: project };
+  f.parent.push(f.call);
+  f.action(use('project', linear + 'get_project', { query: project }), record);
+  f.action(use('task', linear + 'get_issue', { id: issue }), task);
+  f.action(use('doc', linear + 'get_document', { id: other }), doc);
+  const projectComment = { projectId: project };
+  const pairs = [
+    ['get_project', { query: project }, record, { teams: [] }, 'save_comment', projectComment],
+    ['get_project', { query: record.id }, record, { url: 'https://linear.app/other/project/test' }, 'save_comment', projectComment],
+    ['get_document', { id: other }, doc, { url: 'https://linear.app/other/document/doc' }, 'save_document', { id: other }],
+    ['get_issue', { id: task.id }, task, { uuid: other }, 'save_issue', { id: issue }],
+    ['get_issue', { id: issue }, task, { teamId: other }, 'save_comment', { issueId: issue }],
+    ['get_project', { query: record.id }, record, { uuid: other }, 'save_project', { id: project }],
+    ['get_team', { query: 'MONO' }, { id: team, key: 'MONO' }, { id: other }, 'save_project', { id: project }],
+    ['get_issue', { id: issue }, task, { id: 'MONO-2' }, 'save_comment', { issueId: issue }],
+    ['get_document', { id: other }, doc, { id: team }, 'save_comment', { documentId: other }],
+  ];
+  const message = 'Продолжи сверку';
+  for (const resume of [false, true]) {
+    if (resume) f.finish();
+    for (const [op, args, data, change, save, input] of pairs) for (const conflict of [false, true]) {
+      const baseline = f.parent.length;
+      f.parent.push(use('observed', linear + op, args), answer('observed', conflict ? { ...data, ...change } : data));
+      if (resume) {
+        f.parent.push(use('resume', 'SendMessage', { to: f.agent, message }), answer('resume', { success: true, resumedAgentId: f.agent }));
+        f.child.push({ type: 'user', message: { content: message } });
+      }
+      const call = use('write', linear + save, input);
+      f.child.push(call);
+      f.sync();
+      const result = f.hookRun(call);
+      if (conflict) refused(result, /цель|противоречие/);
+      else ok(result);
+      f.parent.splice(baseline);
+      f.child.splice(resume ? -2 : -1);
+    }
+  }
+  f.parent.push(use('moved', linear + 'get_project', { query: project }), answer('moved', { ...record, teams: [] }));
+  f.sync();
+  refused(f.after(), /цель|противоречие/, 1);
 });
