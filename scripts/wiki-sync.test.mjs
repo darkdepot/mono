@@ -195,6 +195,10 @@ test("all twenty wiki pages are carried without errors", async () => {
     assert.equal(fences % 2, 0, file);
     assert.equal(result.counts.codeBlocks, fences / 2, file);
     assert.equal(result.codeBlocks.length, fences / 2, file);
+    // Code is the file's own lines between the fences, character for character.
+    const code = body.split(/^```[a-z]*\n/m).slice(1).filter((_, index) => index % 2 === 0).map((chunk) => chunk.replace(/\n$/, ""));
+    assert.deepEqual(result.counts.codeTexts, code, file);
+    assert.deepEqual(result.codeBlocks.map((block) => block.code), code, file);
     assert.equal(result.counts.headings, lines.filter((line) => /^#{2,3} /.test(line)).length, file);
     assert.equal(result.counts.tables, lines.filter((line) => /^\| --- /.test(line)).length, file);
     const emptyHeaders = lines.filter((line, index) => /^\|(?: \|)+$/.test(line) && /^\| --- /.test(lines[index + 1] ?? "")).length;
