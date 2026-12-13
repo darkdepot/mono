@@ -713,7 +713,7 @@ test("a page that fails does not stop the others, and the page list is checked",
   assert.equal(results["docs/README.md"].html, '<p><a href="/wiki/bad">Плохая</a> и <a href="/wiki/good">хорошая</a>.</p>');
   assert.match(results["docs/bad.md"].error, /^docs\/bad\.md:10: italic or a stray \*/);
   for (const file of ["docs/good.md", "docs/stages/good.md", "docs/Good.md"]) {
-    assert.match(results[file].error, new RegExp(`^${file.replace(/[./]/g, "\\$&")}: file name is shared by docs/good\\.md, docs/stages/good\\.md, docs/Good\\.md`));
+    assert.ok(results[file].error.startsWith(`${file}: file name is shared by docs/good.md, docs/stages/good.md, docs/Good.md`), results[file].error);
   }
   assert.match(results["skills/idea/SKILL.md"].error, /^skills\/idea\/SKILL\.md: a wiki page is a \.md file in docs\//);
   assert.match(results["docs/notes.txt"].error, /^docs\/notes\.txt: a wiki page is a \.md file in docs\//);
