@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { checkSettingsModels } from './login-preflight.mjs';
-import { packDefaults, readSettings, roleRoute } from './settings.mjs';
+import { packDefaults, productId, readSettings, roleRoute } from './settings.mjs';
 import { engineFamily, isMain, stderrInfraCause, streamFailureCause } from './runtime.mjs';
 import { U1_CODEX_FEATURES } from './codex-gpt-rights-evidence.mjs';
 import { CODEX_REVIEW_TOOL_OVERRIDES, seedCodexModelCache, writeCodexReviewCatalog } from './codex-review-tools.mjs';
@@ -18,6 +18,8 @@ import { codeScoutReads, codeScoutServer } from './scout-code-tools.mjs';
 import { GPT_DEFERRED_REASON, gptQaModeRefusal } from './qa-recipe.mjs';
 import { QA_LINEAR_TOOLS, qaPublicationPrompt } from './qa-publication.mjs';
 import { readCodexMcpServers, requireCodexAppsDisabled, resolveLinearPath, restrictCodexMcp } from './transports/codex-linear.mjs';
+import { hostKind, wbName, diagnostic } from './workbench-host.mjs';
+import { checkLaunch, after } from './workbench.mjs';
 
 const packRoot = path.resolve(import.meta.dirname, '..');
 const kinds = ['code', 'linear', 'web'];
@@ -112,7 +114,7 @@ function launchMode({ role, kind, host, delegated }, route) {
   reject(role, route, 'для этого вида не установлен запуск GPT под Claude Code');
 }
 
-function checkDefinition(options, route) {
+function checkDefinition(options, route, workbench) {
   if (!options.definition || !options.name) {
     reject(options.role, route, 'не передан файл определения: добавьте --definition <файл агента, загруженного в этой сессии> ' +
       '--name <его имя> --session-started <ISO-время старта сессии>');
@@ -126,7 +128,10 @@ function checkDefinition(options, route) {
     if (fields.get('name') !== options.name || fields.get('model') !== route.model || fields.get('effort') !== route.effort) {
       throw new Error('имя, модель или усилие разошлись с настройками');
     }
-    if (options.role === 'qa' && (![...fields.keys()].every(key => ['name', 'description', 'tools', 'model', 'effort'].includes(key)) ||
+    const allowed = ['name', 'description', 'tools', 'model', 'effort'];
+    // Only a byte-matched Workbench definition can add its required hook.
+    if (workbench) allowed.push('hooks');
+    if (options.role === 'qa' && (![...fields.keys()].every(key => allowed.includes(key)) ||
         !/^[A-Za-z][\w-]*(?:,\s*[A-Za-z][\w-]*)*$/u.test(fields.get('tools') ?? ''))) {
       throw new Error('тестировщику нужен точный список инструментов хоста без новых подключений и разрешений');
     }
@@ -153,7 +158,15 @@ export async function prepareAgentLaunch(options, probes = {}) {
   if (checks.errors.length) throw new Error(checks.errors.join('\n'));
   if (checks.warnings.length) throw new Error(checks.warnings.join('\n'));
   if (!isDeepStrictEqual(agentRoute(options), route)) reject(options.role, route, 'маршрут изменился во время проверки. Проверьте запуск заново');
-  if (mode === 'claude-agent') checkDefinition(options, route);
+  if (mode === 'claude-agent') {
+    let workbench = wbName(options.name) || options.session !== undefined;
+    if (!workbench && options.file && productId(readSettings({ file: options.file }).raw) === 'mono-agent-workflow') {
+      try { workbench = hostKind() === 'workbench'; }
+      catch (error) { throw diagnostic(options.role, error); }
+    }
+    if (workbench) checkLaunch(options, route);
+    checkDefinition(options, route, workbench);
+  }
   return { role: options.role, ...route, mode };
 }
 
@@ -455,7 +468,7 @@ async function runClaudeStageProbe(options) {
   return runClaudePrint(route, options, args);
 }
 
-function sessionTranscript(id, cwd, env) {
+export function sessionTranscript(id, cwd, env) {
   const projects = path.join(env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'projects');
   const slug = cwd.replace(/[^a-zA-Z0-9]/gu, '-');
   const direct = path.join(projects, slug, id + '.jsonl');
@@ -576,6 +589,7 @@ export function verifyClaudeQaLog(log, agentId, launch) {
     if (events.some(row => !row || typeof row !== 'object' || Array.isArray(row))) throw new Error('invalid session event');
   } catch { reject(route.role, route, 'журнал запущенного помощника Claude прочитать не удалось'); }
   const verified = verifyAgentModel(events, route, { native: true, agentId });
+  if (wbName(launch.agent)) after({ name: launch.agent, session: verified.session, agent: agentId, log, issue: launch.issue });
   const marker = `mono-qa launch: ${launch.id}`;
   const launched = events.some(row => {
     if (row.type !== 'user' || row.agentId !== agentId || sessionId(row) !== verified.session) return false;
@@ -786,7 +800,7 @@ async function runSecondVoice(options) {
 async function main(argv) {
   const [command, ...args] = argv;
   const flags = ['role', 'host', 'kind', 'config', 'definition', 'name', 'session-started', 'log', 'transcript', 'turn', 'prompt', 'task', 'mcp-config', 'author-family'];
-  flags.push('work-started', 'round', 'round-limit', 'delivery-root', 'delivery-issue');
+  flags.push('session', 'target', 'read', 'caller', 'work-started', 'round', 'round-limit', 'delivery-root', 'delivery-issue');
   const { values } = parseArgs({ args, options: { ...Object.fromEntries(flags.map(flag => [flag, { type: 'string' }])),
     delegated: { type: 'boolean' }, native: { type: 'boolean' } } });
   const options = { ...values, file: values.config };

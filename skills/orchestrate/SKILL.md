@@ -29,6 +29,7 @@ Read now — every run of this stage loads all of these:
 
 Read when — load the file only when its condition is true for this run:
 
+- `references/workbench.md` — for Mono, run `node <pack>/scripts/workbench.mjs host` on entry and resume. On error stop that launch. For Workbench apply its checks before every Linear write and delegation and after each role returns.
 - `references/settings-check.md` — at session start and on every resume, before the first message to the owner.
 - `references/orchestration-stages.md` — before launching or answering a pre-delivery stage agent, and before any `by=orchestrator` record.
 - `references/orchestration-dispatch.md` — before any worker dispatch, spawn or resume, and while a registry entry still carries startup `gates` or an unconsumed gate ack.
@@ -131,7 +132,7 @@ Workflow states:
    - Before acting, output «Статус» with «Техника» per `templates/orchestrator-brief.md`.
 2. `intake-and-discovery`
    - Follow Director Discovery and Stage agent permissions in `references/orchestration-stages.md`.
-     Build `~/.claude/agents/` stage/scout definitions from `templates/stage-agent.md`
+     In Workbench use the verified installed roles. Else build `~/.claude/agents/` stage/scout definitions from `templates/stage-agent.md`
      and current host's exact tool names in fixed allowed categories. Copy
      `templates/stage-helper-hook.mjs` into `<orchestrator-root>/hooks/`; use its
      absolute path for PreToolUse `Agent|Task`, allowing only the named scouts.

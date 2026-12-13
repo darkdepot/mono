@@ -1,0 +1,96 @@
+# Mono in Linear Workbench
+
+From the session's actual working directory, run
+`node "$pack/scripts/workbench.mjs" host` at entry and resume. Use the installed
+pack and trusted product config. For `desktop`, `cli` or `legacy` keep the
+ordinary launch instructions. On error stop the affected launch. For
+`workbench`, use the following procedure instead of building agents in the chat.
+Until installation supports the common pointer, exercise it only in isolation.
+Keep the existing approval, review and publication rules.
+
+## Parent check
+
+Use only built-in `mcp__linear__`. Never borrow an operation from a duplicate.
+Take the current session id from the host and expected identifiers from the
+assignment before reading. For example, in the approved private probe use
+`ToolSearch({"query":"select:mcp__linear__get_project"})` and
+`get_project({"query":"P-MONO-414"})`. Substitute the assigned key or UUID.
+An empty query is forbidden. Set the following variables from trusted inputs.
+
+```sh
+target='{"project":"P-MONO-414","projectId":"b99a8e08-71b8-4e1a-b27a-6b7c3223cef0"}'
+check=(node "$pack/scripts/workbench.mjs" before --session "$session" --target "$target" --read "$read_id")
+"${check[@]}" --role handoff
+```
+
+Here `read_id` is the exact tool_use id of the parent's own successful
+`get_project` for this assignment. Start a new check with a fresh read on a
+new assignment or resume. Keep only ids. Never copy transcripts, upload
+headers or signed links into files or reports. The probe permits only the
+example project, project reads and inspection of the roles themselves.
+Use separate calls for a successful handback and an intentional refusal.
+
+Before project creation, only Idea can take `target='{"create":true}'`.
+Both callers first read `get_team({"query":"MONO"})` for darkdepot. Use the
+parent's get_team call id. Require key MONO and UUID
+`5042d156-099a-4bcd-8880-447b1dea2ebe`. Create once with that UUID in
+`addTeams`. Immediately call get_project by the returned **uuid**, verify
+workspace, team and project, and give the parent the identifiers to read
+independently before the next assignment. An interrupted or refused write
+stops work. The parent must reconcile through read-only queries, including
+list_projects for the assigned team if no UUID came back. Never retry creation.
+
+## Before every write and delegation
+
+For **each** parent Linear write, pipe the exact proposed arguments to
+the check in memory. Example for an assigned project in work mode only.
+
+```sh
+printf '%s' "$arguments" | "${check[@]}" --tool mcp__linear__save_comment
+```
+
+Require exit 0 and `allowed:true` for that tool. Send exactly that object
+immediately, then read it back. Any change requires another check. A read alone
+never grants permission. Use UUIDs. First read get_issue with id, uuid, teamId,
+projectId and url for each referenced issue, get_document for a document and
+list_comments on its exact parent for a reply or edit. Do not combine parents.
+Use a checked team for labels. Stop on any unconfirmed parent.
+
+Before **each** stage delegation or continuation, run the role command
+above with the actual stage id (Design uses only the selected
+`design-paper`, `design-wonder` or `design-figma`). Use the returned
+`name`, `definition`, `started` and `helpers`. Also run the ordinary launch check.
+
+```sh
+node "$pack/scripts/agent-launch.mjs" check --host claude-code --role "$stage_role" \
+  --config "$config" --definition "$definition" --name "$name" --session-started "$started" \
+  --session "$session" --target "$target" --read "$read_id"
+```
+
+Use the route role such as `stage-handoff` or `stage-design`. Include the
+returned `order` line verbatim once in the Agent prompt. No model, effort or
+permission overrides. Every Linear role does its **own** exact read before
+work, including before opening files or invoking a scout. Load schemas by
+exact ToolSearch select queries only. Before a scout in a working stage use
+the ordinary delegated scout check with `--session "$session" --caller "$stage_agent_id"`.
+Use the assigned helper from this stage's definition and the same target.
+In probes the local hook checks the launch without granting shell access.
+The builder and scouts without Linear keep their existing tools.
+
+Before accepting **each** result run the complete check, including for
+nested helpers. Use the actual Agent or Task call id, child id and name.
+
+```sh
+node "$pack/scripts/workbench.mjs" after --session "$session" --agent "$agent_id" \
+  --call "$call_id" --name "$name"
+```
+
+For QA, include `issue` (key) and `issueId` (UUID) from the assignment in
+the target. Run `before` with role `qa`. Add the same session, target and read
+flags to [launch-claude](qa-claude-launch.md). Keep the launch marker first,
+then the order line. Keep the normal verify-claude, publication and read-back
+sequence. QA uses its five operations. On receiving the full task, read
+get_issue by key and again by UUID, including id, uuid, projectId, teamId and
+url. Pass that UUID in issueId for comments and in issue for both attachment
+operations. Use only the assetUrl from this preparation after successful PUT.
+Verify again after publication. Report role, cause and recovery on refusal.

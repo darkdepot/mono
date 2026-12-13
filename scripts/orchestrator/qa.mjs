@@ -114,7 +114,8 @@ function progress(action, args) {
 
 async function launchClaudeQa(identity, args) {
   const route = await prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file: args.config,
-    expectedEngine: 'claude', definition: args.definition, name: args.name, 'session-started': args['session-started'] });
+    expectedEngine: 'claude', issue: identity.issue, session: args.session, target: args.target, read: args.read,
+    definition: args.definition, name: args.name, 'session-started': args['session-started'] });
   const recordingExtension = args.recording;
   const videoOmissionReason = args['video-omission-reason'];
   if ((recordingExtension === undefined) === (videoOmissionReason === undefined) ||
@@ -206,7 +207,7 @@ if (isMain(import.meta.url)) {
       const flags = {
         open: ['config', 'family', 'model', 'effort', 'main-video', 'video-omission-reason'],
         'check-owner': ['config', 'family', 'model', 'effort', 'launch-id'],
-        'launch-claude': ['config', 'definition', 'name', 'session-started', 'recording', 'video-omission-reason'],
+        'launch-claude': ['session', 'target', 'read', 'config', 'definition', 'name', 'session-started', 'recording', 'video-omission-reason'],
         'launch-gpt': ['config', 'repo', 'expected', 'issue-file', 'ship-report', 'video-omission-reason'],
         'verify-claude': ['launch-id', 'agent-id', 'log'],
         'publication-body': ['launch-id'],

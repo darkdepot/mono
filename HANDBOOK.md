@@ -147,7 +147,10 @@ Linear, дизайн-Paper/Wonder/Figma и поисковых инструмен
 готовит отдельные определения для Claude и Claude Depot. У каждого этапа свои
 разведчики, у Discovery ещё и строитель для чтения PRD. Варианты Design
 разделены по инструменту. В режиме `probe` рабочие записи и команды недоступны.
-Сборка оставляет профили и запуск в Desktop и терминале без изменений.
+[Проверка сессии](references/workbench.md) сверяет рабочую папку, загруженную
+роль, модель, усилие и цель записи. При несовпадении она останавливает
+затронутый запуск и подсказывает, что проверить. Сборка оставляет профили
+и запуск в Desktop и терминале без изменений.
 
 Перед утверждением оркестратора и стартом работ второе мнение проверяет
 текст/версию и причину без подключений владельца. По умолчанию модель другой
@@ -2622,11 +2625,28 @@ to confirm the loaded name changed, the actual model and effort match, parent,
 Handoff and its scout read the same project and foreign helpers are refused.
 Keep the previous complete bundle available for rollback. A rollback to a pack
 without Workbench support must revoke readiness and preserve personal edits.
-Session checks, installation and rollback are separate from this builder.
+### Workbench session checks
+
+Use [the parent and role commands](references/workbench.md). For isolated
+tests, the synthetic home mirrors the following installer interface. The
+consumer only reads it. Under the Mono orchestrator root, `workbench/ready.json`
+contains `productRoot`, `packRoot` (physical absolute paths), `mode`, `version`
+and `profiles` mapping both profile names to full bundle fingerprints. Use
+`<root>/hooks` as hookRoot. The hook and `<profile>/agents/<name>.md` must
+match the fresh build and predate the session, as must the pointer. Any
+unfinished `landing/install/*.progress.json` blocks work even after a pointer
+switch. Only installed or rolled-back records with no active pause are final.
+Publishing the pointer and restoring both profiles belong to installation.
+
+The guard follows the caller's tool-use id through spawnDepth and parentAgentId,
+applies catalog deltas in order and waits up to three seconds for the exact
+child call. It checks actual arguments and completed responses locally.
+A missing effort or a failed write stops acceptance. It never saves chat
+content or upload credentials. Keep testing writes on synthetic data only.
 
 ## Validation
 
-`node --test scripts/workbench-roles.test.mjs scripts/agent-launch.test.mjs`
+`node --test scripts/workbench*.test.mjs scripts/agent-launch.test.mjs`
 checks the Workbench definitions, private probe permissions, Agent and Task
 hooks, reproducibility and existing launch paths. Live profile checks follow
 the [Workbench procedure](#workbench-role-validation).

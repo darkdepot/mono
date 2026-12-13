@@ -78,7 +78,9 @@ for (const profile of ['claude', 'claude-depot']) test(profile + ' pins model, e
     assert.equal(item.sha256, sha256(item.bytes));
     assert.deepEqual([...item.tools].sort(), [...allowed].sort(), id);
     assert.deepEqual(fields.get('tools').split(', ').sort(), [...allowed].sort(), id);
-    assert.equal(fields.has('hooks'), stages.includes(id));
+    const hooks = JSON.parse(fields.get('hooks')).PreToolUse;
+    assert.equal(hooks.at(-1).matcher, '.*');
+    assert.ok(hooks.at(-1).hooks[0].command.endsWith('--workbench ' + item.name + ' || exit 2'));
     if (role === 'scout' || id === 'discovery-builder') {
       assert.ok(fields.get('disallowedTools').split(', ').includes('Bash'));
     }
@@ -158,7 +160,7 @@ test('Agent and Task execute the packaged hook, accepting only this stage’s he
     for (const stage of stages) {
       const { fields } = definitionParts(roles[stage].bytes);
       const { PreToolUse } = JSON.parse(fields.get('hooks'));
-      assert.equal(PreToolUse.length, 1);
+      assert.equal(PreToolUse.length, 2);
       const [{ matcher, hooks }] = PreToolUse;
       assert.equal(matcher, 'Agent|Task');
       assert.equal(hooks.length, 1);
