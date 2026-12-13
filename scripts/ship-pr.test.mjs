@@ -44,8 +44,8 @@ test('secrets: whole files are read, binary-looking ones and diff attributes inc
   assert.deepEqual(unpushedSecrets(work, 'origin').map(item => [item.file, item.kind]).sort(), [['blob.bin', 'private key'], ['creds.txt', 'AWS access key']]);
 });
 test('push destination matches the repository whose protection is read', () => {
-  for (const url of ['https://alice@github.com/o/r.git', 'https://github.com/o/r.git', 'git@github.com:o/r.git', 'https://github.com/O/R', 'ssh://git@github.com/o/r.git']) assert.equal(pushesTo(url, 'o/r'), true, url);
-  for (const url of ['https://github.com/o/r-fork.git', 'git@github.com:other/r.git', '/tmp/remote.git', null]) assert.equal(pushesTo(url, 'o/r'), false, String(url));
+  for (const url of ['https://x-access-token:example%40secret@github.com/o/r.git', 'https://alice@github.com/o/r.git', 'https://github.com/o/r.git', 'git@github.com:o/r.git', 'https://github.com/O/R', 'ssh://git@github.com/o/r.git']) assert.equal(pushesTo(url, 'o/r'), true, url);
+  for (const url of ['https://example.org/?user@github.com/o/r.git', 'https://github.com@other.example/o/r.git', 'https://github.com/o/r-fork.git', 'git@github.com:other/r.git', '/tmp/remote.git', null]) assert.equal(pushesTo(url, 'o/r'), false, String(url));
 });
 test('secrets: a path starting with a space is read as is', t => {
   const { work, commit } = repo(t);

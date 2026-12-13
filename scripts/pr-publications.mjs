@@ -11,7 +11,7 @@ export const namesRemark = (text, id) => (String(text ?? '').match(/[A-Za-z0-9_.
 const requireThat = (condition, message) => { if (!condition) throw new Error(message); };
 
 export function githubRepo(url) {
-  const match = /^(?:https:\/\/(?:[\w.-]+@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(String(url ?? '').trim());
+  const match = /^(?:https:\/\/(?:[^\s\\/?#@]+@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(String(url ?? '').trim());
   return match && `${match[1]}/${match[2]}`;
 }
 
