@@ -1,7 +1,7 @@
 // Native Claude evidence. Only assistant tool_use and its matching user
 // tool_result can change state. Never search in prompts or returned prose.
 import { isDeepStrictEqual } from 'node:util';
-import { isWrite, linearScope } from './workbench-linear.mjs';
+import { isWrite, linearScope, team } from './workbench-linear.mjs';
 
 export const need = (ok, reason) => { if (!ok) throw new Error(reason); };
 const linear = 'mcp__linear__';
@@ -98,12 +98,23 @@ function search(call, role, ready, initial) {
   }
 }
 
+// Recognize only the QA recipe. No shell execution in the hook. Neither
+// signed headers nor the upload URL are returned from this replay.
+function putCommand(video, { url, headers }) {
+  need(video && headers && typeof headers === 'object' && !Array.isArray(headers), 'нет параметров передачи QA');
+  const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+  return ['curl -fsS -X PUT --data-binary', quote('@' + video),
+    ...Object.entries(headers).map(([k, v]) => '-H ' + quote(k + ': ' + v)),
+    "-o /dev/null -w '%{http_code}'", quote(url)].join(' ');
+}
+
 // Replaying through the *current* call prevents a later response authorizing
 // an earlier action. The parent starts at the exact read named in its order.
-export function replay(events, { target, id, role, read, bundle, complete = false, mayGreet = false }) {
+export function replay(events, { target, id, role, read, bundle, complete = false, mayGreet = false, launch, reconcile = false }) {
   const parent = id === 'orchestrator';
   const linked = parent || role.tools.some(name => name.startsWith(linear));
-  const scope = linked && linearScope(target, id);
+  const scope = linked && linearScope(target, id, launch);
+  let put, transfer, uploaded = false;
   const ready = () => !linked || scope.ready();
   const pending = new Map(), uncertain = new Map();
   const recovery = call => {
@@ -117,16 +128,37 @@ export function replay(events, { target, id, role, read, bundle, complete = fals
       continue;
     }
     if (event.type === 'tool_result') {
+      if (transfer && event.tool_use_id === transfer) {
+        uploaded = !event.is_error && /^20[014]$/.test(resultText(event.content).trim());
+        transfer = undefined;
+        continue;
+      }
       const call = pending.get(event.tool_use_id);
       if (!call) continue;
       pending.delete(event.tool_use_id);
-      if (event.is_error && recovery(call)) {
-        uncertain.set(call.id, call);
-        continue;
+      const op = call.name.slice(linear.length);
+      let data;
+      try {
+        need(!event.is_error, 'Linear отказал. Сверьте результат чтением без повторной записи');
+        data = JSON.parse(resultText(event.content));
+        if (call.reference) scope.outside(op, call.input, data);
+        else scope.result(op, call.input, data);
+      } catch (error) {
+        if (recovery(call)) {
+          // Contradictory destinations cannot be repaired by a later read.
+          if (data?.issueId && data.issueId !== target.issueId ||
+              data?.projectId && data.projectId !== target.projectId ||
+              data?.teamId && data.teamId !== team ||
+              data?.url && op === 'create_attachment_from_upload' && data.url !== call.input.assetUrl ||
+              data?.assetUrl && data.assetUrl !== call.input.assetUrl) throw error;
+          uncertain.set(call.id, call);
+          continue;
+        }
+        if (uncertain.size && ['get_issue', 'list_comments'].includes(op) &&
+            (event.is_error || !data || data.error || data.isError || data.success === false)) continue;
+        throw error;
       }
-      need(!event.is_error, 'Linear отказал. Сверьте результат чтением без повторной записи');
-      const data = JSON.parse(resultText(event.content));
-      if (!call.reference) scope.result(call.name.slice(linear.length), call.input, data);
+      if (id === 'qa' && op === 'prepare_attachment_upload') put = putCommand(launch.mainVideo, data.uploadRequest);
       for (const [key, lost] of uncertain) {
         const match = lost.name === linear + 'save_comment'
           ? call.name === linear + 'list_comments' && data.comments.filter(c => c.body === lost.input.body)
@@ -160,6 +192,7 @@ export function replay(events, { target, id, role, read, bundle, complete = fals
     } else if (name.startsWith(linear)) {
       need(event.tools.has(name), 'инструмент отсутствует в текущем подключении');
       const op = name.slice(linear.length);
+      if (parent && event.id && isWrite(op) && scope.unrelated(op, input)) continue;
       if (id === 'qa' && ['list_comments', 'get_issue'].includes(op)) {
         for (const [key, prior] of pending) if (recovery(prior)) {
           pending.delete(key);
@@ -172,9 +205,22 @@ export function replay(events, { target, id, role, read, bundle, complete = fals
       const reference = scope.reference(op, input);
       need(!reference || bundle?.mode !== 'probe', 'другая цель приватной пробы');
       if (!reference) scope.check(op, input);
+      if (id === 'qa' && op === 'create_attachment_from_upload') {
+        need(uploaded, 'нет успешной передачи файла QA через PUT');
+        uploaded = false;
+      }
+      if (op === 'prepare_attachment_upload') {
+        put = transfer = undefined;
+        uploaded = false;
+      }
       pending.set(event.id, { ...event, reference });
     } else {
       need(ready() && !pending.size && !uncertain.size, 'сначала подтвердите цель чтением Linear');
+      if (put && name === 'Bash' && input.command === put) {
+        need(!input.run_in_background, 'дождитесь передачи файла QA');
+        transfer = event.id;
+        put = undefined;
+      }
       if (name === 'Agent' || name === 'Task') {
         need(role.helpers.includes(input.subagent_type), 'чужой помощник');
         const child = Object.values(bundle.roles).find(r => r.name === input.subagent_type);
@@ -183,7 +229,7 @@ export function replay(events, { target, id, role, read, bundle, complete = fals
     }
   }
   if (complete && !(mayGreet && !used)) {
-    need(started && ready() && !pending.size && !uncertain.size, 'нет успешного чтения или завершения записи Linear. Сверьте состояние без повтора');
+    need(started && ready() && !pending.size && (!uncertain.size || reconcile && id === 'qa'), 'нет успешного чтения или завершения записи Linear. Сверьте состояние без повтора');
   }
   return linked ? scope.target() : target;
 }
@@ -191,25 +237,31 @@ export function replay(events, { target, id, role, read, bundle, complete = fals
 // Confirmation must use the actual read-backs from this tester, after the
 // last write. The publication gate separately compares report and video bytes.
 export function verifyReadback(events, { commentId, attachmentId, body }, launch) {
-  let comment = false, attachment = !launch.mainVideo;
-  const pending = new Map();
+  let attachment = !launch.mainVideo, asset, complete = false;
+  const pending = new Map(), comments = new Map();
   for (const event of events) {
     if (event.type === 'tool_use' && event.name.startsWith(linear)) {
       const op = event.name.slice(linear.length);
       if (isWrite(op)) {
-        comment = false;
+        if (op === 'create_attachment_from_upload') asset = event.input.assetUrl;
+        comments.clear();
+        complete = false;
         attachment = !launch.mainVideo;
         pending.clear();
       } else pending.set(event.id, op);
     }
     const op = pending.get(event.tool_use_id);
-    if (op === 'list_comments') {
-      comment ||= JSON.parse(resultText(event.content)).comments.some(c => c.id === commentId && c.body === body);
+    if (!op || event.is_error) continue;
+    let data;
+    try { data = JSON.parse(resultText(event.content)); } catch { continue; }
+    if (op === 'list_comments' && Array.isArray(data?.comments)) {
+      for (const c of data.comments) if (c.body?.includes(launch.id)) comments.set(c.id, c.body);
+      complete = data.hasNextPage === false;
     }
     if (op === 'get_issue' && launch.mainVideo) {
-      attachment = JSON.parse(resultText(event.content)).attachments?.some(a => a.id === attachmentId &&
-        a.title === launch.mainVideo.split('/').at(-1));
+      const matches = data?.attachments?.filter(a => a.title === launch.mainVideo.split('/').at(-1));
+      attachment = matches?.length === 1 && matches[0].id === attachmentId && (!asset || matches[0].url === asset);
     }
   }
-  need(comment && attachment, 'нет обратного чтения публикации QA');
+  need(complete && comments.size === 1 && comments.get(commentId) === body && attachment, 'нет однозначного обратного чтения публикации QA');
 }

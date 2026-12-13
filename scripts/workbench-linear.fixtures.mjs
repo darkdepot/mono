@@ -109,6 +109,7 @@ test('issue-only assignment permits only the verified team issue including its n
       s.check('get_issue', { id });
       s.result('get_issue', { id }, { ...task, projectId: null });
     }
+    s.result('list_comments', { issueId: issue }, { comments: [], hasNextPage: false });
     s.check('save_comment', { issueId: issue });
     assert.throws(() => s.check('save_comment', { projectId: null }));
     assert.throws(() => s.check('save_project', { id: null }));
@@ -128,4 +129,24 @@ test('Idea reads before creation and links only an assigned initiative', () => {
     assert.throws(() => s.check('save_project', { ...args, addInitiatives: [project] }));
     s.check('save_project', { ...args, addInitiatives: [issue] });
   }
+});
+
+test('moved parents revoke comment edits, issue links, task and document changes', () => {
+  const s = linearScope(target, 'handoff');
+  readProject(s);
+  const doc = '00000000-0000-4000-a000-000000000004';
+  s.result('get_issue', { id: issue }, task);
+  assert.throws(() => s.result('save_issue', { id: issue }, { ...task, id: 'MONO-2' }));
+  const record = { id: doc, url: 'https://linear.app/darkdepot/document/doc', project: { id: project } };
+  s.result('get_document', { id: doc }, record);
+  s.result('list_comments', { issueId: issue }, { comments: [{ id: issue }] });
+  s.result('list_comments', { documentId: doc }, { comments: [{ id: doc }] });
+  s.result('get_issue', { id: issue }, { ...task, projectId: team });
+  s.result('get_document', { id: doc }, { ...record, project: { id: team } });
+  for (const [op, args] of [
+    ['save_issue', { id: issue }], ['save_issue', { project, team, parentId: issue }], ['save_document', { id: doc }],
+    ['save_comment', { issueId: issue }], ['save_comment', { documentId: doc }],
+    ['save_comment', { id: issue }], ['save_comment', { id: doc }],
+  ]) assert.throws(() => s.check(op, args));
+  assert.throws(() => s.result('create_attachment_from_upload', { issue, assetUrl: 'file' }, { id: doc, url: 'other' }));
 });

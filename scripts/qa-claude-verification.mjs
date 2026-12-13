@@ -63,11 +63,11 @@ function returnedReport(rows, agentId, session, launch) {
   return reports[0];
 }
 
-export function verifyClaudeQaPassLog(log, agentId, launch, report) {
+export function verifyClaudeQaPassLog(log, agentId, launch, report, reconcile = false) {
   let model = null;
   try {
     const transcript = fs.readFileSync(log, 'utf8');
-    const proof = verifyClaudeQaLog(log, agentId, launch);
+    const proof = verifyClaudeQaLog(log, agentId, launch, reconcile);
     if (fs.readFileSync(log, 'utf8') !== transcript) throw new Error('журнал изменился во время итоговой сверки');
     model = proof.model;
     const rows = transcript.split('\n').filter(line => line.trim()).map(line => JSON.parse(line));

@@ -55,9 +55,13 @@ function uniqueDefinition(ctx, name) {
       if (other === file || entry.isDirectory()) continue;
       need(!entry.isSymbolicLink(), 'ссылка в папке определений');
       if (!entry.name.endsWith('.md')) continue;
-      const header = bytes(other).split(/\r?\n---\r?\n/u, 1)[0];
-      const alias = /^\s*["']?name["']?\s*:\s*(?:[|>][-+]?\s*)?["']?([^"'\s#]+)/gmu;
-      need(entry.name !== name + '.md' && ![...header.matchAll(alias)].some(m => m[1] === name),
+      const source = bytes(other);
+      // Canonical stages name their own helpers in the hooks. For all
+      // other definitions reject ambiguous headers regardless of YAML style.
+      const canonical = Object.values(ctx.bundle.roles).find(item => entry.name === item.name + '.md');
+      if (dir === path.dirname(file) && canonical?.bytes === source && path.dirname(other) === path.dirname(file)) continue;
+      const header = source.split(/\r?\n---\s*(?:\r?\n|$)/u, 1)[0];
+      need(entry.name !== name + '.md' && !header.includes(name) && !/\\(?:x|u|U)[a-f\d]/iu.test(header),
         'другая версия роли имеет приоритет');
     }
   }
@@ -106,11 +110,12 @@ function parentScope(ctx, events, order, caller) {
           !call.input.prompt?.includes(marker)) continue;
       const previous = orderFrom(call);
       if (!previous.target?.create) continue;
-      need(caller && isDeepStrictEqual(previous, order), 'создание уже поручено. Сверьте проект без повторного создания');
+      need(caller && sameOrder(previous, order), 'создание уже поручено. Сверьте проект без повторного создания');
       const idea = child(ctx, caller, ctx.bundle.roles.idea.name, 1);
       need(idea.meta.toolUseId === call.id && !idea.log.events.some(e => e.name === 'mcp__linear__save_project'),
         'создание уже начато. Сверьте проект без повтора');
-      inspect(ctx, caller, idea.role.name, null, order);
+      const finished = inspect(ctx, caller, idea.role.name);
+      need(sameOrder({ target: finished.target, read: previous.read }, order), 'другое поручение Idea');
     }
   }
   return replay(events, { ...order, id: 'orchestrator', complete: true });
@@ -120,6 +125,14 @@ function roleFor(bundle, name) {
   const id = Object.keys(bundle.roles).find(key => bundle.roles[key].name === name);
   need(id, 'неизвестная или устаревшая роль');
   return id;
+}
+
+// A later owner reply can add exactly one initiative to the original
+// creation assignment. Only a parent message to that agent can do so.
+function sameOrder(previous, next) {
+  if (isDeepStrictEqual(previous, next)) return true;
+  return previous.target.create && !previous.target.initiativeId && next.target.initiativeId &&
+    isDeepStrictEqual({ ...previous, target: { ...previous.target, initiativeId: next.target.initiativeId } }, next);
 }
 
 function orderFrom(call) {
@@ -154,9 +167,32 @@ function proof(ctx, entry) {
   return verified;
 }
 
-function finished(parent, call, { log, meta }) {
+function userText(row) {
+  if (row.type !== 'user') return '';
+  const body = row.message?.content;
+  if (typeof body === 'string') return body;
+  return Array.isArray(body) ? body.filter(p => p.type === 'text').map(p => p.text).join('\n') : '';
+}
+
+function continuations(parent, call, agent) {
+  return parent.events.slice(parent.events.indexOf(call) + 1).filter(e => e.name === 'SendMessage' &&
+    [e.input.to, e.input.recipient, e.input.agent_id, e.input.agentId].includes(agent));
+}
+
+function finished(parent, call, { agent, log, meta }) {
+  const sends = continuations(parent, call, agent);
+  let cursor = -1;
+  for (const send of sends) {
+    const receipt = parent.events.find(e => e.tool_use_id === send.id);
+    const text = send.input.message ?? send.input.content;
+    cursor = log.rows.findIndex((row, index) => index > cursor && text && userText(row).includes(text));
+    need(receipt && !receipt.is_error && parent.events.indexOf(receipt) > parent.events.indexOf(send) && cursor >= 0,
+      'нет успешной передачи продолжения');
+  }
   const result = parent.events.find(e => e.type === 'tool_result' && e.tool_use_id === call.id);
   const last = log.rows.findLast(row => row.type === 'assistant');
+  need(log.rows.indexOf(last) > log.rows.findLastIndex(row => userText(row).trim()),
+    'нет ответа на последнее поручение');
   const message = last?.message;
   const parts = Array.isArray(message?.content) ? message.content : [];
   const handback = parts.find(p => p.type === 'tool_use' && p.name === 'SubagentHandback');
@@ -179,7 +215,19 @@ function linked(ctx, entry, expected) {
     need(role.helpers.length || id === 'qa', 'помощнику нужен назначенный этап');
     const { call, prior } = exactCall(ctx.main, meta.toolUseId);
     helper(call, role);
-    const order = orderFrom(call);
+    let order = orderFrom(call);
+    if (id === 'idea' && order.target.create) {
+      for (const send of continuations(ctx.main, call, entry.agent)) {
+        const prompt = send.input.message ?? send.input.content;
+        if (!prompt?.split(/\r?\n/u).some(line => line.startsWith(marker))) continue;
+        const next = orderFrom({ input: { prompt } });
+        const index = entry.log.rows.findIndex(row => userText(row).includes(prompt));
+        need(index >= 0 && sameOrder(order, next) &&
+          !entry.log.events.some(e => e.name === 'mcp__linear__save_project' && entry.log.rows.indexOf(e.row) < index),
+          'поручение Idea изменилось после начала создания');
+        order = next;
+      }
+    }
     if (expected) need(isDeepStrictEqual(order, expected), 'журнал другого поручения');
     if (entry.role.tools.some(t => t.startsWith('mcp__linear__'))) {
       need(!ctx.main.events.slice(prior.length).some(e => e.type === 'disconnect'), 'подключение родителя изменилось');
@@ -210,8 +258,7 @@ function checkQa(ctx, entry, call, current, expectedLaunch) {
     'другое поручение QA');
   const rows = entry.log.rows;
   const messages = rows.slice(0, current ? rows.indexOf(current.call.row) : rows.length)
-    .filter(row => row.type === 'user').map(row => row.message?.content)
-    .map(body => typeof body === 'string' ? body : body.filter(p => p.type === 'text').map(p => p.text).join('\n'));
+    .map(userText);
   need(messages.some(m => m.split(/\r?\n/u)[0] === marker), 'нет запуска в журнале QA');
   const assigned = messages.some(m => m.split(/\r?\n/u).includes('mono-qa check: ' + id) &&
     m.split(/\r?\n/u).includes('mono-qa video: ' + (launch.mainVideo ?? launch.videoOmissionReason)) && /\bmono:qa\b/u.test(m));
@@ -220,10 +267,10 @@ function checkQa(ctx, entry, call, current, expectedLaunch) {
     const op = current.call.name.slice('mcp__linear__'.length);
     if (isWrite(op) && entry.role.tools.includes(current.call.name)) checkWorkbenchPublication(identity, launch, entry.agent, op, current.call.input);
   }
-  return !assigned;
+  return { launch, mayGreet: !assigned };
 }
 
-function inspect(ctx, agent, name, input, expected, launch, publication) {
+function inspect(ctx, agent, name, input, expected, launch, publication, reconcile) {
   const id = roleFor(ctx.bundle, name);
   const depth = ctx.bundle.roles[id].helpers.length || id === 'qa' ? 1 : 2;
   const entry = child(ctx, agent, name, depth);
@@ -232,8 +279,8 @@ function inspect(ctx, agent, name, input, expected, launch, publication) {
   const { target, call, parent } = linked(ctx, entry, expected);
   const verified = proof(ctx, entry);
   const events = current ? [...current.prior, current.call] : log.events;
-  const mayGreet = id === 'qa' && ctx.bundle.mode === 'work' && checkQa(ctx, entry, call, current, launch);
-  replay(events, { id, role, bundle: ctx.bundle, target, complete: !current, mayGreet });
+  const qa = id === 'qa' && ctx.bundle.mode === 'work' && checkQa(ctx, entry, call, current, launch);
+  replay(events, { id, role, bundle: ctx.bundle, target, complete: !current, reconcile, ...qa });
   if (ctx.bundle.mode === 'probe') {
     need(events.every(e => !['Glob', 'Grep'].includes(e.name) && (e.name !== 'Read' || e.input.file_path === entry.file)),
       'можно прочитать только своё определение');
@@ -297,12 +344,12 @@ export function checkLaunch(options, route) {
   } catch (error) { throw diagnostic(options.role, error); }
 }
 
-export function after({ session, agent, name, call, log, launch, target, read, publication }) {
+export function after({ session, agent, name, call, log, launch, target, read, publication, reconcile }) {
   try {
     const ctx = sessionContext(session);
     const expected = launch?.workbench?.order ?? { target: target && JSON.parse(target), read };
     need(expected.target && validId(expected.read), 'нужны цель и чтение текущего поручения');
-    const result = inspect(ctx, agent, name, null, expected, launch, publication);
+    const result = inspect(ctx, agent, name, null, expected, launch, publication, reconcile);
     need((!log || path.resolve(log) === result.path) && (call === undefined || result.call === call),
       'журнал не относится к поручению');
     return result;

@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import { promisify } from 'node:util';
+import { once } from 'node:events';
+import { execFile, spawnSync } from 'node:child_process';
 import test from 'node:test';
 import { definitionParts } from './agent-launch.mjs';
 import { buildWorkbenchRoles } from './workbench-roles.mjs';
@@ -210,6 +213,39 @@ for (const profile of ['claude', 'claude-depot']) {
   });
 }
 
+// The field names below come from the installed Linear MCP attachment
+// tool descriptions and a get_issue resource (id, title, subtitle, url).
+// Only this loopback service sees the test recording. No credentials.
+async function attachmentService(t, upload) {
+  const headers = { 'content-type': upload.contentType, 'x-goog-content-length-range': upload.size + ',' + upload.size,
+    'cache-control': 'public, max-age=31536000', 'Content-Disposition': 'attachment; filename="' + upload.filename + '"' };
+  let stored;
+  const service = createServer(async (req, res) => {
+    if (req.url === '/file' && req.method === 'GET' && stored) return res.end(stored);
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const bytes = Buffer.concat(chunks);
+    if (req.method !== 'PUT' || req.url !== '/put' || bytes.length !== upload.size ||
+        !Object.entries(headers).every(([key, value]) => req.rawHeaders[req.rawHeaders.indexOf(key) + 1] === value)) {
+      res.writeHead(403).end();
+      return;
+    }
+    stored = bytes;
+    res.writeHead(201).end();
+  });
+  service.listen(0, '127.0.0.1');
+  t.after(() => service.close());
+  await once(service, 'listening');
+  const base = 'http://127.0.0.1:' + service.address().port;
+  return {
+    prepared: { assetUrl: base + '/file', uploadRequest: { url: base + '/put', headers } },
+    link(title) {
+      assert.ok(stored);
+      return { id: '00000000-0000-4000-b000-000000000006', title, subtitle: null, url: base + '/file' };
+    },
+  };
+}
+
 for (const profile of ['claude', 'claude-depot']) {
   test(profile + ' Idea creates once, requires the returned UUID before writes, and checks the team on read-back', t => {
     const f = fixture(t, profile, 'idea', 'work', true);
@@ -239,7 +275,7 @@ for (const profile of ['claude', 'claude-depot']) {
     assert.equal(f.stats.writes, 4);
   });
 
-  test(profile + ' launch-claude admits only the exact QA hook, binds the report and prepared upload to its verified issue', t => {
+  test(profile + ' launch-claude admits only the exact QA hook, binds the report and prepared upload to its verified issue', async t => {
     const f = fixture(t, profile, 'qa');
     const head = '1'.repeat(40);
     const qa = writeQaFixtureInputs({ root: f.root, issue: task.id, head, base: '2'.repeat(40) });
@@ -286,13 +322,14 @@ for (const profile of ['claude', 'claude-depot']) {
     }
     f.child.push(reply('\n`````json\n' + JSON.stringify(report) + '\n`````'));
     f.sync();
-    const turn = ok(check('publication-claude-begin'));
+    let turn = ok(check('publication-claude-begin'));
     f.child.push(user(turn.prompt));
     const body = formatQaPublication({ ...qa, launchId: started.id });
     const title = path.basename(qa.mainVideo);
     const upload = { issue, filename: title, contentType: 'application/x-asciicast', size: fs.statSync(qa.mainVideo).size };
-    const assetUrl = 'https://uploads.linear.app/test/file';
-    const attachmentId = '00000000-0000-4000-b000-000000000006';
+    const server = await attachmentService(t, upload);
+    const { prepared } = server;
+    const { assetUrl, uploadRequest } = prepared;
     for (const [op, args] of [
       ['save_comment', { issueId: other, body }], ['save_comment', { issueId: issue, projectId: project, body }],
       ['save_comment', { issueId: issue, body: 'changed' }], ['prepare_attachment_upload', { ...upload, issue: other }],
@@ -301,23 +338,53 @@ for (const profile of ['claude', 'claude-depot']) {
     assert.equal(f.stats.writes, 0);
     f.action(use('list', linear + 'list_comments', { issueId: issue }), { comments: [], hasNextPage: false });
     f.action(use('resources', linear + 'get_issue', { id: issue }), { ...task, attachments: [] });
+    f.child.push(use('existing', linear + 'list_comments', { issueId: issue }),
+      answer('existing', { comments: [{ id: other, body: 'different ' + started.id }] }));
+    f.action(use('collision', linear + 'save_comment', { issueId: issue, body }), null, /уже опубликован/);
+    f.child.splice(-2);
     f.action(use('comment', linear + 'save_comment', { issueId: issue, body }));
     const comments = { comments: [{ id: other, body }], hasNextPage: false };
-    if (profile === 'claude') f.child.push({ ...answer('comment', {}), is_error: true });
+    if (profile === 'claude') f.child.push({ ...answer('comment', {}), content: 'unreadable' });
     f.action(use('duplicate', linear + 'save_comment', { issueId: issue, body }), null, /результата|сверьте/);
+    if (profile === 'claude') {
+      f.action(use('empty', linear + 'list_comments', { issueId: issue }), { comments: [], hasNextPage: false });
+      f.child.push(reply('Нужна повторная сверка'));
+      f.sync();
+      ok(command('publication-claude-end', '--token', turn.token));
+      turn = ok(check('publication-claude-begin'));
+      f.child.push(user(turn.prompt));
+    }
     f.action(use('recover', linear + 'list_comments', { issueId: issue }), comments);
     f.action(use('repeat', linear + 'save_comment', { issueId: issue, body }), null, /уже опубликован/);
-    const prepared = { assetUrl, uploadRequest: { url: 'https://example.invalid/upload', method: 'PUT',
-      headers: { 'Content-Type': upload.contentType } } };
     f.action(use('prepare', linear + 'prepare_attachment_upload', upload), prepared);
     const downloaded = path.join(f.root, 'download.cast');
-    const headers = Object.entries(prepared.uploadRequest.headers).map(([k, v]) => '-H "' + k + ': ' + v + '"');
-    f.action(use('put', 'Bash', { command: ['curl -X PUT --data-binary @' + qa.mainVideo,
-      ...headers, prepared.uploadRequest.url].join(' ') }), { status: 200 });
-    fs.copyFileSync(qa.mainVideo, downloaded);
+    const headers = Object.entries(uploadRequest.headers).map(([k, v]) => "-H '" + k + ': ' + v + "'");
+    const put = ["curl -fsS -X PUT --data-binary '@" + qa.mainVideo + "'", ...headers,
+      "-o /dev/null -w '%{http_code}' '" + uploadRequest.url + "'"].join(' ');
+    const unready = use('early-attach', linear + 'create_attachment_from_upload', { issue, title, assetUrl });
+    f.action(unready, null, /PUT/);
+    f.child.push(use('failed', 'Bash', { command: put }), { ...answer('failed', {}), is_error: true });
+    f.action(unready, null, /PUT/);
+    f.child.splice(-2);
+    f.child.push(use('partial', 'Bash', { command: put.replace(headers[1], '') }), { ...answer('partial', {}), content: '201' });
+    f.action(unready, null, /PUT/);
+    f.child.splice(-2);
+    f.action(use('put', 'Bash', { command: put }));
+    const { stdout } = await promisify(execFile)('curl', ['-fsS', '-X', 'PUT', '--data-binary', '@' + qa.mainVideo,
+      ...Object.entries(uploadRequest.headers).flatMap(([k, v]) => ['-H', k + ': ' + v]),
+      '-o', '/dev/null', '-w', '%{http_code}', uploadRequest.url], { env: { PATH: '/usr/bin:/bin', HOME: f.cwd, NO_PROXY: '*' } });
+    assert.equal(stdout, '201');
+    f.child.push({ ...answer('put', {}), content: stdout });
+    await promisify(execFile)('curl', ['--noproxy', '*', '-fsS', '-o', downloaded, assetUrl]);
+    assert.deepEqual(fs.readFileSync(downloaded), fs.readFileSync(qa.mainVideo));
     f.action(use('wrong', linear + 'create_attachment_from_upload', { issue: other, title, assetUrl }), null, /цель/);
     f.action(use('stale', linear + 'create_attachment_from_upload', { issue, title, assetUrl: assetUrl + '2' }), null, /загрузки/);
-    const attachment = { id: attachmentId, title, url: assetUrl };
+    const attachment = server.link(title);
+    // Shape-only capture of the real get_issue attachment on MONO-809.
+    // Its resource was a PR, so this does not attest an actual Linear upload.
+    assert.deepEqual(Object.fromEntries(Object.entries(attachment).map(([k, v]) => [k, v === null ? null : typeof v])),
+      { id: 'string', title: 'string', subtitle: null, url: 'string' });
+    const attachmentId = attachment.id;
     f.action(use('attach', linear + 'create_attachment_from_upload', { issue, title, assetUrl }), attachment);
     f.action(use('again', linear + 'get_issue', { id: issue }), { ...task, attachments: [attachment] });
     f.action(use('check', linear + 'list_comments', { issueId: issue }), comments);
@@ -332,6 +399,17 @@ for (const profile of ['claude', 'claude-depot']) {
     assert.notEqual(check('verify-claude').status, 0);
     assert.notEqual(confirm().status, 0);
     f.child.at(-1).effort = f.role.effort;
+    f.sync();
+    const final = f.child.at(-2);
+    f.child[f.child.length - 2] = answer('check', { ...comments, comments: [...comments.comments, { id: issue, body }] });
+    f.sync();
+    assert.notEqual(confirm().status, 0);
+    f.child[f.child.length - 2] = final;
+    const resources = f.child.at(-4);
+    f.child[f.child.length - 4] = answer('again', { ...task, attachments: [{ ...attachment, url: 'https://example.invalid' }] });
+    f.sync();
+    assert.notEqual(confirm().status, 0);
+    f.child[f.child.length - 4] = resources;
     f.sync();
     ok(confirm());
     assert.equal(f.stats.writes, 3);
@@ -370,13 +448,16 @@ test('an interrupted install even after pointer swap, ambiguous definition or to
   const progress = path.join(f.root, 'landing/install/v1.progress.json');
   corrupt(() => write(progress, { outcome: 'installing' }), () => write(progress, { outcome: 'installed' }), /установка/);
   const shadow = path.join(f.cwd, '.claude/agents/shadow.md');
-  for (const name of [f.role.bytes, '"name" : ' + f.role.name, "name: |-\n  " + f.role.name]) {
+  for (const name of [f.role.bytes, '{name: ' + f.role.name + ', description: shadow}', 'name: !!str ' + f.role.name, '"name" : ' + f.role.name, "name: |-\n  " + f.role.name]) {
     corrupt(() => write(shadow, name === f.role.bytes ? name : '---\n' + name + '\n---\n'), () => fs.unlinkSync(shadow), /приоритет/);
   }
   corrupt(() => f.parent.push(delta([linear + 'get_project'], [linear + 'get_project'])), () => f.parent.pop(), /инструменты/);
   const cli = path.join(pack, 'scripts/agent-launch.mjs');
   refused(f.run([cli, 'check', '--host', 'claude-code', '--role', 'stage-handoff', '--name', 'old',
     '--session-started', f.started, '--definition', f.definition('handoff')]), /Workbench/, 1);
+  const empty = write(path.join(f.cwd, 'empty.json'), {});
+  refused(f.run([cli, 'check', '--host', 'claude-code', '--role', 'stage-handoff', '--name', 'old',
+    '--config', empty, '--session-started', f.started, '--definition', f.definition('handoff')]), /Workbench/, 1);
   corrupt(() => f.installed(f.pointer, { ...f.ready, version: '0.0.1' }), () => f.installed(f.pointer, f.ready), /устаревший/);
   corrupt(() => f.parent.push(delta([], f.role.tools.filter(name => name.startsWith(linear)))), () => f.parent.pop(), /пропали/);
   corrupt(() => f.parent.push(delta(['mcp__claude_ai_Linear__save_issue'], [linear + 'save_issue'])), () => f.parent.pop(), /инструменты/);
@@ -563,7 +644,8 @@ test('continue only the original Idea after an owner reply, until its first crea
 test('another project read is isolated, a reconnect revokes earlier parent and child proof', t => {
   const f = fixture(t, 'claude');
   const save = () => f.run([wb, 'before', ...f.before, '--tool', linear + 'save_issue'], { project, team });
-  f.parent.push(use('parallel', linear + 'get_project', { query: other }), answer('parallel', { ...record, uuid: other }));
+  f.parent.push(use('parallel', linear + 'get_project', { query: other }), answer('parallel', { ...record, uuid: other }),
+    use('parallel-save', linear + 'save_comment', { projectId: other }), answer('parallel-save', { id: issue }));
   f.sync();
   ok(save());
   f.parent.push(f.call);
@@ -578,4 +660,60 @@ test('another project read is isolated, a reconnect revokes earlier parent and c
   f.child.push(reset);
   f.action(action, null, /инструменты/);
   assert.equal(f.stats.writes, 0);
+});
+
+test('a continued assistant needs delivery of the current message and its own new answer', t => {
+  const f = fixture(t, 'claude');
+  f.parent.push(f.call);
+  f.action(use('read', linear + 'get_project', { query: project }), record);
+  f.finish();
+  ok(f.after());
+  const message = 'continue this assignment';
+  const result = answer('continue', { sent: true });
+  f.parent.push(use('continue', 'SendMessage', { to: f.agent, message }), result);
+  f.sync();
+  refused(f.after(), /передачи/, 1);
+  f.child.push({ type: 'user', message: { content: message } });
+  f.sync();
+  refused(f.after(), /последнее поручение/, 1);
+  f.child.push(use('next', 'SubagentHandback'), answer('next', {}));
+  result.is_error = true;
+  f.sync();
+  refused(f.after(), /передачи/, 1);
+  result.is_error = false;
+  f.sync();
+  ok(f.after());
+});
+
+test('only a continued parent assignment can add the approved initiative before creation', t => {
+  const f = fixture(t, 'claude', 'idea', 'work', true);
+  f.parent.push(f.call);
+  f.action(use('team', linear + 'get_team', { query: team }), { id: team, key: 'MONO' });
+  f.finish();
+  const args = [...f.before];
+  args[3] = JSON.stringify({ create: true, initiativeId: other });
+  const command = ok(f.run([wb, 'before', ...args, '--role', 'idea', '--caller', f.agent]));
+  const create = { name: 'approved', addTeams: [team], addInitiatives: [other] };
+  f.action(use('unassigned', linear + 'save_project', create), null, /цель/);
+  f.parent.push(use('continue', 'SendMessage', { to: f.agent, message: command.order }), answer('continue', {}));
+  f.child.push({ type: 'user', message: { content: command.order } });
+  f.action(use('wrong', linear + 'save_project', { ...create, addInitiatives: [issue] }), null, /цель/);
+  f.action(use('create', linear + 'save_project', create), record);
+  f.action(use('readback', linear + 'get_project', { query: project }), record);
+  f.child.push(use('finish', 'SubagentHandback'), answer('finish', {}));
+  f.sync();
+  ok(f.run([wb, 'after', ...args, '--agent', f.agent, '--name', f.role.name]));
+});
+
+test('issue-only scope isolates another assignment without authorizing a proposed cross-project write', t => {
+  const f = fixture(t, 'claude');
+  const args = [...f.before];
+  args[3] = JSON.stringify({ issue: task.id, issueId: issue, projectId: null });
+  f.parent.splice(-2, 2, use('read', linear + 'get_issue', { id: task.id }), answer('read', { ...task, projectId: null }),
+    use('parallel', linear + 'get_project', { query: project }), answer('parallel', record),
+    use('parallel-save', linear + 'save_comment', { projectId: project }), answer('parallel-save', { id: other }));
+  f.sync();
+  const save = input => f.run([wb, 'before', ...args, '--tool', linear + 'save_comment'], input);
+  ok(save({ issueId: issue }));
+  refused(save({ projectId: project }), /цель/, 1);
 });

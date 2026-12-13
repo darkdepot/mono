@@ -49,7 +49,10 @@ These reference reads grant no access to write to those objects. To link
 an approved initiative include its trusted UUID as `initiativeId` in the
 target and only this UUID in `addInitiatives`. For an owner reply before
 creation add `--caller "$stage_agent_id"` to both checks. Continue only
-the original assistant. Never spawn a second Idea to continue creation.
+the original assistant by id via SendMessage. If the owner confirmed
+the initiative after the search, add its UUID to the same target, keep
+the original read, repeat both checks and send the new order line to
+that assistant. Use this target for the final check. Never spawn a second Idea to continue creation.
 
 For approved issue-only work with no project, use `projectId:null`, the
 assigned `issue` key and `issueId` UUID. The parent reads get_issue with
@@ -115,5 +118,10 @@ the write. Close the turn before confirming the publication. Keep the normal ver
 sequence. QA uses its five operations. On receiving the full task, read
 get_issue by key and again by UUID, including id, uuid, projectId, teamId and
 url. Pass that UUID in issueId for comments and in issue for both attachment
-operations. Use only the assetUrl from this preparation after successful PUT.
+operations. Use the exact foreground curl command in the publication
+prompt with every signed header in order. Require HTTP 200, 201 or 204
+before linking the returned assetUrl. Verify its URL on the issue.
+A lost or unreadable write response permits reconciliation. If the first
+read finds nothing, end the turn and begin a new one with the same helper
+to read again. An uncertain write never grants a repeat.
 Verify again after publication. Report role, cause and recovery on refusal.

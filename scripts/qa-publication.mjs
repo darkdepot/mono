@@ -184,7 +184,7 @@ function recordClaudeVerification(identity, launch, prior, agentId, log) {
 
   const result = prior?.agentId && prior.agentId !== agentId
     ? { model: null, reason: 'публикацию продолжает исходный помощник Claude' }
-    : verifyClaudeQaPassLog(log, agentId, launch, report);
+    : verifyClaudeQaPassLog(log, agentId, launch, report, !!prior && wbName(launch.agent));
   atomicJson(claudeVerificationFile(paths.dir, launch.id), {
     // Even a retry against an identical journal requires a fresh confirmation.
     id: crypto.randomUUID(), launchId: launch.id, agentId, report: publicationDigest(bytes),
@@ -321,6 +321,9 @@ export function qaPublicationPrompt({ launch, bodyFile, resultFile }, { codex = 
       `Главное видео: ${JSON.stringify(video)}. Ищи вложение с точным заголовком ${JSON.stringify(title)} в ресурсах этой задачи. Повтор использует то же имя.`,
       'При нескольких совпадениях остановись. При одном совпадении используй его id. Публикуй только недостающие комментарий и вложение.',
       `Для недостающего вложения вызови prepare_attachment_upload с именем файла${mime ? ` и MIME ${mime}` : ''}. Сразу отправь файл curl -X PUT --data-binary @file со всеми подписанными заголовками дословно, затем вызови create_attachment_from_upload с тем же заголовком.`,
+      ...(launch.workbench ? [
+        "Для Workbench выполни в Bash ровно curl -fsS -X PUT --data-binary '@<путь>' -H '<ключ>: <значение>' -o /dev/null -w '%{http_code}' '<url>'. Повтори -H для всех uploadRequest.headers по порядку без изменения регистра. Подставь полный путь и uploadRequest.url. Дождись 200, 201 или 204.",
+      ] : []),
       'При истёкшей ссылке запроси новую и сразу повтори PUT. При потерянном ответе создания перечитай ресурсы и используй найденный id. Если запись не видна, заверши ход с причиной.',
     ] : ['Короткий проход без видео. Проверь задачу через get_issue, вложений для этого запуска не создавай.']),
     'Если ответ save_comment потерян, перечитай list_comments и используй найденный id. Если запись не видна или чтение не удалось, заверши ход с причиной. Следующий ход начнёт со сверки.',

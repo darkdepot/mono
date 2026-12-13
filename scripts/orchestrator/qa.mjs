@@ -136,7 +136,7 @@ function claudeQaPublication(identity, { agentId, log }, { active }) {
   return withTaskMutex(identity.root, identity.issue, () => {
     const launch = readQaLaunch(identity);
     if (!launch.agent) throw new Error(`qa (${launch.model}): запись запуска не относится к помощнику Claude`);
-    verifyClaudeQaLog(log, agentId, launch);
+    verifyClaudeQaLog(log, agentId, launch, wbName(launch.agent));
     const open = openPassReason(identity.root, identity.issue, identity.head, identity.scope);
     if (open) throw new Error(open);
     return activeClaudeQaPublication(identity, agentId);

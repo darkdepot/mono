@@ -1,6 +1,6 @@
 // Replay one caller's calls in order. Only the assignment and Mono's product
 // binding supply expected identities. Nothing from a transcript is persisted.
-const team = '5042d156-099a-4bcd-8880-447b1dea2ebe';
+export const team = '5042d156-099a-4bcd-8880-447b1dea2ebe';
 const uuid = value => typeof value === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/.test(value);
 const projectKey = value => typeof value === 'string' && /^P-MONO-\d+$/.test(value);
 const issueKey = value => typeof value === 'string' && /^MONO-\d+$/.test(value);
@@ -18,7 +18,7 @@ const writes = new Set(['save_project', 'save_issue', 'save_comment', 'save_docu
   'prepare_attachment_upload', 'create_attachment_from_upload', 'save_status_update']);
 export const isWrite = name => writes.has(name);
 
-export function linearScope(target, role) {
+export function linearScope(target, role, launch) {
   only(target, 'project projectId issue issueId create initiativeId');
   if (has(target, 'initiativeId')) need(uuid(target.initiativeId));
   const issueOnly = target.projectId === null;
@@ -32,8 +32,13 @@ export function linearScope(target, role) {
   }
   let project = target.projectId, key = target.project;
   let confirmed = false, teamConfirmed = false, attempted = false, taskRead = false, asset;
+  let listed = false;
   const seenBodies = new Set(), seenAssets = new Set();
-  const issues = new Set(), documents = new Set(), comments = new Map(), labels = new Set();
+  const otherProjects = new Set(), otherIssues = new Set(), otherDocuments = new Set();
+  const issues = new Map(), documents = new Set(), comments = new Map(), labels = new Set();
+  function revoke(field, id) {
+    for (const [key, ref] of comments) if (ref === field + '/' + id) comments.delete(key);
+  }
   const parent = (args, required = true) => {
     const keys = ['projectId', 'documentId', 'issueId'].filter(k => has(args, k));
     if (!required && !keys.length) return;
@@ -111,8 +116,9 @@ export function linearScope(target, role) {
       parent(a);
     } else if (op === 'save_comment') {
       only(a, 'id body projectId documentId issueId parentId');
-      if (qa) need(!seenBodies.has(a.body), 'отчёт уже опубликован');
+      if (qa) need(!seenBodies.has(a.body) && ![...seenBodies].some(body => launch && body.includes(launch.id)), 'отчёт уже опубликован');
       const ref = parent(a, !has(a, 'id'));
+      if (qa) need(listed, 'сначала перечитайте все комментарии запуска QA');
       for (const field of ['id', 'parentId']) if (has(a, field)) {
         need(comments.has(a[field]) && (!ref || comments.get(a[field]) === ref));
       }
@@ -149,12 +155,15 @@ export function linearScope(target, role) {
         need(data.uuid === project && projectKey(data.id) && (!key || data.id === key) && local(data.url, 'project'));
         if (has(data, 'teams')) need(data.teams.some(t => t.id === team));
       } else if (op === 'save_issue') {
-        need(issueKey(data.id) && uuid(data.uuid) && (!a.id || data.uuid === a.id) &&
+        need(issueKey(data.id) && uuid(data.uuid) && (!a.id || (data.uuid === a.id && data.id === issues.get(a.id))) &&
           data.projectId === project && local(data.url, 'issue'));
       } else if (op !== 'prepare_attachment_upload' && op !== 'save_project') {
         need(uuid(data.id) && (!has(a, 'id') || data.id === a.id));
         if (op === 'save_document') need(local(data.url, 'document'));
-        if (op === 'create_attachment_from_upload' && has(data, 'assetUrl')) need(data.assetUrl === a.assetUrl);
+        if (op === 'create_attachment_from_upload') {
+          need((data.assetUrl ?? data.url) === a.assetUrl && (!has(data, 'url') || data.url === a.assetUrl) &&
+            (!has(data, 'title') || data.title === a.title));
+        }
       }
     }
     if (op === 'get_team') {
@@ -166,11 +175,20 @@ export function linearScope(target, role) {
       checkProject(data, false);
       confirmed = true;
     } else if (op === 'get_issue') {
-      if (!qa && !issueOnly && !target.issueId && data.projectId !== project) return;
+      if (!qa && !issueOnly && !target.issueId && data.projectId !== project) {
+        for (const [id, key] of issues) if (id === data.uuid || id === a.id || key === a.id) {
+          issues.delete(id);
+          revoke('issueId', id);
+        }
+        if (uuid(data.uuid)) otherIssues.add(data.uuid);
+        return;
+      }
       need(issueKey(data.id) && uuid(data.uuid) && [data.id, data.uuid].includes(a.id) &&
         (!target.issueId || (data.id === target.issue && data.uuid === target.issueId)) &&
         data.projectId === project && data.teamId === team && local(data.url, 'issue'));
-      issues.add(data.uuid);
+      need(!issues.has(data.uuid) || issues.get(data.uuid) === data.id);
+      otherIssues.delete(data.uuid);
+      issues.set(data.uuid, data.id);
       if (issueOnly && !qa) confirmed = true;
       if (qa) {
         for (const file of data.attachments ?? []) if (nonempty(file.title)) seenAssets.add(file.title);
@@ -178,13 +196,22 @@ export function linearScope(target, role) {
         taskRead = true;
       }
     } else if (op === 'get_document') {
-      if ((data.projectId ?? data.project?.id) !== project) return;
+      if ((data.projectId ?? data.project?.id) !== project) {
+        for (const id of [data.id, a.id]) {
+          documents.delete(id);
+          revoke('documentId', id);
+        }
+        if (uuid(data.id)) otherDocuments.add(data.id);
+        return;
+      }
       need(uuid(data.id) && data.id === a.id && local(data.url, 'document'));
       const owner = data.projectId ?? data.project?.id;
       need(owner === project && (!data.project?.id || data.project.id === owner));
+      otherDocuments.delete(data.id);
       documents.add(data.id);
     } else if (op === 'list_comments') {
       const ref = parent(a);
+      if (qa) listed = data.hasNextPage === false;
       for (const item of data.comments) {
         need(uuid(item.id) && (!comments.has(item.id) || comments.get(item.id) === ref));
         comments.set(item.id, ref);
@@ -204,8 +231,9 @@ export function linearScope(target, role) {
   // Discovery reads cannot grant write access. Bind only objects proven
   // to belong to the assignment. Ignore unrelated parallel parent reads.
   function reference(op, a) {
-    if (!confirmed && !(teamConfirmed && !attempted) || qa || issueOnly || isWrite(op)) return false;
+    if (!confirmed && !(teamConfirmed && !attempted) || qa || isWrite(op)) return false;
     if (has(a, 'query')) need(nonempty(a.query), 'пустой query');
+    if (issueOnly && !['get_issue', 'list_comments'].includes(op)) return true;
     if (op === 'get_project') {
       need(nonempty(a.query), 'пустой query');
       return a.query !== project && a.query !== key;
@@ -216,7 +244,21 @@ export function linearScope(target, role) {
     }
     return !confirmed && /^(?:list|get)_/.test(op);
   }
-  return { check, result, reference, initial: () => qa || issueOnly ? 'get_issue' : project ? 'get_project' : 'get_team',
+  // Retain only enough information about other assignments to skip
+  // their completed history. Never skip a proposed action.
+  function outside(op, a, data) {
+    if (op === 'get_project' && data.uuid !== project && uuid(data.uuid) && [data.id, data.uuid].includes(a.query)) {
+      otherProjects.add(data.uuid);
+    } else if (op === 'get_issue' && data.uuid !== target.issueId && uuid(data.uuid) && [data.id, data.uuid].includes(a.id)) {
+      otherIssues.add(data.uuid);
+    }
+  }
+  function unrelated(op, a) {
+    return otherProjects.has(a.projectId ?? a.project ?? (op === 'save_project' ? a.id : null)) ||
+      otherIssues.has(a.issueId ?? a.issue ?? (op === 'save_issue' ? a.id : null)) ||
+      otherDocuments.has(a.documentId ?? (op === 'save_document' ? a.id : null));
+  }
+  return { check, result, reference, outside, unrelated, initial: () => qa || issueOnly ? 'get_issue' : project ? 'get_project' : 'get_team',
     ready: () => confirmed || (teamConfirmed && !attempted),
     target: () => confirmed && creating ? { project: key, projectId: project } : target };
 }
