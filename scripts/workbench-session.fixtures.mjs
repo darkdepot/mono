@@ -439,6 +439,7 @@ for (const profile of ['claude', 'claude-depot']) {
       [substitute, receipt],
       [native, answer('other-id', { success: true })],
       [native, answer('native', { success: false })],
+      [native, answer('native', { success: true, delivered: false })],
       [native, answer('native', {})],
       [use('native', 'SubagentHandback', { message: reportText(report) + reportText(report) }), receipt],
       [signed, noticeRow, thinking, substitute, receipt],
