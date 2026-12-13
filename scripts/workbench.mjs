@@ -179,21 +179,9 @@ function continuations(parent, call, agent) {
     [e.input.to, e.input.recipient, e.input.agent_id, e.input.agentId].includes(agent));
 }
 
-function finished(parent, call, { agent, log, meta }) {
-  const sends = continuations(parent, call, agent);
-  let cursor = -1;
-  for (const send of sends) {
-    const receipt = parent.events.find(e => e.tool_use_id === send.id);
-    const text = send.input.message ?? send.input.content;
-    cursor = log.rows.findIndex((row, index) => index > cursor && text && userText(row).includes(text));
-    need(receipt && !receipt.is_error && parent.events.indexOf(receipt) > parent.events.indexOf(send) && cursor >= 0,
-      'нет успешной передачи продолжения');
-  }
-  const result = parent.events.find(e => e.type === 'tool_result' && e.tool_use_id === call.id);
-  const last = log.rows.findLast(row => row.type === 'assistant');
-  need(log.rows.indexOf(last) > log.rows.findLastIndex(row => userText(row).trim()),
-    'нет ответа на последнее поручение');
-  const message = last?.message;
+function terminalAnswer(last, log) {
+  if (last.type !== 'assistant' || last.message?.model === '<synthetic>') return false;
+  const message = last.message;
   const parts = Array.isArray(message?.content) ? message.content : [];
   const handback = parts.find(p => p.type === 'tool_use' && p.name === 'SubagentHandback');
   if (handback) {
@@ -201,12 +189,34 @@ function finished(parent, call, { agent, log, meta }) {
     need(reply && !reply.is_error && log.events.indexOf(reply) > log.events.findIndex(e => e.id === handback.id),
       'нет успешной передачи отчёта');
   }
-  const terminal = handback ||
+  return handback ||
     ((message?.stop_reason == null || message.stop_reason === 'end_turn') &&
       !parts.some(p => p.type === 'tool_use' || p.type === 'server_tool_use') &&
       (parts.some(p => p.type === 'text' && p.text?.trim()) || typeof message?.content === 'string' && message.content.trim()));
+}
+
+function finished(parent, call, { agent, log, meta }) {
+  const sends = continuations(parent, call, agent);
+  let cursor = -1;
+  for (const send of sends) {
+    const receipt = parent.events.find(e => e.tool_use_id === send.id);
+    const text = send.input.message ?? send.input.content;
+    // The same instruction can be repeated verbatim. Consume one
+    // finished turn before matching each new delivery in the child.
+    const boundary = log.rows.findIndex((row, index) => index > cursor && terminalAnswer(row, log));
+    cursor = log.rows.findIndex((row, index) => index > boundary && userText(row).trim());
+    need(boundary >= 0 && cursor >= 0 && typeof text === 'string' && text.trim() &&
+      userText(log.rows[cursor]).includes(text) &&
+      !(Date.parse(log.rows[cursor].timestamp) < Date.parse(send.row.timestamp)), 'нет подтверждения передачи продолжения');
+    need(receipt && !receipt.is_error && parent.events.indexOf(receipt) > parent.events.indexOf(send),
+      'нет успешной передачи продолжения');
+  }
+  const result = parent.events.find(e => e.type === 'tool_result' && e.tool_use_id === call.id);
+  const last = log.rows.findLast(row => row.type === 'assistant');
+  need(log.rows.indexOf(last) > log.rows.findLastIndex(row => userText(row).trim()),
+    'нет ответа на последнее поручение');
   need((meta.finished === undefined || meta.finished === true) && result && !result.is_error && parent.events.indexOf(result) > parent.events.indexOf(call) &&
-    terminal && last.message.model !== '<synthetic>', 'нет успешного завершения помощника');
+    terminalAnswer(last, log), 'нет успешного завершения помощника');
 }
 
 function linked(ctx, entry, expected) {

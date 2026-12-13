@@ -717,3 +717,29 @@ test('issue-only scope isolates another assignment without authorizing a propose
   ok(save({ issueId: issue }));
   refused(save({ projectId: project }), /цель/, 1);
 });
+
+for (const profile of ['claude', 'claude-depot']) test(profile + ' repeated text cannot use a prior turn as delivery', t => {
+  for (const entire of [false, true]) {
+    const f = fixture(t, profile);
+    const phrase = 'Ещё раз сверь проект';
+    f.call.input.prompt += '\n' + phrase;
+    f.parent.push(f.call);
+    const message = entire ? f.call.input.prompt : phrase;
+    const user = content => ({ type: 'user', message: { content } });
+    f.child.push(user(f.call.input.prompt));
+    f.action(use('get', linear + 'get_project', { query: project }), record);
+    f.finish();
+    ok(f.after());
+    for (const n of [1, 2]) {
+      f.parent.push(use('send' + n, 'SendMessage', { to: f.agent, message }), answer('send' + n, {}));
+      f.sync();
+      refused(f.after(), /передачи/, 1);
+      f.child.push(user(message));
+      f.sync();
+      refused(f.after(), /последнее поручение/, 1);
+      f.child.push(use('finished' + n, 'SubagentHandback'), answer('finished' + n, {}));
+      f.sync();
+      ok(f.after());
+    }
+  }
+});
