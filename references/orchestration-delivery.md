@@ -489,7 +489,7 @@ The task's own release fragment (`<landing.changelog.fragmentDir>/<KEY>.md`) is 
 ## Review rounds
 
 A collection runs one read-only review round on the committed head (the reviewer;
-a checker of another family only for P0/P1 of a risky task) and writes one `gate-review-v3`
+a checker of another family for risky P0/P1 findings and urgent managed on-demand bot remarks) and writes one `gate-review-v3`
 receipt with `verification.exitCode: null`: the worker runs the full product
 verification and sends `workerVerification {head, exitCode}`; the receipt passes
 only with exit 0 on its head. Receipts of older attempts keep their sandbox verification.
@@ -506,7 +506,8 @@ fast path accepts a fixed head on this run. No orchestrator step: the worker req
 `workerVerification` ([HANDBOOK](../HANDBOOK.md#host-verification)). The collector uses native subscriptions
 for the pinned review roles. The record marks «одна семья» if both roles share
 a family. A logged-out CLI whose role has to run gives `not-reviewed` (the checker
-runs only for P0/P1 findings of a `risky` task; elsewhere findings stand as the
+runs for P0/P1 findings of a `risky` task and urgent managed on-demand bot
+remarks even on the fast path. Elsewhere findings stand as the
 reviewer reported them and unchecked P2/P3 leave as successors). The Claude login refreshes itself
 on the host (before each Claude role and from the watcher); a role failed on it
 reads «вход Claude истёк или не найден» and gets one refresh and one relaunch.
@@ -528,7 +529,8 @@ outside the role timer and the gate's stuck ceiling and never yields `not-review
 
 The worker fixes open findings and requests the next round. The strict path's
 `ROUND_LIMIT` warns after two rounds. The fast path spends one round per
-contract and verifies subsequent fixes, on the host when pinned. A task change
+contract plus checked rounds for urgent managed on-demand bot remarks. It verifies
+subsequent fixes on the host when pinned. A task change
 permits a new fast-path round even on the same head. A blocking finding gets a
 checked fix. Each round after the first reads fixes and open findings, the
 files named in a task change and reviewed files rewritten by more than half.
@@ -850,12 +852,15 @@ Auto-review and legacy products that expect Greptile keep the existing wait
 from green mandatory CI and get one call from Ship if Greptile is silent. The
 other configured bots keep the green-CI clock.
 
-In on-demand mode the orchestrator runs the host's
-`collector.mjs decide --root DIR --issue KEY --attempt N --repo OWNER/REPO
---pr N --head SHA --decision call|skip --reason TEXT` after a clean receipt,
-including a receipt already in history. The collector verifies the attempt and
-PR head, publishes the marked decision with its reason, and stores the binding,
-publication ID and GitHub author ID in `evidenceRoot`. The host verification
+In on-demand mode dispatch pins the GitHub repository as `shipRepo`.
+The collector finds the open PR for the attempt branch in that repository
+and verifies the latest passing collection on its current head against the
+live PR and base. It retries missing decisions on subsequent passes, including
+after restart. Under the PR publication lock it checks all attempts' calls,
+saves a pending decision before posting, then records the binding, publication and author IDs,
+origin (`auto` or `manual`) and first clean result time in `evidenceRoot`.
+A pending file cannot authorize a call. Recovery finishes the same decision
+when the comment is already visible. An older file without origin is manual. The host verification
 snapshot protects these files. Ship reads the decision under the lock that
 serializes the start of host verification. It checks again under that lock at
 draft exit and at publication of the call. The lock uses a read-only descriptor
@@ -869,13 +874,23 @@ Use [Quiescence](install.md#quiescence) when first installing this change over a
 pack whose host verification does not share the lock. A host verification from
 such a pack can open while the new Ship holds the lock.
 
-The leader calls for code after clean review, skips text-only PRs, and calls
-again on a new reviewed head only for a named risk. Ready requires the decision.
-Ship publishes the call after draft exit, waits thirty minutes from that
-publication, and reports the outcome and call count. A later skip preserves
-an earlier answer. Greptile's security check is advisory and cannot answer a call.
+The collector chooses `skip` for any previous call on this PR, including
+the same head in another attempt. Otherwise only release text gets `skip`:
+`CHANGELOG.md`, `VERSION`, `UPGRADING.md`, `changelog.d/**` and version-only
+edits to `.claude-plugin/plugin.json` or `.codex-plugin/plugin.json`. All
+other changes, including Markdown skills and references, get `call`.
 
-Timely P1 is fixed in the PR. P2 is fixed or answered in `botRemarks`.
+Only a named risk warrants a repeat on a new clean head. Run
+`collector.mjs decide --root DIR --issue KEY --attempt N --repo OWNER/REPO
+--pr N --head SHA --decision call --reason TEXT` before the automatic decision.
+The first writer wins. Ship rechecks all calls under the PR lock after draft
+exit and suppresses a duplicate automatic call. It waits up to thirty minutes
+per call. A later skip preserves the earlier answer and idle time. Greptile's
+security check is advisory and cannot answer a call. Use normal quiescence
+for upgrade or rollback. Previous packs keep the files and resume manual decisions.
+
+An urgent Greptile finding needs a verified fix in the next round, even
+on the fast path. Keep the original head and text in `prRemarks`. P2 is fixed or answered in `botRemarks`.
 The worker follows the same ship-fix path for failed CI, with a new gate
 attempt/stateFile/head/proof and preserved previous state. The automatic bot
 clock in `reports/<Issue>-a<attempt>-ship-bot.json` survives those changes.

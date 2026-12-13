@@ -5,13 +5,18 @@ import { randomUUID } from 'node:crypto';
 import { atomicJson, canonical, digest, flags, isMain, readJson, validateEvidenceGrants, withLock } from './runtime.mjs';
 
 export const SHIP_MARKER = '<!-- mono:ship -->';
+export const urgentRemark = body => /\bP[01]\b|badges\/p[01]\.svg/i.test(body);
 export const namesRemark = (text, id) => (String(text ?? '').match(/[A-Za-z0-9_.:/-]+/g) ?? [])
   .some(token => token === id || token.replace(/\.+$/, '') === id);
 const requireThat = (condition, message) => { if (!condition) throw new Error(message); };
 
+export function githubRepo(url) {
+  const match = /^(?:https:\/\/(?:[^\s\\/?#@]+@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/i.exec(String(url ?? '').trim());
+  return match && `${match[1]}/${match[2]}`;
+}
+
 export function pushesTo(url, repo) {
-  const match = /github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/.exec(String(url ?? '').trim());
-  return !!match && `${match[1]}/${match[2]}`.toLowerCase() === String(repo).toLowerCase();
+  return githubRepo(url)?.toLowerCase() === String(repo).toLowerCase();
 }
 
 export function readPrIssueComments(repo, number, json = ghJson) {

@@ -43,9 +43,10 @@ Linear: находки, документы и задачи GitHub её не за
 6. Описание: `--file` через `prose-check.mjs --kind pr` → `scripts/ship-pr.mjs body`
    после каждого круга, перед `ready` и зелёным. Укажи для `remarks` тот же `--preflight`. Каждое замечание исправлено в чистом круге или решено без
    кода `check` (в botRemarks evidence). В режиме по вызову `ready` ждёт
-   решения ведущего на текущем SHA. Пока решения нет, запиши «ждёт решения ведущего
-   о Greptile» в отчёт фазы и жди доказательств после предупреждения о сроке. После `ready`
-   переведи задачу в In Review. Вызов публикует `gate.mjs ship`.
+   решения сбора ревью на текущем SHA. Пока его нет, запиши «ждёт решения сбора ревью
+   о Greptile» в отчёт фазы и жди после предупреждения о сроке. После `ready`
+   переведи задачу в In Review. Вызов публикует `gate.mjs ship` один раз на PR
+   с кодом. Повтор на новом SHA только по ручному решению с риском до автомата.
 7. Documentation workflow после выхода из черновика; нет процесса: недоступен с причиной.
 8. P1 бота, принятый P2, красный CI: ship-fix здесь, без `undo` и стоянки:
    правка, проверка, push, круг review-admission с ними в `prRemarks`, ответ
@@ -86,6 +87,7 @@ Pre-ship review: <run/skipped + outcome>
 Documentation workflow: <run/skipped/not configured + head SHA effect>
 CI: <green/non-blocking summary>
 Бот: <ответил|молчал|нет>
+Простой Greptile: <N мин|не звали|не мерили>
 Unresolved review threads: <0/count/unknown>
 Merge state: <clean/blocked/conflict/unknown>
 Checked: <states inspected>
@@ -93,6 +95,6 @@ Not checked: <manual/browser/mobile/prod/deploy surfaces not inspected>
 Next: mono:deploy
 ```
 
-В человеческую часть сертификата перенеси «Вызовов Greptile: N, причины в PR»
-из вывода ворот. Если были сторонние упоминания, добавь «Упоминаний Greptile
+Перенеси простой из вывода ворот в сертификат и отчёт, «Вызовов Greptile: N, причины в PR»
+в человеческую часть сертификата. Если были сторонние упоминания, добавь «Упоминаний Greptile
 вне Ship: N».

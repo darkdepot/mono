@@ -990,27 +990,31 @@ function editorialAttempt(t, { withEarlier = true, issueOnly = false } = {}) {
 }
 
 function editorialShip(f) {
-  const bin = path.join(f.scratch, "bin"), state = path.join(f.scratch, "github.json"), gh = path.join(bin, "gh");
-  fs.mkdirSync(bin);
-  fs.writeFileSync(gh, `#!${process.execPath}
-const fs = require("node:fs");
-const bits = process.argv.slice(2);
-const fixture = JSON.parse(fs.readFileSync(${JSON.stringify(state)}, "utf8"));
-const page = nodes => ({ nodes, pageInfo: { hasNextPage: false } });
-const query = bits.find(value => value.startsWith("query=")) ?? "";
-const pr = { baseRefName: "main", baseRefOid: fixture.base, headRefOid: fixture.head,
-  state: "OPEN", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN",
-  reviewThreads: page(fixture.reply ? [{ id: "thread", isResolved: true }] : []) };
-let data;
-if (query.includes("on PullRequestReviewThread")) {
-  data = { node: { comments: page([{ id: "question" }, fixture.reply]) } };
-} else if (query.includes("object(oid:")) {
-  data = { repository: { object: { statusCheckRollup: { contexts: page([
-    { __typename: "StatusContext", context: "CI", state: "SUCCESS" }
-  ]) } } } };
-} else if (query) data = { repository: { pullRequest: pr } };
-console.log(JSON.stringify(data ? { data } : bits.includes("user") ? { login: "fixture" } : []));
-`, { mode: 0o700 });
+  // Keep the real Ship CLI and Git reads. Starting Node per fake gh request
+  // exhausted the ten-second deadline before a second quiet-period snapshot.
+  const state = path.join(f.scratch, "github.json"), gh = path.join(f.scratch, "github.cjs");
+  fs.writeFileSync(gh, `
+const cp = require("node:child_process"), run = cp.execFileSync;
+const fixture = require(${JSON.stringify(state)});
+cp.execFileSync = (command, bits, options) => {
+  if (command !== "gh") return run(command, bits, options);
+  const page = nodes => ({ nodes, pageInfo: { hasNextPage: false } });
+  const query = bits.find(value => value.startsWith("query=")) ?? "";
+  const pr = { baseRefName: "main", baseRefOid: fixture.base, headRefOid: fixture.head,
+    state: "OPEN", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN",
+    reviewThreads: page(fixture.reply ? [{ id: "thread", isResolved: true }] : []) };
+  let data;
+  if (query.includes("on PullRequestReviewThread")) {
+    data = { node: { comments: page([{ id: "question" }, fixture.reply]) } };
+  } else if (query.includes("object(oid:")) {
+    data = { repository: { object: { statusCheckRollup: { contexts: page([
+      { __typename: "StatusContext", context: "CI", state: "SUCCESS" }
+    ]) } } } };
+  } else if (query) data = { repository: { pullRequest: pr } };
+  return JSON.stringify(data ? { data } : bits.includes("user") ? { login: "fixture" } : []);
+};
+require("node:module").syncBuiltinESMExports();
+`);
   const requestFile = path.join(f.scratch, "ship-request.json"), config = path.join(f.scratch, "config.json");
   const judgmentFile = path.join(f.scratch, "judgment.json"), stateFile = path.join(f.scratch, "ship-state.json");
   const repo = "fixture/repo", number = 1;
@@ -1021,9 +1025,9 @@ console.log(JSON.stringify(data ? { data } : bits.includes("user") ? { login: "f
     f.put(judgmentFile, { head: preflight.head, preShipReview: "выполнено", readinessCheck: "пройдена",
       documentation: "без изменений", closures: reply ? [{ threadId: "thread", replyId: reply.id }] : [], botRemarks: [] });
     f.put(requestFile, { repo, number, attempt: 3, stateFile, judgmentFile, config, preflight, watch: true });
-    const result = spawnSync(process.execPath, [path.join(f.pins.packRoot, "scripts", "gate.mjs"), "ship", "--request", requestFile],
-      { encoding: "utf8", env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` }, timeout: 10_000 });
-    return { status: result.status, output: result.stdout + result.stderr, state: fs.existsSync(stateFile) ? f.read(stateFile) : null };
+    const result = spawnSync(process.execPath, ["--require", gh, path.join(f.pins.packRoot, "scripts", "gate.mjs"), "ship", "--request", requestFile],
+      { encoding: "utf8", timeout: 10_000 });
+    return { status: result.status, output: result.error?.message ?? result.stdout + result.stderr, state: fs.existsSync(stateFile) ? f.read(stateFile) : null };
   };
   return ship;
 }
@@ -1319,4 +1323,20 @@ test("MONO-629 host verification detects and restores an edited editorial journa
   fs.appendFileSync(f.editorialFile, "host changed the file");
   assert.match(evidenceTouched(snapshot, f.evidenceRoot, f.pinsFile), /evidence changed during host verification: task-changes-editorial\.json/);
   assert.deepEqual(f.controls(), before);
+});
+
+test('MONO-780: only successful gate results start the clock, in attempt order across heads', async t => {
+  const { cleanRounds } = await import('./review-rounds.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-clean-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const args = [root, 'MONO-780', 1];
+  const finish = (n, gate, sha = head) => recordResult(...args, admitRound(...args, request(root, n, { head: sha })),
+    { status: 'done', gate: `gate preflight: ${gate}: result` });
+  finish(1, 'fail');
+  const first = finish(2, 'pass');
+  const next = finish(3, 'pass', 'd'.repeat(40));
+  const recovered = recordResult(...args, admitRound(...args, request(root, 4)),
+    { status: 'done', gate: 'gate preflight: fail: fetch unavailable', cleanReceipt: true });
+  admitRound(...args, request(root, 5));
+  assert.deepEqual(cleanRounds(readLedger(...args)).map(item => item.result), [first, next, recovered]);
 });

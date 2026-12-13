@@ -15,16 +15,17 @@ and draft exit use the same policy.
 ## Loop
 
 1. Match PR/Issue/preflight. Refresh head before docs/waits. Each new head needs
-   docs and proof. In on-demand mode `ready` waits for the leader's `call` or
-   `skip` with reason on that head. The collector publishes the orchestrated
-   decision. A manual leader uses `ship-pr.mjs decide`. Ready rechecks the
+   docs and proof. In on-demand mode `ready` waits for the collector's
+   decision on that head. A manual leader without a collector still uses
+   `ship-pr.mjs decide`. Ready rechecks the
    decision under the host verification launch lock at draft exit.
    Immediately before `gh pr ready`, Ship reads the current PR head from GitHub
    and keeps the PR in draft if it differs from `--head`.
-2. Leave draft, then run `gate.mjs ship`. It publishes one marked call per
-   `call` decision and reads publications back on restart. It rechecks the
-   decision under the same lock before posting the call. A new clean head on an
-   open PR uses the same decision and call path.
+2. Leave draft, then run `gate.mjs ship`. Ship rechecks the decision and PR calls
+   under lock. It calls once for a managed code PR and skips release text.
+   A call from any attempt survives restarts and fixes. Only a manual
+   `call` naming a new risk recorded before the automatic decision on a new
+   clean head allows another call.
 3. A called Greptile has thirty minutes from the PR comment. Only an exact-SHA
    Greptile review, inline review comment or completed `Greptile Review` by
    its app within that window counts. Security checks and SHA-less comments
@@ -68,7 +69,16 @@ with complete evidence.
 Linear gets the full certificate with replies/successors and exactly one
 «Бот: ответил|молчал|нет» from the gate's bot outcome. Record «Вызовов Greptile:
 N, причины в PR» and the separate count of unmarked mentions when present.
-Deploy uses the machine line to waive bot checks and later bot remarks. The
+Copy `Простой Greptile` to the certificate and report. Round minutes from
+the first clean result of the calling attempt to the first timely answer
+or the end of that first window, with a minimum of zero. A later manual
+retry does not extend that interval. Use «не звали» for no call and
+«не мерили» without collection timing.
+Deploy uses the machine line to waive bot waits. Managed PRs still require
+[late remark checks](orchestration-delivery.md#late-pr-remarks-before-merge).
+Before green, include an urgent Greptile finding in `prRemarks` with its original
+head and text. Ship requires a checked fix on a new head, even on the fast path.
+The
 Greptile app identifies its checks, including security, for ready, Ship and Deploy.
 CI and owner remarks remain gates.
 

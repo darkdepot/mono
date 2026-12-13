@@ -182,17 +182,39 @@ export function lateRemarks({ snapshot, issueComments = [], reviewComments = [],
 // head. A carried/reused finding, unchecked closure or unrelated task change
 // cannot establish a fix for this text.
 export function verifiesLateFix(receipt, remark, head) {
+  return !!receipt?.review?.taskChanges?.some(change => namesRemark(change.text, remark.id)) &&
+    verifiesRemarkFix(receipt, remark, head);
+}
+
+// The local round number restarts after a rebase. An unrelated later CI
+// fix may carry a checked closure, but cannot certify a different text.
+export function verifiesGreptileFix(receipt, remark, head, previous) {
+  if (receipt.head !== head) return false;
+  const finding = receipt.review?.record?.findings?.find(item => item.class === 'pr-remark' &&
+    item.anchor === `bot ${remark.id}` && item.evidence === clipRemark(remark.comment.body, 4000) &&
+    item.status === 'closed' && item.unchecked === false);
+  if (!finding) return false;
+  // A strict round may recheck the closure and move lastCheckedHead.
+  // Find the round given the original remark, including a verified same-head reuse.
+  const rounds = receipt.review.record.rounds.filter(round => round.findingKeys?.includes(finding.key));
+  return rounds.some(round => {
+    const proof = round.head === head ? receipt : previous(round.head);
+    return (proof?.review?.spent || !!proof?.review?.reusedFrom) && proof.review.contractDigest === receipt.review.contractDigest &&
+      proof.prRemarks?.some(item => item.id === remark.id && item.urgent) && verifiesRemarkFix(proof, remark, round.head, round.number);
+  });
+}
+
+function verifiesRemarkFix(receipt, remark, head, number = receipt?.review?.round) {
   const review = receipt?.review, record = review?.record;
   if (receipt?.head !== head || !(Date.parse(receipt.recordedAt) >= remark.at) || !['clean', 'clean-with-successors'].includes(review?.outcome) ||
-      !record?.rounds?.some(round => round.head === head && round.number === review.round)) return false;
+      !record?.rounds?.some(round => round.head === head && round.number === number)) return false;
   if (record.findings?.some(finding => !['closed', 'rejected'].includes(finding.status) && blocksReviewLanding(finding))) return false;
-  if (!review.taskChanges?.some(change => namesRemark(change.text, remark.id))) return false;
   const input = receipt.prRemarks?.find(item => item.id === remark.id && (!remark.source || item.source === remark.source));
   if (!input || input.head === head) return false;
   const body = remark.comment ? clipRemark(remark.comment.body, 4000) : remark.body;
   if (body === undefined ? digest(input.body) !== remark.textDigest : input.body !== body) return false;
   const [{ key }] = prRemarkFindings([input]);
-  const round = record.rounds.find(item => item.head === head && item.number === review.round);
+  const round = record.rounds.find(item => item.head === head && item.number === number);
   return round.findingKeys?.includes(key) && record.findings?.some(finding => finding.key === key &&
     finding.status === 'closed' && finding.unchecked !== true && finding.lastCheckedHead === head && finding.firstSeenHead !== head);
 }

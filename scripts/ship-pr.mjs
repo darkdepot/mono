@@ -12,10 +12,10 @@ import { effectivePins, pinnedShipPolicy, deliveryTiming } from './orchestrator/
 import { CONFIG_FILE } from './settings.mjs';
 import { runRemarkCheck, remarkDigest } from './code-review.mjs';
 
-import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER } from './pr-publications.mjs';
+import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER, urgentRemark } from './pr-publications.mjs';
 import { clipRemark, commentId, greenShipHistory, lateRemarks, replyJournal, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { GREPTILE_CHECK, greptileModeAtBase, checkName, greptileAppCheck, greptileActivity, greptileDecisionInput,
-  withGreptileDecision, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
+  urgentGreptileReply, threadEvidence, waitingForGreptile, withGreptileDecision, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
 
 export { pushesTo, readPrPublications, SHIP_MARKER };
 const requireThat = (condition, message) => { if (!condition) throw new Error(message); };
@@ -162,7 +162,6 @@ export function openDraft({ worktree, repo, remote, branch, base, title, issue, 
 }
 
 const BOT = login => /\[bot\]$|greptile|devin/i.test(login ?? '');
-const URGENT = /\bP[01]\b|badges\/p[01]\.svg/i;
 const FAILED_RUNS = ['FAILURE', 'TIMED_OUT', 'CANCELLED', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'STALE'];
 const marked = body => String(body ?? '').includes(SHIP_MARKER);
 // A clipped remark names the digest of its full text, so an edit past the limit still changes the remark.
@@ -179,7 +178,7 @@ export function collectRemarks({ snapshot, reviewComments = [], issueComments = 
   for (const remark of lateState.remarks.filter(remark => !remark.closed)) {
     const at = byNode.get(remark.id), body = remark.comment?.body ?? remark.body;
     remarks.push({ id: remarkId(remark.id), source: remark.source, file: at?.path ?? remark.file ?? '(pr)', line: at?.line ?? at?.original_line ?? remark.line ?? 1,
-      title: firstLine(body), body: clip(body, 4000), urgent: remark.classified || URGENT.test(body), head: remark.head ?? head });
+      title: firstLine(body), body: clip(body, 4000), urgent: remark.classified || urgentRemark(body), head: remark.head ?? head });
   }
   // Ship's own publications (the draft description included) are recognised by the marker; the owner's
   // instructions are the viewer's unmarked comments newer than Ship's first marked publication on this PR.
@@ -191,23 +190,26 @@ export function collectRemarks({ snapshot, reviewComments = [], issueComments = 
     const first = comments?.[0];
     // A resolved thread stays a remark: resolving it on GitHub is not evidence that it was settled.
     if (!first) continue;
-    const rest = byNode.get(first.id);
+    const urgent = urgentGreptileReply(comments);
+    const rest = byNode.get(urgent?.id) ?? byNode.get(first.id);
     // Every unmarked owner comment in any thread is an instruction of its own, never part of a bot remark.
     for (const comment of comments) if (owner({ user: { login: comment.author?.login }, body: comment.body, created_at: comment.publishedAt })) {
       const at = byNode.get(comment.id) ?? rest;
       remarks.push({ id: remarkId(comment.id), source: 'owner', file: at?.path ?? '(pr)', line: at?.line ?? at?.original_line ?? 1, title: firstLine(comment.body),
         body: clip(comment.body, 4000), urgent: false, head });
     }
-    if (!BOT(first.author?.login)) continue;
+    if (!urgent && !BOT(first.author?.login)) continue;
     const source = 'bot';
-    const body = comments.filter(comment => !marked(comment.body)).map(comment => comment.body).join('\n\n');
-    remarks.push({ id: remarkId(thread.id), source, file: rest?.path ?? '(pr)', line: rest?.line ?? rest?.original_line ?? 1, title: firstLine(first.body),
-      body: clip(body, 4000), urgent: source === 'bot' && URGENT.test(first.body), head: /^[a-f0-9]{40}$/.test(rest?.commit_id ?? '') ? rest.commit_id : head,
+    const original = [rest?.original_commit_id, rest?.commit_id].find(sha => /^[a-f0-9]{40}$/.test(sha ?? ''));
+    const evidence = threadEvidence(comments);
+    const body = evidence.map(comment => comment.body).join('\n\n');
+    remarks.push({ id: remarkId(thread.id), source, file: rest?.path ?? '(pr)', line: rest?.line ?? rest?.original_line ?? 1, title: firstLine(urgent?.body ?? first.body),
+      body: clip(body, 4000), urgent: !!urgent || urgentRemark(first.body), head: original ?? head,
       // Ship's own replies in the thread do not change the remark it answers.
-      digest: digest(comments.filter(comment => !marked(comment.body)).map(comment => [comment.id, comment.body])) });
+      digest: digest(evidence.map(comment => [comment.id, comment.body])) });
   }
   for (const comment of (snapshot.botComments ?? []).filter(comment => !skipped.has(commentId(comment)))) remarks.push({ id: remarkId(comment.id), source: 'bot', file: '(pr)', line: 1, title: firstLine(comment.body),
-    body: clip(comment.body, 4000), urgent: URGENT.test(comment.body), head, digest: digest({ body: comment.body, updatedAt: comment.updatedAt ?? null }) });
+    body: clip(comment.body, 4000), urgent: urgentRemark(comment.body), head: /^[a-f0-9]{40}$/.test(comment.head ?? '') ? comment.head : head, digest: digest({ body: comment.body, updatedAt: comment.updatedAt ?? null }) });
   for (const comment of issueComments.filter(owner)) remarks.push({ id: remarkId(comment.node_id), source: 'owner', file: '(pr)', line: 1, title: firstLine(comment.body),
     body: clip(comment.body, 4000), urgent: false, head, digest: digest({ body: comment.body, updatedAt: comment.updated_at ?? null }) });
   for (const check of snapshot.checks ?? []) {
@@ -305,7 +307,7 @@ function manualOnly({ worktree, request, repo, number, pr }) {
 export function requireGreptileDecision(request, repo, number, snapshot, policy, ready = () => {}) {
   if (policy.shipBotMode !== 'on-demand') return ready();
   return withGreptileDecision(request, repo, number, snapshot.greptile ?? { decisions: [] }, decision => {
-    requireThat(decision, 'stays draft: ждёт решения ведущего о Greptile');
+    requireThat(decision, `stays draft: ${waitingForGreptile(request)}`);
     return ready();
   });
 }
