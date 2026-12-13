@@ -12,7 +12,7 @@ import { readShipSnapshot, isReviewBot, isBotCheck, lateFixReceipt } from './gat
 import { commentId, greenShipHistory, isShipReply, replyJournal, lateRemarks, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
 import { requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, testerMode, withQaGateBasis } from './qa-gate.mjs';
-import { packDefaults, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
+import { productId, packDefaults, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { check as landingCheck } from './orchestrator/landing-guard.mjs';
 import { confirmedShip, retireState, effectivePins } from './orchestrator/command-state.mjs';
 
@@ -389,6 +389,7 @@ export async function runDeploy(command, request, clock = {}) {
       };
       if (!run) {
         run = { head: request.head, repo: request.repo, issue: request.issue, pr: binding.pr, config: deploy, createdAt: now(), intents: {}, targets: (deploy?.targets ?? []).map((recipe, index) => ({ key: digest(recipe).slice(0, 16), index, recipe, checks: [] })).filter(target => affected(target.recipe, files.flatMap(file => [file.filename, file.previous_filename].filter(Boolean)))) };
+        if (productId(config) === 'mono-agent-workflow') run.workbenchRequired = true;
         for (const target of run.targets) if (target.recipe.kind === 'vercel') {
           target.baseline = domain(target); target.projectId = target.baseline.projectId;
           need(ready(target.baseline) && target.baseline.id && target.baseline.url && target.projectId, 'production rollback target unavailable');
@@ -800,7 +801,7 @@ export async function runDeploy(command, request, clock = {}) {
             const sha = gh(`repos/${run.repo}/commits/v${version}`).sha;
             need(follows(run.merge, sha), 'installed release does not contain this merge');
             try {
-              underSettings(() => verifyWorkbenchRelease({ home: os.homedir(), root: request.root, config: request.config }, installed, version, sha));
+              underSettings(() => verifyWorkbenchRelease({ home: os.homedir(), root: request.root, config: request.config, required: run.workbenchRequired }, installed, version, sha));
             } catch (error) {
               return { state: 'stopped', outcome: null, open: true, reason: error.message };
             }

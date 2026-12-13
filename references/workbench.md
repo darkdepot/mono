@@ -5,7 +5,11 @@ From the session's actual working directory, run
 pack and trusted product config. For `desktop`, `cli` or `legacy` keep the
 ordinary launch instructions. On error stop the affected launch. For
 `workbench`, use the following procedure instead of building agents in the chat.
-From the installed cache of this profile, resolve the shared verified pack
+For the orchestrator's isolated, read-only pre-release probe only, keep the
+probe pack and its independent `mode=probe` pointer. Do not consult or
+modify a working installation. Never switch to probe on a work error.
+
+In normal use, from the installed cache of this profile resolve the shared verified pack
 for all commands below, including agent launch and completion. Preserve
 `CLAUDE_CONFIG_DIR` and the current session. On failure stop and follow
 [installation and recovery](install.md#mono-in-linear-workbench) outside this
@@ -68,6 +72,16 @@ the assigned key, checking a null project, UUID, team and workspace.
 This permits scoped issue work and QA only.
 
 ## Before every write and delegation
+
+In work mode repeat the full pair check immediately before **each** new
+launch, continuation, parent write and completion check. A previous success
+in this chat does not cover a file changed in the other profile. Stop on
+error or a different pack, preserve the assignment and follow recovery.
+
+```sh
+current=$(node "$pack/scripts/workbench-install.mjs") || exit 1
+test "$current" = "$pack" || exit 1
+```
 
 For **each** parent Linear write, pipe the exact proposed arguments to
 the check in memory. Example for an assigned project in work mode only.

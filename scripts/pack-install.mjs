@@ -2,7 +2,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import crypto from 'node:crypto';
+import { verifyTree } from './pack-tree.mjs';
+export { verifyTree };
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, canonical, readJson, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, isMain, resolvedLocation } from './runtime.mjs';
@@ -14,7 +15,7 @@ import { legacyPublicationsAtAdmission, recordLegacyQaPublications, recordTester
 import { qaBeforeMerge, qaRecipeSource } from './qa-recipe.mjs';
 import { requireQaPassed, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
-import { workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench } from './workbench-install.mjs';
+import { workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, verifyRestoredWorkbench, checkInstallPaths } from './workbench-install.mjs';
 import { shipCertificateCore } from './ship-certificate.mjs';
 
 const plugin = 'mono@mono-marketplace', marketplace = 'mono-marketplace';
@@ -45,31 +46,6 @@ function release(repo, tag, env) {
     for (let parent = path.posix.dirname(file); parent !== '.'; parent = path.posix.dirname(parent)) tree.set(parent, { mode: '040000' });
   }
   return { tag, sha, version, tree, algorithm: git('rev-parse', '--show-object-format') };
-}
-
-export function verifyTree(folder, expected, kind, settingsLock) {
-  const seen = new Set(), errors = [];
-  function walk(dir, prefix = '') {
-    for (const name of fs.readdirSync(dir)) {
-      const file = prefix + name, absolute = path.join(dir, name), stat = fs.lstatSync(absolute), wanted = expected.tree.get(file);
-      if (kind === 'git' && !wanted && !prefix && name === '.git' && (stat.isFile() || stat.isDirectory())) continue;
-      if (kind === 'git' && !wanted && absolute === settingsLock && stat.isFile()) continue;
-      if (!wanted && !prefix && ((kind === 'codex' && name === '.git' || kind === 'claude' && name === '.in_use') && stat.isDirectory() ||
-          kind === 'codex' && name === '.codex-marketplace-install.json' && stat.isFile())) continue;
-      seen.add(file);
-      const mode = stat.isSymbolicLink() ? '120000' : stat.isDirectory() ? '040000' : stat.isFile() ? stat.mode & 0o100 ? '100755' : '100644' : 'unsupported';
-      if (!wanted || mode !== wanted.mode) errors.push(`${file}: type/mode or extra object`);
-      if (mode === '040000') walk(absolute, file + '/');
-      else if (wanted && ['100644', '100755', '120000'].includes(mode)) {
-        const bytes = mode === '120000' ? Buffer.from(fs.readlinkSync(absolute)) : fs.readFileSync(absolute);
-        const hash = crypto.createHash(expected.algorithm).update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
-        if (hash !== wanted.hash) errors.push(`${file}: content differs`);
-      }
-    }
-  }
-  walk(folder);
-  for (const file of expected.tree.keys()) if (!seen.has(file)) errors.push(`${file}: missing`);
-  if (errors.length) throw new Error(`tree differs at ${folder}: ${errors.join('; ')}`);
 }
 
 function isOlderVersion(candidate, installed) {
@@ -138,8 +114,11 @@ function withPackAdmission(options, expected, before, inspections, installLock, 
     const config = readGateConfig(options.config);
     if (connected(config)) {
       const changing = before.filter((_, index) => !inspections[index].verified);
-      const downgrade = changing.length > 0 && changing.every(({ entries }) =>
-        entries.length > 0 && entries.every(row => isOlderVersion(expected.version, row.version)));
+      const downgrade = changing.length > 0 && changing.every(place => {
+        const project = place.workbenchProject ? claudeEntries(place).filter(row => row.projectPath === place.workbenchProject) : [];
+        return place.entries.length > 0 && (!place.workbenchProject || project.length === 1) &&
+          [...place.entries, ...project].every(row => isOlderVersion(expected.version, row.version));
+      });
       if (!downgrade) {
         const run = releaseRun(options, expected);
         if (testerMode(config, { root: options.root, issue: run.issue, head: run.head }) === 'gate') return run;
@@ -231,9 +210,11 @@ function inspect(place, expected, env, pins = true) {
     }
     if (place.workbenchProject) {
       const project = claudeEntries(place).filter(row => row.projectPath === place.workbenchProject);
-      if (project.length !== 1 || project[0].scope !== 'project' || project[0].version !== expected.version ||
-          project[0].gitCommitSha !== expected.sha || fs.realpathSync(project[0].installPath) !== fs.realpathSync(entries[0].installPath))
+      const desired = expected.project ?? expected;
+      if (project.length !== 1 || project[0].scope !== 'project' || project[0].version !== desired.version ||
+          project[0].gitCommitSha !== desired.sha || project[0].installPath !== (desired.folder ?? entries[0].installPath))
         throw new Error('Workbench: Claude project installation differs at ' + place.place);
+      if (desired !== expected) verifyTree(project[0].installPath, desired, 'claude');
     }
     return { ...place, expected: expected.version, actual: [...new Set(entries.map(row => row.version))].join(','), folders: entries.map(row => row.installPath), verified: true };
   } catch (error) {
@@ -291,8 +272,18 @@ function put(place, expected, env, original) {
     run('claude', ['plugin', 'marketplace', 'update', marketplace], { env });
     const user = installed(place, env).length ? 'update' : 'install';
     run('claude', ['plugin', user, plugin, ...(place.workbenchProject ? ['--scope', 'user'] : [])], { env });
-    if (place.workbenchProject) run('claude', ['plugin', 'update', plugin, '--scope', 'project'],
-      { env, cwd: place.workbenchProject });
+    if (place.workbenchProject) {
+      // A previous project copy can be older than the user copy. Use
+      // the registry command for each scope and restore the user pin last.
+      const split = expected.project && expected.project.tag !== expected.tag;
+      const select = tag => {
+        pinClaude(place, tag, env, original);
+        run('claude', ['plugin', 'marketplace', 'update', marketplace], { env });
+      };
+      if (split) select(expected.project.tag);
+      run('claude', ['plugin', 'update', plugin, '--scope', 'project'], { env, cwd: place.workbenchProject });
+      if (split) select(expected.tag);
+    }
   } else {
     env = { ...env, CODEX_HOME: place.place };
     run('codex', ['plugin', 'marketplace', 'add', 'darkdepot/mono', '--ref', expected.tag], { env });
@@ -452,6 +443,7 @@ export async function installPack(input, overrides = {}) {
     expected = target(options.tag);
     if (path.dirname(root) !== products) throw new Error('--root must be a product under --products-root');
     const wb = workbenchLocation(options);
+    if (wb) checkInstallPaths(wb, expected, options.env);
     const control = path.join(root, 'control.json');
     const roots = [...new Set([root, ...(fs.existsSync(products) ? fs.readdirSync(products, { withFileTypes: true }) : [])
       .filter(row => row.isDirectory() && ['workers.json', 'control.json'].some(file => fs.existsSync(path.join(products, row.name, file))))
@@ -520,6 +512,7 @@ export async function installPack(input, overrides = {}) {
       places = [...new Map(discovered.map(place => [resolvedLocation(path.resolve(place)), { kind: 'claude', place: path.resolve(place) }])).values()];
       places.push({ kind: 'codex', place: path.resolve(options.env.CODEX_HOME || path.join(options.home, '.codex')) });
       if (places.some(place => resolvedLocation(place.place) === resolvedLocation(places.at(-1).place) && place.kind !== places.at(-1).kind)) throw new Error('Claude and Codex places must be separate directories');
+      const activeCodex = places.at(-1).place;
       const remembered = [...history.flatMap(record => record.places), ...(baseline?.places ?? [])];
       for (const prior of remembered) {
         const current = places.find(place => resolvedLocation(place.place) === resolvedLocation(prior.place));
@@ -528,7 +521,10 @@ export async function installPack(input, overrides = {}) {
         if (!current) places.push({ kind: prior.kind, place: prior.place });
       }
       const retired = history.flatMap(record => optional(path.join(installDir, `${record.tag}.progress.json`), {}).removedPlaces ?? []);
-      const removed = [...new Set([...retired, ...(progress.removedPlaces ?? []), ...options.removePlaces.map(value => path.resolve(value))])];
+      const required = wb ? [...wb.dirs, activeCodex] : [];
+      const exclude = options.removePlaces.map(value => path.resolve(value));
+      if (exclude.some(dir => required.includes(dir))) throw new Error('Workbench: нельзя исключить обязательный профиль или Codex');
+      const removed = [...new Set([...retired, ...(progress.removedPlaces ?? [])].filter(dir => !required.includes(dir)).concat(exclude))];
       result.removedPlaces = removed;
       places = places.filter(place => !removed.includes(place.place));
       if (wb && wb.dirs.some(dir => !places.some(place => place.kind === 'claude' && place.place === dir)))
@@ -537,6 +533,8 @@ export async function installPack(input, overrides = {}) {
         place.workbench = true;
         const project = claudeEntries(place).filter(row => row.projectPath === wb.productRoot);
         const previous = !progress.outcome && progress.workbench?.places.find(p => p.place === place.place);
+        if (project.length && !installed(place, options.env).length)
+          throw new Error('Workbench: project scope requires a user installation');
         if (project.length > 1 || project.some(row => row.scope !== 'project') ||
             previous && Boolean(previous.workbenchProject) !== Boolean(project.length))
           throw new Error('Workbench: ambiguous Claude project installation at ' + place.place);
@@ -559,10 +557,11 @@ export async function installPack(input, overrides = {}) {
       // Protect the rollback targets too, including after a partial installation
       // has already moved the current registry to the new version.
       const folders = [...new Set(before.flatMap(place => {
-        const prior = (progress.workbench?.places ?? baseline?.places)?.find(row => row.place === place.place)?.previous;
+        const savedPlace = (progress.workbench?.places ?? baseline?.places)?.find(row => row.place === place.place);
+        const prior = savedPlace?.previous;
         const cache = path.join(place.place, 'plugins/cache/mono-marketplace/mono');
         const project = place.workbenchProject ? claudeEntries(place).filter(row => row.projectPath === place.workbenchProject) : [];
-        return [...place.entries.map(row => row.installPath), ...project.map(row => row.installPath), ...(prior?.folders ?? []), ...(prior ? [path.join(cache, prior.version)] : []),
+        return [...place.entries.map(row => row.installPath), ...project.map(row => row.installPath), savedPlace?.project?.folder, ...(prior?.folders ?? []), ...(prior ? [path.join(cache, prior.version)] : []),
           place.kind === 'codex' ? cache : path.join(cache, expected.version)];
       }).filter(Boolean))];
       function refreshHolders() {
@@ -579,6 +578,9 @@ export async function installPack(input, overrides = {}) {
           result.holders.push(...found.unknown.map(row => ({ ...row, issue: row.key, state: 'unknown' })));
         }
         const sessions = processPlaces(host), codexFolders = before.filter(place => place.kind === 'codex').flatMap(place => place.entries.map(row => row.installPath));
+        if (wb) result.holders.push(...sessions.filter(row => row.command === 'claude' &&
+          folders.some(folder => inside(row.cwd, folder) || row.argv.includes(folder)))
+          .map(row => ({ product: row.cwd, issue: null, pid: row.pid, state: 'live' })));
         result.holders.push(...sessions.filter(row => codexFolders.some(folder => inside(row.cwd, folder) || row.argv.includes(folder))).map(row => ({ product: row.cwd, issue: null, pid: row.pid, state: 'live' })));
         if (before.some(place => place.kind === 'codex')) result.holders.push(...sessions.filter(row => row.command === 'codex' && !codexFolders.some(folder => inside(row.cwd, folder) || row.argv.includes(folder))).map(row => ({ product: row.cwd, issue: null, pid: row.pid, state: 'unknown', reason: 'live Codex session may use the installed cache' })));
         result.restart = sessions.map(({ argv, ...row }) => row);
@@ -638,9 +640,23 @@ export async function installPack(input, overrides = {}) {
         const tags = [...new Set(place.entries.map(row => `v${row.version}`))];
         if (tags.length > 1) throw new Error(`multiple previous versions at ${place.place}`);
         const prior = tags.length ? target(tags[0]) : null;
-        if (prior && place.entries.some(row => row.gitCommitSha !== prior.sha)) throw new Error(`previous commit differs from release tag: ${place.place}`);
+        if (prior && place.entries.some(row => row.gitCommitSha !== prior.sha)) {
+          // Only repair a missing proof for this exact previously verified
+          // cache. Never infer a rollback SHA from an unverified version.
+          const known = progress.places?.find(p => p.verified && p.place === place.place && p.actual === prior.version);
+          if (!wb || place.kind !== 'codex' || prior.sha !== expected.sha || !known ||
+              place.entries.some(row => row.gitCommitSha != null || !known.folders.includes(row.installPath)))
+            throw new Error(`previous commit differs from release tag: ${place.place}`);
+          for (const row of place.entries) verifyTree(row.installPath, prior, place.kind);
+        }
         const profileRecords = place.kind === 'claude' ? profilePins(place) : undefined;
         const projectScope = place.workbenchProject ? { workbenchProject: place.workbenchProject } : {};
+        if (place.workbenchProject) {
+          const row = claudeEntries(place).find(entry => entry.projectPath === place.workbenchProject);
+          const { tag, version, sha } = target('v' + row.version);
+          if (row.gitCommitSha !== sha || !path.isAbsolute(row.installPath)) throw new Error('Workbench: неверная версия проекта');
+          projectScope.project = { tag, version, sha, folder: row.installPath };
+        }
         return { ...projectScope, kind: place.kind, place: place.place, existed: fs.existsSync(place.place), previous: prior ? { tag: prior.tag, version: prior.version, sha: prior.sha, folders: place.entries.map(row => row.installPath) } : null, ...(profileRecords ? { profileRecords } : {}) };
       };
       if (!baseline) {
@@ -665,17 +681,20 @@ export async function installPack(input, overrides = {}) {
         baseline = installRecord(baselineFile);
       }
       if (wb && (!progress.workbench || progress.outcome)) {
-        progress.workbench = { ...beginWorkbench(wb, before.map(previousState)), rolesOnly };
+        progress.workbench = { ...beginWorkbench(wb, before.map(previousState)), rolesOnly, codex: activeCodex };
       }
-      if (progress.workbench && (!wb || wb.productRoot !== progress.workbench.productRoot))
+      if (progress.workbench && (!wb || wb.productRoot !== progress.workbench.productRoot || progress.workbench.codex !== activeCodex))
         throw new Error('Workbench: resume the installation with the original product settings');
       const recovery = progress.workbench?.places ?? baseline.places;
       const rollbackRelease = place => {
-        const prior = recovery.find(row => row.place === place.place).previous;
+        const { previous: prior, project } = recovery.find(row => row.place === place.place);
         if (!prior) return null;
         const desired = target(prior.tag);
         if (desired.sha !== prior.sha) throw new Error(`previous release commit changed: ${place.place}`);
-        return desired;
+        if (!project) return desired;
+        const scoped = target(project.tag);
+        if (scoped.sha !== project.sha) throw new Error('Workbench: изменился тег проекта');
+        return { ...desired, project: { ...scoped, folder: project.folder } };
       };
       progress.removedPlaces = removed;
       if (progress.outcome === 'rolled-back') { progress.phase = 'install'; delete progress.reason; }
@@ -724,6 +743,13 @@ export async function installPack(input, overrides = {}) {
               intent.result = item.inspected; persist();
             }
             if (!item.inspected.verified) throw new Error(item.inspected.error);
+            if (rollback && place.workbench) {
+              const records = recovery.find(row => row.place === place.place).profileRecords;
+              if (records.every(row => row.entry?.source?.repo === 'darkdepot/mono' && row.entry.source.ref === undefined)) {
+                restorePins(records);
+                if (canonical(profilePins(place)) !== canonical(records)) throw new Error('Workbench: профиль не восстановлен');
+              }
+            }
           } catch (error) { if (!rollback || error.waiting) throw error; errors.push(`${place.place}: ${error.message}`); }
         }
         result.places = plan.map(({ place, desired, inspected }) => desired ? inspect(place, desired, options.env) : inspected);
@@ -777,16 +803,19 @@ export async function installPack(input, overrides = {}) {
           });
           else reconcile(true);
           await installedWatchers(true);
-          if (wb && result.places.some(place => place.expected === null)) {
-            // There was no plugin to reinstate in a new profile. All known
-            // versions are back. Leave the journal open for a fresh admission.
+          if (wb) try {
+            if (result.places.some(place => place.expected === null)) throw new Error('нет прежней версии для части профилей');
+            withInstallerSettings(options, installLock, () => verifyRestoredWorkbench(wb, progress.workbench, result.places, target));
+          } catch (error) {
+            // The pre-install state itself was incomplete (e.g. Plugin
+            // Updates). Keep launches blocked and allow a full repair.
             const reason = progress.reason;
             progress.phase = 'install';
             delete progress.reason;
             delete progress.workbench.target;
             progress.workbench.created = [];
             persist();
-            throw new Error(reason + '. Workbench: нет прежней версии для части профилей. Повторите полную установку.');
+            throw new Error(reason + '. Workbench: ' + error.message + '. Повторите полную установку.');
           }
         }
         if (options.wave && !closedWave && progress.phase !== 'rollback' && (await host.closeDrain({ ...drainArgs, evidence: JSON.stringify(result.places) }, { underInstallLocks: true })).code !== 0) throw new Error('landing-drain close refused installation');

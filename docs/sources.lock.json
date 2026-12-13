@@ -78,7 +78,7 @@
     "docs/stages/design.md": {
       "version": "0.72.0",
       "sources": {
-        "references/install.md": "bf246d36a068a99403f4a7c486a126e12fb647214dbc35158aa217b42f9e4844",
+        "references/install.md": "c42a428d7c08373b791797968eca6371ef240aa40633908395ca111860acc772",
         "references/lifecycle.md": "6f1e2b33b8c7216bee43a722c16b4539762bfdf015f46487756599af43a2d9a7",
         "skills/design/SKILL.md": "e3f87da11f47809914097b096de37cf79e4cccccb8fe65997e90ab378944f64f"
       }
@@ -148,7 +148,7 @@
       "sources": {
         "HANDBOOK.md#plugin-installation": "c91bc5db9bd7f2fa944d6d127307b8c758c3f44776ae173f427fe1695fc202df",
         "README.md": "66fbaf98caeafb4e66815d2655d696b761a3de7656f9fad5da9f66cda6b83ba6",
-        "references/install.md": "bf246d36a068a99403f4a7c486a126e12fb647214dbc35158aa217b42f9e4844"
+        "references/install.md": "c42a428d7c08373b791797968eca6371ef240aa40633908395ca111860acc772"
       }
     },
     "docs/workflow.md": {

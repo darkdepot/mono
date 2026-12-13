@@ -2377,6 +2377,11 @@ test('Mono release stays open when Plugin Updates only reports verified plugin v
   await f.call('merge');
   f.mutate(s => s.tags = { 'v0.2.0': M });
   const places = ['.claude', '.claude-depot', '.codex'].map(place => ({ place, expected: '0.2.0', actual: '0.2.0', verified: true }));
+  atomicJson(f.config, { ...readJson(f.config), projectName: 'Other' });
+  const swapped = await f.call('outcome', { packResult: { outcome: 'installed', places } });
+  assert.equal(swapped.state, 'stopped');
+  assert.equal(f.savedRun().closedAt, undefined);
+  atomicJson(f.config, { ...readJson(f.config), projectName: 'Mono Agent Workflow' });
   const result = await f.call('outcome', { packResult: { outcome: 'installed', places } });
   assert.equal(result.state, 'stopped');
   assert.match(result.reason, /Workbench/);

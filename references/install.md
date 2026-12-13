@@ -159,7 +159,11 @@ Use the same release inputs, profile flags, Ship certificate and breaking
 conditions as for admission. For actual replacements, supply
 `--watcher-config ROOT=FILE` for each neighbor whose config cannot be inferred.
 In a profile with a project installation for the persistent Mono checkout,
-verify both user and project scope, even if they share a cache. When all places
+verify both user and project scope, even if they share a cache. A mixed
+upgrade needs admission. The journal keeps both original versions and
+the previous marketplace settings. Leave unrelated project paths alone.
+Restore previously excluded profiles before repeating the full command.
+Both Claude profiles and the active Codex home are required. When all places
 already match, a compatible standalone run prepares roles without changing
 plugins, waiting for an open Codex client or restarting neighboring watchers.
 
@@ -192,7 +196,8 @@ Even if the report is empty or the guard refused `SubagentHandback`, run
 repeat the assignment or action for diagnosis.
 
 After an interruption repeat the full command for the same tag. A rollback
-resumes first. Without a previous plugin the installer reports `stopped`
+resumes first. If the restored caches and roles do not match the saved
+pointer, or there was no previous plugin, the installer reports `stopped`
 and keeps work blocked until a successful retry. On a name collision, changed
 file or link, preserve the user's version outside the agents or hooks directory
 and resolve the conflict explicitly before retrying. Never clear the journal

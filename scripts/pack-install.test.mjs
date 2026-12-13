@@ -1436,6 +1436,7 @@ function workbenchFixture(t) {
   }
   addRelease(f, '1.2.0');
   const home = fs.realpathSync(f.home);
+  Object.assign(f.env, { HOME: home, CODEX_HOME: path.join(home, '.codex') });
   const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
   const product = path.join(home, 'Mono');
   const config = path.join(product, '.agents/mono-workflow.config.json');
@@ -1715,12 +1716,14 @@ test('Workbench repeat with a late personal edit fails the final read-back and n
     fs.writeFileSync(changed, 'my edit');
   };
   const failed = await f.run();
-  assert.equal(failed.outcome, 'rolled-back', failed.reason ?? JSON.stringify(failed));
+  assert.equal(failed.outcome, 'stopped', failed.reason ?? JSON.stringify(failed));
+  assert.equal(read(f.progress('1.2.0')).outcome, undefined);
+  assert.match(releaseCheck(f, initial).stderr, /установка ещё не завершена/);
   assert.ok(failed.places.every(p => p.actual === '1.2.0'));
   assert.deepEqual(fs.readFileSync(f.ready), prior);
   assert.equal(fs.readFileSync(changed, 'utf8'), 'my edit');
   f.host.restartWatcher = async () => {};
-  assert.equal((await f.run()).outcome, 'rolled-back');
+  assert.equal((await f.run()).outcome, 'stopped');
   assert.equal(fs.readFileSync(changed, 'utf8'), 'my edit');
   fs.renameSync(changed, path.join(f.tmp, 'personal'));
   assert.equal((await f.run()).outcome, 'installed');
@@ -1825,4 +1828,113 @@ test('Workbench role preparation after Plugin Updates leaves a live Codex and ne
   const waiting = await f.run({ tag: 'v1.3.0' });
   assert.equal(waiting.outcome, 'waiting');
   assert.ok(!f.calls().slice(offset).some(c => ['install', 'update', 'add'].includes(c.args[1])));
+});
+
+test('Workbench mixed project upgrade needs admission even when every user installation is newer', async t => {
+  const f = workbenchFixture(t);
+  addRelease(f, '1.3.0');
+  assert.equal((await f.run({ tag: 'v1.3.0' })).outcome, 'installed');
+  const file = path.join(f.profiles[1], 'plugins/installed_plugins.json');
+  const data = read(file);
+  data.plugins['mono@mono-marketplace'].push({ scope: 'project', projectPath: f.product, version: '1.0.0',
+    installPath: path.join(f.profiles[1], 'plugins/cache/mono-marketplace/mono/1.0.0'), gitCommitSha: f.releases['v1.0.0'].sha });
+  atomicJson(file, data);
+  const pass = writeQaFixtureInputs({ root: f.root, issue: 'TEST-650', head: 'a'.repeat(40), base: f.releases['v1.0.0'].sha });
+  atomicJson(f.options.config, { ...read(f.options.config), qa: pass.config.qa });
+  const result = await f.run({ checkAdmission: true });
+  assert.match(result.reason ?? result.outcome, /нужен ключ задачи выпуска/);
+  assert.deepEqual(read(file), data);
+});
+
+test('Workbench rollback restores project and user versions separately and preserves unpinned sources', async t => {
+  const f = workbenchFixture(t);
+  const depot = f.profiles[1], file = path.join(depot, 'plugins/installed_plugins.json');
+  const data = read(file), project = { ...data.plugins['mono@mono-marketplace'][0], scope: 'project', projectPath: f.product };
+  addClaudeProfile(f, depot, 'v1.1.0');
+  const mixed = read(file);
+  mixed.plugins['mono@mono-marketplace'].push(project);
+  atomicJson(file, mixed);
+  const sources = ['settings.json', 'plugins/known_marketplaces.json'].map(name => path.join(depot, name));
+  for (const source of sources) {
+    const doc = read(source);
+    delete (doc.extraKnownMarketplaces ?? doc)['mono-marketplace'].source.ref;
+    atomicJson(source, doc);
+  }
+  const saved = sources.map(read);
+  f.host.restartWatcher = async (_folder, _args, desired) => {
+    if (desired.version === '1.2.0') throw Error('watcher failed');
+  };
+  const result = await f.run();
+  assert.equal(result.outcome, 'rolled-back', JSON.stringify(result));
+  assert.deepEqual(read(file).plugins, mixed.plugins);
+  assert.deepEqual(sources.map(read), saved);
+});
+
+test('Workbench manual upgrade cannot roll back to an incompatible pointer and a full retry repairs it', async t => {
+  const f = workbenchFixture(t);
+  assert.equal((await f.run()).outcome, 'installed');
+  addRelease(f, '1.3.0');
+  for (const dir of f.profiles) addClaudeProfile(f, dir, 'v1.3.0');
+  const conflict = path.join(f.profiles[1], 'agents', releaseBundle(f, 'claude-depot', '1.3.0').roles.handoff.name + '.md');
+  fs.writeFileSync(conflict, 'mine');
+  const result = await f.run({ tag: 'v1.3.0' });
+  assert.equal(result.outcome, 'stopped', result.reason);
+  assert.equal(read(f.progress('1.3.0')).outcome, undefined);
+  assert.equal(fs.readFileSync(conflict, 'utf8'), 'mine');
+  fs.renameSync(conflict, path.join(f.tmp, 'edited'));
+  assert.equal((await f.run({ tag: 'v1.3.0' })).outcome, 'installed');
+  checkInstalled(f, '1.3.0');
+});
+
+test('Workbench release rereads both installed trees and the active Codex place', async t => {
+  const f = workbenchFixture(t);
+  const result = await f.run();
+  assert.equal(result.outcome, 'installed');
+  for (const folder of Object.values(result.workbench.packRoots)) {
+    const file = path.join(folder, 'scripts/workbench.mjs'), original = fs.readFileSync(file);
+    fs.appendFileSync(file, '// changed');
+    assert.match(releaseCheck(f, result).stderr, /workbench.mjs/);
+    fs.writeFileSync(file, original);
+  }
+  assert.notEqual((await f.run({ removePlaces: [f.env.CODEX_HOME] })).outcome, 'installed');
+});
+
+for (const part of ['config', 'plugins', 'landing/install']) test('Workbench linked destination blocks before writing ' + part, async t => {
+  const f = workbenchFixture(t);
+  const source = part === 'config' ? f.options.config : path.join(part === 'plugins' ? f.profiles[1] : f.root, part);
+  const outside = path.join(f.tmp, 'outside');
+  if (part === 'landing/install') fs.mkdirSync(source, { recursive: true });
+  fs.renameSync(source, outside);
+  fs.symlinkSync(outside, source);
+  const result = await f.run();
+  assert.equal(result.outcome, 'stopped', result.reason);
+  assert.equal(f.calls().length, 0);
+  assert.ok(!fs.existsSync(f.progress('1.2.0')));
+});
+
+test('Workbench active Claude blocks replacement in its cache', async t => {
+  const f = workbenchFixture(t);
+  f.host.processes = () => [{ pid: 982, command: 'claude', state: 'S' }];
+  f.host.cwdOf = () => path.join(f.profiles[1], 'plugins/cache/mono-marketplace/mono/1.0.0/scripts');
+  const result = await f.run();
+  assert.equal(result.outcome, 'waiting');
+  assert.ok(!fs.existsSync(f.progress('1.2.0')));
+});
+
+test('Workbench restores required places after retirement and repairs missing Codex metadata on repeat', async t => {
+  const f = workbenchFixture(t);
+  const initial = await f.run();
+  assert.equal(initial.outcome, 'installed');
+  const prior = read(f.progress('1.2.0'));
+  prior.removedPlaces = [f.profiles[1], f.env.CODEX_HOME];
+  atomicJson(f.progress('1.2.0'), prior);
+  const metadata = path.join(initial.places.find(p => p.kind === 'codex').folders[0], '.codex-marketplace-install.json');
+  fs.writeFileSync(metadata, '{');
+  const repaired = await f.run();
+  assert.equal(repaired.outcome, 'installed', repaired.reason);
+  assert.equal(repaired.places.length, 3);
+  assert.equal(read(metadata).revision, f.releases['v1.2.0'].sha);
+  fs.unlinkSync(metadata);
+  assert.equal((await f.run()).outcome, 'installed');
+  assert.equal(read(metadata).revision, f.releases['v1.2.0'].sha);
 });
