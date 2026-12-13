@@ -84,8 +84,10 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false) {
   fs.chmodSync(login, 0o700);
   // Substitute only the process table, outside the shipping code. The CLI,
   // filesystem, exact generated shell command and proof readers are real.
-  const registration = { pid: 98765, procStart: 'Sun Dec 13 10:00:00 2026', cwd, sessionId: session };
-  const sessionFile = write(path.join(configDir, 'sessions/98765.json'), registration);
+  // Keep both synthetic ancestors outside the host's PID range so the
+  // real parent cannot be mistaken for the Workbench process itself.
+  const registration = { pid: 98765001, procStart: 'Sun Dec 13 10:00:00 2026', cwd, sessionId: session };
+  const sessionFile = write(path.join(configDir, 'sessions/98765001.json'), registration);
   const stub = write(path.join(home, 'process.mjs'), `
 import child from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
@@ -93,9 +95,9 @@ const original = child.execFileSync;
 child.execFileSync = (bin, ...args) => {
   if (bin === 'ps' && args[0].includes('lstart=') && args[1].env.TZ === 'UTC') return 'Sun Dec 13 10:00:00 2026';
   if (bin !== '/bin/ps') return original(bin, ...args);
-  if (args[0][1] === '98765') return '98766 claude';
-  if (args[0][1] === '98766') return '1 ' + process.env.HOME + '/Applications/Linear Coding Worker.app/Contents/MacOS/linear-local-coding-worker';
-  return '98765 /bin/sh';
+  if (args[0][1] === '98765001') return '98765002 claude';
+  if (args[0][1] === '98765002') return '1 ' + process.env.HOME + '/Applications/Linear Coding Worker.app/Contents/MacOS/linear-local-coding-worker';
+  return '98765001 /bin/sh';
 };
 syncBuiltinESMExports();
 `);
