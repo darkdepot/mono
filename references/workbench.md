@@ -11,28 +11,33 @@ Keep the existing approval, review and publication rules.
 ## Parent check
 
 Use only built-in `mcp__linear__`. Never borrow an operation from a duplicate.
-Take the current session id from the host and expected identifiers from the
-assignment before reading. For example, in the approved private probe use
+Take expected identifiers from the assignment before reading. For example, in the approved private probe use
 `ToolSearch({"query":"select:mcp__linear__get_project"})` and
 `get_project({"query":"P-MONO-414"})`. Substitute the assigned key or UUID.
 An empty query is forbidden. Set the following variables from trusted inputs.
 
 ```sh
 target='{"project":"P-MONO-414","projectId":"b99a8e08-71b8-4e1a-b27a-6b7c3223cef0"}'
-check=(node "$pack/scripts/workbench.mjs" before --session "$session" --target "$target" --read "$read_id")
+check=(node "$pack/scripts/workbench.mjs" before --target "$target")
 "${check[@]}" --role handoff
 ```
 
-Here `read_id` is the exact tool_use id of the parent's own successful
-`get_project` for this assignment. Start a new check with a fresh read on a
-new assignment or resume. Keep only ids. Never copy transcripts, upload
+No session variable or read id is needed for the first check. The command
+matches the Claude process directly under Linear Coding Worker to its
+profile's `sessions/<pid>.json`, PID start in UTC and working directory.
+It requires one matching parent call and verifies its successful response.
+Use the returned `session` and `read` as `session` and `read_id` below.
+Pin them for subsequent checks in this assignment with
+`check+=(--session "$session" --read "$read_id")`. A new assignment needs
+its own read. On ambiguity start a fresh chat. Never pick the newest file.
+Keep only ids. Never copy transcripts, upload
 headers or signed links into files or reports. The probe permits only the
 example project, project reads and inspection of the roles themselves.
 Use separate calls for a successful handback and an intentional refusal.
 
 Before project creation, only Idea can take `target='{"create":true}'`.
-Both callers first read `get_team({"query":"MONO"})` for darkdepot. Use the
-parent's get_team call id. Require key MONO and UUID
+Both callers first read `get_team({"query":"MONO"})` for darkdepot. The
+parent command finds the get_team call id. Require key MONO and UUID
 `5042d156-099a-4bcd-8880-447b1dea2ebe`. Create once with that UUID in
 `addTeams`. Immediately call get_project by the returned **uuid**, verify
 workspace, team and project, and give the parent the identifiers to read
@@ -78,11 +83,12 @@ In probes the local hook checks the launch without granting shell access.
 The builder and scouts without Linear keep their existing tools.
 
 Before accepting **each** result run the complete check, including for
-nested helpers. Use the actual Agent or Task call id, child id and name.
+nested helpers. Use the child id from the Agent result and the assigned
+name. The command resolves the originating Agent or Task call id through
+the child's metadata. If the host also supplies that id, add `--call "$call_id"`.
 
 ```sh
-node "$pack/scripts/workbench.mjs" after --session "$session" --agent "$agent_id" \
-  --call "$call_id" --name "$name"
+node "$pack/scripts/workbench.mjs" after --agent "$agent_id" --name "$name"
 ```
 
 For QA, include `issue` (key) and `issueId` (UUID) from the assignment in

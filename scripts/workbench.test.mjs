@@ -72,13 +72,19 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false) {
   fs.chmodSync(login, 0o700);
   // Substitute only the process table, outside the shipping code. The CLI,
   // filesystem, exact generated shell command and proof readers are real.
+  const registration = { pid: 98765, procStart: 'Sun Dec 13 10:00:00 2026', cwd, sessionId: session };
+  const sessionFile = write(path.join(configDir, 'sessions/98765.json'), registration);
   const stub = write(path.join(home, 'process.mjs'), `
 import child from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 const original = child.execFileSync;
-child.execFileSync = (bin, ...args) => bin === '/bin/ps' ?
-  '1 ' + process.env.HOME + '/Applications/Linear Coding Worker.app/Contents/MacOS/linear-local-coding-worker' :
-  original(bin, ...args);
+child.execFileSync = (bin, ...args) => {
+  if (bin === 'ps' && args[0].includes('lstart=') && args[1].env.TZ === 'UTC') return 'Sun Dec 13 10:00:00 2026';
+  if (bin !== '/bin/ps') return original(bin, ...args);
+  if (args[0][1] === '98765') return '98766 claude';
+  if (args[0][1] === '98766') return '1 ' + process.env.HOME + '/Applications/Linear Coding Worker.app/Contents/MacOS/linear-local-coding-worker';
+  return '98765 /bin/sh';
+};
 syncBuiltinESMExports();
 `);
   const env = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: configDir, CLAUDE_SESSION_ID: session,
@@ -138,7 +144,7 @@ syncBuiltinESMExports();
     }
     sync();
   }
-  return { cwd, root, file, definition, roles, role, started, run, parent, child, main, meta, sync, call, logs,
+  return { cwd, root, file, sessionFile, registration, definition, roles, role, started, run, parent, child, main, meta, sync, call, logs,
     agent, base, before, launch, after, hookRun, action, stats, installed, ready, pointer, env };
 }
 
@@ -381,4 +387,44 @@ test('only this launch, successful built-in read, model, effort and nonempty que
   f.child.push(delta([], [linear + 'save_issue']));
   f.action(writeCall, null, /инструмент/);
   assert.equal(f.stats.writes, 0);
+});
+
+test('ToolSearch accepts only the observed implicit max_results=5, without relaxing any other input', t => {
+  const f = fixture(t, 'claude', 'handoff', 'probe');
+  const schema = use('schema', 'ToolSearch', { query: 'select:' + linear + 'get_project' });
+  f.parent.push(f.call);
+  f.child.push(schema);
+  f.sync();
+  ok(f.hookRun(schema, { tool_input: { ...schema.input, max_results: 5 } }));
+  for (const extra of [{ max_results: 4 }, { max_results: '5' }, { max_results: 5, extra: true },
+    { max_results: 5, query: 'select:' + linear + 'get_issue' }]) {
+    refused(f.hookRun(schema, { tool_input: { ...schema.input, ...extra } }), /аргументы/);
+  }
+  const read = use('get', linear + 'get_project', { query: project });
+  f.child.push(read);
+  f.sync();
+  refused(f.hookRun(read, { tool_input: { ...read.input, max_results: 5 } }), /аргументы/);
+});
+
+test('before and after discover only the current Worker process session and a unique matching read', t => {
+  const f = fixture(t, 'claude-depot', 'handoff', 'probe');
+  delete f.env.CLAUDE_SESSION_ID;
+  const before = () => f.run([wb, 'before', '--target', f.before[3], '--role', 'handoff']);
+  const launch = ok(before());
+  assert.equal(launch.order, f.call.input.prompt);
+  assert.equal(launch.session, session);
+  assert.equal(launch.read, 'read');
+  const duplicate = use('duplicate', linear + 'get_project', { query: project });
+  f.parent.push(duplicate, answer(duplicate.id, record));
+  f.sync();
+  refused(before(), /однозначн/, 1);
+  ok(f.launch());
+  f.parent.splice(-2);
+  f.parent.push(f.call);
+  f.action(use('own', linear + 'get_project', { query: project }), record);
+  ok(f.run([wb, 'after', '--agent', f.agent, '--name', f.role.name]));
+  for (const wrong of [{ pid: 9876 }, { procStart: 1 }, { cwd: '/elsewhere' }, { sessionId: 'other' }]) {
+    write(f.sessionFile, { ...f.registration, ...wrong });
+    refused(f.launch(), /сесси|процесс/, 1);
+  }
 });

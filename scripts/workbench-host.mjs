@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { processStartEpoch } from './runtime.mjs';
 
 export const home = os.homedir();
 export const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
@@ -37,22 +38,44 @@ function ancestors() {
     } catch { break; }
     const match = /^(\d+)\s+(.+)$/.exec(line);
     if (!match || Number(match[1]) === pid) break;
-    chain.push(process.platform === 'darwin' ? executable(pid, match[2]) : match[2]);
+    chain.push({ pid, file: process.platform === 'darwin' ? executable(pid, match[2]) : match[2] });
     pid = Number(match[1]);
   }
   return chain;
 }
 
-export function hostKind(cwd = fs.realpathSync('.'), chain = ancestors()) {
-  const worker = chain.some(file => [home + '/Applications', '/Applications'].some(dir =>
-    ['Linear Coding Worker', 'linear-local-coding-worker'].some(bin =>
-      file === dir + '/Linear Coding Worker.app/Contents/MacOS/' + bin)));
-  if (worker) return 'workbench';
+const worker = file => [home + '/Applications', '/Applications'].some(dir =>
+  ['Linear Coding Worker', 'linear-local-coding-worker'].some(bin =>
+    file === dir + '/Linear Coding Worker.app/Contents/MacOS/' + bin));
+
+export function hostKind(cwd = fs.realpathSync('.'), chain = ancestors().map(row => row.file)) {
+  if (chain.some(worker)) return 'workbench';
   if (chain.some(file => /\/(?:Claude|Claude Desktop)\.app\/Contents\/MacOS\/Claude$/.test(file))) return 'desktop';
   if (chain.some(file => /\/(?:Terminal|iTerm2|WezTerm|Ghostty)\.app\/Contents\/MacOS\/(?:Terminal|iTerm2|wezterm-gui|ghostty)$/.test(file) ||
     file === '/usr/bin/login')) return 'cli';
   if (inside(workerDir, cwd)) throw new Error('неизвестен источник запуска в рабочей папке Linear');
   return 'legacy';
+}
+
+// Workbench launches Claude directly. Match the registration for that PID
+// in the current profile and rule out PID reuse, including after a restart.
+export function currentSession(configDir, cwd) {
+  const chain = ancestors();
+  const index = chain.findIndex(row => worker(row.file));
+  if (index < 1) throw new Error('не подтверждён процесс Linear Coding Worker');
+  const { pid } = chain[index - 1];
+  const file = path.join(configDir, 'sessions', pid + '.json');
+  if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() || fs.realpathSync(file) !== file)
+    throw new Error('нет регистрации сессии процесса Claude');
+  const record = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const epoch = processStartEpoch(pid);
+  const stamp = record.procStart;
+  const started = typeof stamp === 'number' ? stamp : typeof stamp === 'string' &&
+    /^\w{3} \w{3} +\d{1,2} \d\d:\d\d:\d\d \d{4}$/.test(stamp) ? Date.parse(stamp + ' UTC')
+    : typeof stamp === 'string' && stamp.endsWith('Z') ? Date.parse(stamp) : NaN;
+  if (!epoch || (started !== epoch && started !== epoch / 1000) || record.cwd !== cwd ||
+    record.pid !== pid || !record.sessionId) throw new Error('регистрация сессии не совпадает с процессом Claude');
+  return record.sessionId;
 }
 
 export function diagnostic(role, error) {

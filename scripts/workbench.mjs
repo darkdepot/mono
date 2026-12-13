@@ -7,7 +7,7 @@ import { parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { verifyAgentModel, sessionTranscript } from './agent-launch.mjs';
 import { buildWorkbenchRoles, checkWorkbenchRole } from './workbench-roles.mjs';
-import { home, root, workerDir, inside, hostKind, diagnostic } from './workbench-host.mjs';
+import { home, root, workerDir, inside, hostKind, currentSession, diagnostic } from './workbench-host.mjs';
 import { available, exactCall, helper, need, replay, requireTools, timeline } from './workbench-log.mjs';
 import { isWrite } from './workbench-linear.mjs';
 import { CONFIG_FILE, readSettings } from './settings.mjs';
@@ -62,14 +62,14 @@ function uniqueDefinition(ctx, name) {
   return { role, file };
 }
 
-function sessionContext(session) {
+function sessionContext(requested) {
   const cwd = fs.realpathSync('.');
-  need(hostKind(cwd) === 'workbench', 'не подтверждён процесс Linear Coding Worker');
-  need(validId(session) && (!process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID === session),
-    'другая сессия Workbench');
   const configDir = fs.realpathSync(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'));
   const profile = ['claude', 'claude-depot'].find(p => configDir === path.join(home, '.' + p));
   need(profile, 'неизвестный профиль');
+  const session = currentSession(configDir, cwd);
+  need(validId(session) && (requested === undefined || requested === session) &&
+    (!process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID === session), 'другая сессия Workbench');
   const file = sessionTranscript(session, cwd, { CLAUDE_CONFIG_DIR: configDir });
   need(file, 'нет журнала текущей сессии');
   const rows = journal(file);
@@ -187,7 +187,7 @@ function inspect(ctx, agent, name, input) {
 export async function guard(name, input) {
   try {
     const deadline = performance.now() + 3000;
-    need(input.hook_event_name === 'PreToolUse' && validId(input.tool_use_id) && validId(input.agent_id),
+    need(input.hook_event_name === 'PreToolUse' && validId(input.session_id) && validId(input.tool_use_id) && validId(input.agent_id),
       'нет идентификатора текущего вызова');
     for (;;) {
       try {
@@ -239,15 +239,24 @@ export function checkLaunch(options, route) {
 export function after({ session, agent, name, call, log, issue }) {
   try {
     const result = inspect(sessionContext(session), agent, name);
-    need((!log || path.resolve(log) === result.path) && (issue ? result.target.issue === issue : result.call === call),
+    need((!log || path.resolve(log) === result.path) && (issue ? result.target.issue === issue : call === undefined || result.call === call),
       'журнал не относится к поручению');
     return result;
   } catch (error) { throw diagnostic(name, error); }
 }
 
 function before(ctx, args, input) {
-  const order = { target: JSON.parse(args.target), read: args.read };
+  const target = JSON.parse(args.target);
   const { bundle, main } = ctx;
+  let read = args.read;
+  if (read === undefined) {
+    const matches = main.events.filter(e => e.type === 'tool_use' && (target.create
+      ? e.name === 'mcp__linear__get_team'
+      : e.name === 'mcp__linear__get_project' && [target.project, target.projectId].includes(e.input.query)));
+    need(matches.length === 1, 'нет однозначного чтения родителя для этого поручения');
+    read = matches[0].id;
+  }
+  const order = { target, read };
   const current = parentScope(ctx, main.events, order);
   if (args.tool) {
     const op = args.tool.slice('mcp__linear__'.length);
@@ -264,7 +273,7 @@ function before(ctx, args, input) {
   available(main, role);
   need(!current.create || args.role === 'idea', 'создание доступно только Idea');
   const { file } = uniqueDefinition(ctx, role.name);
-  return { name: role.name, definition: file, started: new Date(ctx.started).toISOString(),
+  return { session: ctx.session, read, name: role.name, definition: file, started: new Date(ctx.started).toISOString(),
     helpers: role.helpers, order: marker + JSON.stringify(order) };
 }
 

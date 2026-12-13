@@ -53,8 +53,14 @@ export function exactCall(log, id, input) {
   const index = log.events.findIndex(event => event.type === 'tool_use' && event.id === id);
   if (index === -1) throw Object.assign(new Error('текущий вызов ещё не появился в журнале'), { pending: true });
   const call = log.events[index];
-  if (input) need(call.name === input.tool_name && isDeepStrictEqual(call.input, input.tool_input) &&
-    !log.events.some(event => event.tool_use_id === id), 'аргументы или имя текущего вызова изменились');
+  if (input) {
+    // Workbench supplies this one default to the hook after logging ToolSearch.
+    const implicit = call.name === 'ToolSearch' && !Object.hasOwn(call.input, 'max_results') &&
+      input.tool_input?.max_results === 5;
+    const expected = implicit ? { ...call.input, max_results: 5 } : call.input;
+    need(call.name === input.tool_name && isDeepStrictEqual(expected, input.tool_input) &&
+      !log.events.some(event => event.tool_use_id === id), 'аргументы или имя текущего вызова изменились');
+  }
   return { call, prior: log.events.slice(0, index) };
 }
 
