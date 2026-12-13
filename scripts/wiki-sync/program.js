@@ -674,14 +674,21 @@ return (async function wikiSync(testing) {
       return node ? normal(node) : null
     }
 
-    // A record without an address cannot be told from a page that is gone: stop.
-    if (records().some(node => addressOf(node) === "")) return stop("site-unreadable", "a record of the collection " + SETTINGS.collection + " has no address; nothing was written")
+    // A draft named "<address>-copy" or "<address>-copy-<n>" next to the record of a listed
+    // page is the copy Framer makes, left by a run that died before it gave the copy its
+    // work name. It is a work record too, though it carries no time.
+    const listed = new Set(pages.map(page => slugOf(page).toLowerCase()))
+    const strayOf = node => {
+      const found = node.draft === true ? /^(.+)-copy(?:-\d+)?$/.exec(addressOf(node)) : null
+      return found && !listed.has(addressOf(node)) && listed.has(found[1]) && find(found[1]) ? { id: node.id, kind: "unnamed copy", address: found[1] } : null
+    }
+    const strays = () => records().map(strayOf).filter(stray => stray !== null)
 
-    // Other run. A work record younger than ten minutes that this run did not make means
-    // another run is at work or broke off a moment ago: stop before the first write. A
-    // record stamped later than now is not a run at work: it is a leftover.
+    // Other run. A work record stamped less than ten minutes from now, before or after,
+    // that this run did not make means another run is at work or broke off a moment ago:
+    // stop before the first write. Anything further away is a leftover.
     const started = Date.now()
-    const young = workRecords().filter(work => work.time <= started && started - work.time < FRESH)
+    const young = workRecords().filter(work => started - work.time < FRESH && work.time - started < FRESH)
     if (young.length > 0) return stop("other-run", OTHER_RUN)
 
     // ---- Writes: every call that changes the project goes through here ----
@@ -710,49 +717,76 @@ return (async function wikiSync(testing) {
       for (const block of entry.codeBlocks) write("insert", "TextComponentInstance", stamp(), { parent: id + "/" + V.body.id, index: block.index, component: CODE_BLOCK, "$control__code": block.code, "$control__language": block.language })
     }
     const errorText = error => String(error && error.message ? error.message : error)
-    // Set when something this run made could not be taken away: nothing is published.
+    // Set when a page is left in a state that must not reach the visitors: nothing is published.
     let held = false
-    // The record the page at hand has just made and must not leave behind unchecked.
-    let born = null
-    const create = (entry, want, draft) => {
-      const attrs = values(want, entry.html)
+    // The rehearsal record of a page: a draft under a work name, with the page in it.
+    const rehearse = (entry, trial) => {
+      const attrs = values(trial, entry.html)
       attrs.parent = collection.id
-      if (want.section) attrs[K.section] = want.section
-      if (draft) attrs.draft = true
-      const made = write("insert", "CollectionItemNode", stamp(), attrs)
-      born = made.id
-      addCode(made.id, entry)
-      return made.id
+      if (trial.section) attrs[K.section] = trial.section
+      attrs.draft = true
+      return write("insert", "CollectionItemNode", stamp(), attrs).id
     }
-    // Takes away a record this run made. One that stays holds the publication.
+    // Takes away a rehearsal record or a copy this run made. One that stays is a work
+    // record and holds the publication as such.
     const takeBack = (page, id, what) => {
       try {
         if (id && tree.get(id)) write("remove", id)
       } catch (error) {
-        held = true
         fail(page, what + " was not removed: " + errorText(error) + "; nothing is published")
       }
     }
     // A replacement that failed: the spoiled record goes and the copy becomes the real
-    // record with its former title and address.
+    // record with its former title and address. The spoiled record is removed only while
+    // the copy is there to take its place. This never throws: whatever breaks is told in
+    // the failure of the page, after the reason that led here.
     const giveBack = async (page, job, why) => {
-      job.phase = "returning"
-      if (tree.get(job.real)) write("remove", job.real)
-      if (!tree.get(job.copy)) { fail(page, why + " and the copy is gone"); return }
-      const other = find(job.snapshot.slug)
-      if (other && other.id === job.copy) { fail(page, why + "; another run has already returned the record from this copy"); return }
-      if (other) {
-        write("remove", job.copy)
-        fail(page, why + "; another record holds the address now, the copy was removed")
-        return
+      const slug = job.snapshot.slug
+      let note = ""
+      let named = false
+      let checked = "unknown"
+      try {
+        const holder = find(slug)
+        if (!tree.get(job.copy)) {
+          note = "; the copy is gone"
+          if (holder && holder.id === job.real) {
+            held = true
+            note += " and the record keeps what the failed write left; nothing is published"
+          }
+        } else if (holder && holder.id === job.copy) {
+          note = "; another run has already returned the record from this copy"
+        } else if (holder && holder.id !== job.real) {
+          write("remove", job.copy)
+          note = "; another record holds the address now, the copy was removed"
+        } else {
+          if (holder) write("remove", job.real)
+          const former = { draft: job.snapshot.draft }
+          former[K.title] = job.snapshot.title
+          former[K.slug] = job.snapshot.slug
+          write("patch", job.copy, former)
+          named = true
+          checked = differs(await readBack(job.copy), job.snapshot, "record")
+          note = "; the record was returned from its copy"
+          if (checked !== "") {
+            held = true
+            note = "; the returned copy differs from the record before the replacement at " + checked + "; nothing is published"
+          }
+        }
+      } catch (error) {
+        note = (named ? "; the record was returned from its copy and its check broke off: " : "; the return from the copy broke off: ") + errorText(error)
       }
-      const former = { draft: job.snapshot.draft }
-      former[K.title] = job.snapshot.title
-      former[K.slug] = job.snapshot.slug
-      write("patch", job.copy, former)
-      const backAt = differs(await readBack(job.copy), job.snapshot, "record")
-      if (backAt === "") report.restored.push(job.snapshot.slug)
-      fail(page, why + (backAt === "" ? "; the record was returned from its copy" : "; the returned copy differs from the record before the replacement at " + backAt))
+      let now = null
+      try {
+        now = find(slug)
+      } catch (error) {
+        now = null
+      }
+      if (named && now && now.id === job.copy && (checked === "" || checked === "unknown")) report.restored.push(slug)
+      if (!now) {
+        held = true
+        note += "; the page has no record now; nothing is published"
+      }
+      fail(page, why + note)
     }
 
     // 5. Leftovers. Every work record seen here is older than ten minutes: a run broke
@@ -762,13 +796,22 @@ return (async function wikiSync(testing) {
     const wishes = new Map()
     for (const entry of wanted) wishes.set(entry.fields.slug.toLowerCase(), entry)
     const stale = workRecords().sort((one, two) => two.time - one.time)
-    for (const work of stale) {
+    for (const seen of stale) {
       try {
-        if (!tree.get(work.id)) continue
+        // Another run may have been here since the list was read: look again every time.
+        const node = tree.get(seen.id)
+        const work = node ? workOf(node) : null
+        if (!work) continue
         if (work.kind === "draft") { write("remove", work.id); continue }
-        const real = find(work.address)
+        const first = find(work.address)
         const entry = wishes.get(work.address)
-        if (real && entry && differs(await readBack(real.id), wish(entry), "record") === "") { write("remove", work.id); continue }
+        const equal = first && entry ? differs(await readBack(first.id), wish(entry), "record") === "" : false
+        // The read took time. Go on only when the copy and the record are still what they were.
+        const again = tree.get(work.id)
+        if (!again || !workOf(again)) continue
+        const real = find(work.address)
+        if ((real ? real.id : "") !== (first ? first.id : "") || (real && real.id === work.id)) continue
+        if (real && equal) { write("remove", work.id); continue }
         if (real) write("remove", real.id)
         const attrs = { draft: false }
         attrs[K.title] = work.title.replace(COPY_TITLE, "")
@@ -781,7 +824,14 @@ return (async function wikiSync(testing) {
           if (lost) lost.reason = lost.reason.replace("; its record is not touched", "") + "; its record was returned from the copy a broken run left"
         } else fail(null, "record " + work.address + ": the copy left by a broken run did not become the real record again")
       } catch (error) {
-        fail(null, "record " + work.address + ": the " + work.kind + " left by a broken run was not cleared: " + errorText(error))
+        fail(null, "record " + seen.address + ": the " + seen.kind + " left by a broken run was not cleared: " + errorText(error))
+      }
+    }
+    for (const stray of strays()) {
+      try {
+        write("remove", stray.id)
+      } catch (error) {
+        fail(null, "record " + stray.address + ": the unnamed copy left by a broken run was not cleared: " + errorText(error))
       }
     }
 
@@ -790,33 +840,40 @@ return (async function wikiSync(testing) {
     for (const entry of wanted) {
       const page = entry.page
       const job = { phase: "", real: null, copy: null, snapshot: null }
-      born = null
+      let trialId = null
       try {
         const want = wish(entry)
         if (entry.fields.section && want.section === "") { fail(page, "section " + entry.fields.section + " is not among the values of the Section field of the site; the record is not touched"); continue }
         const seen = find(want.slug)
         if (seen && differs(await readBack(seen.id), want, "record") === "") continue
 
-        // Rehearsal: the page on a draft record, read back, compared and removed.
+        // Rehearsal: the page on a draft record under a work name, read back and compared.
         const trial = { title: "wiki-sync draft " + Date.now() + " " + want.title, slug: "wiki-sync-draft-" + want.slug + "-" + Date.now(), section: want.section, order: want.order, summary: want.summary, draft: true, body: want.body }
-        const draftId = create(entry, trial, true)
-        const rehearsed = await readBack(draftId)
-        if (tree.get(draftId)) write("remove", draftId)
-        born = null
+        trialId = rehearse(entry, trial)
+        addCode(trialId, entry)
+        const rehearsed = await readBack(trialId)
         const trialAt = rehearsed === null ? "record" : differs({ section: rehearsed.section, order: rehearsed.order, summary: rehearsed.summary, draft: rehearsed.draft, body: rehearsed.body }, { section: trial.section, order: trial.order, summary: trial.summary, draft: true, body: trial.body }, "record")
-        if (trialAt !== "") { fail(page, "the rehearsal on a draft record differs from the page at " + trialAt + "; the real record is not touched"); continue }
+        if (trialAt !== "") {
+          if (tree.get(trialId)) write("remove", trialId)
+          fail(page, "the rehearsal on a draft record differs from the page at " + trialAt + "; the real record is not touched")
+          continue
+        }
 
         const real = find(want.slug)
         if (!real) {
-          // A new page.
-          const id = create(entry, want, false)
-          const at = differs(await readBack(id), want, "record")
-          if (at === "") { born = null; report.created.push(page); continue }
-          if (tree.get(id)) write("remove", id)
-          born = null
+          // A new page: the checked rehearsal record becomes the real one in one write,
+          // so no record stands at a real address before it was checked.
+          const name = { draft: false }
+          name[K.title] = want.title
+          name[K.slug] = want.slug
+          write("patch", trialId, name)
+          const at = differs(await readBack(trialId), want, "record")
+          if (at === "") { report.created.push(page); continue }
+          if (tree.get(trialId)) write("remove", trialId)
           fail(page, "the new record differs from the page at " + at + "; it was removed")
           continue
         }
+        if (tree.get(trialId)) write("remove", trialId)
 
         // Replacement: a snapshot, a copy, the new text, the check.
         const snapshot = normal(tree.get(real.id))
@@ -834,7 +891,6 @@ return (async function wikiSync(testing) {
         const copyAt = differs({ section: copied.section, order: copied.order, summary: copied.summary, body: copied.body }, { section: snapshot.section, order: snapshot.order, summary: snapshot.summary, body: snapshot.body }, "record")
         if (copyAt !== "" || !WORK_ADDRESS.test(copied.slug)) {
           write("remove", copy.id)
-          job.phase = ""
           fail(page, "the copy made before the replacement differs from the record at " + (copyAt || "record/slug") + "; the real record is not touched")
           continue
         }
@@ -855,17 +911,18 @@ return (async function wikiSync(testing) {
         await giveBack(page, job, "the replacement differs from the page at " + at)
       } catch (error) {
         // A write that broke off leaves nothing of this page half done: a replacement
-        // goes back to its copy at once, a record or a copy just made is taken away.
+        // goes back to its copy at once, a rehearsal record or a copy just made is taken
+        // away. A new record that got its name and could not be checked holds the publication.
         const why = "the write broke off: " + errorText(error)
-        if (job.phase === "replacing") {
-          try {
-            await giveBack(page, job, why)
-          } catch (again) {
-            fail(page, why + "; the return from the copy broke off too: " + errorText(again))
-          }
-        } else {
+        if (job.phase === "replacing") await giveBack(page, job, why)
+        else {
           fail(page, why)
-          takeBack(page, born, "the record this run made")
+          const trial = trialId ? tree.get(trialId) : null
+          if (trial && workOf(trial)) takeBack(page, trialId, "the rehearsal record")
+          else if (trial) {
+            held = true
+            fail(page, "the new record got its name and its check broke off; nothing is published")
+          }
           if (job.phase === "copying") takeBack(page, job.copy, "the copy this run made")
         }
       }
@@ -873,9 +930,11 @@ return (async function wikiSync(testing) {
 
     // 7. Deletion. A record without a page in the list goes only after GitHub confirms
     // that the branch has no such file. The file list is asked for only when needed.
-    const listed = new Set(pages.map(page => slugOf(page).toLowerCase()))
-    if (records().some(node => addressOf(node) === "")) fail(null, "a record of the collection has no address; it stays")
-    const extra = records().filter(node => !workOf(node) && addressOf(node) !== "" && !listed.has(addressOf(node)))
+    // A record without an address cannot be told from a page that is gone: while there is
+    // one, it is named and nothing is deleted.
+    const nameless = records().filter(node => addressOf(node) === "")
+    for (const node of nameless) fail(null, "record " + node.id + " (" + string(node[K.title]) + ") has no address; it stays and no record is deleted in this run")
+    const extra = nameless.length > 0 ? [] : records().filter(node => !workOf(node) && !strayOf(node) && !listed.has(addressOf(node)))
     if (extra.length > 0) {
       let files = null
       try {
@@ -901,7 +960,7 @@ return (async function wikiSync(testing) {
     }
 
     // 8. Publication. A work record that is still in the collection holds it back.
-    const left = workRecords()
+    const left = workRecords().concat(strays())
     if (left.length > 0) fail(null, "work records are left in the collection: " + left.map(work => work.kind + " of " + work.address).join(", ") + "; nothing is published")
     const after = await framer.publishing.status()
     const changed = report.created.length + report.updated.length + report.deleted.length + report.restored.length > 0
