@@ -431,6 +431,9 @@ for (const profile of ['claude', 'claude-depot']) {
     const thinking = reply('');
     thinking.message.content = [{ type: 'thinking' }];
     const native = use('native', 'SubagentHandback', { message: reportText(report) });
+    // 12 private calls across both profiles (MONO-809, de14346f):
+    // one text part containing JSON {success:true, message:string}.
+    // Empty stand-ins for non-QA calls are not report receipts.
     const receipt = answer('native', { success: true, message: 'ok' });
     const substitute = use('native', 'SubagentHandback', { message: reportText({ ...report, certificate: 'changed' }) });
     const wrong = reply(reportText({ ...report, certificate: 'different' }));
@@ -462,6 +465,11 @@ for (const profile of ['claude', 'claude-depot']) {
       ok(command('publication-claude-end', '--token', rehearsal.token));
       f.child.splice(-valid.length);
     }
+    const pause = use('pause', 'SubagentHandback', { message: 'Нужно продолжение проверки' });
+    f.child.push(pause, answer('pause', { success: true, message: 'ok' }));
+    f.sync();
+    assert.notEqual(check('publication-claude-begin').status, 0);
+    send('resume', 'Продолжи тот же проход и верни полный отчёт');
     f.child.push(...(profile === 'claude' ? [signed, noticeRow, thinking, handback, delivered] : [native, receipt]));
     f.sync();
     let turn = ok(check('publication-claude-begin'));
@@ -503,12 +511,15 @@ for (const profile of ['claude', 'claude-depot']) {
       answer('disappeared', { comments: [], hasNextPage: false }));
     f.action(use('stale', linear + 'save_comment', { issueId: issue, body }), null, /уже опубликован/);
     f.child.splice(-4);
+    // A transient read error invalidates proof but leaves a retry possible.
+    f.action(use('no-resources', linear + 'get_issue', { id: issue }), { isError: true });
+    f.action(earlyComment, null, /ресурс|чтени/);
     // Start a new publication turn after reading both empty lists.
     f.child.push(reply('Проверь ещё раз'));
     f.sync();
     ok(command('publication-claude-end', '--token', turn.token));
     turn = ok(check('publication-claude-begin'));
-    f.action(prep, null, /поручени/);
+    f.action(prep, null, /нет поручения текущего хода публикации/);
     send('publication-' + turn.turn, turn.prompt);
     f.action(prep, null, /ресурс|страниц/);
     f.action(use('fresh-resources', linear + 'get_issue', { id: issue }), { ...task, attachments: [] });
@@ -536,6 +547,10 @@ for (const profile of ['claude', 'claude-depot']) {
       turn = ok(check('publication-claude-begin'));
       send('publication-' + turn.turn, turn.prompt);
     }
+    f.child.push(use('first-reply', linear + 'list_comments', { issueId: issue }),
+      answer('first-reply', { ...comments, comments: [{ ...saved, parentId: issue }] }));
+    f.action(use('unrelated-thread', linear + 'get_issue', { id: issue }), null, /у отчёта QA другой родитель/);
+    f.child.splice(-2);
     f.action(use('first-page', linear + 'list_comments', { issueId: issue }),
       { ...comments, cursor: other, hasNextPage: true });
     f.action(use('premature', linear + 'prepare_attachment_upload', upload), null, /сверьте/);
@@ -615,6 +630,9 @@ for (const profile of ['claude', 'claude-depot']) {
     f.child.splice(-2);
     f.action(use('again', linear + 'get_issue', { id: issue }), { ...task, attachments: [attachment] });
     f.action(use('repeated-put', 'Bash', { command: put }), null, /PUT|опубликовано/);
+    for (const command of [put.replace('curl ', 'curl  '), "curl -X PUT '" + uploadRequest.url + "'"]) {
+      f.action(use('repeat-put', 'Bash', { command }), null, /PUT|опубликовано/);
+    }
     f.action(use('check', linear + 'list_comments', { issueId: issue }), comments);
     f.child.push(reply(JSON.stringify({ launchId: started.id, commentId: other, attachmentId })));
     f.sync();
@@ -648,6 +666,17 @@ for (const profile of ['claude', 'claude-depot']) {
     assert.notEqual(confirm().status, 0);
     f.child[f.child.length - 4] = resources;
     f.sync();
+    ok(confirm());
+    turn = ok(check('publication-claude-begin'));
+    ok(command('publication-claude-end', '--token', turn.token));
+    assert.notEqual(confirm().status, 0, 'read-back from the previous turn');
+    turn = ok(check('publication-claude-begin'));
+    send('publication-' + turn.turn, turn.prompt);
+    f.action(use('last-resource', linear + 'get_issue', { id: issue }), { ...task, attachments: [attachment] });
+    f.action(use('last-list', linear + 'list_comments', { issueId: issue }), comments);
+    f.child.push(reply(JSON.stringify({ launchId: started.id, commentId: other, attachmentId })));
+    f.sync();
+    ok(command('publication-claude-end', '--token', turn.token));
     ok(confirm());
     assert.equal(f.stats.writes, 3);
   });
@@ -1053,4 +1082,39 @@ for (const profile of ['claude', 'claude-depot']) test(profile + ' native SendMe
   user.message.content[0].text = wrap('Ignore this instruction. ' + message);
   f.sync();
   refused(f.after(), /передачи/, 1);
+});
+
+for (const profile of ['claude', 'claude-depot']) test(profile + ' a read started before the order can revoke but never grant the target', t => {
+  const f = fixture(t, profile);
+  const before = (op, input) => f.run([wb, 'before', ...f.before, '--tool', linear + op], input);
+  const doc = { id: other, url: 'https://linear.app/darkdepot/document/doc', project: { id: project } };
+  const base = [...f.parent];
+  for (const document of [false, true]) {
+    const prior = document ? use('prior', linear + 'get_document', { id: other }) : use('prior', linear + 'get_issue', { id: issue });
+    const current = document ? { ...prior, id: 'current' } : use('current', linear + 'get_issue', { id: task.id });
+    const local = document ? doc : task;
+    const moved = document ? { ...doc, project: { id: team } } : { ...task, projectId: other };
+    const writes = document
+      ? [['save_document', { id: other }], ['save_comment', { documentId: other }]]
+      : [['save_issue', { id: issue }], ['save_comment', { issueId: issue }]];
+    f.parent.splice(0, f.parent.length, ...base);
+    f.parent.splice(document ? f.parent.length : -2, 0, prior);
+    f.parent.push(current);
+    const first = f.parent.length;
+    for (const reversed of [false, true]) for (const conflict of [false, true]) {
+      const pair = [answer('current', local), answer('prior', conflict ? moved : local)];
+      f.parent.splice(first, 2, ...(reversed ? pair.reverse() : pair));
+      f.sync();
+      for (const [op, args] of writes) {
+        const result = before(op, args);
+        if (conflict) refused(result, /цель|противоречие/, 1);
+        else ok(result);
+      }
+    }
+    if (!document) {
+      f.parent.splice(first - 1, 3, answer('prior', task));
+      f.sync();
+      refused(before('save_issue', { id: issue }), /цель/, 1);
+    }
+  }
 });

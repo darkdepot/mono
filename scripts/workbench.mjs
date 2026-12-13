@@ -282,7 +282,7 @@ function linked(ctx, entry, expected) {
   return { target: replay(prior, { ...caller, bundle: ctx.bundle, target, complete: true }), call, parent: caller.log };
 }
 
-function checkQa(ctx, entry, call, current, expectedLaunch) {
+function checkQa(ctx, entry, call, current, expectedLaunch, publication) {
   const [marker, binding] = call.input.prompt.split(/\r?\n/u);
   const id = /^mono-qa launch: ([\da-f-]+)$/.exec(marker)?.[1];
   const [, scope, head] = /^mono-qa scope: (task|project) ([a-f\d]{40})$/.exec(binding) ?? [];
@@ -298,6 +298,7 @@ function checkQa(ctx, entry, call, current, expectedLaunch) {
     .filter(row => userText(row).trim());
   const messages = instructions.map(userText);
   const matches = prompt => exactMessage(instructions.at(-1), prompt);
+  if (publication) need(matches(publication.prompt), 'нет поручения подтверждаемого хода публикации QA');
   need(messages.some(m => m.split(/\r?\n/u)[0] === marker), 'нет запуска в журнале QA');
   const assigned = messages.slice(1).some(m => m.split(/\r?\n/u).includes('mono-qa check: ' + id) &&
     m.split(/\r?\n/u).includes('mono-qa video: ' + (launch.mainVideo ?? launch.videoOmissionReason)) && /\bmono:qa\b/u.test(m));
@@ -321,7 +322,7 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
   const { target, call, parent } = linked(ctx, entry, expected);
   const verified = proof(ctx, entry);
   const events = current ? [...current.prior, current.call] : log.events;
-  const qa = id === 'qa' && ctx.bundle.mode === 'work' && checkQa(ctx, entry, call, current, launch);
+  const qa = id === 'qa' && ctx.bundle.mode === 'work' && checkQa(ctx, entry, call, current, launch, publication);
   replay(events, { id, role, bundle: ctx.bundle, target, complete: !current, reconcile, ...qa });
   if (ctx.bundle.mode === 'probe') {
     need(events.every(e => !['Glob', 'Grep'].includes(e.name) && (e.name !== 'Read' || e.input.file_path === entry.file)),

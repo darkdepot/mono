@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
+import { verifyReadback } from './workbench-log.mjs';
 import { linearScope } from './workbench-linear.mjs';
 
 const team = '5042d156-099a-4bcd-8880-447b1dea2ebe';
@@ -143,6 +144,8 @@ test('moved parents revoke comment edits, issue links, task and document changes
   s.result('list_comments', { documentId: doc }, { comments: [{ id: doc }] });
   s.result('get_issue', { id: issue }, { ...task, projectId: team });
   s.result('get_document', { id: doc }, { ...record, project: { id: team } });
+  // A delayed response from the previous project must not restore access.
+  s.result('get_document', { id: doc }, record);
   for (const [op, args] of [
     ['save_issue', { id: issue }], ['save_issue', { project, team, parentId: issue }], ['save_document', { id: doc }],
     ['save_comment', { issueId: issue }], ['save_comment', { documentId: doc }],
@@ -184,8 +187,41 @@ test('top-level comment receipts may explicitly return null without relaxing rep
   assert.throws(() => s.result('save_comment', top, { ...saved, parentId: team }));
   assert.throws(() => s.result('save_comment', top, { ...saved, issueId: issue }));
   s.result('list_comments', { projectId: project }, { comments: [saved] });
+  const edit = { id: issue, body: 'updated' };
+  s.check('save_comment', edit);
+  s.result('save_comment', edit, { ...saved, body: edit.body });
+  assert.throws(() => s.result('save_comment', edit, { ...saved, body: edit.body, parentId: team }));
   const reply = { ...top, parentId: issue };
   s.check('save_comment', reply);
   assert.doesNotThrow(() => s.result('save_comment', reply, { ...saved, id: project, parentId: issue }));
   for (const parentId of [null, team]) assert.throws(() => s.result('save_comment', reply, { ...saved, id: project, parentId }));
+});
+
+test('editing a threaded comment must preserve the parent from list_comments', () => {
+  const s = linearScope(target, 'handoff');
+  readProject(s);
+  const thread = { id: issue, parentId: team };
+  s.result('list_comments', { projectId: project }, { comments: [thread] });
+  const edit = { id: issue, body: 'updated' };
+  s.check('save_comment', edit);
+  assert.doesNotThrow(() => s.result('save_comment', edit, thread));
+  assert.throws(() => s.result('save_comment', edit, { ...thread, parentId: null }));
+  assert.throws(() => s.result('save_comment', edit, { ...thread, parentId: project }));
+});
+
+test('short QA publication requires fresh comments and resources after the last write', () => {
+  const launch = { id: 'launch-id', mainVideo: null };
+  const body = 'report ' + launch.id;
+  const verify = events => verifyReadback(events, { commentId: issue, body }, launch);
+  const use = (id, op) => ({ id, type: 'tool_use', name: 'mcp__linear__' + op, input: {} });
+  const answer = (id, value) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(value) });
+  const comments = [use('c', 'list_comments'), answer('c', { comments: [{ id: issue, body }], hasNextPage: false })];
+  const resources = [use('r', 'get_issue'), answer('r', { ...task, attachments: [] })];
+  for (const reset of [[], [{ type: 'instruction' }], [use('write', 'save_comment')]]) {
+    const prefix = reset.length ? [...resources, ...reset] : [];
+    assert.throws(() => verify([...prefix, ...comments]));
+    assert.throws(() => verify([...prefix, ...comments, use('r2', 'get_issue'), answer('r2', task)]));
+    verify([...prefix, ...comments, ...resources]);
+    assert.throws(() => verify([...prefix, ...comments, ...resources, use('r3', 'get_issue'), answer('r3', { isError: true })]));
+  }
 });

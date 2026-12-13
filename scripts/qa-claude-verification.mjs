@@ -48,6 +48,10 @@ function returnedReport(rows, agentId, session, launch) {
       if (launch.workbench && hostNotice(row)) continue;
       const body = messageText(row);
       if (!body.trim()) continue; // Tool results are user-role records, not tasks.
+      // A pause is not a report. Only a new instruction delivered by
+      // the same parent can resume this check after a successful pause.
+      if (handback) throw new Error(incomplete);
+      if (delivered && !reports.length) delivered = false;
       const lines = body.split(/\r?\n/u);
       const check = lines.some(line => line.startsWith('mono-qa check: '));
       if (!launched) {
@@ -72,7 +76,12 @@ function returnedReport(rows, agentId, session, launch) {
         if (only?.type === 'tool_use' && only.name === 'SubagentHandback' && only.id) {
           if (Object.hasOwn(only.input, 'message')) {
             const message = only.input.message;
-            if (typeof message !== 'string' || readFences(message).length !== 1) throw new Error(differs);
+            if (typeof message !== 'string' || !message.trim()) throw new Error(differs);
+            if (!reports.length && !/`{3}|~{3}/u.test(message)) {
+              handback = only.id;
+              continue;
+            }
+            if (readFences(message).length !== 1) throw new Error(differs);
             const sent = fencedReports(message);
             if (sent.length !== 1 ||
                 (reports.length && !isDeepStrictEqual(sent, reports))) throw new Error(differs);

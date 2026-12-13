@@ -2647,6 +2647,9 @@ content or upload credentials. Keep testing writes on synthetic data only.
 Run the final check with the original target and parent read even on an
 empty reply. QA binds the active publication turn to its saved launch,
 then rechecks the finished log and both read-backs on confirmation.
+Conflicting parent reads revoke access to the affected issue or document
+for that order, even when an earlier request completes out of order.
+QA must reread comments and issue resources even for a pass without video.
 
 ## Validation
 

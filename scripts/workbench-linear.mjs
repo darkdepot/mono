@@ -100,10 +100,35 @@ export function linearScope(target, role, launch, publicationBody) {
     resourcesRead = false;
     asset = undefined;
   }
+  function invalidateRead(op) {
+    if (op === 'list_comments') pages = commentPages();
+    if (op === 'get_issue') resourcesRead = false;
+  }
   const otherComments = new Set(), otherProjects = new Set(), otherIssues = new Set(), otherDocuments = new Set();
   const issues = new Map(), documents = new Set(), comments = new Map(), labels = new Set();
+  const threads = new Map();
   function revoke(field, id) {
-    for (const [key, ref] of comments) if (ref === field + '/' + id) comments.delete(key);
+    for (const [key, ref] of comments) if (ref === field + '/' + id) {
+      comments.delete(key);
+      threads.delete(key);
+    }
+  }
+  // A foreign observation is sticky even when made by a parallel call
+  // that predates the order. An older reply cannot restore a binding.
+  function foreignIssue(a, data) {
+    for (const ref of [data.id, data.uuid, a.id]) if (uuid(ref) || issueKey(ref)) foreignIssueRefs.add(ref);
+    for (const [id, key] of issues) if (foreignIssueRefs.has(id) || foreignIssueRefs.has(key)) {
+      issues.delete(id);
+      revoke('issueId', id);
+    }
+    if (uuid(data.uuid)) otherIssues.add(data.uuid);
+  }
+  function foreignDocument(a, data) {
+    for (const id of [data.id, a.id]) if (uuid(id)) {
+      documents.delete(id);
+      revoke('documentId', id);
+      otherDocuments.add(id);
+    }
   }
   const parent = (args, required = true) => {
     const keys = ['projectId', 'documentId', 'issueId'].filter(k => has(args, k));
@@ -207,7 +232,7 @@ export function linearScope(target, role, launch, publicationBody) {
       for (const field of ['id', 'parentId']) if (has(a, field)) {
         need(comments.has(a[field]) && (!ref || comments.get(a[field]) === ref));
       }
-      if (has(a, 'id') && has(a, 'parentId')) need(comments.get(a.id) === comments.get(a.parentId));
+      if (has(a, 'id') && has(a, 'parentId')) need(threads.get(a.id) === a.parentId);
     } else if (op === 'prepare_attachment_upload' || op === 'create_attachment_from_upload') {
       need(target.issueId && a.issue === target.issueId && issues.has(a.issue));
       if (qa) checkResource(a.title ?? a.filename);
@@ -227,14 +252,23 @@ export function linearScope(target, role, launch, publicationBody) {
 
   function destination(op, a, data) {
     if (!data || typeof data !== 'object') return;
-    // Linear can spell an absent thread parent as null on creation.
-    const topLevel = op === 'save_comment' && !has(a, 'id') && !has(a, 'parentId');
-    for (const [field, expected] of Object.entries({ projectId: project, teamId: team, issueId: a.issueId ?? a.issue,
-      documentId: a.documentId, parentId: topLevel ? null : a.parentId })) {
-      if (has(data, field)) need(data[field] === expected);
+    // Linear returns parentId:null at the top level. An edit by id
+    // inherits both the container and the thread from list_comments.
+    const expected = { projectId: project, teamId: team, issueId: a.issueId ?? a.issue,
+      documentId: a.documentId, parentId: a.parentId };
+    if (op === 'save_comment') {
+      expected.parentId = a.parentId ?? null;
+      if (has(a, 'id')) {
+        const [field, value] = comments.get(a.id).split('/');
+        expected[field] = value;
+        expected.parentId = threads.get(a.id);
+      }
+    }
+    for (const [field, value] of Object.entries(expected)) {
+      if (has(data, field)) need(data[field] === value);
     }
     if (data.project?.id) need(data.project.id === project);
-    if (data.issue?.id) need(data.issue.id === (a.issue ?? a.issueId));
+    if (data.issue?.id) need(data.issue.id === expected.issueId);
     if (op === 'create_attachment_from_upload') {
       for (const key of ['assetUrl', 'url']) if (has(data, key)) need(sameAsset(a.assetUrl, data[key]));
       if (has(data, 'title')) need(data.title === a.title);
@@ -271,20 +305,15 @@ export function linearScope(target, role, launch, publicationBody) {
       confirmed = true;
     } else if (op === 'get_issue') {
       if (!qa && !issueOnly && !target.issueId && data.projectId !== project) {
-        // One contradictory observation revokes both identities for this
-        // assignment, irrespective of the order of parallel responses.
-        for (const ref of [data.id, data.uuid, a.id]) if (uuid(ref) || issueKey(ref)) foreignIssueRefs.add(ref);
-        for (const [id, key] of issues) if (foreignIssueRefs.has(id) || foreignIssueRefs.has(key)) {
-          issues.delete(id);
-          revoke('issueId', id);
-        }
-        if (uuid(data.uuid)) otherIssues.add(data.uuid);
-        return;
+        return foreignIssue(a, data);
       }
       need(issueKey(data.id) && uuid(data.uuid) && [data.id, data.uuid].includes(a.id) &&
         (!target.issueId || (data.id === target.issue && data.uuid === target.issueId)) &&
         data.projectId === project && data.teamId === team && local(data.url, 'issue'));
-      if (foreignIssueRefs.has(data.uuid) || foreignIssueRefs.has(data.id)) return;
+      if (foreignIssueRefs.has(data.uuid) || foreignIssueRefs.has(data.id)) {
+        need(!target.issueId);
+        return;
+      }
       need(!issues.has(data.uuid) || issues.get(data.uuid) === data.id);
       for (const [id, key] of issues) need(key !== data.id || id === data.uuid);
       otherIssues.delete(data.uuid);
@@ -303,28 +332,26 @@ export function linearScope(target, role, launch, publicationBody) {
       }
     } else if (op === 'get_document') {
       if ((data.projectId ?? data.project?.id) !== project) {
-        for (const id of [data.id, a.id]) {
-          documents.delete(id);
-          revoke('documentId', id);
-        }
-        if (uuid(data.id)) otherDocuments.add(data.id);
-        return;
+        return foreignDocument(a, data);
       }
       need(uuid(data.id) && data.id === a.id && local(data.url, 'document'));
       const owner = data.projectId ?? data.project?.id;
       need(owner === project && (!data.project?.id || data.project.id === owner));
-      otherDocuments.delete(data.id);
-      documents.add(data.id);
+      if (!otherDocuments.has(data.id)) documents.add(data.id);
     } else if (op === 'list_comments') {
       const ref = parent(a);
       if (qa) pages.append(a, data);
       for (const item of data.comments) {
         need(uuid(item.id) && (!comments.has(item.id) || comments.get(item.id) === ref));
-        comments.set(item.id, ref);
         if (qa && nonempty(item.body)) {
           if (launch && item.body.includes(launch.id)) need(item.parentId == null, 'у отчёта QA другой родитель');
           seenBodies.add(item.body);
         }
+        const thread = item.parentId ?? null;
+        need((thread === null || uuid(thread)) && (!threads.has(item.id) || threads.get(item.id) === thread),
+          'не подтверждён родитель комментария');
+        threads.set(item.id, thread);
+        comments.set(item.id, ref);
       }
     } else if (qa && op === 'save_comment') {
       seenBodies.add(a.body);
@@ -369,11 +396,15 @@ export function linearScope(target, role, launch, publicationBody) {
   function outside(op, a, data) {
     if (op === 'get_project' && data.uuid !== project && uuid(data.uuid) && [data.id, data.uuid].includes(a.query)) {
       otherProjects.add(data.uuid);
-    } else if (op === 'get_issue' && data.uuid !== target.issueId && uuid(data.uuid) && [data.id, data.uuid].includes(a.id)) {
-      otherIssues.add(data.uuid);
+    } else if (op === 'get_issue') {
+      if (data.projectId !== project || data.teamId !== team || !local(data.url, 'issue') ||
+          ![data.id, data.uuid].includes(a.id) || !issueKey(data.id) || !uuid(data.uuid)) {
+        foreignIssue(a, data);
+        need(!target.issueId || !(foreignIssueRefs.has(target.issueId) || foreignIssueRefs.has(target.issue)));
+      } else if (data.uuid !== target.issueId && !issues.has(data.uuid)) otherIssues.add(data.uuid);
     } else if (op === 'get_document' && uuid(data.id) && a.id === data.id &&
         (data.projectId ?? data.project?.id) !== project) {
-      otherDocuments.add(data.id);
+      foreignDocument(a, data);
     } else if (op === 'list_comments' && unrelated(op, a) && Array.isArray(data.comments)) {
       for (const item of data.comments) if (uuid(item.id) && !comments.has(item.id)) otherComments.add(item.id);
     }
@@ -384,7 +415,7 @@ export function linearScope(target, role, launch, publicationBody) {
       otherIssues.has(a.issueId ?? a.issue ?? (op === 'save_issue' ? a.id : null)) ||
       otherDocuments.has(a.documentId ?? (op === 'save_document' ? a.id : null));
   }
-  return { check, checkUpload, result, reference, outside, unrelated, destination, newTurn, get pages() { return pages; }, initial: () => qa || issueOnly ? 'get_issue' : project ? 'get_project' : 'get_team',
+  return { check, checkUpload, result, reference, outside, unrelated, destination, newTurn, invalidateRead, get pages() { return pages; }, initial: () => qa || issueOnly ? 'get_issue' : project ? 'get_project' : 'get_team',
     ready: () => confirmed || (teamConfirmed && !attempted),
     target: () => confirmed && creating ? { project: key, projectId: project } : target };
 }

@@ -210,14 +210,18 @@ function requireClaudeVerification(identity, launch, dir, reportDigest) {
   return publicationDigest(bytes);
 }
 
+function turnPrompt(launch, dir, turn) {
+  const bodyFile = path.join(dir, `publish-${launch.id}-${turn.turn}`, 'body.md');
+  return qaPublicationPrompt({ launch, bodyFile });
+}
+
 // The hook is read-only. Only the ordinary publication flow can open a turn.
 export function checkWorkbenchPublication(identity, launch, agentId, op, args, matches) {
   const paths = files(identity.root, launch.issue, launch.head, launch.scope);
   const turn = readOptional(publicationTurnFile(identity));
   need(turn?.agentId === agentId && text(turn.active), 'нет активного хода публикации QA');
   requireClaudeVerification(identity, launch, paths.dir, publicationDigest(fs.readFileSync(paths.report)));
-  const bodyFile = path.join(paths.dir, `publish-${launch.id}-${turn.turn}`, 'body.md');
-  need(matches(qaPublicationPrompt({ launch, bodyFile })), 'нет поручения текущего хода публикации QA');
+  need(matches(turnPrompt(launch, paths.dir, turn)), 'нет поручения текущего хода публикации QA');
   if (op === 'save_comment') {
     need(!Object.hasOwn(args, 'id') && !Object.hasOwn(args, 'parentId') && args.body === formatQaPublication(identity),
       'тело публикации отличается от сохранённого отчёта QA');
@@ -442,7 +446,7 @@ export function confirmQaPublication(input) {
         const turn = readOptional(publicationTurnFile(input));
         need(turn && !turn.active && launch.workbench, 'завершите ход публикации Workbench');
         const verified = after({ session: launch.workbench.session, agent: turn.agentId, name: launch.agent, launch,
-          publication: { commentId, attachmentId, body: readUtf8(bodyFile) } });
+          publication: { prompt: turnPrompt(launch, paths.dir, turn), commentId, attachmentId, body: readUtf8(bodyFile) } });
         const result = verifyClaudeQaPassLog(verified.path, turn.agentId, launch, report);
         need(!result.reason, result.reason);
       }
