@@ -493,7 +493,7 @@ return (async function wikiSync(testing) {
   const COPY_TITLE = /^wiki-sync copy \d+ /
   const FRESH = 600000
   // The live site: rounds of reading the pages that came without their text, and the pause between them.
-  const LIVE_ROUNDS = 12
+  const LIVE_ROUNDS = 9
   const LIVE_PAUSE = 10000
   const OTHER_RUN = chars([1080, 1076, 1105, 1090, 32, 1076, 1088, 1091, 1075, 1086, 1081, 32, 1079, 1072, 1087, 1091, 1089, 1082])
 
@@ -712,6 +712,9 @@ return (async function wikiSync(testing) {
       if (entry.page === home && entry.fields.order !== 0) return stop("start-page-order", entry.page + ": the start page must have the order 0 and has " + entry.fields.order + "; nothing was written")
       if (entry.page !== home && entry.fields.order === 0) return stop("start-page-order", entry.page + ": the order 0 belongs to the start page " + home + " alone; nothing was written")
     }
+    // Pages go in reading order: the site links each record to the one added before and
+    // after it, so new records are added in the order of the pages, not of the list.
+    wanted.sort((a, b) => a.fields.order - b.fields.order || (a.page < b.page ? -1 : a.page > b.page ? 1 : 0))
 
     // 4. The site: the collection by name, its fields by name, the publishing state.
     const tree = framer.tree
@@ -1100,34 +1103,44 @@ return (async function wikiSync(testing) {
       }
       const base = report.liveUrl.replace(/[/]+$/, "") + "/"
       const addressOfPage = entry => (entry.page === home ? "" : "wiki/" + entry.fields.slug.toLowerCase())
-      const targets = checked.map(entry => ({ entry, address: addressOfPage(entry), html: null, shape: null }))
-      if (report.deleted.length > 0 && !targets.some(target => target.address === "")) targets.push({ entry: null, address: "", html: null, shape: null })
+      const want = entry => {
+        const counts = entry.counts
+        return { headings: counts.headings, tables: counts.tables, tableRows: counts.tableRows, codeBlocks: counts.codeBlocks, firstParagraph: counts.firstParagraph, cellTexts: counts.cellTexts, codeTexts: counts.codeTexts }
+      }
+      const linked = html => report.deleted.filter(address => html.includes("wiki/" + address + '"'))
+      const targets = checked.map(entry => ({ entry, menu: entry.page === home && report.deleted.length > 0, address: addressOfPage(entry), html: null, shape: null }))
+      if (report.deleted.length > 0 && !targets.some(target => target.address === "")) targets.push({ entry: null, menu: true, address: "", html: null, shape: null })
+      // Settled: the page came with its text, matches its file and, for the start page after a
+      // removal, no longer links to the removed records. Right after a publication Framer serves
+      // an empty shell or the page of the publication before for a few seconds, so a page that
+      // is not settled is read again in the next round.
+      const settled = target => target.shape !== null && (!target.entry || differs(target.shape, want(target.entry), "page") === "") && (!target.menu || linked(target.html).length === 0)
       for (let round = 0; round < LIVE_ROUNDS; round++) {
-        const waiting = targets.filter(target => target.shape === null)
+        const waiting = targets.filter(target => !settled(target))
         if (waiting.length === 0) break
         if (round > 0) await pause(LIVE_PAUSE)
         await Promise.all(waiting.map(async target => {
           try {
             const answer = await net(base + target.address + "?wiki-sync=" + Date.now() + "-" + round)
             const html = answer && answer.ok === true ? await answer.text() : null
-            if (typeof html === "string") { target.html = html; target.shape = liveShape(html) }
+            const shape = typeof html === "string" ? liveShape(html) : null
+            // An answer without the text layer does not replace a full page read before.
+            if (shape !== null || target.shape === null) { target.html = html; target.shape = shape }
           } catch (error) {
-            target.shape = null
+            // A refused request leaves what was read before.
           }
         }))
       }
       for (const target of targets) {
         if (!target.entry) continue
         if (target.shape === null) { differences.push({ page: target.entry.page, reason: "the page did not open with its text" }); continue }
-        const counts = target.entry.counts
-        const want = { headings: counts.headings, tables: counts.tables, tableRows: counts.tableRows, codeBlocks: counts.codeBlocks, firstParagraph: counts.firstParagraph, cellTexts: counts.cellTexts, codeTexts: counts.codeTexts }
-        const at = differs(target.shape, want, "page")
+        const at = differs(target.shape, want(target.entry), "page")
         if (at !== "") differences.push({ page: target.entry.page, reason: "the text differs from the file at " + at })
       }
       if (report.deleted.length > 0) {
         const start = targets.find(target => target.address === "")
         if (!start.shape) differences.push({ page: null, reason: "the start page did not open, so the menu was not checked" })
-        else for (const address of report.deleted) if (start.html.includes("wiki/" + address + '"')) menu.push(address)
+        else for (const address of linked(start.html)) menu.push(address)
       }
       return { differences, menu }
     }
