@@ -1886,16 +1886,26 @@ test('Workbench manual upgrade cannot roll back to an incompatible pointer and a
   checkInstalled(f, '1.3.0');
 });
 
-test('Workbench release rereads both installed trees and the active Codex place', async t => {
+test('Workbench release rereads all installed trees and the active Codex place', async t => {
   const f = workbenchFixture(t);
   const result = await f.run();
   assert.equal(result.outcome, 'installed');
-  for (const folder of Object.values(result.workbench.packRoots)) {
+  for (const folder of result.places.flatMap(p => p.folders)) {
     const file = path.join(folder, 'scripts/workbench.mjs'), original = fs.readFileSync(file);
     fs.appendFileSync(file, '// changed');
     assert.match(releaseCheck(f, result).stderr, /workbench.mjs/);
     fs.writeFileSync(file, original);
   }
+  const file = f.progress('1.2.0'), original = read(file);
+  const partial = { ...result, places: result.places.filter(p => p.kind !== 'codex') };
+  atomicJson(file, { ...original, places: partial.places });
+  assert.match(releaseCheck(f, partial).stderr, /Codex|состав/);
+  atomicJson(file, original);
+  const config = read(f.options.config);
+  atomicJson(f.options.config, { ...config, projectName: 'Other' });
+  assert.match(releaseCheck(f, result).stderr, /продукт/);
+  atomicJson(f.options.config, config);
+  assert.equal(releaseCheck(f, result).status, 0);
   assert.notEqual((await f.run({ removePlaces: [f.env.CODEX_HOME] })).outcome, 'installed');
 });
 

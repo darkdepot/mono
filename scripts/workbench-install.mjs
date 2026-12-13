@@ -316,6 +316,8 @@ function checkReady(location, release) {
     'не совпадают комплект и запись установки');
   if (release) {
     const { installed } = release;
+    const sites = rows => canonical(rows.map(({ kind, place }) => [kind, place]));
+    requireState(sites(progress.places) === sites(progress.workbench.places), 'изменился состав мест установки');
     requireState(sha === release.sha && version === release.version && progress.outcome === 'installed' &&
       canonical(progress.places) === canonical(installed.places) && installed.workbench &&
       canonical(ready) === canonical(installed.workbench), 'не совпадают выпуск, отчёт и установленный комплект');
@@ -333,16 +335,16 @@ function checkReady(location, release) {
   checkWorkbenchProfiles(ready, home, sha, progress.places);
   const released = progress.workbench.release;
   const expected = { tree: new Map(released.tree), algorithm: released.algorithm };
-  for (const folder of Object.values(ready.packRoots)) {
-    directory(folder);
-    verifyTree(folder, expected, 'claude');
-  }
-  if (release) {
-    const folder = codex.folders[0];
-    directory(folder);
-    verifyTree(folder, expected, 'codex');
-    requireState(JSON.parse(contents(path.join(folder, '.codex-marketplace-install.json')))?.revision === sha,
-      'изменилась версия Codex');
+  for (const place of progress.places) {
+    if (!release && !dirs.includes(place.place)) continue;
+    requireState(place.verified && place.actual === version && place.folders.length > 0, 'изменился состав установки');
+    for (const folder of place.folders) {
+      directory(folder);
+      verifyTree(folder, expected, place.kind);
+      if (place.kind === 'codex')
+        requireState(JSON.parse(contents(path.join(folder, '.codex-marketplace-install.json')))?.revision === sha,
+          'изменилась версия Codex');
+    }
   }
   for (const [index, profile] of profiles.entries()) {
     const bundle = buildWorkbenchRoles({ productRoot, profile, hookRoot: path.join(root, 'hooks') });

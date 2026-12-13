@@ -746,8 +746,12 @@ export async function installPack(input, overrides = {}) {
             if (rollback && place.workbench) {
               const records = recovery.find(row => row.place === place.place).profileRecords;
               if (records.every(row => row.entry?.source?.repo === 'darkdepot/mono' && row.entry.source.ref === undefined)) {
-                restorePins(records);
-                if (canonical(profilePins(place)) !== canonical(records)) throw new Error('Workbench: профиль не восстановлен');
+                const current = profilePins(place);
+                for (const row of current) {
+                  if (row.entry.source.ref === desired.tag) delete row.entry.source.ref;
+                }
+                if (canonical(current) !== canonical(profilePins(place))) restorePins(current);
+                if (canonical(profilePins(place)) !== canonical(current)) throw new Error('Workbench: профиль не восстановлен');
               }
             }
           } catch (error) { if (!rollback || error.waiting) throw error; errors.push(`${place.place}: ${error.message}`); }
