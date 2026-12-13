@@ -249,7 +249,7 @@ for (const profile of ['claude', 'claude-depot']) {
     const foreign = f.role.bytes.replace(/^hooks: .+$/m, 'hooks: {"PreToolUse":[]}');
     f.installed(f.definition('qa'), foreign);
     refused(launch(), /qa/, 1);
-    assert.equal(fs.existsSync(path.join(dir, 'task-launch.json')), false);
+    assert.equal(fs.existsSync(path.join(qa.dir, 'task-launch.json')), false);
     f.installed(f.definition('qa'), f.role.bytes);
     const opened = ok(launch());
     const started = opened.launch;
