@@ -728,7 +728,8 @@ for (const profile of ['claude', 'claude-depot']) {
     ok(command('publication-claude-end', '--token', turn.token));
     ok(confirm());
     for (const change of [{ projectId: other }, { teamId: other }, { id: 'MONO-2' }, { uuid: team }]) {
-      f.parent.push(use('independent', linear + 'get_issue', { id: task.id }), answer('independent', { ...task, ...change }));
+      f.parent.push(use('independent', linear + 'get_issue', { id: task.id }),
+        answer('independent', { ...task, attachments: [attachment], ...change }));
       f.sync();
       assert.notEqual(confirm().status, 0, 'parent disagrees with the QA issue identity');
       f.parent.splice(-2);
@@ -1355,7 +1356,7 @@ for (const profile of ['claude', 'claude-depot']) {
     for (const resume of [false, true]) {
       if (resume) f.finish();
       for (const query of [project, record.id, other]) for (const response of [
-        { ...answer('retry', {}), is_error: true }, answer('retry', { error: 'denied' }),
+        { ...answer('retry', {}), is_error: true }, { ...answer('retry', record), is_error: true }, answer('retry', { error: 'denied' }),
         { ...answer('retry', {}), content: 'unreadable' },
       ]) {
         const start = f.parent.length;
