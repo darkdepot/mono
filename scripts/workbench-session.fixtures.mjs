@@ -239,7 +239,10 @@ test('observed QA response shapes allow a rotating query only for the exact Line
   const prepare = data => s.result('prepare_attachment_upload', upload, data);
   const create = { issue, title: upload.filename, assetUrl };
   const attach = data => s.result('create_attachment_from_upload', create, data);
-  for (const wrong of [{ issueId: other }, { issueId: undefined }, { uploadRequest: { ...uploadRequest, method: 'GET' } },
+  const missing = { ...prepared };
+  delete missing.issueId;
+  assert.throws(() => prepare(missing));
+  for (const wrong of [{ issueId: other }, { uploadRequest: { ...uploadRequest, method: 'GET' } },
     { uploadRequest: { ...uploadRequest, headers: { data: 1 } } },
     ...[{ issue: other }, { title: 'other' }, { assetUrl: created.url }].map(input =>
       ({ finalize: { ...finalize, input: { ...finalize.input, ...input } } }))]) {
