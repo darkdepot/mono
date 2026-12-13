@@ -158,6 +158,12 @@
         "README.md": "31e2b6c4d28e9f407d5f0a2ccc87b0d23cd16b58d2c03cb738a4d222f9db54f1",
         "references/lifecycle.md": "6694fa43f906a029eaadb7bb179be556fa6112721bd9a20f86e9c0ec9ca33fc9"
       }
+    },
+    "docs/reference/trial.md": {
+      "version": "0.72.0",
+      "sources": {
+        "HANDBOOK.md#documentation-map": "0954ea7e927dd9c63f18edfeeec349f5e9b2f5af5025067a5a5fb725de6c42f0"
+      }
     }
   }
 }
