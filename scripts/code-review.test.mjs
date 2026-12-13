@@ -174,6 +174,13 @@ test('PR remarks enter the round as open findings; a fix closes only when the ch
  const ci={...proof,head:'b'.repeat(40),prRemarks:[],review:{...proof.review,spent:false}};
  assert.equal(verifiesGreptileFix(ci,issue,ci.head,sha=>sha===h?proof:null),true);
  assert.equal(verifiesGreptileFix(ci,issue,ci.head,()=>null),false);
+ const reused={...proof,review:{...proof.review,spent:false,reusedFrom:'prior'}};
+ assert.equal(verifiesGreptileFix(reused,issue,h),true);
+ const strict=structuredClone(ci);
+ strict.review.spent=true;
+ strict.review.record.findings[0].lastCheckedHead=ci.head;
+ strict.review.record.rounds.push({head:ci.head,number:2,findingKeys:[seeded.key]});
+ assert.equal(verifiesGreptileFix(strict,issue,ci.head,()=>reused),true);
  assert.equal(verifiesGreptileFix(ci,{...issue,comment:{body:'edited'}},ci.head,()=>proof),false);
  const dismissed=await runReviewRound({...f.request,remarks:[remark()]},responder({verdicts:[verdict({outcome:'rejected',closed:false})]}));
  assert.equal(dismissed.outcome,'not-converged','a remark sent as fixed is not dismissed in the round; that is the read-only pass\'s job');

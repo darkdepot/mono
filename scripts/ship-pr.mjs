@@ -15,7 +15,7 @@ import { runRemarkCheck, remarkDigest } from './code-review.mjs';
 import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER, urgentRemark } from './pr-publications.mjs';
 import { clipRemark, commentId, greenShipHistory, lateRemarks, replyJournal, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { GREPTILE_CHECK, greptileModeAtBase, checkName, greptileAppCheck, greptileActivity, greptileDecisionInput,
-  urgentGreptileReply, waitingForGreptile, withGreptileDecision, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
+  urgentGreptileReply, threadEvidence, waitingForGreptile, withGreptileDecision, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
 
 export { pushesTo, readPrPublications, SHIP_MARKER };
 const requireThat = (condition, message) => { if (!condition) throw new Error(message); };
@@ -200,11 +200,13 @@ export function collectRemarks({ snapshot, reviewComments = [], issueComments = 
     }
     if (!urgent && !BOT(first.author?.login)) continue;
     const source = 'bot';
-    const body = comments.filter(comment => !marked(comment.body)).map(comment => comment.body).join('\n\n');
+    const original = [rest?.original_commit_id, rest?.commit_id].find(sha => /^[a-f0-9]{40}$/.test(sha ?? ''));
+    const evidence = threadEvidence(comments);
+    const body = evidence.map(comment => comment.body).join('\n\n');
     remarks.push({ id: remarkId(thread.id), source, file: rest?.path ?? '(pr)', line: rest?.line ?? rest?.original_line ?? 1, title: firstLine(urgent?.body ?? first.body),
-      body: clip(body, 4000), urgent: !!urgent || urgentRemark(first.body), head: /^[a-f0-9]{40}$/.test(rest?.commit_id ?? '') ? rest.commit_id : head,
+      body: clip(body, 4000), urgent: !!urgent || urgentRemark(first.body), head: original ?? head,
       // Ship's own replies in the thread do not change the remark it answers.
-      digest: digest(comments.filter(comment => !marked(comment.body)).map(comment => [comment.id, comment.body])) });
+      digest: digest(evidence.map(comment => [comment.id, comment.body])) });
   }
   for (const comment of (snapshot.botComments ?? []).filter(comment => !skipped.has(commentId(comment)))) remarks.push({ id: remarkId(comment.id), source: 'bot', file: '(pr)', line: 1, title: firstLine(comment.body),
     body: clip(comment.body, 4000), urgent: urgentRemark(comment.body), head: /^[a-f0-9]{40}$/.test(comment.head ?? '') ? comment.head : head, digest: digest({ body: comment.body, updatedAt: comment.updatedAt ?? null }) });

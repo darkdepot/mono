@@ -1449,7 +1449,7 @@ test('ship-next-attempt-after-fix: new gate window retains task bot outcome acro
     const gate = path.join(scripts, 'gate.mjs');
     // Isolate GitHub and sealed-preflight I/O; run the actual window/state loop.
     let source = fs.readFileSync(gate, 'utf8');
-    source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode, managed: decisionMode && request.preflight.pins && request.preflight });', 'const snapshot = readJson(request.fixtureSnapshot);');
+    source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode, managed: decisionMode && !!request.preflight.pins });', 'const snapshot = readJson(request.fixtureSnapshot);');
     source = source.replace('const proof = await verifyPreflight(request.preflight, snapshot);', 'const proof = { receipt: { path: "fixture-sealed-proof" } };');
     const call = 'await publishGreptileCall(callArgs)';
     assert.ok(source.includes(call), 'fixture must replace Greptile publication before loading the gate');
@@ -1925,7 +1925,7 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   fs.cpSync(path.dirname(fileURLToPath(import.meta.url)), scripts, { recursive: true });
   const gate = path.join(scripts, 'gate.mjs');
   let source = fs.readFileSync(gate, 'utf8');
-  source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode, managed: decisionMode && request.preflight.pins && request.preflight });',
+  source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode, managed: decisionMode && !!request.preflight.pins });',
     'const snapshot = request.snapshot();');
   source = source.replace('const proof = await verifyPreflight(request.preflight, snapshot);', 'const proof = { receipt: { path: "fixture-sealed-proof" } };');
   const callSource = 'publishGreptileCall(callArgs)';
@@ -1995,7 +1995,7 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   await assert.rejects(shipGate({ ...req, github: () => { throw new Error('failed before POST'); } }), /failed before POST/);
   assert.ok(!JSON.parse(fs.readFileSync(stateFile)).greptilePublishingHead);
   await assert.rejects(shipGate({ ...req, github: (...args) => {
-    if (args.includes('POST')) throw Object.assign(new Error('rejected'), { stderr: 'gh: forbidden (HTTP 403)\n' });
+    if (args.includes('POST')) throw Object.assign(new Error('rejected'), { stderr: 'gh: forbidden (HTTP 403)\nSee the API docs.\n' });
     return github(...args);
   } }), /rejected/);
   assert.ok(!JSON.parse(fs.readFileSync(stateFile)).greptilePublishingHead);

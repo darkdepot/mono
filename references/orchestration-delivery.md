@@ -489,7 +489,7 @@ The task's own release fragment (`<landing.changelog.fragmentDir>/<KEY>.md`) is 
 ## Review rounds
 
 A collection runs one read-only review round on the committed head (the reviewer;
-a checker of another family only for P0/P1 of a risky task) and writes one `gate-review-v3`
+a checker of another family for risky P0/P1 findings and urgent managed on-demand bot remarks) and writes one `gate-review-v3`
 receipt with `verification.exitCode: null`: the worker runs the full product
 verification and sends `workerVerification {head, exitCode}`; the receipt passes
 only with exit 0 on its head. Receipts of older attempts keep their sandbox verification.
@@ -529,7 +529,8 @@ outside the role timer and the gate's stuck ceiling and never yields `not-review
 
 The worker fixes open findings and requests the next round. The strict path's
 `ROUND_LIMIT` warns after two rounds. The fast path spends one round per
-contract and verifies subsequent fixes, on the host when pinned. A task change
+contract plus checked rounds for urgent managed on-demand bot remarks. It verifies
+subsequent fixes on the host when pinned. A task change
 permits a new fast-path round even on the same head. A blocking finding gets a
 checked fix. Each round after the first reads fixes and open findings, the
 files named in a task change and reviewed files rewritten by more than half.

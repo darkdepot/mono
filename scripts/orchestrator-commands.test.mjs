@@ -2982,13 +2982,16 @@ test('MONO-780: Ship rechecks PR-wide calls under lock and only manual risk can 
   assert.equal((await call(risk.reason)).posted, true);
   assert.equal((await call(risk.reason)).posted, false);
   assert.equal(publications().calls.length, 2);
-  assert.equal(greptilePublications(comments, 'other', 'author', who => who === 'leader').calls.length, 2);
+  assert.equal(greptilePublications(comments, 'other', 'author', true).calls.length, 2);
   assert.equal(greptilePublications(comments, 'other', 'author').calls.length, 0);
   const third = { ...args.binding, attempt: 'MONO-596-a3' };
   await assert.rejects(publishGreptileDecision({ ...args, binding: third, ...risk }, io), /already called/);
-  comments.shift(); // remove the first decision and the unrelated legacy call
-  comments.shift();
-  comments.at(-1).user = { login: 'former-worker', id: 99 };
+  const former = { login: 'former-worker', id: 99 };
+  comments[1].user = comments.at(-1).user = former;
+  const managed = input => greptilePublications(input, 'other', 'author', true);
+  assert.equal(managed([comments[1]]).calls.length, 1, 'legacy command, lost permissions');
+  assert.equal(managed([comments.at(-1)]).calls.length, 1, 'scoped command, new evidence directory');
+  assert.equal(managed([{ ...comments[1], body: '@greptileai review' }]).calls.length, 0);
   const revoked = { json: (...args) => args.at(-1).endsWith('/permission') ? { permission: 'read' } : io.json(...args) };
   assert.equal((await publishGreptileCall({ repo, number, head, reason: risk.reason, preflight: request }, revoked)).posted, false);
   const reuse = await publishGreptileDecision({ ...args, binding: third, automatic: true }, revoked);

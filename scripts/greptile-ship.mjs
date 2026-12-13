@@ -3,7 +3,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { atomicJson, digest, readJson, withLock } from './runtime.mjs';
 import { ghJson, readPrIssueComments, SHIP_MARKER, urgentRemark } from './pr-publications.mjs';
-import { writeAccess } from './late-pr-remarks.mjs';
 import { HostRunBusy, hostRunsInProgress, withHostRunLock } from './review-rounds.mjs';
 
 export { greptileModeAtBase } from './settings.mjs';
@@ -22,8 +21,9 @@ const LEGACY_CALL = /^<!-- mono:ship -->\r?\n@greptileai review ([a-f0-9]{40})(?
 const need = (condition, message) => { if (!condition) throw new Error(message); };
 export const checkName = check => check.name ?? check.context;
 export const greptileAuthor = user => AUTHOR.test(user?.login ?? '');
-export const urgentGreptileReply = comments => comments?.findLast(comment =>
-  (greptileAuthor(comment.author) || /^(greptile-apps|greptile)$/.test(comment.author?.login)) && urgentRemark(comment.body));
+const fromGreptile = comment => greptileAuthor(comment.author) || /^(greptile-apps|greptile)$/.test(comment.author?.login);
+export const urgentGreptileReply = comments => comments?.findLast(comment => fromGreptile(comment) && urgentRemark(comment.body));
+export const threadEvidence = comments => comments.filter(comment => fromGreptile(comment) || !comment.body?.includes(SHIP_MARKER));
 export const greptileAppCheck = check => {
   const app = check.checkSuite?.app ?? check.app;
   return check.__typename !== 'StatusContext' && (/^(greptile-apps|greptile)$/.test(app?.slug ?? '') || app?.id === 867647);
@@ -42,7 +42,7 @@ const callBody = (head, reason, scope) =>
   `${SHIP_MARKER}\n<!-- mono:greptile call head=${head} -->\n@greptileai review ${head}\n\nПричина: ${visibleReason(reason)}` + (scope ? `\n\n<!-- mono:greptile scope=${scope} -->` : '');
 const belongsTo = (comment, viewer) => Boolean(viewer && comment.user?.login === viewer);
 
-export function greptilePublications(comments = [], viewer, prAuthor, hasWrite, authorized) {
+export function greptilePublications(comments = [], viewer, prAuthor, managed = false) {
   const decisions = [], calls = [];
   let unmarked = 0;
   for (const comment of comments) {
@@ -54,32 +54,15 @@ export function greptilePublications(comments = [], viewer, prAuthor, hasWrite, 
       const reason = text.replaceAll('&#64;', '@').replaceAll('&lt;', '<').replaceAll('&amp;', '&');
       if (reason.trim() && body === decisionBody({ head, action, reason, scope }))
         decisions.push({ head, action, scope, reason, byViewer: belongsTo(comment, viewer), comment });
-    } else if (call && (belongsTo(comment, viewer) || belongsTo(comment, prAuthor) || authorized?.(call[1], body, decisions) || hasWrite?.(comment.user?.login)) && Number.isFinite(Date.parse(comment.created_at))) {
+    // Count the actual marked command on the PR, even for legacy calls.
+    // Neither changed credentials nor a new evidence directory undo that cost.
+    } else if (call && (managed || belongsTo(comment, viewer) || belongsTo(comment, prAuthor)) && Number.isFinite(Date.parse(comment.created_at))) {
       const scope = /\n<!-- mono:greptile scope=([a-f0-9]{64}) -->$/.exec(body)?.[1];
       calls.push({ head: call[1], at: Date.parse(comment.created_at), ...(scope ? { scope } : {}) });
     } else if (comment.user?.type !== 'Bot' && MENTION.test(body)) unmarked++;
   }
   calls.sort((a, b) => a.at - b.at);
   return { decisions, calls, unmarked };
-}
-
-// Current write permission can disappear. A marked call matching a protected
-// authorization for this PR still counts, even when Ship used another account.
-export function authorizedCall({ evidenceRoot, pins }, repo, number) {
-  return (head, body, decisions) => {
-    const check = () => decisions.some(item => {
-      if (item.head !== head || item.action !== 'call' || item.scope === 'manual') return false;
-      if (![callBody(head, item.reason, item.scope), callBody(head, item.reason)].includes(body)) return false;
-      const file = path.join(evidenceRoot, `${head}.greptile-${item.scope}.json`);
-      if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) return false;
-      const saved = readJson(file);
-      return !saved.pending && saved.action === 'call' && saved.reason === item.reason && saved.commentId === item.comment.id &&
-        saved.commentAuthorId === item.comment.user?.id && saved.binding.repo === repo.toLowerCase() && saved.binding.number === number &&
-        saved.binding.head === head && digest(saved.binding) === item.scope;
-    });
-    // The collector already holds this lock. Ship takes it only for the evidence read.
-    return pins ? withDecisionLock(pins, check) : check();
-  };
 }
 
 function withDecisionLock(pins, run) {
@@ -162,7 +145,7 @@ function api(repo, number, head, { json = ghJson, beforeWrite } = {}) {
   const viewer = () => json('api', 'user');
   return {
     pr, viewer,
-    publications: (prAuthor, login = viewer().login, managed) => greptilePublications(readPrIssueComments(repo, number, json), login, prAuthor, managed ? writeAccess(repo, json) : null, managed && authorizedCall(managed, repo, number)),
+    publications: (prAuthor, login = viewer().login, managed) => greptilePublications(readPrIssueComments(repo, number, json), login, prAuthor, managed),
     post: body => json('api', '--method', 'POST', `repos/${repo}/issues/${number}/comments`, '-f', `body=${body}`),
   };
 }
@@ -185,7 +168,7 @@ export async function publishGreptileDecision({ repo, number, head, action, reas
       'Greptile decision already recorded on this head');
     const viewer = github.viewer();
     need(!file || Number.isSafeInteger(viewer?.id) && viewer.id > 0, 'Greptile decision publication author unconfirmed');
-    const publications = github.publications(pr.user?.login, viewer.login, binding && { evidenceRoot });
+    const publications = github.publications(pr.user?.login, viewer.login, !!binding);
     const existing = publications.decisions.filter(item => item.head === head && item.scope === scope && (file || item.byViewer));
     const reuse = automatic && publications.calls.length > 0;
     need(reuse || !publications.calls.some(call => call.head === head), 'Greptile already called on this head');
@@ -235,7 +218,7 @@ export async function publishGreptileCall({ repo, number, head, reason, oncePerP
   const body = callBody(head, reason, binding && digest(binding));
   return publicationLock(repo, number, () => {
     const pr = github.pr();
-    const publications = github.publications(pr.user?.login, undefined, binding && preflight);
+    const publications = github.publications(pr.user?.login, undefined, !!binding);
     const existing = publications.calls.find(call => oncePerPr || call.head === head);
     if (existing) return { posted: false, at: existing.at };
     need(github.pr().draft === false, 'Greptile call requires leaving draft first');
@@ -244,8 +227,10 @@ export async function publishGreptileCall({ repo, number, head, reason, oncePerP
       let comment;
       try { comment = github.post(body); }
       catch (error) {
-        const status = /\(HTTP (4\d\d)\)\s*$/.exec(error.stderr ?? '')?.[1];
-        if ((status && !['408', '499'].includes(status)) || (error.pid === 0 && error.syscall === 'spawnSync gh')) onRefused?.();
+        let response;
+        try { response = JSON.parse(error.stdout); } catch {}
+        const status = Number(response?.status ?? /\(HTTP (\d{3})\)/.exec(error.stderr ?? '')?.[1]);
+        if ((status >= 400 && status < 500 && ![408, 499].includes(status)) || (error.pid === 0 && error.syscall === 'spawnSync gh')) onRefused?.();
         throw error;
       }
       const at = Date.parse(comment?.created_at);

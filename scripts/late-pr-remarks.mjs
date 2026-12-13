@@ -194,12 +194,14 @@ export function verifiesGreptileFix(receipt, remark, head, previous) {
     item.anchor === `bot ${remark.id}` && item.evidence === clipRemark(remark.comment.body, 4000) &&
     item.status === 'closed' && item.unchecked === false);
   if (!finding) return false;
-  const fixed = finding.lastCheckedHead;
-  const proof = fixed === head ? receipt : previous(fixed);
-  if (!proof?.review?.spent || proof.review.contractDigest !== receipt.review.contractDigest) return false;
-  const round = proof.review.record?.rounds?.at(-1);
-  return round?.head === fixed && proof.prRemarks?.some(item => item.id === remark.id && item.urgent) &&
-    verifiesRemarkFix(proof, remark, fixed, round.number);
+  // A strict round may recheck the closure and move lastCheckedHead.
+  // Find the round given the original remark, including a verified same-head reuse.
+  const rounds = receipt.review.record.rounds.filter(round => round.findingKeys?.includes(finding.key));
+  return rounds.some(round => {
+    const proof = round.head === head ? receipt : previous(round.head);
+    return (proof?.review?.spent || !!proof?.review?.reusedFrom) && proof.review.contractDigest === receipt.review.contractDigest &&
+      proof.prRemarks?.some(item => item.id === remark.id && item.urgent) && verifiesRemarkFix(proof, remark, round.head, round.number);
+  });
 }
 
 function verifiesRemarkFix(receipt, remark, head, number = receipt?.review?.round) {
