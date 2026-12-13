@@ -232,6 +232,8 @@ for (const profile of ['claude', 'claude-depot']) test(profile + ' distinguishes
     f.child.splice(3, 1);
   }
   const first = f.child[0];
+  f.child[0] = { ...first, rowSource: 'unknown' };
+  f.action(write, null, /поручение/);
   f.child[0] = original('edit the project instead');
   f.action(write, null, /поручение/);
   f.finish();
@@ -282,7 +284,7 @@ test('observed QA response shapes allow a rotating query only for the exact Line
   }
   for (const url of ['https://example.invalid/put', 'http://storage.googleapis.com/uploads.linear.app/sample/recording',
     'https://storage.googleapis.com/foreign/sample/recording', 'https://storage.googleapis.com/uploads.linear.app/other',
-    uploadRequest.url + '#other', uploadRequest.url.replace('storage', 'other@storage')]) {
+    uploadRequest.url.split('?')[0] + '?', uploadRequest.url + '#other', uploadRequest.url.replace('storage', 'other@storage')]) {
     assert.throws(() => prepare({ ...prepared, uploadRequest: { ...uploadRequest, url } }));
   }
   const substitute = ['https://uploads.linear.app.evil.invalid/sample/recording', 'https://user@uploads.linear.app/sample/recording',
@@ -403,9 +405,12 @@ for (const profile of ['claude', 'claude-depot']) {
     f.child.splice(4, 1);
     send('assignment', assignment);
     const prompt = f.call.input.prompt;
+    // Both messages agree, but contradict the immutable QA launch.
     f.call.input.prompt = prompt.replace(issue, other);
+    f.child[3] = original(f.call.input.prompt);
     f.action(read, null, /поручение/);
     f.call.input.prompt = prompt;
+    f.child[3] = original(prompt);
     f.action(read, task);
     f.action(use('uuid', linear + 'get_issue', { id: issue }), task);
     f.action(use('early', linear + 'save_comment', { issueId: issue }), null, /активного хода/);
