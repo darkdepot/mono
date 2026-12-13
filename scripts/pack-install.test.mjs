@@ -1878,7 +1878,7 @@ test('Workbench manual upgrade cannot roll back to an incompatible pointer and a
   const conflict = path.join(f.profiles[1], 'agents', releaseBundle(f, 'claude-depot', '1.3.0').roles.handoff.name + '.md');
   fs.writeFileSync(conflict, 'mine');
   const result = await f.run({ tag: 'v1.3.0' });
-  assert.equal(result.outcome, 'stopped', result.reason);
+  assert.equal(result.outcome, 'stopped', result.reason ?? result.outcome);
   assert.equal(read(f.progress('1.3.0')).outcome, undefined);
   assert.equal(fs.readFileSync(conflict, 'utf8'), 'mine');
   fs.renameSync(conflict, path.join(f.tmp, 'edited'));
@@ -1917,7 +1917,7 @@ for (const part of ['config', 'plugins', 'landing/install']) test('Workbench lin
   fs.renameSync(source, outside);
   fs.symlinkSync(outside, source);
   const result = await f.run();
-  assert.equal(result.outcome, 'stopped', result.reason);
+  assert.equal(result.outcome, 'stopped', result.reason ?? result.outcome);
   assert.equal(f.calls().length, 0);
   assert.ok(!fs.existsSync(f.progress('1.2.0')));
 });
@@ -1941,7 +1941,7 @@ test('Workbench restores required places after retirement and repairs missing Co
   const metadata = path.join(initial.places.find(p => p.kind === 'codex').folders[0], '.codex-marketplace-install.json');
   fs.writeFileSync(metadata, '{');
   const repaired = await f.run();
-  assert.equal(repaired.outcome, 'installed', repaired.reason);
+  assert.equal(repaired.outcome, 'installed', repaired.reason ?? repaired.outcome);
   assert.equal(repaired.places.length, 3);
   assert.equal(read(metadata).revision, f.releases['v1.2.0'].sha);
   fs.unlinkSync(metadata);
