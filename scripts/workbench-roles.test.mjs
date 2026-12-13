@@ -82,6 +82,12 @@ for (const profile of ['claude', 'claude-depot']) test(profile + ' pins model, e
     if (role === 'scout' || id === 'discovery-builder') {
       assert.ok(fields.get('disallowedTools').split(', ').includes('Bash'));
     }
+    if (id.endsWith('-code-scout')) assert.doesNotMatch(body, /mcp__mono_code_scout__|git log|gh pr/);
+    if (id === 'handoff') assert.match(body, /mono:review handoff/);
+    if (id === 'qa') {
+      assert.match(body, /launch\.issue/);
+      assert.match(body, /launch\.id/);
+    }
     assert.doesNotMatch(item.bytes, /\{\{|mcp__claude_ai_Linear__/);
     if (allowed.includes('mcp__linear__get_project')) {
       assert.ok(body.includes('ToolSearch({"query":"select:mcp__linear__get_project"})'));
@@ -90,8 +96,9 @@ for (const profile of ['claude', 'claude-depot']) test(profile + ' pins model, e
     assert.equal(checkWorkbenchRole(bundle, item.name, Buffer.from(item.bytes)), item);
   };
   for (const id of stages) {
-    const allowed = id === 'idea' ? linear('get_team get_initiative list_initiatives') : issues;
-    const project = ['idea', 'research', 'handoff'].includes(id) ? linear('save_project') : [];
+    const allowed = id === 'idea' ? linear('get_team get_initiative list_initiatives list_issues get_issue') : issues;
+    const project = ['idea', 'research', 'discovery', 'handoff'].includes(id) ? linear('save_project') : [];
+    if (id === 'research') project.push(...linear('get_status_updates'));
     const web = ['idea', 'research'].includes(id) ? scouts.web.filter(name => name !== 'ToolSearch') : [];
     const connector = id === 'design-wonder' && profile === 'claude-depot'
       ? design[id].map(name => name.replace('mcp__wonder__', 'mcp__claude_ai_Wonder__')) : design[id] ?? [];
@@ -112,6 +119,33 @@ test('a consumer cannot give a later build extra tools by editing an earlier res
   const first = buildWorkbenchRoles(options);
   first.roles['handoff-code-scout'].tools.push('Bash');
   assert.deepEqual(buildWorkbenchRoles(options).roles['handoff-code-scout'].tools, scouts.code);
+});
+
+test('changing the Linear team invalidates every role from the previous checkout settings', t => {
+  const options = fixture(t);
+  const forTeam = linearTeam => {
+    fs.writeFileSync(path.join(options.productRoot, CONFIG_FILE), JSON.stringify({ ...config, linearTeam }));
+    return buildWorkbenchRoles(options);
+  };
+  const previous = forTeam('Mono');
+  const next = forTeam('Other');
+  for (const [id, role] of Object.entries(previous.roles)) {
+    assert.notEqual(next.roles[id].name, role.name);
+    assert.throws(() => checkWorkbenchRole(next, role.name, role.bytes), /Workbench/);
+  }
+});
+
+for (const [role, provider] of Object.entries({
+  'stage-handoff': { id: 'other', endpoint: 'https://example.invalid/v1', credentialEnv: 'TEST_API_KEY' },
+  scout: { id: 'anthropic', endpoint: 'https://example.invalid/v1', credentialEnv: 'TEST_API_KEY' },
+  qa: { id: 'anthropic', endpoint: null, credentialEnv: 'TEST_API_KEY' },
+})) test(role + ' cannot silently lose a custom Claude provider or credential', t => {
+  const options = fixture(t);
+  const roles = { [role]: { engine: 'claude', provider } };
+  fs.writeFileSync(path.join(options.productRoot, CONFIG_FILE), JSON.stringify({ ...config, models: { roles } }));
+  for (const mode of ['work', 'probe']) {
+    assert.throws(() => buildWorkbenchRoles({ ...options, mode }), new RegExp(role + '.*native Claude'));
+  }
 });
 
 test('Agent and Task execute the packaged hook, accepting only this stage’s helpers in work and probe modes', t => {
@@ -146,6 +180,26 @@ test('Agent and Task execute the packaged hook, accepting only this stage’s he
   }
 });
 
+for (const mode of ['work', 'probe']) for (const missing of ['hook', 'node']) {
+  test(`${mode}: a missing ${missing} blocks Agent and Task with exit 2`, t => {
+    const options = fixture(t);
+    const { hook, roles } = buildWorkbenchRoles({ ...options, mode });
+    if (missing === 'node') {
+      fs.mkdirSync(path.dirname(hook.path), { recursive: true });
+      fs.writeFileSync(hook.path, hook.bytes);
+    }
+    const { fields } = definitionParts(roles.handoff.bytes);
+    const [{ hooks }] = JSON.parse(fields.get('hooks')).PreToolUse;
+    for (const tool_name of ['Agent', 'Task']) {
+      const result = spawnSync('/bin/sh', ['-c', hooks[0].command], {
+        input: JSON.stringify({ tool_name, tool_input: { subagent_type: 'general-purpose' } }),
+        env: missing === 'node' ? { PATH: options.productRoot } : process.env,
+      });
+      assert.equal(result.status, 2, tool_name);
+    }
+  });
+}
+
 test('both private probes keep the routes and scoped names without commands, writes or design access', t => {
   const options = fixture(t);
   for (const profile of ['claude', 'claude-depot']) {
@@ -162,10 +216,13 @@ test('both private probes keep the routes and scoped names without commands, wri
       const tools = fields.get('tools').split(', ');
       assert.deepEqual(tools, item.tools);
       assert.ok(tools.length > 0 && tools.every(name => current.tools.includes(name)));
-      const reads = [...scouts.web, ...scouts.code, 'Agent', 'Task', ...linear('get_project get_issue')];
+      const reads = ['ToolSearch', ...scouts.code, 'Agent', 'Task', ...linear('get_project')];
       assert.ok(tools.every(name => reads.includes(name)), id);
       if (stages.includes(id) || id.endsWith('linear-scout')) assert.ok(tools.includes('mcp__linear__get_project'));
-      if (id === 'qa') assert.ok(tools.includes('mcp__linear__get_issue'));
+      if (id === 'qa') {
+        assert.deepEqual(tools, ['Read']);
+        assert.doesNotMatch(item.bytes, /get_issue|mcp__linear__/);
+      }
       for (const helper of item.helpers) assert.ok(body.includes(helper));
       assert.throws(() => checkWorkbenchRole(work, item.name, item.bytes), /Workbench/);
     }

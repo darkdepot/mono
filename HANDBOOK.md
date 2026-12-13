@@ -2589,14 +2589,21 @@ only returns data. Keep the output and any copies of `hook.bytes` at `hook.path`
 and `roles[id].bytes` as `<name>.md` inside the isolated directory. The strings
 are UTF-8, including the final newline. Do not register them in working profiles.
 The fingerprint binds the profile, roots, pack version, templates, policy,
-hook, settings and routes. Use a fresh build for `checkWorkbenchRole(bundle,
+hook, product settings (including the Linear team), choices and routes.
+Only native Claude subscription routes are supported. Use a fresh build for `checkWorkbenchRole(bundle,
 name, bytes)`. A matching file proves its contents only.
 
 The default `work` build describes all roles. Use `design-paper`, `design-wonder`
 or `design-figma` according to the selected tool. Only the built-in
 `mcp__linear__` connection is eligible. Each role lists its exact tools, optional
 subset, model, effort and permitted helpers. Only Discovery can call the
-builder. Pass scout tasks as text since Linear and web scouts cannot read files.
+builder. The Agent and Task hook blocks calls even when Node or the hook file
+is missing. Pass scout tasks as text since Linear and web scouts cannot read files.
+Stages check Git history and PR discussions themselves using paths from the
+code scout. For Handoff the parent runs the independent draft reviewer.
+Handoff still owns both reviews and cannot publish without the required results.
+QA reads the issue by `launch.issue` after receiving the full assignment,
+then checks the returned UUID. `launch.id` identifies the run.
 The observed Workbench catalogs use these exact prefixes. Web search can
 fall back to built-in tools when Exa is absent.
 
@@ -2606,8 +2613,9 @@ fall back to built-in tools when Exa is absent.
 | Claude Depot | `mcp__claude_ai_Wonder__` | `mcp__paper__` | `mcp__claude_ai_Figma__` | `mcp__claude_ai_Exa__` |
 
 The `probe` build keeps the routes and helper boundaries, removes commands,
-design and write access and limits Linear to project reads (issue reads for QA).
-In private chats check only the assigned project and the roles themselves.
+web search, design and write access and limits Linear to project reads.
+QA only gets `Read` to inspect its own definition. In private chats check
+only the assigned project and the roles themselves.
 
 Before release and after installation, use fresh private chats on both profiles
 to confirm the loaded name changed, the actual model and effort match, parent,

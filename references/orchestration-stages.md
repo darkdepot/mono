@@ -143,6 +143,12 @@ For isolated Mono probes use `scripts/workbench-roles.mjs --mode probe`
 with the trusted checkout and separate `claude` and `claude-depot` profiles.
 Keep the definitions and hook in scratch storage. Pass scout tasks as text.
 Only Discovery may call its builder. Workbench uses only `mcp__linear__`.
+For a working Handoff, the parent launches the independent read-only
+`mono:review handoff` agent on the draft supplied by Handoff. Return the
+verdict on that version before publication. Handoff keeps the second voice,
+dispositions and rechecks under [its review rules](../skills/handoff/references/review.md).
+If a required reviewer is unavailable, stop before writing. Never add a
+reviewer to the stage's helper list or substitute a scout.
 See the [bundle and release checks](../HANDBOOK.md#workbench-role-validation).
 Do not change working profiles or the Desktop and CLI launch paths.
 
