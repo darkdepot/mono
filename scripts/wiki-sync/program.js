@@ -22,11 +22,14 @@ return (async function wikiSync(testing) {
 
   // Fence language -> the language value of the Code Block component of the site.
   const LANGUAGES = { sh: "Shell", bash: "Shell", shell: "Shell" }
-  // The values of the Section field of the collection, in Russian, written with escapes.
-  const SECTIONS = ["\u041d\u0430\u0447\u0430\u043b\u043e", "\u042d\u0442\u0430\u043f\u044b", "\u0423\u0441\u0442\u0440\u043e\u0439\u0441\u0442\u0432\u043e", "\u0421\u043f\u0440\u0430\u0432\u043a\u0430"]
+  // The values of the Section field of the collection, in Russian, built from character codes.
+  // Russian words are built from character codes: the text of the program holds no
+  // escape that a layer on the way into Framer could decode and so change the fingerprint.
+  const chars = codes => codes.map(code => String.fromCharCode(code)).join("")
+  const SECTIONS = [chars([1053, 1072, 1095, 1072, 1083, 1086]), chars([1069, 1090, 1072, 1087, 1099]), chars([1059, 1089, 1090, 1088, 1086, 1081, 1089, 1090, 1074, 1086]), chars([1057, 1087, 1088, 1072, 1074, 1082, 1072])]
   const HEAD_KEYS = ["title", "section", "order", "summary", "sources"]
-  const COUNT_MARK = /<!--\s*count:([a-z-]+)\s*-->(\d+)<!--\s*\/count\s*-->/g
-  const COUNT_MARK_AT = /^<!--\s*count:([a-z-]+)\s*-->(\d+)<!--\s*\/count\s*-->/
+  const COUNT_MARK = /<!--\s*count:([a-z-]+)\s*-->(\d+)<!--\s*[/]count\s*-->/g
+  const COUNT_MARK_AT = /^<!--\s*count:([a-z-]+)\s*-->(\d+)<!--\s*[/]count\s*-->/
   const LINK_AT = /^\[((?:[^\[\]`]|`[^`]*`)+)\]\(([^()\s<>]+)\)/
   const WORD = /[\p{L}\p{N}]/u
   const ENTITY_AT = /^&(?:#\d+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);/
@@ -49,14 +52,14 @@ return (async function wikiSync(testing) {
   // A wiki page becomes its site address, a pack file or folder goes to GitHub on the
   // settings branch, an https:// address stays as it is. Everything else is an error.
   function linkAddress(href, ctx, fail) {
-    if (/^https:\/\//.test(href)) return href
+    if (/^https:[/][/]/.test(href)) return href
     if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(href) || href.startsWith("//")) fail("link " + href + " must be relative or start with https://")
     if (href.startsWith("#")) fail("link " + href + " points to a section of this page; the site has no section addresses")
     if (href.startsWith("/")) fail("link " + href + " must be relative to the page")
     const cut = href.indexOf("#")
     const rel = cut < 0 ? href : href.slice(0, cut)
     const anchor = cut < 0 ? null : href.slice(cut + 1)
-    if (!/^[A-Za-z0-9._\/-]+$/.test(rel)) fail("link " + href + " has characters outside letters, digits, . _ - and / in its path")
+    if (!/^[A-Za-z0-9._/-]+$/.test(rel)) fail("link " + href + " has characters outside letters, digits, . _ - and / in its path")
     if (anchor === "") fail("link " + href + " ends with an empty anchor")
     const parts = ctx.page.split("/").slice(0, -1)
     const segments = rel.split("/")
@@ -139,7 +142,7 @@ return (async function wikiSync(testing) {
       if (ch === "<") {
         const mark = COUNT_MARK_AT.exec(rest)
         if (mark) { plain += mark[2]; i += mark[0].length; continue }
-        if (/^<[A-Za-z\/!?]/.test(rest)) fail("HTML outside code; only the count mark <!-- count:name -->N<!-- /count --> is allowed")
+        if (/^<[A-Za-z/!?]/.test(rest)) fail("HTML outside code; only the count mark <!-- count:name -->N<!-- /count --> is allowed")
       }
       if (ch === "&" && ENTITY_AT.test(rest)) fail("HTML entity is not in the wiki markup set; write the character itself")
       if (ch === ":" && rest.startsWith("://")) fail("bare address in the text; write it as [text](https://...)")
@@ -339,7 +342,7 @@ return (async function wikiSync(testing) {
         if (/\]\[[^\]]*\]/.test(line)) fail(start + offset, "reference-style link or image; write the address in the link itself")
       })
       const joined = masked.map(line => line.replace(COUNT_MARK, "$2")).join("\n")
-      const element = /<!--|<\/?[A-Za-z][^<>]*>/.exec(joined)
+      const element = /<!--|<[/]?[A-Za-z][^<>]*>/.exec(joined)
       if (element) fail(start + joined.slice(0, element.index).split("\n").length - 1, "HTML outside code; only the count mark <!-- count:name -->N<!-- /count --> is allowed")
 
       if (kind === "heading") {
@@ -489,7 +492,7 @@ return (async function wikiSync(testing) {
   const WORK_ADDRESS = /^wiki-sync-(draft|copy)-(.+)-(\d{10,})(?:-\d{1,3})?$/
   const COPY_TITLE = /^wiki-sync copy \d+ /
   const FRESH = 600000
-  const OTHER_RUN = "\u0438\u0434\u0451\u0442 \u0434\u0440\u0443\u0433\u043e\u0439 \u0437\u0430\u043f\u0443\u0441\u043a"
+  const OTHER_RUN = chars([1080, 1076, 1105, 1090, 32, 1076, 1088, 1091, 1075, 1086, 1081, 32, 1079, 1072, 1087, 1091, 1089, 1082])
 
   function siteRuns(block) {
     const out = []
@@ -557,6 +560,7 @@ return (async function wikiSync(testing) {
     updated: [],
     deleted: [],
     restored: [],
+    cleared: [],
     failures: [],
     published: false,
     liveCheck: null,
@@ -674,13 +678,16 @@ return (async function wikiSync(testing) {
       return node ? normal(node) : null
     }
 
-    // A draft named "<address>-copy" or "<address>-copy-<n>" next to the record of a listed
-    // page is the copy Framer makes, left by a run that died before it gave the copy its
-    // work name. It is a work record too, though it carries no time.
+    // The copy Framer makes of the record "<title>" at "<address>" is a draft "<title> Copy"
+    // at "<address>-copy", the next one "<title> Copy 2" at "<address>-copy-2". Such a
+    // draft next to the record of a listed page was left by a run that died before it
+    // gave the copy its work name. It is a work record too, though it carries no time.
+    // Anything else at such an address is an ordinary record.
     const listed = new Set(pages.map(page => slugOf(page).toLowerCase()))
     const strayOf = node => {
-      const found = node.draft === true ? /^(.+)-copy(?:-\d+)?$/.exec(addressOf(node)) : null
-      return found && !listed.has(addressOf(node)) && listed.has(found[1]) && find(found[1]) ? { id: node.id, kind: "unnamed copy", address: found[1] } : null
+      const found = node.draft === true ? /^(.+)-copy(?:-(\d+))?$/.exec(addressOf(node)) : null
+      const origin = found && !listed.has(addressOf(node)) && listed.has(found[1]) ? find(found[1]) : null
+      return origin && string(node[K.title]) === string(origin[K.title]) + " Copy" + (found[2] ? " " + found[2] : "") ? { id: node.id, kind: "unnamed copy", address: found[1], own: addressOf(node) } : null
     }
     const strays = () => records().map(strayOf).filter(stray => stray !== null)
 
@@ -727,12 +734,21 @@ return (async function wikiSync(testing) {
       attrs.draft = true
       return write("insert", "CollectionItemNode", stamp(), attrs).id
     }
-    // Takes away a rehearsal record or a copy this run made. One that stays is a work
-    // record and holds the publication as such.
+    // A record returned from its copy is named once, and so is the page that failed before it.
+    const restore = address => {
+      if (report.restored.includes(address)) return
+      report.restored.push(address)
+      const lost = failed.get(address)
+      if (lost) lost.reason = lost.reason.replace("; its record is not touched", "") + "; its record was returned from the copy a broken run left"
+    }
+    // Takes away a rehearsal record or a copy this run made. One that stays holds the
+    // publication: as a work record, or by the hold of this run when it does not look like one.
     const takeBack = (page, id, what) => {
       try {
         if (id && tree.get(id)) write("remove", id)
       } catch (error) {
+        const node = tree.get(id)
+        if (node && !workOf(node) && !strayOf(node)) held = true
         fail(page, what + " was not removed: " + errorText(error) + "; nothing is published")
       }
     }
@@ -774,6 +790,7 @@ return (async function wikiSync(testing) {
         }
       } catch (error) {
         note = (named ? "; the record was returned from its copy and its check broke off: " : "; the return from the copy broke off: ") + errorText(error)
+        if (named) held = true
       }
       let now = null
       try {
@@ -781,7 +798,8 @@ return (async function wikiSync(testing) {
       } catch (error) {
         now = null
       }
-      if (named && now && now.id === job.copy && (checked === "" || checked === "unknown")) report.restored.push(slug)
+      if (named && now && now.id === job.copy && (checked === "" || checked === "unknown")) restore(slug)
+      if (now && named && checked === "unknown") note += "; nothing is published"
       if (!now) {
         held = true
         note += "; the page has no record now; nothing is published"
@@ -797,6 +815,7 @@ return (async function wikiSync(testing) {
     for (const entry of wanted) wishes.set(entry.fields.slug.toLowerCase(), entry)
     const stale = workRecords().sort((one, two) => two.time - one.time)
     for (const seen of stale) {
+      let returned = false
       try {
         // Another run may have been here since the list was read: look again every time.
         const node = tree.get(seen.id)
@@ -813,23 +832,33 @@ return (async function wikiSync(testing) {
         if ((real ? real.id : "") !== (first ? first.id : "") || (real && real.id === work.id)) continue
         if (real && equal) { write("remove", work.id); continue }
         if (real) write("remove", real.id)
+        const title = work.title.replace(COPY_TITLE, "")
         const attrs = { draft: false }
-        attrs[K.title] = work.title.replace(COPY_TITLE, "")
+        attrs[K.title] = title
         attrs[K.slug] = work.address
         write("patch", work.id, attrs)
+        returned = true
         const back = await readBack(work.id)
-        if (back && back.slug === work.address && !back.draft) {
-          report.restored.push(work.address)
-          const lost = failed.get(work.address)
-          if (lost) lost.reason = lost.reason.replace("; its record is not touched", "") + "; its record was returned from the copy a broken run left"
-        } else fail(null, "record " + work.address + ": the copy left by a broken run did not become the real record again")
+        if (back && back.title === title && back.slug === work.address && !back.draft) {
+          restore(work.address)
+        } else {
+          held = true
+          fail(null, "record " + work.address + ": the copy left by a broken run did not become the real record again; nothing is published")
+        }
       } catch (error) {
-        fail(null, "record " + seen.address + ": the " + seen.kind + " left by a broken run was not cleared: " + errorText(error))
+        if (returned) {
+          held = true
+          let now = null
+          try { now = find(seen.address) } catch (again) { now = null }
+          if (now && now.id === seen.id) restore(seen.address)
+          fail(null, "record " + seen.address + ": the copy left by a broken run was put in place and its check broke off: " + errorText(error) + "; nothing is published")
+        } else fail(null, "record " + seen.address + ": the " + seen.kind + " left by a broken run was not cleared: " + errorText(error))
       }
     }
     for (const stray of strays()) {
       try {
         write("remove", stray.id)
+        report.cleared.push(stray.own)
       } catch (error) {
         fail(null, "record " + stray.address + ": the unnamed copy left by a broken run was not cleared: " + errorText(error))
       }
@@ -883,15 +912,22 @@ return (async function wikiSync(testing) {
         job.phase = "copying"
         const copy = write("duplicate", real.id, stamp())
         job.copy = copy.id
+        // The copy is compared before it gets its work name: one that differs never
+        // carries the name by which a later run would put it back over the record.
+        const copied = normal(tree.get(copy.id))
+        const copyAt = differs({ section: copied.section, order: copied.order, summary: copied.summary, body: copied.body }, { section: snapshot.section, order: snapshot.order, summary: snapshot.summary, body: snapshot.body }, "record")
+        if (copyAt !== "") {
+          write("remove", copy.id)
+          fail(page, "the copy made before the replacement differs from the record at " + copyAt + "; the real record is not touched")
+          continue
+        }
         const mark = {}
         mark[K.title] = "wiki-sync copy " + Date.now() + " " + snapshot.title
         mark[K.slug] = "wiki-sync-copy-" + snapshot.slug + "-" + Date.now()
         write("patch", copy.id, mark)
-        const copied = normal(tree.get(copy.id))
-        const copyAt = differs({ section: copied.section, order: copied.order, summary: copied.summary, body: copied.body }, { section: snapshot.section, order: snapshot.order, summary: snapshot.summary, body: snapshot.body }, "record")
-        if (copyAt !== "" || !WORK_ADDRESS.test(copied.slug)) {
+        if (!WORK_ADDRESS.test(addressOf(tree.get(copy.id)))) {
           write("remove", copy.id)
-          fail(page, "the copy made before the replacement differs from the record at " + (copyAt || "record/slug") + "; the real record is not touched")
+          fail(page, "the copy made before the replacement did not get its work name; the real record is not touched")
           continue
         }
         job.phase = "replacing"
@@ -963,8 +999,11 @@ return (async function wikiSync(testing) {
     const left = workRecords().concat(strays())
     if (left.length > 0) fail(null, "work records are left in the collection: " + left.map(work => work.kind + " of " + work.address).join(", ") + "; nothing is published")
     const after = await framer.publishing.status()
-    const changed = report.created.length + report.updated.length + report.deleted.length + report.restored.length > 0
-    if (left.length === 0 && !held && (changed || after.changesCount !== 0)) {
+    // The answer took time: another run may have made a work record since. Look again.
+    const late = left.length === 0 ? workRecords().concat(strays()) : []
+    if (late.length > 0) fail(null, "work records appeared in the collection before the publication: " + late.map(work => work.kind + " of " + work.address).join(", ") + "; nothing is published")
+    const changed = report.created.length + report.updated.length + report.deleted.length + report.restored.length + report.cleared.length > 0
+    if (left.length === 0 && late.length === 0 && !held && (changed || after.changesCount !== 0)) {
       try {
         await framer.publishing.publish()
         report.published = true

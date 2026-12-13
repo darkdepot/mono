@@ -116,6 +116,12 @@ test("the start page must have order 0 and no other page may", (t) => {
   stamp(moved);
   assert.deepEqual(checkDocs(moved).errors, ["docs/README.md: the start page must have order 0, it has 7"]);
 
+  // The order of the start page is written exactly "0", as the wiki sync program reads it.
+  const zeros = scratch(t);
+  write(zeros, "docs/README.md", page({ section: "", order: "00", sources: ["README.md"], body: "В Mono <!-- count:skills -->2<!-- /count --> скилла. [Скиллы](reference/skills.md)" }));
+  stamp(zeros);
+  assert.deepEqual(checkDocs(zeros).errors, ["docs/README.md: the start page must have order 0, it has 00"]);
+
   const second = scratch(t);
   fs.rmSync(path.join(second, "docs/README.md"));
   write(second, "docs/workflow.md", page({ order: 0, sources: ["README.md"] }));
