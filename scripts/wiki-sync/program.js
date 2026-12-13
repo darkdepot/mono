@@ -20,11 +20,22 @@ return (async function wikiSync(testing) {
 
   // Fence language -> the language value of the Code Block component of the site.
   const LANGUAGES = { sh: "Shell", bash: "Shell", shell: "Shell" }
+  // The values of the Section field of the collection, in Russian, written with escapes.
+  const SECTIONS = ["\u041d\u0430\u0447\u0430\u043b\u043e", "\u042d\u0442\u0430\u043f\u044b", "\u0423\u0441\u0442\u0440\u043e\u0439\u0441\u0442\u0432\u043e", "\u0421\u043f\u0440\u0430\u0432\u043a\u0430"]
   const HEAD_KEYS = ["title", "section", "order", "summary", "sources"]
   const COUNT_MARK = /<!--\s*count:([a-z-]+)\s*-->(\d+)<!--\s*\/count\s*-->/g
   const COUNT_MARK_AT = /^<!--\s*count:([a-z-]+)\s*-->(\d+)<!--\s*\/count\s*-->/
   const LINK_AT = /^\[((?:[^\[\]`]|`[^`]*`)+)\]\(([^()\s<>]+)\)/
   const WORD = /[\p{L}\p{N}]/u
+  const ENTITY_AT = /^&(?:#\d+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);/
+
+  // An underscore is a letter of a name only between two letters or digits.
+  function looseUnderscore(text) {
+    for (let i = 0; i < text.length; i++) {
+      if (text[i] === "_" && !(WORD.test(i > 0 ? text[i - 1] : "") && WORD.test(i + 1 < text.length ? text[i + 1] : ""))) return true
+    }
+    return false
+  }
 
   function esc(text) {
     return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
@@ -49,12 +60,15 @@ return (async function wikiSync(testing) {
     const segments = rel.split("/")
     const last = segments[segments.length - 1]
     const folder = last === "" || last === "." || last === ".."
+    let named = ""
     for (const segment of segments) {
       if (segment === "..") {
         if (!parts.length) fail("link " + href + " points outside the repository")
         parts.pop()
-      } else if (segment !== "." && segment !== "") parts.push(segment)
+        named = ""
+      } else if (segment !== "." && segment !== "") { parts.push(segment); named = segment }
     }
+    if (folder && named.includes(".")) fail("link " + href + " is written as a folder but names a file: " + named)
     const target = parts.join("/")
     if (target === "") fail("link " + href + " points to the repository root; link to a file or a folder")
     if (!folder && target.startsWith(SETTINGS.docsDir + "/") && target.endsWith(".md")) {
@@ -72,7 +86,7 @@ return (async function wikiSync(testing) {
 
   // ---- Text inside one block ----
   // Returns nodes: { text } | { code } | { bold: nodes } | { link: nodes, href }.
-  function inline(src, ctx, fail, inside) {
+  function inline(src, ctx, fail) {
     const nodes = []
     let plain = ""
     const flush = () => { if (plain !== "") { nodes.push({ text: plain }); plain = "" } }
@@ -80,17 +94,20 @@ return (async function wikiSync(testing) {
     while (i < src.length) {
       const ch = src[i]
       const rest = src.slice(i)
+      if (ch === "\t") fail("tab in the text; write a space")
+      if (ch === " " && src[i + 1] === " ") fail("two spaces in a row; write one")
       if (ch === "`") {
         const close = src.indexOf("`", i + 1)
         if (src[i + 1] === "`" || (close >= 0 && src[close + 1] === "`")) fail("code in a line is written with single backquotes")
         if (close < 0) fail("code in a line is never closed")
         const code = src.slice(i + 1, close)
         if (/^\s|\s$/.test(code)) fail("code in a line starts or ends with a space")
+        if (code.includes("\t")) fail("tab in the text; write a space")
+        if (code.includes("  ")) fail("two spaces in a row; write one")
         flush(); nodes.push({ code }); i = close + 1; continue
       }
       if (ch === "*") {
         if (src[i + 1] !== "*" || src[i + 2] === "*") fail("italic or a stray * is not in the wiki markup set; bold is **text**")
-        if (inside.bold) fail("bold inside bold")
         let close = -1
         for (let k = i + 2; k < src.length; k++) {
           if (src[k] === "`") { const end = src.indexOf("`", k + 1); if (end < 0) break; k = end; continue }
@@ -99,7 +116,7 @@ return (async function wikiSync(testing) {
         if (close < 0) fail("bold is never closed")
         const inner = src.slice(i + 2, close)
         if (inner === "" || /^\s|\s$/.test(inner) || src[close + 2] === "*") fail("bold must wrap text without spaces at its edges: **text**")
-        flush(); nodes.push({ bold: inline(inner, ctx, fail, { bold: true, link: inside.link }) }); i = close + 2; continue
+        flush(); nodes.push({ bold: inline(inner, ctx, fail) }); i = close + 2; continue
       }
       if (ch === "_") {
         const before = i > 0 ? src[i - 1] : ""
@@ -108,14 +125,13 @@ return (async function wikiSync(testing) {
         plain += ch; i++; continue
       }
       if (ch === "\\") fail("backslash escape is not in the wiki markup set")
-      if (ch === "~" && src[i + 1] === "~") fail("strikethrough is not in the wiki markup set")
       if (ch === "!" && src[i + 1] === "[") fail("image is not in the wiki markup set")
       if (ch === "[") {
         const link = LINK_AT.exec(rest)
         if (!link) fail("link does not parse; keep [text](address) on one line, without brackets in the text and without spaces, a title, <> or parentheses in the address")
-        if (inside.link) fail("link inside a link")
+        if (link[2].includes("`")) fail("link address holds a backquote")
         const href = linkAddress(link[2], ctx, fail)
-        flush(); nodes.push({ link: inline(link[1], ctx, fail, { bold: inside.bold, link: true }), href }); i += link[0].length; continue
+        flush(); nodes.push({ link: inline(link[1], ctx, fail), href }); i += link[0].length; continue
       }
       if (ch === "]") fail("stray ] outside a link; brackets belong to [text](address) only")
       if (ch === "<") {
@@ -123,7 +139,7 @@ return (async function wikiSync(testing) {
         if (mark) { plain += mark[2]; i += mark[0].length; continue }
         if (/^<[A-Za-z\/!?]/.test(rest)) fail("HTML outside code; only the count mark <!-- count:name -->N<!-- /count --> is allowed")
       }
-      if (ch === "&" && /^&(?:#\d+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);/.test(rest)) fail("HTML entity is not in the wiki markup set; write the character itself")
+      if (ch === "&" && ENTITY_AT.test(rest)) fail("HTML entity is not in the wiki markup set; write the character itself")
       if (ch === ":" && rest.startsWith("://")) fail("bare address in the text; write it as [text](https://...)")
       plain += ch; i++
     }
@@ -155,7 +171,7 @@ return (async function wikiSync(testing) {
   }
 
   function piece(src, ctx, fail) {
-    const nodes = inline(src, ctx, fail, { bold: false, link: false })
+    const nodes = inline(src, ctx, fail)
     return { text: visible(nodes), marks: marks(nodes, []), html: html(nodes) }
   }
 
@@ -206,12 +222,25 @@ return (async function wikiSync(testing) {
     const lines = source.replace(/\r\n/g, "\n").split("\n")
     const fail = (index, message) => { throw new Error(page + ":" + (index + 1) + ": " + message) }
     const ctx = { page, pages }
+    const home = page === SETTINGS.docsDir + "/README.md"
+
+    // Characters a reader cannot see change what the site shows without a trace in review.
+    if (source.charCodeAt(0) === 0xfeff) fail(0, "page starts with a byte order mark; save the file without it")
+    lines.forEach((line, at) => {
+      for (let i = 0; i < line.length; i++) {
+        const code = line.charCodeAt(i)
+        if (code === 13 || code === 0xa0 || (code >= 0x200b && code <= 0x200d) || code === 0x2028 || code === 0x2029 || code === 0xfeff) {
+          fail(at, "character U+" + code.toString(16).toUpperCase().padStart(4, "0") + " cannot be seen by a reader; remove it or write a plain space")
+        }
+      }
+    })
 
     // Frontmatter: the five keys the page check requires, read without interpretation.
     if (lines[0] !== "---") fail(0, "page must open with frontmatter")
     const end = lines.indexOf("---", 1)
     if (end < 0) fail(0, "frontmatter is never closed")
     const head = {}
+    const lineOf = {}
     let list = null
     for (let index = 1; index < end; index++) {
       const line = lines[index]
@@ -225,19 +254,26 @@ return (async function wikiSync(testing) {
       const value = pair[2] || ""
       if (/^(["']).*\1$/.test(value)) fail(index, "quoted value in frontmatter; write the text itself")
       if ((pair[1] === "sources") !== (value === "")) fail(index, pair[1] === "sources" ? "sources is a list, one '  - file' per line" : "frontmatter needs " + pair[1])
+      lineOf[pair[1]] = index
       if (value === "") { head.sources = []; list = "sources" } else { head[pair[1]] = value; list = null }
     }
-    const field = name => {
-      if (head[name] === undefined) fail(0, "frontmatter needs " + name)
+    for (const name of home ? ["title", "order", "summary"] : ["title", "section", "order", "summary"]) if (head[name] === undefined) fail(0, "frontmatter needs " + name)
+    // Title and summary are plain text: count marks are cut out, nothing else is read as markup.
+    const plain = name => {
       const text = head[name].replace(COUNT_MARK, "$2")
-      if (text.includes("<!--")) fail(0, name + " holds a count mark that is not <!-- count:name -->N<!-- /count -->")
+      if (text.includes("<!--")) fail(lineOf[name], name + " holds a count mark that is not <!-- count:name -->N<!-- /count -->")
+      if (text.includes("\t")) fail(lineOf[name], "tab in the text; write a space")
+      if (text.includes("  ")) fail(lineOf[name], "two spaces in a row; write one")
+      if (/[`*\[\]<>]/.test(text) || /&(?:#\d+|#[xX][0-9A-Fa-f]+|[A-Za-z][A-Za-z0-9]*);/.test(text) || looseUnderscore(text) || /^[>|][+-]?$/.test(text)) {
+        fail(lineOf[name], name + " is plain text: no backquotes, *, _emphasis_, brackets, < >, HTML entities or a YAML block mark")
+      }
       return text
     }
-    const home = page === SETTINGS.docsDir + "/README.md"
-    if (home && head.section !== undefined) fail(0, "the start page has no section")
-    if (!/^\d+$/.test(field("order"))) fail(0, "order must be a whole number")
+    if (home && head.section !== undefined) fail(lineOf.section, "the start page has no section")
+    if (!home && !SECTIONS.includes(head.section)) fail(lineOf.section, "section must be one of " + SECTIONS.join(", "))
+    if (!/^(?:0|[1-9]\d{0,3})$/.test(head.order)) fail(lineOf.order, "order must be a whole number from 0 to 9999, written without leading zeros")
     if (!head.sources || head.sources.length === 0) fail(0, "frontmatter needs at least one entry in sources")
-    const fields = { title: field("title"), slug: slugOf(page), section: home ? "" : field("section"), order: Number(head.order), summary: field("summary") }
+    const fields = { title: plain("title"), slug: slugOf(page), section: home ? "" : head.section, order: Number(head.order), summary: plain("summary") }
 
     // Body: blocks are runs of lines of one kind, separated by empty lines.
     const blocks = []
@@ -251,7 +287,7 @@ return (async function wikiSync(testing) {
         const open = /^```([a-z]*)$/.exec(lines[index])
         if (!open) fail(index, "code block opens with ``` and a language on a line of its own")
         if (open[1] === "") fail(index, "code block needs a language after ```")
-        if (!(open[1] in LANGUAGES)) fail(index, "code language " + open[1] + " is not known to the site; known: " + Object.keys(LANGUAGES).join(", "))
+        if (!Object.keys(LANGUAGES).includes(open[1])) fail(index, "code language " + open[1] + " is not known to the site; known: " + Object.keys(LANGUAGES).join(", "))
         const code = []
         index++
         while (index < lines.length && lines[index] !== "```") {
@@ -272,6 +308,18 @@ return (async function wikiSync(testing) {
         run.push(lines[index++])
       }
       const text = (src, offset) => piece(src, ctx, message => fail(start + offset, message))
+
+      // The page check reads these four on lines where code in a line is blanked to
+      // letters. The same reading here, so that nothing it refuses is carried.
+      const masked = run.map(line => line.replace(/(`+)(.+?)\1(?!`)/g, span => "c".repeat(span.length)))
+      masked.forEach((line, offset) => {
+        if (line.includes("~~")) fail(start + offset, "strikethrough (~~) is not in the wiki markup set, in a link address too")
+        if (/\[\^[^\]]*\]/.test(line)) fail(start + offset, "footnote is not in the wiki markup set")
+        if (/\]\[[^\]]*\]/.test(line)) fail(start + offset, "reference-style link or image; write the address in the link itself")
+      })
+      const joined = masked.map(line => line.replace(COUNT_MARK, "$2")).join("\n")
+      const element = /<!--|<\/?[A-Za-z][^<>]*>/.exec(joined)
+      if (element) fail(start + joined.slice(0, element.index).split("\n").length - 1, "HTML outside code; only the count mark <!-- count:name -->N<!-- /count --> is allowed")
 
       if (kind === "heading") {
         const heading = /^(#{1,6})(?: (\S.*))?$/.exec(run[0])
@@ -300,7 +348,6 @@ return (async function wikiSync(testing) {
           const item = /^(?:- |(\d+)\. )(.*)$/.exec(line)
           if (ordered && Number(item[1]) !== offset + 1) fail(start + offset, "numbered list counts 1, 2, 3; this item should be " + (offset + 1))
           if (/^(?:[-*+]|\d+[.)])(?:\s|$)/.test(item[2])) fail(start + offset, "nested list; lists must be flat")
-          if (/^\[[ xX]\](?:\s|$)/.test(item[2])) fail(start + offset, "task list item is not in the wiki markup set")
           if (/^(?:#{1,6}(?:\s|$)|>|`{3,}|~{3,})/.test(item[2])) fail(start + offset, "heading, quote or code block inside a list item; a list item holds text only")
           return text(item[2], offset)
         })
@@ -362,7 +409,11 @@ return (async function wikiSync(testing) {
     }
     return Array.from(pages, page => {
       try {
-        if (!page.startsWith(SETTINGS.docsDir + "/") || !page.endsWith(".md")) throw new Error(page + ": a wiki page is a .md file in " + SETTINGS.docsDir + "/")
+        const dir = SETTINGS.docsDir + "/"
+        const segments = page.startsWith(dir) ? page.slice(dir.length).split("/") : []
+        const plainPath = page.endsWith(".md") && slugOf(page) !== "" && segments.every(segment => /^[A-Za-z0-9._-]+$/.test(segment) && segment !== "." && segment !== "..")
+        if (segments.length === 0 || !plainPath) throw new Error(page + ": a wiki page is a .md file in " + dir + " with only letters, digits, . _ - in its folder and file names")
+        if (slugOf(page).toLowerCase() === "readme" && page !== dir + "README.md") throw new Error(page + ": only " + dir + "README.md may be named README; it is the start page")
         const same = names.get(slugOf(page).toLowerCase())
         if (same.length > 1) throw new Error(page + ": file name is shared by " + same.join(", ") + "; the site address is the file name")
         if (typeof texts[page] !== "string") throw new Error(page + ": page text is missing")
@@ -423,7 +474,8 @@ return (async function wikiSync(testing) {
   if (testing !== undefined) {
     // The argument serves the repository tests only and never runs next to the real site.
     if (typeof api !== "undefined") return stop("test-argument-in-framer", "a test argument was passed where the Framer API is available; nothing was read or written")
-    if (!testing || testing.mode !== "convert" || !testing.pages || typeof testing.pages !== "object") return stop("unknown-test-argument", "the test argument must be { mode: \"convert\", pages: { path: text } }")
+    const plainObject = value => value !== null && typeof value === "object" && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)
+    if (!plainObject(testing) || testing.mode !== "convert" || !plainObject(testing.pages)) return stop("unknown-test-argument", "the test argument must be { mode: \"convert\", pages: { path: text } }")
     return { program: report.program, mode: "convert", hash: report.hash, pages: convertPages(testing.pages) }
   }
 

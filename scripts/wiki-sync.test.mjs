@@ -349,14 +349,96 @@ const REFUSED_BY_BOTH = {
   "italic in a list item": "- Это *важный* пункт.",
   "italic in a table cell": "| Запись | Что в ней |\n| --- | --- |\n| Бриф | Это *важная* запись. |",
   "table with a row of one cell": "| Запись | Что в ней |\n| --- | --- |\n| Бриф |",
+  "footnote mark as the text of a link": "Текст [^1](workflow.md).",
+  "strikethrough marks in a site address": "[x](https://example.com/a~~b)",
+  "strikethrough marks in an anchor": "[x](../README.md#a~~b)",
+  "brackets in a site address": "[x](https://e.com/a][b])",
+  "code between angle brackets": "Формат <`имя`> здесь.",
+  "angle brackets around code over two lines": "Формат <`имя`\nи> здесь.",
+  "backquote in a link address": "[x](https://e.com/a`b) и `код`.",
+};
+// Case -> the line of the body both must name. Where the two name different
+// lines of one construct, the page check's line comes second.
+const REFUSED_LINE = {
+  "setext heading": 2,
+  "setext heading with dashes": 2,
+  "horizontal rule": 3,
+  "heading of level 5": 1,
+  "block quote in a list": 1,
+  "nested list by indent": 2,
+  "nested list in one line": 1,
+  "indented code": 3,
+  "task list": 1,
+  "heading in a list item": 1,
+  "table without leading pipe": 2,
+  strikethrough: 1,
+  footnote: 1,
+  "link definition": 1,
+  "reference-style link": 1,
+  "image with a site address": 1,
+  "link with a title": 1,
+  "link with brackets in the text": 1,
+  "link over two lines": [1, 2],
+  "mail link": 1,
+  "http link": 1,
+  "protocol-relative link": 1,
+  "absolute link": 1,
+  "link out of the repository": 1,
+  "html comment": 3,
+  "html tag over two lines": 1,
+  "closing tag": 1,
+  "half of a count mark": 1,
+  "count mark without a number": 1,
+  "count mark over two lines": 1,
+  "italic over two lines": 1,
+  "bold with italic inside": 1,
+  "double underscore": 1,
+  "italic in a heading": 1,
+  "italic in a list item": 1,
+  "italic in a table cell": 3,
+  "table with a row of one cell": 3,
+  "footnote mark as the text of a link": 1,
+  "strikethrough marks in a site address": 1,
+  "strikethrough marks in an anchor": 1,
+  "brackets in a site address": 1,
+  "code between angle brackets": 1,
+  "angle brackets around code over two lines": 1,
+  "backquote in a link address": 1,
 };
 
 for (const [name, body] of Object.entries(REFUSED_BY_BOTH)) {
   test(`what the page check refuses the program refuses too: ${name}`, async () => {
-    assert.notDeepEqual(markupErrors("docs/sample.md", body), [], "the page check let it pass");
-    assert.match(await refused(body), /^docs\/sample\.md:\d+: /);
+    const [line, checkLine = line] = [REFUSED_LINE[name]].flat();
+    const checked = markupErrors("docs/sample.md", body, BODY_OFFSET + 1);
+    assert.ok(checked.some((error) => error.startsWith(`docs/sample.md:${checkLine + BODY_OFFSET}: `)), `the page check said: ${JSON.stringify(checked)}`);
+    const error = await refused(body);
+    assert.ok(error.startsWith(`docs/sample.md:${line + BODY_OFFSET}: `), error);
   });
 }
+
+test("the program never carries a page the page check refuses, over forty thousand random bodies", async () => {
+  // Pieces of allowed and forbidden markup glued at random, the same bodies on
+  // every run. A body the program carries must be clean for the page check.
+  const pieces = ["Текст", "слово", "a", "б", "1", " ", " ", " ", "\n", "\n", "\n\n", "*", "**", "**ж**", "_", "__", "`", "`", "``", "`к`", "`a b`", "```", "```sh", "~~~", "~~", "#", "## ", "### ", "#### ", "- ", "* ", "+ ", "1. ", "2. ", "1) ", "> ", "|", "| ", " | ", " |", "| --- | --- |", "| а | б |\n| --- | --- |\n| в | г |", "---", "===", "***", "[", "]", "(", ")", "[^", "^", "][", "[x](workflow.md)", "[x](#a)", "[x](../README.md#a)", "[x](workflow.md#a)", "[x](https://e.com)", "[x](http://e.com)", "](https://x.io/a~~b)", "](https://x.io/a][b])", "](../README.md#", "](workflow.md)", "[т](", "![x](y.png)", "<br>", "<b>", "</b>", "<", ">", "<", ">", "<!-- count:skills -->2<!-- /count -->", "<!--", "-->", "&", "&amp;", "\\", "\\|", "\\*", "  ", "    ", "\t", "[x]: y", "[^1]", "[x][y]", "[ ] ", "a_b", "2 * 3", ":--", "--- | ---", "<https://e.com>", "https://e.com", "workflow.md", "/", "../", "#a", ".", "=", "+", "!", ":", "'", "\""];
+  let seed = 20261213;
+  const next = (below) => { seed = (seed * 1103515245 + 12345) % 2147483648; return Math.floor((seed / 2147483648) * below); };
+  let carried = 0;
+  let refusedByBoth = 0;
+  for (let batch = 0; batch < 80; batch += 1) {
+    const bodies = Array.from({ length: 500 }, () => Array.from({ length: 1 + next(9) }, () => pieces[next(pieces.length)]).join(""));
+    const pages = { "docs/README.md": page({ section: "", order: 0 }), "docs/workflow.md": page({ order: 5 }) };
+    bodies.forEach((body, index) => { pages[`docs/s${index}.md`] = page({ body }); });
+    const results = await convert(pages);
+    bodies.forEach((body, index) => {
+      const errors = markupErrors("docs/sample.md", body);
+      if (results[`docs/s${index}.md`].ok) {
+        carried += 1;
+        assert.deepEqual(errors, [], `the program carried what the page check refuses: ${JSON.stringify(body)}`);
+      } else if (errors.length) refusedByBoth += 1;
+    });
+  }
+  assert.ok(carried > 1000 && refusedByBoth > 20000, JSON.stringify({ carried, refusedByBoth }));
+});
 
 test("the program never carries a page the page check refuses, over cuts and joins of every sample", async () => {
   // Every forbidden sample put before and after every allowed one, and every
@@ -488,7 +570,7 @@ test("count marks are cut out of the summary, the title and the text, and stay i
   assert.deepEqual(result.fields, { title: "Скиллы: 2", slug: "sample", section: "Начало", order: 6, summary: "В паке 2 скилла и 11 этапов." });
   assert.equal(result.html, "<h2>В паке 2 скилла</h2><p>Их <strong>2</strong>, а в коде <code>&lt;!-- count:skills --&gt;2&lt;!-- /count --&gt;</code>.</p>");
   assert.equal(result.counts.firstParagraph, "Их 2, а в коде <!-- count:skills -->2<!-- /count -->.");
-  assert.match(await refused("Текст.", { summary: "В паке <!-- count:skills -->два<!-- /count --> скилла." }), /^docs\/sample\.md:1: summary holds a count mark that is not/);
+  assert.match(await refused("Текст.", { summary: "В паке <!-- count:skills -->два<!-- /count --> скилла." }), /^docs\/sample\.md:5: summary holds a count mark that is not/);
 });
 
 test("the outline names every block in order with its kind, level, list kind, marks and link addresses", async () => {
@@ -608,7 +690,7 @@ test("frontmatter is read strictly and the fields follow the collection", async 
     assert.equal(result.ok, false, JSON.stringify(lines));
     assert.match(result.error, message);
   }
-  assert.match((await run(head, "docs/README.md")).error, /docs\/README\.md:1: the start page has no section/);
+  assert.match((await run(head, "docs/README.md")).error, /docs\/README\.md:3: the start page has no section/);
   assert.match((await convert({ "docs/sample.md": "Текст без шапки.\n" }))["docs/sample.md"].error, /page must open with frontmatter/);
   assert.match((await convert({ "docs/sample.md": "---\ntitle: Страница\n\nТекст.\n" }))["docs/sample.md"].error, /frontmatter is never closed/);
   // Windows line ends are the same page.
@@ -636,6 +718,113 @@ test("a page that fails does not stop the others, and the page list is checked",
   assert.match(results["skills/idea/SKILL.md"].error, /^skills\/idea\/SKILL\.md: a wiki page is a \.md file in docs\//);
   assert.match(results["docs/notes.txt"].error, /^docs\/notes\.txt: a wiki page is a \.md file in docs\//);
   assert.match(results["docs/empty.md"].error, /^docs\/empty\.md: page text is missing/);
+});
+
+test("a code language is looked up among the known ones only", async () => {
+  assert.match(await refused("```constructor\nx\n```"), /docs\/sample\.md:10: code language constructor is not known to the site/);
+  assert.match(await refused("```toString\nx\n```"), /code block opens with/);
+  assert.match(await refused("```__proto__\nx\n```"), /code block opens with/);
+  for (const language of ["sh", "bash", "shell"]) assert.equal((await ok(`\`\`\`${language}\nx\n\`\`\``)).codeBlocks[0].language, "Shell");
+});
+
+test("section is one of the four of the collection, order a short whole number, title and summary plain text", async () => {
+  for (const section of ["Начало", "Этапы", "Устройство", "Справка"]) assert.equal((await ok("Текст.", { section })).fields.section, section);
+  for (const section of ["Прочее", "начало", "Начало.", "Start"]) assert.match(await refused("Текст.", { section }), /^docs\/sample\.md:3: section must be one of/, section);
+
+  for (const order of ["0", "7", "9999"]) assert.equal((await ok("Текст.", { order })).fields.order, Number(order));
+  for (const order of ["007", "00", "12345", "-1", "1.5", "1e3", "0x10", "<!-- count:skills -->2<!-- /count -->", "шесть"]) {
+    assert.match(await refused("Текст.", { order }), /^docs\/sample\.md:4: order must be a whole number from 0 to 9999/, order);
+  }
+
+  const marked = ["Это `код`", "Это *курсив*", "Это **жирный**", "Это _курсив_", "Смотрите [ссылку](workflow.md)", "Скобка ] одна", "Тег <b>", "Больше > меньше", "Знак &amp; тут", "Знак &#38; тут", "|", ">", "|-", ">+"];
+  for (const value of marked) {
+    assert.match(await refused("Текст.", { title: value }), /^docs\/sample\.md:2: title is plain text/, value);
+    assert.match(await refused("Текст.", { summary: value }), /^docs\/sample\.md:5: summary is plain text/, value);
+  }
+  const plain = await ok("Текст.", { title: "Имя snake_case и AT&T, 50% & \"кавычки\"", summary: "Всего <!-- count:skills -->2<!-- /count --> | две части." });
+  assert.equal(plain.fields.title, "Имя snake_case и AT&T, 50% & \"кавычки\"");
+  assert.equal(plain.fields.summary, "Всего 2 | две части.");
+});
+
+test("a page path outside the plain form is an error, and the page list is a plain object", async () => {
+  const good = ["docs/a.md", "docs/stages/a-b_c.1.md", "docs/README.md"];
+  const bad = ["docs//a.md", "docs/./a.md", "docs/../a.md", "docs/x/../a.md", "docs/a b.md", "docs/.md", "docs/стр.md", "docs/a.md/", "/docs/a.md", "docs/a.MD", "docs/stages/README.md", "docs/stages/readme.md", "docs/a/.md", "docs\\a.md"];
+  for (const file of good) assert.equal((await convert({ [file]: page({ section: file === "docs/README.md" ? "" : "Начало" }) }))[file].ok, true, file);
+  for (const file of bad) {
+    const result = (await convert({ [file]: page({}) }))[file];
+    assert.equal(result.ok, false, file);
+    assert.ok(result.error.startsWith(`${file}: `), result.error);
+  }
+  class Pages { constructor() { this["docs/a.md"] = page({}); } }
+  for (const pages of [[page({})], new Map([["docs/a.md", page({})]]), new Pages(), "docs", 1]) {
+    const report = await wikiSync({ mode: "convert", pages });
+    assert.equal(report.status, "unknown-test-argument");
+    assert.equal(report.pages, undefined);
+  }
+});
+
+test("characters a reader cannot see and loose spacing are errors with the page and the line", async () => {
+  const char = (code) => String.fromCharCode(code);
+  const hidden = { "no-break space": 0xa0, "zero width space": 0x200b, "zero width non-joiner": 0x200c, "zero width joiner": 0x200d, "line separator": 0x2028, "paragraph separator": 0x2029, "byte order mark": 0xfeff, "carriage return": 13 };
+  for (const [name, code] of Object.entries(hidden)) {
+    assert.match(await refused(`Первая строка.\n\nСло${char(code)}во.`), new RegExp(`^docs/sample\\.md:12: character U\\+${code.toString(16).toUpperCase().padStart(4, "0")}`), name);
+    assert.match(await refused(`\`\`\`sh\nl${char(code)}s\n\`\`\``), /^docs\/sample\.md:11: character U\+/, name);
+    assert.match(await refused("Текст.", { summary: `Одно${char(code)}предложение.` }), /^docs\/sample\.md:5: character U\+/, name);
+  }
+  const bom = await convert({ "docs/sample.md": char(0xfeff) + page({ body: "Текст." }) });
+  assert.match(bom["docs/sample.md"].error, /^docs\/sample\.md:1: page starts with a byte order mark/);
+
+  assert.match(await refused("Первая.\n\nСлово\tслово."), /^docs\/sample\.md:12: tab in the text/);
+  assert.match(await refused("| а\tб | в |\n| --- | --- |\n| г | д |"), /^docs\/sample\.md:10: tab in the text/);
+  assert.match(await refused("Первая.\n\nСлово  слово."), /^docs\/sample\.md:12: two spaces in a row/);
+  assert.match(await refused("- Пункт.\n- Слово  слово."), /^docs\/sample\.md:11: two spaces in a row/);
+  assert.match(await refused("| а | б |\n| --- | --- |\n| г  д | е |"), /^docs\/sample\.md:12: two spaces in a row/);
+  assert.match(await refused("Это `a  b` в коде."), /^docs\/sample\.md:10: two spaces in a row/);
+  assert.match(await refused("Это `a\tb` в коде."), /^docs\/sample\.md:10: tab in the text/);
+  assert.match(await refused("Текст.", { title: "Два  пробела" }), /^docs\/sample\.md:2: two spaces in a row/);
+  assert.match(await refused("Текст.", { summary: "Таб\tтут." }), /^docs\/sample\.md:5: tab in the text/);
+  // A code block keeps its tabs and runs of spaces, and table cells may be padded.
+  assert.deepEqual((await ok("```sh\nif a;  then\n\tls\nfi\n```")).codeBlocks[0].code, "if a;  then\n\tls\nfi");
+  assert.equal((await ok("|  а  |   б |\n| --- | --- |\n| г   | д |")).html, "<table><thead><tr><th>а</th><th>б</th></tr></thead><tbody><tr><td>г</td><td>д</td></tr></tbody></table>");
+});
+
+test("a folder link whose name looks like a file is an error", async () => {
+  assert.match(await refused("[Страница](workflow.md/)."), /docs\/sample\.md:10: link workflow\.md\/ is written as a folder but names a file: workflow\.md/);
+  assert.match(await refused("[Файл](../README.md/)."), /is written as a folder but names a file: README\.md/);
+  assert.match(await refused("[Файл](../scripts/verify.mjs/.)."), /is written as a folder but names a file: verify\.mjs/);
+  assert.deepEqual(hrefs((await ok("[Папка](../skills/) и [ещё](../scripts/wiki-sync/).")).outline), ["https://github.com/darkdepot/mono/tree/main/skills", "https://github.com/darkdepot/mono/tree/main/scripts/wiki-sync"]);
+});
+
+test("bold in bold and a link in a link are refused", async () => {
+  assert.match(await refused("Это **a **b** c** тут."), /^docs\/sample\.md:10: bold must wrap text/);
+  assert.match(await refused("Это **a**b** тут."), /^docs\/sample\.md:10: /);
+  assert.match(await refused("Это [a [b](workflow.md)](workflow.md) тут."), /^docs\/sample\.md:10: link does not parse/);
+  assert.match(await refused("Это [a](workflow.md)](workflow.md) тут."), /^docs\/sample\.md:10: stray \]/);
+  assert.match(await refused("Это **[a **b** c](workflow.md)** тут."), /^docs\/sample\.md:10: /);
+});
+
+test("quotes are escaped in the text and in a link address", async () => {
+  const result = await ok("Слово \"в кавычках\", `код \"x\"` и [адрес](https://example.com/a\"b).");
+  assert.equal(result.html, '<p>Слово &quot;в кавычках&quot;, <code>код &quot;x&quot;</code> и <a href="https://example.com/a&quot;b">адрес</a>.</p>');
+  assert.equal(result.outline[0].text, 'Слово "в кавычках", код "x" и адрес.');
+  assert.deepEqual(hrefs(result.outline), ['https://example.com/a"b']);
+});
+
+test("a code block keeps its first and last empty lines and its indent", async () => {
+  const result = await ok("```sh\n\n  indented\nmiddle\n\n```");
+  assert.deepEqual(result.codeBlocks, [{ index: 0, language: "Shell", code: "\n  indented\nmiddle\n" }]);
+  assert.deepEqual(result.counts.codeTexts, ["\n  indented\nmiddle\n"]);
+  assert.equal((await ok("```sh\n  indented\n```")).codeBlocks[0].code, "  indented");
+});
+
+test("an error names the line it is on: a later line of a paragraph, a later list item, a table row", async () => {
+  assert.match(await refused("Первая строка.\nВторая строка.\nТретья *строка*."), /^docs\/sample\.md:12: italic/);
+  assert.match(await refused("- Первый.\n- Второй.\n- Третий *пункт*."), /^docs\/sample\.md:12: italic/);
+  assert.match(await refused("1. Первый.\n2. Второй *шаг*."), /^docs\/sample\.md:11: italic/);
+  assert.match(await refused("| а | б |\n| --- | --- |\n| в | г |\n| д | *е* |"), /^docs\/sample\.md:13: italic/);
+  assert.match(await refused("| а | б |\n| --- | --- |\n| в | *г* |"), /^docs\/sample\.md:12: italic/);
+  assert.match(await refused("| а | *б* |\n| --- | --- |\n| в | г |"), /^docs\/sample\.md:10: italic/);
+  assert.match(await refused("## Раздел\n\nТекст.\n\n### Под *раздел*"), /^docs\/sample\.md:14: italic/);
 });
 
 test("the function reads no outside name beyond the language, the Framer API, the network and crypto", async () => {
