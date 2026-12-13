@@ -1,1 +1,0 @@
-- MONO-809: check the active Workbench role, model, effort and Linear destination before acting, and verify the completed call against the same session.
