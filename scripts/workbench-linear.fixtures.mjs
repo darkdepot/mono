@@ -212,17 +212,24 @@ test('editing a threaded comment must preserve the parent from list_comments', (
 test('short QA publication requires fresh comments and resources after the last write', () => {
   const launch = { id: 'launch-id', mainVideo: null };
   const body = 'report ' + launch.id;
-  const verify = events => verifyReadback(events, { commentId: issue, body }, launch);
   const use = (id, op) => ({ id, type: 'tool_use', name: 'mcp__linear__' + op, input: {} });
   const answer = (id, value) => ({ type: 'tool_result', tool_use_id: id, content: JSON.stringify(value) });
   const comments = [use('c', 'list_comments'), answer('c', { comments: [{ id: issue, body }], hasNextPage: false })];
   const resources = [use('r', 'get_issue'), answer('r', { ...task, attachments: [] })];
+  const independent = [...comments, ...resources].map(event => event.type !== 'tool_use' ? event : {
+    ...event, input: event.id === 'c' ? { issueId: issue } : { id: issue }, tools: new Set([event.name]),
+  });
+  const verify = (events, parent = independent) => verifyReadback(events, { commentId: issue, body }, launch,
+    parent, { issueId: issue, issue: task.id });
+  for (const missing of [[], independent.slice(0, 2), independent.slice(2)]) {
+    assert.throws(() => verify([...comments, ...resources], missing), /независимое/);
+  }
   for (const reset of [[], [{ type: 'instruction' }], [use('write', 'save_comment')]]) {
     const prefix = reset.length ? [...resources, ...reset] : [];
     assert.throws(() => verify([...prefix, ...comments]));
     assert.throws(() => verify([...prefix, ...comments, use('r2', 'get_issue'), answer('r2', task)]));
     assert.throws(() => verify([...prefix, ...comments, use('r2', 'get_issue'), answer('r2', { ...task, attachments: [{}] })]));
-    verify([...prefix, ...comments, ...resources]);
+    assert.doesNotThrow(() => verify([...prefix, ...comments, ...resources]));
     assert.throws(() => verify([...prefix, ...comments, ...resources, use('r3', 'get_issue'), answer('r3', { isError: true })]));
   }
 });

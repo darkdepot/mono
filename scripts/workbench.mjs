@@ -243,6 +243,8 @@ function finished(parent, call, { log, meta }) {
     'нет ответа на последнее поручение');
   need((meta.finished === undefined || meta.finished === true) && result && !result.is_error && parent.events.indexOf(result) > parent.events.indexOf(call) &&
     terminalAnswer(last, log), 'нет успешного завершения помощника');
+  const handback = log.events.find(e => e.row === last && e.name === 'SubagentHandback');
+  return handback ? log.events.find(e => e.tool_use_id === handback.id).row : last;
 }
 
 function linked(ctx, entry, expected) {
@@ -282,6 +284,7 @@ function linked(ctx, entry, expected) {
   const { call, prior } = exactCall(caller.log, meta.toolUseId);
   helper(call, role, true);
   const usesLinear = role.tools.some(tool => tool.startsWith('mcp__linear__'));
+  if (usesLinear) need(!caller.log.events.slice(prior.length).some(e => e.type === 'disconnect'), 'подключение этапа изменилось');
   const assigned = replay(prior, { ...caller, ...(usesLinear && rootReads), bundle: ctx.bundle, target, complete: true });
   if (!usesLinear) return { target: assigned, call, parent: caller.log };
   const observations = parentReads(caller.log.events, null, [call, ...continuations(caller.log, call, entry.agent)]);
@@ -338,8 +341,19 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
       'можно прочитать только своё определение');
   }
   deliveries(parent, call, entry, !current);
-  if (!current) finished(parent, call, entry);
-  if (publication) verifyReadback(events, publication, launch, observations.concurrent, target);
+  const last = !current && finished(parent, call, entry);
+  if (publication) {
+    // SendMessage can acknowledge delivery while the tester is still
+    // working. Require calls made after both delivery and the final reply.
+    const send = continuations(parent, call, agent).at(-1);
+    need(send && last, 'нет передачи поручения QA');
+    const receipt = parent.events.findIndex(e => e.tool_use_id === send.id);
+    need(receipt >= 0, 'нет квитанции передачи поручения QA');
+    const end = Date.parse(last.timestamp);
+    const independent = parent.events.slice(receipt + 1).filter(event =>
+      event.type !== 'tool_use' || Date.parse(event.row.timestamp) > end);
+    verifyReadback(events, publication, launch, independent, target);
+  }
   if (current && ['Agent', 'Task'].includes(current.call.name)) uniqueDefinition(ctx, current.call.input.subagent_type);
   closedInstall();
   return { ...verified, path: entry.path, call: entry.meta.toolUseId, target };

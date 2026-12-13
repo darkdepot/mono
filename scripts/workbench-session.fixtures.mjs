@@ -123,7 +123,7 @@ syncBuiltinESMExports();
   const agent = 'a1';
   const child = id === 'qa' ? [...initial] : [original(call.input.prompt), ...initial];
   const logs = (events, agentId, entry = role) => events.map(part => JSON.stringify({
-    sessionId: session, cwd, agentId, timestamp: started,
+    sessionId: session, cwd, agentId, timestamp: part.timestamp ?? started,
     ...(part.type === 'tool_use' ? { type: 'assistant', effort: entry.effort,
       message: { model: entry.model, content: [part] } }
       : part.type === 'tool_result' ? { type: 'user', message: { content: [part] } } : part),
@@ -202,6 +202,14 @@ for (const profile of ['claude', 'claude-depot']) {
     write(log, f.logs(nested, 'b1', scout));
     write(f.base('b1') + '.meta.json', { ...meta, finished: true });
     ok(f.after(scout, 'b1', 'scout'));
+    f.child.push(delta([], [linear + 'get_project']), delta([linear + 'get_project']));
+    f.sync();
+    refused(f.after(scout, 'b1', 'scout'), /подключение|инструменты/, 1);
+    write(log, f.logs(nested.slice(0, -1), 'b1', scout));
+    refused(f.hookRun(nested.at(-2), {}, scout, 'b1'), /подключение|инструменты/);
+    f.child.splice(-2);
+    f.sync();
+    write(log, f.logs(nested, 'b1', scout));
     for (const source of [f.parent, f.child]) {
       source.push(use('new-owner', linear + 'get_project', { query: record.id }), answer('new-owner', { ...record, teams: [{ id: other }] }));
       f.sync();
@@ -564,6 +572,15 @@ for (const profile of ['claude', 'claude-depot']) {
     f.action(use('fresh-resources', linear + 'get_issue', { id: issue }), { ...task, attachments: [] });
     f.action(prep, null, /страниц/);
     f.action(use('fresh-pages', linear + 'list_comments', { issueId: issue }), { comments: [], hasNextPage: false });
+    for (const [op, args, data] of [
+      ['list_comments', { issueId: issue }, { comments: [{ id: other, body }], hasNextPage: false }],
+      ['get_issue', { id: issue }, { ...task, attachments: [server.resource, { ...server.resource, id: other }] }],
+    ]) {
+      f.parent.push(use('parallel', linear + op, args), answer('parallel', data));
+      f.action(earlyComment, null, /отчёт|вложени/);
+      f.parent.splice(-2);
+    }
+    assert.equal(f.stats.writes, 0);
     f.action(use('comment', linear + 'save_comment', { issueId: issue, body }));
     const saved = { id: other, body, parentId: null, attachments: [], createdAt: f.started, updatedAt: f.started,
       resolvedAt: null, quotedText: null, author: { id: team }, onBehalfOf: null };
@@ -686,6 +703,23 @@ for (const profile of ['claude', 'claude-depot']) {
     ok(command('publication-claude-end', '--token', turn.token));
     const confirm = () => command('confirm-publication', '--body-file', write(path.join(f.root, 'readback.md'), body),
       '--comment-id', other, '--attachment-id', attachmentId, '--downloaded-file', downloaded);
+    const later = (...args) => ({ ...use(...args), timestamp: new Date(Date.parse(f.started) + 20).toISOString() });
+    const reviewFiles = [later('files', linear + 'get_issue', { id: issue }),
+      answer('files', { ...task, attachments: [attachment] })];
+    const reviewComments = [later('comments', linear + 'list_comments', { issueId: issue }), answer('comments', comments)];
+    for (const reads of [[], reviewFiles, reviewComments,
+      [use('old', linear + 'get_issue', { id: issue }), answer('old', { ...task, attachments: [attachment] }), ...reviewComments],
+      [...reviewComments, ...reviewFiles, later('pending', linear + 'get_issue', { id: issue })]]) {
+      const start = f.parent.length;
+      f.parent.push(...reads);
+      f.sync();
+      assert.notEqual(confirm().status, 0, 'independent read-back missing, pending or too early');
+      f.parent.splice(start);
+    }
+    f.parent.push(use('before-upload', linear + 'get_issue', { id: issue }),
+      answer('before-upload', { ...task, attachments: [] }), ...reviewFiles, ...reviewComments);
+    f.sync();
+    ok(confirm());
     f.child.splice(-1, 0, use('deleted', linear + 'list_comments', { issueId: issue }),
       answer('deleted', { comments: [], hasNextPage: false }));
     f.sync();
@@ -726,9 +760,13 @@ for (const profile of ['claude', 'claude-depot']) {
     f.child.push(reply(JSON.stringify({ launchId: started.id, commentId: other, attachmentId })));
     f.sync();
     ok(command('publication-claude-end', '--token', turn.token));
+    assert.notEqual(confirm().status, 0, 'the previous parent read-back cannot confirm a new turn');
+    f.parent.push(later('new-comments', linear + 'list_comments', { issueId: issue }), answer('new-comments', comments),
+      later('new-files', linear + 'get_issue', { id: issue }), answer('new-files', { ...task, attachments: [attachment] }));
+    f.sync();
     ok(confirm());
     for (const change of [{ projectId: other }, { teamId: other }, { id: 'MONO-2' }, { uuid: team }]) {
-      f.parent.push(use('independent', linear + 'get_issue', { id: task.id }),
+      f.parent.push(later('independent', linear + 'get_issue', { id: task.id }),
         answer('independent', { ...task, attachments: [attachment], ...change }));
       f.sync();
       assert.notEqual(confirm().status, 0, 'parent disagrees with the QA issue identity');
@@ -736,21 +774,21 @@ for (const profile of ['claude', 'claude-depot']) {
     }
     for (const attachments of [[], [attachment, { ...attachment, id: other }], [{ ...attachment, id: other }],
       [{ ...attachment, url: 'https://uploads.linear.app/elsewhere' }], [attachment, { id: other }]]) {
-      f.parent.push(use('resources-after', linear + 'get_issue', { id: issue }), answer('resources-after', { ...task, attachments }));
+      f.parent.push(later('resources-after', linear + 'get_issue', { id: issue }), answer('resources-after', { ...task, attachments }));
       f.sync();
       assert.notEqual(confirm().status, 0, 'parent disagrees with attachment proof');
       f.parent.splice(-2);
     }
-    f.parent.push(use('independent', linear + 'get_issue', { id: task.id }),
+    f.parent.push(later('independent', linear + 'get_issue', { id: task.id }),
       answer('independent', { ...task, attachments: [{ ...attachment, url: assetUrl + '?rotated' }] }));
     for (const list of [[], [{ ...saved, body: 'changed' }], [saved, { ...saved, id: issue }]]) {
-      f.parent.push(use('parent-list', linear + 'list_comments', { issueId: issue }),
+      f.parent.push(later('parent-list', linear + 'list_comments', { issueId: issue }),
         answer('parent-list', { comments: list, hasNextPage: false }));
       f.sync();
       assert.notEqual(confirm().status, 0, 'parent disagrees with the report');
       f.parent.splice(-2);
     }
-    f.parent.push(use('parent-list', linear + 'list_comments', { issueId: issue }), answer('parent-list', comments));
+    f.parent.push(later('parent-list', linear + 'list_comments', { issueId: issue }), answer('parent-list', comments));
     f.sync();
     ok(confirm());
     assert.equal(f.stats.writes, 3);
@@ -856,6 +894,7 @@ setTimeout(() => fs.appendFileSync(${JSON.stringify(log)}, ${JSON.stringify(appe
   refused(f.hookRun(request, { tool_name: 'Read' }), /аргументы/);
   refused(f.hookRun(request, { tool_use_id: 'missing' }), /не появился/);
   f.child.push(request, answer('now', task));
+  f.action(use('created', linear + 'get_issue', { id: issue }), task);
   f.finish();
   ok(f.after());
   f.child.push({ type: 'assistant', effort: 'low', message: { model: f.role.model, content: [] } });
@@ -1299,6 +1338,8 @@ for (const profile of ['claude', 'claude-depot']) test(profile + ' parent and st
     ['get_document', { id: other }, doc, { url: 'https://linear.app/other/document/doc' }, 'save_document', { id: other }],
     ['get_issue', { id: task.id }, task, { uuid: other }, 'save_issue', { id: issue }],
     ['get_issue', { id: issue }, task, { teamId: other }, 'save_comment', { issueId: issue }],
+    ['save_issue', { id: issue }, task, { projectId: other }, 'save_comment', { issueId: issue }],
+    ['save_issue', { id: issue }, task, { teamId: other }, 'save_issue', { id: issue }],
     ['get_project', { query: record.id }, record, { uuid: other }, 'save_project', { id: project }],
     ['get_team', { query: 'MONO' }, { id: team, key: 'MONO' }, { id: other }, 'save_project', { id: project }],
     ['get_issue', { id: issue }, task, { id: 'MONO-2' }, 'save_comment', { issueId: issue }],
@@ -1393,6 +1434,51 @@ for (const profile of ['claude', 'claude-depot']) {
       const result = f.run([wb, 'before', ...args, '--tool', linear + 'save_comment'], { projectId: project });
       if (conflict) refused(result, /цель|противоречие/, 1);
       else ok(result);
+    }
+  });
+}
+
+for (const profile of ['claude', 'claude-depot']) {
+  test(profile + ' creation needs a matching issue read before any write or return', t => {
+    const f = fixture(t, profile);
+    f.parent.push(f.call);
+    f.action(use('check', linear + 'get_project', { query: project }), record);
+    f.action(use('create', linear + 'save_issue', { team, project, title: 'test' }), task);
+    f.action(use('another', linear + 'save_issue', { team, project, title: 'test' }), null, /цель|перечит/);
+    f.finish();
+    refused(f.after(), /чтени|подтверждени|цель|перечит/, 1);
+    const index = f.child.length - 2;
+    f.child.splice(index, 0, use('created', linear + 'get_issue', { id: issue }),
+      answer('created', { ...task, projectId: other }));
+    f.sync();
+    refused(f.after(), /чтени|подтверждени|цель|перечит/, 1);
+    f.child[index + 1] = answer('created', task);
+    f.sync();
+    ok(f.after());
+  });
+
+  test(profile + ' refusal by document slug revokes its UUID in either response order', t => {
+    const f = fixture(t, profile);
+    const doc = { id: other, url: 'https://linear.app/darkdepot/document/doc', projectId: project };
+    f.parent.push(f.call);
+    f.action(use('check', linear + 'get_project', { query: project }), record);
+    f.action(use('doc', linear + 'get_document', { id: other }), doc);
+    const write = use('edit', linear + 'save_document', { id: other });
+    for (const reversed of [false, true]) for (const conflict of [true, false]) {
+      const pair = [answer('one', doc), { ...answer('two', doc), is_error: conflict }];
+      f.parent.push(use('one', linear + 'get_document', { id: 'doc' }), use('two', linear + 'get_document', { id: 'doc' }),
+        ...(reversed ? pair.reverse() : pair));
+      f.child.push(write);
+      f.sync();
+      if (conflict) {
+        refused(f.hookRun(write), /цель/);
+        f.child.pop();
+        f.action(use('comment', linear + 'save_comment', { documentId: other }), null, /цель/);
+      } else {
+        ok(f.hookRun(write));
+        f.child.pop();
+      }
+      f.parent.splice(-4);
     }
   });
 }

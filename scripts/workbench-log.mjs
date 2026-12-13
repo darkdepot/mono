@@ -67,7 +67,7 @@ export function timeline(rows, session, cwd, agentId) {
       } else if (row.type === 'user' && part.type === 'tool_result') {
         need(part.tool_use_id && !results.has(part.tool_use_id), 'неоднозначный результат вызова');
         results.add(part.tool_use_id);
-        events.push(part);
+        events.push({ ...part, row });
       }
     }
   }
@@ -367,10 +367,11 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
   return linked ? scope.target() : target;
 }
 
-// Confirmation must use the actual read-backs from this tester, after the
-// last write. The publication gate separately compares report and video bytes.
-export function verifyReadback(events, { commentId, attachmentId, body }, launch, independent = [], target = {}) {
-  let resources = false, asset, pages = commentPages();
+// Require two complete snapshots. The tester reads after its last write,
+// the parent after the reply. Neither can lend the other a missing page.
+// The publication gate separately compares report and video bytes.
+export function verifyReadback(events, { commentId, attachmentId, body }, launch, independent, target) {
+  let asset;
   function matchesResources(data) {
     if (!data || !listedResources(data)) return false;
     if (!launch.mainVideo) return true;
@@ -381,49 +382,62 @@ export function verifyReadback(events, { commentId, attachmentId, body }, launch
     asset ??= matches[0].url.split('?', 1)[0];
     return true;
   }
-  const pending = new Map();
-  for (const event of events) {
-    if (event.type === 'instruction') {
-      pages = commentPages();
-      resources = false;
-      pending.clear();
-    }
-    if (event.type === 'tool_use' && event.name.startsWith(linear)) {
-      const op = event.name.slice(linear.length);
-      if (isWrite(op)) {
-        if (op === 'create_attachment_from_upload') asset = event.input.assetUrl;
+  function verify(log, parent) {
+    let resources = false, pages = commentPages();
+    const pending = new Map();
+    for (const event of log) {
+      if (event.type === 'instruction') {
         pages = commentPages();
         resources = false;
         pending.clear();
-      } else pending.set(event.id, { op, input: event.input });
+      }
+      if (event.type === 'tool_use' && event.name.startsWith(linear)) {
+        const op = event.name.slice(linear.length), input = event.input;
+        if (isWrite(op)) {
+          if (parent) {
+            need(![input.issueId, input.issue, input.id].some(id => id === target.issueId || id === target.issue || id === commentId),
+              'публикация QA изменена родителем');
+            continue;
+          }
+          if (op === 'create_attachment_from_upload') asset = input.assetUrl;
+          pages = commentPages();
+          resources = false;
+          pending.clear();
+          continue;
+        }
+        if (!['list_comments', 'get_issue'].includes(op)) continue;
+        if (parent) {
+          if (op === 'get_issue' && ![target.issueId, target.issue].includes(input.id)) continue;
+          if (op === 'list_comments') {
+            if (input.issueId !== target.issueId) continue;
+            need(Object.keys(input).every(k => ['issueId', 'limit', 'cursor', 'orderBy'].includes(k)),
+              'неоднозначная цель списка комментариев QA');
+          }
+          need(event.tools.has(event.name), 'инструмент чтения QA отсутствует у родителя');
+        }
+        need(![...pending.values()].some(call => call.op === op), 'неоднозначный порядок чтения QA');
+        pending.set(event.id, { op, input });
+      }
+      const { op, input } = pending.get(event.tool_use_id) ?? {};
+      if (!op) continue;
+      pending.delete(event.tool_use_id);
+      if (op === 'get_issue') resources = false;
+      let data;
+      try { data = JSON.parse(resultText(event.content)); } catch { /* no proof */ }
+      if (event.is_error || failedResponse(data)) {
+        if (op === 'list_comments') pages = commentPages();
+        continue;
+      }
+      if (op === 'list_comments') {
+        pages.append(input, data);
+        need(data.comments.every(item => item.id !== commentId || item.parentId == null), 'у отчёта QA другой родитель');
+      } else resources = matchesResources(data);
     }
-    const { op, input } = pending.get(event.tool_use_id) ?? {};
-    if (!op) continue;
-    if (op === 'get_issue') resources = false;
-    let data;
-    try { data = JSON.parse(resultText(event.content)); } catch { /* no proof */ }
-    if (event.is_error || failedResponse(data)) {
-      if (op === 'list_comments') pages = commentPages();
-      continue;
-    }
-    if (op === 'list_comments') pages.append(input, data);
-    if (op === 'get_issue') resources = matchesResources(data);
+    const reports = [...pages.items.values()].filter(value => value.includes(launch.id));
+    need(!pending.size && pages.complete() && reports.length === 1 && pages.items.get(commentId) === body && resources,
+      parent ? 'нужно независимое чтение комментариев и ресурсов QA после завершения' :
+        'нет однозначного обратного чтения публикации QA');
   }
-  let independentPages;
-  for (const [op, args, data] of independent) {
-    if (op === 'get_issue' && [target.issue, target.issueId].includes(args.id)) {
-      need(matchesResources(data), 'противоречие в независимом чтении ресурсов QA');
-    }
-    if (op === 'list_comments' && target.issueId && args.issueId === target.issueId) {
-      independentPages ??= commentPages();
-      need(data && Array.isArray(data.comments) && data.comments.every(item =>
-        item.id !== commentId || (item.parentId == null && item.body === body)), 'противоречие в чтении комментария QA');
-      independentPages.append(args, data);
-    }
-  }
-  for (const list of [pages, independentPages].filter(Boolean)) {
-    const reports = [...list.items.values()].filter(value => value.includes(launch.id));
-    need(list.complete() && reports.length === 1 && list.items.get(commentId) === body && resources,
-      'нет однозначного обратного чтения публикации QA');
-  }
+  verify(events, false);
+  verify(independent, true);
 }

@@ -72,7 +72,9 @@ Require exit 0 and `allowed:true` for that tool. Send exactly that object
 immediately, then read it back. Any change requires another check. A read alone
 never grants permission. Use UUIDs. First read get_issue with id, uuid, teamId,
 projectId and url for each referenced issue, get_document for a document and
-list_comments on its exact parent for a reply or edit. Do not combine parents.
+list_comments on its exact parent for a reply or edit. After creating an
+issue, reread it by UUID and match both identifiers before any further
+write or handback. Do not combine parents.
 Use a checked team for labels. Stop on any unconfirmed parent.
 
 Before **each** stage delegation or continuation, run the role command
@@ -130,8 +132,13 @@ the body. The orchestrator handles the independent download.
 After a lost response reread list_comments or get_issue without repeating
 the write. Read comments from the first page, following each returned
 cursor until the final page. Use the most recent complete list. A later
-missing or changed comment invalidates the previous proof. Close the turn
-before confirming the publication. Keep the normal verify-claude, publication and read-back
+missing or changed comment invalidates the previous proof. Close the turn.
+After the tester's final reply and delivery receipt, the orchestrator must
+independently call get_issue with the assigned UUID and list_comments
+with that issueId through the last page, even without video. Wait for
+both results and use that exact report and download for confirm-publication.
+Earlier observations can block duplicates but cannot confirm the turn.
+Keep the normal verify-claude, publication and read-back
 sequence. QA uses its five operations. On receiving the full task, read
 get_issue by key and again by UUID, including id, uuid, projectId, teamId and
 url. Pass that UUID in issueId for comments and in issue for both attachment

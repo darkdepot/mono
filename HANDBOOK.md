@@ -2655,8 +2655,11 @@ including the independent QA read-back. A parent read cannot supply the
 helper's own proof of access.
 An explicit read refusal invalidates the affected evidence. Linear scouts
 also check their stage and the coordinator. A creation receipt binds both
-identifiers but does not replace the required read.
-QA must reread comments and issue resources even for a pass without video.
+identifiers. Reread the new issue before writing again or finishing.
+The tester must reread comments and issue resources even for a pass
+without video. The orchestrator must independently read both after the
+tester's final reply in the same turn. Earlier observations can prevent
+a duplicate write but cannot confirm publication.
 In Workbench both forms of QA report require a successful SubagentHandback
 receipt before publication. A pause needs a separate continuation.
 

@@ -114,6 +114,7 @@ export function linearScope(target, role, launch, publicationBody) {
   // Both logs constrain identity. Only own reads add entries to issues
   // and documents, which are the grants consulted by the write checks.
   const issueKeys = new Map(), issueIds = new Map();
+  const pendingIssues = new Set(), documentIds = new Map(), rejectedDocuments = new Set();
   if (target.issueId) {
     issueKeys.set(target.issueId, target.issue);
     issueIds.set(target.issue, target.issueId);
@@ -149,7 +150,8 @@ export function linearScope(target, role, launch, publicationBody) {
     if (uuid(data.uuid)) otherIssues.add(data.uuid);
   }
   function foreignDocument(a, data) {
-    for (const id of [data.id, a.id]) if (uuid(id)) {
+    rejectedDocuments.add(a.id);
+    for (const id of [data.id, a.id, documentIds.get(a.id)]) if (uuid(id)) {
       documents.delete(id);
       revoke('documentId', id);
       movedDocuments.add(id);
@@ -182,6 +184,14 @@ export function linearScope(target, role, launch, publicationBody) {
     need(!reports.length || (reports.length === 1 && publicationBody && reports[0] === publicationBody()),
       'неоднозначный или изменённый отчёт QA');
   }
+  // A parallel parent observation may prevent a duplicate. Only the
+  // tester's own complete resource list can authorize a new write.
+  function observeResources(data) {
+    const title = launch?.mainVideo?.split('/').at(-1);
+    if (title) need(data.attachments.filter(file => file.title === title).length <= 1,
+      'неоднозначные вложения QA в ресурсах задачи');
+    for (const file of data.attachments) seenAssets.add(file.title);
+  }
   function checkResource(title) {
     need(resourcesRead, 'сначала перечитайте ресурсы задачи QA');
     need(!seenAssets.has(title), 'вложение уже опубликовано');
@@ -193,6 +203,7 @@ export function linearScope(target, role, launch, publicationBody) {
   }
   function check(op, a) {
     need(a && typeof a === 'object' && !Array.isArray(a));
+    if (isWrite(op)) need(!pendingIssues.size, 'не подтверждена цель. Перечитайте созданную задачу');
     if (has(a, 'query')) need(nonempty(a.query), 'пустой query');
     if (op === 'get_team') {
       need(creating && !attempted && ['MONO', team].includes(a.query));
@@ -315,6 +326,7 @@ export function linearScope(target, role, launch, publicationBody) {
       } else if (op === 'save_issue') {
         need((!a.id || (data.uuid === a.id && data.id === issues.get(a.id))) &&
           data.projectId === project && local(data.url, 'issue') && bindIssue(data));
+        if (!has(a, 'id')) pendingIssues.add(data.uuid);
       } else if (op !== 'prepare_attachment_upload' && op !== 'save_project') {
         need(uuid(data.id) && (!has(a, 'id') || data.id === a.id));
         if (op === 'save_document') need(local(data.url, 'document'));
@@ -342,15 +354,11 @@ export function linearScope(target, role, launch, publicationBody) {
       }
       otherIssues.delete(data.uuid);
       issues.set(data.uuid, data.id);
+      pendingIssues.delete(data.uuid);
       if (issueOnly && !qa) confirmed = true;
       if (qa) {
         resourcesRead = listedResources(data);
-        if (resourcesRead) {
-          const title = launch?.mainVideo?.split('/').at(-1);
-          if (title) need(data.attachments.filter(file => file.title === title).length <= 1,
-            'неоднозначные вложения QA в ресурсах задачи');
-          for (const file of data.attachments) seenAssets.add(file.title);
-        }
+        if (resourcesRead) observeResources(data);
         if (taskRead && a.id === target.issueId) confirmed = true;
         taskRead = true;
       }
@@ -410,6 +418,7 @@ export function linearScope(target, role, launch, publicationBody) {
       return a.query !== project && a.query !== key;
     }
     if (op === 'get_issue') return !confirmed || !!target.issueId && ![target.issueId, target.issue].includes(a.id);
+    if (op === 'get_document' && !uuid(a.id)) return true;
     if (op === 'list_comments') {
       try { parent(a); } catch { return true; }
     }
@@ -425,7 +434,7 @@ export function linearScope(target, role, launch, publicationBody) {
         rejectedProjects.add(a.query);
         need(a.query !== project && a.query !== key, 'отказ повторного чтения проекта');
       }
-      if (op === 'get_issue') {
+      if (op === 'get_issue' || op === 'save_issue') {
         foreignIssue(a, {});
         need(!target.issueId || ![target.issueId, target.issue].includes(a.id), 'отказ чтения задачи');
       }
@@ -443,21 +452,36 @@ export function linearScope(target, role, launch, publicationBody) {
         if (current) for (const ref of [data.id, a.query]) if (projectKey(ref)) rejectedProjects.add(ref);
         if (data.uuid !== project && uuid(data.uuid) && [data.id, data.uuid].includes(a.query)) otherProjects.add(data.uuid);
       }
-    } else if (op === 'save_issue') {
-      if (data.projectId === project && local(data.url, 'issue')) need(bindIssue(data));
+    } else if (op === 'save_issue' && current) {
+      if (data.projectId !== project || !local(data.url, 'issue') ||
+          (has(a, 'id') && a.id !== data.uuid) || (has(data, 'teamId') && data.teamId !== team) ||
+          (data.project?.id && data.project.id !== project) || !bindIssue(data)) {
+        foreignIssue(a, data);
+        need(!target.issueId || !(foreignIssueRefs.has(target.issueId) || foreignIssueRefs.has(target.issue)));
+      }
     } else if (op === 'get_issue') {
       if (current && !validIssue(a, data)) {
         foreignIssue(a, data);
         need(!target.issueId || !(foreignIssueRefs.has(target.issueId) || foreignIssueRefs.has(target.issue)));
       } else if (qa && current && data.uuid === target.issueId && has(data, 'attachments')) {
         if (!listedResources(data)) resourcesRead = false;
-        else for (const resource of data.attachments) seenAssets.add(resource.title);
+        else observeResources(data);
       } else if (uuid(data.uuid) && data.uuid !== target.issueId && !issues.has(data.uuid)) otherIssues.add(data.uuid);
-    } else if (op === 'get_document' && !validDocument(a, data)) {
-      // A slug can identify the same UUID. Only overlapping reads can
-      // revoke a current grant. Completed history only identifies old work.
-      if (current) foreignDocument(a, data);
-      else if (uuid(data.id)) otherDocuments.add(data.id);
+    } else if (op === 'get_document') {
+      // Remember a slug even without a grant. A refusal or conflicting
+      // UUID must revoke the document in either response order.
+      if (!current) {
+        if (uuid(data.id)) otherDocuments.add(data.id);
+      } else if (!validDocument(a, data) || rejectedDocuments.has(a.id) ||
+          (documentIds.has(a.id) && documentIds.get(a.id) !== data.id)) {
+        foreignDocument(a, data);
+      } else documentIds.set(a.id, data.id);
+    } else if (qa && current && op === 'list_comments' && [target.issueId, target.issue].includes(a.issueId)) {
+      need(Array.isArray(data.comments), 'нет списка комментариев QA');
+      for (const item of data.comments) {
+        need(typeof item?.body === 'string', 'неполный комментарий QA');
+        if (item.body.includes(launch.id)) seenBodies.add(item.body);
+      }
     } else if (op === 'list_comments' && unrelated(op, a) && Array.isArray(data.comments)) {
       for (const item of data.comments) if (uuid(item.id) && !comments.has(item.id)) otherComments.add(item.id);
     }
@@ -474,6 +498,6 @@ export function linearScope(target, role, launch, publicationBody) {
       otherDocuments.has(a.documentId ?? (op === 'save_document' ? a.id : null));
   }
   return { check, checkUpload, result, reference, outside, verifyParent, unrelated, destination, newTurn, invalidateRead, get pages() { return pages; }, initial: () => qa || issueOnly ? 'get_issue' : project ? 'get_project' : 'get_team',
-    ready: () => confirmed || (teamConfirmed && !attempted),
+    ready: () => !pendingIssues.size && (confirmed || (teamConfirmed && !attempted)),
     target: () => confirmed && creating ? { project: key, projectId: project } : target };
 }
