@@ -1,0 +1,1 @@
+- MONO-810: install and verify Mono's Workbench roles for Claude and Claude Depot together. Resume interrupted updates and restore the previous pair without replacing personal edits.

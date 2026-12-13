@@ -73,7 +73,9 @@ If a neighboring product root lacks `control.json`, remove the directory if it w
 
 Automatic and `--wave` installs run the same admission on each attempt, even
 when all places already match. They hold the QA and settings locks through
-replacements. Manual updates run as separate host commands after admission.
+replacements. For [Mono in Linear Workbench](#mono-in-linear-workbench),
+`--check-admission` only checks admission. The full installer is required
+even for matching caches. Other manual updates use separate host commands.
 The cache check and Deploy outcome still apply. A product without a QA recipe
 or with `qa.beforeMerge` off can update without a release key. With a release
 key and a tester mode other than `gate`, the install proceeds without QA
@@ -97,6 +99,9 @@ For orchestrated Greptile in on-demand mode, install `flock` from util-linux
 on Linux or make `python3` with `fcntl` available on macOS before launch. This
 also applies to products that kept their own Greptile settings and disabled
 automatic review. The start gate checks that the tool can lock a directory.
+
+For Mono follow [the full installation step](#mono-in-linear-workbench).
+For manual plugin updates outside that path follow these steps.
 
 0. Claude Code source ref, in each profile: read the `mono-marketplace` source in
    `settings.json` (`extraKnownMarketplaces`) and `plugins/known_marketplaces.json`.
@@ -135,10 +140,53 @@ A mismatch or failed fresh run means the place is not installed: repeat the
 commands, or report it with the reason. Deploy's `packResult` lists each place
 ([Pack](../skills/deploy/references/pack.md)).
 
-An optional installer automates the same steps with holders, pauses and rollback.
+The installer automates these steps with holders, pauses and rollback.
 Run the following from the verified tag copy:
 `node scripts/pack-install.mjs --root DIR --repo DIR --tag v<VERSION> --config FILE --issue KEY`
 (`--wave`, `--profile`, `--remove-place`, `--watcher-config`, `--breaking`; see `--help`).
+
+### Mono in Linear Workbench
+
+For the Mono product, keep launches paused. After admission use the full command
+below in place of manual steps 0–5. It covers clean installs, updates and the
+same tag already present after those steps. If the plugins have already been
+updated manually, still run it. Do not edit agent files from a Claude session.
+
+Use a persistent physical Mono checkout for `PRODUCT_CONFIG`
+(`.agents/mono-workflow.config.json` in the product, including the current
+model choices). A disposable tag checkout is suitable for `TAG_COPY` only.
+Use the same release inputs, profile flags, Ship certificate and breaking
+conditions as for admission. Supply `--watcher-config ROOT=FILE` for each
+neighbor whose config cannot be inferred.
+
+```bash
+PRODUCT_STATE="$HOME/.mono-agent-workflow/orchestrator/mono-agent-workflow"
+node "$TAG_COPY/scripts/pack-install.mjs" --repo "$TAG_COPY" \
+  --tag "v$RELEASE_VERSION" --root "$PRODUCT_STATE" --config "$PRODUCT_CONFIG" \
+  --issue "$RELEASE_ISSUE"
+```
+
+Only a full `installed` result with `workbench.mode=work` can confirm this
+update. Check the version and both profile fingerprints against
+`$PRODUCT_STATE/workbench/ready.json`. The two profiles are `~/.claude` and
+`~/.claude-depot`. The installer discovers both, checks their exact roles and
+hooks and switches that file once. An open install or active pause still blocks
+use. Give Deploy the complete result as `packResult` and run its outcome check
+from the verified release with the same persistent config. Keep the release
+open until the [private checks](../HANDBOOK.md#workbench-role-validation)
+pass before release and again after installation. Open new chats to use
+the new roles. Leave existing work chats alone.
+
+After an interruption repeat the full command for the same tag. A rollback
+resumes first. Without a previous plugin the installer reports `stopped`
+and keeps work blocked until a successful retry. On a name collision, changed
+file or link, preserve the user's version outside the agents or hooks directory
+and resolve the conflict explicitly before retrying. Never clear the journal
+or force a pointer change. A failed attempt removes only unchanged files it
+created. For a deliberate downgrade use the Workbench-aware installer with
+the previous tag in the same verified Git repository. It restores that tag's
+roles or removes readiness for a tag without support. Check the restored
+version in fresh sessions. Keep Desktop and terminal definitions in place.
 
 ## Compatibility
 

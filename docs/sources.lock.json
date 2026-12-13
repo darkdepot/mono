@@ -3,7 +3,7 @@
     "docs/README.md": {
       "version": "0.72.0",
       "sources": {
-        "README.md": "31e2b6c4d28e9f407d5f0a2ccc87b0d23cd16b58d2c03cb738a4d222f9db54f1",
+        "README.md": "66fbaf98caeafb4e66815d2655d696b761a3de7656f9fad5da9f66cda6b83ba6",
         "references/lifecycle.md": "6f1e2b33b8c7216bee43a722c16b4539762bfdf015f46487756599af43a2d9a7"
       }
     },
@@ -22,7 +22,7 @@
       "version": "0.72.0",
       "sources": {
         "HANDBOOK.md#roles-and-decisions": "5ba0d5296ceb0be211735392d1c4a26937363cd499bda54ee0ee67dd687735b1",
-        "README.md": "31e2b6c4d28e9f407d5f0a2ccc87b0d23cd16b58d2c03cb738a4d222f9db54f1",
+        "README.md": "66fbaf98caeafb4e66815d2655d696b761a3de7656f9fad5da9f66cda6b83ba6",
         "references/orchestration.md": "f2fb41938e2ac93e2f82aca073be6617ae5c81ed65c1cfa3a956d0eda4a75f45",
         "references/worker-contract.md": "37bbb2401d96756d5f6ee83d2f12435ea9f2a1548904067f23612d165678e1f0"
       }
@@ -31,7 +31,7 @@
       "version": "0.72.0",
       "sources": {
         "HANDBOOK.md#project-config": "03dfc19dbb55c985f0c12fe7ce0d591210450539da22eab33d1023829dcc483f",
-        "README.md": "31e2b6c4d28e9f407d5f0a2ccc87b0d23cd16b58d2c03cb738a4d222f9db54f1",
+        "README.md": "66fbaf98caeafb4e66815d2655d696b761a3de7656f9fad5da9f66cda6b83ba6",
         "references/artifact-contracts.md": "525b59cd3ee0954d6bbcd3ea0e90ede4a4a04c78860da1195aff79f0c0f2f1be",
         "references/brief.md": "15a6b38ca28fcdceb7b7dfbf4f631f6d0a5eef9da47881679ddacc6aed7df4a7",
         "references/lifecycle.md": "6f1e2b33b8c7216bee43a722c16b4539762bfdf015f46487756599af43a2d9a7"
@@ -41,7 +41,7 @@
       "version": "0.72.0",
       "sources": {
         "HANDBOOK.md#documentation-map": "0954ea7e927dd9c63f18edfeeec349f5e9b2f5af5025067a5a5fb725de6c42f0",
-        "README.md": "31e2b6c4d28e9f407d5f0a2ccc87b0d23cd16b58d2c03cb738a4d222f9db54f1",
+        "README.md": "66fbaf98caeafb4e66815d2655d696b761a3de7656f9fad5da9f66cda6b83ba6",
         "references/artifact-contracts.md": "525b59cd3ee0954d6bbcd3ea0e90ede4a4a04c78860da1195aff79f0c0f2f1be",
         "references/contracts/prd.md": "52199926dc91aa59cf5b2e6a7a857d306cef4674ecac6e928778126a9b0dee91",
         "skills/discovery/SKILL.md": "f27102ff36d1ccba1bdf1d946dd0d75634c27bdfbf67a91a9ca842770dabf84c",
@@ -70,7 +70,7 @@
       "version": "0.72.0",
       "sources": {
         "HANDBOOK.md#deploy-targets": "83643b9a6fe8a1d740a2f75384666530f9cf716cb96cb3f803e48377e9dcca42",
-        "README.md": "31e2b6c4d28e9f407d5f0a2ccc87b0d23cd16b58d2c03cb738a4d222f9db54f1",
+        "README.md": "66fbaf98caeafb4e66815d2655d696b761a3de7656f9fad5da9f66cda6b83ba6",
         "skills/deploy/SKILL.md": "af69ebe2332f8d64c082e5ba78c6fad43ca8a57149dd7bda80edb943057a8911",
         "skills/deploy/references/output.md": "de1a37103d75a9086793b4f46643817c80746bfba96f74567873f816e038d03f"
       }
@@ -78,7 +78,7 @@
     "docs/stages/design.md": {
       "version": "0.72.0",
       "sources": {
-        "references/install.md": "3ebf5e7e1a164377746f61ffb015c3ea4e90efdf5dcd0e8ab1e6a242bb83dc91",
+        "references/install.md": "8b0abf73180caf47b21283ac78e97f950219662905555f0033868b707743ad8a",
         "references/lifecycle.md": "6f1e2b33b8c7216bee43a722c16b4539762bfdf015f46487756599af43a2d9a7",
         "skills/design/SKILL.md": "e3f87da11f47809914097b096de37cf79e4cccccb8fe65997e90ab378944f64f"
       }
@@ -93,7 +93,7 @@
     "docs/stages/handoff.md": {
       "version": "0.72.0",
       "sources": {
-        "README.md": "31e2b6c4d28e9f407d5f0a2ccc87b0d23cd16b58d2c03cb738a4d222f9db54f1",
+        "README.md": "66fbaf98caeafb4e66815d2655d696b761a3de7656f9fad5da9f66cda6b83ba6",
         "references/lifecycle.md": "6f1e2b33b8c7216bee43a722c16b4539762bfdf015f46487756599af43a2d9a7",
         "skills/handoff/SKILL.md": "1609ac1f5dfbc5f9be3f2e585f8d48cf172659609bf05fc727a71da45a302e10"
       }
@@ -108,7 +108,7 @@
     "docs/stages/implement.md": {
       "version": "0.72.0",
       "sources": {
-        "README.md": "31e2b6c4d28e9f407d5f0a2ccc87b0d23cd16b58d2c03cb738a4d222f9db54f1",
+        "README.md": "66fbaf98caeafb4e66815d2655d696b761a3de7656f9fad5da9f66cda6b83ba6",
         "references/lifecycle.md": "6f1e2b33b8c7216bee43a722c16b4539762bfdf015f46487756599af43a2d9a7",
         "skills/implement/SKILL.md": "59c49b729f0fc778c22abe0574719a6c65279f933d3a27b8680d8c70afc8b03e"
       }
@@ -131,7 +131,7 @@
     "docs/stages/review.md": {
       "version": "0.72.0",
       "sources": {
-        "README.md": "31e2b6c4d28e9f407d5f0a2ccc87b0d23cd16b58d2c03cb738a4d222f9db54f1",
+        "README.md": "66fbaf98caeafb4e66815d2655d696b761a3de7656f9fad5da9f66cda6b83ba6",
         "skills/preflight/SKILL.md": "9a72a8bcca9e0d484e481ad16cc70a7803f730a7d5345bd1a9c345aeb14ffa18",
         "skills/ship/SKILL.md": "5373e1fb4724cdcf981f91561781f3d8634455cece4344e038d153ed8d5287ab"
       }
@@ -146,16 +146,16 @@
     "docs/what-is-mono.md": {
       "version": "0.72.0",
       "sources": {
-        "HANDBOOK.md#plugin-installation": "1304df31e0924ae0d7d6d15e964f97c475d89da936025848c48f1516311d27eb",
-        "README.md": "31e2b6c4d28e9f407d5f0a2ccc87b0d23cd16b58d2c03cb738a4d222f9db54f1",
-        "references/install.md": "3ebf5e7e1a164377746f61ffb015c3ea4e90efdf5dcd0e8ab1e6a242bb83dc91"
+        "HANDBOOK.md#plugin-installation": "c91bc5db9bd7f2fa944d6d127307b8c758c3f44776ae173f427fe1695fc202df",
+        "README.md": "66fbaf98caeafb4e66815d2655d696b761a3de7656f9fad5da9f66cda6b83ba6",
+        "references/install.md": "8b0abf73180caf47b21283ac78e97f950219662905555f0033868b707743ad8a"
       }
     },
     "docs/workflow.md": {
       "version": "0.72.0",
       "sources": {
         "HANDBOOK.md#workflow": "6e83697a998feab30a28c0c7489481ca1e7eb00dd4a0ec6d0696af1a2ae3600e",
-        "README.md": "31e2b6c4d28e9f407d5f0a2ccc87b0d23cd16b58d2c03cb738a4d222f9db54f1",
+        "README.md": "66fbaf98caeafb4e66815d2655d696b761a3de7656f9fad5da9f66cda6b83ba6",
         "references/lifecycle.md": "6f1e2b33b8c7216bee43a722c16b4539762bfdf015f46487756599af43a2d9a7"
       }
     }

@@ -67,9 +67,25 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false) {
     const build = buildWorkbenchRoles({ productRoot: cwd, profile: p, hookRoot: path.join(root, 'hooks'), mode });
     profiles[p] = build.fingerprint;
     if (p === profile) bundle = build;
+    else if (mode === 'work') {
+      installed(build.hook.path, build.hook.bytes);
+      for (const role of Object.values(build.roles)) installed(path.join(home, '.' + p, 'agents', role.name + '.md'), role.bytes);
+    }
   }
   const { roles, hook, version } = bundle;
   const ready = { productRoot: cwd, mode, profiles, packRoot: pack, version };
+  if (mode === 'work') {
+    const sha = '1'.repeat(40);
+    ready.packRoots = { claude: pack, 'claude-depot': pack };
+    for (const p of Object.keys(ready.packRoots)) {
+      write(path.join(home, '.' + p, 'plugins/installed_plugins.json'), { plugins: {
+        'mono@mono-marketplace': [{ version, gitCommitSha: sha, installPath: pack }],
+      } });
+    }
+    const base = path.join(root, 'landing/install', 'v' + version);
+    write(base + '.json', { sha });
+    write(base + '.progress.json', { outcome: 'installed', pauseActive: false, workbench: { active: ready } });
+  }
   const pointer = write(path.join(root, 'workbench/ready.json'), ready);
   const definition = role => path.join(configDir, 'agents', roles[role].name + '.md');
   const started = new Date(Date.now() - 1000).toISOString();
@@ -826,6 +842,12 @@ test('an interrupted install even after pointer swap, ambiguous definition or to
   };
   const progress = path.join(f.root, 'landing/install/v1.progress.json');
   corrupt(() => write(progress, { outcome: 'installing' }), () => write(progress, { outcome: 'installed' }), /установка/);
+  corrupt(() => write(progress, { outcome: 'installed', pauseActive: true }), () => write(progress, { outcome: 'installed' }), /установка/);
+  const { packRoots, ...incomplete } = f.ready;
+  corrupt(() => f.installed(f.pointer, incomplete), () => f.installed(f.pointer, f.ready), /устаревший/);
+  const otherHook = path.join(f.root, 'hooks', f.ready.profiles['claude-depot'], 'stage-helper-hook.mjs');
+  const guard = fs.readFileSync(otherHook);
+  corrupt(() => f.installed(otherHook, 'changed'), () => f.installed(otherHook, guard.toString()), /защита/);
   const shadow = path.join(f.cwd, '.claude/agents/shadow.md');
   for (const name of [f.role.bytes, 'name: "' + f.role.name.replace('handoff', '\\U00000068andoff') + '"', 'name: "' + f.role.name.replace('handoff', '\\\n  handoff') + '"', '{name: ' + f.role.name + ', description: shadow}', 'name: !!str ' + f.role.name, '"name" : ' + f.role.name, "name: |-\n  " + f.role.name]) {
     corrupt(() => write(shadow, name === f.role.bytes ? name : '---\n' + name + '\n---\n'), () => fs.unlinkSync(shadow), /приоритет/);

@@ -144,14 +144,14 @@ Linear, дизайн-Paper/Wonder/Figma и поисковых инструмен
 сразу в `.claude/session-views/<этап>-<ключ проекта>-<круг>.md` продукта,
 при необходимости исключённую через `.git/info/exclude`, со ссылкой в итоге.
 
-Для Workbench в Mono [изолированная сборка](references/orchestration-stages.md#workbench-role-bundles)
+Для Workbench в Mono [установка ролей](references/orchestration-stages.md#workbench-role-bundles)
 готовит отдельные определения для Claude и Claude Depot. У каждого этапа свои
 разведчики, у Discovery ещё и строитель для чтения PRD. Варианты Design
 разделены по инструменту. В режиме `probe` рабочие записи и команды недоступны.
 [Проверка сессии](references/workbench.md) сверяет рабочую папку, загруженную
 роль, модель, усилие и цель записи. При несовпадении она останавливает
-затронутый запуск и подсказывает, что проверить. Сборка оставляет профили
-и запуск в Desktop и терминале без изменений.
+затронутый запуск и подсказывает, что проверить. После установки откройте
+новый чат. Desktop и терминал используют прежний способ запуска.
 
 Перед утверждением оркестратора и стартом работ второе мнение проверяет
 текст/версию и причину без подключений владельца. По умолчанию модель другой
@@ -1805,8 +1805,9 @@ and checks that a fresh `claude -p` and `codex exec` load the new version; resta
 running sessions to load new rules. Exact commands and allowed service files:
 [Plugin Updates](references/install.md#plugin-updates).
 
-The optional installer `scripts/pack-install.mjs` automates the same steps with
-holders, pauses and rollback; it is not used now. Its fake-CLI fixtures run with a
+For Mono the [full installer](references/install.md#mono-in-linear-workbench)
+`scripts/pack-install.mjs` handles holders, pauses and rollback. Run it even
+if the plugin caches already match. Admission alone cannot close the release. Its fake-CLI fixtures run with a
 temporary HOME: `node --test scripts/deploy.test.mjs
 node --test scripts/pack-install.test.mjs`; do not use owner profiles.
 
@@ -2624,15 +2625,21 @@ only the assigned project and the roles themselves.
 Before release and after installation, use fresh private chats on both profiles
 to confirm the loaded name changed, the actual model and effort match, parent,
 Handoff and its scout read the same project and foreign helpers are refused.
+Record for each profile the old and new names from the session listing,
+the Handoff and scout models and efforts from their actual calls, the project
+UUID and the rejection. Do not copy chats. Missing proof stops the release.
 Keep the previous complete bundle available for rollback. A rollback to a pack
 without Workbench support must revoke readiness and preserve personal edits.
 ### Workbench session checks
 
 Use [the parent and role commands](references/workbench.md). For isolated
-tests, the synthetic home mirrors the following installer interface. The
-consumer only reads it. Under the Mono orchestrator root, `workbench/ready.json`
-contains `productRoot`, `packRoot` (physical absolute paths), `mode`, `version`
-and `profiles` mapping both profile names to full bundle fingerprints. Use
+tests, the synthetic home mirrors the installer. The session only reads
+the installed files. Under the Mono orchestrator root, `workbench/ready.json`
+contains `productRoot`, the primary `packRoot`, `packRoots` for the two caches
+(physical absolute paths), `mode`, `version` and `profiles` mapping both profile
+names to full bundle fingerprints. The progress file saves the previous pointer
+and plugin versions before any replacement, even on repeats of a tag.
+The installer and the session check both complete sets before use. Use
 `<root>/hooks` as hookRoot. The hook and `<profile>/agents/<name>.md` must
 match the fresh build and predate the session, as must the pointer. Any
 unfinished `landing/install/*.progress.json` blocks work even after a pointer

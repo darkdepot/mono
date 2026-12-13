@@ -2370,3 +2370,16 @@ test('deploy CLI fixtures preserve raw arguments, status and both output streams
     assert.equal(f.read().replyFailure, undefined);
   }
 });
+
+test('Mono release stays open when Plugin Updates only reports verified plugin versions without full Workbench installation', async t => {
+  const f = fixture(t, [{ kind: 'pack' }]);
+  atomicJson(f.config, { ...readJson(f.config), projectName: 'Mono Agent Workflow', linearTeam: 'Mono' });
+  await f.call('merge');
+  f.mutate(s => s.tags = { 'v0.2.0': M });
+  const places = ['.claude', '.claude-depot', '.codex'].map(place => ({ place, expected: '0.2.0', actual: '0.2.0', verified: true }));
+  const result = await f.call('outcome', { packResult: { outcome: 'installed', places } });
+  assert.equal(result.state, 'stopped');
+  assert.match(result.reason, /Workbench/);
+  assert.equal(result.open, true);
+  assert.equal(f.savedRun().closedAt, undefined);
+});

@@ -14,6 +14,7 @@ import { legacyPublicationsAtAdmission, recordLegacyQaPublications, recordTester
 import { qaBeforeMerge, qaRecipeSource } from './qa-recipe.mjs';
 import { requireQaPassed, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
+import { workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench } from './workbench-install.mjs';
 import { shipCertificateCore } from './ship-certificate.mjs';
 
 const plugin = 'mono@mono-marketplace', marketplace = 'mono-marketplace';
@@ -114,21 +115,24 @@ function releaseRun({ root, issue, repo, env }, expected) {
   return matches[0].run;
 }
 
+function withInstallerSettings(options, installLock, check) {
+  const settingsLock = settingsLockFile(options.config);
+  if (!settingsLock) return check();
+  let previous;
+  try { previous = readJson(settingsLock); } catch { /* A concurrent writer may still be creating or releasing it. */ }
+  if (previous?.packInstall === true && lockTreeDead(previous)) reclaimLock(settingsLock);
+  return withLockSync(settingsLock, () => {
+    // Preserve the installer's isolated process identity so a retry can
+    // recover this lock after a crash using the existing lock protocol.
+    const { procStart, processGroup } = readJson(installLock);
+    atomicJson(settingsLock, { ...readJson(settingsLock), packInstall: true, procStart, processGroup });
+    return check();
+  }, SETTINGS_LOCK_OPTIONS);
+}
+
 function withPackAdmission(options, expected, before, inspections, installLock, action) {
   const settingsLock = settingsLockFile(options.config);
-  const underSettings = check => {
-    if (!settingsLock) return check();
-    let previous;
-    try { previous = readJson(settingsLock); } catch { /* A concurrent writer may still be creating or releasing it. */ }
-    if (previous?.packInstall === true && lockTreeDead(previous)) reclaimLock(settingsLock);
-    return withLockSync(settingsLock, () => {
-      // Preserve the installer's isolated process identity so a retry can
-      // recover this lock after a crash using the existing lock protocol.
-      const { procStart, processGroup } = readJson(installLock);
-      atomicJson(settingsLock, { ...readJson(settingsLock), packInstall: true, procStart, processGroup });
-      return check();
-    }, SETTINGS_LOCK_OPTIONS);
-  };
+  const underSettings = check => withInstallerSettings(options, installLock, check);
   const connected = config => qaBeforeMerge(config) && qaRecipeSource(config);
   const record = underSettings(() => {
     const config = readGateConfig(options.config);
@@ -434,6 +438,7 @@ export async function installPack(input, overrides = {}) {
     const products = path.resolve(options.productsRoot ?? path.dirname(root));
     expected = target(options.tag);
     if (path.dirname(root) !== products) throw new Error('--root must be a product under --products-root');
+    const wb = workbenchLocation(options);
     const control = path.join(root, 'control.json');
     const roots = [...new Set([root, ...(fs.existsSync(products) ? fs.readdirSync(products, { withFileTypes: true }) : [])
       .filter(row => row.isDirectory() && ['workers.json', 'control.json'].some(file => fs.existsSync(path.join(products, row.name, file))))
@@ -452,11 +457,11 @@ export async function installPack(input, overrides = {}) {
       const installDir = path.join(root, 'landing/install'), baselineFile = path.join(installDir, `${expected.tag}.json`);
       for (const file of fs.existsSync(installDir) ? fs.readdirSync(installDir).filter(name => name.endsWith('.progress.json') && name !== `${expected.tag}.progress.json`).sort() : []) {
         const unfinishedFile = path.join(installDir, file), unfinished = readJson(unfinishedFile), tag = file.slice(0, -'.progress.json'.length);
-        if (['installed', 'rolled-back'].includes(unfinished.outcome)) continue;
+        if (['installed', 'rolled-back'].includes(unfinished.outcome) && !unfinished.pauseActive) continue;
         const recordFile = path.join(installDir, `${tag}.json`);
         if (!fs.existsSync(recordFile)) continue;
         const record = readJson(recordFile);
-        if (unfinished.pauseActive) {
+        if (unfinished.pauseActive && !options.checkAdmission) {
           saved = unfinished.pauseControl ?? readJson(record.snapshot);
           atomicJson(control, saved);
           unfinished.pauseActive = false;
@@ -475,7 +480,7 @@ export async function installPack(input, overrides = {}) {
       const persist = () => { atomicJson(progressFile, progress); if (canonical(readJson(progressFile)) !== canonical(progress)) throw new Error('intent read-back differs'); };
       if (baseline) {
         snapshot = baseline.snapshot;
-        if (progress.pauseActive) {
+        if (progress.pauseActive && !options.checkAdmission) {
           saved = progress.pauseControl ?? readJson(snapshot);
           atomicJson(control, saved); progress.pauseActive = false; persist();
         }
@@ -498,7 +503,7 @@ export async function installPack(input, overrides = {}) {
       }
       const history = fs.existsSync(installDir) ? fs.readdirSync(installDir).filter(file => /^v.*\.json$/.test(file) && !file.endsWith('.progress.json')).map(file => installRecord(path.join(installDir, file))).sort((a, b) => a.createdAt.localeCompare(b.createdAt)) : [];
       const profiles = claudeProfiles(options.home);
-      const discovered = [path.join(options.home, '.claude'), ...profiles.filter(dir => claudeEntries({ place: dir }).length), ...options.profiles];
+      const discovered = [path.join(options.home, '.claude'), ...profiles.filter(dir => claudeEntries({ place: dir }).length), ...options.profiles, ...(wb?.dirs ?? [])];
       places = [...new Map(discovered.map(place => [resolvedLocation(path.resolve(place)), { kind: 'claude', place: path.resolve(place) }])).values()];
       places.push({ kind: 'codex', place: path.resolve(options.env.CODEX_HOME || path.join(options.home, '.codex')) });
       if (places.some(place => resolvedLocation(place.place) === resolvedLocation(places.at(-1).place) && place.kind !== places.at(-1).kind)) throw new Error('Claude and Codex places must be separate directories');
@@ -513,6 +518,8 @@ export async function installPack(input, overrides = {}) {
       const removed = [...new Set([...retired, ...(progress.removedPlaces ?? []), ...options.removePlaces.map(value => path.resolve(value))])];
       result.removedPlaces = removed;
       places = places.filter(place => !removed.includes(place.place));
+      if (wb && wb.dirs.some(dir => !places.some(place => place.kind === 'claude' && place.place === dir)))
+        throw new Error('Workbench: both Claude profiles are required');
       const additions = baseline ? places.filter(place => !baseline.places.some(prior => prior.place === place.place)) : [];
       if (additions.length && (!['installed', 'rolled-back'].includes(progress.outcome) ||
           baseline.places.some(prior => !removed.includes(prior.place) && !progress.places?.some(place => place.place === prior.place))))
@@ -530,7 +537,7 @@ export async function installPack(input, overrides = {}) {
       // Protect the rollback targets too, including after a partial installation
       // has already moved the current registry to the new version.
       const folders = [...new Set(before.flatMap(place => {
-        const prior = baseline?.places.find(row => row.place === place.place)?.previous;
+        const prior = (progress.workbench?.places ?? baseline?.places)?.find(row => row.place === place.place)?.previous;
         const cache = path.join(place.place, 'plugins/cache/mono-marketplace/mono');
         return [...place.entries.map(row => row.installPath), ...(prior?.folders ?? []), ...(prior ? [path.join(cache, prior.version)] : []),
           place.kind === 'codex' ? cache : path.join(cache, expected.version)];
@@ -627,8 +634,14 @@ export async function installPack(input, overrides = {}) {
         if (canonical(readJson(file)) !== canonical(extension)) throw new Error('place recovery read-back differs');
         baseline = installRecord(baselineFile);
       }
+      if (wb && (!progress.workbench || progress.outcome)) {
+        progress.workbench = beginWorkbench(wb, before.map(previousState));
+      }
+      if (progress.workbench && (!wb || wb.productRoot !== progress.workbench.productRoot))
+        throw new Error('Workbench: resume the installation with the original product settings');
+      const recovery = progress.workbench?.places ?? baseline.places;
       const rollbackRelease = place => {
-        const prior = baseline.places.find(row => row.place === place.place).previous;
+        const prior = recovery.find(row => row.place === place.place).previous;
         if (!prior) return null;
         const desired = target(prior.tag);
         if (desired.sha !== prior.sha) throw new Error(`previous release commit changed: ${place.place}`);
@@ -644,7 +657,7 @@ export async function installPack(input, overrides = {}) {
         const intent = { place: place.place, action: pinOnly ? 'pin' : progress.phase, tag: desired.tag, at: new Date().toISOString() };
         progress.intents.push(intent); persist();
         try {
-          const original = baseline.places.find(row => row.place === place.place).profileRecords;
+          const original = recovery.find(row => row.place === place.place).profileRecords;
           if (!pinOnly) {
             refreshHolders();
             if (result.holders.some(row => row.state !== 'dead')) throw Object.assign(new Error('holders appeared before replacement'), { waiting: true });
@@ -672,6 +685,7 @@ export async function installPack(input, overrides = {}) {
         for (const item of plan) {
           const { place, desired } = item;
           try {
+            if (!desired && wb && rollback) continue;
             if (!desired) throw new Error(`no previous release to restore at ${place.place}`);
             for (let attempt = 0; !item.inspected.verified && attempt < 2; attempt++) {
               const intent = apply(place, desired);
@@ -683,13 +697,14 @@ export async function installPack(input, overrides = {}) {
         }
         result.places = plan.map(({ place, desired, inspected }) => desired ? inspect(place, desired, options.env) : inspected);
         if (errors.length) throw new Error(errors.join('; '));
-        if (result.places.some(place => !place.verified)) throw new Error('final all-place verification differs');
+        if (result.places.some(place => !place.verified && place.expected !== null)) throw new Error('final all-place verification differs');
         const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-fresh-'));
-        try { for (const place of result.places) fresh(place, place, options.env, cwd); }
+        try { for (const place of result.places) if (place.verified) fresh(place, place, options.env, cwd); }
         finally { fs.rmSync(cwd, { recursive: true, force: true }); }
       }
       async function installedWatchers(rollback) {
-        const place = result.places.find(place => place.kind === 'codex') ?? result.places[0];
+        const place = result.places.find(place => place.kind === 'codex' && place.verified) ?? result.places.find(place => place.verified);
+        if (!place) return;
         const desired = rollback ? rollbackRelease(place) : expected;
         await watchers(place.folders[0], desired);
       }
@@ -697,15 +712,18 @@ export async function installPack(input, overrides = {}) {
       try {
         if (progress.phase !== 'rollback' && options.wave && !closedWave && (await host.verifyDrain(drainArgs, { underInstallLocks: true })).code !== 0) throw new Error('landing-drain verify refused installation');
         if (progress.phase !== 'rollback') {
-          let admitted = false;
+          let admitted = false, verifyWorkbench;
           try {
             const current = places.map(place => ({ ...place, entries: installed(place, options.env) }));
             const inspections = places.map(place => inspect(place, expected, options.env));
             admit(() => {
+              if (canonical(workbenchLocation(options)) !== canonical(wb))
+                throw new Error('Workbench: product changed during installation');
               admitted = true;
               // Synchronous replacements hold Deploy's QA and settings locks
               // until the final place has been verified.
               reconcile(false);
+              if (wb) verifyWorkbench = publishWorkbench(wb, progress.workbench, persist, result.places, expected);
             }, inspections, current);
             if (expected.tree.has('scripts/qa-publication.mjs')) {
               const recorded = recordLegacyQaPublications(watcherConfigs);
@@ -713,6 +731,7 @@ export async function installPack(input, overrides = {}) {
               if (recorded.errors.length) throw new Error(`legacy QA snapshot: ${recorded.errors.join('; ')}`);
             }
             await installedWatchers(false);
+            if (wb) result.workbench = withInstallerSettings(options, installLock, verifyWorkbench);
           }
           catch (error) {
             if (!admitted) { admissionRefused = true; throw error; }
@@ -720,7 +739,25 @@ export async function installPack(input, overrides = {}) {
             progress.phase = 'rollback'; progress.reason = error.message; persist();
           }
         }
-        if (progress.phase === 'rollback') { reconcile(true); await installedWatchers(true); }
+        if (progress.phase === 'rollback') {
+          if (wb) withInstallerSettings(options, installLock, () => {
+            restoreWorkbench(wb, progress.workbench);
+            reconcile(true);
+          });
+          else reconcile(true);
+          await installedWatchers(true);
+          if (wb && result.places.some(place => place.expected === null)) {
+            // There was no plugin to reinstate in a new profile. All known
+            // versions are back. Leave the journal open for a fresh admission.
+            const reason = progress.reason;
+            progress.phase = 'install';
+            delete progress.reason;
+            delete progress.workbench.target;
+            progress.workbench.created = [];
+            persist();
+            throw new Error(reason + '. Workbench: нет прежней версии для части профилей. Повторите полную установку.');
+          }
+        }
         if (options.wave && !closedWave && progress.phase !== 'rollback' && (await host.closeDrain({ ...drainArgs, evidence: JSON.stringify(result.places) }, { underInstallLocks: true })).code !== 0) throw new Error('landing-drain close refused installation');
         result.restart = processPlaces(host).map(({ argv, ...row }) => row);
         result.localCopies = localCopies();
@@ -739,7 +776,7 @@ export async function installPack(input, overrides = {}) {
         if (!completed && !admissionRefused) {
           const candidates = before.filter(place => place.entries.length).sort((a, b) => Number(b.kind === 'codex') - Number(a.kind === 'codex'));
           for (const place of candidates) {
-            const prior = baseline.places.find(row => row.place === place.place).previous;
+            const prior = recovery.find(row => row.place === place.place).previous;
             if (!prior) continue;
             let desired;
             try { desired = rollbackRelease(place); } catch { desired = expected; }

@@ -44,6 +44,8 @@ codex plugin add mono@mono-marketplace
 
 Вместо `<VERSION>` подставьте номер из файла [`VERSION`](../VERSION).
 
+Если вы работаете над самим Mono в Linear Workbench, выполните [полную установку для обоих профилей](../references/install.md#mono-in-linear-workbench). Затем откройте новый чат Claude или Claude Depot. Рабочие чаты можно оставить открытыми.
+
 ## Первый запуск
 
 Создайте настройки в репозитории продукта с помощью [`scripts/project-config.mjs`](../scripts/project-config.mjs) из Mono. Укажите команду Linear в поле `linearTeam` файла `.agents/mono-workflow.config.json`. Откройте новую сессию в проекте. В Claude Code введите [`/mono:idea`](../skills/idea/SKILL.md) и опишите замысел. В Codex откройте `/skills` и выберите `idea` из Mono.

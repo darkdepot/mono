@@ -5,7 +5,8 @@ From the session's actual working directory, run
 pack and trusted product config. For `desktop`, `cli` or `legacy` keep the
 ordinary launch instructions. On error stop the affected launch. For
 `workbench`, use the following procedure instead of building agents in the chat.
-Until installation supports the common pointer, exercise it only in isolation.
+Use the version cache of the current profile. If the [full installation](install.md#mono-in-linear-workbench)
+is missing or unfinished, finish it outside this session and open a new chat.
 Keep the existing approval, review and publication rules.
 
 ## Parent check
