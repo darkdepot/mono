@@ -217,8 +217,10 @@ export function linearScope(target, role, launch, publicationBody) {
 
   function destination(op, a, data) {
     if (!data || typeof data !== 'object') return;
+    // Linear can spell an absent thread parent as null on creation.
+    const topLevel = op === 'save_comment' && !has(a, 'id') && !has(a, 'parentId');
     for (const [field, expected] of Object.entries({ projectId: project, teamId: team, issueId: a.issueId ?? a.issue,
-      documentId: a.documentId, parentId: a.parentId })) {
+      documentId: a.documentId, parentId: topLevel ? null : a.parentId })) {
       if (has(data, field)) need(data[field] === expected);
     }
     if (data.project?.id) need(data.project.id === project);
@@ -299,7 +301,10 @@ export function linearScope(target, role, launch, publicationBody) {
       for (const item of data.comments) {
         need(uuid(item.id) && (!comments.has(item.id) || comments.get(item.id) === ref));
         comments.set(item.id, ref);
-        if (qa && nonempty(item.body)) seenBodies.add(item.body);
+        if (qa && nonempty(item.body)) {
+          if (launch && item.body.includes(launch.id)) need(item.parentId == null, 'у отчёта QA другой родитель');
+          seenBodies.add(item.body);
+        }
       }
     } else if (qa && op === 'save_comment') {
       seenBodies.add(a.body);

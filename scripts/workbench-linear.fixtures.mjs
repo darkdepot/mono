@@ -172,3 +172,20 @@ test('QA scans comments from the first page through each returned cursor before 
   page(project, { comments: [{ id: issue, body: 'changed ' + launch.id }], hasNextPage: false });
   assert.throws(save);
 });
+
+test('top-level comment receipts may explicitly return null without relaxing reply or issue binding', () => {
+  const s = linearScope(target, 'handoff');
+  readProject(s);
+  const top = { projectId: project, body: 'test' };
+  const saved = { id: issue, body: top.body, parentId: null, attachments: [], createdAt: '2026-12-13T00:00:00Z',
+    updatedAt: '2026-12-13T00:00:00Z', resolvedAt: null, quotedText: null, author: { id: team }, onBehalfOf: null };
+  s.check('save_comment', top);
+  s.result('save_comment', top, saved);
+  assert.throws(() => s.result('save_comment', top, { ...saved, parentId: team }));
+  assert.throws(() => s.result('save_comment', top, { ...saved, issueId: issue }));
+  s.result('list_comments', { projectId: project }, { comments: [saved] });
+  const reply = { ...top, parentId: issue };
+  s.check('save_comment', reply);
+  s.result('save_comment', reply, { ...saved, id: project, parentId: issue });
+  for (const parentId of [null, team]) assert.throws(() => s.result('save_comment', reply, { ...saved, id: project, parentId }));
+});

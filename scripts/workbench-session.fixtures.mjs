@@ -460,9 +460,11 @@ for (const profile of ['claude', 'claude-depot']) {
     f.action(use('stale', linear + 'save_comment', { issueId: issue, body }), null, /уже опубликован/);
     f.child.splice(-4);
     f.action(use('comment', linear + 'save_comment', { issueId: issue, body }));
-    const comments = { comments: [{ id: other, body }], hasNextPage: false };
+    const saved = { id: other, body, parentId: null, attachments: [], createdAt: f.started, updatedAt: f.started,
+      resolvedAt: null, quotedText: null, author: { id: team }, onBehalfOf: null };
+    const comments = { comments: [saved], hasNextPage: false };
     for (const contradiction of [{ issue: { id: other } }, { project: { id: other } },
-      { issueId: other }, { body: 'wrong' }, { success: false, issue: { id: other } }]) {
+      { issueId: other }, { parentId: issue }, { body: 'wrong' }, { success: false, issue: { id: other } }]) {
       f.child.push(answer('comment', { id: other, ...contradiction }));
       f.action(use('read-contradiction', linear + 'list_comments', { issueId: issue }), null, /цель/);
       f.child.pop();
@@ -483,6 +485,10 @@ for (const profile of ['claude', 'claude-depot']) {
       { ...comments, cursor: other, hasNextPage: true });
     f.action(use('premature', linear + 'prepare_attachment_upload', upload), null, /сверьте/);
     f.action(use('second-page-error', linear + 'list_comments', { issueId: issue, cursor: other }), { is_error: true });
+    f.child.push(use('reply-only', linear + 'list_comments', { issueId: issue }),
+      answer('reply-only', { ...comments, comments: [{ ...saved, parentId: issue }] }));
+    f.action(use('from-reply', linear + 'prepare_attachment_upload', upload), null, /родител/);
+    f.child.splice(-2);
     f.action(use('recover', linear + 'list_comments', { issueId: issue }), comments);
     if (profile === 'claude-depot') {
       for (const receipt of [{ id: other, issue: { id: issue + 'X' } }, { id: issue, body }]) {
@@ -490,7 +496,7 @@ for (const profile of ['claude', 'claude-depot']) {
         f.action(use('after-late', linear + 'get_issue', { id: issue }), null, /цель|противоречие/);
         f.child.pop();
       }
-      f.child.push(answer('comment', { id: other, body }));
+      f.child.push(answer('comment', saved));
     }
     f.action(use('repeat', linear + 'save_comment', { issueId: issue, body }), null, /уже опубликован/);
     f.action(use('prepare', linear + 'prepare_attachment_upload', upload), prepared);
