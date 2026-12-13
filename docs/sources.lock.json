@@ -13,7 +13,7 @@
         ".github/workflows/release.yml": "0bad94fcd06a0b45a8e188d940fc6bb6022685600221de69bb81eff18c6b8b3c",
         ".github/workflows/validate.yml": "3f0b229df7b0c5a192734792efc43810cd2882eea982e5005e5dc080d38de7f1",
         "scripts/validate-workflow.mjs": "e1d9e135a035e559d74a084ca571b216bf3bfe762519118f156f7cde51daa8b6",
-        "scripts/verify.mjs": "1d9cc434eff5308bd9d07f1205df079ae172c99e566fbf20f8f82936a168ce24",
+        "scripts/verify.mjs": "6ae9b84bf2d0d9ef9c7f1b47a5d8dea80e21948b2a9d35f4eb97ed2c723940a5",
         "skills/check/SKILL.md": "fc3c4af0e66ae325ebac84cec1330ad369180b4a9a3a85af55506b5f7a66c877",
         "skills/review/SKILL.md": "6807913dddcbfaf2a7d5c4ffabb367378f1f5097abd46c6bf4ebd285d9f986b4"
       }

@@ -174,6 +174,7 @@ export function codexCatalog(env = process.env) {
 }
 const native = route => route?.provider?.endpoint === null && route.credentialEnv === null &&
   ((route.engine === 'codex' && route.provider.id === 'openai') || (route.engine === 'claude' && route.provider.id === 'anthropic'));
+export { native as isNativeRoute };
 const efforts = route => route.effortByRisk ? [...new Set(Object.values(route.effortByRisk))] : [route.effort];
 
 function catalogByProfile(read) {

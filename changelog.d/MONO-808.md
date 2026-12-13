@@ -1,0 +1,1 @@
+- MONO-808: Mono can prepare isolated Workbench roles for Claude and Claude Depot with profile-specific names, scoped tools and a read-only probe.

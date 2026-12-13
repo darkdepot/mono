@@ -25,7 +25,7 @@ const hosts = ['claude-code', 'codex'];
 const shortClaudeModel = /^(sonnet|opus|haiku)$/u;
 const SECOND_VOICE_TIMEOUT_MS = 600_000;
 
-function definitionParts(text) {
+export function definitionParts(text) {
   const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/u.exec(text);
   if (!match) throw new Error('нет шапки определения');
   const lines = match[1].split(/\r?\n/u);
@@ -61,7 +61,7 @@ function requireQaLinearTools(fields) {
   if (missing.length) throw new Error(`не хватает инструментов одного подключения Linear: ${missing.join(', ')}`);
 }
 
-export function agentRoute({ role, host, file }) {
+export function agentRoute({ role, host, file }, settings) {
   if (!hosts.includes(host)) throw new Error('укажите хост claude-code или codex');
   const defaults = packDefaults(packRoot).models;
   if (!['scout', 'second-voice', 'qa'].includes(role) && !(role?.startsWith('stage-') && Object.hasOwn(defaults.roles, role))) {
@@ -69,7 +69,7 @@ export function agentRoute({ role, host, file }) {
   }
   let config, route;
   try {
-    config = file ? readSettings({ file }).merged : {};
+    config = settings ?? (file ? readSettings({ file }).merged : {});
     route = roleRoute(role, config, { host, packRoot });
   } catch (error) {
     const model = config?.models?.roles?.[role]?.model ?? 'модель не разрешена';
@@ -398,10 +398,10 @@ export function verifyAgentModel(events, route, { turn, native = false, transcri
   return { model, effort, session, evidence: init ? 'init + assistant' : 'assistant' };
 }
 
-const linearReads = ['get_issue', 'list_issues', 'list_comments', 'get_project', 'list_projects',
+export const linearReads = Object.freeze(['get_issue', 'list_issues', 'list_comments', 'get_project', 'list_projects',
   'get_document', 'list_documents', 'list_issue_statuses', 'get_issue_status',
-  'get_initiative', 'list_initiatives', 'get_status_updates'];
-const exaReads = ['web_search_exa', 'web_fetch_exa'];
+  'get_initiative', 'list_initiatives', 'get_status_updates']);
+export const exaReads = Object.freeze(['web_search_exa', 'web_fetch_exa']);
 const builtIns = { code: ['Read', 'Glob', 'Grep'], linear: [], web: ['WebSearch', 'WebFetch'] };
 const subscriptionEnv = ['PATH', 'HOME', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL', 'USER', 'LOGNAME',
   'SystemRoot', 'PATHEXT', 'CLAUDE_CONFIG_DIR'];
