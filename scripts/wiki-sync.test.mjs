@@ -1709,6 +1709,42 @@ test("a page that first comes as an empty shell is read again after a pause, and
   assert.equal(w.fetched().filter((url) => url.startsWith(LIVE)).length, 7);
 });
 
+test("the page of the publication before, served for a few rounds after a publication, is read again without publishing again", async () => {
+  const w = await synced();
+  const before = livePage(w.live, "wiki/alpha");
+  w.files = { ...w.files, ...edit(SITE, "docs/stages/alpha.md", "| Идея | владелец |", "| Идея | автор |") };
+  let stale = 2;
+  w.liveFault = ({ address, html }) => (address === "wiki/alpha" && stale-- > 0 ? before : html);
+  const pauses = [];
+  const report = await start(w, { pause: async (ms) => { pauses.push(ms); } });
+  assert.deepEqual([report.status, report.updated, report.failures, w.publishes], ["updated", ["docs/stages/alpha.md"], [], 1]);
+  assert.deepEqual(report.liveCheck, { pages: 4, matched: 4, differences: [], stillInMenu: [], republished: false });
+  assert.deepEqual([liveFetches(w, "wiki/alpha").length, liveFetches(w, "wiki/beta").length, pauses], [3, 1, [10000, 10000]]);
+});
+
+test("a start page that still links to a removed record for a few rounds is read again without publishing again", async () => {
+  const w = await synced();
+  const before = livePage(w.live, "");
+  const { "docs/reference/beta.md": gone, ...kept } = SITE;
+  w.files = { ...kept, [HASH_FILE]: w.files[HASH_FILE] };
+  let stale = 3;
+  w.liveFault = ({ address, html }) => (address === "" && stale-- > 0 ? before : html);
+  const report = await start(w);
+  assert.ok(gone);
+  assert.deepEqual([report.deleted, report.failures, w.publishes, report.liveCheck.stillInMenu, report.liveCheck.republished], [["beta"], [], 1, [], false]);
+  assert.equal(liveFetches(w, "").length, 4);
+});
+
+test("an empty answer after a full page does not hide the full page that was read", async () => {
+  const w = await synced();
+  w.files = { ...w.files, ...edit(SITE, "docs/stages/alpha.md", "| Идея | владелец |", "| Идея | автор |") };
+  const before = livePage(w.live, "wiki/alpha");
+  let n = 0;
+  w.liveFault = ({ address, html }) => (address !== "wiki/alpha" ? html : ++n === 1 ? before : n === 2 ? "<html><body></body></html>" : html);
+  const report = await start(w);
+  assert.deepEqual([report.failures, report.liveCheck.republished, liveFetches(w, "wiki/alpha").length], [[], false, 3]);
+});
+
 test("a live page that differs is published once more, and a difference that is gone then is no failure", async () => {
   const w = await synced();
   w.liveFault = ({ address, html }) => (w.publishes < 1 && address === "wiki/alpha" ? noTable(html) : html);
@@ -1736,8 +1772,8 @@ test("a live page that never opens with its text is a failure after every round 
   w.liveFault = ({ address, html }) => (address === "wiki/beta" ? null : html);
   const report = await start(w);
   assert.deepEqual(report.failures, [{ page: "docs/reference/beta.md", reason: "the live page: the page did not open with its text after one more publication" }]);
-  // Twelve rounds before the publication and twelve after it.
-  assert.equal(liveFetches(w, "wiki/beta").length, 24);
+  // Nine rounds before the publication and nine after it.
+  assert.equal(liveFetches(w, "wiki/beta").length, 18);
   assert.equal(liveFetches(w, "wiki/alpha").length, 2);
 });
 
