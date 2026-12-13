@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -279,6 +280,223 @@ test("an empty skill folder already needs its count and its row", (t) => {
   const root = scratch(t);
   fs.mkdirSync(path.join(root, "skills/deploy"));
   const { errors } = checkDocs(root);
-  assert.ok(errors.some((error) => error.startsWith("docs/README.md: count skills says 2, the repository has 3")), JSON.stringify(errors));
+  assert.ok(errors.some((error) => error.startsWith("docs/README.md:9: count skills says 2, the repository has 3")), JSON.stringify(errors));
   assert.ok(errors.some((error) => error.startsWith("docs/reference/skills.md: skills/deploy/SKILL.md has no row")), JSON.stringify(errors));
+});
+
+// Constructs outside the set that are not among the shared samples. Each case:
+// the body of docs/sample.md, the line that is wrong and what the message says.
+const UNSUPPORTED_MARKUP = {
+  "setext heading with =": ["Заголовок\n===\n\nТекст.", 2, /setext heading/],
+  "setext heading with -": ["Заголовок\n---", 2, /setext heading/],
+  "horizontal rule ---": ["Текст.\n\n---\n\nТекст.", 3, /horizontal rule/],
+  "horizontal rule ***": ["Текст.\n\n***", 3, /horizontal rule/],
+  "horizontal rule ___": ["Текст.\n\n___", 3, /horizontal rule/],
+  "horizontal rule * * *": ["Текст.\n\n* * *", 3, /horizontal rule/],
+  "reference-style link": ["Смотрите [путь][r].", 1, /reference-style/],
+  "reference-style image": ["![схема][r]", 1, /reference-style/],
+  "link definition": ["Текст.\n\n[r]: workflow.md", 3, /link definition/],
+  footnote: ["Текст[^1].", 1, /footnote/],
+  "footnote definition": ["Текст.\n\n[^1]: Сноска.", 3, /footnote/],
+  strikethrough: ["Это ~~старое~~ слово.", 1, /strikethrough/],
+  "open task item": ["- [ ] Сделать.", 1, /task list item/],
+  "done task item": ["- [x] Готово.", 1, /task list item/],
+  "numbered task item": ["1. [ ] Сделать.", 1, /task list item/],
+  "code block indented with spaces": ["Текст.\n\n    node scripts/verify.mjs", 3, /indented code block/],
+  "code block indented with a tab": ["\tnode scripts/verify.mjs", 1, /indented code block/],
+  "table without leading pipes": ["Запись | Что в ней\n--- | ---\nБриф | Решения", 2, /must start with \|/],
+  "heading inside a list item": ["- # Заголовок", 1, /inside a list item/],
+  "quote inside a bulleted item": ["- > Цитата.", 1, /inside a list item/],
+  "quote inside a numbered item": ["1. > Цитата.", 1, /inside a list item/],
+  "list inside a list item": ["- - Вложенный пункт.", 1, /nested list/],
+  "italic with * across two lines": ["Это *важное\nслово* здесь.", 1, /italic with \*/],
+  "emphasis with _ across two lines": ["Текст.\n\nЭто _важное\nслово_ здесь.", 3, /emphasis with _/],
+  "section link with a title": ["[x](#раздел 'т')", 1, /does not parse/],
+  "section link in angle brackets": ["[x](<#раздел>)", 1, /does not parse/],
+  "page link with a title": ["[x](workflow.md \"т\")", 1, /does not parse/],
+  "link text split across lines": ["Смотрите [раздел\nвыше](#раздел).", 2, /does not parse/],
+  "link address on the next line": ["Смотрите [раздел](\n#раздел).", 1, /does not parse/],
+  "nested brackets in link text": ["[a [b] c](workflow.md#a)", 1, /does not parse/],
+  "HTML tag split across lines": ["Текст <span\nclass=\"x\">слово.", 1, /HTML outside code/],
+  "HTML comment split across lines": ["<!-- заметка\nконец -->", 1, /HTML outside code/],
+  "count mark that is never closed": ["Скиллов <!-- count:skills -->2.", 1, /count mark/],
+  "count mark without a number": ["Скиллов <!-- count:skills -->два<!-- /count -->.", 1, /count mark/],
+  "link with an absolute path": ["[x](/README.md)", 1, /must be relative/],
+  "link out of the repository": ["[x](../../other/README.md)", 1, /outside the repository/],
+};
+
+for (const [name, [body, line, message]] of Object.entries(UNSUPPORTED_MARKUP)) {
+  test(`markup outside the set fails with the page and the line: ${name}`, () => {
+    const errors = markupErrors("docs/sample.md", body, 10);
+    const onLine = errors.filter((error) => error.startsWith(`docs/sample.md:${line + 9}: `) && message.test(error));
+    assert.equal(onLine.length, 1, JSON.stringify(errors));
+    assert.equal(errors.length, 1, `expected one problem, got: ${JSON.stringify(errors)}`);
+  });
+}
+
+test("a count mark split across lines fails on both of its lines", () => {
+  const errors = markupErrors("docs/sample.md", "Скиллов <!-- count:skills -->2\n<!-- /count -->.", 10);
+  assert.deepEqual(errors.map((error) => error.replace(/^(\S+: count mark).*$/, "$1")), ["docs/sample.md:10: count mark", "docs/sample.md:11: count mark"]);
+});
+
+test("plain pages are not mistaken for the unsupported constructs", () => {
+  const body = [
+    "## Раздел",
+    "",
+    "Абзац из двух строк,",
+    "вторая строка абзаца с [ссылкой](workflow.md) и a[0] в тексте.",
+    "",
+    "- Пункт [x] со скобками в тексте.",
+    "  Продолжение пункта.",
+    "- 2 * 3",
+    "- 4 * 5",
+    "",
+    "1. Шаг.",
+    "2. Шаг с **жирным",
+    "   на две строки**.",
+    "",
+    "| | |",
+    "| --- | --- |",
+    "| a - b | c ~ d |",
+    "",
+    "Скиллов <!-- count:skills -->2<!-- /count -->, и `<!-- count:skills -->` в коде.",
+  ].join("\n");
+  assert.deepEqual(markupErrors("docs/sample.md", body), []);
+});
+
+test("--write changes only the number of a well-formed count mark outside code", (t) => {
+  const root = scratch(t);
+  const body = (number) => [
+    "Всего `<!-- count:skills -->` это начало метки.",
+    "",
+    "Абзац между ними остаётся как был.",
+    "",
+    "```md",
+    "<!-- count:skills -->99<!-- /count -->",
+    "```",
+    "",
+    `Скиллов <!-- count:skills -->${number}<!-- /count -->.`,
+  ].join("\n");
+  write(root, "docs/workflow.md", page({ order: 5, sources: ["README.md"], body: body(18) }));
+  stamp(root);
+  assert.deepEqual(checkDocs(root).errors, ["docs/workflow.md:18: count skills says 18, the repository has 2; run node scripts/docs-check.mjs --write"]);
+  assert.deepEqual(writeCounts(root), ["docs/workflow.md"]);
+  assert.equal(fs.readFileSync(path.join(root, "docs/workflow.md"), "utf8"), page({ order: 5, sources: ["README.md"], body: body(2) }));
+  assert.deepEqual(checkDocs(root).errors, []);
+});
+
+test("a malformed count mark is an error with its line and --write leaves the page alone", (t) => {
+  const root = scratch(t);
+  const text = page({ order: 5, sources: ["README.md"], body: "Скиллов <!-- count:skills -->18.\n\nДальше текст, который нельзя потерять.\n\nИ ещё <!-- count:skills --> 18 <!-- /count -->." });
+  write(root, "docs/workflow.md", text);
+  stamp(root);
+  assert.deepEqual(checkDocs(root).errors.map((error) => error.replace(/^(\S+: count mark).*$/, "$1")), ["docs/workflow.md:10: count mark", "docs/workflow.md:14: count mark"]);
+  assert.deepEqual(writeCounts(root), []);
+  assert.equal(fs.readFileSync(path.join(root, "docs/workflow.md"), "utf8"), text);
+});
+
+test("a count in the frontmatter is checked and rewritten like one in the body", (t) => {
+  const root = scratch(t);
+  const text = (number) => `---\ntitle: Путь\nsection: Начало\norder: 5\nsummary: У проекта <!-- count:skills -->${number}<!-- /count --> скилла.\nsources:\n  - README.md\n---\n\nТекст.\n`;
+  write(root, "docs/workflow.md", text(7));
+  stamp(root);
+  assert.deepEqual(checkDocs(root).errors, ["docs/workflow.md:5: count skills says 7, the repository has 2; run node scripts/docs-check.mjs --write"]);
+  writeCounts(root);
+  assert.equal(fs.readFileSync(path.join(root, "docs/workflow.md"), "utf8"), text(2));
+});
+
+test("an unknown count name fails with its line", (t) => {
+  const root = scratch(t);
+  write(root, "docs/workflow.md", page({ order: 5, sources: ["README.md"], body: "Всего <!-- count:agents -->3<!-- /count -->." }));
+  stamp(root);
+  assert.deepEqual(checkDocs(root).errors, ['docs/workflow.md:10: unknown count "agents"']);
+});
+
+test("a malformed % in a link is a problem on its line, not a crash", (t) => {
+  const root = withSample(t, "Текст.\n\n[x](work%ZZflow.md)\n");
+  assert.deepEqual(checkDocs(root).errors, [`docs/sample.md:${3 + SAMPLE_OFFSET}: link work%ZZflow.md has a malformed % escape`]);
+});
+
+test("dotfiles in skills, references and templates are not repository content", (t) => {
+  const root = scratch(t);
+  write(root, "skills/.DS_Store", "x");
+  write(root, "skills/.cache/SKILL.md", "x");
+  write(root, "references/.hidden.md", "x");
+  write(root, "references/.cache/note.md", "x");
+  write(root, "templates/.DS_Store", "x");
+  const { errors, facts } = checkDocs(root);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(facts.counts, { skills: 2, references: 2, templates: 2, "template-docs": 1, stages: 2 });
+});
+
+test("a page without frontmatter fails", (t) => {
+  const root = scratch(t);
+  write(root, "docs/workflow.md", "## Раздел\n\nТекст.\n");
+  assert.ok(checkDocs(root).errors.includes("docs/workflow.md: no frontmatter"));
+});
+
+for (const key of ["title", "order", "summary"]) {
+  test(`a page without ${key} fails`, (t) => {
+    const root = scratch(t);
+    const text = page({ order: 5, sources: ["README.md"] }).split("\n").filter((line) => !line.startsWith(`${key}:`)).join("\n");
+    write(root, "docs/workflow.md", text);
+    stamp(root);
+    assert.deepEqual(checkDocs(root).errors, [`docs/workflow.md: frontmatter needs ${key}`]);
+  });
+}
+
+test("a page with no sources fails", (t) => {
+  const root = scratch(t);
+  write(root, "docs/workflow.md", page({ order: 5, sources: [] }));
+  stamp(root);
+  assert.deepEqual(checkDocs(root).errors, ["docs/workflow.md: frontmatter needs at least one entry in sources"]);
+});
+
+test("a lock entry for a deleted page fails until the lock is stamped again", (t) => {
+  const root = scratch(t);
+  write(root, "docs/workflow.md", page({ order: 5, sources: ["README.md"] }));
+  stamp(root);
+  fs.rmSync(path.join(root, "docs/workflow.md"));
+  assert.deepEqual(checkDocs(root).errors, ["docs/sources.lock.json: docs/workflow.md is recorded but the page is gone; run node scripts/docs-check.mjs --stamp"]);
+  stamp(root);
+  assert.deepEqual(checkDocs(root).errors, []);
+});
+
+const cli = (root, ...args) => spawnSync(process.execPath, [fileURLToPath(new URL("./docs-check.mjs", import.meta.url)), "--root", root, ...args], { encoding: "utf8" });
+
+test("the command exits 0 on a clean wiki and 1 with the problems on stderr", (t) => {
+  const root = scratch(t);
+  const clean = cli(root);
+  assert.equal(clean.status, 0, clean.stderr);
+  assert.match(clean.stdout, /^Docs: 4 pages; 0 to re-read; PASS$/m);
+  assert.equal(clean.stderr, "");
+
+  write(root, "docs/README.md", page({ section: "", order: 0, sources: ["README.md"], body: "Это *курсив*. [Скиллы](reference/skills.md)" }));
+  const broken = cli(root);
+  assert.equal(broken.status, 1);
+  assert.match(broken.stderr, /^docs\/README\.md:9: italic with \*/m);
+  assert.match(broken.stderr, /^Docs: 1 problem\(s\) in 4 page\(s\); FAIL$/m);
+  assert.doesNotMatch(broken.stdout, /PASS/);
+});
+
+test("the command stays green and names the page when only a source changed", (t) => {
+  const root = scratch(t);
+  write(root, "references/lifecycle.md", "lifecycle\n");
+  write(root, "docs/workflow.md", page({ order: 5, sources: ["references/lifecycle.md"] }));
+  assert.equal(cli(root, "--stamp").status, 0);
+  write(root, "references/lifecycle.md", "lifecycle, rewritten\n");
+  const run = cli(root);
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /^Docs: docs\/workflow\.md may be out of date, changed since 1\.2\.3: references\/lifecycle\.md$/m);
+  assert.match(run.stdout, /^Docs: 5 pages; 1 to re-read; PASS$/m);
+});
+
+test("the command rewrites counts with --write and rejects an unknown option", (t) => {
+  const root = scratch(t);
+  write(root, "skills/deploy/SKILL.md", "deploy\n");
+  const written = cli(root, "--write");
+  assert.equal(written.status, 0, written.stderr);
+  assert.match(written.stdout, /^Docs: counts updated in docs\/README\.md$/m);
+  assert.match(fs.readFileSync(path.join(root, "docs/README.md"), "utf8"), /<!-- count:skills -->3<!-- \/count -->/);
+  assert.equal(cli(root, "--frobnicate").status, 2);
 });
