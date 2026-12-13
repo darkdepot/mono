@@ -1,7 +1,7 @@
 // Replay one caller's calls in order. Only the assignment and Mono's product
 // binding supply expected identities. Nothing from a transcript is persisted.
 export const team = '5042d156-099a-4bcd-8880-447b1dea2ebe';
-const uuid = value => typeof value === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/.test(value);
+export const uuid = value => typeof value === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/.test(value);
 const projectKey = value => typeof value === 'string' && /^P-MONO-\d+$/.test(value);
 const issueKey = value => typeof value === 'string' && /^MONO-\d+$/.test(value);
 const local = (value, kind) => {
@@ -17,6 +17,16 @@ const nonempty = value => typeof value === 'string' && value.trim().length > 0;
 const writes = new Set(['save_project', 'save_issue', 'save_comment', 'save_document', 'create_issue_label',
   'prepare_attachment_upload', 'create_attachment_from_upload', 'save_status_update']);
 export const isWrite = name => writes.has(name);
+
+// Only the temporary query may rotate between creation and read-back.
+// Comparing the raw prefix also rules out credentials, aliases and path
+// normalization. Never pass a signed read URL back as the original asset.
+export function sameAsset(asset, value) {
+  if (!nonempty(value) || !URL.canParse(value) || value.includes('#')) return false;
+  const url = new URL(value);
+  const resource = 'https://uploads.linear.app' + url.pathname;
+  return url.pathname.length > 1 && value.split('?', 1)[0] === resource && (!asset || asset === resource);
+}
 
 // A cursor proves continuity only within one traversal. A new first
 // page replaces the previous snapshot, including its completion flag.
@@ -38,7 +48,7 @@ export function commentPages() {
     }
     next = data.cursor;
     if (data.hasNextPage) {
-      need(nonempty(next) && !cursors.has(next) && data.comments.length > 0, 'нет следующей страницы комментариев');
+      need(nonempty(next) && next === data.comments.at(-1)?.id && !cursors.has(next) && data.comments.length > 0, 'нет следующей страницы комментариев');
       cursors.add(next);
     } else {
       need(next == null, 'не подтверждён конец списка комментариев');
@@ -69,7 +79,7 @@ export function linearScope(target, role, launch) {
   let confirmed = false, teamConfirmed = false, attempted = false, taskRead = false, asset;
   const pages = commentPages();
   const seenBodies = new Set(), seenAssets = new Set();
-  const otherProjects = new Set(), otherIssues = new Set(), otherDocuments = new Set();
+  const otherComments = new Set(), otherProjects = new Set(), otherIssues = new Set(), otherDocuments = new Set();
   const issues = new Map(), documents = new Set(), comments = new Map(), labels = new Set();
   function revoke(field, id) {
     for (const [key, ref] of comments) if (ref === field + '/' + id) comments.delete(key);
@@ -184,7 +194,7 @@ export function linearScope(target, role, launch) {
     if (data.project?.id) need(data.project.id === project);
     if (data.issue?.id) need(data.issue.id === (a.issue ?? a.issueId));
     if (op === 'create_attachment_from_upload') {
-      for (const key of ['assetUrl', 'url']) if (has(data, key)) need(data[key] === a.assetUrl);
+      for (const key of ['assetUrl', 'url']) if (has(data, key)) need(sameAsset(a.assetUrl, data[key]));
       if (has(data, 'title')) need(data.title === a.title);
     }
     if (qa && op === 'save_comment' && has(data, 'body')) need(data.body === a.body);
@@ -267,7 +277,13 @@ export function linearScope(target, role, launch) {
     } else if (op === 'list_issue_labels' && a.team === team) {
       for (const item of data.labels) if (uuid(item.id)) labels.add(item.id);
     } else if (op === 'prepare_attachment_upload') {
-      need(nonempty(data.assetUrl) && nonempty(data.uploadRequest?.url));
+      const { assetUrl, uploadRequest, finalize } = data;
+      need(data.issueId === target.issueId && sameAsset(assetUrl, assetUrl) && uploadRequest?.method === 'PUT' &&
+        nonempty(uploadRequest.url) && uploadRequest.headers && !Array.isArray(uploadRequest.headers) &&
+        typeof uploadRequest.headers === 'object' && Object.values(uploadRequest.headers).every(v => typeof v === 'string'));
+      need(['create_attachment_from_upload', 'mcp__linear__create_attachment_from_upload'].includes(finalize?.tool) &&
+        [target.issueId, target.issue].includes(finalize.input?.issue) && finalize.input.assetUrl === assetUrl &&
+        finalize.input.title === (a.title ?? a.filename));
       asset = data.assetUrl;
     }
   }
@@ -280,6 +296,7 @@ export function linearScope(target, role, launch) {
       return a.query !== project && a.query !== key;
     }
     if (role === 'orchestrator' && issueOnly && op === 'get_issue') return ![target.issue, target.issueId].includes(a.id);
+    if (role === 'orchestrator' && !confirmed && !teamConfirmed && /^(get|list)_/.test(op)) return true;
     if (!confirmed && !(teamConfirmed && !attempted)) return false;
     if (has(a, 'query')) need(nonempty(a.query), 'пустой query');
     if (issueOnly && !['get_issue', 'list_comments'].includes(op)) return true;
@@ -300,14 +317,20 @@ export function linearScope(target, role, launch) {
       otherProjects.add(data.uuid);
     } else if (op === 'get_issue' && data.uuid !== target.issueId && uuid(data.uuid) && [data.id, data.uuid].includes(a.id)) {
       otherIssues.add(data.uuid);
+    } else if (op === 'get_document' && uuid(data.id) && a.id === data.id &&
+        (data.projectId ?? data.project?.id) !== project) {
+      otherDocuments.add(data.id);
+    } else if (op === 'list_comments' && unrelated(op, a) && Array.isArray(data.comments)) {
+      for (const item of data.comments) if (uuid(item.id) && !comments.has(item.id)) otherComments.add(item.id);
     }
   }
   function unrelated(op, a) {
-    return otherProjects.has(a.projectId ?? a.project ?? (op === 'save_project' ? a.id : null)) ||
+    return (op === 'save_comment' && !comments.has(a.id) && otherComments.has(a.id)) ||
+      otherProjects.has(a.projectId ?? a.project ?? (op === 'save_project' ? a.id : null)) ||
       otherIssues.has(a.issueId ?? a.issue ?? (op === 'save_issue' ? a.id : null)) ||
       otherDocuments.has(a.documentId ?? (op === 'save_document' ? a.id : null));
   }
-  return { check, result, reference, outside, unrelated, destination, initial: () => qa || issueOnly ? 'get_issue' : project ? 'get_project' : 'get_team',
+  return { check, result, reference, outside, unrelated, destination, pages, initial: () => qa || issueOnly ? 'get_issue' : project ? 'get_project' : 'get_team',
     ready: () => confirmed || (teamConfirmed && !attempted),
     target: () => confirmed && creating ? { project: key, projectId: project } : target };
 }

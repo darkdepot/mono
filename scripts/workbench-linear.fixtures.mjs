@@ -160,6 +160,7 @@ test('QA scans comments from the first page through each returned cursor before 
   const first = { comments: [{ id: project, body: 'unrelated' }], hasNextPage: true, cursor: project };
   const save = () => s.check('save_comment', { issueId: issue, body: launch.id });
   assert.throws(() => page(project, empty));
+  assert.throws(() => page(null, { ...first, cursor: issue }));
   assert.throws(save);
   assert.doesNotThrow(() => page(null, first));
   assert.throws(save);

@@ -123,7 +123,10 @@ get_issue by key and again by UUID, including id, uuid, projectId, teamId and
 url. Pass that UUID in issueId for comments and in issue for both attachment
 operations. Use the exact foreground curl command in the publication
 prompt with every signed header in order. Require HTTP 200, 201 or 204
-before linking the returned assetUrl. Verify its URL on the issue.
+before linking the exact unsigned assetUrl. Check the preparation's
+issueId, finalize target and title. Match the attachment id, title and
+exact HTTPS path at uploads.linear.app on read-back. Only the temporary
+query may change. Never copy signatures to reports.
 A lost or unreadable write response permits reconciliation. If the first
 read finds nothing, end the turn and begin a new one with the same helper
 to read again. An uncertain write never grants a repeat.

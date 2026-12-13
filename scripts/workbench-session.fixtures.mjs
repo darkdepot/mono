@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { once } from 'node:events';
 import { execFile, spawnSync } from 'node:child_process';
 import test from 'node:test';
+import { linearScope } from './workbench-linear.mjs';
 import { definitionParts } from './agent-launch.mjs';
 import { buildWorkbenchRoles } from './workbench-roles.mjs';
 import { hostKind, workerDir, executable } from './workbench-host.mjs';
@@ -213,12 +214,56 @@ for (const profile of ['claude', 'claude-depot']) {
   });
 }
 
-// The field names below come from the installed Linear MCP attachment
-// tool descriptions and a get_issue resource (id, title, subtitle, url).
-// Only this loopback service sees the test recording. No credentials.
-async function attachmentService(t, upload) {
+// Shape observed in two independent Linear MCP publications and fresh
+// get_issue reads (MONO-809, comment f4bdbde0). All values are synthetic.
+// Check this contract separately, before exercising the loopback transport.
+function publicationSample(upload, key) {
+  const assetUrl = 'https://uploads.linear.app/sample/recording';
+  const title = upload.filename;
   const headers = { 'content-type': upload.contentType, 'x-goog-content-length-range': upload.size + ',' + upload.size,
-    'cache-control': 'public, max-age=31536000', 'Content-Disposition': 'attachment; filename="' + upload.filename + '"' };
+    'cache-control': 'public, max-age=31536000', 'Content-Disposition': 'attachment; filename="' + title + '"' };
+  const prepared = { issueId: upload.issue, assetUrl, expiresInSeconds: 60, nextAction: 'PUT',
+    uploadRequest: { method: 'PUT', url: 'https://example.invalid/put', headers },
+    finalize: { tool: 'create_attachment_from_upload', input: { issue: key, assetUrl, title } } };
+  const created = { id: '00000000-0000-4000-b000-000000000006', title, url: assetUrl + '?test=1' };
+  const resource = { ...created, subtitle: null, url: assetUrl + '?test=2' };
+  return { prepared, created, resource };
+}
+
+test('observed QA response shapes allow a rotating query only for the exact Linear resource', () => {
+  const s = linearScope({ projectId: project, issue: task.id, issueId: issue }, 'qa');
+  for (const id of [task.id, issue]) s.result('get_issue', { id }, task);
+  const upload = { issue, filename: 'recording', size: 100, contentType: 'video/mp4' };
+  const { prepared, created, resource } = publicationSample(upload, task.id);
+  const { assetUrl, finalize, uploadRequest } = prepared;
+  const prepare = data => s.result('prepare_attachment_upload', upload, data);
+  const create = { issue, title: upload.filename, assetUrl };
+  const attach = data => s.result('create_attachment_from_upload', create, data);
+  for (const wrong of [{ issueId: other }, { issueId: undefined }, { uploadRequest: { ...uploadRequest, method: 'GET' } },
+    { uploadRequest: { ...uploadRequest, headers: { data: 1 } } },
+    ...[{ issue: other }, { title: 'other' }, { assetUrl: created.url }].map(input =>
+      ({ finalize: { ...finalize, input: { ...finalize.input, ...input } } }))]) {
+    assert.throws(() => prepare({ ...prepared, ...wrong }));
+  }
+  const substitute = ['https://uploads.linear.app.evil.invalid/sample/recording', 'https://user@uploads.linear.app/sample/recording',
+    'http://uploads.linear.app/sample/recording', assetUrl + '?test=1', assetUrl + '#other', assetUrl + '/../recording'];
+  for (const url of substitute) {
+    assert.throws(() => prepare({ ...prepared, assetUrl: url, finalize: { ...finalize, input: { ...finalize.input, assetUrl: url } } }));
+    if (!url.includes('?')) assert.throws(() => attach({ ...created, url }));
+  }
+  assert.throws(() => attach({ ...created, url: assetUrl + '2' }));
+  prepare(prepared);
+  assert.throws(() => s.check('create_attachment_from_upload', { ...create, assetUrl: created.url }));
+  s.check('create_attachment_from_upload', create);
+  attach(created);
+  assert.notEqual(resource.url, created.url);
+  s.result('get_issue', { id: issue }, { ...task, attachments: [resource] });
+});
+
+// The test recording never leaves loopback. No live URL or credential.
+async function attachmentService(t, upload) {
+  const { prepared, created, resource } = publicationSample(upload, upload.issue);
+  const { headers } = prepared.uploadRequest;
   let stored;
   const service = createServer(async (req, res) => {
     if (req.url === '/file' && req.method === 'GET' && stored) return res.end(stored);
@@ -237,13 +282,8 @@ async function attachmentService(t, upload) {
   t.after(() => service.close());
   await once(service, 'listening');
   const base = 'http://127.0.0.1:' + service.address().port;
-  return {
-    prepared: { assetUrl: base + '/file', uploadRequest: { url: base + '/put', headers } },
-    link(title) {
-      assert.ok(stored);
-      return { id: '00000000-0000-4000-b000-000000000006', title, subtitle: null, url: base + '/file' };
-    },
-  };
+  prepared.uploadRequest.url = base + '/put';
+  return { prepared, download: base + '/file', resource, link() { assert.ok(stored); return created; } };
 }
 
 for (const profile of ['claude', 'claude-depot']) {
@@ -311,6 +351,14 @@ for (const profile of ['claude', 'claude-depot']) {
     f.child.push(user(assignment));
     f.action(read, null, /передачи/);
     f.child.pop();
+    send('ordinary', 'Only acknowledge this message');
+    f.child.push(user(assignment));
+    f.action(read, null, /передачи/);
+    f.parent.splice(-2);
+    f.child.splice(-2);
+    f.child.splice(4, 0, user(assignment));
+    f.action(read, null, /передачи/);
+    f.child.splice(4, 1);
     send('assignment', assignment);
     const prompt = f.call.input.prompt;
     f.call.input.prompt = prompt.replace(issue, other);
@@ -370,7 +418,19 @@ for (const profile of ['claude', 'claude-depot']) {
       turn = ok(check('publication-claude-begin'));
       send('publication-' + turn.turn, turn.prompt);
     }
+    f.action(use('first-page', linear + 'list_comments', { issueId: issue }),
+      { ...comments, cursor: other, hasNextPage: true });
+    f.action(use('premature', linear + 'prepare_attachment_upload', upload), null, /сверьте/);
+    f.action(use('second-page-error', linear + 'list_comments', { issueId: issue, cursor: other }), { is_error: true });
     f.action(use('recover', linear + 'list_comments', { issueId: issue }), comments);
+    if (profile === 'claude-depot') {
+      for (const receipt of [{ id: other, issue: { id: issue + 'X' } }, { id: issue, body }]) {
+        f.child.push(answer('comment', receipt));
+        f.action(use('after-late', linear + 'get_issue', { id: issue }), null, /цель|противоречие/);
+        f.child.pop();
+      }
+      f.child.push(answer('comment', { id: other, body }));
+    }
     f.action(use('repeat', linear + 'save_comment', { issueId: issue, body }), null, /уже опубликован/);
     f.action(use('prepare', linear + 'prepare_attachment_upload', upload), prepared);
     const downloaded = path.join(f.root, 'download.cast');
@@ -391,23 +451,29 @@ for (const profile of ['claude', 'claude-depot']) {
       '-o', '/dev/null', '-w', '%{http_code}', uploadRequest.url], { env: { PATH: '/usr/bin:/bin', HOME: f.cwd, NO_PROXY: '*' } });
     assert.equal(stdout, '201');
     f.child.push({ ...answer('put', {}), content: stdout });
-    await promisify(execFile)('curl', ['--noproxy', '*', '-fsS', '-o', downloaded, assetUrl]);
+    await promisify(execFile)('curl', ['--noproxy', '*', '-fsS', '-o', downloaded, server.download]);
     assert.deepEqual(fs.readFileSync(downloaded), fs.readFileSync(qa.mainVideo));
     f.action(use('wrong', linear + 'create_attachment_from_upload', { issue: other, title, assetUrl }), null, /цель/);
     f.action(use('stale', linear + 'create_attachment_from_upload', { issue, title, assetUrl: assetUrl + '2' }), null, /загрузки/);
-    const attachment = server.link(title);
-    // Shape-only capture of the real get_issue attachment on MONO-809.
-    // Its resource was a PR, so this does not attest an actual Linear upload.
-    assert.deepEqual(Object.fromEntries(Object.entries(attachment).map(([k, v]) => [k, v === null ? null : typeof v])),
-      { id: 'string', title: 'string', subtitle: null, url: 'string' });
+    const attachment = server.resource;
     const attachmentId = attachment.id;
-    f.action(use('attach', linear + 'create_attachment_from_upload', { issue, title, assetUrl }), attachment);
+    f.action(use('attach', linear + 'create_attachment_from_upload', { issue, title, assetUrl }), server.link());
     const attachmentReceipt = f.child.pop();
+    for (const url of [assetUrl + '2', 'https://example.invalid/sample/recording']) {
+      f.child.push(use('substitute', linear + 'get_issue', { id: issue }),
+        answer('substitute', { ...task, attachments: [{ ...attachment, url }] }));
+      f.action(use('retry', linear + 'prepare_attachment_upload', upload), null, /противоречие/);
+      f.child.splice(-2);
+    }
     f.child.push(use('mismatch', linear + 'get_issue', { id: issue }),
       answer('mismatch', { ...task, attachments: [{ ...attachment, title: 'wrong' }] }));
     f.action(use('retry', linear + 'prepare_attachment_upload', upload), null, /противоречие/);
     f.child.splice(-2);
-    f.child.push(attachmentReceipt);
+    f.child.push(profile === 'claude' ? answer('attach', { id: attachmentId, title }) : attachmentReceipt);
+    f.child.push(use('different-id', linear + 'get_issue', { id: issue }),
+      answer('different-id', { ...task, attachments: [{ ...attachment, id: other }] }));
+    f.action(use('different', linear + 'list_comments', { issueId: issue }), null, /противоречие/);
+    f.child.splice(-2);
     f.action(use('again', linear + 'get_issue', { id: issue }), { ...task, attachments: [attachment] });
     f.action(use('check', linear + 'list_comments', { issueId: issue }), comments);
     f.child.push(reply(JSON.stringify({ launchId: started.id, commentId: other, attachmentId })));
@@ -486,6 +552,9 @@ test('an interrupted install even after pointer swap, ambiguous definition or to
   const cli = path.join(pack, 'scripts/agent-launch.mjs');
   refused(f.run([cli, 'check', '--host', 'claude-code', '--role', 'stage-handoff', '--name', 'old',
     '--session-started', f.started, '--definition', f.definition('handoff')]), /Workbench/, 1);
+  write(shadow, '---\nname: personal-helper\ndescription: "Read this\\\n  description"\n---\n');
+  ok(f.launch());
+  fs.unlinkSync(shadow);
   const empty = write(path.join(f.cwd, 'empty.json'), {});
   refused(f.run([cli, 'check', '--host', 'claude-code', '--role', 'stage-handoff', '--name', 'old',
     '--config', empty, '--session-started', f.started, '--definition', f.definition('handoff')]), /Workbench/, 1);
@@ -676,7 +745,12 @@ test('another project read is isolated, a reconnect revokes earlier parent and c
   const f = fixture(t, 'claude');
   const save = () => f.run([wb, 'before', ...f.before, '--tool', linear + 'save_issue'], { project, team });
   f.parent.splice(-2, 0, use('earlier', linear + 'get_project', { query: other }), answer('earlier', { ...record, uuid: other }));
-  f.parent.push(use('earlier-write', linear + 'save_comment', { projectId: other }), answer('earlier-write', { id: issue }),
+  f.parent.splice(-2, 0, use('other-comments', linear + 'list_comments', { projectId: other }),
+    answer('other-comments', { comments: [{ id: issue, body: 'foreign' }], hasNextPage: false }));
+  f.parent.splice(-1, 0, use('parallel-issue', linear + 'get_issue', { id: task.id }));
+  f.parent.push(answer('parallel-issue', { ...task, projectId: null }),
+    use('edit-foreign', linear + 'save_comment', { id: issue, body: 'updated' }), answer('edit-foreign', { id: issue }),
+    use('earlier-write', linear + 'save_comment', { projectId: other }), answer('earlier-write', { id: issue }),
     use('parallel', linear + 'get_project', { query: other }), answer('parallel', { ...record, uuid: other }),
     use('parallel-save', linear + 'save_comment', { projectId: other }), answer('parallel-save', { id: issue }));
   f.sync();

@@ -60,8 +60,11 @@ function uniqueDefinition(ctx, name) {
       // other definitions reject ambiguous headers regardless of YAML style.
       const canonical = Object.values(ctx.bundle.roles).find(item => entry.name === item.name + '.md');
       if (dir === path.dirname(file) && canonical?.bytes === source && path.dirname(other) === path.dirname(file)) continue;
-      const header = source.split(/\r?\n---\s*(?:\r?\n|$)/u, 1)[0];
-      need(entry.name !== name + '.md' && !header.includes(name) && !/\\(?:[xu][a-f\d]|[ \t]*[\r\n])/iu.test(header),
+      const header = source.split(/\r?\n---\s*(?:\r?\n|$)/u, 1)[0]
+        .replace(/\\[ \t]*\r?\n[ \t]*/gu, '')
+        .replace(/\\(?:x([\da-f]{2})|u([\da-f]{4})|U([\da-f]{8}))/giu,
+          (match, x, u, wide) => String.fromCharCode(parseInt(x ?? u ?? wide, 16)));
+      need(entry.name !== name + '.md' && !header.includes(name),
         'другая версия роли имеет приоритет');
     }
   }
@@ -214,15 +217,21 @@ function terminalAnswer(last, log) {
 
 function deliveries(parent, call, { agent, log }, complete) {
   const sends = continuations(parent, call, agent);
+  const first = log.rows.findIndex(row => row.type === 'assistant');
+  const tasks = log.rows.flatMap((row, index) => userText(row).trim() ? [index] : []);
+  // At most the initial Agent prompt can precede the first response.
+  // Account for every other user message once, even consecutive ones.
+  if (tasks[0] < first) tasks.shift();
+  need(tasks.length === sends.length, 'нет передачи следующего поручения от родителя');
   let cursor = -1;
-  for (const send of sends) {
+  for (const [i, send] of sends.entries()) {
     const receipt = parent.events.find(e => e.tool_use_id === send.id);
     const text = send.input.message ?? send.input.content;
     // The same instruction can be repeated verbatim. Consume one
     // finished turn before matching each new delivery in the child.
     const boundary = log.rows.findIndex((row, index) => index > cursor && terminalAnswer(row, log));
-    cursor = log.rows.findIndex((row, index) => index > boundary && userText(row).trim());
-    need(boundary >= 0 && cursor >= 0 && typeof text === 'string' && text.trim() &&
+    cursor = tasks[i];
+    need(boundary >= 0 && cursor > boundary && typeof text === 'string' && text.trim() &&
       exactMessage(log.rows[cursor], text) &&
       !(Date.parse(log.rows[cursor].timestamp) < Date.parse(send.row.timestamp)), 'нет подтверждения передачи продолжения');
     // During a synchronous continuation only its own receipt may
@@ -230,9 +239,6 @@ function deliveries(parent, call, { agent, log }, complete) {
     need(receipt ? delivered(receipt, agent) && parent.events.indexOf(receipt) > parent.events.indexOf(send)
       : !complete && send === sends.at(-1), 'нет успешной передачи продолжения');
   }
-  const unmatched = log.rows.findIndex((row, i) => i > cursor && row.type === 'assistant');
-  need(unmatched < 0 || !log.rows.slice(unmatched + 1).some(row => userText(row).trim()),
-    'нет передачи следующего поручения от родителя');
 }
 
 function finished(parent, call, { log, meta }) {
@@ -296,7 +302,7 @@ function checkQa(ctx, entry, call, current, expectedLaunch) {
   const messages = rows.slice(0, current ? rows.indexOf(current.call.row) : rows.length)
     .map(userText);
   need(messages.some(m => m.split(/\r?\n/u)[0] === marker), 'нет запуска в журнале QA');
-  const assigned = messages.some(m => m.split(/\r?\n/u).includes('mono-qa check: ' + id) &&
+  const assigned = messages.filter(Boolean).slice(1).some(m => m.split(/\r?\n/u).includes('mono-qa check: ' + id) &&
     m.split(/\r?\n/u).includes('mono-qa video: ' + (launch.mainVideo ?? launch.videoOmissionReason)) && /\bmono:qa\b/u.test(m));
   if (current && current.call.name !== 'SubagentHandback') {
     need(assigned, 'нет полного задания QA');
