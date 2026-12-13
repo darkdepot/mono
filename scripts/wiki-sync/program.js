@@ -2,7 +2,7 @@ return (async function wikiSync(testing) {
   // Settings come first and are part of the fingerprint.
   const SETTINGS = {
     repo: "darkdepot/mono",
-    branch: "main",
+    branch: "wiki-sync-trial",
     docsDir: "docs",
     collection: "Wiki",
     failReplaceOf: "",
