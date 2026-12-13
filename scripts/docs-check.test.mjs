@@ -110,6 +110,29 @@ test("a page with unrecorded sources fails until it is stamped", (t) => {
   assert.deepEqual(checkDocs(root).errors, []);
 });
 
+test("the start page must have order 0 and no other page may", (t) => {
+  const moved = scratch(t);
+  write(moved, "docs/README.md", page({ section: "", order: 7, sources: ["README.md"], body: "В Mono <!-- count:skills -->2<!-- /count --> скилла. [Скиллы](reference/skills.md)" }));
+  stamp(moved);
+  assert.deepEqual(checkDocs(moved).errors, ["docs/README.md: the start page must have order 0, it has 7"]);
+
+  // The order of the start page is written exactly "0", as the wiki sync program reads it.
+  const zeros = scratch(t);
+  write(zeros, "docs/README.md", page({ section: "", order: "00", sources: ["README.md"], body: "В Mono <!-- count:skills -->2<!-- /count --> скилла. [Скиллы](reference/skills.md)" }));
+  stamp(zeros);
+  assert.deepEqual(checkDocs(zeros).errors, ["docs/README.md: the start page must have order 0, it has 00"]);
+
+  const second = scratch(t);
+  fs.rmSync(path.join(second, "docs/README.md"));
+  write(second, "docs/workflow.md", page({ order: 0, sources: ["README.md"] }));
+  write(second, "docs/README.md", page({ section: "", order: 4, sources: ["README.md"], body: "В Mono <!-- count:skills -->2<!-- /count --> скилла. [Скиллы](reference/skills.md)" }));
+  stamp(second);
+  assert.deepEqual(checkDocs(second).errors.filter((error) => /order/.test(error)).sort(), [
+    "docs/README.md: the start page must have order 0, it has 4",
+    "docs/workflow.md: order 0 belongs to the start page docs/README.md alone",
+  ]);
+});
+
 test("duplicate order and an unknown section fail", (t) => {
   const root = scratch(t);
   write(root, "docs/workflow.md", page({ section: "Прочее", order: 1, sources: ["README.md"] }));

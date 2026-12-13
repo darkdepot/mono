@@ -365,6 +365,10 @@ export function checkDocs(root = DEFAULT_ROOT) {
     if (page !== "docs/README.md" && !SECTIONS.includes(meta.section)) errors.push(`${page}: section must be one of ${SECTIONS.join(", ")}`);
     if (meta.order && !Array.isArray(meta.order)) {
       if (!/^\d+$/.test(meta.order)) errors.push(`${page}: order must be a whole number`);
+      // The site shows the record with order 0 as the start page and keeps it out of the menu.
+      // The order is written exactly "0": the wiki sync program refuses leading zeros.
+      else if (page === "docs/README.md" && String(meta.order) !== "0") errors.push(`${page}: the start page must have order 0, it has ${meta.order}`);
+      else if (page !== "docs/README.md" && Number(meta.order) === 0) errors.push(`${page}: order 0 belongs to the start page docs/README.md alone`);
       else if (orders.has(meta.order)) errors.push(`${page}: order ${meta.order} is already used by ${orders.get(meta.order)}`);
       else orders.set(meta.order, page);
     }
