@@ -575,7 +575,12 @@ return (async function wikiSync(testing) {
     let depth = 0
     let capture = null
     let found
+    // The text of a capture is gathered from the stretches between tags, so tags, comments,
+    // styles and scripts never become part of it.
+    let prev = token.lastIndex
     while ((found = token.exec(html)) !== null) {
+      if (capture) capture.text += html.slice(prev, found.index)
+      prev = token.lastIndex
       if (found[0].startsWith("<!--")) continue
       const closing = found[1] === "/"
       const name = found[2].toLowerCase()
@@ -585,6 +590,7 @@ return (async function wikiSync(testing) {
         if (end < 0) return null
         // Past the closing tag as well: it closes nothing of the text.
         token.lastIndex = end + 1
+        prev = token.lastIndex
         continue
       }
       if (name === "div") {
@@ -599,13 +605,13 @@ return (async function wikiSync(testing) {
         if (name === "tr") shape.tableRows++
         if (name === "pre") shape.codeBlocks++
         const inside = open.some(tag => tag === "li" || tag === "td" || tag === "th")
-        if (!capture && (name === "td" || name === "th" || name === "pre" || (name === "p" && shape.firstParagraph === null && !inside))) capture = { name, from: token.lastIndex, depth: open.length }
+        if (!capture && (name === "td" || name === "th" || name === "pre" || (name === "p" && shape.firstParagraph === null && !inside))) capture = { name, text: "", depth: open.length }
         open.push(name)
       } else {
         while (open.length > 0 && open[open.length - 1] !== name) open.pop()
         open.pop()
         if (capture && capture.name === name && open.length === capture.depth) {
-          const text = decode(html.slice(capture.from, found.index).replace(/<(style|script)[\s>][\s\S]*?<[/](style|script)\s*>/gi, "").replace(/<[^>]*>/g, ""))
+          const text = decode(capture.text)
           if (name === "pre") shape.codeTexts.push(text)
           else if (name === "p") shape.firstParagraph = text
           else shape.cellTexts.push(text)
