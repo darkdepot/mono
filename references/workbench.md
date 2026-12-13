@@ -5,8 +5,15 @@ From the session's actual working directory, run
 pack and trusted product config. For `desktop`, `cli` or `legacy` keep the
 ordinary launch instructions. On error stop the affected launch. For
 `workbench`, use the following procedure instead of building agents in the chat.
-Use the version cache of the current profile. If the [full installation](install.md#mono-in-linear-workbench)
-is missing or unfinished, finish it outside this session and open a new chat.
+From the installed cache of this profile, resolve the shared verified pack
+for all commands below, including agent launch and completion. Preserve
+`CLAUDE_CONFIG_DIR` and the current session. On failure stop and follow
+[installation and recovery](install.md#mono-in-linear-workbench) outside this
+session, then open a new chat.
+
+```sh
+pack=$(node "$pack/scripts/workbench-install.mjs") || exit 1
+```
 Keep the existing approval, review and publication rules.
 
 ## Parent check

@@ -27,8 +27,8 @@ function bytes(file, before = Infinity) {
 const json = (file, before) => JSON.parse(bytes(file, before));
 const journal = file => bytes(file).split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
 
-export function closedInstall(state = root) {
-  const dir = path.join(state, 'landing/install');
+function closedInstall() {
+  const dir = path.join(root, 'landing/install');
   if (!stat(dir)) return;
   need(fs.realpathSync(dir) === dir, 'неверная папка установки');
   for (const name of fs.readdirSync(dir).filter(file => file.endsWith('.progress.json'))) {
@@ -40,26 +40,9 @@ export function closedInstall(state = root) {
 function uniqueDefinition(ctx, name) {
   const file = path.join(ctx.configDir, 'agents', name + '.md');
   const role = checkWorkbenchRole(ctx.bundle, name, bytes(file, ctx.started));
-  checkPriority(ctx, [name]);
-  return { role, file };
-}
-
-export function verifyWorkbenchBundle(ctx) {
-  const { bundle, configDir, started } = ctx;
-  need(bytes(bundle.hook.path, started) === bundle.hook.bytes, 'устаревший комплект или защита');
-  const names = Object.values(bundle.roles).map(role => role.name);
-  for (const name of names) {
-    const file = path.join(configDir, 'agents', name + '.md');
-    checkWorkbenchRole(bundle, name, bytes(file, started));
-  }
-  checkPriority(ctx, names);
-}
-
-function checkPriority(ctx, names) {
   // Project definitions take precedence. Also catch an alias in a nested
   // agents folder with a different filename but the same frontmatter name.
-  const agents = path.join(ctx.configDir, 'agents');
-  const dirs = [agents, '/Library/Application Support/ClaudeCode/agents'];
+  const dirs = [path.dirname(file), '/Library/Application Support/ClaudeCode/agents'];
   for (let dir = ctx.cwd; ; dir = path.dirname(dir)) {
     dirs.push(path.join(dir, '.claude/agents'));
     if (dir === home || dir === path.dirname(dir)) break;
@@ -69,62 +52,23 @@ function checkPriority(ctx, names) {
     need(fs.realpathSync(dir) === dir, 'неоднозначная папка определений');
     for (const entry of fs.readdirSync(dir, { recursive: true, withFileTypes: true })) {
       const other = path.join(entry.parentPath, entry.name);
-      if (entry.isDirectory()) continue;
+      if (other === file || entry.isDirectory()) continue;
       need(!entry.isSymbolicLink(), 'ссылка в папке определений');
       if (!entry.name.endsWith('.md')) continue;
       const source = bytes(other);
       // Canonical stages name their own helpers in the hooks. For all
       // other definitions reject ambiguous headers regardless of YAML style.
       const canonical = Object.values(ctx.bundle.roles).find(item => entry.name === item.name + '.md');
-      if (dir === agents && canonical?.bytes === source && path.dirname(other) === agents) continue;
+      if (dir === path.dirname(file) && canonical?.bytes === source && path.dirname(other) === path.dirname(file)) continue;
       const header = source.split(/\r?\n---\s*(?:\r?\n|$)/u, 1)[0]
         .replace(/\\[ \t]*\r?\n[ \t]*/gu, '')
         .replace(/\\(?:x([\da-fA-F]{2})|u([\da-fA-F]{4})|U([\da-fA-F]{8}))/gu,
           (match, x, u, wide) => String.fromCharCode(parseInt(x ?? u ?? wide, 16)));
-      need(!names.some(name => entry.name === name + '.md' || header.includes(name)),
+      need(entry.name !== name + '.md' && !header.includes(name),
         'другая версия роли имеет приоритет');
     }
   }
-}
-
-// A cache may outlive a manual marketplace change. Require the profile's
-// installed user entry, not just a matching copy still present on disk.
-export function checkWorkbenchProfiles(ready, home, sha) {
-  for (const profile of ['claude', 'claude-depot']) {
-    const registry = json(path.join(home, '.' + profile, 'plugins/installed_plugins.json'));
-    const entries = registry.plugins?.['mono@mono-marketplace']?.filter(row => !row.projectPath);
-    need(entries?.length === 1 && entries[0].version === ready.version && entries[0].gitCommitSha === sha &&
-      fs.realpathSync(entries[0].installPath) === ready.packRoots[profile],
-      'другая версия плагина ' + profile + '. Повторите установку');
-  }
-}
-
-// The release check and the launch gate both regenerate the pair with
-// the current pack and product settings. A private probe can run alone.
-export function verifyWorkbenchReady({ ready, state, home, cwd, profile, started }) {
-  const settings = readSettings({ file: path.join(ready.productRoot, CONFIG_FILE) });
-  need(settings.raw.linearTeam === 'Mono', 'другая команда продукта');
-  const pair = ['claude', 'claude-depot'];
-  need(['work', 'probe'].includes(ready.mode) && pair.every(p => /^[a-f\d]{64}$/.test(ready.profiles?.[p])),
-    'устаревший комплект или защита');
-  let selected;
-  for (const p of ready.mode === 'probe' ? [profile] : pair) {
-    const bundle = buildWorkbenchRoles({ productRoot: ready.productRoot, profile: p,
-      mode: ready.mode, hookRoot: path.join(state, 'hooks') });
-    need(bundle && ready.version === bundle.version && ready.profiles[p] === bundle.fingerprint,
-      'устаревший комплект или защита');
-    verifyWorkbenchBundle({ bundle, configDir: path.join(home, '.' + p), started, cwd });
-    if (p === profile) selected = bundle;
-  }
-  if (ready.mode === 'work') {
-    need(ready.packRoots && /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(ready.version) &&
-      ready.packRoot === ready.packRoots.claude, 'устаревший комплект или защита');
-    const base = path.join(state, 'landing/install', 'v' + ready.version);
-    const progress = json(base + '.progress.json');
-    need(isDeepStrictEqual(progress.workbench?.active, ready), 'указатель не совпадает с установкой');
-    checkWorkbenchProfiles(ready, home, json(base + '.json').sha);
-  }
-  return selected;
+  return { role, file };
 }
 
 function sessionContext(requested) {
@@ -144,10 +88,15 @@ function sessionContext(requested) {
   need([...main.tools].some(name => name.startsWith('mcp__linear__')), 'пропали инструменты Workbench');
   closedInstall();
   const ready = json(path.join(root, 'workbench/ready.json'), started);
-  need((ready.packRoots ? ready.packRoots[profile] : ready.packRoot) === pack && (inside(workerDir, cwd) || cwd === ready.productRoot),
+  need(ready.packRoot === pack && (inside(workerDir, cwd) || cwd === ready.productRoot),
     'не совпадает рабочая папка или версия пакета');
-  const bundle = verifyWorkbenchReady({ ready, state: root, home, cwd, profile, started });
-  closedInstall();
+  const settings = readSettings({ file: path.join(ready.productRoot, CONFIG_FILE) });
+  need(settings.raw.linearTeam === 'Mono', 'другая команда продукта');
+  const bundle = buildWorkbenchRoles({ productRoot: ready.productRoot, profile, mode: ready.mode, hookRoot: path.join(root, 'hooks') });
+  need(bundle && ready.version === bundle.version && ['work', 'probe'].includes(ready.mode) &&
+    ['claude', 'claude-depot'].every(p => /^[a-f\d]{64}$/.test(ready.profiles?.[p])) &&
+    ready.profiles[profile] === bundle.fingerprint && bytes(bundle.hook.path, started) === bundle.hook.bytes,
+    'устаревший комплект или защита');
   need(!process.env.CLAUDE_CODE_EFFORT_LEVEL && !process.env.CLAUDE_CODE_SUBAGENT_MODEL,
     'переопределена модель или усилие');
   return { bundle, main, file, session, cwd, started, configDir,

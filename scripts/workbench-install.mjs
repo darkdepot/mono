@@ -2,11 +2,12 @@
 // belongs to the current run, including when the tag already has a baseline.
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { atomicJson, canonical, durableDirectory, readJson, syncDir } from './runtime.mjs';
+import { atomicJson, canonical, durableDirectory, isMain, readJson, syncDir } from './runtime.mjs';
 import { CONFIG_FILE, choicesBeside, productId } from './settings.mjs';
-import { checkWorkbenchProfiles, closedInstall, verifyWorkbenchBundle, verifyWorkbenchReady } from './workbench.mjs';
+import { buildWorkbenchRoles, checkWorkbenchRole } from './workbench-roles.mjs';
 
 const profiles = ['claude', 'claude-depot'];
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
@@ -30,6 +31,64 @@ function contents(file) {
   if (!info) return null;
   requireState(info.isFile() && info.nlink === 1 && fs.realpathSync(file) === file, 'не обычный файл ' + file);
   return fs.readFileSync(file, 'utf8');
+}
+
+function closedInstall(state) {
+  const dir = path.join(state, 'landing/install');
+  directory(dir);
+  for (const name of fs.readdirSync(dir).filter(file => file.endsWith('.progress.json'))) {
+    const progress = JSON.parse(contents(path.join(dir, name)));
+    requireState(['installed', 'rolled-back'].includes(progress.outcome) && !progress.pauseActive,
+      'установка ещё не завершена');
+  }
+}
+
+function checkWorkbenchProfiles(ready, home, sha, places) {
+  for (const profile of profiles) {
+    const dir = path.join(home, '.' + profile);
+    const registry = readJson(path.join(dir, 'plugins/installed_plugins.json'));
+    const entries = registry.plugins?.['mono@mono-marketplace'] ?? [];
+    const users = entries.filter(row => !row.projectPath);
+    const local = entries.filter(row => row.projectPath === ready.productRoot);
+    const project = places.find(p => p.place === dir)?.workbenchProject;
+    requireState(users.length === 1 && local.length === (project ? 1 : 0) &&
+      [...users, ...local].every(row => row.version === ready.version && row.gitCommitSha === sha &&
+        fs.realpathSync(row.installPath) === ready.packRoots[profile]), 'другая версия плагина ' + profile);
+  }
+}
+
+function verifyWorkbenchBundle({ bundle, configDir, cwd }) {
+  const agents = path.join(configDir, 'agents');
+  requireState(contents(bundle.hook.path) === bundle.hook.bytes, 'не совпадает защита ' + bundle.profile);
+  const names = Object.values(bundle.roles).map(role => role.name);
+  for (const name of names) {
+    const file = path.join(agents, name + '.md');
+    const source = contents(file);
+    requireState(source !== null, 'нет определения ' + file);
+    checkWorkbenchRole(bundle, name, source);
+  }
+  // Look for shadows before publication. The launch guard checks priority
+  // again from the actual session directory, including Workbench worktrees.
+  const dirs = new Set([agents, '/Library/Application Support/ClaudeCode/agents']);
+  for (let dir = cwd; ; dir = path.dirname(dir)) {
+    dirs.add(path.join(dir, '.claude/agents'));
+    if (dir === path.dirname(configDir) || dir === path.dirname(dir)) break;
+  }
+  for (const dir of dirs) {
+    if (!stat(dir)) continue;
+    directory(dir);
+    for (const entry of fs.readdirSync(dir, { recursive: true, withFileTypes: true })) {
+      const file = path.join(entry.parentPath, entry.name);
+      requireState(!entry.isSymbolicLink(), 'ссылка в папке определений ' + file);
+      if (entry.isDirectory() || !entry.name.endsWith('.md')) continue;
+      if (entry.parentPath === agents && names.includes(entry.name.slice(0, -3))) continue;
+      const header = contents(file).split(/\r?\n---\s*(?:\r?\n|$)/u, 1)[0]
+        .replace(/\\[ \t]*\r?\n[ \t]*/gu, '')
+        .replace(/\\(?:x([\da-fA-F]{2})|u([\da-fA-F]{4})|U([\da-fA-F]{8}))/gu,
+          (match, x, u, wide) => String.fromCharCode(parseInt(x ?? u ?? wide, 16)));
+      requireState(!names.some(name => entry.name === name + '.md' || header.includes(name)), 'конфликт имени ' + file);
+    }
+  }
 }
 
 export function workbenchLocation({ home, root, config }) {
@@ -167,7 +226,7 @@ export function publishWorkbench(location, journal, persist, places, expected) {
   }
   const verify = () => {
     requireState(settings() === initial, 'во время установки изменились настройки');
-    if (ready) checkWorkbenchProfiles(ready, location.home, expected.sha);
+    if (ready) checkWorkbenchProfiles(ready, location.home, expected.sha, places);
     for (const ctx of bundles) verifyWorkbenchBundle(ctx);
   };
   verify();
@@ -193,25 +252,60 @@ export function restoreWorkbench(location, journal) {
 // not prove that the installer ever reached the common pointer.
 export function verifyWorkbenchRelease(options, installed, version, sha) {
   const location = workbenchLocation(options);
-  if (!location) return;
+  if (location) checkReady(location, { installed, version, sha });
+}
+
+function checkReady(location, release) {
   const { file, home, root, productRoot, dirs } = location;
-  const before = contents(file);
-  requireState(before && installed.workbench?.mode === 'work', 'не подтверждена полная установка');
   closedInstall(root);
-  const base = path.join(root, 'landing/install', 'v' + version);
-  const record = readJson(base + '.json');
-  const progress = readJson(base + '.progress.json');
+  const before = contents(file);
   const ready = JSON.parse(before);
-  requireState(record.sha === sha && progress.outcome === 'installed' && !progress.pauseActive &&
-    canonical(progress.places) === canonical(installed.places) && text(progress.workbench?.active) === before &&
-    canonical(ready) === canonical(installed.workbench) && ready.productRoot === productRoot && ready.version === version &&
-    ready.packRoot === ready.packRoots?.claude, 'не совпадают выпуск, отчёт и установленный комплект');
+  requireState(ready?.mode === 'work' && /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(ready.version) &&
+    ready.productRoot === productRoot && ready.packRoot === ready.packRoots?.claude, 'не подтверждена полная установка');
+  const base = path.join(root, 'landing/install', 'v' + ready.version);
+  const { sha, version } = readJson(base + '.json');
+  const progress = readJson(base + '.progress.json');
+  requireState(ready.version === version && text(progress.workbench?.active) === before,
+    'не совпадают комплект и запись установки');
+  if (release) {
+    const { installed } = release;
+    requireState(sha === release.sha && version === release.version && progress.outcome === 'installed' &&
+      canonical(progress.places) === canonical(installed.places) && installed.workbench &&
+      canonical(ready) === canonical(installed.workbench), 'не совпадают выпуск, отчёт и установленный комплект');
+  } else {
+    requireState(Object.values(ready.packRoots).includes(path.resolve(import.meta.dirname, '..')),
+      'проверка запущена из другой версии плагина');
+  }
   for (const [index, profile] of profiles.entries()) {
     const place = progress.places.find(p => p.kind === 'claude' && p.place === dirs[index]);
     requireState(place?.verified && place.folders.length === 1 && fs.realpathSync(place.folders[0]) === ready.packRoots[profile],
       'не подтверждён профиль ' + profile);
   }
-  verifyWorkbenchReady({ ready, state: root, home, cwd: productRoot });
+  checkWorkbenchProfiles(ready, home, sha, progress.places);
+  for (const [index, profile] of profiles.entries()) {
+    const bundle = buildWorkbenchRoles({ productRoot, profile, hookRoot: path.join(root, 'hooks') });
+    requireState(bundle?.version === version && bundle.fingerprint === ready.profiles[profile],
+      'устаревшая сборка ' + profile);
+    verifyWorkbenchBundle({ bundle, configDir: dirs[index], cwd: productRoot });
+  }
   closedInstall(root);
   requireState(contents(file) === before, 'сменился комплект');
+  return ready.packRoot;
+}
+
+// Both profiles run the same verified T2 module. Resolve it without
+// changing a Claude session, its config directory or its permissions.
+if (isMain(import.meta.url)) {
+  try {
+    const home = fs.realpathSync(os.homedir());
+    const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+    const ready = JSON.parse(contents(path.join(root, 'workbench/ready.json')));
+    requireState(path.isAbsolute(ready?.productRoot ?? ''), 'не указан продукт Mono');
+    const location = workbenchLocation({ root, home, config: path.join(ready.productRoot, CONFIG_FILE) });
+    requireState(location, 'чужой продукт');
+    console.log(checkReady(location));
+  } catch (error) {
+    console.error('Workbench, оркестратор: ' + error.message + ' Сверьте установку и откройте новый чат.');
+    process.exitCode = 1;
+  }
 }

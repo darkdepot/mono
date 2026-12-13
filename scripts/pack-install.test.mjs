@@ -86,6 +86,12 @@ if(tool==='claude') {
  const priorPlugins=fs.existsSync(path.join(profile,'plugins/installed_plugins.json'))?read(path.join(profile,'plugins/installed_plugins.json')).plugins:{};
  if(args[1]==='update'&&!(priorPlugins['mono@mono-marketplace']||[]).some(row=>!row.projectPath))process.exit(18);
  const r=releases[a],dest=path.join(profile,'plugins/cache/mono-marketplace/mono',r.version);
+ if(args.includes('--scope')&&args.at(-1)==='project'){
+  const rows=priorPlugins['mono@mono-marketplace'],project=rows.find(row=>row.projectPath===process.cwd());
+  if(!project)process.exit(20);
+  if(!fault.ignoreProject)Object.assign(project,{version:r.version,installPath:dest,gitCommitSha:r.sha});
+  write(path.join(profile,'plugins/installed_plugins.json'),{version:2,plugins:priorPlugins});process.exit(0);
+ }
  if(args[1]==='update'&&(priorPlugins['mono@mono-marketplace']||[]).some(row=>!row.projectPath&&row.version===r.version)){console.log('Already at version '+r.version);process.exit(0)}
  if(fault.revokeScript&&!fs.existsSync(path.join(tmp,'revocation-started'))) {
   const child=require('node:child_process').spawn(process.execPath,[fault.revokeScript],{stdio:'ignore'});
@@ -1490,6 +1496,9 @@ function checkInstalled(f, version) {
     const bundle = releaseBundle(f, profile, version);
     const folder = path.join(f.profiles[index], 'plugins/cache/mono-marketplace/mono', version);
     assert.equal(ready.packRoots[profile], folder);
+    const selected = execFileSync(process.execPath, [path.join(folder, 'scripts/workbench-install.mjs')],
+      { env: { ...f.env, HOME: f.home, CLAUDE_CONFIG_DIR: f.profiles[index] }, encoding: 'utf8' }).trim();
+    assert.equal(selected, ready.packRoots.claude);
     assert.equal(ready.profiles[profile], bundle.fingerprint);
     assert.equal(fs.readFileSync(bundle.hook.path, 'utf8'), bundle.hook.bytes);
     for (const role of Object.values(bundle.roles)) {
@@ -1646,6 +1655,12 @@ console.log(JSON.stringify(result));process.exitCode=result.code;`);
     assert.equal(progress.workbench.previous, prior);
     assert.equal(progress.pauseActive, true);
     assert.equal(progress.outcome, undefined);
+    const pack = read(f.ready).packRoot;
+    const blocked = spawnSync(process.execPath, [path.join(pack, 'scripts/workbench-install.mjs')], {
+      env: { ...f.env, HOME: f.home }, encoding: 'utf8',
+    });
+    assert.equal(blocked.status, 1);
+    assert.match(blocked.stderr, /установка ещё не завершена/);
     assert.equal(read(path.join(f.root, 'control.json')).halt, true);
   };
   interrupt('between');
@@ -1751,4 +1766,63 @@ test('Workbench does not overwrite a personal file created during publication or
   assert.match(stop.reason, /Workbench/);
   assert.ok(!fs.existsSync(path.join(linked, 'agents')));
   assert.equal(read(path.join(linked, 'plugins/installed_plugins.json')).plugins['mono@mono-marketplace'][0].version, '1.0.0');
+});
+
+test('Workbench Depot updates and verifies both scopes of Mono without changing a foreign project', async t => {
+  const f = workbenchFixture(t);
+  const file = path.join(f.profiles[1], 'plugins/installed_plugins.json');
+  const data = read(file), entries = data.plugins['mono@mono-marketplace'];
+  const foreign = { scope: 'project', projectPath: '/elsewhere', version: '0.0.0', installPath: '/foreign' };
+  entries.push({ ...entries[0], scope: 'project', projectPath: f.product }, foreign);
+  atomicJson(file, data);
+  f.fault({ ignoreProject: true });
+  const failed = await f.run();
+  assert.equal(failed.outcome, 'rolled-back');
+  assert.ok(!fs.existsSync(f.ready));
+  assert.deepEqual(read(file).plugins['mono@mono-marketplace'].map(row => row.version), ['1.0.0', '1.0.0', '0.0.0']);
+  f.fault({});
+  const result = await f.run();
+  assert.equal(result.outcome, 'installed', JSON.stringify(result));
+  const [user, project, other] = read(file).plugins['mono@mono-marketplace'];
+  assert.equal(project.version, '1.2.0');
+  assert.equal(project.installPath, user.installPath);
+  assert.equal(project.gitCommitSha, user.gitCommitSha);
+  assert.deepEqual(other, foreign);
+  const proof = releaseCheck(f, result);
+  assert.equal(proof.status, 0, proof.stderr);
+  const altered = read(file);
+  altered.plugins['mono@mono-marketplace'][1].version = '1.0.0';
+  atomicJson(file, altered);
+  assert.match(releaseCheck(f, result).stderr, /claude-depot/);
+});
+
+test('Workbench role preparation after Plugin Updates leaves a live Codex and neighboring product alone', async t => {
+  const f = workbenchFixture(t);
+  for (const dir of f.profiles) addClaudeProfile(f, dir, 'v1.2.0');
+  const codex = (...args) => execFileSync('codex', args, { env: f.env });
+  codex('plugin', 'marketplace', 'add', 'darkdepot/mono', '--ref', 'v1.2.0');
+  codex('plugin', 'add', 'mono@mono-marketplace', '--json');
+  // Plugin Updates permits removing the marketplace ref from both files.
+  for (const profile of f.profiles) for (const name of ['settings.json', 'plugins/known_marketplaces.json']) {
+    const file = path.join(profile, name), doc = read(file);
+    delete (doc.extraKnownMarketplaces ?? doc)['mono-marketplace'].source.ref;
+    atomicJson(file, doc);
+  }
+  const foreign = path.join(path.dirname(f.root), 'elsewhere');
+  atomicJson(path.join(foreign, 'workers.json'), {});
+  atomicJson(path.join(foreign, 'control.json'), { state: 'active' });
+  const watchers = [];
+  f.host.restartWatcher = async (_folder, options) => watchers.push(options.root);
+  f.host.processes = () => [{ pid: 321, command: 'codex', state: 'S' }];
+  f.host.cwdOf = () => f.product;
+  const offset = f.calls().length;
+  const result = await f.run();
+  assert.equal(result.outcome, 'installed', JSON.stringify(result));
+  checkInstalled(f, '1.2.0');
+  assert.ok(!watchers.includes(foreign));
+  assert.deepEqual(fs.readdirSync(foreign).sort(), ['control.json', 'workers.json']);
+  addRelease(f, '1.3.0');
+  const waiting = await f.run({ tag: 'v1.3.0' });
+  assert.equal(waiting.outcome, 'waiting');
+  assert.ok(!f.calls().slice(offset).some(c => ['install', 'update', 'add'].includes(c.args[1])));
 });

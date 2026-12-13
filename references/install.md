@@ -156,8 +156,12 @@ Use a persistent physical Mono checkout for `PRODUCT_CONFIG`
 (`.agents/mono-workflow.config.json` in the product, including the current
 model choices). A disposable tag checkout is suitable for `TAG_COPY` only.
 Use the same release inputs, profile flags, Ship certificate and breaking
-conditions as for admission. Supply `--watcher-config ROOT=FILE` for each
-neighbor whose config cannot be inferred.
+conditions as for admission. For actual replacements, supply
+`--watcher-config ROOT=FILE` for each neighbor whose config cannot be inferred.
+In a profile with a project installation for the persistent Mono checkout,
+verify both user and project scope, even if they share a cache. When all places
+already match, a compatible standalone run prepares roles without changing
+plugins, waiting for an open Codex client or restarting neighboring watchers.
 
 ```bash
 PRODUCT_STATE="$HOME/.mono-agent-workflow/orchestrator/mono-agent-workflow"
@@ -176,6 +180,16 @@ from the verified release with the same persistent config. Keep the release
 open until the [private checks](../HANDBOOK.md#workbench-role-validation)
 pass before release and again after installation. Open new chats to use
 the new roles. Leave existing work chats alone.
+
+From each new Workbench chat run the [session checks](workbench.md) with the
+shared verified pack path returned by `scripts/workbench-install.mjs`. Keep
+the chat's own profile. For Research, Discovery and Handoff, after reading
+the project and before creating the first Issue, load both schemas together
+with `ToolSearch({"query":"select:mcp__linear__get_issue,mcp__linear__save_issue"})`.
+Immediately read the new Issue by the returned UUID and compare its key.
+Even if the report is empty or the guard refused `SubagentHandback`, run
+`after` with the `agentId` returned by Agent to diagnose the refusal. Do not
+repeat the assignment or action for diagnosis.
 
 After an interruption repeat the full command for the same tag. A rollback
 resumes first. Without a previous plugin the installer reports `stopped`

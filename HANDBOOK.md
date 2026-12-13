@@ -2639,7 +2639,10 @@ contains `productRoot`, the primary `packRoot`, `packRoots` for the two caches
 (physical absolute paths), `mode`, `version` and `profiles` mapping both profile
 names to full bundle fingerprints. The progress file saves the previous pointer
 and plugin versions before any replacement, even on repeats of a tag.
-The installer and the session check both complete sets before use. Use
+The installer and the read-only `scripts/workbench-install.mjs` check both
+complete sets before use. On entry or resume, run the latter from the current
+profile's cache. Both profiles use the returned primary pack path for the same
+launch checks, keeping their distinct settings, definitions and session logs. Use
 `<root>/hooks` as hookRoot. The hook and `<profile>/agents/<name>.md` must
 match the fresh build and predate the session, as must the pointer. Any
 unfinished `landing/install/*.progress.json` blocks work even after a pointer
