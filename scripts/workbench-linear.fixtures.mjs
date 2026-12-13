@@ -107,7 +107,7 @@ test('issue-only assignment permits only the verified team issue including its n
     assert.throws(() => s.result('get_issue', { id: task.id }, task));
     for (const id of [task.id, issue]) {
       s.check('get_issue', { id });
-      s.result('get_issue', { id }, { ...task, projectId: null });
+      s.result('get_issue', { id }, { ...task, projectId: null, attachments: [] });
     }
     s.result('list_comments', { issueId: issue }, { comments: [], hasNextPage: false });
     s.check('save_comment', { issueId: issue });
@@ -154,7 +154,7 @@ test('moved parents revoke comment edits, issue links, task and document changes
 test('QA scans comments from the first page through each returned cursor before publishing', () => {
   const launch = { id: 'run-1' };
   const s = linearScope({ ...target, issue: task.id, issueId: issue }, 'qa', launch);
-  for (const id of [task.id, issue]) s.result('get_issue', { id }, task);
+  for (const id of [task.id, issue]) s.result('get_issue', { id }, { ...task, attachments: [] });
   const page = (cursor, data) => s.result('list_comments', { issueId: issue, ...(cursor && { cursor }) }, data);
   const empty = { comments: [], hasNextPage: false };
   const first = { comments: [{ id: project, body: 'unrelated' }], hasNextPage: true, cursor: project };
@@ -180,12 +180,12 @@ test('top-level comment receipts may explicitly return null without relaxing rep
   const saved = { id: issue, body: top.body, parentId: null, attachments: [], createdAt: '2026-12-13T00:00:00Z',
     updatedAt: '2026-12-13T00:00:00Z', resolvedAt: null, quotedText: null, author: { id: team }, onBehalfOf: null };
   s.check('save_comment', top);
-  s.result('save_comment', top, saved);
+  assert.doesNotThrow(() => s.result('save_comment', top, saved));
   assert.throws(() => s.result('save_comment', top, { ...saved, parentId: team }));
   assert.throws(() => s.result('save_comment', top, { ...saved, issueId: issue }));
   s.result('list_comments', { projectId: project }, { comments: [saved] });
   const reply = { ...top, parentId: issue };
   s.check('save_comment', reply);
-  s.result('save_comment', reply, { ...saved, id: project, parentId: issue });
+  assert.doesNotThrow(() => s.result('save_comment', reply, { ...saved, id: project, parentId: issue }));
   for (const parentId of [null, team]) assert.throws(() => s.result('save_comment', reply, { ...saved, id: project, parentId }));
 });

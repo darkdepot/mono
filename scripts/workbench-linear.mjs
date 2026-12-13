@@ -90,9 +90,16 @@ export function linearScope(target, role, launch, publicationBody) {
   }
   let project = target.projectId, key = target.project;
   let confirmed = false, teamConfirmed = false, attempted = false, taskRead = false, asset;
-  const pages = commentPages();
+  let pages = commentPages();
   let resourcesRead = false;
-  const seenBodies = new Set(), seenAssets = new Set();
+  const seenBodies = new Set(), seenAssets = new Set(), foreignIssueRefs = new Set();
+  // New turns must read both lists for themselves. Keep previous attempts
+  // and observations so a missing response never permits a duplicate.
+  function newTurn() {
+    pages = commentPages();
+    resourcesRead = false;
+    asset = undefined;
+  }
   const otherComments = new Set(), otherProjects = new Set(), otherIssues = new Set(), otherDocuments = new Set();
   const issues = new Map(), documents = new Set(), comments = new Map(), labels = new Set();
   function revoke(field, id) {
@@ -193,7 +200,10 @@ export function linearScope(target, role, launch, publicationBody) {
       only(a, 'id body projectId documentId issueId parentId');
       if (qa) need(!seenBodies.has(a.body) && ![...seenBodies].some(body => launch && body.includes(launch.id)), 'отчёт уже опубликован');
       const ref = parent(a, !has(a, 'id'));
-      if (qa) need(pages.complete(), 'сначала перечитайте все комментарии запуска QA');
+      if (qa) {
+        need(pages.complete(), 'сначала перечитайте все комментарии запуска QA');
+        need(resourcesRead, 'сначала перечитайте ресурсы задачи QA');
+      }
       for (const field of ['id', 'parentId']) if (has(a, field)) {
         need(comments.has(a[field]) && (!ref || comments.get(a[field]) === ref));
       }
@@ -261,7 +271,10 @@ export function linearScope(target, role, launch, publicationBody) {
       confirmed = true;
     } else if (op === 'get_issue') {
       if (!qa && !issueOnly && !target.issueId && data.projectId !== project) {
-        for (const [id, key] of issues) if (id === data.uuid || id === a.id || key === a.id) {
+        // One contradictory observation revokes both identities for this
+        // assignment, irrespective of the order of parallel responses.
+        for (const ref of [data.id, data.uuid, a.id]) if (uuid(ref) || issueKey(ref)) foreignIssueRefs.add(ref);
+        for (const [id, key] of issues) if (foreignIssueRefs.has(id) || foreignIssueRefs.has(key)) {
           issues.delete(id);
           revoke('issueId', id);
         }
@@ -271,13 +284,20 @@ export function linearScope(target, role, launch, publicationBody) {
       need(issueKey(data.id) && uuid(data.uuid) && [data.id, data.uuid].includes(a.id) &&
         (!target.issueId || (data.id === target.issue && data.uuid === target.issueId)) &&
         data.projectId === project && data.teamId === team && local(data.url, 'issue'));
+      if (foreignIssueRefs.has(data.uuid) || foreignIssueRefs.has(data.id)) return;
       need(!issues.has(data.uuid) || issues.get(data.uuid) === data.id);
+      for (const [id, key] of issues) need(key !== data.id || id === data.uuid);
       otherIssues.delete(data.uuid);
       issues.set(data.uuid, data.id);
       if (issueOnly && !qa) confirmed = true;
       if (qa) {
         resourcesRead = Array.isArray(data.attachments) && data.attachments.every(file => nonempty(file?.title));
-        if (resourcesRead) for (const file of data.attachments) seenAssets.add(file.title);
+        if (resourcesRead) {
+          const title = launch?.mainVideo?.split('/').at(-1);
+          if (title) need(data.attachments.filter(file => file.title === title).length <= 1,
+            'неоднозначные вложения QA в ресурсах задачи');
+          for (const file of data.attachments) seenAssets.add(file.title);
+        }
         if (taskRead && a.id === target.issueId) confirmed = true;
         taskRead = true;
       }
@@ -364,7 +384,7 @@ export function linearScope(target, role, launch, publicationBody) {
       otherIssues.has(a.issueId ?? a.issue ?? (op === 'save_issue' ? a.id : null)) ||
       otherDocuments.has(a.documentId ?? (op === 'save_document' ? a.id : null));
   }
-  return { check, checkUpload, result, reference, outside, unrelated, destination, pages, initial: () => qa || issueOnly ? 'get_issue' : project ? 'get_project' : 'get_team',
+  return { check, checkUpload, result, reference, outside, unrelated, destination, newTurn, get pages() { return pages; }, initial: () => qa || issueOnly ? 'get_issue' : project ? 'get_project' : 'get_team',
     ready: () => confirmed || (teamConfirmed && !attempted),
     target: () => confirmed && creating ? { project: key, projectId: project } : target };
 }

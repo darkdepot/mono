@@ -8,12 +8,32 @@ const linear = 'mcp__linear__';
 // Real continuations also carry isMeta. Text and isMeta alone must
 // never hide an instruction or grant publication rights.
 export const hostNotice = row => row.rowSource === 'harness' && row.isMeta === true;
+export function userText(row) {
+  if (row.type !== 'user' || hostNotice(row)) return '';
+  const body = row.message?.content;
+  if (typeof body === 'string') return body;
+  return Array.isArray(body) ? body.filter(p => p.type === 'text').map(p => p.text).join('\n') : '';
+}
+
 const calls = row => Array.isArray(row.message?.content) ? row.message.content : [];
 const resultText = value => {
   if (typeof value === 'string') return value;
   if (Array.isArray(value) && value.length === 1 && value[0].type === 'text') return value[0].text;
   throw new Error('неоднозначный ответ Linear');
 };
+
+// Native tool results can be plain text. Do not treat an explicit
+// delivery refusal in a structured receipt as a successful handback.
+export function successfulHandback(reply, requireDelivery = false) {
+  if (!reply || reply.is_error) return false;
+  const text = resultText(reply.content);
+  if (!text?.trim()) return false;
+  try {
+    const data = JSON.parse(text);
+    return !failedResponse(data) && data.delivered !== false &&
+      (!requireDelivery || data.success === true || data.delivered === true);
+  } catch { return !requireDelivery; }
+}
 
 export function timeline(rows, session, cwd, agentId) {
   const tools = new Set(), agents = new Set(), ids = new Set(), results = new Set();
@@ -38,6 +58,7 @@ export function timeline(rows, session, cwd, agentId) {
       }
       continue;
     }
+    if (agentId && userText(row).trim()) events.push({ type: 'instruction' });
     for (const part of calls(row)) {
       if (row.type === 'assistant' && part.type === 'tool_use') {
         need(part.id && !ids.has(part.id) && row.message.model !== '<synthetic>', 'неоднозначный вызов');
@@ -149,7 +170,7 @@ export function replay(events, { target, id, role, read, bundle, complete = fals
   const scope = linked && linearScope(target, id, launch, publicationBody);
   let put, prepared, transfer, uploaded = false;
   const ready = () => !linked || scope.ready();
-  const searches = new Set();
+  const searches = new Set(), transfers = new Set();
   const pending = new Map(), uncertain = new Map(), earlier = new Map(), writes = new Map();
   const recovery = call => {
     const op = call.name.slice(linear.length);
@@ -157,6 +178,15 @@ export function replay(events, { target, id, role, read, bundle, complete = fals
   };
   let started = !parent, used = false;
   for (const event of events) {
+    if (event.type === 'instruction') {
+      if (id === 'qa' && linked) {
+        need(!pending.size && !transfer, 'нет ответа предыдущего поручения QA');
+        scope.newTurn();
+        put = prepared = undefined;
+        uploaded = false;
+      }
+      continue;
+    }
     if (event.type === 'disconnect') {
       need(!linked || !started, 'изменились инструменты Linear. Начните поручение с нового чтения');
       continue;
@@ -200,13 +230,15 @@ export function replay(events, { target, id, role, read, bundle, complete = fals
       }
       // A parallel issue read can precede the project result. Validate it
       // independently. The project must still pass before any write.
-      const assignedIssue = parent && op === 'get_issue' && target.projectId && data.projectId === target.projectId &&
+      const assignedIssue = parent && op === 'get_issue' && target.projectId &&
         (!target.issueId || [target.issueId, target.issue].includes(call.input.id));
       if (call.reference && !assignedIssue) scope.outside(op, call.input, data);
       else scope.result(op, call.input, data);
       if (id === 'qa' && op === 'prepare_attachment_upload') {
         prepared = call.input;
         put = putCommand(launch.mainVideo, data.uploadRequest);
+        need(!transfers.has(put), 'повтор ссылки PUT. Получите новую ссылку');
+        transfers.add(put);
       }
       if (writes.size) reconcileWrites(writes, uncertain, op, data, scope.pages, launch);
       continue;
@@ -267,7 +299,8 @@ export function replay(events, { target, id, role, read, bundle, complete = fals
       if (recovery(proposed)) writes.set(event.id, proposed);
     } else {
       need(ready() && !pending.size && !uncertain.size, 'сначала подтвердите цель чтением Linear');
-      if (put && name === 'Bash') {
+      if (name === 'Bash' && (put || transfers.has(input.command))) {
+        need(put, 'повтор передачи PUT без новой подготовки');
         scope.checkUpload(prepared.title ?? prepared.filename);
         checkPut(event, prepared);
         need(input.command === put, 'команда PUT не совпадает с подготовленной передачей QA');
@@ -294,6 +327,11 @@ export function verifyReadback(events, { commentId, attachmentId, body }, launch
   let attachment = !launch.mainVideo, asset, pages = commentPages();
   const pending = new Map();
   for (const event of events) {
+    if (event.type === 'instruction') {
+      pages = commentPages();
+      attachment = !launch.mainVideo;
+      pending.clear();
+    }
     if (event.type === 'tool_use' && event.name.startsWith(linear)) {
       const op = event.name.slice(linear.length);
       if (isWrite(op)) {

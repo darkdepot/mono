@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { verifyAgentModel, sessionTranscript } from './agent-launch.mjs';
 import { buildWorkbenchRoles, checkWorkbenchRole } from './workbench-roles.mjs';
 import { home, root, workerDir, inside, hostKind, currentSession, diagnostic } from './workbench-host.mjs';
-import { hostNotice, verifyReadback, available, exactCall, helper, need, replay, requireTools, timeline } from './workbench-log.mjs';
+import { userText, successfulHandback, verifyReadback, available, exactCall, helper, need, replay, requireTools, timeline } from './workbench-log.mjs';
 import { formatQaPublication, readQaLaunch, checkWorkbenchPublication } from './qa-publication.mjs';
 import { isWrite } from './workbench-linear.mjs';
 import { CONFIG_FILE, readSettings } from './settings.mjs';
@@ -170,13 +170,6 @@ function proof(ctx, entry) {
   return verified;
 }
 
-function userText(row) {
-  if (row.type !== 'user' || hostNotice(row)) return '';
-  const body = row.message?.content;
-  if (typeof body === 'string') return body;
-  return Array.isArray(body) ? body.filter(p => p.type === 'text').map(p => p.text).join('\n') : '';
-}
-
 function exactMessage(row, text) {
   const observed = userText(row);
   return observed === text || observed === 'The coordinator sent a message while you were working:\n' +
@@ -206,7 +199,7 @@ function terminalAnswer(last, log) {
   const handback = parts.find(p => p.type === 'tool_use' && p.name === 'SubagentHandback');
   if (handback) {
     const reply = log.events.find(e => e.type === 'tool_result' && e.tool_use_id === handback.id);
-    need(reply && !reply.is_error && log.events.indexOf(reply) > log.events.findIndex(e => e.id === handback.id),
+    need(successfulHandback(reply) && log.events.indexOf(reply) > log.events.findIndex(e => e.id === handback.id),
       'нет успешной передачи отчёта');
   }
   return handback ||
@@ -301,18 +294,20 @@ function checkQa(ctx, entry, call, current, expectedLaunch) {
     isDeepStrictEqual(launch.workbench.order, order) && (!expectedLaunch || expectedLaunch.id === launch.id),
     'другое поручение QA');
   const rows = entry.log.rows;
-  const messages = rows.slice(0, current ? rows.indexOf(current.call.row) : rows.length)
-    .map(userText);
+  const instructions = rows.slice(0, current ? rows.indexOf(current.call.row) : rows.length)
+    .filter(row => userText(row).trim());
+  const messages = instructions.map(userText);
+  const matches = prompt => exactMessage(instructions.at(-1), prompt);
   need(messages.some(m => m.split(/\r?\n/u)[0] === marker), 'нет запуска в журнале QA');
-  const assigned = messages.filter(Boolean).slice(1).some(m => m.split(/\r?\n/u).includes('mono-qa check: ' + id) &&
+  const assigned = messages.slice(1).some(m => m.split(/\r?\n/u).includes('mono-qa check: ' + id) &&
     m.split(/\r?\n/u).includes('mono-qa video: ' + (launch.mainVideo ?? launch.videoOmissionReason)) && /\bmono:qa\b/u.test(m));
   if (current && current.call.name !== 'SubagentHandback') {
     need(assigned, 'нет полного задания QA');
     const op = current.call.name.slice('mcp__linear__'.length);
-    if (isWrite(op) && entry.role.tools.includes(current.call.name)) checkWorkbenchPublication(identity, launch, entry.agent, op, current.call.input);
+    if (isWrite(op) && entry.role.tools.includes(current.call.name)) checkWorkbenchPublication(identity, launch, entry.agent, op, current.call.input, matches);
   }
   function checkPut(event, prepared) {
-    if (event === current?.call) checkWorkbenchPublication(identity, launch, entry.agent, 'prepare_attachment_upload', prepared);
+    if (event === current?.call) checkWorkbenchPublication(identity, launch, entry.agent, 'prepare_attachment_upload', prepared, matches);
   }
   return { launch, mayGreet: !assigned, publicationBody: () => formatQaPublication(identity), checkPut };
 }

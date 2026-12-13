@@ -211,11 +211,13 @@ function requireClaudeVerification(identity, launch, dir, reportDigest) {
 }
 
 // The hook is read-only. Only the ordinary publication flow can open a turn.
-export function checkWorkbenchPublication(identity, launch, agentId, op, args) {
+export function checkWorkbenchPublication(identity, launch, agentId, op, args, matches) {
   const paths = files(identity.root, launch.issue, launch.head, launch.scope);
   const turn = readOptional(publicationTurnFile(identity));
   need(turn?.agentId === agentId && text(turn.active), 'нет активного хода публикации QA');
   requireClaudeVerification(identity, launch, paths.dir, publicationDigest(fs.readFileSync(paths.report)));
+  const bodyFile = path.join(paths.dir, `publish-${launch.id}-${turn.turn}`, 'body.md');
+  need(matches(qaPublicationPrompt({ launch, bodyFile })), 'нет поручения текущего хода публикации QA');
   if (op === 'save_comment') {
     need(!Object.hasOwn(args, 'id') && !Object.hasOwn(args, 'parentId') && args.body === formatQaPublication(identity),
       'тело публикации отличается от сохранённого отчёта QA');
@@ -223,7 +225,15 @@ export function checkWorkbenchPublication(identity, launch, agentId, op, args) {
     const field = op === 'prepare_attachment_upload' ? 'filename' : 'title';
     need(launch.mainVideo && args[field] === path.basename(launch.mainVideo) &&
       (!Object.hasOwn(args, 'title') || args.title === args[field]), 'другое вложение QA');
+    need(turn.videoDigest === workbenchVideo(launch, paths.dir), 'файл записи QA изменился');
   }
+}
+
+function workbenchVideo(launch, dir) {
+  const file = launch.mainVideo;
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  need(stat?.isFile() && stat.nlink === 1 && file === fs.realpathSync(file), 'нужен обычный файл записи текущего прохода QA');
+  return mainVideoDigest(launch, dir).digest;
 }
 
 export function beginQaPublication(identity, { family, agentId, log } = {}) {
@@ -241,6 +251,10 @@ export function beginQaPublication(identity, { family, agentId, log } = {}) {
     const turn = (prior?.turn ?? 0) + 1;
     const dir = path.join(path.dirname(file), `publish-${launch.id}-${turn}`);
     const state = { turn, family, active: null, ...(agentId ? { agentId } : {}) };
+    if (launch.workbench && launch.mainVideo) {
+      state.videoDigest = workbenchVideo(launch, path.dirname(file));
+      need(!prior || prior.videoDigest === state.videoDigest, 'файл записи QA изменился между ходами');
+    }
     // Reserve the number before preparing the turn. An incomplete directory can never be reused.
     atomicJson(file, state);
     fs.mkdirSync(dir, { mode: 0o700 });

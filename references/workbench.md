@@ -115,7 +115,12 @@ For QA, include `issue` (key) and `issueId` (UUID) from the assignment in
 the target. Run `before` with role `qa`. Add the same session, target and read
 flags to [launch-claude](qa-claude-launch.md). Keep the launch marker first,
 then `mono-qa scope: <launch.scope> <launch.head>`, then the order line.
-Only an active publication turn for this launch and agent permits writing.
+The tester can return the single fenced report in the message of a
+successful SubagentHandback or as terminal text before that control call.
+The receipt must belong to that call. Match the exact publication prompt of
+the active turn for this launch and agent. Read both resources and comments
+again on every new turn. Require the same regular file in the pass folder at
+turn start and before PUT. A prepared command permits only one transfer.
 After a lost response reread list_comments or get_issue without repeating
 the write. Read comments from the first page, following each returned
 cursor until the final page. Use the most recent complete list. A later

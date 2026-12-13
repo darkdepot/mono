@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
-import { hostNotice } from './workbench-log.mjs';
+import { hostNotice, successfulHandback } from './workbench-log.mjs';
 import { verifyClaudeQaLog } from './agent-launch.mjs';
 import { qaPublicationTask, readFences } from './qa-publication.mjs';
 
@@ -29,6 +29,7 @@ function returnedReport(rows, agentId, session, launch) {
   let checking = false;
   let publishing = false;
   let reports = [];
+  let handback, delivered = false;
   const launchMarker = `mono-qa launch: ${launch.id}`;
   const checkMarker = `mono-qa check: ${launch.id}`;
   const video = `mono-qa video: ${launch.mainVideo ?? launch.videoOmissionReason}`;
@@ -36,6 +37,14 @@ function returnedReport(rows, agentId, session, launch) {
   for (const row of rows) {
     if (row.agentId !== agentId || (row.session_id ?? row.sessionId) !== session) continue;
     if (row.type === 'user') {
+      if (handback && Array.isArray(row.message?.content)) {
+        const receipt = row.message.content.find(p => p.type === 'tool_result' && p.tool_use_id === handback);
+        if (receipt) {
+          if (!successfulHandback(receipt, true)) throw new Error(incomplete);
+          handback = null;
+          delivered = true;
+        }
+      }
       if (launch.workbench && hostNotice(row)) continue;
       const body = messageText(row);
       if (!body.trim()) continue; // Tool results are user-role records, not tasks.
@@ -44,7 +53,7 @@ function returnedReport(rows, agentId, session, launch) {
       if (!launched) {
         launched = lines[0] === launchMarker;
       } else if (reports.length) {
-        if (check || (!publishing && !lines.includes(publication))) throw new Error(incomplete);
+        if (handback || check || (!publishing && !lines.includes(publication))) throw new Error(incomplete);
         publishing = true;
       } else if (check) {
         checking = lines.includes(checkMarker) && lines.includes(video) && /\bmono:qa\b/u.test(body);
@@ -53,6 +62,28 @@ function returnedReport(rows, agentId, session, launch) {
       }
     } else if (row.type === 'assistant' && checking && !publishing && row.message?.model !== '<synthetic>') {
       const { content, stop_reason: stop } = row.message ?? {};
+      if (launch.workbench) {
+        // A handback is a separate, receipted control call. It can carry
+        // the report itself, or finish the immediately preceding report.
+        const parts = Array.isArray(content) ? content.filter(p => p.type !== 'thinking') : null;
+        if (parts && !parts.length) continue;
+        const only = parts?.length === 1 && parts[0];
+        if (handback || delivered) throw new Error(incomplete);
+        if (only?.type === 'tool_use' && only.name === 'SubagentHandback' && only.id) {
+          if (Object.hasOwn(only.input, 'message')) {
+            const message = only.input.message;
+            if (typeof message !== 'string' || readFences(message).length !== 1) throw new Error(differs);
+            const sent = fencedReports(message);
+            if (sent.length !== 1 ||
+                (reports.length && !isDeepStrictEqual(sent, reports))) throw new Error(differs);
+            reports = sent;
+          }
+          if (reports.length !== 1) throw new Error(incomplete);
+          handback = only.id;
+          continue;
+        }
+        if (reports.length) throw new Error(differs);
+      }
       // Native transcripts can omit the stop reason. Require terminal text with closed fences
       // and discard it if the assistant subsequently continues with tools or other text.
       const terminal = (stop == null || stop === 'end_turn') &&
@@ -60,7 +91,7 @@ function returnedReport(rows, agentId, session, launch) {
       reports = terminal ? fencedReports(messageText(row)) : [];
     }
   }
-  if (!reports.length) throw new Error(incomplete);
+  if (handback || !reports.length) throw new Error(incomplete);
   if (reports.length !== 1) throw new Error(differs);
   return reports[0];
 }

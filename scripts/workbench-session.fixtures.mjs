@@ -423,8 +423,45 @@ for (const profile of ['claude', 'claude-depot']) {
       const settled = settlePass(qa);
       assert.equal(settled.action, 'closed', settled.reason);
     }
-    f.child.push(reply('\n`````json\n' + JSON.stringify(report) + '\n`````'));
-    f.child.push(notice('[handback-send-enforce] test'));
+    const reportText = value => '\n`````json\n' + JSON.stringify(value) + '\n`````';
+    const handback = use('final-handback', 'SubagentHandback', { summary: 'ok' });
+    const delivered = answer('final-handback', { delivered: true });
+    const noticeRow = notice('[handback-send-enforce] test');
+    const signed = reply(reportText(report));
+    const thinking = reply('');
+    thinking.message.content = [{ type: 'thinking' }];
+    const native = use('native', 'SubagentHandback', { message: reportText(report) });
+    const receipt = answer('native', { success: true, message: 'ok' });
+    const substitute = use('native', 'SubagentHandback', { message: reportText({ ...report, certificate: 'changed' }) });
+    const wrong = reply(reportText({ ...report, certificate: 'different' }));
+    for (const invalid of [
+      [wrong, noticeRow, handback, delivered],
+      [substitute, receipt],
+      [native, answer('other-id', { success: true })],
+      [native, answer('native', { success: false })],
+      [native, answer('native', {})],
+      [use('native', 'SubagentHandback', { message: reportText(report) + reportText(report) }), receipt],
+      [signed, noticeRow, thinking, substitute, receipt],
+      [signed, noticeRow, thinking, use('native', 'SubagentHandback', { message: 'different' }), receipt],
+      [wrong, signed, noticeRow, handback, delivered],
+      [signed, noticeRow, handback],
+      [signed, noticeRow, handback, { ...delivered, is_error: true }],
+      [signed, noticeRow, handback, answer('final-handback', { delivered: false })],
+      [signed, noticeRow, use('extra', 'Read', { file_path: qa.mainVideo }), answer('extra', {}), handback, delivered],
+    ]) {
+      f.child.push(...invalid);
+      f.sync();
+      assert.notEqual(check('publication-claude-begin').status, 0);
+      f.child.splice(-invalid.length);
+    }
+    for (const valid of [[signed, noticeRow, handback, delivered], [native, receipt]]) {
+      f.child.push(...valid);
+      f.sync();
+      const rehearsal = ok(check('publication-claude-begin'));
+      ok(command('publication-claude-end', '--token', rehearsal.token));
+      f.child.splice(-valid.length);
+    }
+    f.child.push(...(profile === 'claude' ? [signed, noticeRow, thinking, handback, delivered] : [native, receipt]));
     f.sync();
     let turn = ok(check('publication-claude-begin'));
     send('publication-' + turn.turn, turn.prompt);
@@ -443,6 +480,12 @@ for (const profile of ['claude', 'claude-depot']) {
     f.action(use('list', linear + 'list_comments', { issueId: issue }), { comments: [], hasNextPage: false });
     const prep = use('too-soon', linear + 'prepare_attachment_upload', upload);
     f.action(prep, null, /ресурс/);
+    const earlyComment = use('missing-resources', linear + 'save_comment', { issueId: issue, body });
+    f.action(earlyComment, null, /ресурс/);
+    f.child.push(use('duplicate-files', linear + 'get_issue', { id: issue }),
+      answer('duplicate-files', { ...task, attachments: [server.resource, { ...server.resource, id: other }] }));
+    f.action(earlyComment, null, /ресурс|вложени/);
+    f.child.splice(-2);
     f.action(use('resources', linear + 'get_issue', { id: issue }), { ...task, attachments: [] });
     f.action(use('wrong-title', linear + 'prepare_attachment_upload', { ...upload, title: 'other' }), null, /другое вложение/);
     f.action(use('missing', linear + 'create_attachment_from_upload', { issue, title, assetUrl }), null, /загрузки/);
@@ -459,6 +502,17 @@ for (const profile of ['claude', 'claude-depot']) {
       answer('disappeared', { comments: [], hasNextPage: false }));
     f.action(use('stale', linear + 'save_comment', { issueId: issue, body }), null, /уже опубликован/);
     f.child.splice(-4);
+    // Start a new publication turn after reading both empty lists.
+    f.child.push(reply('Проверь ещё раз'));
+    f.sync();
+    ok(command('publication-claude-end', '--token', turn.token));
+    turn = ok(check('publication-claude-begin'));
+    f.action(prep, null, /поручени/);
+    send('publication-' + turn.turn, turn.prompt);
+    f.action(prep, null, /ресурс|страниц/);
+    f.action(use('fresh-resources', linear + 'get_issue', { id: issue }), { ...task, attachments: [] });
+    f.action(prep, null, /страниц/);
+    f.action(use('fresh-pages', linear + 'list_comments', { issueId: issue }), { comments: [], hasNextPage: false });
     f.action(use('comment', linear + 'save_comment', { issueId: issue, body }));
     const saved = { id: other, body, parentId: null, attachments: [], createdAt: f.started, updatedAt: f.started,
       resolvedAt: null, quotedText: null, author: { id: team }, onBehalfOf: null };
@@ -499,6 +553,10 @@ for (const profile of ['claude', 'claude-depot']) {
       f.child.push(answer('comment', saved));
     }
     f.action(use('repeat', linear + 'save_comment', { issueId: issue, body }), null, /уже опубликован/);
+    if (profile === 'claude') {
+      f.action(prep, null, /ресурс/);
+      f.action(use('read-retry', linear + 'get_issue', { id: issue }), { ...task, attachments: [] });
+    }
     f.action(use('prepare', linear + 'prepare_attachment_upload', upload), prepared);
     const downloaded = path.join(f.root, 'download.cast');
     const headers = Object.entries(uploadRequest.headers).map(([k, v]) => "-H '" + k + ': ' + v + "'");
@@ -517,6 +575,14 @@ for (const profile of ['claude', 'claude-depot']) {
     f.action(use('conflicting-put', 'Bash', { command: put }), null, /уже опубликовано/);
     f.child.splice(-2);
     f.action(use('bad-put', 'Bash', { command: put.replace(uploadRequest.url, 'https://example.invalid') }), null, /PUT/);
+    const copy = qa.mainVideo + '.other';
+    fs.renameSync(qa.mainVideo, copy);
+    fs.symlinkSync(copy, qa.mainVideo);
+    f.action(use('symlink', 'Bash', { command: put }), null, /файл|запис/);
+    fs.unlinkSync(qa.mainVideo);
+    fs.writeFileSync(qa.mainVideo, 'changed');
+    f.action(use('substitution', 'Bash', { command: put }), null, /файл|запис/);
+    fs.renameSync(copy, qa.mainVideo);
     f.action(use('put', 'Bash', { command: put }));
     const { stdout } = await promisify(execFile)('curl', ['-fsS', '-X', 'PUT', '--data-binary', '@' + qa.mainVideo,
       ...Object.entries(uploadRequest.headers).flatMap(([k, v]) => ['-H', k + ': ' + v]),
@@ -547,6 +613,7 @@ for (const profile of ['claude', 'claude-depot']) {
     f.action(use('different', linear + 'list_comments', { issueId: issue }), null, /противоречие/);
     f.child.splice(-2);
     f.action(use('again', linear + 'get_issue', { id: issue }), { ...task, attachments: [attachment] });
+    f.action(use('repeated-put', 'Bash', { command: put }), null, /PUT|опубликовано/);
     f.action(use('check', linear + 'list_comments', { issueId: issue }), comments);
     f.child.push(reply(JSON.stringify({ launchId: started.id, commentId: other, attachmentId })));
     f.sync();
@@ -811,6 +878,26 @@ test('continue only the original Idea after an owner reply, until its first crea
   refused(f.launch(), /уже поручено/, 1);
   f.action(use('create', linear + 'save_project', { name: 'test', addTeams: [team] }));
   refused(resume(), /уже начато/, 1);
+});
+
+for (const profile of ['claude', 'claude-depot']) test(profile + ' conflicting parallel issue replies revoke every dependent write', t => {
+  const f = fixture(t, profile);
+  const projectReply = f.parent.pop();
+  f.parent.push(use('by-key', linear + 'get_issue', { id: task.id }), use('by-uuid', linear + 'get_issue', { id: issue }));
+  const first = f.parent.length;
+  const before = (op, input) => f.run([wb, 'before', ...f.before, '--tool', linear + op], input);
+  for (const pos of [0, 1, 2]) for (const reversed of [false, true]) for (const conflict of [false, true]) {
+    const pair = [answer('by-key', task), answer('by-uuid', conflict ? { ...task, projectId: other } : task)];
+    if (reversed) pair.reverse();
+    pair.splice(pos, 0, projectReply);
+    f.parent.splice(first, 3, ...pair);
+    f.sync();
+    for (const [op, args] of [['save_issue', { id: issue, title: 'edit' }], ['save_comment', { issueId: issue, body: 'test' }]]) {
+      const run = before(op, args);
+      if (conflict) refused(run, /цель|противоречие/, 1);
+      else ok(run);
+    }
+  }
 });
 
 test('parallel reads of the assigned issue and its project support either reply order', t => {
