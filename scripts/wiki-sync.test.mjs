@@ -1027,6 +1027,7 @@ function world({ pages = {}, branch = "main", text = functionText, collection = 
         item.values[slugId()] = slug;
         item.values[titleId()] = `${from.values[titleId()]} Copy${slug === base ? "" : ` ${slug.slice(base.length + 1)}`}`;
         w.items.set(item.id, item);
+        w.log.at(-1).made = item.id;
         touch(item, "added");
         return { id: item.id };
       },
@@ -1831,6 +1832,9 @@ test("two runs with mixed steps put no foreign text into a real record, and the 
       assert.ok(check >= 0 && check < firstWrite, `${what}: ${run} passed the check before the first write`);
       assert.ok(w.writes(run).length > 0, `${what}: ${run} wrote`);
     }
+    // No run touched a work record of the other: a draft or a copy belongs to the run that made it.
+    const owner = new Map(w.writes().filter((entry) => entry.draft || entry.call === "duplicate").map((entry) => [entry.made ?? entry.id, entry.run]));
+    for (const entry of w.writes()) if (owner.has(entry.id)) assert.equal(entry.run, owner.get(entry.id), `${what}: ${entry.run} wrote to a work record of ${owner.get(entry.id)}`);
     // The steps were mixed: the writes of one run stand between the writes of the other.
     const order = w.writes().map((entry) => entry.run).join("").replace(/(.)\1+/g, "$1");
     if (order.length > 3) mixedRuns++;
