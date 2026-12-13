@@ -88,7 +88,7 @@ test("a missing source, a dead link and a duplicate row fail", (t) => {
   assert.ok(errors.some((error) => error.includes("source references/gone.md does not exist")));
   assert.ok(errors.some((error) => error.includes("link missing.md points to a missing file")));
   assert.ok(errors.some((error) => error.includes("templates/prd.md is listed 2 times")));
-  assert.ok(!errors.some((error) => error.includes("example.com")));
+  assert.ok(!errors.some((error) => /link https:/.test(error)));
 });
 
 test("a changed source is reported for re-reading without failing, and a stamp clears it", (t) => {
