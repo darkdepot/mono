@@ -66,12 +66,6 @@
         "HANDBOOK.md#documentation-map": "0954ea7e927dd9c63f18edfeeec349f5e9b2f5af5025067a5a5fb725de6c42f0"
       }
     },
-    "docs/reference/trial.md": {
-      "version": "0.72.0",
-      "sources": {
-        "HANDBOOK.md#documentation-map": "0954ea7e927dd9c63f18edfeeec349f5e9b2f5af5025067a5a5fb725de6c42f0"
-      }
-    },
     "docs/stages/deploy.md": {
       "version": "0.72.0",
       "sources": {
