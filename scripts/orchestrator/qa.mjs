@@ -9,6 +9,7 @@ import { validateShipCertificate } from '../ship-certificate.mjs';
 import { writeScreenCheck, writeScreenItems, writeScreenFindings, writeLiveRun } from '../review-rounds.mjs';
 import { startPass, openQaPass, recordStep, pausePass, settlePass, openPassReason, newRulesBuild, progressFile, publishPassFile } from '../qa-progress.mjs';
 import { activeClaudeQaPublication, beginQaPublication, confirmQaPublication, endQaPublication, formatQaPublication, qaPublicationPrompt, readQaLaunch } from '../qa-publication.mjs';
+import { wbName } from '../workbench-host.mjs';
 import { checkOwnerQaSession, prepareAgentLaunch, verifyClaudeQaLog } from '../agent-launch.mjs';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -123,6 +124,7 @@ async function launchClaudeQa(identity, args) {
     throw new Error(`qa (${route.model}): укажите --recording cast|webm|mp4 или --video-omission-reason`);
   }
   return openQaPass({ ...identity, config: readGateConfig(args.config), family: 'claude', agent: args.name,
+    ...(wbName(args.name) ? { workbench: { session: args.session, order: { read: args.read, target: JSON.parse(args.target) } } } : {}),
     model: route.model, effort: route.effort, recordingExtension, videoOmissionReason });
 }
 

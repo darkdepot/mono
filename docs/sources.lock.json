@@ -4,7 +4,7 @@
       "version": "0.72.0",
       "sources": {
         "README.md": "31e2b6c4d28e9f407d5f0a2ccc87b0d23cd16b58d2c03cb738a4d222f9db54f1",
-        "references/lifecycle.md": "6694fa43f906a029eaadb7bb179be556fa6112721bd9a20f86e9c0ec9ca33fc9"
+        "references/lifecycle.md": "6f1e2b33b8c7216bee43a722c16b4539762bfdf015f46487756599af43a2d9a7"
       }
     },
     "docs/internals/checks.md": {
@@ -13,7 +13,7 @@
         ".github/workflows/release.yml": "0bad94fcd06a0b45a8e188d940fc6bb6022685600221de69bb81eff18c6b8b3c",
         ".github/workflows/validate.yml": "3f0b229df7b0c5a192734792efc43810cd2882eea982e5005e5dc080d38de7f1",
         "scripts/validate-workflow.mjs": "e1d9e135a035e559d74a084ca571b216bf3bfe762519118f156f7cde51daa8b6",
-        "scripts/verify.mjs": "d7fd39253315aa2d1cf3a94d0c3069207c4550f3d5436aff461e93b47896403b",
+        "scripts/verify.mjs": "c2091b321420d9a612d394183f64f005dbf67ea345518de646b2c411a170cfad",
         "skills/check/SKILL.md": "fc3c4af0e66ae325ebac84cec1330ad369180b4a9a3a85af55506b5f7a66c877",
         "skills/review/SKILL.md": "6807913dddcbfaf2a7d5c4ffabb367378f1f5097abd46c6bf4ebd285d9f986b4"
       }
@@ -34,7 +34,7 @@
         "README.md": "31e2b6c4d28e9f407d5f0a2ccc87b0d23cd16b58d2c03cb738a4d222f9db54f1",
         "references/artifact-contracts.md": "525b59cd3ee0954d6bbcd3ea0e90ede4a4a04c78860da1195aff79f0c0f2f1be",
         "references/brief.md": "15a6b38ca28fcdceb7b7dfbf4f631f6d0a5eef9da47881679ddacc6aed7df4a7",
-        "references/lifecycle.md": "6694fa43f906a029eaadb7bb179be556fa6112721bd9a20f86e9c0ec9ca33fc9"
+        "references/lifecycle.md": "6f1e2b33b8c7216bee43a722c16b4539762bfdf015f46487756599af43a2d9a7"
       }
     },
     "docs/internals/structure.md": {
@@ -79,14 +79,14 @@
       "version": "0.72.0",
       "sources": {
         "references/install.md": "3ebf5e7e1a164377746f61ffb015c3ea4e90efdf5dcd0e8ab1e6a242bb83dc91",
-        "references/lifecycle.md": "6694fa43f906a029eaadb7bb179be556fa6112721bd9a20f86e9c0ec9ca33fc9",
+        "references/lifecycle.md": "6f1e2b33b8c7216bee43a722c16b4539762bfdf015f46487756599af43a2d9a7",
         "skills/design/SKILL.md": "e3f87da11f47809914097b096de37cf79e4cccccb8fe65997e90ab378944f64f"
       }
     },
     "docs/stages/discovery.md": {
       "version": "0.72.0",
       "sources": {
-        "references/lifecycle.md": "6694fa43f906a029eaadb7bb179be556fa6112721bd9a20f86e9c0ec9ca33fc9",
+        "references/lifecycle.md": "6f1e2b33b8c7216bee43a722c16b4539762bfdf015f46487756599af43a2d9a7",
         "skills/discovery/SKILL.md": "f27102ff36d1ccba1bdf1d946dd0d75634c27bdfbf67a91a9ca842770dabf84c"
       }
     },
@@ -94,14 +94,14 @@
       "version": "0.72.0",
       "sources": {
         "README.md": "31e2b6c4d28e9f407d5f0a2ccc87b0d23cd16b58d2c03cb738a4d222f9db54f1",
-        "references/lifecycle.md": "6694fa43f906a029eaadb7bb179be556fa6112721bd9a20f86e9c0ec9ca33fc9",
+        "references/lifecycle.md": "6f1e2b33b8c7216bee43a722c16b4539762bfdf015f46487756599af43a2d9a7",
         "skills/handoff/SKILL.md": "1609ac1f5dfbc5f9be3f2e585f8d48cf172659609bf05fc727a71da45a302e10"
       }
     },
     "docs/stages/idea.md": {
       "version": "0.72.0",
       "sources": {
-        "references/lifecycle.md": "6694fa43f906a029eaadb7bb179be556fa6112721bd9a20f86e9c0ec9ca33fc9",
+        "references/lifecycle.md": "6f1e2b33b8c7216bee43a722c16b4539762bfdf015f46487756599af43a2d9a7",
         "skills/idea/SKILL.md": "13cd3560a412b6759d39aa0d1529051c6cf19b5567f3f6a3f6584717dd9d3c4f"
       }
     },
@@ -109,7 +109,7 @@
       "version": "0.72.0",
       "sources": {
         "README.md": "31e2b6c4d28e9f407d5f0a2ccc87b0d23cd16b58d2c03cb738a4d222f9db54f1",
-        "references/lifecycle.md": "6694fa43f906a029eaadb7bb179be556fa6112721bd9a20f86e9c0ec9ca33fc9",
+        "references/lifecycle.md": "6f1e2b33b8c7216bee43a722c16b4539762bfdf015f46487756599af43a2d9a7",
         "skills/implement/SKILL.md": "59c49b729f0fc778c22abe0574719a6c65279f933d3a27b8680d8c70afc8b03e"
       }
     },
@@ -124,7 +124,7 @@
     "docs/stages/research.md": {
       "version": "0.72.0",
       "sources": {
-        "references/lifecycle.md": "6694fa43f906a029eaadb7bb179be556fa6112721bd9a20f86e9c0ec9ca33fc9",
+        "references/lifecycle.md": "6f1e2b33b8c7216bee43a722c16b4539762bfdf015f46487756599af43a2d9a7",
         "skills/research/SKILL.md": "c07498bcc7276dc2d7149b9203e1d035d180a55a4e7d684005f16b62430d8515"
       }
     },
@@ -139,7 +139,7 @@
     "docs/stages/tech-evaluation.md": {
       "version": "0.72.0",
       "sources": {
-        "references/lifecycle.md": "6694fa43f906a029eaadb7bb179be556fa6112721bd9a20f86e9c0ec9ca33fc9",
+        "references/lifecycle.md": "6f1e2b33b8c7216bee43a722c16b4539762bfdf015f46487756599af43a2d9a7",
         "skills/tech-evaluation/SKILL.md": "704ad353cad1258428270b9892eecd6a35e76f10dba969053d61d919c47868af"
       }
     },
@@ -156,7 +156,7 @@
       "sources": {
         "HANDBOOK.md#workflow": "6e83697a998feab30a28c0c7489481ca1e7eb00dd4a0ec6d0696af1a2ae3600e",
         "README.md": "31e2b6c4d28e9f407d5f0a2ccc87b0d23cd16b58d2c03cb738a4d222f9db54f1",
-        "references/lifecycle.md": "6694fa43f906a029eaadb7bb179be556fa6112721bd9a20f86e9c0ec9ca33fc9"
+        "references/lifecycle.md": "6f1e2b33b8c7216bee43a722c16b4539762bfdf015f46487756599af43a2d9a7"
       }
     }
   }

@@ -27,6 +27,7 @@ export function timeline(rows, session, cwd, agentId) {
       const set = listing ? agents : tools;
       need(Array.isArray(added) && Array.isArray(removed) && [...added, ...removed].every(v => typeof v === 'string'),
         'не удалось сверить изменения каталога');
+      if (catalog && removed.some(name => name.startsWith(linear))) events.push({ type: 'disconnect' });
       for (const name of removed) set.delete(name);
       for (const name of added) {
         need((!set.has(name) && !removed.includes(name)) || !name.startsWith('mono-mono-wb-'), 'неоднозначное определение роли');
@@ -64,9 +65,11 @@ export function exactCall(log, id, input) {
   return { call, prior: log.events.slice(0, index) };
 }
 
-export function available(catalog, role) {
+export function available(catalog, role, nested = false) {
   need(catalog.agents.has(role.name), 'нет точного имени в списке вызывающей стороны');
-  requireTools(catalog, role);
+  // Stages cannot see their scouts' private catalog. The scout must
+  // prove its own required operations before its very first action.
+  if (!nested) requireTools(catalog, role);
 }
 
 export function requireTools(catalog, role) {
@@ -77,12 +80,12 @@ export function requireTools(catalog, role) {
   }
 }
 
-export function helper(call, role) {
+export function helper(call, role, nested = false) {
   const args = call.input;
   need(['Agent', 'Task'].includes(call.name) && args.subagent_type === role.name &&
     !['model', 'effort', 'resume', 'isolation', 'mode'].some(key => Object.hasOwn(args, key)),
   'чужой помощник или переопределение запуска');
-  available(call, role);
+  available(call, role, nested);
 }
 
 function search(call, role, ready, initial) {
@@ -102,15 +105,34 @@ export function replay(events, { target, id, role, read, bundle, complete = fals
   const linked = parent || role.tools.some(name => name.startsWith(linear));
   const scope = linked && linearScope(target, id);
   const ready = () => !linked || scope.ready();
-  const pending = new Map();
+  const pending = new Map(), uncertain = new Map();
+  const recovery = call => {
+    const op = call.name.slice(linear.length);
+    return id === 'qa' && ['save_comment', 'create_attachment_from_upload'].includes(op);
+  };
   let started = !parent, used = false;
   for (const event of events) {
+    if (event.type === 'disconnect') {
+      need(!linked || !started, 'изменились инструменты Linear. Начните поручение с нового чтения');
+      continue;
+    }
     if (event.type === 'tool_result') {
       const call = pending.get(event.tool_use_id);
       if (!call) continue;
       pending.delete(event.tool_use_id);
+      if (event.is_error && recovery(call)) {
+        uncertain.set(call.id, call);
+        continue;
+      }
       need(!event.is_error, 'Linear отказал. Сверьте результат чтением без повторной записи');
-      scope.result(call.name.slice(linear.length), call.input, JSON.parse(resultText(event.content)));
+      const data = JSON.parse(resultText(event.content));
+      if (!call.reference) scope.result(call.name.slice(linear.length), call.input, data);
+      for (const [key, lost] of uncertain) {
+        const match = lost.name === linear + 'save_comment'
+          ? call.name === linear + 'list_comments' && data.comments.filter(c => c.body === lost.input.body)
+          : call.name === linear + 'get_issue' && data.attachments?.filter(a => a.url === lost.input.assetUrl);
+        if (match?.length === 1 && match[0].id) uncertain.delete(key);
+      }
       continue;
     }
     const { name, input } = event;
@@ -119,7 +141,7 @@ export function replay(events, { target, id, role, read, bundle, complete = fals
         throw new Error('создание уже запрошено. Сначала сверьте состояние без повтора');
       }
       if (event.id !== read) continue;
-      need(name === linear + (target.create ? 'get_team' : 'get_project'), 'нужно собственное чтение встроенного Linear');
+      need(name === linear + scope.initial(), 'нужно собственное чтение встроенного Linear');
       started = true;
     }
     if (parent && !name.startsWith(linear)) continue;
@@ -138,21 +160,56 @@ export function replay(events, { target, id, role, read, bundle, complete = fals
     } else if (name.startsWith(linear)) {
       need(event.tools.has(name), 'инструмент отсутствует в текущем подключении');
       const op = name.slice(linear.length);
+      if (id === 'qa' && ['list_comments', 'get_issue'].includes(op)) {
+        for (const [key, prior] of pending) if (recovery(prior)) {
+          pending.delete(key);
+          uncertain.set(key, prior);
+        }
+      }
+      need(!uncertain.size || ['get_issue', 'list_comments'].includes(op), 'сначала сверьте исход публикации без повтора');
       need(!pending.size || (!isWrite(op) && [...pending.values()].every(c => !isWrite(c.name.slice(linear.length)))),
         'нет результата предыдущего вызова. Перечитайте состояние без повтора');
-      scope.check(op, input);
-      pending.set(event.id, event);
+      const reference = scope.reference(op, input);
+      need(!reference || bundle?.mode !== 'probe', 'другая цель приватной пробы');
+      if (!reference) scope.check(op, input);
+      pending.set(event.id, { ...event, reference });
     } else {
-      need(ready() && !pending.size, 'сначала подтвердите цель чтением Linear');
+      need(ready() && !pending.size && !uncertain.size, 'сначала подтвердите цель чтением Linear');
       if (name === 'Agent' || name === 'Task') {
         need(role.helpers.includes(input.subagent_type), 'чужой помощник');
         const child = Object.values(bundle.roles).find(r => r.name === input.subagent_type);
-        helper(event, child);
+        helper(event, child, true);
       }
     }
   }
   if (complete && !(mayGreet && !used)) {
-    need(started && ready() && !pending.size, 'нет успешного чтения или завершения записи Linear. Сверьте состояние без повтора');
+    need(started && ready() && !pending.size && !uncertain.size, 'нет успешного чтения или завершения записи Linear. Сверьте состояние без повтора');
   }
   return linked ? scope.target() : target;
+}
+
+// Confirmation must use the actual read-backs from this tester, after the
+// last write. The publication gate separately compares report and video bytes.
+export function verifyReadback(events, { commentId, attachmentId, body }, launch) {
+  let comment = false, attachment = !launch.mainVideo;
+  const pending = new Map();
+  for (const event of events) {
+    if (event.type === 'tool_use' && event.name.startsWith(linear)) {
+      const op = event.name.slice(linear.length);
+      if (isWrite(op)) {
+        comment = false;
+        attachment = !launch.mainVideo;
+        pending.clear();
+      } else pending.set(event.id, op);
+    }
+    const op = pending.get(event.tool_use_id);
+    if (op === 'list_comments') {
+      comment ||= JSON.parse(resultText(event.content)).comments.some(c => c.id === commentId && c.body === body);
+    }
+    if (op === 'get_issue' && launch.mainVideo) {
+      attachment = JSON.parse(resultText(event.content)).attachments?.some(a => a.id === attachmentId &&
+        a.title === launch.mainVideo.split('/').at(-1));
+    }
+  }
+  need(comment && attachment, 'нет обратного чтения публикации QA');
 }

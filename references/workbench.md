@@ -44,6 +44,17 @@ workspace, team and project, and give the parent the identifiers to read
 independently before the next assignment. An interrupted or refused write
 stops work. The parent must reconcile through read-only queries, including
 list_projects for the assigned team if no UUID came back. Never retry creation.
+Before a write, Idea may search for duplicates and inspect other projects.
+These reference reads grant no access to write to those objects. To link
+an approved initiative include its trusted UUID as `initiativeId` in the
+target and only this UUID in `addInitiatives`. For an owner reply before
+creation add `--caller "$stage_agent_id"` to both checks. Continue only
+the original assistant. Never spawn a second Idea to continue creation.
+
+For approved issue-only work with no project, use `projectId:null`, the
+assigned `issue` key and `issueId` UUID. The parent reads get_issue with
+the assigned key, checking a null project, UUID, team and workspace.
+This permits scoped issue work and QA only.
 
 ## Before every write and delegation
 
@@ -82,19 +93,25 @@ Use the assigned helper from this stage's definition and the same target.
 In probes the local hook checks the launch without granting shell access.
 The builder and scouts without Linear keep their existing tools.
 
-Before accepting **each** result run the complete check, including for
-nested helpers. Use the child id from the Agent result and the assigned
+After **each** invocation, even an empty handback or refusal, run the
+complete check, including for nested helpers. Require successful completion
+in both logs before accepting any result. For a failed call report the
+diagnostic without relaunching the assistant. Use the child id from the Agent result and the assigned
 name. The command resolves the originating Agent or Task call id through
 the child's metadata. If the host also supplies that id, add `--call "$call_id"`.
 
 ```sh
-node "$pack/scripts/workbench.mjs" after --agent "$agent_id" --name "$name"
+node "$pack/scripts/workbench.mjs" after --agent "$agent_id" --name "$name" \
+  --session "$session" --read "$read_id" --target "$target"
 ```
 
 For QA, include `issue` (key) and `issueId` (UUID) from the assignment in
 the target. Run `before` with role `qa`. Add the same session, target and read
 flags to [launch-claude](qa-claude-launch.md). Keep the launch marker first,
-then the order line. Keep the normal verify-claude, publication and read-back
+then `mono-qa scope: <launch.scope> <launch.head>`, then the order line.
+Only an active publication turn for this launch and agent permits writing.
+After a lost response reread list_comments or get_issue without repeating
+the write. Close the turn before confirming the publication. Keep the normal verify-claude, publication and read-back
 sequence. QA uses its five operations. On receiving the full task, read
 get_issue by key and again by UUID, including id, uuid, projectId, teamId and
 url. Pass that UUID in issueId for comments and in issue for both attachment

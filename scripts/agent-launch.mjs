@@ -160,7 +160,7 @@ export async function prepareAgentLaunch(options, probes = {}) {
   if (!isDeepStrictEqual(agentRoute(options), route)) reject(options.role, route, 'маршрут изменился во время проверки. Проверьте запуск заново');
   if (mode === 'claude-agent') {
     let workbench = wbName(options.name) || options.session !== undefined;
-    if (!workbench && options.file && productId(readSettings({ file: options.file }).raw) === 'mono-agent-workflow') {
+    if (!workbench && (!options.file || productId(readSettings({ file: options.file }).raw) === 'mono-agent-workflow')) {
       try { workbench = hostKind() === 'workbench'; }
       catch (error) { throw diagnostic(options.role, error); }
     }
@@ -589,7 +589,7 @@ export function verifyClaudeQaLog(log, agentId, launch) {
     if (events.some(row => !row || typeof row !== 'object' || Array.isArray(row))) throw new Error('invalid session event');
   } catch { reject(route.role, route, 'журнал запущенного помощника Claude прочитать не удалось'); }
   const verified = verifyAgentModel(events, route, { native: true, agentId });
-  if (wbName(launch.agent)) after({ name: launch.agent, session: verified.session, agent: agentId, log, issue: launch.issue });
+  if (wbName(launch.agent)) after({ name: launch.agent, session: verified.session, agent: agentId, log, launch });
   const marker = `mono-qa launch: ${launch.id}`;
   const launched = events.some(row => {
     if (row.type !== 'user' || row.agentId !== agentId || sessionId(row) !== verified.session) return false;

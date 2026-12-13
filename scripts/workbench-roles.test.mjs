@@ -5,6 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import './workbench-linear.fixtures.mjs';
+import './workbench-session.fixtures.mjs';
 import { definitionParts } from './agent-launch.mjs';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
 import { buildWorkbenchRoles, checkWorkbenchRole } from './workbench-roles.mjs';

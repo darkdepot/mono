@@ -151,11 +151,11 @@ Workflow states:
      Only a delegated Project allows autonomous Research/work start; «веди до Handoff»
      allows Research, not work start. First exemplars and
      new taste rules stay with owner. Their words reopen approvals.
-   - Maintain `.claude/session-views/<этап>-<ключ проекта>-<круг>.md` in product cwd,
+   - Never copy Workbench chats to files. Outside Workbench maintain `.claude/session-views/<этап>-<ключ проекта>-<круг>.md` in product cwd,
      append by shell before the final owner summary/question or after the owner reply; Idea description/notes from the shown message and actual owner reply.
      `git check-ignore` first; if needed add
      `.claude/session-views/` to product `.git/info/exclude`, never `.gitignore`.
-     Link conversation in each stage result; no child Desktop delegation session.
+     Outside Workbench link the conversation in each stage result; no child Desktop delegation session.
    - `stale`/`legacy-migrate` Idea stops autonomous Research/work despite delegation.
      Carry it to owner; require their Idea agreement in words, confirmed record and fresh check.
      Never approve that snapshot through your reply or work-start comment.

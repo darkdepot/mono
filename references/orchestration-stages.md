@@ -128,7 +128,7 @@ For later verification, use the saved stream with `verify --transcript <file>`.
 Codex cannot select a restricted role/type for its subagent. Tell the owner
 «Этапы делегированного проекта идут в Claude Code».
 
-Append every stage/orchestrator message immediately to
+Outside Mono Workbench append every stage/orchestrator message immediately to
 `.claude/session-views/<этап>-<ключ проекта>-<круг>.md` in the product working
 directory; link that file in each owner stage result. Not the orchestrator root:
 Desktop opens chat file links only inside session folders. Check `git check-ignore`;

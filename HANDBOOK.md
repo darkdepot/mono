@@ -2643,6 +2643,9 @@ applies catalog deltas in order and waits up to three seconds for the exact
 child call. It checks actual arguments and completed responses locally.
 A missing effort or a failed write stops acceptance. It never saves chat
 content or upload credentials. Keep testing writes on synthetic data only.
+Run the final check with the original target and parent read even on an
+empty reply. QA binds the active publication turn to its saved launch,
+then rechecks the finished log and both read-backs on confirmation.
 
 ## Validation
 

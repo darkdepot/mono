@@ -3,12 +3,13 @@
 // This consumer never writes transcripts, answers or session state.
 import fs from 'node:fs';
 import path from 'node:path';
-import { parseArgs } from 'node:util';
+import { parseArgs, isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { verifyAgentModel, sessionTranscript } from './agent-launch.mjs';
 import { buildWorkbenchRoles, checkWorkbenchRole } from './workbench-roles.mjs';
 import { home, root, workerDir, inside, hostKind, currentSession, diagnostic } from './workbench-host.mjs';
-import { available, exactCall, helper, need, replay, requireTools, timeline } from './workbench-log.mjs';
+import { verifyReadback, available, exactCall, helper, need, replay, requireTools, timeline } from './workbench-log.mjs';
+import { readQaLaunch, checkWorkbenchPublication } from './qa-publication.mjs';
 import { isWrite } from './workbench-linear.mjs';
 import { CONFIG_FILE, readSettings } from './settings.mjs';
 import { isMain } from './runtime.mjs';
@@ -55,7 +56,8 @@ function uniqueDefinition(ctx, name) {
       need(!entry.isSymbolicLink(), 'ссылка в папке определений');
       if (!entry.name.endsWith('.md')) continue;
       const header = bytes(other).split(/\r?\n---\r?\n/u, 1)[0];
-      need(entry.name !== name + '.md' && !new RegExp(`^name:\\s*["']?${name}["']?\\s*(?:#.*)?$`, 'mu').test(header),
+      const alias = /^\s*["']?name["']?\s*:\s*(?:[|>][-+]?\s*)?["']?([^"'\s#]+)/gmu;
+      need(entry.name !== name + '.md' && ![...header.matchAll(alias)].some(m => m[1] === name),
         'другая версия роли имеет приоритет');
     }
   }
@@ -94,7 +96,7 @@ function sessionContext(requested) {
     agents: path.join(path.dirname(file), session, 'subagents') };
 }
 
-function parentScope(ctx, events, order) {
+function parentScope(ctx, events, order, caller) {
   need(validId(order.read), 'нет идентификатора чтения родителя');
   if (ctx.bundle.mode === 'probe') need(order.target?.project === 'P-MONO-414' &&
     order.target.projectId === 'b99a8e08-71b8-4e1a-b27a-6b7c3223cef0', 'другая цель приватной пробы');
@@ -102,7 +104,13 @@ function parentScope(ctx, events, order) {
     for (const call of events) {
       if (!['Agent', 'Task'].includes(call.name) || !call.input?.subagent_type?.endsWith('-idea') ||
           !call.input.prompt?.includes(marker)) continue;
-      need(!orderFrom(call).target?.create, 'создание уже поручено. Сверьте проект без повторного создания');
+      const previous = orderFrom(call);
+      if (!previous.target?.create) continue;
+      need(caller && isDeepStrictEqual(previous, order), 'создание уже поручено. Сверьте проект без повторного создания');
+      const idea = child(ctx, caller, ctx.bundle.roles.idea.name, 1);
+      need(idea.meta.toolUseId === call.id && !idea.log.events.some(e => e.name === 'mcp__linear__save_project'),
+        'создание уже начато. Сверьте проект без повтора');
+      inspect(ctx, caller, idea.role.name, null, order);
     }
   }
   return replay(events, { ...order, id: 'orchestrator', complete: true });
@@ -146,39 +154,92 @@ function proof(ctx, entry) {
   return verified;
 }
 
-function linked(ctx, entry) {
+function finished(parent, call, { log, meta }) {
+  const result = parent.events.find(e => e.type === 'tool_result' && e.tool_use_id === call.id);
+  const last = log.rows.findLast(row => row.type === 'assistant');
+  const message = last?.message;
+  const parts = Array.isArray(message?.content) ? message.content : [];
+  const handback = parts.find(p => p.type === 'tool_use' && p.name === 'SubagentHandback');
+  if (handback) {
+    const reply = log.events.find(e => e.type === 'tool_result' && e.tool_use_id === handback.id);
+    need(reply && !reply.is_error && log.events.indexOf(reply) > log.events.findIndex(e => e.id === handback.id),
+      'нет успешной передачи отчёта');
+  }
+  const terminal = handback ||
+    ((message?.stop_reason == null || message.stop_reason === 'end_turn') &&
+      !parts.some(p => p.type === 'tool_use' || p.type === 'server_tool_use') &&
+      (parts.some(p => p.type === 'text' && p.text?.trim()) || typeof message?.content === 'string' && message.content.trim()));
+  need((meta.finished === undefined || meta.finished === true) && result && !result.is_error && parent.events.indexOf(result) > parent.events.indexOf(call) &&
+    terminal && last.message.model !== '<synthetic>', 'нет успешного завершения помощника');
+}
+
+function linked(ctx, entry, expected) {
   const { meta, role, id } = entry;
   if (meta.spawnDepth === 1) {
     need(role.helpers.length || id === 'qa', 'помощнику нужен назначенный этап');
     const { call, prior } = exactCall(ctx.main, meta.toolUseId);
     helper(call, role);
-    return parentScope(ctx, prior, orderFrom(call));
+    const order = orderFrom(call);
+    if (expected) need(isDeepStrictEqual(order, expected), 'журнал другого поручения');
+    if (entry.role.tools.some(t => t.startsWith('mcp__linear__'))) {
+      need(!ctx.main.events.slice(prior.length).some(e => e.type === 'disconnect'), 'подключение родителя изменилось');
+    }
+    const target = parentScope(ctx, prior, order);
+    return { target, call, parent: ctx.main };
   }
   const stage = Object.values(ctx.bundle.roles).find(r => r.helpers.includes(role.name));
   need(stage, 'помощник не принадлежит этапу');
   const caller = child(ctx, meta.parentAgentId, stage.name, 1);
-  const target = linked(ctx, caller);
+  const { target } = linked(ctx, caller, expected);
   proof(ctx, caller);
   const { call, prior } = exactCall(caller.log, meta.toolUseId);
-  helper(call, role);
-  return replay(prior, { ...caller, bundle: ctx.bundle, target, complete: true });
+  helper(call, role, true);
+  return { target: replay(prior, { ...caller, bundle: ctx.bundle, target, complete: true }), call, parent: caller.log };
 }
 
-function inspect(ctx, agent, name, input) {
+function checkQa(ctx, entry, call, current, expectedLaunch) {
+  const [marker, binding] = call.input.prompt.split(/\r?\n/u);
+  const id = /^mono-qa launch: ([\da-f-]+)$/.exec(marker)?.[1];
+  const [, scope, head] = /^mono-qa scope: (task|project) ([a-f\d]{40})$/.exec(binding) ?? [];
+  const order = orderFrom(call);
+  need(id && scope && head && /^MONO-\d+$/.test(order.target.issue), 'нет привязки к запуску QA');
+  const identity = { root, issue: order.target.issue, head, scope, launchId: id };
+  const launch = readQaLaunch(identity);
+  need(launch.agent === entry.role.name && launch.workbench?.session === ctx.session &&
+    isDeepStrictEqual(launch.workbench.order, order) && (!expectedLaunch || expectedLaunch.id === launch.id),
+    'другое поручение QA');
+  const rows = entry.log.rows;
+  const messages = rows.slice(0, current ? rows.indexOf(current.call.row) : rows.length)
+    .filter(row => row.type === 'user').map(row => row.message?.content)
+    .map(body => typeof body === 'string' ? body : body.filter(p => p.type === 'text').map(p => p.text).join('\n'));
+  need(messages.some(m => m.split(/\r?\n/u)[0] === marker), 'нет запуска в журнале QA');
+  const assigned = messages.some(m => m.split(/\r?\n/u).includes('mono-qa check: ' + id) &&
+    m.split(/\r?\n/u).includes('mono-qa video: ' + (launch.mainVideo ?? launch.videoOmissionReason)) && /\bmono:qa\b/u.test(m));
+  if (current && current.call.name !== 'SubagentHandback') {
+    need(assigned, 'нет полного задания QA');
+    const op = current.call.name.slice('mcp__linear__'.length);
+    if (isWrite(op) && entry.role.tools.includes(current.call.name)) checkWorkbenchPublication(identity, launch, entry.agent, op, current.call.input);
+  }
+  return !assigned;
+}
+
+function inspect(ctx, agent, name, input, expected, launch, publication) {
   const id = roleFor(ctx.bundle, name);
   const depth = ctx.bundle.roles[id].helpers.length || id === 'qa' ? 1 : 2;
   const entry = child(ctx, agent, name, depth);
   const { log, role } = entry;
   const current = input && exactCall(log, input.tool_use_id, input);
-  const target = linked(ctx, entry);
+  const { target, call, parent } = linked(ctx, entry, expected);
   const verified = proof(ctx, entry);
   const events = current ? [...current.prior, current.call] : log.events;
-  if (id === 'qa' && ctx.bundle.mode === 'probe') {
-    need(events.every(e => e.name !== 'Read' || e.input.file_path === entry.file), 'можно прочитать только своё определение');
+  const mayGreet = id === 'qa' && ctx.bundle.mode === 'work' && checkQa(ctx, entry, call, current, launch);
+  replay(events, { id, role, bundle: ctx.bundle, target, complete: !current, mayGreet });
+  if (ctx.bundle.mode === 'probe') {
+    need(events.every(e => !['Glob', 'Grep'].includes(e.name) && (e.name !== 'Read' || e.input.file_path === entry.file)),
+      'можно прочитать только своё определение');
   }
-  replay(events, { id, role, bundle: ctx.bundle, target, complete: !current,
-    mayGreet: id === 'qa' && !log.rows.some(row => row.type === 'user' &&
-      JSON.stringify(row.message?.content).includes('mono-qa check: ')) });
+  if (!current) finished(parent, call, entry);
+  if (publication) verifyReadback(events, publication, launch);
   if (current && ['Agent', 'Task'].includes(current.call.name)) uniqueDefinition(ctx, current.call.input.subagent_type);
   closedInstall();
   return { ...verified, path: entry.path, call: entry.meta.toolUseId, target };
@@ -213,19 +274,19 @@ function launch(ctx, options, route) {
     role.model === route.model && role.effort === route.effort && path.resolve(options.definition) === file &&
     fs.realpathSync(options.file) === path.join(bundle.productRoot, CONFIG_FILE) &&
     Date.parse(options['session-started']) === ctx.started, 'не совпали роль, файл, настройки или начало сессии');
-  if (id === 'qa') need(bundle.mode === 'work' && options.issue === options.target?.issue,
+  if (id === 'qa') need(bundle.mode === 'work' && options.session === ctx.session && options.issue === options.target?.issue,
     'нужна рабочая защита QA для назначенной задачи');
   if (role.helpers.length || id === 'qa') {
     available(main, role);
-    const current = parentScope(ctx, main.events, { target: options.target, read: options.read });
+    const current = parentScope(ctx, main.events, { target: options.target, read: options.read }, options.caller);
     need(!current.create || id === 'idea', 'создание доступно только Idea');
   } else {
     const stage = Object.values(bundle.roles).find(r => r.helpers.includes(role.name));
     const caller = child(ctx, options.caller, stage.name, 1);
     proof(ctx, caller);
-    const target = linked(ctx, caller);
+    const { target } = linked(ctx, caller);
     replay(caller.log.events, { ...caller, bundle, target, complete: true });
-    available(caller.log, role);
+    available(caller.log, role, true);
   }
 }
 
@@ -236,10 +297,13 @@ export function checkLaunch(options, route) {
   } catch (error) { throw diagnostic(options.role, error); }
 }
 
-export function after({ session, agent, name, call, log, issue }) {
+export function after({ session, agent, name, call, log, launch, target, read, publication }) {
   try {
-    const result = inspect(sessionContext(session), agent, name);
-    need((!log || path.resolve(log) === result.path) && (issue ? result.target.issue === issue : call === undefined || result.call === call),
+    const ctx = sessionContext(session);
+    const expected = launch?.workbench?.order ?? { target: target && JSON.parse(target), read };
+    need(expected.target && validId(expected.read), 'нужны цель и чтение текущего поручения');
+    const result = inspect(ctx, agent, name, null, expected, launch, publication);
+    need((!log || path.resolve(log) === result.path) && (call === undefined || result.call === call),
       'журнал не относится к поручению');
     return result;
   } catch (error) { throw diagnostic(name, error); }
@@ -252,12 +316,13 @@ function before(ctx, args, input) {
   if (read === undefined) {
     const matches = main.events.filter(e => e.type === 'tool_use' && (target.create
       ? e.name === 'mcp__linear__get_team'
+      : target.projectId === null ? e.name === 'mcp__linear__get_issue' && [target.issue, target.issueId].includes(e.input.id)
       : e.name === 'mcp__linear__get_project' && [target.project, target.projectId].includes(e.input.query)));
     need(matches.length === 1, 'нет однозначного чтения родителя для этого поручения');
     read = matches[0].id;
   }
   const order = { target, read };
-  const current = parentScope(ctx, main.events, order);
+  const current = parentScope(ctx, main.events, order, args.tool ? undefined : args.caller);
   if (args.tool) {
     const op = args.tool.slice('mcp__linear__'.length);
     need(!args.role && bundle.mode === 'work' && args.tool === 'mcp__linear__' + op && isWrite(op) &&
@@ -279,7 +344,7 @@ function before(ctx, args, input) {
 
 if (isMain(import.meta.url)) {
   const [action, ...args] = process.argv.slice(2);
-  const keys = ['session', 'target', 'read', 'role', 'tool', 'name', 'agent', 'call'];
+  const keys = ['session', 'target', 'read', 'role', 'tool', 'name', 'agent', 'call', 'caller'];
   const { values } = parseArgs({ args, options: Object.fromEntries(keys.map(key => [key, { type: 'string' }])) });
   try {
     if (action === 'host') console.log(hostKind());

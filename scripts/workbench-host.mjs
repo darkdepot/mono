@@ -17,12 +17,12 @@ export function executable(pid, comm, run = execFileSync) {
   // On macOS ps may show only the basename even with -ww. Only the first
   // txt mapping is the executable. A later mapped library is not evidence.
   if (!['linear-local-coding-worker', 'Linear Coding Worker', 'Claude', 'Terminal', 'iTerm2',
-    'wezterm-gui', 'ghostty', 'login'].includes(comm)) return comm;
+    'wezterm-gui', 'ghostty', 'login', 'tmux', 'tmux: server'].includes(comm)) return comm;
   try {
     const lines = run('/usr/sbin/lsof', ['-a', '-p', String(pid), '-d', 'txt', '-Fn'],
       { encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'] }).split('\n');
     const file = lines.find(line => line.startsWith('n'))?.slice(1);
-    if (lines[0] === 'p' + pid && file && path.isAbsolute(file) && path.basename(file) === comm) return file;
+    if (lines[0] === 'p' + pid && file && path.isAbsolute(file) && (path.basename(file) === comm || (comm === 'tmux: server' && path.basename(file) === 'tmux'))) return file;
   } catch { /* Unconfirmed process names cannot authorize a launch. */ }
   return comm;
 }
@@ -52,7 +52,7 @@ export function hostKind(cwd = fs.realpathSync('.'), chain = ancestors().map(row
   if (chain.some(worker)) return 'workbench';
   if (chain.some(file => /\/(?:Claude|Claude Desktop)\.app\/Contents\/MacOS\/Claude$/.test(file))) return 'desktop';
   if (chain.some(file => /\/(?:Terminal|iTerm2|WezTerm|Ghostty)\.app\/Contents\/MacOS\/(?:Terminal|iTerm2|wezterm-gui|ghostty)$/.test(file) ||
-    file === '/usr/bin/login')) return 'cli';
+    file === '/usr/bin/login' || /^\/(?:opt\/homebrew|usr\/local|usr)\/(?:Cellar\/tmux\/[\w.]+\/)?bin\/tmux$/.test(file))) return 'cli';
   if (inside(workerDir, cwd)) throw new Error('неизвестен источник запуска в рабочей папке Linear');
   return 'legacy';
 }

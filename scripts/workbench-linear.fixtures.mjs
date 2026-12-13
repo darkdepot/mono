@@ -68,3 +68,64 @@ test('stage writes require successful reads of each actual parent and reject add
     ['create_issue_label', { teamId: team, parent: other }], ['delete_issue', { id: issue }],
   ]) assert.throws(() => s.check(op, a), op);
 });
+
+test('reference reads and real label envelopes confer no rights to other parents', () => {
+  const s = linearScope(target, 'research');
+  readProject(s);
+  assert.equal(s.reference('get_project', { query: issue }), true);
+  assert.equal(s.reference('list_comments', { projectId: issue }), true);
+  s.result('get_document', { id: issue }, { id: issue, project: { id: issue } });
+  assert.throws(() => s.check('save_document', { id: issue }));
+  assert.throws(() => s.check('save_project', { id: issue }));
+  const trace = fs.readFileSync(new URL('./test-fixtures/skills-records-live2/discovery-approve/trace.jsonl', import.meta.url), 'utf8');
+  const labels = trace.trim().split('\n').map(l => JSON.parse(l).payload?.item).find(i => i?.tool === 'list_issue_labels');
+  const data = JSON.parse(labels.result.content[0].text);
+  s.result('list_issue_labels', { team }, data);
+  assert.doesNotThrow(() => s.check('create_issue_label', { teamId: team, parent: data.labels[0].id }));
+  assert.throws(() => s.check('create_issue_label', { teamId: team, parent: issue }));
+});
+
+test('write results must identify the actual saved object and never contradict scope', () => {
+  const s = linearScope(target, 'handoff');
+  readProject(s);
+  for (const [op, args, response] of [
+    ['save_project', { id: project }, { ...record, uuid: issue }],
+    ['save_issue', { id: issue }, { ...task, projectId: team }],
+    ['save_comment', { issueId: issue }, { id: team, issueId: project }],
+    ['save_document', { id: issue }, { id: team, url: 'https://linear.app/darkdepot/document/doc' }],
+    ['create_attachment_from_upload', { issue }, { id: team, issueId: project }],
+    ['save_comment', { issueId: issue }, { success: true }],
+  ]) assert.throws(() => s.result(op, args, response), op);
+});
+
+test('issue-only assignment permits only the verified team issue including its null project', () => {
+  const t = { issue: task.id, issueId: issue, projectId: null };
+  for (const role of ['orchestrator', 'qa']) {
+    const s = linearScope(t, role);
+    assert.equal(s.initial(), 'get_issue');
+    assert.throws(() => s.check('save_comment', { issueId: issue }));
+    assert.throws(() => s.result('get_issue', { id: task.id }, task));
+    for (const id of [task.id, issue]) {
+      s.check('get_issue', { id });
+      s.result('get_issue', { id }, { ...task, projectId: null });
+    }
+    s.check('save_comment', { issueId: issue });
+    assert.throws(() => s.check('save_comment', { projectId: null }));
+    assert.throws(() => s.check('save_project', { id: null }));
+    assert.throws(() => s.check('save_issue', { id: project }));
+  }
+});
+
+test('Idea reads before creation and links only an assigned initiative', () => {
+  for (const creating of [true, false]) {
+    const s = linearScope({ ...(creating ? { create: true } : target), initiativeId: issue }, 'idea');
+    if (creating) s.result('get_team', { query: 'MONO' }, { id: team, key: 'MONO' });
+    else readProject(s);
+    if (creating) for (const op of ['list_projects', 'get_project', 'get_initiative', 'list_documents']) {
+      assert.equal(s.reference(op, { query: 'search' }), true);
+    }
+    const args = creating ? { name: 'test', addTeams: [team] } : { id: project };
+    assert.throws(() => s.check('save_project', { ...args, addInitiatives: [project] }));
+    s.check('save_project', { ...args, addInitiatives: [issue] });
+  }
+});

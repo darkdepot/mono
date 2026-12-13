@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { atomicJson, syncDir, tryDescriptorLock } from './runtime.mjs';
 import { QA_MARKER, reportCertificate, validateQaCertificate } from './qa-certificate.mjs';
+import { after } from './workbench.mjs';
+import { wbName } from './workbench-host.mjs';
 import { verifyClaudeQaPassLog } from './qa-claude-verification.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
 import { openPassReason } from './qa-progress.mjs';
@@ -83,7 +85,7 @@ function checkLaunch(launch, { issue, head, scope }, dir) {
 }
 
 // Called by the host opener under the same task mutex as progress and report writes.
-export function recordQaLaunch({ root, issue, head, scope, family, model, effort, kind, mainVideo = null, videoOmissionReason = null, agent }) {
+export function recordQaLaunch({ root, issue, head, scope, family, model, effort, kind, mainVideo = null, videoOmissionReason = null, agent, workbench }) {
   const paths = files(root, issue, head, scope);
   // The root can be given through a system alias (/tmp or /var on macOS).
   // Bind the path returned to the tester to the same physical root as the launch file.
@@ -93,6 +95,7 @@ export function recordQaLaunch({ root, issue, head, scope, family, model, effort
       mainVideo = path.join(fs.realpathSync(root), relative);
   }
   const launch = { id: crypto.randomUUID(), issue, head, scope, kind, role: 'qa', family, model, effort, mainVideo, videoOmissionReason,
+    ...(workbench && { workbench }),
     ...(agent === undefined ? {} : { agent, claudeVerificationVersion: CLAUDE_VERIFICATION_VERSION }) };
   checkLaunch(launch, { issue, head, scope }, paths.dir);
   clearConfirmation(paths.confirmation);
@@ -205,6 +208,21 @@ function requireClaudeVerification(identity, launch, dir, reportDigest) {
   need(text(verification.model) && verification.requestedModel === launch.model && verification.effort === launch.effort,
     'итоговая сверка относится к другой модели или усилию');
   return publicationDigest(bytes);
+}
+
+// The hook is read-only. Only the ordinary publication flow can open a turn.
+export function checkWorkbenchPublication(identity, launch, agentId, op, args) {
+  const paths = files(identity.root, launch.issue, launch.head, launch.scope);
+  const turn = readOptional(publicationTurnFile(identity));
+  need(turn?.agentId === agentId && text(turn.active), 'нет активного хода публикации QA');
+  requireClaudeVerification(identity, launch, paths.dir, publicationDigest(fs.readFileSync(paths.report)));
+  if (op === 'save_comment') {
+    need(!Object.hasOwn(args, 'id') && !Object.hasOwn(args, 'parentId') && args.body === formatQaPublication(identity),
+      'тело публикации отличается от сохранённого отчёта QA');
+  } else {
+    const field = op === 'prepare_attachment_upload' ? 'filename' : 'title';
+    need(launch.mainVideo && args[field] === path.basename(launch.mainVideo), 'другое вложение QA');
+  }
 }
 
 export function beginQaPublication(identity, { family, agentId, log } = {}) {
@@ -402,6 +420,14 @@ export function confirmQaPublication(input) {
       checkReportLaunch(report, launch);
       const hashes = reportPublicationDigests(report, bytes);
       const claudeVerification = launch.agent && requireClaudeVerification(input, launch, paths.dir, hashes.report);
+      if (wbName(launch.agent)) {
+        const turn = readOptional(publicationTurnFile(input));
+        need(turn && !turn.active && launch.workbench, 'завершите ход публикации Workbench');
+        const verified = after({ session: launch.workbench.session, agent: turn.agentId, name: launch.agent, launch,
+          publication: { commentId, attachmentId, body: readUtf8(bodyFile) } });
+        const result = verifyClaudeQaPassLog(verified.path, turn.agentId, launch, report);
+        need(!result.reason, result.reason);
+      }
       const blocks = readFences(readUtf8(bodyFile));
       need(blocks.length >= 2, 'Linear comment must contain two fences with LF, report then certificate');
       const reportIndex = blocks.findIndex(block => publicationDigest(block) === hashes.report);
