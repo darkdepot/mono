@@ -53,6 +53,11 @@ question to the owner. Ready alone never starts delivery.
 
 ## Stage agent permissions and visible dialogue
 
+For Mono in Workbench first apply [the session checks](workbench.md).
+Use the active bundle and its exact names, skip manual rendering and
+session-view copies. Keep the visible owner dialogue. The following
+manual assembly and session-view instructions apply to other hosts.
+
 Use `templates/stage-agent.md` and its adjacent `templates/stage-helper-hook.mjs`.
 The template is outside `agents/` so the plugin cannot register placeholders.
 Build stage and scout definitions under `~/.claude/agents/` using product/stage-specific
@@ -123,7 +128,7 @@ For later verification, use the saved stream with `verify --transcript <file>`.
 Codex cannot select a restricted role/type for its subagent. Tell the owner
 «Этапы делегированного проекта идут в Claude Code».
 
-Append every stage/orchestrator message immediately to
+Outside Mono Workbench append every stage/orchestrator message immediately to
 `.claude/session-views/<этап>-<ключ проекта>-<круг>.md` in the product working
 directory; link that file in each owner stage result. Not the orchestrator root:
 Desktop opens chat file links only inside session folders. Check `git check-ignore`;

@@ -1,0 +1,1484 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { createServer } from 'node:http';
+import { promisify } from 'node:util';
+import { pathToFileURL } from 'node:url';
+import { once } from 'node:events';
+import { execFile, spawnSync } from 'node:child_process';
+import test from 'node:test';
+import { linearScope } from './workbench-linear.mjs';
+import { definitionParts } from './agent-launch.mjs';
+import { buildWorkbenchRoles } from './workbench-roles.mjs';
+import { hostKind, workerDir, executable } from './workbench-host.mjs';
+import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
+import { publishPassFile, settlePass } from './qa-progress.mjs';
+import { formatQaPublication } from './qa-publication.mjs';
+import { CONFIG_FILE, readGateConfig } from './settings.mjs';
+
+const shellWord = value => "'" + value.split("'").join("'\\''") + "'";
+const pack = path.resolve(import.meta.dirname, '..');
+const wb = path.join(pack, 'scripts/workbench.mjs');
+const team = '5042d156-099a-4bcd-8880-447b1dea2ebe';
+const project = 'b99a8e08-71b8-4e1a-b27a-6b7c3223cef0';
+const issue = '00000000-0000-4000-b000-000000000002';
+const other = '00000000-0000-4000-b000-000000000003';
+const record = { id: 'P-MONO-414', uuid: project, url: 'https://linear.app/darkdepot/project/demo', teams: [{ id: team }] };
+const task = { id: 'MONO-1', uuid: issue, projectId: project, teamId: team, url: 'https://linear.app/darkdepot/issue/MONO-1' };
+const linear = 'mcp__linear__';
+const session = '00000000-0000-4000-b000-000000000004';
+const write = (file, value) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value));
+  return file;
+};
+const ok = run => {
+  assert.equal(run.status, 0, run.stderr);
+  return run.stdout && JSON.parse(run.stdout);
+};
+const refused = (run, reason = /Workbench/, status = 2) => {
+  assert.equal(run.status, status, run.stderr);
+  assert.match(run.stderr, reason);
+  assert.match(run.stderr, /[Сс]верьте|[Вв]осстановите/);
+};
+const use = (id, name, input = {}) => ({ type: 'tool_use', id, name, input });
+const answer = (id, result) => ({ type: 'tool_result', tool_use_id: id,
+  content: [{ type: 'text', text: JSON.stringify(result) }] });
+const delta = (addedNames, removedNames = []) => ({ type: 'attachment',
+  attachment: { type: 'deferred_tools_delta', addedNames, removedNames } });
+const listing = addedTypes => ({ type: 'attachment', attachment: { type: 'agent_listing_delta', addedTypes, removedTypes: [] } });
+
+const original = content => ({ type: 'user', rowSource: 'recorded', message: { content } });
+const notice = content => ({ type: 'user', rowSource: 'harness', isMeta: true, message: { content } });
+
+function fixture(t, profile, id = 'handoff', mode = 'work', create = false) {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono809-')));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const cwd = path.join(home, '.linear/local-coding-worker/worktrees/mono');
+  const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+  const configDir = path.join(home, '.' + profile);
+  const file = write(path.join(cwd, CONFIG_FILE), { projectName: 'Mono Agent Workflow', linearTeam: 'Mono',
+    qa: { mode: 'terminal', install: [], start: 'node --version', ready: { command: 'pwd', identity: 'QA copy' },
+      data: { source: 'synthetic', description: 'QA fixture' }, forbiddenActions: ['external writes'] } });
+  const profiles = {};
+  let bundle;
+  for (const p of ['claude', 'claude-depot']) {
+    const build = buildWorkbenchRoles({ productRoot: cwd, profile: p, hookRoot: path.join(root, 'hooks'), mode });
+    profiles[p] = build.fingerprint;
+    if (p === profile) bundle = build;
+  }
+  const { roles, hook, version } = bundle;
+  const ready = { productRoot: cwd, mode, profiles, packRoot: pack, version };
+  const pointer = write(path.join(root, 'workbench/ready.json'), ready);
+  const definition = role => path.join(configDir, 'agents', roles[role].name + '.md');
+  const started = new Date(Date.now() - 1000).toISOString();
+  function installed(file, content) {
+    write(file, content);
+    fs.utimesSync(file, 1, 1);
+  }
+  installed(pointer, ready);
+  installed(hook.path, hook.bytes);
+  for (const role of Object.keys(roles)) installed(definition(role), roles[role].bytes);
+  const login = write(path.join(home, 'login'), '#!/bin/sh\necho \'{"loggedIn":true,"authMethod":"claude.ai"}\'\n');
+  fs.chmodSync(login, 0o700);
+  // Substitute only the process table, outside the shipping code. The CLI,
+  // filesystem, exact generated shell command and proof readers are real.
+  // Keep both synthetic ancestors outside the host's PID range so the
+  // real parent cannot be mistaken for the Workbench process itself.
+  const registration = { pid: 98765001, procStart: 'Sun Dec 13 10:00:00 2026', cwd, sessionId: session };
+  const sessionFile = write(path.join(configDir, 'sessions/98765001.json'), registration);
+  const stub = write(path.join(home, 'process.mjs'), `
+import child from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const original = child.execFileSync;
+child.execFileSync = (bin, ...args) => {
+  if (bin === 'ps' && args[0].includes('lstart=') && args[1].env.TZ === 'UTC') return 'Sun Dec 13 10:00:00 2026';
+  if (bin !== '/bin/ps') return original(bin, ...args);
+  if (args[0][1] === '98765001') return '98765002 claude';
+  if (args[0][1] === '98765002') return '1 ' + process.env.HOME + '/Applications/Linear Coding Worker.app/Contents/MacOS/linear-local-coding-worker';
+  return '98765001 /bin/sh';
+};
+syncBuiltinESMExports();
+`);
+  const env = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: configDir, CLAUDE_SESSION_ID: session,
+    NODE_OPTIONS: '--import=' + pathToFileURL(stub).href, MONO_LOGIN_PROBE_BIN: login, CLAUDE_CODE_EFFORT_LEVEL: '', CLAUDE_CODE_SUBAGENT_MODEL: '' };
+  const options = input => ({ cwd, env, encoding: 'utf8', input: input && JSON.stringify(input), timeout: 12000 });
+  const run = (args, input) => spawnSync(process.execPath, args, options(input));
+  const projectDir = path.join(configDir, 'projects', cwd.replace(/[^a-zA-Z0-9]/gu, '-'));
+  const main = path.join(projectDir, session + '.jsonl');
+  const base = agent => path.join(projectDir, session, 'subagents', 'agent-' + agent);
+  const target = create ? { create: true } : { projectId: project, project: record.id,
+    ...(id === 'qa' ? { issue: task.id, issueId: issue } : {}) };
+  const order = { target, read: 'read' };
+  const before = ['--session', session, '--target', JSON.stringify(target), '--read', order.read];
+  const role = roles[id];
+  const tools = role => role.tools.filter(tool => tool.startsWith('mcp__'));
+  const parentTools = [...new Set([linear + 'get_project', ...tools(role)])];
+  const read = create ? use('read', linear + 'get_team', { query: 'MONO' }) : use('read', linear + 'get_project', { query: record.id });
+  const response = create ? { key: 'MONO', id: team } : record;
+  const call = use('launch', 'Agent', { subagent_type: role.name, prompt: 'mono-workbench ' + JSON.stringify(order) });
+  const parent = [listing([role.name]), delta(parentTools), delta(['mcp__claude_ai_Linear__get_project']), read, answer('read', response)];
+  const initial = [delta(tools(role)), delta([]), listing(role.helpers)];
+  const agent = 'a1';
+  const child = id === 'qa' ? [...initial] : [original(call.input.prompt), ...initial];
+  const logs = (events, agentId, entry = role) => events.map(part => JSON.stringify({
+    sessionId: session, cwd, agentId, timestamp: part.timestamp ?? started,
+    ...(part.type === 'tool_use' ? { type: 'assistant', effort: entry.effort,
+      message: { model: entry.model, content: [part] } }
+      : part.type === 'tool_result' ? { type: 'user', message: { content: [part] } } : part),
+  })).join('\n') + '\n';
+  const meta = { spawnDepth: 1, agentType: role.name, toolUseId: 'launch' };
+  const sync = () => {
+    write(main, logs(parent));
+    write(base(agent) + '.meta.json', meta);
+    write(base(agent) + '.jsonl', logs(child, agent));
+  };
+  sync();
+  const hookRun = (part, overrides = {}, name = role, agentId = agent) => {
+    const cmd = JSON.parse(definitionParts(name.bytes).fields.get('hooks')).PreToolUse.at(-1).hooks[0].command;
+    // Run the exact generated hook from a private script. Neither the
+    // temporary directory nor tool arguments become shell source via -c.
+    assert.match(name.name, /^mono-mono-wb-[a-z0-9-]+$/);
+    assert.equal(cmd, 'node ' + shellWord(hook.path) + ' --workbench ' + name.name + ' || exit 2');
+    const script = write(path.join(home, 'pre-tool-use.sh'), cmd + '\n');
+    return spawnSync('/bin/sh', [script], options({ session_id: session, transcript_path: main, cwd, hook_event_name: 'PreToolUse',
+      agent_id: agentId, agent_type: name.name, tool_use_id: part.id, tool_name: part.name, tool_input: part.input, ...overrides }));
+  };
+  const launch = () => run([wb, 'before', ...before, '--role', id]);
+  const finish = () => {
+    parent.push(answer(call.id, { agentId: agent }));
+    meta.finished = true;
+    child.push(use('done', 'SubagentHandback', { summary: 'ok' }), answer('done', { delivered: true }));
+    sync();
+  };
+  const after = (entry = role, agentId = agent, call = 'launch') => run([wb, 'after', ...before,
+    '--agent', agentId, '--name', entry.name, '--call', call]);
+  const stats = { writes: 0 };
+  function action(part, result, expected) {
+    child.push(part);
+    sync();
+    const executed = hookRun(part);
+    if (expected) {
+      refused(executed, expected);
+      child.pop();
+    } else {
+      ok(executed);
+      if (/__(save_|create_|prepare_)/.test(part.name)) stats.writes++;
+      if (result) child.push(answer(part.id, result));
+    }
+    sync();
+  }
+  return { cwd, root, file, sessionFile, registration, definition, roles, role, started, run, parent, child, main, meta, sync, call, logs,
+    agent, base, before, launch, after, finish, hookRun, action, stats, installed, ready, pointer, env };
+}
+
+for (const profile of ['claude', 'claude-depot']) {
+  test(profile + ' Handoff checks its own connection and the nested scout reads by uuid, without design', t => {
+    const f = fixture(t, profile, 'handoff', 'probe');
+    const launched = ok(f.launch());
+    assert.equal(launched.order, f.call.input.prompt);
+    f.parent.push(f.call);
+    f.action(use('early', 'Read'), null, /сначала/);
+    f.action(use('schema', 'ToolSearch', { query: 'select:' + linear + 'get_project' }), {});
+    f.action(use('check', linear + 'get_project', { query: record.id }), record);
+    f.action(use('other-project', linear + 'get_project', { query: other }), null, /пробы/);
+    f.action(use('snoop', 'Read', { file_path: f.file }), null, /определение/);
+    f.action(use('glob', 'Glob', { pattern: '*' }), null, /определение/);
+    f.action(use('self', 'Read', { file_path: f.definition('handoff') }), {});
+    const scout = f.roles['handoff-linear-scout'];
+    f.action(use('foreign', 'Agent', { subagent_type: 'general-purpose' }), null, /чужой помощник/);
+    f.action(use('scout', 'Agent', { subagent_type: scout.name, prompt: 'read project' }), {});
+    const nested = [original('read project'), delta([linear + 'get_project']), use('own', linear + 'get_project', { query: project })];
+    const meta = { parentAgentId: f.agent, spawnDepth: 2, toolUseId: 'scout', agentType: scout.name };
+    const log = f.base('b1') + '.jsonl';
+    write(f.base('b1') + '.meta.json', meta);
+    write(log, f.logs(nested, 'b1', scout));
+    ok(f.hookRun(nested.at(-1), {}, scout, 'b1'));
+    nested.push(answer('own', record), use('return', 'SubagentHandback', { summary: 'ok' }));
+    write(log, f.logs(nested, 'b1', scout));
+    ok(f.hookRun(nested.at(-1), {}, scout, 'b1'));
+    nested.push(answer('return', { delivered: true }));
+    write(log, f.logs(nested, 'b1', scout));
+    write(f.base('b1') + '.meta.json', { ...meta, finished: true });
+    ok(f.after(scout, 'b1', 'scout'));
+    f.child.push(delta([], [linear + 'get_project']), delta([linear + 'get_project']));
+    f.sync();
+    refused(f.after(scout, 'b1', 'scout'), /подключение|инструменты/, 1);
+    write(log, f.logs(nested.slice(0, -1), 'b1', scout));
+    refused(f.hookRun(nested.at(-2), {}, scout, 'b1'), /подключение|инструменты/);
+    f.child.splice(-2);
+    f.sync();
+    write(log, f.logs(nested, 'b1', scout));
+    for (const source of [f.parent, f.child]) {
+      source.push(use('new-owner', linear + 'get_project', { query: record.id }), answer('new-owner', { ...record, teams: [{ id: other }] }));
+      f.sync();
+      refused(f.after(scout, 'b1', 'scout'), /цель|противоречие/, 1);
+      write(log, f.logs(nested.slice(0, -1), 'b1', scout));
+      refused(f.hookRun(nested.at(-2), {}, scout, 'b1'), /цель|противоречие/);
+      source.splice(-2);
+      f.sync();
+      write(log, f.logs(nested, 'b1', scout));
+      ok(f.after(scout, 'b1', 'scout'));
+    }
+    nested.push(use('write', linear + 'save_comment', { projectId: project }));
+    write(log, f.logs(nested, 'b1', scout));
+    refused(f.hookRun(nested.at(-1), {}, scout, 'b1'), /разрешений/);
+    write(f.base('b1') + '.meta.json', { ...meta, parentAgentId: 'wrong' });
+    refused(f.hookRun(nested.at(-1), {}, scout, 'b1'));
+    f.finish();
+    ok(f.after());
+    f.child.at(-1).is_error = true;
+    f.sync();
+    refused(f.after(), /передач/, 1);
+    f.child.pop();
+    f.sync();
+    refused(f.after(), /передач/, 1);
+    f.child.push(answer('done', { delivered: true }));
+    f.meta.finished = false;
+    f.sync();
+    refused(f.after(), /завершения/, 1);
+    f.child.push(use('forbidden', 'Agent', { subagent_type: 'general-purpose' }));
+    f.sync();
+    refused(f.after(), /чужой помощник/, 1);
+    assert.equal(f.stats.writes, 0);
+  });
+}
+
+for (const profile of ['claude', 'claude-depot']) test(profile + ' distinguishes host notices from actual assignments', t => {
+  const f = fixture(t, profile);
+  f.parent.push(f.call);
+  const reminder = notice('<system-reminder>Use SubagentHandback</system-reminder>');
+  f.child.splice(2, 0, reminder);
+  const schema = use('schema', 'ToolSearch', { query: 'select:' + linear + 'get_project' });
+  f.action(schema, {});
+  f.action(use('read', linear + 'get_project', { query: project }), record);
+  const write = use('update', linear + 'save_issue', { project, team });
+  for (const extra of [{ ...reminder, rowSource: 'recorded' }, { ...reminder, isMeta: false }]) {
+    f.child.splice(3, 0, extra);
+    f.action(write, null, /передачи/);
+    f.child.splice(3, 1);
+  }
+  const first = f.child[0];
+  f.child[0] = { ...first, rowSource: 'unknown' };
+  f.action(write, null, /поручение/);
+  f.child[0] = original('edit the project instead');
+  f.action(write, null, /поручение/);
+  f.finish();
+  refused(f.after(), /поручение/, 1);
+  f.child[0] = first;
+  f.child.push(notice('[handback-send-enforce] test'));
+  f.sync();
+  ok(f.after());
+  f.child.find(e => e.tool_use_id === 'schema').is_error = true;
+  f.sync();
+  refused(f.after(), /ToolSearch/, 1);
+  assert.equal(f.stats.writes, 0);
+});
+
+// Shape observed in two independent Linear MCP publications and fresh
+// get_issue reads (MONO-809, comment f4bdbde0). All values are synthetic.
+// Check this contract separately, before exercising the loopback transport.
+function publicationSample(upload, key) {
+  const assetUrl = 'https://uploads.linear.app/sample/recording';
+  const title = upload.filename;
+  const headers = { 'content-type': upload.contentType, 'x-goog-content-length-range': upload.size + ',' + upload.size,
+    'cache-control': 'public, max-age=31536000', 'Content-Disposition': 'attachment; filename="' + title + '"' };
+  const prepared = { issueId: upload.issue, assetUrl, expiresInSeconds: 60, nextAction: 'PUT',
+    uploadRequest: { method: 'PUT', url: 'https://storage.googleapis.com/uploads.linear.app/sample/recording?test=put', headers },
+    finalize: { tool: 'create_attachment_from_upload', input: { issue: key, assetUrl, title } } };
+  const created = { id: '00000000-0000-4000-b000-000000000006', title, url: assetUrl + '?test=1' };
+  const resource = { ...created, subtitle: null, url: assetUrl + '?test=2' };
+  return { prepared, created, resource };
+}
+
+test('observed QA response shapes allow a rotating query only for the exact Linear resource', () => {
+  const s = linearScope({ projectId: project, issue: task.id, issueId: issue }, 'qa');
+  for (const id of [task.id, issue]) s.result('get_issue', { id }, { ...task, attachments: [] });
+  const upload = { issue, filename: 'recording', size: 100, contentType: 'video/mp4' };
+  const { prepared, created, resource } = publicationSample(upload, task.id);
+  const { assetUrl, finalize, uploadRequest } = prepared;
+  const prepare = data => s.result('prepare_attachment_upload', upload, data);
+  const create = { issue, title: upload.filename, assetUrl };
+  const attach = data => s.result('create_attachment_from_upload', create, data);
+  const missing = { ...prepared };
+  delete missing.issueId;
+  assert.throws(() => prepare(missing));
+  for (const wrong of [{ issueId: other }, { uploadRequest: { ...uploadRequest, method: 'GET' } },
+    { uploadRequest: { ...uploadRequest, headers: { data: 1 } } },
+    ...[{ issue: other }, { title: 'other' }, { assetUrl: created.url }].map(input =>
+      ({ finalize: { ...finalize, input: { ...finalize.input, ...input } } }))]) {
+    assert.throws(() => prepare({ ...prepared, ...wrong }));
+  }
+  for (const url of ['https://example.invalid/put', 'http://storage.googleapis.com/uploads.linear.app/sample/recording',
+    'https://storage.googleapis.com/foreign/sample/recording', 'https://storage.googleapis.com/uploads.linear.app/other',
+    uploadRequest.url.split('?')[0] + '?', uploadRequest.url + '#other', uploadRequest.url.replace('storage', 'other@storage')]) {
+    assert.throws(() => prepare({ ...prepared, uploadRequest: { ...uploadRequest, url } }));
+  }
+  const substitute = ['https://uploads.linear.app.evil.invalid/sample/recording', 'https://user@uploads.linear.app/sample/recording',
+    'http://uploads.linear.app/sample/recording', assetUrl + '?test=1', assetUrl + '#other', assetUrl + '/../recording'];
+  for (const url of substitute) {
+    assert.throws(() => prepare({ ...prepared, assetUrl: url, finalize: { ...finalize, input: { ...finalize.input, assetUrl: url } } }));
+    if (!url.includes('?')) assert.throws(() => attach({ ...created, url }));
+  }
+  assert.throws(() => attach({ ...created, url: assetUrl + '2' }));
+  prepare(prepared);
+  assert.throws(() => s.check('create_attachment_from_upload', { ...create, assetUrl: created.url }));
+  s.check('create_attachment_from_upload', create);
+  attach(created);
+  assert.notEqual(resource.url, created.url);
+  s.result('get_issue', { id: issue }, { ...task, attachments: [resource] });
+});
+
+// The test recording never leaves loopback. No live URL or credential.
+async function attachmentService(t, upload) {
+  const { prepared, created, resource } = publicationSample(upload, upload.issue);
+  const { headers } = prepared.uploadRequest;
+  let stored;
+  const service = createServer(async (req, res) => {
+    if (req.url === '/file' && req.method === 'GET' && stored) return res.end(stored);
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const bytes = Buffer.concat(chunks);
+    if (req.method !== 'PUT' || req.url !== '/put' || bytes.length !== upload.size ||
+        !Object.entries(headers).every(([key, value]) => req.rawHeaders[req.rawHeaders.indexOf(key) + 1] === value)) {
+      res.writeHead(403).end();
+      return;
+    }
+    stored = bytes;
+    res.writeHead(201).end();
+  });
+  service.listen(0, '127.0.0.1');
+  t.after(() => service.close());
+  await once(service, 'listening');
+  const base = 'http://127.0.0.1:' + service.address().port;
+  return { prepared, put: base + '/put', download: base + '/file', resource, link() { assert.ok(stored); return created; } };
+}
+
+for (const profile of ['claude', 'claude-depot']) {
+  test(profile + ' Idea creates once, requires the returned UUID before writes, and checks the team on read-back', t => {
+    const f = fixture(t, profile, 'idea', 'work', true);
+    const create = { name: 'test', addTeams: [team] };
+    const before = input => f.run([wb, 'before', ...f.before, '--tool', linear + 'save_project'], input);
+    ok(before(create));
+    refused(before({ ...create, addTeams: [other] }), /цель/, 1);
+    ok(f.launch());
+    f.parent.push(f.call);
+    f.action(use('new', linear + 'save_project', create), null, /создание/);
+    f.action(use('team', linear + 'get_team', { query: 'MONO' }), { id: team, key: 'MONO' });
+    for (const wrong of [{ addTeams: [other] }, { setTeams: [team] }, { leadTeam: other }, { addTeams: [team, other] }]) {
+      f.action(use('bad', linear + 'save_project', { ...create, ...wrong }), null, /цель|создание/);
+    }
+    assert.equal(f.stats.writes, 0);
+    f.action(use('new', linear + 'save_project', create), { id: record.id, uuid: project, url: record.url });
+    refused(f.launch(), /уже поручено/, 1);
+    f.action(use('early', 'Bash'), null, /сначала/);
+    f.action(use('key', linear + 'get_project', { query: record.id }), null, /цель/);
+    f.action(use('retry', linear + 'save_project', create), null, /создание/);
+    f.action(use('readback', linear + 'get_project', { query: project }), record);
+    f.action(use('update', linear + 'save_project', { id: project, summary: 'test' }), record);
+    f.action(use('document', linear + 'save_document', { project, title: 'test' }), { id: other, url: 'https://linear.app/darkdepot/document/test', project: { id: project } });
+    const brief = { id: other, url: 'https://linear.app/darkdepot/document/test', project: { id: project } };
+    f.action(use('read-brief', linear + 'get_document', { id: other }), brief);
+    f.parent.push(use('move-brief', linear + 'get_document', { id: other }),
+      answer('move-brief', { ...brief, project: { id: team } }));
+    f.action(use('edit-brief', linear + 'save_document', { id: other }), null, /цель/);
+    f.parent.splice(-2);
+    f.action(use('comment', linear + 'save_comment', { projectId: project, body: 'test' }), { id: other });
+    f.finish();
+    ok(f.after());
+    assert.equal(f.stats.writes, 4);
+  });
+
+  test(profile + ' launch-claude admits only the exact QA hook, binds the report and prepared upload to its verified issue', async t => {
+    const f = fixture(t, profile, 'qa');
+    const head = '1'.repeat(40);
+    const qa = writeQaFixtureInputs({ root: f.root, issue: task.id, head, base: '2'.repeat(40) });
+    const launch = () => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), 'launch-claude', '--config', f.file,
+      '--root', f.root, '--issue', task.id, '--head', head, '--definition', f.definition('qa'), '--name', f.role.name,
+      '--session-started', f.started, '--recording', 'cast', ...f.before]);
+    const foreign = f.role.bytes.replace(/^hooks: .+$/m, 'hooks: {"PreToolUse":[]}');
+    f.installed(f.definition('qa'), foreign);
+    refused(launch(), /qa/, 1);
+    assert.equal(fs.existsSync(path.join(qa.dir, 'task-launch.json')), false);
+    f.installed(f.definition('qa'), f.role.bytes);
+    const opened = ok(launch());
+    const started = opened.launch;
+    assert.equal(started.agent, f.role.name);
+    const command = (cmd, ...args) => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), cmd,
+      '--root', f.root, '--issue', task.id, '--head', head, '--launch-id', started.id, ...args]);
+    const check = cmd => command(cmd, '--agent-id', f.agent, '--log', f.base(f.agent) + '.jsonl');
+    const user = content => ({ type: 'user', message: { content } });
+    const send = (id, message) => {
+      f.parent.push(use(id, 'SendMessage', { to: f.agent, message }), answer(id, { success: true, resumedAgentId: f.agent }));
+      f.child.push(user(message));
+    };
+    const reply = text => ({ type: 'assistant', effort: f.role.effort, message: { model: f.role.model,
+      stop_reason: 'end_turn', content: [{ type: 'text', text }] } });
+    f.call.input.prompt = 'mono-qa launch: ' + started.id + '\nmono-qa scope: task ' + head + '\n' + ok(f.launch()).order;
+    f.parent.push(f.call, answer('launch', { agentId: f.agent }));
+    f.child.push(original(f.call.input.prompt), reply('Готов'));
+    f.sync();
+    ok(check('verify-claude'));
+    const read = use('read', linear + 'get_issue', { id: task.id });
+    f.action(read, null, /полного задания/);
+    const assignment = 'mono-qa check: ' + started.id + '\nmono-qa video: ' + started.mainVideo + '\nВыполни mono:qa';
+    f.child.push(notice(assignment));
+    f.action(read, null, /полного задания/);
+    f.child.pop();
+    f.child.push(user(assignment));
+    f.action(read, null, /передачи/);
+    f.child.pop();
+    send('ordinary', 'Only acknowledge this message');
+    f.child.push(user(assignment));
+    f.action(read, null, /передачи/);
+    f.parent.splice(-2);
+    f.child.splice(-2);
+    f.child.splice(4, 0, user(assignment));
+    f.action(read, null, /передачи/);
+    f.child.splice(4, 1);
+    send('assignment', assignment);
+    const prompt = f.call.input.prompt;
+    // Both messages agree, but contradict the immutable QA launch.
+    f.call.input.prompt = prompt.replace(issue, other);
+    f.child[3] = original(f.call.input.prompt);
+    f.action(read, null, /поручение/);
+    f.call.input.prompt = prompt;
+    f.child[3] = original(prompt);
+    f.action(read, task);
+    f.action(use('uuid', linear + 'get_issue', { id: issue }), task);
+    f.action(use('early', linear + 'save_comment', { issueId: issue }), null, /активного хода/);
+    qa.config = readGateConfig(f.file);
+    qa.mainVideo = started.mainVideo;
+    writeFixtureVideo(qa.mainVideo);
+    const report = fixtureReport(qa, opened);
+    publishPassFile({ ...qa, part: 'report', value: report });
+    if (opened.progress) {
+      const settled = settlePass(qa);
+      assert.equal(settled.action, 'closed', settled.reason);
+    }
+    const reportText = value => '\n`````json\n' + JSON.stringify(value) + '\n`````';
+    const handback = use('final-handback', 'SubagentHandback', { summary: 'ok' });
+    const delivered = answer('final-handback', { delivered: true });
+    const noticeRow = notice('[handback-send-enforce] test');
+    const signed = reply(reportText(report));
+    const thinking = reply('');
+    thinking.message.content = [{ type: 'thinking' }];
+    const native = use('native', 'SubagentHandback', { message: reportText(report) });
+    // 12 private calls across both profiles (MONO-809, de14346f):
+    // one text part containing JSON {success:true, message:string}.
+    // Empty stand-ins for non-QA calls are not report receipts.
+    const receipt = answer('native', { success: true, message: 'ok' });
+    const substitute = use('native', 'SubagentHandback', { message: reportText({ ...report, certificate: 'changed' }) });
+    const wrong = reply(reportText({ ...report, certificate: 'different' }));
+    for (const invalid of [
+      [signed],
+      [signed, noticeRow],
+      [wrong, noticeRow, handback, delivered],
+      [substitute, receipt],
+      [native, answer('other-id', { success: true })],
+      [native, answer('native', { success: false })],
+      [native, answer('native', { success: true, delivered: false })],
+      [native, answer('native', {})],
+      [use('native', 'SubagentHandback', { message: reportText(report) + reportText(report) }), receipt],
+      [signed, noticeRow, thinking, substitute, receipt],
+      [signed, noticeRow, thinking, use('native', 'SubagentHandback', { message: 'different' }), receipt],
+      [wrong, signed, noticeRow, handback, delivered],
+      [signed, noticeRow, handback],
+      [signed, noticeRow, handback, { ...delivered, is_error: true }],
+      [signed, noticeRow, handback, answer('final-handback', { delivered: false })],
+      [signed, noticeRow, use('extra', 'Read', { file_path: qa.mainVideo }), answer('extra', {}), handback, delivered],
+    ]) {
+      f.child.push(...invalid);
+      f.sync();
+      assert.notEqual(check('publication-claude-begin').status, 0);
+      f.child.splice(-invalid.length);
+    }
+    for (const valid of [[signed, noticeRow, handback, delivered], [native, receipt]]) {
+      f.child.push(...valid);
+      f.sync();
+      const rehearsal = ok(check('publication-claude-begin'));
+      ok(command('publication-claude-end', '--token', rehearsal.token));
+      f.child.splice(-valid.length);
+    }
+    const pause = use('pause', 'SubagentHandback', { message: 'Нужно продолжение проверки' });
+    f.child.push(pause, answer('pause', { success: true, message: 'ok' }));
+    f.sync();
+    assert.notEqual(check('publication-claude-begin').status, 0);
+    send('resume', 'Продолжи тот же проход и верни полный отчёт');
+    f.child.push(reply('Ожидаю повторного запуска стенда'), noticeRow,
+      use('summary-pause', 'SubagentHandback', { summary: 'pause' }),
+      answer('summary-pause', { success: true, message: 'ok' }));
+    f.sync();
+    assert.notEqual(check('publication-claude-begin').status, 0);
+    send('resume-again', 'Стенд готов, заверши исходную проверку');
+    f.child.push(use('only-summary', 'SubagentHandback', { summary: 'Стенд недоступен' }),
+      answer('only-summary', { success: true, message: 'ok' }));
+    f.sync();
+    assert.notEqual(check('publication-claude-begin').status, 0);
+    send('last-resume', 'Продолжи и заверши исходную проверку');
+    f.child.push(...(profile === 'claude' ? [signed, noticeRow, thinking, handback, delivered] : [native, receipt]));
+    f.sync();
+    let turn = ok(check('publication-claude-begin'));
+    send('publication-' + turn.turn, turn.prompt);
+    const body = formatQaPublication({ ...qa, launchId: started.id });
+    const title = path.basename(qa.mainVideo);
+    const upload = { issue, filename: title, contentType: 'application/x-asciicast', size: fs.statSync(qa.mainVideo).size };
+    const server = await attachmentService(t, upload);
+    const { prepared } = server;
+    const { assetUrl, uploadRequest } = prepared;
+    for (const [op, args] of [
+      ['save_comment', { issueId: other, body }], ['save_comment', { issueId: issue, projectId: project, body }],
+      ['save_comment', { issueId: issue, body: 'changed' }], ['prepare_attachment_upload', { ...upload, issue: other }],
+      ['save_issue', { id: issue }],
+    ]) f.action(use('bad', linear + op, args), null, /цель|разрешений|загрузки|отчёта/);
+    assert.equal(f.stats.writes, 0);
+    f.action(use('list', linear + 'list_comments', { issueId: issue }), { comments: [], hasNextPage: false });
+    const prep = use('too-soon', linear + 'prepare_attachment_upload', upload);
+    f.action(prep, null, /ресурс/);
+    const earlyComment = use('missing-resources', linear + 'save_comment', { issueId: issue, body });
+    f.action(earlyComment, null, /ресурс/);
+    f.child.push(use('duplicate-files', linear + 'get_issue', { id: issue }),
+      answer('duplicate-files', { ...task, attachments: [server.resource, { ...server.resource, id: other }] }));
+    f.action(earlyComment, null, /ресурс|вложени/);
+    f.child.splice(-2);
+    f.action(use('resources', linear + 'get_issue', { id: issue }), { ...task, attachments: [] });
+    f.action(use('wrong-title', linear + 'prepare_attachment_upload', { ...upload, title: 'other' }), null, /другое вложение/);
+    f.action(use('missing', linear + 'create_attachment_from_upload', { issue, title, assetUrl }), null, /загрузки/);
+    for (const comments of [[{ id: other, body: 'changed ' + started.id }], [{ id: other, body }, { id: issue, body }]]) {
+      f.child.push(use('existing', linear + 'list_comments', { issueId: issue }),
+        answer('existing', { comments, hasNextPage: false }));
+      f.action(prep, null, /отчёт/);
+      f.child.splice(-2);
+    }
+    f.child.push(use('existing', linear + 'list_comments', { issueId: issue }),
+      answer('existing', { comments: [{ id: other, body: 'different ' + started.id }], hasNextPage: false }));
+    f.action(use('collision', linear + 'save_comment', { issueId: issue, body }), null, /изменённый отчёт/);
+    f.child.push(use('disappeared', linear + 'list_comments', { issueId: issue }),
+      answer('disappeared', { comments: [], hasNextPage: false }));
+    f.action(use('stale', linear + 'save_comment', { issueId: issue, body }), null, /уже опубликован/);
+    f.child.splice(-4);
+    // A transient read error invalidates proof but leaves a retry possible.
+    f.action(use('no-resources', linear + 'get_issue', { id: issue }), { isError: true });
+    f.action(earlyComment, null, /ресурс|чтени/);
+    // Start a new publication turn after reading both empty lists.
+    f.child.push(reply('Проверь ещё раз'));
+    f.sync();
+    ok(command('publication-claude-end', '--token', turn.token));
+    turn = ok(check('publication-claude-begin'));
+    f.action(prep, null, /нет поручения текущего хода публикации/);
+    send('publication-' + turn.turn, turn.prompt);
+    f.action(prep, null, /ресурс|страниц/);
+    f.action(use('fresh-resources', linear + 'get_issue', { id: issue }), { ...task, attachments: [] });
+    f.action(prep, null, /страниц/);
+    f.action(use('fresh-pages', linear + 'list_comments', { issueId: issue }), { comments: [], hasNextPage: false });
+    for (const [op, args, data] of [
+      ['list_comments', { issueId: issue }, { comments: [{ id: other, body }], hasNextPage: false }],
+      ['get_issue', { id: issue }, { ...task, attachments: [server.resource, { ...server.resource, id: other }] }],
+    ]) {
+      f.parent.push(use('parallel', linear + op, args), answer('parallel', data));
+      f.action(earlyComment, null, /отчёт|вложени/);
+      f.parent.splice(-2);
+    }
+    assert.equal(f.stats.writes, 0);
+    f.action(use('comment', linear + 'save_comment', { issueId: issue, body }));
+    const saved = { id: other, body, parentId: null, attachments: [], createdAt: f.started, updatedAt: f.started,
+      resolvedAt: null, quotedText: null, author: { id: team }, onBehalfOf: null };
+    const comments = { comments: [saved], hasNextPage: false };
+    for (const contradiction of [{ issue: { id: other } }, { project: { id: other } },
+      { issueId: other }, { parentId: issue }, { body: 'wrong' }, { success: false, issue: { id: other } }]) {
+      f.child.push(answer('comment', { id: other, ...contradiction }));
+      f.action(use('read-contradiction', linear + 'list_comments', { issueId: issue }), null, /цель/);
+      f.child.pop();
+    }
+    if (profile === 'claude') f.child.push({ ...answer('comment', {}), content: 'unreadable' });
+    f.action(use('duplicate', linear + 'save_comment', { issueId: issue, body }), null, /результата|сверьте/);
+    if (profile === 'claude') {
+      f.action(use('failed-read', linear + 'list_comments', { issueId: issue }), { is_error: true });
+      f.action(use('errors', linear + 'list_comments', { issueId: issue }), { errors: ['refused'] });
+      f.action(use('empty', linear + 'list_comments', { issueId: issue }), { comments: [], hasNextPage: false });
+      f.child.push(reply('Нужна повторная сверка'));
+      f.sync();
+      ok(command('publication-claude-end', '--token', turn.token));
+      turn = ok(check('publication-claude-begin'));
+      send('publication-' + turn.turn, turn.prompt);
+    }
+    f.child.push(use('first-reply', linear + 'list_comments', { issueId: issue }),
+      answer('first-reply', { ...comments, comments: [{ ...saved, parentId: issue }] }));
+    f.action(use('unrelated-thread', linear + 'get_issue', { id: issue }), null, /у отчёта QA другой родитель/);
+    f.child.splice(-2);
+    f.action(use('first-page', linear + 'list_comments', { issueId: issue }),
+      { ...comments, cursor: other, hasNextPage: true });
+    f.action(use('premature', linear + 'prepare_attachment_upload', upload), null, /сверьте/);
+    f.action(use('second-page-error', linear + 'list_comments', { issueId: issue, cursor: other }), { is_error: true });
+    f.child.push(use('reply-only', linear + 'list_comments', { issueId: issue }),
+      answer('reply-only', { ...comments, comments: [{ ...saved, parentId: issue }] }));
+    f.action(use('from-reply', linear + 'prepare_attachment_upload', upload), null, /родител/);
+    f.child.splice(-2);
+    f.action(use('recover', linear + 'list_comments', { issueId: issue }), comments);
+    if (profile === 'claude-depot') {
+      for (const receipt of [{ id: other, issue: { id: issue + 'X' } }, { id: issue, body }]) {
+        f.child.push(answer('comment', receipt));
+        f.action(use('after-late', linear + 'get_issue', { id: issue }), null, /цель|противоречие/);
+        f.child.pop();
+      }
+      f.child.push(answer('comment', saved));
+    }
+    f.action(use('repeat', linear + 'save_comment', { issueId: issue, body }), null, /уже опубликован/);
+    if (profile === 'claude') {
+      f.action(prep, null, /ресурс/);
+      f.action(use('read-retry', linear + 'get_issue', { id: issue }), { ...task, attachments: [] });
+    }
+    f.action(use('prepare', linear + 'prepare_attachment_upload', upload), prepared);
+    const downloaded = path.join(f.root, 'download.cast');
+    const headers = Object.entries(uploadRequest.headers).map(([k, v]) => '-H ' + shellWord(k + ': ' + v));
+    const put = ['curl -fsS -X PUT --data-binary', shellWord('@' + qa.mainVideo), ...headers,
+      "-o /dev/null -w '%{http_code}'", shellWord(uploadRequest.url)].join(' ');
+    const unready = use('early-attach', linear + 'create_attachment_from_upload', { issue, title, assetUrl });
+    f.action(unready, null, /PUT/);
+    f.child.push(use('failed', 'Bash', { command: put }), { ...answer('failed', {}), is_error: true });
+    f.action(unready, null, /PUT/);
+    f.child.splice(-2);
+    f.child.push(use('partial', 'Bash', { command: put.replace(headers[1], '') }), { ...answer('partial', {}), content: '201' });
+    f.action(unready, null, /PUT/);
+    f.child.splice(-2);
+    f.child.push(use('changed', linear + 'get_issue', { id: issue }),
+      answer('changed', { ...task, attachments: [server.resource] }));
+    f.action(use('conflicting-put', 'Bash', { command: put }), null, /уже опубликовано/);
+    f.child.splice(-2);
+    f.action(use('bad-put', 'Bash', { command: put.replace(uploadRequest.url, 'https://example.invalid') }), null, /PUT/);
+    const copy = qa.mainVideo + '.other';
+    fs.renameSync(qa.mainVideo, copy);
+    fs.symlinkSync(copy, qa.mainVideo);
+    f.action(use('symlink', 'Bash', { command: put }), null, /файл|запис/);
+    fs.unlinkSync(qa.mainVideo);
+    fs.writeFileSync(qa.mainVideo, 'changed');
+    f.action(use('substitution', 'Bash', { command: put }), null, /файл|запис/);
+    fs.renameSync(copy, qa.mainVideo);
+    f.action(use('put', 'Bash', { command: put }));
+    const { stdout } = await promisify(execFile)('curl', ['-fsS', '-X', 'PUT', '--data-binary', '@' + qa.mainVideo,
+      ...Object.entries(uploadRequest.headers).flatMap(([k, v]) => ['-H', k + ': ' + v]),
+      '-o', '/dev/null', '-w', '%{http_code}', server.put], { env: { PATH: '/usr/bin:/bin', HOME: f.cwd, NO_PROXY: '*' } });
+    assert.equal(stdout, '201');
+    f.child.push({ ...answer('put', {}), content: stdout });
+    await promisify(execFile)('curl', ['--noproxy', '*', '-fsS', '-o', downloaded, server.download]);
+    assert.deepEqual(fs.readFileSync(downloaded), fs.readFileSync(qa.mainVideo));
+    f.action(use('wrong', linear + 'create_attachment_from_upload', { issue: other, title, assetUrl }), null, /цель/);
+    f.action(use('stale', linear + 'create_attachment_from_upload', { issue, title, assetUrl: assetUrl + '2' }), null, /загрузки/);
+    const attachment = server.resource;
+    const attachmentId = attachment.id;
+    f.action(use('attach', linear + 'create_attachment_from_upload', { issue, title, assetUrl }), server.link());
+    const attachmentReceipt = f.child.pop();
+    f.child.push(use('partial-list', linear + 'get_issue', { id: issue }),
+      answer('partial-list', { ...task, attachments: [attachment, { id: other }] }),
+      use('empty-list', linear + 'get_issue', { id: issue }), answer('empty-list', { ...task, attachments: [] }));
+    f.action(use('duplicate-upload', linear + 'prepare_attachment_upload', upload), null, /сверьте|опубликовано/);
+    f.child.splice(-4);
+    for (const url of [assetUrl + '2', 'https://example.invalid/sample/recording']) {
+      f.child.push(use('substitute', linear + 'get_issue', { id: issue }),
+        answer('substitute', { ...task, attachments: [{ ...attachment, url }] }));
+      f.action(use('retry', linear + 'prepare_attachment_upload', upload), null, /противоречие/);
+      f.child.splice(-2);
+    }
+    f.child.push(use('mismatch', linear + 'get_issue', { id: issue }),
+      answer('mismatch', { ...task, attachments: [{ ...attachment, title: 'wrong' }] }));
+    f.action(use('retry', linear + 'prepare_attachment_upload', upload), null, /противоречие/);
+    f.child.splice(-2);
+    f.child.push(profile === 'claude' ? answer('attach', { id: attachmentId, title }) : attachmentReceipt);
+    f.child.push(use('different-id', linear + 'get_issue', { id: issue }),
+      answer('different-id', { ...task, attachments: [{ ...attachment, id: other }] }));
+    f.action(use('different', linear + 'list_comments', { issueId: issue }), null, /противоречие/);
+    f.child.splice(-2);
+    f.action(use('again', linear + 'get_issue', { id: issue }), { ...task, attachments: [attachment] });
+    f.action(use('repeated-put', 'Bash', { command: put }), null, /PUT|опубликовано/);
+    const escaped = String.raw`https://storage.googleapis.com/uploads.linear.app/sample/recording\?test\=put`;
+    assert.equal(escaped.replaceAll('\\', ''), uploadRequest.url);
+    for (const command of [put.replace("'" + uploadRequest.url + "'", escaped), put.replace('curl ', 'curl  '), "curl -X PUT '" + uploadRequest.url + "'"]) {
+      f.action(use('repeat-put', 'Bash', { command }), null, /PUT|опубликовано/);
+    }
+    f.action(use('check', linear + 'list_comments', { issueId: issue }), comments);
+    f.child.push(reply(JSON.stringify({ launchId: started.id, commentId: other, attachmentId })));
+    f.sync();
+    ok(check('verify-claude'));
+    ok(command('publication-claude-end', '--token', turn.token));
+    const confirm = () => command('confirm-publication', '--body-file', write(path.join(f.root, 'readback.md'), body),
+      '--comment-id', other, '--attachment-id', attachmentId, '--downloaded-file', downloaded);
+    const later = (...args) => ({ ...use(...args), timestamp: new Date(Date.parse(f.started) + 20).toISOString() });
+    const reviewFiles = [later('files', linear + 'get_issue', { id: issue }),
+      answer('files', { ...task, attachments: [attachment] })];
+    const reviewComments = [later('comments', linear + 'list_comments', { issueId: issue }), answer('comments', comments)];
+    for (const reads of [[], reviewFiles, reviewComments,
+      [use('old', linear + 'get_issue', { id: issue }), answer('old', { ...task, attachments: [attachment] }), ...reviewComments],
+      [...reviewComments, ...reviewFiles, later('pending', linear + 'get_issue', { id: issue })]]) {
+      const start = f.parent.length;
+      f.parent.push(...reads);
+      f.sync();
+      assert.notEqual(confirm().status, 0, 'independent read-back missing, pending or too early');
+      f.parent.splice(start);
+    }
+    f.parent.push(use('before-upload', linear + 'get_issue', { id: issue }),
+      answer('before-upload', { ...task, attachments: [] }), ...reviewFiles, ...reviewComments);
+    f.sync();
+    ok(confirm());
+    f.child.splice(-1, 0, use('deleted', linear + 'list_comments', { issueId: issue }),
+      answer('deleted', { comments: [], hasNextPage: false }));
+    f.sync();
+    assert.notEqual(confirm().status, 0);
+    f.child.splice(-3, 2);
+    f.child.at(-3).input.cursor = 'unread-first-page';
+    f.sync();
+    assert.notEqual(confirm().status, 0);
+    delete f.child.at(-3).input.cursor;
+    f.child.at(-1).effort = 'low';
+    f.sync();
+    assert.notEqual(check('verify-claude').status, 0);
+    assert.notEqual(confirm().status, 0);
+    f.child.at(-1).effort = f.role.effort;
+    f.sync();
+    const final = f.child.at(-2);
+    f.child[f.child.length - 2] = answer('check', { ...comments, comments: [...comments.comments, { id: issue, body }] });
+    f.sync();
+    assert.notEqual(confirm().status, 0);
+    f.child[f.child.length - 2] = final;
+    const resources = f.child.at(-4);
+    f.child[f.child.length - 4] = answer('again', { ...task, attachments: [{ ...attachment, url: 'https://example.invalid' }] });
+    f.sync();
+    assert.notEqual(confirm().status, 0);
+    f.child[f.child.length - 4] = answer('again', { ...task, attachments: [attachment, { id: other }] });
+    f.sync();
+    assert.notEqual(confirm().status, 0, 'an unnamed attachment prevents confirming a unique match');
+    f.child[f.child.length - 4] = resources;
+    f.sync();
+    ok(confirm());
+    turn = ok(check('publication-claude-begin'));
+    ok(command('publication-claude-end', '--token', turn.token));
+    assert.notEqual(confirm().status, 0, 'read-back from the previous turn');
+    turn = ok(check('publication-claude-begin'));
+    send('publication-' + turn.turn, turn.prompt);
+    f.action(use('last-resource', linear + 'get_issue', { id: issue }), { ...task, attachments: [attachment] });
+    f.action(use('last-list', linear + 'list_comments', { issueId: issue }), comments);
+    f.child.push(reply(JSON.stringify({ launchId: started.id, commentId: other, attachmentId })));
+    f.sync();
+    ok(command('publication-claude-end', '--token', turn.token));
+    assert.notEqual(confirm().status, 0, 'the previous parent read-back cannot confirm a new turn');
+    f.parent.push(later('new-comments', linear + 'list_comments', { issueId: issue }), answer('new-comments', comments),
+      later('new-files', linear + 'get_issue', { id: issue }), answer('new-files', { ...task, attachments: [attachment] }));
+    f.sync();
+    ok(confirm());
+    for (const change of [{ projectId: other }, { teamId: other }, { id: 'MONO-2' }, { uuid: team }]) {
+      f.parent.push(later('independent', linear + 'get_issue', { id: task.id }),
+        answer('independent', { ...task, attachments: [attachment], ...change }));
+      f.sync();
+      assert.notEqual(confirm().status, 0, 'parent disagrees with the QA issue identity');
+      f.parent.splice(-2);
+    }
+    for (const attachments of [[], [attachment, { ...attachment, id: other }], [{ ...attachment, id: other }],
+      [{ ...attachment, url: 'https://uploads.linear.app/elsewhere' }], [attachment, { id: other }]]) {
+      f.parent.push(later('resources-after', linear + 'get_issue', { id: issue }), answer('resources-after', { ...task, attachments }));
+      f.sync();
+      assert.notEqual(confirm().status, 0, 'parent disagrees with attachment proof');
+      f.parent.splice(-2);
+    }
+    f.parent.push(later('independent', linear + 'get_issue', { id: task.id }),
+      answer('independent', { ...task, attachments: [{ ...attachment, url: assetUrl + '?rotated' }] }));
+    for (const list of [[], [{ ...saved, body: 'changed' }], [saved, { ...saved, id: issue }]]) {
+      f.parent.push(later('parent-list', linear + 'list_comments', { issueId: issue }),
+        answer('parent-list', { comments: list, hasNextPage: false }));
+      f.sync();
+      assert.notEqual(confirm().status, 0, 'parent disagrees with the report');
+      f.parent.splice(-2);
+    }
+    f.parent.push(later('parent-list', linear + 'list_comments', { issueId: issue }), answer('parent-list', comments));
+    f.sync();
+    ok(confirm());
+    assert.equal(f.stats.writes, 3);
+  });
+}
+
+test('no second create when Linear refused, was silent or returned a project in another workspace', t => {
+  for (const response of [null, { ...answer('save', {}), is_error: true }, answer('save', { ...record, url: 'https://linear.app/other/project/a' })]) {
+    const f = fixture(t, 'claude', 'idea', 'work', true);
+    f.parent.push(f.call);
+    f.action(use('t', linear + 'get_team', { query: team }), { key: 'MONO', id: team });
+    const args = { name: 'test', setTeams: [team] };
+    f.action(use('save', linear + 'save_project', args));
+    if (response) f.child.push(response);
+    f.action(use('again', linear + 'save_project', args), null, /повтор|цель/);
+    assert.equal(f.stats.writes, 1);
+    refused(f.after(), /повтор|цель/, 1);
+  }
+});
+
+test('an interrupted install even after pointer swap, ambiguous definition or tool loss blocks launch and the running hook', t => {
+  const f = fixture(t, 'claude');
+  const before = input => f.run([wb, 'before', ...f.before, '--tool', linear + 'save_issue'], input);
+  ok(before({ project, team, title: 'test' }));
+  refused(before({ project: other, team }), /цель/, 1);
+  const started = ok(f.launch());
+  ok(f.run([path.join(pack, 'scripts/agent-launch.mjs'), 'check', '--host', 'claude-code', '--role', 'stage-handoff',
+    '--config', f.file, '--name', started.name, '--definition', started.definition, '--session-started', started.started, ...f.before]));
+  const corrupt = (effect, restore, reason) => {
+    effect();
+    f.sync();
+    refused(f.launch(), reason, 1);
+    restore();
+    f.sync();
+  };
+  const progress = path.join(f.root, 'landing/install/v1.progress.json');
+  corrupt(() => write(progress, { outcome: 'installing' }), () => write(progress, { outcome: 'installed' }), /установка/);
+  const shadow = path.join(f.cwd, '.claude/agents/shadow.md');
+  for (const name of [f.role.bytes, 'name: "' + f.role.name.replace('handoff', '\\U00000068andoff') + '"', 'name: "' + f.role.name.replace('handoff', '\\\n  handoff') + '"', '{name: ' + f.role.name + ', description: shadow}', 'name: !!str ' + f.role.name, '"name" : ' + f.role.name, "name: |-\n  " + f.role.name]) {
+    corrupt(() => write(shadow, name === f.role.bytes ? name : '---\n' + name + '\n---\n'), () => fs.unlinkSync(shadow), /приоритет/);
+  }
+  corrupt(() => f.parent.push(delta([linear + 'get_project'], [linear + 'get_project'])), () => f.parent.pop(), /инструменты/);
+  const cli = path.join(pack, 'scripts/agent-launch.mjs');
+  refused(f.run([cli, 'check', '--host', 'claude-code', '--role', 'stage-handoff', '--name', 'old',
+    '--session-started', f.started, '--definition', f.definition('handoff')]), /Workbench/, 1);
+  write(shadow, '---\nname: personal-helper\ndescription: "Read this\\\n  description"\n---\n');
+  ok(f.launch());
+  fs.unlinkSync(shadow);
+  const empty = write(path.join(f.cwd, 'empty.json'), {});
+  refused(f.run([cli, 'check', '--host', 'claude-code', '--role', 'stage-handoff', '--name', 'old',
+    '--config', empty, '--session-started', f.started, '--definition', f.definition('handoff')]), /Workbench/, 1);
+  corrupt(() => f.installed(f.pointer, { ...f.ready, version: '0.0.1' }), () => f.installed(f.pointer, f.ready), /устаревший/);
+  corrupt(() => f.parent.push(delta([], f.role.tools.filter(name => name.startsWith(linear)))), () => f.parent.pop(), /пропали/);
+  corrupt(() => f.parent.push(delta(['mcp__claude_ai_Linear__save_issue'], [linear + 'save_issue'])), () => f.parent.pop(), /инструменты/);
+  corrupt(() => f.parent.push(listing([f.role.name])), () => f.parent.pop(), /неоднозначное/);
+  corrupt(() => { f.env.CLAUDE_SESSION_ID = 'wrong'; }, () => { f.env.CLAUDE_SESSION_ID = session; }, /сессия/);
+  corrupt(() => { f.env.CLAUDE_CODE_EFFORT_LEVEL = 'high'; }, () => { f.env.CLAUDE_CODE_EFFORT_LEVEL = ''; }, /усилие/);
+  const reply = f.parent.at(-1);
+  for (const wrong of [{ uuid: other }, { id: 'P-MONO-1' }, { url: 'https://linear.app/other/project/demo' }, { teams: [{ id: other }] }]) {
+    corrupt(() => { f.parent[f.parent.length - 1] = answer('read', { ...record, ...wrong }); },
+      () => { f.parent[f.parent.length - 1] = reply; }, /цель/);
+  }
+  f.parent.push(f.call);
+  f.action(use('check', linear + 'get_project', { query: project }), record);
+  write(progress, { outcome: 'installing' });
+  f.action(use('blocked', linear + 'save_issue', { project, team }), null, /установка/);
+  assert.equal(f.stats.writes, 0);
+});
+
+test('origin distinguishes Desktop and terminal in the worker directory, and fails closed when unclear', () => {
+  const dir = path.join(workerDir, 'worktrees/mono');
+  assert.equal(hostKind(dir, ['/Applications/Claude.app/Contents/MacOS/Claude']), 'desktop');
+  assert.equal(hostKind(dir, ['/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal']), 'cli');
+  assert.equal(hostKind(dir, ['/bin/zsh', '/opt/homebrew/Cellar/tmux/3.5a/bin/tmux']), 'cli');
+  assert.throws(() => hostKind(dir, ['/tmp/Linear Coding Worker', '/bin/zsh']), /источник/);
+  const bin = 'linear-local-coding-worker';
+  const real = path.join(os.homedir(), 'Applications/Linear Coding Worker.app/Contents/MacOS', bin);
+  const mapping = (pid, file) => () => 'p' + pid + '\nftxt\nn' + file + '\nftxt\nn' + real;
+  assert.equal(hostKind(dir, [executable(42, bin, mapping(42, real))]), 'workbench');
+  for (const source of [mapping(4, real), mapping(42, '/tmp/' + bin), () => { throw new Error(); }]) {
+    assert.throws(() => hostKind(dir, [executable(42, bin, source)]), /источник/);
+  }
+  assert.equal(hostKind('/other', []), 'legacy');
+});
+
+test('the current call must match even after a delayed append. A missing id times out, and a final effort change fails', t => {
+  const f = fixture(t, 'claude');
+  f.parent.push(f.call);
+  f.action(use('own', linear + 'get_project', { query: project }), record);
+  const request = use('now', linear + 'save_issue', { team, project, title: 'test' });
+  const log = f.base(f.agent) + '.jsonl';
+  const append = f.logs([request], f.agent);
+  const delayed = write(path.join(f.cwd, 'delay.mjs'), `
+import fs from 'node:fs';
+setTimeout(() => fs.appendFileSync(${JSON.stringify(log)}, ${JSON.stringify(append)}), 280);`);
+  const previous = f.env.NODE_OPTIONS;
+  f.env.NODE_OPTIONS += ' --import=' + pathToFileURL(delayed).href;
+  // Append from a timer in the guard process while the calling test waits.
+  ok(f.hookRun(request));
+  f.env.NODE_OPTIONS = previous;
+  refused(f.hookRun(request, { tool_input: { ...request.input, project: other } }), /аргументы/);
+  refused(f.hookRun(request, { transcript_path: log }), /журнал/);
+  refused(f.hookRun(request, { tool_name: 'Read' }), /аргументы/);
+  refused(f.hookRun(request, { tool_use_id: 'missing' }), /не появился/);
+  f.child.push(request, answer('now', task));
+  f.action(use('created', linear + 'get_issue', { id: issue }), task);
+  f.finish();
+  ok(f.after());
+  f.child.push({ type: 'assistant', effort: 'low', message: { model: f.role.model, content: [] } });
+  f.sync();
+  refused(f.after(), /усилие/, 1);
+});
+
+test('only this launch, successful built-in read, model, effort and nonempty query permit a write', t => {
+  const f = fixture(t, 'claude');
+  f.parent.push(f.call);
+  f.action(use('empty', linear + 'get_project', { query: '' }), null, /пустой/);
+  f.action(use('foreign', 'ToolSearch', { query: 'select:mcp__claude_ai_Linear__get_project' }), null, /схема/);
+  f.action(use('wrong', linear + 'get_project', { query: other }), null, /цель/);
+  const read = use('own', linear + 'get_project', { query: project });
+  const writeCall = use('new', linear + 'save_issue', { project, team, title: 'test' });
+  for (const wrong of [answer('else', record), { ...answer('own', record), is_error: true },
+    answer('own', { ...record, uuid: other }), answer('own', { ...record, teams: [{ id: other }] }),
+    answer('own', { ...record, url: 'https://linear.app/other/project/demo' })]) {
+    f.child.push(read, wrong);
+    f.action(writeCall, null, /ответ|результат|цель|отказал/);
+    f.child.splice(-2);
+  }
+  f.child.push(read, answer('own', record));
+  for (const override of ['model', 'effort']) {
+    f.call.input[override] = f.role[override];
+    f.action(writeCall, null, /переопределение/);
+    delete f.call.input[override];
+  }
+  f.child.push(writeCall);
+  f.sync();
+  ok(f.hookRun(writeCall));
+  for (const [mutate, reason] of [
+    [row => { row.message.model = 'claude-other'; }, /модель/], [row => { delete row.effort; }, /усилие/],
+    [row => { row.agentId = 'other'; }, /сессия/], [row => { row.sessionId = 'other'; }, /сессия/],
+    [row => { row.cwd = '/other'; }, /сессия/],
+  ]) {
+    const rows = f.logs(f.child, f.agent).trim().split('\n').map(line => JSON.parse(line));
+    mutate(rows.at(-1));
+    write(f.base(f.agent) + '.jsonl', rows.map(row => JSON.stringify(row)).join('\n'));
+    refused(f.hookRun(writeCall), reason);
+  }
+  f.child.pop();
+  f.child.push(use('pending', linear + 'save_comment', { projectId: project, body: 'test' }));
+  f.action(writeCall, null, /нет результата/);
+  f.child.pop();
+  f.child.push(delta([], [linear + 'save_issue']));
+  f.action(writeCall, null, /инструмент/);
+  assert.equal(f.stats.writes, 0);
+});
+
+test('ToolSearch accepts only the observed implicit max_results=5, without relaxing any other input', t => {
+  const f = fixture(t, 'claude', 'handoff', 'probe');
+  const schema = use('schema', 'ToolSearch', { query: 'select:' + linear + 'get_project' });
+  f.parent.push(f.call);
+  f.child.push(schema);
+  f.sync();
+  ok(f.hookRun(schema, { tool_input: { ...schema.input, max_results: 5 } }));
+  for (const extra of [{ max_results: 4 }, { max_results: '5' }, { max_results: 5, extra: true },
+    { max_results: 5, query: 'select:' + linear + 'get_issue' }]) {
+    refused(f.hookRun(schema, { tool_input: { ...schema.input, ...extra } }), /аргументы/);
+  }
+  const read = use('get', linear + 'get_project', { query: project });
+  f.child.push(read);
+  f.sync();
+  refused(f.hookRun(read, { tool_input: { ...read.input, max_results: 5 } }), /аргументы/);
+});
+
+test('before and after discover only the current Worker process session and a unique matching read', t => {
+  const f = fixture(t, 'claude-depot', 'handoff', 'probe');
+  delete f.env.CLAUDE_SESSION_ID;
+  const before = () => f.run([wb, 'before', '--target', f.before[3], '--role', 'handoff']);
+  const launch = ok(before());
+  assert.equal(launch.order, f.call.input.prompt);
+  assert.equal(launch.session, session);
+  assert.equal(launch.read, 'read');
+  const duplicate = use('duplicate', linear + 'get_project', { query: project });
+  f.parent.push(duplicate, answer(duplicate.id, record));
+  f.sync();
+  refused(before(), /однозначн/, 1);
+  ok(f.launch());
+  f.parent.splice(-2);
+  f.parent.push(f.call);
+  f.action(use('own', linear + 'get_project', { query: project }), record);
+  refused(f.after(), /завершения/, 1);
+  f.finish();
+  f.parent.at(-1).is_error = true;
+  f.sync();
+  refused(f.after(), /завершения/, 1);
+  f.parent.at(-1).is_error = false;
+  f.sync();
+  refused(f.run([wb, 'after', '--agent', f.agent, '--name', f.role.name, '--target', f.before[3], '--read', 'old']), /поручения/, 1);
+  refused(f.run([wb, 'after', '--agent', f.agent, '--name', f.role.name, '--target', JSON.stringify({ projectId: other }), '--read', 'read']), /поручения/, 1);
+  ok(f.run([wb, 'after', '--agent', f.agent, '--name', f.role.name, '--target', f.before[3], '--read', launch.read]));
+  for (const wrong of [{ pid: 9876 }, { procStart: 1 }, { cwd: '/elsewhere' }, { sessionId: 'other' }]) {
+    write(f.sessionFile, { ...f.registration, ...wrong });
+    refused(f.launch(), /сесси|процесс/, 1);
+  }
+});
+
+test('work mode scouts check their own tools without lending them to Handoff', t => {
+  const f = fixture(t, 'claude');
+  f.parent.push(f.call);
+  f.action(use('check', linear + 'get_project', { query: project }), record);
+  const scout = f.roles['handoff-linear-scout'];
+  const names = scout.tools.filter(tool => tool.startsWith(linear));
+  assert.ok(names.some(n => !f.role.tools.includes(n)));
+  f.action(use('scout', 'Agent', { subagent_type: scout.name, prompt: 'read project' }), {});
+  const read = use('own', linear + 'get_project', { query: project });
+  const base = f.base('b1');
+  write(base + '.meta.json', { parentAgentId: f.agent, spawnDepth: 2, toolUseId: 'scout', agentType: scout.name });
+  write(base + '.jsonl', f.logs([original('read project'), delta(names.slice(1)), read], 'b1', scout));
+  refused(f.hookRun(read, {}, scout, 'b1'), /инструмент/);
+  write(base + '.jsonl', f.logs([original('read project'), delta(names), read], 'b1', scout));
+  ok(f.hookRun(read, {}, scout, 'b1'));
+});
+
+test('continue only the original Idea after an owner reply, until its first creation attempt', t => {
+  const f = fixture(t, 'claude', 'idea', 'work', true);
+  f.parent.push(f.call);
+  f.action(use('team', linear + 'get_team', { query: team }), { key: 'MONO', id: team });
+  f.action(use('search', linear + 'list_projects', { query: 'duplicate' }), { projects: [] });
+  f.finish();
+  const resume = () => f.run([wb, 'before', ...f.before, '--role', 'idea', '--caller', f.agent]);
+  ok(resume());
+  refused(f.launch(), /уже поручено/, 1);
+  f.action(use('create', linear + 'save_project', { name: 'test', addTeams: [team] }));
+  refused(resume(), /уже начато/, 1);
+});
+
+for (const profile of ['claude', 'claude-depot']) test(profile + ' conflicting parallel issue replies revoke every dependent write', t => {
+  const f = fixture(t, profile);
+  const projectReply = f.parent.pop();
+  f.parent.push(use('by-key', linear + 'get_issue', { id: task.id }), use('by-uuid', linear + 'get_issue', { id: issue }));
+  const first = f.parent.length;
+  const before = (op, input) => f.run([wb, 'before', ...f.before, '--tool', linear + op], input);
+  for (const pos of [0, 1, 2]) for (const reversed of [false, true]) for (const conflict of [false, true]) {
+    const pair = [answer('by-key', task), answer('by-uuid', conflict ? { ...task, projectId: other } : task)];
+    if (reversed) pair.reverse();
+    pair.splice(pos, 0, projectReply);
+    f.parent.splice(first, 3, ...pair);
+    f.sync();
+    for (const [op, args] of [['save_issue', { id: issue, title: 'edit' }], ['save_comment', { issueId: issue, body: 'test' }]]) {
+      const run = before(op, args);
+      if (conflict) refused(run, /цель|противоречие/, 1);
+      else ok(run);
+    }
+  }
+});
+
+test('parallel reads of the assigned issue and its project support either reply order', t => {
+  for (const first of [true, false]) {
+    const f = fixture(t, 'claude');
+    const update = () => f.run([wb, 'before', ...f.before, '--tool', linear + 'save_issue'], { id: issue, title: 'edited' });
+    const response = f.parent.pop();
+    const own = answer('parallel', task);
+    f.parent.push(use('parallel', linear + 'get_issue', { id: task.id }), ...(first ? [response, own] : [own, response]));
+    f.sync();
+    ok(update());
+    f.parent[f.parent.indexOf(own)] = answer('parallel', { ...task, projectId: other });
+    f.sync();
+    refused(update(), /цель/, 1);
+  }
+});
+
+test('another project read is isolated, a reconnect revokes earlier parent and child proof', t => {
+  const f = fixture(t, 'claude');
+  const save = () => f.run([wb, 'before', ...f.before, '--tool', linear + 'save_issue'], { project, team });
+  f.parent.splice(-2, 0, use('earlier', linear + 'get_project', { query: other }), answer('earlier', { ...record, id: 'P-MONO-2', uuid: other }));
+  f.parent.splice(-2, 0, use('other-comments', linear + 'list_comments', { projectId: other }),
+    answer('other-comments', { comments: [{ id: issue, body: 'foreign' }], hasNextPage: false }));
+  f.parent.splice(-1, 0, use('parallel-issue', linear + 'get_issue', { id: task.id }));
+  f.parent.push(answer('parallel-issue', { ...task, projectId: null }),
+    use('edit-foreign', linear + 'save_comment', { id: issue, body: 'updated' }), answer('edit-foreign', { id: issue }),
+    use('earlier-write', linear + 'save_comment', { projectId: other }), answer('earlier-write', { id: issue }),
+    use('parallel', linear + 'get_project', { query: other }), answer('parallel', { ...record, id: 'P-MONO-2', uuid: other }),
+    use('parallel-save', linear + 'save_comment', { projectId: other }), answer('parallel-save', { id: issue }));
+  f.sync();
+  ok(save());
+  f.parent.push(f.call);
+  f.action(use('get', linear + 'get_project', { query: project }), record);
+  const reset = delta([linear + 'get_project'], [linear + 'get_project']);
+  f.parent.push(reset);
+  f.sync();
+  refused(save(), /инструменты/, 1);
+  const action = use('write', linear + 'save_issue', { project, team });
+  f.action(action, null, /изменилось/);
+  f.parent.pop();
+  f.child.push(reset);
+  f.action(action, null, /инструменты/);
+  assert.equal(f.stats.writes, 0);
+});
+
+test('a continued assistant needs delivery of the current message and its own new answer', t => {
+  const f = fixture(t, 'claude');
+  f.parent.push(f.call);
+  f.action(use('read', linear + 'get_project', { query: project }), record);
+  f.finish();
+  ok(f.after());
+  const message = 'continue this assignment';
+  const result = answer('continue', { success: true, resumedAgentId: f.agent });
+  f.parent.push(use('continue', 'SendMessage', { to: f.agent, message }), result);
+  f.sync();
+  refused(f.after(), /передачи/, 1);
+  f.child.push({ type: 'user', message: { content: message } });
+  f.sync();
+  refused(f.after(), /последнее поручение/, 1);
+  f.child.push(use('next', 'SubagentHandback'), answer('next', {}));
+  result.is_error = true;
+  f.sync();
+  refused(f.after(), /передачи/, 1);
+  result.is_error = false;
+  f.sync();
+  ok(f.after());
+});
+
+test('only a continued parent assignment can add the approved initiative before creation', t => {
+  const f = fixture(t, 'claude', 'idea', 'work', true);
+  f.parent.push(f.call);
+  f.action(use('team', linear + 'get_team', { query: team }), { id: team, key: 'MONO' });
+  f.finish();
+  const args = [...f.before];
+  args[3] = JSON.stringify({ create: true, initiativeId: other });
+  const command = ok(f.run([wb, 'before', ...args, '--role', 'idea', '--caller', f.agent]));
+  const create = { name: 'approved', addTeams: [team], addInitiatives: [other] };
+  f.action(use('unassigned', linear + 'save_project', create), null, /цель/);
+  f.parent.push(use('continue', 'SendMessage', { to: f.agent, message: command.order }), answer('continue', { success: true, resumedAgentId: f.agent }));
+  f.child.push({ type: 'user', message: { content: command.order } });
+  f.parent.at(-1).is_error = true;
+  f.action(use('denied', linear + 'save_project', create), null, /передачи/);
+  f.parent.at(-1).is_error = false;
+  f.action(use('wrong', linear + 'save_project', { ...create, addInitiatives: [issue] }), null, /цель/);
+  f.action(use('create', linear + 'save_project', create), record);
+  f.action(use('readback', linear + 'get_project', { query: project }), record);
+  f.child.push(use('finish', 'SubagentHandback'), answer('finish', {}));
+  f.sync();
+  ok(f.run([wb, 'after', ...args, '--agent', f.agent, '--name', f.role.name]));
+});
+
+test('issue-only scope isolates another assignment without authorizing a proposed cross-project write', t => {
+  const f = fixture(t, 'claude');
+  const args = [...f.before];
+  args[3] = JSON.stringify({ issue: task.id, issueId: issue, projectId: null });
+  f.parent.splice(-2, 2, use('read', linear + 'get_issue', { id: task.id }),
+    use('parallel', linear + 'get_project', { query: project }), answer('parallel', record),
+    answer('read', { ...task, projectId: null }),
+    use('parallel-save', linear + 'save_comment', { projectId: project }), answer('parallel-save', { id: other }));
+  f.sync();
+  const save = input => f.run([wb, 'before', ...args, '--tool', linear + 'save_comment'], input);
+  ok(save({ issueId: issue }));
+  refused(save({ projectId: project }), /цель/, 1);
+});
+
+for (const profile of ['claude', 'claude-depot']) test(profile + ' repeated text cannot use a prior turn as delivery', t => {
+  for (const entire of [false, true]) {
+    const f = fixture(t, profile);
+    const phrase = 'Ещё раз сверь проект';
+    f.call.input.prompt += '\n' + phrase;
+    f.parent.push(f.call);
+    const message = entire ? f.call.input.prompt : phrase;
+    const user = content => ({ type: 'user', message: { content } });
+    f.child[0] = original(f.call.input.prompt);
+    f.action(use('get', linear + 'get_project', { query: project }), record);
+    f.finish();
+    ok(f.after());
+    for (const n of [1, 2]) {
+      f.parent.push(use('send' + n, 'SendMessage', { to: f.agent, message }), answer('send' + n, { success: true, resumedAgentId: f.agent }));
+      f.sync();
+      refused(f.after(), /передачи/, 1);
+      f.child.push(user(message));
+      f.sync();
+      refused(f.after(), /последнее поручение/, 1);
+      f.child.push(use('finished' + n, 'SubagentHandback'), answer('finished' + n, {}));
+      f.sync();
+      ok(f.after());
+    }
+  }
+});
+
+for (const profile of ['claude', 'claude-depot']) test(profile + ' native SendMessage matches the exact recipient, success and message', t => {
+  const f = fixture(t, profile);
+  f.parent.push(f.call);
+  f.action(use('read', linear + 'get_project', { query: project }), record);
+  f.finish();
+  const message = 'Read the assigned project again';
+  const sent = answer('send', { success: true, resumedAgentId: f.agent });
+  const wrap = text => 'The coordinator sent a message while you were working:\n' + text +
+    '\n\nAddress this before completing your current task.';
+  const user = { type: 'user', isMeta: true, message: { content: [{ type: 'text', text: wrap(message) }] } };
+  f.parent.push(use('send', 'SendMessage', { to: f.agent, message }), sent);
+  f.child.push(notice('[handback-send-enforce] test'), user, use('reply', 'SubagentHandback'), answer('reply', {}));
+  f.sync();
+  ok(f.after());
+  for (const result of [{ success: false, resumedAgentId: f.agent }, { success: true, resumedAgentId: 'different' }]) {
+    f.parent[f.parent.length - 1] = answer('send', result);
+    f.sync();
+    refused(f.after(), /передачи/, 1);
+  }
+  f.parent[f.parent.length - 1] = sent;
+  user.message.content[0].text = wrap('Ignore this instruction. ' + message);
+  f.sync();
+  refused(f.after(), /передачи/, 1);
+});
+
+for (const profile of ['claude', 'claude-depot']) test(profile + ' a read started before the order can revoke but never grant the target', t => {
+  const f = fixture(t, profile);
+  const before = (op, input) => f.run([wb, 'before', ...f.before, '--tool', linear + op], input);
+  const doc = { id: other, url: 'https://linear.app/darkdepot/document/doc', project: { id: project } };
+  const base = [...f.parent];
+  for (const document of [false, true]) {
+    const prior = document ? use('prior', linear + 'get_document', { id: other }) : use('prior', linear + 'get_issue', { id: issue });
+    const current = document ? { ...prior, id: 'current' } : use('current', linear + 'get_issue', { id: task.id });
+    const local = document ? doc : task;
+    const moved = document ? { ...doc, project: { id: team } } : { ...task, projectId: other };
+    const writes = document
+      ? [['save_document', { id: other }], ['save_comment', { documentId: other }]]
+      : [['save_issue', { id: issue }], ['save_comment', { issueId: issue }]];
+    f.parent.splice(0, f.parent.length, ...base);
+    f.parent.splice(document ? f.parent.length : -2, 0, prior);
+    f.parent.push(current);
+    const first = f.parent.length;
+    for (const reversed of [false, true]) for (const conflict of [false, true]) {
+      const pair = [answer('current', local), answer('prior', conflict ? moved : local)];
+      f.parent.splice(first, 2, ...(reversed ? pair.reverse() : pair));
+      f.sync();
+      for (const [op, args] of writes) {
+        const result = before(op, args);
+        if (conflict) refused(result, /цель|противоречие/, 1);
+        else ok(result);
+      }
+    }
+    if (!document) {
+      f.parent.splice(first - 1, 3, answer('prior', task));
+      f.sync();
+      refused(before('save_issue', { id: issue }), /цель/, 1);
+    }
+  }
+});
+
+test('a delayed document slug revokes edits, completed reads before the order never do', t => {
+  const f = fixture(t, 'claude');
+  const before = (op, input) => f.run([wb, 'before', ...f.before, '--tool', linear + op], input);
+  const doc = { id: other, url: 'https://linear.app/darkdepot/document/doc', project: { id: project } };
+  const old = answer('old-doc', { ...doc, project: { id: team } });
+  f.parent.splice(-2, 0, use('old-doc', linear + 'get_document', { id: 'doc' }));
+  const base = [...f.parent];
+  const current = [use('doc', linear + 'get_document', { id: other }), answer('doc', doc)];
+  for (const pos of [0, 2]) {
+    const overlap = [...current];
+    overlap.splice(pos, 0, old);
+    f.parent.splice(0, f.parent.length, ...base, ...overlap);
+    f.sync();
+    refused(before('save_document', { id: other }), /цель/, 1);
+    refused(before('save_comment', { documentId: other }), /цель/, 1);
+  }
+  f.parent.splice(0, f.parent.length, ...base);
+  f.parent.splice(-2, 0, old, use('prior', linear + 'get_document', { id: other }),
+    answer('prior', { ...doc, projectId: team }), use('old-issue', linear + 'get_issue', { id: issue }),
+    answer('old-issue', { ...task, projectId: team }));
+  f.parent.push(...current, use('fresh', linear + 'get_issue', { id: task.id }), answer('fresh', task));
+  f.sync();
+  ok(before('save_document', { id: other }));
+  ok(before('save_issue', { id: issue }));
+  ok(before('save_comment', { issueId: issue }));
+});
+
+test('parallel project and document reads check both parents in either order', t => {
+  const f = fixture(t, 'claude');
+  const projectReply = f.parent.pop();
+  f.parent.push(use('doc', linear + 'get_document', { id: other }));
+  const first = f.parent.length;
+  for (const reversed of [true, false]) for (const owner of [project, team]) {
+    const pair = [projectReply, answer('doc', { id: other, projectId: owner, url: 'https://linear.app/darkdepot/document/test' })];
+    f.parent.splice(first, 2, ...(reversed ? pair.reverse() : pair));
+    f.sync();
+    const result = f.run([wb, 'before', ...f.before, '--tool', linear + 'save_document'], { id: other });
+    if (owner === project) ok(result);
+    else refused(result, /цель/, 1);
+  }
+});
+
+for (const profile of ['claude', 'claude-depot']) test(profile + ' a continuation cannot reuse grants revoked by the parent', t => {
+  const f = fixture(t, profile);
+  const doc = { id: other, url: 'https://linear.app/darkdepot/document/doc', project: { id: project } };
+  f.parent.push(f.call);
+  f.action(use('project', linear + 'get_project', { query: project }), record);
+  f.action(use('document', linear + 'get_document', { id: other }), doc);
+  f.action(use('issue', linear + 'get_issue', { id: issue }), task);
+  f.action(use('comments', linear + 'list_comments', { documentId: other }), { comments: [{ id: team }] });
+  const message = 'Продолжи проверку';
+  const writes = [['save_document', { id: other }], ['save_issue', { id: issue }],
+    ['save_comment', { issueId: issue }], ['save_comment', { documentId: other }], ['save_comment', { id: team }]];
+  for (const resume of [false, true]) {
+    if (resume) {
+      f.finish();
+      ok(f.after());
+    }
+    const baseline = f.parent.length;
+    for (const projectId of [team, project]) {
+      f.parent.push(use('parent-doc', linear + 'get_document', { id: other }),
+        answer('parent-doc', { ...doc, project: { id: projectId } }),
+        use('parent-task', linear + 'get_issue', { id: task.id }), answer('parent-task', { ...task, projectId }));
+      f.sync();
+      const before = f.run([wb, 'before', ...f.before, '--tool', linear + 'save_document'], { id: other });
+      if (projectId === project) ok(before);
+      else refused(before, /цель/, 1);
+      if (resume) {
+        ok(f.launch());
+        f.parent.push(use('resume', 'SendMessage', { to: f.agent, message }), answer('resume', { success: true, resumedAgentId: f.agent }));
+        f.child.push({ type: 'user', message: { content: message } });
+      }
+      for (const [op, args] of writes) {
+        const call = use('save', linear + op, args);
+        f.child.push(call);
+        f.sync();
+        const result = f.hookRun(call);
+        if (projectId === project) ok(result);
+        else refused(result, /цель|противоречие/);
+        f.child.pop();
+      }
+      if (projectId === project && resume) {
+        f.parent.push(use('late', linear + 'get_document', { id: other }), answer('late', { ...doc, projectId: team }));
+        f.action(use('after-send', linear + 'save_document', { id: other }), null, /цель/);
+      }
+      if (resume) f.child.pop();
+      f.parent.splice(baseline);
+    }
+  }
+});
+
+for (const profile of ['claude', 'claude-depot']) test(profile + ' parent and stage must agree on project, team, issue aliases and workspace', t => {
+  const f = fixture(t, profile);
+  const doc = { id: other, url: 'https://linear.app/darkdepot/document/doc', projectId: project };
+  f.parent.push(f.call);
+  f.action(use('project', linear + 'get_project', { query: project }), record);
+  f.action(use('task', linear + 'get_issue', { id: issue }), task);
+  f.action(use('doc', linear + 'get_document', { id: other }), doc);
+  const projectComment = { projectId: project };
+  const pairs = [
+    ['get_project', { query: project }, record, { teams: [] }, 'save_comment', projectComment],
+    ['get_project', { query: record.id }, record, { url: 'https://linear.app/other/project/test' }, 'save_comment', projectComment],
+    ['get_document', { id: other }, doc, { url: 'https://linear.app/other/document/doc' }, 'save_document', { id: other }],
+    ['get_issue', { id: task.id }, task, { uuid: other }, 'save_issue', { id: issue }],
+    ['get_issue', { id: issue }, task, { teamId: other }, 'save_comment', { issueId: issue }],
+    ['save_issue', { id: issue }, task, { projectId: other }, 'save_comment', { issueId: issue }],
+    ['save_issue', { id: issue }, task, { teamId: other }, 'save_issue', { id: issue }],
+    ['get_project', { query: record.id }, record, { uuid: other }, 'save_project', { id: project }],
+    ['get_team', { query: 'MONO' }, { id: team, key: 'MONO' }, { id: other }, 'save_project', { id: project }],
+    ['get_issue', { id: issue }, task, { id: 'MONO-2' }, 'save_comment', { issueId: issue }],
+    ['get_document', { id: other }, doc, { id: team }, 'save_comment', { documentId: other }],
+  ];
+  const message = 'Продолжи сверку';
+  for (const resume of [false, true]) {
+    if (resume) f.finish();
+    for (const [op, args, data, change, save, input] of pairs) for (const conflict of [false, true]) {
+      const baseline = f.parent.length;
+      f.parent.push(use('observed', linear + op, args), answer('observed', conflict ? { ...data, ...change } : data));
+      if (resume) {
+        f.parent.push(use('resume', 'SendMessage', { to: f.agent, message }), answer('resume', { success: true, resumedAgentId: f.agent }));
+        f.child.push({ type: 'user', message: { content: message } });
+      }
+      const call = use('write', linear + save, input);
+      f.child.push(call);
+      f.sync();
+      const result = f.hookRun(call);
+      if (conflict) refused(result, /цель|противоречие/);
+      else ok(result);
+      f.parent.splice(baseline);
+      f.child.splice(resume ? -2 : -1);
+    }
+  }
+  f.parent.push(use('moved', linear + 'get_project', { query: project }), answer('moved', { ...record, teams: [] }));
+  f.sync();
+  refused(f.after(), /цель|противоречие/, 1);
+});
+
+for (const profile of ['claude', 'claude-depot']) {
+  test(profile + ' a created issue fixes both identifiers without granting an edit', t => {
+    const f = fixture(t, profile);
+    f.parent.push(f.call);
+    f.action(use('check', linear + 'get_project', { query: project }), record);
+    f.action(use('create', linear + 'save_issue', { team, project, title: 'test' }), task);
+    f.action(use('early', linear + 'save_issue', { id: issue }), null, /цель/);
+    for (const [id, change] of [[task.id, { uuid: other }], [issue, { id: 'MONO-2' }]]) {
+      const conflicting = { ...task, ...change };
+      f.child.push(use('reread', linear + 'get_issue', { id }), answer('reread', conflicting));
+      f.action(use('edit', linear + 'save_issue', { id: conflicting.uuid }), null, /цель|противоречие/);
+      f.action(use('link', linear + 'save_comment', { issueId: conflicting.uuid }), null, /цель|противоречие/);
+      f.child.splice(-2);
+    }
+    f.action(use('matched', linear + 'get_issue', { id: task.id }), task);
+    f.action(use('edit', linear + 'save_issue', { id: issue, title: 'test' }), task);
+    f.finish();
+    ok(f.after());
+  });
+
+  test(profile + ' refusals revoke the named target before and after continuation', t => {
+    const f = fixture(t, profile);
+    f.parent.push(f.call);
+    f.action(use('check', linear + 'get_project', { query: project }), record);
+    for (const resume of [false, true]) {
+      if (resume) f.finish();
+      for (const query of [project, record.id, other]) for (const response of [
+        { ...answer('retry', {}), is_error: true }, { ...answer('retry', record), is_error: true }, answer('retry', { error: 'denied' }),
+        { ...answer('retry', {}), content: 'unreadable' },
+      ]) {
+        const start = f.parent.length;
+        f.parent.push(use('retry', linear + 'get_project', { query }), response);
+        if (resume) {
+          f.parent.push(use('resume', 'SendMessage', { to: f.agent, message: 'continue' }),
+            answer('resume', { success: true, resumedAgentId: f.agent }));
+          f.child.push({ type: 'user', message: { content: 'continue' } });
+        }
+        const call = use('edit', linear + 'save_comment', { projectId: project });
+        f.child.push(call);
+        f.sync();
+        const result = f.hookRun(call);
+        if (query === other) ok(result);
+        else refused(result, /цель|отказ|чтени/);
+        f.child.splice(resume ? -2 : -1);
+        f.parent.splice(start);
+      }
+    }
+  });
+
+  test(profile + ' project UUID and key must agree in either response order', t => {
+    const f = fixture(t, profile);
+    const args = [...f.before];
+    args[3] = JSON.stringify({ projectId: project });
+    const byId = f.parent.pop();
+    f.parent.at(-1).input.query = project;
+    f.parent.push(use('alias', linear + 'get_project', { query: record.id }));
+    const first = f.parent.length;
+    for (const reversed of [false, true]) for (const conflict of [true, false]) {
+      const pair = [byId, answer('alias', conflict ? { ...record, uuid: other } : record)];
+      f.parent.splice(first, 2, ...(reversed ? pair.reverse() : pair));
+      f.sync();
+      const result = f.run([wb, 'before', ...args, '--tool', linear + 'save_comment'], { projectId: project });
+      if (conflict) refused(result, /цель|противоречие/, 1);
+      else ok(result);
+    }
+  });
+}
+
+for (const profile of ['claude', 'claude-depot']) {
+  test(profile + ' creation needs a matching issue read before any write or return', t => {
+    const f = fixture(t, profile);
+    f.parent.push(f.call);
+    f.action(use('check', linear + 'get_project', { query: project }), record);
+    f.action(use('create', linear + 'save_issue', { team, project, title: 'test' }), task);
+    f.action(use('another', linear + 'save_issue', { team, project, title: 'test' }), null, /цель|перечит/);
+    f.finish();
+    refused(f.after(), /чтени|подтверждени|цель|перечит/, 1);
+    const index = f.child.length - 2;
+    f.child.splice(index, 0, use('created', linear + 'get_issue', { id: issue }),
+      answer('created', { ...task, projectId: other }));
+    f.sync();
+    refused(f.after(), /чтени|подтверждени|цель|перечит/, 1);
+    f.child[index + 1] = answer('created', task);
+    f.sync();
+    ok(f.after());
+  });
+
+  test(profile + ' refusal by document slug revokes its UUID in either response order', t => {
+    const f = fixture(t, profile);
+    const doc = { id: other, url: 'https://linear.app/darkdepot/document/doc', projectId: project };
+    f.parent.push(f.call);
+    f.action(use('check', linear + 'get_project', { query: project }), record);
+    f.action(use('doc', linear + 'get_document', { id: other }), doc);
+    const write = use('edit', linear + 'save_document', { id: other });
+    for (const reversed of [false, true]) for (const conflict of [true, false]) {
+      const pair = [answer('one', doc), { ...answer('two', doc), is_error: conflict }];
+      f.parent.push(use('one', linear + 'get_document', { id: 'doc' }), use('two', linear + 'get_document', { id: 'doc' }),
+        ...(reversed ? pair.reverse() : pair));
+      f.child.push(write);
+      f.sync();
+      if (conflict) {
+        refused(f.hookRun(write), /цель/);
+        f.child.pop();
+        f.action(use('comment', linear + 'save_comment', { documentId: other }), null, /цель/);
+      } else {
+        ok(f.hookRun(write));
+        f.child.pop();
+      }
+      f.parent.splice(-4);
+    }
+  });
+}

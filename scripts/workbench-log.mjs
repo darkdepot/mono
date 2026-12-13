@@ -1,0 +1,443 @@
+// Native Claude evidence. Only assistant tool_use and its matching user
+// tool_result can change state. Never search in prompts or returned prose.
+import { isDeepStrictEqual } from 'node:util';
+import { commentPages, failedResponse, isWrite, linearScope, listedResources, sameAsset, uuid } from './workbench-linear.mjs';
+
+export const need = (ok, reason) => { if (!ok) throw new Error(reason); };
+const linear = 'mcp__linear__';
+// Real continuations also carry isMeta. Text and isMeta alone must
+// never hide an instruction or grant publication rights.
+export const hostNotice = row => row.rowSource === 'harness' && row.isMeta === true;
+export function userText(row) {
+  if (row.type !== 'user' || hostNotice(row)) return '';
+  const body = row.message?.content;
+  if (typeof body === 'string') return body;
+  return Array.isArray(body) ? body.filter(p => p.type === 'text').map(p => p.text).join('\n') : '';
+}
+
+const calls = row => Array.isArray(row.message?.content) ? row.message.content : [];
+const resultText = value => {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value) && value.length === 1 && value[0].type === 'text') return value[0].text;
+  throw new Error('неоднозначный ответ Linear');
+};
+
+// Native tool results can be plain text. Do not treat an explicit
+// delivery refusal in a structured receipt as a successful handback.
+export function successfulHandback(reply, requireDelivery = false) {
+  if (!reply || reply.is_error) return false;
+  const text = resultText(reply.content);
+  if (!text?.trim()) return false;
+  try {
+    const data = JSON.parse(text);
+    return !failedResponse(data) && data.delivered !== false &&
+      (!requireDelivery || data.success === true || data.delivered === true);
+  } catch { return !requireDelivery; }
+}
+
+export function timeline(rows, session, cwd, agentId) {
+  const tools = new Set(), agents = new Set(), ids = new Set(), results = new Set();
+  const events = [];
+  for (const row of rows) {
+    const delta = row.type === 'attachment' ? row.attachment : row;
+    const listing = delta?.type === 'agent_listing_delta', catalog = delta?.type === 'deferred_tools_delta';
+    if (!listing && !catalog && !['assistant', 'user'].includes(row.type)) continue;
+    need((row.sessionId ?? row.session_id) === session && row.cwd === cwd && (row.agentId ?? undefined) === agentId,
+      'другая сессия, папка или помощник в журнале');
+    if (listing || catalog) {
+      const added = listing ? delta.addedTypes : delta.addedNames;
+      const removed = listing ? delta.removedTypes : delta.removedNames;
+      const set = listing ? agents : tools;
+      need(Array.isArray(added) && Array.isArray(removed) && [...added, ...removed].every(v => typeof v === 'string'),
+        'не удалось сверить изменения каталога');
+      if (catalog && removed.some(name => name.startsWith(linear))) events.push({ type: 'disconnect' });
+      for (const name of removed) set.delete(name);
+      for (const name of added) {
+        need((!set.has(name) && !removed.includes(name)) || !name.startsWith('mono-mono-wb-'), 'неоднозначное определение роли');
+        set.add(name);
+      }
+      continue;
+    }
+    if (agentId && userText(row).trim()) events.push({ type: 'instruction' });
+    for (const part of calls(row)) {
+      if (row.type === 'assistant' && part.type === 'tool_use') {
+        need(part.id && !ids.has(part.id) && row.message.model !== '<synthetic>', 'неоднозначный вызов');
+        ids.add(part.id);
+        events.push({ ...part, tools: new Set(tools), agents: new Set(agents), row });
+      } else if (row.type === 'user' && part.type === 'tool_result') {
+        need(part.tool_use_id && !results.has(part.tool_use_id), 'неоднозначный результат вызова');
+        results.add(part.tool_use_id);
+        events.push({ ...part, row });
+      }
+    }
+  }
+  return { rows, events, tools, agents };
+}
+
+export function exactCall(log, id, input) {
+  const index = log.events.findIndex(event => event.type === 'tool_use' && event.id === id);
+  if (index === -1) throw Object.assign(new Error('текущий вызов ещё не появился в журнале'), { pending: true });
+  const call = log.events[index];
+  if (input) {
+    // Workbench supplies this one default to the hook after logging ToolSearch.
+    const implicit = call.name === 'ToolSearch' && !Object.hasOwn(call.input, 'max_results') &&
+      input.tool_input?.max_results === 5;
+    const expected = implicit ? { ...call.input, max_results: 5 } : call.input;
+    need(call.name === input.tool_name && isDeepStrictEqual(expected, input.tool_input) &&
+      !log.events.some(event => event.tool_use_id === id), 'аргументы или имя текущего вызова изменились');
+  }
+  return { call, prior: log.events.slice(0, index) };
+}
+
+export function available(catalog, role, nested = false) {
+  need(catalog.agents.has(role.name), 'нет точного имени в списке вызывающей стороны');
+  // Stages cannot see their scouts' private catalog. The scout must
+  // prove its own required operations before its very first action.
+  if (!nested) requireTools(catalog, role);
+}
+
+export function requireTools(catalog, role) {
+  for (const name of role.tools) {
+    if (name.startsWith('mcp__') && !role.optionalTools.includes(name)) {
+      need(catalog.tools.has(name), 'нет обязательного инструмента ' + name);
+    }
+  }
+}
+
+export function helper(call, role, nested = false) {
+  const args = call.input;
+  need(['Agent', 'Task'].includes(call.name) && args.subagent_type === role.name &&
+    !['model', 'effort', 'resume', 'isolation', 'mode'].some(key => Object.hasOwn(args, key)),
+  'чужой помощник или переопределение запуска');
+  available(call, role, nested);
+}
+
+function search(call, role, ready, initial) {
+  const query = call.input.query;
+  need(typeof query === 'string' && query.startsWith('select:'), 'нужна точная загрузка схемы ToolSearch');
+  for (const name of query.slice(7).split(',')) {
+    need(role.tools.includes(name) && call.tools.has(name) &&
+      (ready || name === linear + initial),
+    'схема инструмента вне поручения');
+  }
+}
+
+// Recognize only the QA recipe. No shell execution in the hook. Neither
+// signed headers nor the upload URL are returned from this replay.
+function putCommand(video, { url, headers }) {
+  need(video && headers && typeof headers === 'object' && !Array.isArray(headers), 'нет параметров передачи QA');
+  const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+  return ['curl -fsS -X PUT --data-binary', quote('@' + video),
+    ...Object.entries(headers).map(([k, v]) => '-H ' + quote(k + ': ' + v)),
+    "-o /dev/null -w '%{http_code}'", quote(url)].join(' ');
+}
+
+// Keep every QA write linked to its own receipt until the end of replay.
+// Reading first does not mean a late, contradictory receipt can be ignored.
+function receiptId(write, id) {
+  if (id == null) return;
+  need(uuid(id) && (!write.returnedId || id === write.returnedId),
+    'противоречие в идентификаторе записи QA');
+  write.returnedId = id;
+}
+
+function reconcileWrites(writes, uncertain, op, data, pages, launch) {
+  for (const [key, write] of writes) {
+    const comment = write.name === linear + 'save_comment';
+    let matches;
+    if (comment && op === 'list_comments' && pages.complete()) {
+      matches = [...pages.items].filter(([id, body]) => id === write.returnedId || body.includes(launch.id))
+        .map(([id, body]) => ({ id, body }));
+    } else if (!comment && op === 'get_issue' && listedResources(data)) {
+      matches = data.attachments?.filter(a => a.id === write.returnedId ||
+        sameAsset(write.input.assetUrl, a.url) || a.title === write.input.title);
+    } else continue;
+    if (!matches?.length) continue;
+    const item = matches[0];
+    need(matches.length === 1 && item.id && (comment ? item.body === write.input.body :
+      sameAsset(write.input.assetUrl, item.url) && item.title === write.input.title), 'противоречие при сверке записи QA');
+    receiptId(write, item.id);
+    write.observed = true;
+    uncertain.delete(key);
+  }
+}
+
+// Only observations available when a particular instruction was sent
+// apply to that turn. These may revoke, never grant, a child's permission.
+export function parentReads(events, read, instructions) {
+  const calls = new Map(), turns = [];
+  const relevant = new Set(['get_team', 'get_project', 'get_issue', 'get_document', 'save_issue', 'list_comments']);
+  let started = read === null, observations = [];
+  for (const event of events) {
+    if (event === instructions[turns.length]) {
+      turns.push(observations);
+      observations = [];
+    }
+    if (event.id === read) started = true;
+    if (event.name?.startsWith(linear) && relevant.has(event.name.slice(linear.length))) calls.set(event.id, event);
+    const call = calls.get(event.tool_use_id);
+    if (!started || !call) continue;
+    let data;
+    try { data = JSON.parse(resultText(event.content)); } catch { /* revoke the exact failed read */ }
+    observations.push([call.name.slice(linear.length), call.input, event.is_error || failedResponse(data) ? null : data]);
+  }
+  return { turns, concurrent: observations };
+}
+
+// Replaying through the *current* call prevents a later response authorizing
+// an earlier action. The parent starts at the exact read named in its order.
+export function replay(events, { target, id, role, read, turns = [], concurrent = [], bundle, complete = false, mayGreet = false, launch, publicationBody, checkPut, reconcile = false }) {
+  const parent = id === 'orchestrator';
+  const linked = parent || role.tools.some(name => name.startsWith(linear));
+  const scope = linked && linearScope(target, id, launch, publicationBody);
+  let put, prepared, transfer, uploaded = false;
+  const ready = () => !linked || scope.ready();
+  const searches = new Set(), transfers = new Set(), failedReads = new Set();
+  const pending = new Map(), uncertain = new Map(), earlier = new Map(), writes = new Map();
+  const recovery = call => {
+    const op = call.name.slice(linear.length);
+    return id === 'qa' && ['save_comment', 'create_attachment_from_upload'].includes(op);
+  };
+  let started = !parent, used = false, turn = 0;
+  for (const event of events) {
+    // The hook also sees reads completed since the latest instruction.
+    // Never apply them retroactively to the preceding turn.
+    if (linked && !complete && event === events.at(-1)) {
+      for (const observation of concurrent) scope.outside(...observation);
+    }
+    if (event.type === 'instruction') {
+      if (linked) for (const observation of turns[turn++] ?? []) scope.outside(...observation);
+      if (id === 'qa' && linked) {
+        need(!pending.size && !transfer, 'нет ответа предыдущего поручения QA');
+        scope.newTurn();
+        put = prepared = undefined;
+        uploaded = false;
+      }
+      continue;
+    }
+    if (event.type === 'disconnect') {
+      need(!linked || !started, 'изменились инструменты Linear. Начните поручение с нового чтения');
+      continue;
+    }
+    if (event.type === 'tool_result') {
+      if (searches.has(event.tool_use_id)) {
+        need(!event.is_error, 'отказ ToolSearch при загрузке схемы Linear');
+        continue;
+      }
+      if (transfer && event.tool_use_id === transfer) {
+        uploaded = !event.is_error && /^20[014]$/.test(resultText(event.content).trim());
+        transfer = undefined;
+        continue;
+      }
+      const previous = earlier.get(event.tool_use_id);
+      if (previous) {
+        let data;
+        try { data = JSON.parse(resultText(event.content)); } catch { /* failed read */ }
+        scope.outside(previous.name.slice(linear.length), previous.input,
+          event.is_error || failedResponse(data) ? null : data, started);
+        continue;
+      }
+      const call = pending.get(event.tool_use_id) ?? writes.get(event.tool_use_id);
+      if (!call) continue;
+      pending.delete(event.tool_use_id);
+      const op = call.name.slice(linear.length);
+      let data;
+      try { data = JSON.parse(resultText(event.content)); } catch { /* handle unreadable results below */ }
+      // Never swallow a contradictory parent or asset as a retryable error.
+      if (recovery(call)) {
+        scope.destination(op, call.input, data);
+        receiptId(call, data?.id);
+      }
+      if (event.is_error || failedResponse(data) || (recovery(call) && (!data.id ||
+          op === 'create_attachment_from_upload' && !data.url && !data.assetUrl))) {
+        if (recovery(call)) {
+          if (!call.observed) uncertain.set(call.id, call);
+          continue;
+        }
+        if (id === 'qa' && ready() && ['get_issue', 'list_comments'].includes(op)) {
+          scope.invalidateRead(op);
+          failedReads.add(op);
+          continue;
+        }
+        if (parent && (call.reference || ready()) && ['get_project', 'get_issue', 'get_document', 'get_team'].includes(op)) {
+          scope.outside(op, call.input, null);
+          continue;
+        }
+        throw new Error('Linear отказал. Сверьте результат чтением без повторной записи');
+      }
+      // A parallel child read can precede the project result. Validate it
+      // independently. The project must still pass before any write.
+      const assignedIssue = parent && op === 'get_issue' && target.projectId &&
+        (!target.issueId || [target.issueId, target.issue].includes(call.input.id));
+      const assignedDocument = parent && op === 'get_document' && target.projectId && uuid(call.input.id);
+      if (call.reference && !assignedIssue && !assignedDocument) scope.outside(op, call.input, data);
+      else scope.result(op, call.input, data);
+      failedReads.delete(op);
+      if (id === 'qa' && op === 'prepare_attachment_upload') {
+        prepared = call.input;
+        put = putCommand(launch.mainVideo, data.uploadRequest);
+        need(!transfers.has(data.uploadRequest.url), 'повтор ссылки PUT. Получите новую ссылку');
+        transfers.add(data.uploadRequest.url);
+      }
+      if (writes.size) reconcileWrites(writes, uncertain, op, data, scope.pages, launch);
+      continue;
+    }
+    const { name, input } = event;
+    if (!started) {
+      if (target.create && name === linear + 'save_project' && !Object.hasOwn(input, 'id')) {
+        throw new Error('создание уже запрошено. Сначала сверьте состояние без повтора');
+      }
+      if (event.id !== read) {
+        if (name.startsWith(linear) && !isWrite(name.slice(linear.length))) earlier.set(event.id, event);
+        continue;
+      }
+      need(name === linear + scope.initial(), 'нужно собственное чтение встроенного Linear');
+      started = true;
+    }
+    if (parent && !name.startsWith(linear)) continue;
+    if (!parent) {
+      // Native completion is a control message, never a helper or MCP grant.
+      if (name === 'SubagentHandback') {
+        need((ready() || id === 'qa' && !used) && !pending.size, 'нет подтверждения перед возвратом');
+        continue;
+      }
+      used = true;
+      need(role.tools.includes(name), 'операция вне разрешений роли');
+      requireTools(event, role);
+    }
+    if (name === 'ToolSearch') {
+      search(event, role, ready(), linked && scope.initial());
+      if (!ready()) searches.add(event.id);
+    } else if (name.startsWith(linear)) {
+      need(event.tools.has(name), 'инструмент отсутствует в текущем подключении');
+      const op = name.slice(linear.length);
+      if (parent && event.id && isWrite(op) && scope.unrelated(op, input)) continue;
+      if (id === 'qa' && ['list_comments', 'get_issue'].includes(op)) {
+        for (const [key, prior] of pending) if (recovery(prior)) {
+          pending.delete(key);
+          uncertain.set(key, prior);
+        }
+      }
+      need(!uncertain.size || ['get_issue', 'list_comments'].includes(op), 'сначала сверьте исход публикации без повтора');
+      need(!pending.size || (!isWrite(op) && [...pending.values()].every(c => !isWrite(c.name.slice(linear.length)))),
+        'нет результата предыдущего вызова. Перечитайте состояние без повтора');
+      const reference = !(parent && event.id === read) && scope.reference(op, input);
+      need(!reference || bundle?.mode !== 'probe', 'другая цель приватной пробы');
+      if (!reference) scope.check(op, input);
+      if (id === 'qa' && isWrite(op)) need(scope.pages.complete(), 'сначала прочитайте все страницы комментариев QA');
+      if (id === 'qa' && op === 'create_attachment_from_upload') {
+        need(uploaded, 'нет успешной передачи файла QA через PUT');
+        uploaded = false;
+      }
+      if (op === 'prepare_attachment_upload') {
+        put = transfer = undefined;
+        uploaded = false;
+      }
+      const proposed = { ...event, reference };
+      pending.set(event.id, proposed);
+      if (recovery(proposed)) writes.set(event.id, proposed);
+    } else {
+      need(ready() && !pending.size && !uncertain.size, 'сначала подтвердите цель чтением Linear');
+      // The QA recipe is finished by the time a signed destination is
+      // issued. From then on only a freshly prepared PUT needs Bash.
+      // Compare the entire command once, never parse shell syntax.
+      if (id === 'qa' && name === 'Bash' && transfers.size) {
+        need(put, 'повтор передачи PUT без новой подготовки');
+        scope.checkUpload(prepared.title ?? prepared.filename);
+        checkPut(event, prepared);
+        need(input.command === put, 'команда PUT не совпадает с подготовленной передачей QA');
+        need(!input.run_in_background, 'дождитесь передачи файла QA');
+        transfer = event.id;
+        put = undefined;
+      }
+      if (name === 'Agent' || name === 'Task') {
+        need(role.helpers.includes(input.subagent_type), 'чужой помощник');
+        const child = Object.values(bundle.roles).find(r => r.name === input.subagent_type);
+        helper(event, child, true);
+      }
+    }
+  }
+  // Include the parent's independent read-back after the last reply,
+  // especially when confirming the saved QA publication.
+  if (linked && complete) for (const observation of concurrent) scope.verifyParent(...observation);
+  if (complete && !(mayGreet && !used)) {
+    need(!failedReads.size || reconcile, 'не удалось подтвердить чтение QA. Повторите сверку');
+    need(started && ready() && !pending.size && (!uncertain.size || reconcile && id === 'qa'), 'нет успешного чтения или завершения записи Linear. Сверьте состояние без повтора');
+  }
+  return linked ? scope.target() : target;
+}
+
+// Require two complete snapshots. The tester reads after its last write,
+// the parent after the reply. Neither can lend the other a missing page.
+// The publication gate separately compares report and video bytes.
+export function verifyReadback(events, { commentId, attachmentId, body }, launch, independent, target) {
+  let asset;
+  function matchesResources(data) {
+    if (!data || !listedResources(data)) return false;
+    if (!launch.mainVideo) return true;
+    const title = launch.mainVideo.split('/').at(-1);
+    const matches = data.attachments.filter(a => a.title === title || a.id === attachmentId);
+    if (matches.length !== 1 || matches[0].title !== title || !uuid(attachmentId) ||
+        matches[0].id !== attachmentId || !sameAsset(asset, matches[0].url)) return false;
+    asset ??= matches[0].url.split('?', 1)[0];
+    return true;
+  }
+  function verify(log, parent) {
+    let resources = false, pages = commentPages();
+    const pending = new Map();
+    for (const event of log) {
+      if (event.type === 'instruction') {
+        pages = commentPages();
+        resources = false;
+        pending.clear();
+      }
+      if (event.type === 'tool_use' && event.name.startsWith(linear)) {
+        const op = event.name.slice(linear.length), input = event.input;
+        if (isWrite(op)) {
+          if (parent) {
+            need(![input.issueId, input.issue, input.id].some(id => id === target.issueId || id === target.issue || id === commentId),
+              'публикация QA изменена родителем');
+            continue;
+          }
+          if (op === 'create_attachment_from_upload') asset = input.assetUrl;
+          pages = commentPages();
+          resources = false;
+          pending.clear();
+          continue;
+        }
+        if (!['list_comments', 'get_issue'].includes(op)) continue;
+        if (parent) {
+          if (op === 'get_issue' && ![target.issueId, target.issue].includes(input.id)) continue;
+          if (op === 'list_comments') {
+            if (input.issueId !== target.issueId) continue;
+            need(Object.keys(input).every(k => ['issueId', 'limit', 'cursor', 'orderBy'].includes(k)),
+              'неоднозначная цель списка комментариев QA');
+          }
+          need(event.tools.has(event.name), 'инструмент чтения QA отсутствует у родителя');
+        }
+        need(![...pending.values()].some(call => call.op === op), 'неоднозначный порядок чтения QA');
+        pending.set(event.id, { op, input });
+      }
+      const { op, input } = pending.get(event.tool_use_id) ?? {};
+      if (!op) continue;
+      pending.delete(event.tool_use_id);
+      if (op === 'get_issue') resources = false;
+      let data;
+      try { data = JSON.parse(resultText(event.content)); } catch { /* no proof */ }
+      if (event.is_error || failedResponse(data)) {
+        if (op === 'list_comments') pages = commentPages();
+        continue;
+      }
+      if (op === 'list_comments') {
+        pages.append(input, data);
+        need(data.comments.every(item => item.id !== commentId || item.parentId == null), 'у отчёта QA другой родитель');
+      } else resources = matchesResources(data);
+    }
+    const reports = [...pages.items.values()].filter(value => value.includes(launch.id));
+    need(!pending.size && pages.complete() && reports.length === 1 && pages.items.get(commentId) === body && resources,
+      parent ? 'нужно независимое чтение комментариев и ресурсов QA после завершения' :
+        'нет однозначного обратного чтения публикации QA');
+  }
+  verify(events, false);
+  verify(independent, true);
+}

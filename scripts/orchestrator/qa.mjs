@@ -9,6 +9,7 @@ import { validateShipCertificate } from '../ship-certificate.mjs';
 import { writeScreenCheck, writeScreenItems, writeScreenFindings, writeLiveRun } from '../review-rounds.mjs';
 import { startPass, openQaPass, recordStep, pausePass, settlePass, openPassReason, newRulesBuild, progressFile, publishPassFile } from '../qa-progress.mjs';
 import { activeClaudeQaPublication, beginQaPublication, confirmQaPublication, endQaPublication, formatQaPublication, qaPublicationPrompt, readQaLaunch } from '../qa-publication.mjs';
+import { wbName } from '../workbench-host.mjs';
 import { checkOwnerQaSession, prepareAgentLaunch, verifyClaudeQaLog } from '../agent-launch.mjs';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -114,7 +115,8 @@ function progress(action, args) {
 
 async function launchClaudeQa(identity, args) {
   const route = await prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file: args.config,
-    expectedEngine: 'claude', definition: args.definition, name: args.name, 'session-started': args['session-started'] });
+    expectedEngine: 'claude', issue: identity.issue, session: args.session, target: args.target, read: args.read,
+    definition: args.definition, name: args.name, 'session-started': args['session-started'] });
   const recordingExtension = args.recording;
   const videoOmissionReason = args['video-omission-reason'];
   if ((recordingExtension === undefined) === (videoOmissionReason === undefined) ||
@@ -122,6 +124,7 @@ async function launchClaudeQa(identity, args) {
     throw new Error(`qa (${route.model}): укажите --recording cast|webm|mp4 или --video-omission-reason`);
   }
   return openQaPass({ ...identity, config: readGateConfig(args.config), family: 'claude', agent: args.name,
+    ...(wbName(args.name) ? { workbench: { session: args.session, order: { read: args.read, target: JSON.parse(args.target) } } } : {}),
     model: route.model, effort: route.effort, recordingExtension, videoOmissionReason });
 }
 
@@ -133,7 +136,7 @@ function claudeQaPublication(identity, { agentId, log }, { active }) {
   return withTaskMutex(identity.root, identity.issue, () => {
     const launch = readQaLaunch(identity);
     if (!launch.agent) throw new Error(`qa (${launch.model}): запись запуска не относится к помощнику Claude`);
-    verifyClaudeQaLog(log, agentId, launch);
+    verifyClaudeQaLog(log, agentId, launch, wbName(launch.agent));
     const open = openPassReason(identity.root, identity.issue, identity.head, identity.scope);
     if (open) throw new Error(open);
     return activeClaudeQaPublication(identity, agentId);
@@ -206,7 +209,7 @@ if (isMain(import.meta.url)) {
       const flags = {
         open: ['config', 'family', 'model', 'effort', 'main-video', 'video-omission-reason'],
         'check-owner': ['config', 'family', 'model', 'effort', 'launch-id'],
-        'launch-claude': ['config', 'definition', 'name', 'session-started', 'recording', 'video-omission-reason'],
+        'launch-claude': ['session', 'target', 'read', 'config', 'definition', 'name', 'session-started', 'recording', 'video-omission-reason'],
         'launch-gpt': ['config', 'repo', 'expected', 'issue-file', 'ship-report', 'video-omission-reason'],
         'verify-claude': ['launch-id', 'agent-id', 'log'],
         'publication-body': ['launch-id'],

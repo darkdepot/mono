@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import './fixtures/terminal-ancestry.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,6 +13,7 @@ import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtur
 import { openQaPass, publishPassFile, settlePass } from './qa-progress.mjs';
 import { qaDeliveryState } from './qa-gate.mjs';
 
+const terminal = new URL('./fixtures/terminal-ancestry.mjs', import.meta.url).href;
 const root = path.join(import.meta.dirname, '..');
 const launcher = path.join(import.meta.dirname, 'agent-launch.mjs');
 const defaults = packDefaults().models;
@@ -52,7 +54,7 @@ test('all stage definitions use the role and keep the original permission fields
     assert.equal(defaultRoute.effort, expected.claude.effort);
   }
   f.write(CHOICES_FILE, config({ [stage.role]: { model: other, effort: 'low' } }));
-  const result = spawnSync(process.execPath, [launcher, 'render', '--role', stage.role, '--host', claudeHost,
+  const result = spawnSync(process.execPath, ['--import', terminal, launcher, 'render', '--role', stage.role, '--host', claudeHost,
     '--config', file, '--definition', f.write('stage.md', original)], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, new RegExp('^model: ' + other + '$', 'm'));
@@ -115,7 +117,7 @@ function qaCommands(t) {
   const login = f.write('login', '#!/bin/sh\nprintf \'%s\\n\' \'{"loggedIn":true,"authMethod":"claude.ai"}\'\n');
   fs.chmodSync(login, 0o700);
   const env = { ...process.env, MONO_LOGIN_PROBE_BIN: login, CLAUDE_CODE_EFFORT_LEVEL: '' };
-  const run = (script, ...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env });
+  const run = (script, ...args) => spawnSync(process.execPath, ['--import', terminal, script, ...args], { encoding: 'utf8', env });
   const common = ['--root', f.dir, '--issue', qaIssue, '--head', qaHead];
   const expected = (scope, kind) => f.write(`qa/${qaIssue}/${qaHead}/${scope}-expected.json`, {
     kind, expectedItems: kind === 'no-behavior' ? [] : [{ id: 'C1', kind: 'action', expectation: 'Start copy' }],
@@ -354,13 +356,13 @@ test('AE4: a fresh Codex login probe blocks the scout after logout without a mod
   fs.chmodSync(catalog, 0o700);
   fs.chmodSync(login, 0o700);
   const env = { ...process.env, MONO_MODEL_CATALOG_BIN: catalog, MONO_LOGIN_PROBE_BIN: login };
-  const valid = spawnSync(process.execPath, [launcher, ...args], { env, encoding: 'utf8' });
+  const valid = spawnSync(process.execPath, ['--import', terminal, launcher, ...args], { env, encoding: 'utf8' });
   assert.equal(valid.status, 0, valid.stderr);
   assert.equal(JSON.parse(valid.stdout).model, selected);
   assert.equal(JSON.parse(valid.stdout).mode, 'codex-agent');
 
   f.write('login', '#!/bin/sh\nprintf \'%s\\n\' \'Not logged in\'\nexit 1\n');
-  const rejected = spawnSync(process.execPath, [launcher, ...args], { env, encoding: 'utf8' });
+  const rejected = spawnSync(process.execPath, ['--import', terminal, launcher, ...args], { env, encoding: 'utf8' });
   assert.equal(rejected.status, 1, rejected.stderr);
   assert.equal(rejected.stdout, '');
   assert.ok(rejected.stderr.includes(`scout (${selected})`), rejected.stderr);
@@ -384,7 +386,7 @@ test('MONO-711: agent-launch refuses an explicit GPT stage route on both hosts',
   const file = f.write(CONFIG_FILE, config({}));
   f.write(CHOICES_FILE, config({ [stage.role]: { model: 'gpt-latest' } }));
   for (const host of [claudeHost, 'codex']) {
-    const result = spawnSync(process.execPath, [launcher, 'check', '--role', stage.role,
+    const result = spawnSync(process.execPath, ['--import', terminal, launcher, 'check', '--role', stage.role,
       '--host', host, '--config', file, '--delegated'], { encoding: 'utf8' });
     assert.equal(result.status, 1, result.stderr);
     assert.equal(result.stderr.trim(), `${stage.role} (${defaults.roles[stage.role].gpt.model}): вынесено в отдельный проект`);
@@ -394,7 +396,7 @@ test('MONO-711: agent-launch refuses an explicit GPT stage route on both hosts',
 test('MONO-711: agent-launch refuses GPT QA with a terminal recipe only in the pack registry', t => {
   const f = workspace(t);
   const file = f.write(CONFIG_FILE, { projectName: 'Mono Agent Workflow', ...config({ qa: { model: 'gpt-latest' } }) });
-  const result = spawnSync(process.execPath, [launcher, 'check', '--role', 'qa',
+  const result = spawnSync(process.execPath, ['--import', terminal, launcher, 'check', '--role', 'qa',
     '--host', claudeHost, '--config', file, '--delegated'], { encoding: 'utf8' });
   assert.equal(result.status, 1, result.stderr);
   assert.match(result.stderr, /^qa \(.+\): рецепт QA есть только в реестре пака, перенеси рецепт в конфиг продукта\n$/);
@@ -717,7 +719,7 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'scout fin
     CLAUDE_CONFIG_DIR: path.join(f.dir, 'test-claude'), ANTHROPIC_API_KEY: 'test-placeholder',
     GH_CONFIG_DIR: path.join(f.dir, 'test-gh') };
   delete env.MONO_LOGIN_PROBE_BIN;
-  const run = (kind, host, log, extra = []) => spawnSync(process.execPath, [launcher, 'scout',
+  const run = (kind, host, log, extra = []) => spawnSync(process.execPath, ['--import', terminal, launcher, 'scout',
     '--role', 'scout', '--kind', kind, '--host', host, '--config', file, '--prompt', prompt, '--log', path.join(f.dir, log), ...extra],
   { env, encoding: 'utf8' });
 
@@ -867,7 +869,7 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.G
   const started = new Date(Math.ceil(fs.statSync(stageDefinition).mtimeMs) + 1000).toISOString();
   f.write('prompt.md', 'neutral stage probe');
   const stream = path.join(f.dir, 'stage.jsonl');
-  const ranStage = spawnSync(process.execPath, [launcher, 'stage-probe', '--role', stage.role, '--host', claudeHost,
+  const ranStage = spawnSync(process.execPath, ['--import', terminal, launcher, 'stage-probe', '--role', stage.role, '--host', claudeHost,
     '--config', file, '--definition', stageDefinition, '--name', name, '--session-started', started,
     '--prompt', prompt, '--log', stream], { env, encoding: 'utf8' });
   assert.equal(ranStage.status, 0, ranStage.stderr);
@@ -877,7 +879,7 @@ console.log(JSON.stringify({ args: process.argv.slice(2), profile: process.env.G
   assert.equal(stageLaunch.args[stageLaunch.args.indexOf('--agent') + 1], name);
   assert.equal(stageLaunch.args[stageLaunch.args.indexOf('--effort') + 1], 'medium');
   assert.ok(!stageLaunch.args.includes('--model'));
-  const verify = spawnSync(process.execPath, [launcher, 'verify', '--role', stage.role, '--host', claudeHost,
+  const verify = spawnSync(process.execPath, ['--import', terminal, launcher, 'verify', '--role', stage.role, '--host', claudeHost,
     '--config', file, '--log', stream, '--transcript', stageProof.transcript], { encoding: 'utf8' });
   assert.equal(verify.status, 0, verify.stderr);
   assert.equal(JSON.parse(verify.stdout).effort, 'medium');
@@ -909,7 +911,7 @@ if (args.includes('auth')) {
       const auth = f.write('codex-home/auth.json', {});
       for (const [promptText, reason] of [['stop with SIGTERM', 'остановлен сигналом SIGTERM'], ['exit with code 1', 'вернул код 1']]) {
         const prompt = f.write('prompt.md', promptText);
-        const result = spawnSync(process.execPath, [launcher, 'second-voice', '--host', host,
+        const result = spawnSync(process.execPath, ['--import', terminal, launcher, 'second-voice', '--host', host,
           '--author-family', engine === 'claude' ? 'gpt' : 'claude', '--config', file, '--prompt', prompt,
           '--log', path.join(f.dir, promptText + '.jsonl')], {
           cwd: f.dir, encoding: 'utf8', timeout: 10_000,

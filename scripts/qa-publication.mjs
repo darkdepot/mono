@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { atomicJson, syncDir, tryDescriptorLock } from './runtime.mjs';
 import { QA_MARKER, reportCertificate, validateQaCertificate } from './qa-certificate.mjs';
+import { after } from './workbench.mjs';
+import { wbName } from './workbench-host.mjs';
 import { verifyClaudeQaPassLog } from './qa-claude-verification.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
 import { openPassReason } from './qa-progress.mjs';
@@ -83,7 +85,7 @@ function checkLaunch(launch, { issue, head, scope }, dir) {
 }
 
 // Called by the host opener under the same task mutex as progress and report writes.
-export function recordQaLaunch({ root, issue, head, scope, family, model, effort, kind, mainVideo = null, videoOmissionReason = null, agent }) {
+export function recordQaLaunch({ root, issue, head, scope, family, model, effort, kind, mainVideo = null, videoOmissionReason = null, agent, workbench }) {
   const paths = files(root, issue, head, scope);
   // The root can be given through a system alias (/tmp or /var on macOS).
   // Bind the path returned to the tester to the same physical root as the launch file.
@@ -93,6 +95,7 @@ export function recordQaLaunch({ root, issue, head, scope, family, model, effort
       mainVideo = path.join(fs.realpathSync(root), relative);
   }
   const launch = { id: crypto.randomUUID(), issue, head, scope, kind, role: 'qa', family, model, effort, mainVideo, videoOmissionReason,
+    ...(workbench && { workbench }),
     ...(agent === undefined ? {} : { agent, claudeVerificationVersion: CLAUDE_VERIFICATION_VERSION }) };
   checkLaunch(launch, { issue, head, scope }, paths.dir);
   clearConfirmation(paths.confirmation);
@@ -181,7 +184,7 @@ function recordClaudeVerification(identity, launch, prior, agentId, log) {
 
   const result = prior?.agentId && prior.agentId !== agentId
     ? { model: null, reason: 'публикацию продолжает исходный помощник Claude' }
-    : verifyClaudeQaPassLog(log, agentId, launch, report);
+    : verifyClaudeQaPassLog(log, agentId, launch, report, !!prior && wbName(launch.agent));
   atomicJson(claudeVerificationFile(paths.dir, launch.id), {
     // Even a retry against an identical journal requires a fresh confirmation.
     id: crypto.randomUUID(), launchId: launch.id, agentId, report: publicationDigest(bytes),
@@ -207,6 +210,36 @@ function requireClaudeVerification(identity, launch, dir, reportDigest) {
   return publicationDigest(bytes);
 }
 
+function turnPrompt(launch, dir, turn) {
+  const bodyFile = path.join(dir, `publish-${launch.id}-${turn.turn}`, 'body.md');
+  return qaPublicationPrompt({ launch, bodyFile });
+}
+
+// The hook is read-only. Only the ordinary publication flow can open a turn.
+export function checkWorkbenchPublication(identity, launch, agentId, op, args, matches) {
+  const paths = files(identity.root, launch.issue, launch.head, launch.scope);
+  const turn = readOptional(publicationTurnFile(identity));
+  need(turn?.agentId === agentId && text(turn.active), 'нет активного хода публикации QA');
+  requireClaudeVerification(identity, launch, paths.dir, publicationDigest(fs.readFileSync(paths.report)));
+  need(matches(turnPrompt(launch, paths.dir, turn)), 'нет поручения текущего хода публикации QA');
+  if (op === 'save_comment') {
+    need(!Object.hasOwn(args, 'id') && !Object.hasOwn(args, 'parentId') && args.body === formatQaPublication(identity),
+      'тело публикации отличается от сохранённого отчёта QA');
+  } else {
+    const field = op === 'prepare_attachment_upload' ? 'filename' : 'title';
+    need(launch.mainVideo && args[field] === path.basename(launch.mainVideo) &&
+      (!Object.hasOwn(args, 'title') || args.title === args[field]), 'другое вложение QA');
+    need(turn.videoDigest === workbenchVideo(launch, paths.dir), 'файл записи QA изменился');
+  }
+}
+
+function workbenchVideo(launch, dir) {
+  const file = launch.mainVideo;
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  need(stat?.isFile() && stat.nlink === 1 && file === fs.realpathSync(file), 'нужен обычный файл записи текущего прохода QA');
+  return mainVideoDigest(launch, dir).digest;
+}
+
 export function beginQaPublication(identity, { family, agentId, log } = {}) {
   return withTaskMutex(identity.root, identity.issue, () => {
     const launch = readQaLaunch(identity);
@@ -222,6 +255,10 @@ export function beginQaPublication(identity, { family, agentId, log } = {}) {
     const turn = (prior?.turn ?? 0) + 1;
     const dir = path.join(path.dirname(file), `publish-${launch.id}-${turn}`);
     const state = { turn, family, active: null, ...(agentId ? { agentId } : {}) };
+    if (launch.workbench && launch.mainVideo) {
+      state.videoDigest = workbenchVideo(launch, path.dirname(file));
+      need(!prior || prior.videoDigest === state.videoDigest, 'файл записи QA изменился между ходами');
+    }
     // Reserve the number before preparing the turn. An incomplete directory can never be reused.
     atomicJson(file, state);
     fs.mkdirSync(dir, { mode: 0o700 });
@@ -303,6 +340,10 @@ export function qaPublicationPrompt({ launch, bodyFile, resultFile }, { codex = 
       `Главное видео: ${JSON.stringify(video)}. Ищи вложение с точным заголовком ${JSON.stringify(title)} в ресурсах этой задачи. Повтор использует то же имя.`,
       'При нескольких совпадениях остановись. При одном совпадении используй его id. Публикуй только недостающие комментарий и вложение.',
       `Для недостающего вложения вызови prepare_attachment_upload с именем файла${mime ? ` и MIME ${mime}` : ''}. Сразу отправь файл curl -X PUT --data-binary @file со всеми подписанными заголовками дословно, затем вызови create_attachment_from_upload с тем же заголовком.`,
+      ...(launch.workbench ? [
+        'Читай файл через Read. После подготовки загрузки используй Bash только для одной передачи на каждую новую ссылку.',
+        "Для Workbench выполни в Bash ровно curl -fsS -X PUT --data-binary '@<путь>' -H '<ключ>: <значение>' -o /dev/null -w '%{http_code}' '<url>'. Повтори -H для всех uploadRequest.headers по порядку без изменения регистра. Подставь полный путь и uploadRequest.url. Дождись 200, 201 или 204.",
+      ] : []),
       'При истёкшей ссылке запроси новую и сразу повтори PUT. При потерянном ответе создания перечитай ресурсы и используй найденный id. Если запись не видна, заверши ход с причиной.',
     ] : ['Короткий проход без видео. Проверь задачу через get_issue, вложений для этого запуска не создавай.']),
     'Если ответ save_comment потерян, перечитай list_comments и используй найденный id. Если запись не видна или чтение не удалось, заверши ход с причиной. Следующий ход начнёт со сверки.',
@@ -402,6 +443,14 @@ export function confirmQaPublication(input) {
       checkReportLaunch(report, launch);
       const hashes = reportPublicationDigests(report, bytes);
       const claudeVerification = launch.agent && requireClaudeVerification(input, launch, paths.dir, hashes.report);
+      if (wbName(launch.agent)) {
+        const turn = readOptional(publicationTurnFile(input));
+        need(turn && !turn.active && launch.workbench, 'завершите ход публикации Workbench');
+        const verified = after({ session: launch.workbench.session, agent: turn.agentId, name: launch.agent, launch,
+          publication: { prompt: turnPrompt(launch, paths.dir, turn), commentId, attachmentId, body: readUtf8(bodyFile) } });
+        const result = verifyClaudeQaPassLog(verified.path, turn.agentId, launch, report);
+        need(!result.reason, result.reason);
+      }
       const blocks = readFences(readUtf8(bodyFile));
       need(blocks.length >= 2, 'Linear comment must contain two fences with LF, report then certificate');
       const reportIndex = blocks.findIndex(block => publicationDigest(block) === hashes.report);

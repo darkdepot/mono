@@ -139,7 +139,8 @@ Linear, дизайн-Paper/Wonder/Figma и поисковых инструмен
 У нативного Agent модель и усилие подтверждает его транскрипт. Стартовая проба
 через `claude -p` явно передаёт усилие, сверяет модель по `init` и читает
 усилие из записи той же сессии.
-Это ограничение вызовов, не изоляция. Делегированные этапы в Codex не запускаются. Разговор дописывается
+Это ограничение вызовов, не изоляция. Делегированные этапы в Codex не запускаются.
+В Mono Workbench не копируйте разговор и не давайте ссылку на локальный файл. В других средах разговор дописывается
 сразу в `.claude/session-views/<этап>-<ключ проекта>-<круг>.md` продукта,
 при необходимости исключённую через `.git/info/exclude`, со ссылкой в итоге.
 
@@ -147,7 +148,10 @@ Linear, дизайн-Paper/Wonder/Figma и поисковых инструмен
 готовит отдельные определения для Claude и Claude Depot. У каждого этапа свои
 разведчики, у Discovery ещё и строитель для чтения PRD. Варианты Design
 разделены по инструменту. В режиме `probe` рабочие записи и команды недоступны.
-Сборка оставляет профили и запуск в Desktop и терминале без изменений.
+[Проверка сессии](references/workbench.md) сверяет рабочую папку, загруженную
+роль, модель, усилие и цель записи. При несовпадении она останавливает
+затронутый запуск и подсказывает, что проверить. Сборка оставляет профили
+и запуск в Desktop и терминале без изменений.
 
 Перед утверждением оркестратора и стартом работ второе мнение проверяет
 текст/версию и причину без подключений владельца. По умолчанию модель другой
@@ -2622,11 +2626,46 @@ to confirm the loaded name changed, the actual model and effort match, parent,
 Handoff and its scout read the same project and foreign helpers are refused.
 Keep the previous complete bundle available for rollback. A rollback to a pack
 without Workbench support must revoke readiness and preserve personal edits.
-Session checks, installation and rollback are separate from this builder.
+### Workbench session checks
+
+Use [the parent and role commands](references/workbench.md). For isolated
+tests, the synthetic home mirrors the following installer interface. The
+consumer only reads it. Under the Mono orchestrator root, `workbench/ready.json`
+contains `productRoot`, `packRoot` (physical absolute paths), `mode`, `version`
+and `profiles` mapping both profile names to full bundle fingerprints. Use
+`<root>/hooks` as hookRoot. The hook and `<profile>/agents/<name>.md` must
+match the fresh build and predate the session, as must the pointer. Any
+unfinished `landing/install/*.progress.json` blocks work even after a pointer
+switch. Only installed or rolled-back records with no active pause are final.
+Publishing the pointer and restoring both profiles belong to installation.
+
+The guard follows the caller's tool-use id through spawnDepth and parentAgentId,
+applies catalog deltas in order and waits up to three seconds for the exact
+child call. It checks actual arguments and completed responses locally.
+A missing effort or a failed write stops acceptance. It never saves chat
+content or upload credentials. Keep testing writes on synthetic data only.
+Run the final check with the original target and parent read even on an
+empty reply. QA binds the active publication turn to its saved launch,
+then rechecks the finished log and both read-backs on confirmation.
+Conflicting parent reads revoke access to the affected issue or document
+for that order, even when an earlier request completes out of order.
+Each continuation inherits those revocations. Check the parent's latest
+team, project, issue and document evidence before acting and at completion,
+including the independent QA read-back. A parent read cannot supply the
+helper's own proof of access.
+An explicit read refusal invalidates the affected evidence. Linear scouts
+also check their stage and the coordinator. A creation receipt binds both
+identifiers. Reread the new issue before writing again or finishing.
+The tester must reread comments and issue resources even for a pass
+without video. The orchestrator must independently read both after the
+tester's final reply in the same turn. Earlier observations can prevent
+a duplicate write but cannot confirm publication.
+In Workbench both forms of QA report require a successful SubagentHandback
+receipt before publication. A pause needs a separate continuation.
 
 ## Validation
 
-`node --test scripts/workbench-roles.test.mjs scripts/agent-launch.test.mjs`
+`node --test scripts/workbench*.test.mjs scripts/agent-launch.test.mjs`
 checks the Workbench definitions, private probe permissions, Agent and Task
 hooks, reproducibility and existing launch paths. Live profile checks follow
 the [Workbench procedure](#workbench-role-validation).

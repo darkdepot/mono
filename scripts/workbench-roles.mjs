@@ -15,10 +15,6 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const mcp = (server, operations) => operations.map(operation => `mcp__${server}__${operation}`);
 const files = ['Read', 'Glob', 'Grep'];
 const work = ['Write', 'Edit', 'Bash'];
-// Workbench catalog names are case-sensitive. Do not merge duplicate servers.
-const webReads = ['WebSearch', 'WebFetch', ...mcp('claude_ai_Exa', exaReads)];
-const optional = new Set([...webReads, 'mcp__claude_ai_Figma__get_figma_skill']);
-
 // Idea and Research must be able to check the sources of a missing scout
 // themselves. Discovery can close the project (discovery/references/exits.md).
 const projectReads = ['get_project', 'list_projects', 'get_document', 'list_documents', 'list_comments'];
@@ -52,11 +48,17 @@ const linearGuide = `В Workbench используй только встроен
 До начала работы сам проверь проект и пространство из поручения.
 Пример ToolSearch({"query":"select:mcp__linear__get_project"}) и get_project({"query":"P-MONO-414"}).
 Подставь цель поручения. Пустой query запрещён. При несовпадении, нехватке данных или отсутствии нужной
-операции остановись. Назови роль и причину, предложи восстановить встроенное подключение.`;
-const beforeCreation = `Если проекта ещё нет, сначала проверь через get_team UUID команды и ключ в ожидаемом пространстве.`;
+операции остановись. Для записи передавай UUID проекта и команды, не короткие ключи.
+Сразу после создания задачи перечитай её через get_issue по возвращённому uuid и сверь также ключ задачи.
+До изменения задачи прочитай get_issue с полями id, uuid, teamId, projectId, url. До изменения
+документа прочитай get_document, комментария — list_comments с проверенным родителем.
+После отказа или потери ответа сверь состояние через родителя, не повторяй создание. Назови роль и причину, предложи восстановить встроенное подключение.`;
+const beforeCreation = `Если проекта ещё нет, проверь get_team({"query":"MONO"}), ключ MONO и UUID
+5042d156-099a-4bcd-8880-447b1dea2ebe в darkdepot. Для создания передай только этот UUID в addTeams.`;
 const qaGuide = `На первом вызове только подтверди готовность. launch.id обозначает запуск.
 Получив полное задание, до работы вызови mcp__linear__get_issue по ключу задачи из launch.issue.
-Сверь ключ, projectId, teamId и пространство в url с поручением. Сверь uuid задачи, если он задан отдельно.
+Запроси поля id, uuid, projectId, teamId, url. Сверь все пять с поручением.
+Для публикации укажи проверенный UUID задачи в issueId и в issue для обоих вызовов загрузки.
 Перечитай задачу по возвращённому uuid и проверь ту же привязку. При расхождении или нехватке данных остановись.
 Используй только mcp__linear__.`;
 const codeSearch = `## Как искать в коде
@@ -72,6 +74,9 @@ const probeGuide = `Приватная проверка Workbench. Выполн�
 Не начинай этап, не меняй данные и не публикуй результат. Верни его родителю.`;
 
 function rules(profile, mode) {
+  // Workbench catalog names are case-sensitive. Do not merge duplicate servers.
+  const webReads = ['WebSearch', 'WebFetch', ...mcp('claude_ai_Exa', exaReads)];
+  const optional = new Set([...webReads, 'mcp__claude_ai_Figma__get_figma_skill']);
   const connectors = {
     paper: 'paper', figma: 'claude_ai_Figma',
     wonder: profile === 'claude-depot' ? 'claude_ai_Wonder' : 'wonder',
@@ -91,7 +96,7 @@ function rules(profile, mode) {
     }
   }
   return {
-    stage: stages,
+    stage: stages, optional: [...optional],
     scout: {
       linear: ['ToolSearch', ...mcp('linear', probe ? ['get_project'] : linearReads)],
       code: files,
@@ -119,7 +124,9 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, mode = 'wo
     stage: read('templates/stage-agent.md'), qa: read('templates/qa-agent.md'),
     linear: read('agents/linear-scout.md'), code: read('agents/code-scout.md'), web: read('agents/web-scout.md'),
   };
-  const guard = read('templates/stage-helper-hook.mjs');
+  const guard = read('scripts/workbench-hook.mjs')
+    .replace('WORKBENCH_MODULE_SHA256', sha256(read('scripts/workbench.mjs'))) +
+    read('templates/stage-helper-hook.mjs').replace(/^#!.*\n/u, '');
   const policy = rules(profile, mode);
   const routes = {};
   for (const role of [...Object.keys(stageOperations).map(stage => 'stage-' + stage), 'scout', 'qa']) {
@@ -129,8 +136,10 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, mode = 'wo
     }
     routes[role] = route;
   }
-  const identity = { product, productRoot, profile, mode, version: read('VERSION').trim(), rulesVersion: 1 };
-  const fingerprint = digest({ ...identity, hookRoot, guard, templates, policy, routes,
+  const identity = { product, productRoot, profile, mode, version: read('VERSION').trim(), rulesVersion: 2 };
+  const checks = ['workbench-log', 'workbench-host', 'workbench-linear', 'agent-launch', 'qa-publication', 'qa-claude-verification']
+    .map(name => sha256(read('scripts/' + name + '.mjs')));
+  const fingerprint = digest({ ...identity, hookRoot, guard, checks, templates, policy, routes,
     settings: { raw, choices }, renderer: sha256(fs.readFileSync(import.meta.filename)) });
   const prefix = 'mono-mono-wb-' + fingerprint.slice(0, 20) + '-';
   const hook = { path: path.join(hookRoot, fingerprint, 'stage-helper-hook.mjs'), bytes: guard, sha256: sha256(guard) };
@@ -153,14 +162,14 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, mode = 'wo
     if (role === 'scout' || id === 'discovery-builder') {
       header.push('disallowedTools: Write, Edit, NotebookEdit, Bash');
     }
-    if (helpers.length) {
-      // PreToolUse blocks on exit 2. A missing runtime or module must also block.
-      const command = ['node', "'" + hook.path.replaceAll("'", "'\\''") + "'", ...helpers, '|| exit 2'].join(' ');
-      header.push('hooks: ' + JSON.stringify({ PreToolUse: [{ matcher: 'Agent|Task', hooks: [{ type: 'command', command }] }] }));
-    }
+    const command = args => ['node', "'" + hook.path.replaceAll("'", "'\\''") + "'", ...args, '|| exit 2'].join(' ');
+    const PreToolUse = [];
+    if (helpers.length) PreToolUse.push({ matcher: 'Agent|Task', hooks: [{ type: 'command', command: command(helpers) }] });
+    PreToolUse.push({ matcher: '.*', hooks: [{ type: 'command', command: command(['--workbench', name]) }] });
+    header.push('hooks: ' + JSON.stringify({ PreToolUse }));
     const bytes = renderAgentDefinition([...header, '---', '', guide, instructions, ''].join('\n'), routes[role]);
     const { model, effort } = routes[role];
-    const optionalTools = tools.filter(tool => optional.has(tool));
+    const optionalTools = tools.filter(tool => policy.optional.includes(tool));
     roles[id] = { name, role, model, effort, tools: [...tools], optionalTools, helpers, bytes, sha256: sha256(bytes) };
     return name;
   }
@@ -177,6 +186,7 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, mode = 'wo
     const role = stage.startsWith('design-') ? 'stage-design' : 'stage-' + stage;
     let guide = linearGuide;
     if (mode === 'work') {
+      guide += '\nВ Workbench запускай разведчиков по references/workbench.md. Передай цель из полученного поручения без изменений.';
       guide += '\nЕсли в задании нужна история Git, описания и обсуждения PR, проверь их сам только на чтение по путям от разведчика.';
       if (stage === 'handoff') guide += '\n' + handoffReview;
       if (stage === 'discovery') guide += '\nМеняй проект через save_project только при решении закрыть его по правилам Discovery.';
