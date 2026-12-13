@@ -14,6 +14,7 @@ const need = (ok, reason = 'цель Linear не совпадает с пору�
 const only = (args, keys) => need(Object.keys(args).every(key => keys.split(' ').includes(key)), 'неподтверждённый аргумент Linear');
 const has = (obj, key) => Object.hasOwn(obj, key);
 const nonempty = value => typeof value === 'string' && value.trim().length > 0;
+export const listedResources = data => Array.isArray(data.attachments) && data.attachments.every(file => nonempty(file?.title));
 const writes = new Set(['save_project', 'save_issue', 'save_comment', 'save_document', 'create_issue_label',
   'prepare_attachment_upload', 'create_attachment_from_upload', 'save_status_update']);
 export const isWrite = name => writes.has(name);
@@ -92,7 +93,7 @@ export function linearScope(target, role, launch, publicationBody) {
   let confirmed = false, teamConfirmed = false, attempted = false, taskRead = false, asset;
   let pages = commentPages();
   let resourcesRead = false;
-  const seenBodies = new Set(), seenAssets = new Set(), foreignIssueRefs = new Set();
+  const seenBodies = new Set(), seenAssets = new Set(), foreignIssueRefs = new Set(), movedDocuments = new Set();
   // New turns must read both lists for themselves. Keep previous attempts
   // and observations so a missing response never permits a duplicate.
   function newTurn() {
@@ -127,6 +128,7 @@ export function linearScope(target, role, launch, publicationBody) {
     for (const id of [data.id, a.id]) if (uuid(id)) {
       documents.delete(id);
       revoke('documentId', id);
+      movedDocuments.add(id);
       otherDocuments.add(id);
     }
   }
@@ -320,7 +322,7 @@ export function linearScope(target, role, launch, publicationBody) {
       issues.set(data.uuid, data.id);
       if (issueOnly && !qa) confirmed = true;
       if (qa) {
-        resourcesRead = Array.isArray(data.attachments) && data.attachments.every(file => nonempty(file?.title));
+        resourcesRead = listedResources(data);
         if (resourcesRead) {
           const title = launch?.mainVideo?.split('/').at(-1);
           if (title) need(data.attachments.filter(file => file.title === title).length <= 1,
@@ -337,7 +339,9 @@ export function linearScope(target, role, launch, publicationBody) {
       need(uuid(data.id) && data.id === a.id && local(data.url, 'document'));
       const owner = data.projectId ?? data.project?.id;
       need(owner === project && (!data.project?.id || data.project.id === owner));
-      if (!otherDocuments.has(data.id)) documents.add(data.id);
+      if (movedDocuments.has(data.id)) return;
+      otherDocuments.delete(data.id);
+      documents.add(data.id);
     } else if (op === 'list_comments') {
       const ref = parent(a);
       if (qa) pages.append(a, data);
@@ -393,18 +397,21 @@ export function linearScope(target, role, launch, publicationBody) {
   }
   // Retain only enough information about other assignments to skip
   // their completed history. Never skip a proposed action.
-  function outside(op, a, data) {
+  function outside(op, a, data, current = true) {
     if (op === 'get_project' && data.uuid !== project && uuid(data.uuid) && [data.id, data.uuid].includes(a.query)) {
       otherProjects.add(data.uuid);
     } else if (op === 'get_issue') {
-      if (data.projectId !== project || data.teamId !== team || !local(data.url, 'issue') ||
-          ![data.id, data.uuid].includes(a.id) || !issueKey(data.id) || !uuid(data.uuid)) {
+      if (current && (data.projectId !== project || data.teamId !== team || !local(data.url, 'issue') ||
+          ![data.id, data.uuid].includes(a.id) || !issueKey(data.id) || !uuid(data.uuid))) {
         foreignIssue(a, data);
         need(!target.issueId || !(foreignIssueRefs.has(target.issueId) || foreignIssueRefs.has(target.issue)));
-      } else if (data.uuid !== target.issueId && !issues.has(data.uuid)) otherIssues.add(data.uuid);
-    } else if (op === 'get_document' && uuid(data.id) && a.id === data.id &&
-        (data.projectId ?? data.project?.id) !== project) {
-      foreignDocument(a, data);
+      } else if (uuid(data.uuid) && data.uuid !== target.issueId && !issues.has(data.uuid)) otherIssues.add(data.uuid);
+    } else if (op === 'get_document' && ((data.projectId ?? data.project?.id) !== project ||
+        (data.project?.id && data.project.id !== project))) {
+      // A slug can identify the same UUID. Only overlapping reads can
+      // revoke a current grant. Completed history only identifies old work.
+      if (current) foreignDocument(a, data);
+      else if (uuid(data.id)) otherDocuments.add(data.id);
     } else if (op === 'list_comments' && unrelated(op, a) && Array.isArray(data.comments)) {
       for (const item of data.comments) if (uuid(item.id) && !comments.has(item.id)) otherComments.add(item.id);
     }

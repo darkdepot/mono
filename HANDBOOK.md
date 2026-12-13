@@ -2650,6 +2650,8 @@ then rechecks the finished log and both read-backs on confirmation.
 Conflicting parent reads revoke access to the affected issue or document
 for that order, even when an earlier request completes out of order.
 QA must reread comments and issue resources even for a pass without video.
+In Workbench both forms of QA report require a successful SubagentHandback
+receipt before publication. A pause needs a separate continuation.
 
 ## Validation
 

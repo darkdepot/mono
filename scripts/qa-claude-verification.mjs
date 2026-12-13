@@ -29,7 +29,7 @@ function returnedReport(rows, agentId, session, launch) {
   let checking = false;
   let publishing = false;
   let reports = [];
-  let handback, delivered = false;
+  let handback, delivered = false, pauseText = false;
   const launchMarker = `mono-qa launch: ${launch.id}`;
   const checkMarker = `mono-qa check: ${launch.id}`;
   const video = `mono-qa video: ${launch.mainVideo ?? launch.videoOmissionReason}`;
@@ -52,12 +52,13 @@ function returnedReport(rows, agentId, session, launch) {
       // the same parent can resume this check after a successful pause.
       if (handback) throw new Error(incomplete);
       if (delivered && !reports.length) delivered = false;
+      pauseText = false;
       const lines = body.split(/\r?\n/u);
       const check = lines.some(line => line.startsWith('mono-qa check: '));
       if (!launched) {
         launched = lines[0] === launchMarker;
       } else if (reports.length) {
-        if (handback || check || (!publishing && !lines.includes(publication))) throw new Error(incomplete);
+        if ((launch.workbench && !delivered) || check || (!publishing && !lines.includes(publication))) throw new Error(incomplete);
         publishing = true;
       } else if (check) {
         checking = lines.includes(checkMarker) && lines.includes(video) && /\bmono:qa\b/u.test(body);
@@ -87,7 +88,7 @@ function returnedReport(rows, agentId, session, launch) {
                 (reports.length && !isDeepStrictEqual(sent, reports))) throw new Error(differs);
             reports = sent;
           }
-          if (reports.length !== 1) throw new Error(incomplete);
+          if (reports.length !== 1 && !(pauseText && !reports.length)) throw new Error(incomplete);
           handback = only.id;
           continue;
         }
@@ -97,10 +98,12 @@ function returnedReport(rows, agentId, session, launch) {
       // and discard it if the assistant subsequently continues with tools or other text.
       const terminal = (stop == null || stop === 'end_turn') &&
         !(Array.isArray(content) && content.some(part => part?.type === 'tool_use' || part?.type === 'server_tool_use'));
-      reports = terminal ? fencedReports(messageText(row)) : [];
+      const text = messageText(row);
+      reports = terminal ? fencedReports(text) : [];
+      pauseText = terminal && !!text.trim() && !/`{3}|~{3}/u.test(text);
     }
   }
-  if (handback || !reports.length) throw new Error(incomplete);
+  if (handback || !reports.length || (launch.workbench && !delivered)) throw new Error(incomplete);
   if (reports.length !== 1) throw new Error(differs);
   return reports[0];
 }

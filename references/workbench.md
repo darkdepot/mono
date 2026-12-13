@@ -117,13 +117,16 @@ flags to [launch-claude](qa-claude-launch.md). Keep the launch marker first,
 then `mono-qa scope: <launch.scope> <launch.head>`, then the order line.
 The tester can return the single fenced report in the message of a
 successful SubagentHandback or as terminal text before that control call.
-Require a matching tool result with explicit success for the report.
+Both forms require SubagentHandback and a matching tool result with
+explicit success. Terminal text alone does not authorize publication.
 After an intermediate pause, resume the same tester with SendMessage.
 Match the exact publication prompt for this launch, agent and turn both
 before writing and when confirming. Read resources and comments again on
 every new turn and after the last write, including passes without video.
 Retry a failed read with fresh evidence. Require the same regular file in the pass folder at
-turn start and before PUT. A prepared command permits only one transfer.
+turn start and before PUT. Once the first upload is prepared, the tester
+uses Bash only for one exact transfer per fresh preparation. Use Read for
+the body. The orchestrator handles the independent download.
 After a lost response reread list_comments or get_issue without repeating
 the write. Read comments from the first page, following each returned
 cursor until the final page. Use the most recent complete list. A later

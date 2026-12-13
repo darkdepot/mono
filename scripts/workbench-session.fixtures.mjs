@@ -438,6 +438,8 @@ for (const profile of ['claude', 'claude-depot']) {
     const substitute = use('native', 'SubagentHandback', { message: reportText({ ...report, certificate: 'changed' }) });
     const wrong = reply(reportText({ ...report, certificate: 'different' }));
     for (const invalid of [
+      [signed],
+      [signed, noticeRow],
       [wrong, noticeRow, handback, delivered],
       [substitute, receipt],
       [native, answer('other-id', { success: true })],
@@ -470,6 +472,12 @@ for (const profile of ['claude', 'claude-depot']) {
     f.sync();
     assert.notEqual(check('publication-claude-begin').status, 0);
     send('resume', 'Продолжи тот же проход и верни полный отчёт');
+    f.child.push(reply('Ожидаю повторного запуска стенда'), noticeRow,
+      use('summary-pause', 'SubagentHandback', { summary: 'pause' }),
+      answer('summary-pause', { success: true, message: 'ok' }));
+    f.sync();
+    assert.notEqual(check('publication-claude-begin').status, 0);
+    send('resume-again', 'Стенд готов, заверши исходную проверку');
     f.child.push(...(profile === 'claude' ? [signed, noticeRow, thinking, handback, delivered] : [native, receipt]));
     f.sync();
     let turn = ok(check('publication-claude-begin'));
@@ -630,7 +638,8 @@ for (const profile of ['claude', 'claude-depot']) {
     f.child.splice(-2);
     f.action(use('again', linear + 'get_issue', { id: issue }), { ...task, attachments: [attachment] });
     f.action(use('repeated-put', 'Bash', { command: put }), null, /PUT|опубликовано/);
-    for (const command of [put.replace('curl ', 'curl  '), "curl -X PUT '" + uploadRequest.url + "'"]) {
+    const escaped = uploadRequest.url.replaceAll(/[?&=]/g, '\\$&');
+    for (const command of [put.replace("'" + uploadRequest.url + "'", escaped), put.replace('curl ', 'curl  '), "curl -X PUT '" + uploadRequest.url + "'"]) {
       f.action(use('repeat-put', 'Bash', { command }), null, /PUT|опубликовано/);
     }
     f.action(use('check', linear + 'list_comments', { issueId: issue }), comments);
@@ -664,6 +673,9 @@ for (const profile of ['claude', 'claude-depot']) {
     f.child[f.child.length - 4] = answer('again', { ...task, attachments: [{ ...attachment, url: 'https://example.invalid' }] });
     f.sync();
     assert.notEqual(confirm().status, 0);
+    f.child[f.child.length - 4] = answer('again', { ...task, attachments: [attachment, { id: other }] });
+    f.sync();
+    assert.notEqual(confirm().status, 0, 'an unnamed attachment prevents confirming a unique match');
     f.child[f.child.length - 4] = resources;
     f.sync();
     ok(confirm());
@@ -1117,4 +1129,31 @@ for (const profile of ['claude', 'claude-depot']) test(profile + ' a read starte
       refused(before('save_issue', { id: issue }), /цель/, 1);
     }
   }
+});
+
+test('a delayed document slug revokes edits, completed reads before the order never do', t => {
+  const f = fixture(t, 'claude');
+  const before = (op, input) => f.run([wb, 'before', ...f.before, '--tool', linear + op], input);
+  const doc = { id: other, url: 'https://linear.app/darkdepot/document/doc', project: { id: project } };
+  const old = answer('old-doc', { ...doc, project: { id: team } });
+  f.parent.splice(-2, 0, use('old-doc', linear + 'get_document', { id: 'doc' }));
+  const base = [...f.parent];
+  const current = [use('doc', linear + 'get_document', { id: other }), answer('doc', doc)];
+  for (const pos of [0, 2]) {
+    const overlap = [...current];
+    overlap.splice(pos, 0, old);
+    f.parent.splice(0, f.parent.length, ...base, ...overlap);
+    f.sync();
+    refused(before('save_document', { id: other }), /цель/, 1);
+    refused(before('save_comment', { documentId: other }), /цель/, 1);
+  }
+  f.parent.splice(0, f.parent.length, ...base);
+  f.parent.splice(-2, 0, old, use('prior', linear + 'get_document', { id: other }),
+    answer('prior', { ...doc, projectId: team }), use('old-issue', linear + 'get_issue', { id: issue }),
+    answer('old-issue', { ...task, projectId: team }));
+  f.parent.push(...current, use('fresh', linear + 'get_issue', { id: task.id }), answer('fresh', task));
+  f.sync();
+  ok(before('save_document', { id: other }));
+  ok(before('save_issue', { id: issue }));
+  ok(before('save_comment', { issueId: issue }));
 });

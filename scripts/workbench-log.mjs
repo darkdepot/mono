@@ -1,7 +1,7 @@
 // Native Claude evidence. Only assistant tool_use and its matching user
 // tool_result can change state. Never search in prompts or returned prose.
 import { isDeepStrictEqual } from 'node:util';
-import { commentPages, failedResponse, isWrite, linearScope, sameAsset, uuid } from './workbench-linear.mjs';
+import { commentPages, failedResponse, isWrite, linearScope, listedResources, sameAsset, uuid } from './workbench-linear.mjs';
 
 export const need = (ok, reason) => { if (!ok) throw new Error(reason); };
 const linear = 'mcp__linear__';
@@ -205,7 +205,7 @@ export function replay(events, { target, id, role, read, bundle, complete = fals
       if (previous && !event.is_error) {
         let data;
         try { data = JSON.parse(resultText(event.content)); } catch { continue; }
-        if (!failedResponse(data)) scope.outside(previous.name.slice(linear.length), previous.input, data);
+        if (!failedResponse(data)) scope.outside(previous.name.slice(linear.length), previous.input, data, started);
         continue;
       }
       const call = pending.get(event.tool_use_id) ?? writes.get(event.tool_use_id);
@@ -304,9 +304,10 @@ export function replay(events, { target, id, role, read, bundle, complete = fals
       if (recovery(proposed)) writes.set(event.id, proposed);
     } else {
       need(ready() && !pending.size && !uncertain.size, 'сначала подтвердите цель чтением Linear');
-      // The signed destination belongs to the preparation, independent of
-      // curl flags or whitespace. Leave unrelated Bash commands alone.
-      if (name === 'Bash' && (put || [...transfers].some(url => input.command.includes(url)))) {
+      // The QA recipe is finished by the time a signed destination is
+      // issued. From then on only a freshly prepared PUT needs Bash.
+      // Compare the entire command once, never parse shell syntax.
+      if (id === 'qa' && name === 'Bash' && transfers.size) {
         need(put, 'повтор передачи PUT без новой подготовки');
         scope.checkUpload(prepared.title ?? prepared.filename);
         checkPut(event, prepared);
@@ -359,7 +360,7 @@ export function verifyReadback(events, { commentId, attachmentId, body }, launch
       continue;
     }
     if (op === 'list_comments') pages.append(input, data);
-    if (op === 'get_issue' && Array.isArray(data.attachments)) {
+    if (op === 'get_issue' && listedResources(data)) {
       if (!launch.mainVideo) {
         resources = true;
         continue;

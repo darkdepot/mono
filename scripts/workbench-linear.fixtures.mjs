@@ -221,6 +221,7 @@ test('short QA publication requires fresh comments and resources after the last 
     const prefix = reset.length ? [...resources, ...reset] : [];
     assert.throws(() => verify([...prefix, ...comments]));
     assert.throws(() => verify([...prefix, ...comments, use('r2', 'get_issue'), answer('r2', task)]));
+    assert.throws(() => verify([...prefix, ...comments, use('r2', 'get_issue'), answer('r2', { ...task, attachments: [{}] })]));
     verify([...prefix, ...comments, ...resources]);
     assert.throws(() => verify([...prefix, ...comments, ...resources, use('r3', 'get_issue'), answer('r3', { isError: true })]));
   }
