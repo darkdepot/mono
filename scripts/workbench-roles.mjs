@@ -124,7 +124,9 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, mode = 'wo
     stage: read('templates/stage-agent.md'), qa: read('templates/qa-agent.md'),
     linear: read('agents/linear-scout.md'), code: read('agents/code-scout.md'), web: read('agents/web-scout.md'),
   };
-  const guard = read('scripts/workbench-hook.mjs')
+  const pair = mode === 'work' ? read('scripts/workbench-pair.mjs')
+    .replace('PAIR_READER_SHA256', sha256(read('scripts/workbench-install.mjs'))) : '';
+  const guard = pair + read('scripts/workbench-hook.mjs')
     .replace('WORKBENCH_MODULE_SHA256', sha256(read('scripts/workbench.mjs'))) +
     read('templates/stage-helper-hook.mjs').replace(/^#!.*\n/u, '');
   const policy = rules(profile, mode);

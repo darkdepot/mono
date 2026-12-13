@@ -67,6 +67,11 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false) {
     const build = buildWorkbenchRoles({ productRoot: cwd, profile: p, hookRoot: path.join(root, 'hooks'), mode });
     profiles[p] = build.fingerprint;
     if (p === profile) bundle = build;
+    else if (mode === 'work') {
+      installed(build.hook.path, build.hook.bytes);
+      for (const role of Object.values(build.roles))
+        installed(path.join(home, '.' + p, 'agents', role.name + '.md'), role.bytes);
+    }
   }
   const { roles, hook, version } = bundle;
   const ready = { productRoot: cwd, mode, profiles, packRoot: pack, version };
@@ -1482,3 +1487,24 @@ for (const profile of ['claude', 'claude-depot']) {
     }
   });
 }
+
+for (const profile of ['claude', 'claude-depot']) test(profile + ' active Handoff stops if the other profile loses a role or guard', t => {
+  const f = fixture(t, profile);
+  ok(f.launch());
+  f.parent.push(f.call);
+  f.action(use('self', linear + 'get_project', { query: project }), record);
+  const otherProfile = profile === 'claude' ? 'claude-depot' : 'claude';
+  const hookRoot = path.join(f.root, 'hooks');
+  const pair = buildWorkbenchRoles({ productRoot: f.cwd, profile: otherProfile, hookRoot });
+  const role = path.join(f.env.HOME, '.' + otherProfile, 'agents', pair.roles['design-paper'].name + '.md');
+  const change = use('write', linear + 'save_issue', { project, team, title: 'test' });
+  for (const file of [role, pair.hook.path]) {
+    const saved = fs.readFileSync(file, 'utf8');
+    fs.unlinkSync(file);
+    f.action(change, null, /комплект|определени|защит/);
+    assert.equal(f.stats.writes, 0);
+    f.installed(file, saved);
+  }
+  f.action(change);
+  assert.equal(f.stats.writes, 1);
+});

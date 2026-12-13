@@ -125,6 +125,9 @@ codex plugin add mono@mono-marketplace
 версию. Порядок, проверка занятых папок и сверка описаны в
 [инструкции установки](references/install.md#plugin-updates). Автообновление не
 используется; идущие сессии держат прежние правила до перезапуска.
+Для работы над самим Mono в Linear Workbench завершите
+[установку для обоих профилей](references/install.md#mono-in-linear-workbench)
+и откройте новый чат Claude или Claude Depot.
 Для знакомства без установки можно запустить Claude с `--plugin-dir` из копии
 репозитория или читать `skills/<skill>/SKILL.md` в Codex; см.
 [справочник](HANDBOOK.md#install-or-update-a-release).

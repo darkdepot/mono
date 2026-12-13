@@ -5,13 +5,14 @@ import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, canonical, digest, readJson, flags, isMain, withLock, withLockSync, shipBotChecks } from './runtime.mjs';
+import { verifyWorkbenchRelease } from './workbench-install.mjs';
 import { validateDeployConfig, affected } from './deploy-config.mjs';
 import { shipCertificateCore, validateShipCertificate } from './ship-certificate.mjs';
 import { readShipSnapshot, isReviewBot, isBotCheck, lateFixReceipt } from './gate.mjs';
 import { commentId, greenShipHistory, isShipReply, replyJournal, lateRemarks, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { readPrPublications, SHIP_MARKER, authorPart } from './ship-pr.mjs';
 import { requireQaPassed, qaGateBasis, qaRecipeSource, qaRecipeDigest, advanceHostState, ungatedTester, keepConfirmedGate, MOBILE_RELEASE_LINE, testerMode, withQaGateBasis } from './qa-gate.mjs';
-import { packDefaults, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
+import { productId, packDefaults, readGateConfig, settingsLockFile, SETTINGS_LOCK_OPTIONS } from './settings.mjs';
 import { check as landingCheck } from './orchestrator/landing-guard.mjs';
 import { confirmedShip, retireState, effectivePins } from './orchestrator/command-state.mjs';
 
@@ -388,6 +389,7 @@ export async function runDeploy(command, request, clock = {}) {
       };
       if (!run) {
         run = { head: request.head, repo: request.repo, issue: request.issue, pr: binding.pr, config: deploy, createdAt: now(), intents: {}, targets: (deploy?.targets ?? []).map((recipe, index) => ({ key: digest(recipe).slice(0, 16), index, recipe, checks: [] })).filter(target => affected(target.recipe, files.flatMap(file => [file.filename, file.previous_filename].filter(Boolean)))) };
+        if (productId(config) === 'mono-agent-workflow') run.workbenchRequired = true;
         for (const target of run.targets) if (target.recipe.kind === 'vercel') {
           target.baseline = domain(target); target.projectId = target.baseline.projectId;
           need(ready(target.baseline) && target.baseline.id && target.baseline.url && target.projectId, 'production rollback target unavailable');
@@ -798,6 +800,11 @@ export async function runDeploy(command, request, clock = {}) {
             need(/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version ?? '') && installed.places.every(place => place.verified && place.expected === version && place.actual === version), 'release places must verify one installed version');
             const sha = gh(`repos/${run.repo}/commits/v${version}`).sha;
             need(follows(run.merge, sha), 'installed release does not contain this merge');
+            try {
+              underSettings(() => verifyWorkbenchRelease({ home: os.homedir(), root: request.root, config: request.config, required: run.workbenchRequired }, installed, version, sha));
+            } catch (error) {
+              return { state: 'stopped', outcome: null, open: true, reason: error.message };
+            }
             t.proof = { id: sha, places: installed.places }; persist();
           } else if (installed) { t.proof = { id: installed.places?.map(place => place.actual).join(','), places: installed.places }; persist(); }
         } else if (t.recipe.kind === 'none') { // Verified only when the observed version is the merge or its tagged release.

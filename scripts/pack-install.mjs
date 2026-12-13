@@ -2,8 +2,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import crypto from 'node:crypto';
-import { execFileSync, spawn } from 'node:child_process';
+import { run, codexRef, codexEntries } from './pack-catalog.mjs';
+import { verifyTree } from './pack-tree.mjs';
+export { verifyTree };
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, canonical, readJson, withLock, withLockSync, lockTreeDead, reclaimLock, processTable, processStart, isMain, resolvedLocation } from './runtime.mjs';
 import { updateBlockers, verifyQuiescence } from './verify-pack-state.mjs';
@@ -14,14 +16,13 @@ import { legacyPublicationsAtAdmission, recordLegacyQaPublications, recordTester
 import { qaBeforeMerge, qaRecipeSource } from './qa-recipe.mjs';
 import { requireQaPassed, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
+import { workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, verifyRestoredWorkbench, checkInstallPaths } from './workbench-install.mjs';
 import { shipCertificateCore } from './ship-certificate.mjs';
 
 const plugin = 'mono@mono-marketplace', marketplace = 'mono-marketplace';
 const optional = (file, fallback) => fs.existsSync(file) ? readJson(file) : fallback;
 const registryFile = place => path.join(place.place, 'plugins/installed_plugins.json');
 const claudeEntries = place => optional(registryFile(place), { plugins: {} }).plugins?.[plugin] ?? [];
-const run = (command, args, options = {}) => execFileSync(command, args, { encoding: 'utf8', timeout: 120_000,
-  maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], ...options });
 const inside = (file, dir) => file === dir || file?.startsWith(dir + path.sep);
 const installerRoot = fileURLToPath(new URL('../', import.meta.url));
 
@@ -44,31 +45,6 @@ function release(repo, tag, env) {
     for (let parent = path.posix.dirname(file); parent !== '.'; parent = path.posix.dirname(parent)) tree.set(parent, { mode: '040000' });
   }
   return { tag, sha, version, tree, algorithm: git('rev-parse', '--show-object-format') };
-}
-
-export function verifyTree(folder, expected, kind, settingsLock) {
-  const seen = new Set(), errors = [];
-  function walk(dir, prefix = '') {
-    for (const name of fs.readdirSync(dir)) {
-      const file = prefix + name, absolute = path.join(dir, name), stat = fs.lstatSync(absolute), wanted = expected.tree.get(file);
-      if (kind === 'git' && !wanted && !prefix && name === '.git' && (stat.isFile() || stat.isDirectory())) continue;
-      if (kind === 'git' && !wanted && absolute === settingsLock && stat.isFile()) continue;
-      if (!wanted && !prefix && ((kind === 'codex' && name === '.git' || kind === 'claude' && name === '.in_use') && stat.isDirectory() ||
-          kind === 'codex' && name === '.codex-marketplace-install.json' && stat.isFile())) continue;
-      seen.add(file);
-      const mode = stat.isSymbolicLink() ? '120000' : stat.isDirectory() ? '040000' : stat.isFile() ? stat.mode & 0o100 ? '100755' : '100644' : 'unsupported';
-      if (!wanted || mode !== wanted.mode) errors.push(`${file}: type/mode or extra object`);
-      if (mode === '040000') walk(absolute, file + '/');
-      else if (wanted && ['100644', '100755', '120000'].includes(mode)) {
-        const bytes = mode === '120000' ? Buffer.from(fs.readlinkSync(absolute)) : fs.readFileSync(absolute);
-        const hash = crypto.createHash(expected.algorithm).update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
-        if (hash !== wanted.hash) errors.push(`${file}: content differs`);
-      }
-    }
-  }
-  walk(folder);
-  for (const file of expected.tree.keys()) if (!seen.has(file)) errors.push(`${file}: missing`);
-  if (errors.length) throw new Error(`tree differs at ${folder}: ${errors.join('; ')}`);
 }
 
 function isOlderVersion(candidate, installed) {
@@ -114,28 +90,41 @@ function releaseRun({ root, issue, repo, env }, expected) {
   return matches[0].run;
 }
 
+function withInstallerSettings(options, installLock, check) {
+  const settingsLock = settingsLockFile(options.config);
+  if (!settingsLock) return check();
+  let previous;
+  try { previous = readJson(settingsLock); } catch { /* A concurrent writer may still be creating or releasing it. */ }
+  if (previous?.packInstall === true && lockTreeDead(previous)) reclaimLock(settingsLock);
+  return withLockSync(settingsLock, () => {
+    // Preserve the installer's isolated process identity so a retry can
+    // recover this lock after a crash using the existing lock protocol.
+    const { procStart, processGroup } = readJson(installLock);
+    atomicJson(settingsLock, { ...readJson(settingsLock), packInstall: true, procStart, processGroup });
+    return check();
+  }, SETTINGS_LOCK_OPTIONS);
+}
+
 function withPackAdmission(options, expected, before, inspections, installLock, action) {
   const settingsLock = settingsLockFile(options.config);
-  const underSettings = check => {
-    if (!settingsLock) return check();
-    let previous;
-    try { previous = readJson(settingsLock); } catch { /* A concurrent writer may still be creating or releasing it. */ }
-    if (previous?.packInstall === true && lockTreeDead(previous)) reclaimLock(settingsLock);
-    return withLockSync(settingsLock, () => {
-      // Preserve the installer's isolated process identity so a retry can
-      // recover this lock after a crash using the existing lock protocol.
-      const { procStart, processGroup } = readJson(installLock);
-      atomicJson(settingsLock, { ...readJson(settingsLock), packInstall: true, procStart, processGroup });
-      return check();
-    }, SETTINGS_LOCK_OPTIONS);
-  };
+  const underSettings = check => withInstallerSettings(options, installLock, check);
   const connected = config => qaBeforeMerge(config) && qaRecipeSource(config);
   const record = underSettings(() => {
     const config = readGateConfig(options.config);
     if (connected(config)) {
       const changing = before.filter((_, index) => !inspections[index].verified);
-      const downgrade = changing.length > 0 && changing.every(({ entries }) =>
-        entries.length > 0 && entries.every(row => isOlderVersion(expected.version, row.version)));
+      const downgrade = changing.length > 0 && changing.every(place => {
+        const project = place.workbenchProject ? claudeEntries(place).filter(row => row.projectPath === place.workbenchProject) : [];
+        if (!place.entries.length || place.workbenchProject && project.length !== 1) return false;
+        // During a downgrade interrupted between the two scopes, one
+        // registry row may already point at the exact verified target.
+        const remaining = [...place.entries, ...project].filter(row => {
+          if (!project.length || row.version !== expected.version || row.gitCommitSha !== expected.sha) return true;
+          try { verifyTree(row.installPath, expected, 'claude'); return false; }
+          catch { return true; }
+        });
+        return remaining.length > 0 && remaining.every(row => isOlderVersion(expected.version, row.version));
+      });
       if (!downgrade) {
         const run = releaseRun(options, expected);
         if (testerMode(config, { root: options.root, issue: run.issue, head: run.head }) === 'gate') return run;
@@ -162,34 +151,6 @@ function withPackAdmission(options, expected, before, inspections, installLock, 
   }));
 }
 
-// Accept the literal table emitted by the CLI; refuse ambiguous/unsupported TOML
-// rather than interpreting another profile's setting or editing config ourselves.
-function codexRef(place) {
-  const file = path.join(place.place, 'config.toml');
-  if (!fs.existsSync(file)) return null;
-  const sections = [...fs.readFileSync(file, 'utf8').matchAll(/(?:^|\n)\[marketplaces\.(?:mono-marketplace|"mono-marketplace")\]\s*\n([\s\S]*?)(?=\n\[|$)/g)];
-  if (!sections.length) return null;
-  if (sections.length !== 1) throw new Error('ambiguous Codex marketplace table');
-  const refs = [...sections[0][1].matchAll(/^ref\s*=\s*("[^"\n]+")\s*$/gm)];
-  if (refs.length !== 1) throw new Error('Codex marketplace requires a literal ref');
-  for (const [key, wanted] of [['source_type', 'git'], ['source', 'https://github.com/darkdepot/mono.git']]) {
-    const values = [...sections[0][1].matchAll(new RegExp('^' + key + '\\s*=\\s*("[^"\\n]+")\\s*$', 'gm'))];
-    if (values.length !== 1 || JSON.parse(values[0][1]) !== wanted) throw new Error('Codex marketplace source differs');
-  }
-  return JSON.parse(refs[0][1]);
-}
-function codexEntries(place, env) {
-  const list = () => run('codex', ['plugin', 'list', '--json'], { env: { ...env, CODEX_HOME: place.place } });
-  let output;
-  try { output = list(); }
-  catch (error) {
-    if (error.code !== 'ETIMEDOUT' && (error.code || error.signal !== 'SIGTERM')) throw error;
-    output = list();
-  }
-  const entries = JSON.parse(output).installed;
-  if (!Array.isArray(entries)) throw new Error('Codex installed list unavailable');
-  return entries;
-}
 export function installed(place, env) {
   if (place.kind === 'claude') return claudeEntries(place).filter(row => !row.projectPath);
   return codexEntries(place, env).filter(row => row.pluginId === plugin).map(row => {
@@ -211,7 +172,11 @@ function inspect(place, expected, env, pins = true) {
     if (pins && place.kind === 'codex' && codexRef(place) !== expected.tag) throw new Error('Codex config ref differs');
     if (pins && place.kind === 'claude') {
       const settings = readJson(path.join(place.place, 'settings.json')), known = readJson(path.join(place.place, 'plugins/known_marketplaces.json'));
-      if (settings.extraKnownMarketplaces?.[marketplace]?.source?.ref !== expected.tag || known[marketplace]?.source?.ref !== expected.tag) throw new Error('Claude profile refs differ');
+      const refs = [settings.extraKnownMarketplaces?.[marketplace]?.source?.ref, known[marketplace]?.source?.ref];
+      // Plugin Updates also supports removing both refs. The exact GitHub
+      // source, disabled auto-update, commit and complete tree still apply.
+      if (!refs.every(ref => ref === expected.tag) && !(place.workbench && refs.every(ref => ref === undefined)))
+        throw new Error('Claude profile refs differ');
       for (const source of [settings.extraKnownMarketplaces[marketplace].source, known[marketplace].source])
         if (source.source !== 'github' || source.repo !== 'darkdepot/mono') throw new Error('Claude marketplace source differs');
       if (settings.extraKnownMarketplaces[marketplace].autoUpdate === true) throw new Error('Claude automatic updates are enabled');
@@ -220,6 +185,14 @@ function inspect(place, expected, env, pins = true) {
       if (row.version !== expected.version || row.gitCommitSha !== expected.sha) throw new Error('installed version/commit differs');
       if (!path.isAbsolute(row.installPath ?? '')) throw new Error('installed folder unavailable');
       verifyTree(row.installPath, expected, place.kind);
+    }
+    if (place.workbenchProject) {
+      const project = claudeEntries(place).filter(row => row.projectPath === place.workbenchProject);
+      const desired = expected.project ?? expected;
+      if (project.length !== 1 || project[0].scope !== 'project' || project[0].version !== desired.version ||
+          project[0].gitCommitSha !== desired.sha || project[0].installPath !== (desired.folder ?? entries[0].installPath))
+        throw new Error('Workbench: Claude project installation differs at ' + place.place);
+      if (desired !== expected) verifyTree(project[0].installPath, desired, 'claude');
     }
     return { ...place, expected: expected.version, actual: [...new Set(entries.map(row => row.version))].join(','), folders: entries.map(row => row.installPath), verified: true };
   } catch (error) {
@@ -244,6 +217,25 @@ function restorePins(records) {
     if (!prior.exists && !Object.keys(document).length) fs.rmSync(prior.file, { force: true });
     else atomicJson(prior.file, document);
   }
+}
+function restoreUpdateOptions(place, records, allowedTags) {
+  const current = profilePins(place);
+  for (const [index, row] of current.entries()) {
+    const saved = records[index].entry;
+    if (!saved?.source || !row.entry?.source) continue;
+    const source = row.entry.source;
+    if (source.ref !== saved.source.ref) {
+      if (!allowedTags.includes(source.ref)) throw new Error('Workbench: изменены настройки обновления ' + place.place);
+      if (Object.hasOwn(saved.source, 'ref')) source.ref = saved.source.ref;
+      else delete source.ref;
+    }
+    if (row.settings && row.entry.autoUpdate === false) {
+      if (Object.hasOwn(saved, 'autoUpdate')) row.entry.autoUpdate = saved.autoUpdate;
+      else delete row.entry.autoUpdate;
+    }
+  }
+  if (canonical(current) !== canonical(profilePins(place))) restorePins(current);
+  if (canonical(profilePins(place)) !== canonical(current)) throw new Error('Workbench: профиль не восстановлен');
 }
 function pinClaude(place, tag, env, original) {
   const settingsFile = path.join(place.place, 'settings.json'), knownFile = path.join(place.place, 'plugins/known_marketplaces.json');
@@ -275,7 +267,20 @@ function put(place, expected, env, original) {
     if (!fs.existsSync(path.join(place.place, 'plugins/known_marketplaces.json'))) run('claude', ['plugin', 'marketplace', 'add', 'darkdepot/mono'], { env });
     pinClaude(place, expected.tag, env, original);
     run('claude', ['plugin', 'marketplace', 'update', marketplace], { env });
-    run('claude', ['plugin', installed(place, env).length ? 'update' : 'install', plugin], { env });
+    const user = installed(place, env).length ? 'update' : 'install';
+    run('claude', ['plugin', user, plugin, ...(place.workbenchProject ? ['--scope', 'user'] : [])], { env });
+    if (place.workbenchProject) {
+      // A previous project copy can be older than the user copy. Use
+      // the registry command for each scope and restore the user pin last.
+      const split = expected.project && expected.project.tag !== expected.tag;
+      const select = tag => {
+        pinClaude(place, tag, env, original);
+        run('claude', ['plugin', 'marketplace', 'update', marketplace], { env });
+      };
+      if (split) select(expected.project.tag);
+      run('claude', ['plugin', 'update', plugin, '--scope', 'project'], { env, cwd: place.workbenchProject });
+      if (split) select(expected.tag);
+    }
   } else {
     env = { ...env, CODEX_HOME: place.place };
     run('codex', ['plugin', 'marketplace', 'add', 'darkdepot/mono', '--ref', expected.tag], { env });
@@ -434,6 +439,8 @@ export async function installPack(input, overrides = {}) {
     const products = path.resolve(options.productsRoot ?? path.dirname(root));
     expected = target(options.tag);
     if (path.dirname(root) !== products) throw new Error('--root must be a product under --products-root');
+    const wb = workbenchLocation(options);
+    if (wb) checkInstallPaths(wb, expected);
     const control = path.join(root, 'control.json');
     const roots = [...new Set([root, ...(fs.existsSync(products) ? fs.readdirSync(products, { withFileTypes: true }) : [])
       .filter(row => row.isDirectory() && ['workers.json', 'control.json'].some(file => fs.existsSync(path.join(products, row.name, file))))
@@ -452,11 +459,11 @@ export async function installPack(input, overrides = {}) {
       const installDir = path.join(root, 'landing/install'), baselineFile = path.join(installDir, `${expected.tag}.json`);
       for (const file of fs.existsSync(installDir) ? fs.readdirSync(installDir).filter(name => name.endsWith('.progress.json') && name !== `${expected.tag}.progress.json`).sort() : []) {
         const unfinishedFile = path.join(installDir, file), unfinished = readJson(unfinishedFile), tag = file.slice(0, -'.progress.json'.length);
-        if (['installed', 'rolled-back'].includes(unfinished.outcome)) continue;
+        if (['installed', 'rolled-back'].includes(unfinished.outcome) && !unfinished.pauseActive) continue;
         const recordFile = path.join(installDir, `${tag}.json`);
         if (!fs.existsSync(recordFile)) continue;
         const record = readJson(recordFile);
-        if (unfinished.pauseActive) {
+        if (unfinished.pauseActive && !options.checkAdmission) {
           saved = unfinished.pauseControl ?? readJson(record.snapshot);
           atomicJson(control, saved);
           unfinished.pauseActive = false;
@@ -475,7 +482,7 @@ export async function installPack(input, overrides = {}) {
       const persist = () => { atomicJson(progressFile, progress); if (canonical(readJson(progressFile)) !== canonical(progress)) throw new Error('intent read-back differs'); };
       if (baseline) {
         snapshot = baseline.snapshot;
-        if (progress.pauseActive) {
+        if (progress.pauseActive && !options.checkAdmission) {
           saved = progress.pauseControl ?? readJson(snapshot);
           atomicJson(control, saved); progress.pauseActive = false; persist();
         }
@@ -498,10 +505,11 @@ export async function installPack(input, overrides = {}) {
       }
       const history = fs.existsSync(installDir) ? fs.readdirSync(installDir).filter(file => /^v.*\.json$/.test(file) && !file.endsWith('.progress.json')).map(file => installRecord(path.join(installDir, file))).sort((a, b) => a.createdAt.localeCompare(b.createdAt)) : [];
       const profiles = claudeProfiles(options.home);
-      const discovered = [path.join(options.home, '.claude'), ...profiles.filter(dir => claudeEntries({ place: dir }).length), ...options.profiles];
+      const discovered = [path.join(options.home, '.claude'), ...profiles.filter(dir => claudeEntries({ place: dir }).length), ...options.profiles, ...(wb?.dirs ?? [])];
       places = [...new Map(discovered.map(place => [resolvedLocation(path.resolve(place)), { kind: 'claude', place: path.resolve(place) }])).values()];
       places.push({ kind: 'codex', place: path.resolve(options.env.CODEX_HOME || path.join(options.home, '.codex')) });
       if (places.some(place => resolvedLocation(place.place) === resolvedLocation(places.at(-1).place) && place.kind !== places.at(-1).kind)) throw new Error('Claude and Codex places must be separate directories');
+      const activeCodex = places.at(-1).place;
       const remembered = [...history.flatMap(record => record.places), ...(baseline?.places ?? [])];
       for (const prior of remembered) {
         const current = places.find(place => resolvedLocation(place.place) === resolvedLocation(prior.place));
@@ -510,9 +518,24 @@ export async function installPack(input, overrides = {}) {
         if (!current) places.push({ kind: prior.kind, place: prior.place });
       }
       const retired = history.flatMap(record => optional(path.join(installDir, `${record.tag}.progress.json`), {}).removedPlaces ?? []);
-      const removed = [...new Set([...retired, ...(progress.removedPlaces ?? []), ...options.removePlaces.map(value => path.resolve(value))])];
+      const required = wb ? [...wb.dirs, activeCodex] : [];
+      const exclude = options.removePlaces.map(value => path.resolve(value));
+      if (exclude.some(dir => required.includes(dir))) throw new Error('Workbench: нельзя исключить обязательный профиль или Codex');
+      const removed = [...new Set([...retired, ...(progress.removedPlaces ?? [])].filter(dir => !required.includes(dir)).concat(exclude))];
       result.removedPlaces = removed;
       places = places.filter(place => !removed.includes(place.place));
+      if (wb) checkInstallPaths(wb, expected, places);
+      if (wb && wb.dirs.some(dir => !places.some(place => place.kind === 'claude' && place.place === dir)))
+        throw new Error('Workbench: both Claude profiles are required');
+      if (wb) for (const place of places.filter(p => wb.dirs.includes(p.place))) {
+        place.workbench = true;
+        const project = claudeEntries(place).filter(row => row.projectPath === wb.productRoot);
+        const previous = !progress.outcome && progress.workbench?.places.find(p => p.place === place.place);
+        if (project.length > 1 || project.some(row => row.scope !== 'project') ||
+            previous && Boolean(previous.workbenchProject) !== Boolean(project.length))
+          throw new Error('Workbench: ambiguous Claude project installation at ' + place.place);
+        if (project.length) place.workbenchProject = wb.productRoot;
+      }
       const additions = baseline ? places.filter(place => !baseline.places.some(prior => prior.place === place.place)) : [];
       if (additions.length && (!['installed', 'rolled-back'].includes(progress.outcome) ||
           baseline.places.some(prior => !removed.includes(prior.place) && !progress.places?.some(place => place.place === prior.place))))
@@ -530,9 +553,11 @@ export async function installPack(input, overrides = {}) {
       // Protect the rollback targets too, including after a partial installation
       // has already moved the current registry to the new version.
       const folders = [...new Set(before.flatMap(place => {
-        const prior = baseline?.places.find(row => row.place === place.place)?.previous;
+        const savedPlace = (progress.workbench?.places ?? baseline?.places)?.find(row => row.place === place.place);
+        const prior = savedPlace?.previous;
         const cache = path.join(place.place, 'plugins/cache/mono-marketplace/mono');
-        return [...place.entries.map(row => row.installPath), ...(prior?.folders ?? []), ...(prior ? [path.join(cache, prior.version)] : []),
+        const project = place.workbenchProject ? claudeEntries(place).filter(row => row.projectPath === place.workbenchProject) : [];
+        return [...place.entries.map(row => row.installPath), ...project.map(row => row.installPath), savedPlace?.project?.folder, ...(prior?.folders ?? []), ...(prior ? [path.join(cache, prior.version)] : []),
           place.kind === 'codex' ? cache : path.join(cache, expected.version)];
       }).filter(Boolean))];
       function refreshHolders() {
@@ -549,13 +574,22 @@ export async function installPack(input, overrides = {}) {
           result.holders.push(...found.unknown.map(row => ({ ...row, issue: row.key, state: 'unknown' })));
         }
         const sessions = processPlaces(host), codexFolders = before.filter(place => place.kind === 'codex').flatMap(place => place.entries.map(row => row.installPath));
+        if (wb) result.holders.push(...sessions.filter(row => row.command === 'claude' &&
+          folders.some(folder => inside(row.cwd, folder) || row.argv.includes(folder)))
+          .map(row => ({ product: row.cwd, issue: null, pid: row.pid, state: 'live' })));
         result.holders.push(...sessions.filter(row => codexFolders.some(folder => inside(row.cwd, folder) || row.argv.includes(folder))).map(row => ({ product: row.cwd, issue: null, pid: row.pid, state: 'live' })));
         if (before.some(place => place.kind === 'codex')) result.holders.push(...sessions.filter(row => row.command === 'codex' && !codexFolders.some(folder => inside(row.cwd, folder) || row.argv.includes(folder))).map(row => ({ product: row.cwd, issue: null, pid: row.pid, state: 'unknown', reason: 'live Codex session may use the installed cache' })));
         result.restart = sessions.map(({ argv, ...row }) => row);
         result.holders = [...new Map(result.holders.map(row => [canonical(row), row])).values()];
       }
-      refreshHolders();
       result.places = places.map(place => inspect(place, expected, options.env));
+      // Already updated through Plugin Updates: no cache or marketplace
+      // writes, no cross-product watcher changes. Never promote a resumed
+      // replacement into this path just because it passed the last copy.
+      const rolesOnly = Boolean(wb && !options.breaking && !options.wave &&
+        (progress.outcome || (progress.workbench ? progress.workbench.rolesOnly : !progress.intents.length)) &&
+        result.places.every(place => place.verified));
+      if (!rolesOnly) refreshHolders();
       // An interrupted rollback resumes directly. Retrying a completed
       // rollback starts a new forward installation and checks admission again.
       const resumingRollback = progress.phase === 'rollback' && progress.outcome !== 'rolled-back';
@@ -578,7 +612,7 @@ export async function installPack(input, overrides = {}) {
       const closedWave = !resumingRollback && options.wave && await replayClosedWave(drainArgs, wavePlaces, host.closeDrain);
       const quiescence = () => verifyInstallQuiescence(root, roots, options.config, options.wave);
       if (options.breaking) quiescence();
-      const watcherConfigs = roots.map(dir => {
+      const watcherConfigs = (rolesOnly ? [root] : roots).map(dir => {
         const configured = dir === root ? options.config : options.watcherConfigs[dir];
         const recorded = [...new Set(Object.values(readJson(path.join(dir, 'workers.json'))).map(row => row.config).filter(value => path.isAbsolute(value ?? '')))];
         const config = configured ?? (recorded.length === 1 ? recorded[0] : null);
@@ -602,9 +636,24 @@ export async function installPack(input, overrides = {}) {
         const tags = [...new Set(place.entries.map(row => `v${row.version}`))];
         if (tags.length > 1) throw new Error(`multiple previous versions at ${place.place}`);
         const prior = tags.length ? target(tags[0]) : null;
-        if (prior && place.entries.some(row => row.gitCommitSha !== prior.sha)) throw new Error(`previous commit differs from release tag: ${place.place}`);
+        if (prior && place.entries.some(row => row.gitCommitSha !== prior.sha)) {
+          // Only repair a missing proof for this exact previously verified
+          // cache. Never infer a rollback SHA from an unverified version.
+          const known = progress.places?.find(p => p.verified && p.place === place.place && p.actual === prior.version);
+          if (!wb || place.kind !== 'codex' || prior.sha !== expected.sha || !known ||
+              place.entries.some(row => row.gitCommitSha != null || !known.folders.includes(row.installPath)))
+            throw new Error(`previous commit differs from release tag: ${place.place}`);
+          for (const row of place.entries) verifyTree(row.installPath, prior, place.kind);
+        }
         const profileRecords = place.kind === 'claude' ? profilePins(place) : undefined;
-        return { kind: place.kind, place: place.place, existed: fs.existsSync(place.place), previous: prior ? { tag: prior.tag, version: prior.version, sha: prior.sha, folders: place.entries.map(row => row.installPath) } : null, ...(profileRecords ? { profileRecords } : {}) };
+        const projectScope = place.workbenchProject ? { workbenchProject: place.workbenchProject } : {};
+        if (place.workbenchProject) {
+          const row = claudeEntries(place).find(entry => entry.projectPath === place.workbenchProject);
+          const { tag, version, sha } = target('v' + row.version);
+          if (row.gitCommitSha !== sha || !path.isAbsolute(row.installPath)) throw new Error('Workbench: неверная версия проекта');
+          projectScope.project = { tag, version, sha, folder: row.installPath };
+        }
+        return { ...projectScope, kind: place.kind, place: place.place, existed: fs.existsSync(place.place), previous: prior ? { tag: prior.tag, version: prior.version, sha: prior.sha, folders: place.entries.map(row => row.installPath) } : null, ...(profileRecords ? { profileRecords } : {}) };
       };
       if (!baseline) {
         snapshot = path.join(root, `control.json.pre-update-${expected.version}`);
@@ -627,12 +676,24 @@ export async function installPack(input, overrides = {}) {
         if (canonical(readJson(file)) !== canonical(extension)) throw new Error('place recovery read-back differs');
         baseline = installRecord(baselineFile);
       }
+      if (wb && (!progress.workbench || progress.outcome)) {
+        progress.workbench = { ...beginWorkbench(wb, before.map(previousState)), rolesOnly, codex: activeCodex };
+      }
+      if (progress.workbench && (!wb || wb.productRoot !== progress.workbench.productRoot || progress.workbench.codex !== activeCodex))
+        throw new Error('Workbench: resume the installation with the original product settings');
+      const recovery = progress.workbench?.places ?? baseline.places;
       const rollbackRelease = place => {
-        const prior = baseline.places.find(row => row.place === place.place).previous;
-        if (!prior) return null;
-        const desired = target(prior.tag);
-        if (desired.sha !== prior.sha) throw new Error(`previous release commit changed: ${place.place}`);
-        return desired;
+        const { previous: prior, project } = recovery.find(row => row.place === place.place);
+        // A new user copy may share the project's cache. Keep it at the
+        // original project version until a full retry, never uninstall it.
+        if (!prior && (!project || !installed(place, options.env).length)) return null;
+        const original = prior ?? project;
+        const desired = target(original.tag);
+        if (desired.sha !== original.sha) throw new Error(`previous release commit changed: ${place.place}`);
+        if (!project) return desired;
+        const scoped = target(project.tag);
+        if (scoped.sha !== project.sha) throw new Error('Workbench: изменился тег проекта');
+        return { ...desired, project: { ...scoped, folder: project.folder } };
       };
       progress.removedPlaces = removed;
       if (progress.outcome === 'rolled-back') { progress.phase = 'install'; delete progress.reason; }
@@ -640,11 +701,12 @@ export async function installPack(input, overrides = {}) {
       progress.pauseControl = saved; progress.pauseActive = true; persist();
       atomicJson(control, { ...saved, halt: true }); paused = true;
       const apply = (place, desired) => {
+        if (rolesOnly) throw new Error('Workbench: plugin changed during role preparation');
         const pinOnly = inspect(place, desired, options.env, false).verified;
         const intent = { place: place.place, action: pinOnly ? 'pin' : progress.phase, tag: desired.tag, at: new Date().toISOString() };
         progress.intents.push(intent); persist();
         try {
-          const original = baseline.places.find(row => row.place === place.place).profileRecords;
+          const original = recovery.find(row => row.place === place.place).profileRecords;
           if (!pinOnly) {
             refreshHolders();
             if (result.holders.some(row => row.state !== 'dead')) throw Object.assign(new Error('holders appeared before replacement'), { waiting: true });
@@ -664,32 +726,41 @@ export async function installPack(input, overrides = {}) {
         // U8: machine-wide quiescence applies to breaking rollback. Every
         // compatible replacement still rechecks its live/unknown holders.
         if (rollback && options.breaking) quiescence();
+        // Restoring the installed copy and the user's update preference
+        // are separate checks: a saved ref can point to a future release.
+        const observe = (place, desired) => inspect(place, desired, options.env, !(rollback && wb && place.kind === 'claude'));
         const plan = places.map(place => {
           const desired = rollback ? rollbackRelease(place) : expected;
-          return { place, desired, inspected: desired ? inspect(place, desired, options.env) : { ...inspect(place, expected, options.env), expected: null, verified: false, error: 'no previous release to restore' } };
+          return { place, desired, inspected: desired ? observe(place, desired) : { ...inspect(place, expected, options.env), expected: null, verified: false, error: 'no previous release to restore' } };
         });
         const errors = [];
         for (const item of plan) {
           const { place, desired } = item;
           try {
+            if (!desired && wb && rollback) continue;
             if (!desired) throw new Error(`no previous release to restore at ${place.place}`);
             for (let attempt = 0; !item.inspected.verified && attempt < 2; attempt++) {
               const intent = apply(place, desired);
-              item.inspected = inspect(place, desired, options.env);
+              item.inspected = observe(place, desired);
               intent.result = item.inspected; persist();
             }
             if (!item.inspected.verified) throw new Error(item.inspected.error);
+            if (wb && rollback && place.kind === 'claude') {
+              const records = recovery.find(row => row.place === place.place).profileRecords;
+              restoreUpdateOptions(place, records, [expected.tag, desired.tag, desired.project?.tag].filter(Boolean));
+            }
           } catch (error) { if (!rollback || error.waiting) throw error; errors.push(`${place.place}: ${error.message}`); }
         }
-        result.places = plan.map(({ place, desired, inspected }) => desired ? inspect(place, desired, options.env) : inspected);
+        result.places = plan.map(({ place, desired, inspected }) => desired ? observe(place, desired) : inspected);
         if (errors.length) throw new Error(errors.join('; '));
-        if (result.places.some(place => !place.verified)) throw new Error('final all-place verification differs');
+        if (result.places.some(place => !place.verified && place.expected !== null)) throw new Error('final all-place verification differs');
         const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-fresh-'));
-        try { for (const place of result.places) fresh(place, place, options.env, cwd); }
+        try { for (const place of result.places) if (place.verified) fresh(place, place, options.env, cwd); }
         finally { fs.rmSync(cwd, { recursive: true, force: true }); }
       }
       async function installedWatchers(rollback) {
-        const place = result.places.find(place => place.kind === 'codex') ?? result.places[0];
+        const place = result.places.find(place => place.kind === 'codex' && place.verified) ?? result.places.find(place => place.verified);
+        if (!place) return;
         const desired = rollback ? rollbackRelease(place) : expected;
         await watchers(place.folders[0], desired);
       }
@@ -697,15 +768,18 @@ export async function installPack(input, overrides = {}) {
       try {
         if (progress.phase !== 'rollback' && options.wave && !closedWave && (await host.verifyDrain(drainArgs, { underInstallLocks: true })).code !== 0) throw new Error('landing-drain verify refused installation');
         if (progress.phase !== 'rollback') {
-          let admitted = false;
+          let admitted = false, verifyWorkbench;
           try {
             const current = places.map(place => ({ ...place, entries: installed(place, options.env) }));
             const inspections = places.map(place => inspect(place, expected, options.env));
             admit(() => {
+              if (canonical(workbenchLocation(options)) !== canonical(wb))
+                throw new Error('Workbench: product changed during installation');
               admitted = true;
               // Synchronous replacements hold Deploy's QA and settings locks
               // until the final place has been verified.
               reconcile(false);
+              if (wb) verifyWorkbench = publishWorkbench(wb, progress.workbench, persist, result.places, expected);
             }, inspections, current);
             if (expected.tree.has('scripts/qa-publication.mjs')) {
               const recorded = recordLegacyQaPublications(watcherConfigs);
@@ -713,6 +787,7 @@ export async function installPack(input, overrides = {}) {
               if (recorded.errors.length) throw new Error(`legacy QA snapshot: ${recorded.errors.join('; ')}`);
             }
             await installedWatchers(false);
+            if (wb) result.workbench = withInstallerSettings(options, installLock, verifyWorkbench);
           }
           catch (error) {
             if (!admitted) { admissionRefused = true; throw error; }
@@ -720,9 +795,30 @@ export async function installPack(input, overrides = {}) {
             progress.phase = 'rollback'; progress.reason = error.message; persist();
           }
         }
-        if (progress.phase === 'rollback') { reconcile(true); await installedWatchers(true); }
+        if (progress.phase === 'rollback') {
+          if (wb) withInstallerSettings(options, installLock, () => {
+            restoreWorkbench(wb, progress.workbench);
+            reconcile(true);
+          });
+          else reconcile(true);
+          await installedWatchers(true);
+          if (wb) try {
+            if (recovery.some(place => !place.previous)) throw new Error('нет прежней версии для части профилей');
+            withInstallerSettings(options, installLock, () => verifyRestoredWorkbench(wb, progress.workbench, result.places, target));
+          } catch (error) {
+            // The pre-install state itself was incomplete (e.g. Plugin
+            // Updates). Keep launches blocked and allow a full repair.
+            const reason = progress.reason;
+            progress.phase = 'install';
+            delete progress.reason;
+            delete progress.workbench.target;
+            progress.workbench.created = [];
+            persist();
+            throw new Error(reason + '. Workbench: ' + error.message + '. Повторите полную установку.');
+          }
+        }
         if (options.wave && !closedWave && progress.phase !== 'rollback' && (await host.closeDrain({ ...drainArgs, evidence: JSON.stringify(result.places) }, { underInstallLocks: true })).code !== 0) throw new Error('landing-drain close refused installation');
-        result.restart = processPlaces(host).map(({ argv, ...row }) => row);
+        result.restart = rolesOnly ? [] : processPlaces(host).map(({ argv, ...row }) => row);
         result.localCopies = localCopies();
         Object.assign(result, { code: progress.phase === 'rollback' ? 1 : 0, outcome: progress.phase === 'rollback' ? 'rolled-back' : 'installed', ...(progress.reason ? { reason: progress.reason } : {}) });
         // A record that cannot be written never undoes the installation: the next install writes it.
@@ -739,7 +835,7 @@ export async function installPack(input, overrides = {}) {
         if (!completed && !admissionRefused) {
           const candidates = before.filter(place => place.entries.length).sort((a, b) => Number(b.kind === 'codex') - Number(a.kind === 'codex'));
           for (const place of candidates) {
-            const prior = baseline.places.find(row => row.place === place.place).previous;
+            const prior = recovery.find(row => row.place === place.place).previous;
             if (!prior) continue;
             let desired;
             try { desired = rollbackRelease(place); } catch { desired = expected; }

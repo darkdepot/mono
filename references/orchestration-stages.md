@@ -144,6 +144,10 @@ carry its text to the owner as is. You never answer it, delegated work included.
 
 ## Workbench role bundles
 
+For regular Mono use the [full installation](install.md#mono-in-linear-workbench)
+and a new chat in the selected profile. Never prepare files during a stage.
+A missing or incomplete installation stops the role until recovery.
+
 For isolated Mono probes use `scripts/workbench-roles.mjs --mode probe`
 with the trusted checkout and separate `claude` and `claude-depot` profiles.
 Keep the definitions and hook in scratch storage. Pass scout tasks as text.
