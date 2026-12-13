@@ -12,7 +12,7 @@ sources:
 | Файл | Назначение |
 | --- | --- |
 | [`lifecycle.md`](../../references/lifecycle.md) | Порядок этапов, статусы и согласования |
-| [`brief.md`](../../references/brief.md) | Как вести бриф проекта |
+| [`brief.md`](../../references/brief.md) | Как вести и обновлять бриф проекта |
 | [`issue-only-lane.md`](../../references/issue-only-lane.md) | Когда хватит одной задачи без проекта |
 | [`artifact-intake.md`](../../references/artifact-intake.md) | Какие исходные материалы учитывать |
 | [`artifact-rules.md`](../../references/artifact-rules.md) | Как оформлять записи в Linear |
