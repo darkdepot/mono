@@ -492,6 +492,9 @@ return (async function wikiSync(testing) {
   const WORK_ADDRESS = /^wiki-sync-(draft|copy)-(.+)-(\d{10,})(?:-\d{1,3})?$/
   const COPY_TITLE = /^wiki-sync copy \d+ /
   const FRESH = 600000
+  // The live site: rounds of reading the pages that came without their text, and the pause between them.
+  const LIVE_ROUNDS = 12
+  const LIVE_PAUSE = 10000
   const OTHER_RUN = chars([1080, 1076, 1105, 1090, 32, 1076, 1088, 1091, 1075, 1086, 1081, 32, 1079, 1072, 1087, 1091, 1089, 1082])
 
   function siteRuns(block) {
@@ -548,6 +551,69 @@ return (async function wikiSync(testing) {
     return ""
   }
 
+  // ---- The live site ----
+  // A published page as a visitor gets it: the text field of the record is the layer
+  // named Body. The page is read up to the end of that layer; a page without it (Framer
+  // first answers with an empty shell after a publication) reads as null. The counts are
+  // the ones the transfer gives for the file: headings, tables, table rows, code blocks,
+  // the first paragraph, the texts of the cells and of the code blocks.
+  const NAMED = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: String.fromCharCode(160) }
+  function decode(text) {
+    return text.replace(/&(#\d+|#[xX][0-9a-fA-F]+|[a-zA-Z]+);/g, (whole, code) => {
+      if (code[0] === "#") return String.fromCodePoint(code[1] === "x" || code[1] === "X" ? parseInt(code.slice(2), 16) : Number(code.slice(1)))
+      return NAMED[code] !== undefined ? NAMED[code] : whole
+    })
+  }
+
+  function liveShape(html) {
+    const at = html.indexOf('data-framer-name="Body"')
+    if (at < 0) return null
+    const token = /<!--[\s\S]*?-->|<([/]?)([a-zA-Z][a-zA-Z0-9]*)(?:[\s/][^>]*)?>/g
+    token.lastIndex = html.lastIndexOf("<", at)
+    const shape = { headings: 0, tables: 0, tableRows: 0, codeBlocks: 0, firstParagraph: null, cellTexts: [], codeTexts: [] }
+    const open = []
+    let depth = 0
+    let capture = null
+    let found
+    while ((found = token.exec(html)) !== null) {
+      if (found[0].startsWith("<!--")) continue
+      const closing = found[1] === "/"
+      const name = found[2].toLowerCase()
+      if (!closing && (name === "style" || name === "script")) {
+        const close = html.indexOf("</" + name, token.lastIndex)
+        if (close < 0) return null
+        token.lastIndex = close
+        continue
+      }
+      if (name === "div") {
+        depth += closing ? -1 : 1
+        if (depth === 0) return shape
+        continue
+      }
+      if (["br", "img", "hr", "input", "meta", "link", "wbr", "source"].includes(name)) continue
+      if (!closing) {
+        if (/^h[1-6]$/.test(name)) shape.headings++
+        if (name === "table") shape.tables++
+        if (name === "tr") shape.tableRows++
+        if (name === "pre") shape.codeBlocks++
+        const inside = open.some(tag => tag === "li" || tag === "td" || tag === "th")
+        if (!capture && (name === "td" || name === "th" || name === "pre" || (name === "p" && shape.firstParagraph === null && !inside))) capture = { name, from: token.lastIndex, depth: open.length }
+        open.push(name)
+      } else {
+        while (open.length > 0 && open[open.length - 1] !== name) open.pop()
+        open.pop()
+        if (capture && capture.name === name && open.length === capture.depth) {
+          const text = decode(html.slice(capture.from, found.index).replace(/<[^>]*>/g, ""))
+          if (name === "pre") shape.codeTexts.push(text)
+          else if (name === "p") shape.firstParagraph = text
+          else shape.cellTexts.push(text)
+          capture = null
+        }
+      }
+    }
+    return null
+  }
+
   // ---- The run ----
   const source = wikiSync.toString()
   const report = {
@@ -586,6 +652,7 @@ return (async function wikiSync(testing) {
   // or the stand-ins a repository test hands over.
   const framer = testing === undefined ? api : testing.api
   const net = testing === undefined ? fetch : testing.fetch
+  const pause = testing === undefined ? ms => new Promise(done => setTimeout(done, ms)) : typeof testing.pause === "function" ? testing.pause : () => Promise.resolve()
   if (!framer || typeof net !== "function") return stop("no-framer", "the Framer API or the network is not available here; nothing was read or written")
 
   const RAW = "https://raw.githubusercontent.com/" + SETTINGS.repo + "/" + SETTINGS.branch + "/"
@@ -1003,13 +1070,78 @@ return (async function wikiSync(testing) {
     const late = left.length === 0 ? workRecords().concat(strays()) : []
     if (late.length > 0) fail(null, "work records appeared in the collection before the publication: " + late.map(work => work.kind + " of " + work.address).join(", ") + "; nothing is published")
     const changed = report.created.length + report.updated.length + report.deleted.length + report.restored.length + report.cleared.length > 0
-    if (left.length === 0 && late.length === 0 && !held && (changed || after.changesCount !== 0)) {
+    // A publication that failed is not tried again in this run.
+    let free = left.length === 0 && late.length === 0 && !held
+    const publish = async () => {
       try {
         await framer.publishing.publish()
         report.published = true
+        return true
       } catch (error) {
         fail(null, "publication failed: " + errorText(error))
+        free = false
+        return false
       }
+    }
+    if (free && (changed || after.changesCount !== 0)) await publish()
+
+    // 9. The live site. Every page carried in this run is read from the published site and
+    // compared with its file; a record removed in this run must be gone from the menu of the
+    // start page. A difference while the publication is free: publish once more and look
+    // again. A difference that stays is a failure. When the publication is held, what the
+    // site shows is only named in the report: the run has failed already.
+    const checked = wanted.filter(entry => !report.failures.some(failure => failure.page === entry.page))
+    const look = async () => {
+      const differences = []
+      const menu = []
+      if (report.liveUrl === null) {
+        differences.push({ page: null, reason: "the address of the live site is unknown" })
+        return { differences, menu }
+      }
+      const base = report.liveUrl.replace(/[/]+$/, "") + "/"
+      const addressOfPage = entry => (entry.page === home ? "" : "wiki/" + entry.fields.slug.toLowerCase())
+      const targets = checked.map(entry => ({ entry, address: addressOfPage(entry), html: null, shape: null }))
+      if (report.deleted.length > 0 && !targets.some(target => target.address === "")) targets.push({ entry: null, address: "", html: null, shape: null })
+      for (let round = 0; round < LIVE_ROUNDS; round++) {
+        const waiting = targets.filter(target => target.shape === null)
+        if (waiting.length === 0) break
+        if (round > 0) await pause(LIVE_PAUSE)
+        await Promise.all(waiting.map(async target => {
+          try {
+            const answer = await net(base + target.address + "?wiki-sync=" + Date.now() + "-" + round)
+            const html = answer && answer.ok === true ? await answer.text() : null
+            if (typeof html === "string") { target.html = html; target.shape = liveShape(html) }
+          } catch (error) {
+            target.shape = null
+          }
+        }))
+      }
+      for (const target of targets) {
+        if (!target.entry) continue
+        if (target.shape === null) { differences.push({ page: target.entry.page, reason: "the page did not open with its text" }); continue }
+        const counts = target.entry.counts
+        const want = { headings: counts.headings, tables: counts.tables, tableRows: counts.tableRows, codeBlocks: counts.codeBlocks, firstParagraph: counts.firstParagraph, cellTexts: counts.cellTexts, codeTexts: counts.codeTexts }
+        const at = differs(target.shape, want, "page")
+        if (at !== "") differences.push({ page: target.entry.page, reason: "the text differs from the file at " + at })
+      }
+      if (report.deleted.length > 0) {
+        const start = targets.find(target => target.address === "")
+        if (!start.shape) differences.push({ page: null, reason: "the start page did not open, so the menu was not checked" })
+        else for (const address of report.deleted) if (start.html.includes("wiki/" + address + '"')) menu.push(address)
+      }
+      return { differences, menu }
+    }
+    let seen = await look()
+    let again = false
+    if (free && (seen.differences.length > 0 || seen.menu.length > 0) && report.liveUrl !== null) {
+      again = true
+      if (await publish()) seen = await look()
+    }
+    report.liveCheck = { pages: checked.length, matched: checked.length - seen.differences.filter(one => one.page !== null).length, differences: seen.differences, stillInMenu: seen.menu, republished: again }
+    if (free) {
+      const after = again ? " after one more publication" : ""
+      for (const one of seen.differences) fail(one.page, one.page === null ? "the live site was not checked" + after + ": " + one.reason : "the live page: " + one.reason + after)
+      for (const address of seen.menu) fail(null, "record " + address + ": the start page still links to it after its removal" + (again ? " and one more publication" : ""))
     }
     report.status = report.failures.length > 0 ? "failures" : changed ? "updated" : "up-to-date"
     return report

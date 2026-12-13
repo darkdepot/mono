@@ -122,7 +122,9 @@ test("the recorded fingerprint is the fingerprint of the function text", () => {
 });
 
 test("the program has no imports, no Node API and no way to build code from text", () => {
-  assert.doesNotMatch(program, /\b(?:import|require|globalThis|process|Buffer|eval|Function|window|self|document|localStorage|console|setTimeout|module|exports|__dirname)\b/);
+  assert.doesNotMatch(program, /\b(?:import|require|globalThis|process|Buffer|eval|Function|window|self|document|localStorage|console|module|exports|__dirname)\b/);
+  // The one timer: the pause between the readings of the live site, in Framer only.
+  assert.deepEqual(program.match(/.*\bsetTimeout\b.*/g).map((line) => line.trim()), ["const pause = testing === undefined ? ms => new Promise(done => setTimeout(done, ms)) : typeof testing.pause === \"function\" ? testing.pause : () => Promise.resolve()"]);
   assert.doesNotMatch(program, /\bnode:/);
   // The outside names `api` and `fetch` are read in one place each: the two lines that
   // choose between the real Framer and network and the stand-ins of a test.
@@ -871,6 +873,43 @@ function parseHtml(html) {
   return root.children.map(block);
 }
 
+// The published site of the stand-in: a page the way Framer renders a record, with the
+// menu of every record but the start one, the title outside the text, the text in the
+// layer named Body and each code block as a component holding its own styles.
+const LIVE = "https://wiki.example/";
+const escapeHtml = (text) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+function liveBody(nodes) {
+  const run = (node) => {
+    if (node.type === "TextLineBreak") return "<br>";
+    let html = escapeHtml(node.text);
+    if (node.inlineCode) html = `<code class="framer-text">${html}</code>`;
+    if (node.bold) html = `<strong class="framer-text">${html}</strong>`;
+    if (node.link) html = `<!--$--><a class="framer-text" href="${escapeHtml(node.link.href)}">${html}</a><!--/$-->`;
+    return html;
+  };
+  const block = (node) => {
+    if (node.type === "TextBlock") return `<${node.tag} dir="auto" class="framer-text">${node.children.map(run).join("")}</${node.tag}>`;
+    if (node.type === "TextBulletList" || node.type === "TextNumberedList") {
+      const tag = node.type === "TextBulletList" ? "ul" : "ol";
+      return `<${tag} class="framer-text">${node.children.map((item) => `<li class="framer-text">${item.children.map(block).join("")}</li>`).join("")}</${tag}>`;
+    }
+    if (node.type === "TextTable") {
+      return `<table class="framer-text"><tbody>${node.children.map((row) => `<tr>${row.children.map((cell) => { const tag = cell.cellType === "header" ? "th" : "td"; return `<${tag}>${cell.children.map(block).join("")}</${tag}>`; }).join("")}</tr>`).join("")}</tbody></table>`;
+    }
+    if (node.type === "TextComponentInstance") return `<div class="cb"><div class="sp-wrapper"><pre class="sp-pre-placeholder">${escapeHtml(node.$control__code)}</pre></div><style>.sp{--x:"<b>"}</style></div>`;
+    return assert.fail(`the stand-in site does not know ${node.type}`);
+  };
+  return nodes.map(block).join("");
+}
+function livePage(live, address) {
+  if (!live) return null;
+  const records = [...live.values()];
+  const record = address === "" ? records.find((one) => one.order === 0) : address.startsWith("wiki/") ? live.get(address.slice(5)) : undefined;
+  if (!record) return null;
+  const menu = records.filter((one) => one.order !== 0).map((one) => `<a href="./wiki/${one.slug}"><p>${escapeHtml(one.title)}</p></a>`).join("");
+  return `<!doctype html><html><head><style>div{color:red}</style><script>var a = "<div>";</script></head><body><div id="main"><nav>${menu}</nav><article><div data-framer-name="Title"><h1>${escapeHtml(record.title)}</h1></div><div class="b" data-framer-name="Body" data-framer-component-type="RichTextContainer">${liveBody(record.body)}</div></article><aside><h2>Footer</h2></aside></div></body></html>`;
+}
+
 // One stand-in project and one stand-in repository for any number of runs. Every call
 // of every run lands in one log. With `held` set, each answer Framer or the network
 // gives later (a fetch, a publishing state, a record read back, a publication) waits in
@@ -892,7 +931,13 @@ function world({ pages = {}, branch = "main", text = functionText, collection = 
     otherChanges: 0,
     publishing: { status: "ready", target: "production" },
     publishes: 0,
+    // What a visitor gets: slug -> record, set by a publication; `shells` answers come as
+    // the empty page Framer first gives after a publication; `liveFault` may change or
+    // refuse (null) the page a visitor gets.
     live: null,
+    shells: 0,
+    liveFault: null,
+    liveUrl: undefined,
     fault: null,
     spoil: null,
     spoilCopy: null,
@@ -1043,7 +1088,7 @@ function world({ pages = {}, branch = "main", text = functionText, collection = 
     const strict = (group, target) => new Proxy(target, { get: (_, name) => (name in target || typeof name !== "string" ? target[name] : assert.fail(`unexpected Framer call ${group}.${name}`)) });
     const status = () => ({
       ...w.publishing,
-      urls: { production: "https://wiki.example" },
+      urls: w.liveUrl === null ? {} : { production: LIVE.slice(0, -1) },
       changesCount: w.changes.size + w.otherChanges,
       changes: [...w.changes].map(([nodeId, state]) => ({ type: "CollectionItem", nodeId, name: `${col().name.toLowerCase()}/${state.startsWith("removed:") ? state.slice(8) : w.items.get(nodeId).values[slugId()]}`, status: state.split(":")[0] })),
       errors: [], warnings: [], stagingEnabled: false,
@@ -1079,6 +1124,13 @@ function world({ pages = {}, branch = "main", text = functionText, collection = 
         if (w.tree === null) return refused;
         return answer(JSON.stringify(w.tree ?? { sha: "0", truncated: false, tree: [...Object.keys(w.files), "docs/sources.lock.json"].map((file) => ({ path: file, type: "blob" })) }));
       }
+      if (String(url).startsWith(LIVE)) {
+        const address = String(url).slice(LIVE.length).split("?")[0];
+        if (w.shells > 0) { w.shells--; return answer("<html><body><div id=\"main\"></div></body></html>"); }
+        const html = livePage(w.live, address);
+        const given = w.liveFault ? w.liveFault({ run, address, html }) : html;
+        return typeof given === "string" ? answer(given) : refused;
+      }
       if (!String(url).startsWith(RAW(w.branch))) return refused;
       const file = String(url).slice(RAW(w.branch).length);
       const body = file === "docs/sources.lock.json" ? (w.list === undefined ? lock(w.files) : w.list) : w.files[file];
@@ -1094,7 +1146,10 @@ function world({ pages = {}, branch = "main", text = functionText, collection = 
       ...(section ? { [control("Section")]: SECTION_ID[section] ?? section } : {}), ...(draft ? { draft: true } : {}),
     });
     for (const blockOf of codeBlocks) quiet.insert("TextComponentInstance", "seed", { parent: `${made.id}/${VAR.Body.id}`, index: blockOf.index, component: CODE_BLOCK, $control__code: blockOf.code, $control__language: blockOf.language });
-    if (publishedBefore) w.changes.delete(made.id);
+    if (publishedBefore) {
+      w.changes.delete(made.id);
+      if (!draft) (w.live ??= new Map()).set(String(slug).toLowerCase(), w.record(made.id));
+    }
     w.log = w.log.filter((entry) => entry.run !== "seed");
     return made.id;
   };
@@ -1116,9 +1171,9 @@ function world({ pages = {}, branch = "main", text = functionText, collection = 
 
 let runs = 0;
 // One run of the program in a stand-in world: the stand-ins go in as the argument.
-function start(w, { text = functionText, name = `run-${++runs}` } = {}) {
+function start(w, { text = functionText, name = `run-${++runs}`, pause } = {}) {
   const session = w.session(name);
-  return build({}, text).fn({ mode: "run", api: session.api, fetch: session.fetch }).then((report) => ({ ...report, run: name }));
+  return build({}, text).fn({ mode: "run", api: session.api, fetch: session.fetch, ...(pause ? { pause } : {}) }).then((report) => ({ ...report, run: name }));
 }
 // Every text a visitor reads in a record: runs and code blocks, in order.
 const wordsOf = (body) => body.flatMap((node) => (node.type === "TextRun" ? [node.text] : node.type === "TextComponentInstance" ? [node.$control__code] : wordsOf(node.children ?? []))).join("");
@@ -1255,7 +1310,7 @@ test("the first run creates every record and publishes; a repeated call writes n
   assert.deepEqual(first, {
     program: "wiki-sync", hash: recordedFile.trim(), length: functionText.length, branch: "main", status: "updated",
     created: Object.keys(SITE), updated: [], deleted: [], restored: [], cleared: [], failures: [],
-    published: true, liveCheck: null, liveUrl: "https://wiki.example", writes: first.writes, run: first.run,
+    published: true, liveCheck: { pages: 4, matched: 4, differences: [], stillInMenu: [], republished: false }, liveUrl: "https://wiki.example", writes: first.writes, run: first.run,
   });
   assert.equal(first.writes, w.writes().length);
   await assertMatchesFiles(w, SITE);
@@ -1522,7 +1577,7 @@ test("the trial build reads its own branch, its own fingerprint and links to its
   const report = await start(w, { text });
   assert.deepEqual([report.status, report.branch, report.hash, report.created.length, report.failures], ["updated", "wiki-sync-trial", sha256(text), 4, []]);
   assert.notEqual(report.hash, recordedFile.trim());
-  assert.ok(w.fetched().every((url) => url.startsWith(RAW("wiki-sync-trial"))));
+  assert.ok(w.fetched().every((url) => url.startsWith(RAW("wiki-sync-trial")) || url.startsWith(LIVE)));
   assert.equal(w.bySlug("readme").body[0].children.find((run) => run.link && run.text === "проверка").link.href, "https://github.com/darkdepot/mono/blob/wiki-sync-trial/scripts/verify.mjs");
   // The same build with the fingerprint of the main build next to it writes nothing.
   const other = world({ pages, branch: "wiki-sync-trial" });
@@ -1622,6 +1677,110 @@ test("a failed publication is named and the report does not call the site publis
   const report = await start(w);
   assert.deepEqual([report.status, report.updated, report.published, w.publishes], ["failures", ["docs/stages/alpha.md"], false, 0]);
   assert.deepEqual(report.failures, [{ page: null, reason: "publication failed: publishing is blocked" }]);
+});
+
+const liveFetches = (w, address) => w.fetched().filter((url) => url.startsWith(LIVE) && url.slice(LIVE.length).split("?")[0] === address);
+const noTable = (html) => html.replace(/<table[\s\S]*?<\/table>/, "");
+
+test("every page is read on the live site and compared with its file, also in a run with nothing to change", async () => {
+  const w = await synced();
+  const report = await start(w);
+  assert.deepEqual([report.status, report.published, report.failures], ["up-to-date", false, []]);
+  assert.deepEqual(report.liveCheck, { pages: 4, matched: 4, differences: [], stillInMenu: [], republished: false });
+  // The start page and each wiki page once, each address with a mark that gets past a cache.
+  for (const address of ["", "wiki/workflow", "wiki/alpha", "wiki/beta"]) assert.equal(liveFetches(w, address).length, 1, address);
+  assert.ok(w.fetched().filter((url) => url.startsWith(LIVE)).every((url) => /[?]wiki-sync=\d+-0$/.test(url)));
+  assertNothingWritten(w, report);
+});
+
+test("a page that first comes as an empty shell is read again after a pause, and only that page", async () => {
+  const w = await synced();
+  w.shells = 3;
+  const pauses = [];
+  const report = await start(w, { pause: async (ms) => { pauses.push(ms); } });
+  assert.deepEqual([report.status, report.failures, report.liveCheck.matched, report.liveCheck.republished], ["up-to-date", [], 4, false]);
+  assert.deepEqual(pauses, [10000]);
+  assert.equal(w.fetched().filter((url) => url.startsWith(LIVE)).length, 7);
+});
+
+test("a live page that differs is published once more, and a difference that is gone then is no failure", async () => {
+  const w = await synced();
+  w.liveFault = ({ address, html }) => (w.publishes < 1 && address === "wiki/alpha" ? noTable(html) : html);
+  const report = await start(w);
+  assert.deepEqual([report.status, report.failures, report.published, w.publishes], ["up-to-date", [], true, 1]);
+  assert.deepEqual(report.liveCheck, { pages: 4, matched: 4, differences: [], stillInMenu: [], republished: true });
+  assert.deepEqual(w.writes(), []);
+});
+
+test("a live difference that stays after one more publication is a failure of that page, naming what differs", async () => {
+  const w = await synced();
+  w.liveFault = ({ address, html }) => (address === "wiki/alpha" ? noTable(html) : address === "wiki/workflow" ? html.replace("node scripts/verify.mjs", "node old.mjs") : html);
+  const report = await start(w);
+  assert.equal(report.status, "failures");
+  assert.equal(w.publishes, 1);
+  assert.deepEqual(report.failures, [
+    { page: "docs/workflow.md", reason: "the live page: the text differs from the file at page/codeTexts/0 after one more publication" },
+    { page: "docs/stages/alpha.md", reason: "the live page: the text differs from the file at page/tables after one more publication" },
+  ]);
+  assert.deepEqual([report.liveCheck.pages, report.liveCheck.matched, report.liveCheck.republished], [4, 2, true]);
+});
+
+test("a live page that never opens with its text is a failure after every round and one more publication", async () => {
+  const w = await synced();
+  w.liveFault = ({ address, html }) => (address === "wiki/beta" ? null : html);
+  const report = await start(w);
+  assert.deepEqual(report.failures, [{ page: "docs/reference/beta.md", reason: "the live page: the page did not open with its text after one more publication" }]);
+  // Twelve rounds before the publication and twelve after it.
+  assert.equal(liveFetches(w, "wiki/beta").length, 24);
+  assert.equal(liveFetches(w, "wiki/alpha").length, 2);
+});
+
+test("a removed record that the start page still links to is a failure; a start page without the link passes", async () => {
+  const removed = async (fault) => {
+    const w = await synced();
+    const { "docs/reference/beta.md": gone, ...rest } = SITE;
+    w.files = { ...rest, [HASH_FILE]: w.files[HASH_FILE] };
+    w.liveFault = fault;
+    return { w, report: await start(w) };
+  };
+  const ok = await removed(null);
+  assert.deepEqual([ok.report.deleted, ok.report.failures, ok.report.liveCheck.stillInMenu, ok.report.liveCheck.pages, ok.w.publishes], [["beta"], [], [], 3, 1]);
+  const stale = await removed(({ address, html }) => (address === "" ? html.replace("<nav>", '<nav><a href="./wiki/beta"><p>Бета</p></a>') : html));
+  assert.deepEqual(stale.report.failures, [{ page: null, reason: "record beta: the start page still links to it after its removal and one more publication" }]);
+  assert.deepEqual([stale.report.liveCheck.stillInMenu, stale.report.liveCheck.republished, stale.w.publishes], [["beta"], true, 2]);
+});
+
+test("a start page that never opens leaves the menu unchecked, which is a failure of the run", async () => {
+  const w = await synced();
+  const { "docs/reference/beta.md": gone, ...kept } = SITE;
+  w.files = { ...kept, [HASH_FILE]: w.files[HASH_FILE] };
+  w.liveFault = ({ address, html }) => (address === "" ? null : html);
+  assert.ok(gone);
+  const report = await start(w);
+  assert.deepEqual(report.deleted, ["beta"]);
+  assert.deepEqual(report.failures, [
+    { page: "docs/README.md", reason: "the live page: the page did not open with its text after one more publication" },
+    { page: null, reason: "the live site was not checked after one more publication: the start page did not open, so the menu was not checked" },
+  ]);
+});
+
+test("without the address of the live site the run publishes and names the live site as not checked", async () => {
+  const w = await synced();
+  w.liveUrl = null;
+  w.files = { ...w.files, ...edit(SITE, "docs/stages/alpha.md", "Абзац альфы", "Новый абзац альфы") };
+  const report = await start(w);
+  assert.deepEqual([report.liveUrl, report.published, w.publishes, report.updated], [null, true, 1, ["docs/stages/alpha.md"]]);
+  assert.deepEqual(report.failures, [{ page: null, reason: "the live site was not checked: the address of the live site is unknown" }]);
+  assert.equal(w.fetched().some((url) => url.startsWith(LIVE)), false);
+});
+
+test("with the publication held the live site is only named in the report, and nothing is published again", async () => {
+  const w = await synced();
+  w.files = { ...w.files, ...edit(SITE, "docs/stages/alpha.md", "Абзац альфы", "Новый абзац альфы") };
+  w.publishing.fails = "publishing is blocked";
+  const report = await start(w);
+  assert.deepEqual(report.failures, [{ page: null, reason: "publication failed: publishing is blocked" }]);
+  assert.deepEqual(report.liveCheck, { pages: 4, matched: 3, differences: [{ page: "docs/stages/alpha.md", reason: "the text differs from the file at page/firstParagraph" }], stillInMenu: [], republished: false });
 });
 
 test("a fingerprint that does not match, or was not read, stops the run before any page is read and before any Framer call", async () => {
