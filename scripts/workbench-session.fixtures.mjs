@@ -1199,34 +1199,43 @@ for (const profile of ['claude', 'claude-depot']) test(profile + ' a continuatio
   f.action(use('document', linear + 'get_document', { id: other }), doc);
   f.action(use('issue', linear + 'get_issue', { id: issue }), task);
   f.action(use('comments', linear + 'list_comments', { documentId: other }), { comments: [{ id: team }] });
-  f.finish();
-  ok(f.after());
   const message = 'Продолжи проверку';
-  const baseline = f.parent.length;
-  for (const projectId of [team, project]) {
-    f.parent.splice(baseline, 6, use('parent-doc', linear + 'get_document', { id: other }),
-      answer('parent-doc', { ...doc, project: { id: projectId } }),
-      use('parent-task', linear + 'get_issue', { id: task.id }), answer('parent-task', { ...task, projectId }));
-    f.sync();
-    const before = f.run([wb, 'before', ...f.before, '--tool', linear + 'save_document'], { id: other });
-    if (projectId === project) ok(before);
-    else refused(before, /цель/, 1);
-    ok(f.launch());
-    f.parent.push(use('resume', 'SendMessage', { to: f.agent, message }), answer('resume', { success: true, resumedAgentId: f.agent }));
-    f.child.push({ type: 'user', message: { content: message } });
-    for (const [op, args] of [['save_document', { id: other }], ['save_issue', { id: issue }], ['save_comment', { id: team }]]) {
-      const call = use('save', linear + op, args);
-      f.child.push(call);
+  const writes = [['save_document', { id: other }], ['save_issue', { id: issue }],
+    ['save_comment', { issueId: issue }], ['save_comment', { documentId: other }], ['save_comment', { id: team }]];
+  for (const resume of [false, true]) {
+    if (resume) {
+      f.finish();
+      ok(f.after());
+    }
+    const baseline = f.parent.length;
+    for (const projectId of [team, project]) {
+      f.parent.push(use('parent-doc', linear + 'get_document', { id: other }),
+        answer('parent-doc', { ...doc, project: { id: projectId } }),
+        use('parent-task', linear + 'get_issue', { id: task.id }), answer('parent-task', { ...task, projectId }));
       f.sync();
-      const result = f.hookRun(call);
-      if (projectId === project) ok(result);
-      else refused(result, /цель|противоречие/);
-      f.child.pop();
+      const before = f.run([wb, 'before', ...f.before, '--tool', linear + 'save_document'], { id: other });
+      if (projectId === project) ok(before);
+      else refused(before, /цель/, 1);
+      if (resume) {
+        ok(f.launch());
+        f.parent.push(use('resume', 'SendMessage', { to: f.agent, message }), answer('resume', { success: true, resumedAgentId: f.agent }));
+        f.child.push({ type: 'user', message: { content: message } });
+      }
+      for (const [op, args] of writes) {
+        const call = use('save', linear + op, args);
+        f.child.push(call);
+        f.sync();
+        const result = f.hookRun(call);
+        if (projectId === project) ok(result);
+        else refused(result, /цель|противоречие/);
+        f.child.pop();
+      }
+      if (projectId === project && resume) {
+        f.parent.push(use('late', linear + 'get_document', { id: other }), answer('late', { ...doc, projectId: team }));
+        f.action(use('after-send', linear + 'save_document', { id: other }), null, /цель/);
+      }
+      if (resume) f.child.pop();
+      f.parent.splice(baseline);
     }
-    if (projectId === project) {
-      f.parent.push(use('late', linear + 'get_document', { id: other }), answer('late', { ...doc, projectId: team }));
-      f.action(use('after-send', linear + 'save_document', { id: other }), null, /цель/);
-    }
-    f.child.pop();
   }
 });
