@@ -1792,6 +1792,29 @@ test("a removed record that the start page still links to is a failure; a start 
   assert.deepEqual([stale.report.liveCheck.stillInMenu, stale.report.liveCheck.republished, stale.w.publishes], [["beta"], true, 2]);
 });
 
+test("a style or a script inside a cell or a paragraph of the text does not end what is read", async () => {
+  const w = await synced();
+  w.liveFault = ({ address, html }) => (address === "wiki/alpha" ? html.replace("<td>", "<td><style>.x{}</style>").replace("<p dir", "<script>var y = 1;</script><p dir") : html);
+  const report = await start(w);
+  assert.deepEqual([report.failures, report.liveCheck.matched, report.liveCheck.republished], [[], 4, false]);
+});
+
+test("a second publication that fails is no republication, and its failure is the one named", async () => {
+  const w = await synced();
+  w.liveFault = ({ address, html }) => (address === "wiki/alpha" ? noTable(html) : html);
+  const publish = w.session;
+  w.session = (run) => {
+    const session = publish(run);
+    const real = session.api.publishing.publish;
+    let calls = 0;
+    return { ...session, api: new Proxy(session.api, { get: (target, name) => (name === "publishing" ? new Proxy(target.publishing, { get: (pub, key) => (key === "publish" ? async () => { if (++calls >= 1) throw new Error("blocked again"); return real(); } : pub[key]) }) : target[name]) }) };
+  };
+  w.otherChanges = 0;
+  const report = await start(w);
+  assert.deepEqual(report.failures, [{ page: null, reason: "publication failed: blocked again" }]);
+  assert.equal(report.liveCheck.republished, false);
+});
+
 test("a start page that never opens leaves the menu unchecked, which is a failure of the run", async () => {
   const w = await synced();
   const { "docs/reference/beta.md": gone, ...kept } = SITE;
@@ -1812,6 +1835,7 @@ test("without the address of the live site the run publishes and names the live 
   w.files = { ...w.files, ...edit(SITE, "docs/stages/alpha.md", "Абзац альфы", "Новый абзац альфы") };
   const report = await start(w);
   assert.deepEqual([report.liveUrl, report.published, w.publishes, report.updated], [null, true, 1, ["docs/stages/alpha.md"]]);
+  assert.equal(report.liveCheck.matched, 0);
   assert.deepEqual(report.failures, [{ page: null, reason: "the live site was not checked: the address of the live site is unknown" }]);
   assert.equal(w.fetched().some((url) => url.startsWith(LIVE)), false);
 });

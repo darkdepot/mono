@@ -581,8 +581,10 @@ return (async function wikiSync(testing) {
       const name = found[2].toLowerCase()
       if (!closing && (name === "style" || name === "script")) {
         const close = html.indexOf("</" + name, token.lastIndex)
-        if (close < 0) return null
-        token.lastIndex = close
+        const end = close < 0 ? -1 : html.indexOf(">", close)
+        if (end < 0) return null
+        // Past the closing tag as well: it closes nothing of the text.
+        token.lastIndex = end + 1
         continue
       }
       if (name === "div") {
@@ -603,7 +605,7 @@ return (async function wikiSync(testing) {
         while (open.length > 0 && open[open.length - 1] !== name) open.pop()
         open.pop()
         if (capture && capture.name === name && open.length === capture.depth) {
-          const text = decode(html.slice(capture.from, found.index).replace(/<[^>]*>/g, ""))
+          const text = decode(html.slice(capture.from, found.index).replace(/<(style|script)[\s>][\s\S]*?<[/](style|script)\s*>/gi, "").replace(/<[^>]*>/g, ""))
           if (name === "pre") shape.codeTexts.push(text)
           else if (name === "p") shape.firstParagraph = text
           else shape.cellTexts.push(text)
@@ -1147,10 +1149,12 @@ return (async function wikiSync(testing) {
     let seen = await look()
     let again = false
     if (free && (seen.differences.length > 0 || seen.menu.length > 0) && report.liveUrl !== null) {
-      again = true
-      if (await publish()) seen = await look()
+      if (await publish()) {
+        again = true
+        seen = await look()
+      }
     }
-    report.liveCheck = { pages: checked.length, matched: checked.length - seen.differences.filter(one => one.page !== null).length, differences: seen.differences, stillInMenu: seen.menu, republished: again }
+    report.liveCheck = { pages: checked.length, matched: report.liveUrl === null ? 0 : checked.length - seen.differences.filter(one => one.page !== null).length, differences: seen.differences, stillInMenu: seen.menu, republished: again }
     if (free) {
       const after = again ? " after one more publication" : ""
       for (const one of seen.differences) fail(one.page, one.page === null ? "the live site was not checked" + after + ": " + one.reason : "the live page: " + one.reason + after)
