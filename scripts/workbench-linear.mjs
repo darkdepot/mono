@@ -28,6 +28,19 @@ export function sameAsset(asset, value) {
   return url.pathname.length > 1 && value.split('?', 1)[0] === resource && (!asset || asset === resource);
 }
 
+// The signed destination uses the same object path in Linear's bucket.
+// Preserve the whole query for curl. Accept neither a sibling bucket nor
+// an alternative authority, redirect, fragment or curl URL expansion.
+function uploadDestination(asset, request) {
+  if (!sameAsset(asset, asset) || request?.method !== 'PUT' || !nonempty(request.url)) return false;
+  const prefix = 'https://storage.googleapis.com/uploads.linear.app' + new URL(asset).pathname + '?';
+  return request.url.startsWith(prefix) && request.url.length > prefix.length &&
+    !/[\s#{}\[\]\\]/u.test(request.url) && request.headers && typeof request.headers === 'object' &&
+    !Array.isArray(request.headers) && Object.keys(request.headers).length > 0 &&
+    Object.entries(request.headers).every(([name, value]) => /^[a-z0-9-]+$/iu.test(name) &&
+      !/^host$/iu.test(name) && typeof value === 'string' && !/[\r\n]/u.test(value));
+}
+
 // A cursor proves continuity only within one traversal. A new first
 // page replaces the previous snapshot, including its completion flag.
 export function commentPages() {
@@ -63,7 +76,7 @@ export function failedResponse(data) {
     data.errors?.length || data.success === false;
 }
 
-export function linearScope(target, role, launch) {
+export function linearScope(target, role, launch, publicationBody) {
   only(target, 'project projectId issue issueId create initiativeId');
   if (has(target, 'initiativeId')) need(uuid(target.initiativeId));
   const issueOnly = target.projectId === null;
@@ -78,6 +91,7 @@ export function linearScope(target, role, launch) {
   let project = target.projectId, key = target.project;
   let confirmed = false, teamConfirmed = false, attempted = false, taskRead = false, asset;
   const pages = commentPages();
+  let resourcesRead = false;
   const seenBodies = new Set(), seenAssets = new Set();
   const otherComments = new Set(), otherProjects = new Set(), otherIssues = new Set(), otherDocuments = new Set();
   const issues = new Map(), documents = new Set(), comments = new Map(), labels = new Set();
@@ -102,6 +116,21 @@ export function linearScope(target, role, launch) {
     need(data.uuid === project && (!key || data.id === key));
     if (!initial || data.teams != null) need(Array.isArray(data.teams) && data.teams.some(t => t.id === team));
   };
+  function checkReport() {
+    if (!launch) return;
+    const reports = [...pages.items.values()].filter(body => body.includes(launch.id));
+    need(!reports.length || (reports.length === 1 && publicationBody && reports[0] === publicationBody()),
+      'неоднозначный или изменённый отчёт QA');
+  }
+  function checkResource(title) {
+    need(resourcesRead, 'сначала перечитайте ресурсы задачи QA');
+    need(!seenAssets.has(title), 'вложение уже опубликовано');
+  }
+  function checkUpload(title) {
+    need(pages.complete(), 'сначала прочитайте все страницы комментариев QA');
+    checkReport();
+    checkResource(title);
+  }
   function check(op, a) {
     need(a && typeof a === 'object' && !Array.isArray(a));
     if (has(a, 'query')) need(nonempty(a.query), 'пустой query');
@@ -131,6 +160,7 @@ export function linearScope(target, role, launch) {
       } else need(confirmed && project && a.id === project && !lists.length && !has(a, 'leadTeam'));
       return;
     }
+    if (qa && isWrite(op)) checkReport();
     if (issueOnly) need(['list_comments', 'save_comment', 'save_issue', 'prepare_attachment_upload',
       'create_attachment_from_upload'].includes(op));
     need(confirmed, 'сначала подтвердите цель чтением Linear');
@@ -170,7 +200,7 @@ export function linearScope(target, role, launch) {
       if (has(a, 'id') && has(a, 'parentId')) need(comments.get(a.id) === comments.get(a.parentId));
     } else if (op === 'prepare_attachment_upload' || op === 'create_attachment_from_upload') {
       need(target.issueId && a.issue === target.issueId && issues.has(a.issue));
-      if (qa) need(!seenAssets.has(a.title ?? a.filename), 'вложение уже опубликовано');
+      if (qa) checkResource(a.title ?? a.filename);
       if (op === 'prepare_attachment_upload') {
         only(a, 'issue filename contentType size title subtitle');
         asset = undefined;
@@ -244,7 +274,8 @@ export function linearScope(target, role, launch) {
       issues.set(data.uuid, data.id);
       if (issueOnly && !qa) confirmed = true;
       if (qa) {
-        for (const file of data.attachments ?? []) if (nonempty(file.title)) seenAssets.add(file.title);
+        resourcesRead = Array.isArray(data.attachments) && data.attachments.every(file => nonempty(file?.title));
+        if (resourcesRead) for (const file of data.attachments) seenAssets.add(file.title);
         if (taskRead && a.id === target.issueId) confirmed = true;
         taskRead = true;
       }
@@ -278,9 +309,7 @@ export function linearScope(target, role, launch) {
       for (const item of data.labels) if (uuid(item.id)) labels.add(item.id);
     } else if (op === 'prepare_attachment_upload') {
       const { assetUrl, uploadRequest, finalize } = data;
-      need(data.issueId === target.issueId && sameAsset(assetUrl, assetUrl) && uploadRequest?.method === 'PUT' &&
-        nonempty(uploadRequest.url) && uploadRequest.headers && !Array.isArray(uploadRequest.headers) &&
-        typeof uploadRequest.headers === 'object' && Object.values(uploadRequest.headers).every(v => typeof v === 'string'));
+      need(data.issueId === target.issueId && uploadDestination(assetUrl, uploadRequest), 'не подтверждена цель PUT для задачи QA');
       need(['create_attachment_from_upload', 'mcp__linear__create_attachment_from_upload'].includes(finalize?.tool) &&
         [target.issueId, target.issue].includes(finalize.input?.issue) && finalize.input.assetUrl === assetUrl &&
         finalize.input.title === (a.title ?? a.filename));
@@ -330,7 +359,7 @@ export function linearScope(target, role, launch) {
       otherIssues.has(a.issueId ?? a.issue ?? (op === 'save_issue' ? a.id : null)) ||
       otherDocuments.has(a.documentId ?? (op === 'save_document' ? a.id : null));
   }
-  return { check, result, reference, outside, unrelated, destination, pages, initial: () => qa || issueOnly ? 'get_issue' : project ? 'get_project' : 'get_team',
+  return { check, checkUpload, result, reference, outside, unrelated, destination, pages, initial: () => qa || issueOnly ? 'get_issue' : project ? 'get_project' : 'get_team',
     ready: () => confirmed || (teamConfirmed && !attempted),
     target: () => confirmed && creating ? { project: key, projectId: project } : target };
 }

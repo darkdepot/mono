@@ -221,7 +221,8 @@ export function checkWorkbenchPublication(identity, launch, agentId, op, args) {
       'тело публикации отличается от сохранённого отчёта QA');
   } else {
     const field = op === 'prepare_attachment_upload' ? 'filename' : 'title';
-    need(launch.mainVideo && args[field] === path.basename(launch.mainVideo), 'другое вложение QA');
+    need(launch.mainVideo && args[field] === path.basename(launch.mainVideo) &&
+      (!Object.hasOwn(args, 'title') || args.title === args[field]), 'другое вложение QA');
   }
 }
 

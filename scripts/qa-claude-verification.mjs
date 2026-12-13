@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
+import { hostNotice } from './workbench-log.mjs';
 import { verifyClaudeQaLog } from './agent-launch.mjs';
 import { qaPublicationTask, readFences } from './qa-publication.mjs';
 
@@ -35,6 +36,7 @@ function returnedReport(rows, agentId, session, launch) {
   for (const row of rows) {
     if (row.agentId !== agentId || (row.session_id ?? row.sessionId) !== session) continue;
     if (row.type === 'user') {
+      if (launch.workbench && hostNotice(row)) continue;
       const body = messageText(row);
       if (!body.trim()) continue; // Tool results are user-role records, not tasks.
       const lines = body.split(/\r?\n/u);

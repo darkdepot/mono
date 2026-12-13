@@ -5,6 +5,9 @@ import { commentPages, failedResponse, isWrite, linearScope, sameAsset, uuid } f
 
 export const need = (ok, reason) => { if (!ok) throw new Error(reason); };
 const linear = 'mcp__linear__';
+// Real continuations also carry isMeta. Text and isMeta alone must
+// never hide an instruction or grant publication rights.
+export const hostNotice = row => row.rowSource === 'harness' && row.isMeta === true;
 const calls = row => Array.isArray(row.message?.content) ? row.message.content : [];
 const resultText = value => {
   if (typeof value === 'string') return value;
@@ -140,12 +143,13 @@ function reconcileWrites(writes, uncertain, op, data, pages, launch) {
 
 // Replaying through the *current* call prevents a later response authorizing
 // an earlier action. The parent starts at the exact read named in its order.
-export function replay(events, { target, id, role, read, bundle, complete = false, mayGreet = false, launch, reconcile = false }) {
+export function replay(events, { target, id, role, read, bundle, complete = false, mayGreet = false, launch, publicationBody, checkPut, reconcile = false }) {
   const parent = id === 'orchestrator';
   const linked = parent || role.tools.some(name => name.startsWith(linear));
-  const scope = linked && linearScope(target, id, launch);
-  let put, transfer, uploaded = false;
+  const scope = linked && linearScope(target, id, launch, publicationBody);
+  let put, prepared, transfer, uploaded = false;
   const ready = () => !linked || scope.ready();
+  const searches = new Set();
   const pending = new Map(), uncertain = new Map(), earlier = new Map(), writes = new Map();
   const recovery = call => {
     const op = call.name.slice(linear.length);
@@ -158,6 +162,10 @@ export function replay(events, { target, id, role, read, bundle, complete = fals
       continue;
     }
     if (event.type === 'tool_result') {
+      if (searches.has(event.tool_use_id)) {
+        need(!event.is_error, 'отказ ToolSearch при загрузке схемы Linear');
+        continue;
+      }
       if (transfer && event.tool_use_id === transfer) {
         uploaded = !event.is_error && /^20[014]$/.test(resultText(event.content).trim());
         transfer = undefined;
@@ -190,9 +198,16 @@ export function replay(events, { target, id, role, read, bundle, complete = fals
         if (uncertain.size && ['get_issue', 'list_comments'].includes(op)) continue;
         throw new Error('Linear отказал. Сверьте результат чтением без повторной записи');
       }
-      if (call.reference) scope.outside(op, call.input, data);
+      // A parallel issue read can precede the project result. Validate it
+      // independently. The project must still pass before any write.
+      const assignedIssue = parent && op === 'get_issue' && target.projectId && data.projectId === target.projectId &&
+        (!target.issueId || [target.issueId, target.issue].includes(call.input.id));
+      if (call.reference && !assignedIssue) scope.outside(op, call.input, data);
       else scope.result(op, call.input, data);
-      if (id === 'qa' && op === 'prepare_attachment_upload') put = putCommand(launch.mainVideo, data.uploadRequest);
+      if (id === 'qa' && op === 'prepare_attachment_upload') {
+        prepared = call.input;
+        put = putCommand(launch.mainVideo, data.uploadRequest);
+      }
       if (writes.size) reconcileWrites(writes, uncertain, op, data, scope.pages, launch);
       continue;
     }
@@ -221,6 +236,7 @@ export function replay(events, { target, id, role, read, bundle, complete = fals
     }
     if (name === 'ToolSearch') {
       search(event, role, ready(), linked && scope.initial());
+      if (!ready()) searches.add(event.id);
     } else if (name.startsWith(linear)) {
       need(event.tools.has(name), 'инструмент отсутствует в текущем подключении');
       const op = name.slice(linear.length);
@@ -251,7 +267,10 @@ export function replay(events, { target, id, role, read, bundle, complete = fals
       if (recovery(proposed)) writes.set(event.id, proposed);
     } else {
       need(ready() && !pending.size && !uncertain.size, 'сначала подтвердите цель чтением Linear');
-      if (put && name === 'Bash' && input.command === put) {
+      if (put && name === 'Bash') {
+        scope.checkUpload(prepared.title ?? prepared.filename);
+        checkPut(event, prepared);
+        need(input.command === put, 'команда PUT не совпадает с подготовленной передачей QA');
         need(!input.run_in_background, 'дождитесь передачи файла QA');
         transfer = event.id;
         put = undefined;

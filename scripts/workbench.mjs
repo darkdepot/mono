@@ -8,8 +8,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { verifyAgentModel, sessionTranscript } from './agent-launch.mjs';
 import { buildWorkbenchRoles, checkWorkbenchRole } from './workbench-roles.mjs';
 import { home, root, workerDir, inside, hostKind, currentSession, diagnostic } from './workbench-host.mjs';
-import { verifyReadback, available, exactCall, helper, need, replay, requireTools, timeline } from './workbench-log.mjs';
-import { readQaLaunch, checkWorkbenchPublication } from './qa-publication.mjs';
+import { hostNotice, verifyReadback, available, exactCall, helper, need, replay, requireTools, timeline } from './workbench-log.mjs';
+import { formatQaPublication, readQaLaunch, checkWorkbenchPublication } from './qa-publication.mjs';
 import { isWrite } from './workbench-linear.mjs';
 import { CONFIG_FILE, readSettings } from './settings.mjs';
 import { isMain } from './runtime.mjs';
@@ -62,7 +62,7 @@ function uniqueDefinition(ctx, name) {
       if (dir === path.dirname(file) && canonical?.bytes === source && path.dirname(other) === path.dirname(file)) continue;
       const header = source.split(/\r?\n---\s*(?:\r?\n|$)/u, 1)[0]
         .replace(/\\[ \t]*\r?\n[ \t]*/gu, '')
-        .replace(/\\(?:x([\da-f]{2})|u([\da-f]{4})|U([\da-f]{8}))/giu,
+        .replace(/\\(?:x([\da-fA-F]{2})|u([\da-fA-F]{4})|U([\da-fA-F]{8}))/gu,
           (match, x, u, wide) => String.fromCharCode(parseInt(x ?? u ?? wide, 16)));
       need(entry.name !== name + '.md' && !header.includes(name),
         'другая версия роли имеет приоритет');
@@ -171,7 +171,7 @@ function proof(ctx, entry) {
 }
 
 function userText(row) {
-  if (row.type !== 'user') return '';
+  if (row.type !== 'user' || hostNotice(row)) return '';
   const body = row.message?.content;
   if (typeof body === 'string') return body;
   return Array.isArray(body) ? body.filter(p => p.type === 'text').map(p => p.text).join('\n') : '';
@@ -221,7 +221,9 @@ function deliveries(parent, call, { agent, log }, complete) {
   const tasks = log.rows.flatMap((row, index) => userText(row).trim() ? [index] : []);
   // At most the initial Agent prompt can precede the first response.
   // Account for every other user message once, even consecutive ones.
-  if (tasks[0] < first) tasks.shift();
+  const initial = tasks.shift();
+  need(initial < first && log.rows[initial].rowSource === 'recorded' &&
+    userText(log.rows[initial]) === call.input.prompt, 'начальное поручение не совпадает с вызовом родителя');
   need(tasks.length === sends.length, 'нет передачи следующего поручения от родителя');
   let cursor = -1;
   for (const [i, send] of sends.entries()) {
@@ -309,7 +311,10 @@ function checkQa(ctx, entry, call, current, expectedLaunch) {
     const op = current.call.name.slice('mcp__linear__'.length);
     if (isWrite(op) && entry.role.tools.includes(current.call.name)) checkWorkbenchPublication(identity, launch, entry.agent, op, current.call.input);
   }
-  return { launch, mayGreet: !assigned };
+  function checkPut(event, prepared) {
+    if (event === current?.call) checkWorkbenchPublication(identity, launch, entry.agent, 'prepare_attachment_upload', prepared);
+  }
+  return { launch, mayGreet: !assigned, publicationBody: () => formatQaPublication(identity), checkPut };
 }
 
 function inspect(ctx, agent, name, input, expected, launch, publication, reconcile) {

@@ -101,7 +101,10 @@ complete check, including for nested helpers. Require successful completion
 in both logs before accepting any result. For a failed call report the
 diagnostic without relaunching the assistant. Use the child id from the Agent result and the assigned
 name. The command resolves the originating Agent or Task call id through
-the child's metadata. If the host also supplies that id, add `--call "$call_id"`.
+the child's metadata. Match the first recorded instruction to the exact
+prompt. Only host notices with both `rowSource="harness"` and `isMeta=true`
+are excluded. A forwarded continuation also has `isMeta=true` and must
+match its own SendMessage. If the host also supplies that id, add `--call "$call_id"`.
 
 ```sh
 node "$pack/scripts/workbench.mjs" after --agent "$agent_id" --name "$name" \
@@ -122,7 +125,10 @@ sequence. QA uses its five operations. On receiving the full task, read
 get_issue by key and again by UUID, including id, uuid, projectId, teamId and
 url. Pass that UUID in issueId for comments and in issue for both attachment
 operations. Use the exact foreground curl command in the publication
-prompt with every signed header in order. Require HTTP 200, 201 or 204
+prompt with every signed header in order. Require the full resource list
+and unambiguous report before uploading. The signed PUT destination must
+be HTTPS on `storage.googleapis.com` under `/uploads.linear.app` followed
+by the exact asset path. Keep the query intact. Require HTTP 200, 201 or 204
 before linking the exact unsigned assetUrl. Check the preparation's
 issueId, finalize target and title. Match the attachment id, title and
 exact HTTPS path at uploads.linear.app on read-back. Only the temporary
