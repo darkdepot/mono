@@ -1075,5 +1075,100 @@
    ]
   },
   "note": "ids left out; read back on 13.12.2026 together with all twenty wiki pages, which the comparison of the program found equal to what was written, copies included"
+ },
+ "listedAndMissing": {
+  "about": "Read on 13.12.2026 in the collection Wiki of the trial project with one throwaway record, removed afterwards (the collection was back to 0 records). Ids are replaced: the record is probeItem, a record that never existed is goneItem, field ids are the field names.",
+  "call": "tree.getDescendantsOfTypes(collection, \"CollectionItemNode\")",
+  "listedRecordEqualsGet": true,
+  "listedRecordJson": {
+   "id": "probeItem",
+   "type": "CollectionItemNode",
+   "$groundNodeId": "wikiCollection",
+   "$parentId": "wikiCollection",
+   "$scopeId": "contentManagement",
+   "name": null,
+   "visible": false,
+   "$control__Title": "Probe record",
+   "$control__Slug": "probe-record",
+   "$control__Section": "caseOfEtapy",
+   "$control__Order": 7,
+   "$control__Summary": "Probe summary."
+  },
+  "listedRecord": {
+   "title": "Probe record",
+   "slug": "probe-record",
+   "order": 7,
+   "summary": "Probe summary.",
+   "body": [
+    {
+     "id": "v:probeItem/Body:0",
+     "type": "TextBlock",
+     "tag": "p",
+     "children": [
+      {
+       "id": "v:probeItem/Body:0:0",
+       "type": "TextRun",
+       "text": "Probe ",
+       "bold": false,
+       "italic": false,
+       "inlineCode": false
+      },
+      {
+       "id": "v:probeItem/Body:0:1",
+       "type": "TextRun",
+       "text": "text",
+       "bold": true,
+       "italic": false,
+       "inlineCode": false
+      },
+      {
+       "id": "v:probeItem/Body:0:2",
+       "type": "TextRun",
+       "text": ".",
+       "bold": false,
+       "italic": false,
+       "inlineCode": false
+      }
+     ]
+    }
+   ]
+  },
+  "note": "The node is a live object with several hundred property names; JSON of it gives the keys above plus the text field. The value returned by tree.insert and by tree.get for the same record was the same JSON.",
+  "getAfterRemove": null,
+  "removeMissing": "throw: api.tree.remove failed with {\"nodeId\":\"goneItem\"}: The target does not exist. Re-read the project and retry with a current target id.",
+  "removeJustRemoved": "throw: api.tree.remove failed with {\"nodeId\":\"probeItem\"}: The target does not exist. Re-read the project and retry with a current target id.",
+  "patchMissing": "throw: api.tree.patch failed with {\"nodeId\":\"goneItem\"}: The target does not exist. Re-read the project and retry with a current target id.",
+  "patchJustRemoved": "throw: api.tree.patch failed with {\"nodeId\":\"probeItem\"}: The target does not exist. Re-read the project and retry with a current target id.",
+  "publishingStatusWithUnpublishedPages": {
+   "status": "ready",
+   "stagingEnabled": false,
+   "target": "production",
+   "urls": {
+    "production": "https://trial.example"
+   },
+   "errors": [],
+   "warnings": [],
+   "changes": [
+    {
+     "type": "WebPage",
+     "nodeId": "homePage",
+     "name": "Home",
+     "status": "updated"
+    },
+    {
+     "type": "WebPage",
+     "nodeId": "oldRecordPage",
+     "name": "/wiki/:oldCollection",
+     "status": "removed"
+    },
+    {
+     "type": "WebPage",
+     "nodeId": "recordPage",
+     "name": "/wiki/:slug",
+     "status": "added"
+    }
+   ],
+   "changesCount": 3
+  }
  }
 }
