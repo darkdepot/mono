@@ -148,7 +148,7 @@ function reconcileWrites(writes, uncertain, op, data, pages, launch) {
     if (comment && op === 'list_comments' && pages.complete()) {
       matches = [...pages.items].filter(([id, body]) => id === write.returnedId || body.includes(launch.id))
         .map(([id, body]) => ({ id, body }));
-    } else if (!comment && op === 'get_issue') {
+    } else if (!comment && op === 'get_issue' && listedResources(data)) {
       matches = data.attachments?.filter(a => a.id === write.returnedId ||
         sameAsset(write.input.assetUrl, a.url) || a.title === write.input.title);
     } else continue;
@@ -162,9 +162,30 @@ function reconcileWrites(writes, uncertain, op, data, pages, launch) {
   }
 }
 
+// Only observations available when a particular instruction was sent
+// apply to that turn. These may revoke, never grant, a child's permission.
+export function parentReads(events, read, instructions) {
+  const calls = new Map(), turns = [];
+  let started = false, observations = [];
+  for (const event of events) {
+    if (event === instructions[turns.length]) {
+      turns.push(observations);
+      observations = [];
+    }
+    if (event.id === read) started = true;
+    if (event.name === linear + 'get_issue' || event.name === linear + 'get_document') calls.set(event.id, event);
+    const call = calls.get(event.tool_use_id);
+    if (!started || !call || event.is_error) continue;
+    let data;
+    try { data = JSON.parse(resultText(event.content)); } catch { continue; }
+    if (!failedResponse(data)) observations.push([call.name.slice(linear.length), call.input, data]);
+  }
+  return { turns, concurrent: observations };
+}
+
 // Replaying through the *current* call prevents a later response authorizing
 // an earlier action. The parent starts at the exact read named in its order.
-export function replay(events, { target, id, role, read, bundle, complete = false, mayGreet = false, launch, publicationBody, checkPut, reconcile = false }) {
+export function replay(events, { target, id, role, read, turns = [], concurrent = [], bundle, complete = false, mayGreet = false, launch, publicationBody, checkPut, reconcile = false }) {
   const parent = id === 'orchestrator';
   const linked = parent || role.tools.some(name => name.startsWith(linear));
   const scope = linked && linearScope(target, id, launch, publicationBody);
@@ -176,9 +197,15 @@ export function replay(events, { target, id, role, read, bundle, complete = fals
     const op = call.name.slice(linear.length);
     return id === 'qa' && ['save_comment', 'create_attachment_from_upload'].includes(op);
   };
-  let started = !parent, used = false;
+  let started = !parent, used = false, turn = 0;
   for (const event of events) {
+    // The hook also sees reads completed since the latest instruction.
+    // Never apply them retroactively to the preceding turn.
+    if (linked && !complete && event === events.at(-1)) {
+      for (const observation of concurrent) scope.outside(...observation);
+    }
     if (event.type === 'instruction') {
+      if (linked) for (const observation of turns[turn++] ?? []) scope.outside(...observation);
       if (id === 'qa' && linked) {
         need(!pending.size && !transfer, 'нет ответа предыдущего поручения QA');
         scope.newTurn();
@@ -232,11 +259,12 @@ export function replay(events, { target, id, role, read, bundle, complete = fals
         }
         throw new Error('Linear отказал. Сверьте результат чтением без повторной записи');
       }
-      // A parallel issue read can precede the project result. Validate it
+      // A parallel child read can precede the project result. Validate it
       // independently. The project must still pass before any write.
       const assignedIssue = parent && op === 'get_issue' && target.projectId &&
         (!target.issueId || [target.issueId, target.issue].includes(call.input.id));
-      if (call.reference && !assignedIssue) scope.outside(op, call.input, data);
+      const assignedDocument = parent && op === 'get_document' && target.projectId && uuid(call.input.id);
+      if (call.reference && !assignedIssue && !assignedDocument) scope.outside(op, call.input, data);
       else scope.result(op, call.input, data);
       failedReads.delete(op);
       if (id === 'qa' && op === 'prepare_attachment_upload') {

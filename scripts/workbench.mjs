@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { verifyAgentModel, sessionTranscript } from './agent-launch.mjs';
 import { buildWorkbenchRoles, checkWorkbenchRole } from './workbench-roles.mjs';
 import { home, root, workerDir, inside, hostKind, currentSession, diagnostic } from './workbench-host.mjs';
-import { userText, successfulHandback, verifyReadback, available, exactCall, helper, need, replay, requireTools, timeline } from './workbench-log.mjs';
+import { userText, successfulHandback, verifyReadback, available, exactCall, helper, need, replay, parentReads, requireTools, timeline } from './workbench-log.mjs';
 import { formatQaPublication, readQaLaunch, checkWorkbenchPublication } from './qa-publication.mjs';
 import { isWrite } from './workbench-linear.mjs';
 import { CONFIG_FILE, readSettings } from './settings.mjs';
@@ -269,7 +269,9 @@ function linked(ctx, entry, expected) {
       need(!ctx.main.events.slice(prior.length).some(e => e.type === 'disconnect'), 'подключение родителя изменилось');
     }
     const target = parentScope(ctx, prior, order);
-    return { target, call, parent: ctx.main };
+    const observations = target.create ? {} : parentReads(ctx.main.events, order.read,
+      [call, ...continuations(ctx.main, call, entry.agent)]);
+    return { target, call, parent: ctx.main, observations };
   }
   const stage = Object.values(ctx.bundle.roles).find(r => r.helpers.includes(role.name));
   need(stage, 'помощник не принадлежит этапу');
@@ -319,11 +321,11 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
   const entry = child(ctx, agent, name, depth);
   const { log, role } = entry;
   const current = input && exactCall(log, input.tool_use_id, input);
-  const { target, call, parent } = linked(ctx, entry, expected);
+  const { target, call, parent, observations } = linked(ctx, entry, expected);
   const verified = proof(ctx, entry);
   const events = current ? [...current.prior, current.call] : log.events;
   const qa = id === 'qa' && ctx.bundle.mode === 'work' && checkQa(ctx, entry, call, current, launch, publication);
-  replay(events, { id, role, bundle: ctx.bundle, target, complete: !current, reconcile, ...qa });
+  replay(events, { id, role, bundle: ctx.bundle, target, ...observations, complete: !current, reconcile, ...qa });
   if (ctx.bundle.mode === 'probe') {
     need(events.every(e => !['Glob', 'Grep'].includes(e.name) && (e.name !== 'Read' || e.input.file_path === entry.file)),
       'можно прочитать только своё определение');

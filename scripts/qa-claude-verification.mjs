@@ -88,7 +88,12 @@ function returnedReport(rows, agentId, session, launch) {
                 (reports.length && !isDeepStrictEqual(sent, reports))) throw new Error(differs);
             reports = sent;
           }
-          if (reports.length !== 1 && !(pauseText && !reports.length)) throw new Error(incomplete);
+          if (!reports.length) {
+            const summary = only.input.summary;
+            if (!pauseText && !(typeof summary === 'string' && summary.trim() && !/`{3}|~{3}/u.test(summary))) {
+              throw new Error(incomplete);
+            }
+          } else if (reports.length !== 1) throw new Error(differs);
           handback = only.id;
           continue;
         }

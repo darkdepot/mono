@@ -4,6 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { createServer } from 'node:http';
 import { promisify } from 'node:util';
+import { pathToFileURL } from 'node:url';
 import { once } from 'node:events';
 import { execFile, spawnSync } from 'node:child_process';
 import test from 'node:test';
@@ -16,6 +17,7 @@ import { publishPassFile, settlePass } from './qa-progress.mjs';
 import { formatQaPublication } from './qa-publication.mjs';
 import { CONFIG_FILE, readGateConfig } from './settings.mjs';
 
+const shellWord = value => "'" + value.split("'").join("'\\''") + "'";
 const pack = path.resolve(import.meta.dirname, '..');
 const wb = path.join(pack, 'scripts/workbench.mjs');
 const team = '5042d156-099a-4bcd-8880-447b1dea2ebe';
@@ -98,9 +100,9 @@ child.execFileSync = (bin, ...args) => {
 syncBuiltinESMExports();
 `);
   const env = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: configDir, CLAUDE_SESSION_ID: session,
-    NODE_OPTIONS: '--import=' + stub, MONO_LOGIN_PROBE_BIN: login, CLAUDE_CODE_EFFORT_LEVEL: '', CLAUDE_CODE_SUBAGENT_MODEL: '' };
-  const run = (args, input, bin = process.execPath) => spawnSync(bin, args,
-    { cwd, env, encoding: 'utf8', input: input && JSON.stringify(input), timeout: 12000 });
+    NODE_OPTIONS: '--import=' + pathToFileURL(stub).href, MONO_LOGIN_PROBE_BIN: login, CLAUDE_CODE_EFFORT_LEVEL: '', CLAUDE_CODE_SUBAGENT_MODEL: '' };
+  const options = input => ({ cwd, env, encoding: 'utf8', input: input && JSON.stringify(input), timeout: 12000 });
+  const run = (args, input) => spawnSync(process.execPath, args, options(input));
   const projectDir = path.join(configDir, 'projects', cwd.replace(/[^a-zA-Z0-9]/gu, '-'));
   const main = path.join(projectDir, session + '.jsonl');
   const base = agent => path.join(projectDir, session, 'subagents', 'agent-' + agent);
@@ -133,8 +135,13 @@ syncBuiltinESMExports();
   sync();
   const hookRun = (part, overrides = {}, name = role, agentId = agent) => {
     const cmd = JSON.parse(definitionParts(name.bytes).fields.get('hooks')).PreToolUse.at(-1).hooks[0].command;
-    return run(['-c', cmd], { session_id: session, transcript_path: main, cwd, hook_event_name: 'PreToolUse',
-      agent_id: agentId, agent_type: name.name, tool_use_id: part.id, tool_name: part.name, tool_input: part.input, ...overrides }, '/bin/sh');
+    // Run the exact generated hook from a private script. Neither the
+    // temporary directory nor tool arguments become shell source via -c.
+    assert.match(name.name, /^mono-mono-wb-[a-z0-9-]+$/);
+    assert.equal(cmd, 'node ' + shellWord(hook.path) + ' --workbench ' + name.name + ' || exit 2');
+    const script = write(path.join(home, 'pre-tool-use.sh'), cmd + '\n');
+    return spawnSync('/bin/sh', [script], options({ session_id: session, transcript_path: main, cwd, hook_event_name: 'PreToolUse',
+      agent_id: agentId, agent_type: name.name, tool_use_id: part.id, tool_name: part.name, tool_input: part.input, ...overrides }));
   };
   const launch = () => run([wb, 'before', ...before, '--role', id]);
   const finish = () => {
@@ -478,6 +485,11 @@ for (const profile of ['claude', 'claude-depot']) {
     f.sync();
     assert.notEqual(check('publication-claude-begin').status, 0);
     send('resume-again', 'Стенд готов, заверши исходную проверку');
+    f.child.push(use('only-summary', 'SubagentHandback', { summary: 'Стенд недоступен' }),
+      answer('only-summary', { success: true, message: 'ok' }));
+    f.sync();
+    assert.notEqual(check('publication-claude-begin').status, 0);
+    send('last-resume', 'Продолжи и заверши исходную проверку');
     f.child.push(...(profile === 'claude' ? [signed, noticeRow, thinking, handback, delivered] : [native, receipt]));
     f.sync();
     let turn = ok(check('publication-claude-begin'));
@@ -583,9 +595,9 @@ for (const profile of ['claude', 'claude-depot']) {
     }
     f.action(use('prepare', linear + 'prepare_attachment_upload', upload), prepared);
     const downloaded = path.join(f.root, 'download.cast');
-    const headers = Object.entries(uploadRequest.headers).map(([k, v]) => "-H '" + k + ': ' + v + "'");
-    const put = ["curl -fsS -X PUT --data-binary '@" + qa.mainVideo + "'", ...headers,
-      "-o /dev/null -w '%{http_code}' '" + uploadRequest.url + "'"].join(' ');
+    const headers = Object.entries(uploadRequest.headers).map(([k, v]) => '-H ' + shellWord(k + ': ' + v));
+    const put = ['curl -fsS -X PUT --data-binary', shellWord('@' + qa.mainVideo), ...headers,
+      "-o /dev/null -w '%{http_code}'", shellWord(uploadRequest.url)].join(' ');
     const unready = use('early-attach', linear + 'create_attachment_from_upload', { issue, title, assetUrl });
     f.action(unready, null, /PUT/);
     f.child.push(use('failed', 'Bash', { command: put }), { ...answer('failed', {}), is_error: true });
@@ -621,6 +633,11 @@ for (const profile of ['claude', 'claude-depot']) {
     const attachmentId = attachment.id;
     f.action(use('attach', linear + 'create_attachment_from_upload', { issue, title, assetUrl }), server.link());
     const attachmentReceipt = f.child.pop();
+    f.child.push(use('partial-list', linear + 'get_issue', { id: issue }),
+      answer('partial-list', { ...task, attachments: [attachment, { id: other }] }),
+      use('empty-list', linear + 'get_issue', { id: issue }), answer('empty-list', { ...task, attachments: [] }));
+    f.action(use('duplicate-upload', linear + 'prepare_attachment_upload', upload), null, /сверьте|опубликовано/);
+    f.child.splice(-4);
     for (const url of [assetUrl + '2', 'https://example.invalid/sample/recording']) {
       f.child.push(use('substitute', linear + 'get_issue', { id: issue }),
         answer('substitute', { ...task, attachments: [{ ...attachment, url }] }));
@@ -638,7 +655,8 @@ for (const profile of ['claude', 'claude-depot']) {
     f.child.splice(-2);
     f.action(use('again', linear + 'get_issue', { id: issue }), { ...task, attachments: [attachment] });
     f.action(use('repeated-put', 'Bash', { command: put }), null, /PUT|опубликовано/);
-    const escaped = uploadRequest.url.replaceAll(/[?&=]/g, '\\$&');
+    const escaped = String.raw`https://storage.googleapis.com/uploads.linear.app/sample/recording\?test\=put`;
+    assert.equal(escaped.replaceAll('\\', ''), uploadRequest.url);
     for (const command of [put.replace("'" + uploadRequest.url + "'", escaped), put.replace('curl ', 'curl  '), "curl -X PUT '" + uploadRequest.url + "'"]) {
       f.action(use('repeat-put', 'Bash', { command }), null, /PUT|опубликовано/);
     }
@@ -784,7 +802,7 @@ test('the current call must match even after a delayed append. A missing id time
 import fs from 'node:fs';
 setTimeout(() => fs.appendFileSync(${JSON.stringify(log)}, ${JSON.stringify(append)}), 280);`);
   const previous = f.env.NODE_OPTIONS;
-  f.env.NODE_OPTIONS += ' --import=' + delayed;
+  f.env.NODE_OPTIONS += ' --import=' + pathToFileURL(delayed).href;
   // Append from a timer in the guard process while the calling test waits.
   ok(f.hookRun(request));
   f.env.NODE_OPTIONS = previous;
@@ -1156,4 +1174,59 @@ test('a delayed document slug revokes edits, completed reads before the order ne
   ok(before('save_document', { id: other }));
   ok(before('save_issue', { id: issue }));
   ok(before('save_comment', { issueId: issue }));
+});
+
+test('parallel project and document reads check both parents in either order', t => {
+  const f = fixture(t, 'claude');
+  const projectReply = f.parent.pop();
+  f.parent.push(use('doc', linear + 'get_document', { id: other }));
+  const first = f.parent.length;
+  for (const reversed of [true, false]) for (const owner of [project, team]) {
+    const pair = [projectReply, answer('doc', { id: other, projectId: owner, url: 'https://linear.app/darkdepot/document/test' })];
+    f.parent.splice(first, 2, ...(reversed ? pair.reverse() : pair));
+    f.sync();
+    const result = f.run([wb, 'before', ...f.before, '--tool', linear + 'save_document'], { id: other });
+    if (owner === project) ok(result);
+    else refused(result, /цель/, 1);
+  }
+});
+
+for (const profile of ['claude', 'claude-depot']) test(profile + ' a continuation cannot reuse grants revoked by the parent', t => {
+  const f = fixture(t, profile);
+  const doc = { id: other, url: 'https://linear.app/darkdepot/document/doc', project: { id: project } };
+  f.parent.push(f.call);
+  f.action(use('project', linear + 'get_project', { query: project }), record);
+  f.action(use('document', linear + 'get_document', { id: other }), doc);
+  f.action(use('issue', linear + 'get_issue', { id: issue }), task);
+  f.action(use('comments', linear + 'list_comments', { documentId: other }), { comments: [{ id: team }] });
+  f.finish();
+  ok(f.after());
+  const message = 'Продолжи проверку';
+  const baseline = f.parent.length;
+  for (const projectId of [team, project]) {
+    f.parent.splice(baseline, 6, use('parent-doc', linear + 'get_document', { id: other }),
+      answer('parent-doc', { ...doc, project: { id: projectId } }),
+      use('parent-task', linear + 'get_issue', { id: task.id }), answer('parent-task', { ...task, projectId }));
+    f.sync();
+    const before = f.run([wb, 'before', ...f.before, '--tool', linear + 'save_document'], { id: other });
+    if (projectId === project) ok(before);
+    else refused(before, /цель/, 1);
+    ok(f.launch());
+    f.parent.push(use('resume', 'SendMessage', { to: f.agent, message }), answer('resume', { success: true, resumedAgentId: f.agent }));
+    f.child.push({ type: 'user', message: { content: message } });
+    for (const [op, args] of [['save_document', { id: other }], ['save_issue', { id: issue }], ['save_comment', { id: team }]]) {
+      const call = use('save', linear + op, args);
+      f.child.push(call);
+      f.sync();
+      const result = f.hookRun(call);
+      if (projectId === project) ok(result);
+      else refused(result, /цель|противоречие/);
+      f.child.pop();
+    }
+    if (projectId === project) {
+      f.parent.push(use('late', linear + 'get_document', { id: other }), answer('late', { ...doc, projectId: team }));
+      f.action(use('after-send', linear + 'save_document', { id: other }), null, /цель/);
+    }
+    f.child.pop();
+  }
 });
