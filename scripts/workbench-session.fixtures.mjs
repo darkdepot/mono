@@ -352,7 +352,8 @@ for (const profile of ['claude', 'claude-depot']) {
     f.child.splice(-2);
     f.action(use('comment', linear + 'save_comment', { issueId: issue, body }));
     const comments = { comments: [{ id: other, body }], hasNextPage: false };
-    for (const contradiction of [{ issue: { id: other } }, { project: { id: other } }, { issueId: other }, { body: 'wrong' }]) {
+    for (const contradiction of [{ issue: { id: other } }, { project: { id: other } },
+      { issueId: other }, { body: 'wrong' }, { success: false, issue: { id: other } }]) {
       f.child.push(answer('comment', { id: other, ...contradiction }));
       f.action(use('read-contradiction', linear + 'list_comments', { issueId: issue }), null, /цель/);
       f.child.pop();
