@@ -124,6 +124,7 @@ const steps = [
   { id: "pack-install", weight: [18, 20, 24, 15, 28, 13, 17], shards: 7, label: "node --test pack installation", cmd: "node", cmdArgs: ["--test", "scripts/pack-install.test.mjs"] },
   { id: "codex-gpt-rights", weight: 10, label: "node --test Codex GPT rights probe", cmd: "node", cmdArgs: ["--test", "scripts/codex-gpt-rights-probe.test.mjs"] },
   { id: "wiki-sync-probe", weight: 1, label: "node --test wiki sync delivery probe", cmd: "node", cmdArgs: ["--test", "scripts/wiki-sync-probe.test.mjs"] },
+  { id: "wiki-sync", weight: 2, label: "node --test wiki sync program", cmd: "node", cmdArgs: ["--test", "scripts/wiki-sync.test.mjs"] },
   { id: "wall-channels", weight: 5, label: "node --test wall channels probe", cmd: "node", cmdArgs: ["--test", "scripts/wall-channels-probe.test.mjs"] },
   { id: "wall-claude", weight: 29, label: "node --test Claude wall probe", cmd: "node", cmdArgs: ["--test", "scripts/wall-claude-probe.test.mjs"] },
   { id: "wall-codex", weight: [23, 22, 21, 15, 16], shards: 5, label: "node --test Codex wall probe", cmd: "node", cmdArgs: ["--test", "scripts/wall-codex-probe.test.mjs"] },
