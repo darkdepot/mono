@@ -1146,11 +1146,11 @@ function assertNothingWritten(w, report) {
   if (report) {
     assert.equal(report.writes, 0);
     assert.equal(report.published, false);
-    assert.deepEqual([report.created, report.updated, report.deleted, report.restored], [[], [], [], []]);
+    assert.deepEqual([report.created, report.updated, report.deleted, report.restored, report.cleared], [[], [], [], [], []]);
   }
 }
-const CLEAN = { created: [], updated: [], deleted: [], restored: [], failures: [] };
-const outcome = (report) => ({ created: report.created, updated: report.updated, deleted: report.deleted, restored: report.restored, failures: report.failures });
+const CLEAN = { created: [], updated: [], deleted: [], restored: [], cleared: [], failures: [] };
+const outcome = (report) => ({ created: report.created, updated: report.updated, deleted: report.deleted, restored: report.restored, cleared: report.cleared, failures: report.failures });
 
 const SITE = {
   "docs/README.md": page({ title: "Mono", section: "", order: 0, summary: "Стартовая.", body: "Начало вики. Дальше [этапы](workflow.md)." }),
@@ -1254,7 +1254,7 @@ test("the first run creates every record and publishes; a repeated call writes n
   const first = await start(w);
   assert.deepEqual(first, {
     program: "wiki-sync", hash: recordedFile.trim(), length: functionText.length, branch: "main", status: "updated",
-    created: Object.keys(SITE), updated: [], deleted: [], restored: [], failures: [],
+    created: Object.keys(SITE), updated: [], deleted: [], restored: [], cleared: [], failures: [],
     published: true, liveCheck: null, liveUrl: "https://wiki.example", writes: first.writes, run: first.run,
   });
   assert.equal(first.writes, w.writes().length);
@@ -2291,7 +2291,7 @@ test("a return from the copy that breaks off keeps its reason and says what beca
     ["write broke off, the spoiled record cannot be removed", (w) => { w.fault = ({ call, item, attrs }) => { if (call === "patch" && item[S()] === "alpha" && control("Body") in attrs) throw new Error("boom"); if (call === "remove" && item[S()] === "alpha") throw new Error("refused"); }; },
       ["^the write broke off: boom; the return from the copy broke off: refused$", "^work records are left in the collection: copy of alpha; nothing is published$"], [], false, true],
     ["check failed, the read of the returned record breaks off", (w) => { w.spoil = spoil; let copy = null; w.fault = ({ call, item, id }) => { if (call === "patch" && /^wiki-sync-copy-alpha/.test(item[S()])) copy = id; }; w.readFault = ({ id, item }) => { if (id === copy && item[S()] === "alpha") throw new Error("read failed"); }; },
-      [`^${differsAt}; the record was returned from its copy and its check broke off: read failed$`], ["alpha"], true, true],
+      [`^${differsAt}; the record was returned from its copy and its check broke off: read failed; nothing is published$`], ["alpha"], false, true],
     ["check failed, the returned record is not what it was", (w) => { w.spoil = spoil; w.fault = ({ call, item, attrs }) => { if (call === "patch" && /^wiki-sync-copy-alpha/.test(item[S()]) && attrs.draft !== undefined) attrs[control("Title")] = "Иное имя"; }; },
       [`^${differsAt}; the returned copy differs from the record before the replacement at record/title; nothing is published$`], [], false, true],
   ]) {
@@ -2334,13 +2334,13 @@ test("a copy left without its work name by a run that died is cleared as a lefto
     w.fault = stuck ? ({ call, item }) => { if (call === "remove" && item[S()] === "alpha-copy") throw new Error("refused"); } : null;
     const report = await start(w);
     assert.deepEqual([report.updated, report.deleted, w.fetched().includes(TREE("main"))], [["docs/stages/alpha.md"], [], false], String(stuck));
-    if (!stuck) assert.deepEqual([report.failures, w.bySlug("alpha-copy"), report.published], [[], null, true]);
+    if (!stuck) assert.deepEqual([report.failures, report.cleared, w.bySlug("alpha-copy"), report.published], [[], ["alpha-copy"], null, true]);
     else {
       assert.deepEqual(report.failures, [
         { page: null, reason: "record alpha: the unnamed copy left by a broken run was not cleared: refused" },
         { page: null, reason: "work records are left in the collection: unnamed copy of alpha; nothing is published" },
       ]);
-      assert.deepEqual([report.published, w.publishes], [false, 0]);
+      assert.deepEqual([report.published, report.cleared, w.publishes], [false, [], 0]);
     }
   }
 });
@@ -2400,7 +2400,7 @@ test("only a draft next to the record of a listed page is taken for an unnamed c
   assert.deepEqual([first.created, first.deleted, first.published, later.items.has(stray)], [["docs/stages/gamma.md"], [], false, true]);
   assert.deepEqual(first.failures, [{ page: null, reason: "work records are left in the collection: unnamed copy of gamma; nothing is published" }]);
   const second = await start(later);
-  assert.deepEqual([outcome(second), second.published, later.items.has(stray)], [CLEAN, true, false]);
+  assert.deepEqual([second.status, outcome(second), second.published, later.items.has(stray)], ["updated", { ...CLEAN, cleared: ["gamma-copy"] }, true, false]);
 });
 
 test("the start page must have the order 0 and no other page may: the run stops before any Framer call", async () => {
@@ -2457,6 +2457,39 @@ test("a copy that differs from its record stops the replacement before the recor
   const report = await start(w);
   assert.deepEqual(outcome(report), { ...CLEAN, failures: [{ page: "docs/stages/alpha.md", reason: "the copy made before the replacement differs from the record at record/summary; the real record is not touched" }] });
   assert.deepEqual([w.bySlug("alpha"), w.work(), w.records().length], [before, [], Object.keys(SITE).length]);
+  // The copy that differs never got the work name: it was made and removed, nothing else.
+  const calls = w.writes(report.run).map((entry) => entry.call);
+  assert.deepEqual(calls.slice(calls.indexOf("duplicate")), ["duplicate", "remove"]);
+});
+
+test("a copy that was not saved under its work name stops the replacement before the record is touched", async () => {
+  const w = await synced();
+  w.files = { ...w.files, ...NEW_ALPHA() };
+  const before = w.bySlug("alpha");
+  w.fault = ({ call, item, attrs }) => { if (call === "patch" && item[S()] === "alpha-copy") attrs[S()] = "alpha-kopie"; };
+  const report = await start(w);
+  assert.deepEqual(outcome(report), { ...CLEAN, failures: [{ page: "docs/stages/alpha.md", reason: "the copy made before the replacement did not get its work name; the real record is not touched" }] });
+  assert.deepEqual([w.bySlug("alpha"), w.bySlug("alpha-kopie"), w.records().length], [before, null, Object.keys(SITE).length]);
+});
+
+test("a copy that differs and cannot be removed stays without the work name and is only ever removed", async () => {
+  const w = await synced();
+  w.files = { ...w.files, ...NEW_ALPHA() };
+  const before = sameContent(w.bySlug("alpha"));
+  w.spoilCopy = (item) => { item.body = parseHtml("<p>Порченая копия.</p>"); };
+  w.fault = ({ call, item }) => { if (call === "remove" && item[S()] === "alpha-copy") throw new Error("refused"); };
+  const first = await start(w);
+  assert.deepEqual([first.updated, first.restored, first.published, w.work(), w.bySlug("alpha-copy").draft], [[], [], false, [], true]);
+  assert.deepEqual(sameContent(w.bySlug("alpha")), before);
+  assert.equal(first.failures.at(-1).reason, "work records are left in the collection: unnamed copy of alpha; nothing is published");
+  // The next run, whose page cannot be read, clears the copy and leaves the record as it was.
+  w.fault = null; w.spoilCopy = null;
+  w.list = listOf(Object.fromEntries(Object.keys(SITE).map((file) => [file, 1])));
+  delete w.files["docs/stages/alpha.md"];
+  const second = await start(w);
+  assert.deepEqual([second.cleared, second.restored, second.published, w.bySlug("alpha-copy")], [["alpha-copy"], [], true, null]);
+  assert.deepEqual(sameContent(w.bySlug("alpha")), before);
+  assert.deepEqual(sameContent(w.live.get("alpha")), before);
 });
 
 test("a page named like a work record of the program is a failure of that page and gets no record", async () => {
@@ -2518,4 +2551,177 @@ test("the function reads no outside name beyond the language, the Framer API, th
   assert.deepEqual([...whole.seen].filter((name) => !LANGUAGE_NAMES.includes(name)).sort(), OUTSIDE_NAMES);
   // Every language name on the list is one the function really reads.
   assert.deepEqual(LANGUAGE_NAMES.filter((name) => !whole.seen.has(name) && !alone.seen.has(name)), []);
+});
+
+// ---- Third reading ----
+
+test("the text of the program holds no escape that a layer on the way into Framer could decode", () => {
+  assert.doesNotMatch(program, /\\u[0-9a-fA-F{]/);
+  assert.doesNotMatch(program, /\\x/);
+  assert.doesNotMatch(program, /[^\x00-\x7f]/);
+  // Only the escapes that went through the real path unchanged are in the text: no \/ \b \f among them.
+  const passed = ["\\\"", "\\\\", "\\n", "\\r", "\\t", "\\d", "\\s", "\\S", "\\p", "\\1", "\\.", "\\(", "\\)", "\\[", "\\]", "\\|", "\\^"];
+  assert.deepEqual([...new Set(program.match(/\\[\s\S]/g))].filter((escape) => !passed.includes(escape)), []);
+});
+
+test("only the copy Framer names itself is an unnamed copy; a cleared one is told and makes the run a change", async () => {
+  // The first and the second copy of the record, named the way Framer names them.
+  const w = await synced();
+  const api = w.session("broken").api;
+  const one = api.tree.duplicate(w.bySlug("alpha").id, "copy").id;
+  const two = api.tree.duplicate(w.bySlug("alpha").id, "copy").id;
+  assert.deepEqual([w.record(one).slug, w.record(one).title, w.record(two).slug, w.record(two).title], ["alpha-copy", "Альфа Copy", "alpha-copy-2", "Альфа Copy 2"]);
+  w.forget();
+  w.tree = null;
+  const report = await start(w);
+  assert.deepEqual([report.status, outcome(report), report.published, w.publishes], ["updated", { ...CLEAN, cleared: ["alpha-copy", "alpha-copy-2"] }, true, 1]);
+  assert.deepEqual([w.items.has(one), w.items.has(two), w.fetched().includes(TREE("main"))], [false, false, false]);
+  await assertMatchesFiles(w, SITE);
+  const again = await start(w);
+  assert.deepEqual([again.status, outcome(again)], ["up-to-date", CLEAN]);
+
+  // A draft at such an address with any other title is an ordinary record: it goes only by the file list of the branch.
+  // The last one has the name of a copy and is no draft.
+  for (const [slug, title] of [["alpha-copy", "Черновик владельца"], ["alpha-copy", "Альфа Copy 2"], ["alpha-copy-2", "Альфа Copy"], ["alpha-copy-2", "Альфа Copy 3"], ["alpha-copy-3", "Альфа Copy 2"], ["alpha-copy", "Альфа copy"], ["beta-copy", "Альфа Copy"], ["alpha-copy", "Альфа Copy"]]) {
+    const hand = await synced();
+    const own = hand.add({ slug, title, draft: title !== "Альфа Copy" || slug !== "alpha-copy", html: "<p>Работа человека.</p>", publishedBefore: false });
+    hand.forget();
+    hand.tree = null;
+    const kept = await start(hand);
+    assert.deepEqual([kept.cleared, kept.deleted, hand.items.has(own), hand.writes(kept.run)], [[], [], true, []], `${slug} ${title}`);
+    assert.match(kept.failures[0].reason, new RegExp(`^record ${slug}: `), `${slug} ${title}`);
+    hand.tree = undefined;
+    const gone = await start(hand);
+    assert.deepEqual([gone.cleared, gone.deleted, hand.items.has(own), gone.failures], [[], [slug], false, []], `${slug} ${title}`);
+  }
+});
+
+test("a listed page whose record looks like the copy of another record is a page", async () => {
+  const COPY_PAGE = { "docs/alpha-copy.md": page({ title: "Альфа Copy", order: 7, body: "Своя страница." }) };
+  const w = await synced({ ...SITE, ...COPY_PAGE });
+  w.session("hand").api.tree.patch(w.bySlug("alpha-copy").id, { draft: true });
+  w.forget();
+  const report = await start(w);
+  assert.deepEqual([outcome(report), report.published], [{ ...CLEAN, updated: ["docs/alpha-copy.md"] }, true]);
+  await assertMatchesFiles(w, { ...SITE, ...COPY_PAGE });
+});
+
+test("a work record that appears while the publishing state is read holds the publication", async () => {
+  for (const kind of ["copy", "unnamed copy", "none"]) {
+    const w = await synced();
+    w.otherChanges = 1;
+    w.held = true;
+    let done = null;
+    start(w, { name: "A" }).then((report) => { done = report; });
+    // The run goes on until it waits for the publishing state before the publication.
+    let statuses = 0;
+    for (let i = 0; i < 5000; i++) {
+      await tick();
+      if (w.queue.length === 0) continue;
+      if (w.queue[0].label === "status" && ++statuses === 2) break;
+      w.queue.shift().release();
+    }
+    assert.deepEqual(w.queue.map((step) => step.label), ["status"], kind);
+    // Meanwhile another run has copied a record and is in the middle of its replacement.
+    if (kind === "copy") staleCopyOf(w, "alpha", Date.now());
+    if (kind === "unnamed copy") w.session("broken").api.tree.duplicate(w.bySlug("alpha").id, "copy");
+    if (kind !== "none") w.session("broken").api.tree.patch(w.bySlug("alpha").id, { [control("Body")]: "<p>Обрывок чужого запуска.</p>" });
+    w.held = false;
+    w.queue.splice(0).forEach((step) => step.release());
+    for (let i = 0; i < 5000 && !done; i++) await tick();
+    if (kind === "none") {
+      assert.deepEqual([done.published, done.failures, w.publishes], [true, [], 1]);
+      continue;
+    }
+    assert.deepEqual([done.published, w.publishes, w.writes("A")], [false, 0, []], kind);
+    assert.deepEqual(done.failures, [{ page: null, reason: `work records appeared in the collection before the publication: ${kind} of alpha; nothing is published` }], kind);
+    assert.doesNotMatch(wordsOf(w.live.get("alpha").body), /Обрывок/, kind);
+  }
+});
+
+test("a leftover copy that does not stand as the record after its return holds the publication", async () => {
+  const before = (await expected(SITE)).get("alpha");
+  for (const [what, inject, reason, restored] of [
+    ["saved at another address", (attrs) => { attrs[S()] = "alpha-2"; }, "record alpha: the copy left by a broken run did not become the real record again; nothing is published", []],
+    ["saved as a draft", (attrs) => { attrs.draft = true; }, "record alpha: the copy left by a broken run did not become the real record again; nothing is published", []],
+    ["saved under another title", (attrs) => { attrs[control("Title")] = "Иное имя"; }, "record alpha: the copy left by a broken run did not become the real record again; nothing is published", []],
+    ["its read breaks off", null, "record alpha: the copy left by a broken run was put in place and its check broke off: read failed; nothing is published", ["alpha"]],
+    ["its read breaks off and it stands elsewhere", (attrs) => { attrs[S()] = "alpha-2"; }, "record alpha: the copy left by a broken run was put in place and its check broke off: read failed; nothing is published", []],
+  ]) {
+    const w = await synced();
+    const copy = staleCopyOf(w, "alpha");
+    w.session("broken").api.tree.patch(w.bySlug("alpha").id, { [control("Body")]: "<p>Обрывок.</p>" });
+    w.forget();
+    w.list = listOf(Object.fromEntries(Object.keys(SITE).map((file) => [file, 1])));
+    delete w.files["docs/stages/alpha.md"];
+    let named = false;
+    w.fault = ({ call, id, attrs }) => { if (call === "patch" && id === copy) { named = true; if (inject) inject(attrs); } };
+    if (/read breaks off/.test(what)) w.readFault = ({ id }) => { if (named && id === copy) throw new Error("read failed"); };
+    const report = await start(w);
+    assert.deepEqual([report.restored, report.published, w.publishes], [restored, false, 0], what);
+    assert.deepEqual(report.failures.map((failure) => failure.reason).filter((text) => /^record /.test(text)), [reason], what);
+    assert.equal(report.failures.some((failure) => /was not cleared/.test(failure.reason)), false, what);
+    assert.equal(report.failures.some((failure) => /its record was returned from the copy a broken run left$/.test(failure.reason)), restored.length > 0, what);
+    assert.deepEqual(sameContent(w.live.get("alpha")), before, what);
+  }
+});
+
+test("of two leftover copies of one record the older one, the text before both broken runs, ends as the record", async () => {
+  const w = await synced();
+  const before = sameContent(w.bySlug("alpha"));
+  staleCopyOf(w, "alpha", Date.now() - 30 * MINUTE);
+  w.session("broken").api.tree.patch(w.bySlug("alpha").id, { [control("Body")]: "<p>Обрывок первого запуска.</p>" });
+  staleCopyOf(w, "alpha", Date.now() - 15 * MINUTE);
+  w.session("broken").api.tree.patch(w.bySlug("alpha").id, { [control("Body")]: "<p>Обрывок второго запуска.</p>" });
+  w.forget();
+  w.list = listOf(Object.fromEntries(Object.keys(SITE).map((file) => [file, 1])));
+  delete w.files["docs/stages/alpha.md"];
+  const report = await start(w);
+  assert.deepEqual([report.restored, report.published, w.work()], [["alpha"], true, []]);
+  assert.deepEqual(report.failures, [{ page: "docs/stages/alpha.md", reason: "the page text was not read from GitHub; its record was returned from the copy a broken run left" }]);
+  assert.deepEqual([sameContent(w.bySlug("alpha")), sameContent(w.live.get("alpha"))], [before, before]);
+});
+
+test("a return from the copy looks at who holds the address, keeps the draft state and names only what stands there", async () => {
+  // The spoiled record is already gone when the return starts: the copy takes the free address.
+  const gone = await synced();
+  gone.files = { ...gone.files, ...NEW_ALPHA() };
+  const before = sameContent(gone.bySlug("alpha"));
+  gone.fault = ({ call, item, id, attrs }) => { if (call === "patch" && item[S()] === "alpha" && control("Body") in attrs) { gone.session("hand").api.tree.remove(id); throw new Error("boom"); } };
+  const first = await start(gone);
+  assert.deepEqual([first.restored, first.published, gone.work()], [["alpha"], true, []]);
+  assert.deepEqual(first.failures, [{ page: "docs/stages/alpha.md", reason: "the write broke off: boom; the record was returned from its copy" }]);
+  assert.deepEqual(sameContent(gone.bySlug("alpha")), before);
+
+  // A record that was a draft before the replacement is a draft again after the return.
+  const draft = await synced();
+  draft.session("hand").api.tree.patch(draft.bySlug("alpha").id, { draft: true });
+  draft.forget();
+  draft.files = { ...draft.files, ...NEW_ALPHA() };
+  draft.spoil = ({ call, item, html }) => (call === "patch" && item[S()] === "alpha" ? html.replace("Новый абзац альфы", "Новый абзац альф") : html);
+  const second = await start(draft);
+  assert.deepEqual([second.restored, draft.bySlug("alpha").draft, draft.work()], [["alpha"], true, []]);
+  assert.match(second.failures[0].reason, /; the record was returned from its copy$/);
+
+  // A copy that was saved at another address and could not be read is not called returned.
+  const lost = await synced();
+  lost.files = { ...lost.files, ...NEW_ALPHA() };
+  lost.spoil = draft.spoil;
+  let copy = null;
+  lost.fault = ({ call, item, id, attrs }) => { if (call === "patch" && /^wiki-sync-copy-alpha/.test(item[S()]) && attrs.draft !== undefined) { copy = id; attrs[S()] = "alpha-2"; } };
+  lost.readFault = ({ id }) => { if (id === copy) throw new Error("read failed"); };
+  const third = await start(lost);
+  assert.deepEqual([third.restored, third.published, lost.publishes, lost.bySlug("alpha")], [[], false, 0, null]);
+  assert.match(third.failures[0].reason, /; the record was returned from its copy and its check broke off: read failed; the page has no record now; nothing is published$/);
+});
+
+test("a copy that stays under the name of a listed page holds the publication of the run", async () => {
+  const COPY_PAGE = page({ title: "Копия альфы", order: 7, body: "Своя страница." });
+  const w = await synced();
+  // Both alpha.md and alpha-copy.md are pages; the second has no record yet, its text is refused.
+  w.files = { ...w.files, ...NEW_ALPHA(), "docs/alpha-copy.md": `${COPY_PAGE}\n![x](y.png)\n` };
+  w.fault = ({ call, item }) => { if ((call === "patch" || call === "remove") && item && item[S()] === "alpha-copy") throw new Error("refused"); };
+  const report = await start(w);
+  assert.deepEqual([report.published, w.publishes, w.bySlug("alpha-copy").draft, w.work()], [false, 0, true, []]);
+  assert.deepEqual(report.failures.filter((failure) => failure.page === "docs/stages/alpha.md").map((failure) => failure.reason), ["the write broke off: refused", "the copy this run made was not removed: refused; nothing is published"]);
 });
