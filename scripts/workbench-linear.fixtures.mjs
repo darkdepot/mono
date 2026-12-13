@@ -150,3 +150,24 @@ test('moved parents revoke comment edits, issue links, task and document changes
   ]) assert.throws(() => s.check(op, args));
   assert.throws(() => s.result('create_attachment_from_upload', { issue, assetUrl: 'file' }, { id: doc, url: 'other' }));
 });
+
+test('QA scans comments from the first page through each returned cursor before publishing', () => {
+  const launch = { id: 'run-1' };
+  const s = linearScope({ ...target, issue: task.id, issueId: issue }, 'qa', launch);
+  for (const id of [task.id, issue]) s.result('get_issue', { id }, task);
+  const page = (cursor, data) => s.result('list_comments', { issueId: issue, ...(cursor && { cursor }) }, data);
+  const empty = { comments: [], hasNextPage: false };
+  const first = { comments: [{ id: project, body: 'unrelated' }], hasNextPage: true, cursor: project };
+  const save = () => s.check('save_comment', { issueId: issue, body: launch.id });
+  assert.throws(() => page(project, empty));
+  assert.throws(save);
+  page(null, first);
+  assert.throws(save);
+  assert.throws(() => page(team, empty));
+  page(project, empty);
+  save();
+  page(null, first);
+  assert.throws(save);
+  page(project, { comments: [{ id: issue, body: 'changed ' + launch.id }], hasNextPage: false });
+  assert.throws(save);
+});

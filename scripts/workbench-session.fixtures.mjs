@@ -294,6 +294,10 @@ for (const profile of ['claude', 'claude-depot']) {
       '--root', f.root, '--issue', task.id, '--head', head, '--launch-id', started.id, ...args]);
     const check = cmd => command(cmd, '--agent-id', f.agent, '--log', f.base(f.agent) + '.jsonl');
     const user = content => ({ type: 'user', message: { content } });
+    const send = (id, message) => {
+      f.parent.push(use(id, 'SendMessage', { to: f.agent, message }), answer(id, { sent: true }));
+      f.child.push(user(message));
+    };
     const reply = text => ({ type: 'assistant', effort: f.role.effort, message: { model: f.role.model,
       stop_reason: 'end_turn', content: [{ type: 'text', text }] } });
     f.call.input.prompt = 'mono-qa launch: ' + started.id + '\nmono-qa scope: task ' + head + '\n' + ok(f.launch()).order;
@@ -303,7 +307,11 @@ for (const profile of ['claude', 'claude-depot']) {
     ok(check('verify-claude'));
     const read = use('read', linear + 'get_issue', { id: task.id });
     f.action(read, null, /полного задания/);
-    f.child.push(user('mono-qa check: ' + started.id + '\nmono-qa video: ' + started.mainVideo + '\nВыполни mono:qa'));
+    const assignment = 'mono-qa check: ' + started.id + '\nmono-qa video: ' + started.mainVideo + '\nВыполни mono:qa';
+    f.child.push(user(assignment));
+    f.action(read, null, /передачи/);
+    f.child.pop();
+    send('assignment', assignment);
     const prompt = f.call.input.prompt;
     f.call.input.prompt = prompt.replace(issue, other);
     f.action(read, null, /поручение/);
@@ -323,7 +331,7 @@ for (const profile of ['claude', 'claude-depot']) {
     f.child.push(reply('\n`````json\n' + JSON.stringify(report) + '\n`````'));
     f.sync();
     let turn = ok(check('publication-claude-begin'));
-    f.child.push(user(turn.prompt));
+    send('publication-' + turn.turn, turn.prompt);
     const body = formatQaPublication({ ...qa, launchId: started.id });
     const title = path.basename(qa.mainVideo);
     const upload = { issue, filename: title, contentType: 'application/x-asciicast', size: fs.statSync(qa.mainVideo).size };
@@ -339,20 +347,27 @@ for (const profile of ['claude', 'claude-depot']) {
     f.action(use('list', linear + 'list_comments', { issueId: issue }), { comments: [], hasNextPage: false });
     f.action(use('resources', linear + 'get_issue', { id: issue }), { ...task, attachments: [] });
     f.child.push(use('existing', linear + 'list_comments', { issueId: issue }),
-      answer('existing', { comments: [{ id: other, body: 'different ' + started.id }] }));
+      answer('existing', { comments: [{ id: other, body: 'different ' + started.id }], hasNextPage: false }));
     f.action(use('collision', linear + 'save_comment', { issueId: issue, body }), null, /уже опубликован/);
     f.child.splice(-2);
     f.action(use('comment', linear + 'save_comment', { issueId: issue, body }));
     const comments = { comments: [{ id: other, body }], hasNextPage: false };
+    for (const contradiction of [{ issue: { id: other } }, { project: { id: other } }, { issueId: other }, { body: 'wrong' }]) {
+      f.child.push(answer('comment', { id: other, ...contradiction }));
+      f.action(use('read-contradiction', linear + 'list_comments', { issueId: issue }), null, /цель/);
+      f.child.pop();
+    }
     if (profile === 'claude') f.child.push({ ...answer('comment', {}), content: 'unreadable' });
     f.action(use('duplicate', linear + 'save_comment', { issueId: issue, body }), null, /результата|сверьте/);
     if (profile === 'claude') {
+      f.action(use('failed-read', linear + 'list_comments', { issueId: issue }), { is_error: true });
+      f.action(use('errors', linear + 'list_comments', { issueId: issue }), { errors: ['refused'] });
       f.action(use('empty', linear + 'list_comments', { issueId: issue }), { comments: [], hasNextPage: false });
       f.child.push(reply('Нужна повторная сверка'));
       f.sync();
       ok(command('publication-claude-end', '--token', turn.token));
       turn = ok(check('publication-claude-begin'));
-      f.child.push(user(turn.prompt));
+      send('publication-' + turn.turn, turn.prompt);
     }
     f.action(use('recover', linear + 'list_comments', { issueId: issue }), comments);
     f.action(use('repeat', linear + 'save_comment', { issueId: issue, body }), null, /уже опубликован/);
@@ -386,6 +401,12 @@ for (const profile of ['claude', 'claude-depot']) {
       { id: 'string', title: 'string', subtitle: null, url: 'string' });
     const attachmentId = attachment.id;
     f.action(use('attach', linear + 'create_attachment_from_upload', { issue, title, assetUrl }), attachment);
+    const attachmentReceipt = f.child.pop();
+    f.child.push(use('mismatch', linear + 'get_issue', { id: issue }),
+      answer('mismatch', { ...task, attachments: [{ ...attachment, title: 'wrong' }] }));
+    f.action(use('retry', linear + 'prepare_attachment_upload', upload), null, /противоречие/);
+    f.child.splice(-2);
+    f.child.push(attachmentReceipt);
     f.action(use('again', linear + 'get_issue', { id: issue }), { ...task, attachments: [attachment] });
     f.action(use('check', linear + 'list_comments', { issueId: issue }), comments);
     f.child.push(reply(JSON.stringify({ launchId: started.id, commentId: other, attachmentId })));
@@ -394,6 +415,15 @@ for (const profile of ['claude', 'claude-depot']) {
     ok(command('publication-claude-end', '--token', turn.token));
     const confirm = () => command('confirm-publication', '--body-file', write(path.join(f.root, 'readback.md'), body),
       '--comment-id', other, '--attachment-id', attachmentId, '--downloaded-file', downloaded);
+    f.child.splice(-1, 0, use('deleted', linear + 'list_comments', { issueId: issue }),
+      answer('deleted', { comments: [], hasNextPage: false }));
+    f.sync();
+    assert.notEqual(confirm().status, 0);
+    f.child.splice(-3, 2);
+    f.child.at(-3).input.cursor = 'unread-first-page';
+    f.sync();
+    assert.notEqual(confirm().status, 0);
+    delete f.child.at(-3).input.cursor;
     f.child.at(-1).effort = 'low';
     f.sync();
     assert.notEqual(check('verify-claude').status, 0);
@@ -448,7 +478,7 @@ test('an interrupted install even after pointer swap, ambiguous definition or to
   const progress = path.join(f.root, 'landing/install/v1.progress.json');
   corrupt(() => write(progress, { outcome: 'installing' }), () => write(progress, { outcome: 'installed' }), /установка/);
   const shadow = path.join(f.cwd, '.claude/agents/shadow.md');
-  for (const name of [f.role.bytes, '{name: ' + f.role.name + ', description: shadow}', 'name: !!str ' + f.role.name, '"name" : ' + f.role.name, "name: |-\n  " + f.role.name]) {
+  for (const name of [f.role.bytes, 'name: "' + f.role.name.replace('handoff', '\\\n  handoff') + '"', '{name: ' + f.role.name + ', description: shadow}', 'name: !!str ' + f.role.name, '"name" : ' + f.role.name, "name: |-\n  " + f.role.name]) {
     corrupt(() => write(shadow, name === f.role.bytes ? name : '---\n' + name + '\n---\n'), () => fs.unlinkSync(shadow), /приоритет/);
   }
   corrupt(() => f.parent.push(delta([linear + 'get_project'], [linear + 'get_project'])), () => f.parent.pop(), /инструменты/);
@@ -644,7 +674,9 @@ test('continue only the original Idea after an owner reply, until its first crea
 test('another project read is isolated, a reconnect revokes earlier parent and child proof', t => {
   const f = fixture(t, 'claude');
   const save = () => f.run([wb, 'before', ...f.before, '--tool', linear + 'save_issue'], { project, team });
-  f.parent.push(use('parallel', linear + 'get_project', { query: other }), answer('parallel', { ...record, uuid: other }),
+  f.parent.splice(-2, 0, use('earlier', linear + 'get_project', { query: other }), answer('earlier', { ...record, uuid: other }));
+  f.parent.push(use('earlier-write', linear + 'save_comment', { projectId: other }), answer('earlier-write', { id: issue }),
+    use('parallel', linear + 'get_project', { query: other }), answer('parallel', { ...record, uuid: other }),
     use('parallel-save', linear + 'save_comment', { projectId: other }), answer('parallel-save', { id: issue }));
   f.sync();
   ok(save());
@@ -697,6 +729,9 @@ test('only a continued parent assignment can add the approved initiative before 
   f.action(use('unassigned', linear + 'save_project', create), null, /цель/);
   f.parent.push(use('continue', 'SendMessage', { to: f.agent, message: command.order }), answer('continue', {}));
   f.child.push({ type: 'user', message: { content: command.order } });
+  f.parent.at(-1).is_error = true;
+  f.action(use('denied', linear + 'save_project', create), null, /передачи/);
+  f.parent.at(-1).is_error = false;
   f.action(use('wrong', linear + 'save_project', { ...create, addInitiatives: [issue] }), null, /цель/);
   f.action(use('create', linear + 'save_project', create), record);
   f.action(use('readback', linear + 'get_project', { query: project }), record);
@@ -709,8 +744,9 @@ test('issue-only scope isolates another assignment without authorizing a propose
   const f = fixture(t, 'claude');
   const args = [...f.before];
   args[3] = JSON.stringify({ issue: task.id, issueId: issue, projectId: null });
-  f.parent.splice(-2, 2, use('read', linear + 'get_issue', { id: task.id }), answer('read', { ...task, projectId: null }),
+  f.parent.splice(-2, 2, use('read', linear + 'get_issue', { id: task.id }),
     use('parallel', linear + 'get_project', { query: project }), answer('parallel', record),
+    answer('read', { ...task, projectId: null }),
     use('parallel-save', linear + 'save_comment', { projectId: project }), answer('parallel-save', { id: other }));
   f.sync();
   const save = input => f.run([wb, 'before', ...args, '--tool', linear + 'save_comment'], input);

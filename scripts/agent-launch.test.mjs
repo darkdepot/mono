@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import './fixtures/terminal-ancestry.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,6 +13,7 @@ import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtur
 import { openQaPass, publishPassFile, settlePass } from './qa-progress.mjs';
 import { qaDeliveryState } from './qa-gate.mjs';
 
+const terminal = new URL('./fixtures/terminal-ancestry.mjs', import.meta.url).href;
 const root = path.join(import.meta.dirname, '..');
 const launcher = path.join(import.meta.dirname, 'agent-launch.mjs');
 const defaults = packDefaults().models;
@@ -115,7 +117,7 @@ function qaCommands(t) {
   const login = f.write('login', '#!/bin/sh\nprintf \'%s\\n\' \'{"loggedIn":true,"authMethod":"claude.ai"}\'\n');
   fs.chmodSync(login, 0o700);
   const env = { ...process.env, MONO_LOGIN_PROBE_BIN: login, CLAUDE_CODE_EFFORT_LEVEL: '' };
-  const run = (script, ...args) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env });
+  const run = (script, ...args) => spawnSync(process.execPath, ['--import', terminal, script, ...args], { encoding: 'utf8', env });
   const common = ['--root', f.dir, '--issue', qaIssue, '--head', qaHead];
   const expected = (scope, kind) => f.write(`qa/${qaIssue}/${qaHead}/${scope}-expected.json`, {
     kind, expectedItems: kind === 'no-behavior' ? [] : [{ id: 'C1', kind: 'action', expectation: 'Start copy' }],

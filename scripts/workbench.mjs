@@ -61,7 +61,7 @@ function uniqueDefinition(ctx, name) {
       const canonical = Object.values(ctx.bundle.roles).find(item => entry.name === item.name + '.md');
       if (dir === path.dirname(file) && canonical?.bytes === source && path.dirname(other) === path.dirname(file)) continue;
       const header = source.split(/\r?\n---\s*(?:\r?\n|$)/u, 1)[0];
-      need(entry.name !== name + '.md' && !header.includes(name) && !/\\(?:x|u|U)[a-f\d]/iu.test(header),
+      need(entry.name !== name + '.md' && !header.includes(name) && !/\\(?:[xu][a-f\d]|[ \t]*[\r\n])/iu.test(header),
         'другая версия роли имеет приоритет');
     }
   }
@@ -195,7 +195,7 @@ function terminalAnswer(last, log) {
       (parts.some(p => p.type === 'text' && p.text?.trim()) || typeof message?.content === 'string' && message.content.trim()));
 }
 
-function finished(parent, call, { agent, log, meta }) {
+function deliveries(parent, call, { agent, log }, complete) {
   const sends = continuations(parent, call, agent);
   let cursor = -1;
   for (const send of sends) {
@@ -208,9 +208,17 @@ function finished(parent, call, { agent, log, meta }) {
     need(boundary >= 0 && cursor >= 0 && typeof text === 'string' && text.trim() &&
       userText(log.rows[cursor]).includes(text) &&
       !(Date.parse(log.rows[cursor].timestamp) < Date.parse(send.row.timestamp)), 'нет подтверждения передачи продолжения');
-    need(receipt && !receipt.is_error && parent.events.indexOf(receipt) > parent.events.indexOf(send),
-      'нет успешной передачи продолжения');
+    // During a synchronous continuation only its own receipt may
+    // still be pending. A known refusal never authorizes an action.
+    need(receipt ? !receipt.is_error && parent.events.indexOf(receipt) > parent.events.indexOf(send)
+      : !complete && send === sends.at(-1), 'нет успешной передачи продолжения');
   }
+  const unmatched = log.rows.findIndex((row, i) => i > cursor && row.type === 'assistant');
+  need(unmatched < 0 || !log.rows.slice(unmatched + 1).some(row => userText(row).trim()),
+    'нет передачи следующего поручения от родителя');
+}
+
+function finished(parent, call, { log, meta }) {
   const result = parent.events.find(e => e.type === 'tool_result' && e.tool_use_id === call.id);
   const last = log.rows.findLast(row => row.type === 'assistant');
   need(log.rows.indexOf(last) > log.rows.findLastIndex(row => userText(row).trim()),
@@ -250,6 +258,7 @@ function linked(ctx, entry, expected) {
   const caller = child(ctx, meta.parentAgentId, stage.name, 1);
   const { target } = linked(ctx, caller, expected);
   proof(ctx, caller);
+  deliveries(ctx.main, exactCall(ctx.main, caller.meta.toolUseId).call, caller, false);
   const { call, prior } = exactCall(caller.log, meta.toolUseId);
   helper(call, role, true);
   return { target: replay(prior, { ...caller, bundle: ctx.bundle, target, complete: true }), call, parent: caller.log };
@@ -295,6 +304,7 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
     need(events.every(e => !['Glob', 'Grep'].includes(e.name) && (e.name !== 'Read' || e.input.file_path === entry.file)),
       'можно прочитать только своё определение');
   }
+  deliveries(parent, call, entry, !current);
   if (!current) finished(parent, call, entry);
   if (publication) verifyReadback(events, publication, launch);
   if (current && ['Agent', 'Task'].includes(current.call.name)) uniqueDefinition(ctx, current.call.input.subagent_type);
@@ -341,7 +351,8 @@ function launch(ctx, options, route) {
     const stage = Object.values(bundle.roles).find(r => r.helpers.includes(role.name));
     const caller = child(ctx, options.caller, stage.name, 1);
     proof(ctx, caller);
-    const { target } = linked(ctx, caller);
+    const { target, call } = linked(ctx, caller);
+    deliveries(ctx.main, call, caller, false);
     replay(caller.log.events, { ...caller, bundle, target, complete: true });
     available(caller.log, role, true);
   }

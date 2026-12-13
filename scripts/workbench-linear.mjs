@@ -18,6 +18,41 @@ const writes = new Set(['save_project', 'save_issue', 'save_comment', 'save_docu
   'prepare_attachment_upload', 'create_attachment_from_upload', 'save_status_update']);
 export const isWrite = name => writes.has(name);
 
+// A cursor proves continuity only within one traversal. A new first
+// page replaces the previous snapshot, including its completion flag.
+export function commentPages() {
+  const items = new Map(), cursors = new Set();
+  let next, complete = false, ordering;
+  function append(args, data) {
+    if (!has(args, 'cursor')) {
+      items.clear();
+      cursors.clear();
+      ordering = args.orderBy;
+    } else need(!complete && nonempty(next) && args.cursor === next && args.orderBy === ordering,
+      'нарушен порядок страниц комментариев');
+    complete = false;
+    need(typeof data.hasNextPage === 'boolean' && Array.isArray(data.comments), 'неполная страница комментариев');
+    for (const item of data.comments) {
+      need(uuid(item.id) && !items.has(item.id) && typeof item.body === 'string', 'неоднозначный комментарий');
+      items.set(item.id, item.body);
+    }
+    next = data.cursor;
+    if (data.hasNextPage) {
+      need(nonempty(next) && !cursors.has(next) && data.comments.length > 0, 'нет следующей страницы комментариев');
+      cursors.add(next);
+    } else {
+      need(next == null, 'не подтверждён конец списка комментариев');
+      complete = true;
+    }
+  }
+  return { append, items, complete: () => complete };
+}
+
+export function failedResponse(data) {
+  return !data || typeof data !== 'object' || data.error || data.isError || data.is_error ||
+    data.errors?.length || data.success === false;
+}
+
 export function linearScope(target, role, launch) {
   only(target, 'project projectId issue issueId create initiativeId');
   if (has(target, 'initiativeId')) need(uuid(target.initiativeId));
@@ -32,7 +67,7 @@ export function linearScope(target, role, launch) {
   }
   let project = target.projectId, key = target.project;
   let confirmed = false, teamConfirmed = false, attempted = false, taskRead = false, asset;
-  let listed = false;
+  const pages = commentPages();
   const seenBodies = new Set(), seenAssets = new Set();
   const otherProjects = new Set(), otherIssues = new Set(), otherDocuments = new Set();
   const issues = new Map(), documents = new Set(), comments = new Map(), labels = new Set();
@@ -118,7 +153,7 @@ export function linearScope(target, role, launch) {
       only(a, 'id body projectId documentId issueId parentId');
       if (qa) need(!seenBodies.has(a.body) && ![...seenBodies].some(body => launch && body.includes(launch.id)), 'отчёт уже опубликован');
       const ref = parent(a, !has(a, 'id'));
-      if (qa) need(listed, 'сначала перечитайте все комментарии запуска QA');
+      if (qa) need(pages.complete(), 'сначала перечитайте все комментарии запуска QA');
       for (const field of ['id', 'parentId']) if (has(a, field)) {
         need(comments.has(a[field]) && (!ref || comments.get(a[field]) === ref));
       }
@@ -140,17 +175,26 @@ export function linearScope(target, role, launch) {
     } else need(/^(?:get|list)_/.test(op), 'операция Linear не разрешена');
   }
 
+  function destination(op, a, data) {
+    if (!data || typeof data !== 'object') return;
+    for (const [field, expected] of Object.entries({ projectId: project, teamId: team, issueId: a.issueId ?? a.issue,
+      documentId: a.documentId, parentId: a.parentId })) {
+      if (has(data, field)) need(data[field] === expected);
+    }
+    if (data.project?.id) need(data.project.id === project);
+    if (data.issue?.id) need(data.issue.id === (a.issue ?? a.issueId));
+    if (op === 'create_attachment_from_upload') {
+      for (const key of ['assetUrl', 'url']) if (has(data, key)) need(data[key] === a.assetUrl);
+      if (has(data, 'title')) need(data.title === a.title);
+    }
+    if (qa && op === 'save_comment' && has(data, 'body')) need(data.body === a.body);
+  }
+
   function result(op, a, data) {
-    need(data && typeof data === 'object' && !data.error && !data.isError && !data.is_error &&
-      !data.errors?.length && data.success !== false && (!isWrite(op) || (!Array.isArray(data) && Object.keys(data).length)),
+    need(!failedResponse(data) && (!isWrite(op) || (!Array.isArray(data) && Object.keys(data).length)),
       'исход вызова Linear не подтверждён. Перечитайте состояние без повтора записи');
     if (isWrite(op)) {
-      for (const [field, expected] of Object.entries({ projectId: project, teamId: team, issueId: a.issueId ?? a.issue,
-        documentId: a.documentId, parentId: a.parentId })) {
-        if (has(data, field)) need(data[field] === expected);
-      }
-      if (data.project?.id) need(data.project.id === project);
-      if (data.issue?.id) need(data.issue.id === (a.issue ?? a.issueId));
+      destination(op, a, data);
       if (op === 'save_project' && has(a, 'id')) {
         need(data.uuid === project && projectKey(data.id) && (!key || data.id === key) && local(data.url, 'project'));
         if (has(data, 'teams')) need(data.teams.some(t => t.id === team));
@@ -161,8 +205,7 @@ export function linearScope(target, role, launch) {
         need(uuid(data.id) && (!has(a, 'id') || data.id === a.id));
         if (op === 'save_document') need(local(data.url, 'document'));
         if (op === 'create_attachment_from_upload') {
-          need((data.assetUrl ?? data.url) === a.assetUrl && (!has(data, 'url') || data.url === a.assetUrl) &&
-            (!has(data, 'title') || data.title === a.title));
+          need(nonempty(data.url ?? data.assetUrl));
         }
       }
     }
@@ -211,7 +254,7 @@ export function linearScope(target, role, launch) {
       documents.add(data.id);
     } else if (op === 'list_comments') {
       const ref = parent(a);
-      if (qa) listed = data.hasNextPage === false;
+      if (qa) pages.append(a, data);
       for (const item of data.comments) {
         need(uuid(item.id) && (!comments.has(item.id) || comments.get(item.id) === ref));
         comments.set(item.id, ref);
@@ -231,7 +274,13 @@ export function linearScope(target, role, launch) {
   // Discovery reads cannot grant write access. Bind only objects proven
   // to belong to the assignment. Ignore unrelated parallel parent reads.
   function reference(op, a) {
-    if (!confirmed && !(teamConfirmed && !attempted) || qa || isWrite(op)) return false;
+    if (qa || isWrite(op)) return false;
+    if (role === 'orchestrator' && op === 'get_project' && !creating) {
+      need(nonempty(a.query), 'пустой query');
+      return a.query !== project && a.query !== key;
+    }
+    if (role === 'orchestrator' && issueOnly && op === 'get_issue') return ![target.issue, target.issueId].includes(a.id);
+    if (!confirmed && !(teamConfirmed && !attempted)) return false;
     if (has(a, 'query')) need(nonempty(a.query), 'пустой query');
     if (issueOnly && !['get_issue', 'list_comments'].includes(op)) return true;
     if (op === 'get_project') {
@@ -258,7 +307,7 @@ export function linearScope(target, role, launch) {
       otherIssues.has(a.issueId ?? a.issue ?? (op === 'save_issue' ? a.id : null)) ||
       otherDocuments.has(a.documentId ?? (op === 'save_document' ? a.id : null));
   }
-  return { check, result, reference, outside, unrelated, initial: () => qa || issueOnly ? 'get_issue' : project ? 'get_project' : 'get_team',
+  return { check, result, reference, outside, unrelated, destination, initial: () => qa || issueOnly ? 'get_issue' : project ? 'get_project' : 'get_team',
     ready: () => confirmed || (teamConfirmed && !attempted),
     target: () => confirmed && creating ? { project: key, projectId: project } : target };
 }

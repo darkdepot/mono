@@ -114,7 +114,10 @@ flags to [launch-claude](qa-claude-launch.md). Keep the launch marker first,
 then `mono-qa scope: <launch.scope> <launch.head>`, then the order line.
 Only an active publication turn for this launch and agent permits writing.
 After a lost response reread list_comments or get_issue without repeating
-the write. Close the turn before confirming the publication. Keep the normal verify-claude, publication and read-back
+the write. Read comments from the first page, following each returned
+cursor until the final page. Use the most recent complete list. A later
+missing or changed comment invalidates the previous proof. Close the turn
+before confirming the publication. Keep the normal verify-claude, publication and read-back
 sequence. QA uses its five operations. On receiving the full task, read
 get_issue by key and again by UUID, including id, uuid, projectId, teamId and
 url. Pass that UUID in issueId for comments and in issue for both attachment
