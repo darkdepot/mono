@@ -174,6 +174,23 @@ function userText(row) {
   return Array.isArray(body) ? body.filter(p => p.type === 'text').map(p => p.text).join('\n') : '';
 }
 
+function exactMessage(row, text) {
+  const observed = userText(row);
+  return observed === text || observed === 'The coordinator sent a message while you were working:\n' +
+    text + '\n\nAddress this before completing your current task.';
+}
+
+function delivered(receipt, agent) {
+  if (receipt.is_error) return false;
+  const content = receipt.content;
+  const text = Array.isArray(content) && content.length === 1 && content[0].type === 'text'
+    ? content[0].text : content;
+  try {
+    const result = JSON.parse(text);
+    return result.success === true && result.resumedAgentId === agent;
+  } catch { return false; }
+}
+
 function continuations(parent, call, agent) {
   return parent.events.slice(parent.events.indexOf(call) + 1).filter(e => e.name === 'SendMessage' &&
     [e.input.to, e.input.recipient, e.input.agent_id, e.input.agentId].includes(agent));
@@ -206,11 +223,11 @@ function deliveries(parent, call, { agent, log }, complete) {
     const boundary = log.rows.findIndex((row, index) => index > cursor && terminalAnswer(row, log));
     cursor = log.rows.findIndex((row, index) => index > boundary && userText(row).trim());
     need(boundary >= 0 && cursor >= 0 && typeof text === 'string' && text.trim() &&
-      userText(log.rows[cursor]).includes(text) &&
+      exactMessage(log.rows[cursor], text) &&
       !(Date.parse(log.rows[cursor].timestamp) < Date.parse(send.row.timestamp)), 'нет подтверждения передачи продолжения');
     // During a synchronous continuation only its own receipt may
     // still be pending. A known refusal never authorizes an action.
-    need(receipt ? !receipt.is_error && parent.events.indexOf(receipt) > parent.events.indexOf(send)
+    need(receipt ? delivered(receipt, agent) && parent.events.indexOf(receipt) > parent.events.indexOf(send)
       : !complete && send === sends.at(-1), 'нет успешной передачи продолжения');
   }
   const unmatched = log.rows.findIndex((row, i) => i > cursor && row.type === 'assistant');
@@ -239,7 +256,7 @@ function linked(ctx, entry, expected) {
         const prompt = send.input.message ?? send.input.content;
         if (!prompt?.split(/\r?\n/u).some(line => line.startsWith(marker))) continue;
         const next = orderFrom({ input: { prompt } });
-        const index = entry.log.rows.findIndex(row => userText(row).includes(prompt));
+        const index = entry.log.rows.findIndex(row => exactMessage(row, prompt));
         need(index >= 0 && sameOrder(order, next) &&
           !entry.log.events.some(e => e.name === 'mcp__linear__save_project' && entry.log.rows.indexOf(e.row) < index),
           'поручение Idea изменилось после начала создания');

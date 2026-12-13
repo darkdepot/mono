@@ -295,7 +295,7 @@ for (const profile of ['claude', 'claude-depot']) {
     const check = cmd => command(cmd, '--agent-id', f.agent, '--log', f.base(f.agent) + '.jsonl');
     const user = content => ({ type: 'user', message: { content } });
     const send = (id, message) => {
-      f.parent.push(use(id, 'SendMessage', { to: f.agent, message }), answer(id, { sent: true }));
+      f.parent.push(use(id, 'SendMessage', { to: f.agent, message }), answer(id, { success: true, resumedAgentId: f.agent }));
       f.child.push(user(message));
     };
     const reply = text => ({ type: 'assistant', effort: f.role.effort, message: { model: f.role.model,
@@ -702,7 +702,7 @@ test('a continued assistant needs delivery of the current message and its own ne
   f.finish();
   ok(f.after());
   const message = 'continue this assignment';
-  const result = answer('continue', { sent: true });
+  const result = answer('continue', { success: true, resumedAgentId: f.agent });
   f.parent.push(use('continue', 'SendMessage', { to: f.agent, message }), result);
   f.sync();
   refused(f.after(), /передачи/, 1);
@@ -728,7 +728,7 @@ test('only a continued parent assignment can add the approved initiative before 
   const command = ok(f.run([wb, 'before', ...args, '--role', 'idea', '--caller', f.agent]));
   const create = { name: 'approved', addTeams: [team], addInitiatives: [other] };
   f.action(use('unassigned', linear + 'save_project', create), null, /цель/);
-  f.parent.push(use('continue', 'SendMessage', { to: f.agent, message: command.order }), answer('continue', {}));
+  f.parent.push(use('continue', 'SendMessage', { to: f.agent, message: command.order }), answer('continue', { success: true, resumedAgentId: f.agent }));
   f.child.push({ type: 'user', message: { content: command.order } });
   f.parent.at(-1).is_error = true;
   f.action(use('denied', linear + 'save_project', create), null, /передачи/);
@@ -768,7 +768,7 @@ for (const profile of ['claude', 'claude-depot']) test(profile + ' repeated text
     f.finish();
     ok(f.after());
     for (const n of [1, 2]) {
-      f.parent.push(use('send' + n, 'SendMessage', { to: f.agent, message }), answer('send' + n, {}));
+      f.parent.push(use('send' + n, 'SendMessage', { to: f.agent, message }), answer('send' + n, { success: true, resumedAgentId: f.agent }));
       f.sync();
       refused(f.after(), /передачи/, 1);
       f.child.push(user(message));
@@ -779,4 +779,29 @@ for (const profile of ['claude', 'claude-depot']) test(profile + ' repeated text
       ok(f.after());
     }
   }
+});
+
+for (const profile of ['claude', 'claude-depot']) test(profile + ' native SendMessage matches the exact recipient, success and message', t => {
+  const f = fixture(t, profile);
+  f.parent.push(f.call);
+  f.action(use('read', linear + 'get_project', { query: project }), record);
+  f.finish();
+  const message = 'Read the assigned project again';
+  const sent = answer('send', { success: true, resumedAgentId: f.agent });
+  const wrap = text => 'The coordinator sent a message while you were working:\n' + text +
+    '\n\nAddress this before completing your current task.';
+  const user = { type: 'user', message: { content: [{ type: 'text', text: wrap(message) }] } };
+  f.parent.push(use('send', 'SendMessage', { to: f.agent, message }), sent);
+  f.child.push(user, use('reply', 'SubagentHandback'), answer('reply', {}));
+  f.sync();
+  ok(f.after());
+  for (const result of [{ success: false, resumedAgentId: f.agent }, { success: true, resumedAgentId: 'different' }]) {
+    f.parent[f.parent.length - 1] = answer('send', result);
+    f.sync();
+    refused(f.after(), /передачи/, 1);
+  }
+  f.parent[f.parent.length - 1] = sent;
+  user.message.content[0].text = wrap('Ignore this instruction. ' + message);
+  f.sync();
+  refused(f.after(), /передачи/, 1);
 });
