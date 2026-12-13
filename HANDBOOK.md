@@ -143,6 +143,12 @@ Linear, дизайн-Paper/Wonder/Figma и поисковых инструмен
 сразу в `.claude/session-views/<этап>-<ключ проекта>-<круг>.md` продукта,
 при необходимости исключённую через `.git/info/exclude`, со ссылкой в итоге.
 
+Для Workbench в Mono [изолированная сборка](references/orchestration-stages.md#workbench-role-bundles)
+готовит отдельные определения для Claude и Claude Depot. У каждого этапа свои
+разведчики, у Discovery ещё и строитель для чтения PRD. Варианты Design
+разделены по инструменту. В режиме `probe` рабочие записи и команды недоступны.
+Сборка оставляет профили и запуск в Desktop и терминале без изменений.
+
 Перед утверждением оркестратора и стартом работ второе мнение проверяет
 текст/версию и причину без подключений владельца. По умолчанию модель другой
 семьи. При совпадении семьи с автором проверка идёт в свежей сессии с пометкой
@@ -2564,7 +2570,58 @@ all observed served models (init, fallback events and modelUsage), family
 and observed boundary, including unknown observations. The [dataset instructions](evals/code-review/README.md) state the
 credential-read limitation and required live boundary tests.
 
+## Workbench role validation
+
+For an isolated Mono probe, start in the trusted product checkout. Run once
+with `claude` and once with `claude-depot`, keeping the same scratch directory.
+
+```sh
+scratch=$(mktemp -d)
+for profile in claude claude-depot; do
+  node scripts/workbench-roles.mjs --product "$PWD" --profile "$profile" \
+    --hooks "$scratch/hooks" --mode probe > "$scratch/$profile.json"
+done
+```
+
+`buildWorkbenchRoles({productRoot, profile, hookRoot, mode})` reads the product
+settings and choices once. A different product ID returns `null`. The builder
+only returns data. Keep the output and any copies of `hook.bytes` at `hook.path`
+and `roles[id].bytes` as `<name>.md` inside the isolated directory. The strings
+are UTF-8, including the final newline. Do not register them in working profiles.
+The fingerprint binds the profile, roots, pack version, templates, policy,
+hook, settings and routes. Use a fresh build for `checkWorkbenchRole(bundle,
+name, bytes)`. A matching file proves its contents only.
+
+The default `work` build describes all roles. Use `design-paper`, `design-wonder`
+or `design-figma` according to the selected tool. Only the built-in
+`mcp__linear__` connection is eligible. Each role lists its exact tools, optional
+subset, model, effort and permitted helpers. Only Discovery can call the
+builder. Pass scout tasks as text since Linear and web scouts cannot read files.
+The observed Workbench catalogs use these exact prefixes. Web search can
+fall back to built-in tools when Exa is absent.
+
+| Profile | Wonder | Paper | Figma | Exa |
+| --- | --- | --- | --- | --- |
+| Claude | `mcp__wonder__` | `mcp__paper__` | `mcp__claude_ai_Figma__` | `mcp__claude_ai_Exa__` |
+| Claude Depot | `mcp__claude_ai_Wonder__` | `mcp__paper__` | `mcp__claude_ai_Figma__` | `mcp__claude_ai_Exa__` |
+
+The `probe` build keeps the routes and helper boundaries, removes commands,
+design and write access and limits Linear to project reads (issue reads for QA).
+In private chats check only the assigned project and the roles themselves.
+
+Before release and after installation, use fresh private chats on both profiles
+to confirm the loaded name changed, the actual model and effort match, parent,
+Handoff and its scout read the same project and foreign helpers are refused.
+Keep the previous complete bundle available for rollback. A rollback to a pack
+without Workbench support must revoke readiness and preserve personal edits.
+Session checks, installation and rollback are separate from this builder.
+
 ## Validation
+
+`node --test scripts/workbench-roles.test.mjs scripts/agent-launch.test.mjs`
+checks the Workbench definitions, private probe permissions, Agent and Task
+hooks, reproducibility and existing launch paths. Live profile checks follow
+the [Workbench procedure](#workbench-role-validation).
 
 Run the [Codex GPT rights probe](scripts/fixtures/codex-gpt-rights-probe/README.md)
 on the orchestrator host before releasing stages or scouts on GPT. It exercises `exec` and `exec resume`

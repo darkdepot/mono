@@ -137,6 +137,15 @@ Settings check (`references/settings-check.md`): a stage agent you launch talks 
 no person and does not run it; you run it at session start and every resume and
 carry its text to the owner as is. You never answer it, delegated work included.
 
+## Workbench role bundles
+
+For isolated Mono probes use `scripts/workbench-roles.mjs --mode probe`
+with the trusted checkout and separate `claude` and `claude-depot` profiles.
+Keep the definitions and hook in scratch storage. Pass scout tasks as text.
+Only Discovery may call its builder. Workbench uses only `mcp__linear__`.
+See the [bundle and release checks](../HANDBOOK.md#workbench-role-validation).
+Do not change working profiles or the Desktop and CLI launch paths.
+
 ## Approval countercheck
 
 Research start `by=orchestrator` is not approval: reason, no second model.

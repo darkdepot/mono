@@ -1,0 +1,239 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { definitionParts } from './agent-launch.mjs';
+import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
+import { buildWorkbenchRoles, checkWorkbenchRole } from './workbench-roles.mjs';
+
+const stages = ['idea', 'research', 'discovery', 'design-paper', 'design-wonder', 'design-figma', 'tech-evaluation', 'handoff'];
+const kinds = ['linear', 'code', 'web'];
+const config = { projectName: 'Mono Agent Workflow' };
+const defaults = packDefaults().models.roles;
+
+function fixture(t) {
+  const productRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-workbench-')));
+  t.after(() => fs.rmSync(productRoot, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(productRoot, '.agents'));
+  fs.writeFileSync(path.join(productRoot, CONFIG_FILE), JSON.stringify(config));
+  return { productRoot, hookRoot: path.join(productRoot, "Mono's hooks"), profile: 'claude' };
+}
+
+test('Handoff selects only built-in Linear and refuses empty, stale Desktop, duplicate and extra rights', t => {
+  const bundle = buildWorkbenchRoles(fixture(t));
+  const { name, bytes } = bundle.roles.handoff;
+  const catalog = ['mcp__linear__get_project', 'mcp__claude_ai_Linear__get_project'];
+  const tools = definitionParts(bytes).fields.get('tools');
+  assert.deepEqual(catalog.filter(tool => tools.split(', ').includes(tool)), [catalog[0]]);
+  for (const wrong of ['', ' ', 'mcp__desktop__get_project', tools.replace(catalog[0], catalog[1]),
+    tools + ', mcp__mail__send', tools + ', ' + catalog[0], tools + ', mcp__linear__*']) {
+    assert.throws(() => checkWorkbenchRole(bundle, name, bytes.replace(tools, wrong)), /Workbench/);
+  }
+  assert.throws(() => checkWorkbenchRole(bundle, name + '-old', bytes), /Workbench/);
+});
+
+test('each stage and Design variant gets private scouts, only Discovery gets its builder', t => {
+  const { roles } = buildWorkbenchRoles(fixture(t));
+  const expected = stages.flatMap(id => [id, ...kinds.map(kind => id + '-' + kind + '-scout')]);
+  assert.deepEqual(Object.keys(roles).sort(), [...expected, 'discovery-builder', 'qa'].sort());
+  for (const id of stages) {
+    const names = kinds.map(kind => roles[id + '-' + kind + '-scout'].name);
+    if (id === 'discovery') names.push(roles['discovery-builder'].name);
+    assert.deepEqual(roles[id].helpers, names);
+  }
+});
+
+const mcp = (server, names) => names.split(' ').map(name => 'mcp__' + server + '__' + name);
+const linear = names => mcp('linear', names);
+const design = {
+  'design-paper': mcp('paper', 'get_guide create_file open_file create_page get_basic_info update_pages arrange_pages get_tokens create_tokens set_tokens create_artboard write_html duplicate_nodes get_jsx export list_comment_threads get_comment_thread set_comment_thread_status'),
+  'design-wonder': mcp('wonder', 'get_skills get_design_context create_file open_file create_page get_components create_components update_components get_design_tokens create_design_tokens update_design_tokens get_artboards create_artboard update_elements duplicate_elements rename_elements find_elements get_element_tree get_element_code take_screenshot finish_artboard'),
+  'design-figma': mcp('claude_ai_Figma', 'whoami create_new_file create_session get_libraries search_design_system use_figma get_metadata get_design_context get_screenshot get_figma_skill'),
+};
+const local = ['Read', 'Glob', 'Grep', 'Write', 'Edit', 'Bash', 'ToolSearch'];
+const stage = [...local, 'Agent', 'Task', ...linear('get_project list_projects get_document list_documents list_comments save_comment save_document')];
+const issues = linear('get_issue list_issues list_issue_statuses get_issue_status list_issue_labels create_issue_label save_issue');
+const scouts = {
+  linear: ['ToolSearch', ...linear('get_issue list_issues list_comments get_project list_projects get_document list_documents list_issue_statuses get_issue_status get_initiative list_initiatives get_status_updates')],
+  code: ['Read', 'Glob', 'Grep'],
+  web: ['ToolSearch', 'WebSearch', 'WebFetch', ...mcp('claude_ai_Exa', 'web_search_exa web_fetch_exa')],
+};
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+
+for (const profile of ['claude', 'claude-depot']) test(profile + ' pins model, effort, Linear rights and exact connector names for every role', t => {
+  const bundle = buildWorkbenchRoles({ ...fixture(t), profile });
+  const check = (id, role, allowed) => {
+    const item = bundle.roles[id];
+    const { fields, body } = definitionParts(item.bytes);
+    assert.equal(item.name, 'mono-mono-wb-' + bundle.fingerprint.slice(0, 20) + '-' + id);
+    assert.equal(fields.get('name'), item.name);
+    assert.equal(item.role, role);
+    for (const key of ['model', 'effort']) {
+      assert.equal(fields.get(key), defaults[role].claude[key], id);
+      assert.equal(item[key], fields.get(key));
+    }
+    assert.equal(item.sha256, sha256(item.bytes));
+    assert.deepEqual([...item.tools].sort(), [...allowed].sort(), id);
+    assert.deepEqual(fields.get('tools').split(', ').sort(), [...allowed].sort(), id);
+    assert.equal(fields.has('hooks'), stages.includes(id));
+    if (role === 'scout' || id === 'discovery-builder') {
+      assert.ok(fields.get('disallowedTools').split(', ').includes('Bash'));
+    }
+    assert.doesNotMatch(item.bytes, /\{\{|mcp__claude_ai_Linear__/);
+    if (allowed.includes('mcp__linear__get_project')) {
+      assert.ok(body.includes('ToolSearch({"query":"select:mcp__linear__get_project"})'));
+      assert.ok(body.includes('get_project({"query":"P-MONO-414"})'));
+    } else if (role !== 'qa') assert.doesNotMatch(item.bytes, /mcp__linear__/);
+    assert.equal(checkWorkbenchRole(bundle, item.name, Buffer.from(item.bytes)), item);
+  };
+  for (const id of stages) {
+    const allowed = id === 'idea' ? linear('get_team get_initiative list_initiatives') : issues;
+    const project = ['idea', 'research', 'handoff'].includes(id) ? linear('save_project') : [];
+    const web = ['idea', 'research'].includes(id) ? scouts.web.filter(name => name !== 'ToolSearch') : [];
+    const connector = id === 'design-wonder' && profile === 'claude-depot'
+      ? design[id].map(name => name.replace('mcp__wonder__', 'mcp__claude_ai_Wonder__')) : design[id] ?? [];
+    check(id, design[id] ? 'stage-design' : 'stage-' + id, [...stage, ...allowed, ...project, ...web, ...connector]);
+    for (const kind of kinds) {
+      const team = kind === 'linear' && id === 'idea' ? linear('get_team') : [];
+      check(id + '-' + kind + '-scout', 'scout', [...scouts[kind], ...team]);
+    }
+  }
+  check('discovery-builder', 'stage-discovery', ['Read']);
+  check('qa', 'qa', [...local, ...linear('get_issue list_comments save_comment prepare_attachment_upload create_attachment_from_upload')]);
+  assert.deepEqual(bundle.roles['design-figma'].optionalTools, ['mcp__claude_ai_Figma__get_figma_skill']);
+  assert.deepEqual(bundle.roles.handoff.optionalTools, []);
+});
+
+test('a consumer cannot give a later build extra tools by editing an earlier result', t => {
+  const options = fixture(t);
+  const first = buildWorkbenchRoles(options);
+  first.roles['handoff-code-scout'].tools.push('Bash');
+  assert.deepEqual(buildWorkbenchRoles(options).roles['handoff-code-scout'].tools, scouts.code);
+});
+
+test('Agent and Task execute the packaged hook, accepting only this stage’s helpers in work and probe modes', t => {
+  const options = fixture(t);
+  for (const mode of ['work', 'probe']) {
+    const { hook, roles } = buildWorkbenchRoles({ ...options, mode });
+    fs.mkdirSync(path.dirname(hook.path), { recursive: true });
+    fs.writeFileSync(hook.path, hook.bytes, { flag: 'wx' });
+    assert.equal(hook.sha256, sha256(fs.readFileSync(hook.path)));
+    for (const stage of stages) {
+      const { fields } = definitionParts(roles[stage].bytes);
+      const { PreToolUse } = JSON.parse(fields.get('hooks'));
+      assert.equal(PreToolUse.length, 1);
+      const [{ matcher, hooks }] = PreToolUse;
+      assert.equal(matcher, 'Agent|Task');
+      assert.equal(hooks.length, 1);
+      assert.equal(hooks[0].type, 'command');
+      const run = (tool_name, subagent_type, expected) => {
+        const result = spawnSync('/bin/sh', ['-c', hooks[0].command], {
+          input: JSON.stringify({ tool_name, tool_input: { subagent_type } }), encoding: 'utf8',
+        });
+        assert.equal(result.status, expected, [mode, stage, tool_name, subagent_type, result.stderr].join(' '));
+      };
+      const other = roles[stage === 'idea' ? 'research-linear-scout' : 'idea-linear-scout'];
+      run('Agent', roles[stage + '-linear-scout'].name, 0);
+      run('Task', roles[stage + '-web-scout'].name, 0);
+      run('Agent', roles[stage + '-code-scout'].name, 0);
+      run('Task', roles['discovery-builder'].name, stage === 'discovery' ? 0 : 2);
+      run('Agent', other.name, 2);
+      run('Task', 'general-purpose', 2);
+    }
+  }
+});
+
+test('both private probes keep the routes and scoped names without commands, writes or design access', t => {
+  const options = fixture(t);
+  for (const profile of ['claude', 'claude-depot']) {
+    const work = buildWorkbenchRoles({ ...options, profile });
+    const probe = buildWorkbenchRoles({ ...options, profile, mode: 'probe' });
+    assert.deepEqual(probe.summary, work.summary);
+    assert.deepEqual(Object.keys(probe.roles), Object.keys(work.roles));
+    for (const [id, item] of Object.entries(probe.roles)) {
+      const current = work.roles[id];
+      assert.notEqual(item.name, current.name);
+      assert.equal(item.model, current.model);
+      assert.equal(item.effort, current.effort);
+      const { fields, body } = definitionParts(item.bytes);
+      const tools = fields.get('tools').split(', ');
+      assert.deepEqual(tools, item.tools);
+      assert.ok(tools.length > 0 && tools.every(name => current.tools.includes(name)));
+      const reads = [...scouts.web, ...scouts.code, 'Agent', 'Task', ...linear('get_project get_issue')];
+      assert.ok(tools.every(name => reads.includes(name)), id);
+      if (stages.includes(id) || id.endsWith('linear-scout')) assert.ok(tools.includes('mcp__linear__get_project'));
+      if (id === 'qa') assert.ok(tools.includes('mcp__linear__get_issue'));
+      for (const helper of item.helpers) assert.ok(body.includes(helper));
+      assert.throws(() => checkWorkbenchRole(work, item.name, item.bytes), /Workbench/);
+    }
+  }
+});
+
+test('the CLI emits repeatable bytes, binds every name to the inputs, and leaves the checkout alone', t => {
+  const options = fixture(t);
+  const { productRoot, hookRoot } = options;
+  const pack = path.join(productRoot, 'pack');
+  for (const name of ['agents', 'templates', 'scripts', 'VERSION']) {
+    fs.cpSync(path.join(import.meta.dirname, '..', name), path.join(pack, name), { recursive: true });
+  }
+  const cli = () => {
+    const result = spawnSync(process.execPath, [path.join(pack, 'scripts/workbench-roles.mjs'),
+      '--product', productRoot, '--profile', 'claude', '--hooks', hookRoot], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const first = cli();
+  assert.deepEqual(first, buildWorkbenchRoles(options));
+  assert.deepEqual(cli(), first);
+  assert.equal(fs.existsSync(hookRoot), false);
+  assert.deepEqual(fs.readdirSync(productRoot).sort(), ['.agents', 'pack']);
+  assert.equal(fs.readFileSync(path.join(productRoot, CONFIG_FILE), 'utf8'), JSON.stringify(config));
+  const changed = other => {
+    assert.notEqual(other.fingerprint, first.fingerprint);
+    for (const [id, role] of Object.entries(first.roles)) assert.notEqual(other.roles[id].name, role.name, id);
+  };
+  changed(buildWorkbenchRoles({ ...options, profile: 'claude-depot' }));
+  changed(buildWorkbenchRoles({ ...options, hookRoot: path.join(productRoot, 'other') }));
+  changed(buildWorkbenchRoles({ ...options, productRoot: fixture(t).productRoot }));
+  for (const file of ['VERSION', 'templates/stage-agent.md', 'templates/qa-agent.md',
+    'templates/stage-helper-hook.mjs', ...kinds.map(kind => 'agents/' + kind + '-scout.md')]) {
+    const target = path.join(pack, file);
+    const original = fs.readFileSync(target);
+    fs.writeFileSync(target, file === 'VERSION' ? '100.0.1\n' : original + '\n');
+    changed(cli());
+    fs.writeFileSync(target, original);
+  }
+  assert.deepEqual(cli(), first);
+  const roles = {
+    'stage-discovery': { model: defaults.scout.claude.model, effort: 'low' },
+    'stage-design': { model: defaults['stage-design'].claude.model, effort: 'max' },
+    scout: { model: defaults['stage-idea'].claude.model, effort: 'high' },
+    qa: { model: defaults.scout.claude.model, effort: 'low' },
+  };
+  fs.writeFileSync(path.join(productRoot, CHOICES_FILE), JSON.stringify({ models: { roles } }));
+  const updated = cli();
+  changed(updated);
+  for (const item of Object.values(updated.roles)) {
+    const route = roles[item.role] ?? defaults[item.role].claude;
+    const { fields } = definitionParts(item.bytes);
+    assert.equal(fields.get('model'), route.model);
+    assert.equal(fields.get('effort'), route.effort);
+  }
+  fs.writeFileSync(path.join(productRoot, CONFIG_FILE), JSON.stringify({ ...config, orchestration: { dispatch: { product: 'other' } } }));
+  assert.equal(cli(), null);
+  assert.equal(fs.existsSync(hookRoot), false);
+});
+
+test('unknown profiles, unsafe paths, unsupported modes and non-native routes never silently fall back', t => {
+  const options = fixture(t);
+  for (const invalid of [{ profile: 'other' }, { hookRoot: 'local' }, { hookRoot: '/tmp/hooks\nextra: all' }, { mode: 'prboe' }]) {
+    assert.throws(() => buildWorkbenchRoles({ ...options, ...invalid }), /Workbench/);
+  }
+  fs.writeFileSync(path.join(options.productRoot, CHOICES_FILE), JSON.stringify({
+    models: { roles: { 'stage-handoff': { engine: 'codex', ...defaults['stage-handoff'].gpt } } },
+  }));
+  assert.throws(() => buildWorkbenchRoles(options), /stage-handoff/);
+});
