@@ -1,0 +1,1079 @@
+{
+ "about": "Verbatim answers of the Framer exec API, read back from a scratch collection of the trial project on 13.12.2026 (MONO-800). The stand-in Framer of scripts/wiki-sync.test.mjs is built from these shapes; ids are the real ones of that session.",
+ "codeBlockComponent": "pVk4QsoHxASnVtUBp6jr",
+ "codeBlockControls": {
+  "$control__code": {
+   "type": "string",
+   "title": "code"
+  },
+  "$control__language": {
+   "type": "enum",
+   "options": [
+    "Angular",
+    "C",
+    "C#",
+    "C++",
+    "CSS",
+    "Go",
+    "Haskell",
+    "HTML",
+    "Java",
+    "JavaScript",
+    "JSX",
+    "Julia",
+    "Kotlin",
+    "Less",
+    "Lua",
+    "Markdown",
+    "MATLAB",
+    "Nginx",
+    "Objective-C",
+    "Perl",
+    "PHP",
+    "Python",
+    "Ruby",
+    "Rust",
+    "Scala",
+    "SCSS",
+    "Shell",
+    "SQL",
+    "Swift",
+    "TSX",
+    "TypeScript",
+    "Vue",
+    "YAML"
+   ],
+   "defaultValue": "JSX",
+   "title": "language"
+  },
+  "note": "other controls (themeMode, theme, lightTheme, darkTheme, font, background, border, borderRadius, padding) are onlyPresets"
+ },
+ "collection": {
+  "id": "i3T2LCgYw",
+  "type": "CollectionNode",
+  "name": "Wiki Scratch",
+  "$itemCount": 20,
+  "variables": [
+   {
+    "id": "Dm3prQc13",
+    "name": "Slug",
+    "type": "slug",
+    "initialValue": "",
+    "associatedStringVariable": null
+   },
+   {
+    "type": "string",
+    "name": "Title",
+    "initialValue": "",
+    "id": "J5VpsWwXw"
+   },
+   {
+    "type": "enum",
+    "name": "Section",
+    "cases": [
+     {
+      "name": "Начало",
+      "id": "HJVdYpjGp"
+     },
+     {
+      "name": "Этапы",
+      "id": "Fv_GdbgnH"
+     },
+     {
+      "name": "Устройство",
+      "id": "LZGWKgRnn"
+     },
+     {
+      "name": "Справка",
+      "id": "ar8hOOf1A"
+     }
+    ],
+    "id": "JzojPecgP"
+   },
+   {
+    "type": "number",
+    "name": "Order",
+    "initialValue": 0,
+    "id": "OiGrI01oV"
+   },
+   {
+    "type": "string",
+    "name": "Summary",
+    "initialValue": "",
+    "id": "SCcl21gKU"
+   },
+   {
+    "type": "richtext",
+    "name": "Body",
+    "contentType": "html",
+    "id": "jEdIWc9aW",
+    "initialValue": ""
+   },
+   {
+    "type": "image",
+    "name": "Illustration",
+    "id": "vLQoVowIi"
+   }
+  ]
+ },
+ "shapeSample": {
+  "written": {
+   "fields": {
+    "title": "Образец форм",
+    "slug": "shape-sample",
+    "section": "Справка",
+    "order": 77,
+    "summary": "Одно предложение & знак."
+   },
+   "html": "<h2>Заголовок <strong>жирный</strong> и <code>код</code></h2><h3>Третий уровень</h3><p>Абзац с <strong>жирным</strong>, <code>кодом &lt;a&gt; &amp; b</code>, <a href=\"/wiki/workflow\">вики</a>, <a href=\"https://github.com/darkdepot/mono/blob/main/scripts/verify.mjs#L10\">файлом</a>, <a href=\"https://github.com/darkdepot/mono/tree/main/scripts\">папкой</a> и <a href=\"https://example.com/a?b=1&amp;c=2\">внешней</a>. Вторая строка абзаца с <strong><a href=\"https://example.com/\">жирной ссылкой</a></strong> и <a href=\"https://example.com/c\">ссылкой с <code>кодом</code></a>.</p><ul><li><p>пункт с <code>кодом</code></p></li><li><p>пункт с <strong>жирным</strong></p></li></ul><ol><li><p>первый</p></li><li><p>второй со <a href=\"https://example.com/list\">ссылкой</a></p></li></ol><table><thead><tr><th>Этап</th><th>Кто</th></tr></thead><tbody><tr><td>Идея</td><td><strong>владелец</strong></td></tr><tr><td>Код | труба</td><td><code>a | b</code></td></tr></tbody></table><table><tbody><tr><td>без шапки</td><td>ячейка</td></tr></tbody></table><p>Последний абзац: кавычки &quot;двойные&quot; и 'одинарные', знак &lt; и &amp; и &gt;.</p>",
+   "codeBlocks": [
+    {
+     "index": 7,
+     "language": "Shell",
+     "code": "node scripts/verify.mjs\n\n  echo \"<a> & b\" > out.txt"
+    }
+   ]
+  },
+  "itemFields": {
+   "id": "hmzRsLVpr",
+   "__class": "CollectionItemNode",
+   "children": [],
+   "type": "CollectionItemNode",
+   "$groundNodeId": "i3T2LCgYw",
+   "$parentId": "i3T2LCgYw",
+   "$scopeId": "contentManagement",
+   "name": null,
+   "visible": false,
+   "$control__Dm3prQc13": "shape-sample",
+   "$control__J5VpsWwXw": "Образец форм",
+   "$control__JzojPecgP": "ar8hOOf1A",
+   "$control__OiGrI01oV": 77,
+   "$control__SCcl21gKU": "Одно предложение & знак."
+  },
+  "insertedCodeBlockId": "v:hmzRsLVpr/jEdIWc9aW:insert:0",
+  "serializeDepth8EqualsGet": true,
+  "body": [
+   {
+    "id": "v:hmzRsLVpr/jEdIWc9aW:0",
+    "type": "TextBlock",
+    "tag": "h2",
+    "children": [
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:0:0",
+      "type": "TextRun",
+      "text": "Заголовок ",
+      "bold": false,
+      "italic": false,
+      "inlineCode": false
+     },
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:0:1",
+      "type": "TextRun",
+      "text": "жирный",
+      "bold": true,
+      "italic": false,
+      "inlineCode": false
+     },
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:0:2",
+      "type": "TextRun",
+      "text": " и ",
+      "bold": false,
+      "italic": false,
+      "inlineCode": false
+     },
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:0:3",
+      "type": "TextRun",
+      "text": "код",
+      "bold": false,
+      "italic": false,
+      "inlineCode": true
+     }
+    ]
+   },
+   {
+    "id": "v:hmzRsLVpr/jEdIWc9aW:1",
+    "type": "TextBlock",
+    "tag": "h3",
+    "children": [
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:1:0",
+      "type": "TextRun",
+      "text": "Третий уровень",
+      "bold": false,
+      "italic": false,
+      "inlineCode": false
+     }
+    ]
+   },
+   {
+    "id": "v:hmzRsLVpr/jEdIWc9aW:2",
+    "type": "TextBlock",
+    "tag": "p",
+    "children": [
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:2:0",
+      "type": "TextRun",
+      "text": "Абзац с ",
+      "bold": false,
+      "italic": false,
+      "inlineCode": false
+     },
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:2:1",
+      "type": "TextRun",
+      "text": "жирным",
+      "bold": true,
+      "italic": false,
+      "inlineCode": false
+     },
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:2:2",
+      "type": "TextRun",
+      "text": ", ",
+      "bold": false,
+      "italic": false,
+      "inlineCode": false
+     },
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:2:3",
+      "type": "TextRun",
+      "text": "кодом <a> & b",
+      "bold": false,
+      "italic": false,
+      "inlineCode": true
+     },
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:2:4",
+      "type": "TextRun",
+      "text": ", ",
+      "bold": false,
+      "italic": false,
+      "inlineCode": false
+     },
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:2:5",
+      "type": "TextRun",
+      "text": "вики",
+      "bold": false,
+      "italic": false,
+      "inlineCode": false,
+      "link": {
+       "href": "/wiki/workflow",
+       "openInNewTab": false,
+       "smoothScroll": false,
+       "rel": ""
+      }
+     },
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:2:6",
+      "type": "TextRun",
+      "text": ", ",
+      "bold": false,
+      "italic": false,
+      "inlineCode": false
+     },
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:2:7",
+      "type": "TextRun",
+      "text": "файлом",
+      "bold": false,
+      "italic": false,
+      "inlineCode": false,
+      "link": {
+       "href": "https://github.com/darkdepot/mono/blob/main/scripts/verify.mjs#L10",
+       "openInNewTab": false,
+       "smoothScroll": false,
+       "rel": ""
+      }
+     },
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:2:8",
+      "type": "TextRun",
+      "text": ", ",
+      "bold": false,
+      "italic": false,
+      "inlineCode": false
+     },
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:2:9",
+      "type": "TextRun",
+      "text": "папкой",
+      "bold": false,
+      "italic": false,
+      "inlineCode": false,
+      "link": {
+       "href": "https://github.com/darkdepot/mono/tree/main/scripts",
+       "openInNewTab": false,
+       "smoothScroll": false,
+       "rel": ""
+      }
+     },
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:2:10",
+      "type": "TextRun",
+      "text": " и ",
+      "bold": false,
+      "italic": false,
+      "inlineCode": false
+     },
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:2:11",
+      "type": "TextRun",
+      "text": "внешней",
+      "bold": false,
+      "italic": false,
+      "inlineCode": false,
+      "link": {
+       "href": "https://example.com/a?b=1&c=2",
+       "openInNewTab": false,
+       "smoothScroll": false,
+       "rel": ""
+      }
+     },
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:2:12",
+      "type": "TextRun",
+      "text": ". Вторая строка абзаца с ",
+      "bold": false,
+      "italic": false,
+      "inlineCode": false
+     },
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:2:13",
+      "type": "TextRun",
+      "text": "жирной ссылкой",
+      "bold": true,
+      "italic": false,
+      "inlineCode": false,
+      "link": {
+       "href": "https://example.com/",
+       "openInNewTab": false,
+       "smoothScroll": false,
+       "rel": ""
+      }
+     },
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:2:14",
+      "type": "TextRun",
+      "text": " и ",
+      "bold": false,
+      "italic": false,
+      "inlineCode": false
+     },
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:2:15",
+      "type": "TextRun",
+      "text": "ссылкой с ",
+      "bold": false,
+      "italic": false,
+      "inlineCode": false,
+      "link": {
+       "href": "https://example.com/c",
+       "openInNewTab": false,
+       "smoothScroll": false,
+       "rel": ""
+      }
+     },
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:2:16",
+      "type": "TextRun",
+      "text": "кодом",
+      "bold": false,
+      "italic": false,
+      "inlineCode": true,
+      "link": {
+       "href": "https://example.com/c",
+       "openInNewTab": false,
+       "smoothScroll": false,
+       "rel": ""
+      }
+     },
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:2:17",
+      "type": "TextRun",
+      "text": ".",
+      "bold": false,
+      "italic": false,
+      "inlineCode": false
+     }
+    ]
+   },
+   {
+    "id": "v:hmzRsLVpr/jEdIWc9aW:3",
+    "type": "TextBulletList",
+    "children": [
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:3:0",
+      "type": "TextListItem",
+      "children": [
+       {
+        "id": "v:hmzRsLVpr/jEdIWc9aW:3:0:0",
+        "type": "TextBlock",
+        "tag": "p",
+        "children": [
+         {
+          "id": "v:hmzRsLVpr/jEdIWc9aW:3:0:0:0",
+          "type": "TextRun",
+          "text": "пункт с ",
+          "bold": false,
+          "italic": false,
+          "inlineCode": false
+         },
+         {
+          "id": "v:hmzRsLVpr/jEdIWc9aW:3:0:0:1",
+          "type": "TextRun",
+          "text": "кодом",
+          "bold": false,
+          "italic": false,
+          "inlineCode": true
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:3:1",
+      "type": "TextListItem",
+      "children": [
+       {
+        "id": "v:hmzRsLVpr/jEdIWc9aW:3:1:0",
+        "type": "TextBlock",
+        "tag": "p",
+        "children": [
+         {
+          "id": "v:hmzRsLVpr/jEdIWc9aW:3:1:0:0",
+          "type": "TextRun",
+          "text": "пункт с ",
+          "bold": false,
+          "italic": false,
+          "inlineCode": false
+         },
+         {
+          "id": "v:hmzRsLVpr/jEdIWc9aW:3:1:0:1",
+          "type": "TextRun",
+          "text": "жирным",
+          "bold": true,
+          "italic": false,
+          "inlineCode": false
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "id": "v:hmzRsLVpr/jEdIWc9aW:4",
+    "type": "TextNumberedList",
+    "children": [
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:4:0",
+      "type": "TextListItem",
+      "children": [
+       {
+        "id": "v:hmzRsLVpr/jEdIWc9aW:4:0:0",
+        "type": "TextBlock",
+        "tag": "p",
+        "children": [
+         {
+          "id": "v:hmzRsLVpr/jEdIWc9aW:4:0:0:0",
+          "type": "TextRun",
+          "text": "первый",
+          "bold": false,
+          "italic": false,
+          "inlineCode": false
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:4:1",
+      "type": "TextListItem",
+      "children": [
+       {
+        "id": "v:hmzRsLVpr/jEdIWc9aW:4:1:0",
+        "type": "TextBlock",
+        "tag": "p",
+        "children": [
+         {
+          "id": "v:hmzRsLVpr/jEdIWc9aW:4:1:0:0",
+          "type": "TextRun",
+          "text": "второй со ",
+          "bold": false,
+          "italic": false,
+          "inlineCode": false
+         },
+         {
+          "id": "v:hmzRsLVpr/jEdIWc9aW:4:1:0:1",
+          "type": "TextRun",
+          "text": "ссылкой",
+          "bold": false,
+          "italic": false,
+          "inlineCode": false,
+          "link": {
+           "href": "https://example.com/list",
+           "openInNewTab": false,
+           "smoothScroll": false,
+           "rel": ""
+          }
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "id": "v:hmzRsLVpr/jEdIWc9aW:5",
+    "type": "TextTable",
+    "children": [
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:5:0",
+      "type": "TextTableRow",
+      "children": [
+       {
+        "id": "v:hmzRsLVpr/jEdIWc9aW:5:0:0",
+        "type": "TextTableCell",
+        "cellType": "header",
+        "children": [
+         {
+          "id": "v:hmzRsLVpr/jEdIWc9aW:5:0:0:0",
+          "type": "TextBlock",
+          "tag": "p",
+          "children": [
+           {
+            "id": "v:hmzRsLVpr/jEdIWc9aW:5:0:0:0:0",
+            "type": "TextRun",
+            "text": "Этап",
+            "bold": false,
+            "italic": false,
+            "inlineCode": false
+           }
+          ]
+         }
+        ]
+       },
+       {
+        "id": "v:hmzRsLVpr/jEdIWc9aW:5:0:1",
+        "type": "TextTableCell",
+        "cellType": "header",
+        "children": [
+         {
+          "id": "v:hmzRsLVpr/jEdIWc9aW:5:0:1:0",
+          "type": "TextBlock",
+          "tag": "p",
+          "children": [
+           {
+            "id": "v:hmzRsLVpr/jEdIWc9aW:5:0:1:0:0",
+            "type": "TextRun",
+            "text": "Кто",
+            "bold": false,
+            "italic": false,
+            "inlineCode": false
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:5:1",
+      "type": "TextTableRow",
+      "children": [
+       {
+        "id": "v:hmzRsLVpr/jEdIWc9aW:5:1:0",
+        "type": "TextTableCell",
+        "cellType": "cell",
+        "children": [
+         {
+          "id": "v:hmzRsLVpr/jEdIWc9aW:5:1:0:0",
+          "type": "TextBlock",
+          "tag": "p",
+          "children": [
+           {
+            "id": "v:hmzRsLVpr/jEdIWc9aW:5:1:0:0:0",
+            "type": "TextRun",
+            "text": "Идея",
+            "bold": false,
+            "italic": false,
+            "inlineCode": false
+           }
+          ]
+         }
+        ]
+       },
+       {
+        "id": "v:hmzRsLVpr/jEdIWc9aW:5:1:1",
+        "type": "TextTableCell",
+        "cellType": "cell",
+        "children": [
+         {
+          "id": "v:hmzRsLVpr/jEdIWc9aW:5:1:1:0",
+          "type": "TextBlock",
+          "tag": "p",
+          "children": [
+           {
+            "id": "v:hmzRsLVpr/jEdIWc9aW:5:1:1:0:0",
+            "type": "TextRun",
+            "text": "владелец",
+            "bold": true,
+            "italic": false,
+            "inlineCode": false
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:5:2",
+      "type": "TextTableRow",
+      "children": [
+       {
+        "id": "v:hmzRsLVpr/jEdIWc9aW:5:2:0",
+        "type": "TextTableCell",
+        "cellType": "cell",
+        "children": [
+         {
+          "id": "v:hmzRsLVpr/jEdIWc9aW:5:2:0:0",
+          "type": "TextBlock",
+          "tag": "p",
+          "children": [
+           {
+            "id": "v:hmzRsLVpr/jEdIWc9aW:5:2:0:0:0",
+            "type": "TextRun",
+            "text": "Код | труба",
+            "bold": false,
+            "italic": false,
+            "inlineCode": false
+           }
+          ]
+         }
+        ]
+       },
+       {
+        "id": "v:hmzRsLVpr/jEdIWc9aW:5:2:1",
+        "type": "TextTableCell",
+        "cellType": "cell",
+        "children": [
+         {
+          "id": "v:hmzRsLVpr/jEdIWc9aW:5:2:1:0",
+          "type": "TextBlock",
+          "tag": "p",
+          "children": [
+           {
+            "id": "v:hmzRsLVpr/jEdIWc9aW:5:2:1:0:0",
+            "type": "TextRun",
+            "text": "a | b",
+            "bold": false,
+            "italic": false,
+            "inlineCode": true
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "id": "v:hmzRsLVpr/jEdIWc9aW:6",
+    "type": "TextTable",
+    "children": [
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:6:0",
+      "type": "TextTableRow",
+      "children": [
+       {
+        "id": "v:hmzRsLVpr/jEdIWc9aW:6:0:0",
+        "type": "TextTableCell",
+        "cellType": "cell",
+        "children": [
+         {
+          "id": "v:hmzRsLVpr/jEdIWc9aW:6:0:0:0",
+          "type": "TextBlock",
+          "tag": "p",
+          "children": [
+           {
+            "id": "v:hmzRsLVpr/jEdIWc9aW:6:0:0:0:0",
+            "type": "TextRun",
+            "text": "без шапки",
+            "bold": false,
+            "italic": false,
+            "inlineCode": false
+           }
+          ]
+         }
+        ]
+       },
+       {
+        "id": "v:hmzRsLVpr/jEdIWc9aW:6:0:1",
+        "type": "TextTableCell",
+        "cellType": "cell",
+        "children": [
+         {
+          "id": "v:hmzRsLVpr/jEdIWc9aW:6:0:1:0",
+          "type": "TextBlock",
+          "tag": "p",
+          "children": [
+           {
+            "id": "v:hmzRsLVpr/jEdIWc9aW:6:0:1:0:0",
+            "type": "TextRun",
+            "text": "ячейка",
+            "bold": false,
+            "italic": false,
+            "inlineCode": false
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "id": "v:hmzRsLVpr/jEdIWc9aW:insert:0",
+    "type": "TextComponentInstance",
+    "component": "pVk4QsoHxASnVtUBp6jr",
+    "width": "fill",
+    "alignment": "left",
+    "$control__code": "node scripts/verify.mjs\n\n  echo \"<a> & b\" > out.txt",
+    "$control__themeMode": "Static",
+    "$control__theme": "framerDark",
+    "$control__lightTheme": "framerLight",
+    "$control__darkTheme": "framerDark",
+    "$control__language": "Shell",
+    "$control__font": {
+     "fontSize": 14,
+     "lineHeight": "1.5em"
+    },
+    "$control__borderRadius": 15,
+    "$control__padding": 30
+   },
+   {
+    "id": "v:hmzRsLVpr/jEdIWc9aW:7",
+    "type": "TextBlock",
+    "tag": "p",
+    "children": [
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:7:0",
+      "type": "TextRun",
+      "text": "Последний абзац: кавычки \"двойные\" и 'одинарные', знак < и & и >.",
+      "bold": false,
+      "italic": false,
+      "inlineCode": false
+     }
+    ]
+   }
+  ]
+ },
+ "readmeRecord": {
+  "written": {
+   "slug": "README",
+   "section": "(key not written)",
+   "draft": true
+  },
+  "toolWarning": "`$control__Dm3prQc13` was saved as `readme`, the URL-safe form of the requested slug.",
+  "item": {
+   "id": "qKiqfydLy",
+   "type": "CollectionItemNode",
+   "$groundNodeId": "i3T2LCgYw",
+   "$parentId": "i3T2LCgYw",
+   "$scopeId": "contentManagement",
+   "draft": true,
+   "name": null,
+   "visible": false,
+   "$control__Dm3prQc13": "readme",
+   "$control__J5VpsWwXw": "Mono",
+   "$control__OiGrI01oV": 0,
+   "$control__SCcl21gKU": "Start",
+   "$control__jEdIWc9aW": [
+    {
+     "id": "v:qKiqfydLy/jEdIWc9aW:0",
+     "type": "TextBlock",
+     "tag": "p",
+     "children": [
+      {
+       "id": "v:qKiqfydLy/jEdIWc9aW:0:0",
+       "type": "TextRun",
+       "text": "Start page",
+       "bold": false,
+       "italic": false,
+       "inlineCode": false
+      }
+     ]
+    }
+   ]
+  }
+ },
+ "duplicate": {
+  "call": "tree.duplicate(itemId, \"shape-a-copy\")",
+  "firstCopyFields": {
+   "id": "Sig5dtbhi",
+   "__class": "CollectionItemNode",
+   "children": [],
+   "type": "CollectionItemNode",
+   "$groundNodeId": "i3T2LCgYw",
+   "$parentId": "i3T2LCgYw",
+   "$scopeId": "contentManagement",
+   "draft": true,
+   "name": null,
+   "visible": false,
+   "$control__Dm3prQc13": "shape-sample-copy",
+   "$control__J5VpsWwXw": "Образец форм Copy",
+   "$control__JzojPecgP": "ar8hOOf1A",
+   "$control__OiGrI01oV": 77,
+   "$control__SCcl21gKU": "Одно предложение & знак."
+  },
+  "copyBodyEqualsOriginalModuloIds": true,
+  "copyFirstBlockId": "v:Sig5dtbhi/jEdIWc9aW:0",
+  "secondCopyFields": {
+   "id": "YgHDzujYo",
+   "__class": "CollectionItemNode",
+   "type": "CollectionItemNode",
+   "draft": true,
+   "name": null,
+   "visible": false,
+   "$control__Dm3prQc13": "shape-sample-copy-2",
+   "$control__J5VpsWwXw": "Образец форм Copy 2",
+   "$control__JzojPecgP": "ar8hOOf1A",
+   "$control__OiGrI01oV": 77,
+   "$control__SCcl21gKU": "Одно предложение & знак."
+  }
+ },
+ "restoreFromCopy": {
+  "calls": [
+   "tree.remove(original)",
+   "tree.patch(copy, { title: \"Образец форм\", slug: \"shape-sample\", draft: false })"
+  ],
+  "originalAfterRemove": null,
+  "copyAfter": {
+   "id": "Sig5dtbhi",
+   "__class": "CollectionItemNode",
+   "type": "CollectionItemNode",
+   "name": null,
+   "visible": false,
+   "$control__Dm3prQc13": "shape-sample",
+   "$control__J5VpsWwXw": "Образец форм",
+   "$control__JzojPecgP": "ar8hOOf1A",
+   "$control__OiGrI01oV": 77,
+   "$control__SCcl21gKU": "Одно предложение & знак."
+  },
+  "note": "the draft key is absent after draft: false; draft: null gives the same"
+ },
+ "replaceBody": {
+  "kindsBefore": [
+   "TextBlock:h2",
+   "TextBlock:h3",
+   "TextBlock:p",
+   "TextBulletList",
+   "TextNumberedList",
+   "TextTable",
+   "TextTable",
+   "TextComponentInstance",
+   "TextBlock:p"
+  ],
+  "patchedHtml": "<p>Заменён  текст\nс переводом строки и&nbsp;неразрывным</p><p> края </p>",
+  "kindsAfter": [
+   "TextBlock:p",
+   "TextBlock:p"
+  ],
+  "bodyAfter": [
+   {
+    "id": "v:hmzRsLVpr/jEdIWc9aW:0",
+    "type": "TextBlock",
+    "tag": "p",
+    "children": [
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:0:0",
+      "type": "TextRun",
+      "text": "Заменён  текст с переводом строки и неразрывным",
+      "bold": false,
+      "italic": false,
+      "inlineCode": false
+     }
+    ]
+   },
+   {
+    "id": "v:hmzRsLVpr/jEdIWc9aW:1",
+    "type": "TextBlock",
+    "tag": "p",
+    "children": [
+     {
+      "id": "v:hmzRsLVpr/jEdIWc9aW:1:0",
+      "type": "TextRun",
+      "text": " края ",
+      "bold": false,
+      "italic": false,
+      "inlineCode": false
+     }
+    ]
+   }
+  ],
+  "note": "the space after 'и' came back through the tool as a space-looking character; whether it is U+00A0 was not checked (the program never writes it)"
+ },
+ "codeBlockIndexes": {
+  "calls": [
+   "patch body <p>one</p><p>two</p>",
+   "insert TextComponentInstance index 0 code 'first'",
+   "insert index 1 code 'second\\n'",
+   "insert index 4 code ''"
+  ],
+  "after": [
+   {
+    "id": "v:hmzRsLVpr/jEdIWc9aW:insert:0",
+    "code": "first",
+    "language": "Shell"
+   },
+   {
+    "id": "v:hmzRsLVpr/jEdIWc9aW:insert:1",
+    "code": "second\n",
+    "language": "Shell"
+   },
+   "TextBlock:one",
+   "TextBlock:two",
+   {
+    "id": "v:hmzRsLVpr/jEdIWc9aW:insert:2",
+    "code": "",
+    "language": "Shell"
+   }
+  ]
+ },
+ "slugs": {
+  "README": "readme",
+  "A_b.C-d": "a_b.c-d",
+  "takenSlug": {
+   "requested": "shape-sample",
+   "saved": "shape-sample-2",
+   "toolWarning": "`$control__Dm3prQc13` was saved as `shape-sample-2` because another item already uses the requested slug. Write another unique slug if that isn’t intended."
+  }
+ },
+ "enum": {
+  "writtenByCaseId": "Fv_GdbgnH",
+  "readsBackAs": "Fv_GdbgnH",
+  "writtenByName": {
+   "value": "Начало",
+   "result": "not applied, no throw",
+   "toolError": "Invalid value `{ $control__JzojPecgP: \"Начало\" }`. Expected one of HJVdYpjGp, Fv_GdbgnH, LZGWKgRnn, ar8hOOf1A."
+  },
+  "writtenNull": {
+   "keyPresentAfter": false
+  },
+  "caseIdsGivenOnCreate": "ignored: Framer assigns its own case ids"
+ },
+ "publishingStatus": {
+  "start": {
+   "status": "ready",
+   "target": "production",
+   "urls": {
+    "production": "https://trial.example"
+   },
+   "changesCount": 0,
+   "changes": [],
+   "errors": [],
+   "warnings": [],
+   "stagingEnabled": false
+  },
+  "afterEmptyCollectionAdded": {
+   "changesCount": 0,
+   "changes": []
+  },
+  "after20RecordsAdded": {
+   "status": "ready",
+   "changesCount": 20,
+   "sampleChange": {
+    "type": "CollectionItem",
+    "nodeId": "gWCQALmp4",
+    "name": "wiki scratch/scratch-0",
+    "status": "added"
+   },
+   "errors": [],
+   "warnings": []
+  },
+  "draftRecordsAreCounted": [
+   {
+    "type": "CollectionItem",
+    "nodeId": "qKiqfydLy",
+    "name": "wiki scratch/readme",
+    "status": "added"
+   },
+   {
+    "type": "CollectionItem",
+    "nodeId": "Sig5dtbhi",
+    "name": "wiki scratch/shape-sample-copy",
+    "status": "added"
+   }
+  ],
+  "recordAddedThenRemoved": "not counted (24 records, changesCount 24 after one added record was removed)",
+  "publishedRecordEdited": {
+   "changesCount": "+1",
+   "change": {
+    "type": "CollectionItem",
+    "nodeId": "n1pa12RT5",
+    "name": "wiki trial/what-is-mono",
+    "status": "updated"
+   }
+  },
+  "publishedRecordEditedThenSetBack": {
+   "stillCounted": true,
+   "change": {
+    "type": "CollectionItem",
+    "nodeId": "n1pa12RT5",
+    "name": "wiki trial/what-is-mono",
+    "status": "updated"
+   }
+  },
+  "afterAllScratchRemoved": {
+   "status": "ready",
+   "changesCount": 1,
+   "changes": [
+    {
+     "type": "CollectionItem",
+     "nodeId": "n1pa12RT5",
+     "name": "wiki trial/what-is-mono",
+     "status": "updated"
+    }
+   ]
+  }
+ },
+ "branches": {
+  "activeAfterEveryWrite": {
+   "id": "main",
+   "title": "main",
+   "joined": true
+  },
+  "list": [
+   {
+    "id": "main",
+    "title": "main",
+    "joined": true
+   }
+  ]
+ },
+ "emptyCell": {
+  "writtenHtml": "<table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td>c</td><td></td></tr><tr><td></td><td>d</td></tr></tbody></table>",
+  "emptyCellReadsBackAs": {
+   "type": "TextTableCell",
+   "cellType": "cell",
+   "children": [
+    {
+     "type": "TextBlock",
+     "tag": "p",
+     "children": [
+      {
+       "type": "TextLineBreak"
+      }
+     ]
+    }
+   ]
+  },
+  "note": "ids left out; read back on 13.12.2026 together with all twenty wiki pages, which the comparison of the program found equal to what was written, copies included"
+ }
+}

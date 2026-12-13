@@ -10,9 +10,11 @@ return (async function wikiSync(testing) {
 
   // The Mono wiki sync program. An agent carries this file from the repository into
   // Framer and runs it there unchanged; the repository checks run the same text in Node.
-  // This part holds the transfer of one page: the text of a wiki page from docs/ becomes
-  // the fields of a site record, the record text as HTML, the code blocks as separate
-  // elements and the data the later comparison with the site needs.
+  // The first part holds the transfer of one page: the text of a wiki page from docs/
+  // becomes the fields of a site record, the record text as HTML, the code blocks as
+  // separate elements and the shape the comparison with the site needs. The second part
+  // is the run: it reads the page list and the pages from GitHub, compares every page
+  // with what Framer reads back, writes only what differs and publishes the site.
   // The transfer reads a fixed markup set and nothing else. Whatever is outside the set
   // is an error that names the page and the line, never a guess. The samples of both
   // kinds live in scripts/fixtures/wiki-markup/ and the page check reads the same list.
@@ -170,9 +172,28 @@ return (async function wikiSync(testing) {
     return out
   }
 
+  // The text as Framer reads it back: runs in a row, each with its own bold, code and
+  // link address; neighbours that look the same are one run.
+  function addRun(out, text, bold, code, href) {
+    const last = out[out.length - 1]
+    if (last && last.bold === bold && last.code === code && last.href === href) last.text += text
+    else out.push({ text, bold, code, href })
+    return out
+  }
+
+  function runs(nodes, bold, href, out) {
+    for (const node of nodes) {
+      if (node.text !== undefined) addRun(out, node.text, bold, false, href)
+      else if (node.code !== undefined) addRun(out, node.code, bold, true, href)
+      else if (node.bold) runs(node.bold, true, href, out)
+      else runs(node.link, bold, node.href, out)
+    }
+    return out
+  }
+
   function piece(src, ctx, fail) {
     const nodes = inline(src, ctx, fail)
-    return { text: visible(nodes), marks: marks(nodes, []), html: html(nodes) }
+    return { text: visible(nodes), marks: marks(nodes, []), html: html(nodes), runs: runs(nodes, false, "", []) }
   }
 
   // ---- Blocks ----
@@ -356,45 +377,57 @@ return (async function wikiSync(testing) {
         // Lines of one paragraph are one text; a line break in the file is a space.
         // Each line is read on its own, so bold, code or a link never runs over a line end.
         const read = run.map(text)
-        blocks.push({ kind: "paragraph", content: { text: read.map(line => line.text).join(" "), marks: read.flatMap(line => line.marks), html: read.map(line => line.html).join(" ") } })
+        const whole = []
+        read.forEach((line, at) => {
+          if (at > 0) addRun(whole, " ", false, false, "")
+          for (const run of line.runs) addRun(whole, run.text, run.bold, run.code, run.href)
+        })
+        blocks.push({ kind: "paragraph", content: { text: read.map(line => line.text).join(" "), marks: read.flatMap(line => line.marks), html: read.map(line => line.html).join(" "), runs: whole } })
       }
     }
 
-    // One parse feeds everything: the record text, the code blocks, the outline and the counts.
+    // One parse feeds everything: the record text, the code blocks, the outline, the counts
+    // and the shape, which is the page in the form Framer gives a record back.
     const bare = content => ({ text: content.text, marks: content.marks })
     const tag = (name, content) => "<" + name + ">" + content.html + "</" + name + ">"
     const parts = []
     const codeBlocks = []
     const outline = []
+    const shape = []
     const counts = { headings: 0, tables: 0, tableRows: 0, codeBlocks: 0, firstParagraph: null, cellTexts: [], codeTexts: [] }
     blocks.forEach((block, position) => {
       if (block.kind === "code") {
         codeBlocks.push({ index: position, language: block.language, code: block.code })
         outline.push({ kind: "code", language: block.language, code: block.code })
+        shape.push({ kind: "code", language: block.language, code: block.code })
         counts.codeBlocks++
         counts.codeTexts.push(block.code)
       } else if (block.kind === "heading") {
         parts.push(tag("h" + block.level, block.content))
         outline.push({ kind: "heading", level: block.level, text: block.content.text, marks: block.content.marks })
+        shape.push({ kind: "h" + block.level, runs: block.content.runs })
         counts.headings++
       } else if (block.kind === "paragraph") {
         parts.push(tag("p", block.content))
         outline.push({ kind: "paragraph", text: block.content.text, marks: block.content.marks })
+        shape.push({ kind: "p", runs: block.content.runs })
         if (counts.firstParagraph === null) counts.firstParagraph = block.content.text
       } else if (block.kind === "list") {
         const name = block.ordered ? "ol" : "ul"
         parts.push("<" + name + ">" + block.items.map(item => "<li>" + tag("p", item) + "</li>").join("") + "</" + name + ">")
         outline.push({ kind: "list", ordered: block.ordered, items: block.items.map(bare) })
+        shape.push({ kind: name, items: block.items.map(item => item.runs) })
       } else {
         const row = (cells, cell) => "<tr>" + cells.map(content => tag(cell, content)).join("") + "</tr>"
         parts.push("<table>" + (block.header ? "<thead>" + row(block.header, "th") + "</thead>" : "") + "<tbody>" + block.rows.map(cells => row(cells, "td")).join("") + "</tbody></table>")
         outline.push({ kind: "table", header: block.header ? block.header.map(bare) : null, rows: block.rows.map(cells => cells.map(bare)) })
+        shape.push({ kind: "table", rows: (block.header ? [{ header: true, cells: block.header.map(cell => cell.runs) }] : []).concat(block.rows.map(cells => ({ header: false, cells: cells.map(cell => cell.runs) }))) })
         counts.tables++
         counts.tableRows += block.rows.length + (block.header ? 1 : 0)
         for (const cells of (block.header ? [block.header] : []).concat(block.rows)) for (const cell of cells) counts.cellTexts.push(cell.text)
       }
     })
-    return { page, ok: true, fields, html: parts.join(""), codeBlocks, outline, counts }
+    return { page, ok: true, fields, html: parts.join(""), codeBlocks, outline, shape, counts }
   }
 
   // The transfer of the given pages; a page that fails does not stop the others.
@@ -448,6 +481,70 @@ return (async function wikiSync(testing) {
     return Array.from(new Uint8Array(digest)).map(byte => byte.toString(16).padStart(2, "0")).join("")
   }
 
+  // ---- The record as Framer reads it back ----
+  // The Code Block component of Framer, the same in every project.
+  const CODE_BLOCK = "pVk4QsoHxASnVtUBp6jr"
+  // A work record is a rehearsal draft or the copy made before a replacement. Its address
+  // ends with the time it was made, in milliseconds; Framer may add -2 to a taken address.
+  const WORK_ADDRESS = /^wiki-sync-(draft|copy)-(.+)-(\d{10,})(?:-\d{1,3})?$/
+  const COPY_TITLE = /^wiki-sync copy \d+ /
+  const FRESH = 600000
+  const OTHER_RUN = "\u0438\u0434\u0451\u0442 \u0434\u0440\u0443\u0433\u043e\u0439 \u0437\u0430\u043f\u0443\u0441\u043a"
+
+  function siteRuns(block) {
+    const out = []
+    // Framer keeps an empty table cell as a paragraph with a line break and no text.
+    if ((block.children || []).length === 1 && block.children[0].type === "TextLineBreak") return out
+    for (const run of block.children || []) {
+      if (run.type !== "TextRun" || run.italic === true) out.push({ odd: run.type === "TextRun" ? "italic" : String(run.type) })
+      else addRun(out, String(run.text), run.bold === true, run.inlineCode === true, run.link ? String(run.link.href) : "")
+    }
+    return out
+  }
+
+  // A list item and a table cell hold one paragraph; an empty cell holds none.
+  function siteInner(node) {
+    const blocks = node.children || []
+    if (blocks.length === 0) return []
+    if (blocks.length > 1 || blocks[0].type !== "TextBlock" || blocks[0].tag !== "p") return [{ odd: "blocks" }]
+    return siteRuns(blocks[0])
+  }
+
+  function siteShape(body) {
+    return (Array.isArray(body) ? body : []).map(node => {
+      const children = node.children || []
+      if (node.type === "TextBlock") return { kind: String(node.tag), runs: siteRuns(node) }
+      if (node.type === "TextBulletList" || node.type === "TextNumberedList") return { kind: node.type === "TextBulletList" ? "ul" : "ol", items: children.map(siteInner) }
+      if (node.type === "TextTable") {
+        return { kind: "table", rows: children.map(row => {
+          const cells = row.children || []
+          const heads = cells.filter(cell => cell.cellType === "header").length
+          return { header: heads === 0 ? false : heads === cells.length ? true : "mixed", cells: cells.map(siteInner) }
+        }) }
+      }
+      if (node.type === "TextComponentInstance" && node.component === CODE_BLOCK) return { kind: "code", language: node["$control__language"], code: node["$control__code"] }
+      return { kind: "other " + String(node.type) }
+    })
+  }
+
+  // The first place where two values differ, as a path; "" when they are the same.
+  function differs(a, b, at) {
+    if (a === b) return ""
+    if (a === null || b === null || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b)) return at
+    if (Array.isArray(a)) {
+      for (let i = 0; i < a.length || i < b.length; i++) {
+        const found = differs(a[i], b[i], at + "/" + i)
+        if (found) return found
+      }
+      return ""
+    }
+    for (const key of Object.keys(a).concat(Object.keys(b))) {
+      const found = differs(a[key], b[key], at + "/" + key)
+      if (found) return found
+    }
+    return ""
+  }
+
   // ---- The run ----
   const source = wikiSync.toString()
   const report = {
@@ -459,15 +556,17 @@ return (async function wikiSync(testing) {
     created: [],
     updated: [],
     deleted: [],
+    restored: [],
     failures: [],
     published: false,
     liveCheck: null,
     liveUrl: null,
     writes: 0,
   }
+  const fail = (page, reason) => { report.failures.push({ page, reason }) }
   const stop = (status, reason) => {
     report.status = status
-    report.failures.push({ page: null, reason })
+    fail(null, reason)
     return report
   }
 
@@ -475,12 +574,283 @@ return (async function wikiSync(testing) {
     // The argument serves the repository tests only and never runs next to the real site.
     if (typeof api !== "undefined") return stop("test-argument-in-framer", "a test argument was passed where the Framer API is available; nothing was read or written")
     const plainObject = value => value !== null && typeof value === "object" && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)
-    if (!plainObject(testing) || testing.mode !== "convert" || !plainObject(testing.pages)) return stop("unknown-test-argument", "the test argument must be { mode: \"convert\", pages: { path: text } }")
-    return { program: report.program, mode: "convert", hash: report.hash, pages: convertPages(testing.pages) }
+    const stand = plainObject(testing) && testing.mode === "run" && testing.api !== null && typeof testing.api === "object" && typeof testing.fetch === "function"
+    if (!stand && (!plainObject(testing) || testing.mode !== "convert" || !plainObject(testing.pages))) return stop("unknown-test-argument", "the test argument must be { mode: \"convert\", pages: { path: text } } or the stand-ins of a run")
+    if (!stand) return { program: report.program, mode: "convert", hash: report.hash, pages: convertPages(testing.pages) }
+  }
+  // The run reaches Framer and the network through these two names only: the real ones,
+  // or the stand-ins a repository test hands over.
+  const framer = testing === undefined ? api : testing.api
+  const net = testing === undefined ? fetch : testing.fetch
+  if (!framer || typeof net !== "function") return stop("no-framer", "the Framer API or the network is not available here; nothing was read or written")
+
+  const RAW = "https://raw.githubusercontent.com/" + SETTINGS.repo + "/" + SETTINGS.branch + "/"
+  const TREE = "https://api.github.com/repos/" + SETTINGS.repo + "/git/trees/" + SETTINGS.branch + "?recursive=1"
+  const LIST = SETTINGS.docsDir + "/sources.lock.json"
+
+  // A text of the settings branch, or null: Framer shows every failed answer as not ok.
+  async function readText(path) {
+    try {
+      const answer = await net(RAW + path)
+      if (!answer || answer.ok !== true) return null
+      const text = await answer.text()
+      return typeof text === "string" ? text : null
+    } catch (error) {
+      return null
+    }
   }
 
-  // The comparison with the site is not connected yet: this run reads nothing from
-  // GitHub or Framer and writes nothing. The reason is the Russian phrase the task
-  // names, written with escapes to keep the text ASCII.
-  return stop("reconcile-not-connected", "\u0441\u0432\u0435\u0440\u043a\u0430 \u0435\u0449\u0451 \u043d\u0435 \u043f\u043e\u0434\u043a\u043b\u044e\u0447\u0435\u043d\u0430")
+  // 1. Integrity. Before anything else the function compares its own fingerprint with
+  // the one recorded in the settings branch. No match: no page is read, nothing is written.
+  const recorded = await readText("scripts/wiki-sync/program.sha256")
+  if (recorded === null) return stop("hash-unreadable", "the recorded fingerprint was not read from " + RAW + "scripts/wiki-sync/program.sha256; nothing was written")
+  if (recorded.trim() !== report.hash) return stop("hash-mismatch", "the fingerprint of this text is " + report.hash + " and the settings branch records " + recorded.trim().slice(0, 64) + "; nothing was written")
+
+  try {
+    // 2. The page list. Unread, unparsed or empty: the run stops before the first write.
+    const listText = await readText(LIST)
+    let pages = null
+    try {
+      const list = JSON.parse(listText === null ? "" : listText)
+      if (list && typeof list.pages === "object" && list.pages !== null && !Array.isArray(list.pages)) pages = Object.keys(list.pages)
+    } catch (error) {
+      pages = null
+    }
+    if (pages === null || pages.length === 0) return stop("list-unreadable", "the page list " + LIST + " was not read, was not understood or is empty; nothing was written")
+
+    // 3. The page texts and their transfer. A page that was not read or not carried is
+    // a failure of that page: its record stays as it is.
+    const read = await Promise.all(pages.map(page => readText(page)))
+    const texts = {}
+    pages.forEach((page, at) => { texts[page] = read[at] })
+    const carried = convertPages(texts)
+    const wanted = []
+    for (const entry of carried) {
+      if (texts[entry.page] === null) fail(entry.page, "the page text was not read from GitHub; its record is not touched")
+      else if (!entry.ok) fail(entry.page, entry.error)
+      else if (WORK_ADDRESS.test(entry.fields.slug.toLowerCase())) fail(entry.page, "the file name is the address of a work record of this program")
+      else wanted.push(entry)
+    }
+
+    // 4. The site: the collection by name, its fields by name, the publishing state.
+    const tree = framer.tree
+    const named = tree.getNodesOfTypes("CollectionNode").filter(node => node.name === SETTINGS.collection)
+    if (named.length !== 1) return stop("site-unreadable", "the project has " + named.length + " collections named " + SETTINGS.collection + "; nothing was written")
+    const collection = named[0]
+    const variables = collection.variables || []
+    const variable = (name, type) => variables.find(entry => entry.type === type && (type === "slug" || entry.name === name))
+    const V = { title: variable("Title", "string"), slug: variable("Slug", "slug"), section: variable("Section", "enum"), order: variable("Order", "number"), summary: variable("Summary", "string"), body: variable("Body", "richtext") }
+    const missing = Object.keys(V).filter(name => !V[name] || (name === "body" && V.body.contentType !== "html"))
+    if (missing.length > 0) return stop("site-unreadable", "the collection " + SETTINGS.collection + " lacks the fields: " + missing.join(", ") + " (the text field must hold HTML); nothing was written")
+    const K = {}
+    for (const name of Object.keys(V)) K[name] = "$control__" + V[name].id
+    const state = await framer.publishing.status()
+    if (state.status !== "ready" || state.target !== "production") return stop("site-unreadable", "publishing is " + state.status + " with the target " + state.target + "; the run needs it ready for production; nothing was written")
+    report.liveUrl = state.urls && typeof state.urls.production === "string" ? state.urls.production : null
+
+    const string = value => typeof value === "string" ? value : ""
+    const records = () => tree.getDescendantsOfTypes(collection, "CollectionItemNode")
+    const addressOf = node => string(node[K.slug])
+    const find = address => records().find(node => addressOf(node) === address) || null
+    const workOf = node => {
+      const found = WORK_ADDRESS.exec(addressOf(node))
+      return found ? { id: node.id, kind: found[1], address: found[2], time: Number(found[3]), title: string(node[K.title]) } : null
+    }
+    const workRecords = () => records().map(workOf).filter(work => work !== null)
+    const normal = node => ({ title: string(node[K.title]), slug: addressOf(node), section: string(node[K.section]), order: typeof node[K.order] === "number" ? node[K.order] : 0, summary: string(node[K.summary]), draft: node.draft === true, body: siteShape(node[K.body]) })
+    // What Framer reads back for a record, or null when the record is gone.
+    const readBack = async id => {
+      const node = tree.get(id) ? await tree.serialize(id, { depth: 8 }) : null
+      return node ? normal(node) : null
+    }
+
+    // Other run. A work record younger than ten minutes that this run did not make means
+    // another run is at work or broke off a moment ago: stop before the first write.
+    const started = Date.now()
+    const young = workRecords().filter(work => started - work.time < FRESH)
+    if (young.length > 0) return stop("other-run", OTHER_RUN)
+
+    // ---- Writes: every call that changes the project goes through here ----
+    let serial = 0
+    const write = (action, a, b, c) => {
+      report.writes++
+      return action === "insert" ? tree.insert(a, b, c) : action === "patch" ? tree.patch(a, b) : action === "duplicate" ? tree.duplicate(a, b) : tree.remove(a)
+    }
+    const stamp = () => "wiki-sync-" + Date.now() + "-" + (serial++)
+    const cases = V.section.cases || []
+    // The record a page asks for, in the form Framer reads back.
+    const wish = entry => {
+      const section = entry.fields.section ? cases.find(one => one.name === entry.fields.section) : null
+      return { title: entry.fields.title, slug: entry.fields.slug.toLowerCase(), section: section ? section.id : "", order: entry.fields.order, summary: entry.fields.summary, draft: false, body: entry.shape }
+    }
+    const values = (want, html) => {
+      const attrs = {}
+      attrs[K.title] = want.title
+      attrs[K.slug] = want.slug
+      attrs[K.order] = want.order
+      attrs[K.summary] = want.summary
+      attrs[K.body] = html
+      return attrs
+    }
+    const addCode = (id, entry) => {
+      for (const block of entry.codeBlocks) write("insert", "TextComponentInstance", stamp(), { parent: id + "/" + V.body.id, index: block.index, component: CODE_BLOCK, "$control__code": block.code, "$control__language": block.language })
+    }
+    const create = (entry, want, draft) => {
+      const attrs = values(want, entry.html)
+      attrs.parent = collection.id
+      if (want.section) attrs[K.section] = want.section
+      if (draft) attrs.draft = true
+      const made = write("insert", "CollectionItemNode", stamp(), attrs)
+      addCode(made.id, entry)
+      return made.id
+    }
+
+    // 5. Leftovers. Every work record seen here is older than ten minutes: a run broke
+    // off. A draft is removed. A copy means a replacement did not finish: when the real
+    // record already holds the page the copy goes, otherwise the copy becomes the real
+    // record again with its former title and address.
+    const wishes = new Map()
+    for (const entry of wanted) wishes.set(entry.fields.slug.toLowerCase(), entry)
+    const stale = workRecords().sort((one, two) => two.time - one.time)
+    for (const work of stale) {
+      if (work.kind === "draft") { write("remove", work.id); continue }
+      const real = find(work.address)
+      const entry = wishes.get(work.address)
+      if (real && entry && differs(await readBack(real.id), wish(entry), "record") === "") { write("remove", work.id); continue }
+      if (real) write("remove", real.id)
+      const attrs = { draft: false }
+      attrs[K.title] = work.title.replace(COPY_TITLE, "")
+      attrs[K.slug] = work.address
+      write("patch", work.id, attrs)
+      const back = await readBack(work.id)
+      if (back && back.slug === work.address && !back.draft) report.restored.push(work.address)
+      else fail(null, "record " + work.address + ": the copy left by a broken run did not become the real record again")
+    }
+
+    // 6. Page by page. Equal to the site: the record is not touched. Different: a
+    // rehearsal on a draft record first, then the real record.
+    for (const entry of wanted) {
+      const page = entry.page
+      try {
+        const want = wish(entry)
+        if (entry.fields.section && want.section === "") { fail(page, "section " + entry.fields.section + " is not among the values of the Section field of the site; the record is not touched"); continue }
+        const seen = find(want.slug)
+        if (seen && differs(await readBack(seen.id), want, "record") === "") continue
+
+        // Rehearsal: the page on a draft record, read back, compared and removed.
+        const trial = { title: "wiki-sync draft " + Date.now() + " " + want.title, slug: "wiki-sync-draft-" + want.slug + "-" + Date.now(), section: want.section, order: want.order, summary: want.summary, draft: true, body: want.body }
+        const draftId = create(entry, trial, true)
+        const rehearsed = await readBack(draftId)
+        if (tree.get(draftId)) write("remove", draftId)
+        const trialAt = rehearsed === null ? "record" : differs({ section: rehearsed.section, order: rehearsed.order, summary: rehearsed.summary, draft: rehearsed.draft, body: rehearsed.body }, { section: trial.section, order: trial.order, summary: trial.summary, draft: true, body: trial.body }, "record")
+        if (trialAt !== "") { fail(page, "the rehearsal on a draft record differs from the page at " + trialAt + "; the real record is not touched"); continue }
+
+        const real = find(want.slug)
+        if (!real) {
+          // A new page.
+          const id = create(entry, want, false)
+          const at = differs(await readBack(id), want, "record")
+          if (at === "") { report.created.push(page); continue }
+          if (tree.get(id)) write("remove", id)
+          fail(page, "the new record differs from the page at " + at + "; it was removed")
+          continue
+        }
+
+        // Replacement: a snapshot, a copy, the new text, the check.
+        const snapshot = normal(tree.get(real.id))
+        if (differs(snapshot, want, "record") === "") continue
+        const copy = write("duplicate", real.id, stamp())
+        const mark = {}
+        mark[K.title] = "wiki-sync copy " + Date.now() + " " + snapshot.title
+        mark[K.slug] = "wiki-sync-copy-" + snapshot.slug + "-" + Date.now()
+        write("patch", copy.id, mark)
+        const copied = normal(tree.get(copy.id))
+        const copyAt = differs({ section: copied.section, order: copied.order, summary: copied.summary, body: copied.body }, { section: snapshot.section, order: snapshot.order, summary: snapshot.summary, body: snapshot.body }, "record")
+        if (copyAt !== "" || !WORK_ADDRESS.test(copied.slug)) {
+          write("remove", copy.id)
+          fail(page, "the copy made before the replacement differs from the record at " + (copyAt || "record/slug") + "; the real record is not touched")
+          continue
+        }
+        const forced = SETTINGS.failReplaceOf === page
+        const attrs = values(want, forced ? "<p>wiki-sync forced failure of the replacement</p>" : entry.html)
+        attrs[K.section] = want.section || null
+        attrs.draft = false
+        write("patch", real.id, attrs)
+        if (!forced) addCode(real.id, entry)
+        const at = differs(await readBack(real.id), want, "record")
+        if (at === "") {
+          if (tree.get(copy.id)) write("remove", copy.id)
+          report.updated.push(page)
+          continue
+        }
+
+        // The replacement failed the check: the spoiled record goes and the copy becomes
+        // the real record with its former title and address.
+        if (tree.get(real.id)) write("remove", real.id)
+        if (!tree.get(copy.id)) { fail(page, "the replacement differs from the page at " + at + " and the copy is gone"); continue }
+        if (find(snapshot.slug)) {
+          write("remove", copy.id)
+          fail(page, "the replacement differs from the page at " + at + "; another record holds the address now, the copy was removed")
+          continue
+        }
+        const former = { draft: snapshot.draft }
+        former[K.title] = snapshot.title
+        former[K.slug] = snapshot.slug
+        write("patch", copy.id, former)
+        const backAt = differs(await readBack(copy.id), snapshot, "record")
+        if (backAt === "") report.restored.push(snapshot.slug)
+        fail(page, "the replacement differs from the page at " + at + (backAt === "" ? "; the record was returned from its copy" : "; the returned copy differs from the record before the replacement at " + backAt))
+      } catch (error) {
+        fail(page, "the write broke off: " + String(error && error.message ? error.message : error))
+      }
+    }
+
+    // 7. Deletion. A record without a page in the list goes only after GitHub confirms
+    // that the branch has no such file. The file list is asked for only when needed.
+    const listed = new Set(pages.map(page => slugOf(page).toLowerCase()))
+    const extra = records().filter(node => !workOf(node) && !listed.has(addressOf(node)))
+    if (extra.length > 0) {
+      let files = null
+      try {
+        const answer = await net(TREE)
+        const body = answer && answer.ok === true ? await answer.json() : null
+        if (body && body.truncated === false && Array.isArray(body.tree) && body.tree.some(file => file.path === LIST)) files = body.tree.map(file => String(file.path))
+      } catch (error) {
+        files = null
+      }
+      for (const node of extra) {
+        const address = addressOf(node)
+        if (files === null) { fail(null, "record " + address + ": it has no page in the list, and the file list of the branch was not received whole from GitHub; the record stays"); continue }
+        const file = files.find(path => path.startsWith(SETTINGS.docsDir + "/") && path.toLowerCase().endsWith("/" + address + ".md"))
+        if (file) { fail(null, "record " + address + ": it has no page in the list, but the branch has the file " + file + "; the record stays"); continue }
+        try {
+          if (!tree.get(node.id)) continue
+          write("remove", node.id)
+          report.deleted.push(address)
+        } catch (error) {
+          fail(null, "record " + address + ": the removal broke off: " + String(error && error.message ? error.message : error))
+        }
+      }
+    }
+
+    // 8. Publication. A work record that is still in the collection holds it back.
+    const left = workRecords()
+    if (left.length > 0) fail(null, "work records are left in the collection: " + left.map(work => work.kind + " of " + work.address).join(", ") + "; nothing is published")
+    const after = await framer.publishing.status()
+    const changed = report.created.length + report.updated.length + report.deleted.length + report.restored.length > 0
+    if (left.length === 0 && (changed || after.changesCount !== 0)) {
+      try {
+        await framer.publishing.publish()
+        report.published = true
+      } catch (error) {
+        fail(null, "publication failed: " + String(error && error.message ? error.message : error))
+      }
+    }
+    report.status = report.failures.length > 0 ? "failures" : changed ? "updated" : "up-to-date"
+    return report
+  } catch (error) {
+    report.status = "failures"
+    fail(null, "the run broke off: " + String(error && error.message ? error.message : error))
+    return report
+  }
 })()

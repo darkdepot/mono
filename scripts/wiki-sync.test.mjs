@@ -8,8 +8,9 @@ import { LOCK_FILE, markupErrors, parsePage } from "./docs-check.mjs";
 
 // The wiki sync program is one file an agent carries from this repository into
 // Framer, which runs the file text as a function body. The tests take the
-// function out of that text without changing a character and call it in its
-// test-only mode: page texts in, the transfer of every page out.
+// function out of that text without changing a character and call it two ways:
+// in its transfer-only mode, page texts in and the transfer of every page out,
+// and as a whole run against a stand-in Framer and a stand-in network.
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (file) => fs.readFileSync(path.join(ROOT, file), "utf8");
 const program = read("scripts/wiki-sync/program.js");
@@ -21,17 +22,17 @@ const CLOSE = ")()\n";
 const functionText = program.slice(OPEN.length, -CLOSE.length);
 const sha256 = (text) => createHash("sha256").update(text, "utf8").digest("hex");
 const AsyncFunction = (async () => {}).constructor;
-const NOT_CONNECTED = "сверка ещё не подключена";
+const OTHER_RUN = "идёт другой запуск";
 
 // What the function may read from outside itself: the language's own names
 // and, by the package record, the Framer API, the network and crypto.
-const LANGUAGE_NAMES = ["Array", "Error", "Map", "Number", "Object", "Set", "String", "Uint8Array", "undefined"];
+const LANGUAGE_NAMES = ["Array", "Date", "Error", "JSON", "Map", "Number", "Object", "Promise", "Set", "String", "Uint8Array", "undefined"];
 const OUTSIDE_NAMES = ["api", "crypto", "fetch"];
 
 // The function built from its own text inside a scope that records every
 // outside name it reads. A name that is not the language's own resolves here,
 // so nothing of Node (process, Buffer, require) can reach the function.
-function build(given = {}) {
+function build(given = {}, text = functionText) {
   const seen = new Set();
   const scope = new Proxy({ crypto: globalThis.crypto, ...given }, {
     has(_, name) {
@@ -41,7 +42,7 @@ function build(given = {}) {
     },
     get: (target, name) => (typeof name === "string" ? target[name] : undefined),
   });
-  const fn = new Function("scope", `with (scope) { return (${functionText}) }`)(scope);
+  const fn = new Function("scope", `with (scope) { return (${text}) }`)(scope);
   return { fn, seen };
 }
 
@@ -123,34 +124,18 @@ test("the recorded fingerprint is the fingerprint of the function text", () => {
 test("the program has no imports, no Node API and no way to build code from text", () => {
   assert.doesNotMatch(program, /\b(?:import|require|globalThis|process|Buffer|eval|Function|window|self|document|localStorage|console|setTimeout|module|exports|__dirname)\b/);
   assert.doesNotMatch(program, /\bnode:/);
-  // Framer is reached through `api` only, and this part does not reach it at all.
-  assert.deepEqual(functionText.match(/\bapi\s*[.[(]/g), null);
-  assert.deepEqual(functionText.match(/\bfetch\b/g), null);
-  assert.deepEqual([...new Set(functionText.match(/\btypeof api\b/g))], ["typeof api"]);
-});
-
-test("called without an argument the program says the comparison is not connected and touches nothing", async () => {
-  const calls = [];
-  const api = new Proxy({}, { get: (_, group) => new Proxy({}, { get: (__, name) => () => { calls.push(`${String(group)}.${String(name)}`); throw new Error("unexpected Framer call"); } }) });
-  const fetchStub = async (url) => { calls.push(String(url)); throw new Error("unexpected request"); };
-  // The file text as Framer runs it: a function body that returns the report.
-  const report = await new AsyncFunction("api", "fetch", program)(api, fetchStub);
-  assert.deepEqual(calls, []);
-  assert.deepEqual(report, {
-    program: "wiki-sync",
-    hash: recordedFile.trim(),
-    length: functionText.length,
-    branch: "main",
-    status: "reconcile-not-connected",
-    created: [],
-    updated: [],
-    deleted: [],
-    failures: [{ page: null, reason: NOT_CONNECTED }],
-    published: false,
-    liveCheck: null,
-    liveUrl: null,
-    writes: 0,
-  });
+  // The outside names `api` and `fetch` are read in one place each: the two lines that
+  // choose between the real Framer and network and the stand-ins of a test.
+  const code = functionText.replace(/^\s*\/\/.*$/gm, "");
+  assert.deepEqual(code.match(/^.*\bapi\b.*$/gm).filter((line) => !line.includes("https://api.github.com")).map((line) => line.trim().replace(/ return stop\(.*$/, "")), [
+    'if (typeof api !== "undefined")',
+    'const stand = plainObject(testing) && testing.mode === "run" && testing.api !== null && typeof testing.api === "object" && typeof testing.fetch === "function"',
+    "const framer = testing === undefined ? api : testing.api",
+  ]);
+  assert.deepEqual(code.match(/^.*\bfetch\b.*$/gm).map((line) => line.trim()).slice(1), ["const net = testing === undefined ? fetch : testing.fetch"]);
+  // Framer is reached through these documented calls and no others.
+  assert.deepEqual([...new Set(code.match(/\bframer\.[\w.]+/g))].sort(), ["framer.publishing.publish", "framer.publishing.status", "framer.tree"]);
+  assert.deepEqual([...new Set(code.match(/\btree\.\w+/g))].filter((name) => name !== "tree.map" && name !== "tree.some").sort(), ["tree.duplicate", "tree.get", "tree.getDescendantsOfTypes", "tree.getNodesOfTypes", "tree.insert", "tree.patch", "tree.remove", "tree.serialize"]);
 });
 
 test("a test argument next to the real Framer API stops the program, and an unknown argument is refused", async () => {
@@ -162,7 +147,7 @@ test("a test argument next to the real Framer API stops the program, and an unkn
   assert.equal(inFramer.failures.length, 1);
   assert.equal(inFramer.writes, 0);
   assert.deepEqual(calls, []);
-  for (const argument of [null, {}, { mode: "write", pages: {} }, { mode: "convert" }, { mode: "convert", pages: "docs" }]) {
+  for (const argument of [null, {}, { mode: "write", pages: {} }, { mode: "convert" }, { mode: "convert", pages: "docs" }, { mode: "run" }, { mode: "run", api: {} }, { mode: "run", api: null, fetch: async () => null }, { mode: "run", fetch: async () => null }]) {
     const report = await wikiSync(argument);
     assert.equal(report.status, "unknown-test-argument", JSON.stringify(argument));
     assert.equal(report.pages, undefined);
@@ -827,17 +812,1105 @@ test("an error names the line it is on: a later line of a paragraph, a later lis
   assert.match(await refused("## Раздел\n\nТекст.\n\n### Под *раздел*"), /^docs\/sample\.md:14: italic/);
 });
 
+// ---- A stand-in Framer and a stand-in network ----
+// The stand-in Framer is built from the answers the real Framer gave in the trial
+// project (scripts/fixtures/wiki-sync/framer-readback.json): the fields of the
+// collection, the nodes a record text reads back as, what a copy looks like, how
+// addresses and section values are saved, how unpublished changes are counted.
+const RECORDED = JSON.parse(read("scripts/fixtures/wiki-sync/framer-readback.json"));
+const CODE_BLOCK = RECORDED.codeBlockComponent;
+const VARIABLES = RECORDED.collection.variables;
+const VAR = Object.fromEntries(VARIABLES.map((variable) => [variable.name, variable]));
+const control = (name) => `$control__${VAR[name].id}`;
+const SECTION_ID = Object.fromEntries(VAR.Section.cases.map((entry) => [entry.name, entry.id]));
+const CODE_DEFAULTS = Object.fromEntries(Object.entries(RECORDED.shapeSample.body.find((node) => node.type === "TextComponentInstance")).filter(([name]) => !["id", "$control__code", "$control__language"].includes(name)));
+const WORK = /^wiki-sync-(draft|copy)-(.+)-(\d{10,})(?:-\d{1,3})?$/;
+const RAW = (branch) => `https://raw.githubusercontent.com/darkdepot/mono/${branch}/`;
+const TREE = (branch) => `https://api.github.com/repos/darkdepot/mono/git/trees/${branch}?recursive=1`;
+const HASH_FILE = "scripts/wiki-sync/program.sha256";
+const MINUTE = 60000;
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+const ENTITY = { amp: "&", lt: "<", gt: ">", quot: '"', nbsp: " " };
+const decode = (text) => text.replace(/&(#\d+|#x[0-9a-f]+|[a-z]+);/gi, (whole, name) => (name[0] === "#"
+  ? String.fromCodePoint(name[1].toLowerCase() === "x" ? parseInt(name.slice(2), 16) : Number(name.slice(1)))
+  : ENTITY[name] ?? whole));
+
+// HTML in, the nodes Framer keeps out. Only the tags the recorded answers cover.
+function parseHtml(html) {
+  const root = { tag: "root", children: [] };
+  const stack = [root];
+  for (const part of html.matchAll(/<(\/?)([a-z0-9]+)((?:\s+[a-z-]+="[^"]*")*)\s*>|([^<]+)/g)) {
+    if (part[4] !== undefined) stack.at(-1).children.push(decode(part[4]).replace(/\n/g, " "));
+    else if (part[1]) stack.pop();
+    else {
+      const element = { tag: part[2], attrs: Object.fromEntries([...part[3].matchAll(/([a-z-]+)="([^"]*)"/g)].map((attr) => [attr[1], decode(attr[2])])), children: [] };
+      stack.at(-1).children.push(element);
+      stack.push(element);
+    }
+  }
+  assert.equal(stack.length, 1, `unbalanced HTML: ${html}`);
+  const runs = (nodes, marks) => nodes.flatMap((node) => (typeof node === "string"
+    ? [{ type: "TextRun", text: node, bold: marks.bold, italic: marks.italic, inlineCode: marks.inlineCode, ...(marks.link ? { link: marks.link } : {}) }]
+    : runs(node.children, {
+      ...marks,
+      ...(node.tag === "strong" ? { bold: true } : node.tag === "em" ? { italic: true } : node.tag === "code" ? { inlineCode: true }
+        : node.tag === "a" ? { link: { href: node.attrs.href, openInNewTab: false, smoothScroll: false, rel: "" } } : assert.fail(`the stand-in Framer does not know <${node.tag}> inside a text`)),
+    })));
+  // Recorded: an element without text, an empty table cell, keeps one line break.
+  const paragraph = (nodes, tag = "p") => ({ type: "TextBlock", tag, children: nodes.length === 0 ? [{ type: "TextLineBreak" }] : runs(nodes, { bold: false, italic: false, inlineCode: false }) });
+  const block = (element) => {
+    if (["h2", "h3", "p"].includes(element.tag)) return paragraph(element.children, element.tag);
+    if (element.tag === "ul" || element.tag === "ol") return { type: element.tag === "ul" ? "TextBulletList" : "TextNumberedList", children: element.children.map((item) => ({ type: "TextListItem", children: item.children.map(block) })) };
+    if (element.tag === "table") {
+      const rows = element.children.flatMap((part) => (part.tag === "tr" ? [part] : part.children));
+      return { type: "TextTable", children: rows.map((row) => ({ type: "TextTableRow", children: row.children.map((cell) => ({ type: "TextTableCell", cellType: cell.tag === "th" ? "header" : "cell", children: [paragraph(cell.children)] })) })) };
+    }
+    return assert.fail(`the stand-in Framer does not know <${element.tag}>`);
+  };
+  return root.children.map(block);
+}
+
+// One stand-in project and one stand-in repository for any number of runs. Every call
+// of every run lands in one log. With `held` set, each answer Framer or the network
+// gives later (a fetch, a publishing state, a record read back, a publication) waits in
+// `queue` until the test lets it go, so the test decides how the steps of two runs mix.
+function world({ pages = {}, branch = "main", text = functionText, collection = "Wiki", variables = VARIABLES } = {}) {
+  const lock = (files) => `${JSON.stringify({ pages: Object.fromEntries(Object.keys(files).filter((file) => file.startsWith("docs/") && file.endsWith(".md")).map((file) => [file, {}])) })}\n`;
+  const w = {
+    log: [],
+    queue: [],
+    held: false,
+    branch,
+    // The repository: path -> text. The page list follows the pages unless a test sets it.
+    files: { ...pages, [HASH_FILE]: `${sha256(text)}\n` },
+    list: undefined,
+    tree: undefined,
+    collections: [{ id: "colWiki01", type: "CollectionNode", name: collection, variables: structuredClone(variables) }],
+    items: new Map(),
+    changes: new Map(),
+    otherChanges: 0,
+    publishing: { status: "ready", target: "production" },
+    publishes: 0,
+    live: null,
+    fault: null,
+    spoil: null,
+    serial: 0,
+  };
+  const col = () => w.collections[0];
+  const gate = (run, label) => (w.held ? new Promise((release) => { w.queue.push({ run, label, release }); }) : Promise.resolve());
+  const variableOf = (name) => col().variables.find((variable) => `$control__${variable.id}` === name);
+  const bodyId = () => col().variables.find((variable) => variable.type === "richtext").id;
+  const slugId = () => col().variables.find((variable) => variable.type === "slug").id;
+  const titleId = () => col().variables.find((variable) => variable.name === "Title").id;
+  const freeSlug = (wanted, own) => {
+    const taken = (slug) => [...w.items.values()].some((item) => item.id !== own && item.values[slugId()] === slug);
+    if (!taken(wanted)) return wanted;
+    for (let n = 2; ; n++) if (!taken(`${wanted}-${n}`)) return `${wanted}-${n}`;
+  };
+  const touch = (item, status) => {
+    const before = w.changes.get(item.id);
+    // Recorded: a record added and removed before a publication is not counted, an
+    // edit of a published record is counted even after the old value is put back.
+    if (status === "removed" && before === "added") w.changes.delete(item.id);
+    else if (status === "removed") w.changes.set(item.id, "removed:" + item.values[slugId()]);
+    else if (before === undefined) w.changes.set(item.id, status);
+  };
+  const apply = (run, call, item, attrs) => {
+    for (const [name, value] of Object.entries(attrs)) {
+      if (name === "parent") continue;
+      if (name === "draft") { if (value === true) item.draft = true; else delete item.draft; continue; }
+      const variable = variableOf(name);
+      assert.ok(variable, `the stand-in Framer has no field ${name}`);
+      if (variable.type === "slug") item.values[variable.id] = freeSlug(String(value).toLowerCase(), item.id);
+      else if (variable.type === "enum") {
+        // Recorded: a value that is not a case id is refused without a throw.
+        if (value === null) delete item.values[variable.id];
+        else if (variable.cases.some((entry) => entry.id === value)) item.values[variable.id] = value;
+      } else if (variable.type === "richtext") {
+        item.body = parseHtml(w.spoil ? w.spoil({ run, call, item: w.view(item.id), html: value }) : value);
+        item.inserts = 0;
+      } else item.values[variable.id] = value;
+    }
+  };
+  // The body with the ids Framer gives: blocks are numbered in order, an inserted
+  // component has its own count and does not take a number.
+  const withIds = (item) => {
+    let n = 0;
+    const walk = (node, id) => ({ id, ...node, ...(node.children ? { children: node.children.map((child, at) => walk(child, `${id}:${at}`)) } : {}) });
+    return item.body.map((node) => {
+      const { insert, ...rest } = node;
+      return insert === undefined ? walk(rest, `v:${item.id}/${bodyId()}:${n++}`) : { id: `v:${item.id}/${bodyId()}:insert:${insert}`, ...rest };
+    });
+  };
+  w.view = (id) => {
+    const item = w.items.get(id);
+    if (!item) return null;
+    return {
+      id: item.id, type: "CollectionItemNode", ...(item.draft ? { draft: true } : {}), name: null, visible: false,
+      ...Object.fromEntries(Object.entries(item.values).map(([variable, value]) => [`$control__${variable}`, value])),
+      [`$control__${bodyId()}`]: withIds(item),
+    };
+  };
+  const newItem = () => ({ id: `item${String(++w.serial).padStart(4, "0")}`, values: {}, body: [], inserts: 0 });
+  const tree = (run) => {
+    const note = (call, detail, write = false) => { w.log.push({ run, call, write, ...detail }); };
+    const guard = (call, detail) => { if (w.fault) w.fault({ run, call, ...detail }); };
+    return {
+      getNodesOfTypes(type) {
+        note("getNodesOfTypes", { type });
+        assert.equal(type, "CollectionNode");
+        return structuredClone(w.collections);
+      },
+      getDescendantsOfTypes(node, type) {
+        assert.equal(type, "CollectionItemNode");
+        assert.equal(node.id, col().id);
+        return [...w.items.keys()].map(w.view);
+      },
+      get(id) { return w.view(id); },
+      async serialize(id, options) {
+        note("serialize", { id, slug: w.items.get(id)?.values[slugId()] });
+        assert.deepEqual(options, { depth: 8 });
+        await gate(run, "serialize");
+        return w.view(id);
+      },
+      insert(type, id, attrs) {
+        if (type === "TextComponentInstance") {
+          const [itemId, variable] = attrs.parent.split("/");
+          const item = w.items.get(itemId);
+          note("insert", { id: itemId, slug: item?.values[slugId()], code: true }, true);
+          guard("insert", { id: itemId, item: w.view(itemId), attrs });
+          assert.ok(item, `no record ${itemId}`);
+          assert.equal(variable, bodyId());
+          assert.equal(attrs.component, CODE_BLOCK);
+          item.body.splice(attrs.index, 0, { type: "TextComponentInstance", component: CODE_BLOCK, ...CODE_DEFAULTS, $control__code: attrs.$control__code, $control__language: attrs.$control__language, insert: item.inserts++ });
+          touch(item, "updated");
+          return { id: `v:${itemId}/${variable}:insert:${item.inserts - 1}` };
+        }
+        assert.equal(type, "CollectionItemNode");
+        assert.equal(typeof id, "string");
+        assert.equal(attrs.parent?.id ?? attrs.parent, col().id);
+        const item = newItem();
+        note("insert", { id: item.id, slug: String(attrs[`$control__${slugId()}`]), draft: attrs.draft === true }, true);
+        guard("insert", { id: item.id, item: null, attrs });
+        w.items.set(item.id, item);
+        apply(run, "insert", item, attrs);
+        touch(item, "added");
+        return { id: item.id };
+      },
+      patch(id, attrs) {
+        const item = w.items.get(id);
+        note("patch", { id, slug: item?.values[slugId()], keys: Object.keys(attrs) }, true);
+        guard("patch", { id, item: w.view(id), attrs });
+        assert.ok(item, `no record ${id}`);
+        apply(run, "patch", item, attrs);
+        touch(item, "updated");
+      },
+      remove(id) {
+        const item = w.items.get(id);
+        note("remove", { id, slug: item?.values[slugId()] }, true);
+        guard("remove", { id, item: w.view(id) });
+        assert.ok(item, `no record ${id}`);
+        touch(item, "removed");
+        w.items.delete(id);
+      },
+      duplicate(id, name) {
+        const from = w.items.get(id);
+        note("duplicate", { id, slug: from?.values[slugId()] }, true);
+        guard("duplicate", { id, item: w.view(id) });
+        assert.ok(from, `no record ${id}`);
+        assert.equal(typeof name, "string");
+        // Recorded: the copy is a draft, "<title> Copy" at "<address>-copy", then "Copy 2" at "-copy-2".
+        const item = { ...newItem(), values: { ...from.values }, body: structuredClone(from.body), inserts: from.inserts, draft: true };
+        const base = `${from.values[slugId()]}-copy`;
+        const slug = freeSlug(base, item.id);
+        item.values[slugId()] = slug;
+        item.values[titleId()] = `${from.values[titleId()]} Copy${slug === base ? "" : ` ${slug.slice(base.length + 1)}`}`;
+        w.items.set(item.id, item);
+        touch(item, "added");
+        return { id: item.id };
+      },
+    };
+  };
+  w.session = (run) => {
+    const strict = (group, target) => new Proxy(target, { get: (_, name) => (name in target || typeof name !== "string" ? target[name] : assert.fail(`unexpected Framer call ${group}.${name}`)) });
+    const status = () => ({
+      ...w.publishing,
+      urls: { production: "https://wiki.example" },
+      changesCount: w.changes.size + w.otherChanges,
+      changes: [...w.changes].map(([nodeId, state]) => ({ type: "CollectionItem", nodeId, name: `${col().name.toLowerCase()}/${state.startsWith("removed:") ? state.slice(8) : w.items.get(nodeId).values[slugId()]}`, status: state.split(":")[0] })),
+      errors: [], warnings: [], stagingEnabled: false,
+    });
+    const api = strict("api", {
+      tree: strict("tree", tree(run)),
+      publishing: strict("publishing", {
+        async status(...rest) {
+          w.log.push({ run, call: "status", write: false });
+          assert.deepEqual(rest, []);
+          await gate(run, "status");
+          return status();
+        },
+        async publish() {
+          w.log.push({ run, call: "publish", write: false });
+          await gate(run, "publish");
+          if (w.publishing.fails) throw new Error(w.publishing.fails);
+          w.publishes++;
+          w.changes.clear();
+          w.otherChanges = 0;
+          // What a visitor sees after this publication: the records that are not drafts.
+          w.live = new Map(w.real().map((record) => [record.slug, record]));
+        },
+      }),
+    });
+    const fetch = async (url, ...rest) => {
+      w.log.push({ run, call: "fetch", write: false, url: String(url) });
+      assert.deepEqual(rest, []);
+      await gate(run, "fetch");
+      const refused = { ok: false, status: 0, text: async () => "", json: async () => { throw new Error("no answer"); } };
+      const answer = (body) => ({ ok: true, status: 200, text: async () => body, json: async () => JSON.parse(body) });
+      if (url === TREE(w.branch)) {
+        if (w.tree === null) return refused;
+        return answer(JSON.stringify(w.tree ?? { sha: "0", truncated: false, tree: [...Object.keys(w.files), "docs/sources.lock.json"].map((file) => ({ path: file, type: "blob" })) }));
+      }
+      if (!String(url).startsWith(RAW(w.branch))) return refused;
+      const file = String(url).slice(RAW(w.branch).length);
+      const body = file === "docs/sources.lock.json" ? (w.list === undefined ? lock(w.files) : w.list) : w.files[file];
+      return typeof body === "string" ? answer(body) : refused;
+    };
+    return { api, fetch };
+  };
+  // Seeds a record the way the documented calls would, outside any run and its log.
+  w.add = ({ slug, title = "Запись", section, order = 1, summary = "Описание.", html = "<p>Текст.</p>", codeBlocks = [], draft = false, publishedBefore = true }) => {
+    const quiet = tree("seed");
+    const made = quiet.insert("CollectionItemNode", "seed", {
+      parent: col().id, [control("Title")]: title, [control("Slug")]: slug, [control("Order")]: order, [control("Summary")]: summary, [control("Body")]: html,
+      ...(section ? { [control("Section")]: SECTION_ID[section] ?? section } : {}), ...(draft ? { draft: true } : {}),
+    });
+    for (const blockOf of codeBlocks) quiet.insert("TextComponentInstance", "seed", { parent: `${made.id}/${VAR.Body.id}`, index: blockOf.index, component: CODE_BLOCK, $control__code: blockOf.code, $control__language: blockOf.language });
+    if (publishedBefore) w.changes.delete(made.id);
+    w.log = w.log.filter((entry) => entry.run !== "seed");
+    return made.id;
+  };
+  const strip = (value) => (Array.isArray(value) ? value.map(strip) : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).filter(([name]) => name !== "id").map(([name, inner]) => [name, strip(inner)])) : value);
+  // A record without its ids: what a visitor would get from it.
+  w.record = (id) => {
+    const view = w.view(id);
+    return view && { id, slug: view[control("Slug")], title: view[control("Title")], section: view[control("Section")] ?? null, order: view[control("Order")], summary: view[control("Summary")], draft: view.draft === true, body: strip(view[control("Body")]) };
+  };
+  w.records = () => [...w.items.keys()].map(w.record);
+  w.real = () => w.records().filter((record) => !WORK.test(record.slug));
+  w.work = () => w.records().filter((record) => WORK.test(record.slug));
+  w.bySlug = (slug) => w.records().find((record) => record.slug === slug) ?? null;
+  w.writes = (run) => w.log.filter((entry) => entry.write && (run === undefined || entry.run === run));
+  w.fetched = (run) => w.log.filter((entry) => entry.call === "fetch" && (run === undefined || entry.run === run)).map((entry) => entry.url);
+  w.forget = () => { w.log = []; w.publishes = 0; };
+  return w;
+}
+
+let runs = 0;
+// One run of the program in a stand-in world: the stand-ins go in as the argument.
+function start(w, { text = functionText, name = `run-${++runs}` } = {}) {
+  const session = w.session(name);
+  return build({}, text).fn({ mode: "run", api: session.api, fetch: session.fetch }).then((report) => ({ ...report, run: name }));
+}
+// Every text a visitor reads in a record: runs and code blocks, in order.
+const wordsOf = (body) => body.flatMap((node) => (node.type === "TextRun" ? [node.text] : node.type === "TextComponentInstance" ? [node.$control__code] : wordsOf(node.children ?? []))).join("");
+const sameContent = (record) => ({ ...record, id: undefined });
+// What the collection must hold for the given page texts: every page carried by the
+// program's transfer and written with the documented calls into a fresh stand-in,
+// without the comparison of the run.
+async function expected(pages) {
+  const carried = await convert(pages);
+  const fresh = world();
+  for (const entry of Object.values(carried)) {
+    assert.equal(entry.ok, true, entry.error);
+    fresh.add({ ...entry.fields, slug: entry.fields.slug, section: entry.fields.section || undefined, html: entry.html, codeBlocks: entry.codeBlocks });
+  }
+  return new Map(fresh.records().map((record) => [record.slug, sameContent(record)]));
+}
+async function assertMatchesFiles(w, pages) {
+  const want = await expected(pages);
+  assert.deepEqual(w.work().map((record) => record.slug), [], "work records are left");
+  assert.deepEqual(new Map(w.records().map((record) => [record.slug, sameContent(record)])), want);
+}
+function assertNothingWritten(w, report) {
+  assert.deepEqual(w.writes(report?.run), [], "the run wrote to Framer");
+  assert.equal(w.log.some((entry) => entry.call === "publish" && (!report || entry.run === report.run)), false, "the run published");
+  if (report) {
+    assert.equal(report.writes, 0);
+    assert.equal(report.published, false);
+    assert.deepEqual([report.created, report.updated, report.deleted, report.restored], [[], [], [], []]);
+  }
+}
+const CLEAN = { created: [], updated: [], deleted: [], restored: [], failures: [] };
+const outcome = (report) => ({ created: report.created, updated: report.updated, deleted: report.deleted, restored: report.restored, failures: report.failures });
+
+const SITE = {
+  "docs/README.md": page({ title: "Mono", section: "", order: 0, summary: "Стартовая.", body: "Начало вики. Дальше [этапы](workflow.md)." }),
+  "docs/workflow.md": page({ title: "Этапы", section: "Этапы", order: 1, body: "## Подготовка\n\nТекст с **жирным** и `кодом`.\n\n- первый пункт\n- второй пункт\n\n```sh\nnode scripts/verify.mjs\n```\n\nПосле кода." }),
+  "docs/stages/alpha.md": page({ title: "Альфа", section: "Устройство", order: 2, body: "## Раздел\n\nАбзац альфы со [ссылкой](../workflow.md).\n\n| Этап | Кто |\n| --- | --- |\n| Идея | владелец |\n\n### Подраздел\n\n1. шаг один\n2. шаг два" }),
+  "docs/reference/beta.md": page({ title: "Бета", section: "Справка", order: 3, body: "Абзац беты.\n\n```bash\necho one\n\n  echo two\n```" }),
+};
+const edit = (pages, file, from, to) => {
+  assert.ok(pages[file].includes(from), `${file} has no ${from}`);
+  return { ...pages, [file]: pages[file].replace(from, to) };
+};
+// A world whose collection already holds the given pages and is published.
+async function synced(pages = SITE, options = {}) {
+  const w = world({ pages, ...options });
+  const report = await start(w, options);
+  assert.deepEqual(outcome(report), { ...CLEAN, created: Object.keys(pages) });
+  assert.equal(report.published, true);
+  await assertMatchesFiles(w, pages);
+  w.forget();
+  return w;
+}
+
+test("the stand-in Framer gives back the nodes the real Framer gave for the same text", () => {
+  const w = world();
+  const { written, itemFields, body } = RECORDED.shapeSample;
+  const id = w.add({ ...written.fields, html: written.html, codeBlocks: written.codeBlocks });
+  const view = w.view(id);
+  const realId = itemFields.id;
+  assert.deepEqual(view[control("Body")], JSON.parse(JSON.stringify(body).replaceAll(`v:${realId}/`, `v:${id}/`)));
+  for (const name of ["Title", "Slug", "Section", "Order", "Summary"]) assert.equal(view[control(name)], itemFields[control(name)], name);
+  assert.equal("draft" in view, false);
+
+  // The copy, the return from the copy, the replaced text and the code block places, as recorded.
+  const api = w.session("check").api;
+  const copy = api.tree.duplicate(id, "copy-a");
+  const second = api.tree.duplicate(id, "copy-b");
+  for (const [made, fields] of [[copy, RECORDED.duplicate.firstCopyFields], [second, RECORDED.duplicate.secondCopyFields]]) {
+    const got = w.view(made.id);
+    assert.equal(got.draft, true);
+    for (const name of ["Title", "Slug", "Section", "Order", "Summary"]) assert.equal(got[control(name)], fields[control(name)], name);
+    assert.deepEqual(w.record(made.id).body, w.record(id).body);
+  }
+  api.tree.remove(id);
+  assert.equal(api.tree.get(id), RECORDED.restoreFromCopy.originalAfterRemove);
+  api.tree.patch(copy.id, { [control("Title")]: written.fields.title, [control("Slug")]: written.fields.slug, draft: false });
+  const back = w.view(copy.id);
+  assert.equal("draft" in back, false);
+  for (const name of ["Title", "Slug", "Section", "Order", "Summary"]) assert.equal(back[control(name)], RECORDED.restoreFromCopy.copyAfter[control(name)], name);
+
+  api.tree.patch(copy.id, { [control("Body")]: RECORDED.replaceBody.patchedHtml });
+  assert.deepEqual(w.record(copy.id).body, JSON.parse(JSON.stringify(RECORDED.replaceBody.bodyAfter).replace(/"id":"[^"]*",/g, "")));
+  api.tree.patch(copy.id, { [control("Body")]: "<p>one</p><p>two</p>" });
+  for (const [index, code] of [[0, "first"], [1, "second\n"], [4, ""]]) api.tree.insert("TextComponentInstance", "c", { parent: `${copy.id}/${VAR.Body.id}`, index, component: CODE_BLOCK, $control__code: code, $control__language: "Shell" });
+  assert.deepEqual(
+    w.view(copy.id)[control("Body")].map((node) => (node.type === "TextComponentInstance" ? { id: node.id.replace(copy.id, realId), code: node.$control__code, language: node.$control__language } : `${node.type}:${node.children[0].text}`)),
+    RECORDED.codeBlockIndexes.after,
+  );
+
+  // An empty table cell.
+  const cells = w.record(w.add({ slug: "cells", html: RECORDED.emptyCell.writtenHtml })).body[0].children.flatMap((row) => row.children);
+  assert.deepEqual([cells[3], cells[4]], [RECORDED.emptyCell.emptyCellReadsBackAs, RECORDED.emptyCell.emptyCellReadsBackAs]);
+
+  // Addresses and section values.
+  assert.equal(w.record(w.add({ slug: "README" })).slug, RECORDED.slugs.README);
+  assert.equal(w.record(w.add({ slug: "A_b.C-d" })).slug, RECORDED.slugs["A_b.C-d"]);
+  assert.equal(w.record(w.add({ slug: written.fields.slug })).slug, RECORDED.slugs.takenSlug.saved);
+  const plain = w.add({ slug: "enum" });
+  api.tree.patch(plain, { [control("Section")]: RECORDED.enum.writtenByName.value });
+  assert.equal(control("Section") in w.view(plain), false);
+  api.tree.patch(plain, { [control("Section")]: SECTION_ID["Этапы"] });
+  assert.equal(w.view(plain)[control("Section")], SECTION_ID["Этапы"]);
+  api.tree.patch(plain, { [control("Section")]: null });
+  assert.equal(control("Section") in w.view(plain), RECORDED.enum.writtenNull.keyPresentAfter);
+});
+
+test("the stand-in Framer counts unpublished changes the way the real one did", async () => {
+  const w = world();
+  const api = w.session("check").api;
+  const count = async () => (await api.publishing.status()).changesCount;
+  const published = w.add({ slug: "what-is-mono", title: "Что такое Mono" });
+  assert.equal(await count(), RECORDED.publishingStatus.start.changesCount);
+  assert.deepEqual(Object.keys(await api.publishing.status()).sort(), Object.keys(RECORDED.publishingStatus.start).sort());
+  // A draft record is counted; a record added and removed again is not.
+  const draft = w.add({ slug: "draft", draft: true, publishedBefore: false });
+  assert.deepEqual((await api.publishing.status()).changes, [{ type: "CollectionItem", nodeId: draft, name: "wiki/draft", status: "added" }]);
+  api.tree.remove(draft);
+  assert.equal(await count(), 0);
+  // An edit of a published record stays counted after the old value is put back.
+  api.tree.patch(published, { [control("Title")]: "Что такое Mono!" });
+  api.tree.patch(published, { [control("Title")]: "Что такое Mono" });
+  assert.equal(RECORDED.publishingStatus.publishedRecordEditedThenSetBack.stillCounted, true);
+  assert.deepEqual((await api.publishing.status()).changes, [{ type: "CollectionItem", nodeId: published, name: "wiki/what-is-mono", status: "updated" }]);
+  await api.publishing.publish();
+  assert.equal(await count(), 0);
+});
+
+// ---- The run ----
+
+test("the first run creates every record and publishes; a repeated call writes nothing and publishes nothing", async () => {
+  const w = world({ pages: SITE });
+  const first = await start(w);
+  assert.deepEqual(first, {
+    program: "wiki-sync", hash: recordedFile.trim(), length: functionText.length, branch: "main", status: "updated",
+    created: Object.keys(SITE), updated: [], deleted: [], restored: [], failures: [],
+    published: true, liveCheck: null, liveUrl: "https://wiki.example", writes: first.writes, run: first.run,
+  });
+  assert.equal(first.writes, w.writes().length);
+  await assertMatchesFiles(w, SITE);
+  assert.equal(w.publishes, 1);
+  // The records hold the words of the pages, the README record has no section and an address in small letters.
+  assert.match(wordsOf(w.bySlug("workflow").body), /^ПодготовкаТекст с жирным и кодом\.первый пунктвторой пунктnode scripts\/verify\.mjsПосле кода\.$/);
+  assert.deepEqual([w.bySlug("readme").section, w.bySlug("readme").draft, w.bySlug("stages") ?? null], [null, false, null]);
+  assert.equal(w.bySlug("alpha").section, SECTION_ID["Устройство"]);
+  // Each page was rehearsed on a draft record that is gone, and the file list of the branch was not asked for.
+  assert.equal(w.writes().filter((entry) => entry.call === "insert" && entry.draft).length, 4);
+  assert.equal(w.fetched().includes(TREE("main")), false);
+  assert.deepEqual(w.fetched().slice(0, 2), [RAW("main") + HASH_FILE, `${RAW("main")}docs/sources.lock.json`]);
+
+  w.forget();
+  const second = await start(w);
+  assert.equal(second.status, "up-to-date");
+  assert.deepEqual(outcome(second), CLEAN);
+  assertNothingWritten(w, second);
+  assert.equal(w.fetched().includes(TREE("main")), false);
+  // Reading is all it did: the list, the pages, the records, the publishing state.
+  assert.deepEqual([...new Set(w.log.map((entry) => entry.call))].sort(), ["fetch", "getNodesOfTypes", "serialize", "status"]);
+});
+
+test("the file text run the way Framer runs it carries all twenty wiki pages and then finds nothing to change", async () => {
+  const pages = wikiTexts();
+  const w = world({ pages });
+  const session = w.session("as-framer");
+  const run = () => new AsyncFunction("api", "fetch", program)(session.api, session.fetch);
+  const first = await run();
+  assert.deepEqual([first.status, first.created, first.failures, first.published], ["updated", Object.keys(pages), [], true]);
+  await assertMatchesFiles(w, pages);
+  assert.equal(w.records().length, 20);
+  w.forget();
+  const second = await run();
+  assert.deepEqual([second.status, second.writes, second.published, second.failures], ["up-to-date", 0, false, []]);
+  assertNothingWritten(w);
+});
+
+test("a text edit replaces only that record: rehearsal, copy, new text, copy removed, publication", async () => {
+  const w = await synced();
+  const before = new Map(w.records().map((record) => [record.slug, record]));
+  const pages = edit(SITE, "docs/stages/alpha.md", "Абзац альфы", "Новый абзац альфы");
+  w.files = { ...w.files, ...pages };
+  const report = await start(w);
+  assert.deepEqual(outcome(report), { ...CLEAN, updated: ["docs/stages/alpha.md"] });
+  assert.deepEqual([report.status, report.published, w.publishes], ["updated", true, 1]);
+  await assertMatchesFiles(w, pages);
+  assert.match(wordsOf(w.bySlug("alpha").body), /Новый абзац альфы/);
+  // The record is the same record, and no other record was written to.
+  const alpha = before.get("alpha").id;
+  assert.equal(w.bySlug("alpha").id, alpha);
+  for (const slug of ["readme", "workflow", "beta"]) assert.deepEqual(w.bySlug(slug), before.get(slug));
+  const steps = w.writes().map((entry) => `${entry.call} ${entry.draft ? "draft" : entry.id === alpha ? "real" : "work"}`);
+  assert.deepEqual(steps, ["insert draft", "remove work", "duplicate real", "patch work", "patch real", "remove work"]);
+  assert.equal(w.log.findLast((entry) => entry.write).call, "remove");
+  assert.ok(w.log.findIndex((entry) => entry.call === "publish") > w.log.findLastIndex((entry) => entry.write));
+  // The copy carried the time in its title and address while it lived.
+  const copyPatch = w.log.find((entry) => entry.call === "patch" && entry.id !== alpha);
+  assert.deepEqual(copyPatch.keys.sort(), [control("Slug"), control("Title")].sort());
+});
+
+test("an edit that changes only the formatting is seen and written", async () => {
+  const changes = [
+    ["a bulleted list became numbered", "docs/workflow.md", "- первый пункт\n- второй пункт", "1. первый пункт\n2. второй пункт"],
+    ["a word became bold", "docs/stages/alpha.md", "Абзац альфы", "Абзац **альфы**"],
+    ["a word lost its bold", "docs/workflow.md", "**жирным**", "жирным"],
+    ["a word became code", "docs/reference/beta.md", "Абзац беты", "Абзац `беты`"],
+    ["a link got another address", "docs/stages/alpha.md", "(../workflow.md)", "(../README.md)"],
+    ["a heading went one level down", "docs/workflow.md", "## Подготовка", "### Подготовка"],
+    ["a heading became a paragraph", "docs/stages/alpha.md", "### Подраздел", "Подраздел"],
+    ["a table lost its header", "docs/stages/alpha.md", "| Этап | Кто |\n| --- | --- |", "| | |\n| --- | --- |\n| Этап | Кто |"],
+    ["a code block changed inside", "docs/reference/beta.md", "  echo two", "    echo two"],
+    ["a table cell became empty", "docs/stages/alpha.md", "| Идея | владелец |", "| Идея | |"],
+    ["a code block moved", "docs/workflow.md", "```sh\nnode scripts/verify.mjs\n```\n\nПосле кода.", "После кода.\n\n```sh\nnode scripts/verify.mjs\n```"],
+    ["a paragraph grew by a line", "docs/workflow.md", "`кодом`.\n\n", "`кодом`.\nЕщё строка.\n\n"],
+    ["the order changed", "docs/reference/beta.md", "order: 3", "order: 9"],
+    ["the section changed", "docs/reference/beta.md", "section: Справка", "section: Этапы"],
+    ["the title changed", "docs/reference/beta.md", "title: Бета", "title: Бета два"],
+    ["the summary changed", "docs/reference/beta.md", "summary: Одно предложение.", "summary: Другое предложение."],
+  ];
+  const w = await synced();
+  let pages = SITE;
+  for (const [what, file, from, to] of changes) {
+    const next = edit(pages, file, from, to);
+    assert.equal((await convert(next))[file].ok, true, what);
+    w.files = { ...w.files, ...next };
+    w.forget();
+    const report = await start(w);
+    assert.deepEqual(outcome(report), { ...CLEAN, updated: [file] }, what);
+    assert.equal(report.published, true, what);
+    await assertMatchesFiles(w, next);
+    // And the written record is equal to its page: a repeated run leaves it alone.
+    w.forget();
+    assertNothingWritten(w, await start(w));
+    if (!what.startsWith("the ")) pages = next;
+    else w.files = { ...w.files, ...pages };
+  }
+});
+
+test("a record changed by hand in Framer goes back to its file", async () => {
+  const w = await synced();
+  const api = w.session("hand").api;
+  api.tree.patch(w.bySlug("beta").id, { [control("Body")]: "<p>Абзац беты.</p><p>Приписка руками.</p>" });
+  api.tree.patch(w.bySlug("alpha").id, { draft: true });
+  api.tree.patch(w.bySlug("workflow").id, { [control("Section")]: null });
+  w.forget();
+  const report = await start(w);
+  assert.deepEqual(outcome(report), { ...CLEAN, updated: ["docs/workflow.md", "docs/stages/alpha.md", "docs/reference/beta.md"] });
+  await assertMatchesFiles(w, SITE);
+  assert.doesNotMatch(wordsOf(w.bySlug("beta").body), /Приписка/);
+});
+
+test("a new page gets a record and a vanished page loses its record after the file list of the branch confirms it", async () => {
+  const w = await synced();
+  const { "docs/reference/beta.md": gone, ...rest } = SITE;
+  const pages = { ...rest, "docs/stages/gamma.md": page({ title: "Гамма", section: "Этапы", order: 4, body: "Абзац гаммы." }) };
+  w.files = { ...pages, [HASH_FILE]: w.files[HASH_FILE] };
+  const beta = w.bySlug("beta").id;
+  const report = await start(w);
+  assert.deepEqual(outcome(report), { ...CLEAN, created: ["docs/stages/gamma.md"], deleted: ["beta"] });
+  assert.deepEqual([report.status, report.published], ["updated", true]);
+  await assertMatchesFiles(w, pages);
+  assert.equal(w.fetched().filter((url) => url === TREE("main")).length, 1);
+  // The removal comes after the file list was read, and it is the last write.
+  const asked = w.log.findIndex((entry) => entry.url === TREE("main"));
+  const removed = w.log.findIndex((entry) => entry.call === "remove" && entry.id === beta);
+  assert.ok(asked >= 0 && removed > asked);
+  assert.equal(w.log.findLastIndex((entry) => entry.write), removed);
+  assert.equal(gone.length > 0, true);
+});
+
+test("without a whole file list from GitHub, or with the file still in it, the record of a vanished page stays", async () => {
+  const { "docs/reference/beta.md": gone, ...rest } = SITE;
+  const pages = edit(rest, "docs/stages/alpha.md", "Абзац альфы", "Новый абзац альфы");
+  const entry = (file) => ({ path: file, type: "blob" });
+  const whole = [...Object.keys(pages), "docs/sources.lock.json"].map(entry);
+  const cases = [
+    ["not received", null, /file list of the branch was not received whole/],
+    ["truncated", { truncated: true, tree: whole }, /not received whole/],
+    ["without the truncated mark", { tree: whole }, /not received whole/],
+    ["not a list", { truncated: false, tree: "docs" }, /not received whole/],
+    ["without the page list file", { truncated: false, tree: Object.keys(pages).map(entry) }, /not received whole/],
+    ["with the file still there", { truncated: false, tree: [...whole, entry("docs/reference/beta.md")] }, /the branch has the file docs\/reference\/beta\.md/],
+    ["with the file in another folder", { truncated: false, tree: [...whole, entry("docs/stages/Beta.md")] }, /the branch has the file docs\/stages\/Beta\.md/],
+  ];
+  for (const [what, tree, reason] of cases) {
+    const w = await synced();
+    const beta = w.bySlug("beta");
+    w.files = { ...pages, [HASH_FILE]: w.files[HASH_FILE] };
+    w.tree = tree;
+    const report = await start(w);
+    assert.deepEqual(report.deleted, [], what);
+    assert.deepEqual(report.failures.map((failure) => failure.page), [null], what);
+    assert.match(report.failures[0].reason, /^record beta: /, what);
+    assert.match(report.failures[0].reason, reason, what);
+    assert.deepEqual(w.bySlug("beta"), beta, what);
+    assert.equal(w.writes().some((write) => write.id === beta.id), false, what);
+    // The other page is updated and published all the same.
+    assert.deepEqual([report.status, report.updated, report.published], ["failures", ["docs/stages/alpha.md"], true], what);
+    assert.match(wordsOf(w.bySlug("alpha").body), /Новый абзац альфы/, what);
+  }
+  assert.equal(typeof gone, "string");
+});
+
+test("an unread, broken or empty page list stops the run before any write and before any page is read", async () => {
+  const lists = [["missing", null], ["not JSON", "{ pages"], ["no pages", "{}"], ["empty", '{"pages":{}}'], ["a list instead of a map", '{"pages":["docs/README.md"]}'], ["null", "null"], ["empty text", ""]];
+  for (const [what, list] of lists) {
+    const w = await synced();
+    const before = w.records();
+    w.list = list;
+    w.otherChanges = 1;
+    const report = await start(w);
+    assert.equal(report.status, "list-unreadable", what);
+    assert.deepEqual(report.failures.map((failure) => failure.page), [null], what);
+    assertNothingWritten(w, report);
+    assert.deepEqual(w.records(), before, what);
+    // Two requests, the fingerprint and the list, and not one Framer call.
+    assert.deepEqual(w.log.map((entry) => entry.url), [RAW("main") + HASH_FILE, `${RAW("main")}docs/sources.lock.json`], what);
+  }
+});
+
+test("a page that was not read leaves its record alone while the other pages are updated and published", async () => {
+  const w = await synced();
+  const pages = edit(edit(SITE, "docs/stages/alpha.md", "Абзац альфы", "Новый абзац альфы"), "docs/reference/beta.md", "Абзац беты", "Новый абзац беты");
+  w.files = { ...w.files, ...pages };
+  delete w.files["docs/reference/beta.md"];
+  w.list = `${JSON.stringify({ pages: Object.fromEntries(Object.keys(SITE).map((file) => [file, {}])) })}\n`;
+  const beta = w.bySlug("beta");
+  const report = await start(w);
+  assert.deepEqual(outcome(report), { ...CLEAN, updated: ["docs/stages/alpha.md"], failures: [{ page: "docs/reference/beta.md", reason: "the page text was not read from GitHub; its record is not touched" }] });
+  assert.deepEqual([report.status, report.published], ["failures", true]);
+  assert.deepEqual(w.bySlug("beta"), beta);
+  assert.equal(w.writes().some((write) => write.id === beta.id), false);
+  // The record of an unread page is not a record without a page: the file list is not asked for.
+  assert.equal(w.fetched().includes(TREE("main")), false);
+  assert.deepEqual(w.work(), []);
+});
+
+test("a page with markup outside the set leaves its record alone while the other pages are updated and published", async () => {
+  const w = await synced();
+  const pages = edit(edit(SITE, "docs/stages/alpha.md", "Абзац альфы", "Новый абзац альфы"), "docs/reference/beta.md", "Абзац беты", "Абзац *беты*");
+  w.files = { ...w.files, ...pages };
+  const beta = w.bySlug("beta");
+  const report = await start(w);
+  assert.deepEqual([report.status, report.updated, report.published], ["failures", ["docs/stages/alpha.md"], true]);
+  assert.deepEqual(report.failures.map((failure) => failure.page), ["docs/reference/beta.md"]);
+  assert.match(report.failures[0].reason, /^docs\/reference\/beta\.md:\d+: italic/);
+  assert.deepEqual(w.bySlug("beta"), beta);
+  assert.equal(w.writes().some((write) => write.id === beta.id), false);
+  assert.deepEqual(w.work(), []);
+});
+
+test("a section that is not among the values of the site field is a failure of that page only", async () => {
+  const w = await synced();
+  // The value was renamed in Framer: the pages of that section fail, their records keep section and place.
+  w.collections[0].variables.find((variable) => variable.name === "Section").cases.find((entry) => entry.name === "Справка").name = "Справочник";
+  const pages = edit(edit(SITE, "docs/stages/alpha.md", "Абзац альфы", "Новый абзац альфы"), "docs/reference/beta.md", "Абзац беты", "Новый абзац беты");
+  w.files = { ...w.files, ...pages };
+  const beta = w.bySlug("beta");
+  const report = await start(w);
+  assert.deepEqual([report.status, report.updated, report.published], ["failures", ["docs/stages/alpha.md"], true]);
+  assert.equal(report.failures.length, 1);
+  assert.equal(report.failures[0].page, "docs/reference/beta.md");
+  assert.match(report.failures[0].reason, /^section Справка is not among the values/);
+  assert.deepEqual(w.bySlug("beta"), beta);
+  assert.equal(w.writes().some((write) => write.id === beta.id), false);
+});
+
+test("a rehearsal that reads back differently stops that page before its real record is touched", async () => {
+  const w = await synced();
+  const pages = edit(edit(SITE, "docs/stages/alpha.md", "Абзац альфы", "Новый абзац альфы"), "docs/reference/beta.md", "Абзац беты", "Новый абзац **беты**");
+  w.files = { ...w.files, ...pages, "docs/stages/gamma.md": page({ title: "Гамма", order: 4, body: "Абзац **гаммы**." }) };
+  // Framer loses the bold of this text, on any record.
+  w.spoil = ({ html }) => (/беты|гаммы/.test(html) ? html.replace(/<\/?strong>/g, "") : html);
+  const beta = w.bySlug("beta");
+  const report = await start(w);
+  assert.deepEqual([report.status, report.updated, report.created, report.published], ["failures", ["docs/stages/alpha.md"], [], true]);
+  assert.deepEqual(report.failures.map((failure) => failure.page), ["docs/reference/beta.md", "docs/stages/gamma.md"]);
+  for (const failure of report.failures) assert.match(failure.reason, /^the rehearsal on a draft record differs from the page at record\/body\/0\/runs\/0\/text; the real record is not touched$/);
+  assert.deepEqual(w.bySlug("beta"), beta);
+  assert.equal(w.bySlug("gamma"), null);
+  assert.equal(w.writes().some((write) => write.id === beta.id), false);
+  assert.deepEqual(w.work(), []);
+  // The drafts were unpublished records and are gone: the published site never showed them.
+  assert.equal([...w.live.keys()].some((slug) => WORK.test(slug)), false);
+});
+
+const variant = (...changes) => changes.reduce((text, [from, to]) => {
+  assert.equal(text.split(from).length, 2, `the settings name ${from} once`);
+  return text.replace(from, to);
+}, functionText);
+const TRIAL = [['branch: "main"', 'branch: "wiki-sync-trial"']];
+
+test("the trial build reads its own branch, its own fingerprint and links to its own branch", async () => {
+  const text = variant(...TRIAL);
+  const pages = edit(SITE, "docs/README.md", "Начало вики.", "Начало вики, [проверка](../scripts/verify.mjs).");
+  const w = world({ pages, branch: "wiki-sync-trial", text });
+  const report = await start(w, { text });
+  assert.deepEqual([report.status, report.branch, report.hash, report.created.length, report.failures], ["updated", "wiki-sync-trial", sha256(text), 4, []]);
+  assert.notEqual(report.hash, recordedFile.trim());
+  assert.ok(w.fetched().every((url) => url.startsWith(RAW("wiki-sync-trial"))));
+  assert.equal(w.bySlug("readme").body[0].children.find((run) => run.link && run.text === "проверка").link.href, "https://github.com/darkdepot/mono/blob/wiki-sync-trial/scripts/verify.mjs");
+  // The same build with the fingerprint of the main build next to it writes nothing.
+  const other = world({ pages, branch: "wiki-sync-trial" });
+  const refused = await start(other, { text });
+  assert.equal(refused.status, "hash-mismatch");
+  assertNothingWritten(other, refused);
+});
+
+test("a replacement that fails its check is undone from the copy and the other pages are published", async () => {
+  const pages = edit(edit(SITE, "docs/stages/alpha.md", "Абзац альфы", "Новый абзац альфы"), "docs/reference/beta.md", "Абзац беты", "Новый абзац беты");
+  // Two ways to fail: the trial build with the forced failure of one page, and a Framer that spoils the text.
+  const forcedText = variant(...TRIAL, ['failReplaceOf: ""', 'failReplaceOf: "docs/stages/alpha.md"']);
+  for (const [what, options, spoil] of [
+    ["forced by the settings", { branch: "wiki-sync-trial", text: forcedText }, null],
+    ["spoiled by Framer", {}, ({ call, item, html }) => (call === "patch" && item.$control__Dm3prQc13 === "alpha" ? html.replace("Новый абзац альфы", "Новый абзац альф") : html)],
+  ]) {
+    const first = variant(...TRIAL);
+    const w = options.text ? await synced(SITE, { branch: "wiki-sync-trial", text: first }) : await synced();
+    if (options.text) w.files[HASH_FILE] = `${sha256(options.text)}\n`;
+    w.files = { ...w.files, ...pages };
+    w.spoil = spoil;
+    const before = w.bySlug("alpha");
+    const report = await start(w, options);
+    assert.deepEqual([report.status, report.updated, report.restored, report.published], ["failures", ["docs/reference/beta.md"], ["alpha"], true], what);
+    assert.deepEqual(report.failures.map((failure) => failure.page), ["docs/stages/alpha.md"], what);
+    assert.match(report.failures[0].reason, /^the replacement differs from the page at record\/body\/\d[\w/]*; the record was returned from its copy$/, what);
+    // The record holds what it held before the replacement, title and address included; it is the copy now.
+    const after = w.bySlug("alpha");
+    assert.deepEqual(sameContent(after), sameContent(before), what);
+    assert.notEqual(after.id, before.id, what);
+    assert.equal(w.items.has(before.id), false, what);
+    assert.deepEqual(w.work(), [], what);
+    assert.match(wordsOf(w.bySlug("beta").body), /Новый абзац беты/, what);
+    // The spoiled text was never published: the visitor sees the old alpha and the new beta.
+    assert.deepEqual(sameContent(w.live.get("alpha")), sameContent(before), what);
+    const steps = w.writes().filter((entry) => entry.id === before.id || entry.id === after.id).map((entry) => `${entry.call} ${entry.id === before.id ? "real" : "copy"}`);
+    assert.deepEqual(steps, ["duplicate real", "patch copy", "patch real", ...(what.startsWith("spoiled") ? [] : []), "remove real", "patch copy"], what);
+  }
+});
+
+test("the main build has no forced failure: the same edit goes through", async () => {
+  const w = await synced();
+  w.files = { ...w.files, ...edit(SITE, "docs/stages/alpha.md", "Абзац альфы", "Новый абзац альфы") };
+  assert.deepEqual(outcome(await start(w)), { ...CLEAN, updated: ["docs/stages/alpha.md"] });
+});
+
+test("a copy that is left in the collection holds the publication until a later run settles it", async () => {
+  const w = await synced();
+  const pages = edit(SITE, "docs/stages/alpha.md", "Абзац альфы", "Новый абзац альфы");
+  w.files = { ...w.files, ...pages };
+  // Framer refuses to remove the copy after the replacement went through.
+  w.fault = ({ call, item }) => { if (call === "remove" && /^wiki-sync-copy-/.test(item.$control__Dm3prQc13)) throw new Error("removal refused"); };
+  const first = await start(w);
+  assert.deepEqual([first.status, first.updated, first.published, w.publishes], ["failures", [], false, 0]);
+  assert.deepEqual(first.failures.map((failure) => failure.page), ["docs/stages/alpha.md", null]);
+  assert.match(first.failures[0].reason, /^the write broke off: removal refused$/);
+  assert.match(first.failures[1].reason, /^work records are left in the collection: copy of alpha; nothing is published$/);
+  assert.equal(w.log.some((entry) => entry.call === "publish"), false);
+  const [copy] = w.work();
+  assert.match(copy.slug, /^wiki-sync-copy-alpha-\d{13}$/);
+  assert.match(copy.title, /^wiki-sync copy \d{13} Альфа$/);
+  assert.equal(copy.draft, true);
+
+  // A moment later the copy is fresh: the next run takes it for another run and writes nothing.
+  w.fault = null;
+  w.forget();
+  const second = await start(w);
+  assert.deepEqual([second.status, second.failures], ["other-run", [{ page: null, reason: OTHER_RUN }]]);
+  assertNothingWritten(w, second);
+
+  // Ten minutes later it is a leftover: the record already holds the page, the copy goes, the site is published.
+  const api = w.session("clock").api;
+  api.tree.patch(copy.id, { [control("Slug")]: copy.slug.replace(/\d{13}$/, String(Date.now() - 11 * MINUTE)) });
+  w.forget();
+  const third = await start(w);
+  assert.deepEqual(outcome(third), CLEAN);
+  assert.deepEqual([third.status, third.published, w.publishes], ["up-to-date", true, 1]);
+  assert.deepEqual(w.writes().map((entry) => `${entry.call} ${entry.id === copy.id}`), ["remove true"]);
+  await assertMatchesFiles(w, pages);
+});
+
+test("equal records with an unpublished change of the site view are published without a write", async () => {
+  const w = await synced();
+  w.otherChanges = 1;
+  const report = await start(w);
+  assert.deepEqual(outcome(report), CLEAN);
+  assert.deepEqual([report.status, report.writes, report.published, w.publishes], ["up-to-date", 0, true, 1]);
+  assert.deepEqual(w.writes(), []);
+  w.forget();
+  assertNothingWritten(w, await start(w));
+});
+
+test("a failed publication is named and the report does not call the site published", async () => {
+  const w = await synced();
+  w.files = { ...w.files, ...edit(SITE, "docs/stages/alpha.md", "Абзац альфы", "Новый абзац альфы") };
+  w.publishing.fails = "publishing is blocked";
+  const report = await start(w);
+  assert.deepEqual([report.status, report.updated, report.published, w.publishes], ["failures", ["docs/stages/alpha.md"], false, 0]);
+  assert.deepEqual(report.failures, [{ page: null, reason: "publication failed: publishing is blocked" }]);
+});
+
+test("a fingerprint that does not match, or was not read, stops the run before any page is read and before any Framer call", async () => {
+  for (const [what, recorded, status] of [["another text", `${sha256(`${functionText} `)}\n`, "hash-mismatch"], ["an empty file", "", "hash-mismatch"], ["not read", undefined, "hash-unreadable"]]) {
+    const w = await synced();
+    w.files = { ...w.files, ...edit(SITE, "docs/stages/alpha.md", "Абзац альфы", "Новый абзац альфы"), [HASH_FILE]: recorded };
+    w.otherChanges = 1;
+    const before = w.records();
+    const report = await start(w);
+    assert.equal(report.status, status, what);
+    assert.equal(report.hash, recordedFile.trim(), what);
+    assert.deepEqual(report.failures.map((failure) => failure.page), [null], what);
+    assertNothingWritten(w, report);
+    assert.deepEqual(w.records(), before, what);
+    // The whole run is one request: the fingerprint. No page list, no page, no Framer call.
+    assert.deepEqual(w.log, [{ run: report.run, call: "fetch", write: false, url: RAW("main") + HASH_FILE }], what);
+  }
+});
+
+test("a fresh work record of another run stops the run before its first write", async () => {
+  for (const kind of ["draft", "copy"]) {
+    for (const age of [0, 1000, 9 * MINUTE, -MINUTE]) {
+      const w = await synced();
+      w.files = { ...w.files, ...edit(SITE, "docs/stages/alpha.md", "Абзац альфы", "Новый абзац альфы"), "docs/stages/gamma.md": page({ title: "Гамма", order: 4 }) };
+      delete w.files["docs/reference/beta.md"];
+      w.otherChanges = 1;
+      const foreign = w.add({ slug: `wiki-sync-${kind}-alpha-${Date.now() - age}`, title: `wiki-sync ${kind} ${Date.now() - age} Альфа`, draft: true, publishedBefore: false });
+      const before = w.records();
+      const report = await start(w);
+      assert.deepEqual([report.status, report.failures], ["other-run", [{ page: null, reason: OTHER_RUN }]], `${kind} ${age}`);
+      assertNothingWritten(w, report);
+      assert.deepEqual(w.records(), before, `${kind} ${age}`);
+      assert.ok(w.items.has(foreign));
+      assert.equal(w.fetched().includes(TREE("main")), false);
+    }
+  }
+});
+
+test("work records older than ten minutes are leftovers: a draft goes, a copy gives its record back", async () => {
+  const old = Date.now() - 11 * MINUTE;
+  const pages = edit(SITE, "docs/stages/alpha.md", "Абзац альфы", "Новый абзац альфы");
+  const alphaBefore = (await expected(SITE)).get("alpha");
+  const copyOf = (w, time = old) => {
+    const made = w.session("broken").api.tree.duplicate(w.bySlug("alpha").id, "copy");
+    w.session("broken").api.tree.patch(made.id, { [control("Title")]: `wiki-sync copy ${time} Альфа`, [control("Slug")]: `wiki-sync-copy-alpha-${time}` });
+    return made.id;
+  };
+
+  // An old draft is removed and the run goes on.
+  let w = await synced();
+  const draft = w.add({ slug: `wiki-sync-draft-alpha-${old}`, title: `wiki-sync draft ${old} Альфа`, draft: true, publishedBefore: false });
+  let report = await start(w);
+  assert.deepEqual(outcome(report), CLEAN);
+  assert.deepEqual(w.writes().map((entry) => `${entry.call} ${entry.id === draft}`), ["remove true"]);
+  await assertMatchesFiles(w, SITE);
+
+  // A run broke off after it spoiled the record: the copy becomes the record again, then the page is written.
+  w = await synced();
+  let copy = copyOf(w);
+  let spoiled = w.bySlug("alpha").id;
+  w.session("broken").api.tree.patch(spoiled, { [control("Body")]: "<p>Обрывок за</p>" });
+  w.files = { ...w.files, ...pages };
+  w.forget();
+  // The page of that record fails in this run, so the record must stay as the copy held it.
+  w.files["docs/stages/alpha.md"] = edit(pages, "docs/stages/alpha.md", "Новый абзац альфы", "Новый *абзац* альфы")["docs/stages/alpha.md"];
+  report = await start(w);
+  assert.deepEqual([report.status, report.restored, report.updated, report.published], ["failures", ["alpha"], [], true]);
+  assert.deepEqual(report.failures.map((failure) => failure.page), ["docs/stages/alpha.md"]);
+  assert.equal(w.items.has(spoiled), false);
+  assert.equal(w.bySlug("alpha").id, copy);
+  assert.deepEqual(sameContent(w.bySlug("alpha")), alphaBefore);
+  assert.deepEqual(w.work(), []);
+  assert.doesNotMatch(wordsOf(w.live.get("alpha").body), /Обрывок/);
+  // With the page whole again the next run writes it.
+  w.files = { ...w.files, ...pages };
+  w.forget();
+  report = await start(w);
+  assert.deepEqual(outcome(report), { ...CLEAN, updated: ["docs/stages/alpha.md"] });
+  await assertMatchesFiles(w, pages);
+
+  // The same broken run, and the page is fine: the copy returns and the page is written in one run.
+  w = await synced();
+  copy = copyOf(w);
+  spoiled = w.bySlug("alpha").id;
+  w.session("broken").api.tree.patch(spoiled, { [control("Body")]: "<p>Обрывок за</p>" });
+  w.files = { ...w.files, ...pages };
+  w.forget();
+  report = await start(w);
+  assert.deepEqual(outcome(report), { ...CLEAN, restored: ["alpha"], updated: ["docs/stages/alpha.md"] });
+  assert.equal(report.published, true);
+  await assertMatchesFiles(w, pages);
+  // The spoiled record went before anything else was written.
+  assert.deepEqual(w.writes().slice(0, 2).map((entry) => `${entry.call} ${entry.id === spoiled ? "spoiled" : entry.id === copy ? "copy" : "other"}`), ["remove spoiled", "patch copy"]);
+
+  // The run broke off after the spoiled record was removed: only the copy is there.
+  w = await synced();
+  copy = copyOf(w);
+  w.session("broken").api.tree.remove(w.bySlug("alpha").id);
+  w.forget();
+  report = await start(w);
+  assert.deepEqual(outcome(report), { ...CLEAN, restored: ["alpha"] });
+  assert.equal(w.bySlug("alpha").id, copy);
+  await assertMatchesFiles(w, SITE);
+  assert.equal(report.published, true);
+
+  // The run broke off right after a good replacement: the record holds the page, the copy goes.
+  w = await synced();
+  copy = copyOf(w);
+  w.forget();
+  report = await start(w);
+  assert.deepEqual(outcome(report), CLEAN);
+  assert.deepEqual(w.writes().map((entry) => `${entry.call} ${entry.id === copy}`), ["remove true"]);
+  await assertMatchesFiles(w, SITE);
+});
+
+test("a site the run cannot work with stops it before any write", async () => {
+  const cases = [
+    ["no collection", (w) => { w.collections[0].name = "Wiki Trial"; }, /0 collections named Wiki/],
+    ["two collections", (w) => { w.collections.push({ ...structuredClone(w.collections[0]), id: "colWiki02" }); }, /2 collections named Wiki/],
+    ["no Summary field", (w) => { w.collections[0].variables = w.collections[0].variables.filter((variable) => variable.name !== "Summary"); }, /lacks the fields: summary/],
+    ["Section is a text field", (w) => { w.collections[0].variables.find((variable) => variable.name === "Section").type = "string"; }, /lacks the fields: section/],
+    ["the text field holds Markdown", (w) => { w.collections[0].variables.find((variable) => variable.name === "Body").contentType = "markdown"; }, /lacks the fields: body/],
+    ["publishing is blocked", (w) => { w.publishing.status = "blocked"; }, /publishing is blocked/],
+    ["no right to publish", (w) => { w.publishing.status = "unavailable"; }, /publishing is unavailable/],
+    ["the target is staging", (w) => { w.publishing.target = "staging"; }, /target staging/],
+  ];
+  for (const [what, change, reason] of cases) {
+    const w = await synced();
+    w.files = { ...w.files, ...edit(SITE, "docs/stages/alpha.md", "Абзац альфы", "Новый абзац альфы") };
+    change(w);
+    const report = await start(w);
+    assert.equal(report.status, "site-unreadable", what);
+    assert.match(report.failures[0].reason, reason, what);
+    assertNothingWritten(w, report);
+  }
+});
+
+test("a test argument next to the real Framer API stops a run before the first call", async () => {
+  const real = await synced();
+  const stand = await synced();
+  for (const w of [real, stand]) w.files = { ...w.files, ...edit(SITE, "docs/stages/alpha.md", "Абзац альфы", "Новый абзац альфы") };
+  const session = stand.session("stand-in");
+  const { api, fetch } = real.session("real");
+  for (const given of [{ api }, { api, fetch }]) {
+    const report = await build(given).fn({ mode: "run", api: session.api, fetch: session.fetch });
+    assert.equal(report.status, "test-argument-in-framer");
+    assert.equal(report.failures.length, 1);
+    assert.equal(report.writes, 0);
+    assert.deepEqual([real.log, stand.log], [[], []]);
+  }
+  // Without the argument the same names run the real thing.
+  const report = await build({ api, fetch }).fn();
+  assert.deepEqual(outcome(report), { ...CLEAN, updated: ["docs/stages/alpha.md"] });
+  assert.deepEqual(stand.log, []);
+  // And where neither Framer nor the network is there, the run says so.
+  assert.equal((await build().fn()).status, "no-framer");
+});
+
+// Lets the held answers go one at a time, in the order `pick` chooses, until every run ends.
+async function drive(w, running, pick, eachStep = () => {}) {
+  let open = running.length;
+  const reports = [];
+  running.forEach((run, at) => run.then((report) => { reports[at] = report; open--; }));
+  for (let idle = 0; open > 0;) {
+    await tick();
+    if (w.queue.length === 0) { assert.ok(++idle < 1000, "the runs wait for nothing"); continue; }
+    idle = 0;
+    w.queue.splice(pick(w.queue), 1)[0].release();
+    await tick();
+    eachStep();
+  }
+  return reports;
+}
+
+test("two runs with mixed steps put no foreign text into a real record, and the next run brings the collection to the files", async () => {
+  const before = { ...SITE, "docs/stages/delta.md": page({ title: "Дельта", order: 5, body: "Абзац дельты." }) };
+  const { "docs/stages/delta.md": gone, ...kept } = before;
+  const after = {
+    ...edit(edit(edit(kept, "docs/workflow.md", "- первый пункт\n- второй пункт", "1. первый пункт\n2. второй пункт"), "docs/stages/alpha.md", "Абзац альфы", "Новый абзац альфы"), "docs/reference/beta.md", "echo one", "echo three"),
+    "docs/stages/gamma.md": page({ title: "Гамма", section: "Этапы", order: 4, body: "Абзац гаммы.\n\n```sh\necho gamma\n```" }),
+  };
+  const old = await expected(before);
+  const fresh = await expected(after);
+  // Every text a real record may hold at any moment: what its file held before or holds now.
+  const allowed = new Set([...old.values(), ...fresh.values()].map((record) => JSON.stringify(record)));
+
+  // The schedules: strict turns, and a number of mixed orders from a fixed seed.
+  const turns = () => { let last = "B"; return (queue) => { const next = queue.findIndex((held) => held.run !== last); const at = next < 0 ? 0 : next; last = queue[at].run; return at; }; };
+  const seeded = (seed) => { let state = seed; return (queue) => { state = (state * 1103515245 + 12345) % 2147483648; return state % queue.length; }; };
+  const schedules = [["strict turns", turns], ...Array.from({ length: 24 }, (_, n) => [`seed ${n + 1}`, () => seeded(n + 1)])];
+  let mixedRuns = 0;
+  for (const [what, schedule] of schedules) {
+    const w = await synced(before);
+    w.files = { ...after, [HASH_FILE]: w.files[HASH_FILE] };
+    w.held = true;
+    const running = [start(w, { name: "A" }), start(w, { name: "B" })];
+    // First both runs pass the check for another run: each is let go until it waits for
+    // its first record read, which comes after the check and before its first write.
+    const passed = new Set();
+    const mixed = schedule();
+    const pick = (queue) => {
+      for (const run of ["A", "B"]) {
+        if (passed.has(run)) continue;
+        const mine = queue.findIndex((held) => held.run === run);
+        if (mine < 0) continue;
+        if (queue[mine].label === "serialize") { passed.add(run); continue; }
+        return mine;
+      }
+      return mixed(queue);
+    };
+    const [a, b] = await drive(w, running, pick, () => {
+      for (const record of w.real()) assert.ok(allowed.has(JSON.stringify(sameContent(record))), `${what}: the record ${record.slug} holds a text that is in no file: ${wordsOf(record.body)}`);
+    });
+    w.held = false;
+
+    // Both passed the check before the first work record of either was written.
+    const firstWrite = w.log.findIndex((entry) => entry.write);
+    for (const run of ["A", "B"]) {
+      const check = w.log.findIndex((entry) => entry.run === run && entry.call === "status");
+      assert.ok(check >= 0 && check < firstWrite, `${what}: ${run} passed the check before the first write`);
+      assert.ok(w.writes(run).length > 0, `${what}: ${run} wrote`);
+    }
+    // The steps were mixed: the writes of one run stand between the writes of the other.
+    const order = w.writes().map((entry) => entry.run).join("").replace(/(.)\1+/g, "$1");
+    if (order.length > 3) mixedRuns++;
+    // Each run ended clean or named its failure.
+    for (const report of [a, b]) {
+      assert.notEqual(report.status, "other-run", what);
+      if (report.failures.length === 0) assert.match(report.status, /^(updated|up-to-date)$/, what);
+      else {
+        assert.equal(report.status, "failures", what);
+        for (const failure of report.failures) assert.ok(typeof failure.reason === "string" && failure.reason.length > 20, what);
+        // A run that names a failure about work records did not publish.
+        if (report.failures.some((failure) => /work records are left/.test(failure.reason))) assert.equal(report.published, false, what);
+      }
+    }
+    // What was published holds no text that is in no file either.
+    for (const record of w.live?.values() ?? []) assert.ok(allowed.has(JSON.stringify(sameContent(record))), `${what}: published ${record.slug}`);
+
+    // The next single run: if a work record is left it is fresh and holds the run, so the
+    // runs must have left none; the run brings the collection to the files.
+    assert.deepEqual(w.work().map((record) => record.slug), [], what);
+    w.forget();
+    const next = await start(w);
+    assert.deepEqual(next.failures, [], what);
+    await assertMatchesFiles(w, after);
+    assert.deepEqual(new Map([...w.live].map(([slug, record]) => [slug, sameContent(record)])), fresh, what);
+    w.forget();
+    const last = await start(w);
+    assert.deepEqual([last.status, last.writes, last.published], ["up-to-date", 0, false], what);
+    assertNothingWritten(w, last);
+  }
+  assert.ok(mixedRuns >= 20, `the writes of the two runs were mixed in ${mixedRuns} of ${schedules.length} schedules`);
+  assert.equal(typeof gone, "string");
+});
+
+test("a second run that starts while the first is at work stops and leaves the first to finish", async () => {
+  const w = await synced();
+  const pages = { ...edit(SITE, "docs/stages/alpha.md", "Абзац альфы", "Новый абзац альфы"), "docs/stages/gamma.md": page({ title: "Гамма", order: 4 }) };
+  w.files = { ...w.files, ...pages };
+  w.held = true;
+  const running = [start(w, { name: "A" }), start(w, { name: "B" })];
+  // A goes alone until its first work record is in the collection, then B gets its turns.
+  const firstWork = () => w.log.some((entry) => entry.write);
+  const [a, b] = await drive(w, running, (queue) => {
+    const want = firstWork() ? "B" : "A";
+    const at = queue.findIndex((held) => held.run === want);
+    return at < 0 ? 0 : at;
+  });
+  assert.deepEqual([b.status, b.failures, b.writes, b.published], ["other-run", [{ page: null, reason: OTHER_RUN }], 0, false]);
+  assert.deepEqual(w.writes("B"), []);
+  assert.deepEqual(outcome(a), { ...CLEAN, updated: ["docs/stages/alpha.md"], created: ["docs/stages/gamma.md"] });
+  assert.equal(a.published, true);
+  w.held = false;
+  await assertMatchesFiles(w, pages);
+});
+
 test("the function reads no outside name beyond the language, the Framer API, the network and crypto", async () => {
-  const { fn, seen } = build();
-  const report = await fn();
-  assert.equal(report.status, "reconcile-not-connected");
   const pages = { ...wikiTexts() };
   for (const name of Object.keys(ALLOWED_MARKUP)) pages[`docs/allowed/a-${name}.md`] = page({ body: sample("allowed", name).replace(/\]\((?!https:)/g, "](../") });
   for (const name of Object.keys(FORBIDDEN_MARKUP)) pages[`docs/forbidden/f-${name}.md`] = page({ body: sample("forbidden", name) });
-  const result = await fn({ mode: "convert", pages });
+  // The transfer alone needs crypto for the fingerprint and asks whether the Framer API is there.
+  const alone = build();
+  const result = await alone.fn({ mode: "convert", pages });
   assert.equal(result.pages.filter((entry) => entry.ok).length, 20 + Object.keys(ALLOWED_MARKUP).length);
   assert.equal(result.pages.filter((entry) => !entry.ok).length, Object.keys(FORBIDDEN_MARKUP).length);
-  assert.deepEqual([...seen].filter((name) => !LANGUAGE_NAMES.includes(name) && !OUTSIDE_NAMES.includes(name)), []);
-  // This part needs crypto for its own fingerprint and asks whether the Framer API is there.
-  assert.deepEqual([...seen].filter((name) => OUTSIDE_NAMES.includes(name)).sort(), ["api", "crypto"]);
+  assert.deepEqual([...alone.seen].filter((name) => !LANGUAGE_NAMES.includes(name)).sort(), ["api", "crypto"]);
+
+  // A whole run: every page created, one edited, one replaced with a forced return from the
+  // copy, one removed, and nothing but the Framer API, the network and crypto was read.
+  const w = world({ pages });
+  const session = w.session("names");
+  const whole = build({ api: session.api, fetch: session.fetch });
+  const first = await whole.fn();
+  assert.equal(first.created.length, 20 + Object.keys(ALLOWED_MARKUP).length);
+  assert.equal(first.failures.length, Object.keys(FORBIDDEN_MARKUP).length);
+  delete w.files["docs/glossary.md"];
+  w.files["docs/workflow.md"] = `${w.files["docs/workflow.md"]}\nЕщё один абзац.\n`;
+  w.spoil = ({ call, html }) => (call === "patch" ? html.replace("Ещё один абзац.", "Ещё один.") : html);
+  const second = await whole.fn();
+  assert.deepEqual([second.restored, second.failures.length > Object.keys(FORBIDDEN_MARKUP).length], [["workflow"], true]);
+  assert.deepEqual([...whole.seen].filter((name) => !LANGUAGE_NAMES.includes(name)).sort(), OUTSIDE_NAMES);
+  // Every language name on the list is one the function really reads.
+  assert.deepEqual(LANGUAGE_NAMES.filter((name) => !whole.seen.has(name) && !alone.seen.has(name)), []);
 });
