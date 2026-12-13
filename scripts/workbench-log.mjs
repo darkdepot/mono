@@ -166,8 +166,8 @@ function reconcileWrites(writes, uncertain, op, data, pages, launch) {
 // apply to that turn. These may revoke, never grant, a child's permission.
 export function parentReads(events, read, instructions) {
   const calls = new Map(), turns = [];
-  const relevant = new Set(['get_team', 'get_project', 'get_issue', 'get_document']);
-  let started = false, observations = [];
+  const relevant = new Set(['get_team', 'get_project', 'get_issue', 'get_document', 'save_issue', 'list_comments']);
+  let started = read === null, observations = [];
   for (const event of events) {
     if (event === instructions[turns.length]) {
       turns.push(observations);
@@ -176,10 +176,10 @@ export function parentReads(events, read, instructions) {
     if (event.id === read) started = true;
     if (event.name?.startsWith(linear) && relevant.has(event.name.slice(linear.length))) calls.set(event.id, event);
     const call = calls.get(event.tool_use_id);
-    if (!started || !call || event.is_error) continue;
+    if (!started || !call) continue;
     let data;
-    try { data = JSON.parse(resultText(event.content)); } catch { continue; }
-    if (!failedResponse(data)) observations.push([call.name.slice(linear.length), call.input, data]);
+    try { data = JSON.parse(resultText(event.content)); } catch { /* revoke the exact failed read */ }
+    observations.push([call.name.slice(linear.length), call.input, event.is_error || failedResponse(data) ? null : data]);
   }
   return { turns, concurrent: observations };
 }
@@ -230,10 +230,11 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
         continue;
       }
       const previous = earlier.get(event.tool_use_id);
-      if (previous && !event.is_error) {
+      if (previous) {
         let data;
-        try { data = JSON.parse(resultText(event.content)); } catch { continue; }
-        if (!failedResponse(data)) scope.outside(previous.name.slice(linear.length), previous.input, data, started);
+        try { data = JSON.parse(resultText(event.content)); } catch { /* failed read */ }
+        scope.outside(previous.name.slice(linear.length), previous.input,
+          event.is_error || failedResponse(data) ? null : data, started);
         continue;
       }
       const call = pending.get(event.tool_use_id) ?? writes.get(event.tool_use_id);
@@ -256,6 +257,10 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
         if (id === 'qa' && ready() && ['get_issue', 'list_comments'].includes(op)) {
           scope.invalidateRead(op);
           failedReads.add(op);
+          continue;
+        }
+        if (parent && (call.reference || ready()) && ['get_project', 'get_issue', 'get_document', 'get_team'].includes(op)) {
+          scope.outside(op, call.input, null);
           continue;
         }
         throw new Error('Linear отказал. Сверьте результат чтением без повторной записи');
@@ -364,8 +369,18 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
 
 // Confirmation must use the actual read-backs from this tester, after the
 // last write. The publication gate separately compares report and video bytes.
-export function verifyReadback(events, { commentId, attachmentId, body }, launch) {
+export function verifyReadback(events, { commentId, attachmentId, body }, launch, independent = [], target = {}) {
   let resources = false, asset, pages = commentPages();
+  function matchesResources(data) {
+    if (!data || !listedResources(data)) return false;
+    if (!launch.mainVideo) return true;
+    const title = launch.mainVideo.split('/').at(-1);
+    const matches = data.attachments.filter(a => a.title === title || a.id === attachmentId);
+    if (matches.length !== 1 || matches[0].title !== title || !uuid(attachmentId) ||
+        matches[0].id !== attachmentId || !sameAsset(asset, matches[0].url)) return false;
+    asset ??= matches[0].url.split('?', 1)[0];
+    return true;
+  }
   const pending = new Map();
   for (const event of events) {
     if (event.type === 'instruction') {
@@ -392,15 +407,23 @@ export function verifyReadback(events, { commentId, attachmentId, body }, launch
       continue;
     }
     if (op === 'list_comments') pages.append(input, data);
-    if (op === 'get_issue' && listedResources(data)) {
-      if (!launch.mainVideo) {
-        resources = true;
-        continue;
-      }
-      const matches = data?.attachments?.filter(a => a.title === launch.mainVideo.split('/').at(-1));
-      resources = matches?.length === 1 && uuid(attachmentId) && matches[0].id === attachmentId && sameAsset(asset, matches[0].url);
+    if (op === 'get_issue') resources = matchesResources(data);
+  }
+  let independentPages;
+  for (const [op, args, data] of independent) {
+    if (op === 'get_issue' && [target.issue, target.issueId].includes(args.id)) {
+      need(matchesResources(data), 'противоречие в независимом чтении ресурсов QA');
+    }
+    if (op === 'list_comments' && target.issueId && args.issueId === target.issueId) {
+      independentPages ??= commentPages();
+      need(data && Array.isArray(data.comments) && data.comments.every(item =>
+        item.id !== commentId || (item.parentId == null && item.body === body)), 'противоречие в чтении комментария QA');
+      independentPages.append(args, data);
     }
   }
-  const reports = [...pages.items.values()].filter(value => value.includes(launch.id));
-  need(pages.complete() && reports.length === 1 && pages.items.get(commentId) === body && resources, 'нет однозначного обратного чтения публикации QA');
+  for (const list of [pages, independentPages].filter(Boolean)) {
+    const reports = [...list.items.values()].filter(value => value.includes(launch.id));
+    need(list.complete() && reports.length === 1 && list.items.get(commentId) === body && resources,
+      'нет однозначного обратного чтения публикации QA');
+  }
 }

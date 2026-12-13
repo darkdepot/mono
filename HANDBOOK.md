@@ -2653,6 +2653,9 @@ Each continuation inherits those revocations. Check the parent's latest
 team, project, issue and document evidence before acting and at completion,
 including the independent QA read-back. A parent read cannot supply the
 helper's own proof of access.
+An explicit read refusal invalidates the affected evidence. Linear scouts
+also check their stage and the coordinator. A creation receipt binds both
+identifiers but does not replace the required read.
 QA must reread comments and issue resources even for a pass without video.
 In Workbench both forms of QA report require a successful SubagentHandback
 receipt before publication. A pause needs a separate continuation.

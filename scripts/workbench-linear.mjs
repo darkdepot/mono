@@ -108,6 +108,9 @@ export function linearScope(target, role, launch, publicationBody) {
   const otherComments = new Set(), otherProjects = new Set(), otherIssues = new Set(), otherDocuments = new Set();
   const issues = new Map(), documents = new Set(), comments = new Map(), labels = new Set();
   const threads = new Map();
+  // Keep even an early negative reply indexed by its short key. A
+  // subsequent UUID read can be the first time that key becomes known.
+  const rejectedProjects = new Set();
   // Both logs constrain identity. Only own reads add entries to issues
   // and documents, which are the grants consulted by the write checks.
   const issueKeys = new Map(), issueIds = new Map();
@@ -116,15 +119,16 @@ export function linearScope(target, role, launch, publicationBody) {
     issueIds.set(target.issue, target.issueId);
   }
   const validTeam = data => data.id === team && data.key === 'MONO' && (!data.url || local(data.url, 'team'));
-  function validIssue(a, data) {
-    if (!issueKey(data.id) || !uuid(data.uuid) || ![data.id, data.uuid].includes(a.id) ||
-        data.projectId !== project || data.teamId !== team || !local(data.url, 'issue') ||
+  function bindIssue(data) {
+    if (!issueKey(data.id) || !uuid(data.uuid) ||
         (issueKeys.has(data.uuid) && issueKeys.get(data.uuid) !== data.id) ||
         (issueIds.has(data.id) && issueIds.get(data.id) !== data.uuid)) return false;
     issueKeys.set(data.uuid, data.id);
     issueIds.set(data.id, data.uuid);
     return true;
   }
+  const validIssue = (a, data) => [data.id, data.uuid].includes(a.id) &&
+    data.projectId === project && data.teamId === team && local(data.url, 'issue') && bindIssue(data);
   const validDocument = (a, data) => uuid(data.id) && (!uuid(a.id) || data.id === a.id) &&
     local(data.url, 'document') && (data.projectId ?? data.project?.id) === project &&
     (!has(data, 'projectId') || data.projectId === project) && (!data.project?.id || data.project.id === project);
@@ -163,6 +167,7 @@ export function linearScope(target, role, launch, publicationBody) {
   };
   const checkProject = (data, initial) => {
     need(uuid(data.uuid) && projectKey(data.id) && local(data.url, 'project'));
+    need(!rejectedProjects.has(data.id) && !rejectedProjects.has(data.uuid), 'противоречие при чтении проекта');
     if (initial) {
       project = data.uuid;
       key = data.id;
@@ -308,8 +313,8 @@ export function linearScope(target, role, launch, publicationBody) {
         need(data.uuid === project && projectKey(data.id) && (!key || data.id === key) && local(data.url, 'project'));
         if (has(data, 'teams')) need(data.teams.some(t => t.id === team));
       } else if (op === 'save_issue') {
-        need(issueKey(data.id) && uuid(data.uuid) && (!a.id || (data.uuid === a.id && data.id === issues.get(a.id))) &&
-          data.projectId === project && local(data.url, 'issue'));
+        need((!a.id || (data.uuid === a.id && data.id === issues.get(a.id))) &&
+          data.projectId === project && local(data.url, 'issue') && bindIssue(data));
       } else if (op !== 'prepare_attachment_upload' && op !== 'save_project') {
         need(uuid(data.id) && (!has(a, 'id') || data.id === a.id));
         if (op === 'save_document') need(local(data.url, 'document'));
@@ -413,18 +418,40 @@ export function linearScope(target, role, launch, publicationBody) {
   // Retain only enough information about other assignments to skip
   // their completed history. Never skip a proposed action.
   function outside(op, a, data, current = true) {
+    if (!data) {
+      if (!current) return;
+      if (op === 'get_team') need(!['MONO', team].includes(a.query), 'отказ чтения команды');
+      if (op === 'get_project') {
+        rejectedProjects.add(a.query);
+        need(a.query !== project && a.query !== key, 'отказ повторного чтения проекта');
+      }
+      if (op === 'get_issue') {
+        foreignIssue(a, {});
+        need(!target.issueId || ![target.issueId, target.issue].includes(a.id), 'отказ чтения задачи');
+      }
+      if (op === 'get_document') foreignDocument(a, {});
+      return;
+    }
     if (op === 'get_team') {
       if (current && (['MONO', team].includes(a.query) || data.id === team)) need(validTeam(data));
     } else if (op === 'get_project') {
-      if (current && project && (a.query === project || (key && a.query === key) || data.uuid === project)) {
+      if (current && project && (a.query === project || (key && (a.query === key || data.id === key)) || data.uuid === project)) {
         checkProject(data, false);
-      } else if (data.uuid !== project && uuid(data.uuid) && [data.id, data.uuid].includes(a.query)) {
-        otherProjects.add(data.uuid);
+        need(!projectKey(a.query) || a.query === data.id);
+        need(!uuid(a.query) || a.query === data.uuid);
+      } else {
+        if (current) for (const ref of [data.id, a.query]) if (projectKey(ref)) rejectedProjects.add(ref);
+        if (data.uuid !== project && uuid(data.uuid) && [data.id, data.uuid].includes(a.query)) otherProjects.add(data.uuid);
       }
+    } else if (op === 'save_issue') {
+      if (data.projectId === project && local(data.url, 'issue')) need(bindIssue(data));
     } else if (op === 'get_issue') {
       if (current && !validIssue(a, data)) {
         foreignIssue(a, data);
         need(!target.issueId || !(foreignIssueRefs.has(target.issueId) || foreignIssueRefs.has(target.issue)));
+      } else if (qa && current && data.uuid === target.issueId && has(data, 'attachments')) {
+        if (!listedResources(data)) resourcesRead = false;
+        else for (const resource of data.attachments) seenAssets.add(resource.title);
       } else if (uuid(data.uuid) && data.uuid !== target.issueId && !issues.has(data.uuid)) otherIssues.add(data.uuid);
     } else if (op === 'get_document' && !validDocument(a, data)) {
       // A slug can identify the same UUID. Only overlapping reads can

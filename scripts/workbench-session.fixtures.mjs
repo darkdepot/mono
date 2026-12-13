@@ -202,6 +202,17 @@ for (const profile of ['claude', 'claude-depot']) {
     write(log, f.logs(nested, 'b1', scout));
     write(f.base('b1') + '.meta.json', { ...meta, finished: true });
     ok(f.after(scout, 'b1', 'scout'));
+    for (const source of [f.parent, f.child]) {
+      source.push(use('new-owner', linear + 'get_project', { query: record.id }), answer('new-owner', { ...record, teams: [{ id: other }] }));
+      f.sync();
+      refused(f.after(scout, 'b1', 'scout'), /цель|противоречие/, 1);
+      write(log, f.logs(nested.slice(0, -1), 'b1', scout));
+      refused(f.hookRun(nested.at(-2), {}, scout, 'b1'), /цель|противоречие/);
+      source.splice(-2);
+      f.sync();
+      write(log, f.logs(nested, 'b1', scout));
+      ok(f.after(scout, 'b1', 'scout'));
+    }
     nested.push(use('write', linear + 'save_comment', { projectId: project }));
     write(log, f.logs(nested, 'b1', scout));
     refused(f.hookRun(nested.at(-1), {}, scout, 'b1'), /разрешений/);
@@ -722,7 +733,23 @@ for (const profile of ['claude', 'claude-depot']) {
       assert.notEqual(confirm().status, 0, 'parent disagrees with the QA issue identity');
       f.parent.splice(-2);
     }
-    f.parent.push(use('independent', linear + 'get_issue', { id: task.id }), answer('independent', task));
+    for (const attachments of [[], [attachment, { ...attachment, id: other }], [{ ...attachment, id: other }],
+      [{ ...attachment, url: 'https://uploads.linear.app/elsewhere' }], [attachment, { id: other }]]) {
+      f.parent.push(use('resources-after', linear + 'get_issue', { id: issue }), answer('resources-after', { ...task, attachments }));
+      f.sync();
+      assert.notEqual(confirm().status, 0, 'parent disagrees with attachment proof');
+      f.parent.splice(-2);
+    }
+    f.parent.push(use('independent', linear + 'get_issue', { id: task.id }),
+      answer('independent', { ...task, attachments: [{ ...attachment, url: assetUrl + '?rotated' }] }));
+    for (const list of [[], [{ ...saved, body: 'changed' }], [saved, { ...saved, id: issue }]]) {
+      f.parent.push(use('parent-list', linear + 'list_comments', { issueId: issue }),
+        answer('parent-list', { comments: list, hasNextPage: false }));
+      f.sync();
+      assert.notEqual(confirm().status, 0, 'parent disagrees with the report');
+      f.parent.splice(-2);
+    }
+    f.parent.push(use('parent-list', linear + 'list_comments', { issueId: issue }), answer('parent-list', comments));
     f.sync();
     ok(confirm());
     assert.equal(f.stats.writes, 3);
@@ -995,14 +1022,14 @@ test('parallel reads of the assigned issue and its project support either reply 
 test('another project read is isolated, a reconnect revokes earlier parent and child proof', t => {
   const f = fixture(t, 'claude');
   const save = () => f.run([wb, 'before', ...f.before, '--tool', linear + 'save_issue'], { project, team });
-  f.parent.splice(-2, 0, use('earlier', linear + 'get_project', { query: other }), answer('earlier', { ...record, uuid: other }));
+  f.parent.splice(-2, 0, use('earlier', linear + 'get_project', { query: other }), answer('earlier', { ...record, id: 'P-MONO-2', uuid: other }));
   f.parent.splice(-2, 0, use('other-comments', linear + 'list_comments', { projectId: other }),
     answer('other-comments', { comments: [{ id: issue, body: 'foreign' }], hasNextPage: false }));
   f.parent.splice(-1, 0, use('parallel-issue', linear + 'get_issue', { id: task.id }));
   f.parent.push(answer('parallel-issue', { ...task, projectId: null }),
     use('edit-foreign', linear + 'save_comment', { id: issue, body: 'updated' }), answer('edit-foreign', { id: issue }),
     use('earlier-write', linear + 'save_comment', { projectId: other }), answer('earlier-write', { id: issue }),
-    use('parallel', linear + 'get_project', { query: other }), answer('parallel', { ...record, uuid: other }),
+    use('parallel', linear + 'get_project', { query: other }), answer('parallel', { ...record, id: 'P-MONO-2', uuid: other }),
     use('parallel-save', linear + 'save_comment', { projectId: other }), answer('parallel-save', { id: issue }));
   f.sync();
   ok(save());
@@ -1300,3 +1327,71 @@ for (const profile of ['claude', 'claude-depot']) test(profile + ' parent and st
   f.sync();
   refused(f.after(), /цель|противоречие/, 1);
 });
+
+for (const profile of ['claude', 'claude-depot']) {
+  test(profile + ' a created issue fixes both identifiers without granting an edit', t => {
+    const f = fixture(t, profile);
+    f.parent.push(f.call);
+    f.action(use('check', linear + 'get_project', { query: project }), record);
+    f.action(use('create', linear + 'save_issue', { team, project, title: 'test' }), task);
+    f.action(use('early', linear + 'save_issue', { id: issue }), null, /цель/);
+    for (const [id, change] of [[task.id, { uuid: other }], [issue, { id: 'MONO-2' }]]) {
+      const conflicting = { ...task, ...change };
+      f.child.push(use('reread', linear + 'get_issue', { id }), answer('reread', conflicting));
+      f.action(use('edit', linear + 'save_issue', { id: conflicting.uuid }), null, /цель|противоречие/);
+      f.action(use('link', linear + 'save_comment', { issueId: conflicting.uuid }), null, /цель|противоречие/);
+      f.child.splice(-2);
+    }
+    f.action(use('matched', linear + 'get_issue', { id: task.id }), task);
+    f.action(use('edit', linear + 'save_issue', { id: issue, title: 'test' }), task);
+    f.finish();
+    ok(f.after());
+  });
+
+  test(profile + ' refusals revoke the named target before and after continuation', t => {
+    const f = fixture(t, profile);
+    f.parent.push(f.call);
+    f.action(use('check', linear + 'get_project', { query: project }), record);
+    for (const resume of [false, true]) {
+      if (resume) f.finish();
+      for (const query of [project, record.id, other]) for (const response of [
+        { ...answer('retry', {}), is_error: true }, answer('retry', { error: 'denied' }),
+        { ...answer('retry', {}), content: 'unreadable' },
+      ]) {
+        const start = f.parent.length;
+        f.parent.push(use('retry', linear + 'get_project', { query }), response);
+        if (resume) {
+          f.parent.push(use('resume', 'SendMessage', { to: f.agent, message: 'continue' }),
+            answer('resume', { success: true, resumedAgentId: f.agent }));
+          f.child.push({ type: 'user', message: { content: 'continue' } });
+        }
+        const call = use('edit', linear + 'save_comment', { projectId: project });
+        f.child.push(call);
+        f.sync();
+        const result = f.hookRun(call);
+        if (query === other) ok(result);
+        else refused(result, /цель|отказ|чтени/);
+        f.child.splice(resume ? -2 : -1);
+        f.parent.splice(start);
+      }
+    }
+  });
+
+  test(profile + ' project UUID and key must agree in either response order', t => {
+    const f = fixture(t, profile);
+    const args = [...f.before];
+    args[3] = JSON.stringify({ projectId: project });
+    const byId = f.parent.pop();
+    f.parent.at(-1).input.query = project;
+    f.parent.push(use('alias', linear + 'get_project', { query: record.id }));
+    const first = f.parent.length;
+    for (const reversed of [false, true]) for (const conflict of [true, false]) {
+      const pair = [byId, answer('alias', conflict ? { ...record, uuid: other } : record)];
+      f.parent.splice(first, 2, ...(reversed ? pair.reverse() : pair));
+      f.sync();
+      const result = f.run([wb, 'before', ...args, '--tool', linear + 'save_comment'], { projectId: project });
+      if (conflict) refused(result, /цель|противоречие/, 1);
+      else ok(result);
+    }
+  });
+}

@@ -276,12 +276,19 @@ function linked(ctx, entry, expected) {
   const stage = Object.values(ctx.bundle.roles).find(r => r.helpers.includes(role.name));
   need(stage, 'помощник не принадлежит этапу');
   const caller = child(ctx, meta.parentAgentId, stage.name, 1);
-  const { target } = linked(ctx, caller, expected);
+  const { target, observations: rootReads } = linked(ctx, caller, expected);
   proof(ctx, caller);
   deliveries(ctx.main, exactCall(ctx.main, caller.meta.toolUseId).call, caller, false);
   const { call, prior } = exactCall(caller.log, meta.toolUseId);
   helper(call, role, true);
-  return { target: replay(prior, { ...caller, bundle: ctx.bundle, target, complete: true }), call, parent: caller.log };
+  const usesLinear = role.tools.some(tool => tool.startsWith('mcp__linear__'));
+  const assigned = replay(prior, { ...caller, ...(usesLinear && rootReads), bundle: ctx.bundle, target, complete: true });
+  if (!usesLinear) return { target: assigned, call, parent: caller.log };
+  const observations = parentReads(caller.log.events, null, [call, ...continuations(caller.log, call, entry.agent)]);
+  // A scout has two ancestors. Keep the stage's own observations and
+  // recheck the coordinator even when the stage has not yet resumed.
+  observations.concurrent.push(...rootReads.turns.flat(), ...rootReads.concurrent);
+  return { target: assigned, call, parent: caller.log, observations };
 }
 
 function checkQa(ctx, entry, call, current, expectedLaunch, publication) {
@@ -332,7 +339,7 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
   }
   deliveries(parent, call, entry, !current);
   if (!current) finished(parent, call, entry);
-  if (publication) verifyReadback(events, publication, launch);
+  if (publication) verifyReadback(events, publication, launch, observations.concurrent, target);
   if (current && ['Agent', 'Task'].includes(current.call.name)) uniqueDefinition(ctx, current.call.input.subagent_type);
   closedInstall();
   return { ...verified, path: entry.path, call: entry.meta.toolUseId, target };
@@ -377,9 +384,9 @@ function launch(ctx, options, route) {
     const stage = Object.values(bundle.roles).find(r => r.helpers.includes(role.name));
     const caller = child(ctx, options.caller, stage.name, 1);
     proof(ctx, caller);
-    const { target, call } = linked(ctx, caller);
+    const { target, call, observations } = linked(ctx, caller);
     deliveries(ctx.main, call, caller, false);
-    replay(caller.log.events, { ...caller, bundle, target, complete: true });
+    replay(caller.log.events, { ...caller, ...observations, bundle, target, complete: true });
     available(caller.log, role, true);
   }
 }
