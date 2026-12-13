@@ -25,7 +25,7 @@ sources:
 | --- | --- |
 | [`artifact-contracts.md`](../../references/artifact-contracts.md) | Общие правила и ссылки на требования к документам |
 | [`contracts/project.md`](../../references/contracts/project.md) | Что должно быть в проекте |
-| [`contracts/prd.md`](../../references/contracts/prd.md) | Как фиксировать требования к продукту |
+| [`contracts/prd.md`](../../references/contracts/prd.md) | Как записывать требования к продукту |
 | [`contracts/tech-spec.md`](../../references/contracts/tech-spec.md) | Как описывать техническое решение |
 | [`contracts/issue.md`](../../references/contracts/issue.md) | Как задать границы одной задачи |
 
