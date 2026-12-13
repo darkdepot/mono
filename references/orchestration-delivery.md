@@ -506,7 +506,8 @@ fast path accepts a fixed head on this run. No orchestrator step: the worker req
 `workerVerification` ([HANDBOOK](../HANDBOOK.md#host-verification)). The collector uses native subscriptions
 for the pinned review roles. The record marks «одна семья» if both roles share
 a family. A logged-out CLI whose role has to run gives `not-reviewed` (the checker
-runs only for P0/P1 findings of a `risky` task; elsewhere findings stand as the
+runs for P0/P1 findings of a `risky` task and urgent managed on-demand bot
+remarks even on the fast path. Elsewhere findings stand as the
 reviewer reported them and unchecked P2/P3 leave as successors). The Claude login refreshes itself
 on the host (before each Claude role and from the watcher); a role failed on it
 reads «вход Claude истёк или не найден» and gets one refresh and one relaunch.

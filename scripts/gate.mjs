@@ -20,8 +20,8 @@ import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHo
 export { reviewEnvironment } from "./model-environment.mjs";
 import { packDefaults, readBaseConfig } from './settings.mjs';
 import { readPrIssueComments, readPrPublications, SHIP_MARKER, urgentRemark } from './pr-publications.mjs';
-import { greenShipHistory, lateRemarks, verifiesRemarkFix, commentId, isShipReply, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
-import { GREPTILE_CHECK, GREPTILE_WINDOW_MS, greptileAuthor, greptileAppCheck, greptileModeAtBase, checkName, greptilePublications,
+import { greenShipHistory, lateRemarks, verifiesGreptileFix, commentId, isShipReply, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
+import { GREPTILE_CHECK, GREPTILE_WINDOW_MS, greptileAuthor, urgentGreptileReply, authorizedCall, greptileAppCheck, greptileModeAtBase, checkName, greptilePublications,
   waitingForGreptile, readGreptileDecision, greptileCallReason, publishGreptileCall, greptileCallWait, combinedBotOutcome } from './greptile-ship.mjs';
 // MONO-548: the built-in review bots come from the pack's defaults file: required for Ship and recognized.
 const BOTS = packDefaults().reviewBots;
@@ -936,7 +936,7 @@ export function readShipSnapshot(repo, number, deadline = Infinity, botSince = n
   const { checks, headStartedAt } = checksFor(head);
   const viewer = gh("api", "user").login;
   const comments = readPrIssueComments(repo, number, gh);
-  const greptile = greptilePublications(comments, viewer, pr.author?.login, managed ? writeAccess(repo, gh) : null);
+  const greptile = greptilePublications(comments, viewer, pr.author?.login, managed ? writeAccess(repo, gh) : null, managed ? authorizedCall(managed, repo, number) : null);
   // Include heads still in the PR and called heads that disappeared after a rebase.
   const historyHeads = new Set(botSince === null ? [] : gh('api', '--paginate', '--slurp', `repos/${repo}/pulls/${number}/commits`).flat().map(commit => commit.sha));
   if (greptileCalls) for (const call of greptile.calls) historyHeads.add(call.head);
@@ -1093,10 +1093,10 @@ export function evaluateShip(snapshot, judgment, policy = {}, verifiedBotFix = n
   requireThat(Array.isArray(s.threads) && Array.isArray(judgment.closures), "review thread/reply evidence missing");
   for (const thread of s.threads) {
     requireThat(thread.isResolved === true, `unresolved thread ${thread.id}`);
-    const first = thread.comments?.[0];
-    if (verifiedBotFix && (greptileAuthor(first?.author) || /^(greptile-apps|greptile)$/.test(first?.author?.login)) && urgentRemark(first.body)) {
+    const urgent = verifiedBotFix && urgentGreptileReply(thread.comments);
+    if (urgent) {
       const body = thread.comments.filter(comment => !comment.body?.includes(SHIP_MARKER)).map(comment => comment.body).join('\n\n');
-      requireThat(verifiedBotFix(thread.id, body, first.publishedAt), `urgent Greptile thread ${thread.id} needs a reviewed fix`);
+      requireThat(verifiedBotFix(thread.id, body, urgent.publishedAt), `urgent Greptile thread ${thread.id} needs a reviewed fix`);
     }
     const closure = judgment.closures.find(item => item.threadId === thread.id);
     const reply = thread.comments?.find(comment => comment.id === closure?.replyId);
@@ -1218,7 +1218,7 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
       requireThat(liveRun?.outcome !== 'failed', `${LIVE_RUN_WAIT}: failed on head ${head}: ${liveRun?.reason} (${liveRun?.report}); fix and request gate.mjs preflight`);
       const since = request.preflight.pins?.file
         ? fs.statSync(path.join(path.dirname(request.preflight.pins.file), 'pins.json')).mtimeMs : 0;
-      const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode, managed: decisionMode && !!request.preflight.pins });
+      const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode, managed: decisionMode && request.preflight.pins && request.preflight });
       requireThat(request.preflight?.collect === false, "ship requires preflight collect:false request");
       const proof = await verifyPreflight(request.preflight, snapshot);
       const judgment = readJson(request.judgmentFile);
@@ -1240,8 +1240,12 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
           previous = { ...previous, greptilePublishingHead: head, pendingReason: 'bot Greptile call awaiting read-back' };
           atomicJson(request.stateFile, previous);
         };
+        const onRefused = () => {
+          previous = { ...previous, greptilePublishingHead: null, pendingReason: null };
+          atomicJson(request.stateFile, previous);
+        };
         const callArgs = { ...scope, head, reason, oncePerPr: !decisionMode,
-          ...(decisionMode ? { preflight: request.preflight, beforePost } : {}) };
+          ...(decisionMode ? { preflight: request.preflight, beforePost, onRefused } : {}) };
         const call = await publishGreptileCall(callArgs);
         if (decisionMode) {
           previous = { ...previous, greptilePublishingHead: null, pendingReason: 'bot Greptile call awaiting read-back',
@@ -1269,8 +1273,11 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
       atomicJson(request.stateFile, state); previous = state;
       const verifiedBotFix = launch && decisionMode ? (id, body, at) => {
         const receipt = checked ?? readJson(proof.receipt.path).receipt;
-        return digest(receipt) === proof.receipt.digest && verifiesRemarkFix(receipt,
-          { id, source: 'bot', comment: { body }, at: Date.parse(at) }, head);
+        return digest(receipt) === proof.receipt.digest && verifiesGreptileFix(receipt,
+          { id, source: 'bot', comment: { body }, at: Date.parse(at) }, head, fixed => {
+            if (!/^[a-f0-9]{40}$/.test(fixed) || git(worktree, 'merge-base', fixed, head) !== fixed) return null;
+            return lateFixReceipt(request.preflight, request.preflight.pins, fixed);
+          });
       } : null;
       evaluateShip(shipSnapshot, judgment, { ...policy, botOutcome: outcome }, verifiedBotFix);
       // A green bot check from before this attempt is not a reply: keep waiting until the window settles it.

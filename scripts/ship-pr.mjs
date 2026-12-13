@@ -15,7 +15,7 @@ import { runRemarkCheck, remarkDigest } from './code-review.mjs';
 import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER, urgentRemark } from './pr-publications.mjs';
 import { clipRemark, commentId, greenShipHistory, lateRemarks, replyJournal, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { GREPTILE_CHECK, greptileModeAtBase, checkName, greptileAppCheck, greptileActivity, greptileDecisionInput,
-  waitingForGreptile, withGreptileDecision, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
+  urgentGreptileReply, waitingForGreptile, withGreptileDecision, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
 
 export { pushesTo, readPrPublications, SHIP_MARKER };
 const requireThat = (condition, message) => { if (!condition) throw new Error(message); };
@@ -190,23 +190,24 @@ export function collectRemarks({ snapshot, reviewComments = [], issueComments = 
     const first = comments?.[0];
     // A resolved thread stays a remark: resolving it on GitHub is not evidence that it was settled.
     if (!first) continue;
-    const rest = byNode.get(first.id);
+    const urgent = urgentGreptileReply(comments);
+    const rest = byNode.get(urgent?.id) ?? byNode.get(first.id);
     // Every unmarked owner comment in any thread is an instruction of its own, never part of a bot remark.
     for (const comment of comments) if (owner({ user: { login: comment.author?.login }, body: comment.body, created_at: comment.publishedAt })) {
       const at = byNode.get(comment.id) ?? rest;
       remarks.push({ id: remarkId(comment.id), source: 'owner', file: at?.path ?? '(pr)', line: at?.line ?? at?.original_line ?? 1, title: firstLine(comment.body),
         body: clip(comment.body, 4000), urgent: false, head });
     }
-    if (!BOT(first.author?.login)) continue;
+    if (!urgent && !BOT(first.author?.login)) continue;
     const source = 'bot';
     const body = comments.filter(comment => !marked(comment.body)).map(comment => comment.body).join('\n\n');
-    remarks.push({ id: remarkId(thread.id), source, file: rest?.path ?? '(pr)', line: rest?.line ?? rest?.original_line ?? 1, title: firstLine(first.body),
-      body: clip(body, 4000), urgent: source === 'bot' && urgentRemark(first.body), head: /^[a-f0-9]{40}$/.test(rest?.commit_id ?? '') ? rest.commit_id : head,
+    remarks.push({ id: remarkId(thread.id), source, file: rest?.path ?? '(pr)', line: rest?.line ?? rest?.original_line ?? 1, title: firstLine(urgent?.body ?? first.body),
+      body: clip(body, 4000), urgent: !!urgent || urgentRemark(first.body), head: /^[a-f0-9]{40}$/.test(rest?.commit_id ?? '') ? rest.commit_id : head,
       // Ship's own replies in the thread do not change the remark it answers.
       digest: digest(comments.filter(comment => !marked(comment.body)).map(comment => [comment.id, comment.body])) });
   }
   for (const comment of (snapshot.botComments ?? []).filter(comment => !skipped.has(commentId(comment)))) remarks.push({ id: remarkId(comment.id), source: 'bot', file: '(pr)', line: 1, title: firstLine(comment.body),
-    body: clip(comment.body, 4000), urgent: urgentRemark(comment.body), head, digest: digest({ body: comment.body, updatedAt: comment.updatedAt ?? null }) });
+    body: clip(comment.body, 4000), urgent: urgentRemark(comment.body), head: /^[a-f0-9]{40}$/.test(comment.head ?? '') ? comment.head : head, digest: digest({ body: comment.body, updatedAt: comment.updatedAt ?? null }) });
   for (const comment of issueComments.filter(owner)) remarks.push({ id: remarkId(comment.node_id), source: 'owner', file: '(pr)', line: 1, title: firstLine(comment.body),
     body: clip(comment.body, 4000), urgent: false, head, digest: digest({ body: comment.body, updatedAt: comment.updated_at ?? null }) });
   for (const check of snapshot.checks ?? []) {

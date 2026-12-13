@@ -1449,7 +1449,7 @@ test('ship-next-attempt-after-fix: new gate window retains task bot outcome acro
     const gate = path.join(scripts, 'gate.mjs');
     // Isolate GitHub and sealed-preflight I/O; run the actual window/state loop.
     let source = fs.readFileSync(gate, 'utf8');
-    source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode, managed: decisionMode && !!request.preflight.pins });', 'const snapshot = readJson(request.fixtureSnapshot);');
+    source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode, managed: decisionMode && request.preflight.pins && request.preflight });', 'const snapshot = readJson(request.fixtureSnapshot);');
     source = source.replace('const proof = await verifyPreflight(request.preflight, snapshot);', 'const proof = { receipt: { path: "fixture-sealed-proof" } };');
     const call = 'await publishGreptileCall(callArgs)';
     assert.ok(source.includes(call), 'fixture must replace Greptile publication before loading the gate');
@@ -1878,6 +1878,8 @@ test('on-demand Greptile waits for an exact-head reply to the latest call and pr
   assert.equal(greptileCallWait(first, { checks: [{ ...replyCheck, checkSuite: { app: { slug: 'github-actions' } } }] }, after).outcome, null);
   const next = { head: 'c'.repeat(40), at: after + 60_000 }, repeated = { calls: [call, next] };
   const snapshot = { checks: [], ciHistory: [{ checks: [replyCheck] }] };
+  const early = { calls: [call, { ...next, at: before }] };
+  assert.equal(greptileCallWait(early, { checks: [{ ...replyCheck, head: next.head, startedAt: new Date(before).toISOString() }] }, after).idleEnd, after);
   assert.equal(greptileCallWait(repeated, snapshot, next.at + GREPTILE_WINDOW_MS - 1).outcome, null);
   assert.equal(greptileCallWait(repeated, snapshot, next.at + GREPTILE_WINDOW_MS).outcome, 'ответил');
   assert.equal(greptileCallWait(repeated, { checks: [] }, next.at + GREPTILE_WINDOW_MS).outcome, 'молчал');
@@ -1923,7 +1925,7 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   fs.cpSync(path.dirname(fileURLToPath(import.meta.url)), scripts, { recursive: true });
   const gate = path.join(scripts, 'gate.mjs');
   let source = fs.readFileSync(gate, 'utf8');
-  source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode, managed: decisionMode && !!request.preflight.pins });',
+  source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode, managed: decisionMode && request.preflight.pins && request.preflight });',
     'const snapshot = request.snapshot();');
   source = source.replace('const proof = await verifyPreflight(request.preflight, snapshot);', 'const proof = { receipt: { path: "fixture-sealed-proof" } };');
   const callSource = 'publishGreptileCall(callArgs)';
@@ -1991,6 +1993,11 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   assert.equal(comments.length, 1, 'Ship did not publish after another host verification started');
   settleHostRun(evidenceRoot, otherRun, otherAttempt);
   await assert.rejects(shipGate({ ...req, github: () => { throw new Error('failed before POST'); } }), /failed before POST/);
+  assert.ok(!JSON.parse(fs.readFileSync(stateFile)).greptilePublishingHead);
+  await assert.rejects(shipGate({ ...req, github: (...args) => {
+    if (args.includes('POST')) throw Object.assign(new Error('rejected'), { stderr: 'gh: forbidden (HTTP 403)\n' });
+    return github(...args);
+  } }), /rejected/);
   assert.ok(!JSON.parse(fs.readFileSync(stateFile)).greptilePublishingHead);
   loseCallResponse = true;
   await assert.rejects(shipGate(req), /lost GitHub POST response/);
@@ -2081,7 +2088,7 @@ test('MONO-780: a disposition or resolved thread alone cannot clear an urgent Gr
   assert.throws(() => evaluateShip(snapshot, decision('deferred'), policy, () => true), /urgent Greptile/);
   assert.throws(() => evaluateShip(snapshot, decision('fixed'), policy, () => false), /urgent Greptile/);
   assert.doesNotThrow(() => evaluateShip(snapshot, decision('fixed'), policy, key => key === id));
-  const thread = { id, isResolved: true, comments: [{ body, author: user }, { body: '<!-- mono:ship --> fixed', id: 'reply', publishedAt: comment.updatedAt }] };
+  const thread = { id, isResolved: true, comments: [{ body: 'P2', author: user }, { body, author: user }, { body: '<!-- mono:ship --> fixed', id: 'reply', publishedAt: comment.updatedAt }] };
   assert.throws(() => evaluateShip({ ...sample(), threads: [thread] },
     { ...judgment(), closures: [{ threadId: id, replyId: 'reply' }] }, policy, () => false), /urgent Greptile thread/);
 });

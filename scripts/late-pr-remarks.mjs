@@ -186,17 +186,33 @@ export function verifiesLateFix(receipt, remark, head) {
     verifiesRemarkFix(receipt, remark, head);
 }
 
-export function verifiesRemarkFix(receipt, remark, head) {
+// The local round number restarts after a rebase. An unrelated later CI
+// fix may carry a checked closure, but cannot certify a different text.
+export function verifiesGreptileFix(receipt, remark, head, previous) {
+  if (receipt.head !== head) return false;
+  const finding = receipt.review?.record?.findings?.find(item => item.class === 'pr-remark' &&
+    item.anchor === `bot ${remark.id}` && item.evidence === clipRemark(remark.comment.body, 4000) &&
+    item.status === 'closed' && item.unchecked === false);
+  if (!finding) return false;
+  const fixed = finding.lastCheckedHead;
+  const proof = fixed === head ? receipt : previous(fixed);
+  if (!proof?.review?.spent || proof.review.contractDigest !== receipt.review.contractDigest) return false;
+  const round = proof.review.record?.rounds?.at(-1);
+  return round?.head === fixed && proof.prRemarks?.some(item => item.id === remark.id && item.urgent) &&
+    verifiesRemarkFix(proof, remark, fixed, round.number);
+}
+
+function verifiesRemarkFix(receipt, remark, head, number = receipt?.review?.round) {
   const review = receipt?.review, record = review?.record;
   if (receipt?.head !== head || !(Date.parse(receipt.recordedAt) >= remark.at) || !['clean', 'clean-with-successors'].includes(review?.outcome) ||
-      !record?.rounds?.some(round => round.head === head && round.number === review.round)) return false;
+      !record?.rounds?.some(round => round.head === head && round.number === number)) return false;
   if (record.findings?.some(finding => !['closed', 'rejected'].includes(finding.status) && blocksReviewLanding(finding))) return false;
   const input = receipt.prRemarks?.find(item => item.id === remark.id && (!remark.source || item.source === remark.source));
   if (!input || input.head === head) return false;
   const body = remark.comment ? clipRemark(remark.comment.body, 4000) : remark.body;
   if (body === undefined ? digest(input.body) !== remark.textDigest : input.body !== body) return false;
   const [{ key }] = prRemarkFindings([input]);
-  const round = record.rounds.find(item => item.head === head && item.number === review.round);
+  const round = record.rounds.find(item => item.head === head && item.number === number);
   return round.findingKeys?.includes(key) && record.findings?.some(finding => finding.key === key &&
     finding.status === 'closed' && finding.unchecked !== true && finding.lastCheckedHead === head && finding.firstSeenHead !== head);
 }

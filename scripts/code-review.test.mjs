@@ -167,6 +167,14 @@ test('PR remarks enter the round as open findings; a fix closes only when the ch
  const fast=await runReviewRound({...f.request,risk:'standard',checkBotRemarks:true,remarks:[remark()]},responder({verdicts:[verdict({outcome:'rejected',closed:true})]}));
  assert.equal(fast.findings[0].status,'closed');
  assert.notEqual(fast.findings[0].unchecked,true);
+ const {verifiesGreptileFix}=await import('./late-pr-remarks.mjs');
+ const h=f.request.head,issue={...remark(),at:0,comment:remark()};
+ const proof={head:h,recordedAt:new Date().toISOString(),prRemarks:[remark()],review:{outcome:'clean',spent:true,round:2,record:fast}};
+ assert.equal(verifiesGreptileFix(proof,issue,h),true,'local round one after a rebase');
+ const ci={...proof,head:'b'.repeat(40),prRemarks:[],review:{...proof.review,spent:false}};
+ assert.equal(verifiesGreptileFix(ci,issue,ci.head,sha=>sha===h?proof:null),true);
+ assert.equal(verifiesGreptileFix(ci,issue,ci.head,()=>null),false);
+ assert.equal(verifiesGreptileFix(ci,{...issue,comment:{body:'edited'}},ci.head,()=>proof),false);
  const dismissed=await runReviewRound({...f.request,remarks:[remark()]},responder({verdicts:[verdict({outcome:'rejected',closed:false})]}));
  assert.equal(dismissed.outcome,'not-converged','a remark sent as fixed is not dismissed in the round; that is the read-only pass\'s job');
  const runner=responder({verdicts:[verdict()]}),open=await runReviewRound({...f.request,remarks:[remark()]},runner);

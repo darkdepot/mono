@@ -2931,10 +2931,10 @@ test('MONO-780: a clean PR triggers one collector decision, even after a lost PO
   } });
   assert.equal(comments.length, 1);
   assert.equal(read(), null);
-  const prior = { user: { login: 'leader' }, created_at: new Date().toISOString(),
+  const prior = { user: { login: 'new' }, created_at: new Date().toISOString(),
     body: `<!-- mono:ship -->\n@greptileai review ${request.base}` };
   comments.push(prior);
-  await collectOnce({ ...options }, io);
+  await collectOnce({ ...options }, { ...io, json: (...args) => args.includes('user') ? { login: 'new', id: 77 } : io.json(...args) });
   comments.pop();
   assert.equal(read().action, 'call');
   assert.equal(read().origin, 'auto');
@@ -2986,7 +2986,12 @@ test('MONO-780: Ship rechecks PR-wide calls under lock and only manual risk can 
   assert.equal(greptilePublications(comments, 'other', 'author').calls.length, 0);
   const third = { ...args.binding, attempt: 'MONO-596-a3' };
   await assert.rejects(publishGreptileDecision({ ...args, binding: third, ...risk }, io), /already called/);
-  const reuse = await publishGreptileDecision({ ...args, binding: third, automatic: true }, io);
+  comments.shift(); // remove the first decision and the unrelated legacy call
+  comments.shift();
+  comments.at(-1).user = { login: 'former-worker', id: 99 };
+  const revoked = { json: (...args) => args.at(-1).endsWith('/permission') ? { permission: 'read' } : io.json(...args) };
+  assert.equal((await publishGreptileCall({ repo, number, head, reason: risk.reason, preflight: request }, revoked)).posted, false);
+  const reuse = await publishGreptileDecision({ ...args, binding: third, automatic: true }, revoked);
   assert.equal(reuse.action, 'skip');
   assert.equal(reuse.reason, 'ответ на прежней версии сохраняется');
 });

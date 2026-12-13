@@ -44,7 +44,7 @@ test('secrets: whole files are read, binary-looking ones and diff attributes inc
   assert.deepEqual(unpushedSecrets(work, 'origin').map(item => [item.file, item.kind]).sort(), [['blob.bin', 'private key'], ['creds.txt', 'AWS access key']]);
 });
 test('push destination matches the repository whose protection is read', () => {
-  for (const url of ['https://github.com/o/r.git', 'git@github.com:o/r.git', 'https://github.com/O/R', 'ssh://git@github.com/o/r.git']) assert.equal(pushesTo(url, 'o/r'), true, url);
+  for (const url of ['https://alice@github.com/o/r.git', 'https://github.com/o/r.git', 'git@github.com:o/r.git', 'https://github.com/O/R', 'ssh://git@github.com/o/r.git']) assert.equal(pushesTo(url, 'o/r'), true, url);
   for (const url of ['https://github.com/o/r-fork.git', 'git@github.com:other/r.git', '/tmp/remote.git', null]) assert.equal(pushesTo(url, 'o/r'), false, String(url));
 });
 test('secrets: a path starting with a space is read as is', t => {
@@ -98,6 +98,11 @@ test('remarks: bot threads, bot comments, failed CI on the head and owner instru
   assert.doesNotMatch(remarks[0].body, /Fixed in abc/, 'Ship\'s own reply is not part of the remark');
   assert.equal(remarks[0].title, '**Gate lets stale work through**');
   assert.doesNotThrow(() => prRemarkFindings(remarks.map(requestRemark)), 'every remark is a valid collection request remark');
+  const followup = { id: 'urgent', author: { login: 'greptile-apps' }, body: 'P1 urgent' };
+  const reopened = { ...threads[1], comments: [...threads[1].comments, followup] };
+  const [thread, review] = collectRemarks({ snapshot: snapshot({ threads: [reopened], botComments: [{ ...followup, head: older }] }),
+    reviewComments: [{ node_id: followup.id, commit_id: older }] });
+  assert.deepEqual([thread.urgent, thread.head, review.head], [true, older, older]);
   const reply = { id: 'T5', isResolved: false, comments: [{ id: 'C6', body: 'Bot remark', author: { login: 'greptile-apps[bot]' } }, { id: 'C7', body: 'Also add a test', author: { login: 'owner' }, publishedAt: '2026-11-11T13:00:00Z' }] };
   assert.deepEqual(collectRemarks({ snapshot: snapshot({ threads: [reply] }), issueComments: issueComments.slice(0, 1) }).map(remark => [remark.source, remark.id]), [['owner', 'C7'], ['bot', 'T5']],
     'an owner reply inside a bot thread is an instruction of its own');
