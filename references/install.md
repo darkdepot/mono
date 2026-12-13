@@ -163,7 +163,11 @@ verify both user and project scope, even if they share a cache. A mixed
 upgrade needs admission. The journal keeps both original versions and
 the previous marketplace settings. Leave unrelated project paths alone.
 Restore previously excluded profiles before repeating the full command.
-Both Claude profiles and the active Codex home are required. When all places
+Both Claude profiles and the active Codex home are required. A project-only
+installation of Mono gains its user copy during the full step. Keep the same
+`CODEX_HOME` through Deploy. Its active catalog and release ref must still
+point to the verified cache. After a rollback verify each profile's original
+marketplace settings, including any unpinned source and automatic updates. When all places
 already match, a compatible standalone run prepares roles without changing
 plugins, waiting for an open Codex client or restarting neighboring watchers.
 

@@ -1,0 +1,35 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+export const run = (command, args, options = {}) => execFileSync(command, args, { encoding: 'utf8', timeout: 120_000,
+  maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], ...options });
+
+// Accept the literal table emitted by the CLI; refuse ambiguous/unsupported TOML
+// rather than interpreting another profile's setting or editing config ourselves.
+export function codexRef(place) {
+  const file = path.join(place.place, 'config.toml');
+  if (!fs.existsSync(file)) return null;
+  const sections = [...fs.readFileSync(file, 'utf8').matchAll(/(?:^|\n)\[marketplaces\.(?:mono-marketplace|"mono-marketplace")\]\s*\n([\s\S]*?)(?=\n\[|$)/g)];
+  if (!sections.length) return null;
+  if (sections.length !== 1) throw new Error('ambiguous Codex marketplace table');
+  const refs = [...sections[0][1].matchAll(/^ref\s*=\s*("[^"\n]+")\s*$/gm)];
+  if (refs.length !== 1) throw new Error('Codex marketplace requires a literal ref');
+  for (const [key, wanted] of [['source_type', 'git'], ['source', 'https://github.com/darkdepot/mono.git']]) {
+    const values = [...sections[0][1].matchAll(new RegExp('^' + key + '\\s*=\\s*("[^"\\n]+")\\s*$', 'gm'))];
+    if (values.length !== 1 || JSON.parse(values[0][1]) !== wanted) throw new Error('Codex marketplace source differs');
+  }
+  return JSON.parse(refs[0][1]);
+}
+export function codexEntries(place, env) {
+  const list = () => run('codex', ['plugin', 'list', '--json'], { env: { ...env, CODEX_HOME: place.place } });
+  let output;
+  try { output = list(); }
+  catch (error) {
+    if (error.code !== 'ETIMEDOUT' && (error.code || error.signal !== 'SIGTERM')) throw error;
+    output = list();
+  }
+  const entries = JSON.parse(output).installed;
+  if (!Array.isArray(entries)) throw new Error('Codex installed list unavailable');
+  return entries;
+}

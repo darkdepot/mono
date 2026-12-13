@@ -2653,7 +2653,10 @@ unfinished `landing/install/*.progress.json` blocks work even after a pointer
 switch. Only installed or rolled-back records with no active pause are final.
 Publishing the pointer and restoring both profiles belong to installation.
 
-The guard follows the caller's tool-use id through spawnDepth and parentAgentId,
+In work mode the generated PreToolUse hook checks both complete sets locally
+before each action, including inside an already running assistant. Probe hooks
+stay independent of the working installation. The session guard follows the
+caller's tool-use id through spawnDepth and parentAgentId,
 applies catalog deltas in order and waits up to three seconds for the exact
 child call. It checks actual arguments and completed responses locally.
 A missing effort or a failed write stops acceptance. It never saves chat

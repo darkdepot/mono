@@ -6,6 +6,7 @@ import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { atomicJson, canonical, durableDirectory, isMain, readJson, syncDir } from './runtime.mjs';
+import { codexRef, codexEntries } from './pack-catalog.mjs';
 import { verifyTree } from './pack-tree.mjs';
 import { CONFIG_FILE, CHOICES_FILE, choicesBeside, productId } from './settings.mjs';
 import { buildWorkbenchRoles, checkWorkbenchRole } from './workbench-roles.mjs';
@@ -96,7 +97,8 @@ export function workbenchLocation({ home, root, config }) {
   const raw = readJson(config);
   const state = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
   if (productId(raw) !== 'mono-agent-workflow') {
-    requireState(root !== state, 'изменён продукт в настройках Mono');
+    requireState(path.resolve(root) !== state && (!stat(root) || fs.realpathSync(root) !== state),
+      'изменён продукт в настройках Mono');
     return null;
   }
   const productRoot = fs.realpathSync(path.dirname(path.dirname(config)));
@@ -110,17 +112,21 @@ export function workbenchLocation({ home, root, config }) {
   directory(path.join(root, 'hooks'));
   for (const dir of dirs) {
     directory(path.join(dir, 'agents'));
-    directory(path.join(dir, 'plugins/marketplaces/mono-marketplace'));
-    for (const entry of ['settings.json', 'plugins/known_marketplaces.json', 'plugins/installed_plugins.json'])
-      contents(path.join(dir, entry));
+    checkClaudePaths(dir);
   }
   return { home, root, productRoot, dirs, file: path.join(root, 'workbench/ready.json') };
 }
 
-export function checkInstallPaths(location, expected, env) {
-  const codex = path.resolve(env.CODEX_HOME || path.join(location.home, '.codex'));
-  contents(path.join(codex, 'config.toml'));
-  for (const dir of [...location.dirs, codex]) {
+function checkClaudePaths(dir) {
+  directory(path.join(dir, 'plugins/marketplaces/mono-marketplace'));
+  for (const entry of ['settings.json', 'plugins/known_marketplaces.json', 'plugins/installed_plugins.json'])
+    contents(path.join(dir, entry));
+}
+
+export function checkInstallPaths(location, expected, places = []) {
+  for (const { kind, place: dir } of places) {
+    if (kind === 'codex') contents(path.join(dir, 'config.toml'));
+    else checkClaudePaths(dir);
     const cache = path.join(dir, 'plugins/cache/mono-marketplace/mono');
     directory(path.join(cache, expected.version));
     if (stat(cache)) for (const name of fs.readdirSync(cache))
@@ -286,6 +292,8 @@ export function verifyRestoredWorkbench(location, journal, places, target) {
   const ready = journal.active;
   if (!ready) return;
   const expected = target('v' + ready.version);
+  const codex = places.find(p => p.kind === 'codex' && p.place === journal.codex);
+  requireState(codex?.verified && codex.actual === ready.version, 'не восстановлена версия Codex');
   checkWorkbenchProfiles(ready, location.home, expected.sha, places);
   for (const folder of Object.values(ready.packRoots)) verifyTree(folder, expected, 'claude');
   const rebuilt = build(location, places, ready.version);
@@ -316,7 +324,7 @@ function checkReady(location, release) {
     'не совпадают комплект и запись установки');
   if (release) {
     const { installed } = release;
-    const sites = rows => canonical(rows.map(({ kind, place }) => [kind, place]));
+    const sites = rows => canonical(rows.map(({ kind, place }) => canonical([kind, place])).sort());
     requireState(sites(progress.places) === sites(progress.workbench.places), 'изменился состав мест установки');
     requireState(sha === release.sha && version === release.version && progress.outcome === 'installed' &&
       canonical(progress.places) === canonical(installed.places) && installed.workbench &&
@@ -332,6 +340,13 @@ function checkReady(location, release) {
   }
   const codex = progress.places.find(p => p.kind === 'codex' && p.place === progress.workbench.codex);
   requireState(codex?.verified && codex.actual === version && codex.folders.length === 1, 'нет подтверждения Codex');
+  if (release) {
+    requireState(codex.place === path.resolve(process.env.CODEX_HOME || path.join(home, '.codex')) &&
+      codexRef(codex) === 'v' + version, 'другая активная установка Codex');
+    const entries = codexEntries(codex, process.env).filter(row => row.pluginId === 'mono@mono-marketplace');
+    requireState(entries.length === 1 && entries[0].enabled !== false && entries[0].version === version &&
+      entries[0].source?.path === codex.folders[0], 'не подтверждена регистрация Codex');
+  }
   checkWorkbenchProfiles(ready, home, sha, progress.places);
   const released = progress.workbench.release;
   const expected = { tree: new Map(released.tree), algorithm: released.algorithm };
@@ -346,15 +361,35 @@ function checkReady(location, release) {
           'изменилась версия Codex');
     }
   }
+  checkBundles(location, ready);
+  closedInstall(root);
+  requireState(contents(file) === before, 'сменился комплект');
+  return ready.packRoot;
+}
+
+// Run inside every work-mode PreToolUse, before the ordinary session
+// and permission checks. Only local files are read here.
+export function verifyWorkPair(file) {
+  const home = fs.realpathSync(os.homedir());
+  const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+  requireState(file === path.join(root, 'workbench/ready.json'), 'другой корень установки');
+  const before = contents(file);
+  const ready = JSON.parse(before);
+  requireState(ready.mode === 'work' && ready.packRoot === path.resolve(import.meta.dirname, '..'), 'другой пакет');
+  const productRoot = ready.productRoot;
+  const dirs = profiles.map(profile => path.join(home, '.' + profile));
+  checkBundles({ productRoot, dirs, root }, ready);
+  requireState(contents(file) === before, 'сменился комплект');
+}
+
+function checkBundles({ productRoot, dirs, root }, ready) {
+  const { version } = ready;
   for (const [index, profile] of profiles.entries()) {
     const bundle = buildWorkbenchRoles({ productRoot, profile, hookRoot: path.join(root, 'hooks') });
     requireState(bundle?.version === version && bundle.fingerprint === ready.profiles[profile],
       'устаревшая сборка ' + profile);
     verifyWorkbenchBundle({ bundle, configDir: dirs[index], cwd: productRoot });
   }
-  closedInstall(root);
-  requireState(contents(file) === before, 'сменился комплект');
-  return ready.packRoot;
 }
 
 // Both profiles run the same verified T2 module. Resolve it without

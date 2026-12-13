@@ -1948,3 +1948,129 @@ test('Workbench restores required places after retirement and repairs missing Co
   assert.equal((await f.run()).outcome, 'installed');
   assert.equal(read(metadata).revision, f.releases['v1.2.0'].sha);
 });
+
+test('Workbench previous Deploy with a trailing separator rejects a different product', t => {
+  const f = workbenchFixture(t);
+  atomicJson(f.options.config, { projectName: 'Other' });
+  assert.throws(() => workbenchLocation({ ...f.options, root: f.root + '/' }), /продукт/);
+});
+
+test('Workbench active Codex and the marketplace must still select the installed release', async t => {
+  const f = workbenchFixture(t);
+  const result = await f.run();
+  assert.equal(result.outcome, 'installed', result.reason ?? result.outcome);
+  const dir = f.env.CODEX_HOME;
+  f.env.CODEX_HOME = path.join(f.home, 'other-codex');
+  assert.match(releaseCheck(f, result).stderr, /Codex/);
+  f.env.CODEX_HOME = dir;
+  const file = path.join(dir, 'config.toml'), saved = fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, saved.replace('v1.2.0', 'v1.0.0'));
+  assert.match(releaseCheck(f, result).stderr, /Codex/);
+  fs.writeFileSync(file, saved);
+  const state = read(f.progress('1.2.0'));
+  state.workbench.places.reverse();
+  atomicJson(f.progress('1.2.0'), state);
+  const same = releaseCheck(f, result);
+  assert.equal(same.status, 0, same.stderr);
+});
+
+test('Workbench downgrade cannot close rollback with Codex on another version', async t => {
+  const f = workbenchFixture(t);
+  assert.equal((await f.run()).outcome, 'installed');
+  addRelease(f, '1.3.0');
+  const codex = (...args) => execFileSync('codex', args, { env: f.env });
+  codex('plugin', 'marketplace', 'add', 'darkdepot/mono', '--ref', 'v1.3.0');
+  codex('plugin', 'add', 'mono@mono-marketplace', '--json');
+  f.host.restartWatcher = async (_folder, _args, desired) => {
+    if (desired.version === '1.2.0') throw Error('watcher failed');
+  };
+  const result = await f.run();
+  assert.equal(result.outcome, 'stopped', result.reason ?? result.outcome);
+  assert.equal(read(f.progress('1.2.0')).outcome, undefined);
+  f.host.restartWatcher = async () => {};
+  assert.equal((await f.run()).outcome, 'installed');
+});
+
+test('Workbench rollback keeps original update options for every discovered Claude profile', async t => {
+  const f = workbenchFixture(t);
+  const personal = path.join(f.home, '.claude-personal');
+  addClaudeProfile(f, personal);
+  const files = [];
+  for (const dir of [personal, ...f.profiles]) for (const name of ['settings.json', 'plugins/known_marketplaces.json']) {
+    const file = path.join(dir, name), doc = read(file), entry = (doc.extraKnownMarketplaces ?? doc)['mono-marketplace'];
+    if (dir === personal) delete entry.source.ref;
+    else if (dir === f.profiles[0]) entry.source.ref = 'v1.2.0';
+    else if (name === 'settings.json') entry.autoUpdate = true;
+    atomicJson(file, doc);
+    files.push(file);
+  }
+  const saved = files.map(read);
+  f.host.restartWatcher = async (_folder, _args, desired) => {
+    if (desired.version === '1.2.0') throw Error('watcher failed');
+  };
+  const result = await f.run();
+  assert.equal(result.outcome, 'rolled-back', result.reason ?? result.outcome);
+  assert.deepEqual(files.map(read), saved);
+});
+
+test('Workbench additional profile must not redirect plugin writes', async t => {
+  const f = workbenchFixture(t);
+  const personal = path.join(f.home, '.claude-personal'), outside = path.join(f.tmp, 'other');
+  addClaudeProfile(f, personal);
+  fs.renameSync(path.join(personal, 'plugins'), outside);
+  fs.symlinkSync(outside, path.join(personal, 'plugins'));
+  const result = await f.run();
+  assert.equal(result.outcome, 'stopped', result.reason ?? result.outcome);
+  assert.equal(read(path.join(outside, 'installed_plugins.json')).plugins['mono@mono-marketplace'][0].version, '1.0.0');
+  assert.ok(!f.calls().some(row => row.args.includes('update')));
+});
+
+test('Workbench project-only profile gains a verified user installation on the same tag', async t => {
+  const f = workbenchFixture(t);
+  const dir = f.profiles[1];
+  addClaudeProfile(f, dir, 'v1.2.0');
+  const file = path.join(dir, 'plugins/installed_plugins.json'), data = read(file);
+  Object.assign(data.plugins['mono@mono-marketplace'][0], { scope: 'project', projectPath: f.product });
+  atomicJson(file, data);
+  assert.equal((await f.run({ checkAdmission: true })).outcome, 'admitted');
+  assert.deepEqual(read(file), data);
+  const result = await f.run();
+  assert.equal(result.outcome, 'installed', result.reason ?? result.outcome);
+  assert.deepEqual(read(file).plugins['mono@mono-marketplace'].map(row => row.scope), ['user', 'project']);
+  assert.equal(releaseCheck(f, result).status, 0);
+});
+
+test('Workbench downgrade accepts a settled user scope while only its project remains newer', async t => {
+  const f = workbenchFixture(t);
+  assert.equal((await f.run()).outcome, 'installed');
+  addRelease(f, '1.3.0');
+  const dir = f.profiles[1], file = path.join(dir, 'plugins/installed_plugins.json'), data = read(file);
+  const folder = path.join(dir, 'plugins/cache/mono-marketplace/mono/1.3.0');
+  fs.cpSync(f.releases['v1.3.0'].folder, folder, { recursive: true, verbatimSymlinks: true });
+  data.plugins['mono@mono-marketplace'].push({ scope: 'project', projectPath: f.product,
+    installPath: folder, version: '1.3.0', gitCommitSha: f.releases['v1.3.0'].sha });
+  atomicJson(file, data);
+  const pass = writeQaFixtureInputs({ root: f.root, issue: 'TEST-650', head: 'a'.repeat(40), base: f.releases['v1.0.0'].sha });
+  atomicJson(f.options.config, { ...read(f.options.config), qa: pass.config.qa });
+  const check = await f.run({ checkAdmission: true });
+  assert.equal(check.outcome, 'admitted', check.reason ?? check.outcome);
+  const result = await f.run();
+  assert.equal(result.outcome, 'installed', result.reason ?? result.outcome);
+  assert.equal(read(file).plugins['mono@mono-marketplace'][1].version, '1.2.0');
+  assert.equal((await f.run({ checkAdmission: true })).outcome, 'stopped');
+});
+
+test('Workbench project-only rollback restores the original project before retrying a new user install', async t => {
+  const f = workbenchFixture(t), dir = f.profiles[1];
+  const file = path.join(dir, 'plugins/installed_plugins.json'), data = read(file);
+  const project = Object.assign(data.plugins['mono@mono-marketplace'][0], { scope: 'project', projectPath: f.product });
+  atomicJson(file, data);
+  f.host.restartWatcher = async (_folder, _args, desired) => {
+    if (desired.version === '1.2.0') throw Error('watcher failed');
+  };
+  assert.equal((await f.run()).outcome, 'stopped');
+  assert.deepEqual(read(file).plugins['mono@mono-marketplace'].find(row => row.scope === 'project'), project);
+  assert.ok(!fs.existsSync(f.ready));
+  f.host.restartWatcher = async () => {};
+  assert.equal((await f.run()).outcome, 'installed');
+});
