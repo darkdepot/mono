@@ -148,7 +148,8 @@ if (isMain(import.meta.url)) {
   try {
     const [command, ...argv] = process.argv.slice(2);
     const args = commandFlags(command === 'progress' ? argv.slice(1) : argv, command === 'live-run' ? ['replace'] : []);
-    if (wbName(args.name) || (args.root || args.config || args.pins) && hostKind() === 'workbench') checkWorkbenchState(args);
+    const workbench = wbName(args.name) || (args.root || args.config || args.pins) && hostKind() === 'workbench';
+    const checkedState = workbench ? checkWorkbenchState(args, 'QA', command) : undefined;
     const usage = 'Usage: qa.mjs prepare --config <file> [--root <root> --issue <KEY> --head <SHA> --ship-report <file>] | digest --config <file>' +
       ' | screen-check --pins <dispatch/KEY-aN/pins.json> --head <SHA> (--outcome passed|mismatches | --findings <file>) --report <link>' +
       ' | live-run --pins <dispatch/KEY-aN/pins.json> --head <SHA> --outcome passed|failed --report <link> [--reason <text>] [--replace]' +
@@ -290,7 +291,7 @@ if (isMain(import.meta.url)) {
       allowedFlags(args, ['root', 'file', 'expect']);
       for (const key of ['root', 'file', 'expect']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       if (!/^(0|[1-9][0-9]*)$/.test(args.expect)) throw new Error(`${usage}\n--expect must be the revision read before the refresh`);
-      try { console.log(JSON.stringify(writeHostState(path.resolve(args.root), readJson(args.file), { expect: Number(args.expect) }))); }
+      try { console.log(JSON.stringify(writeHostState(path.resolve(args.root), checkedState ?? readJson(args.file), { expect: Number(args.expect) }))); }
       catch (error) {
         if (error.code !== 'QA_STATE_STALE') throw error;
         console.log(JSON.stringify({ state: 'stale', revision: error.revision })); console.error(error.message); process.exitCode = 2;

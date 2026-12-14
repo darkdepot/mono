@@ -222,7 +222,7 @@ function restoreUpdateOptions(place, records, allowedTags) {
       if (Object.hasOwn(saved.source, 'ref')) source.ref = saved.source.ref;
       else delete source.ref;
     }
-    if (row.settings && row.entry.autoUpdate === false) {
+    if (row.entry.autoUpdate === false) {
       if (Object.hasOwn(saved, 'autoUpdate')) row.entry.autoUpdate = saved.autoUpdate;
       else delete row.entry.autoUpdate;
     }
@@ -240,8 +240,8 @@ function pinClaude(place, tag, env, original) {
   for (const entry of [settings.extraKnownMarketplaces[marketplace], known[marketplace]]) {
     if (entry.source?.source !== 'github' || entry.source.repo !== 'darkdepot/mono') throw new Error(`unexpected Claude marketplace source at ${place.place}`);
     entry.source.ref = tag;
+    entry.autoUpdate = false;
   }
-  settings.extraKnownMarketplaces[marketplace].autoUpdate = false;
   try {
     atomicJson(settingsFile, settings); atomicJson(knownFile, known);
     for (const [file, value] of [[settingsFile, settings], [knownFile, known]]) if (canonical(readJson(file)) !== canonical(value)) throw new Error('profile pin read-back differs');
@@ -588,9 +588,8 @@ export async function installPack(input, overrides = {}) {
       const resumingRollback = progress.phase === 'rollback' && progress.outcome !== 'rolled-back';
       // Reject an incomplete operator registry before any plugin replacement.
       // Recovery uses the saved set even if the new input is unavailable.
-      const bindings = resumingRollback
-        ? (JSON.parse(progress.workbench?.previous ?? null)?.products ?? []).map(row => row.binding)
-        : wb && expected.tree.has('scripts/workbench-products.mjs') ? installBindings(wb) : [];
+      const bindings = wb ? installBindings(wb, !resumingRollback && expected.tree.has('scripts/workbench-products.mjs'),
+        resumingRollback ? progress.workbench?.previous : undefined) : [];
       const watcherPaths = new Map(bindings.map(({ product, productRoot }) =>
         [path.join(products, product), path.join(productRoot, '.agents/mono-workflow.config.json')]));
       for (const [dir, config] of Object.entries(options.watcherConfigs)) {

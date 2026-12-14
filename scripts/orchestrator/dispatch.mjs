@@ -58,19 +58,20 @@ export function screenCheckPinned(baseConfig, designSnapshot) {
 }
 export async function dispatch(args) {
   if (!path.isAbsolute(args.root ?? "")) throw new Error("absolute --root required");
+  let checkSnapshot;
   if (hostKind() === 'workbench') {
     const { checkWorkbenchState } = await import('../workbench.mjs');
-    checkWorkbenchState(args, 'dispatch');
+    checkSnapshot = checkWorkbenchState(args, 'dispatch');
   }
   const cleanup = {};
   return withLock(path.join(args.root, "dispatch.lock"), async () => {
-    try { return await prepareDispatch(args, cleanup); }
+    try { return await prepareDispatch(args, cleanup, checkSnapshot); }
     catch (error) { try { if (!error.startupUnstopped) cleanup.run?.(); } catch { /* the refusal stays the reported outcome */ } throw error; }
   });
 }
 
-async function prepareDispatch(args, cleanup = {}) {
-  allowedFlags(args, ["issue", "root", "config", "snapshot", "risk", "critical", "profile", "handshake", "role", "reason", "full-snapshot", "preapply",
+async function prepareDispatch(args, cleanup, checkSnapshot) {
+  allowedFlags(args, [...(checkSnapshot ? ["session", "target", "read"] : []), "issue", "root", "config", "snapshot", "risk", "critical", "profile", "handshake", "role", "reason", "full-snapshot", "preapply",
     "skills-root", "moves", "gates", "open-decisions", "verification", "worker-writable-roots", "release", "approach-changed", "owner-comments", "source-comments", "live-run"]);
   // MONO-505: a new attempt after a stalled pass names what changes in the approach.
   const approach = args["approach-changed"] === undefined ? undefined : { changed: true, reason: String(args["approach-changed"]) };
@@ -88,6 +89,10 @@ async function prepareDispatch(args, cleanup = {}) {
   let body = read(args.snapshot, `issue-${issue}.md`), approval = read(args.snapshot, "approval.md");
   const issueOnly = fs.existsSync(path.join(args.snapshot, "issue-only.json"));
   const lane = issueOnly ? readJson(path.join(args.snapshot, "issue-only.json")) : null;
+  if (checkSnapshot) {
+    const context = readJson(issueOnly ? args["owner-comments"] : path.join(args.snapshot, "issue-context.json"));
+    checkSnapshot(body, context.issueId, issueOnly ? null : context.projectId);
+  }
   const brief = issueOnly ? "n/a (issue-only)" : read(args.snapshot, "project-brief.md");
   const prd = issueOnly ? "n/a (issue-only)" : read(args.snapshot, "prd.md");
   const spec = issueOnly ? "n/a (issue-only)" : read(args.snapshot, "tech-spec.md");

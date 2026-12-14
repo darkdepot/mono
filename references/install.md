@@ -208,8 +208,11 @@ the full install again. Changes to the desired list take effect at publication.
 For another product append its entry, check and repeat the same command
 below, including on the same tag. Keep each product's state, pause and
 watcher configuration separate. Never clear a build pause to test roles.
-An ID stays reserved for the same repository, workspace and team UUID even
-if removed from a later list. Use a fresh ID and state for a new product.
+An ID stays reserved for the same permanent root, repository, workspace and
+team UUID even if removed from a later list. Preserve `workbench/owners.json`
+beside the registry across downgrades. It also binds retired products’ watchers
+during recovery. Only the ready pointer admits roles. Use a fresh ID and
+state for a new product.
 The installer’s own ID belongs only to its permanent checkout. The registered
 config also determines the watcher config. A conflicting project-scoped
 plugin must be aligned explicitly before use. Check the effective fetch

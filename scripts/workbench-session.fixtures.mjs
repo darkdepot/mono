@@ -161,7 +161,7 @@ syncBuiltinESMExports();
   const main = path.join(projectDir, session + '.jsonl');
   const base = agent => path.join(projectDir, session, 'subagents', 'agent-' + agent);
   const target = create ? { create: true } : { projectId: project, project: record.id,
-    ...(id === 'qa' ? { issue: task.id, issueId: issue } : {}) };
+    ...(id === 'qa' && mode === 'work' ? { issue: task.id, issueId: issue } : {}) };
   const order = { target, read: 'read' };
   const before = ['--session', session, '--target', JSON.stringify(target), '--read', order.read];
   const role = roles[id];
@@ -173,7 +173,7 @@ syncBuiltinESMExports();
   const parent = [listing([role.name]), delta(parentTools), delta(['mcp__claude_ai_Linear__get_project']), read, answer('read', response)];
   const initial = [delta(tools(role)), delta([]), listing(role.helpers)];
   const agent = 'a1';
-  const child = id === 'qa' ? [...initial] : [original(call.input.prompt), ...initial];
+  const child = id === 'qa' && mode === 'work' ? [...initial] : [original(call.input.prompt), ...initial];
   const logs = (events, agentId, entry = role) => events.map(part => JSON.stringify({
     sessionId: session, cwd, agentId, timestamp: part.timestamp ?? started,
     ...(part.type === 'tool_use' ? { type: 'assistant', effort: entry.effort,
@@ -226,6 +226,17 @@ syncBuiltinESMExports();
 }
 
 for (const profile of ['claude', 'claude-depot']) {
+  test(profile + ' private QA probe reads its own definition without requesting issue access', t => {
+    const f = fixture(t, profile, 'qa', 'probe');
+    ok(f.launch());
+    f.parent.push(f.call);
+    f.action(use('issue', linear + 'get_issue', { id: task.id }), null, /вне разрешений/);
+    f.action(use('config', 'Read', { file_path: f.file }), null, /определение/);
+    f.action(use('self', 'Read', { file_path: f.definition('qa') }), {});
+    f.finish();
+    ok(f.after());
+  });
+
   test(profile + ' Handoff checks its own connection and the nested scout reads by uuid, without design', t => {
     const f = fixture(t, profile, 'handoff', 'probe');
     const launched = ok(f.launch());
@@ -869,13 +880,15 @@ for (const profile of ['claude', 'claude-depot']) {
     write(path.join(historical, 'task-launch.json'), legacy);
     const verify = (folder, action) => f.run(['--input-type=module', '-e', [
       'import fs from "node:fs";',
-      'import { requireQaPublication, readQaLaunch } from ' + JSON.stringify(pathToFileURL(path.join(pack, 'scripts/qa-publication.mjs')).href) + ';',
+      'import { requireQaPublication, readQaLaunch, verifyQaCommentPublication } from ' + JSON.stringify(pathToFileURL(path.join(pack, 'scripts/qa-publication.mjs')).href) + ';',
       'const bytes = fs.readFileSync(' + JSON.stringify(path.join(historical, 'task-report.json')) + ');',
-      action + '({ ...' + JSON.stringify({ root: folder, issue: task.id, head, scope: 'task', launchId: started.id }) +
+      action + '({ ...' + JSON.stringify({ root: folder, issue: task.id, head, scope: 'task', launchId: started.id, commentId: other, body }) +
         ', report: JSON.parse(bytes), bytes });',
     ].join('\n')]);
-    if (f.root === f.shared) ok(verify(f.root, 'requireQaPublication'));
-    else assert.match(verify(f.root, 'requireQaPublication').stderr, /другое состояние/);
+    for (const action of ['requireQaPublication', 'verifyQaCommentPublication']) {
+      if (f.root === f.shared) ok(verify(f.root, action));
+      else assert.match(verify(f.root, action).stderr, /другое состояние/);
+    }
     assert.match(verify(f.root, 'readQaLaunch').stderr, /другое состояние/);
   });
 }
@@ -1741,6 +1754,10 @@ test('Workbench preserves second voice and rejects scout host overrides, foreign
   const f = fixture(t, 'claude');
   const agents = path.join(pack, 'scripts/agent-launch.mjs');
   const command = (script, ...args) => f.run([path.join(pack, 'scripts/orchestrator', script + '.mjs'), ...args]);
+  // A real catalog here failed verify 9/12 on CI without Codex ("Codex не установлен",
+  // Actions 49228644217, job 151447074462). The synthetic catalog below keeps
+  // the model and effort assertions. On 7e968f4e all 12 shards, including
+  // job 151455765561, and validate (151455765691) passed in run 49231335417.
   const { model, effort } = packDefaults().models.roles['second-voice'].gpt;
   const catalog = { models: [{ slug: model, supported_reasoning_levels: [{ effort }] }] };
   f.env.CODEX_HOME = path.join(f.env.HOME, '.codex');
@@ -1748,6 +1765,12 @@ test('Workbench preserves second voice and rejects scout host overrides, foreign
     '#!' + process.execPath + '\nconsole.log(JSON.stringify(' + JSON.stringify(catalog) + '));\n');
   fs.chmodSync(f.env.MONO_MODEL_CATALOG_BIN, 0o700);
   const voice = file => f.run([agents, 'check', '--host', 'claude-code', '--role', 'second-voice', '--config', file]);
+  const link = path.join(f.cwd, 'alias');
+  fs.mkdirSync(path.join(f.env.HOME, 'elsewhere/child'), { recursive: true });
+  fs.symlinkSync(path.join(f.env.HOME, 'elsewhere/child'), link);
+  const alias = link + '/../' + CONFIG_FILE;
+  assert.equal(path.resolve(alias), f.file);
+  refused(voice(alias), /настройки зарегистрированного/, 1);
   const selected = ok(voice(f.file));
   assert.deepEqual([selected.mode, selected.model, selected.effort], ['codex-cli', model, effort]);
   refused(voice(write(path.join(f.cwd, 'other.json'), {})), /demo.*second-voice/, 1);
@@ -1756,14 +1779,34 @@ test('Workbench preserves second voice and rejects scout host overrides, foreign
   assert.match(bypass.stderr, /Workbench/);
   const head = '1'.repeat(40);
   const sibling = path.join(path.dirname(f.root), 'sibling');
-  const pins = dir => write(path.join(dir, 'dispatch/Q-1-a1/pins.json'), { product: 'demo', root: dir,
+  const pins = dir => write(path.join(dir, 'dispatch/Q-1-a1/pins.json'), { product: 'demo', root: dir + '/',
     shipRepo: 'sample-0/app', liveRun: true, screenCheck: true });
+  const file = pins(f.root);
+  const saved = { issue: task.id, config: f.file, product_name: 'demo', root: f.root, attempt: 1,
+    worktree: path.join(f.cwd, '.worktrees', task.id), pins: { file } };
+  write(path.join(path.dirname(file), 'spawn.json'), saved);
+  const verifySpawn = request => f.run(['--input-type=module', '-e',
+    'import { checkWorkbenchState } from ' + JSON.stringify(pathToFileURL(wb).href) + ';' +
+    "import fs from 'node:fs'; checkWorkbenchState({ ...JSON.parse(fs.readFileSync(0)), sourceCommit: undefined }, 'spawn')"], request);
+  ok(verifySpawn({ ...saved, root: f.root + '/' }));
+  refused(verifySpawn({ ...saved, attempt: 2 }), /другое поручение/, 1);
+  refused(verifySpawn({ ...saved, worktree: sibling }), /другой запуск/, 1);
   const foreign = pins(sibling);
   const prior = fs.readdirSync(sibling, { recursive: true });
   for (const op of ['live-run', 'screen-check', 'screen-items'])
     refused(command('qa', op, '--pins', foreign, '--head', head), /папка попытки/, 1);
   refused(command('dispatch', '--root', sibling, '--issue', task.id, '--config', f.file), /состояние dispatch/, 1);
+  refused(command('dispatch', '--root', f.root, '--issue', task.id, '--config', alias), /состояние dispatch/, 1);
+  for (const name of ['spawn', 'resume']) {
+    const request = data => command(name, '--request', write(path.join(f.env.HOME, 'request.json'), { issue: task.id, ...data }));
+    refused(request({ root: sibling }), /состояние/, 1);
+    refused(request({ root: f.root, config: alias }), /состояние/, 1);
+    f.env.GIT_WORK_TREE = sibling;
+    refused(request({ root: f.root }), /копия Git/, 1);
+    delete f.env.GIT_WORK_TREE;
+  }
   assert.deepEqual(fs.readdirSync(sibling, { recursive: true }), prior);
+  refused(command('qa', 'open', '--root', f.root, '--issue', task.id, '--head', head, '--config', f.file), /launch-claude/, 1);
   refused(command('qa', 'close-polish', '--root', f.root, '--config', f.file, '--issue', task.id,
     '--head', head, '--repo', 'another/app'), /состояние QA/, 1);
   const live = space => command('qa', 'live-run', '--pins', pins(f.root), '--head', head, '--outcome', 'passed',
@@ -1773,6 +1816,51 @@ test('Workbench preserves second voice and rejects scout host overrides, foreign
   f.parent[f.parent.length - 1] = answer('read', { ...record, url: 'https://linear.app/other/project/demo' });
   f.sync();
   refused(f.launch(), /demo.*handoff.*цель/, 1);
+});
+
+test('Workbench binds dispatch and QA refresh to the current issue even with a shared team key', t => {
+  const f = fixture(t, 'claude', 'qa');
+  const product = ok(f.run([wb, 'product']));
+  const command = (script, ...args) => f.run([path.join(pack, 'scripts/orchestrator', script + '.mjs'), ...args]);
+  const snapshot = path.join(f.env.HOME, 'snapshot');
+  const description = 'Synthetic assignment';
+  write(path.join(snapshot, 'approval.md'), 'approved');
+  write(path.join(snapshot, 'issue-Q-1.md'), description);
+  const context = (issueId, projectId) => write(path.join(snapshot, 'issue-context.json'), { issueId, issueKey: task.id, projectId });
+  const dispatch = () => command('dispatch', '--root', f.root + '/', '--config', f.file,
+    '--issue', task.id, '--snapshot', snapshot, ...f.before);
+  context(other, project);
+  refused(dispatch(), /get_issue/, 1);
+  f.parent.push(use('task', linear + 'get_issue', { id: task.id }), answer('task', { ...task, description }));
+  f.sync();
+  refused(dispatch(), /снимок/, 1);
+  context(issue, other);
+  refused(dispatch(), /снимок/, 1);
+  context(issue, project);
+  write(path.join(snapshot, 'issue-Q-1.md'), 'another product');
+  refused(dispatch(), /снимок/, 1);
+  write(path.join(snapshot, 'issue-Q-1.md'), description);
+  f.env.GIT_DIR = path.join(f.cwd, '.git');
+  refused(dispatch(), /копия Git/, 1);
+  delete f.env.GIT_DIR;
+  assert.match(dispatch().stderr, /project-brief.md/); // the next required input, before any fetch
+  const head = '1'.repeat(40);
+  const refresh = (data, revision = 0) => command('qa', 'state-write', '--root', f.root + '/',
+    '--file', write(path.join(snapshot, 'state.json'), data), '--expect', String(revision));
+  const state = { workbench: product.workbench, tasks: { [task.id]: { issueId: issue, project, head } },
+    projects: { [project]: { issues: [{ issue: task.id, head }] } } };
+  const standalone = { workbench: product.workbench, tasks: { [task.id]: { issueId: issue, project: null, head } } };
+  refused(refresh({ ...state, workbench: { ...product.workbench, workspace: 'other' } }), /состояние QA/, 1);
+  refused(refresh(standalone), /цель/, 1);
+  refused(refresh({ ...state, projects: {} }), /составе проекта/, 1);
+  assert.equal(fs.existsSync(path.join(f.root, 'qa/state.json')), false);
+  assert.equal(ok(refresh(state)).revision, 1);
+  f.parent.push(use('new', linear + 'get_issue', { id: task.id }), answer('new', { ...task, uuid: other, projectId: null }));
+  f.sync();
+  refused(refresh(standalone, 1), /цель/, 1);
+  f.parent.push(use('last', linear + 'get_issue', { id: task.id }), answer('last', { ...task, projectId: null }));
+  f.sync();
+  assert.equal(ok(refresh(standalone, 1)).revision, 2);
 });
 
 test('registration refuses origin rewrites and grafts even when local origin and the directory are unchanged', t => {

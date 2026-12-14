@@ -70,6 +70,9 @@ recorded decision; changed user-visible behavior goes to the owner before rerun.
 
 ### Current host inputs
 
+In Workbench first apply [the dispatch and QA bindings](workbench.md#worker-and-qa-assignments)
+to the snapshot, command flags and state refresh.
+
 Only the host writes `<root>/qa/state.json`, always through `qa.mjs state-write --root
 <root> --file <state.json> --expect <revision>` (under the state mutex `qa/state-mutex.db`, which Deploy
 holds with one snapshot from its last QA check through the merge). Read the file's

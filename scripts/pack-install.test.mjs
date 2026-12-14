@@ -29,7 +29,8 @@ function fixture(t, { qaPublication = false, tagInstaller = false } = {}) {
   });
   const home = path.join(tmp, 'home'), repo = path.join(tmp, 'repo'), root = path.join(tmp, 'products/mono'), bin = path.join(tmp, 'bin');
   for (const dir of [home, repo, root, bin]) fs.mkdirSync(dir, { recursive: true });
-  const env = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: '', CODEX_HOME: path.join(home, '.codex'), PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+  const env = { ...clean, ...fixtureGitEnv, HOME: home, CLAUDE_CONFIG_DIR: '', CODEX_HOME: path.join(home, '.codex'), PATH: `${bin}${path.delimiter}${process.env.PATH}`,
     PACK_FIXTURE: tmp, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
   const git = (...args) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   git('init', '-q');
@@ -2003,7 +2004,7 @@ test('Workbench rollback keeps original update options for every discovered Clau
     const file = path.join(dir, name), doc = read(file), entry = (doc.extraKnownMarketplaces ?? doc)['mono-marketplace'];
     if (dir === personal) delete entry.source.ref;
     else if (dir === f.profiles[0]) entry.source.ref = 'v1.2.0';
-    else if (name === 'settings.json') entry.autoUpdate = true;
+    else entry.autoUpdate = true;
     atomicJson(file, doc);
     files.push(file);
   }
@@ -2014,6 +2015,11 @@ test('Workbench rollback keeps original update options for every discovered Clau
   const result = await f.run();
   assert.equal(result.outcome, 'rolled-back', result.reason ?? result.outcome);
   assert.deepEqual(files.map(read), saved);
+  f.host.restartWatcher = async () => {};
+  const fixed = await f.run();
+  assert.equal(fixed.outcome, 'installed', fixed.reason);
+  for (const doc of files.map(read))
+    assert.equal((doc.extraKnownMarketplaces ?? doc)['mono-marketplace'].autoUpdate, false);
 });
 
 test('Workbench additional profile must not redirect plugin writes', async t => {
@@ -2145,6 +2151,7 @@ test('Workbench installs three products together, adds a fourth on repeat and ch
   assert.equal(select(clone).status, 0);
   atomicJson(otherRegistry, current);
   const changed = path.join(products[2].productRoot, '.agents/mono-workflow.config.json');
+  atomicJson(registry, products.filter(row => row !== products[2]));
   const misdirected = await f.run({ watcherConfigs: { [path.dirname(paused)]: f.options.config } });
   assert.match(misdirected.reason, /watcher config does not match/);
   assert.deepEqual(read(paused), { state: 'idle', halt: true, reason: 'build' });
@@ -2217,10 +2224,19 @@ console.log(JSON.stringify({ productRoot: values.product, version: '0.73.0', mod
     }
   }
   f.host.restartWatcher = first;
+  const registry = registryPath(f.root);
+  const original = read(registry);
+  const dir = path.join(f.home, 'second');
+  atomicJson(path.join(dir, '.agents/mono-workflow.config.json'), { projectName: 'second', linearTeam: 'Cloud House' });
+  const second = fixtureProduct(dir, 'second', 2);
+  atomicJson(registry, [...original, second]);
   const updated = await f.run();
   assert.equal(updated.outcome, 'installed', updated.reason);
   checkInstalled(f, '1.2.0');
   assert.equal((await f.run({ tag: 'v0.73.0' })).outcome, 'installed');
+  assert.deepEqual(fs.readFileSync(f.ready), prior);
+  atomicJson(registry, [...original, { ...second, workspace: 'other-space' }]);
+  assert.match((await f.run()).reason, /другой владелец/);
   assert.deepEqual(fs.readFileSync(f.ready), prior);
 });
 

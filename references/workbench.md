@@ -154,12 +154,34 @@ node "$pack/scripts/workbench.mjs" after --agent "$agent_id" --name "$name" \
   --session "$session" --read "$read_id" --target "$target"
 ```
 
-For QA, include `issue` (key) and `issueId` (UUID) from the assignment in
+### Worker and QA assignments
+
+For `orchestrator/dispatch.mjs` in Workbench, add `issue` and `issueId` from
+the assignment to the expected project target. Read the project, then call
+`get_issue` with full description. For a standalone issue use
+`{"issue":"Q-1","issueId":"<UUID>","projectId":null}` and just `get_issue`.
+Pass `--target "$target" --read "$read_id"` for that initial call. Keep
+the returned description intact in `issue-<KEY>.md`. Use the Linear UUID
+in `issue-context.json` or, for standalone tasks, export `--owner-comments`
+as `{issueId, issueKey, comments}`. Run from the matched directory with
+the exact config and root from `product`. Clear Git directory and index
+overrides before starting. Retry only with that attempt’s saved `spawn.json`.
+Resume under the same product root and use its workspace for task changes.
+
+For `qa.mjs state-write` copy the `workbench` object from `product` to the
+top level of the refreshed state. Include `issueId` on each task, and on
+any project member without a task row. Read each via `get_issue` in this
+session. List each project task exactly once in its own project. A standalone
+task requires an explicit null project in the response and state.
+
+For working QA, include `issue` (key) and `issueId` (UUID) from the assignment in
 the target. After the parent reads the project, it must also call `get_issue`
 and verify the assigned key, UUID, project, team and workspace before `before`
 with role `qa`. For an issue without a project the single parent `get_issue`
 is sufficient. The tester still performs its own checks. Add the same session, target and read
-flags to [launch-claude](qa-claude-launch.md). Keep the launch marker first,
+flags to [launch-claude](qa-claude-launch.md). Manual `open` is unavailable
+in Workbench. The isolated QA probe has only `Read` for its own definition
+and uses the registered project target with no issue. Keep the launch marker first,
 then `mono-qa scope: <launch.scope> <launch.head>`, then the order line.
 The tester can return the single fenced report in the message of a
 successful SubagentHandback or as terminal text before that control call.

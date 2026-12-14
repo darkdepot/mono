@@ -122,11 +122,13 @@ function checkReportLaunch(report, launch) {
   }
 }
 
-export function readQaLaunch({ root, issue, head, scope, launchId }) {
+export const readQaLaunch = identity => readLaunch(identity, false);
+
+function readLaunch({ root, issue, head, scope, launchId }, historical) {
   const paths = files(root, issue, head, scope);
   const launch = readOptional(paths.launch);
   need(launch && launch.id === launchId, 'QA: id не совпадает с текущей записью запуска');
-  checkLaunch(launch, { issue, head, scope }, paths.dir);
+  checkLaunch(launch, { issue, head, scope }, paths.dir, historical);
   return launch;
 }
 
@@ -409,7 +411,7 @@ export function verifyQaCommentPublication({ root, issue, commentId, body }) {
     }
     try {
       const identity = { root, issue, head, scope, launchId: confirmation.launchId };
-      const launch = readQaLaunch(identity);
+      const launch = readLaunch(identity, true);
       checkReportLaunch(JSON.parse(reportText), launch);
       if (launch.agent) requireConfirmedClaudeVerification(identity, launch, files(root, issue, head, scope).dir, confirmation);
       return;

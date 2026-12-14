@@ -191,10 +191,25 @@ function stateOwners(location, entries, prior) {
   return [...owners];
 }
 
-export function installBindings(location) {
-  const entries = registrations(path.join(location.root, 'workbench/products.json'));
-  stateOwners(location, entries, JSON.parse(contents(location.file)));
-  return entries;
+// The legacy pointer cannot carry reservations. Keep only the durable
+// identity and watcher root here, never a second source of launch authority.
+function reservations(location, previous, entries) {
+  const file = path.join(location.root, 'workbench/owners.json');
+  const saved = JSON.parse(contents(file) ?? '[]');
+  const all = [...saved, ...(previous?.products ?? []).map(row => row.binding), ...entries];
+  stateOwners(location, all, previous);
+  const roots = new Map();
+  for (const { product, productRoot, repository, workspace, teamId } of all) {
+    requireState(!roots.has(product) || roots.get(product).productRoot === productRoot,
+      'изменён постоянный корень ' + product);
+    roots.set(product, { product, productRoot, repository, workspace, teamId });
+  }
+  return { file, owners: [...roots.values()] };
+}
+
+export function installBindings(location, multi, previous = contents(location.file)) {
+  const entries = multi ? registrations(path.join(location.root, 'workbench/products.json')) : [];
+  return reservations(location, JSON.parse(previous), entries).owners;
 }
 
 // The release cache passed tag/tree verification. Use its renderer, including
@@ -354,6 +369,12 @@ export function publishWorkbench(location, journal, persist, places, expected) {
     for (const ctx of bundles) verifyWorkbenchBundle(ctx);
   };
   verify();
+  // Reserve before making a set visible, also on downgrade to a tag
+  // without Workbench. Rollback never transfers an id to a new owner.
+  const { file, owners } = reservations(location, JSON.parse(journal.previous),
+    (ready?.products ?? []).map(row => row.binding));
+  if (owners.length && contents(file) !== text(owners)) atomicJson(file, owners);
+  if (owners.length) requireState(contents(file) === text(owners), 'не сохранены владельцы состояния');
   switchReady(location, journal.previous, text(ready));
   return () => {
     verify();

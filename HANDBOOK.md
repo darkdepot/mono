@@ -2657,9 +2657,12 @@ contains the installer's `productRoot`, the primary `packRoot`, `packRoots`
 for both caches, `mode`, `version` and `products`. Each product has a pinned
 `binding` and `profiles` mapping both names to full fingerprints. QA lives
 under the selected product’s own state root even for identical issue keys.
-The parent checks the assigned issue before QA can open a pass. Commands
-for dispatch and QA validate state, config, repository and any attempt pins
-before writing. Completed 0.73.0 QA confirmations remain readable only in
+The parent checks the assigned issue before QA can open a pass. Follow the
+[Workbench assignment checks](references/workbench.md#worker-and-qa-assignments)
+for dispatch and state refresh. They bind the snapshot and QA membership
+to the parent's Linear reads. Worker retries and resumes recheck product
+state before taking locks. Preserve `workbench/owners.json` during recovery
+even when reverting to a version with a single-product pointer. Completed 0.73.0 QA confirmations remain readable only in
 the installer’s state. New launches always require the product binding.
 The progress file saves the previous pointer
 and plugin versions for each scope before any replacement, even on repeats
