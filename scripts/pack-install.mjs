@@ -16,6 +16,7 @@ import { legacyPublicationsAtAdmission, recordLegacyQaPublications, recordTester
 import { qaBeforeMerge, qaRecipeSource } from './qa-recipe.mjs';
 import { requireQaPassed, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
+import { checkWatcher } from './workbench-products.mjs';
 import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, verifyRestoredWorkbench, checkInstallPaths } from './workbench-install.mjs';
 import { shipCertificateCore } from './ship-certificate.mjs';
 
@@ -590,6 +591,7 @@ export async function installPack(input, overrides = {}) {
       // Recovery uses the saved set even if the new input is unavailable.
       const bindings = wb ? installBindings(wb, !resumingRollback && expected.tree.has('scripts/workbench-products.mjs'),
         resumingRollback ? progress.workbench?.previous : undefined) : [];
+      const watcherOwners = new Map(bindings.map(binding => [path.join(products, binding.product), binding]));
       const watcherPaths = new Map(bindings.map(({ product, productRoot }) =>
         [path.join(products, product), path.join(productRoot, '.agents/mono-workflow.config.json')]));
       for (const [dir, config] of Object.entries(options.watcherConfigs)) {
@@ -623,12 +625,14 @@ export async function installPack(input, overrides = {}) {
         if (registered && (registered !== config || fs.realpathSync(config) !== config))
           throw new Error('Workbench: watcher config does not match product ' + dir);
         if (!path.isAbsolute(config ?? '') || !fs.existsSync(config)) throw new Error(`watcher config unavailable: ${dir}; requires --watcher-config ROOT=FILE`);
+        checkWatcher(watcherOwners.get(dir), config);
         return { root: dir, config };
       });
       async function watchers(folder, desired, recovery = false) {
         const errors = []; result.watchers = [];
         for (const watcher of watcherConfigs) {
           try {
+            checkWatcher(watcherOwners.get(watcher.root), watcher.config);
             await host.restartWatcher(folder, { ...options, ...watcher }, desired);
             result.watchers.push({ ...watcher, version: desired.version, verified: true });
           } catch (error) {
@@ -810,7 +814,7 @@ export async function installPack(input, overrides = {}) {
           await installedWatchers(true);
           if (wb) try {
             if (recovery.some(place => !place.previous)) throw new Error('нет прежней версии для части профилей');
-            withInstallerSettings(options, installLock, () => verifyRestoredWorkbench(wb, progress.workbench, result.places, target));
+            withInstallerSettings(options, installLock, () => verifyRestoredWorkbench(wb, progress.workbench, result.places, target, progressFile));
           } catch (error) {
             // The pre-install state itself was incomplete (e.g. Plugin
             // Updates). Keep launches blocked and allow a full repair.

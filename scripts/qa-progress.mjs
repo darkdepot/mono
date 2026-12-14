@@ -143,6 +143,7 @@ export function openQaPass(input) {
   return withTaskMutexes(root, screenLocks, () => {
     if (input.expectedInput !== undefined) publishPassFile({ root, issue, head, scope, part: "expected", value: input.expectedInput });
     const expected = expectedOf(root, issue, head, scope);
+    input.checkExpected?.(expected);
     const resumable = expected.kind !== "no-behavior" && tracksProgress(path.dirname(file), scope, expected);
     const key = resumable ? progressKey({ config, issue, head, scope, expected }) : null;
     const mainVideo = input.recordingExtension === undefined ? input.mainVideo

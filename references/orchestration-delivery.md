@@ -95,6 +95,8 @@ Include stage Issues too, with their actual labels. Build composition
 contains every non-canceled/non-duplicate implementation and its source PR head,
 including shipped work, excluding label `Этап`; it is independent of the QA result.
 
+In Workbench include the [registered product and task identities](workbench.md)
+in both task and project expectations before publishing.
 Before QA, save `<root>/qa/<KEY>/<head>/task-expected.json` using the inputs of
 `scripts/qa-certificate.mjs` (base, kind, evidenceRoot, expectedItems, taskCriteria).
 `expectedItems` is an array of `{id, source, expectation}`; freeze exact text/source,

@@ -1731,6 +1731,35 @@ test('Workbench rollback on a same-tag repeat refreshes the proof of both recove
   assert.deepEqual(Object.keys(stamps).sort(), Object.values(ready.packRoots).sort());
 });
 
+test('Workbench rollback to another tag replaces stale file stamps in the active journal', async t => {
+  const f = workbenchFixture(t);
+  const result = await f.run();
+  assert.equal(result.outcome, 'installed', result.reason);
+  const ready = read(f.ready);
+  const active = f.progress('1.2.0');
+  const prior = read(active);
+  prior.workbench.release.stamps = {};
+  atomicJson(active, prior);
+  addRelease(f, '1.3.0');
+  const restart = f.host.restartWatcher;
+  f.host.restartWatcher = async (...args) => {
+    if (args[2].version === '1.3.0') throw new Error('restore both caches');
+    return restart(...args);
+  };
+  const restored = await f.run({ tag: 'v1.3.0' });
+  assert.equal(restored.outcome, 'rolled-back', restored.reason);
+  assert.deepEqual(read(f.ready), ready);
+  const refreshed = read(active);
+  const { tree, algorithm, stamps } = refreshed.workbench.release;
+  for (const folder of Object.values(ready.packRoots)) {
+    const capture = {};
+    verifyTree(folder, { tree: new Map(tree), algorithm }, 'claude', undefined, { capture });
+    assert.deepEqual(stamps[folder], capture);
+  }
+  refreshed.workbench.release.stamps = {};
+  assert.deepEqual(refreshed, prior);
+});
+
 test('Workbench repeat with a late personal edit fails the final read-back and never goes back to an older plugin', async t => {
   const f = workbenchFixture(t);
   const initial = await f.run();
@@ -2306,7 +2335,20 @@ console.log(JSON.stringify({ productRoot: values.product, version: '0.73.0', mod
   const updated = await f.run();
   assert.equal(updated.outcome, 'installed', updated.reason);
   checkInstalled(f, '1.2.0');
-  assert.equal((await f.run({ tag: 'v0.73.0' })).outcome, 'installed');
+  const watcher = path.join(path.dirname(f.root), second.product);
+  atomicJson(path.join(watcher, 'workers.json'), {});
+  atomicJson(path.join(watcher, 'control.json'), { state: 'idle', halt: true });
+  const originalConfig = path.join(dir, '.agents/mono-workflow.config.json');
+  const settings = read(originalConfig);
+  atomicJson(originalConfig, { ...settings, projectName: 'another' });
+  assert.match((await f.run({ tag: 'v0.73.0' })).reason, /watcher config does not match/);
+  atomicJson(originalConfig, settings);
+  execFileSync('git', ['-C', dir, 'remote', 'set-url', 'origin', 'git@github.com:other/app.git'], { env: fixtureGitEnv });
+  assert.match((await f.run({ tag: 'v0.73.0' })).reason, /не подтверждена копия/);
+  execFileSync('git', ['-C', dir, 'remote', 'set-url', 'origin', 'git@github.com:' + second.repository + '.git'], { env: fixtureGitEnv });
+  const downgrade = await f.run({ tag: 'v0.73.0' });
+  assert.equal(downgrade.outcome, 'installed', downgrade.reason);
+  assert.equal(read(path.join(watcher, 'control.json')).halt, true);
   assert.deepEqual(fs.readFileSync(f.ready), prior);
   atomicJson(registry, [...original, { ...second, workspace: 'other-space' }]);
   assert.match((await f.run()).reason, /другой владелец/);

@@ -259,7 +259,10 @@ async function prepareDispatch(args, cleanup, checkSnapshot) {
   // a partially rendered prompt, even when an attempt number is reused.
   let prompt = renderDispatch(template, values);
   fs.writeFileSync(dispatchFile, prompt);
-  if (workbench) request.workbenchDispatch = digest(prompt);
+  if (workbench) {
+    request.workbenchDispatch = digest(prompt);
+    if (manifest) request.workbenchAppliedHead = 'pending';
+  }
   atomicJson(spawnFile, request);
   const appendDispatch = suffix => {
     fs.appendFileSync(dispatchFile, suffix);
@@ -284,6 +287,7 @@ async function prepareDispatch(args, cleanup, checkSnapshot) {
     if (!gateOutput.includes("gate start: pass")) throw new Error(gateOutput.trim());
     if (workbench && (launchMerge.commit || preapplied)) {
       request.workbenchDispatch = digest(prompt);
+      request.workbenchAppliedHead = git(worktree, "rev-parse", "HEAD");
       atomicJson(spawnFile, request);
       return request.workbenchDispatch;
     }

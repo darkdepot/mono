@@ -182,7 +182,9 @@ Keep the original environment for continuation if available. When a new
 attempt is needed and permitted, follow the [retirement rules](orchestration-dispatch.md#worker-transports)
 with `retire.mjs --mode retry` for the exact attempt, verify removal and
 then use `dispatch.mjs --approach-changed`. Preserve the pins and registry
-history. An open or merged deploy precludes retry retirement.
+history. An open or merged deploy precludes retry retirement. Run retire
+from the original product directory with its exact root. A pending or
+reverted pre-application requires fresh dispatch with `--preapply`.
 
 For `qa.mjs state-write` copy the `workbench` object from `product` to the
 top level of the refreshed state. Include `issueId` on each task, and on
@@ -190,6 +192,15 @@ any project member without a task row. Read each via `get_issue` in this
 session. If concurrent reads disagree, read the issue again after both
 finish. List each project task exactly once in its own project. A standalone
 task requires an explicit null project in the response and state.
+
+Before publishing working QA expectations, read the task via `get_issue`.
+In the expected JSON include the `workbench` object from `product`,
+`issue` (key), `issueId` (UUID), `projectId` (UUID or explicit null),
+`head`, `scope` and the physical `evidenceRoot` at `<root>/qa/<issue>/<head>`.
+Project scope also requires `project` equal to `projectId`. Keep these
+fields on the independently prepared expectations through any scenario
+selection. Republish older expectations with these identities after a
+fresh read. Launch checks them again before opening the pass.
 
 For working QA, include `issue` (key) and `issueId` (UUID) from the assignment in
 the target. After the parent reads the project, it must also call `get_issue`
@@ -219,6 +230,9 @@ Retry a failed read with fresh evidence. Require the same regular file in the pa
 turn start and before PUT. Once the first upload is prepared, the tester
 uses Bash only for one exact transfer per fresh preparation. Use Read for
 the body. The orchestrator handles the independent download.
+If independent comment verification fails, reread all pages from the
+beginning and the task resources, then retry confirmation for the same
+launch. A failed recheck of the target revokes the previous confirmation.
 After a lost response reread list_comments or get_issue without repeating
 the write. Read comments from the first page, following each returned
 cursor until the final page. Use the most recent complete list. A later

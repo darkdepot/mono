@@ -199,13 +199,13 @@ function reservations(location, previous, entries) {
   const all = [...saved, ...(previous?.products ?? []).map(row => row.binding), ...entries];
   stateOwners(location, all, previous);
   const roots = new Map(), products = new Map();
-  for (const { product, productRoot, repository, workspace, teamId } of all) {
+  for (const { product, productRoot, repository, workspace, teamId, anchor, teamName } of all) {
     requireState(!products.has(productRoot) || products.get(productRoot) === product,
       'постоянный корень занят другим продуктом ' + productRoot);
     products.set(productRoot, product);
     requireState(!roots.has(product) || roots.get(product).productRoot === productRoot,
       'изменён постоянный корень ' + product);
-    roots.set(product, { product, productRoot, repository, workspace, teamId });
+    roots.set(product, { product, productRoot, repository, workspace, teamId, anchor, teamName });
   }
   for (const { product, checkouts } of entries) {
     for (const { dir } of checkouts) requireState(!products.has(dir) || products.get(dir) === product,
@@ -414,7 +414,7 @@ export function restoreWorkbench(location, journal) {
 
 // An old pointer is usable only if both caches and all definitions still
 // match it. This includes failed repairs of the very same version.
-export function verifyRestoredWorkbench(location, journal, places, target) {
+export function verifyRestoredWorkbench(location, journal, places, target, progressFile) {
   const ready = journal.active;
   if (!ready) return;
   const expected = target('v' + ready.version);
@@ -429,6 +429,18 @@ export function verifyRestoredWorkbench(location, journal, places, target) {
   }
   for (const ctx of rebuilt.bundles) verifyWorkbenchBundle(ctx);
   journal.release = release;
+  // checkReady always reads the active version's journal. A cross-tag
+  // rollback recreated its files, so refresh only that version's stamps.
+  const active = path.join(location.root, 'landing/install', 'v' + ready.version + '.progress.json');
+  if (ready.products && progressFile && active !== progressFile) {
+    const progress = JSON.parse(contents(active));
+    const saved = progress.workbench;
+    requireState(text(saved?.active) === text(ready) && saved.release?.algorithm === release.algorithm &&
+      canonical(saved.release.tree) === canonical(release.tree), 'изменён журнал восстановленной версии');
+    saved.release.stamps = release.stamps;
+    atomicJson(active, progress);
+    requireState(canonical(readJson(active)) === canonical(progress), 'не подтверждён журнал восстановленной версии');
+  }
 }
 
 // Run from the verified release. The host's marketplace check alone does

@@ -375,6 +375,11 @@ function finalize(options, receipt) {
   return summary(receipt);
 }
 export async function retire(options) {
+  const { hostKind } = await import('../workbench-host.mjs');
+  if (hostKind() === 'workbench') {
+    const { checkWorkbenchState } = await import('../workbench.mjs');
+    checkWorkbenchState(options, 'retire');
+  }
   const { root, issue, attempt } = options, files = retireFiles(root, issue, attempt);
   return underLocks(root, async () => {
     // A written receipt means every move is done: only the ledger, the plan and this attempt's entry are finished.

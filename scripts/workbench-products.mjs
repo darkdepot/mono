@@ -49,6 +49,18 @@ function checkout(dir, { repository, anchor }) {
   }
 }
 
+// Rollback can restart a retired product even when the older tag has no
+// registry. Validate the actual checkout and config, not only their path.
+export function checkWatcher(binding, config) {
+  if (!binding) return;
+  const { productRoot, repository, product, anchor, teamName } = binding;
+  regular(config);
+  const settings = readJson(config);
+  requireProduct(config === path.join(productRoot, CONFIG_FILE) && productId(settings) === product &&
+    (!teamName || settings.linearTeam === teamName), 'watcher config does not match product ' + product);
+  checkout(productRoot, { repository, anchor: anchor ?? 'HEAD' });
+}
+
 export function checkSettings(binding, raw, mode) {
   checkLinear(binding, mode);
   requireProduct(productId(raw) === binding.product && !!binding.product && typeof binding.teamName === 'string' &&

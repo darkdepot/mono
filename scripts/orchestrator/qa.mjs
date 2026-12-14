@@ -114,7 +114,7 @@ function progress(action, args, resumeLaunch) {
   throw new Error('progress: action must be start, step, pause or settle');
 }
 
-async function launchClaudeQa(identity, args) {
+async function launchClaudeQa(identity, args, checkExpected) {
   const route = await prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file: args.config,
     expectedEngine: 'claude', issue: identity.issue, session: args.session, target: args.target, read: args.read,
     definition: args.definition, name: args.name, 'session-started': args['session-started'] });
@@ -124,7 +124,7 @@ async function launchClaudeQa(identity, args) {
       (recordingExtension !== undefined && !['cast', 'webm', 'mp4'].includes(recordingExtension))) {
     throw new Error(`qa (${route.model}): укажите --recording cast|webm|mp4 или --video-omission-reason`);
   }
-  return openQaPass({ ...identity, config: readGateConfig(args.config), family: 'claude', agent: args.name,
+  return openQaPass({ ...identity, checkExpected, config: readGateConfig(args.config), family: 'claude', agent: args.name,
     ...(wbName(args.name) ? { workbench: { root: identity.root, session: args.session, order: { read: args.read, target: JSON.parse(args.target) } } } : {}),
     model: route.model, effort: route.effort, recordingExtension, videoOmissionReason });
 }
@@ -252,7 +252,7 @@ if (isMain(import.meta.url)) {
           mainVideo: args['main-video'], videoOmissionReason: args['video-omission-reason'] })));
       } else if (command === 'launch-claude') {
         if (!args.config) throw new Error(`${usage}\nmissing --config`);
-        console.log(JSON.stringify(await launchClaudeQa(identity, args)));
+        console.log(JSON.stringify(await launchClaudeQa(identity, args, checkedState)));
       } else if (command === 'launch-gpt') {
         for (const key of ['config', 'repo', 'expected', 'issue-file']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
         console.log(JSON.stringify(await launchGptQa(identity, args)));
@@ -267,7 +267,8 @@ if (isMain(import.meta.url)) {
       allowedFlags(args, ['root', 'issue', 'head', 'scope', 'part', 'file', ...(checkedState ? ['launch-id'] : [])]);
       for (const key of ['root', 'issue', 'head', 'part', 'file']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       console.log(JSON.stringify(publishPassFile({ root: path.resolve(args.root), issue: args.issue, head: args.head, scope: args.scope ?? 'task',
-        part: args.part, bytes: fs.readFileSync(args.file), resumeLaunch: checkedState })));
+        part: args.part, ...(checkedState && args.part === 'expected' ? { value: checkedState }
+          : { bytes: fs.readFileSync(args.file), resumeLaunch: checkedState }) })));
     } else if (command === 'polish-remarks') {
       // MONO-522 (U13): open remarks and gate rows of the source tasks, the `remarks` input of the polish pass.
       allowedFlags(args, ['root', 'sources', 'noise-only']);

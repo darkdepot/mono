@@ -9,7 +9,7 @@ import { verifyAgentModel, sessionTranscript } from './agent-launch.mjs';
 import { checkWorkbenchRole } from './workbench-roles.mjs';
 import { home, root, probeRoot, hostKind, currentSession, diagnostic } from './workbench-host.mjs';
 import { userText, successfulHandback, verifyReadback, available, exactCall, helper, need, replay, parentReads, requireTools, timeline } from './workbench-log.mjs';
-import { formatQaPublication, readQaLaunch, checkWorkbenchPublication } from './qa-publication.mjs';
+import { formatQaPublication, qaPassFolder, readQaLaunch, checkWorkbenchPublication } from './qa-publication.mjs';
 import { isWrite, linearScope } from './workbench-linear.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
 import { CONFIG_FILE } from './settings.mjs';
@@ -157,6 +157,19 @@ function verifyState(ctx, state) {
   }
 }
 
+function checkExpected(ctx, args, expected, target) {
+  const current = assignment(ctx), scope = args.scope ?? 'task';
+  need(isDeepStrictEqual(expected.workbench, current.workbench) && args.root === current.root &&
+    expected.issue === args.issue && expected.head === args.head && expected.scope === scope &&
+    expected.evidenceRoot === qaPassFolder(current.root, args.issue, args.head) &&
+    (scope !== 'project' || expected.project && expected.project === expected.projectId),
+    'ожидания QA принадлежат другой задаче, сборке или продукту');
+  const { issue, issueId, projectId } = expected;
+  need(issueId && (projectId === null || projectId) && (!target || target.issueId === issueId && target.projectId === projectId),
+    'другая цель ожиданий QA');
+  issueRead(ctx, { issue, issueId, projectId });
+}
+
 function dispatchTarget(ctx, args) {
   need(args.target && args.read, 'нужны --target и --read для dispatch');
   const target = JSON.parse(args.target);
@@ -189,16 +202,33 @@ export function checkWorkbenchState(args, role = 'QA', command) {
       (!args.issue || args.issue.startsWith(current.teamKey + '-')), 'другое состояние ' + role);
     if (args.root) args.root = current.root;
     if (role === 'dispatch') return dispatchTarget(ctx, args);
+    if (role === 'retire') {
+      need(args.root === current.root && args.issue &&
+        (!args.repair || args.repair.startsWith(current.teamKey + '-')) &&
+        (!args.closeout || args.closeout.startsWith('https://linear.app/' + binding.workspace + '/issue/' + args.issue + '/') ||
+          args.closeout.startsWith('https://linear.app/' + binding.workspace + '/issue/' + args.issue + '#')),
+        'другая попытка retire');
+    }
     if (role === 'QA') {
       need(!['open', 'check-owner', 'launch-gpt', 'publish-gpt'].includes(command),
         'в Workbench используйте launch-claude с проверенным поручением');
+      if (command === 'publish' && args.part === 'expected') {
+        const value = json(args.file);
+        checkExpected(ctx, args, value);
+        return value;
+      }
+      if (command === 'launch-claude') return expected => checkExpected(ctx, args, expected, JSON.parse(args.target));
       if (command?.startsWith('progress ') || (command === 'publish' && args.part === 'report') ||
           ['verify-claude', 'publication-body', 'publication-claude-begin', 'publication-claude-active',
             'publication-claude-end', 'confirm-publication'].includes(command)) {
         const launch = readQaLaunch({ ...args, scope: args.scope ?? 'task', launchId: args['launch-id'] });
         need(launch.workbench?.session === ctx.session && launch.agent === ctx.bundle.roles.qa.name,
           'нет текущего поручения QA. Используйте launch-claude');
-        parentScope(ctx, ctx.main.events, launch.workbench.order, undefined, true);
+        // Confirmation invalidates its previous receipt under the task mutex,
+        // then after() replays the assignment, child and independent reads.
+        // Replaying all parent calls here would preserve a stale receipt on
+        // refusal and poison retries after a transient list_comments error.
+        if (command !== 'confirm-publication') parentScope(ctx, ctx.main.events, launch.workbench.order, undefined, true);
         return launch.id;
       }
       if (command === 'state-write') {

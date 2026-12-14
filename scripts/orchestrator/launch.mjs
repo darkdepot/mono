@@ -464,6 +464,10 @@ export async function spawnWorker(request, preparation = {}) {
     const { file, registry, attemptsFile, attempts, used, cap, uncounted, warnings } = checkSpawnAvailability(request);
       for (const warning of warnings) console.error(warning);
     try {
+      // A refused dispatch can undo the merge or pre-application named
+      // in its prompt. A retry must materialize the assignment again.
+      if (!preparation.beforeStart && request.workbenchAppliedHead && request.workbenchAppliedHead !== worktreeGit(request.worktree, ["HEAD"]))
+        throw new Error('Workbench: отменена подготовка рабочей копии. Повторите dispatch');
       const preparedPrompt = await preparation.beforeStart?.();
       startGate(request, { beforeSpawn: true });
       if (!path.isAbsolute(request.dispatchFile ?? "")) throw new Error("absolute dispatch file required");

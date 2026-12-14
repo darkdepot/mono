@@ -500,6 +500,18 @@ for (const profile of ['claude', 'claude-depot']) {
     f.parent.pop();
     f.parent.push(answer('assigned-qa', task));
     f.sync();
+    const expectation = { ...qa.expected, workbench: ok(f.run([wb, 'product'])).workbench, issueId: issue, projectId: project };
+    const publish = file => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), 'publish', '--root', f.root,
+      '--issue', task.id, '--head', head, '--part', 'expected', '--file', file]);
+    const expectedFile = path.join(qa.dir, 'task-expected.json');
+    const originalExpected = fs.readFileSync(expectedFile);
+    refused(publish(path.join(neighbor.dir, 'task-expected.json')), /ожидания/, 1);
+    for (const change of [{ issueId: other }, { workbench: { ...expectation.workbench, product: 'other' } },
+      { projectId: other }, { evidenceRoot: neighbor.dir }])
+      refused(publish(write(path.join(f.root, 'expected.json'), { ...expectation, ...change })), /ожидания|цель/, 1);
+    assert.deepEqual(fs.readFileSync(expectedFile), originalExpected);
+    assert.notEqual(launch().status, 0);
+    ok(publish(write(path.join(f.root, 'expected.json'), expectation)));
     const foreign = f.role.bytes.replace(/^hooks: .+$/m, 'hooks: {"PreToolUse":[]}');
     f.installed(f.definition('qa'), foreign);
     refused(launch(), /qa/, 1);
@@ -899,15 +911,20 @@ for (const profile of ['claude', 'claude-depot']) {
     f.sync();
     ok(command('publication-claude-end', '--token', turn.token));
     assert.notEqual(confirm().status, 0, 'the previous parent read-back cannot confirm a new turn');
+    f.parent.push(later('temporary', linear + 'list_comments', { issueId: issue }), { ...answer('temporary', {}), is_error: true });
+    f.sync();
+    assert.notEqual(confirm().status, 0);
     f.parent.push(later('new-comments', linear + 'list_comments', { issueId: issue }), answer('new-comments', comments),
       later('new-files', linear + 'get_issue', { id: issue }), answer('new-files', { ...task, attachments: [attachment] }));
     f.sync();
-    ok(confirm());
+    const confirmed = ok(confirm());
+    assert.ok(fs.existsSync(confirmed.file));
     for (const change of [{ projectId: other }, { teamId: other }, { id: 'Q-2' }, { uuid: team }]) {
       f.parent.push(later('independent', linear + 'get_issue', { id: task.id }),
         answer('independent', { ...task, attachments: [attachment], ...change }));
       f.sync();
       assert.notEqual(confirm().status, 0, 'parent disagrees with the QA issue identity');
+      assert.equal(fs.existsSync(confirmed.file), false);
       f.parent.splice(-2);
     }
     for (const attachments of [[], [attachment, { ...attachment, id: other }], [{ ...attachment, id: other }],
@@ -1903,6 +1920,9 @@ test('Workbench preserves second voice and rejects scout host overrides, foreign
     refused(request({ root: f.root }), /копия Git/, 1);
     delete f.env.GIT_WORK_TREE;
   }
+  const retirement = command('retire', '--root', sibling, '--issue', task.id, '--attempt', '1', '--mode', 'retry', '--inner');
+  assert.equal(retirement.status, 2);
+  assert.match(retirement.stdout, /состояние retire/);
   assert.deepEqual(fs.readdirSync(sibling, { recursive: true }), prior);
   refused(command('qa', 'open', '--root', f.root, '--issue', task.id, '--head', head, '--config', f.file), /launch-claude/, 1);
   refused(command('qa', 'close-polish', '--root', f.root, '--config', f.file, '--issue', task.id,

@@ -157,6 +157,24 @@ test('Codex MCP launch pins BASE, resumes with that list, and backfills legacy a
   } finally { await f.cleanup(); }
 });
 
+test('a saved Workbench prompt cannot repeat a pending or reverted pre-application', async () => {
+  const f = fixture();
+  try {
+    assert.match(f.dispatch().stderr, /watcher-required/);
+    const file = path.join(f.root, 'dispatch', f.issue + '-a1', 'spawn.json');
+    const saved = read(file);
+    pulse(f.root);
+    for (const workbenchAppliedHead of ['pending', '1'.repeat(40)]) {
+      atomicJson(file, { ...saved, workbenchAppliedHead });
+      const result = f.call('orchestrator/spawn.mjs', '--request', file);
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /отменена подготовка/);
+      assert.deepEqual(read(path.join(f.root, 'workers.json')), {});
+      assert.equal(fs.existsSync(path.join(f.root, 'attempts.json')), false);
+    }
+  } finally { await f.cleanup(); }
+});
+
 test('launch-watcher-required', async t => {
   const f = fixture();
   try {

@@ -233,7 +233,9 @@ An ID stays reserved for the same permanent root, repository, workspace and
 team UUID even if removed from a later list. Its permanent root cannot
 become another product’s root or independent copy. Preserve `workbench/owners.json`
 beside the registry across downgrades. It also binds retired products’ watchers
-during recovery. Only the ready pointer admits roles. Use a fresh ID and
+during recovery. Keep their original checkout and config available while
+their watchers are registered. The installer checks both before restart,
+including on rollback to a tag without a registry. Only the ready pointer admits roles. Use a fresh ID and
 state for a new product.
 The installer’s own ID belongs only to its permanent checkout. The registered
 config also determines the watcher config. A conflicting project-scoped
