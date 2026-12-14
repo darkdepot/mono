@@ -1,0 +1,135 @@
+// The operator supplies these facts outside the repos and chats. Installation
+// binds them to physical checkouts. Launch only reads the published binding.
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { CONFIG_FILE, CHOICES_FILE, productId } from './settings.mjs';
+import { isMain, readJson } from './runtime.mjs';
+import { checkLinear } from './workbench-linear.mjs';
+
+function requireProduct(ok, reason) {
+  if (!ok) throw new Error('Workbench: ' + reason + '. Сверьте регистрацию продукта и повторите установку.');
+}
+
+function physical(dir) {
+  requireProduct(path.isAbsolute(dir) && fs.realpathSync(dir) === dir && !/[\r\n]/.test(dir), 'нужен физический путь ' + dir);
+  const stat = fs.lstatSync(dir, { bigint: true });
+  requireProduct(stat.isDirectory(), 'нет каталога ' + dir);
+  return { dir, dev: String(stat.dev), ino: String(stat.ino) };
+}
+
+function regular(file, optional = false) {
+  const info = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!info && optional) return;
+  requireProduct(info?.isFile() && info.nlink === 1 && fs.realpathSync(file) === file, 'нужен обычный файл ' + file);
+}
+
+function checkout(dir, { repository, anchor }) {
+  const location = physical(dir);
+  const git = (...args) => execFileSync('git', ['--no-replace-objects', '-C', dir, ...args], {
+    env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_LAZY_FETCH: '1',
+      GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: '' },
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000,
+  }).trimEnd();
+  try {
+    const [top, gitDir, common] = git('rev-parse', '--path-format=absolute', '--show-toplevel',
+      '--absolute-git-dir', '--git-common-dir').split('\n');
+    const remote = git('config', '--local', '--no-includes', '--get-all', 'remote.origin.url');
+    const match = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+\/[\w.-]+?)(?:\.git)?$/i.exec(remote);
+    requireProduct(top === dir && match && match[1].toLowerCase() === repository, 'не совпал репозиторий');
+    git('merge-base', '--is-ancestor', anchor, 'HEAD');
+    return { ...location, git: physical(gitDir), common: physical(common) };
+  } catch {
+    throw new Error('Workbench: не подтверждена копия ' + repository + ' в ' + dir + '. Сверьте путь, origin и общий коммит.');
+  }
+}
+
+export function checkSettings(binding, raw, mode) {
+  checkLinear(binding, mode);
+  requireProduct(productId(raw) === binding.product && !!binding.product && typeof binding.teamName === 'string' &&
+    binding.teamName.trim() && binding.teamName === raw.linearTeam, 'изменён продукт или команда ' + binding.product);
+}
+
+// Linear creates the worktree after the first message. Discover it through
+// Git's own forward and reverse links, never by matching directory prefixes.
+// A clone with the same history and origin has a different common directory.
+function worktreeOwner(cwd) {
+  physical(cwd);
+  const file = path.join(cwd, '.git');
+  const line = name => {
+    regular(name);
+    const value = fs.readFileSync(name, 'utf8').replace(/\r?\n$/, '');
+    requireProduct(value && !/[\r\n]/.test(value), 'неоднозначная ссылка Git');
+    return value;
+  };
+  const link = line(file);
+  requireProduct(link.startsWith('gitdir: '), 'нет ссылки на рабочее дерево');
+  const gitDir = path.resolve(cwd, link.slice(8));
+  physical(gitDir);
+  const common = path.resolve(gitDir, line(path.join(gitDir, 'commondir')));
+  requireProduct(path.dirname(gitDir) === path.join(common, 'worktrees') &&
+    path.resolve(gitDir, line(path.join(gitDir, 'gitdir'))) === file, 'не совпала обратная ссылка Git');
+  return physical(common);
+}
+
+export function checkProduct(binding, cwd, mode, common) {
+  const { productRoot, checkouts } = binding;
+  const pinned = checkouts.find(item => item.dir === cwd);
+  const owner = pinned ?? checkouts.find(item => isDeepStrictEqual(item.common, common));
+  requireProduct(owner, 'чужое рабочее дерево ' + cwd);
+  for (const dir of new Set([productRoot, owner.dir])) {
+    requireProduct(isDeepStrictEqual(checkout(dir, binding), checkouts.find(item => item.dir === dir)), 'заменена копия ' + dir);
+  }
+  if (!pinned) requireProduct(isDeepStrictEqual(checkout(cwd, binding).common, owner.common), 'изменён источник Git');
+  const config = path.join(productRoot, CONFIG_FILE);
+  regular(config);
+  regular(path.join(productRoot, CHOICES_FILE), true);
+  checkSettings(binding, readJson(config), mode);
+}
+
+export function registrations(file, mode = 'work') {
+  regular(file);
+  const source = readJson(file);
+  requireProduct(Array.isArray(source) && source.length, 'пустой список продуктов');
+  const products = new Set(), paths = new Set(), repos = new Set(), teams = new Set();
+  return source.map(row => {
+    const { product, productRoot, repository, anchor, copies, teamName, teamId, teamKey, workspace, probe } = row;
+    requireProduct(typeof repository === 'string' && /^[\w-]+\/[\w.-]+$/.test(repository) &&
+      typeof anchor === 'string' && /^[a-f\d]{40}$/.test(anchor) && Array.isArray(copies), 'неполная регистрация ' + product);
+    const binding = { product, productRoot, repository: repository.toLowerCase(), anchor, teamName, teamId, teamKey, workspace,
+      ...(probe !== undefined && { probe }) };
+    requireProduct(!products.has(product) && !repos.has(binding.repository) && !teams.has(teamId) &&
+      !teams.has(workspace + '/' + teamKey), 'неоднозначное подключение ' + product);
+    products.add(product);
+    repos.add(binding.repository);
+    teams.add(teamId);
+    teams.add(workspace + '/' + teamKey);
+    binding.checkouts = [productRoot, ...copies].map(dir => {
+      requireProduct(!paths.has(dir), 'повтор пути ' + dir);
+      paths.add(dir);
+      return checkout(dir, binding);
+    });
+    checkProduct(binding, productRoot, mode);
+    return binding;
+  });
+}
+
+export function selectProduct(ready, cwd) {
+  let common;
+  let matches = ready.products.filter(row => row.binding.checkouts.some(copy => copy.dir === cwd));
+  if (!matches.length) {
+    try { common = worktreeOwner(cwd); }
+    catch { throw new Error('Workbench: нет регистрации или обратной ссылки Git для ' + cwd); }
+    matches = ready.products.filter(row => row.binding.checkouts.some(copy => isDeepStrictEqual(copy.common, common)));
+  }
+  requireProduct(matches.length === 1, 'нет единственной регистрации рабочей папки ' + cwd);
+  const selected = matches[0];
+  checkProduct(selected.binding, cwd, ready.mode, common);
+  return selected;
+}
+
+if (isMain(import.meta.url)) {
+  const products = registrations(process.argv[2]);
+  console.log(JSON.stringify(products.map(({ product, checkouts }) => ({ product, copies: checkouts.length }))));
+}

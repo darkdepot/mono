@@ -16,6 +16,7 @@ import { legacyPublicationsAtAdmission, recordLegacyQaPublications, recordTester
 import { qaBeforeMerge, qaRecipeSource } from './qa-recipe.mjs';
 import { requireQaPassed, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
+import { registrations } from './workbench-products.mjs';
 import { workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, verifyRestoredWorkbench, checkInstallPaths } from './workbench-install.mjs';
 import { shipCertificateCore } from './ship-certificate.mjs';
 
@@ -593,6 +594,10 @@ export async function installPack(input, overrides = {}) {
       // An interrupted rollback resumes directly. Retrying a completed
       // rollback starts a new forward installation and checks admission again.
       const resumingRollback = progress.phase === 'rollback' && progress.outcome !== 'rolled-back';
+      // Reject an incomplete operator registry before any plugin replacement.
+      // Recovery uses the saved set even if the new input is unavailable.
+      if (wb && !resumingRollback && expected.tree.has('scripts/workbench-products.mjs'))
+        registrations(path.join(wb.root, 'workbench/products.json'));
       const admit = (action, inspections = result.places, current = before) =>
         resumingRollback && !options.checkAdmission ? action() : withPackAdmission(options, expected, current, inspections, installLock, action);
       if (options.checkAdmission) {

@@ -13,7 +13,7 @@ import { buildWorkbenchRoles, checkWorkbenchRole } from './workbench-roles.mjs';
 
 const stages = ['idea', 'research', 'discovery', 'design-paper', 'design-wonder', 'design-figma', 'tech-evaluation', 'handoff'];
 const kinds = ['linear', 'code', 'web'];
-const config = { projectName: 'Mono Agent Workflow' };
+const config = { projectName: 'Sample', linearTeam: 'Cloud House' };
 const defaults = packDefaults().models.roles;
 
 function fixture(t) {
@@ -21,7 +21,9 @@ function fixture(t) {
   t.after(() => fs.rmSync(productRoot, { recursive: true, force: true }));
   fs.mkdirSync(path.join(productRoot, '.agents'));
   fs.writeFileSync(path.join(productRoot, CONFIG_FILE), JSON.stringify(config));
-  return { productRoot, hookRoot: path.join(productRoot, "Mono's hooks"), profile: 'claude' };
+  const binding = { productRoot, product: 'sample', teamName: config.linearTeam, teamKey: 'Q', workspace: 'test-space',
+    teamId: '00000000-0000-4000-a000-000000000010', probe: { project: 'P-Q-23', projectId: '00000000-0000-4000-a000-000000000001' } };
+  return { productRoot, binding, hookRoot: path.join(productRoot, "Mono's hooks"), profile: 'claude' };
 }
 
 test('Handoff selects only built-in Linear and refuses empty, stale Desktop, duplicate and extra rights', t => {
@@ -70,7 +72,7 @@ for (const profile of ['claude', 'claude-depot']) test(profile + ' pins model, e
   const check = (id, role, allowed) => {
     const item = bundle.roles[id];
     const { fields, body } = definitionParts(item.bytes);
-    assert.equal(item.name, 'mono-mono-wb-' + bundle.fingerprint.slice(0, 20) + '-' + id);
+    assert.equal(item.name, 'mono-sample-wb-' + bundle.fingerprint.slice(0, 20) + '-' + id);
     assert.equal(fields.get('name'), item.name);
     assert.equal(item.role, role);
     for (const key of ['model', 'effort']) {
@@ -95,7 +97,7 @@ for (const profile of ['claude', 'claude-depot']) test(profile + ' pins model, e
     assert.doesNotMatch(item.bytes, /\{\{|mcp__claude_ai_Linear__/);
     if (allowed.includes('mcp__linear__get_project')) {
       assert.ok(body.includes('ToolSearch({"query":"select:mcp__linear__get_project"})'));
-      assert.ok(body.includes('get_project({"query":"P-MONO-414"})'));
+      assert.ok(body.includes('get_project({"query":"P-Q-23"})'));
     } else if (role !== 'qa') assert.doesNotMatch(item.bytes, /mcp__linear__/);
     assert.equal(checkWorkbenchRole(bundle, item.name, Buffer.from(item.bytes)), item);
   };
@@ -129,7 +131,7 @@ test('changing the Linear team invalidates every role from the previous checkout
   const options = fixture(t);
   const forTeam = linearTeam => {
     fs.writeFileSync(path.join(options.productRoot, CONFIG_FILE), JSON.stringify({ ...config, linearTeam }));
-    return buildWorkbenchRoles(options);
+    return buildWorkbenchRoles({ ...options, binding: { ...options.binding, teamName: linearTeam } });
   };
   const previous = forTeam('Mono');
   const next = forTeam('Other');
@@ -242,7 +244,7 @@ test('the CLI emits repeatable bytes, binds every name to the inputs, and leaves
   }
   const cli = () => {
     const result = spawnSync(process.execPath, [path.join(pack, 'scripts/workbench-roles.mjs'),
-      '--product', productRoot, '--profile', 'claude', '--hooks', hookRoot], { encoding: 'utf8' });
+      '--product', productRoot, '--binding', JSON.stringify(options.binding), '--profile', 'claude', '--hooks', hookRoot], { encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
     return JSON.parse(result.stdout);
   };
@@ -258,7 +260,8 @@ test('the CLI emits repeatable bytes, binds every name to the inputs, and leaves
   };
   changed(buildWorkbenchRoles({ ...options, profile: 'claude-depot' }));
   changed(buildWorkbenchRoles({ ...options, hookRoot: path.join(productRoot, 'other') }));
-  changed(buildWorkbenchRoles({ ...options, productRoot: fixture(t).productRoot }));
+  const moved = fixture(t).productRoot;
+  changed(buildWorkbenchRoles({ ...options, productRoot: moved, binding: { ...options.binding, productRoot: moved } }));
   for (const file of ['VERSION', 'templates/stage-agent.md', 'templates/qa-agent.md',
     'templates/stage-helper-hook.mjs', ...kinds.map(kind => 'agents/' + kind + '-scout.md')]) {
     const target = path.join(pack, file);
@@ -284,7 +287,9 @@ test('the CLI emits repeatable bytes, binds every name to the inputs, and leaves
     assert.equal(fields.get('effort'), route.effort);
   }
   fs.writeFileSync(path.join(productRoot, CONFIG_FILE), JSON.stringify({ ...config, orchestration: { dispatch: { product: 'other' } } }));
-  assert.equal(cli(), null);
+  assert.throws(() => buildWorkbenchRoles(options), /продукт/);
+  options.binding.product = 'other';
+  changed(cli());
   assert.equal(fs.existsSync(hookRoot), false);
 });
 

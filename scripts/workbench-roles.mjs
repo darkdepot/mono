@@ -7,6 +7,7 @@ import { isNativeRoute } from './login-preflight.mjs';
 import { section } from './orchestrator/snapshot.mjs';
 import { QA_LINEAR_TOOLS } from './qa-publication.mjs';
 import { digest, isMain } from './runtime.mjs';
+import { checkSettings } from './workbench-products.mjs';
 import { CONFIG_FILE, productId, readSettings } from './settings.mjs';
 
 const pack = path.resolve(import.meta.dirname, '..');
@@ -44,17 +45,17 @@ const designOperations = {
     'get_metadata', 'get_design_context', 'get_screenshot', 'get_figma_skill'],
 };
 
-const linearGuide = `В Workbench используй только встроенное подключение mcp__linear__.
+const projectGuide = project => `В Workbench используй только встроенное подключение mcp__linear__.
 До начала работы сам проверь проект и пространство из поручения.
-Пример ToolSearch({"query":"select:mcp__linear__get_project"}) и get_project({"query":"P-MONO-414"}).
+Пример ToolSearch({"query":"select:mcp__linear__get_project"}) и get_project({"query":"${project}"}).
 Подставь цель поручения. Пустой query запрещён. При несовпадении, нехватке данных или отсутствии нужной
 операции остановись. Для записи передавай UUID проекта и команды, не короткие ключи.
 Сразу после создания задачи перечитай её через get_issue по возвращённому uuid и сверь также ключ задачи.
 До изменения задачи прочитай get_issue с полями id, uuid, teamId, projectId, url. До изменения
 документа прочитай get_document, комментария — list_comments с проверенным родителем.
 После отказа или потери ответа сверь состояние через родителя, не повторяй создание. Назови роль и причину, предложи восстановить встроенное подключение.`;
-const beforeCreation = `Если проекта ещё нет, проверь get_team({"query":"MONO"}), ключ MONO и UUID
-5042d156-099a-4bcd-8880-447b1dea2ebe в darkdepot. Для создания передай только этот UUID в addTeams.`;
+const creationGuide = ({ teamKey, teamId, workspace }) => `Если проекта ещё нет, проверь get_team({"query":"${teamKey}"}), ключ ${teamKey} и UUID
+${teamId} в ${workspace}. Для создания передай только этот UUID в addTeams.`;
 const qaGuide = `На первом вызове только подтверди готовность. launch.id обозначает запуск.
 Получив полное задание, до работы вызови mcp__linear__get_issue по ключу задачи из launch.issue.
 Запроси поля id, uuid, projectId, teamId, url. Сверь все пять с поручением.
@@ -72,6 +73,8 @@ const handoffReview = `До записи передай родительском
 до записи. Разведчики проверяющего не заменяют.`;
 const probeGuide = `Приватная проверка Workbench. Выполни только порученную проверку чтения.
 Не начинай этап, не меняй данные и не публикуй результат. Верни его родителю.`;
+
+export const rolePrefix = (product, fingerprint) => 'mono-' + product + '-wb-' + fingerprint.slice(0, 20) + '-';
 
 function rules(profile, mode) {
   // Workbench catalog names are case-sensitive. Do not merge duplicate servers.
@@ -109,14 +112,18 @@ function rules(profile, mode) {
 
 // productRoot is the caller's trusted checkout. Never take paths or permissions
 // from a previous definition. Only the caller can persist the returned UTF-8.
-export function buildWorkbenchRoles({ productRoot, profile, hookRoot, mode = 'work' }) {
+export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, mode = 'work' }) {
   if (!path.isAbsolute(productRoot) || !path.isAbsolute(hookRoot) || /[\0\r\n]/u.test(hookRoot)) {
     throw new Error('Workbench requires absolute product and hook roots');
   }
   productRoot = fs.realpathSync(productRoot);
   const { raw, choices, merged } = readSettings({ file: path.join(productRoot, CONFIG_FILE) });
   const product = productId(raw);
-  if (product !== 'mono-agent-workflow') return null;
+  if (binding?.productRoot !== productRoot) throw new Error('Workbench: не совпал корень регистрации');
+  checkSettings(binding, raw, mode);
+  const project = binding.probe?.project ?? 'P-' + binding.teamKey + '-1';
+  const linearGuide = projectGuide(project);
+  const beforeCreation = creationGuide(binding);
   if (!['claude', 'claude-depot'].includes(profile) || !['work', 'probe'].includes(mode)) {
     throw new Error('Unknown Workbench profile or mode');
   }
@@ -138,12 +145,12 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, mode = 'wo
     }
     routes[role] = route;
   }
-  const identity = { product, productRoot, profile, mode, version: read('VERSION').trim(), rulesVersion: 2 };
-  const checks = ['workbench-log', 'workbench-host', 'workbench-linear', 'agent-launch', 'qa-publication', 'qa-claude-verification']
+  const identity = { product, productRoot, binding, profile, mode, version: read('VERSION').trim(), rulesVersion: 3 };
+  const checks = ['workbench-products', 'workbench-log', 'workbench-host', 'workbench-linear', 'agent-launch', 'qa-publication', 'qa-claude-verification']
     .map(name => sha256(read('scripts/' + name + '.mjs')));
   const fingerprint = digest({ ...identity, hookRoot, guard, checks, templates, policy, routes,
     settings: { raw, choices }, renderer: sha256(fs.readFileSync(import.meta.filename)) });
-  const prefix = 'mono-mono-wb-' + fingerprint.slice(0, 20) + '-';
+  const prefix = rolePrefix(product, fingerprint);
   const hook = { path: path.join(hookRoot, fingerprint, 'stage-helper-hook.mjs'), bytes: guard, sha256: sha256(guard) };
   const roles = {};
 
@@ -155,7 +162,7 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, mode = 'wo
     if (mode === 'probe') {
       description = 'Приватная проверка Workbench только на чтение — ' + id;
       instructions = probeGuide + (helpers.length ? '\nДоступные помощники: ' + helpers.join(', ') : '');
-      if (tools.includes('mcp__linear__get_project')) instructions += '\nРазрешено читать только P-MONO-414. При другой цели остановись.';
+      if (tools.includes('mcp__linear__get_project')) instructions += '\nРазрешено читать только ' + project + '. При другой цели остановись.';
     } else if (id.endsWith('-code-scout')) {
       description = 'Ищет в коде и возвращает этапу факты и пути для проверки истории.';
       instructions = instructions.replace(section(instructions, 'Как искать в коде', true), codeSearch);
@@ -230,8 +237,8 @@ description: Проверяет переданный текст PRD для Disco
 
 if (isMain(import.meta.url)) {
   const { values } = parseArgs({ options: {
-    product: { type: 'string' }, profile: { type: 'string' }, hooks: { type: 'string' }, mode: { type: 'string' },
+    binding: { type: 'string' }, product: { type: 'string' }, profile: { type: 'string' }, hooks: { type: 'string' }, mode: { type: 'string' },
   } });
-  const bundle = buildWorkbenchRoles({ productRoot: values.product, profile: values.profile, hookRoot: values.hooks, mode: values.mode });
+  const bundle = buildWorkbenchRoles({ binding: JSON.parse(values.binding), productRoot: values.product, profile: values.profile, hookRoot: values.hooks, mode: values.mode });
   console.log(JSON.stringify(bundle));
 }

@@ -2,13 +2,14 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { processStartEpoch } from './runtime.mjs';
+import { digest, processStartEpoch } from './runtime.mjs';
 
 export const home = os.homedir();
 export const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+export const probeRoot = path.join(home, '.mono-agent-workflow/workbench-probes', digest(path.resolve(import.meta.dirname, '..')));
 export const workerDir = path.join(home, '.linear/local-coding-worker');
 export const inside = (dir, cwd) => cwd === dir || cwd.startsWith(dir + path.sep);
-export const wbName = name => name?.startsWith('mono-mono-wb-');
+export const wbName = name => typeof name === 'string' && /^mono-[a-z0-9][a-z0-9-]*-wb-[a-f0-9]{20}-[a-z-]+$/.test(name);
 
 // Read executable names only. A shell, claude itself, or the directory alone
 // cannot distinguish a terminal session from an embedded Claude process.

@@ -8,6 +8,8 @@ import { pathToFileURL } from 'node:url';
 import { test } from './test-fixtures/shard.mjs';
 import { atomicJson, processTable } from './runtime.mjs';
 import { installPack } from './pack-install.mjs';
+import { fixtureProduct, registryPath } from './fixtures/workbench.mjs';
+import { registrations } from './workbench-products.mjs';
 import { restoreWorkbench, workbenchLocation } from './workbench-install.mjs';
 import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS } from './qa-publication.mjs';
 import { openQaPass, publishPassFile, recordStep, settlePass } from './qa-progress.mjs';
@@ -1444,6 +1446,7 @@ function workbenchFixture(t) {
   const profiles = ['.claude', '.claude-depot'].map(name => path.join(home, name));
   fs.rmSync(f.profiles[1], { recursive: true });
   addClaudeProfile(f, profiles[1]);
+  atomicJson(registryPath(root), [fixtureProduct(product, 'mono-agent-workflow', 0, 'Mono')]);
   const ready = path.join(root, 'workbench/ready.json');
   const progress = version => path.join(root, 'landing/install/v' + version + '.progress.json');
   Object.assign(f.options, { root, config, home, tag: 'v1.2.0' });
@@ -1466,7 +1469,7 @@ test('Workbench clean install discovers Claude and Depot, admission alone leaves
   assert.equal(ready.mode, 'work');
   assert.equal(ready.version, '1.2.0');
   assert.equal(ready.productRoot, f.product);
-  assert.notEqual(ready.profiles.claude, ready.profiles['claude-depot']);
+  assert.notEqual(ready.products[0].profiles.claude, ready.products[0].profiles['claude-depot']);
   const files = f.profiles.flatMap(dir => fs.readdirSync(path.join(dir, 'agents')).map(name => path.join(dir, 'agents', name)));
   assert.equal(files.length, 68);
   const journal = read(f.progress('1.2.0')).workbench;
@@ -1486,7 +1489,7 @@ test('Workbench clean install discovers Claude and Depot, admission alone leaves
 
 function releaseBundle(f, profile, version) {
   return JSON.parse(execFileSync(process.execPath, [path.join(f.releases['v' + version].folder, 'scripts/workbench-roles.mjs'),
-    '--product', f.product, '--profile', profile, '--hooks', path.join(f.root, 'hooks')], { env: f.env, encoding: 'utf8' }));
+    '--binding', JSON.stringify(registrations(registryPath(f.root))[0]), '--product', f.product, '--profile', profile, '--hooks', path.join(f.root, 'hooks')], { env: f.env, encoding: 'utf8' }));
 }
 
 function checkInstalled(f, version) {
@@ -1498,9 +1501,9 @@ function checkInstalled(f, version) {
     const folder = path.join(f.profiles[index], 'plugins/cache/mono-marketplace/mono', version);
     assert.equal(ready.packRoots[profile], folder);
     const selected = execFileSync(process.execPath, [path.join(folder, 'scripts/workbench-install.mjs')],
-      { env: { ...f.env, HOME: f.home, CLAUDE_CONFIG_DIR: f.profiles[index] }, encoding: 'utf8' }).trim();
+      { cwd: f.product, env: { ...f.env, HOME: f.home, CLAUDE_CONFIG_DIR: f.profiles[index] }, encoding: 'utf8' }).trim();
     assert.equal(selected, ready.packRoots.claude);
-    assert.equal(ready.profiles[profile], bundle.fingerprint);
+    assert.equal(ready.products[0].profiles[profile], bundle.fingerprint);
     assert.equal(fs.readFileSync(bundle.hook.path, 'utf8'), bundle.hook.bytes);
     for (const role of Object.values(bundle.roles)) {
       const file = path.join(f.profiles[index], 'agents', role.name + '.md');
@@ -2073,4 +2076,132 @@ test('Workbench project-only rollback restores the original project before retry
   assert.ok(!fs.existsSync(f.ready));
   f.host.restartWatcher = async () => {};
   assert.equal((await f.run()).outcome, 'installed');
+});
+
+test('Workbench installs three products together, adds a fourth on repeat and checks only the selected pair at launch', async t => {
+  const f = workbenchFixture(t);
+  const registry = registryPath(f.root);
+  const products = read(registry);
+  for (const index of [1, 2, 3]) {
+    const checkout = path.join(f.home, 'owner' + index, 'app');
+    const product = 'demo-' + index;
+    atomicJson(path.join(checkout, '.agents/mono-workflow.config.json'), { projectName: product, linearTeam: 'Cloud House' });
+    products.push(fixtureProduct(checkout, product, index, 'Cloud House', index === 2 ? 'AB' : 'Q'));
+  }
+  const clone = path.join(f.home, '.linear/local-coding-worker/worktrees/app');
+  execFileSync('git', ['clone', '-q', products[1].productRoot, clone], { env: f.env });
+  execFileSync('git', ['-C', clone, 'remote', 'set-url', 'origin', 'git@github.com:sample-1/app.git']);
+  products[1].copies.push(clone);
+  // This branch's settings must never become the source of permissions.
+  atomicJson(path.join(clone, '.agents/mono-workflow.config.json'), { projectName: 'demo-2', linearTeam: 'Other' });
+  const paused = path.join(path.dirname(f.root), 'demo-2', 'control.json');
+  atomicJson(paused, { state: 'idle', halt: true, reason: 'build' });
+  atomicJson(path.join(path.dirname(paused), 'workers.json'), {});
+  f.options.watcherConfigs = { [path.dirname(paused)]: path.join(products[2].productRoot, '.agents/mono-workflow.config.json') };
+  atomicJson(registry, products.slice(0, 3));
+  const first = await f.run();
+  assert.equal(first.outcome, 'installed', first.reason);
+  const initial = read(f.ready);
+  assert.equal(initial.products.length, 3);
+  atomicJson(registry, products);
+  const result = await f.run();
+  assert.equal(result.outcome, 'installed', result.reason);
+  const ready = read(f.ready);
+  assert.deepEqual(ready.products.slice(0, 3), initial.products);
+  assert.equal(ready.products.length, 4);
+  assert.equal(releaseCheck(f, result).status, 0);
+  assert.deepEqual(read(paused), { state: 'idle', halt: true, reason: 'build' });
+  for (const dir of f.profiles) {
+    const names = fs.readdirSync(path.join(dir, 'agents'));
+    assert.equal(names.length, 136);
+    for (const { product } of products)
+      assert.equal(names.filter(n => n.startsWith('mono-' + product + '-wb-')).length, 34);
+  }
+  const select = cwd => spawnSync(process.execPath, [path.join(ready.packRoot, 'scripts/workbench-install.mjs')],
+    { cwd, env: f.env, encoding: 'utf8' });
+  const child = path.join(f.home, 'new-chat');
+  execFileSync('git', ['-C', clone, 'worktree', 'add', '-q', '--detach', child, 'HEAD'], { env: f.env });
+  for (const dir of [clone, ...products.map(row => row.productRoot), child, clone]) {
+    const run = select(dir);
+    assert.equal(run.status, 0, run.stderr);
+  }
+  const otherRegistry = path.join(f.profiles[1], 'plugins/installed_plugins.json');
+  const current = read(otherRegistry);
+  const shadowed = structuredClone(current);
+  shadowed.plugins['mono@mono-marketplace'].push({ scope: 'project', projectPath: child, version: '0.0.0' });
+  atomicJson(otherRegistry, shadowed);
+  assert.equal(select(child).status, 1);
+  assert.equal(select(clone).status, 0);
+  atomicJson(otherRegistry, current);
+  const changed = path.join(products[2].productRoot, '.agents/mono-workflow.config.json');
+  const original = read(changed);
+  atomicJson(changed, { ...original, linearTeam: 'renamed' });
+  assert.equal(select(products[2].productRoot).status, 1);
+  assert.equal(select(products[1].productRoot).status, 0);
+  assert.equal(select(clone).status, 0);
+  assert.equal(select(products[3].productRoot).status, 0);
+  assert.equal(releaseCheck(f, result).status, 1);
+  atomicJson(changed, original);
+  const missing = path.join(f.profiles[1], 'agents', fs.readdirSync(path.join(f.profiles[1], 'agents'))
+    .find(n => n.startsWith('mono-demo-1-wb-') && n.endsWith('-qa.md')));
+  fs.unlinkSync(missing);
+  assert.equal(select(clone).status, 1);
+  assert.equal(select(products[2].productRoot).status, 0);
+  assert.equal((await f.run()).outcome, 'installed');
+  assert.equal(select(clone).status, 0);
+  execFileSync('git', ['-C', clone, 'remote', 'set-url', 'origin', 'git@github.com:sample-2/app.git']);
+  assert.equal(select(clone).status, 1);
+  assert.equal(select(products[2].productRoot).status, 0);
+  assert.equal(select(path.dirname(clone)).status, 1);
+});
+
+test('Workbench restores the single-product 0.73.0 pointer, both caches and legacy files after a failed upgrade', async t => {
+  const f = workbenchFixture(t);
+  // The old tagged CLI had no binding argument and returned a single bundle.
+  // Keep this fixture independent of git tags and private release constants.
+  fs.unlinkSync(path.join(f.repo, 'scripts/workbench-products.mjs'));
+  fs.writeFileSync(path.join(f.repo, 'scripts/workbench-roles.mjs'), `
+import path from 'node:path';
+import { parseArgs } from 'node:util';
+const { values } = parseArgs({ options: { product: {type:'string'}, profile: {type:'string'}, hooks: {type:'string'} } });
+const fingerprint = (values.profile === 'claude' ? 'a' : 'b').repeat(64);
+const name = 'mono-mono-wb-' + fingerprint.slice(0, 20) + '-handoff';
+const hook = { path: path.join(values.hooks, fingerprint, 'stage-helper-hook.mjs'), bytes: 'legacy ' + values.profile };
+console.log(JSON.stringify({ productRoot: values.product, version: '0.73.0', mode: 'work', profile: values.profile,
+  fingerprint, hook, roles: { handoff: { name, bytes: 'legacy ' + name } } }));
+`);
+  addRelease(f, '0.73.0');
+  const legacy = await f.run({ tag: 'v0.73.0' });
+  assert.equal(legacy.outcome, 'installed', legacy.reason);
+  const prior = fs.readFileSync(f.ready);
+  const { profiles, products } = read(f.ready);
+  assert.equal(products, undefined);
+  assert.deepEqual(profiles, { claude: 'a'.repeat(64), 'claude-depot': 'b'.repeat(64) });
+  const first = f.host.restartWatcher;
+  f.host.restartWatcher = async (...args) => {
+    if (args[2].version === '1.2.0') {
+      assert.ok(read(f.ready).products.length);
+      throw new Error('stop after switch');
+    }
+    return first(...args);
+  };
+  for (let retry = 0; retry < 2; retry++) {
+    const restored = await f.run();
+    assert.equal(restored.outcome, 'rolled-back', restored.reason);
+    assert.match(restored.reason, /stop after switch/);
+    assert.deepEqual(fs.readFileSync(f.ready), prior);
+    assert.ok(restored.places.every(place => place.verified && place.actual === '0.73.0'));
+    for (const [i, key] of ['claude', 'claude-depot'].entries()) {
+      const name = 'mono-mono-wb-' + profiles[key].slice(0, 20) + '-handoff';
+      const agents = path.join(f.profiles[i], 'agents');
+      assert.deepEqual(fs.readdirSync(agents), [name + '.md']);
+      assert.equal(fs.readFileSync(path.join(agents, name + '.md'), 'utf8'), 'legacy ' + name);
+    }
+  }
+  f.host.restartWatcher = first;
+  const updated = await f.run();
+  assert.equal(updated.outcome, 'installed', updated.reason);
+  checkInstalled(f, '1.2.0');
+  assert.equal((await f.run({ tag: 'v0.73.0' })).outcome, 'installed');
+  assert.deepEqual(fs.readFileSync(f.ready), prior);
 });

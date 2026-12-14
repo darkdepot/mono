@@ -53,7 +53,7 @@ question to the owner. Ready alone never starts delivery.
 
 ## Stage agent permissions and visible dialogue
 
-For Mono in Workbench first apply [the session checks](workbench.md).
+In Workbench first apply [the session checks](workbench.md).
 Use the active bundle and its exact names, skip manual rendering and
 session-view copies. Keep the visible owner dialogue. The following
 manual assembly and session-view instructions apply to other hosts.
@@ -128,7 +128,7 @@ For later verification, use the saved stream with `verify --transcript <file>`.
 Codex cannot select a restricted role/type for its subagent. Tell the owner
 «Этапы делегированного проекта идут в Claude Code».
 
-Outside Mono Workbench append every stage/orchestrator message immediately to
+Outside Workbench append every stage/orchestrator message immediately to
 `.claude/session-views/<этап>-<ключ проекта>-<круг>.md` in the product working
 directory; link that file in each owner stage result. Not the orchestrator root:
 Desktop opens chat file links only inside session folders. Check `git check-ignore`;
@@ -144,13 +144,13 @@ carry its text to the owner as is. You never answer it, delegated work included.
 
 ## Workbench role bundles
 
-For regular Mono use the [full installation](install.md#mono-in-linear-workbench)
+For every registered product use the [full installation](install.md#mono-in-linear-workbench)
 and a new chat in the selected profile. Never prepare files during a stage.
 A missing or incomplete installation stops the role until recovery.
 
-For isolated Mono probes use `scripts/workbench-roles.mjs --mode probe`
-with the trusted checkout and separate `claude` and `claude-depot` profiles.
-Keep the definitions and hook in scratch storage. Pass scout tasks as text.
+For isolated probes follow the [candidate setup](../HANDBOOK.md#workbench-role-validation)
+outside chats. Keep the real HOME and profile. Use only the temporary names
+and the candidate's `--probe` commands. Pass scout tasks as text.
 Only Discovery may call its builder. Workbench uses only `mcp__linear__`.
 For a working Handoff, the parent launches the independent read-only
 `mono:review handoff` agent on the draft supplied by Handoff. Return the

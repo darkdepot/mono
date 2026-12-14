@@ -6,12 +6,13 @@ import path from 'node:path';
 import { parseArgs, isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { verifyAgentModel, sessionTranscript } from './agent-launch.mjs';
-import { buildWorkbenchRoles, checkWorkbenchRole } from './workbench-roles.mjs';
-import { home, root, workerDir, inside, hostKind, currentSession, diagnostic } from './workbench-host.mjs';
+import { checkWorkbenchRole } from './workbench-roles.mjs';
+import { home, root, probeRoot, hostKind, currentSession, diagnostic } from './workbench-host.mjs';
 import { userText, successfulHandback, verifyReadback, available, exactCall, helper, need, replay, parentReads, requireTools, timeline } from './workbench-log.mjs';
 import { formatQaPublication, readQaLaunch, checkWorkbenchPublication } from './qa-publication.mjs';
 import { isWrite } from './workbench-linear.mjs';
-import { CONFIG_FILE, readSettings } from './settings.mjs';
+import { verifyWorkPair } from './workbench-install.mjs';
+import { CONFIG_FILE } from './settings.mjs';
 import { isMain } from './runtime.mjs';
 
 const pack = path.resolve(import.meta.dirname, '..');
@@ -71,7 +72,7 @@ function uniqueDefinition(ctx, name) {
   return { role, file };
 }
 
-function sessionContext(requested) {
+function sessionContext(requested, probe = false) {
   const cwd = fs.realpathSync('.');
   const configDir = fs.realpathSync(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'));
   const profile = ['claude', 'claude-depot'].find(p => configDir === path.join(home, '.' + p));
@@ -86,27 +87,39 @@ function sessionContext(requested) {
   need(Number.isFinite(started) && started <= Date.now(), 'не подтверждено начало сессии');
   const main = timeline(rows, session, cwd);
   need([...main.tools].some(name => name.startsWith('mcp__linear__')), 'пропали инструменты Workbench');
-  closedInstall();
-  const ready = json(path.join(root, 'workbench/ready.json'), started);
-  need(ready.packRoot === pack && (inside(workerDir, cwd) || cwd === ready.productRoot),
-    'не совпадает рабочая папка или версия пакета');
-  const settings = readSettings({ file: path.join(ready.productRoot, CONFIG_FILE) });
-  need(settings.raw.linearTeam === 'Mono', 'другая команда продукта');
-  const bundle = buildWorkbenchRoles({ productRoot: ready.productRoot, profile, mode: ready.mode, hookRoot: path.join(root, 'hooks') });
-  need(bundle && ready.version === bundle.version && ['work', 'probe'].includes(ready.mode) &&
-    ['claude', 'claude-depot'].every(p => /^[a-f\d]{64}$/.test(ready.profiles?.[p])) &&
-    ready.profiles[profile] === bundle.fingerprint && bytes(bundle.hook.path, started) === bundle.hook.bytes,
-    'устаревший комплект или защита');
+  if (!probe) closedInstall();
+  const ready = json(path.join(probe ? probeRoot : root, 'workbench/ready.json'), started);
+  need(ready.packRoot === pack && ready.mode === (probe ? 'probe' : 'work'), 'не совпадает пакет');
+  need(ready.version === bytes(path.join(pack, 'VERSION')).trim(), 'устаревший комплект');
+  const bundle = verifyWorkPair(cwd, ready, profile);
+  const { binding } = bundle;
+  need(bytes(bundle.hook.path, started) === bundle.hook.bytes, binding.product + ': устаревшая защита');
+  const state = path.join(path.dirname(root), binding.product);
+  need(!stat(state) || fs.realpathSync(state) === state, 'подменена папка состояния продукта');
   need(!process.env.CLAUDE_CODE_EFFORT_LEVEL && !process.env.CLAUDE_CODE_SUBAGENT_MODEL,
     'переопределена модель или усилие');
-  return { bundle, main, file, session, cwd, started, configDir,
+  return { bundle, state, main, file, session, cwd, started, configDir,
     agents: path.join(path.dirname(file), session, 'subagents') };
+}
+
+function assignment({ bundle, state }) {
+  return { product: bundle.product, config: path.join(bundle.productRoot, CONFIG_FILE), root: state,
+    teamKey: bundle.binding.teamKey, mode: bundle.mode };
+}
+
+// Check the root before opening a pass, taking its mutex or reading files.
+export function checkQaState(args) {
+  try {
+    const current = assignment(sessionContext(args.session));
+    need(current.mode === 'work' && (!args.root || path.resolve(args.root) === current.root) &&
+      (!args.config || path.resolve(args.config) === current.config) &&
+      (!args.issue || args.issue.startsWith(current.teamKey + '-')), 'другое состояние QA для ' + current.product);
+  } catch (error) { throw diagnostic('qa', error); }
 }
 
 function parentScope(ctx, events, order, caller) {
   need(validId(order.read), 'нет идентификатора чтения родителя');
-  if (ctx.bundle.mode === 'probe') need(order.target?.project === 'P-MONO-414' &&
-    order.target.projectId === 'b99a8e08-71b8-4e1a-b27a-6b7c3223cef0', 'другая цель приватной пробы');
+  if (ctx.bundle.mode === 'probe') need(isDeepStrictEqual(order.target, ctx.bundle.binding.probe), 'другая цель приватной пробы');
   if (order.target?.create) {
     for (const call of events) {
       if (!['Agent', 'Task'].includes(call.name) || !call.input?.subagent_type?.endsWith('-idea') ||
@@ -121,7 +134,7 @@ function parentScope(ctx, events, order, caller) {
       need(sameOrder({ target: finished.target, read: previous.read }, order), 'другое поручение Idea');
     }
   }
-  return replay(events, { ...order, id: 'orchestrator', complete: true });
+  return replay(events, { ...order, bundle: ctx.bundle, id: 'orchestrator', complete: true });
 }
 
 function roleFor(bundle, name) {
@@ -299,10 +312,10 @@ function checkQa(ctx, entry, call, current, expectedLaunch, publication) {
   const id = /^mono-qa launch: ([\da-f-]+)$/.exec(marker)?.[1];
   const [, scope, head] = /^mono-qa scope: (task|project) ([a-f\d]{40})$/.exec(binding) ?? [];
   const order = orderFrom(call);
-  need(id && scope && head && /^MONO-\d+$/.test(order.target.issue), 'нет привязки к запуску QA');
-  const identity = { root, issue: order.target.issue, head, scope, launchId: id };
+  need(id && scope && head && order.target.issue?.startsWith(ctx.bundle.binding.teamKey + '-'), 'нет привязки к запуску QA');
+  const identity = { root: ctx.state, issue: order.target.issue, head, scope, launchId: id };
   const launch = readQaLaunch(identity);
-  need(launch.agent === entry.role.name && launch.workbench?.session === ctx.session &&
+  need(launch.agent === entry.role.name && launch.workbench?.root === ctx.state && launch.workbench.session === ctx.session &&
     isDeepStrictEqual(launch.workbench.order, order) && (!expectedLaunch || expectedLaunch.id === launch.id),
     'другое поручение QA');
   const rows = entry.log.rows;
@@ -355,18 +368,20 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
     verifyReadback(events, publication, launch, independent, target);
   }
   if (current && ['Agent', 'Task'].includes(current.call.name)) uniqueDefinition(ctx, current.call.input.subagent_type);
-  closedInstall();
+  if (ctx.bundle.mode === 'work') closedInstall();
   return { ...verified, path: entry.path, call: entry.meta.toolUseId, target };
 }
 
-export async function guard(name, input) {
+export async function guard(name, input, pointer) {
   try {
     const deadline = performance.now() + 3000;
     need(input.hook_event_name === 'PreToolUse' && validId(input.session_id) && validId(input.tool_use_id) && validId(input.agent_id),
       'нет идентификатора текущего вызова');
     for (;;) {
       try {
-        const ctx = sessionContext(input.session_id);
+        const probe = pointer === path.join(probeRoot, 'workbench/ready.json');
+        need(probe || pointer === path.join(root, 'workbench/ready.json'), 'неверное расположение защиты');
+        const ctx = sessionContext(input.session_id, probe);
         need(input.cwd === ctx.cwd && input.transcript_path === ctx.file &&
           (!input.agent_type || input.agent_type === name), 'событие относится к другому журналу');
         inspect(ctx, input.agent_id, name, input);
@@ -393,6 +408,8 @@ function launch(ctx, options, route) {
   if (role.helpers.length || id === 'qa') {
     available(main, role);
     const current = parentScope(ctx, main.events, { target: options.target, read: options.read }, options.caller);
+    if (options.caller && !options.target.create) inspect(ctx, options.caller, role.name, null,
+      { target: options.target, read: options.read });
     need(!current.create || id === 'idea', 'создание доступно только Idea');
   } else {
     const stage = Object.values(bundle.roles).find(r => r.helpers.includes(role.name));
@@ -407,14 +424,19 @@ function launch(ctx, options, route) {
 
 export function checkLaunch(options, route) {
   try {
-    const ctx = sessionContext(options.session);
+    const ctx = sessionContext(options.session, options.probe);
+    if (!route) {
+      need(options.file && path.resolve(options.file) === path.join(ctx.bundle.productRoot, CONFIG_FILE),
+        'нужны настройки зарегистрированного продукта');
+      return;
+    }
     launch(ctx, { ...options, target: options.target && JSON.parse(options.target) }, route);
   } catch (error) { throw diagnostic(options.role, error); }
 }
 
-export function after({ session, agent, name, call, log, launch, target, read, publication, reconcile }) {
+export function after({ session, probe, agent, name, call, log, launch, target, read, publication, reconcile }) {
   try {
-    const ctx = sessionContext(session);
+    const ctx = sessionContext(session, probe);
     const expected = launch?.workbench?.order ?? { target: target && JSON.parse(target), read };
     need(expected.target && validId(expected.read), 'нужны цель и чтение текущего поручения');
     const result = inspect(ctx, agent, name, null, expected, launch, publication, reconcile);
@@ -443,30 +465,33 @@ function before(ctx, args, input) {
     need(!args.role && bundle.mode === 'work' && args.tool === 'mcp__linear__' + op && isWrite(op) &&
       main.tools.has(args.tool), 'нет разрешённой операции встроенного Linear');
     replay([...main.events, { type: 'tool_use', name: args.tool, input, tools: main.tools }],
-      { ...order, id: 'orchestrator' });
+      { ...order, bundle: ctx.bundle, id: 'orchestrator' });
     return { allowed: true, tool: args.tool };
   }
   need(Object.hasOwn(bundle.roles, args.role), 'неизвестная роль');
   const role = bundle.roles[args.role];
   need(role.helpers.length || args.role === 'qa', 'разведчика запускает только назначенный этап');
+  if (args.caller && !target.create) inspect(ctx, args.caller, role.name, null, order);
   if (args.role === 'qa' && bundle.mode === 'work') need(current.issue && current.issueId, 'нет назначения QA');
   available(main, role);
   need(!current.create || args.role === 'idea', 'создание доступно только Idea');
   const { file } = uniqueDefinition(ctx, role.name);
-  return { session: ctx.session, read, name: role.name, definition: file, started: new Date(ctx.started).toISOString(),
+  return { ...assignment(ctx), session: ctx.session, read, name: role.name, definition: file, started: new Date(ctx.started).toISOString(),
     helpers: role.helpers, order: marker + JSON.stringify(order) };
 }
 
 if (isMain(import.meta.url)) {
   const [action, ...args] = process.argv.slice(2);
   const keys = ['session', 'target', 'read', 'role', 'tool', 'name', 'agent', 'call', 'caller'];
-  const { values } = parseArgs({ args, options: Object.fromEntries(keys.map(key => [key, { type: 'string' }])) });
+  const { values } = parseArgs({ args, options: {
+    ...Object.fromEntries(keys.map(key => [key, { type: 'string' }])), probe: { type: 'boolean' } } });
   try {
     if (action === 'host') console.log(hostKind());
+    else if (action === 'product') console.log(JSON.stringify(assignment(sessionContext(values.session, values.probe))));
     else if (action === 'after') console.log(JSON.stringify(after(values)));
     else {
       need(action === 'before', 'укажите host, before или after');
-      const ctx = sessionContext(values.session);
+      const ctx = sessionContext(values.session, values.probe);
       const input = values.tool ? JSON.parse(fs.readFileSync(0, 'utf8')) : null;
       console.log(JSON.stringify(before(ctx, values, input)));
     }

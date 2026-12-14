@@ -6,8 +6,11 @@ pack and trusted product config. For `desktop`, `cli` or `legacy` keep the
 ordinary launch instructions. On error stop the affected launch. For
 `workbench`, use the following procedure instead of building agents in the chat.
 For the orchestrator's isolated, read-only pre-release probe only, keep the
-probe pack and its independent `mode=probe` pointer. Do not consult or
-modify a working installation. Never switch to probe on a work error.
+[prepared candidate](../HANDBOOK.md#workbench-role-validation) and its
+independent `mode=probe` pointer. Preserve HOME, `CLAUDE_CONFIG_DIR` and
+session registration. Skip the installed pack resolver. Add `--probe` to
+`workbench.mjs product`, `before`, `after` and `agent-launch.mjs check`.
+Never switch to probe on a work error or to work on a probe error.
 
 In normal use, from the installed cache of this profile resolve the shared verified pack
 for all commands below, including agent launch and completion. Preserve
@@ -18,18 +21,25 @@ session, then open a new chat.
 ```sh
 pack=$(node "$pack/scripts/workbench-install.mjs") || exit 1
 ```
-Keep the existing approval, review and publication rules.
+From this same directory run `node "$pack/scripts/workbench.mjs" product`.
+Use its `product`, `config`, `root` and `teamKey` for the whole session, including
+settings checks, QA, watcher and worker state. Verify `mode` matches the intended
+run. The session accepts a pinned physical checkout or a fresh Git worktree
+with reciprocal links to its registered common directory and the trusted
+commit in its history. No folder-name or shared-parent matching. Never
+use config or choices from a separate clone or choose a different product by
+argument. Keep the existing approval, review and publication rules.
 
 ## Parent check
 
 Use only built-in `mcp__linear__`. Never borrow an operation from a duplicate.
-Take expected identifiers from the assignment before reading. For example, in the approved private probe use
+Take expected identifiers from the assignment before reading. For a synthetic assignment use
 `ToolSearch({"query":"select:mcp__linear__get_project"})` and
-`get_project({"query":"P-MONO-414"})`. Substitute the assigned key or UUID.
+`get_project({"query":"P-Q-23"})`. Substitute the assigned key or UUID.
 An empty query is forbidden. Set the following variables from trusted inputs.
 
 ```sh
-target='{"project":"P-MONO-414","projectId":"b99a8e08-71b8-4e1a-b27a-6b7c3223cef0"}'
+target='{"project":"P-Q-23","projectId":"00000000-0000-4000-a000-000000000001"}'
 check=(node "$pack/scripts/workbench.mjs" before --target "$target")
 "${check[@]}" --role handoff
 ```
@@ -43,14 +53,15 @@ Pin them for subsequent checks in this assignment with
 `check+=(--session "$session" --read "$read_id")`. A new assignment needs
 its own read. On ambiguity start a fresh chat. Never pick the newest file.
 Keep only ids. Never copy transcripts, upload
-headers or signed links into files or reports. The probe permits only the
-example project, project reads and inspection of the roles themselves.
+headers or signed links into files or reports. In a private probe substitute the exact `probe` key and UUID registered
+for this product. Read only that project and inspect the roles themselves.
 Use separate calls for a successful handback and an intentional refusal.
 
 Before project creation, only Idea can take `target='{"create":true}'`.
-Both callers first read `get_team({"query":"MONO"})` for darkdepot. The
-parent command finds the get_team call id. Require key MONO and UUID
-`5042d156-099a-4bcd-8880-447b1dea2ebe`. Create once with that UUID in
+Each caller first reads `get_team` by the registered key, for example
+`get_team({"query":"Q"})`. The parent command finds the get_team call id.
+The response lacks a workspace field. Require both the exact key and team
+UUID previously verified together in the registered workspace. Create once with that UUID in
 `addTeams`. Immediately call get_project by the returned **uuid**, verify
 workspace, team and project, and give the parent the identifiers to read
 independently before the next assignment. An interrupted or refused write
@@ -110,7 +121,9 @@ node "$pack/scripts/agent-launch.mjs" check --host claude-code --role "$stage_ro
   --session "$session" --target "$target" --read "$read_id"
 ```
 
-Use the route role such as `stage-handoff` or `stage-design`. Include the
+Use the route role such as `stage-handoff` or `stage-design`. For continuation
+add `--caller "$stage_agent_id"` to both commands and send only to that
+verified agent with SendMessage. Check its previous delivery first. Include the
 returned `order` line verbatim once in the Agent prompt. No model, effort or
 permission overrides. Every Linear role does its **own** exact read before
 work, including before opening files or invoking a scout. Load schemas by

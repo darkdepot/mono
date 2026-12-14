@@ -1,15 +1,16 @@
-// Replay one caller's calls in order. Only the assignment and Mono's product
+// Replay one caller's calls in order. Only the assignment and the selected product
 // binding supply expected identities. Nothing from a transcript is persisted.
-export const team = '5042d156-099a-4bcd-8880-447b1dea2ebe';
 export const uuid = value => typeof value === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/.test(value);
-const projectKey = value => typeof value === 'string' && /^P-MONO-\d+$/.test(value);
-const issueKey = value => typeof value === 'string' && /^MONO-\d+$/.test(value);
-const local = (value, kind) => {
-  if (typeof value !== 'string' || !URL.canParse(value)) return false;
-  const url = new URL(value);
-  return url.origin === 'https://linear.app' && !url.username && !url.password &&
-    url.pathname.startsWith('/darkdepot/' + kind + '/');
-};
+export function checkLinear({ teamId, teamKey, workspace, probe } = {}, mode) {
+  need(uuid(teamId) && typeof teamKey === 'string' && /^[A-Z][A-Z0-9]*$/.test(teamKey) &&
+    typeof workspace === 'string' && /^[a-z0-9][a-z0-9-]*$/.test(workspace), 'нет проверенной команды Linear');
+  if (mode === 'probe' || probe !== undefined) {
+    need(uuid(probe?.projectId) && typeof probe.project === 'string' &&
+      probe.project.startsWith('P-' + teamKey + '-') && /^P-[A-Z0-9]+-\d+$/.test(probe.project) &&
+      Object.keys(probe).length === 2, 'нет точной цели приватной пробы');
+  }
+}
+
 const need = (ok, reason = 'цель Linear не совпадает с поручением') => { if (!ok) throw new Error(reason); };
 const only = (args, keys) => need(Object.keys(args).every(key => keys.split(' ').includes(key)), 'неподтверждённый аргумент Linear');
 const has = (obj, key) => Object.hasOwn(obj, key);
@@ -77,7 +78,17 @@ export function failedResponse(data) {
     data.errors?.length || data.success === false;
 }
 
-export function linearScope(target, role, launch, publicationBody) {
+export function linearScope(binding, target, role, launch, publicationBody) {
+  checkLinear(binding);
+  const { teamId: team, teamKey, workspace } = binding;
+  const issueKey = value => typeof value === 'string' && value.startsWith(teamKey + '-') && /^[A-Z0-9]+-\d+$/.test(value);
+  const projectKey = value => typeof value === 'string' && value.startsWith('P-') && issueKey(value.slice(2));
+  const local = (value, kind) => {
+    const prefix = 'https://linear.app/' + workspace + '/' + kind + '/';
+    if (typeof value !== 'string' || !value.startsWith(prefix) || !URL.canParse(value)) return false;
+    const url = new URL(value);
+    return url.origin + url.pathname === value.split(/[?#]/, 1)[0] && url.pathname.length > prefix.length - url.origin.length;
+  };
   only(target, 'project projectId issue issueId create initiativeId');
   if (has(target, 'initiativeId')) need(uuid(target.initiativeId));
   const issueOnly = target.projectId === null;
@@ -119,7 +130,7 @@ export function linearScope(target, role, launch, publicationBody) {
     issueKeys.set(target.issueId, target.issue);
     issueIds.set(target.issue, target.issueId);
   }
-  const validTeam = data => data.id === team && data.key === 'MONO' && (!data.url || local(data.url, 'team'));
+  const validTeam = data => data.id === team && data.key === teamKey && (!data.url || local(data.url, 'team'));
   function bindIssue(data) {
     if (!issueKey(data.id) || !uuid(data.uuid) ||
         (issueKeys.has(data.uuid) && issueKeys.get(data.uuid) !== data.id) ||
@@ -206,7 +217,7 @@ export function linearScope(target, role, launch, publicationBody) {
     if (isWrite(op)) need(!pendingIssues.size, 'не подтверждена цель. Перечитайте созданную задачу');
     if (has(a, 'query')) need(nonempty(a.query), 'пустой query');
     if (op === 'get_team') {
-      need(creating && !attempted && ['MONO', team].includes(a.query));
+      need(creating && !attempted && [teamKey, team].includes(a.query));
       return;
     }
     if (op === 'get_project') {
@@ -429,7 +440,7 @@ export function linearScope(target, role, launch, publicationBody) {
   function outside(op, a, data, current = true) {
     if (!data) {
       if (!current) return;
-      if (op === 'get_team') need(!['MONO', team].includes(a.query), 'отказ чтения команды');
+      if (op === 'get_team') need(![teamKey, team].includes(a.query), 'отказ чтения команды');
       if (op === 'get_project') {
         rejectedProjects.add(a.query);
         need(a.query !== project && a.query !== key, 'отказ повторного чтения проекта');
@@ -442,7 +453,7 @@ export function linearScope(target, role, launch, publicationBody) {
       return;
     }
     if (op === 'get_team') {
-      if (current && (['MONO', team].includes(a.query) || data.id === team)) need(validTeam(data));
+      if (current && ([teamKey, team].includes(a.query) || data.id === team)) need(validTeam(data));
     } else if (op === 'get_project') {
       if (current && project && (a.query === project || (key && (a.query === key || data.id === key)) || data.uuid === project)) {
         checkProject(data, false);

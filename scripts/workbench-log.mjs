@@ -1,5 +1,6 @@
 // Native Claude evidence. Only assistant tool_use and its matching user
 // tool_result can change state. Never search in prompts or returned prose.
+import { wbName } from './workbench-host.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { commentPages, failedResponse, isWrite, linearScope, listedResources, sameAsset, uuid } from './workbench-linear.mjs';
 
@@ -53,7 +54,7 @@ export function timeline(rows, session, cwd, agentId) {
       if (catalog && removed.some(name => name.startsWith(linear))) events.push({ type: 'disconnect' });
       for (const name of removed) set.delete(name);
       for (const name of added) {
-        need((!set.has(name) && !removed.includes(name)) || !name.startsWith('mono-mono-wb-'), 'неоднозначное определение роли');
+        need((!set.has(name) && !removed.includes(name)) || !wbName(name), 'неоднозначное определение роли');
         set.add(name);
       }
       continue;
@@ -189,7 +190,7 @@ export function parentReads(events, read, instructions) {
 export function replay(events, { target, id, role, read, turns = [], concurrent = [], bundle, complete = false, mayGreet = false, launch, publicationBody, checkPut, reconcile = false }) {
   const parent = id === 'orchestrator';
   const linked = parent || role.tools.some(name => name.startsWith(linear));
-  const scope = linked && linearScope(target, id, launch, publicationBody);
+  const scope = linked && linearScope(bundle.binding, target, id, launch, publicationBody);
   let put, prepared, transfer, uploaded = false;
   const ready = () => !linked || scope.ready();
   const searches = new Set(), transfers = new Set(), failedReads = new Set();
@@ -311,6 +312,7 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
     } else if (name.startsWith(linear)) {
       need(event.tools.has(name), 'инструмент отсутствует в текущем подключении');
       const op = name.slice(linear.length);
+      if (bundle?.mode === 'probe') need(op === 'get_project', 'в пробе можно читать только проект');
       if (parent && event.id && isWrite(op) && scope.unrelated(op, input)) continue;
       if (id === 'qa' && ['list_comments', 'get_issue'].includes(op)) {
         for (const [key, prior] of pending) if (recovery(prior)) {

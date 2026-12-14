@@ -146,10 +146,18 @@ function checkDefinition(options, route, workbench) {
 }
 
 export async function prepareAgentLaunch(options, probes = {}) {
+  let workbench = options.probe || wbName(options.name) || options.session !== undefined;
+  if (!workbench && options.host === 'claude-code') {
+    try { workbench = hostKind() === 'workbench'; }
+    catch (error) { throw diagnostic(options.role, error); }
+  }
+  // Never run a provider probe using a config from an untrusted branch.
+  if (workbench) checkLaunch(options);
   const route = agentRoute(options);
   if (options.expectedEngine && route.engine !== options.expectedEngine)
     reject(options.role, route, `этот запуск требует модель ${options.expectedEngine === 'codex' ? 'GPT' : 'Claude'}`);
   const mode = launchMode(options, route);
+  if (workbench && mode !== 'claude-agent') reject(options.role, route, 'Workbench требует установленную роль Claude');
   const forcedEffort = (probes.env ?? process.env).CLAUDE_CODE_EFFORT_LEVEL;
   if (options.role === 'qa' && mode === 'claude-agent' && forcedEffort && forcedEffort !== route.effort) {
     reject(options.role, route, `CLAUDE_CODE_EFFORT_LEVEL задаёт ${forcedEffort}, ожидалось ${route.effort}`);
@@ -159,11 +167,6 @@ export async function prepareAgentLaunch(options, probes = {}) {
   if (checks.warnings.length) throw new Error(checks.warnings.join('\n'));
   if (!isDeepStrictEqual(agentRoute(options), route)) reject(options.role, route, 'маршрут изменился во время проверки. Проверьте запуск заново');
   if (mode === 'claude-agent') {
-    let workbench = wbName(options.name) || options.session !== undefined;
-    if (!workbench) {
-      try { workbench = hostKind() === 'workbench'; }
-      catch (error) { throw diagnostic(options.role, error); }
-    }
     if (workbench) checkLaunch(options, route);
     checkDefinition(options, route, workbench);
   }
@@ -802,7 +805,7 @@ async function main(argv) {
   const flags = ['role', 'host', 'kind', 'config', 'definition', 'name', 'session-started', 'log', 'transcript', 'turn', 'prompt', 'task', 'mcp-config', 'author-family'];
   flags.push('session', 'target', 'read', 'caller', 'work-started', 'round', 'round-limit', 'delivery-root', 'delivery-issue');
   const { values } = parseArgs({ args, options: { ...Object.fromEntries(flags.map(flag => [flag, { type: 'string' }])),
-    delegated: { type: 'boolean' }, native: { type: 'boolean' } } });
+    probe: { type: 'boolean' }, delegated: { type: 'boolean' }, native: { type: 'boolean' } } });
   const options = { ...values, file: values.config };
   switch (command) {
     case 'render': {

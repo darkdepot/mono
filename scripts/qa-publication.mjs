@@ -81,6 +81,10 @@ function checkLaunch(launch, { issue, head, scope }, dir) {
     && launch.scope === scope && launch.role === 'qa' && ['gpt', 'claude'].includes(launch.family)
     && text(launch.model) && text(launch.effort), 'invalid QA launch record');
   need(launch.agent === undefined || (launch.family === 'claude' && text(launch.agent)), 'invalid Claude QA agent');
+  if (launch.workbench || wbName(launch.agent)) {
+    need(wbName(launch.agent) && launch.workbench?.root === path.resolve(dir, '../../..') &&
+      launch.workbench.order?.target?.issue === issue, 'Workbench: другое состояние или поручение QA');
+  }
   checkVideoPlan(launch, dir);
 }
 

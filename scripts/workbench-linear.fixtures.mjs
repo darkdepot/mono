@@ -4,12 +4,13 @@ import test from 'node:test';
 import { verifyReadback } from './workbench-log.mjs';
 import { linearScope } from './workbench-linear.mjs';
 
-const team = '5042d156-099a-4bcd-8880-447b1dea2ebe';
+const team = '00000000-0000-4000-a000-000000000010';
 const project = '00000000-0000-4000-a000-000000000001';
+const binding = { teamId: team, teamKey: 'Q', workspace: 'test-space' };
 const issue = '00000000-0000-4000-a000-000000000002';
-const record = { id: 'P-MONO-414', uuid: project, url: 'https://linear.app/darkdepot/project/test', teams: [{ id: team }] };
+const record = { id: 'P-Q-23', uuid: project, url: 'https://linear.app/test-space/project/test', teams: [{ id: team }] };
 const target = { projectId: project, project: record.id };
-const task = { id: 'MONO-1', uuid: issue, url: 'https://linear.app/darkdepot/issue/MONO-1', projectId: project, teamId: team };
+const task = { id: 'Q-1', uuid: issue, url: 'https://linear.app/test-space/issue/Q-1', projectId: project, teamId: team };
 
 function readProject(scope) {
   scope.check('get_project', { query: record.id });
@@ -22,10 +23,10 @@ test('isolated Linear creation returns a short id and uuid without teams. Only t
   const response = JSON.parse(create.result.content[0].text);
   assert.match(response.id, /^P-/);
   assert.match(response.uuid, /^[\da-f-]{36}$/);
-  const scope = linearScope({ create: true }, 'idea');
+  const scope = linearScope(binding, { create: true }, 'idea');
   const args = { addTeams: [team], name: 'test' };
   assert.throws(() => scope.check('save_project', args));
-  scope.result('get_team', { query: 'MONO' }, { id: team, key: 'MONO' });
+  scope.result('get_team', { query: 'Q' }, { id: team, key: 'Q' });
   scope.check('save_project', args);
   scope.result('save_project', args, { id: record.id, uuid: project, url: record.url });
   assert.throws(() => scope.check('save_document', { project }));
@@ -37,7 +38,7 @@ test('isolated Linear creation returns a short id and uuid without teams. Only t
 });
 
 test('stage writes require successful reads of each actual parent and reject additional destinations', () => {
-  const s = linearScope(target, 'handoff');
+  const s = linearScope(binding, target, 'handoff');
   readProject(s);
   const comment = '00000000-0000-4000-a000-000000000003';
   const doc = '00000000-0000-4000-a000-000000000004';
@@ -48,7 +49,7 @@ test('stage writes require successful reads of each actual parent and reject add
   ];
   const reads = [
     ['get_issue', { id: task.id }, task],
-    ['get_document', { id: doc }, { id: doc, project: { id: project }, url: 'https://linear.app/darkdepot/document/doc' }],
+    ['get_document', { id: doc }, { id: doc, project: { id: project }, url: 'https://linear.app/test-space/document/doc' }],
     ['list_comments', { issueId: issue }, { comments: [{ id: comment }] }],
   ];
   const dependent = [
@@ -71,7 +72,7 @@ test('stage writes require successful reads of each actual parent and reject add
 });
 
 test('reference reads and real label envelopes confer no rights to other parents', () => {
-  const s = linearScope(target, 'research');
+  const s = linearScope(binding, target, 'research');
   readProject(s);
   assert.equal(s.reference('get_project', { query: issue }), true);
   assert.equal(s.reference('list_comments', { projectId: issue }), true);
@@ -87,13 +88,13 @@ test('reference reads and real label envelopes confer no rights to other parents
 });
 
 test('write results must identify the actual saved object and never contradict scope', () => {
-  const s = linearScope(target, 'handoff');
+  const s = linearScope(binding, target, 'handoff');
   readProject(s);
   for (const [op, args, response] of [
     ['save_project', { id: project }, { ...record, uuid: issue }],
     ['save_issue', { id: issue }, { ...task, projectId: team }],
     ['save_comment', { issueId: issue }, { id: team, issueId: project }],
-    ['save_document', { id: issue }, { id: team, url: 'https://linear.app/darkdepot/document/doc' }],
+    ['save_document', { id: issue }, { id: team, url: 'https://linear.app/test-space/document/doc' }],
     ['create_attachment_from_upload', { issue }, { id: team, issueId: project }],
     ['save_comment', { issueId: issue }, { success: true }],
   ]) assert.throws(() => s.result(op, args, response), op);
@@ -102,7 +103,7 @@ test('write results must identify the actual saved object and never contradict s
 test('issue-only assignment permits only the verified team issue including its null project', () => {
   const t = { issue: task.id, issueId: issue, projectId: null };
   for (const role of ['orchestrator', 'qa']) {
-    const s = linearScope(t, role);
+    const s = linearScope(binding, t, role);
     assert.equal(s.initial(), 'get_issue');
     assert.throws(() => s.check('save_comment', { issueId: issue }));
     assert.throws(() => s.result('get_issue', { id: task.id }, task));
@@ -120,8 +121,8 @@ test('issue-only assignment permits only the verified team issue including its n
 
 test('Idea reads before creation and links only an assigned initiative', () => {
   for (const creating of [true, false]) {
-    const s = linearScope({ ...(creating ? { create: true } : target), initiativeId: issue }, 'idea');
-    if (creating) s.result('get_team', { query: 'MONO' }, { id: team, key: 'MONO' });
+    const s = linearScope(binding, { ...(creating ? { create: true } : target), initiativeId: issue }, 'idea');
+    if (creating) s.result('get_team', { query: 'Q' }, { id: team, key: 'Q' });
     else readProject(s);
     if (creating) for (const op of ['list_projects', 'get_project', 'get_initiative', 'list_documents']) {
       assert.equal(s.reference(op, { query: 'search' }), true);
@@ -133,12 +134,12 @@ test('Idea reads before creation and links only an assigned initiative', () => {
 });
 
 test('moved parents revoke comment edits, issue links, task and document changes', () => {
-  const s = linearScope(target, 'handoff');
+  const s = linearScope(binding, target, 'handoff');
   readProject(s);
   const doc = '00000000-0000-4000-a000-000000000004';
   s.result('get_issue', { id: issue }, task);
-  assert.throws(() => s.result('save_issue', { id: issue }, { ...task, id: 'MONO-2' }));
-  const record = { id: doc, url: 'https://linear.app/darkdepot/document/doc', project: { id: project } };
+  assert.throws(() => s.result('save_issue', { id: issue }, { ...task, id: 'Q-2' }));
+  const record = { id: doc, url: 'https://linear.app/test-space/document/doc', project: { id: project } };
   s.result('get_document', { id: doc }, record);
   s.result('list_comments', { issueId: issue }, { comments: [{ id: issue }] });
   s.result('list_comments', { documentId: doc }, { comments: [{ id: doc }] });
@@ -156,7 +157,7 @@ test('moved parents revoke comment edits, issue links, task and document changes
 
 test('QA scans comments from the first page through each returned cursor before publishing', () => {
   const launch = { id: 'run-1' };
-  const s = linearScope({ ...target, issue: task.id, issueId: issue }, 'qa', launch);
+  const s = linearScope(binding, { ...target, issue: task.id, issueId: issue }, 'qa', launch);
   for (const id of [task.id, issue]) s.result('get_issue', { id }, { ...task, attachments: [] });
   const page = (cursor, data) => s.result('list_comments', { issueId: issue, ...(cursor && { cursor }) }, data);
   const empty = { comments: [], hasNextPage: false };
@@ -177,7 +178,7 @@ test('QA scans comments from the first page through each returned cursor before 
 });
 
 test('top-level comment receipts may explicitly return null without relaxing reply or issue binding', () => {
-  const s = linearScope(target, 'handoff');
+  const s = linearScope(binding, target, 'handoff');
   readProject(s);
   const top = { projectId: project, body: 'test' };
   const saved = { id: issue, body: top.body, parentId: null, attachments: [], createdAt: '2026-12-13T00:00:00Z',
@@ -198,7 +199,7 @@ test('top-level comment receipts may explicitly return null without relaxing rep
 });
 
 test('editing a threaded comment must preserve the parent from list_comments', () => {
-  const s = linearScope(target, 'handoff');
+  const s = linearScope(binding, target, 'handoff');
   readProject(s);
   const thread = { id: issue, parentId: team };
   s.result('list_comments', { projectId: project }, { comments: [thread] });
@@ -231,5 +232,53 @@ test('short QA publication requires fresh comments and resources after the last 
     assert.throws(() => verify([...prefix, ...comments, use('r2', 'get_issue'), answer('r2', { ...task, attachments: [{}] })]));
     assert.doesNotThrow(() => verify([...prefix, ...comments, ...resources]));
     assert.throws(() => verify([...prefix, ...comments, ...resources, use('r3', 'get_issue'), answer('r3', { isError: true })]));
+  }
+});
+
+test('same issue key in two workspaces never grants QA or parent access to the neighboring task', () => {
+  const neighbor = { teamKey: 'Q', workspace: 'another', teamId: '00000000-0000-4000-a000-000000000099' };
+  for (const owner of [binding, neighbor]) {
+    const own = { ...task, teamId: owner.teamId, projectId: null, attachments: [],
+      url: 'https://linear.app/' + owner.workspace + '/issue/' + task.id };
+    const target = { issue: task.id, issueId: issue, projectId: null };
+    for (const role of ['orchestrator', 'qa']) {
+      const scope = linearScope(owner, target, role);
+      assert.throws(() => scope.check('get_team', { query: owner.teamKey }));
+      for (const wrong of [{ teamId: project }, { url: own.url.replace(owner.workspace, 'elsewhere') },
+        { id: 'Q-2' }, { uuid: project }, { projectId: project }, { projectId: undefined }])
+        assert.throws(() => scope.result('get_issue', { id: task.id }, { ...own, ...wrong }));
+      for (const id of [task.id, issue]) {
+        scope.check('get_issue', { id });
+        scope.result('get_issue', { id }, own);
+      }
+      scope.result('list_comments', { issueId: issue }, { comments: [], hasNextPage: false });
+      scope.check('save_comment', { issueId: issue });
+      assert.throws(() => scope.check('save_comment', { issueId: project }));
+    }
+  }
+});
+
+test('only registered Linear identities can authorize creation or a project handoff', () => {
+  for (const invalid of [{ teamId: null }, { teamKey: '' }, { workspace: '' }])
+    assert.throws(() => linearScope({ ...binding, ...invalid }, { create: true }, 'idea'));
+  for (const teamKey of ['Q', 'TEAM2']) {
+    const assigned = { ...binding, teamKey };
+    const scope = linearScope(assigned, { create: true }, 'idea');
+    assert.throws(() => scope.result('get_team', { query: teamKey }, { id: team, key: 'WRONG' }));
+    assert.throws(() => scope.result('get_team', { query: teamKey }, { id: issue, key: teamKey }));
+    assert.throws(() => scope.check('save_project', { name: 'new', addTeams: [team] }));
+    scope.result('get_team', { query: teamKey }, { id: team, key: teamKey });
+    scope.check('save_project', { name: 'new', addTeams: [team] });
+    const projectRecord = { ...record, id: 'P-' + teamKey + '-42' };
+    scope.result('save_project', {}, { id: projectRecord.id, uuid: project, url: record.url });
+    assert.throws(() => scope.check('save_comment', { projectId: project }));
+    scope.result('get_project', { query: project }, projectRecord);
+    scope.check('save_comment', { projectId: project });
+    const stage = linearScope(assigned, { projectId: project, project: projectRecord.id }, 'handoff');
+    for (const wrong of [{ url: 'https://linear.app/elsewhere/project/demo' }, { teams: [{ id: issue }] },
+      { id: 'P-WRONG-42' }, { uuid: team }])
+      assert.throws(() => stage.result('get_project', { query: project }, { ...projectRecord, ...wrong }));
+    stage.result('get_project', { query: project }, projectRecord);
+    stage.check('save_issue', { project, team });
   }
 });

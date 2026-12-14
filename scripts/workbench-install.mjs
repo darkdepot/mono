@@ -9,7 +9,9 @@ import { atomicJson, canonical, durableDirectory, isMain, readJson, syncDir } fr
 import { codexRef, codexEntries } from './pack-catalog.mjs';
 import { verifyTree } from './pack-tree.mjs';
 import { CONFIG_FILE, CHOICES_FILE, choicesBeside, productId } from './settings.mjs';
-import { buildWorkbenchRoles, checkWorkbenchRole } from './workbench-roles.mjs';
+import { buildWorkbenchRoles, checkWorkbenchRole, rolePrefix } from './workbench-roles.mjs';
+import { probeRoot } from './workbench-host.mjs';
+import { registrations, selectProduct, checkProduct } from './workbench-products.mjs';
 
 const profiles = ['claude', 'claude-depot'];
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
@@ -45,16 +47,23 @@ function closedInstall(state) {
   }
 }
 
-function checkWorkbenchProfiles(ready, home, sha, places) {
+function checkWorkbenchProfiles(ready, home, sha, places, selected, active) {
   for (const profile of profiles) {
     const dir = path.join(home, '.' + profile);
-    const registry = readJson(path.join(dir, 'plugins/installed_plugins.json'));
+    const registry = JSON.parse(contents(path.join(dir, 'plugins/installed_plugins.json')));
     const entries = registry.plugins?.['mono@mono-marketplace'] ?? [];
     const users = entries.filter(row => !row.projectPath);
     const local = entries.filter(row => row.projectPath === ready.productRoot);
+    for (const { binding } of selected ?? ready.products ?? []) for (const cwd of new Set([...binding.checkouts.map(c => c.dir), ...(active ? [active] : [])])) {
+      const scoped = entries.filter(row => row.projectPath === cwd);
+      requireState(scoped.length <= 1 && scoped.every(row => row.scope === 'project' && row.version === ready.version &&
+        row.gitCommitSha === sha && fs.realpathSync(row.installPath) === ready.packRoots[profile]),
+        'другая версия плагина ' + profile + ' для ' + binding.product);
+    }
     const project = places.find(p => p.place === dir)?.workbenchProject;
-    requireState(users.length === 1 && local.length === (project ? 1 : 0) &&
-      [...users, ...local].every(row => row.version === ready.version && row.gitCommitSha === sha &&
+    const checkInstaller = !selected || selected.some(p => p.binding.productRoot === ready.productRoot);
+    requireState(users.length === 1 && (!checkInstaller || local.length === (project ? 1 : 0)) &&
+      [...users, ...(checkInstaller ? local : [])].every(row => row.version === ready.version && row.gitCommitSha === sha &&
         fs.realpathSync(row.installPath) === ready.packRoots[profile]), 'другая версия плагина ' + profile);
   }
 }
@@ -88,7 +97,7 @@ function verifyWorkbenchBundle({ bundle, configDir, cwd }) {
         .replace(/\\[ \t]*\r?\n[ \t]*/gu, '')
         .replace(/\\(?:x([\da-fA-F]{2})|u([\da-fA-F]{4})|U([\da-fA-F]{8}))/gu,
           (match, x, u, wide) => String.fromCharCode(parseInt(x ?? u ?? wide, 16)));
-      requireState(!names.some(name => entry.name === name + '.md' || header.includes(name)), 'конфликт имени ' + file);
+      requireState(!names.some(name => entry.name === name + '.md' || header.includes(name)), 'конфликт имени или приоритета ' + file);
     }
   }
 }
@@ -104,7 +113,7 @@ export function workbenchLocation({ home, root, config }) {
   const productRoot = fs.realpathSync(path.dirname(path.dirname(config)));
   contents(config);
   contents(path.join(productRoot, CHOICES_FILE));
-  requireState(root === state && config === path.join(productRoot, CONFIG_FILE) && raw.linearTeam === 'Mono',
+  requireState(root === state && config === path.join(productRoot, CONFIG_FILE),
     'нужны постоянная папка Mono и настройки продукта');
   const dirs = profiles.map(profile => path.join(home, '.' + profile));
   directory(path.join(root, 'landing/install'));
@@ -164,25 +173,39 @@ function switchReady(location, from, to) {
 
 // The release cache passed tag/tree verification. Use its renderer, including
 // its defaults and templates, even on a downgrade from a newer installer.
-function build(location, places, version) {
+function build(location, places, version, expected, restoring) {
   const { dirs, productRoot, root } = location;
-  const packRoots = {}, fingerprints = {}, bundles = [];
+  const packRoots = {}, bundles = [];
+  const multi = expected.tree.has('scripts/workbench-products.mjs');
+  // Use the saved registrations during rollback. A newly added, unavailable
+  // product must not prevent recovery of the previous set.
+  const entries = multi ? (restoring
+    ? restoring.products.map(row => row.binding)
+    : registrations(path.join(root, 'workbench/products.json'))) : [null];
+  const products = entries.map(binding => ({ binding, profiles: {} }));
   for (const [index, profile] of profiles.entries()) {
     const dir = dirs[index];
     const place = places.find(p => p.kind === 'claude' && p.place === dir);
     requireState(place?.verified && place.actual === version && place.folders.length === 1, 'не подтверждён ' + dir);
     const pack = fs.realpathSync(place.folders[0]);
-    const hookRoot = path.join(root, 'hooks');
-    const bundle = JSON.parse(execFileSync(process.execPath, [path.join(pack, 'scripts/workbench-roles.mjs'),
-      '--product', productRoot, '--profile', profile, '--hooks', hookRoot], { encoding: 'utf8', timeout: 30000 }));
-    requireState(bundle?.profile === profile && bundle.version === version && bundle.productRoot === productRoot &&
-      bundle.mode === 'work' && bundle.hook.path === path.join(hookRoot, bundle.fingerprint, 'stage-helper-hook.mjs'),
-      'не совпадает сборка ' + profile);
     packRoots[profile] = pack;
-    fingerprints[profile] = bundle.fingerprint;
-    bundles.push({ bundle, configDir: dir, cwd: productRoot });
+    const hookRoot = path.join(root, 'hooks');
+    for (const row of products) {
+      const { binding } = row;
+      const cwd = binding?.productRoot ?? productRoot;
+      const args = ['--product', cwd, '--profile', profile, '--hooks', hookRoot];
+      if (binding) args.push('--binding', JSON.stringify(binding));
+      const bundle = JSON.parse(execFileSync(process.execPath, [path.join(pack, 'scripts/workbench-roles.mjs'), ...args],
+        { encoding: 'utf8', timeout: 30000, maxBuffer: 4 * 1024 * 1024 }));
+      requireState(bundle?.profile === profile && bundle.version === version && bundle.productRoot === cwd &&
+        bundle.mode === 'work' && bundle.hook.path === path.join(hookRoot, bundle.fingerprint, 'stage-helper-hook.mjs') &&
+        (!binding || canonical(bundle.binding) === canonical(binding)), 'не совпадает сборка ' + profile);
+      row.profiles[profile] = bundle.fingerprint;
+      bundles.push({ bundle, configDir: dir, cwd });
+    }
   }
-  return { bundles, ready: { productRoot, packRoot: packRoots.claude, packRoots, mode: 'work', version, profiles: fingerprints } };
+  const identity = multi ? { products } : { profiles: products[0].profiles };
+  return { bundles, ready: { productRoot, packRoot: packRoots.claude, packRoots, mode: 'work', version, ...identity } };
 }
 
 function materialize(file, bytes, journal, persist) {
@@ -225,26 +248,69 @@ function removeOwned(record, file) {
 // remove an unrelated file, even when its content happens to match.
 function creations(location, journal) {
   for (const { file, temp } of journal.created) {
-    const owned = profiles.some((profile, i) => {
-      const id = journal.target?.profiles?.[profile];
+    const targets = journal.target?.products ?? [journal.target];
+    const owned = targets.some(row => profiles.some((profile, i) => {
+      const id = row?.profiles?.[profile];
       if (!/^[a-f\d]{64}$/.test(id)) return false;
-      const prefix = 'mono-mono-wb-' + id.slice(0, 20) + '-';
+      const prefix = rolePrefix(row.binding?.product ?? 'mono', id);
       return file === path.join(location.root, 'hooks', id, 'stage-helper-hook.mjs') ||
         path.dirname(file) === path.join(location.dirs[i], 'agents') && path.basename(file).startsWith(prefix) &&
         /^[a-z-]+\.md$/.test(path.basename(file).slice(prefix.length));
-    });
+    }));
     requireState(owned && temp.startsWith(file + '.') && /^[a-f\d-]{36}\.tmp$/.test(temp.slice(file.length + 1)),
       'неизвестный файл в записи установки');
   }
   return journal.created;
 }
 
+function writeBundles(bundles, journal, persist) {
+  for (const { bundle, configDir } of bundles) {
+    materialize(bundle.hook.path, bundle.hook.bytes, journal, persist);
+    for (const role of Object.values(bundle.roles)) {
+      materialize(path.join(configDir, 'agents', role.name + '.md'), role.bytes, journal, persist);
+    }
+  }
+}
+
+// Apply the installer's file, ownership and rollback checks to a separate
+// probe pointer. No access to the work installation or account files.
+export function publishProbe(location, bundles, target) {
+  const file = path.join(location.root, 'workbench/probe.json');
+  const prior = contents(file);
+  if (!target) {
+    if (prior === null) {
+      requireState(contents(location.file) === null, 'нет журнала пробы');
+      return;
+    }
+    const journal = JSON.parse(prior);
+    requireState(journal.target.mode === 'probe' && journal.target.packRoot === path.resolve(import.meta.dirname, '..') &&
+      journal.previous === null, 'изменён журнал пробы');
+    restoreWorkbench(location, journal);
+    fs.unlinkSync(file);
+    syncDir(path.dirname(file));
+    return;
+  }
+  requireState(prior === null && contents(location.file) === null, 'сначала завершите прежнюю пробу командой cleanup');
+  const journal = { target, previous: null, created: [] };
+  const persist = () => atomicJson(file, journal);
+  persist();
+  writeBundles(bundles, journal, persist);
+  for (const ctx of bundles) verifyWorkbenchBundle(ctx);
+  switchReady(location, null, text(target));
+}
+
 export function publishWorkbench(location, journal, persist, places, expected) {
-  const config = path.join(location.productRoot, CONFIG_FILE);
-  const settings = () => canonical([readJson(config), choicesBeside(config)]);
+  const settings = () => {
+    const entries = expected.tree.has('scripts/workbench-products.mjs')
+      ? registrations(path.join(location.root, 'workbench/products.json')) : [];
+    return canonical([entries, ...[location.productRoot, ...entries.map(row => row.productRoot)].map(dir => {
+      const config = path.join(dir, CONFIG_FILE);
+      return [readJson(config), choicesBeside(config)];
+    })]);
+  };
   const initial = settings();
   const supported = expected.tree.has('scripts/workbench-install.mjs');
-  const { bundles, ready } = supported ? build(location, places, expected.version) : { bundles: [], ready: null };
+  const { bundles, ready } = supported ? build(location, places, expected.version, expected) : { bundles: [], ready: null };
   if (Object.hasOwn(journal, 'target')) {
     requireState(canonical(journal.target) === canonical(ready), 'при продолжении изменилась сборка');
     for (const row of creations(location, journal)) removeOwned(row, row.temp);
@@ -252,12 +318,7 @@ export function publishWorkbench(location, journal, persist, places, expected) {
     journal.target = ready;
     persist();
   }
-  for (const { bundle, configDir } of bundles) {
-    materialize(bundle.hook.path, bundle.hook.bytes, journal, persist);
-    for (const role of Object.values(bundle.roles)) {
-      materialize(path.join(configDir, 'agents', role.name + '.md'), role.bytes, journal, persist);
-    }
-  }
+  writeBundles(bundles, journal, persist);
   const verify = () => {
     requireState(settings() === initial, 'во время установки изменились настройки');
     if (ready) {
@@ -296,8 +357,9 @@ export function verifyRestoredWorkbench(location, journal, places, target) {
   requireState(codex?.verified && codex.actual === ready.version, 'не восстановлена версия Codex');
   checkWorkbenchProfiles(ready, location.home, expected.sha, places);
   for (const folder of Object.values(ready.packRoots)) verifyTree(folder, expected, 'claude');
-  const rebuilt = build(location, places, ready.version);
+  const rebuilt = build(location, places, ready.version, expected, ready);
   requireState(text(rebuilt.ready) === contents(location.file) && text(ready) === text(rebuilt.ready), 'комплект не восстановлен');
+  for (const { binding } of ready.products ?? []) checkProduct(binding, binding.productRoot, 'work');
   for (const ctx of rebuilt.bundles) verifyWorkbenchBundle(ctx);
   journal.release = { tree: [...expected.tree], algorithm: expected.algorithm };
 }
@@ -310,7 +372,7 @@ export function verifyWorkbenchRelease(options, installed, version, sha) {
   if (location) checkReady(location, { installed, version, sha });
 }
 
-function checkReady(location, release) {
+function checkReady(location, release, cwd) {
   const { file, home, root, productRoot, dirs } = location;
   closedInstall(root);
   const before = contents(file);
@@ -347,7 +409,8 @@ function checkReady(location, release) {
     requireState(entries.length === 1 && entries[0].enabled !== false && entries[0].version === version &&
       entries[0].source?.path === codex.folders[0], 'не подтверждена регистрация Codex');
   }
-  checkWorkbenchProfiles(ready, home, sha, progress.places);
+  const selected = release ? undefined : [selectProduct(ready, cwd)];
+  checkWorkbenchProfiles(ready, home, sha, progress.places, selected, cwd);
   const released = progress.workbench.release;
   const expected = { tree: new Map(released.tree), algorithm: released.algorithm };
   for (const place of progress.places) {
@@ -361,48 +424,51 @@ function checkReady(location, release) {
           'изменилась версия Codex');
     }
   }
-  checkBundles(location, ready);
+  let bundles;
+  if (release) {
+    const entries = registrations(path.join(root, 'workbench/products.json'));
+    requireState(canonical(entries) === canonical(ready.products.map(p => p.binding)), 'изменилась регистрация');
+    for (const product of ready.products) checkBundles(location, ready, product);
+  } else bundles = checkBundles(location, ready, selected[0]);
   closedInstall(root);
   requireState(contents(file) === before, 'сменился комплект');
-  return ready.packRoot;
+  return { ready, bundles };
 }
 
-// Run inside every work-mode PreToolUse, before the ordinary session
-// and permission checks. Only local files are read here.
-export function verifyWorkPair(file) {
+// Called by the session reader on every work path, including completion.
+// The pointer, journal and caches are shared. Settings and roles are local.
+export function verifyWorkPair(cwd, expected, profile) {
   const home = fs.realpathSync(os.homedir());
-  const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
-  requireState(file === path.join(root, 'workbench/ready.json'), 'другой корень установки');
-  const before = contents(file);
-  const ready = JSON.parse(before);
-  requireState(ready.mode === 'work' && ready.packRoot === path.resolve(import.meta.dirname, '..'), 'другой пакет');
-  const productRoot = ready.productRoot;
-  const dirs = profiles.map(profile => path.join(home, '.' + profile));
-  checkBundles({ productRoot, dirs, root }, ready);
-  requireState(contents(file) === before, 'сменился комплект');
-}
-
-function checkBundles({ productRoot, dirs, root }, ready) {
-  const { version } = ready;
-  for (const [index, profile] of profiles.entries()) {
-    const bundle = buildWorkbenchRoles({ productRoot, profile, hookRoot: path.join(root, 'hooks') });
-    requireState(bundle?.version === version && bundle.fingerprint === ready.profiles[profile],
-      'устаревшая сборка ' + profile);
-    verifyWorkbenchBundle({ bundle, configDir: dirs[index], cwd: productRoot });
+  const root = expected?.mode === 'probe' ? probeRoot : path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+  const file = path.join(root, 'workbench/ready.json');
+  const dirs = profiles.map(name => path.join(home, '.' + name));
+  if (expected?.mode === 'probe') {
+    const bundles = checkBundles({ dirs, root }, expected, selectProduct(expected, cwd));
+    requireState(canonical(JSON.parse(contents(file))) === canonical(expected), 'сменилась проба');
+    return bundles[profile];
   }
+  const { productRoot } = expected ?? JSON.parse(contents(file));
+  const { ready, bundles } = checkReady({ home, root, file, productRoot, dirs }, null, cwd);
+  requireState(!expected || canonical(ready) === canonical(expected), 'сменился комплект');
+  return profile ? bundles[profile] : ready.packRoot;
 }
 
-// Both profiles run the same verified T2 module. Resolve it without
-// changing a Claude session, its config directory or its permissions.
+function checkBundles({ dirs, root }, ready, { binding, profiles: ids }) {
+  const bundles = {};
+  for (const [index, profile] of profiles.entries()) {
+    const bundle = buildWorkbenchRoles({ productRoot: binding.productRoot, binding, profile, mode: ready.mode,
+      hookRoot: path.join(root, 'hooks') });
+    requireState(bundle.version === ready.version && bundle.fingerprint === ids[profile],
+      'устаревшая сборка ' + binding.product + ' ' + profile);
+    verifyWorkbenchBundle({ bundle, configDir: dirs[index], cwd: binding.productRoot });
+    bundles[profile] = bundle;
+  }
+  return bundles;
+}
+
 if (isMain(import.meta.url)) {
   try {
-    const home = fs.realpathSync(os.homedir());
-    const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
-    const ready = JSON.parse(contents(path.join(root, 'workbench/ready.json')));
-    requireState(path.isAbsolute(ready?.productRoot ?? ''), 'не указан продукт Mono');
-    const location = workbenchLocation({ root, home, config: path.join(ready.productRoot, CONFIG_FILE) });
-    requireState(location, 'чужой продукт');
-    console.log(checkReady(location));
+    console.log(verifyWorkPair(fs.realpathSync('.')));
   } catch (error) {
     console.error('Workbench, оркестратор: ' + error.message + ' Сверьте установку и откройте новый чат.');
     process.exitCode = 1;

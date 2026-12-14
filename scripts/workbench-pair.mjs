@@ -7,8 +7,7 @@ if (process.argv[2] === '--workbench') {
     const reader = resolve(packRoot, 'scripts/workbench-install.mjs');
     if (createHash('sha256').update(readFileSync(reader)).digest('hex') !== 'PAIR_READER_SHA256')
       throw new Error('изменилась проверка установки');
-    const { verifyWorkPair } = await import(pathToFileURL(reader));
-    verifyWorkPair(file);
+    // sessionContext calls the verified reader for launch, hook and acceptance.
   } catch (error) {
     console.error(`Workbench, ${process.argv[3]}: неполный комплект. ${error.message} Восстановите установку и откройте новый чат.`);
     process.exit(2);
