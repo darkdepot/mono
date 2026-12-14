@@ -1,0 +1,1 @@
+- MONO-791: Ship remembers accepted Greptile calls across commits and attempts on the same PR. Deleting or editing the call comment no longer triggers a second paid review or resets the reported wait.

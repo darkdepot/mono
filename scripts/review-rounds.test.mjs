@@ -879,6 +879,7 @@ test('host verification restores, quarantines and refuses changes to Greptile de
   const removed = path.join(evidence, name('b', 'e'));
   const planted = path.join(evidence, name('c', 'f'));
   const irregular = path.join(evidence, name('d', 'a'));
+  const calls = path.join(evidence, `greptile-calls-${'a'.repeat(64)}.json`);
   fs.mkdirSync(evidence);
   fs.writeFileSync(existing, '{"action":"call","commentId":1}\n');
   fs.writeFileSync(removed, '{"action":"skip","commentId":2}\n');
@@ -887,11 +888,13 @@ test('host verification restores, quarantines and refuses changes to Greptile de
   fs.unlinkSync(removed);
   fs.writeFileSync(planted, 'invalid JSON');
   fs.symlinkSync(existing, irregular);
+  fs.writeFileSync(calls, "{}");
   const report = evidenceTouched(snapshot, evidence, pins);
-  for (const file of [existing, removed, planted, irregular]) assert.ok(report.includes(path.basename(file)));
+  for (const file of [existing, removed, planted, irregular, calls]) assert.ok(report.includes(path.basename(file)));
   assert.equal(fs.readFileSync(existing, 'utf8'), '{"action":"call","commentId":1}\n');
   assert.equal(fs.readFileSync(removed, 'utf8'), '{"action":"skip","commentId":2}\n');
   assert.equal(fs.lstatSync(planted, { throwIfNoEntry: false }), undefined);
+  assert.equal(fs.existsSync(calls), false);
   assert.equal(fs.lstatSync(irregular, { throwIfNoEntry: false }), undefined);
 });
 
