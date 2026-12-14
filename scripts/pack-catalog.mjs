@@ -33,3 +33,15 @@ export function codexEntries(place, env) {
   if (!Array.isArray(entries)) throw new Error('Codex installed list unavailable');
   return entries;
 }
+
+export function verifyClaudeMarketplace(settings, known, tag, workbench) {
+  const marketplace = 'mono-marketplace';
+  const refs = [settings.extraKnownMarketplaces?.[marketplace]?.source?.ref, known[marketplace]?.source?.ref];
+  // Plugin Updates also supports removing both refs. The exact GitHub
+  // source, disabled auto-update, commit and complete tree still apply.
+  if (!refs.every(ref => ref === tag) && !(workbench && refs.every(ref => ref === undefined)))
+    throw new Error('Claude profile refs differ');
+  for (const source of [settings.extraKnownMarketplaces[marketplace].source, known[marketplace].source])
+    if (source.source !== 'github' || source.repo !== 'darkdepot/mono') throw new Error('Claude marketplace source differs');
+  if (settings.extraKnownMarketplaces[marketplace].autoUpdate === true || known[marketplace].autoUpdate === true) throw new Error('Claude automatic updates are enabled');
+}

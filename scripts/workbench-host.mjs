@@ -79,7 +79,8 @@ export function currentSession(configDir, cwd) {
   return record.sessionId;
 }
 
-export function diagnostic(role, error) {
+export function diagnostic(role, error, product) {
+  if (product) role = product + ' / ' + role;
   const reason = error.code || error instanceof SyntaxError ? 'нет корректного файла с доказательством' : error.message;
   return new Error(`Workbench, ${role}: ${reason}. Сверьте поручение и состояние Linear, восстановите комплект и откройте новый чат.`);
 }

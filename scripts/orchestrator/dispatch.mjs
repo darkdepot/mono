@@ -20,6 +20,7 @@ import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot } from '../idea-gate.mjs
 import { SCREEN_HOST_CONFLICT, screenHostConflict } from '../qa-recipe.mjs';
 import { qaRecipeSource } from '../qa-gate.mjs';
 import { orchestrationTools, overlayChoices, productId, readBaseConfig, withQaChoices, CHOICES_FILE } from '../settings.mjs';
+import { hostKind } from '../workbench-host.mjs';
 import { sharedToolUrls } from '../transports/codex-cli.mjs';
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
@@ -57,6 +58,10 @@ export function screenCheckPinned(baseConfig, designSnapshot) {
 }
 export async function dispatch(args) {
   if (!path.isAbsolute(args.root ?? "")) throw new Error("absolute --root required");
+  if (hostKind() === 'workbench') {
+    const { checkWorkbenchState } = await import('../workbench.mjs');
+    checkWorkbenchState(args, 'dispatch');
+  }
   const cleanup = {};
   return withLock(path.join(args.root, "dispatch.lock"), async () => {
     try { return await prepareDispatch(args, cleanup); }

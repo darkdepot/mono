@@ -2606,7 +2606,9 @@ matching identity and bytes. Retain personal edits for explicit recovery.
 
 Repeat after installation without `--probe` with the verified installed pack in fresh
 private chats, reading only the same preassigned project per product.
-Keep one chat open while checking another, then return to the first.
+Pass the exact project key for the query and the expected UUID to both
+Handoff and its scout. Keep one chat open while checking another, then
+return to the first.
 Reject a neighboring project, an old role and a foreign helper. Verify the
 actual child and nested model and effort before acting and at completion.
 Never issue live writes during either pass.
@@ -2654,7 +2656,12 @@ the installed files. Under the Mono orchestrator root, `workbench/ready.json`
 contains the installer's `productRoot`, the primary `packRoot`, `packRoots`
 for both caches, `mode`, `version` and `products`. Each product has a pinned
 `binding` and `profiles` mapping both names to full fingerprints. QA lives
-under the selected product’s own state root even for identical issue keys. The progress file saves the previous pointer
+under the selected product’s own state root even for identical issue keys.
+The parent checks the assigned issue before QA can open a pass. Commands
+for dispatch and QA validate state, config, repository and any attempt pins
+before writing. Completed 0.73.0 QA confirmations remain readable only in
+the installer’s state. New launches always require the product binding.
+The progress file saves the previous pointer
 and plugin versions for each scope before any replacement, even on repeats
 of a tag. The restored pointer requires matching caches and roles. Otherwise
 the journal remains open for a full retry.

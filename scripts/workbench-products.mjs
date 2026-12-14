@@ -28,16 +28,20 @@ function regular(file, optional = false) {
 function checkout(dir, { repository, anchor }) {
   const location = physical(dir);
   const git = (...args) => execFileSync('git', ['--no-replace-objects', '-C', dir, ...args], {
-    env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_LAZY_FETCH: '1',
-      GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: '' },
+    // Include the user's URL rewrites, but no environment override of the
+    // physical checkout or commit graph. Never contact either endpoint.
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+      ...Object.fromEntries(Object.entries(process.env).filter(([key]) => /^GIT_CONFIG_(GLOBAL|SYSTEM|NOSYSTEM|COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)$/.test(key))),
+      GIT_GRAFT_FILE: '/dev/null', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: '' },
     encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000,
   }).trimEnd();
   try {
     const [top, gitDir, common] = git('rev-parse', '--path-format=absolute', '--show-toplevel',
       '--absolute-git-dir', '--git-common-dir').split('\n');
     const remote = git('config', '--local', '--no-includes', '--get-all', 'remote.origin.url');
-    const match = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+\/[\w.-]+?)(?:\.git)?$/i.exec(remote);
-    requireProduct(top === dir && match && match[1].toLowerCase() === repository, 'не совпал репозиторий');
+    const repositoryOf = url => /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+\/[\w.-]+?)(?:\.git)?$/i.exec(url)?.[1].toLowerCase();
+    const urls = [remote, git('remote', 'get-url', '--all', 'origin'), git('remote', 'get-url', '--push', '--all', 'origin')];
+    requireProduct(top === dir && urls.every(url => repositoryOf(url) === repository), 'не совпал репозиторий');
     git('merge-base', '--is-ancestor', anchor, 'HEAD');
     return { ...location, git: physical(gitDir), common: physical(common) };
   } catch {

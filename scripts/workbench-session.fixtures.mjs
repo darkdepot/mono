@@ -10,7 +10,7 @@ import { execFile, spawnSync } from 'node:child_process';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { digest } from './runtime.mjs';
-import { fixtureProduct, registryPath } from './fixtures/workbench.mjs';
+import { fixtureProduct, registryPath, fixtureGitEnv } from './fixtures/workbench.mjs';
 import { registrations, selectProduct } from './workbench-products.mjs';
 import { linearScope } from './workbench-linear.mjs';
 import { buildWorkbenchRoles } from './workbench-roles.mjs';
@@ -76,20 +76,20 @@ const listing = addedTypes => ({ type: 'attachment', attachment: { type: 'agent_
 const original = content => ({ type: 'user', rowSource: 'recorded', message: { content } });
 const notice = content => ({ type: 'user', rowSource: 'harness', isMeta: true, message: { content } });
 
-function fixture(t, profile, id = 'handoff', mode = 'work', create = false) {
+function fixture(t, profile, id = 'handoff', mode = 'work', create = false, product = 'demo') {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono809-')));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const cwd = path.join(home, '.linear/local-coding-worker/worktrees/mono');
   const shared = mode === 'probe' ? path.join(home, '.mono-agent-workflow/workbench-probes', digest(pack))
     : path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
   const pointer = path.join(shared, 'workbench/ready.json');
-  const root = path.join(path.dirname(shared), 'demo');
+  const root = path.join(path.dirname(shared), product);
   fs.mkdirSync(root, { recursive: true });
   const configDir = path.join(home, '.' + profile);
-  const file = write(path.join(cwd, CONFIG_FILE), { projectName: 'Demo', linearTeam: 'Cloud House',
+  const file = write(path.join(cwd, CONFIG_FILE), { projectName: product, linearTeam: 'Cloud House',
     qa: { mode: 'terminal', install: [], start: 'node --version', ready: { command: 'pwd', identity: 'QA copy' },
       data: { source: 'synthetic', description: 'QA fixture' }, forbiddenActions: ['external writes'] } });
-  const [binding] = registrations(write(registryPath(shared), [fixtureProduct(cwd, 'demo')]), mode);
+  const [binding] = registrations(write(registryPath(shared), [fixtureProduct(cwd, product)]), mode);
   const profiles = {};
   let bundle;
   for (const p of ['claude', 'claude-depot']) {
@@ -109,6 +109,9 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false) {
     ready.packRoots = { claude: pack, 'claude-depot': depot };
     const places = Object.entries(ready.packRoots).map(([name, folder]) => {
       const place = path.join(home, '.' + name);
+      const source = { source: 'github', repo: 'darkdepot/mono', ref: 'v' + version };
+      write(path.join(place, 'settings.json'), { extraKnownMarketplaces: { 'mono-marketplace': { source } } });
+      write(path.join(place, 'plugins/known_marketplaces.json'), { 'mono-marketplace': { source } });
       write(path.join(place, 'plugins/installed_plugins.json'), { plugins: { 'mono@mono-marketplace': [
         { version, gitCommitSha: sha, installPath: folder, scope: 'user' }] } });
       return { place, kind: 'claude', actual: version, verified: true, folders: [folder] };
@@ -128,7 +131,7 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false) {
   installed(pointer, ready);
   installed(hook.path, hook.bytes);
   for (const role of Object.keys(roles)) installed(definition(role), roles[role].bytes);
-  const login = write(path.join(home, 'login'), '#!/bin/sh\necho \'{"loggedIn":true,"authMethod":"claude.ai"}\'\n');
+  const login = write(path.join(home, 'login'), '#!/bin/sh\nif test "$1" = login; then echo "Logged in using ChatGPT"; else echo \'{"loggedIn":true,"authMethod":"claude.ai"}\'; fi\n');
   fs.chmodSync(login, 0o700);
   // Substitute only the process table, outside the shipping code. The CLI,
   // filesystem, exact generated shell command and proof readers are real.
@@ -188,7 +191,7 @@ syncBuiltinESMExports();
     const cmd = JSON.parse(definitionParts(name.bytes).fields.get('hooks')).PreToolUse.at(-1).hooks[0].command;
     // Run the exact generated hook from a private script. Neither the
     // temporary directory nor tool arguments become shell source via -c.
-    assert.match(name.name, /^mono-demo-wb-[a-z0-9-]+$/);
+    assert.ok(name.name.startsWith('mono-' + product + '-wb-'));
     assert.equal(cmd, 'node ' + shellWord(hook.path) + ' --workbench ' + name.name + ' || exit 2');
     const script = write(path.join(home, 'pre-tool-use.sh'), cmd + '\n');
     return spawnSync('/bin/sh', [script], options({ session_id: session, transcript_path: main, cwd, hook_event_name: 'PreToolUse',
@@ -440,7 +443,7 @@ for (const profile of ['claude', 'claude-depot']) {
   });
 
   test(profile + ' launch-claude admits only the exact QA hook, binds the report and prepared upload to its verified issue', async t => {
-    const f = fixture(t, profile, 'qa');
+    const f = fixture(t, profile, 'qa', 'work', false, profile === 'claude' ? 'mono-agent-workflow' : 'demo');
     const head = '1'.repeat(40);
     const qa = writeQaFixtureInputs({ root: f.root, issue: task.id, head, base: '2'.repeat(40) });
     const launch = (root = f.root) => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), 'launch-claude', '--config', f.file,
@@ -452,6 +455,14 @@ for (const profile of ['claude', 'claude-depot']) {
     const siblingFiles = fs.readdirSync(sibling, { recursive: true });
     refused(launch(sibling), /состояние QA/, 1);
     assert.deepEqual(fs.readdirSync(sibling, { recursive: true }), siblingFiles);
+    refused(launch(), /get_issue/, 1);
+    f.parent.push(use('assigned-qa', linear + 'get_issue', { id: task.id }), answer('assigned-qa', { ...task, uuid: other }));
+    f.sync();
+    refused(launch(), /цель/, 1);
+    assert.equal(fs.existsSync(path.join(qa.dir, 'task-launch.json')), false);
+    f.parent.pop();
+    f.parent.push(answer('assigned-qa', task));
+    f.sync();
     const foreign = f.role.bytes.replace(/^hooks: .+$/m, 'hooks: {"PreToolUse":[]}');
     f.installed(f.definition('qa'), foreign);
     refused(launch(), /qa/, 1);
@@ -849,6 +860,23 @@ for (const profile of ['claude', 'claude-depot']) {
     f.sync();
     ok(confirm());
     assert.equal(f.stats.writes, 3);
+
+    // A confirmed single-product publication can still be read for upgrade.
+    // It must not authorize a new turn or become valid under another root.
+    const historical = qa.dir;
+    const legacy = { ...started, agent: 'mono-mono-wb-' + 'f'.repeat(20) + '-qa' };
+    delete legacy.workbench.root;
+    write(path.join(historical, 'task-launch.json'), legacy);
+    const verify = (folder, action) => f.run(['--input-type=module', '-e', [
+      'import fs from "node:fs";',
+      'import { requireQaPublication, readQaLaunch } from ' + JSON.stringify(pathToFileURL(path.join(pack, 'scripts/qa-publication.mjs')).href) + ';',
+      'const bytes = fs.readFileSync(' + JSON.stringify(path.join(historical, 'task-report.json')) + ');',
+      action + '({ ...' + JSON.stringify({ root: folder, issue: task.id, head, scope: 'task', launchId: started.id }) +
+        ', report: JSON.parse(bytes), bytes });',
+    ].join('\n')]);
+    if (f.root === f.shared) ok(verify(f.root, 'requireQaPublication'));
+    else assert.match(verify(f.root, 'requireQaPublication').stderr, /другое состояние/);
+    assert.match(verify(f.root, 'readQaLaunch').stderr, /другое состояние/);
   });
 }
 
@@ -1150,6 +1178,14 @@ test('a continued assistant needs delivery of the current message and its own ne
   f.action(use('read', linear + 'get_project', { query: project }), record);
   f.finish();
   ok(f.after());
+  const foreign = 'mono-workbench ' + JSON.stringify({ target: { projectId: other }, read: 'other' });
+  f.parent.push(use('wrong-order', 'SendMessage', { to: f.agent, message: foreign }),
+    answer('wrong-order', { success: true, resumedAgentId: f.agent }));
+  f.child.push(original(foreign));
+  f.action(use('wrong-write', linear + 'save_issue', { project, team }), null, /другое поручение/);
+  refused(f.after(), /другое поручение/, 1);
+  f.parent.splice(-2);
+  f.child.pop();
   const message = 'continue this assignment';
   const result = answer('continue', { success: true, resumedAgentId: f.agent });
   f.parent.push(use('continue', 'SendMessage', { to: f.agent, message }), result);
@@ -1565,7 +1601,9 @@ test('new private chats select the pinned clone, reject a neighboring project, a
   const original = fixture(t, 'claude');
   const isolated = original.env.HOME;
   const work = fs.readFileSync(original.pointer);
-  const personal = write(path.join(isolated, '.claude/settings.json'), 'unchanged');
+  const personal = path.join(isolated, '.claude/settings.json');
+  write(personal, { ...JSON.parse(fs.readFileSync(personal)), custom: 'unchanged' });
+  const savedSettings = fs.readFileSync(personal);
   ok(original.launch());
   const rows = [1, 2].map(index => {
     const dir = path.join(original.env.HOME, 'owner' + index, 'app');
@@ -1574,7 +1612,7 @@ test('new private chats select the pinned clone, reject a neighboring project, a
   });
   const clone = path.join(original.env.HOME, 'another', 'app');
   const git = (...args) => {
-    const out = spawnSync('git', args, { encoding: 'utf8' });
+    const out = spawnSync('git', args, { env: fixtureGitEnv, encoding: 'utf8' });
     assert.equal(out.status, 0, out.stderr);
   };
   git('clone', '-q', rows[0].productRoot, clone);
@@ -1657,7 +1695,7 @@ test('new private chats select the pinned clone, reject a neighboring project, a
   assert.equal(fs.readdirSync(path.join(isolated, '.claude-depot/agents')).length, 34);
   assert.equal(fs.readFileSync(modified, 'utf8'), 'my change');
   assert.deepEqual(fs.readFileSync(original.pointer), work);
-  assert.equal(fs.readFileSync(personal, 'utf8'), 'unchanged');
+  assert.deepEqual(fs.readFileSync(personal), savedSettings);
   ok(original.launch());
   refused(original.run([wb, 'product', '--probe']), /до старта сессии/, 1);
   const replaced = clone + '-old';
@@ -1682,6 +1720,13 @@ test('acceptance and parent writes reread the opposite profile even after an age
   const resume = agent => f.run([wb, 'before', ...f.before, '--role', 'handoff', '--caller', agent]);
   ok(resume(f.agent));
   refused(resume('another'), /журнала/, 1);
+  const settings = path.join(f.env.HOME, '.claude-depot/settings.json');
+  const saved = fs.readFileSync(settings, 'utf8');
+  const changed = JSON.parse(saved);
+  changed.extraKnownMarketplaces['mono-marketplace'].autoUpdate = true;
+  write(settings, changed);
+  refused(f.after(), /automatic updates/, 1);
+  write(settings, saved);
   const registry = path.join(f.env.HOME, '.claude-depot/plugins/installed_plugins.json');
   const plugins = JSON.parse(fs.readFileSync(registry));
   plugins.plugins['mono@mono-marketplace'][0].version = '0.0.0';
@@ -1690,4 +1735,53 @@ test('acceptance and parent writes reread the opposite profile even after an age
   refused(resume(f.agent), /claude-depot/, 1);
   refused(f.launch(), /claude-depot/, 1);
   refused(f.run([wb, 'before', ...f.before, '--tool', linear + 'save_issue'], { project, team }), /claude-depot/, 1);
+});
+
+test('Workbench preserves second voice and rejects scout host overrides, foreign QA pins, repository and dispatch before writes', t => {
+  const f = fixture(t, 'claude');
+  const agents = path.join(pack, 'scripts/agent-launch.mjs');
+  const command = (script, ...args) => f.run([path.join(pack, 'scripts/orchestrator', script + '.mjs'), ...args]);
+  const voice = file => f.run([agents, 'check', '--host', 'claude-code', '--role', 'second-voice', '--config', file]);
+  assert.match(ok(voice(f.file)).mode, /^(claude|codex)-cli$/);
+  refused(voice(write(path.join(f.cwd, 'other.json'), {})), /demo.*second-voice/, 1);
+  const bypass = f.run([agents, 'check', '--host', 'codex', '--role', 'scout', '--kind', 'linear', '--config', f.file]);
+  assert.notEqual(bypass.status, 0);
+  assert.match(bypass.stderr, /Workbench/);
+  const head = '1'.repeat(40);
+  const sibling = path.join(path.dirname(f.root), 'sibling');
+  const pins = dir => write(path.join(dir, 'dispatch/Q-1-a1/pins.json'), { product: 'demo', root: dir,
+    shipRepo: 'sample-0/app', liveRun: true, screenCheck: true });
+  const foreign = pins(sibling);
+  const prior = fs.readdirSync(sibling, { recursive: true });
+  for (const op of ['live-run', 'screen-check', 'screen-items'])
+    refused(command('qa', op, '--pins', foreign, '--head', head), /папка попытки/, 1);
+  refused(command('dispatch', '--root', sibling, '--issue', task.id, '--config', f.file), /состояние dispatch/, 1);
+  assert.deepEqual(fs.readdirSync(sibling, { recursive: true }), prior);
+  refused(command('qa', 'close-polish', '--root', f.root, '--config', f.file, '--issue', task.id,
+    '--head', head, '--repo', 'another/app'), /состояние QA/, 1);
+  const live = space => command('qa', 'live-run', '--pins', pins(f.root), '--head', head, '--outcome', 'passed',
+    '--report', 'https://linear.app/' + space + '/issue/Q-1#comment-test');
+  refused(live('other'), /пространство/, 1);
+  ok(live('test-space'));
+  f.parent[f.parent.length - 1] = answer('read', { ...record, url: 'https://linear.app/other/project/demo' });
+  f.sync();
+  refused(f.launch(), /demo.*handoff.*цель/, 1);
+});
+
+test('registration refuses origin rewrites and grafts even when local origin and the directory are unchanged', t => {
+  const f = fixture(t, 'claude');
+  const git = (...args) => {
+    const result = spawnSync('git', ['-C', f.cwd, ...args], { env: fixtureGitEnv, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  const key = 'url.https://github.com/other/.insteadOf';
+  git('config', key, 'https://github.com/sample-0/');
+  assert.throws(() => selectProduct(f.ready, f.cwd), /копия/);
+  git('config', '--unset', key);
+  git('checkout', '--orphan', 'orphan');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', 'unrelated');
+  write(path.join(f.cwd, '.git/info/grafts'), git('rev-parse', 'HEAD') + ' ' + f.binding.anchor + '\n');
+  git('merge-base', '--is-ancestor', f.binding.anchor, 'HEAD');
+  assert.throws(() => selectProduct(f.ready, f.cwd), /копия/);
 });

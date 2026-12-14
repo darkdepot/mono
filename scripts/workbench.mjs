@@ -108,16 +108,36 @@ function assignment({ bundle, state }) {
 }
 
 // Check the root before opening a pass, taking its mutex or reading files.
-export function checkQaState(args) {
+export function checkWorkbenchState(args, role = 'QA') {
+  let ctx;
   try {
-    const current = assignment(sessionContext(args.session));
+    ctx = sessionContext(args.session);
+    const current = assignment(ctx);
+    const { binding } = ctx.bundle;
+    if (role === 'dispatch') need(args.root && args.config && args.issue, 'нет полного поручения dispatch');
     need(current.mode === 'work' && (!args.root || path.resolve(args.root) === current.root) &&
       (!args.config || path.resolve(args.config) === current.config) &&
-      (!args.issue || args.issue.startsWith(current.teamKey + '-')), 'другое состояние QA для ' + current.product);
-  } catch (error) { throw diagnostic('qa', error); }
+      (!args.repo || args.repo.toLowerCase() === binding.repository) &&
+      (!args.issue || args.issue.startsWith(current.teamKey + '-')), 'другое состояние ' + role);
+    if (args.pins) {
+      const file = path.resolve(args.pins);
+      const dir = path.dirname(file);
+      const match = /^([A-Z][A-Z0-9]*-\d+)-a[1-9]\d*$/.exec(path.basename(dir));
+      need(path.dirname(dir) === path.join(current.root, 'dispatch') && path.basename(file) === 'pins.json' &&
+        match?.[1].startsWith(current.teamKey + '-'), 'другая папка попытки QA');
+      const pins = json(file);
+      need(pins.root === current.root && pins.product === current.product &&
+        pins.shipRepo?.toLowerCase() === binding.repository, 'другой продукт попытки QA');
+      if (args.report?.includes('://')) {
+        const prefix = 'https://linear.app/' + binding.workspace + '/issue/' + match[1];
+        need(args.report.startsWith(prefix) && ['/', '#'].includes(args.report[prefix.length]) &&
+          new URL(args.report).href === args.report, 'другое пространство или задача отчёта QA');
+      }
+    }
+  } catch (error) { throw diagnostic(role, error, ctx?.bundle.product); }
 }
 
-function parentScope(ctx, events, order, caller) {
+function parentScope(ctx, events, order, caller, requireIssue = false) {
   need(validId(order.read), 'нет идентификатора чтения родителя');
   if (ctx.bundle.mode === 'probe') need(isDeepStrictEqual(order.target, ctx.bundle.binding.probe), 'другая цель приватной пробы');
   if (order.target?.create) {
@@ -134,7 +154,7 @@ function parentScope(ctx, events, order, caller) {
       need(sameOrder({ target: finished.target, read: previous.read }, order), 'другое поручение Idea');
     }
   }
-  return replay(events, { ...order, bundle: ctx.bundle, id: 'orchestrator', complete: true });
+  return replay(events, { ...order, bundle: ctx.bundle, id: 'orchestrator', requireIssue, complete: true });
 }
 
 function roleFor(bundle, name) {
@@ -267,23 +287,23 @@ function linked(ctx, entry, expected) {
     const { call, prior } = exactCall(ctx.main, meta.toolUseId);
     helper(call, role);
     let order = orderFrom(call);
-    if (id === 'idea' && order.target.create) {
-      for (const send of continuations(ctx.main, call, entry.agent)) {
-        const prompt = send.input.message ?? send.input.content;
-        if (!prompt?.split(/\r?\n/u).some(line => line.startsWith(marker))) continue;
-        const next = orderFrom({ input: { prompt } });
+    for (const send of continuations(ctx.main, call, entry.agent)) {
+      const prompt = send.input.message ?? send.input.content;
+      if (!prompt?.split(/\r?\n/u).some(line => line.startsWith(marker))) continue;
+      const next = orderFrom({ input: { prompt } });
+      if (id === 'idea' && order.target.create) {
         const index = entry.log.rows.findIndex(row => exactMessage(row, prompt));
         need(index >= 0 && sameOrder(order, next) &&
           !entry.log.events.some(e => e.name === 'mcp__linear__save_project' && entry.log.rows.indexOf(e.row) < index),
           'поручение Idea изменилось после начала создания');
         order = next;
-      }
+      } else need(isDeepStrictEqual(order, next), 'продолжение содержит другое поручение');
     }
     if (expected) need(isDeepStrictEqual(order, expected), 'журнал другого поручения');
     if (entry.role.tools.some(t => t.startsWith('mcp__linear__'))) {
       need(!ctx.main.events.slice(prior.length).some(e => e.type === 'disconnect'), 'подключение родителя изменилось');
     }
-    const target = parentScope(ctx, prior, order);
+    const target = parentScope(ctx, prior, order, undefined, id === 'qa');
     const observations = parentReads(ctx.main.events, order.read,
       [call, ...continuations(ctx.main, call, entry.agent)]);
     return { target, call, parent: ctx.main, observations };
@@ -373,6 +393,7 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
 }
 
 export async function guard(name, input, pointer) {
+  let ctx;
   try {
     const deadline = performance.now() + 3000;
     need(input.hook_event_name === 'PreToolUse' && validId(input.session_id) && validId(input.tool_use_id) && validId(input.agent_id),
@@ -381,7 +402,7 @@ export async function guard(name, input, pointer) {
       try {
         const probe = pointer === path.join(probeRoot, 'workbench/ready.json');
         need(probe || pointer === path.join(root, 'workbench/ready.json'), 'неверное расположение защиты');
-        const ctx = sessionContext(input.session_id, probe);
+        ctx = sessionContext(input.session_id, probe);
         need(input.cwd === ctx.cwd && input.transcript_path === ctx.file &&
           (!input.agent_type || input.agent_type === name), 'событие относится к другому журналу');
         inspect(ctx, input.agent_id, name, input);
@@ -391,7 +412,7 @@ export async function guard(name, input, pointer) {
         await delay(80);
       }
     }
-  } catch (error) { throw diagnostic(name, error); }
+  } catch (error) { throw diagnostic(name, error, ctx?.bundle.product); }
 }
 
 function launch(ctx, options, route) {
@@ -407,7 +428,7 @@ function launch(ctx, options, route) {
     'нужна рабочая защита QA для назначенной задачи');
   if (role.helpers.length || id === 'qa') {
     available(main, role);
-    const current = parentScope(ctx, main.events, { target: options.target, read: options.read }, options.caller);
+    const current = parentScope(ctx, main.events, { target: options.target, read: options.read }, options.caller, id === 'qa');
     if (options.caller && !options.target.create) inspect(ctx, options.caller, role.name, null,
       { target: options.target, read: options.read });
     need(!current.create || id === 'idea', 'создание доступно только Idea');
@@ -423,27 +444,29 @@ function launch(ctx, options, route) {
 }
 
 export function checkLaunch(options, route) {
+  let ctx;
   try {
-    const ctx = sessionContext(options.session, options.probe);
+    ctx = sessionContext(options.session, options.probe);
     if (!route) {
       need(options.file && path.resolve(options.file) === path.join(ctx.bundle.productRoot, CONFIG_FILE),
         'нужны настройки зарегистрированного продукта');
       return;
     }
     launch(ctx, { ...options, target: options.target && JSON.parse(options.target) }, route);
-  } catch (error) { throw diagnostic(options.role, error); }
+  } catch (error) { throw diagnostic(options.role, error, ctx?.bundle.product); }
 }
 
 export function after({ session, probe, agent, name, call, log, launch, target, read, publication, reconcile }) {
+  let ctx;
   try {
-    const ctx = sessionContext(session, probe);
+    ctx = sessionContext(session, probe);
     const expected = launch?.workbench?.order ?? { target: target && JSON.parse(target), read };
     need(expected.target && validId(expected.read), 'нужны цель и чтение текущего поручения');
     const result = inspect(ctx, agent, name, null, expected, launch, publication, reconcile);
     need((!log || path.resolve(log) === result.path) && (call === undefined || result.call === call),
       'журнал не относится к поручению');
     return result;
-  } catch (error) { throw diagnostic(name, error); }
+  } catch (error) { throw diagnostic(name, error, ctx?.bundle.product); }
 }
 
 function before(ctx, args, input) {
@@ -459,7 +482,7 @@ function before(ctx, args, input) {
     read = matches[0].id;
   }
   const order = { target, read };
-  const current = parentScope(ctx, main.events, order, args.tool ? undefined : args.caller);
+  const current = parentScope(ctx, main.events, order, args.tool ? undefined : args.caller, args.role === 'qa' && bundle.mode === 'work');
   if (args.tool) {
     const op = args.tool.slice('mcp__linear__'.length);
     need(!args.role && bundle.mode === 'work' && args.tool === 'mcp__linear__' + op && isWrite(op) &&
@@ -485,18 +508,19 @@ if (isMain(import.meta.url)) {
   const keys = ['session', 'target', 'read', 'role', 'tool', 'name', 'agent', 'call', 'caller'];
   const { values } = parseArgs({ args, options: {
     ...Object.fromEntries(keys.map(key => [key, { type: 'string' }])), probe: { type: 'boolean' } } });
+  let ctx;
   try {
     if (action === 'host') console.log(hostKind());
     else if (action === 'product') console.log(JSON.stringify(assignment(sessionContext(values.session, values.probe))));
     else if (action === 'after') console.log(JSON.stringify(after(values)));
     else {
       need(action === 'before', 'укажите host, before или after');
-      const ctx = sessionContext(values.session, values.probe);
+      ctx = sessionContext(values.session, values.probe);
       const input = values.tool ? JSON.parse(fs.readFileSync(0, 'utf8')) : null;
       console.log(JSON.stringify(before(ctx, values, input)));
     }
   } catch (error) {
-    console.error(action === 'after' ? error.message : diagnostic(values.role || 'orchestrator', error).message);
+    console.error(action === 'after' ? error.message : diagnostic(values.role || 'orchestrator', error, ctx?.bundle.product).message);
     process.exitCode = 1;
   }
 }

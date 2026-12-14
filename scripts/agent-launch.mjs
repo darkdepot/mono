@@ -147,7 +147,7 @@ function checkDefinition(options, route, workbench) {
 
 export async function prepareAgentLaunch(options, probes = {}) {
   let workbench = options.probe || wbName(options.name) || options.session !== undefined;
-  if (!workbench && options.host === 'claude-code') {
+  if (!workbench) {
     try { workbench = hostKind() === 'workbench'; }
     catch (error) { throw diagnostic(options.role, error); }
   }
@@ -157,7 +157,8 @@ export async function prepareAgentLaunch(options, probes = {}) {
   if (options.expectedEngine && route.engine !== options.expectedEngine)
     reject(options.role, route, `этот запуск требует модель ${options.expectedEngine === 'codex' ? 'GPT' : 'Claude'}`);
   const mode = launchMode(options, route);
-  if (workbench && mode !== 'claude-agent') reject(options.role, route, 'Workbench требует установленную роль Claude');
+  const voice = options.role === 'second-voice' && options.host === 'claude-code' && !options.probe;
+  if (workbench && !voice && mode !== 'claude-agent') reject(options.role, route, 'Workbench требует установленную роль Claude');
   const forcedEffort = (probes.env ?? process.env).CLAUDE_CODE_EFFORT_LEVEL;
   if (options.role === 'qa' && mode === 'claude-agent' && forcedEffort && forcedEffort !== route.effort) {
     reject(options.role, route, `CLAUDE_CODE_EFFORT_LEVEL задаёт ${forcedEffort}, ожидалось ${route.effort}`);
@@ -166,6 +167,7 @@ export async function prepareAgentLaunch(options, probes = {}) {
   if (checks.errors.length) throw new Error(checks.errors.join('\n'));
   if (checks.warnings.length) throw new Error(checks.warnings.join('\n'));
   if (!isDeepStrictEqual(agentRoute(options), route)) reject(options.role, route, 'маршрут изменился во время проверки. Проверьте запуск заново');
+  if (workbench && voice) checkLaunch(options);
   if (mode === 'claude-agent') {
     if (workbench) checkLaunch(options, route);
     checkDefinition(options, route, workbench);
@@ -444,6 +446,7 @@ function scoutPermissions(kind, configFile) {
 }
 
 export async function runClaudeScout(options) {
+  if (options.role !== 'scout') throw new Error('scout: для запуска нужна роль разведчика');
   const route = await prepareAgentLaunch(options);
   const { kind } = options;
   if (route.mode !== 'claude-cli') reject(route.role, route, 'для этой роли используйте ' + route.mode);

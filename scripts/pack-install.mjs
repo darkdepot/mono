@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { run, codexRef, codexEntries } from './pack-catalog.mjs';
+import { run, codexRef, codexEntries, verifyClaudeMarketplace } from './pack-catalog.mjs';
 import { verifyTree } from './pack-tree.mjs';
 export { verifyTree };
 import { spawn } from 'node:child_process';
@@ -16,8 +16,7 @@ import { legacyPublicationsAtAdmission, recordLegacyQaPublications, recordTester
 import { qaBeforeMerge, qaRecipeSource } from './qa-recipe.mjs';
 import { requireQaPassed, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
-import { registrations } from './workbench-products.mjs';
-import { workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, verifyRestoredWorkbench, checkInstallPaths } from './workbench-install.mjs';
+import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, verifyRestoredWorkbench, checkInstallPaths } from './workbench-install.mjs';
 import { shipCertificateCore } from './ship-certificate.mjs';
 
 const plugin = 'mono@mono-marketplace', marketplace = 'mono-marketplace';
@@ -173,14 +172,7 @@ function inspect(place, expected, env, pins = true) {
     if (pins && place.kind === 'codex' && codexRef(place) !== expected.tag) throw new Error('Codex config ref differs');
     if (pins && place.kind === 'claude') {
       const settings = readJson(path.join(place.place, 'settings.json')), known = readJson(path.join(place.place, 'plugins/known_marketplaces.json'));
-      const refs = [settings.extraKnownMarketplaces?.[marketplace]?.source?.ref, known[marketplace]?.source?.ref];
-      // Plugin Updates also supports removing both refs. The exact GitHub
-      // source, disabled auto-update, commit and complete tree still apply.
-      if (!refs.every(ref => ref === expected.tag) && !(place.workbench && refs.every(ref => ref === undefined)))
-        throw new Error('Claude profile refs differ');
-      for (const source of [settings.extraKnownMarketplaces[marketplace].source, known[marketplace].source])
-        if (source.source !== 'github' || source.repo !== 'darkdepot/mono') throw new Error('Claude marketplace source differs');
-      if (settings.extraKnownMarketplaces[marketplace].autoUpdate === true) throw new Error('Claude automatic updates are enabled');
+      verifyClaudeMarketplace(settings, known, expected.tag, place.workbench);
     }
     for (const row of entries) {
       if (row.version !== expected.version || row.gitCommitSha !== expected.sha) throw new Error('installed version/commit differs');
@@ -596,8 +588,15 @@ export async function installPack(input, overrides = {}) {
       const resumingRollback = progress.phase === 'rollback' && progress.outcome !== 'rolled-back';
       // Reject an incomplete operator registry before any plugin replacement.
       // Recovery uses the saved set even if the new input is unavailable.
-      if (wb && !resumingRollback && expected.tree.has('scripts/workbench-products.mjs'))
-        registrations(path.join(wb.root, 'workbench/products.json'));
+      const bindings = resumingRollback
+        ? (JSON.parse(progress.workbench?.previous ?? null)?.products ?? []).map(row => row.binding)
+        : wb && expected.tree.has('scripts/workbench-products.mjs') ? installBindings(wb) : [];
+      const watcherPaths = new Map(bindings.map(({ product, productRoot }) =>
+        [path.join(products, product), path.join(productRoot, '.agents/mono-workflow.config.json')]));
+      for (const [dir, config] of Object.entries(options.watcherConfigs)) {
+        if (watcherPaths.has(dir) && config !== watcherPaths.get(dir))
+          throw new Error('Workbench: watcher config does not match product ' + dir);
+      }
       const admit = (action, inspections = result.places, current = before) =>
         resumingRollback && !options.checkAdmission ? action() : withPackAdmission(options, expected, current, inspections, installLock, action);
       if (options.checkAdmission) {
@@ -620,7 +619,10 @@ export async function installPack(input, overrides = {}) {
       const watcherConfigs = (rolesOnly ? [root] : roots).map(dir => {
         const configured = dir === root ? options.config : options.watcherConfigs[dir];
         const recorded = [...new Set(Object.values(readJson(path.join(dir, 'workers.json'))).map(row => row.config).filter(value => path.isAbsolute(value ?? '')))];
-        const config = configured ?? (recorded.length === 1 ? recorded[0] : null);
+        const registered = watcherPaths.get(dir);
+        const config = configured ?? registered ?? (recorded.length === 1 ? recorded[0] : null);
+        if (registered && (registered !== config || fs.realpathSync(config) !== config))
+          throw new Error('Workbench: watcher config does not match product ' + dir);
         if (!path.isAbsolute(config ?? '') || !fs.existsSync(config)) throw new Error(`watcher config unavailable: ${dir}; requires --watcher-config ROOT=FILE`);
         return { root: dir, config };
       });

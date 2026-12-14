@@ -509,6 +509,7 @@ export function linearScope(binding, target, role, launch, publicationBody) {
       otherDocuments.has(a.documentId ?? (op === 'save_document' ? a.id : null));
   }
   return { check, checkUpload, result, reference, outside, verifyParent, unrelated, destination, newTurn, invalidateRead, get pages() { return pages; }, initial: () => qa || issueOnly ? 'get_issue' : project ? 'get_project' : 'get_team',
+    assignedIssue: () => !!target.issueId && issues.get(target.issueId) === target.issue,
     ready: () => !pendingIssues.size && (confirmed || (teamConfirmed && !attempted)),
     target: () => confirmed && creating ? { project: key, projectId: project } : target };
 }

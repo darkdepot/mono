@@ -2,10 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
+export const fixtureGitEnv = { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_ALLOW_PROTOCOL: 'file', GIT_TERMINAL_PROMPT: '0', GIT_TEMPLATE_DIR: '' };
+
 export function fixtureProduct(productRoot, product, index = 0, teamName = 'Cloud House', teamKey = 'Q') {
   const repository = 'sample-' + index + '/app';
-  const git = (...args) => execFileSync('git', ['-C', productRoot, ...args],
-    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const git = (...args) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-C', productRoot, ...args],
+    { env: fixtureGitEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   fs.mkdirSync(productRoot, { recursive: true });
   git('init', '-q');
   git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false',

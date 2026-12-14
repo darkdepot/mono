@@ -208,7 +208,14 @@ the full install again. Changes to the desired list take effect at publication.
 For another product append its entry, check and repeat the same command
 below, including on the same tag. Keep each product's state, pause and
 watcher configuration separate. Never clear a build pause to test roles.
-A conflicting project-scoped plugin must be aligned explicitly before use.
+An ID stays reserved for the same repository, workspace and team UUID even
+if removed from a later list. Use a fresh ID and state for a new product.
+The installer’s own ID belongs only to its permanent checkout. The registered
+config also determines the watcher config. A conflicting project-scoped
+plugin must be aligned explicitly before use. Check the effective fetch
+and push URLs with `git remote get-url --all origin` and
+`git remote get-url --push --all origin` in each clone. The ancestry
+check ignores local replacement objects and grafts.
 
 #### Publish and recover
 

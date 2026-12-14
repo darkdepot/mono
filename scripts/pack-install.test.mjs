@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { test } from './test-fixtures/shard.mjs';
 import { atomicJson, processTable } from './runtime.mjs';
 import { installPack } from './pack-install.mjs';
-import { fixtureProduct, registryPath } from './fixtures/workbench.mjs';
+import { fixtureProduct, registryPath, fixtureGitEnv } from './fixtures/workbench.mjs';
 import { registrations } from './workbench-products.mjs';
 import { restoreWorkbench, workbenchLocation } from './workbench-install.mjs';
 import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS } from './qa-publication.mjs';
@@ -2089,8 +2089,8 @@ test('Workbench installs three products together, adds a fourth on repeat and ch
     products.push(fixtureProduct(checkout, product, index, 'Cloud House', index === 2 ? 'AB' : 'Q'));
   }
   const clone = path.join(f.home, '.linear/local-coding-worker/worktrees/app');
-  execFileSync('git', ['clone', '-q', products[1].productRoot, clone], { env: f.env });
-  execFileSync('git', ['-C', clone, 'remote', 'set-url', 'origin', 'git@github.com:sample-1/app.git']);
+  execFileSync('git', ['clone', '-q', products[1].productRoot, clone], { env: fixtureGitEnv });
+  execFileSync('git', ['-C', clone, 'remote', 'set-url', 'origin', 'git@github.com:sample-1/app.git'], { env: fixtureGitEnv });
   products[1].copies.push(clone);
   // This branch's settings must never become the source of permissions.
   atomicJson(path.join(clone, '.agents/mono-workflow.config.json'), { projectName: 'demo-2', linearTeam: 'Other' });
@@ -2120,10 +2120,21 @@ test('Workbench installs three products together, adds a fourth on repeat and ch
   const select = cwd => spawnSync(process.execPath, [path.join(ready.packRoot, 'scripts/workbench-install.mjs')],
     { cwd, env: f.env, encoding: 'utf8' });
   const child = path.join(f.home, 'new-chat');
-  execFileSync('git', ['-C', clone, 'worktree', 'add', '-q', '--detach', child, 'HEAD'], { env: f.env });
+  execFileSync('git', ['-C', clone, 'worktree', 'add', '-q', '--detach', child, 'HEAD'], { env: fixtureGitEnv });
   for (const dir of [clone, ...products.map(row => row.productRoot), child, clone]) {
     const run = select(dir);
     assert.equal(run.status, 0, run.stderr);
+  }
+  const depotName = fs.readdirSync(path.join(f.profiles[1], 'agents'))
+    .find(name => name.startsWith('mono-demo-1-wb-') && name.endsWith('-handoff.md')).slice(0, -3);
+  for (const dir of [child, clone]) {
+    const shadow = path.join(dir, '.claude/agents/override.md');
+    fs.mkdirSync(path.dirname(shadow), { recursive: true });
+    fs.writeFileSync(shadow, '---\nname: ' + depotName + '\n---\n');
+    assert.equal(select(dir).status, 1);
+    if (dir === clone) assert.equal(releaseCheck(f, result).status, 1);
+    assert.equal(select(products[2].productRoot).status, 0);
+    fs.unlinkSync(shadow);
   }
   const otherRegistry = path.join(f.profiles[1], 'plugins/installed_plugins.json');
   const current = read(otherRegistry);
@@ -2134,6 +2145,13 @@ test('Workbench installs three products together, adds a fourth on repeat and ch
   assert.equal(select(clone).status, 0);
   atomicJson(otherRegistry, current);
   const changed = path.join(products[2].productRoot, '.agents/mono-workflow.config.json');
+  const misdirected = await f.run({ watcherConfigs: { [path.dirname(paused)]: f.options.config } });
+  assert.match(misdirected.reason, /watcher config does not match/);
+  assert.deepEqual(read(paused), { state: 'idle', halt: true, reason: 'build' });
+  atomicJson(registry, products.map(row => row !== products[2] ? row : { ...row, workspace: 'new-space' }));
+  assert.match((await f.run()).reason, /другой владелец/);
+  atomicJson(registry, products);
+  assert.deepEqual(read(f.ready), ready);
   const original = read(changed);
   atomicJson(changed, { ...original, linearTeam: 'renamed' });
   assert.equal(select(products[2].productRoot).status, 1);
@@ -2149,7 +2167,7 @@ test('Workbench installs three products together, adds a fourth on repeat and ch
   assert.equal(select(products[2].productRoot).status, 0);
   assert.equal((await f.run()).outcome, 'installed');
   assert.equal(select(clone).status, 0);
-  execFileSync('git', ['-C', clone, 'remote', 'set-url', 'origin', 'git@github.com:sample-2/app.git']);
+  execFileSync('git', ['-C', clone, 'remote', 'set-url', 'origin', 'git@github.com:sample-2/app.git'], { env: fixtureGitEnv });
   assert.equal(select(clone).status, 1);
   assert.equal(select(products[2].productRoot).status, 0);
   assert.equal(select(path.dirname(clone)).status, 1);
@@ -2204,4 +2222,42 @@ console.log(JSON.stringify({ productRoot: values.product, version: '0.73.0', mod
   checkInstalled(f, '1.2.0');
   assert.equal((await f.run({ tag: 'v0.73.0' })).outcome, 'installed');
   assert.deepEqual(fs.readFileSync(f.ready), prior);
+});
+
+test('Workbench reserves installer state and refuses rollback until the old independent copy is restored', async t => {
+  const f = workbenchFixture(t);
+  const registry = registryPath(f.root);
+  const [owner] = read(registry);
+  const impostor = path.join(f.home, 'other-owner');
+  atomicJson(path.join(impostor, '.agents/mono-workflow.config.json'), { projectName: owner.product, linearTeam: owner.teamName });
+  atomicJson(registry, [fixtureProduct(impostor, owner.product, 5, owner.teamName)]);
+  const refused = await f.run();
+  assert.match(refused.reason, /владельца состояния/);
+  assert.equal(fs.existsSync(f.ready), false);
+
+  const clone = path.join(f.home, 'independent');
+  execFileSync('git', ['clone', '-q', owner.productRoot, clone], { env: fixtureGitEnv });
+  execFileSync('git', ['-C', clone, 'remote', 'set-url', 'origin', 'git@github.com:' + owner.repository + '.git'], { env: fixtureGitEnv });
+  atomicJson(registry, [{ ...owner, copies: [clone] }]);
+  const initial = await f.run();
+  assert.equal(initial.outcome, 'installed', initial.reason);
+  addRelease(f, '1.3.0');
+  const restart = f.host.restartWatcher;
+  f.host.restartWatcher = async (...args) => {
+    if (args[2].version === '1.3.0') {
+      fs.renameSync(clone, clone + '-moved');
+      throw new Error('after switch');
+    }
+    return restart(...args);
+  };
+  const upgrade = () => f.run({ tag: 'v1.3.0' });
+  const failed = await upgrade();
+  assert.equal(failed.outcome, 'stopped', failed.reason);
+  assert.match(failed.reason, /after switch.*полную установку/);
+  assert.equal(read(f.progress('1.3.0')).outcome, undefined);
+  fs.renameSync(clone + '-moved', clone);
+  f.host.restartWatcher = restart;
+  const repaired = await upgrade();
+  assert.equal(repaired.outcome, 'installed', repaired.reason);
+  assert.equal(releaseCheck(f, repaired, '1.3.0').status, 0);
 });

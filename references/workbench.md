@@ -54,7 +54,11 @@ Pin them for subsequent checks in this assignment with
 its own read. On ambiguity start a fresh chat. Never pick the newest file.
 Keep only ids. Never copy transcripts, upload
 headers or signed links into files or reports. In a private probe substitute the exact `probe` key and UUID registered
-for this product. Read only that project and inspect the roles themselves.
+for this product. Send **both** identifiers from parent to Handoff and from
+Handoff to the scout. In each prompt give the exact short key for
+`get_project.query` and the expected UUID to compare with `uuid`. A UUID
+alone does not tell the scout which short key to expect. Read only that
+project and inspect the roles themselves.
 Use separate calls for a successful handback and an intentional refusal.
 
 Before project creation, only Idea can take `target='{"create":true}'`.
@@ -123,7 +127,9 @@ node "$pack/scripts/agent-launch.mjs" check --host claude-code --role "$stage_ro
 
 Use the route role such as `stage-handoff` or `stage-design`. For continuation
 add `--caller "$stage_agent_id"` to both commands and send only to that
-verified agent with SendMessage. Check its previous delivery first. Include the
+verified agent with SendMessage. Check its previous delivery first.
+A continuation carrying an order must repeat that same assignment.
+Only the approved initiative addition for Idea above can change it. Include the
 returned `order` line verbatim once in the Agent prompt. No model, effort or
 permission overrides. Every Linear role does its **own** exact read before
 work, including before opening files or invoking a scout. Load schemas by
@@ -149,7 +155,10 @@ node "$pack/scripts/workbench.mjs" after --agent "$agent_id" --name "$name" \
 ```
 
 For QA, include `issue` (key) and `issueId` (UUID) from the assignment in
-the target. Run `before` with role `qa`. Add the same session, target and read
+the target. After the parent reads the project, it must also call `get_issue`
+and verify the assigned key, UUID, project, team and workspace before `before`
+with role `qa`. For an issue without a project the single parent `get_issue`
+is sufficient. The tester still performs its own checks. Add the same session, target and read
 flags to [launch-claude](qa-claude-launch.md). Keep the launch marker first,
 then `mono-qa scope: <launch.scope> <launch.head>`, then the order line.
 The tester can return the single fenced report in the message of a

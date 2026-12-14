@@ -187,7 +187,7 @@ export function parentReads(events, read, instructions) {
 
 // Replaying through the *current* call prevents a later response authorizing
 // an earlier action. The parent starts at the exact read named in its order.
-export function replay(events, { target, id, role, read, turns = [], concurrent = [], bundle, complete = false, mayGreet = false, launch, publicationBody, checkPut, reconcile = false }) {
+export function replay(events, { target, id, role, read, turns = [], concurrent = [], bundle, requireIssue = false, complete = false, mayGreet = false, launch, publicationBody, checkPut, reconcile = false }) {
   const parent = id === 'orchestrator';
   const linked = parent || role.tools.some(name => name.startsWith(linear));
   const scope = linked && linearScope(bundle.binding, target, id, launch, publicationBody);
@@ -366,6 +366,7 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
     need(!failedReads.size || reconcile, 'не удалось подтвердить чтение QA. Повторите сверку');
     need(started && ready() && !pending.size && (!uncertain.size || reconcile && id === 'qa'), 'нет успешного чтения или завершения записи Linear. Сверьте состояние без повтора');
   }
+  if (requireIssue) need(parent && scope.assignedIssue(), 'подтвердите задачу QA через get_issue до запуска');
   return linked ? scope.target() : target;
 }
 
