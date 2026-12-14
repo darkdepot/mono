@@ -875,7 +875,8 @@ function parseHtml(html) {
 
 // The published site of the stand-in: a page the way Framer renders a record, with the
 // menu of every record but the start one, the title outside the text, the text in the
-// layer named Body and each code block as a component holding its own styles.
+// layer named Body and each code block as a component holding its own styles, rendered
+// once for each breakpoint.
 const LIVE = "https://wiki.example/";
 const escapeHtml = (text) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 function liveBody(nodes) {
@@ -896,7 +897,12 @@ function liveBody(nodes) {
     if (node.type === "TextTable") {
       return `<table class="framer-text"><tbody>${node.children.map((row) => `<tr>${row.children.map((cell) => { const tag = cell.cellType === "header" ? "th" : "td"; return `<${tag}>${cell.children.map(block).join("")}</${tag}>`; }).join("")}</tr>`).join("")}</tbody></table>`;
     }
-    if (node.type === "TextComponentInstance") return `<div class="cb"><div class="sp-wrapper"><pre class="sp-pre-placeholder">${escapeHtml(node.$control__code)}</pre></div><style>.sp{--x:"<b>"}</style></div>`;
+    if (node.type === "TextComponentInstance") {
+      // Framer renders a code block once per breakpoint, each copy in a wrapper that a
+      // style hides on the other breakpoints, so the page holds every block twice.
+      const copy = (hidden) => `<div class="ssr-variant ${hidden}"><div class="cb"><div class="sp-wrapper"><pre class="sp-pre-placeholder">${escapeHtml(node.$control__code)}</pre></div><style>.sp{--x:"<b>"}</style></div></div>`;
+      return copy("hidden-1nxotrc") + copy("hidden-1uj4v0c");
+    }
     return assert.fail(`the stand-in site does not know ${node.type}`);
   };
   return nodes.map(block).join("");

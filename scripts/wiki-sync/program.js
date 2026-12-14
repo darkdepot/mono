@@ -572,6 +572,8 @@ return (async function wikiSync(testing) {
     token.lastIndex = html.lastIndexOf("<", at)
     const shape = { headings: 0, tables: 0, tableRows: 0, codeBlocks: 0, firstParagraph: null, cellTexts: [], codeTexts: [] }
     const open = []
+    const hidden = []
+    let variant = null
     let depth = 0
     let capture = null
     let found
@@ -594,10 +596,25 @@ return (async function wikiSync(testing) {
         continue
       }
       if (name === "div") {
-        depth += closing ? -1 : 1
-        if (depth === 0) return shape
+        if (closing) {
+          hidden.pop()
+          depth--
+          if (depth === 0) return shape
+          continue
+        }
+        depth++
+        // Framer renders a code block once per breakpoint, each copy in an "ssr-variant"
+        // wrapper; only the copies of the first breakpoint seen count, the rest is skipped.
+        const wrapper = /\sclass="([^"]*)"/.exec(found[0])
+        let skip = hidden.length > 0 && hidden[hidden.length - 1]
+        if (wrapper && /(^|\s)ssr-variant(\s|$)/.test(wrapper[1])) {
+          if (variant === null) variant = wrapper[1]
+          if (wrapper[1] !== variant) skip = true
+        }
+        hidden.push(skip)
         continue
       }
+      if (hidden.length > 0 && hidden[hidden.length - 1]) continue
       if (["br", "img", "hr", "input", "meta", "link", "wbr", "source"].includes(name)) continue
       if (!closing) {
         if (/^h[1-6]$/.test(name)) shape.headings++
