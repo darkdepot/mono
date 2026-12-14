@@ -192,7 +192,9 @@ export function checkWorkbenchState(args, role = 'QA', command) {
     if (role === 'QA') {
       need(!['open', 'check-owner', 'launch-gpt', 'publish-gpt'].includes(command),
         'в Workbench используйте launch-claude с проверенным поручением');
-      if (command === 'progress start') {
+      if (command?.startsWith('progress ') || (command === 'publish' && args.part === 'report') ||
+          ['verify-claude', 'publication-body', 'publication-claude-begin', 'publication-claude-active',
+            'publication-claude-end', 'confirm-publication'].includes(command)) {
         const launch = readQaLaunch({ ...args, scope: args.scope ?? 'task', launchId: args['launch-id'] });
         need(launch.workbench?.session === ctx.session && launch.agent === ctx.bundle.roles.qa.name,
           'нет текущего поручения QA. Используйте launch-claude');
@@ -233,7 +235,10 @@ export function checkWorkbenchState(args, role = 'QA', command) {
         const order = pins.workbench;
         need(isDeepStrictEqual(order?.binding, current.workbench) && order.target.issue === args.issue &&
           order.target.projectId === (pins.idea?.projectId ?? null) && pins.idea?.path === path.join(dir, 'snapshot'),
-          'повторите dispatch после сверки задачи в Workbench');
+          role === 'resume' ? 'старая попытка без поручения Workbench. Сверьте состояние и порядок retire перед новой попыткой'
+            : 'повторите dispatch после сверки задачи в Workbench');
+        need(saved.workbenchDispatch === worker.workbenchDispatch && saved.workbenchDispatch === digest(bytes(saved.dispatchFile)),
+          'изменился dispatch.md. Сверьте поручение и подготовьте его заново');
         const data = issueRead(ctx, order.target);
         if (role === 'spawn') {
           const { ownerComments, sourceComments, ...request } = args;

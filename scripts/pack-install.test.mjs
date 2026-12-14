@@ -1710,6 +1710,27 @@ test('Workbench first failure with no rollback tag keeps readiness absent and a 
   checkInstalled(f, '1.2.0');
 });
 
+test('Workbench rollback on a same-tag repeat refreshes the proof of both recovered caches', async t => {
+  const f = workbenchFixture(t);
+  const result = await f.run();
+  assert.equal(result.outcome, 'installed', result.reason);
+  const ready = read(f.ready);
+  const restart = f.host.restartWatcher;
+  let failed = false;
+  f.host.restartWatcher = async (...args) => {
+    if (!failed) {
+      failed = true;
+      throw new Error('stop the repeat');
+    }
+    return restart(...args);
+  };
+  const restored = await f.run();
+  assert.equal(restored.outcome, 'rolled-back', restored.reason);
+  assert.deepEqual(read(f.ready), ready);
+  const { stamps } = read(f.progress('1.2.0')).workbench.release;
+  assert.deepEqual(Object.keys(stamps).sort(), Object.values(ready.packRoots).sort());
+});
+
 test('Workbench repeat with a late personal edit fails the final read-back and never goes back to an older plugin', async t => {
   const f = workbenchFixture(t);
   const initial = await f.run();
@@ -2133,6 +2154,8 @@ test('Workbench installs three products together, adds a fourth on repeat and ch
   }
   Object.assign(products[3], { workspace: products[1].workspace, teamId: products[1].teamId });
   products[3].probe.project = 'P-Q-24';
+  for (const row of [products[1], products[3]])
+    row.targets = { projectIds: [row.probe.projectId], standaloneIssueIds: [], initiativeIds: [] };
   const clone = path.join(f.home, '.linear/local-coding-worker/worktrees/app');
   execFileSync('git', ['clone', '-q', products[1].productRoot, clone], { env: fixtureGitEnv });
   execFileSync('git', ['-C', clone, 'remote', 'set-url', 'origin', 'git@github.com:sample-1/app.git'], { env: fixtureGitEnv });
@@ -2290,6 +2313,11 @@ console.log(JSON.stringify({ productRoot: values.product, version: '0.73.0', mod
   atomicJson(path.join(dir, '.agents/mono-workflow.config.json'), { projectName: 'replacement', linearTeam: 'Cloud House' });
   atomicJson(registry, [...original, { ...second, product: 'replacement' }]);
   assert.match((await f.run()).reason, /занят другим продуктом/);
+  fs.renameSync(dir, dir + '-old');
+  execFileSync('git', ['clone', '-q', original[0].productRoot, dir], { env: fixtureGitEnv });
+  execFileSync('git', ['-C', dir, 'remote', 'set-url', 'origin', 'git@github.com:' + original[0].repository + '.git'], { env: fixtureGitEnv });
+  atomicJson(registry, [{ ...original[0], copies: [dir] }]);
+  assert.match((await f.run()).reason, /копия занимает постоянный корень/);
   assert.deepEqual(fs.readFileSync(f.ready), prior);
 });
 

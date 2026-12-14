@@ -92,18 +92,32 @@ export function checkProduct(binding, cwd, mode, common) {
   checkSettings(binding, readJson(config), mode);
 }
 
+// Keep the restriction if the other product was retired. Only a trusted
+// operator can assign existing Linear objects to one of the products.
+export function checkTeamTargets(entries, owners = entries) {
+  const seen = new Map();
+  for (const { product, teamId, targets, probe } of entries) {
+    requireProduct(targets || !owners.some(owner => owner.teamId === teamId && owner.product !== product),
+      'общая команда Linear. Укажите targets для ' + product);
+    for (const id of [...Object.values(targets ?? {}).flat(), ...(probe ? [probe.projectId, teamId + '/' + probe.project] : [])]) {
+      requireProduct(!seen.has(id) || seen.get(id) === product, 'цель Linear занята другим продуктом ' + product);
+      seen.set(id, product);
+    }
+  }
+}
+
 export function registrations(file, mode = 'work') {
   regular(file);
   const source = readJson(file);
   requireProduct(Array.isArray(source) && source.length, 'пустой список продуктов');
   const products = new Set(), paths = new Set(), repos = new Set();
   const teamKeys = new Map(), teamIds = new Map();
-  return source.map(row => {
+  const entries = source.map(row => {
     const { product, productRoot, repository, anchor, copies, teamName, teamId, teamKey, workspace, probe } = row;
     requireProduct(typeof repository === 'string' && /^[\w-]+\/[\w.-]+$/.test(repository) &&
       typeof anchor === 'string' && /^[a-f\d]{40}$/.test(anchor) && Array.isArray(copies), 'неполная регистрация ' + product);
     const binding = { product, productRoot, repository: repository.toLowerCase(), anchor, teamName, teamId, teamKey, workspace,
-      ...(probe !== undefined && { probe }) };
+      ...(probe !== undefined && { probe }), ...(row.targets !== undefined && { targets: row.targets }) };
     // The team is a target constraint, not a product selector. Multiple
     // repositories can use one verified pair, never conflicting aliases.
     const key = workspace + '/' + teamKey;
@@ -120,8 +134,11 @@ export function registrations(file, mode = 'work') {
       return checkout(dir, binding);
     });
     checkProduct(binding, productRoot, mode);
+    if (mode === 'probe') binding.targets = { projectIds: [probe.projectId], standaloneIssueIds: [], initiativeIds: [] };
     return binding;
   });
+  checkTeamTargets(entries);
+  return entries;
 }
 
 export function selectProduct(ready, cwd) {

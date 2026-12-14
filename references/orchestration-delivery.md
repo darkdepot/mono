@@ -224,8 +224,8 @@ long step that succeeded is not sleep; `qa.mjs sleep-check --from <ISO>` shows i
 (without a journal add `--root --issue --head [--scope]` to read that pass's steps;
 fewer than two steps answer `sleep: null`, cannot tell).
 `progress start` again with the same key resumes from the first item without a
-result. In [Workbench](workbench.md), pass `--launch-id <launch.id>` for this
-operation. A new pass requires `launch-claude` there. Elsewhere a change of
+result. In [Workbench](workbench.md), pass `--launch-id <launch.id>` for
+all progress commands and `publish --part report` in the launching session. A new pass requires `launch-claude` there. Elsewhere a change of
 build, recipe or expectations closes the old file as superseded and starts
 a full pass with the next number. While the file is open the gate answers
 `waiting`, even over an older report on this build. After saving the local report

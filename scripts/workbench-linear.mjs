@@ -1,9 +1,14 @@
 // Replay one caller's calls in order. Only the assignment and the selected product
 // binding supply expected identities. Nothing from a transcript is persisted.
 export const uuid = value => typeof value === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/.test(value);
-export function checkLinear({ teamId, teamKey, workspace, probe } = {}, mode) {
+export function checkLinear({ teamId, teamKey, workspace, probe, targets } = {}, mode) {
   need(uuid(teamId) && typeof teamKey === 'string' && /^[A-Z][A-Z0-9]*$/.test(teamKey) &&
     typeof workspace === 'string' && /^[a-z0-9][a-z0-9-]*$/.test(workspace), 'нет проверенной команды Linear');
+  if (targets !== undefined) {
+    const fields = ['projectIds', 'standaloneIssueIds', 'initiativeIds'];
+    need(targets && fields.every(key => Array.isArray(targets[key]) && targets[key].every(uuid)) &&
+      Object.keys(targets).every(key => fields.includes(key)), 'нужны проверенные UUID целей продукта');
+  }
   if (mode === 'probe' || probe !== undefined) {
     need(uuid(probe?.projectId) && typeof probe.project === 'string' &&
       probe.project.startsWith('P-' + teamKey + '-') && /^P-[A-Z0-9]+-\d+$/.test(probe.project) &&
@@ -99,6 +104,14 @@ export function linearScope(binding, target, role, launch, publicationBody) {
     if (issueOnly) need(['orchestrator', 'qa'].includes(role) && !has(target, 'project') && !has(target, 'initiativeId'));
     need(!has(target, 'create') && (issueOnly || uuid(target.projectId)) && (!has(target, 'project') || projectKey(target.project)));
     if (issueOnly || qa || has(target, 'issue') || has(target, 'issueId')) need(issueKey(target.issue) && uuid(target.issueId));
+  }
+  // The same team can own several repositories. A valid Linear response
+  // alone cannot assign an existing project or standalone issue to one.
+  if (binding.targets) {
+    const { projectIds, standaloneIssueIds, initiativeIds } = binding.targets;
+    need(creating || (issueOnly ? standaloneIssueIds.includes(target.issueId) : projectIds.includes(target.projectId)),
+      'цель не зарегистрирована за продуктом. Сверьте targets вне чата');
+    need(!target.initiativeId || initiativeIds.includes(target.initiativeId), 'чужая инициатива продукта');
   }
   let project = target.projectId, key = target.project;
   let confirmed = false, teamConfirmed = false, attempted = false, taskRead = false, asset;

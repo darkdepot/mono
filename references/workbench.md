@@ -156,6 +156,11 @@ node "$pack/scripts/workbench.mjs" after --agent "$agent_id" --name "$name" \
 
 ### Worker and QA assignments
 
+For a shared team, check the [registered targets](install.md#register-products-outside-chats)
+before assigning an existing project or standalone issue. After creating
+and verifying a new project, register its UUID outside the chat before
+the next assignment. An exact read of a sibling project cannot authorize it.
+
 For `orchestrator/dispatch.mjs` in Workbench, add `issue` and `issueId` from
 the assignment to the expected project target. Read the project, then call
 `get_issue` with full description. For a standalone issue use
@@ -168,9 +173,16 @@ the exact config and root from `product`. Clear Git directory and index
 overrides before starting. Retry only with that attempt’s saved `spawn.json`.
 Before retry or resume, refresh `get_issue` in this session. The assignment
 saved by dispatch must match the registered product and the task’s current
-identity. A retry also checks the description and saved snapshot. Repeat
-dispatch if the original attempt has no Workbench assignment. Resume under
-the same product root and use its workspace for task changes.
+identity. A retry also checks the description, saved snapshot and exact
+`dispatch.md`. Resume under the same product root and use its workspace
+for task changes. For an unregistered attempt without a verified prompt,
+refresh the snapshot and repeat dispatch. For a registered legacy worker
+without a Workbench assignment, first check the worker and deploy state.
+Keep the original environment for continuation if available. When a new
+attempt is needed and permitted, follow the [retirement rules](orchestration-dispatch.md#worker-transports)
+with `retire.mjs --mode retry` for the exact attempt, verify removal and
+then use `dispatch.mjs --approach-changed`. Preserve the pins and registry
+history. An open or merged deploy precludes retry retirement.
 
 For `qa.mjs state-write` copy the `workbench` object from `product` to the
 top level of the refreshed state. Include `issueId` on each task, and on
@@ -185,8 +197,10 @@ and verify the assigned key, UUID, project, team and workspace before `before`
 with role `qa`. For an issue without a project the single parent `get_issue`
 is sufficient. The tester still performs its own checks. Add the same session, target and read
 flags to [launch-claude](qa-claude-launch.md). Manual `open` is unavailable
-in Workbench. Use `progress start --launch-id <launch.id>` only to resume an
-open pass from this session. Start a new pass through `launch-claude`.
+in Workbench. Add `--launch-id <launch.id>` to every `progress` command and
+`publish --part report`. Use `progress start` only to resume the open pass
+from this session. Start a new pass through `launch-claude`, including
+after an interrupted launch with mismatched progress.
 For the isolated QA probe use `agent-launch.mjs check --role qa --delegated
 --probe` with the same definition and registered project target, without
 an issue. The probe has only `Read` for its own definition.

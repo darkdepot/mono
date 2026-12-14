@@ -183,8 +183,27 @@ key there. Confirm both project identifiers, workspace and team for the
 read-only probe in advance. Never infer the key from the name. Distinct
 workspaces may use the same key. Multiple products may share one Linear
 team when its UUID, workspace and key agree. Give each its own verified
-probe target. Use a unique product ID and canonical
-GitHub owner/repository per product. Register the permanent root and each
+probe target.
+
+For a shared team add `targets` to each product in the private registry.
+Verify ownership outside the chat. Include every assigned project UUID,
+each standalone issue UUID and any assigned initiative UUID. For example,
+a product with one existing project and no standalone assignments uses
+
+```json
+{"targets":{"projectIds":["00000000-0000-4000-a000-000000000001"],"standaloneIssueIds":[],"initiativeIds":[]}}
+```
+
+The three arrays are required together. Keep them disjoint across products,
+including each product’s probe project. Probe access alone grants no work
+access. Keep `targets` after retiring a team member product. A team used
+by only one product from the start can omit the property. When present,
+these lists restrict every existing assignment. Creating a project still
+requires the verified team and immediate read-back. Register its new UUID
+before assigning it in another launch. For every change repeat the full
+installation and open fresh chats.
+
+Use a unique product ID and canonical GitHub owner/repository per product. Register the permanent root and each
 independent clone by exact physical path. Use `copies: []` for a single clone.
 Workbench can create randomly named worktrees after registration from any
 of these roots. Leave those ephemeral paths out of the registry. Each new tree
@@ -212,7 +231,7 @@ below, including on the same tag. Keep each product's state, pause and
 watcher configuration separate. Never clear a build pause to test roles.
 An ID stays reserved for the same permanent root, repository, workspace and
 team UUID even if removed from a later list. Its permanent root cannot
-become another product’s root. Preserve `workbench/owners.json`
+become another product’s root or independent copy. Preserve `workbench/owners.json`
 beside the registry across downgrades. It also binds retired products’ watchers
 during recovery. Only the ready pointer admits roles. Use a fresh ID and
 state for a new product.

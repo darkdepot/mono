@@ -76,7 +76,7 @@ const listing = addedTypes => ({ type: 'attachment', attachment: { type: 'agent_
 const original = content => ({ type: 'user', rowSource: 'recorded', message: { content } });
 const notice = content => ({ type: 'user', rowSource: 'harness', isMeta: true, message: { content } });
 
-function fixture(t, profile, id = 'handoff', mode = 'work', create = false, product = 'demo') {
+function fixture(t, profile, id = 'handoff', mode = 'work', create = false, product = 'demo', targets) {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono809-')));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const cwd = path.join(home, '.linear/local-coding-worker/worktrees/mono');
@@ -89,7 +89,7 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   const file = write(path.join(cwd, CONFIG_FILE), { projectName: product, linearTeam: 'Cloud House',
     qa: { mode: 'terminal', install: [], start: 'node --version', ready: { command: 'pwd', identity: 'QA copy' },
       data: { source: 'synthetic', description: 'QA fixture' }, forbiddenActions: ['external writes'] } });
-  const [binding] = registrations(write(registryPath(shared), [fixtureProduct(cwd, product)]), mode);
+  const [binding] = registrations(write(registryPath(shared), [{ ...fixtureProduct(cwd, product), targets }]), mode);
   const profiles = {};
   let bundle;
   for (const p of ['claude', 'claude-depot']) {
@@ -227,6 +227,26 @@ syncBuiltinESMExports();
 }
 
 for (const profile of ['claude', 'claude-depot']) {
+  test(profile + ' shared team refuses a real sibling assignment in work mode before launch, hook and parent write', t => {
+    const targets = { projectIds: [project], standaloneIssueIds: [issue], initiativeIds: [] };
+    const f = fixture(t, profile, 'handoff', 'work', false, 'demo', targets);
+    ok(f.launch());
+    const sibling = { ...record, id: 'P-Q-24', uuid: other };
+    const order = { target: { project: sibling.id, projectId: other }, read: 'sibling' };
+    f.parent.push(use('sibling', linear + 'get_project', { query: sibling.id }), answer('sibling', sibling));
+    f.before[3] = JSON.stringify(order.target);
+    f.before[5] = order.read;
+    f.sync();
+    refused(f.launch(), /targets/, 1);
+    refused(f.run([wb, 'before', ...f.before, '--tool', linear + 'save_issue'],
+      { project: other, team, title: 'foreign task' }), /targets/, 1);
+    f.call.input.prompt = 'mono-workbench ' + JSON.stringify(order);
+    f.child[0] = original(f.call.input.prompt);
+    f.parent.push(f.call);
+    f.action(use('wrong', linear + 'get_project', { query: sibling.id }), null, /targets/);
+    assert.equal(f.stats.writes, 0);
+  });
+
   test(profile + ' private QA probe reads its own definition without requesting issue access', t => {
     const f = fixture(t, profile, 'qa', 'probe');
     const started = ok(f.launch());
@@ -492,6 +512,31 @@ for (const profile of ['claude', 'claude-depot']) {
     refused(progress(), /id/, 1);
     refused(progress('--launch-id', other), /id/, 1);
     assert.equal(ok(progress('--launch-id', started.id)).action, 'resume');
+    const file = opened.progress.file;
+    const pass = JSON.parse(fs.readFileSync(file));
+    assert.equal(pass.launchId, started.id);
+    const mutate = (action, ...args) => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), 'progress', action,
+      '--root', f.root, '--issue', task.id, '--head', head, '--pass', String(pass.pass), ...args]);
+    const operations = [['step', '--item', 'C1', '--result', 'passed'], ['pause', '--reason', 'limit']];
+    if (profile === 'claude') {
+      for (const [action, ...args] of operations) refused(mutate(action, ...args), /id/, 1);
+      const otherSession = { ...started, workbench: { ...started.workbench, session: other } };
+      write(opened.launchFile, otherSession);
+      for (const [action, ...args] of operations)
+        refused(mutate(action, '--launch-id', started.id, ...args), /поручения QA/, 1);
+      write(opened.launchFile, started);
+      // New launch already committed, but a crash left the prior progress file.
+      const old = { ...pass, launchId: other };
+      write(file, old);
+      for (const result of [progress('--launch-id', started.id),
+        ...operations.map(([action, ...args]) => mutate(action, '--launch-id', started.id, ...args))]) {
+        assert.notEqual(result.status, 0);
+        assert.match(result.stderr, /другому запуску/);
+      }
+      assert.deepEqual(JSON.parse(fs.readFileSync(file)), old);
+      write(file, pass);
+      for (const [action, ...args] of operations) ok(mutate(action, '--launch-id', started.id, ...args));
+    }
     assert.equal(started.agent, f.role.name);
     assert.equal(started.workbench.root, f.root);
     assert.ok(!fs.existsSync(path.join(neighbor.dir, 'task-launch.json')));
@@ -1649,6 +1694,14 @@ test('new private chats select the pinned clone, reject a neighboring project, a
   git('-C', clone, 'remote', 'set-url', 'origin', 'git@github.com:sample-1/app.git');
   rows[0].copies = [clone];
   const registry = write(path.join(original.env.HOME, 'probe.json'), rows);
+  assert.throws(() => registrations(registry), /targets/);
+  const scoped = rows.map(row => ({ ...row, targets: { projectIds: [row.probe.projectId], standaloneIssueIds: [], initiativeIds: [] } }));
+  assert.equal(registrations(write(registry, scoped)).length, 2);
+  for (const targets of [{ ...scoped[0].targets, projectIds: [rows[1].probe.projectId] },
+    { ...scoped[0].targets, standaloneIssueIds: [rows[1].probe.projectId] }, { projectIds: [] }]) {
+    assert.throws(() => registrations(write(registry, [{ ...scoped[0], targets }, scoped[1]])), /целей|занята/);
+  }
+  write(registry, rows);
   const manage = (...args) => spawnSync(process.execPath, [path.join(pack, 'scripts/workbench-probe.mjs'), ...args],
     { env: { PATH: process.env.PATH, HOME: isolated }, encoding: 'utf8' });
   const prepare = () => manage('prepare', registry);
@@ -1800,7 +1853,8 @@ test('Workbench preserves second voice and rejects scout host overrides, foreign
     shipRepo: 'sample-0/app', liveRun: true, screenCheck: true });
   const file = pins(f.root);
   const saved = { issue: task.id, config: f.file, product_name: 'demo', root: f.root, attempt: 1,
-    worktree: path.join(f.cwd, '.worktrees', task.id), pins: { file }, dispatchFile: path.join(path.dirname(file), 'dispatch.md') };
+    worktree: path.join(f.cwd, '.worktrees', task.id), pins: { file }, workbenchDispatch: digest('job prompt'),
+    dispatchFile: write(path.join(path.dirname(file), 'dispatch.md'), 'job prompt') };
   write(path.join(path.dirname(file), 'spawn.json'), { ...saved, root: f.root + '/' });
   const verifySpawn = (request, resume = false) => f.run(['--input-type=module', '-e',
     'import { checkWorkbenchState } from ' + JSON.stringify(pathToFileURL(wb).href) + ';' +
@@ -1815,12 +1869,16 @@ test('Workbench preserves second voice and rejects scout host overrides, foreign
     answer('worker-issue', { ...task, description: 'job' }));
   f.sync();
   refused(verifySpawn(saved), /dispatch/, 1);
-  refused(verifySpawn(saved, true), /dispatch/, 1);
+  refused(verifySpawn(saved, true), /retire/, 1);
   write(file, { ...JSON.parse(fs.readFileSync(file)), workbench: order, idea: { path: snapshot, projectId: project } });
   ok(verifySpawn({ ...saved, root: f.root + '/' }));
   ok(verifySpawn(saved, true));
   refused(verifySpawn({ ...saved, product_name: 'other' }, true), /другой запуск/, 1);
   refused(verifySpawn({ ...saved, config: alias }, true), /другой запуск/, 1);
+  write(saved.dispatchFile, 'old prompt');
+  refused(verifySpawn(saved), /dispatch.md/, 1);
+  refused(verifySpawn(saved, true), /dispatch.md/, 1);
+  write(saved.dispatchFile, 'job prompt');
   write(source, 'another job');
   refused(verifySpawn(saved), /не совпадает/, 1);
   write(source, 'job');

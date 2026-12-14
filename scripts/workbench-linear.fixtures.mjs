@@ -17,6 +17,27 @@ function readProject(scope) {
   scope.result('get_project', { query: record.id }, record);
 }
 
+test('a shared team does not assign its other projects, initiatives or standalone tasks to this product', () => {
+  const scoped = { ...binding, targets: { projectIds: [project], standaloneIssueIds: [issue], initiativeIds: [] } };
+  const assigned = { ...target, issue: task.id, issueId: issue };
+  const other = '00000000-0000-4000-a000-000000000003';
+  for (const role of ['orchestrator', 'handoff', 'handoff-linear-scout', 'qa']) {
+    const scope = linearScope(scoped, assigned, role);
+    if (role !== 'qa') readProject(scope);
+    scope.result('get_issue', { id: task.id }, task);
+    assert.ok(scope.assignedIssue());
+    assert.throws(() => linearScope(scoped, { ...assigned, projectId: other, project: 'P-Q-24' }, role), /targets/);
+  }
+  for (const role of ['orchestrator', 'qa']) {
+    const standalone = { issue: task.id, issueId: issue, projectId: null };
+    const scope = linearScope(scoped, standalone, role);
+    scope.result('get_issue', { id: task.id }, { ...task, projectId: null });
+    assert.ok(scope.assignedIssue());
+    assert.throws(() => linearScope(scoped, { ...standalone, issue: 'Q-2', issueId: other }, role), /targets/);
+  }
+  assert.throws(() => linearScope(scoped, { create: true, initiativeId: other }, 'idea'), /инициатива/);
+});
+
 test('isolated Linear creation returns a short id and uuid without teams. Only the follow-up read proves the team', () => {
   const trace = fs.readFileSync(new URL('./test-fixtures/skills-records-live/idea-approve/trace.jsonl', import.meta.url), 'utf8');
   const create = trace.trim().split('\n').map(line => JSON.parse(line).payload?.item).find(i => i?.tool === 'save_project');

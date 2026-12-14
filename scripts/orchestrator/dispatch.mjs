@@ -227,7 +227,6 @@ async function prepareDispatch(args, cleanup, checkSnapshot) {
   const request = { ...gate, root: args.root, issue, role, modelRoutes, modelReason: reason, transport: transport.transport, dispatchFile, evidenceRoot,
     writable_roots: extras, workerWritableRoots: roots, gates, lifecycle_moves: moves, config: args.config, product_name: product, handshake, profile,
     pins: { file: pinsFile, digest: pinsDigest }, risk, critical, afk, openDecisions, ...(approach ? { approach } : {}) };
-  atomicJson(spawnFile, request);
   const identityCommand = `node ${q(path.join(directory, "../verify-pack-state.mjs"))} identity --pack-root ${q(packRoot)} --pack-version ${q(installed.packVersion)}${installed.sourceCommit ? ` --source-commit ${q(installed.sourceCommit)}` : ""} --surface-revision ${q(installed.surfaceRevision)}`;
   const ack = path.join(args.root, "reports", `${issue}-gate-ack-a${attempt}.json`);
   const fallbackAck = path.join(worktree, ".orchestrator", `${issue}-gate-ack-a${attempt}.json`);
@@ -256,13 +255,22 @@ async function prepareDispatch(args, cleanup, checkSnapshot) {
   if (landing) Object.assign(values, { landing_paths: landing.serialPaths?.length ? landing.serialPaths.map(p => `\`${p}\``).join(", ") : "не заданы",
     landing_fragments: ownFragment(landing, issue) ? `\`${landing.changelog.fragmentDir}\`; своя запись \`${ownFragment(landing, issue)}\` всегда в границах задачи, чужие записи нет` : "не задан", landing_release: String(release) });
   const template = fs.readFileSync(layout.template("orchestrator-dispatch.md"), "utf8");
-  fs.writeFileSync(dispatchFile, renderDispatch(template, values));
+  // Publish the retry request last. A prior spawn.json must never authorize
+  // a partially rendered prompt, even when an attempt number is reused.
+  let prompt = renderDispatch(template, values);
+  fs.writeFileSync(dispatchFile, prompt);
+  if (workbench) request.workbenchDispatch = digest(prompt);
+  atomicJson(spawnFile, request);
+  const appendDispatch = suffix => {
+    fs.appendFileSync(dispatchFile, suffix);
+    prompt += suffix;
+  };
   let originalHead, preapplied = null, preapplyLine = null, preapplyLedgerAdded = false, launchMerge = null, rollbackNote = null;
   const ledgerFile = path.join(args.root, "ledger.md");
   const beforeStart = () => {
     // MONO-543: fresh main joins an existing branch as a merge commit before pre-application; a refusal changes nothing.
     launchMerge = mergeBaseOnLaunch({ worktree, branch, base, issue, attempt });
-    if (launchMerge.commit) fs.appendFileSync(dispatchFile, `\n## Влитый main\n\nЗапуск влил базу ${base} коммитом слияния ${launchMerge.commit}.\n`);
+    if (launchMerge.commit) appendDispatch(`\n## Влитый main\n\nЗапуск влил базу ${base} коммитом слияния ${launchMerge.commit}.\n`);
     originalHead = git(worktree, "rev-parse", "HEAD");
     preapplied = manifest ? applyPreapply(worktree, issue, manifest, base) : null;
     preapplyLine = preapplied ? `PREAPPLY ${issue} ${preapplied.fromBase ? "base " : ""}${preapplied.commit} per mandate ${mandate}` : null;
@@ -271,9 +279,14 @@ async function prepareDispatch(args, cleanup, checkSnapshot) {
       const fd = fs.openSync(path.join(args.root, "ledger.md"), "a");
       try { fs.writeSync(fd, `- ${stamp} ${preapplyLine}\n`); preapplyLedgerAdded = true; fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     }
-    if (preapplied) fs.appendFileSync(dispatchFile, `\n## Предприменённые изменения\n\n${preapplied.fromBase ? "База запуска" : "Коммит"}: ${preapplied.commit}\n\n| path | sha256 |\n| --- | --- |\n${preapplied.files.map(file => `| ${file.path} | ${file.sha256} |`).join("\n")}\n`);
+    if (preapplied) appendDispatch(`\n## Предприменённые изменения\n\n${preapplied.fromBase ? "База запуска" : "Коммит"}: ${preapplied.commit}\n\n| path | sha256 |\n| --- | --- |\n${preapplied.files.map(file => `| ${file.path} | ${file.sha256} |`).join("\n")}\n`);
     const gateOutput = run("../gate.mjs", ["start", "--request", gateFile, "--before-spawn", "true"]);
     if (!gateOutput.includes("gate start: pass")) throw new Error(gateOutput.trim());
+    if (workbench && (launchMerge.commit || preapplied)) {
+      request.workbenchDispatch = digest(prompt);
+      atomicJson(spawnFile, request);
+      return request.workbenchDispatch;
+    }
   };
   // Reverse order: pre-application first (its saved bytes, already from the merged main), then the launch merge.
   const onRefusal = () => {

@@ -11,7 +11,7 @@ import { verifyTree } from './pack-tree.mjs';
 import { CONFIG_FILE, CHOICES_FILE, choicesBeside, productId } from './settings.mjs';
 import { buildWorkbenchRoles, checkWorkbenchRole, rolePrefix } from './workbench-roles.mjs';
 import { probeRoot } from './workbench-host.mjs';
-import { registrations, selectProduct, checkProduct } from './workbench-products.mjs';
+import { registrations, selectProduct, checkProduct, checkTeamTargets } from './workbench-products.mjs';
 
 const profiles = ['claude', 'claude-depot'];
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
@@ -207,7 +207,13 @@ function reservations(location, previous, entries) {
       'изменён постоянный корень ' + product);
     roots.set(product, { product, productRoot, repository, workspace, teamId });
   }
-  return { file, owners: [...roots.values()] };
+  for (const { product, checkouts } of entries) {
+    for (const { dir } of checkouts) requireState(!products.has(dir) || products.get(dir) === product,
+      'копия занимает постоянный корень другого продукта ' + dir);
+  }
+  const owners = [...roots.values()];
+  checkTeamTargets(entries, owners);
+  return { file, owners };
 }
 
 export function installBindings(location, multi, previous = contents(location.file)) {
@@ -343,6 +349,15 @@ export function publishProbe(location, bundles, target) {
   switchReady(location, null, text(target));
 }
 
+function checkCaches(ready, expected, capture) {
+  const stamps = Object.create(null);
+  for (const folder of Object.values(ready.packRoots)) {
+    if (capture) stamps[folder] = Object.create(null);
+    verifyTree(folder, expected, 'claude', undefined, { capture: stamps[folder] });
+  }
+  return { tree: [...expected.tree], algorithm: expected.algorithm, stamps };
+}
+
 export function publishWorkbench(location, journal, persist, places, expected) {
   const settings = () => {
     const entries = expected.tree.has('scripts/workbench-products.mjs')
@@ -363,15 +378,12 @@ export function publishWorkbench(location, journal, persist, places, expected) {
     persist();
   }
   writeBundles(bundles, journal, persist);
-  const stamps = Object.create(null);
   const verify = (capture = false) => {
     requireState(settings() === initial, 'во время установки изменились настройки');
     if (ready) {
       checkWorkbenchProfiles(ready, location.home, expected.sha, places);
-      for (const folder of Object.values(ready.packRoots)) {
-        if (capture) stamps[folder] = Object.create(null);
-        verifyTree(folder, expected, 'claude', undefined, { capture: stamps[folder] });
-      }
+      const release = checkCaches(ready, expected, capture);
+      if (capture) journal.release = release;
     }
     for (const ctx of bundles) verifyWorkbenchBundle(ctx);
   };
@@ -387,7 +399,6 @@ export function publishWorkbench(location, journal, persist, places, expected) {
     verify(true);
     requireState(contents(location.file) === text(ready), 'не совпадает указатель');
     journal.active = ready;
-    if (ready) journal.release = { tree: [...expected.tree], algorithm: expected.algorithm, stamps };
     return ready;
   };
 }
@@ -410,14 +421,14 @@ export function verifyRestoredWorkbench(location, journal, places, target) {
   const codex = places.find(p => p.kind === 'codex' && p.place === journal.codex);
   requireState(codex?.verified && codex.actual === ready.version, 'не восстановлена версия Codex');
   checkWorkbenchProfiles(ready, location.home, expected.sha, places);
-  for (const folder of Object.values(ready.packRoots)) verifyTree(folder, expected, 'claude');
+  const release = checkCaches(ready, expected, true);
   const rebuilt = build(location, places, ready.version, expected, ready);
   requireState(text(rebuilt.ready) === contents(location.file) && text(ready) === text(rebuilt.ready), 'комплект не восстановлен');
   for (const { binding } of ready.products ?? []) {
     for (const copy of binding.checkouts) checkProduct(binding, copy.dir, 'work');
   }
   for (const ctx of rebuilt.bundles) verifyWorkbenchBundle(ctx);
-  journal.release = { tree: [...expected.tree], algorithm: expected.algorithm };
+  journal.release = release;
 }
 
 // Run from the verified release. The host's marketplace check alone does

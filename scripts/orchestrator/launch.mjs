@@ -464,10 +464,14 @@ export async function spawnWorker(request, preparation = {}) {
     const { file, registry, attemptsFile, attempts, used, cap, uncounted, warnings } = checkSpawnAvailability(request);
       for (const warning of warnings) console.error(warning);
     try {
-      await preparation.beforeStart?.();
+      const preparedPrompt = await preparation.beforeStart?.();
       startGate(request, { beforeSpawn: true });
       if (!path.isAbsolute(request.dispatchFile ?? "")) throw new Error("absolute dispatch file required");
       const dispatch = fs.readFileSync(request.dispatchFile, "utf8");
+      if (request.workbenchDispatch) {
+        launch.workbenchDispatch = preparedPrompt ?? request.workbenchDispatch;
+        if (digest(dispatch) !== launch.workbenchDispatch) throw new Error('Workbench: изменилось поручение dispatch.md');
+      }
       const model_policy = { role: request.role, ...modelRoutes.roles[request.role] };
       if (!Array.isArray(request.writable_roots) || request.writable_roots.some(p => !path.isAbsolute(p))) throw new Error("explicit writable roots required");
       fs.mkdirSync(path.join(request.root, "reports"), { recursive: true });
