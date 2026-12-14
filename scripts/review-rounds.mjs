@@ -88,7 +88,7 @@ const CONTROL_FILES = ["task-changes.json", "task-changes-editorial.json", "revi
 const HEAD_RECEIPT_FILE = /^[a-f0-9]{40}\.json$/i;
 const isForeignHead = record => record?.foreignHead === true || record?.foreignHistoryHashes !== undefined;
 // The filename reserves this host-owned record even if a run supplies invalid JSON or another binding.
-const GREPTILE_DECISION_FILE = /^[a-f0-9]{40}\.greptile-[a-f0-9]{64}\.json$/;
+const GREPTILE_EVIDENCE_FILE = /^(?:[a-f0-9]{40}\.greptile-|greptile-calls-)[a-f0-9]{64}\.json$/;
 const accessDenied = error => error.code === "EACCES" || error.code === "EPERM";
 // The caller supplies only readable history from this head file's evidence root.
 // Snapshot ownership is deliberately ignored: covered history is protected regardless of its pins.
@@ -206,9 +206,9 @@ export function evidenceSnapshot(evidenceRoot, pinsFile, historyDirectories = nu
     const receipts = indexHistory ? [] : historyReceipts.get(path.join(directory, "history")) ?? [];
     for (const name of reader.names(directory)) {
       const head = !history && HEAD_RECEIPT_FILE.test(name);
-      if (peerRoot ? !head : !name.endsWith(".json")) continue;
+      const decision = !history && GREPTILE_EVIDENCE_FILE.test(name);
+      if (peerRoot ? !head && !decision : !name.endsWith(".json")) continue;
       const file = path.join(directory, name);
-      const decision = !history && GREPTILE_DECISION_FILE.test(name);
       const entry = reader.stat(file, decision || coveredHistory);
       if (!entry || (!entry.isFile() && !decision && !coveredHistory && !reader.knownForeignHead(file))) continue;
       let foreignHistoryHashes;

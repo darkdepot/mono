@@ -22,7 +22,7 @@ import { packDefaults, readBaseConfig } from './settings.mjs';
 import { readPrIssueComments, readPrPublications, SHIP_MARKER, urgentRemark } from './pr-publications.mjs';
 import { greenShipHistory, lateRemarks, verifiesGreptileFix, commentId, isShipReply, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { GREPTILE_CHECK, GREPTILE_WINDOW_MS, greptileAuthor, urgentGreptileReply, threadEvidence, greptileAppCheck, greptileModeAtBase, checkName, greptilePublications,
-  waitingForGreptile, readAcceptedCalls, readGreptileDecision, greptileCallReason, publishGreptileCall, greptileCallWait, combinedBotOutcome } from './greptile-ship.mjs';
+  waitingForGreptile, readAcceptedCalls, readGreptileDecision, greptileCallReason, requestGreptileCall, publishGreptileCall, greptileCallWait, combinedBotOutcome } from './greptile-ship.mjs';
 // MONO-548: the built-in review bots come from the pack's defaults file: required for Ship and recognized.
 const BOTS = packDefaults().reviewBots;
 
@@ -1221,7 +1221,7 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
       const managed = decisionMode && !!request.preflight.pins;
       let accepted = [];
       if (managed) {
-        try { accepted = await readAcceptedCalls(request.preflight.root, request.repo, request.number); }
+        try { accepted = await readAcceptedCalls(request.preflight, request.repo, request.number); }
         catch (error) {
           if (error.message.startsWith('operation locked:')) throw new ShipPending('Greptile publication in progress');
           throw error;
@@ -1255,8 +1255,8 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
         };
         const callArgs = { ...scope, head, reason, oncePerPr: !decisionMode,
           ...(decisionMode ? { preflight: request.preflight, beforePost, onRefused } : {}) };
-        const call = await publishGreptileCall(callArgs);
-        if (decisionMode) {
+        const call = managed ? requestGreptileCall(callArgs) : await publishGreptileCall(callArgs);
+        if (decisionMode && call) {
           previous = { ...previous, greptilePublishingHead: null, pendingReason: 'bot Greptile call awaiting read-back',
             greptileWait: { deadline: call.at + GREPTILE_WINDOW_MS, outcome: null } };
           atomicJson(request.stateFile, previous);

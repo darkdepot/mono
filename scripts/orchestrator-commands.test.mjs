@@ -2926,7 +2926,7 @@ test('MONO-780: a clean PR triggers one collector decision, even after a lost PO
   const { collectOnce } = await import('./orchestrator/collector.mjs');
   const { admitRound } = await import('./review-rounds.mjs');
   const { greptilePublications, readGreptileDecision } = await import('./greptile-ship.mjs');
-  const { request, io, comments, root, issue, attempt, head, repo, number, evidenceRoot } =
+  const { request, io, comments, root, issue, attempt, head, repo, number, evidenceRoot, pr } =
     decisionFixture(t, 512, worktree => {
       write(path.join(worktree, 'VERSION'), '0.70.0');
       const base = commitChange(worktree);
@@ -2935,6 +2935,9 @@ test('MONO-780: a clean PR triggers one collector decision, even after a lost PO
       return { base, head: commitChange(worktree) };
     });
   const options = { root, issue, attempt };
+  // MONO-791: worker reports are not proof of a publication.
+  atomicJson(path.join(root, 'reports', `greptile-calls-${digest({ repo, number })}.json`),
+    [{ head, at: 1, scope: 'a'.repeat(64), commentId: 99 }]);
   const finish = (req, gate) => recordResult(root, issue, attempt, admitRound(root, issue, attempt, req),
     { status: 'done', gate, receipt: path.join(evidenceRoot, 'history/clean.json') });
   finish({ ...request, collectionId: `preflight-collect:${head}:2` }, 'gate preflight: fail: findings');
@@ -2969,6 +2972,30 @@ test('MONO-780: a clean PR triggers one collector decision, even after a lost PO
   await collectOnce(options, io);
   assert.equal(comments.length, 1);
   assert.equal(readLedger(root, issue, attempt).length, 2);
+
+  const { requestGreptileCall, readAcceptedCalls } = await import('./greptile-ship.mjs');
+  const signal = () => requestGreptileCall({ preflight: request, repo, number });
+  const accepted = () => readAcceptedCalls(request, repo, number);
+  signal();
+  await collectOnce(options, io);
+  assert.deepEqual(await accepted(), [], 'no acceptance in draft or from reports');
+  pr.draft = false;
+  await collectOnce({ ...options }, { ...io, json: (...args) => {
+    const result = io.json(...args);
+    if (args.includes('POST')) throw new Error('lost call POST response');
+    return result;
+  } });
+  const call = comments.pop();
+  assert.match(call.body, /mono:greptile call/);
+  await collectOnce({ ...options }, io);
+  assert.equal(comments.length, 1, 'ambiguous POST is not retried after restart');
+  comments.push(call);
+  await collectOnce({ ...options }, io);
+  assert.equal((await accepted())[0].commentId, call.id);
+  comments.pop();
+  signal();
+  await collectOnce({ ...options }, io);
+  assert.equal(comments.length, 1, 'a replayed signal cannot repeat an accepted call');
 });
 
 test('MONO-780: Ship rechecks PR-wide calls under lock and only manual risk can repeat on a new head', async t => {

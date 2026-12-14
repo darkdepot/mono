@@ -8,7 +8,7 @@ import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionA
 import { cleanRounds, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting } from "../review-rounds.mjs";
 
 import { readBaseConfig } from '../settings.mjs';
-import { decisionFile, greptileDecisionBinding, greptileDecisionInput, publishGreptileDecision } from '../greptile-ship.mjs';
+import { decisionFile, greptileDecisionBinding, greptileDecisionInput, greptileRequestFile, publishGreptileCall, publishGreptileDecision } from '../greptile-ship.mjs';
 import { ghJson, pushesTo } from '../pr-publications.mjs';
 
 export function releaseTextOnly(worktree, base, head) {
@@ -28,7 +28,12 @@ export function releaseTextOnly(worktree, base, head) {
 
 const originUrl = cwd => execFileSync('git', ['remote', 'get-url', 'origin'], { cwd, encoding: 'utf8' }).trim();
 
-export async function decideGreptile(options, { json = ghJson, verify } = {}, automatic = false) {
+export function decideGreptile(options, io, automatic = false) {
+  return publishForCleanRound(options, io, automatic ? 'auto' : 'manual');
+}
+
+async function publishForCleanRound(options, { json = ghJson, verify } = {}, operation) {
+  const automatic = operation !== 'manual';
   const { root, issue, attempt, repo, number, head } = options;
   const decision = automatic ? null : greptileDecisionInput(options.decision, options.reason);
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? '') || !Number.isSafeInteger(number) || number < 1 || !/^[a-f0-9]{40}$/.test(head ?? ''))
@@ -53,15 +58,17 @@ export async function decideGreptile(options, { json = ghJson, verify } = {}, au
   // Verify the admitted request by collection ID, even if a later receipt replaced the mutable head file.
   const checkReceipt = verify ?? (await import('../gate.mjs')).verifyPreflight;
   const proof = await checkReceipt(request, { head, baseRefOid: pr.base.sha });
-  const releaseOnly = automatic && releaseTextOnly(entry.worktree, readJson(proof.receipt.path).receipt.base, head);
-  return publishGreptileDecision({ root, repo, number, head, ...decision, evidenceRoot: pins.evidenceRoot,
-    firstCleanAt: clean[0].result.recordedAt, automatic, releaseOnly, binding: greptileDecisionBinding(request, repo, number) },
-  { json, beforeWrite: current => {
+  const io = { json, beforeWrite: current => {
     checkPr(current, pr.base.sha);
     const currentEntry = registryEntry(root, issue, attempt);
     if (currentEntry.pins.digest !== entry.pins.digest || !pushesTo(originUrl(entry.worktree), repo))
       throw new Error('attempt changed before Greptile publication');
-  }, guard: publish => withHostRunLock(root, () => {
+  } };
+  if (operation === 'publish') return publishGreptileCall({ repo, number, head, preflight: request }, io);
+  const releaseOnly = automatic && releaseTextOnly(entry.worktree, readJson(proof.receipt.path).receipt.base, head);
+  return publishGreptileDecision({ repo, number, head, ...decision, evidenceRoot: pins.evidenceRoot,
+    firstCleanAt: clean[0].result.recordedAt, automatic, releaseOnly, binding: greptileDecisionBinding(request, repo, number) },
+  { ...io, guard: publish => withHostRunLock(root, () => {
     if (hostRunsInProgress(root).length) throw new Error('Greptile decision waits for host verification to settle');
     return publish();
   }) });
@@ -351,7 +358,8 @@ export async function collectOnce(options, io = {}) {
   if (!clean.length) return;
   const latest = clean.at(-1).admission.collectionId;
   const known = decided.get(options);
-  if (known?.latest === latest && Date.now() < known.until && (!known.file || fs.existsSync(known.file))) return;
+  if (known?.latest === latest && Date.now() < known.until &&
+      (!known.file || fs.existsSync(known.file)) && !(known.signal && fs.existsSync(known.signal))) return;
   const entry = registryEntry(root, issue, attempt);
   if (!entry.pins) return;
   const pins = effectivePins(entry);
@@ -367,12 +375,19 @@ export async function collectOnce(options, io = {}) {
     const [{ number, headRefOid: head }] = prs;
     const request = clean.findLast(({ admission }) => admission.request.head === head)?.admission.request;
     if (!request) return idle();
-    const file = decisionFile(pins.evidenceRoot, greptileDecisionBinding(request, repo, number));
+    const binding = greptileDecisionBinding(request, repo, number);
+    const file = decisionFile(pins.evidenceRoot, binding);
     if (!fs.existsSync(file) || readJson(file).pending) {
       const result = await decideGreptile({ root, issue, attempt, repo, number, head }, io, true);
       log(options, `Greptile #${number} ${head}: ${result.action}`);
     }
-    decided.set(options, { file, latest, until: Date.now() + 30_000 });
+    const signal = greptileRequestFile(root, binding);
+    if (fs.lstatSync(signal, { throwIfNoEntry: false })?.isFile() && readJson(file).action === 'call') {
+      const result = await publishForCleanRound({ root, issue, attempt, repo, number, head }, io, 'publish');
+      fs.unlinkSync(signal);
+      log(options, `Greptile #${number} ${head}: ${result.posted ? 'published' : 'already called'}`);
+    }
+    decided.set(options, { file, signal: readJson(file).action === 'call' ? signal : null, latest, until: Date.now() + 30_000 });
   } catch (error) {
     attention(options, 'Greptile', error.message);
   }

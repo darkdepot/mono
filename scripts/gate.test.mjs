@@ -1928,9 +1928,9 @@ async function greptileShipFixture(t, postTime) {
   source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode, managed, accepted });',
     'const snapshot = request.snapshot(accepted);');
   source = source.replace('const proof = await verifyPreflight(request.preflight, snapshot);', 'const proof = { receipt: { path: "fixture-sealed-proof" } };');
-  const callSource = 'publishGreptileCall(callArgs)';
+  const callSource = 'managed ? requestGreptileCall(callArgs) : await publishGreptileCall(callArgs)';
   assert.ok(source.includes(callSource), 'fixture must replace Greptile GitHub I/O before loading the gate');
-  source = source.replace(callSource, 'publishGreptileCall(callArgs, { json: request.github })');
+  source = source.replace(callSource, 'request.host === false ? requestGreptileCall(callArgs) : await publishGreptileCall(callArgs, { json: request.github })');
   fs.writeFileSync(gate, source);
   const { shipGate } = await import(pathToFileURL(gate));
   const { atomicJson } = await import('./runtime.mjs');
@@ -2019,6 +2019,14 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
     return req.github(...args);
   } }), /rejected/);
   assert.ok(!JSON.parse(fs.readFileSync(stateFile)).greptilePublishingHead);
+  // Record the automatic decision before the competing call becomes visible.
+  current.head = 'c'.repeat(40);
+  req.preflight = { ...preflight, head: current.head };
+  await decide(null, null, true);
+  const earlyDecision = comments.pop();
+  assert.match(earlyDecision.body, /action=call/);
+  current.head = head;
+  req.preflight = preflight;
   loseResponse();
   await assert.rejects(shipGate(req), /lost GitHub POST response/);
   assert.match(comments[1].body, /@greptileai review .*\n\nПричина: Изменение ворот/);
@@ -2040,14 +2048,6 @@ test('Ship gate publishes call only after decision and draft exit and reuses it 
   current.inlineComments = [{ user: { login: 'greptile-apps[bot]' }, commit_id: head,
     created_at: call.created_at, body: 'Inline review' }];
   assert.match(await shipGate({ ...req, watch: true }), /Бот: ответил.*Вызовов Greptile: 1/);
-  // Record the automatic decision before the competing call becomes visible.
-  const earlier = comments.splice(0);
-  current.head = 'c'.repeat(40);
-  req.preflight = { ...preflight, head: current.head };
-  await decide(null, null, true);
-  const earlyDecision = comments.pop();
-  assert.match(earlyDecision.body, /action=call/);
-  comments.push(...earlier);
   moveTo('b'.repeat(40), 'ship-next.json');
   req.attempt = 2;
   await decide('call', 'Исправление P1');
@@ -2121,6 +2121,9 @@ for (const edit of ['deleted', 'edited']) test(`MONO-791: accepted call is not r
   current.isDraft = false;
   current.mergeStateStatus = 'CLEAN';
   const original = await decide(null, null, true);
+  await assert.rejects(shipGate({ ...req, host: false }), /call awaiting read-back/);
+  assert.equal(comments.length, 1, 'Ship only requests a call');
+  assert.ok(!JSON.parse(fs.readFileSync(req.stateFile)).greptileWait?.deadline);
   await assert.rejects(shipGate(req), /call awaiting read-back/);
   const call = comments[1];
   assert.match(call.body, /mono:greptile call/);
