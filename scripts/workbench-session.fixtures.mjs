@@ -19,7 +19,7 @@ import { hostKind, workerDir, executable } from './workbench-host.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
 import { publishPassFile, settlePass } from './qa-progress.mjs';
 import { formatQaPublication } from './qa-publication.mjs';
-import { CONFIG_FILE, readGateConfig } from './settings.mjs';
+import { CONFIG_FILE, readGateConfig, packDefaults } from './settings.mjs';
 
 const shellWord = value => "'" + value.split("'").join("'\\''") + "'";
 // Use separate release trees so that every hook checks the real package
@@ -1741,8 +1741,15 @@ test('Workbench preserves second voice and rejects scout host overrides, foreign
   const f = fixture(t, 'claude');
   const agents = path.join(pack, 'scripts/agent-launch.mjs');
   const command = (script, ...args) => f.run([path.join(pack, 'scripts/orchestrator', script + '.mjs'), ...args]);
+  const { model, effort } = packDefaults().models.roles['second-voice'].gpt;
+  const catalog = { models: [{ slug: model, supported_reasoning_levels: [{ effort }] }] };
+  f.env.CODEX_HOME = path.join(f.env.HOME, '.codex');
+  f.env.MONO_MODEL_CATALOG_BIN = write(path.join(f.env.HOME, 'catalog'),
+    '#!' + process.execPath + '\nconsole.log(JSON.stringify(' + JSON.stringify(catalog) + '));\n');
+  fs.chmodSync(f.env.MONO_MODEL_CATALOG_BIN, 0o700);
   const voice = file => f.run([agents, 'check', '--host', 'claude-code', '--role', 'second-voice', '--config', file]);
-  assert.match(ok(voice(f.file)).mode, /^(claude|codex)-cli$/);
+  const selected = ok(voice(f.file));
+  assert.deepEqual([selected.mode, selected.model, selected.effort], ['codex-cli', model, effort]);
   refused(voice(write(path.join(f.cwd, 'other.json'), {})), /demo.*second-voice/, 1);
   const bypass = f.run([agents, 'check', '--host', 'codex', '--role', 'scout', '--kind', 'linear', '--config', f.file]);
   assert.notEqual(bypass.status, 0);
