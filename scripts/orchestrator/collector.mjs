@@ -54,7 +54,7 @@ export async function decideGreptile(options, { json = ghJson, verify } = {}, au
   const checkReceipt = verify ?? (await import('../gate.mjs')).verifyPreflight;
   const proof = await checkReceipt(request, { head, baseRefOid: pr.base.sha });
   const releaseOnly = automatic && releaseTextOnly(entry.worktree, readJson(proof.receipt.path).receipt.base, head);
-  return publishGreptileDecision({ repo, number, head, ...decision, evidenceRoot: pins.evidenceRoot,
+  return publishGreptileDecision({ root, repo, number, head, ...decision, evidenceRoot: pins.evidenceRoot,
     firstCleanAt: clean[0].result.recordedAt, automatic, releaseOnly, binding: greptileDecisionBinding(request, repo, number) },
   { json, beforeWrite: current => {
     checkPr(current, pr.base.sha);

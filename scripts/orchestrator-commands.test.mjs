@@ -2979,7 +2979,7 @@ test('MONO-780: Ship rechecks PR-wide calls under lock and only manual risk can 
   const publications = () => greptilePublications(comments, 'leader');
   const oldCall = sha => ({ user: { login: 'leader' }, created_at: new Date().toISOString(),
     body: `<!-- mono:ship -->\n@greptileai review ${sha}` });
-  const args = { repo, number, evidenceRoot, head, binding: greptileDecisionBinding(request, repo, number) };
+  const args = { root: request.root, repo, number, evidenceRoot, head, binding: greptileDecisionBinding(request, repo, number) };
   const risk = { action: 'call', reason: 'Риск потери сигнала завершения процесса' };
   const auto = await publishGreptileDecision({ ...args, automatic: true }, io);
   const decision = () => readGreptileDecision(request, repo, number, publications());
