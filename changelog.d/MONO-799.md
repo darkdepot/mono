@@ -1,1 +1,0 @@
-- MONO-799: The wiki sync program can turn a wiki page into the text of a site record: fields, HTML, code blocks and counts, with an error naming the page for any markup outside the agreed set. It does not read GitHub or write to the site yet.

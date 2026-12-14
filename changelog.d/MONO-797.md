@@ -1,1 +1,0 @@
-- MONO-797: A read-only delivery probe checks that an agent carries a wiki sync program of working size from the repository into Framer unchanged.

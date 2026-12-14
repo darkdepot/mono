@@ -1,1 +1,0 @@
-- MONO-780: The collector decides when to call Greptile after clean review. Ship avoids duplicate paid calls across attempts and reports idle minutes.
