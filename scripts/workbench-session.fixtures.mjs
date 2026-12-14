@@ -1066,6 +1066,7 @@ function processTable(f, steps = {}) {
   const mock = write(path.join(f.cwd, 'mock.mjs'), `
 import child from 'node:child_process';
 import fs from 'node:fs';
+import timers from 'node:timers/promises';
 import { syncBuiltinESMExports } from 'node:module';
 const original = child.execFileSync;
 const trace = ${JSON.stringify(trace)};
@@ -1075,6 +1076,12 @@ const worker = 'linear-local-coding-worker';
 const file = '/Applications/Linear Coding Worker.app/Contents/MacOS/' + worker;
 const start = 'Sun Dec 13 10:00:00 2026';
 let clock = 0, pass = 0;
+const delay = timers.setTimeout;
+timers.setTimeout = (ms, ...args) => {
+  if (ms !== 80) return delay(ms, ...args);
+  clock += ms;
+  return Promise.resolve();
+};
 const read = fs.readFileSync;
 fs.readFileSync = (file, ...args) => {
   const step = plan[pass - 1];
@@ -1095,17 +1102,18 @@ child.execFileSync = (bin, args, options) => {
   if (!key) return original(bin, args, options);
   if (key === 'shell') pass++;
   const step = plan[pass - 1] || {};
-  const duration = step.timeout === key ? options.timeout : step[key] || 0;
+  const fail = step.timeout === key && (!step.onlyPid || args[2] === step.onlyPid);
+  const duration = fail ? options.timeout : step[key] || 0;
   clock += duration;
   fs.appendFileSync(trace, JSON.stringify({ key, pass, duration, limit: options.timeout }) + '\\n');
-  if (step.timeout === key) {
+  if (fail) {
     if (step.change) fs.writeFileSync(registration, JSON.stringify({ ...JSON.parse(fs.readFileSync(registration)), ...step.change }));
     if (step.remove) fs.unlinkSync(registration);
     throw Object.assign(new Error('process read'), { code: step.error || 'ETIMEDOUT' });
   }
   if (key === 'shell') return (step.parent || '98765001') + ' /bin/sh';
-  if (key === 'claude') return '98765002 claude';
-  if (key === 'worker') return '1 ' + worker;
+  if (key === 'claude') return '98765002 ' + (step.comm || 'claude');
+  if (key === 'worker') return '1 ' + (step.host || worker);
   if (key === 'lsof') return 'p98765002\\nftxt\\nn' + (step.file || file);
   if (key === 'start') {
     return step.stamp || start;
@@ -1151,10 +1159,12 @@ test('one process budget for both launch checks and all journal polls', t => {
   trace = processTable(f, [{ pause: 7999.5 }]);
   refused(f.hookRun(missing), /не появился/);
   assert.equal(trace().at(-1).pass, 1);
-  trace = processTable(f, [{ pause: 7850 }, { timeout: 'shell' }]);
-  refused(f.hookRun(missing), /тайм-аут.*ps/i);
-  assert.equal(trace().at(-1).limit, 150);
-  assert.equal(trace().at(-1).pass, 2);
+  for (const [pause, limit] of [[7770, 150], [7850, 70]]) {
+    trace = processTable(f, [{ pause }, { timeout: 'shell' }]);
+    refused(f.hookRun(missing), /тайм-аут.*ps/i);
+    assert.equal(trace().at(-1).limit, limit);
+    assert.equal(trace().at(-1).pass, 2);
+  }
 });
 
 test('host selection retries a timeout but preserves legacy classification outside the Worker directory', t => {
@@ -1166,12 +1176,39 @@ test('host selection retries a timeout but preserves legacy classification outsi
   trace = processTable(f, [{ timeout: 'claude' }, { timeout: 'claude' }]);
   refused(host(), /тайм-аут.*ps/i, 1);
   assert.equal(trace().at(-1).pass, 2);
+  const module = pathToFileURL(path.join(pack, 'scripts/workbench-host.mjs')).href;
+  const direct = write(path.join(f.cwd, 'host.mjs'), `
+import { hostKind } from ${JSON.stringify(module)};
+try { hostKind(); } catch (error) { console.error(error.message); process.exitCode = 1; }
+`);
+  refused(f.run([direct]), /тайм-аут.*ps.*Linear/i, 1);
   const outside = () => spawnSync(process.execPath, [wb, 'host'], { cwd: f.env.HOME, env: f.env, encoding: 'utf8' });
   assert.equal(outside().stdout.trim(), 'legacy');
   assert.equal(trace().at(-1).pass, 2);
   trace = processTable(f, [{ timeout: 'claude', error: 'EIO' }]);
   assert.equal(outside().stdout.trim(), 'legacy');
   assert.equal(trace().at(-1).pass, 1);
+  const login = { comm: 'login', timeout: 'lsof', host: '/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal' };
+  trace = processTable(f, [login, login]);
+  assert.equal(outside().stdout.trim(), 'cli');
+  assert.equal(trace().at(-1).pass, 1);
+});
+
+for (const [name, plan, reason, last, passes] of [
+  ['unreadable Claude path', [{ comm: 'Claude', timeout: 'lsof', onlyPid: '98765001', error: 'EACCES' }], /процесс/, 'lsof', 1],
+  ['another session', [{ timeout: 'start' }], /другая сессия/, 'lsof', 1],
+  ['late journal entry', [{ pause: 8001 }], /журнал/, 'start', 1],
+  ['budget spent by lsof', [{ timeout: 'lsof' }, { lsof: 3499.5 }], /тайм-аут.*lsof/i, 'lsof', 2],
+]) test(name + ' stops before a write and reports the first refusal', t => {
+  const f = fixture(t, 'claude');
+  f.parent.push(f.call);
+  f.action(use('own', linear + 'get_project', { query: project }), record);
+  if (name === 'another session') write(f.sessionFile, { ...f.registration, sessionId: other });
+  const trace = processTable(f, plan);
+  f.action(use('denied', linear + 'save_issue', { team, project, title: 'test' }), null, reason);
+  assert.equal(trace().at(-1).key, last);
+  assert.equal(trace().at(-1).pass, passes);
+  assert.equal(f.stats.writes, 0);
 });
 
 test('repeated timeout, ordinary errors and changed identity refuse the operation', t => {
@@ -1185,7 +1222,7 @@ test('repeated timeout, ordinary errors and changed identity refuse the operatio
     [{ timeout: 'start', error: 'EIO' }, {}, /процесс/, 1],
     [{ timeout: 'lsof' }, { parent: '98765002' }, /процесс/, 2],
     [{ timeout: 'lsof' }, { file: '/Applications/.old/Linear Coding Worker.app/Contents/MacOS/linear-local-coding-worker' }, /процесс/, 2],
-    [{ timeout: 'start' }, { file: os.homedir() + '/Applications/Linear Coding Worker.app/Contents/MacOS/linear-local-coding-worker' }, /процесс/, 2],
+    [{ timeout: 'start' }, { file: f.env.HOME + '/Applications/Linear Coding Worker.app/Contents/MacOS/linear-local-coding-worker' }, /изменились данные процесса/, 2],
     [{ timeout: 'start' }, { stamp: 'Sun Dec 13 10:00:01 2026' }, /процесс/, 2],
     [{ timeout: 'start', change: { cwd: '/different' } }, {}, /процесс|регистрац/, 2],
     [{ timeout: 'start', change: { procStart: 'Sun Dec 13 10:00:01 2026' } }, { stamp: 'Sun Dec 13 10:00:01 2026' }, /процесс|регистрац/, 2],

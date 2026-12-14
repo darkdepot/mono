@@ -12,7 +12,10 @@ export const inside = (dir, cwd) => cwd === dir || cwd.startsWith(dir + path.sep
 export const wbName = name => typeof name === 'string' && /^mono-[a-z0-9][a-z0-9-]*-wb-[a-f0-9]{20}-[a-z-]+$/.test(name);
 
 class ProcessTimeout extends Error {
-  constructor(bin) { super('тайм-аут чтения процесса через ' + path.basename(bin)); }
+  constructor(bin) {
+    super('тайм-аут чтения процесса через ' + path.basename(bin) +
+      '. Сверьте состояние Linear и журнал сессии, дождитесь снижения нагрузки. Не повторяйте действие вслепую.');
+  }
 }
 
 // One budget per operation. Remember observations only to reject changes:
@@ -30,8 +33,9 @@ function observe(budget, key, value) {
 function command(budget, bin, args, options) {
   const start = performance.now();
   const available = Math.floor(Math.min(budget.remaining, budget.deadline - start));
-  if (available < 1) throw new ProcessTimeout(bin);
+  if (available < 1) throw new ProcessTimeout(budget.lastCommand ?? bin);
   const timeout = budget.retried ? available : Math.min(options.timeout ?? 1000, available);
+  budget.lastCommand = bin;
   let result;
   try {
     result = execFileSync(bin, args, { ...options, timeout });
@@ -47,11 +51,12 @@ function command(budget, bin, args, options) {
 
 // Read executable names only. A shell, claude itself, or the directory alone
 // cannot distinguish a terminal session from an embedded Claude process.
-export function executable(pid, comm, run = execFileSync) {
+const workerNames = ['linear-local-coding-worker', 'Linear Coding Worker'];
+export function executable(pid, comm, run = execFileSync, session = false) {
   if (path.isAbsolute(comm)) return comm;
   // On macOS ps may show only the basename even with -ww. Only the first
   // txt mapping is the executable. A later mapped library is not evidence.
-  if (!['linear-local-coding-worker', 'Linear Coding Worker', 'Claude', 'Terminal', 'iTerm2',
+  if (![...workerNames, 'Claude', 'Terminal', 'iTerm2',
     'wezterm-gui', 'ghostty', 'login', 'tmux', 'tmux: server'].includes(comm)) return comm;
   try {
     const lines = run('/usr/sbin/lsof', ['-a', '-p', String(pid), '-d', 'txt', '-Fn'],
@@ -59,13 +64,14 @@ export function executable(pid, comm, run = execFileSync) {
     const file = lines.find(line => line.startsWith('n'))?.slice(1);
     if (lines[0] === 'p' + pid && file && path.isAbsolute(file) && (path.basename(file) === comm || (comm === 'tmux: server' && path.basename(file) === 'tmux'))) return file;
   } catch (error) {
-    if (error instanceof ProcessTimeout) throw error;
-    // Unconfirmed process names cannot authorize a launch.
+    // Host selection can still recognize a terminal higher in the chain.
+    if (error instanceof ProcessTimeout && (session || workerNames.includes(comm))) throw error;
   }
+  if (session) throw new Error('не подтверждён путь процесса Workbench');
   return comm;
 }
 
-function ancestors(chain, budget) {
+function ancestors(chain, budget, session) {
   const run = command.bind(null, budget);
   let pid = process.ppid;
   for (let i = 0; pid > 1 && i < 32; i++) {
@@ -81,7 +87,7 @@ function ancestors(chain, budget) {
     const match = /^(\d+)\s+(.+)$/.exec(line);
     if (!match || Number(match[1]) === pid) break;
     observe(budget, 'ps' + i, line);
-    const file = process.platform === 'darwin' ? executable(pid, match[2], run) : match[2];
+    const file = process.platform === 'darwin' ? executable(pid, match[2], run, session) : match[2];
     observe(budget, 'file' + i, file);
     chain.push({ pid, file });
     if (worker(file)) break;
@@ -89,14 +95,14 @@ function ancestors(chain, budget) {
   }
 }
 
-function identify(cwd, budget, configDir) {
+function identify(cwd, budget, configDir, checkSession) {
   observe(budget, 'cwd', cwd);
   for (;;) {
     const chain = [];
     try {
-      ancestors(chain, budget);
+      ancestors(chain, budget, configDir !== undefined);
       if (configDir === undefined) return chain.map(row => row.file);
-      return registration(chain, configDir, cwd, budget);
+      return registration(chain, configDir, cwd, budget, checkSession);
     } catch (error) {
       if (!(error instanceof ProcessTimeout)) throw error;
       if (!budget.retried && budget.remaining >= 1 && budget.deadline - performance.now() >= 1) {
@@ -112,7 +118,7 @@ function identify(cwd, budget, configDir) {
 }
 
 const worker = file => [home + '/Applications', '/Applications'].some(dir =>
-  ['Linear Coding Worker', 'linear-local-coding-worker'].some(bin =>
+  workerNames.some(bin =>
     file === dir + '/Linear Coding Worker.app/Contents/MacOS/' + bin));
 
 export function hostKind(cwd = fs.realpathSync('.'), chain, budget = processBudget()) {
@@ -127,12 +133,12 @@ export function hostKind(cwd = fs.realpathSync('.'), chain, budget = processBudg
 
 // Workbench launches Claude directly. Match the registration for that PID
 // in the current profile and rule out PID reuse, including after a restart.
-export function currentSession(configDir, cwd, budget = processBudget()) {
+export function currentSession(configDir, cwd, budget = processBudget(), checkSession) {
   if (!configDir) throw new Error('нет профиля Claude');
-  return identify(cwd, budget, configDir);
+  return identify(cwd, budget, configDir, checkSession);
 }
 
-function registration(chain, configDir, cwd, budget) {
+function registration(chain, configDir, cwd, budget, checkSession) {
   const index = chain.findIndex(row => worker(row.file));
   if (index < 1) throw new Error('не подтверждён процесс Linear Coding Worker');
   const { pid } = chain[index - 1];
@@ -143,13 +149,14 @@ function registration(chain, configDir, cwd, budget) {
   let record;
   try { record = JSON.parse(bytes); }
   catch { throw new Error('повреждена регистрация процесса Claude'); }
-  const stamp = record.procStart;
+  const stamp = record?.procStart;
   const started = typeof stamp === 'number' ? stamp : typeof stamp === 'string' &&
     /^\w{3} \w{3} +\d{1,2} \d\d:\d\d:\d\d \d{4}$/.test(stamp) ? Date.parse(stamp + ' UTC')
     : typeof stamp === 'string' && stamp.endsWith('Z') ? Date.parse(stamp) : NaN;
   if (record?.cwd !== cwd || fs.realpathSync('.') !== cwd || record.pid !== pid || !record.sessionId || !Number.isFinite(started))
     throw new Error('регистрация сессии не совпадает с процессом Claude');
   observe(budget, 'registration', JSON.stringify([file, record.sessionId, stamp]));
+  checkSession?.(record.sessionId);
   let epoch;
   try { epoch = readStartEpoch(pid, command.bind(null, budget)); }
   catch (error) { if (error instanceof ProcessTimeout) throw error; }
@@ -160,7 +167,7 @@ function registration(chain, configDir, cwd, budget) {
 export function diagnostic(role, error, product) {
   if (product) role = product + ' / ' + role;
   if (error instanceof ProcessTimeout)
-    return new Error('Workbench, ' + role + ': ' + error.message + '. Сверьте состояние Linear и журнал сессии, дождитесь снижения нагрузки. Не повторяйте действие вслепую.');
+    return new Error('Workbench, ' + role + ': ' + error.message);
   const reason = error.code || error instanceof SyntaxError ? 'нет корректного файла с доказательством' : error.message;
   return new Error(`Workbench, ${role}: ${reason}. Сверьте поручение и состояние Linear, восстановите комплект и откройте новый чат.`);
 }

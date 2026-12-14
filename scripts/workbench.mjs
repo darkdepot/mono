@@ -77,9 +77,10 @@ function sessionContext(requested, probe = false, budget) {
   const configDir = fs.realpathSync(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'));
   const profile = ['claude', 'claude-depot'].find(p => configDir === path.join(home, '.' + p));
   need(profile, 'неизвестный профиль');
-  const session = currentSession(configDir, cwd, budget);
-  need(validId(session) && (requested === undefined || requested === session) &&
-    (!process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID === session), 'другая сессия Workbench');
+  const session = currentSession(configDir, cwd, budget, id => {
+    need(validId(id) && (requested === undefined || requested === id) &&
+      (!process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID === id), 'другая сессия Workbench');
+  });
   const file = sessionTranscript(session, cwd, { CLAUDE_CONFIG_DIR: configDir });
   need(file, 'нет журнала текущей сессии');
   const rows = journal(file);
@@ -593,6 +594,7 @@ export async function guard(name, input, pointer) {
         need(input.cwd === ctx.cwd && input.transcript_path === ctx.file &&
           (!input.agent_type || input.agent_type === name), 'событие относится к другому журналу');
         inspect(ctx, input.agent_id, name, input);
+        need(performance.now() < deadline, 'истекло время проверки журнала Workbench');
         return;
       } catch (error) {
         if (!error.pending && !(error instanceof SyntaxError)) throw error;
