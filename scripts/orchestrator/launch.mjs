@@ -52,6 +52,7 @@ async function checkRequest(request, role) {
   if (hostKind() === 'workbench') {
     const { checkWorkbenchState } = await import('../workbench.mjs');
     checkWorkbenchState(request, role);
+    if (role === 'resume') return entry => checkWorkbenchState(request, role, entry);
   }
 }
 function deliveryLaunch(request, transport) {
@@ -577,9 +578,11 @@ async function readCodexThread(entry, transport) {
 // (reviewRetry: true, after restoring the environment or fixing the cause of a not-reviewed streak) or recovery input.
 // Risk, critical and grants come from the immutable launch pins; changing them is a new attempt on the same branch.
 export async function resumeWorker(request) {
-  await checkRequest(request, 'resume'); guard(request.root, true);
+  const checkEntry = await checkRequest(request, 'resume');
+  guard(request.root, true);
   // MONO-516: logins are checked before the shared launch lock against the registered pins; under it the pins must be unchanged.
   const pinned = readJson(path.join(request.root, "workers.json"))[request.issue];
+  if (pinned) checkEntry?.(pinned);
   const logins = await checkLogins(pinned?.modelRoutes, pinned?.model_policy?.role, { transport: pinned?.transport });
   const extra = Object.keys(request).filter(key => !["root", "issue", "resumeFile", "taskChange", "reviewRetry", "addTool"].includes(key));
   const addition = request.addTool;
@@ -594,6 +597,7 @@ export async function resumeWorker(request) {
     requireWatcher(request.root);
     const entry = readJson(path.join(request.root, "workers.json"))[request.issue];
     if (!entry || !identity(entry) || entry.stage !== "mono-deliver") throw new Error("no resumable delivery thread");
+    checkEntry?.(entry);
     const transport = workerTransport(entry.transport) ?? workerTransport("codex-cli");
     if (!entry.thread_id && transport.transport !== "codex-cli") throw new Error("no resumable delivery thread");
     // MONO-542: an attempt whose retire plan is unfinished is finished by retire.mjs, never resumed.

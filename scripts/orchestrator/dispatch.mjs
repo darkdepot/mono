@@ -4,7 +4,7 @@ import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
-import { atomicJson, readJson, isMain, deliveryConfig, shipBotChecks, shipBotMode, RISK_KEYS, withLock, withLockSync, baseModelConfig, validateLanding, ownFragment, validateEvidenceGrants, packLayout, runtimePackRoot } from "../runtime.mjs";
+import { atomicJson, readJson, digest, isMain, deliveryConfig, shipBotChecks, shipBotMode, RISK_KEYS, withLock, withLockSync, baseModelConfig, validateLanding, ownFragment, validateEvidenceGrants, packLayout, runtimePackRoot } from "../runtime.mjs";
 import { commandFlags, allowedFlags, sha256File, dispatchIdea, ideaBinding, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { extractSnapshot, section } from "./snapshot.mjs";
 import { copyDesignSnapshot } from "./design-snapshot.mjs";
@@ -89,9 +89,10 @@ async function prepareDispatch(args, cleanup, checkSnapshot) {
   let body = read(args.snapshot, `issue-${issue}.md`), approval = read(args.snapshot, "approval.md");
   const issueOnly = fs.existsSync(path.join(args.snapshot, "issue-only.json"));
   const lane = issueOnly ? readJson(path.join(args.snapshot, "issue-only.json")) : null;
+  let workbench;
   if (checkSnapshot) {
     const context = readJson(issueOnly ? args["owner-comments"] : path.join(args.snapshot, "issue-context.json"));
-    checkSnapshot(body, context.issueId, issueOnly ? null : context.projectId);
+    workbench = checkSnapshot(body, context.issueId, issueOnly ? null : context.projectId);
   }
   const brief = issueOnly ? "n/a (issue-only)" : read(args.snapshot, "project-brief.md");
   const prd = issueOnly ? "n/a (issue-only)" : read(args.snapshot, "prd.md");
@@ -208,6 +209,7 @@ async function prepareDispatch(args, cleanup, checkSnapshot) {
     fs.rmSync(snapshot, { recursive: true, force: true }); fs.renameSync(preparedSnapshot, snapshot);
   } finally { fs.rmSync(preparedSnapshot, { recursive: true, force: true }); }
   pins.idea = ideaBinding(snapshot, ideaResult);
+  if (workbench) pins.workbench = { ...workbench, body: digest(body) };
   // MONO-481: from BASE like hostVerification, and only for a task with an approved mockup (design.json in its snapshot):
   // the first review round then waits for the host's screen check of the committed head.
   // MONO-532 (U9): a recipe the pack wrote into the choices file (same BASE) counts as the product's recipe.

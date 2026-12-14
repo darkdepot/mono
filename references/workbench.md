@@ -166,12 +166,17 @@ in `issue-context.json` or, for standalone tasks, export `--owner-comments`
 as `{issueId, issueKey, comments}`. Run from the matched directory with
 the exact config and root from `product`. Clear Git directory and index
 overrides before starting. Retry only with that attempt’s saved `spawn.json`.
-Resume under the same product root and use its workspace for task changes.
+Before retry or resume, refresh `get_issue` in this session. The assignment
+saved by dispatch must match the registered product and the task’s current
+identity. A retry also checks the description and saved snapshot. Repeat
+dispatch if the original attempt has no Workbench assignment. Resume under
+the same product root and use its workspace for task changes.
 
 For `qa.mjs state-write` copy the `workbench` object from `product` to the
 top level of the refreshed state. Include `issueId` on each task, and on
 any project member without a task row. Read each via `get_issue` in this
-session. List each project task exactly once in its own project. A standalone
+session. If concurrent reads disagree, read the issue again after both
+finish. List each project task exactly once in its own project. A standalone
 task requires an explicit null project in the response and state.
 
 For working QA, include `issue` (key) and `issueId` (UUID) from the assignment in
@@ -180,8 +185,13 @@ and verify the assigned key, UUID, project, team and workspace before `before`
 with role `qa`. For an issue without a project the single parent `get_issue`
 is sufficient. The tester still performs its own checks. Add the same session, target and read
 flags to [launch-claude](qa-claude-launch.md). Manual `open` is unavailable
-in Workbench. The isolated QA probe has only `Read` for its own definition
-and uses the registered project target with no issue. Keep the launch marker first,
+in Workbench. Use `progress start --launch-id <launch.id>` only to resume an
+open pass from this session. Start a new pass through `launch-claude`.
+For the isolated QA probe use `agent-launch.mjs check --role qa --delegated
+--probe` with the same definition and registered project target, without
+an issue. The probe has only `Read` for its own definition.
+
+For working QA keep the launch marker first,
 then `mono-qa scope: <launch.scope> <launch.head>`, then the order line.
 The tester can return the single fenced report in the message of a
 successful SubagentHandback or as terminal text before that control call.

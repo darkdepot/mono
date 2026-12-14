@@ -135,7 +135,12 @@ function checkDefinition(options, route, workbench) {
         !/^[A-Za-z][\w-]*(?:,\s*[A-Za-z][\w-]*)*$/u.test(fields.get('tools') ?? ''))) {
       throw new Error('тестировщику нужен точный список инструментов хоста без новых подключений и разрешений');
     }
-    if (options.role === 'qa') requireQaLinearTools(fields);
+    if (options.role === 'qa') {
+      // checkLaunch has already matched the complete installed definition.
+      if (workbench && options.probe) {
+        if (fields.get('tools') !== 'Read') throw new Error('в частной пробе QA доступно только чтение определения');
+      } else requireQaLinearTools(fields);
+    }
     const started = Date.parse(options['session-started']);
     if (!Number.isFinite(started) || stat.mtimeMs >= started) {
       throw new Error('нет подтверждения, что определение загружено в этой сессии');

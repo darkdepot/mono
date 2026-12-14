@@ -198,8 +198,11 @@ function reservations(location, previous, entries) {
   const saved = JSON.parse(contents(file) ?? '[]');
   const all = [...saved, ...(previous?.products ?? []).map(row => row.binding), ...entries];
   stateOwners(location, all, previous);
-  const roots = new Map();
+  const roots = new Map(), products = new Map();
   for (const { product, productRoot, repository, workspace, teamId } of all) {
+    requireState(!products.has(productRoot) || products.get(productRoot) === product,
+      'постоянный корень занят другим продуктом ' + productRoot);
+    products.set(productRoot, product);
     requireState(!roots.has(product) || roots.get(product).productRoot === productRoot,
       'изменён постоянный корень ' + product);
     roots.set(product, { product, productRoot, repository, workspace, teamId });
@@ -360,11 +363,15 @@ export function publishWorkbench(location, journal, persist, places, expected) {
     persist();
   }
   writeBundles(bundles, journal, persist);
-  const verify = () => {
+  const stamps = Object.create(null);
+  const verify = (capture = false) => {
     requireState(settings() === initial, 'во время установки изменились настройки');
     if (ready) {
       checkWorkbenchProfiles(ready, location.home, expected.sha, places);
-      for (const folder of Object.values(ready.packRoots)) verifyTree(folder, expected, 'claude');
+      for (const folder of Object.values(ready.packRoots)) {
+        if (capture) stamps[folder] = Object.create(null);
+        verifyTree(folder, expected, 'claude', undefined, { capture: stamps[folder] });
+      }
     }
     for (const ctx of bundles) verifyWorkbenchBundle(ctx);
   };
@@ -377,10 +384,10 @@ export function publishWorkbench(location, journal, persist, places, expected) {
   if (owners.length) requireState(contents(file) === text(owners), 'не сохранены владельцы состояния');
   switchReady(location, journal.previous, text(ready));
   return () => {
-    verify();
+    verify(true);
     requireState(contents(location.file) === text(ready), 'не совпадает указатель');
     journal.active = ready;
-    if (ready) journal.release = { tree: [...expected.tree], algorithm: expected.algorithm };
+    if (ready) journal.release = { tree: [...expected.tree], algorithm: expected.algorithm, stamps };
     return ready;
   };
 }
@@ -467,7 +474,10 @@ function checkReady(location, release, cwd) {
     requireState(place.verified && place.actual === version && place.folders.length > 0, 'изменился состав установки');
     for (const folder of place.folders) {
       directory(folder);
-      verifyTree(folder, expected, place.kind);
+      // Always enumerate the live tree and check both profiles. Release
+      // acceptance ignores cached proof and hashes all files once more.
+      verifyTree(folder, expected, place.kind, undefined,
+        { verified: !release && released.stamps?.[folder] });
       if (place.kind === 'codex')
         requireState(JSON.parse(contents(path.join(folder, '.codex-marketplace-install.json')))?.revision === sha,
           'изменилась версия Codex');

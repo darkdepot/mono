@@ -96,19 +96,24 @@ export function registrations(file, mode = 'work') {
   regular(file);
   const source = readJson(file);
   requireProduct(Array.isArray(source) && source.length, 'пустой список продуктов');
-  const products = new Set(), paths = new Set(), repos = new Set(), teams = new Set();
+  const products = new Set(), paths = new Set(), repos = new Set();
+  const teamKeys = new Map(), teamIds = new Map();
   return source.map(row => {
     const { product, productRoot, repository, anchor, copies, teamName, teamId, teamKey, workspace, probe } = row;
     requireProduct(typeof repository === 'string' && /^[\w-]+\/[\w.-]+$/.test(repository) &&
       typeof anchor === 'string' && /^[a-f\d]{40}$/.test(anchor) && Array.isArray(copies), 'неполная регистрация ' + product);
     const binding = { product, productRoot, repository: repository.toLowerCase(), anchor, teamName, teamId, teamKey, workspace,
       ...(probe !== undefined && { probe }) };
-    requireProduct(!products.has(product) && !repos.has(binding.repository) && !teams.has(teamId) &&
-      !teams.has(workspace + '/' + teamKey), 'неоднозначное подключение ' + product);
+    // The team is a target constraint, not a product selector. Multiple
+    // repositories can use one verified pair, never conflicting aliases.
+    const key = workspace + '/' + teamKey;
+    requireProduct(!products.has(product) && !repos.has(binding.repository) &&
+      (!teamKeys.has(teamId) || teamKeys.get(teamId) === key) &&
+      (!teamIds.has(key) || teamIds.get(key) === teamId), 'неоднозначное подключение ' + product);
     products.add(product);
     repos.add(binding.repository);
-    teams.add(teamId);
-    teams.add(workspace + '/' + teamKey);
+    teamKeys.set(teamId, key);
+    teamIds.set(key, teamId);
     binding.checkouts = [productRoot, ...copies].map(dir => {
       requireProduct(!paths.has(dir), 'повтор пути ' + dir);
       paths.add(dir);

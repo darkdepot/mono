@@ -7,6 +7,8 @@ import { syncBuiltinESMExports } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { test } from './test-fixtures/shard.mjs';
 import { atomicJson, processTable } from './runtime.mjs';
+import { createHash } from 'node:crypto';
+import { verifyTree } from './pack-tree.mjs';
 import { installPack } from './pack-install.mjs';
 import { fixtureProduct, registryPath, fixtureGitEnv } from './fixtures/workbench.mjs';
 import { registrations } from './workbench-products.mjs';
@@ -1890,6 +1892,41 @@ test('Workbench manual upgrade cannot roll back to an incompatible pointer and a
   checkInstalled(f, '1.3.0');
 });
 
+test('Workbench reuses a full tree check only for unchanged files and the same expected hash', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-tree-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'sample');
+  const entry = { mode: '100644', hash: createHash('sha1').update('blob 3\0one').digest('hex') };
+  const expected = { algorithm: 'sha1', tree: new Map([['sample', entry]]) };
+  const check = options => verifyTree(dir, expected, 'claude', undefined, options);
+  const verified = Object.create(null);
+  fs.writeFileSync(file, 'one', { mode: 0o644 });
+  fs.utimesSync(file, 123456, 123456);
+  check({ capture: verified });
+  const read = fs.readFileSync;
+  let reads = 0;
+  try {
+    fs.readFileSync = (name, ...args) => {
+      if (name === file) reads++;
+      return read(name, ...args);
+    };
+    check({ verified });
+    assert.equal(reads, verified.sample ? 0 : 1);
+    const before = reads;
+    check();
+    assert.equal(reads, before + 1);
+    const good = entry.hash;
+    entry.hash = '0'.repeat(40);
+    assert.throws(() => check({ verified }), /content differs/);
+    entry.hash = good;
+    fs.writeFileSync(file, 'two');
+    fs.utimesSync(file, 123456, 123456);
+    assert.throws(() => check({ verified }), /content differs/);
+    fs.renameSync(file, path.join(dir, 'unexpected'));
+    assert.throws(() => check({ verified }), /extra object.*missing/);
+  } finally { fs.readFileSync = read; }
+});
+
 test('Workbench release rereads all installed trees and the active Codex place', async t => {
   const f = workbenchFixture(t);
   const result = await f.run();
@@ -2094,6 +2131,8 @@ test('Workbench installs three products together, adds a fourth on repeat and ch
     atomicJson(path.join(checkout, '.agents/mono-workflow.config.json'), { projectName: product, linearTeam: 'Cloud House' });
     products.push(fixtureProduct(checkout, product, index, 'Cloud House', index === 2 ? 'AB' : 'Q'));
   }
+  Object.assign(products[3], { workspace: products[1].workspace, teamId: products[1].teamId });
+  products[3].probe.project = 'P-Q-24';
   const clone = path.join(f.home, '.linear/local-coding-worker/worktrees/app');
   execFileSync('git', ['clone', '-q', products[1].productRoot, clone], { env: fixtureGitEnv });
   execFileSync('git', ['-C', clone, 'remote', 'set-url', 'origin', 'git@github.com:sample-1/app.git'], { env: fixtureGitEnv });
@@ -2131,6 +2170,17 @@ test('Workbench installs three products together, adds a fourth on repeat and ch
     const run = select(dir);
     assert.equal(run.status, 0, run.stderr);
   }
+  const { stamps } = read(f.progress('1.2.0')).workbench.release;
+  assert.deepEqual(Object.keys(stamps).sort(), Object.values(ready.packRoots).sort());
+  const installed = path.join(ready.packRoots['claude-depot'], 'scripts/workbench.mjs');
+  const priorStat = fs.statSync(installed), bytes = fs.readFileSync(installed);
+  const altered = Buffer.from(bytes);
+  altered[0] ^= 1;
+  fs.writeFileSync(installed, altered);
+  fs.utimesSync(installed, priorStat.atime, priorStat.mtime);
+  assert.match(select(clone).stderr, /content differs/);
+  fs.writeFileSync(installed, bytes);
+  assert.equal(select(clone).status, 0);
   const depotName = fs.readdirSync(path.join(f.profiles[1], 'agents'))
     .find(name => name.startsWith('mono-demo-1-wb-') && name.endsWith('-handoff.md')).slice(0, -3);
   for (const dir of [child, clone]) {
@@ -2237,6 +2287,9 @@ console.log(JSON.stringify({ productRoot: values.product, version: '0.73.0', mod
   assert.deepEqual(fs.readFileSync(f.ready), prior);
   atomicJson(registry, [...original, { ...second, workspace: 'other-space' }]);
   assert.match((await f.run()).reason, /другой владелец/);
+  atomicJson(path.join(dir, '.agents/mono-workflow.config.json'), { projectName: 'replacement', linearTeam: 'Cloud House' });
+  atomicJson(registry, [...original, { ...second, product: 'replacement' }]);
+  assert.match((await f.run()).reason, /занят другим продуктом/);
   assert.deepEqual(fs.readFileSync(f.ready), prior);
 });
 

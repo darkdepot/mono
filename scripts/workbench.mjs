@@ -13,7 +13,7 @@ import { formatQaPublication, readQaLaunch, checkWorkbenchPublication } from './
 import { isWrite, linearScope } from './workbench-linear.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
 import { CONFIG_FILE } from './settings.mjs';
-import { isMain } from './runtime.mjs';
+import { digest, isMain } from './runtime.mjs';
 
 const pack = path.resolve(import.meta.dirname, '..');
 const marker = 'mono-workbench ';
@@ -114,15 +114,27 @@ function assignment({ bundle, state }) {
 // assistant. Neither the state file nor the snapshot establishes identity.
 function issueRead(ctx, target, read = null) {
   const events = ctx.main.events.slice(ctx.main.events.findLastIndex(e => e.type === 'disconnect') + 1);
-  const call = events.findLast(event => ['mcp__linear__get_issue', 'mcp__linear__save_issue'].includes(event.name) &&
+  const calls = events.filter(event => ['mcp__linear__get_issue', 'mcp__linear__save_issue'].includes(event.name) &&
     [target.issue, target.issueId].includes(event.input.id));
-  const result = parentReads(events, read, []).concurrent.findLast(([, input]) => input === call?.input);
-  need(result?.[0] === 'get_issue' && result[2] && call.tools.has(call.name) && ctx.main.tools.has(call.name),
-    'повторите get_issue для ' + target.issue);
+  const last = calls.at(-1);
   const scope = linearScope(ctx.bundle.binding, target, 'orchestrator');
-  scope.result('get_issue', result[1], result[2]);
-  need(scope.assignedIssue(), 'другая задача ' + target.issue);
-  return result[2];
+  const results = parentReads(events, read, []).concurrent;
+  const since = events.indexOf(last);
+  // A concurrent read by key and one by UUID must agree regardless of
+  // response order. Only a later, independent refresh can replace them.
+  const settled = new Set(events.slice(0, since).map(event => event.tool_use_id));
+  let data;
+  for (const call of calls) {
+    if (settled.has(call.id)) continue;
+    const result = results.find(([, input]) => input === call.input);
+    need(result?.[0] === 'get_issue' && result[2] && call.tools.has(call.name) && ctx.main.tools.has(call.name),
+      'повторите get_issue для ' + target.issue);
+    scope.result('get_issue', result[1], result[2]);
+    if (data) need(data.description === result[2].description, 'расходятся параллельные ответы get_issue');
+    data = result[2];
+  }
+  need(data && scope.assignedIssue(), 'повторите get_issue для ' + target.issue);
+  return data;
 }
 
 function verifyState(ctx, state) {
@@ -155,6 +167,7 @@ function dispatchTarget(ctx, args) {
   return (body, issueId, projectId) => {
     if (target.issueId !== issueId || target.projectId !== projectId || body.trimEnd() !== description.trimEnd())
       throw diagnostic('dispatch', new Error('снимок не совпадает с get_issue'), ctx.bundle.product);
+    return { binding: assignment(ctx).workbench, target, description: digest(description.trimEnd()) };
   };
 }
 
@@ -179,31 +192,56 @@ export function checkWorkbenchState(args, role = 'QA', command) {
     if (role === 'QA') {
       need(!['open', 'check-owner', 'launch-gpt', 'publish-gpt'].includes(command),
         'в Workbench используйте launch-claude с проверенным поручением');
+      if (command === 'progress start') {
+        const launch = readQaLaunch({ ...args, scope: args.scope ?? 'task', launchId: args['launch-id'] });
+        need(launch.workbench?.session === ctx.session && launch.agent === ctx.bundle.roles.qa.name,
+          'нет текущего поручения QA. Используйте launch-claude');
+        parentScope(ctx, ctx.main.events, launch.workbench.order, undefined, true);
+        return launch.id;
+      }
       if (command === 'state-write') {
         const state = json(args.file);
         verifyState(ctx, state);
         return state;
       }
     }
-    if (role === 'spawn') need(args.config && args.pins?.file && args.product_name === current.product &&
-      args.worktree === path.join(binding.productRoot, '.worktrees', args.issue), 'другой запуск исполнителя');
+    const worker = role === 'spawn' ? args : role === 'resume' ? command : null;
+    if (worker) need(worker.issue === args.issue && worker.config === current.config && worker.pins?.file &&
+      worker.product_name === current.product && worker.worktree === path.join(binding.productRoot, '.worktrees', args.issue),
+      'другой запуск исполнителя');
     if (args.taskChange) {
       const prefix = 'https://linear.app/' + binding.workspace + '/issue/' + args.issue;
       need(args.taskChange.startsWith(prefix) && ['/', '#'].includes(args.taskChange[prefix.length]) &&
         new URL(args.taskChange).href === args.taskChange, 'другое поручение продолжения');
     }
-    if (args.pins) {
-      const file = role === 'spawn' ? args.pins.file : args.pins;
+    if (worker || args.pins) {
+      const file = worker ? worker.pins.file : args.pins;
       need(file === path.resolve(file), 'нет точного пути попытки');
       const dir = path.dirname(file);
       const match = /^([A-Z][A-Z0-9]*-\d+)-a[1-9]\d*$/.exec(path.basename(dir));
       need(path.dirname(dir) === path.join(current.root, 'dispatch') && path.basename(file) === 'pins.json' &&
         match?.[1].startsWith(current.teamKey + '-'), 'другая папка попытки QA');
       const pins = json(file);
-      if (role === 'spawn') {
-        const { ownerComments, sourceComments, ...request } = args;
-        need(path.basename(dir) === args.issue + '-a' + args.attempt &&
-          isDeepStrictEqual(JSON.parse(JSON.stringify(request)), json(path.join(dir, 'spawn.json'))), 'другое поручение исполнителя');
+      if (worker) {
+        const saved = json(path.join(dir, 'spawn.json'));
+        saved.root = stateRoot(saved.root);
+        need(path.basename(dir) === args.issue + '-a' + worker.attempt && saved.root === current.root &&
+          saved.issue === args.issue && saved.attempt === worker.attempt && saved.config === current.config &&
+          saved.product_name === current.product && saved.worktree === worker.worktree &&
+          saved.dispatchFile === worker.dispatchFile && saved.dispatchFile === path.join(dir, 'dispatch.md') &&
+          isDeepStrictEqual(saved.pins, worker.pins), 'другое поручение исполнителя');
+        const order = pins.workbench;
+        need(isDeepStrictEqual(order?.binding, current.workbench) && order.target.issue === args.issue &&
+          order.target.projectId === (pins.idea?.projectId ?? null) && pins.idea?.path === path.join(dir, 'snapshot'),
+          'повторите dispatch после сверки задачи в Workbench');
+        const data = issueRead(ctx, order.target);
+        if (role === 'spawn') {
+          const { ownerComments, sourceComments, ...request } = args;
+          need(isDeepStrictEqual(JSON.parse(JSON.stringify(request)), saved) &&
+            order.description === digest(data.description.trimEnd()) &&
+            order.body === digest(bytes(path.join(pins.idea.path, 'issue-' + args.issue + '.md'))),
+            'снимок исполнителя не совпадает с поручением');
+        }
       }
       need(stateRoot(pins.root) === current.root && pins.product === current.product &&
         pins.shipRepo?.toLowerCase() === binding.repository, 'другой продукт попытки QA');

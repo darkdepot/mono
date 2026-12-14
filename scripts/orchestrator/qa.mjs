@@ -101,9 +101,9 @@ export function sleepCheck({ root, issue, head, scope = 'task', from, to = new D
 }
 
 // MONO-521 (U6): the pass progress file of qa/<KEY>/<head>/<scope>-progress.json, written by the host only.
-function progress(action, args) {
+function progress(action, args, resumeLaunch) {
   const scope = args.scope ?? 'task', base = { root: path.resolve(args.root), issue: args.issue, head: args.head, scope };
-  if (action === 'start') return startPass({ ...base, config: readGateConfig(args.config) });
+  if (action === 'start') return startPass({ ...base, config: readGateConfig(args.config), resumeLaunch });
   // MONO-529 (review 3): step and pause name the pass `start` gave; a step of another pass is refused.
   const pass = /^[1-9][0-9]*$/.test(args.pass ?? '') ? Number(args.pass) : undefined;
   if (action === 'step') return recordStep({ ...base, pass, item: args.item, result: args.result, stand: args.stand ?? 'ok' });
@@ -149,7 +149,7 @@ if (isMain(import.meta.url)) {
     const [command, ...argv] = process.argv.slice(2);
     const args = commandFlags(command === 'progress' ? argv.slice(1) : argv, command === 'live-run' ? ['replace'] : []);
     const workbench = wbName(args.name) || (args.root || args.config || args.pins) && hostKind() === 'workbench';
-    const checkedState = workbench ? checkWorkbenchState(args, 'QA', command) : undefined;
+    const checkedState = workbench ? checkWorkbenchState(args, 'QA', command === 'progress' ? 'progress ' + argv[0] : command) : undefined;
     const usage = 'Usage: qa.mjs prepare --config <file> [--root <root> --issue <KEY> --head <SHA> --ship-report <file>] | digest --config <file>' +
       ' | screen-check --pins <dispatch/KEY-aN/pins.json> --head <SHA> (--outcome passed|mismatches | --findings <file>) --report <link>' +
       ' | live-run --pins <dispatch/KEY-aN/pins.json> --head <SHA> --outcome passed|failed --report <link> [--reason <text>] [--replace]' +
@@ -157,7 +157,7 @@ if (isMain(import.meta.url)) {
       ' | screen-compare --approved <composition.json> --build <composition.json> [--tool paper|wonder|figma]' +
       ' | screen-accept --root <root> --issue <KEY> --screen <name> --point <id> --description <text> --decision accept|update-design --reason <text> [--link <screen URL>]' +
       ' | progress start|step|pause|settle --root <root> --issue <KEY> --head <SHA> [--scope task|project]' +
-      ' [--config <file>] [--ship-report <file>] [--pass <n> (step, pause)] [--item <id> --result <outcome>] [--stand ok|failed] [--reason limit|stand|refused|sleep|time-limit]' +
+      ' [--config <file>] [--launch-id <id> (Workbench start)] [--ship-report <file>] [--pass <n> (step, pause)] [--item <id> --result <outcome>] [--stand ok|failed] [--reason limit|stand|refused|sleep|time-limit]' +
       ' | sleep-check --from <ISO> [--to <ISO>] [--root <root> --issue <KEY> --head <SHA> [--scope task|project]] | rollback-check --root <root> | state-write --root <root> --file <state.json> --expect <revision>' +
       ' | publish --root <root> --issue <KEY> --head <SHA> [--scope task|project] --part expected|report --file <json>' +
       ' | check-owner --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --config <file> --family gpt|claude --model <session model> --effort <session effort>' +
@@ -203,10 +203,10 @@ if (isMain(import.meta.url)) {
       if (!args.root || !args.issue) throw new Error(usage);
       console.log(JSON.stringify(acceptScreenRemark(path.resolve(args.root), args.issue, args)));
     } else if (command === 'progress') {
-      allowedFlags(args, ['root', 'issue', 'head', 'scope', 'config', 'item', 'result', 'stand', 'reason', 'ship-report', 'pass']);
+      allowedFlags(args, ['root', 'issue', 'head', 'scope', 'config', 'item', 'result', 'stand', 'reason', 'ship-report', 'pass', ...(checkedState ? ['launch-id'] : [])]);
       for (const key of ['root', 'issue', 'head']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       if (['start', 'settle'].includes(argv[0]) && !args.config) throw new Error(`${usage}\nmissing --config`);
-      console.log(JSON.stringify(progress(argv[0], args)));
+      console.log(JSON.stringify(progress(argv[0], args, checkedState)));
     } else if (['open', 'check-owner', 'launch-claude', 'launch-gpt', 'verify-claude', 'publication-body',
       'publish-gpt', 'publication-claude-begin', 'publication-claude-active', 'publication-claude-end', 'confirm-publication'].includes(command)) {
       const flags = {

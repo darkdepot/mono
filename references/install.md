@@ -181,7 +181,9 @@ the slug of `projectName`) and its `linearTeam` as `teamName`. Independently
 verify the workspace slug in the canonical Linear URL, team UUID and actual
 key there. Confirm both project identifiers, workspace and team for the
 read-only probe in advance. Never infer the key from the name. Distinct
-workspaces may use the same key. Use a unique product ID and canonical
+workspaces may use the same key. Multiple products may share one Linear
+team when its UUID, workspace and key agree. Give each its own verified
+probe target. Use a unique product ID and canonical
 GitHub owner/repository per product. Register the permanent root and each
 independent clone by exact physical path. Use `copies: []` for a single clone.
 Workbench can create randomly named worktrees after registration from any
@@ -209,7 +211,8 @@ For another product append its entry, check and repeat the same command
 below, including on the same tag. Keep each product's state, pause and
 watcher configuration separate. Never clear a build pause to test roles.
 An ID stays reserved for the same permanent root, repository, workspace and
-team UUID even if removed from a later list. Preserve `workbench/owners.json`
+team UUID even if removed from a later list. Its permanent root cannot
+become another product’s root. Preserve `workbench/owners.json`
 beside the registry across downgrades. It also binds retired products’ watchers
 during recovery. Only the ready pointer admits roles. Use a fresh ID and
 state for a new product.

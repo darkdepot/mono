@@ -15,7 +15,7 @@ import { acceptedScreenPassRemarks, screenPassIssues, screenPassRoundStatus, tra
 import { buildScreenCaptureDigest } from "./qa-screen.mjs";
 import { detectSleep, readPmsetLog } from "./qa-sleep.mjs";
 import { withTaskMutex, withTaskMutexes } from "./qa-mutex.mjs";
-import { checkReportForLaunch, publicationDigest, qaPassFolder, recordQaLaunch } from "./qa-publication.mjs";
+import { checkReportForLaunch, publicationDigest, qaPassFolder, readQaLaunch, recordQaLaunch } from "./qa-publication.mjs";
 import { readQaRecipeFile } from "./qa-recipe.mjs";
 
 const SCOPES = ["task", "project"];
@@ -158,7 +158,7 @@ export function openQaPass(input) {
 
 // Starts a pass or continues the open one. Same key: resume from the first item without a result. Another key
 // (build, recipe, expectations): the open file is closed as superseded and a full pass starts with a new number.
-export function startPass({ root, config, issue, head, scope, now = new Date().toISOString() }) {
+export function startPass({ root, config, issue, head, scope, resumeLaunch, now = new Date().toISOString() }) {
   const file = progressFile(root, issue, head, scope);
   // MONO-529 (review 3): the expectations are read under the task mutex, so a start delayed past a newer publish and
   // start never supersedes that pass with the older expectations.
@@ -169,6 +169,11 @@ export function startPass({ root, config, issue, head, scope, now = new Date().t
     need(tracksProgress(path.dirname(file), scope, expected), "expectations without kind keep the old rules: no progress file, run the pass whole");
     const key = progressKey({ config, issue, head, scope, expected });
     fs.mkdirSync(path.dirname(file), { recursive: true });
+    if (resumeLaunch) {
+      readQaLaunch({ root, issue, head, scope, launchId: resumeLaunch });
+      const open = readFile(file);
+      need(open && !open.closedAt && sameKey(open.key, key), 'Workbench: начните новый проход через launch-claude');
+    }
     return startLocked({ file, expected, key, issue, head, scope, now });
   });
 }
