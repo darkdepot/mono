@@ -1999,55 +1999,6 @@ async function greptileShipFixture(t, postTime) {
     req, current, comments, decide, firstCleanAt, preflight, stateFile };
 }
 
-for (const edit of ['deleted', 'edited']) test(`MONO-791: accepted call is not repeated when ${edit}`, async t => {
-  const { shipGate, req, current, comments, decide, moveTo } =
-    await greptileShipFixture(t, new Date().toISOString());
-  current.isDraft = false;
-  current.mergeStateStatus = 'CLEAN';
-  const original = await decide(null, null, true);
-  await assert.rejects(shipGate(req), /call awaiting read-back/);
-  const call = comments[1];
-  assert.match(call.body, /mono:greptile call/);
-  if (edit === 'deleted') comments.pop();
-  else call.body = 'edited';
-  const before = comments.length;
-  await assert.rejects(shipGate(req), /bot reply not seen/);
-  assert.equal(comments.length, before);
-  const { publishGreptileCall } = await import('./greptile-ship.mjs');
-  const { repo, number, preflight } = req;
-  assert.equal((await publishGreptileCall({ repo, number, head, preflight, reason: original.reason },
-    { json: req.github })).posted, false, 'a stale snapshot cannot repeat the call under the publication lock');
-  current.reviews = [{ user: { login: 'greptile-apps[bot]' }, commit_id: head, state: 'COMMENTED', submitted_at: call.created_at }];
-  const certificate = /Бот: ответил.*Вызовов Greptile: 1.*Простой Greptile: 40 мин/;
-  assert.match(await shipGate({ ...req, watch: true }), certificate);
-
-  for (const retry of [false, true]) {
-    moveTo(retry ? head : 'b'.repeat(40), retry ? 'retry.json' : 'next.json', retry);
-    const decision = await decide(null, null, true);
-    assert.equal(decision.action, 'skip');
-    assert.equal(decision.reason, 'ответ на прежней версии сохраняется');
-    assert.match(await shipGate({ ...req, watch: true }), certificate);
-    assert.equal(comments.length, before + (retry ? 2 : 1));
-  }
-});
-
-test('MONO-791: an expired deleted call keeps its idle time and permits a manual retry for a new risk', async t => {
-  const { shipGate, req, current, comments, decide, moveTo } =
-    await greptileShipFixture(t, new Date(Date.now() - 31 * 60_000).toISOString());
-  current.isDraft = false;
-  current.mergeStateStatus = 'CLEAN';
-  await decide(null, null, true);
-  await assert.rejects(shipGate(req), /call awaiting read-back/);
-  comments.pop();
-  assert.match(await shipGate({ ...req, watch: true }), /Бот: молчал.*Вызовов Greptile: 1.*Простой Greptile: 70 мин/);
-  moveTo('b'.repeat(40), 'manual.json');
-  await decide('call', 'Риск двойного списания');
-  await assert.rejects(decide(null, null, true), /already recorded/);
-  await assert.rejects(shipGate(req), /call awaiting read-back/);
-  assert.match(comments.at(-1).body, /@greptileai review b{40}.*\n\nПричина: Риск двойного списания/);
-  assert.match(await shipGate({ ...req, watch: true }), /Бот: молчал.*Вызовов Greptile: 2.*Простой Greptile: 70 мин/);
-});
-
 test('Ship gate publishes call only after decision and draft exit and reuses it after restart', async t => {
   const { moveTo, shipGate, atomicJson, openHost, loseResponse, settle, req, current, comments, decide, firstCleanAt,
     preflight, stateFile } = await greptileShipFixture(t);
@@ -2151,4 +2102,64 @@ test('MONO-780: a disposition or resolved thread alone cannot clear an urgent Gr
   const thread = { id, isResolved: true, comments: [{ body: 'P2', author: user }, { body, author: user }, { body: '<!-- mono:ship --> fixed', id: 'reply', publishedAt: comment.updatedAt }] };
   assert.throws(() => evaluateShip({ ...sample(), threads: [thread] },
     { ...judgment(), closures: [{ threadId: id, replyId: 'reply' }] }, policy, () => false), /urgent Greptile thread/);
+});
+
+test('MONO-791: the accepted comment ID wins over an edited head without hiding another call', async () => {
+  const { greptilePublications } = await import('./greptile-ship.mjs');
+  const at = Date.parse('2026-12-14T00:00:00Z');
+  const accepted = { head, at, commentId: 17, scope: 'c'.repeat(64) };
+  const next = 'b'.repeat(40);
+  const edited = { id: 17, created_at: new Date(at).toISOString(), body: `<!-- mono:ship -->\n@greptileai review ${next}` };
+  const other = { ...edited, id: 18, created_at: new Date(at + 1000).toISOString() };
+  const publications = greptilePublications([edited, other], 'worker', null, true, [accepted]);
+  assert.deepEqual(publications.calls, [accepted, { head: next, at: at + 1000 }]);
+});
+
+for (const edit of ['deleted', 'edited']) test(`MONO-791: accepted call is not repeated when ${edit}`, async t => {
+  const { shipGate, req, current, comments, decide, moveTo } =
+    await greptileShipFixture(t, new Date().toISOString());
+  current.isDraft = false;
+  current.mergeStateStatus = 'CLEAN';
+  const original = await decide(null, null, true);
+  await assert.rejects(shipGate(req), /call awaiting read-back/);
+  const call = comments[1];
+  assert.match(call.body, /mono:greptile call/);
+  if (edit === 'deleted') comments.pop();
+  else call.body = 'edited';
+  const before = comments.length;
+  await assert.rejects(shipGate(req), /bot reply not seen/);
+  assert.equal(comments.length, before);
+  const { publishGreptileCall } = await import('./greptile-ship.mjs');
+  const { repo, number, preflight } = req;
+  assert.equal((await publishGreptileCall({ repo, number, head, preflight, reason: original.reason },
+    { json: req.github })).posted, false, 'a stale snapshot cannot repeat the call under the publication lock');
+  current.reviews = [{ user: { login: 'greptile-apps[bot]' }, commit_id: head, state: 'COMMENTED', submitted_at: call.created_at }];
+  const certificate = /Бот: ответил.*Вызовов Greptile: 1.*Простой Greptile: 40 мин/;
+  assert.match(await shipGate({ ...req, watch: true }), certificate);
+
+  for (const retry of [false, true]) {
+    moveTo(retry ? head : 'b'.repeat(40), retry ? 'retry.json' : 'next.json', retry);
+    const decision = await decide(null, null, true);
+    assert.equal(decision.action, 'skip');
+    assert.equal(decision.reason, 'ответ на прежней версии сохраняется');
+    assert.match(await shipGate({ ...req, watch: true }), certificate);
+    assert.equal(comments.length, before + (retry ? 2 : 1));
+  }
+});
+
+test('MONO-791: an expired deleted call keeps its idle time and permits a manual retry for a new risk', async t => {
+  const { shipGate, req, current, comments, decide, moveTo } =
+    await greptileShipFixture(t, new Date(Date.now() - 31 * 60_000).toISOString());
+  current.isDraft = false;
+  current.mergeStateStatus = 'CLEAN';
+  await decide(null, null, true);
+  await assert.rejects(shipGate(req), /call awaiting read-back/);
+  comments.pop();
+  assert.match(await shipGate({ ...req, watch: true }), /Бот: молчал.*Вызовов Greptile: 1.*Простой Greptile: 70 мин/);
+  moveTo('b'.repeat(40), 'manual.json');
+  await decide('call', 'Риск двойного списания');
+  await assert.rejects(decide(null, null, true), /already recorded/);
+  await assert.rejects(shipGate(req), /call awaiting read-back/);
+  assert.match(comments.at(-1).body, /@greptileai review b{40}.*\n\nПричина: Риск двойного списания/);
+  assert.match(await shipGate({ ...req, watch: true }), /Бот: молчал.*Вызовов Greptile: 2.*Простой Greptile: 70 мин/);
 });
