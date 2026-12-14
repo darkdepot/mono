@@ -3,6 +3,7 @@ title: Что такое Mono
 section: Начало
 order: 1
 summary: Mono работает как плагин для Claude Code и Codex и ведёт проект от первой идеи до проверки выпущенной версии.
+tagline: Что решает владелец и что берут на себя агенты
 sources:
   - README.md
   - HANDBOOK.md#plugin-installation
@@ -13,7 +14,7 @@ sources:
 
 Вы объясняете, что хотите изменить. Агент уточняет цель и сохраняет её в Linear. Дальше вы выбираете решение, а агент делит работу на задачи. Каждую задачу получает один исполнитель. Его результат можно проверить в одном PR.
 
-[Путь работы](workflow.md)
+[Workflow](workflow.md)
 
 ## Где искать решения
 
@@ -50,4 +51,4 @@ codex plugin add mono@mono-marketplace
 
 Создайте настройки в репозитории продукта с помощью [`scripts/project-config.mjs`](../scripts/project-config.mjs) из Mono. Укажите команду Linear в поле `linearTeam` файла `.agents/mono-workflow.config.json`. Откройте новую сессию в проекте. В Claude Code введите [`/mono:idea`](../skills/idea/SKILL.md) и опишите замысел. В Codex откройте `/skills` и выберите `idea` из Mono.
 
-[Идея](stages/idea.md)
+[Idea](stages/idea.md)
