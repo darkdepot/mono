@@ -7,7 +7,7 @@ import { parseArgs, isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { verifyAgentModel, sessionTranscript } from './agent-launch.mjs';
 import { checkWorkbenchRole } from './workbench-roles.mjs';
-import { home, root, probeRoot, hostKind, currentSession, diagnostic } from './workbench-host.mjs';
+import { home, root, probeRoot, hostKind, currentSession, processBudget, diagnostic } from './workbench-host.mjs';
 import { userText, successfulHandback, verifyReadback, available, exactCall, helper, need, replay, parentReads, qaHistory, requireTools, timeline } from './workbench-log.mjs';
 import { formatQaPublication, qaPassFolder, readQaLaunch, checkWorkbenchPublication } from './qa-publication.mjs';
 import { isWrite, linearScope } from './workbench-linear.mjs';
@@ -72,12 +72,12 @@ function uniqueDefinition(ctx, name) {
   return { role, file };
 }
 
-function sessionContext(requested, probe = false) {
+function sessionContext(requested, probe = false, budget) {
   const cwd = fs.realpathSync('.');
   const configDir = fs.realpathSync(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'));
   const profile = ['claude', 'claude-depot'].find(p => configDir === path.join(home, '.' + p));
   need(profile, 'неизвестный профиль');
-  const session = currentSession(configDir, cwd);
+  const session = currentSession(configDir, cwd, budget);
   need(validId(session) && (requested === undefined || requested === session) &&
     (!process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID === session), 'другая сессия Workbench');
   const file = sessionTranscript(session, cwd, { CLAUDE_CONFIG_DIR: configDir });
@@ -582,20 +582,22 @@ export async function guard(name, input, pointer) {
   let ctx;
   try {
     const deadline = performance.now() + 8000;
+    const budget = processBudget(deadline);
     need(input.hook_event_name === 'PreToolUse' && validId(input.session_id) && validId(input.tool_use_id) && validId(input.agent_id),
       'нет идентификатора текущего вызова');
     for (;;) {
       try {
         const probe = pointer === path.join(probeRoot, 'workbench/ready.json');
         need(probe || pointer === path.join(root, 'workbench/ready.json'), 'неверное расположение защиты');
-        ctx = sessionContext(input.session_id, probe);
+        ctx = sessionContext(input.session_id, probe, budget);
         need(input.cwd === ctx.cwd && input.transcript_path === ctx.file &&
           (!input.agent_type || input.agent_type === name), 'событие относится к другому журналу');
         inspect(ctx, input.agent_id, name, input);
         return;
       } catch (error) {
         if ((!error.pending && !(error instanceof SyntaxError)) || performance.now() >= deadline) throw error;
-        await delay(80);
+        await delay(Math.min(80, deadline - performance.now()));
+        if (performance.now() >= deadline) throw error;
       }
     }
   } catch (error) { throw diagnostic(name, error, ctx?.bundle.product); }
@@ -629,10 +631,10 @@ function launch(ctx, options, route) {
   }
 }
 
-export function checkLaunch(options, route) {
+export function checkLaunch(options, route, budget) {
   let ctx;
   try {
-    ctx = sessionContext(options.session, options.probe);
+    ctx = sessionContext(options.session, options.probe, budget);
     if (!route) {
       need(options.file && options.file === path.join(ctx.bundle.productRoot, CONFIG_FILE),
         'нужны настройки зарегистрированного продукта');
