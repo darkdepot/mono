@@ -1148,6 +1148,9 @@ test('one process budget for both launch checks and all journal polls', t => {
   refused(f.hookRun(missing), /тайм-аут.*ps/i);
   assert.equal(trace().at(-1).limit, 100);
   assert.equal(trace().at(-1).pass, 3);
+  trace = processTable(f, [{ pause: 7999.5 }]);
+  refused(f.hookRun(missing), /не появился/);
+  assert.equal(trace().at(-1).pass, 1);
   trace = processTable(f, [{ pause: 7850 }, { timeout: 'shell' }]);
   refused(f.hookRun(missing), /тайм-аут.*ps/i);
   assert.equal(trace().at(-1).limit, 150);

@@ -595,9 +595,13 @@ export async function guard(name, input, pointer) {
         inspect(ctx, input.agent_id, name, input);
         return;
       } catch (error) {
-        if ((!error.pending && !(error instanceof SyntaxError)) || performance.now() >= deadline) throw error;
-        await delay(Math.min(80, deadline - performance.now()));
-        if (performance.now() >= deadline) throw error;
+        if (!error.pending && !(error instanceof SyntaxError)) throw error;
+        // Timers truncate fractional milliseconds. A final partial poll interval
+        // cannot start another process read, so preserve the journal error.
+        const pollMs = 80;
+        if (deadline - performance.now() < pollMs + 1) throw error;
+        await delay(pollMs);
+        if (deadline - performance.now() < 1) throw error;
       }
     }
   } catch (error) { throw diagnostic(name, error, ctx?.bundle.product); }
