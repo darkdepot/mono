@@ -115,13 +115,15 @@ function startEpoch(value) {
 function utcProcessEnvironment() {
   return { ...processCommandEnvironment(), LC_TIME: "C", TZ: "UTC" };
 }
-export function processStartEpoch(pid) {
+export function readStartEpoch(pid, run) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return null;
-  try {
-    return startEpoch(execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
-      encoding: "utf8", env: utcProcessEnvironment(), stdio: ["ignore", "pipe", "pipe"]
-    }));
-  } catch { return null; }
+  return startEpoch(run("ps", ["-p", String(pid), "-o", "lstart="], {
+    encoding: "utf8", env: utcProcessEnvironment(), stdio: ["ignore", "pipe", "pipe"]
+  }));
+}
+export function processStartEpoch(pid) {
+  try { return readStartEpoch(pid, execFileSync); }
+  catch { return null; }
 }
 export function durableDirectory(dir) {
   if (fs.existsSync(dir)) return;

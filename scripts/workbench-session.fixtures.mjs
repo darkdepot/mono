@@ -1059,6 +1059,183 @@ test('an interrupted install even after pointer swap, ambiguous definition or to
   assert.equal(f.stats.writes, 0);
 });
 
+// Drive the real launch and guard with a private process table and monotonic
+// clock. Each fixture subprocess starts with a fresh trace and registration.
+function processTable(f, steps = {}) {
+  const trace = path.join(f.cwd, 'trace');
+  const mock = write(path.join(f.cwd, 'mock.mjs'), `
+import child from 'node:child_process';
+import fs from 'node:fs';
+import timers from 'node:timers/promises';
+import { syncBuiltinESMExports } from 'node:module';
+const original = child.execFileSync;
+const trace = ${JSON.stringify(trace)};
+const plan = ${JSON.stringify(steps)};
+const registration = ${JSON.stringify(f.sessionFile)};
+const worker = 'linear-local-coding-worker';
+const file = '/Applications/Linear Coding Worker.app/Contents/MacOS/' + worker;
+const start = 'Sun Dec 13 10:00:00 2026';
+let clock = 0, pass = 0;
+const delay = timers.setTimeout;
+timers.setTimeout = (ms, ...args) => {
+  if (ms !== 80) return delay(ms, ...args);
+  clock += ms;
+  return Promise.resolve();
+};
+const read = fs.readFileSync;
+fs.readFileSync = (file, ...args) => {
+  const step = plan[pass - 1];
+  if (file === ${JSON.stringify(f.main)} && step?.pause) {
+    clock += step.pause;
+    step.pause = 0;
+  }
+  return read(file, ...args);
+};
+fs.writeFileSync(trace, '');
+Object.defineProperty(performance, 'now', { value: () => clock });
+Object.defineProperty(process, 'platform', { value: 'darwin' });
+child.execFileSync = (bin, args, options) => {
+  const pid = args[1];
+  const key = bin === '/usr/sbin/lsof' ? 'lsof'
+    : (bin === 'ps' || bin === '/bin/ps') && args.includes('lstart=') ? 'start'
+    : bin !== '/bin/ps' ? '' : pid === '98765002' ? 'worker' : pid === '98765001' ? 'claude' : 'shell';
+  if (!key) return original(bin, args, options);
+  if (key === 'shell') pass++;
+  const step = plan[pass - 1] || {};
+  const fail = step.timeout === key && (!step.onlyPid || args[2] === step.onlyPid);
+  const duration = fail ? options.timeout : step[key] || 0;
+  clock += duration;
+  fs.appendFileSync(trace, JSON.stringify({ key, pass, duration, limit: options.timeout }) + '\\n');
+  if (fail) {
+    if (step.change) fs.writeFileSync(registration, JSON.stringify({ ...JSON.parse(fs.readFileSync(registration)), ...step.change }));
+    if (step.remove) fs.unlinkSync(registration);
+    throw Object.assign(new Error('process read'), { code: step.error || 'ETIMEDOUT' });
+  }
+  if (key === 'shell') return (step.parent || '98765001') + ' /bin/sh';
+  if (key === 'claude') return '98765002 ' + (step.comm || 'claude');
+  if (key === 'worker') return '1 ' + (step.host || worker);
+  if (key === 'lsof') return 'p98765002\\nftxt\\nn' + (step.file || file);
+  if (key === 'start') {
+    return step.stamp || start;
+  }
+};
+syncBuiltinESMExports();
+`);
+  f.env.NODE_OPTIONS = '--import=' + pathToFileURL(mock).href;
+  return () => fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+}
+
+for (const utility of ['claude', 'lsof', 'start']) test('process timeout at ' + utility + ' restarts only identity before one write', t => {
+  const f = fixture(t, 'claude-depot');
+  f.parent.push(f.call);
+  f.action(use('own', linear + 'get_project', { query: project }), record);
+  const trace = processTable(f, [{ timeout: utility }]);
+  f.action(use('now', linear + 'save_issue', { team, project, title: 'test' }), task);
+  assert.equal(f.stats.writes, 1);
+  const rows = trace();
+  assert.equal(rows.filter(r => r.key === 'shell').length, 2);
+  assert.deepEqual(rows.filter(r => r.pass === 2).map(r => r.key), ['shell', 'claude', 'worker', 'lsof', 'start']);
+  assert.ok(rows.every(r => r.limit > 0 && r.limit <= 5000));
+});
+
+test('one process budget for both launch checks and all journal polls', t => {
+  const f = fixture(t, 'claude');
+  let trace = processTable(f, [{}]);
+  const started = ok(f.launch());
+  assert.equal(trace().at(-1).pass, 1);
+  const check = () => f.run([path.join(pack, 'scripts/agent-launch.mjs'), 'check', '--host', 'claude-code', '--role', 'stage-handoff',
+    '--config', f.file, '--name', started.name, '--definition', started.definition, '--session-started', started.started, ...f.before]);
+  const plan = [{ timeout: 'lsof' }, { shell: 800, claude: 800, worker: 800, lsof: 800, start: 200 }, { timeout: 'shell' }];
+  trace = processTable(f, plan);
+  refused(check(), /тайм-аут.*ps/i, 1);
+  assert.equal(trace().at(-1).limit, 100);
+  assert.equal(trace().reduce((sum, r) => sum + r.duration, 0), 5000);
+  f.parent.push(f.call);
+  f.sync();
+  const missing = use('missing', linear + 'get_project', { query: project });
+  refused(f.hookRun(missing), /тайм-аут.*ps/i);
+  assert.equal(trace().at(-1).limit, 100);
+  assert.equal(trace().at(-1).pass, 3);
+  trace = processTable(f, [{ pause: 7999.5 }]);
+  refused(f.hookRun(missing), /не появился/);
+  assert.equal(trace().at(-1).pass, 1);
+  for (const [pause, limit] of [[7770, 150], [7850, 70]]) {
+    trace = processTable(f, [{ pause }, { timeout: 'shell' }]);
+    refused(f.hookRun(missing), /тайм-аут.*ps/i);
+    assert.equal(trace().at(-1).limit, limit);
+    assert.equal(trace().at(-1).pass, 2);
+  }
+});
+
+test('host selection retries a timeout but preserves legacy classification outside the Worker directory', t => {
+  const f = fixture(t, 'claude');
+  let trace = processTable(f, [{ timeout: 'lsof' }]);
+  const host = () => f.run([wb, 'host']);
+  assert.equal(host().stdout.trim(), 'workbench');
+  assert.equal(trace().at(-1).pass, 2);
+  trace = processTable(f, [{ timeout: 'claude' }, { timeout: 'claude' }]);
+  refused(host(), /тайм-аут.*ps/i, 1);
+  assert.equal(trace().at(-1).pass, 2);
+  const module = pathToFileURL(path.join(pack, 'scripts/workbench-host.mjs')).href;
+  const direct = write(path.join(f.cwd, 'host.mjs'), `
+import { hostKind } from ${JSON.stringify(module)};
+try { hostKind(); } catch (error) { console.error(error.message); process.exitCode = 1; }
+`);
+  refused(f.run([direct]), /тайм-аут.*ps.*Linear/i, 1);
+  const outside = () => spawnSync(process.execPath, [wb, 'host'], { cwd: f.env.HOME, env: f.env, encoding: 'utf8' });
+  assert.equal(outside().stdout.trim(), 'legacy');
+  assert.equal(trace().at(-1).pass, 2);
+  trace = processTable(f, [{ timeout: 'claude', error: 'EIO' }]);
+  assert.equal(outside().stdout.trim(), 'legacy');
+  assert.equal(trace().at(-1).pass, 1);
+  const login = { comm: 'login', timeout: 'lsof', host: '/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal' };
+  trace = processTable(f, [login, login]);
+  assert.equal(outside().stdout.trim(), 'cli');
+  assert.equal(trace().at(-1).pass, 1);
+});
+
+for (const [name, plan, reason, last, passes] of [
+  ['unreadable Claude path', [{ comm: 'Claude', timeout: 'lsof', onlyPid: '98765001', error: 'EACCES' }], /процесс/, 'lsof', 1],
+  ['another session', [{ timeout: 'start' }], /другая сессия/, 'lsof', 1],
+  ['late journal entry', [{ pause: 8001 }], /журнал/, 'start', 1],
+  ['budget spent by lsof', [{ timeout: 'lsof' }, { lsof: 3499.5 }], /тайм-аут.*lsof/i, 'lsof', 2],
+]) test(name + ' stops before a write and reports the first refusal', t => {
+  const f = fixture(t, 'claude');
+  f.parent.push(f.call);
+  f.action(use('own', linear + 'get_project', { query: project }), record);
+  if (name === 'another session') write(f.sessionFile, { ...f.registration, sessionId: other });
+  const trace = processTable(f, plan);
+  f.action(use('denied', linear + 'save_issue', { team, project, title: 'test' }), null, reason);
+  assert.equal(trace().at(-1).key, last);
+  assert.equal(trace().at(-1).pass, passes);
+  assert.equal(f.stats.writes, 0);
+});
+
+test('repeated timeout, ordinary errors and changed identity refuse the operation', t => {
+  const f = fixture(t, 'claude');
+  f.parent.push(f.call);
+  f.action(use('own', linear + 'get_project', { query: project }), record);
+  for (const [first, second, reason, passes] of [
+    [{ timeout: 'lsof' }, { timeout: 'lsof' }, /тайм-аут.*lsof/i, 2],
+    [{ timeout: 'claude', error: 'EINTR' }, {}, /процесс/, 1],
+    [{ timeout: 'lsof', error: 'EACCES' }, {}, /процесс/, 1],
+    [{ timeout: 'start', error: 'EIO' }, {}, /процесс/, 1],
+    [{ timeout: 'lsof' }, { parent: '98765002' }, /процесс/, 2],
+    [{ timeout: 'lsof' }, { file: '/Applications/.old/Linear Coding Worker.app/Contents/MacOS/linear-local-coding-worker' }, /процесс/, 2],
+    [{ timeout: 'start' }, { file: f.env.HOME + '/Applications/Linear Coding Worker.app/Contents/MacOS/linear-local-coding-worker' }, /изменились данные процесса/, 2],
+    [{ timeout: 'start' }, { stamp: 'Sun Dec 13 10:00:01 2026' }, /процесс/, 2],
+    [{ timeout: 'start', change: { cwd: '/different' } }, {}, /процесс|регистрац/, 2],
+    [{ timeout: 'start', change: { procStart: 'Sun Dec 13 10:00:01 2026' } }, { stamp: 'Sun Dec 13 10:00:01 2026' }, /процесс|регистрац/, 2],
+    [{ timeout: 'start', remove: true }, {}, /регистрац/, 2],
+  ]) {
+    write(f.sessionFile, f.registration);
+    const trace = processTable(f, [first, second]);
+    f.action(use('denied', linear + 'save_issue', { team, project, title: 'test' }), null, reason);
+    assert.equal(trace().at(-1).pass, passes);
+    assert.equal(f.stats.writes, 0);
+  }
+});
+
 test('origin distinguishes Desktop and terminal in the worker directory, and fails closed when unclear', () => {
   const dir = path.join(workerDir, 'worktrees/mono');
   assert.equal(hostKind(dir, ['/Applications/Claude.app/Contents/MacOS/Claude']), 'desktop');

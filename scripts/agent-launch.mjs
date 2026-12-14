@@ -18,7 +18,7 @@ import { codeScoutReads, codeScoutServer } from './scout-code-tools.mjs';
 import { GPT_DEFERRED_REASON, gptQaModeRefusal } from './qa-recipe.mjs';
 import { QA_LINEAR_TOOLS, qaPublicationPrompt } from './qa-publication.mjs';
 import { readCodexMcpServers, requireCodexAppsDisabled, resolveLinearPath, restrictCodexMcp } from './transports/codex-linear.mjs';
-import { hostKind, wbName, diagnostic } from './workbench-host.mjs';
+import { hostKind, wbName, processBudget, diagnostic } from './workbench-host.mjs';
 import { checkLaunch, after } from './workbench.mjs';
 
 const packRoot = path.resolve(import.meta.dirname, '..');
@@ -151,13 +151,14 @@ function checkDefinition(options, route, workbench) {
 }
 
 export async function prepareAgentLaunch(options, probes = {}) {
+  const budget = processBudget();
   let workbench = options.probe || wbName(options.name) || options.session !== undefined;
   if (!workbench) {
-    try { workbench = hostKind() === 'workbench'; }
+    try { workbench = hostKind(undefined, undefined, budget) === 'workbench'; }
     catch (error) { throw diagnostic(options.role, error); }
   }
   // Never run a provider probe using a config from an untrusted branch.
-  if (workbench) checkLaunch(options);
+  if (workbench) checkLaunch(options, undefined, budget);
   const route = agentRoute(options);
   if (options.expectedEngine && route.engine !== options.expectedEngine)
     reject(options.role, route, `этот запуск требует модель ${options.expectedEngine === 'codex' ? 'GPT' : 'Claude'}`);
@@ -172,9 +173,9 @@ export async function prepareAgentLaunch(options, probes = {}) {
   if (checks.errors.length) throw new Error(checks.errors.join('\n'));
   if (checks.warnings.length) throw new Error(checks.warnings.join('\n'));
   if (!isDeepStrictEqual(agentRoute(options), route)) reject(options.role, route, 'маршрут изменился во время проверки. Проверьте запуск заново');
-  if (workbench && voice) checkLaunch(options);
+  if (workbench && voice) checkLaunch(options, undefined, budget);
   if (mode === 'claude-agent') {
-    if (workbench) checkLaunch(options, route);
+    if (workbench) checkLaunch(options, route, budget);
     checkDefinition(options, route, workbench);
   }
   return { role: options.role, ...route, mode };

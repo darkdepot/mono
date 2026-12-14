@@ -2659,6 +2659,15 @@ Keep the previous complete bundle available for rollback. A rollback to a pack
 without Workbench support must revoke readiness and preserve personal edits.
 ### Workbench session checks
 
+If macOS times out reading the process chain, executable or Claude start
+time, Mono can repeat the identity check once from the first parent. Each
+attempt must independently confirm the same process and registration.
+System commands share five seconds across both launch checks, excluding
+the model probe. A hook shares that budget across journal polls, within
+its eight-second deadline. Ordinary errors and changed identities stop
+the session check. A timeout names the slow utility. Check the session
+log and Linear before resuming. Mono never replays the action.
+
 Use [the parent and role commands](references/workbench.md). For isolated
 tests, the synthetic home mirrors the installer. The session only reads
 the installed files. Under the Mono orchestrator root, `workbench/ready.json`
