@@ -475,6 +475,18 @@ test("a page with no sources fails", (t) => {
   assert.deepEqual(checkDocs(root).errors, ["docs/workflow.md: frontmatter needs at least one entry in sources"]);
 });
 
+test("an optional tagline passes when non-empty and fails when empty or a list", (t) => {
+  const root = scratch(t);
+  const withTagline = (line) => `---\ntitle: Workflow\nsection: Начало\norder: 5\nsummary: Одно предложение.\n${line}\nsources:\n  - README.md\n---\n\nТекст.\n`;
+  write(root, "docs/workflow.md", withTagline("tagline: От первой формулировки до проверки"));
+  stamp(root);
+  assert.deepEqual(checkDocs(root).errors, []);
+  write(root, "docs/workflow.md", withTagline("tagline:"));
+  assert.deepEqual(checkDocs(root).errors, ["docs/workflow.md: frontmatter needs tagline"]);
+  write(root, "docs/workflow.md", withTagline("tagline:\n  - строка"));
+  assert.deepEqual(checkDocs(root).errors, ["docs/workflow.md: frontmatter needs tagline"]);
+});
+
 test("a lock entry for a deleted page fails until the lock is stamped again", (t) => {
   const root = scratch(t);
   write(root, "docs/workflow.md", page({ order: 5, sources: ["README.md"] }));

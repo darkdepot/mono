@@ -1,8 +1,9 @@
 ---
-title: Ресёрч
+title: Research
 section: Этапы
 order: 4
 summary: Агент собирает факты о продукте, прошлых попытках и чужом опыте, прежде чем предлагать решение.
+tagline: Собираем факты
 sources:
   - skills/research/SKILL.md
   - references/lifecycle.md

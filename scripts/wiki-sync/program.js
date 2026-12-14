@@ -27,7 +27,7 @@ return (async function wikiSync(testing) {
   // escape that a layer on the way into Framer could decode and so change the fingerprint.
   const chars = codes => codes.map(code => String.fromCharCode(code)).join("")
   const SECTIONS = [chars([1053, 1072, 1095, 1072, 1083, 1086]), chars([1069, 1090, 1072, 1087, 1099]), chars([1059, 1089, 1090, 1088, 1086, 1081, 1089, 1090, 1074, 1086]), chars([1057, 1087, 1088, 1072, 1074, 1082, 1072])]
-  const HEAD_KEYS = ["title", "section", "order", "summary", "sources"]
+  const HEAD_KEYS = ["title", "section", "order", "summary", "tagline", "sources"]
   const COUNT_MARK = /<!--\s*count:([a-z-]+)\s*-->(\d+)<!--\s*[/]count\s*-->/g
   const COUNT_MARK_AT = /^<!--\s*count:([a-z-]+)\s*-->(\d+)<!--\s*[/]count\s*-->/
   const LINK_AT = /^\[((?:[^\[\]`]|`[^`]*`)+)\]\(([^()\s<>]+)\)/
@@ -297,7 +297,7 @@ return (async function wikiSync(testing) {
     if (!home && !SECTIONS.includes(head.section)) fail(lineOf.section, "section must be one of " + SECTIONS.join(", "))
     if (!/^(?:0|[1-9]\d{0,3})$/.test(head.order)) fail(lineOf.order, "order must be a whole number from 0 to 9999, written without leading zeros")
     if (!head.sources || head.sources.length === 0) fail(0, "frontmatter needs at least one entry in sources")
-    const fields = { title: plain("title"), slug: slugOf(page), section: home ? "" : head.section, order: Number(head.order), summary: plain("summary") }
+    const fields = { title: plain("title"), slug: slugOf(page), section: home ? "" : head.section, order: Number(head.order), summary: plain("summary"), tagline: head.tagline === undefined ? "" : plain("tagline") }
 
     // Body: blocks are runs of lines of one kind, separated by empty lines.
     const blocks = []
@@ -748,7 +748,7 @@ return (async function wikiSync(testing) {
     const collection = named[0]
     const variables = collection.variables || []
     const variable = (name, type) => variables.find(entry => entry.type === type && (type === "slug" || entry.name === name))
-    const V = { title: variable("Title", "string"), slug: variable("Slug", "slug"), section: variable("Section", "enum"), order: variable("Order", "number"), summary: variable("Summary", "string"), body: variable("Body", "richtext") }
+    const V = { title: variable("Title", "string"), slug: variable("Slug", "slug"), section: variable("Section", "enum"), order: variable("Order", "number"), summary: variable("Summary", "string"), tagline: variable("Tagline", "string"), body: variable("Body", "richtext") }
     const missing = Object.keys(V).filter(name => !V[name] || (name === "body" && V.body.contentType !== "html"))
     if (missing.length > 0) return stop("site-unreadable", "the collection " + SETTINGS.collection + " lacks the fields: " + missing.join(", ") + " (the text field must hold HTML); nothing was written")
     const K = {}
@@ -766,7 +766,7 @@ return (async function wikiSync(testing) {
       return found ? { id: node.id, kind: found[1], address: found[2], time: Number(found[3]), title: string(node[K.title]) } : null
     }
     const workRecords = () => records().map(workOf).filter(work => work !== null)
-    const normal = node => ({ title: string(node[K.title]), slug: addressOf(node), section: string(node[K.section]), order: typeof node[K.order] === "number" ? node[K.order] : 0, summary: string(node[K.summary]), draft: node.draft === true, body: siteShape(node[K.body]) })
+    const normal = node => ({ title: string(node[K.title]), slug: addressOf(node), section: string(node[K.section]), order: typeof node[K.order] === "number" ? node[K.order] : 0, summary: string(node[K.summary]), tagline: string(node[K.tagline]), draft: node.draft === true, body: siteShape(node[K.body]) })
     // What Framer reads back for a record, or null when the record is gone.
     const readBack = async id => {
       const node = tree.get(id) ? await tree.serialize(id, { depth: 8 }) : null
@@ -804,7 +804,7 @@ return (async function wikiSync(testing) {
     // The record a page asks for, in the form Framer reads back.
     const wish = entry => {
       const section = entry.fields.section ? cases.find(one => one.name === entry.fields.section) : null
-      return { title: entry.fields.title, slug: entry.fields.slug.toLowerCase(), section: section ? section.id : "", order: entry.fields.order, summary: entry.fields.summary, draft: false, body: entry.shape }
+      return { title: entry.fields.title, slug: entry.fields.slug.toLowerCase(), section: section ? section.id : "", order: entry.fields.order, summary: entry.fields.summary, tagline: entry.fields.tagline, draft: false, body: entry.shape }
     }
     const values = (want, html) => {
       const attrs = {}
@@ -812,6 +812,7 @@ return (async function wikiSync(testing) {
       attrs[K.slug] = want.slug
       attrs[K.order] = want.order
       attrs[K.summary] = want.summary
+      attrs[K.tagline] = want.tagline
       attrs[K.body] = html
       return attrs
     }
@@ -972,11 +973,11 @@ return (async function wikiSync(testing) {
         if (seen && differs(await readBack(seen.id), want, "record") === "") continue
 
         // Rehearsal: the page on a draft record under a work name, read back and compared.
-        const trial = { title: "wiki-sync draft " + Date.now() + " " + want.title, slug: "wiki-sync-draft-" + want.slug + "-" + Date.now(), section: want.section, order: want.order, summary: want.summary, draft: true, body: want.body }
+        const trial = { title: "wiki-sync draft " + Date.now() + " " + want.title, slug: "wiki-sync-draft-" + want.slug + "-" + Date.now(), section: want.section, order: want.order, summary: want.summary, tagline: want.tagline, draft: true, body: want.body }
         trialId = rehearse(entry, trial)
         addCode(trialId, entry)
         const rehearsed = await readBack(trialId)
-        const trialAt = rehearsed === null ? "record" : differs({ section: rehearsed.section, order: rehearsed.order, summary: rehearsed.summary, draft: rehearsed.draft, body: rehearsed.body }, { section: trial.section, order: trial.order, summary: trial.summary, draft: true, body: trial.body }, "record")
+        const trialAt = rehearsed === null ? "record" : differs({ section: rehearsed.section, order: rehearsed.order, summary: rehearsed.summary, tagline: rehearsed.tagline, draft: rehearsed.draft, body: rehearsed.body }, { section: trial.section, order: trial.order, summary: trial.summary, tagline: trial.tagline, draft: true, body: trial.body }, "record")
         if (trialAt !== "") {
           if (tree.get(trialId)) write("remove", trialId)
           fail(page, "the rehearsal on a draft record differs from the page at " + trialAt + "; the real record is not touched")
@@ -1010,7 +1011,7 @@ return (async function wikiSync(testing) {
         // The copy is compared before it gets its work name: one that differs never
         // carries the name by which a later run would put it back over the record.
         const copied = normal(tree.get(copy.id))
-        const copyAt = differs({ section: copied.section, order: copied.order, summary: copied.summary, body: copied.body }, { section: snapshot.section, order: snapshot.order, summary: snapshot.summary, body: snapshot.body }, "record")
+        const copyAt = differs({ section: copied.section, order: copied.order, summary: copied.summary, tagline: copied.tagline, body: copied.body }, { section: snapshot.section, order: snapshot.order, summary: snapshot.summary, tagline: snapshot.tagline, body: snapshot.body }, "record")
         if (copyAt !== "") {
           write("remove", copy.id)
           fail(page, "the copy made before the replacement differs from the record at " + copyAt + "; the real record is not touched")

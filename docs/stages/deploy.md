@@ -1,8 +1,9 @@
 ---
-title: Выкладка
+title: Deploy
 section: Этапы
 order: 12
 summary: Оркестратор вливает проверенный PR и выясняет, какая версия продукта доступна пользователям.
+tagline: Сверяем версию у пользователей
 sources:
   - skills/deploy/SKILL.md
   - skills/deploy/references/output.md

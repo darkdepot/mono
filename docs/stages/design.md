@@ -1,8 +1,9 @@
 ---
-title: Дизайн
+title: Design
 section: Этапы
 order: 6
 summary: Дизайнер превращает утверждённые требования в макеты, по которым можно проверить готовый экран.
+tagline: Согласуем макеты
 sources:
   - skills/design/SKILL.md
   - references/lifecycle.md
