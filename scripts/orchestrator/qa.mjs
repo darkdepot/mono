@@ -9,14 +9,15 @@ import { validateShipCertificate } from '../ship-certificate.mjs';
 import { writeScreenCheck, writeScreenItems, writeScreenFindings, writeLiveRun } from '../review-rounds.mjs';
 import { startPass, openQaPass, recordStep, pausePass, settlePass, openPassReason, newRulesBuild, progressFile, publishPassFile } from '../qa-progress.mjs';
 import { activeClaudeQaPublication, beginQaPublication, confirmQaPublication, endQaPublication, formatQaPublication, qaPublicationPrompt, readQaLaunch } from '../qa-publication.mjs';
-import { wbName } from '../workbench-host.mjs';
+import { checkWorkbenchState } from '../workbench.mjs';
+import { hostKind, wbName } from '../workbench-host.mjs';
 import { checkOwnerQaSession, prepareAgentLaunch, verifyClaudeQaLog } from '../agent-launch.mjs';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
 import { compareScreenComposition } from '../qa-screen.mjs';
 import { launchGptQa, publishGptQa } from '../qa-gpt-launch.mjs';
-import { withTaskMutex } from '../qa-mutex.mjs';
+import { withTaskMutex, withStateMutex } from '../qa-mutex.mjs';
 
 // Read-only deploy preparation; the caller supplies the freshly read PR head.
 // MONO-532 (R9): the attempt (issue and head) decides the earlier order, against the host's own records.
@@ -100,8 +101,8 @@ export function sleepCheck({ root, issue, head, scope = 'task', from, to = new D
 }
 
 // MONO-521 (U6): the pass progress file of qa/<KEY>/<head>/<scope>-progress.json, written by the host only.
-function progress(action, args) {
-  const scope = args.scope ?? 'task', base = { root: path.resolve(args.root), issue: args.issue, head: args.head, scope };
+function progress(action, args, resumeLaunch) {
+  const scope = args.scope ?? 'task', base = { root: path.resolve(args.root), issue: args.issue, head: args.head, scope, resumeLaunch };
   if (action === 'start') return startPass({ ...base, config: readGateConfig(args.config) });
   // MONO-529 (review 3): step and pause name the pass `start` gave; a step of another pass is refused.
   const pass = /^[1-9][0-9]*$/.test(args.pass ?? '') ? Number(args.pass) : undefined;
@@ -113,7 +114,7 @@ function progress(action, args) {
   throw new Error('progress: action must be start, step, pause or settle');
 }
 
-async function launchClaudeQa(identity, args) {
+async function launchClaudeQa(identity, args, checkExpected) {
   const route = await prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file: args.config,
     expectedEngine: 'claude', issue: identity.issue, session: args.session, target: args.target, read: args.read,
     definition: args.definition, name: args.name, 'session-started': args['session-started'] });
@@ -123,9 +124,10 @@ async function launchClaudeQa(identity, args) {
       (recordingExtension !== undefined && !['cast', 'webm', 'mp4'].includes(recordingExtension))) {
     throw new Error(`qa (${route.model}): укажите --recording cast|webm|mp4 или --video-omission-reason`);
   }
-  return openQaPass({ ...identity, config: readGateConfig(args.config), family: 'claude', agent: args.name,
-    ...(wbName(args.name) ? { workbench: { session: args.session, order: { read: args.read, target: JSON.parse(args.target) } } } : {}),
+  const open = () => openQaPass({ ...identity, checkExpected, config: readGateConfig(args.config), family: 'claude', agent: args.name,
+    ...(wbName(args.name) ? { workbench: { root: identity.root, session: args.session, order: { read: args.read, target: JSON.parse(args.target) } } } : {}),
     model: route.model, effort: route.effort, recordingExtension, videoOmissionReason });
+  return checkExpected && identity.scope === 'project' ? withStateMutex(identity.root, open) : open();
 }
 
 function claudeQaPublication(identity, { agentId, log }, { active }) {
@@ -147,6 +149,8 @@ if (isMain(import.meta.url)) {
   try {
     const [command, ...argv] = process.argv.slice(2);
     const args = commandFlags(command === 'progress' ? argv.slice(1) : argv, command === 'live-run' ? ['replace'] : []);
+    const workbench = wbName(args.name) || (args.root || args.config || args.pins) && hostKind() === 'workbench';
+    const checkedState = workbench ? checkWorkbenchState(args, 'QA', command === 'progress' ? 'progress ' + argv[0] : command) : undefined;
     const usage = 'Usage: qa.mjs prepare --config <file> [--root <root> --issue <KEY> --head <SHA> --ship-report <file>] | digest --config <file>' +
       ' | screen-check --pins <dispatch/KEY-aN/pins.json> --head <SHA> (--outcome passed|mismatches | --findings <file>) --report <link>' +
       ' | live-run --pins <dispatch/KEY-aN/pins.json> --head <SHA> --outcome passed|failed --report <link> [--reason <text>] [--replace]' +
@@ -154,9 +158,9 @@ if (isMain(import.meta.url)) {
       ' | screen-compare --approved <composition.json> --build <composition.json> [--tool paper|wonder|figma]' +
       ' | screen-accept --root <root> --issue <KEY> --screen <name> --point <id> --description <text> --decision accept|update-design --reason <text> [--link <screen URL>]' +
       ' | progress start|step|pause|settle --root <root> --issue <KEY> --head <SHA> [--scope task|project]' +
-      ' [--config <file>] [--ship-report <file>] [--pass <n> (step, pause)] [--item <id> --result <outcome>] [--stand ok|failed] [--reason limit|stand|refused|sleep|time-limit]' +
+      ' [--config <file>] [--launch-id <id> (Workbench progress)] [--ship-report <file>] [--pass <n> (step, pause)] [--item <id> --result <outcome>] [--stand ok|failed] [--reason limit|stand|refused|sleep|time-limit]' +
       ' | sleep-check --from <ISO> [--to <ISO>] [--root <root> --issue <KEY> --head <SHA> [--scope task|project]] | rollback-check --root <root> | state-write --root <root> --file <state.json> --expect <revision>' +
-      ' | publish --root <root> --issue <KEY> --head <SHA> [--scope task|project] --part expected|report --file <json>' +
+      ' | publish --root <root> --issue <KEY> --head <SHA> [--scope task|project] --part expected|report --file <json> [--launch-id <id> (Workbench report)]' +
       ' | check-owner --root <root> --issue <KEY> --head <SHA> [--scope task|project] --launch-id <id> --config <file> --family gpt|claude --model <session model> --effort <session effort>' +
       ' | open --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> --family gpt|claude --model <session model> --effort <session effort> (--main-video <path> | --video-omission-reason <text>)' +
       ' | launch-claude --root <root> --issue <KEY> --head <SHA> [--scope task|project] --config <file> --definition <file> --name <agent> --session-started <ISO> (--recording cast|webm|mp4 | --video-omission-reason <text>)' +
@@ -200,10 +204,10 @@ if (isMain(import.meta.url)) {
       if (!args.root || !args.issue) throw new Error(usage);
       console.log(JSON.stringify(acceptScreenRemark(path.resolve(args.root), args.issue, args)));
     } else if (command === 'progress') {
-      allowedFlags(args, ['root', 'issue', 'head', 'scope', 'config', 'item', 'result', 'stand', 'reason', 'ship-report', 'pass']);
+      allowedFlags(args, ['root', 'issue', 'head', 'scope', 'config', 'item', 'result', 'stand', 'reason', 'ship-report', 'pass', ...(checkedState ? ['launch-id'] : [])]);
       for (const key of ['root', 'issue', 'head']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       if (['start', 'settle'].includes(argv[0]) && !args.config) throw new Error(`${usage}\nmissing --config`);
-      console.log(JSON.stringify(progress(argv[0], args)));
+      console.log(JSON.stringify(progress(argv[0], args, checkedState)));
     } else if (['open', 'check-owner', 'launch-claude', 'launch-gpt', 'verify-claude', 'publication-body',
       'publish-gpt', 'publication-claude-begin', 'publication-claude-active', 'publication-claude-end', 'confirm-publication'].includes(command)) {
       const flags = {
@@ -249,7 +253,7 @@ if (isMain(import.meta.url)) {
           mainVideo: args['main-video'], videoOmissionReason: args['video-omission-reason'] })));
       } else if (command === 'launch-claude') {
         if (!args.config) throw new Error(`${usage}\nmissing --config`);
-        console.log(JSON.stringify(await launchClaudeQa(identity, args)));
+        console.log(JSON.stringify(await launchClaudeQa(identity, args, checkedState)));
       } else if (command === 'launch-gpt') {
         for (const key of ['config', 'repo', 'expected', 'issue-file']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
         console.log(JSON.stringify(await launchGptQa(identity, args)));
@@ -261,10 +265,13 @@ if (isMain(import.meta.url)) {
         bodyFile: args['body-file'], attachmentId: args['attachment-id'], downloadedFile: args['downloaded-file'], shipReport: args['ship-report'] })));
     } else if (command === 'publish') {
       // MONO-529 (review 3): expectations and reports of a build, published under the task mutex.
-      allowedFlags(args, ['root', 'issue', 'head', 'scope', 'part', 'file']);
+      allowedFlags(args, ['root', 'issue', 'head', 'scope', 'part', 'file', ...(checkedState ? ['launch-id'] : [])]);
       for (const key of ['root', 'issue', 'head', 'part', 'file']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
-      console.log(JSON.stringify(publishPassFile({ root: path.resolve(args.root), issue: args.issue, head: args.head, scope: args.scope ?? 'task',
-        part: args.part, bytes: fs.readFileSync(args.file) })));
+      const publish = () => publishPassFile({ root: path.resolve(args.root), issue: args.issue, head: args.head, scope: args.scope ?? 'task',
+        part: args.part, ...(checkedState && args.part === 'expected' ? { value: checkedState() }
+          : { bytes: fs.readFileSync(args.file), resumeLaunch: checkedState }) });
+      console.log(JSON.stringify(checkedState && args.part === 'expected' && args.scope === 'project'
+        ? withStateMutex(args.root, publish) : publish()));
     } else if (command === 'polish-remarks') {
       // MONO-522 (U13): open remarks and gate rows of the source tasks, the `remarks` input of the polish pass.
       allowedFlags(args, ['root', 'sources', 'noise-only']);
@@ -288,7 +295,7 @@ if (isMain(import.meta.url)) {
       allowedFlags(args, ['root', 'file', 'expect']);
       for (const key of ['root', 'file', 'expect']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
       if (!/^(0|[1-9][0-9]*)$/.test(args.expect)) throw new Error(`${usage}\n--expect must be the revision read before the refresh`);
-      try { console.log(JSON.stringify(writeHostState(path.resolve(args.root), readJson(args.file), { expect: Number(args.expect) }))); }
+      try { console.log(JSON.stringify(writeHostState(path.resolve(args.root), checkedState ?? readJson(args.file), { expect: Number(args.expect) }))); }
       catch (error) {
         if (error.code !== 'QA_STATE_STALE') throw error;
         console.log(JSON.stringify({ state: 'stale', revision: error.revision })); console.error(error.message); process.exitCode = 2;

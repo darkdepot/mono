@@ -7,7 +7,11 @@ import { syncBuiltinESMExports } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { test } from './test-fixtures/shard.mjs';
 import { atomicJson, processTable } from './runtime.mjs';
+import { createHash } from 'node:crypto';
+import { verifyTree } from './pack-tree.mjs';
 import { installPack } from './pack-install.mjs';
+import { fixtureProduct, registryPath, fixtureGitEnv } from './fixtures/workbench.mjs';
+import { registrations } from './workbench-products.mjs';
 import { restoreWorkbench, workbenchLocation } from './workbench-install.mjs';
 import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS } from './qa-publication.mjs';
 import { openQaPass, publishPassFile, recordStep, settlePass } from './qa-progress.mjs';
@@ -27,7 +31,8 @@ function fixture(t, { qaPublication = false, tagInstaller = false } = {}) {
   });
   const home = path.join(tmp, 'home'), repo = path.join(tmp, 'repo'), root = path.join(tmp, 'products/mono'), bin = path.join(tmp, 'bin');
   for (const dir of [home, repo, root, bin]) fs.mkdirSync(dir, { recursive: true });
-  const env = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: '', CODEX_HOME: path.join(home, '.codex'), PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+  const env = { ...clean, ...fixtureGitEnv, HOME: home, CLAUDE_CONFIG_DIR: '', CODEX_HOME: path.join(home, '.codex'), PATH: `${bin}${path.delimiter}${process.env.PATH}`,
     PACK_FIXTURE: tmp, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
   const git = (...args) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   git('init', '-q');
@@ -1444,6 +1449,7 @@ function workbenchFixture(t) {
   const profiles = ['.claude', '.claude-depot'].map(name => path.join(home, name));
   fs.rmSync(f.profiles[1], { recursive: true });
   addClaudeProfile(f, profiles[1]);
+  atomicJson(registryPath(root), [fixtureProduct(product, 'mono-agent-workflow', 0, 'Mono')]);
   const ready = path.join(root, 'workbench/ready.json');
   const progress = version => path.join(root, 'landing/install/v' + version + '.progress.json');
   Object.assign(f.options, { root, config, home, tag: 'v1.2.0' });
@@ -1466,7 +1472,7 @@ test('Workbench clean install discovers Claude and Depot, admission alone leaves
   assert.equal(ready.mode, 'work');
   assert.equal(ready.version, '1.2.0');
   assert.equal(ready.productRoot, f.product);
-  assert.notEqual(ready.profiles.claude, ready.profiles['claude-depot']);
+  assert.notEqual(ready.products[0].profiles.claude, ready.products[0].profiles['claude-depot']);
   const files = f.profiles.flatMap(dir => fs.readdirSync(path.join(dir, 'agents')).map(name => path.join(dir, 'agents', name)));
   assert.equal(files.length, 68);
   const journal = read(f.progress('1.2.0')).workbench;
@@ -1486,7 +1492,7 @@ test('Workbench clean install discovers Claude and Depot, admission alone leaves
 
 function releaseBundle(f, profile, version) {
   return JSON.parse(execFileSync(process.execPath, [path.join(f.releases['v' + version].folder, 'scripts/workbench-roles.mjs'),
-    '--product', f.product, '--profile', profile, '--hooks', path.join(f.root, 'hooks')], { env: f.env, encoding: 'utf8' }));
+    '--binding', JSON.stringify(registrations(registryPath(f.root))[0]), '--product', f.product, '--profile', profile, '--hooks', path.join(f.root, 'hooks')], { env: f.env, encoding: 'utf8' }));
 }
 
 function checkInstalled(f, version) {
@@ -1498,9 +1504,9 @@ function checkInstalled(f, version) {
     const folder = path.join(f.profiles[index], 'plugins/cache/mono-marketplace/mono', version);
     assert.equal(ready.packRoots[profile], folder);
     const selected = execFileSync(process.execPath, [path.join(folder, 'scripts/workbench-install.mjs')],
-      { env: { ...f.env, HOME: f.home, CLAUDE_CONFIG_DIR: f.profiles[index] }, encoding: 'utf8' }).trim();
+      { cwd: f.product, env: { ...f.env, HOME: f.home, CLAUDE_CONFIG_DIR: f.profiles[index] }, encoding: 'utf8' }).trim();
     assert.equal(selected, ready.packRoots.claude);
-    assert.equal(ready.profiles[profile], bundle.fingerprint);
+    assert.equal(ready.products[0].profiles[profile], bundle.fingerprint);
     assert.equal(fs.readFileSync(bundle.hook.path, 'utf8'), bundle.hook.bytes);
     for (const role of Object.values(bundle.roles)) {
       const file = path.join(f.profiles[index], 'agents', role.name + '.md');
@@ -1704,6 +1710,56 @@ test('Workbench first failure with no rollback tag keeps readiness absent and a 
   checkInstalled(f, '1.2.0');
 });
 
+test('Workbench rollback on a same-tag repeat refreshes the proof of both recovered caches', async t => {
+  const f = workbenchFixture(t);
+  const result = await f.run();
+  assert.equal(result.outcome, 'installed', result.reason);
+  const ready = read(f.ready);
+  const restart = f.host.restartWatcher;
+  let failed = false;
+  f.host.restartWatcher = async (...args) => {
+    if (!failed) {
+      failed = true;
+      throw new Error('stop the repeat');
+    }
+    return restart(...args);
+  };
+  const restored = await f.run();
+  assert.equal(restored.outcome, 'rolled-back', restored.reason);
+  assert.deepEqual(read(f.ready), ready);
+  const { stamps } = read(f.progress('1.2.0')).workbench.release;
+  assert.deepEqual(Object.keys(stamps).sort(), Object.values(ready.packRoots).sort());
+});
+
+test('Workbench rollback to another tag replaces stale file stamps in the active journal', async t => {
+  const f = workbenchFixture(t);
+  const result = await f.run();
+  assert.equal(result.outcome, 'installed', result.reason);
+  const ready = read(f.ready);
+  const active = f.progress('1.2.0');
+  const prior = read(active);
+  prior.workbench.release.stamps = {};
+  atomicJson(active, prior);
+  addRelease(f, '1.3.0');
+  const restart = f.host.restartWatcher;
+  f.host.restartWatcher = async (...args) => {
+    if (args[2].version === '1.3.0') throw new Error('restore both caches');
+    return restart(...args);
+  };
+  const restored = await f.run({ tag: 'v1.3.0' });
+  assert.equal(restored.outcome, 'rolled-back', restored.reason);
+  assert.deepEqual(read(f.ready), ready);
+  const refreshed = read(active);
+  const { tree, algorithm, stamps } = refreshed.workbench.release;
+  for (const folder of Object.values(ready.packRoots)) {
+    const capture = {};
+    verifyTree(folder, { tree: new Map(tree), algorithm }, 'claude', undefined, { capture });
+    assert.deepEqual(stamps[folder], capture);
+  }
+  refreshed.workbench.release.stamps = {};
+  assert.deepEqual(refreshed, prior);
+});
+
 test('Workbench repeat with a late personal edit fails the final read-back and never goes back to an older plugin', async t => {
   const f = workbenchFixture(t);
   const initial = await f.run();
@@ -1886,6 +1942,41 @@ test('Workbench manual upgrade cannot roll back to an incompatible pointer and a
   checkInstalled(f, '1.3.0');
 });
 
+test('Workbench reuses a full tree check only for unchanged files and the same expected hash', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-tree-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'sample');
+  const entry = { mode: '100644', hash: createHash('sha1').update('blob 3\0one').digest('hex') };
+  const expected = { algorithm: 'sha1', tree: new Map([['sample', entry]]) };
+  const check = options => verifyTree(dir, expected, 'claude', undefined, options);
+  const verified = Object.create(null);
+  fs.writeFileSync(file, 'one', { mode: 0o644 });
+  fs.utimesSync(file, 123456, 123456);
+  check({ capture: verified });
+  const read = fs.readFileSync;
+  let reads = 0;
+  try {
+    fs.readFileSync = (name, ...args) => {
+      if (name === file) reads++;
+      return read(name, ...args);
+    };
+    check({ verified });
+    assert.equal(reads, verified.sample ? 0 : 1);
+    const before = reads;
+    check();
+    assert.equal(reads, before + 1);
+    const good = entry.hash;
+    entry.hash = '0'.repeat(40);
+    assert.throws(() => check({ verified }), /content differs/);
+    entry.hash = good;
+    fs.writeFileSync(file, 'two');
+    fs.utimesSync(file, 123456, 123456);
+    assert.throws(() => check({ verified }), /content differs/);
+    fs.renameSync(file, path.join(dir, 'unexpected'));
+    assert.throws(() => check({ verified }), /extra object.*missing/);
+  } finally { fs.readFileSync = read; }
+});
+
 test('Workbench release rereads all installed trees and the active Codex place', async t => {
   const f = workbenchFixture(t);
   const result = await f.run();
@@ -2000,7 +2091,7 @@ test('Workbench rollback keeps original update options for every discovered Clau
     const file = path.join(dir, name), doc = read(file), entry = (doc.extraKnownMarketplaces ?? doc)['mono-marketplace'];
     if (dir === personal) delete entry.source.ref;
     else if (dir === f.profiles[0]) entry.source.ref = 'v1.2.0';
-    else if (name === 'settings.json') entry.autoUpdate = true;
+    else entry.autoUpdate = true;
     atomicJson(file, doc);
     files.push(file);
   }
@@ -2011,6 +2102,11 @@ test('Workbench rollback keeps original update options for every discovered Clau
   const result = await f.run();
   assert.equal(result.outcome, 'rolled-back', result.reason ?? result.outcome);
   assert.deepEqual(files.map(read), saved);
+  f.host.restartWatcher = async () => {};
+  const fixed = await f.run();
+  assert.equal(fixed.outcome, 'installed', fixed.reason);
+  for (const doc of files.map(read))
+    assert.equal((doc.extraKnownMarketplaces ?? doc)['mono-marketplace'].autoUpdate, false);
 });
 
 test('Workbench additional profile must not redirect plugin writes', async t => {
@@ -2073,4 +2169,234 @@ test('Workbench project-only rollback restores the original project before retry
   assert.ok(!fs.existsSync(f.ready));
   f.host.restartWatcher = async () => {};
   assert.equal((await f.run()).outcome, 'installed');
+});
+
+test('Workbench installs three products together, adds a fourth on repeat and checks only the selected pair at launch', async t => {
+  const f = workbenchFixture(t);
+  const registry = registryPath(f.root);
+  const products = read(registry);
+  for (const index of [1, 2, 3]) {
+    const checkout = path.join(f.home, 'owner' + index, 'app');
+    const product = 'demo-' + index;
+    atomicJson(path.join(checkout, '.agents/mono-workflow.config.json'), { projectName: product, linearTeam: 'Cloud House' });
+    products.push(fixtureProduct(checkout, product, index, 'Cloud House', index === 2 ? 'AB' : 'Q'));
+  }
+  Object.assign(products[3], { workspace: products[1].workspace, teamId: products[1].teamId });
+  products[3].probe.project = 'P-Q-24';
+  for (const row of [products[1], products[3]])
+    row.targets = { projectIds: [row.probe.projectId], standaloneIssueIds: [], initiativeIds: [] };
+  const clone = path.join(f.home, '.linear/local-coding-worker/worktrees/app');
+  execFileSync('git', ['clone', '-q', products[1].productRoot, clone], { env: fixtureGitEnv });
+  execFileSync('git', ['-C', clone, 'remote', 'set-url', 'origin', 'git@github.com:sample-1/app.git'], { env: fixtureGitEnv });
+  products[1].copies.push(clone);
+  // This branch's settings must never become the source of permissions.
+  atomicJson(path.join(clone, '.agents/mono-workflow.config.json'), { projectName: 'demo-2', linearTeam: 'Other' });
+  const paused = path.join(path.dirname(f.root), 'demo-2', 'control.json');
+  atomicJson(paused, { state: 'idle', halt: true, reason: 'build' });
+  atomicJson(path.join(path.dirname(paused), 'workers.json'), {});
+  f.options.watcherConfigs = { [path.dirname(paused)]: path.join(products[2].productRoot, '.agents/mono-workflow.config.json') };
+  atomicJson(registry, products.slice(0, 3));
+  const first = await f.run();
+  assert.equal(first.outcome, 'installed', first.reason);
+  const initial = read(f.ready);
+  assert.equal(initial.products.length, 3);
+  atomicJson(registry, products);
+  const result = await f.run();
+  assert.equal(result.outcome, 'installed', result.reason);
+  const ready = read(f.ready);
+  assert.deepEqual(ready.products.slice(0, 3), initial.products);
+  assert.equal(ready.products.length, 4);
+  assert.equal(releaseCheck(f, result).status, 0);
+  assert.deepEqual(read(paused), { state: 'idle', halt: true, reason: 'build' });
+  for (const dir of f.profiles) {
+    const names = fs.readdirSync(path.join(dir, 'agents'));
+    assert.equal(names.length, 136);
+    for (const { product } of products)
+      assert.equal(names.filter(n => n.startsWith('mono-' + product + '-wb-')).length, 34);
+  }
+  const select = cwd => spawnSync(process.execPath, [path.join(ready.packRoot, 'scripts/workbench-install.mjs')],
+    { cwd, env: f.env, encoding: 'utf8' });
+  const child = path.join(f.home, 'new-chat');
+  execFileSync('git', ['-C', clone, 'worktree', 'add', '-q', '--detach', child, 'HEAD'], { env: fixtureGitEnv });
+  for (const dir of [clone, ...products.map(row => row.productRoot), child, clone]) {
+    const run = select(dir);
+    assert.equal(run.status, 0, run.stderr);
+  }
+  const { stamps } = read(f.progress('1.2.0')).workbench.release;
+  assert.deepEqual(Object.keys(stamps).sort(), Object.values(ready.packRoots).sort());
+  const installed = path.join(ready.packRoots['claude-depot'], 'scripts/workbench.mjs');
+  const priorStat = fs.statSync(installed), bytes = fs.readFileSync(installed);
+  const altered = Buffer.from(bytes);
+  altered[0] ^= 1;
+  fs.writeFileSync(installed, altered);
+  fs.utimesSync(installed, priorStat.atime, priorStat.mtime);
+  assert.match(select(clone).stderr, /content differs/);
+  fs.writeFileSync(installed, bytes);
+  assert.equal(select(clone).status, 0);
+  const depotName = fs.readdirSync(path.join(f.profiles[1], 'agents'))
+    .find(name => name.startsWith('mono-demo-1-wb-') && name.endsWith('-handoff.md')).slice(0, -3);
+  for (const dir of [child, clone]) {
+    const shadow = path.join(dir, '.claude/agents/override.md');
+    fs.mkdirSync(path.dirname(shadow), { recursive: true });
+    fs.writeFileSync(shadow, '---\nname: ' + depotName + '\n---\n');
+    assert.equal(select(dir).status, 1);
+    if (dir === clone) assert.equal(releaseCheck(f, result).status, 1);
+    assert.equal(select(products[2].productRoot).status, 0);
+    fs.unlinkSync(shadow);
+  }
+  const otherRegistry = path.join(f.profiles[1], 'plugins/installed_plugins.json');
+  const current = read(otherRegistry);
+  const shadowed = structuredClone(current);
+  shadowed.plugins['mono@mono-marketplace'].push({ scope: 'project', projectPath: child, version: '0.0.0' });
+  atomicJson(otherRegistry, shadowed);
+  assert.equal(select(child).status, 1);
+  assert.equal(select(clone).status, 0);
+  atomicJson(otherRegistry, current);
+  const changed = path.join(products[2].productRoot, '.agents/mono-workflow.config.json');
+  atomicJson(registry, products.filter(row => row !== products[2]));
+  const misdirected = await f.run({ watcherConfigs: { [path.dirname(paused)]: f.options.config } });
+  assert.match(misdirected.reason, /watcher config does not match/);
+  assert.deepEqual(read(paused), { state: 'idle', halt: true, reason: 'build' });
+  atomicJson(registry, products.map(row => row !== products[2] ? row : { ...row, workspace: 'new-space' }));
+  assert.match((await f.run()).reason, /другой владелец/);
+  atomicJson(registry, products);
+  assert.deepEqual(read(f.ready), ready);
+  const original = read(changed);
+  atomicJson(changed, { ...original, linearTeam: 'renamed' });
+  assert.equal(select(products[2].productRoot).status, 1);
+  assert.equal(select(products[1].productRoot).status, 0);
+  assert.equal(select(clone).status, 0);
+  assert.equal(select(products[3].productRoot).status, 0);
+  assert.equal(releaseCheck(f, result).status, 1);
+  atomicJson(changed, original);
+  const missing = path.join(f.profiles[1], 'agents', fs.readdirSync(path.join(f.profiles[1], 'agents'))
+    .find(n => n.startsWith('mono-demo-1-wb-') && n.endsWith('-qa.md')));
+  fs.unlinkSync(missing);
+  assert.equal(select(clone).status, 1);
+  assert.equal(select(products[2].productRoot).status, 0);
+  assert.equal((await f.run()).outcome, 'installed');
+  assert.equal(select(clone).status, 0);
+  execFileSync('git', ['-C', clone, 'remote', 'set-url', 'origin', 'git@github.com:sample-2/app.git'], { env: fixtureGitEnv });
+  assert.equal(select(clone).status, 1);
+  assert.equal(select(products[2].productRoot).status, 0);
+  assert.equal(select(path.dirname(clone)).status, 1);
+});
+
+test('Workbench restores the single-product 0.73.0 pointer, both caches and legacy files after a failed upgrade', async t => {
+  const f = workbenchFixture(t);
+  // The old tagged CLI had no binding argument and returned a single bundle.
+  // Keep this fixture independent of git tags and private release constants.
+  fs.unlinkSync(path.join(f.repo, 'scripts/workbench-products.mjs'));
+  fs.writeFileSync(path.join(f.repo, 'scripts/workbench-roles.mjs'), `
+import path from 'node:path';
+import { parseArgs } from 'node:util';
+const { values } = parseArgs({ options: { product: {type:'string'}, profile: {type:'string'}, hooks: {type:'string'} } });
+const fingerprint = (values.profile === 'claude' ? 'a' : 'b').repeat(64);
+const name = 'mono-mono-wb-' + fingerprint.slice(0, 20) + '-handoff';
+const hook = { path: path.join(values.hooks, fingerprint, 'stage-helper-hook.mjs'), bytes: 'legacy ' + values.profile };
+console.log(JSON.stringify({ productRoot: values.product, version: '0.73.0', mode: 'work', profile: values.profile,
+  fingerprint, hook, roles: { handoff: { name, bytes: 'legacy ' + name } } }));
+`);
+  addRelease(f, '0.73.0');
+  const legacy = await f.run({ tag: 'v0.73.0' });
+  assert.equal(legacy.outcome, 'installed', legacy.reason);
+  const prior = fs.readFileSync(f.ready);
+  const { profiles, products } = read(f.ready);
+  assert.equal(products, undefined);
+  assert.deepEqual(profiles, { claude: 'a'.repeat(64), 'claude-depot': 'b'.repeat(64) });
+  const first = f.host.restartWatcher;
+  f.host.restartWatcher = async (...args) => {
+    if (args[2].version === '1.2.0') {
+      assert.ok(read(f.ready).products.length);
+      throw new Error('stop after switch');
+    }
+    return first(...args);
+  };
+  for (let retry = 0; retry < 2; retry++) {
+    const restored = await f.run();
+    assert.equal(restored.outcome, 'rolled-back', restored.reason);
+    assert.match(restored.reason, /stop after switch/);
+    assert.deepEqual(fs.readFileSync(f.ready), prior);
+    assert.ok(restored.places.every(place => place.verified && place.actual === '0.73.0'));
+    for (const [i, key] of ['claude', 'claude-depot'].entries()) {
+      const name = 'mono-mono-wb-' + profiles[key].slice(0, 20) + '-handoff';
+      const agents = path.join(f.profiles[i], 'agents');
+      assert.deepEqual(fs.readdirSync(agents), [name + '.md']);
+      assert.equal(fs.readFileSync(path.join(agents, name + '.md'), 'utf8'), 'legacy ' + name);
+    }
+  }
+  f.host.restartWatcher = first;
+  const registry = registryPath(f.root);
+  const original = read(registry);
+  const dir = path.join(f.home, 'second');
+  atomicJson(path.join(dir, '.agents/mono-workflow.config.json'), { projectName: 'second', linearTeam: 'Cloud House' });
+  const second = fixtureProduct(dir, 'second', 2);
+  atomicJson(registry, [...original, second]);
+  const updated = await f.run();
+  assert.equal(updated.outcome, 'installed', updated.reason);
+  checkInstalled(f, '1.2.0');
+  const watcher = path.join(path.dirname(f.root), second.product);
+  atomicJson(path.join(watcher, 'workers.json'), {});
+  atomicJson(path.join(watcher, 'control.json'), { state: 'idle', halt: true });
+  const originalConfig = path.join(dir, '.agents/mono-workflow.config.json');
+  const settings = read(originalConfig);
+  atomicJson(originalConfig, { ...settings, projectName: 'another' });
+  assert.match((await f.run({ tag: 'v0.73.0' })).reason, /watcher config does not match/);
+  atomicJson(originalConfig, settings);
+  execFileSync('git', ['-C', dir, 'remote', 'set-url', 'origin', 'git@github.com:other/app.git'], { env: fixtureGitEnv });
+  assert.match((await f.run({ tag: 'v0.73.0' })).reason, /не подтверждена копия/);
+  execFileSync('git', ['-C', dir, 'remote', 'set-url', 'origin', 'git@github.com:' + second.repository + '.git'], { env: fixtureGitEnv });
+  const downgrade = await f.run({ tag: 'v0.73.0' });
+  assert.equal(downgrade.outcome, 'installed', downgrade.reason);
+  assert.equal(read(path.join(watcher, 'control.json')).halt, true);
+  assert.deepEqual(fs.readFileSync(f.ready), prior);
+  atomicJson(registry, [...original, { ...second, workspace: 'other-space' }]);
+  assert.match((await f.run()).reason, /другой владелец/);
+  atomicJson(path.join(dir, '.agents/mono-workflow.config.json'), { projectName: 'replacement', linearTeam: 'Cloud House' });
+  atomicJson(registry, [...original, { ...second, product: 'replacement' }]);
+  assert.match((await f.run()).reason, /занят другим продуктом/);
+  fs.renameSync(dir, dir + '-old');
+  execFileSync('git', ['clone', '-q', original[0].productRoot, dir], { env: fixtureGitEnv });
+  execFileSync('git', ['-C', dir, 'remote', 'set-url', 'origin', 'git@github.com:' + original[0].repository + '.git'], { env: fixtureGitEnv });
+  atomicJson(registry, [{ ...original[0], copies: [dir] }]);
+  assert.match((await f.run()).reason, /копия занимает постоянный корень/);
+  assert.deepEqual(fs.readFileSync(f.ready), prior);
+});
+
+test('Workbench reserves installer state and refuses rollback until the old independent copy is restored', async t => {
+  const f = workbenchFixture(t);
+  const registry = registryPath(f.root);
+  const [owner] = read(registry);
+  const impostor = path.join(f.home, 'other-owner');
+  atomicJson(path.join(impostor, '.agents/mono-workflow.config.json'), { projectName: owner.product, linearTeam: owner.teamName });
+  atomicJson(registry, [fixtureProduct(impostor, owner.product, 5, owner.teamName)]);
+  const refused = await f.run();
+  assert.match(refused.reason, /владельца состояния/);
+  assert.equal(fs.existsSync(f.ready), false);
+
+  const clone = path.join(f.home, 'independent');
+  execFileSync('git', ['clone', '-q', owner.productRoot, clone], { env: fixtureGitEnv });
+  execFileSync('git', ['-C', clone, 'remote', 'set-url', 'origin', 'git@github.com:' + owner.repository + '.git'], { env: fixtureGitEnv });
+  atomicJson(registry, [{ ...owner, copies: [clone] }]);
+  const initial = await f.run();
+  assert.equal(initial.outcome, 'installed', initial.reason);
+  addRelease(f, '1.3.0');
+  const restart = f.host.restartWatcher;
+  f.host.restartWatcher = async (...args) => {
+    if (args[2].version === '1.3.0') {
+      fs.renameSync(clone, clone + '-moved');
+      throw new Error('after switch');
+    }
+    return restart(...args);
+  };
+  const upgrade = () => f.run({ tag: 'v1.3.0' });
+  const failed = await upgrade();
+  assert.equal(failed.outcome, 'stopped', failed.reason);
+  assert.match(failed.reason, /after switch.*полную установку/);
+  assert.equal(read(f.progress('1.3.0')).outcome, undefined);
+  fs.renameSync(clone + '-moved', clone);
+  f.host.restartWatcher = restart;
+  const repaired = await upgrade();
+  assert.equal(repaired.outcome, 'installed', repaired.reason);
+  assert.equal(releaseCheck(f, repaired, '1.3.0').status, 0);
 });

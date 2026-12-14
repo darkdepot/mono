@@ -135,7 +135,12 @@ function checkDefinition(options, route, workbench) {
         !/^[A-Za-z][\w-]*(?:,\s*[A-Za-z][\w-]*)*$/u.test(fields.get('tools') ?? ''))) {
       throw new Error('тестировщику нужен точный список инструментов хоста без новых подключений и разрешений');
     }
-    if (options.role === 'qa') requireQaLinearTools(fields);
+    if (options.role === 'qa') {
+      // checkLaunch has already matched the complete installed definition.
+      if (workbench && options.probe) {
+        if (fields.get('tools') !== 'Read') throw new Error('в частной пробе QA доступно только чтение определения');
+      } else requireQaLinearTools(fields);
+    }
     const started = Date.parse(options['session-started']);
     if (!Number.isFinite(started) || stat.mtimeMs >= started) {
       throw new Error('нет подтверждения, что определение загружено в этой сессии');
@@ -146,10 +151,19 @@ function checkDefinition(options, route, workbench) {
 }
 
 export async function prepareAgentLaunch(options, probes = {}) {
+  let workbench = options.probe || wbName(options.name) || options.session !== undefined;
+  if (!workbench) {
+    try { workbench = hostKind() === 'workbench'; }
+    catch (error) { throw diagnostic(options.role, error); }
+  }
+  // Never run a provider probe using a config from an untrusted branch.
+  if (workbench) checkLaunch(options);
   const route = agentRoute(options);
   if (options.expectedEngine && route.engine !== options.expectedEngine)
     reject(options.role, route, `этот запуск требует модель ${options.expectedEngine === 'codex' ? 'GPT' : 'Claude'}`);
   const mode = launchMode(options, route);
+  const voice = options.role === 'second-voice' && options.host === 'claude-code' && !options.probe;
+  if (workbench && !voice && mode !== 'claude-agent') reject(options.role, route, 'Workbench требует установленную роль Claude');
   const forcedEffort = (probes.env ?? process.env).CLAUDE_CODE_EFFORT_LEVEL;
   if (options.role === 'qa' && mode === 'claude-agent' && forcedEffort && forcedEffort !== route.effort) {
     reject(options.role, route, `CLAUDE_CODE_EFFORT_LEVEL задаёт ${forcedEffort}, ожидалось ${route.effort}`);
@@ -158,12 +172,8 @@ export async function prepareAgentLaunch(options, probes = {}) {
   if (checks.errors.length) throw new Error(checks.errors.join('\n'));
   if (checks.warnings.length) throw new Error(checks.warnings.join('\n'));
   if (!isDeepStrictEqual(agentRoute(options), route)) reject(options.role, route, 'маршрут изменился во время проверки. Проверьте запуск заново');
+  if (workbench && voice) checkLaunch(options);
   if (mode === 'claude-agent') {
-    let workbench = wbName(options.name) || options.session !== undefined;
-    if (!workbench) {
-      try { workbench = hostKind() === 'workbench'; }
-      catch (error) { throw diagnostic(options.role, error); }
-    }
     if (workbench) checkLaunch(options, route);
     checkDefinition(options, route, workbench);
   }
@@ -441,6 +451,7 @@ function scoutPermissions(kind, configFile) {
 }
 
 export async function runClaudeScout(options) {
+  if (options.role !== 'scout') throw new Error('scout: для запуска нужна роль разведчика');
   const route = await prepareAgentLaunch(options);
   const { kind } = options;
   if (route.mode !== 'claude-cli') reject(route.role, route, 'для этой роли используйте ' + route.mode);
@@ -802,7 +813,7 @@ async function main(argv) {
   const flags = ['role', 'host', 'kind', 'config', 'definition', 'name', 'session-started', 'log', 'transcript', 'turn', 'prompt', 'task', 'mcp-config', 'author-family'];
   flags.push('session', 'target', 'read', 'caller', 'work-started', 'round', 'round-limit', 'delivery-root', 'delivery-issue');
   const { values } = parseArgs({ args, options: { ...Object.fromEntries(flags.map(flag => [flag, { type: 'string' }])),
-    delegated: { type: 'boolean' }, native: { type: 'boolean' } } });
+    probe: { type: 'boolean' }, delegated: { type: 'boolean' }, native: { type: 'boolean' } } });
   const options = { ...values, file: values.config };
   switch (command) {
     case 'render': {

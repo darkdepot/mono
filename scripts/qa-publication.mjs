@@ -4,7 +4,7 @@ import path from 'node:path';
 import { atomicJson, syncDir, tryDescriptorLock } from './runtime.mjs';
 import { QA_MARKER, reportCertificate, validateQaCertificate } from './qa-certificate.mjs';
 import { after } from './workbench.mjs';
-import { wbName } from './workbench-host.mjs';
+import { root as installerState, wbName } from './workbench-host.mjs';
 import { verifyClaudeQaPassLog } from './qa-claude-verification.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
 import { openPassReason } from './qa-progress.mjs';
@@ -76,11 +76,21 @@ function checkVideoPlan(launch, dir) {
     && launch.videoOmissionReason === null, 'a behavior pass requires an absolute main video path in the pass folder');
 }
 
-function checkLaunch(launch, { issue, head, scope }, dir) {
+function checkLaunch(launch, { issue, head, scope }, dir, historical = false) {
   need(typeof launch?.id === 'string' && RUN_ID.test(launch.id) && launch.issue === issue && launch.head === head
     && launch.scope === scope && launch.role === 'qa' && ['gpt', 'claude'].includes(launch.family)
     && text(launch.model) && text(launch.effort), 'invalid QA launch record');
   need(launch.agent === undefined || (launch.family === 'claude' && text(launch.agent)), 'invalid Claude QA agent');
+  if (launch.workbench || wbName(launch.agent)) {
+    const state = path.resolve(dir, '../../..');
+    // 0.73.0 only installed Workbench QA in the installer's own state.
+    // This exception is for reading completed evidence, never for opening,
+    // continuing or confirming a publication.
+    const legacy = historical && state === installerState && launch.workbench &&
+      !Object.hasOwn(launch.workbench, 'root') && /^mono-mono-wb-[a-f0-9]{20}-qa$/.test(launch.agent);
+    need(wbName(launch.agent) && (legacy || launch.workbench?.root === state) &&
+      launch.workbench.order?.target?.issue === issue, 'Workbench: другое состояние или поручение QA');
+  }
   checkVideoPlan(launch, dir);
 }
 
@@ -112,11 +122,13 @@ function checkReportLaunch(report, launch) {
   }
 }
 
-export function readQaLaunch({ root, issue, head, scope, launchId }) {
+export const readQaLaunch = identity => readLaunch(identity, false);
+
+function readLaunch({ root, issue, head, scope, launchId }, historical) {
   const paths = files(root, issue, head, scope);
   const launch = readOptional(paths.launch);
   need(launch && launch.id === launchId, 'QA: id не совпадает с текущей записью запуска');
-  checkLaunch(launch, { issue, head, scope }, paths.dir);
+  checkLaunch(launch, { issue, head, scope }, paths.dir, historical);
   return launch;
 }
 
@@ -399,7 +411,7 @@ export function verifyQaCommentPublication({ root, issue, commentId, body }) {
     }
     try {
       const identity = { root, issue, head, scope, launchId: confirmation.launchId };
-      const launch = readQaLaunch(identity);
+      const launch = readLaunch(identity, true);
       checkReportLaunch(JSON.parse(reportText), launch);
       if (launch.agent) requireConfirmedClaudeVerification(identity, launch, files(root, issue, head, scope).dir, confirmation);
       return;
@@ -493,7 +505,7 @@ export function requireQaPublication({ root, issue, head, scope, report, bytes, 
     const launch = readOptional(paths.launch);
     const hashes = reportPublicationDigests(report, bytes);
     if (launch) {
-      checkLaunch(launch, { issue, head, scope }, paths.dir);
+      checkLaunch(launch, { issue, head, scope }, paths.dir, true);
       checkReportLaunch(report, launch);
       const confirmation = readOptional(paths.confirmation);
       need(confirmation?.launchId === launch.id && text(confirmation.commentId)

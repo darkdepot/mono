@@ -8,24 +8,49 @@ import { pathToFileURL } from 'node:url';
 import { once } from 'node:events';
 import { execFile, spawnSync } from 'node:child_process';
 import test from 'node:test';
+import { createHash } from 'node:crypto';
+import { digest } from './runtime.mjs';
+import { fixtureProduct, registryPath, fixtureGitEnv } from './fixtures/workbench.mjs';
+import { registrations, selectProduct } from './workbench-products.mjs';
+import { qaHistory, timeline } from './workbench-log.mjs';
 import { linearScope } from './workbench-linear.mjs';
-import { definitionParts } from './agent-launch.mjs';
 import { buildWorkbenchRoles } from './workbench-roles.mjs';
+import { definitionParts } from './agent-launch.mjs';
 import { hostKind, workerDir, executable } from './workbench-host.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
 import { publishPassFile, settlePass } from './qa-progress.mjs';
 import { formatQaPublication } from './qa-publication.mjs';
-import { CONFIG_FILE, readGateConfig } from './settings.mjs';
+import { CONFIG_FILE, readGateConfig, packDefaults } from './settings.mjs';
 
 const shellWord = value => "'" + value.split("'").join("'\\''") + "'";
-const pack = path.resolve(import.meta.dirname, '..');
+// Use separate release trees so that every hook checks the real package
+// reader, even on an unfinished working tree.
+const releaseDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wb-pack-')));
+test.after(() => fs.rmSync(releaseDir, { recursive: true, force: true }));
+const pack = path.join(releaseDir, 'claude');
+const depot = path.join(releaseDir, 'claude-depot');
+for (const name of ['scripts', 'agents', 'templates', 'VERSION', 'references/qa-recipes.md']) {
+  fs.cpSync(path.resolve(import.meta.dirname, '..', name), path.join(pack, name), { recursive: true,
+    filter: file => !['fixtures', 'test-fixtures'].includes(path.basename(file)) && !file.endsWith('.test.mjs') });
+}
+fs.cpSync(pack, depot, { recursive: true });
+const tree = fs.readdirSync(pack, { recursive: true }).map(file => {
+  const full = path.join(pack, file);
+  const stat = fs.statSync(full);
+  if (stat.isDirectory()) return [file, { mode: '040000' }];
+  const data = fs.readFileSync(full);
+  return [file, { mode: stat.mode & 0o100 ? '100755' : '100644',
+    hash: createHash('sha1').update('blob ' + data.length + '\0').update(data).digest('hex') }];
+});
+
 const wb = path.join(pack, 'scripts/workbench.mjs');
-const team = '5042d156-099a-4bcd-8880-447b1dea2ebe';
-const project = 'b99a8e08-71b8-4e1a-b27a-6b7c3223cef0';
+const team = '00000000-0000-4000-a000-000000000010';
+const project = '00000000-0000-4000-b000-000000000001';
+const binding = { teamId: team, teamKey: 'Q', workspace: 'test-space' };
 const issue = '00000000-0000-4000-b000-000000000002';
 const other = '00000000-0000-4000-b000-000000000003';
-const record = { id: 'P-MONO-414', uuid: project, url: 'https://linear.app/darkdepot/project/demo', teams: [{ id: team }] };
-const task = { id: 'MONO-1', uuid: issue, projectId: project, teamId: team, url: 'https://linear.app/darkdepot/issue/MONO-1' };
+const record = { id: 'P-Q-23', uuid: project, url: 'https://linear.app/test-space/project/demo', teams: [{ id: team }] };
+const task = { id: 'Q-1', uuid: issue, projectId: project, teamId: team, url: 'https://linear.app/test-space/issue/Q-1' };
 const linear = 'mcp__linear__';
 const session = '00000000-0000-4000-b000-000000000004';
 const write = (file, value) => {
@@ -52,40 +77,62 @@ const listing = addedTypes => ({ type: 'attachment', attachment: { type: 'agent_
 const original = content => ({ type: 'user', rowSource: 'recorded', message: { content } });
 const notice = content => ({ type: 'user', rowSource: 'harness', isMeta: true, message: { content } });
 
-function fixture(t, profile, id = 'handoff', mode = 'work', create = false) {
+function fixture(t, profile, id = 'handoff', mode = 'work', create = false, product = 'demo', targets) {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono809-')));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const cwd = path.join(home, '.linear/local-coding-worker/worktrees/mono');
-  const root = path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+  const shared = mode === 'probe' ? path.join(home, '.mono-agent-workflow/workbench-probes', digest(pack))
+    : path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
+  const pointer = path.join(shared, 'workbench/ready.json');
+  const root = path.join(path.dirname(shared), product);
+  fs.mkdirSync(root, { recursive: true });
   const configDir = path.join(home, '.' + profile);
-  const file = write(path.join(cwd, CONFIG_FILE), { projectName: 'Mono Agent Workflow', linearTeam: 'Mono',
+  const file = write(path.join(cwd, CONFIG_FILE), { projectName: product, linearTeam: 'Cloud House',
     qa: { mode: 'terminal', install: [], start: 'node --version', ready: { command: 'pwd', identity: 'QA copy' },
       data: { source: 'synthetic', description: 'QA fixture' }, forbiddenActions: ['external writes'] } });
+  const [binding] = registrations(write(registryPath(shared), [{ ...fixtureProduct(cwd, product), targets }]), mode);
   const profiles = {};
   let bundle;
   for (const p of ['claude', 'claude-depot']) {
-    const build = buildWorkbenchRoles({ productRoot: cwd, profile: p, hookRoot: path.join(root, 'hooks'), mode });
+    const build = buildWorkbenchRoles({ productRoot: cwd, binding, profile: p, hookRoot: path.join(shared, 'hooks'), mode });
     profiles[p] = build.fingerprint;
     if (p === profile) bundle = build;
-    else if (mode === 'work') {
+    else {
       installed(build.hook.path, build.hook.bytes);
       for (const role of Object.values(build.roles))
         installed(path.join(home, '.' + p, 'agents', role.name + '.md'), role.bytes);
     }
   }
   const { roles, hook, version } = bundle;
-  const ready = { productRoot: cwd, mode, profiles, packRoot: pack, version };
-  const pointer = write(path.join(root, 'workbench/ready.json'), ready);
+  const ready = { productRoot: cwd, mode, products: [{ binding, profiles }], packRoot: pack, version };
+  if (mode === 'work') {
+    const sha = '1'.repeat(40), codex = path.join(home, '.codex');
+    ready.packRoots = { claude: pack, 'claude-depot': depot };
+    const places = Object.entries(ready.packRoots).map(([name, folder]) => {
+      const place = path.join(home, '.' + name);
+      const source = { source: 'github', repo: 'darkdepot/mono', ref: 'v' + version };
+      write(path.join(place, 'settings.json'), { extraKnownMarketplaces: { 'mono-marketplace': { source } } });
+      write(path.join(place, 'plugins/known_marketplaces.json'), { 'mono-marketplace': { source } });
+      write(path.join(place, 'plugins/installed_plugins.json'), { plugins: { 'mono@mono-marketplace': [
+        { version, gitCommitSha: sha, installPath: folder, scope: 'user' }] } });
+      return { place, kind: 'claude', actual: version, verified: true, folders: [folder] };
+    });
+    places.push({ place: codex, kind: 'codex', actual: version, verified: true, folders: [codex] });
+    const baseline = path.join(shared, 'landing/install/v' + version);
+    write(baseline + '.json', { version, sha });
+    write(baseline + '.progress.json', { outcome: 'installed', places,
+      workbench: { active: ready, codex, release: { tree, algorithm: 'sha1' } } });
+  }
   const definition = role => path.join(configDir, 'agents', roles[role].name + '.md');
   const started = new Date(Date.now() - 1000).toISOString();
   function installed(file, content) {
-    write(file, content);
+    write(file, file === pointer ? JSON.stringify(content, null, 2) + '\n' : content);
     fs.utimesSync(file, 1, 1);
   }
   installed(pointer, ready);
   installed(hook.path, hook.bytes);
   for (const role of Object.keys(roles)) installed(definition(role), roles[role].bytes);
-  const login = write(path.join(home, 'login'), '#!/bin/sh\necho \'{"loggedIn":true,"authMethod":"claude.ai"}\'\n');
+  const login = write(path.join(home, 'login'), '#!/bin/sh\nif test "$1" = login; then echo "Logged in using ChatGPT"; else echo \'{"loggedIn":true,"authMethod":"claude.ai"}\'; fi\n');
   fs.chmodSync(login, 0o700);
   // Substitute only the process table, outside the shipping code. The CLI,
   // filesystem, exact generated shell command and proof readers are real.
@@ -98,6 +145,12 @@ import child from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 const original = child.execFileSync;
 child.execFileSync = (bin, ...args) => {
+  if (process.env.WB_FIXTURE_RETIRE && bin === 'ps') {
+    const start = 'Sun Dec 13 10:00:00 2026';
+    if (args[0].includes('lstart=')) return start;
+    if (args[0].includes('pid=,command=')) return process.pid + ' node';
+    return process.pid + ' 1 ' + process.pid + ' S 501 ' + start;
+  }
   if (bin === 'ps' && args[0].includes('lstart=') && args[1].env.TZ === 'UTC') return 'Sun Dec 13 10:00:00 2026';
   if (bin !== '/bin/ps') return original(bin, ...args);
   if (args[0][1] === '98765001') return '98765002 claude';
@@ -106,27 +159,29 @@ child.execFileSync = (bin, ...args) => {
 };
 syncBuiltinESMExports();
 `);
-  const env = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: configDir, CLAUDE_SESSION_ID: session,
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+  const env = { ...clean, HOME: home, CLAUDE_CONFIG_DIR: configDir, CLAUDE_SESSION_ID: session,
     NODE_OPTIONS: '--import=' + pathToFileURL(stub).href, MONO_LOGIN_PROBE_BIN: login, CLAUDE_CODE_EFFORT_LEVEL: '', CLAUDE_CODE_SUBAGENT_MODEL: '' };
-  const options = input => ({ cwd, env, encoding: 'utf8', input: input && JSON.stringify(input), timeout: 12000 });
-  const run = (args, input) => spawnSync(process.execPath, args, options(input));
+  const options = input => ({ cwd, env, encoding: 'utf8', input: input && JSON.stringify(input), timeout: 16000 });
+  const run = (args, input) => spawnSync(process.execPath,
+    mode === 'probe' && args[0] === wb ? [...args, '--probe'] : args, options(input));
   const projectDir = path.join(configDir, 'projects', cwd.replace(/[^a-zA-Z0-9]/gu, '-'));
   const main = path.join(projectDir, session + '.jsonl');
   const base = agent => path.join(projectDir, session, 'subagents', 'agent-' + agent);
   const target = create ? { create: true } : { projectId: project, project: record.id,
-    ...(id === 'qa' ? { issue: task.id, issueId: issue } : {}) };
+    ...(id === 'qa' && mode === 'work' ? { issue: task.id, issueId: issue } : {}) };
   const order = { target, read: 'read' };
   const before = ['--session', session, '--target', JSON.stringify(target), '--read', order.read];
   const role = roles[id];
   const tools = role => role.tools.filter(tool => tool.startsWith('mcp__'));
   const parentTools = [...new Set([linear + 'get_project', ...tools(role)])];
-  const read = create ? use('read', linear + 'get_team', { query: 'MONO' }) : use('read', linear + 'get_project', { query: record.id });
-  const response = create ? { key: 'MONO', id: team } : record;
+  const read = create ? use('read', linear + 'get_team', { query: 'Q' }) : use('read', linear + 'get_project', { query: record.id });
+  const response = create ? { key: 'Q', id: team } : record;
   const call = use('launch', 'Agent', { subagent_type: role.name, prompt: 'mono-workbench ' + JSON.stringify(order) });
   const parent = [listing([role.name]), delta(parentTools), delta(['mcp__claude_ai_Linear__get_project']), read, answer('read', response)];
   const initial = [delta(tools(role)), delta([]), listing(role.helpers)];
   const agent = 'a1';
-  const child = id === 'qa' ? [...initial] : [original(call.input.prompt), ...initial];
+  const child = id === 'qa' && mode === 'work' ? [...initial] : [original(call.input.prompt), ...initial];
   const logs = (events, agentId, entry = role) => events.map(part => JSON.stringify({
     sessionId: session, cwd, agentId, timestamp: part.timestamp ?? started,
     ...(part.type === 'tool_use' ? { type: 'assistant', effort: entry.effort,
@@ -144,7 +199,7 @@ syncBuiltinESMExports();
     const cmd = JSON.parse(definitionParts(name.bytes).fields.get('hooks')).PreToolUse.at(-1).hooks[0].command;
     // Run the exact generated hook from a private script. Neither the
     // temporary directory nor tool arguments become shell source via -c.
-    assert.match(name.name, /^mono-mono-wb-[a-z0-9-]+$/);
+    assert.ok(name.name.startsWith('mono-' + product + '-wb-'));
     assert.equal(cmd, 'node ' + shellWord(hook.path) + ' --workbench ' + name.name + ' || exit 2');
     const script = write(path.join(home, 'pre-tool-use.sh'), cmd + '\n');
     return spawnSync('/bin/sh', [script], options({ session_id: session, transcript_path: main, cwd, hook_event_name: 'PreToolUse',
@@ -174,11 +229,47 @@ syncBuiltinESMExports();
     }
     sync();
   }
-  return { cwd, root, file, sessionFile, registration, definition, roles, role, started, run, parent, child, main, meta, sync, call, logs,
+  return { cwd, root, shared, binding, file, sessionFile, registration, definition, roles, role, started, run, parent, child, main, meta, sync, call, logs,
     agent, base, before, launch, after, finish, hookRun, action, stats, installed, ready, pointer, env };
 }
 
 for (const profile of ['claude', 'claude-depot']) {
+  test(profile + ' shared team refuses a real sibling assignment in work mode before launch, hook and parent write', t => {
+    const targets = { projectIds: [project], standaloneIssueIds: [issue], initiativeIds: [] };
+    const f = fixture(t, profile, 'handoff', 'work', false, 'demo', targets);
+    ok(f.launch());
+    const sibling = { ...record, id: 'P-Q-24', uuid: other };
+    const order = { target: { project: sibling.id, projectId: other }, read: 'sibling' };
+    f.parent.push(use('sibling', linear + 'get_project', { query: sibling.id }), answer('sibling', sibling));
+    f.before[3] = JSON.stringify(order.target);
+    f.before[5] = order.read;
+    f.sync();
+    refused(f.launch(), /targets/, 1);
+    refused(f.run([wb, 'before', ...f.before, '--tool', linear + 'save_issue'],
+      { project: other, team, title: 'foreign task' }), /targets/, 1);
+    f.call.input.prompt = 'mono-workbench ' + JSON.stringify(order);
+    f.child[0] = original(f.call.input.prompt);
+    f.parent.push(f.call);
+    f.action(use('wrong', linear + 'get_project', { query: sibling.id }), null, /targets/);
+    assert.equal(f.stats.writes, 0);
+  });
+
+  test(profile + ' private QA probe reads its own definition without requesting issue access', t => {
+    const f = fixture(t, profile, 'qa', 'probe');
+    const started = ok(f.launch());
+    const check = (...args) => f.run([path.join(pack, 'scripts/agent-launch.mjs'), 'check',
+      '--host', 'claude-code', '--role', 'qa', '--delegated', '--config', f.file, '--name', started.name,
+      '--definition', started.definition, '--session-started', started.started, ...f.before, ...args]);
+    assert.equal(ok(check('--probe')).mode, 'claude-agent');
+    assert.notEqual(check().status, 0);
+    f.parent.push(f.call);
+    f.action(use('issue', linear + 'get_issue', { id: task.id }), null, /вне разрешений/);
+    f.action(use('config', 'Read', { file_path: f.file }), null, /определение/);
+    f.action(use('self', 'Read', { file_path: f.definition('qa') }), {});
+    f.finish();
+    ok(f.after());
+  });
+
   test(profile + ' Handoff checks its own connection and the nested scout reads by uuid, without design', t => {
     const f = fixture(t, profile, 'handoff', 'probe');
     const launched = ok(f.launch());
@@ -298,7 +389,7 @@ function publicationSample(upload, key) {
 }
 
 test('observed QA response shapes allow a rotating query only for the exact Linear resource', () => {
-  const s = linearScope({ projectId: project, issue: task.id, issueId: issue }, 'qa');
+  const s = linearScope(binding, { projectId: project, issue: task.id, issueId: issue }, 'qa');
   for (const id of [task.id, issue]) s.result('get_issue', { id }, { ...task, attachments: [] });
   const upload = { issue, filename: 'recording', size: 100, contentType: 'video/mp4' };
   const { prepared, created, resource } = publicationSample(upload, task.id);
@@ -370,7 +461,7 @@ for (const profile of ['claude', 'claude-depot']) {
     ok(f.launch());
     f.parent.push(f.call);
     f.action(use('new', linear + 'save_project', create), null, /создание/);
-    f.action(use('team', linear + 'get_team', { query: 'MONO' }), { id: team, key: 'MONO' });
+    f.action(use('team', linear + 'get_team', { query: 'Q' }), { id: team, key: 'Q' });
     for (const wrong of [{ addTeams: [other] }, { setTeams: [team] }, { leadTeam: other }, { addTeams: [team, other] }]) {
       f.action(use('bad', linear + 'save_project', { ...create, ...wrong }), null, /цель|создание/);
     }
@@ -382,8 +473,8 @@ for (const profile of ['claude', 'claude-depot']) {
     f.action(use('retry', linear + 'save_project', create), null, /создание/);
     f.action(use('readback', linear + 'get_project', { query: project }), record);
     f.action(use('update', linear + 'save_project', { id: project, summary: 'test' }), record);
-    f.action(use('document', linear + 'save_document', { project, title: 'test' }), { id: other, url: 'https://linear.app/darkdepot/document/test', project: { id: project } });
-    const brief = { id: other, url: 'https://linear.app/darkdepot/document/test', project: { id: project } };
+    f.action(use('document', linear + 'save_document', { project, title: 'test' }), { id: other, url: 'https://linear.app/test-space/document/test', project: { id: project } });
+    const brief = { id: other, url: 'https://linear.app/test-space/document/test', project: { id: project } };
     f.action(use('read-brief', linear + 'get_document', { id: other }), brief);
     f.parent.push(use('move-brief', linear + 'get_document', { id: other }),
       answer('move-brief', { ...brief, project: { id: team } }));
@@ -396,12 +487,38 @@ for (const profile of ['claude', 'claude-depot']) {
   });
 
   test(profile + ' launch-claude admits only the exact QA hook, binds the report and prepared upload to its verified issue', async t => {
-    const f = fixture(t, profile, 'qa');
+    const f = fixture(t, profile, 'qa', 'work', false, profile === 'claude' ? 'mono-agent-workflow' : 'demo');
     const head = '1'.repeat(40);
     const qa = writeQaFixtureInputs({ root: f.root, issue: task.id, head, base: '2'.repeat(40) });
-    const launch = () => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), 'launch-claude', '--config', f.file,
-      '--root', f.root, '--issue', task.id, '--head', head, '--definition', f.definition('qa'), '--name', f.role.name,
+    const launch = (root = f.root) => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), 'launch-claude', '--config', f.file,
+      '--root', root, '--issue', task.id, '--head', head, '--definition', f.definition('qa'), '--name', f.role.name,
       '--session-started', f.started, '--recording', 'cast', ...f.before]);
+    const sibling = path.join(path.dirname(f.root), 'sibling');
+    fs.mkdirSync(sibling);
+    const neighbor = writeQaFixtureInputs({ root: sibling, issue: task.id, head, base: '2'.repeat(40) });
+    const siblingFiles = fs.readdirSync(sibling, { recursive: true });
+    refused(launch(sibling), /состояние QA/, 1);
+    assert.deepEqual(fs.readdirSync(sibling, { recursive: true }), siblingFiles);
+    refused(launch(), /get_issue/, 1);
+    f.parent.push(use('assigned-qa', linear + 'get_issue', { id: task.id }), answer('assigned-qa', { ...task, uuid: other }));
+    f.sync();
+    refused(launch(), /цель/, 1);
+    assert.equal(fs.existsSync(path.join(qa.dir, 'task-launch.json')), false);
+    f.parent.pop();
+    f.parent.push(answer('assigned-qa', task));
+    f.sync();
+    const expectation = { ...qa.expected, workbench: ok(f.run([wb, 'product'])).workbench, issueId: issue, projectId: project };
+    const publish = file => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), 'publish', '--root', f.root,
+      '--issue', task.id, '--head', head, '--part', 'expected', '--file', file]);
+    const expectedFile = path.join(qa.dir, 'task-expected.json');
+    const originalExpected = fs.readFileSync(expectedFile);
+    refused(publish(path.join(neighbor.dir, 'task-expected.json')), /ожидания/, 1);
+    for (const change of [{ issueId: other }, { workbench: { ...expectation.workbench, product: 'other' } },
+      { projectId: other }, { evidenceRoot: neighbor.dir }])
+      refused(publish(write(path.join(f.root, 'expected.json'), { ...expectation, ...change })), /ожидания|цель/, 1);
+    assert.deepEqual(fs.readFileSync(expectedFile), originalExpected);
+    refused(launch(), /QA.*get_issue.*ожидания/, 1);
+    ok(publish(write(path.join(f.root, 'expected.json'), expectation)));
     const foreign = f.role.bytes.replace(/^hooks: .+$/m, 'hooks: {"PreToolUse":[]}');
     f.installed(f.definition('qa'), foreign);
     refused(launch(), /qa/, 1);
@@ -409,7 +526,39 @@ for (const profile of ['claude', 'claude-depot']) {
     f.installed(f.definition('qa'), f.role.bytes);
     const opened = ok(launch());
     const started = opened.launch;
+    const progress = (...args) => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), 'progress', 'start',
+      '--config', f.file, '--root', f.root, '--issue', task.id, '--head', head, ...args]);
+    refused(progress(), /id/, 1);
+    refused(progress('--launch-id', other), /id/, 1);
+    assert.equal(ok(progress('--launch-id', started.id)).action, 'resume');
+    const file = opened.progress.file;
+    const pass = JSON.parse(fs.readFileSync(file));
+    assert.equal(pass.launchId, started.id);
+    const mutate = (action, ...args) => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), 'progress', action,
+      '--root', f.root, '--issue', task.id, '--head', head, '--pass', String(pass.pass), ...args]);
+    const operations = [['step', '--item', 'C1', '--result', 'passed'], ['pause', '--reason', 'limit']];
+    if (profile === 'claude') {
+      for (const [action, ...args] of operations) refused(mutate(action, ...args), /id/, 1);
+      const otherSession = { ...started, workbench: { ...started.workbench, session: other } };
+      write(opened.launchFile, otherSession);
+      for (const [action, ...args] of operations)
+        refused(mutate(action, '--launch-id', started.id, ...args), /поручения QA/, 1);
+      write(opened.launchFile, started);
+      // New launch already committed, but a crash left the prior progress file.
+      const old = { ...pass, launchId: other };
+      write(file, old);
+      for (const result of [progress('--launch-id', started.id),
+        ...operations.map(([action, ...args]) => mutate(action, '--launch-id', started.id, ...args))]) {
+        assert.notEqual(result.status, 0);
+        assert.match(result.stderr, /другому запуску/);
+      }
+      assert.deepEqual(JSON.parse(fs.readFileSync(file)), old);
+      write(file, pass);
+      for (const [action, ...args] of operations) ok(mutate(action, '--launch-id', started.id, ...args));
+    }
     assert.equal(started.agent, f.role.name);
+    assert.equal(started.workbench.root, f.root);
+    assert.ok(!fs.existsSync(path.join(neighbor.dir, 'task-launch.json')));
     const command = (cmd, ...args) => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), cmd,
       '--root', f.root, '--issue', task.id, '--head', head, '--launch-id', started.id, ...args]);
     const check = cmd => command(cmd, '--agent-id', f.agent, '--log', f.base(f.agent) + '.jsonl');
@@ -461,6 +610,9 @@ for (const profile of ['claude', 'claude-depot']) {
     if (opened.progress) {
       const settled = settlePass(qa);
       assert.equal(settled.action, 'closed', settled.reason);
+      const restart = progress('--launch-id', started.id);
+      assert.notEqual(restart.status, 0);
+      assert.match(restart.stderr, /launch-claude/);
     }
     const reportText = value => '\n`````json\n' + JSON.stringify(value) + '\n`````';
     const handback = use('final-handback', 'SubagentHandback', { summary: 'ok' });
@@ -766,15 +918,21 @@ for (const profile of ['claude', 'claude-depot']) {
     f.sync();
     ok(command('publication-claude-end', '--token', turn.token));
     assert.notEqual(confirm().status, 0, 'the previous parent read-back cannot confirm a new turn');
+    f.parent.push(later('temporary', linear + 'list_comments', { issueId: issue }), { ...answer('temporary', {}), is_error: true },
+      later('temporary-files', linear + 'get_issue', { id: issue }), { ...answer('temporary-files', {}), is_error: true });
+    f.sync();
+    assert.notEqual(confirm().status, 0);
     f.parent.push(later('new-comments', linear + 'list_comments', { issueId: issue }), answer('new-comments', comments),
       later('new-files', linear + 'get_issue', { id: issue }), answer('new-files', { ...task, attachments: [attachment] }));
     f.sync();
-    ok(confirm());
-    for (const change of [{ projectId: other }, { teamId: other }, { id: 'MONO-2' }, { uuid: team }]) {
+    const confirmed = ok(confirm());
+    assert.ok(fs.existsSync(confirmed.file));
+    for (const change of [{ projectId: other }, { teamId: other }, { id: 'Q-2' }, { uuid: team }]) {
       f.parent.push(later('independent', linear + 'get_issue', { id: task.id }),
         answer('independent', { ...task, attachments: [attachment], ...change }));
       f.sync();
       assert.notEqual(confirm().status, 0, 'parent disagrees with the QA issue identity');
+      assert.equal(fs.existsSync(confirmed.file), false);
       f.parent.splice(-2);
     }
     for (const attachments of [[], [attachment, { ...attachment, id: other }], [{ ...attachment, id: other }],
@@ -796,7 +954,45 @@ for (const profile of ['claude', 'claude-depot']) {
     f.parent.push(later('parent-list', linear + 'list_comments', { issueId: issue }), answer('parent-list', comments));
     f.sync();
     ok(confirm());
+    // A recheck must consume stale proof before it can reject a conflicting
+    // read, even after transient failures and their successful retries.
+    f.parent.push(later('wrong-parent', linear + 'get_issue', { id: issue }), answer('wrong-parent', { ...task, projectId: other }));
+    f.sync();
+    assert.notEqual(check('publication-claude-begin').status, 0);
+    assert.equal(fs.existsSync(confirmed.file), false);
+    f.parent.splice(-2);
+    f.sync();
+    turn = ok(check('publication-claude-begin'));
+    send('retry-' + turn.turn, turn.prompt);
+    f.action(use('resource-retry', linear + 'get_issue', { id: issue }), { ...task, attachments: [attachment] });
+    f.action(use('comment-retry', linear + 'list_comments', { issueId: issue }), comments);
+    f.child.push(reply(JSON.stringify({ launchId: started.id, commentId: other, attachmentId })));
+    f.sync();
+    ok(command('publication-claude-end', '--token', turn.token));
+    f.parent.push(later('retry-comments', linear + 'list_comments', { issueId: issue }), answer('retry-comments', comments),
+      later('retry-issue', linear + 'get_issue', { id: issue }), answer('retry-issue', { ...task, attachments: [attachment] }));
+    f.sync();
+    ok(confirm());
     assert.equal(f.stats.writes, 3);
+
+    // A confirmed single-product publication can still be read for upgrade.
+    // It must not authorize a new turn or become valid under another root.
+    const historical = qa.dir;
+    const legacy = { ...started, agent: 'mono-mono-wb-' + 'f'.repeat(20) + '-qa' };
+    delete legacy.workbench.root;
+    write(path.join(historical, 'task-launch.json'), legacy);
+    const verify = (folder, action) => f.run(['--input-type=module', '-e', [
+      'import fs from "node:fs";',
+      'import { requireQaPublication, readQaLaunch, verifyQaCommentPublication } from ' + JSON.stringify(pathToFileURL(path.join(pack, 'scripts/qa-publication.mjs')).href) + ';',
+      'const bytes = fs.readFileSync(' + JSON.stringify(path.join(historical, 'task-report.json')) + ');',
+      action + '({ ...' + JSON.stringify({ root: folder, issue: task.id, head, scope: 'task', launchId: started.id, commentId: other, body }) +
+        ', report: JSON.parse(bytes), bytes });',
+    ].join('\n')]);
+    for (const action of ['requireQaPublication', 'verifyQaCommentPublication']) {
+      if (f.root === f.shared) ok(verify(f.root, action));
+      else assert.match(verify(f.root, action).stderr, /другое состояние/);
+    }
+    assert.match(verify(f.root, 'readQaLaunch').stderr, /другое состояние/);
   });
 }
 
@@ -804,7 +1000,7 @@ test('no second create when Linear refused, was silent or returned a project in 
   for (const response of [null, { ...answer('save', {}), is_error: true }, answer('save', { ...record, url: 'https://linear.app/other/project/a' })]) {
     const f = fixture(t, 'claude', 'idea', 'work', true);
     f.parent.push(f.call);
-    f.action(use('t', linear + 'get_team', { query: team }), { key: 'MONO', id: team });
+    f.action(use('t', linear + 'get_team', { query: team }), { key: 'Q', id: team });
     const args = { name: 'test', setTeams: [team] };
     f.action(use('save', linear + 'save_project', args));
     if (response) f.child.push(response);
@@ -829,7 +1025,7 @@ test('an interrupted install even after pointer swap, ambiguous definition or to
     restore();
     f.sync();
   };
-  const progress = path.join(f.root, 'landing/install/v1.progress.json');
+  const progress = path.join(f.shared, 'landing/install/v1.progress.json');
   corrupt(() => write(progress, { outcome: 'installing' }), () => write(progress, { outcome: 'installed' }), /установка/);
   const shadow = path.join(f.cwd, '.claude/agents/shadow.md');
   for (const name of [f.role.bytes, 'name: "' + f.role.name.replace('handoff', '\\U00000068andoff') + '"', 'name: "' + f.role.name.replace('handoff', '\\\n  handoff') + '"', '{name: ' + f.role.name + ', description: shadow}', 'name: !!str ' + f.role.name, '"name" : ' + f.role.name, "name: |-\n  " + f.role.name]) {
@@ -852,7 +1048,7 @@ test('an interrupted install even after pointer swap, ambiguous definition or to
   corrupt(() => { f.env.CLAUDE_SESSION_ID = 'wrong'; }, () => { f.env.CLAUDE_SESSION_ID = session; }, /сессия/);
   corrupt(() => { f.env.CLAUDE_CODE_EFFORT_LEVEL = 'high'; }, () => { f.env.CLAUDE_CODE_EFFORT_LEVEL = ''; }, /усилие/);
   const reply = f.parent.at(-1);
-  for (const wrong of [{ uuid: other }, { id: 'P-MONO-1' }, { url: 'https://linear.app/other/project/demo' }, { teams: [{ id: other }] }]) {
+  for (const wrong of [{ uuid: other }, { id: 'P-Q-1' }, { url: 'https://linear.app/other/project/demo' }, { teams: [{ id: other }] }]) {
     corrupt(() => { f.parent[f.parent.length - 1] = answer('read', { ...record, ...wrong }); },
       () => { f.parent[f.parent.length - 1] = reply; }, /цель/);
   }
@@ -888,7 +1084,7 @@ test('the current call must match even after a delayed append. A missing id time
   const append = f.logs([request], f.agent);
   const delayed = write(path.join(f.cwd, 'delay.mjs'), `
 import fs from 'node:fs';
-setTimeout(() => fs.appendFileSync(${JSON.stringify(log)}, ${JSON.stringify(append)}), 280);`);
+setTimeout(() => fs.appendFileSync(${JSON.stringify(log)}, ${JSON.stringify(append)}), 3800);`);
   const previous = f.env.NODE_OPTIONS;
   f.env.NODE_OPTIONS += ' --import=' + pathToFileURL(delayed).href;
   // Append from a timer in the guard process while the calling test waits.
@@ -1019,7 +1215,7 @@ test('work mode scouts check their own tools without lending them to Handoff', t
 test('continue only the original Idea after an owner reply, until its first creation attempt', t => {
   const f = fixture(t, 'claude', 'idea', 'work', true);
   f.parent.push(f.call);
-  f.action(use('team', linear + 'get_team', { query: team }), { key: 'MONO', id: team });
+  f.action(use('team', linear + 'get_team', { query: team }), { key: 'Q', id: team });
   f.action(use('search', linear + 'list_projects', { query: 'duplicate' }), { projects: [] });
   f.finish();
   const resume = () => f.run([wb, 'before', ...f.before, '--role', 'idea', '--caller', f.agent]);
@@ -1067,14 +1263,14 @@ test('parallel reads of the assigned issue and its project support either reply 
 test('another project read is isolated, a reconnect revokes earlier parent and child proof', t => {
   const f = fixture(t, 'claude');
   const save = () => f.run([wb, 'before', ...f.before, '--tool', linear + 'save_issue'], { project, team });
-  f.parent.splice(-2, 0, use('earlier', linear + 'get_project', { query: other }), answer('earlier', { ...record, id: 'P-MONO-2', uuid: other }));
+  f.parent.splice(-2, 0, use('earlier', linear + 'get_project', { query: other }), answer('earlier', { ...record, id: 'P-Q-2', uuid: other }));
   f.parent.splice(-2, 0, use('other-comments', linear + 'list_comments', { projectId: other }),
     answer('other-comments', { comments: [{ id: issue, body: 'foreign' }], hasNextPage: false }));
   f.parent.splice(-1, 0, use('parallel-issue', linear + 'get_issue', { id: task.id }));
   f.parent.push(answer('parallel-issue', { ...task, projectId: null }),
     use('edit-foreign', linear + 'save_comment', { id: issue, body: 'updated' }), answer('edit-foreign', { id: issue }),
     use('earlier-write', linear + 'save_comment', { projectId: other }), answer('earlier-write', { id: issue }),
-    use('parallel', linear + 'get_project', { query: other }), answer('parallel', { ...record, id: 'P-MONO-2', uuid: other }),
+    use('parallel', linear + 'get_project', { query: other }), answer('parallel', { ...record, id: 'P-Q-2', uuid: other }),
     use('parallel-save', linear + 'save_comment', { projectId: other }), answer('parallel-save', { id: issue }));
   f.sync();
   ok(save());
@@ -1098,6 +1294,14 @@ test('a continued assistant needs delivery of the current message and its own ne
   f.action(use('read', linear + 'get_project', { query: project }), record);
   f.finish();
   ok(f.after());
+  const foreign = 'mono-workbench ' + JSON.stringify({ target: { projectId: other }, read: 'other' });
+  f.parent.push(use('wrong-order', 'SendMessage', { to: f.agent, message: foreign }),
+    answer('wrong-order', { success: true, resumedAgentId: f.agent }));
+  f.child.push(original(foreign));
+  f.action(use('wrong-write', linear + 'save_issue', { project, team }), null, /другое поручение/);
+  refused(f.after(), /другое поручение/, 1);
+  f.parent.splice(-2);
+  f.child.pop();
   const message = 'continue this assignment';
   const result = answer('continue', { success: true, resumedAgentId: f.agent });
   f.parent.push(use('continue', 'SendMessage', { to: f.agent, message }), result);
@@ -1118,7 +1322,7 @@ test('a continued assistant needs delivery of the current message and its own ne
 test('only a continued parent assignment can add the approved initiative before creation', t => {
   const f = fixture(t, 'claude', 'idea', 'work', true);
   f.parent.push(f.call);
-  f.action(use('team', linear + 'get_team', { query: team }), { id: team, key: 'MONO' });
+  f.action(use('team', linear + 'get_team', { query: team }), { id: team, key: 'Q' });
   f.finish();
   const args = [...f.before];
   args[3] = JSON.stringify({ create: true, initiativeId: other });
@@ -1206,7 +1410,7 @@ for (const profile of ['claude', 'claude-depot']) test(profile + ' native SendMe
 for (const profile of ['claude', 'claude-depot']) test(profile + ' a read started before the order can revoke but never grant the target', t => {
   const f = fixture(t, profile);
   const before = (op, input) => f.run([wb, 'before', ...f.before, '--tool', linear + op], input);
-  const doc = { id: other, url: 'https://linear.app/darkdepot/document/doc', project: { id: project } };
+  const doc = { id: other, url: 'https://linear.app/test-space/document/doc', project: { id: project } };
   const base = [...f.parent];
   for (const document of [false, true]) {
     const prior = document ? use('prior', linear + 'get_document', { id: other }) : use('prior', linear + 'get_issue', { id: issue });
@@ -1241,7 +1445,7 @@ for (const profile of ['claude', 'claude-depot']) test(profile + ' a read starte
 test('a delayed document slug revokes edits, completed reads before the order never do', t => {
   const f = fixture(t, 'claude');
   const before = (op, input) => f.run([wb, 'before', ...f.before, '--tool', linear + op], input);
-  const doc = { id: other, url: 'https://linear.app/darkdepot/document/doc', project: { id: project } };
+  const doc = { id: other, url: 'https://linear.app/test-space/document/doc', project: { id: project } };
   const old = answer('old-doc', { ...doc, project: { id: team } });
   f.parent.splice(-2, 0, use('old-doc', linear + 'get_document', { id: 'doc' }));
   const base = [...f.parent];
@@ -1271,7 +1475,7 @@ test('parallel project and document reads check both parents in either order', t
   f.parent.push(use('doc', linear + 'get_document', { id: other }));
   const first = f.parent.length;
   for (const reversed of [true, false]) for (const owner of [project, team]) {
-    const pair = [projectReply, answer('doc', { id: other, projectId: owner, url: 'https://linear.app/darkdepot/document/test' })];
+    const pair = [projectReply, answer('doc', { id: other, projectId: owner, url: 'https://linear.app/test-space/document/test' })];
     f.parent.splice(first, 2, ...(reversed ? pair.reverse() : pair));
     f.sync();
     const result = f.run([wb, 'before', ...f.before, '--tool', linear + 'save_document'], { id: other });
@@ -1282,7 +1486,7 @@ test('parallel project and document reads check both parents in either order', t
 
 for (const profile of ['claude', 'claude-depot']) test(profile + ' a continuation cannot reuse grants revoked by the parent', t => {
   const f = fixture(t, profile);
-  const doc = { id: other, url: 'https://linear.app/darkdepot/document/doc', project: { id: project } };
+  const doc = { id: other, url: 'https://linear.app/test-space/document/doc', project: { id: project } };
   f.parent.push(f.call);
   f.action(use('project', linear + 'get_project', { query: project }), record);
   f.action(use('document', linear + 'get_document', { id: other }), doc);
@@ -1331,7 +1535,7 @@ for (const profile of ['claude', 'claude-depot']) test(profile + ' a continuatio
 
 for (const profile of ['claude', 'claude-depot']) test(profile + ' parent and stage must agree on project, team, issue aliases and workspace', t => {
   const f = fixture(t, profile);
-  const doc = { id: other, url: 'https://linear.app/darkdepot/document/doc', projectId: project };
+  const doc = { id: other, url: 'https://linear.app/test-space/document/doc', projectId: project };
   f.parent.push(f.call);
   f.action(use('project', linear + 'get_project', { query: project }), record);
   f.action(use('task', linear + 'get_issue', { id: issue }), task);
@@ -1346,8 +1550,8 @@ for (const profile of ['claude', 'claude-depot']) test(profile + ' parent and st
     ['save_issue', { id: issue }, task, { projectId: other }, 'save_comment', { issueId: issue }],
     ['save_issue', { id: issue }, task, { teamId: other }, 'save_issue', { id: issue }],
     ['get_project', { query: record.id }, record, { uuid: other }, 'save_project', { id: project }],
-    ['get_team', { query: 'MONO' }, { id: team, key: 'MONO' }, { id: other }, 'save_project', { id: project }],
-    ['get_issue', { id: issue }, task, { id: 'MONO-2' }, 'save_comment', { issueId: issue }],
+    ['get_team', { query: 'Q' }, { id: team, key: 'Q' }, { id: other }, 'save_project', { id: project }],
+    ['get_issue', { id: issue }, task, { id: 'Q-2' }, 'save_comment', { issueId: issue }],
     ['get_document', { id: other }, doc, { id: team }, 'save_comment', { documentId: other }],
   ];
   const message = 'Продолжи сверку';
@@ -1382,7 +1586,7 @@ for (const profile of ['claude', 'claude-depot']) {
     f.action(use('check', linear + 'get_project', { query: project }), record);
     f.action(use('create', linear + 'save_issue', { team, project, title: 'test' }), task);
     f.action(use('early', linear + 'save_issue', { id: issue }), null, /цель/);
-    for (const [id, change] of [[task.id, { uuid: other }], [issue, { id: 'MONO-2' }]]) {
+    for (const [id, change] of [[task.id, { uuid: other }], [issue, { id: 'Q-2' }]]) {
       const conflicting = { ...task, ...change };
       f.child.push(use('reread', linear + 'get_issue', { id }), answer('reread', conflicting));
       f.action(use('edit', linear + 'save_issue', { id: conflicting.uuid }), null, /цель|противоречие/);
@@ -1464,7 +1668,7 @@ for (const profile of ['claude', 'claude-depot']) {
 
   test(profile + ' refusal by document slug revokes its UUID in either response order', t => {
     const f = fixture(t, profile);
-    const doc = { id: other, url: 'https://linear.app/darkdepot/document/doc', projectId: project };
+    const doc = { id: other, url: 'https://linear.app/test-space/document/doc', projectId: project };
     f.parent.push(f.call);
     f.action(use('check', linear + 'get_project', { query: project }), record);
     f.action(use('doc', linear + 'get_document', { id: other }), doc);
@@ -1494,8 +1698,8 @@ for (const profile of ['claude', 'claude-depot']) test(profile + ' active Handof
   f.parent.push(f.call);
   f.action(use('self', linear + 'get_project', { query: project }), record);
   const otherProfile = profile === 'claude' ? 'claude-depot' : 'claude';
-  const hookRoot = path.join(f.root, 'hooks');
-  const pair = buildWorkbenchRoles({ productRoot: f.cwd, profile: otherProfile, hookRoot });
+  const hookRoot = path.join(f.shared, 'hooks');
+  const pair = buildWorkbenchRoles({ productRoot: f.cwd, binding: f.binding, profile: otherProfile, hookRoot });
   const role = path.join(f.env.HOME, '.' + otherProfile, 'agents', pair.roles['design-paper'].name + '.md');
   const change = use('write', linear + 'save_issue', { project, team, title: 'test' });
   for (const file of [role, pair.hook.path]) {
@@ -1507,4 +1711,542 @@ for (const profile of ['claude', 'claude-depot']) test(profile + ' active Handof
   }
   f.action(change);
   assert.equal(f.stats.writes, 1);
+});
+
+test('new private chats select the pinned clone, reject a neighboring project, and return to the first product', t => {
+  const original = fixture(t, 'claude');
+  const isolated = original.env.HOME;
+  const work = fs.readFileSync(original.pointer);
+  const personal = path.join(isolated, '.claude/settings.json');
+  write(personal, { ...JSON.parse(fs.readFileSync(personal)), custom: 'unchanged' });
+  const savedSettings = fs.readFileSync(personal);
+  ok(original.launch());
+  const rows = [1, 2].map(index => {
+    const dir = path.join(original.env.HOME, 'owner' + index, 'app');
+    write(path.join(dir, CONFIG_FILE), { projectName: 'demo-' + index, linearTeam: 'Cloud House' });
+    return fixtureProduct(dir, 'demo-' + index, index);
+  });
+  // A shared team still has two distinct repositories and probe targets.
+  Object.assign(rows[1], { teamId: rows[0].teamId, workspace: rows[0].workspace });
+  rows[1].probe.project = 'P-Q-24';
+  const clone = path.join(original.env.HOME, 'another', 'app');
+  const git = (...args) => {
+    const out = spawnSync('git', args, { env: fixtureGitEnv, encoding: 'utf8' });
+    assert.equal(out.status, 0, out.stderr);
+  };
+  git('clone', '-q', rows[0].productRoot, clone);
+  git('-C', clone, 'remote', 'set-url', 'origin', 'git@github.com:sample-1/app.git');
+  rows[0].copies = [clone];
+  const registry = write(path.join(original.env.HOME, 'probe.json'), rows);
+  assert.throws(() => registrations(registry), /targets/);
+  const scoped = rows.map(row => ({ ...row, targets: { projectIds: [row.probe.projectId], standaloneIssueIds: [], initiativeIds: [] } }));
+  assert.equal(registrations(write(registry, scoped)).length, 2);
+  for (const targets of [{ ...scoped[0].targets, projectIds: [rows[1].probe.projectId] },
+    { ...scoped[0].targets, standaloneIssueIds: [rows[1].probe.projectId] }, { projectIds: [] }]) {
+    assert.throws(() => registrations(write(registry, [{ ...scoped[0], targets }, scoped[1]])), /целей|занята/);
+  }
+  write(registry, rows);
+  const manage = (...args) => spawnSync(process.execPath, [path.join(pack, 'scripts/workbench-probe.mjs'), ...args],
+    { env: { PATH: process.env.PATH, HOME: isolated }, encoding: 'utf8' });
+  const prepare = () => manage('prepare', registry);
+  const result = prepare();
+  assert.equal(result.status, 0, result.stderr);
+  const pointer = result.stdout.trim();
+  const ready = JSON.parse(fs.readFileSync(pointer));
+  assert.notEqual(prepare().status, 0, 'do not replace a pending probe');
+  assert.equal(ready.mode, 'probe');
+  assert.notEqual(pointer, original.pointer);
+  assert.deepEqual(fs.readFileSync(original.pointer), work);
+  ok(original.launch());
+  const fresh = (source, name) => {
+    const dir = path.join(isolated, 'new-worktrees', name);
+    git('-C', source, 'worktree', 'add', '-q', '--detach', dir, 'HEAD');
+    write(path.join(dir, CONFIG_FILE), { projectName: 'other', linearTeam: 'Other' });
+    return dir;
+  };
+  const trees = [rows[0].productRoot, clone].flatMap((source, i) => [fresh(source, i + '-a'), fresh(source, i + '-b')]);
+  const foreign = path.join(isolated, 'foreign');
+  git('clone', '-q', rows[0].productRoot, foreign);
+  git('-C', foreign, 'remote', 'set-url', 'origin', 'git@github.com:sample-1/app.git');
+  assert.throws(() => selectProduct(ready, fresh(foreign, 'foreign')), /регистрац/);
+  const forged = path.join(isolated, 'forged');
+  write(path.join(forged, '.git'), fs.readFileSync(path.join(trees[0], '.git'), 'utf8'));
+  assert.throws(() => selectProduct(ready, forged), /обратной/);
+  const launched = new Date().toISOString();
+  fs.utimesSync(pointer, 1, 1);
+  for (const profile of ['claude', 'claude-depot']) {
+    const configDir = path.join(isolated, '.' + profile);
+    const agents = path.join(configDir, 'agents');
+    const names = fs.readdirSync(agents);
+    assert.equal(names.length, 102);
+    for (const name of names.filter(n => !n.startsWith('mono-demo-wb-'))) fs.utimesSync(path.join(agents, name), 1, 1);
+    for (const { profiles } of ready.products)
+      fs.utimesSync(path.join(path.dirname(pointer), '..', 'hooks', profiles[profile], 'stage-helper-hook.mjs'), 1, 1);
+    const open = (index, cwd, number, target = rows[index].probe, role = index) => {
+      const sessionId = 'private-' + number;
+      const env = { ...original.env, HOME: isolated, CLAUDE_CONFIG_DIR: configDir, CLAUDE_SESSION_ID: sessionId };
+      write(path.join(configDir, 'sessions/98765001.json'), { ...original.registration, sessionId, cwd });
+      const name = names.find(n => n.startsWith('mono-' + rows[role].product + '-') && n.endsWith('-handoff.md')).slice(0, -3);
+      const events = [listing([name]), delta([linear + 'get_project']), use('read', linear + 'get_project', { query: target.project }),
+        answer('read', { id: target.project, uuid: target.projectId, teams: [{ id: rows[index].teamId }],
+          url: 'https://linear.app/' + rows[index].workspace + '/project/demo' })];
+      const log = path.join(configDir, 'projects', cwd.replace(/[^a-zA-Z0-9]/gu, '-'), sessionId + '.jsonl');
+      if (!fs.existsSync(log)) write(log, events.map(part => JSON.stringify({ sessionId, cwd, timestamp: launched,
+        ...(part.type === 'tool_use' ? { type: 'assistant', message: { model: 'parent', content: [part] } }
+          : part.type === 'tool_result' ? { type: 'user', message: { content: [part] } } : part) })).join('\n'));
+      return spawnSync(process.execPath, [wb, 'before', '--probe', '--session', sessionId, '--role', 'handoff',
+        '--target', JSON.stringify(target)], { cwd, env, encoding: 'utf8' });
+    };
+    const first = ok(open(0, clone, 1));
+    assert.equal(first.config, path.join(rows[0].productRoot, CONFIG_FILE));
+    for (const [index, tree] of trees.entries()) {
+      const next = ok(open(0, tree, 10 + index));
+      assert.equal(next.config, first.config);
+      assert.equal(next.name, first.name);
+    }
+    assert.equal(ok(open(1, rows[1].productRoot, 2)).product, 'demo-2');
+    assert.equal(ok(open(0, clone, 1)).name, first.name);
+    assert.equal(ok(open(0, clone, 3)).name, first.name);
+    refused(open(0, clone, 4, rows[1].probe), /пробы/, 1);
+    refused(open(0, clone, 5, rows[0].probe, 1), /точного имени/, 1);
+    refused(open(0, original.cwd, 6), /регистрац/, 1);
+  }
+  write(original.sessionFile, original.registration);
+  ok(original.launch());
+  const agents = path.join(isolated, '.claude/agents');
+  const modified = write(path.join(agents, fs.readdirSync(agents).find(n => n.startsWith('mono-demo-1-'))), 'my change');
+  ok(manage('cleanup'));
+  ok(manage('cleanup'));
+  assert.equal(fs.existsSync(pointer), false);
+  assert.equal(fs.readdirSync(agents).length, 35);
+  assert.equal(fs.readdirSync(path.join(isolated, '.claude-depot/agents')).length, 34);
+  assert.equal(fs.readFileSync(modified, 'utf8'), 'my change');
+  assert.deepEqual(fs.readFileSync(original.pointer), work);
+  assert.deepEqual(fs.readFileSync(personal), savedSettings);
+  ok(original.launch());
+  refused(original.run([wb, 'product', '--probe']), /до старта сессии/, 1);
+  const replaced = clone + '-old';
+  fs.renameSync(clone, replaced);
+  git('clone', '-q', rows[0].productRoot, clone);
+  git('-C', clone, 'remote', 'set-url', 'origin', 'git@github.com:sample-1/app.git');
+  assert.throws(() => selectProduct(ready, clone), /заменена копия/);
+  for (const change of [{ copies: [rows[1].productRoot] }, { teamId: other }, { workspace: 'other-space' }, { product: rows[1].product },
+    { repository: 'wrong/app' }, { anchor: rows[1].anchor }, { probe: rows[1].probe, teamKey: 'B' }, { probe: null }]) {
+    write(registry, [{ ...rows[0], ...change }, rows[1]]);
+    assert.throws(() => registrations(registry, 'probe'));
+  }
+});
+
+test('acceptance and parent writes reread the opposite profile even after an agent has finished', t => {
+  const f = fixture(t, 'claude');
+  ok(f.launch());
+  f.parent.push(f.call);
+  f.action(use('read', linear + 'get_project', { query: project }), record);
+  f.finish();
+  ok(f.after());
+  const resume = agent => f.run([wb, 'before', ...f.before, '--role', 'handoff', '--caller', agent]);
+  ok(resume(f.agent));
+  refused(resume('another'), /журнала/, 1);
+  const settings = path.join(f.env.HOME, '.claude-depot/settings.json');
+  const saved = fs.readFileSync(settings, 'utf8');
+  const changed = JSON.parse(saved);
+  changed.extraKnownMarketplaces['mono-marketplace'].autoUpdate = true;
+  write(settings, changed);
+  refused(f.after(), /automatic updates/, 1);
+  write(settings, saved);
+  const registry = path.join(f.env.HOME, '.claude-depot/plugins/installed_plugins.json');
+  const plugins = JSON.parse(fs.readFileSync(registry));
+  plugins.plugins['mono@mono-marketplace'][0].version = '0.0.0';
+  write(registry, plugins);
+  refused(f.after(), /claude-depot/, 1);
+  refused(resume(f.agent), /claude-depot/, 1);
+  refused(f.launch(), /claude-depot/, 1);
+  refused(f.run([wb, 'before', ...f.before, '--tool', linear + 'save_issue'], { project, team }), /claude-depot/, 1);
+});
+
+test('Workbench preserves second voice and rejects scout host overrides, foreign QA pins, repository and dispatch before writes', t => {
+  const f = fixture(t, 'claude');
+  const agents = path.join(pack, 'scripts/agent-launch.mjs');
+  const command = (script, ...args) => f.run([path.join(pack, 'scripts/orchestrator', script + '.mjs'), ...args]);
+  // A real catalog here failed verify 9/12 on CI without Codex ("Codex не установлен",
+  // Actions 49228644217, job 151447074462). The synthetic catalog below keeps
+  // the model and effort assertions. On 7e968f4e all 12 shards, including
+  // job 151455765561, and validate (151455765691) passed in run 49231335417.
+  const { model, effort } = packDefaults().models.roles['second-voice'].gpt;
+  const catalog = { models: [{ slug: model, supported_reasoning_levels: [{ effort }] }] };
+  f.env.CODEX_HOME = path.join(f.env.HOME, '.codex');
+  f.env.MONO_MODEL_CATALOG_BIN = write(path.join(f.env.HOME, 'catalog'),
+    '#!' + process.execPath + '\nconsole.log(JSON.stringify(' + JSON.stringify(catalog) + '));\n');
+  fs.chmodSync(f.env.MONO_MODEL_CATALOG_BIN, 0o700);
+  const voice = file => f.run([agents, 'check', '--host', 'claude-code', '--role', 'second-voice', '--config', file]);
+  const link = path.join(f.cwd, 'alias');
+  fs.mkdirSync(path.join(f.env.HOME, 'elsewhere/child'), { recursive: true });
+  fs.symlinkSync(path.join(f.env.HOME, 'elsewhere/child'), link);
+  const alias = link + '/../' + CONFIG_FILE;
+  assert.equal(path.resolve(alias), f.file);
+  refused(voice(alias), /настройки зарегистрированного/, 1);
+  const selected = ok(voice(f.file));
+  assert.deepEqual([selected.mode, selected.model, selected.effort], ['codex-cli', model, effort]);
+  refused(voice(write(path.join(f.cwd, 'other.json'), {})), /demo.*second-voice/, 1);
+  const bypass = f.run([agents, 'check', '--host', 'codex', '--role', 'scout', '--kind', 'linear', '--config', f.file]);
+  assert.notEqual(bypass.status, 0);
+  assert.match(bypass.stderr, /Workbench/);
+  const head = '1'.repeat(40);
+  const sibling = path.join(path.dirname(f.root), 'sibling');
+  const pins = dir => write(path.join(dir, 'dispatch/Q-1-a1/pins.json'), { product: 'demo', root: dir + '/',
+    shipRepo: 'sample-0/app', liveRun: true, screenCheck: true });
+  const file = pins(f.root);
+  const saved = { issue: task.id, config: f.file, product_name: 'demo', root: f.root, attempt: 1,
+    worktree: path.join(f.cwd, '.worktrees', task.id), pins: { file }, workbenchDispatch: digest('job prompt'),
+    dispatchFile: write(path.join(path.dirname(file), 'dispatch.md'), 'job prompt') };
+  write(path.join(path.dirname(file), 'spawn.json'), { ...saved, root: f.root + '/' });
+  const verifySpawn = (request, resume = false) => f.run(['--input-type=module', '-e',
+    'import { checkWorkbenchState } from ' + JSON.stringify(pathToFileURL(wb).href) + ';' +
+    "import fs from 'node:fs'; const entry = { ...JSON.parse(fs.readFileSync(0)), sourceCommit: undefined };" +
+    (resume ? "checkWorkbenchState({ root: entry.root, issue: entry.issue }, 'resume', entry)" : "checkWorkbenchState(entry, 'spawn')")], request);
+  const target = { issue: task.id, issueId: issue, projectId: project, project: record.id };
+  const order = { binding: ok(f.run([wb, 'product'])).workbench, target, description: digest('job'), body: digest('job') };
+  const snapshot = path.join(path.dirname(file), 'snapshot');
+  const source = write(path.join(snapshot, 'issue-Q-1.md'), 'job');
+  const length = f.parent.length;
+  f.parent.push(delta([linear + 'get_issue']), use('worker-issue', linear + 'get_issue', { id: task.id }),
+    answer('worker-issue', { ...task, description: 'job' }));
+  f.sync();
+  refused(verifySpawn(saved), /dispatch/, 1);
+  refused(verifySpawn(saved, true), /retire/, 1);
+  write(file, { ...JSON.parse(fs.readFileSync(file)), workbench: order, idea: { path: snapshot, projectId: project } });
+  ok(verifySpawn({ ...saved, root: f.root + '/' }));
+  ok(verifySpawn(saved, true));
+  refused(verifySpawn({ ...saved, product_name: 'other' }, true), /другой запуск/, 1);
+  refused(verifySpawn({ ...saved, config: alias }, true), /другой запуск/, 1);
+  write(saved.dispatchFile, 'old prompt');
+  refused(verifySpawn(saved), /dispatch.md/, 1);
+  refused(verifySpawn(saved, true), /dispatch.md/, 1);
+  write(saved.dispatchFile, 'job prompt');
+  write(source, 'another job');
+  refused(verifySpawn(saved), /не совпадает/, 1);
+  write(source, 'job');
+  f.parent.push(use('moved', linear + 'get_issue', { id: issue }), answer('moved', { ...task, projectId: other }));
+  f.sync();
+  refused(verifySpawn(saved, true), /цель/, 1);
+  f.parent.splice(length);
+  f.sync();
+  refused(verifySpawn({ ...saved, attempt: 2 }), /другое поручение/, 1);
+  refused(verifySpawn({ ...saved, worktree: sibling }), /другой запуск/, 1);
+  const foreign = pins(sibling);
+  const prior = fs.readdirSync(sibling, { recursive: true });
+  for (const op of ['live-run', 'screen-check', 'screen-items'])
+    refused(command('qa', op, '--pins', foreign, '--head', head), /папка попытки/, 1);
+  refused(command('dispatch', '--root', sibling, '--issue', task.id, '--config', f.file), /состояние dispatch/, 1);
+  refused(command('dispatch', '--root', f.root, '--issue', task.id, '--config', alias), /состояние dispatch/, 1);
+  for (const name of ['spawn', 'resume']) {
+    const request = data => command(name, '--request', write(path.join(f.env.HOME, 'request.json'), { issue: task.id, ...data }));
+    refused(request({ root: sibling }), /состояние/, 1);
+    refused(request({ root: f.root, config: alias }), /состояние/, 1);
+    f.env.GIT_WORK_TREE = sibling;
+    refused(request({ root: f.root }), /копия Git/, 1);
+    delete f.env.GIT_WORK_TREE;
+  }
+  const retirement = command('retire', '--root', sibling, '--issue', task.id, '--attempt', '1', '--mode', 'retry', '--inner');
+  assert.equal(retirement.status, 2);
+  assert.match(retirement.stdout, /состояние retire/);
+  assert.deepEqual(fs.readdirSync(sibling, { recursive: true }), prior);
+  refused(command('qa', 'open', '--root', f.root, '--issue', task.id, '--head', head, '--config', f.file), /launch-claude/, 1);
+  refused(command('qa', 'close-polish', '--root', f.root, '--config', f.file, '--issue', task.id,
+    '--head', head, '--repo', 'another/app'), /состояние QA/, 1);
+  const live = space => command('qa', 'live-run', '--pins', pins(f.root), '--head', head, '--outcome', 'passed',
+    '--report', 'https://linear.app/' + space + '/issue/Q-1#comment-test');
+  refused(live('other'), /пространство/, 1);
+  ok(live('test-space'));
+  f.parent[f.parent.length - 1] = answer('read', { ...record, url: 'https://linear.app/other/project/demo' });
+  f.sync();
+  refused(f.launch(), /demo.*handoff.*цель/, 1);
+});
+
+test('Workbench binds dispatch and QA refresh to the current issue even with a shared team key', t => {
+  const f = fixture(t, 'claude', 'qa');
+  const product = ok(f.run([wb, 'product']));
+  const command = (script, ...args) => f.run([path.join(pack, 'scripts/orchestrator', script + '.mjs'), ...args]);
+  const snapshot = path.join(f.env.HOME, 'snapshot');
+  const description = 'Synthetic assignment';
+  write(path.join(snapshot, 'approval.md'), 'approved');
+  write(path.join(snapshot, 'issue-Q-1.md'), description);
+  const context = (issueId, projectId) => write(path.join(snapshot, 'issue-context.json'), { issueId, issueKey: task.id, projectId });
+  const dispatch = () => command('dispatch', '--root', f.root + '/', '--config', f.file,
+    '--issue', task.id, '--snapshot', snapshot, ...f.before);
+  context(other, project);
+  refused(dispatch(), /get_issue/, 1);
+  f.parent.push(use('task', linear + 'get_issue', { id: task.id }), answer('task', { ...task, description }));
+  f.sync();
+  refused(dispatch(), /снимок/, 1);
+  context(issue, other);
+  refused(dispatch(), /снимок/, 1);
+  context(issue, project);
+  write(path.join(snapshot, 'issue-Q-1.md'), 'another product');
+  refused(dispatch(), /снимок/, 1);
+  write(path.join(snapshot, 'issue-Q-1.md'), description);
+  f.env.GIT_DIR = path.join(f.cwd, '.git');
+  refused(dispatch(), /копия Git/, 1);
+  delete f.env.GIT_DIR;
+  assert.match(dispatch().stderr, /project-brief.md/); // the next required input, before any fetch
+  const head = '1'.repeat(40);
+  const refresh = (data, revision = 0) => command('qa', 'state-write', '--root', f.root + '/',
+    '--file', write(path.join(snapshot, 'state.json'), data), '--expect', String(revision));
+  const state = { workbench: product.workbench, tasks: { [task.id]: { issueId: issue, project, head } },
+    projects: { [project]: { issues: [{ issue: task.id, head }] } } };
+  const standalone = { workbench: product.workbench, tasks: { [task.id]: { issueId: issue, project: null, head } } };
+  refused(refresh({ ...state, workbench: { ...product.workbench, workspace: 'other' } }), /состояние QA/, 1);
+  refused(refresh(standalone), /цель/, 1);
+  refused(refresh({ ...state, projects: {} }), /составе проекта/, 1);
+  assert.equal(fs.existsSync(path.join(f.root, 'qa/state.json')), false);
+  assert.equal(ok(refresh(state)).revision, 1);
+  f.parent.push(use('new', linear + 'get_issue', { id: task.id }), answer('new', { ...task, uuid: other, projectId: null }));
+  f.sync();
+  refused(refresh(standalone, 1), /цель/, 1);
+  f.parent.push(use('by-key', linear + 'get_issue', { id: task.id }), use('by-uuid', linear + 'get_issue', { id: issue }),
+    answer('by-uuid', { ...task, projectId: null }));
+  f.sync();
+  refused(refresh(standalone, 1), /повторите get_issue/, 1);
+  f.parent.push(answer('by-key', task));
+  f.sync();
+  refused(refresh(standalone, 1), /цель/, 1);
+  f.parent.push(use('last', linear + 'get_issue', { id: task.id }), answer('last', { ...task, projectId: null }));
+  f.sync();
+  assert.equal(ok(refresh(standalone, 1)).revision, 2);
+});
+
+test('registration refuses origin rewrites and grafts even when local origin and the directory are unchanged', t => {
+  const f = fixture(t, 'claude');
+  const git = (...args) => {
+    const result = spawnSync('git', ['-C', f.cwd, ...args], { env: fixtureGitEnv, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  const key = 'url.https://github.com/other/.insteadOf';
+  git('config', key, 'https://github.com/sample-0/');
+  assert.throws(() => selectProduct(f.ready, f.cwd), /копия/);
+  git('config', '--unset', key);
+  git('checkout', '--orphan', 'orphan');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', 'unrelated');
+  write(path.join(f.cwd, '.git/info/grafts'), git('rev-parse', 'HEAD') + ' ' + f.binding.anchor + '\n');
+  git('merge-base', '--is-ancestor', f.binding.anchor, 'HEAD');
+  assert.throws(() => selectProduct(f.ready, f.cwd), /копия/);
+});
+
+test('a QA parent read can recover only in the same turn after failure, keeping contrary replies', () => {
+  const launch = use('qa', 'Agent'), target = { issue: task.id, issueId: issue };
+  const first = use('first', linear + 'get_issue', { id: issue });
+  const failed = { ...answer('first', {}), is_error: true };
+  const retry = use('retry', linear + 'get_issue', { id: task.id }), success = answer('retry', task);
+  const refresh = (...rows) => qaHistory([launch, ...rows], launch, target);
+  assert.deepEqual(refresh(first, failed, retry, success), [launch, retry, success]);
+  assert.ok(refresh(first, retry, failed, success).includes(failed));
+  assert.ok(refresh(first, failed, use('resume', 'SendMessage'), retry, success).includes(failed));
+  assert.ok(refresh(first, failed, retry, answer('retry', { ...task, uuid: other })).includes(failed));
+  const contrary = answer('first', { ...task, teamId: other });
+  assert.ok(refresh(first, contrary, retry, success).includes(contrary));
+});
+
+const boundary = { type: 'system', subtype: 'compact_boundary', level: 'info', compactMetadata: { trigger: 'auto' } };
+const summary = { ...original('earlier assignment'), isCompactSummary: true };
+const compact = (names, tools) => [boundary, { type: 'progress' }, notice('service'), summary, delta(tools), listing(names)];
+
+test('only an authenticated compact boundary permits one fresh identical Workbench catalog', () => {
+  const names = Array.from({ length: 34 }, (_, i) => 'mono-test-wb-' + 'a'.repeat(20) + '-role-' +
+    String.fromCharCode(97 + i % 26) + (i < 26 ? 'a' : 'b'));
+  const tools = [linear + 'get_project'];
+  const run = (...parts) => timeline([listing(names), delta([...tools, linear + 'save_issue']), ...parts]
+    .map(row => ({ sessionId: session, cwd: '/project', ...row })), session, '/project');
+  const again = compact(names.toReversed(), tools);
+  const log = run(...again, ...again);
+  assert.deepEqual(log.agents, new Set(names));
+  assert.deepEqual(log.tools, new Set(tools));
+  for (const parts of [[listing(names)], [summary, listing(names)], [original(JSON.stringify(boundary)), summary, delta(tools), listing(names)],
+    [{ ...boundary, sessionId: 'wrong' }, ...again.slice(1)], [{ ...boundary, cwd: '/other' }, ...again.slice(1)],
+    [{ ...boundary, agentId: 'unknown' }, ...again.slice(1)], [boundary, delta(tools), listing(names)],
+    [boundary, summary, listing(names)], [boundary, original('summary'), delta(tools), listing(names)],
+    [boundary, summary, original('intervening request'), delta(tools), listing(names)], [...again, listing(names)], [...again.slice(0, -1)],
+    compact([...names, names[0]], tools), compact(names.slice(1), tools), compact([...names, names[0] + 'x'], tools)]) {
+    assert.throws(() => run(...parts), /сжатия|неоднозначное|сессия/);
+  }
+});
+
+test('compaction preserves earlier authorization, denied actions, conflicting observations and deliveries', t => {
+  const f = fixture(t, 'claude');
+  f.parent.push(f.call, ...compact([f.role.name], f.parent[1].attachment.addedNames));
+  f.action(use('confirm', linear + 'get_project', { query: project }), record);
+  f.child.push(...compact(f.role.helpers, f.child[1].attachment.addedNames));
+  f.action(use('work', 'Read', { file_path: f.file }), {});
+  f.finish();
+  ok(f.after());
+  f.child.splice(4, 0, use('forbidden', 'Read'));
+  f.sync();
+  refused(f.after(), /сначала/, 1);
+  f.child.splice(4, 1);
+  f.child[0] = original('other order');
+  f.sync();
+  refused(f.after(), /поручение/, 1);
+  f.child[0] = original(f.call.input.prompt);
+  f.parent.splice(f.parent.indexOf(f.call), 0, use('changed', linear + 'get_project', { query: project }),
+    answer('changed', { ...record, teams: [{ id: other }] }));
+  f.sync();
+  refused(f.after(), /проект|команд|цел/, 1);
+});
+
+for (const profile of ['claude', 'claude-depot']) {
+  test(profile + ' technical stage confirms the project, resumes with its own id and checks its code scout in work mode', t => {
+    const id = 'tech-evaluation';
+    const f = fixture(t, profile, id);
+    const start = ok(f.launch());
+    const check = (entry, file, ...args) => f.run([path.join(pack, 'scripts/agent-launch.mjs'), 'check',
+      '--host', 'claude-code', '--config', f.file, '--role', entry.role, '--definition', file,
+      '--name', entry.name, '--session-started', start.started, ...args]);
+    ok(check(f.role, start.definition, ...f.before));
+    f.parent.push(f.call);
+    f.action(use('load', 'ToolSearch', { query: 'select:' + linear + 'get_project' }), {});
+    f.action(use('confirm', linear + 'get_project', { query: record.id }));
+    f.action(use('early', 'Read', { file_path: f.file }), null, /сначала/);
+    f.child.push(answer('confirm', record));
+    f.finish();
+    ok(f.after());
+    const caller = ['--caller', f.agent];
+    ok(f.run([wb, 'before', ...f.before, '--role', id, ...caller]));
+    ok(check(f.role, start.definition, ...f.before, ...caller));
+    const message = 'confirmed caller ' + f.agent;
+    f.parent.push(use('send', 'SendMessage', { to: f.agent, message }), answer('send', { success: true, resumedAgentId: f.agent }));
+    f.child.push(original(message));
+    f.sync();
+    refused(f.after(), /последнее поручение/, 1);
+    f.action(use('again', linear + 'get_project', { query: project }), record);
+    const kind = id + '-code-scout', role = f.roles[kind];
+    const delegated = ['--kind', 'code', '--delegated', '--session', session];
+    assert.notEqual(check(role, f.definition(kind), ...delegated, '--caller', 'unrelated').status, 0);
+    ok(check(role, f.definition(kind), ...delegated, ...caller));
+    f.action(use('scout', 'Agent', { subagent_type: role.name, prompt: 'read own definition' }), { agentId: 'b1' });
+    const child = [original('read own definition'), use('self', 'Read', { file_path: f.definition(kind) })];
+    write(f.base('b1') + '.meta.json', { parentAgentId: f.agent, spawnDepth: 2, toolUseId: 'scout', agentType: role.name });
+    const sync = () => write(f.base('b1') + '.jsonl', f.logs(child, 'b1', role));
+    sync();
+    ok(f.hookRun(child.at(-1), {}, role, 'b1'));
+    child.push(answer('self', {}), use('return', 'SubagentHandback', { summary: 'read' }), answer('return', { delivered: true }));
+    sync();
+    ok(f.after(role, 'b1', 'scout'));
+    f.action(use('final', 'SubagentHandback', { summary: 'done' }), { delivered: true });
+    ok(f.after());
+  });
+}
+
+test('Workbench validates the complete QA project build before saving expectations and opening a pass', t => {
+  const f = fixture(t, 'claude', 'qa', 'work', false, 'demo',
+    { projectIds: [project], standaloneIssueIds: [], initiativeIds: [] });
+  const head = '1'.repeat(40), second = { ...task, id: 'Q-2', uuid: other };
+  const qa = writeQaFixtureInputs({ root: f.root, issue: task.id, head, base: '2'.repeat(40) });
+  const workbench = ok(f.run([wb, 'product'])).workbench;
+  const build = [{ issue: task.id, head }, { issue: second.id, head: '2'.repeat(40) }];
+  const state = { workbench, tasks: { [task.id]: { issueId: issue, head, project } },
+    projects: { [project]: { issues: build.map((item, i) => ({ ...item, labels: [], statusType: 'started',
+      issueId: i ? other : issue })) } } };
+  const expected = { ...qa.expected, workbench, project, issueId: issue, projectId: project, scope: 'project', build };
+  const cmd = (name, ...args) => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), name, '--root', f.root, ...args]);
+  const args = ['--scope', 'project', '--issue', task.id, '--head', head];
+  const publish = build => cmd('publish', ...args, '--part', 'expected', '--file',
+    write(path.join(f.root, 'input.json'), { ...expected, build }));
+  const launch = () => cmd('launch-claude', ...args, '--config', f.file, '--definition', f.definition('qa'),
+    '--name', f.role.name, '--session-started', f.started, '--recording', 'cast', ...f.before);
+  f.parent.push(use('closing', linear + 'get_issue', { id: task.id }), answer('closing', task),
+    use('member', linear + 'get_issue', { id: second.id }), answer('member', second));
+  f.sync();
+  ok(cmd('state-write', '--file', write(path.join(f.root, 'state.json'), state), '--expect', '0'));
+  for (const bad of [[], [build[0]], [build[0], build[0]], [build[0], { ...build[1], issue: 'Q-9' }],
+    [build[0], { ...build[1], head }]]) refused(publish(bad), /состав/, 1);
+  const file = path.join(qa.dir, 'project-expected.json');
+  assert.equal(fs.existsSync(file), false);
+  ok(publish(build.toReversed()));
+  const pathLaunch = path.join(qa.dir, 'project-launch.json');
+  write(file, { ...expected, build: [build[0]] });
+  refused(launch(), /состав/, 1);
+  assert.equal(fs.existsSync(pathLaunch), false);
+  ok(publish(build));
+  f.parent.push(use('moved', linear + 'get_issue', { id: second.id }), answer('moved', { ...second, projectId: team }));
+  f.sync();
+  refused(publish(build), /цель/, 1);
+  refused(launch(), /цель/, 1);
+  assert.equal(fs.existsSync(pathLaunch), false);
+  f.parent.splice(-2);
+  f.sync();
+  ok(launch());
+});
+
+test('Workbench retirement checks the actual legacy worker, saved plan and fallback paths under lock', t => {
+  const f = fixture(t, 'claude');
+  const dir = path.join(f.root, 'dispatch/Q-1-a1');
+  const worktree = path.join(f.cwd, '.worktrees', task.id);
+  const file = write(path.join(dir, 'pins.json'), { worktree, product: 'demo', root: f.root, shipRepo: 'sample-0/app' });
+  const entry = { stage: 'mono-deliver', issue: task.id, attempt: 1, product_name: 'demo', config: f.file,
+    worktree, dispatchFile: path.join(dir, 'dispatch.md'), pins: { file, digest: createHash('sha256').update(fs.readFileSync(file)).digest('hex') } };
+  const registry = path.join(f.root, 'workers.json');
+  f.env.WB_FIXTURE_RETIRE = '1';
+  const retire = () => f.run([path.join(pack, 'scripts/orchestrator/retire.mjs'), '--root', f.root, '--issue', task.id,
+    '--attempt', '1', '--mode', 'retry', '--inner']);
+  const source = write(path.join(f.root, 'reports/Q-1-a1.json'), {});
+  const wrong = { ...entry, config: path.join(f.root, 'other'), worktree: path.join(f.root, 'other') };
+  const reject = () => {
+    const result = retire();
+    assert.equal(result.status, 2, result.stderr + result.stdout);
+    assert.match(result.stdout, /другая попытка/);
+    assert.ok(fs.existsSync(source));
+  };
+  write(registry, { [task.id]: wrong });
+  reject();
+  write(registry, { [task.id]: entry });
+  const plan = { issue: task.id, attempt: 1, mode: 'retry', entry, verdict: { head: null, run: null, rolledBack: [] },
+    stopped: [], left: [], moves: [] };
+  const planFile = write(path.join(f.root, 'consumed/Q-1-a1/retire-plan.json'), { ...plan, entry: wrong });
+  reject();
+  write(planFile, { ...plan, moves: [{ from: source, to: path.join(f.root, 'other/Q-1-a1.json') }] });
+  reject();
+  write(planFile, { ...plan, moves: [{ from: source, to: path.join(f.root, 'consumed/Q-1-a1/retired/reports/Q-1-a1.json') }] });
+  const result = retire();
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(fs.existsSync(source), false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(registry)), {});
+});
+
+test('only the parent can return from a physical subdirectory between two automatic compactions', t => {
+  const f = fixture(t, 'claude');
+  const names = Object.values(f.roles).map(r => r.name);
+  const tools = f.parent[1].attachment.addedNames;
+  f.parent[0] = listing(names);
+  const inside = path.join(f.cwd, 'scripts');
+  fs.mkdirSync(inside);
+  const rows = parts => f.logs(parts).trim().split('\n').map(line => JSON.parse(line));
+  const first = rows([...f.parent, ...compact(names, tools)]);
+  const visit = rows([use('local', 'Read', { file_path: 'module.mjs' }), answer('local', {})])
+    .map(row => ({ ...row, cwd: inside }));
+  const returned = rows([original('back'), ...compact(names, tools)]);
+  const parse = list => timeline(list, session, f.cwd);
+  const history = [...first, ...visit, ...returned];
+  const log = parse(history);
+  assert.equal(log.agents.size, 34);
+  assert.deepEqual(log.events.map(e => e.id ?? e.tool_use_id), ['read', 'read', 'local', 'local']);
+  assert.throws(() => parse([...first, ...visit]), /папку запуска/);
+  assert.throws(() => timeline(history.map(row => ({ ...row, agentId: f.agent })), session, f.cwd, f.agent), /папка/);
+  assert.throws(() => parse([...history, ...rows([use('local', 'Read')])]), /неоднозначный/);
+  const link = path.join(f.cwd, 'alias'), nested = path.join(inside, 'nested');
+  fs.symlinkSync(inside, link);
+  fixtureProduct(nested, 'sample');
+  fs.mkdirSync(path.join(nested, 'src'));
+  for (const cwd of [f.cwd + '-other', inside + '/../scripts', f.cwd + '/.git', link, nested, path.join(nested, 'src')]) {
+    assert.throws(() => parse([...first, { ...visit[0], cwd }, ...returned]), /папка/);
+  }
+  f.parent.push(...compact(names, tools), ...visit, ...returned);
+  f.sync();
+  ok(f.launch());
+  const wrong = { ...rows([f.call])[0], cwd: inside };
+  f.parent.push(wrong, original('back'));
+  f.action(use('own', linear + 'get_project', { query: project }), null, /папка запуска/);
+  f.parent.splice(-2, 2, f.call);
+  f.action(use('own', linear + 'get_project', { query: project }), record);
+  f.finish();
+  ok(f.after());
 });

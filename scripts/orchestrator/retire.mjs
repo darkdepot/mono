@@ -374,17 +374,67 @@ function finalize(options, receipt) {
   if (registry[issue]?.attempt === attempt) { delete registry[issue]; atomicJson(registryFile, registry); }
   return summary(receipt);
 }
+// Check both the live entry and the crash-recovery plan under the same
+// locks, before signalling a process, moving reports or dropping an entry.
+// 0.73.0 pins already had the product, root and repository.
+function checkRetirement(owner, options, files, entry, plan) {
+  const { root, issue, attempt } = options;
+  const worktree = path.join(owner.productRoot, ".worktrees", issue);
+  const dir = path.join(root, "dispatch", issue + "-a" + attempt);
+  const file = path.join(dir, "pins.json");
+  const allowed = ok => {
+    if (!ok) refuse('Workbench, ' + owner.product + ' / retire: другая попытка. Сверьте продукт, рабочую копию и сохранённый план');
+  };
+  const physical = folder => {
+    for (let p = folder; p !== path.dirname(p); p = path.dirname(p)) {
+      if (present(p)) { allowed(fs.realpathSync(p) === p); break; }
+    }
+  };
+  function check(row) {
+    allowed(row?.stage === "mono-deliver" && row.issue === issue && row.attempt === attempt &&
+      row.product_name === owner.product && row.config === owner.config && row.worktree === worktree &&
+      row.dispatchFile === path.join(dir, "dispatch.md") && row.pins?.file === file);
+    physical(file);
+    const data = fs.readFileSync(file);
+    allowed(crypto.createHash("sha256").update(data).digest("hex") === row.pins.digest);
+    const pins = JSON.parse(data);
+    allowed(pins.product === owner.product && path.resolve(pins.root) === root && pins.worktree === worktree &&
+      pins.shipRepo?.toLowerCase() === owner.workbench.repository &&
+      (!pins.workbench || canonical(pins.workbench.binding) === canonical(owner.workbench)));
+  }
+  const sources = { reports: path.join(root, "reports"), fallback: path.join(worktree, ".orchestrator") };
+  for (const folder of [...Object.values(sources), files.archive]) physical(folder);
+  if (entry?.attempt === attempt) check(entry);
+  if (!plan) return;
+  allowed(plan.issue === issue && plan.attempt === attempt);
+  check(plan.entry);
+  if (entry?.attempt === attempt) allowed(canonical(entry) === canonical(plan.entry));
+  for (const move of plan.moves) {
+    const name = path.basename(move.from);
+    allowed(name.startsWith(issue + "-") && Object.entries(sources).some(([place, source]) =>
+      move.from === path.join(source, name) && move.to === path.join(files.archive, place, name)));
+    physical(path.dirname(move.to));
+  }
+}
+
 export async function retire(options) {
+  const { hostKind } = await import('../workbench-host.mjs');
+  let owner;
+  if (hostKind() === 'workbench') {
+    const { checkWorkbenchState } = await import('../workbench.mjs');
+    owner = checkWorkbenchState(options, 'retire');
+  }
   const { root, issue, attempt } = options, files = retireFiles(root, issue, attempt);
   return underLocks(root, async () => {
+    const entry = (fs.existsSync(path.join(root, "workers.json")) ? readJson(path.join(root, "workers.json")) : {})[issue];
+    const plan = fs.existsSync(files.plan) ? readJson(files.plan) : null;
+    if (owner) checkRetirement(owner, options, files, entry, plan);
     // A written receipt means every move is done: only the ledger, the plan and this attempt's entry are finished.
     if (fs.existsSync(files.receipt)) return finalize(options, readJson(files.receipt));
-    const plan = fs.existsSync(files.plan) ? readJson(files.plan) : null;
     if (plan && !plan.completedAt) {
       if (plan.issue !== issue || plan.attempt !== attempt) refuse("retire plan names another attempt");
       return finish(options, plan); // The mode was checked before the plan; it is not checked again.
     }
-    const entry = (fs.existsSync(path.join(root, "workers.json")) ? readJson(path.join(root, "workers.json")) : {})[issue];
     if (entry?.attempt !== attempt) return `retire: ${issue} a${attempt} is not in the registry; nothing changed`;
     if (entry.stage !== "mono-deliver") refuse(`registry entry of ${issue} is not a delivery attempt`);
     const verdict = checkMode(options, entry);

@@ -15,7 +15,7 @@ import { acceptedScreenPassRemarks, screenPassIssues, screenPassRoundStatus, tra
 import { buildScreenCaptureDigest } from "./qa-screen.mjs";
 import { detectSleep, readPmsetLog } from "./qa-sleep.mjs";
 import { withTaskMutex, withTaskMutexes } from "./qa-mutex.mjs";
-import { checkReportForLaunch, publicationDigest, qaPassFolder, recordQaLaunch } from "./qa-publication.mjs";
+import { checkReportForLaunch, publicationDigest, qaPassFolder, readQaLaunch, recordQaLaunch } from "./qa-publication.mjs";
 import { readQaRecipeFile } from "./qa-recipe.mjs";
 
 const SCOPES = ["task", "project"];
@@ -89,7 +89,7 @@ function passNumbers(dir, scope) {
 // under the task mutex of the build's task, with and without kind: Deploy holds the mutexes of every task its gate reads
 // from its last QA check through `gh pr merge`, so no report or expectation is replaced in between.
 const PARTS = ["expected", "report"];
-export function publishPassFile({ root, issue, head, scope, part, value, bytes }) {
+export function publishPassFile({ root, issue, head, scope, part, value, bytes, resumeLaunch }) {
   need(SCOPES.includes(scope) && PARTS.includes(part), "scope task|project and part expected|report required");
   if (bytes !== undefined) value = JSON.parse(bytes);
   need(value !== null && typeof value === "object" && !Array.isArray(value), `${part} must be a JSON object`);
@@ -109,6 +109,7 @@ export function publishPassFile({ root, issue, head, scope, part, value, bytes }
       value = { ...value, screenAccepted: acceptedScreenPassRemarks(root, issue, scope, value.build, value.screenDesigns) };
     }
     if (part === "report") {
+      if (resumeLaunch) need(value.launchId === resumeLaunch, 'Workbench: отчёт другого запуска QA');
       checkReportForLaunch({ root, issue, head, scope, report: value });
       const cert = reportCertificate(value);
       if (Array.isArray(cert?.screenComparison)) {
@@ -142,12 +143,13 @@ export function openQaPass(input) {
   return withTaskMutexes(root, screenLocks, () => {
     if (input.expectedInput !== undefined) publishPassFile({ root, issue, head, scope, part: "expected", value: input.expectedInput });
     const expected = expectedOf(root, issue, head, scope);
+    input.checkExpected?.(expected);
     const resumable = expected.kind !== "no-behavior" && tracksProgress(path.dirname(file), scope, expected);
     const key = resumable ? progressKey({ config, issue, head, scope, expected }) : null;
     const mainVideo = input.recordingExtension === undefined ? input.mainVideo
       : path.join(path.dirname(file), `${scope}-${crypto.randomUUID()}.${input.recordingExtension}`);
     const opened = recordQaLaunch({ ...input, mainVideo, kind: expected.kind ?? 'behavior' });
-    const progress = resumable ? startLocked({ file, expected, key, issue, head, scope, now, fresh: true }) : null;
+    const progress = resumable ? startLocked({ file, expected, key, issue, head, scope, now, fresh: true, launchId: input.workbench && opened.launch.id }) : null;
     if (!resumable && archiveProgress(file, scope, now)) {
       fs.unlinkSync(file);
       syncDir(path.dirname(file));
@@ -158,7 +160,7 @@ export function openQaPass(input) {
 
 // Starts a pass or continues the open one. Same key: resume from the first item without a result. Another key
 // (build, recipe, expectations): the open file is closed as superseded and a full pass starts with a new number.
-export function startPass({ root, config, issue, head, scope, now = new Date().toISOString() }) {
+export function startPass({ root, config, issue, head, scope, resumeLaunch, now = new Date().toISOString() }) {
   const file = progressFile(root, issue, head, scope);
   // MONO-529 (review 3): the expectations are read under the task mutex, so a start delayed past a newer publish and
   // start never supersedes that pass with the older expectations.
@@ -169,10 +171,15 @@ export function startPass({ root, config, issue, head, scope, now = new Date().t
     need(tracksProgress(path.dirname(file), scope, expected), "expectations without kind keep the old rules: no progress file, run the pass whole");
     const key = progressKey({ config, issue, head, scope, expected });
     fs.mkdirSync(path.dirname(file), { recursive: true });
+    if (resumeLaunch) {
+      const open = readFile(file);
+      checkProgressLaunch(root, issue, head, scope, open, resumeLaunch);
+      need(!open.closedAt && sameKey(open.key, key), 'Workbench: начните новый проход через launch-claude');
+    }
     return startLocked({ file, expected, key, issue, head, scope, now });
   });
 }
-function startLocked({ file, expected, key, issue, head, scope, now, fresh = false }) {
+function startLocked({ file, expected, key, issue, head, scope, now, fresh = false, launchId }) {
   const current = readFile(file);
   if (!fresh && current && !current.closedAt && sameKey(current.key, key)) {
     current.resumes = [...(current.resumes ?? []), { at: now }];
@@ -182,7 +189,7 @@ function startLocked({ file, expected, key, issue, head, scope, now, fresh = fal
   }
   if (current) archiveProgress(file, scope, now, current);
   const pass = Math.max(0, ...passNumbers(path.dirname(file), scope)) + 1;
-  const progress = { issue, head, scope, key, pass, startedAt: now, results: {}, steps: [], pauses: [], resumes: [], closedAt: null };
+  const progress = { issue, head, scope, key, pass, ...(launchId && { launchId }), startedAt: now, results: {}, steps: [], pauses: [], resumes: [], closedAt: null };
   atomicJson(file, progress);
   return { action: "start", pass, next: expected.expectedItems[0].id, pending: nextItems(progress, expected), file };
 }
@@ -197,9 +204,18 @@ function archiveProgress(file, scope, now, current = readFile(file)) {
 // MONO-529 (review 3): a step or pause names the pass that issued it (the number `progress start` gave); a late step of
 // a pass superseded since never lands in the next one.
 // Settle passes `any`: it binds the pass by the certificate's own pass number.
-const openProgress = (root, issue, head, scope, pass) => {
+function checkProgressLaunch(root, issue, head, scope, progress, resumeLaunch) {
+  if (!resumeLaunch) return;
+  // A crash after recordQaLaunch can leave a pass for the previous launch
+  // at this exact key. Compare both files while holding the task mutex.
+  readQaLaunch({ root, issue, head, scope, launchId: resumeLaunch });
+  need(progress?.launchId === resumeLaunch, 'Workbench: проход принадлежит другому запуску. Повторите launch-claude');
+}
+
+const openProgress = (root, issue, head, scope, pass, resumeLaunch) => {
   need(pass === "any" || (Number.isSafeInteger(pass) && pass > 0), "the step names its pass (--pass <n> from progress start)");
   const file = progressFile(root, issue, head, scope), progress = readFile(file);
+  checkProgressLaunch(root, issue, head, scope, progress, resumeLaunch);
   need(progress && !progress.closedAt, `no open pass for ${scope} of ${issue} on ${head}`);
   need(pass === "any" || progress.pass === pass, `pass ${pass} is not the open pass ${progress.pass} of ${scope} on ${head}; its step is refused`);
   return { file, progress };
@@ -207,12 +223,12 @@ const openProgress = (root, issue, head, scope, pass) => {
 
 // One step of the pass: an item's result and whether the stand answered. A step that found the stand not answering
 // records no result for its item.
-export function recordStep({ root, issue, head, scope, pass, item, result, stand = "ok", now = new Date().toISOString() }) {
+export function recordStep({ root, issue, head, scope, pass, resumeLaunch, item, result, stand = "ok", now = new Date().toISOString() }) {
   progressFile(root, issue, head, scope);
-  return locked(root, issue, () => stepLocked({ root, issue, head, scope, pass, item, result, stand, now }));
+  return locked(root, issue, () => stepLocked({ root, issue, head, scope, pass, resumeLaunch, item, result, stand, now }));
 }
-function stepLocked({ root, issue, head, scope, pass, item, result, stand, now }) {
-  const { file, progress } = openProgress(root, issue, head, scope, pass);
+function stepLocked({ root, issue, head, scope, pass, resumeLaunch, item, result, stand, now }) {
+  const { file, progress } = openProgress(root, issue, head, scope, pass, resumeLaunch);
   need(["ok", "failed"].includes(stand), "stand must be ok or failed");
   need(stand === "failed" ? result === undefined : (item === undefined) === (result === undefined), "a step with a result names its item");
   if (result !== undefined) {
@@ -227,12 +243,12 @@ function stepLocked({ root, issue, head, scope, pass, item, result, stand, now }
 
 // A transient failure or the pass limit: a pause, no certificate. A stand failure is told apart from sleep by the
 // power journal of the pass window; without a journal by the 10-minute gap rule (qa-sleep.mjs).
-export function pausePass({ root, issue, head, scope, pass, reason, now = new Date().toISOString(), journal = readPmsetLog() }) {
+export function pausePass({ root, issue, head, scope, pass, resumeLaunch, reason, now = new Date().toISOString(), journal = readPmsetLog() }) {
   progressFile(root, issue, head, scope);
-  return locked(root, issue, () => pauseLocked({ root, issue, head, scope, pass, reason, now, journal }));
+  return locked(root, issue, () => pauseLocked({ root, issue, head, scope, pass, resumeLaunch, reason, now, journal }));
 }
-function pauseLocked({ root, issue, head, scope, pass, reason, now, journal }) {
-  const { file, progress } = openProgress(root, issue, head, scope, pass);
+function pauseLocked({ root, issue, head, scope, pass, resumeLaunch, reason, now, journal }) {
+  const { file, progress } = openProgress(root, issue, head, scope, pass, resumeLaunch);
   need(PAUSE_REASONS.includes(reason), `pause reason must be ${PAUSE_REASONS.join(", ")}`);
   const from = progress.resumes?.at(-1)?.at ?? progress.startedAt;
   const sleep = detectSleep({ journal, steps: progress.steps.filter(step => Date.parse(step.at) >= Date.parse(from)), from, to: now });
@@ -245,14 +261,14 @@ function pauseLocked({ root, issue, head, scope, pass, reason, now, journal }) {
 // The next host step after the certificate is published (and recovery after a crash in between): a report with
 // the same pass number and a result for every item first moves its visual remarks (by id, no duplicates), then closes
 // the file. A report of another pass, a missing item or a changed key keeps the file open and the gate waiting.
-export function settlePass({ root, config, issue, head, scope, shipCertificate, reportBytes, launchId, expectedDigest, now = new Date().toISOString() }) {
+export function settlePass({ root, config, issue, head, scope, shipCertificate, reportBytes, launchId, resumeLaunch, expectedDigest, now = new Date().toISOString() }) {
   const file = progressFile(root, issue, head, scope);
   const saved = readFile(path.join(path.dirname(file), `${scope}-expected.json`));
   const screenLocks = saved?.screenDesigns !== undefined ? screenPassIssues(issue, scope, saved.build, saved.screenDesigns) : [issue];
-  return withTaskMutexes(root, screenLocks, () => settleLocked({ root, config, issue, head, scope, shipCertificate, reportBytes, launchId, expectedDigest, now, screenLocks }));
+  return withTaskMutexes(root, screenLocks, () => settleLocked({ root, config, issue, head, scope, shipCertificate, reportBytes, launchId, resumeLaunch, expectedDigest, now, screenLocks }));
 }
-function settleLocked({ root, config, issue, head, scope, shipCertificate, reportBytes, launchId, expectedDigest, now, screenLocks }) {
-  const { file, progress } = openProgress(root, issue, head, scope, "any");
+function settleLocked({ root, config, issue, head, scope, shipCertificate, reportBytes, launchId, resumeLaunch, expectedDigest, now, screenLocks }) {
+  const { file, progress } = openProgress(root, issue, head, scope, "any", resumeLaunch);
   const expected = expectedOf(root, issue, head, scope);
   if (expectedDigest !== undefined && digest(expected) !== expectedDigest)
     return { action: "waiting", reason: "the host expectations changed during the pass" };
@@ -277,6 +293,7 @@ function settleLocked({ root, config, issue, head, scope, shipCertificate, repor
   let validated, accepted;
   try {
     const value = JSON.parse(report);
+    if (resumeLaunch) need(value.launchId === resumeLaunch, 'Workbench: отчёт другого запуска QA');
     if (reportBytes !== undefined) {
       need(value.launchId === launchId, "the report does not name this launch");
       checkReportForLaunch({ root, issue, head, scope, report: value });

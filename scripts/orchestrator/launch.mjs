@@ -46,8 +46,14 @@ export function requireWatcher(root) {
     throw new Error(`watcher-required: start node ${quote(path.join(runtimePackRoot(), "scripts/watch-workers.mjs"))} --root ${quote(root)}`);
   }
 }
-function checkRequest(request) {
+async function checkRequest(request, role) {
   if (!path.isAbsolute(request.root ?? "") || !/^[A-Z][A-Z0-9]*-\d+$/.test(request.issue)) throw new Error("root/issue required");
+  const { hostKind } = await import('../workbench-host.mjs');
+  if (hostKind() === 'workbench') {
+    const { checkWorkbenchState } = await import('../workbench.mjs');
+    checkWorkbenchState(request, role);
+    if (role === 'resume') return entry => checkWorkbenchState(request, role, entry);
+  }
 }
 function deliveryLaunch(request, transport) {
   const handshake = request.handshake ?? "resume", profile = request.profile ?? "full";
@@ -422,7 +428,7 @@ export function recordLaunchRefusal(root, issue, attempt, error, startupGroup) {
 }
 
 export async function spawnWorker(request, preparation = {}) {
-  checkRequest(request);
+  await checkRequest(request, 'spawn');
   const attemptRoute = selectedTransport(request), { transport, role } = attemptRoute;
   request = { ...request, role };
   if (role === transport.complexRole && !request.modelReason?.trim()) throw new Error("complex worker selection requires a recorded reason");
@@ -458,10 +464,26 @@ export async function spawnWorker(request, preparation = {}) {
     const { file, registry, attemptsFile, attempts, used, cap, uncounted, warnings } = checkSpawnAvailability(request);
       for (const warning of warnings) console.error(warning);
     try {
-      await preparation.beforeStart?.();
+      // A refused dispatch can undo the merge or pre-application named
+      // in its prompt. A retry must materialize the assignment again.
+      if (!preparation.beforeStart && request.workbenchAppliedHead && request.workbenchAppliedHead !== worktreeGit(request.worktree, ["HEAD"]))
+        throw new Error('Workbench: отменена подготовка рабочей копии. Повторите dispatch');
+      // fromBase leaves HEAD unchanged even when dispatch removes the
+      // mandate entry on refusal. A direct spawn cannot recreate it.
+      if (!preparation.beforeStart && request.workbenchPreapply) {
+        const ledger = path.join(request.root, "ledger.md");
+        if (!fs.existsSync(ledger) || !fs.readFileSync(ledger, "utf8").split("\n").some(line =>
+          line.endsWith(" " + request.workbenchPreapply)))
+          throw new Error("Workbench: нет записи PREAPPLY. Повторите dispatch с --preapply");
+      }
+      const preparedPrompt = await preparation.beforeStart?.();
       startGate(request, { beforeSpawn: true });
       if (!path.isAbsolute(request.dispatchFile ?? "")) throw new Error("absolute dispatch file required");
       const dispatch = fs.readFileSync(request.dispatchFile, "utf8");
+      if (request.workbenchDispatch) {
+        launch.workbenchDispatch = preparedPrompt ?? request.workbenchDispatch;
+        if (digest(dispatch) !== launch.workbenchDispatch) throw new Error('Workbench: изменилось поручение dispatch.md');
+      }
       const model_policy = { role: request.role, ...modelRoutes.roles[request.role] };
       if (!Array.isArray(request.writable_roots) || request.writable_roots.some(p => !path.isAbsolute(p))) throw new Error("explicit writable roots required");
       fs.mkdirSync(path.join(request.root, "reports"), { recursive: true });
@@ -572,9 +594,11 @@ async function readCodexThread(entry, transport) {
 // (reviewRetry: true, after restoring the environment or fixing the cause of a not-reviewed streak) or recovery input.
 // Risk, critical and grants come from the immutable launch pins; changing them is a new attempt on the same branch.
 export async function resumeWorker(request) {
-  checkRequest(request); guard(request.root, true);
+  const checkEntry = await checkRequest(request, 'resume');
+  guard(request.root, true);
   // MONO-516: logins are checked before the shared launch lock against the registered pins; under it the pins must be unchanged.
   const pinned = readJson(path.join(request.root, "workers.json"))[request.issue];
+  if (pinned) checkEntry?.(pinned);
   const logins = await checkLogins(pinned?.modelRoutes, pinned?.model_policy?.role, { transport: pinned?.transport });
   const extra = Object.keys(request).filter(key => !["root", "issue", "resumeFile", "taskChange", "reviewRetry", "addTool"].includes(key));
   const addition = request.addTool;
@@ -589,6 +613,7 @@ export async function resumeWorker(request) {
     requireWatcher(request.root);
     const entry = readJson(path.join(request.root, "workers.json"))[request.issue];
     if (!entry || !identity(entry) || entry.stage !== "mono-deliver") throw new Error("no resumable delivery thread");
+    checkEntry?.(entry);
     const transport = workerTransport(entry.transport) ?? workerTransport("codex-cli");
     if (!entry.thread_id && transport.transport !== "codex-cli") throw new Error("no resumable delivery thread");
     // MONO-542: an attempt whose retire plan is unfinished is finished by retire.mjs, never resumed.

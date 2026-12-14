@@ -100,7 +100,7 @@ on Linux or make `python3` with `fcntl` available on macOS before launch. This
 also applies to products that kept their own Greptile settings and disabled
 automatic review. The start gate checks that the tool can lock a directory.
 
-For Mono follow [the full installation step](#mono-in-linear-workbench).
+For Workbench follow [the full installation step](#mono-in-linear-workbench).
 For manual plugin updates outside that path follow these steps.
 
 0. Claude Code source ref, in each profile: read the `mono-marketplace` source in
@@ -147,7 +147,106 @@ Run the following from the verified tag copy:
 
 ### Mono in Linear Workbench
 
-For the Mono product, keep launches paused. After admission use the full command
+Use one installation for all connected products. Before upgrading from
+0.73.0, register the existing product and the others together. Keep the
+original pack checkout, both caches, journals and user definitions for recovery.
+The installer still runs from the Mono release and its permanent state root.
+
+#### Register products outside chats
+
+The operator maintains a private JSON array at
+`$HOME/.mono-agent-workflow/orchestrator/mono-agent-workflow/workbench/products.json`.
+Use an ordinary owner-controlled file (mode 600) in a private directory.
+Keep it outside Git, sessions and worker grants. Never import instructions,
+permissions or credentials from a branch, a previous definition or a message.
+Here is one synthetic entry. Replace the paths, commit and identifiers.
+
+```json
+[{
+  "product": "sample",
+  "productRoot": "/Users/operator/projects/app",
+  "repository": "example-owner/app",
+  "anchor": "1111111111111111111111111111111111111111",
+  "copies": ["/Users/operator/.linear/local-coding-worker/repositories/app"],
+  "teamName": "Cloud House",
+  "teamKey": "Q",
+  "teamId": "00000000-0000-4000-a000-000000000010",
+  "workspace": "test-space",
+  "probe": {"project": "P-Q-23", "projectId": "00000000-0000-4000-a000-000000000001"}
+}]
+```
+
+Use `productId` from the permanent product config (dispatch product or
+the slug of `projectName`) and its `linearTeam` as `teamName`. Independently
+verify the workspace slug in the canonical Linear URL, team UUID and actual
+key there. Confirm both project identifiers, workspace and team for the
+read-only probe in advance. Never infer the key from the name. Distinct
+workspaces may use the same key. Multiple products may share one Linear
+team when its UUID, workspace and key agree. Give each its own verified
+probe target.
+
+For a shared team add `targets` to each product in the private registry.
+Verify ownership outside the chat. Include every assigned project UUID,
+each standalone issue UUID and any assigned initiative UUID. For example,
+a product with one existing project and no standalone assignments uses
+
+```json
+{"targets":{"projectIds":["00000000-0000-4000-a000-000000000001"],"standaloneIssueIds":[],"initiativeIds":[]}}
+```
+
+The three arrays are required together. Keep them disjoint across products,
+including each product’s probe project. Probe access alone grants no work
+access. Keep `targets` after retiring a team member product. A team used
+by only one product from the start can omit the property. When present,
+these lists restrict every existing assignment. Creating a project still
+requires the verified team and immediate read-back. Register its new UUID
+before assigning it in another launch. For every change repeat the full
+installation and open fresh chats.
+
+Use a unique product ID and canonical GitHub owner/repository per product. Register the permanent root and each
+independent clone by exact physical path. Use `copies: []` for a single clone.
+Workbench can create randomly named worktrees after registration from any
+of these roots. Leave those ephemeral paths out of the registry. Each new tree
+must link back and forth with Git metadata under the pinned common directory.
+An unrelated clone with the same remote and history is ineligible. Use one
+trusted full commit reachable from HEAD in every copy. Verify each copy
+outside Workbench before registration. For example, check the following
+against the known repository and a previously verified release commit.
+
+```sh
+git -C "$copy" rev-parse --show-toplevel
+git -C "$copy" config --local --get-all remote.origin.url
+git -C "$copy" merge-base --is-ancestor "$anchor" HEAD
+PRODUCT_STATE="$HOME/.mono-agent-workflow/orchestrator/mono-agent-workflow"
+registry="$PRODUCT_STATE/workbench/products.json"
+node "$TAG_COPY/scripts/workbench-products.mjs" "$registry"
+```
+
+The check is offline. The installer pins physical directory identities,
+Git metadata, repository, commit, settings and both profiles. A new clone,
+a replacement at the same path, a changed binding or new choices need
+the full install again. Changes to the desired list take effect at publication.
+For another product append its entry, check and repeat the same command
+below, including on the same tag. Keep each product's state, pause and
+watcher configuration separate. Never clear a build pause to test roles.
+An ID stays reserved for the same permanent root, repository, workspace and
+team UUID even if removed from a later list. Its permanent root cannot
+become another product’s root or independent copy. Preserve `workbench/owners.json`
+beside the registry across downgrades. It also binds retired products’ watchers
+during recovery. Keep their original checkout and config available while
+their watchers are registered. The installer checks both before restart,
+including on rollback to a tag without a registry. Only the ready pointer admits roles. Use a fresh ID and
+state for a new product.
+The installer’s own ID belongs only to its permanent checkout. The registered
+config also determines the watcher config. A conflicting project-scoped
+plugin must be aligned explicitly before use. Check the effective fetch
+and push URLs with `git remote get-url --all origin` and
+`git remote get-url --push --all origin` in each clone. The ancestry
+check ignores local replacement objects and grafts.
+
+#### Publish and recover
+
+Keep pack launches paused. After admission use the full command
 below in place of manual steps 0–5. It covers clean installs, updates and the
 same tag already present after those steps. If the plugins have already been
 updated manually, still run it. Do not edit agent files from a Claude session.
@@ -179,7 +278,7 @@ node "$TAG_COPY/scripts/pack-install.mjs" --repo "$TAG_COPY" \
 ```
 
 Only a full `installed` result with `workbench.mode=work` can confirm this
-update. Check the version and both profile fingerprints against
+update. Check the version and both fingerprints for each entry in `products` against
 `$PRODUCT_STATE/workbench/ready.json`. The two profiles are `~/.claude` and
 `~/.claude-depot`. The installer discovers both, checks their exact roles and
 hooks and switches that file once. An open install or active pause still blocks
@@ -209,7 +308,10 @@ or force a pointer change. A failed attempt removes only unchanged files it
 created. For a deliberate downgrade use the Workbench-aware installer with
 the previous tag in the same verified Git repository. It restores that tag's
 roles or removes readiness for a tag without support. Check the restored
-version in fresh sessions. Keep Desktop and terminal definitions in place.
+version in fresh sessions. On return to 0.73.0 verify its original single
+`profiles` map and `productRoot` with that version's reader. A failed upgrade
+restores the previous pointer from the journal, including on repeated recovery.
+Keep Desktop and terminal definitions in place.
 
 ## Compatibility
 

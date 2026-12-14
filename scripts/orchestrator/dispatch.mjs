@@ -4,7 +4,7 @@ import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
-import { atomicJson, readJson, isMain, deliveryConfig, shipBotChecks, shipBotMode, RISK_KEYS, withLock, withLockSync, baseModelConfig, validateLanding, ownFragment, validateEvidenceGrants, packLayout, runtimePackRoot } from "../runtime.mjs";
+import { atomicJson, readJson, digest, isMain, deliveryConfig, shipBotChecks, shipBotMode, RISK_KEYS, withLock, withLockSync, baseModelConfig, validateLanding, ownFragment, validateEvidenceGrants, packLayout, runtimePackRoot } from "../runtime.mjs";
 import { commandFlags, allowedFlags, sha256File, dispatchIdea, ideaBinding, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { extractSnapshot, section } from "./snapshot.mjs";
 import { copyDesignSnapshot } from "./design-snapshot.mjs";
@@ -20,6 +20,7 @@ import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot } from '../idea-gate.mjs
 import { SCREEN_HOST_CONFLICT, screenHostConflict } from '../qa-recipe.mjs';
 import { qaRecipeSource } from '../qa-gate.mjs';
 import { orchestrationTools, overlayChoices, productId, readBaseConfig, withQaChoices, CHOICES_FILE } from '../settings.mjs';
+import { hostKind } from '../workbench-host.mjs';
 import { sharedToolUrls } from '../transports/codex-cli.mjs';
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
@@ -57,15 +58,20 @@ export function screenCheckPinned(baseConfig, designSnapshot) {
 }
 export async function dispatch(args) {
   if (!path.isAbsolute(args.root ?? "")) throw new Error("absolute --root required");
+  let checkSnapshot;
+  if (hostKind() === 'workbench') {
+    const { checkWorkbenchState } = await import('../workbench.mjs');
+    checkSnapshot = checkWorkbenchState(args, 'dispatch');
+  }
   const cleanup = {};
   return withLock(path.join(args.root, "dispatch.lock"), async () => {
-    try { return await prepareDispatch(args, cleanup); }
+    try { return await prepareDispatch(args, cleanup, checkSnapshot); }
     catch (error) { try { if (!error.startupUnstopped) cleanup.run?.(); } catch { /* the refusal stays the reported outcome */ } throw error; }
   });
 }
 
-async function prepareDispatch(args, cleanup = {}) {
-  allowedFlags(args, ["issue", "root", "config", "snapshot", "risk", "critical", "profile", "handshake", "role", "reason", "full-snapshot", "preapply",
+async function prepareDispatch(args, cleanup, checkSnapshot) {
+  allowedFlags(args, [...(checkSnapshot ? ["session", "target", "read"] : []), "issue", "root", "config", "snapshot", "risk", "critical", "profile", "handshake", "role", "reason", "full-snapshot", "preapply",
     "skills-root", "moves", "gates", "open-decisions", "verification", "worker-writable-roots", "release", "approach-changed", "owner-comments", "source-comments", "live-run"]);
   // MONO-505: a new attempt after a stalled pass names what changes in the approach.
   const approach = args["approach-changed"] === undefined ? undefined : { changed: true, reason: String(args["approach-changed"]) };
@@ -83,6 +89,11 @@ async function prepareDispatch(args, cleanup = {}) {
   let body = read(args.snapshot, `issue-${issue}.md`), approval = read(args.snapshot, "approval.md");
   const issueOnly = fs.existsSync(path.join(args.snapshot, "issue-only.json"));
   const lane = issueOnly ? readJson(path.join(args.snapshot, "issue-only.json")) : null;
+  let workbench;
+  if (checkSnapshot) {
+    const context = readJson(issueOnly ? args["owner-comments"] : path.join(args.snapshot, "issue-context.json"));
+    workbench = checkSnapshot(body, context.issueId, issueOnly ? null : context.projectId);
+  }
   const brief = issueOnly ? "n/a (issue-only)" : read(args.snapshot, "project-brief.md");
   const prd = issueOnly ? "n/a (issue-only)" : read(args.snapshot, "prd.md");
   const spec = issueOnly ? "n/a (issue-only)" : read(args.snapshot, "tech-spec.md");
@@ -198,6 +209,7 @@ async function prepareDispatch(args, cleanup = {}) {
     fs.rmSync(snapshot, { recursive: true, force: true }); fs.renameSync(preparedSnapshot, snapshot);
   } finally { fs.rmSync(preparedSnapshot, { recursive: true, force: true }); }
   pins.idea = ideaBinding(snapshot, ideaResult);
+  if (workbench) pins.workbench = { ...workbench, body: digest(body) };
   // MONO-481: from BASE like hostVerification, and only for a task with an approved mockup (design.json in its snapshot):
   // the first review round then waits for the host's screen check of the committed head.
   // MONO-532 (U9): a recipe the pack wrote into the choices file (same BASE) counts as the product's recipe.
@@ -215,7 +227,6 @@ async function prepareDispatch(args, cleanup = {}) {
   const request = { ...gate, root: args.root, issue, role, modelRoutes, modelReason: reason, transport: transport.transport, dispatchFile, evidenceRoot,
     writable_roots: extras, workerWritableRoots: roots, gates, lifecycle_moves: moves, config: args.config, product_name: product, handshake, profile,
     pins: { file: pinsFile, digest: pinsDigest }, risk, critical, afk, openDecisions, ...(approach ? { approach } : {}) };
-  atomicJson(spawnFile, request);
   const identityCommand = `node ${q(path.join(directory, "../verify-pack-state.mjs"))} identity --pack-root ${q(packRoot)} --pack-version ${q(installed.packVersion)}${installed.sourceCommit ? ` --source-commit ${q(installed.sourceCommit)}` : ""} --surface-revision ${q(installed.surfaceRevision)}`;
   const ack = path.join(args.root, "reports", `${issue}-gate-ack-a${attempt}.json`);
   const fallbackAck = path.join(worktree, ".orchestrator", `${issue}-gate-ack-a${attempt}.json`);
@@ -244,13 +255,25 @@ async function prepareDispatch(args, cleanup = {}) {
   if (landing) Object.assign(values, { landing_paths: landing.serialPaths?.length ? landing.serialPaths.map(p => `\`${p}\``).join(", ") : "не заданы",
     landing_fragments: ownFragment(landing, issue) ? `\`${landing.changelog.fragmentDir}\`; своя запись \`${ownFragment(landing, issue)}\` всегда в границах задачи, чужие записи нет` : "не задан", landing_release: String(release) });
   const template = fs.readFileSync(layout.template("orchestrator-dispatch.md"), "utf8");
-  fs.writeFileSync(dispatchFile, renderDispatch(template, values));
+  // Publish the retry request last. A prior spawn.json must never authorize
+  // a partially rendered prompt, even when an attempt number is reused.
+  let prompt = renderDispatch(template, values);
+  fs.writeFileSync(dispatchFile, prompt);
+  if (workbench) {
+    request.workbenchDispatch = digest(prompt);
+    if (manifest) request.workbenchAppliedHead = 'pending';
+  }
+  atomicJson(spawnFile, request);
+  const appendDispatch = suffix => {
+    fs.appendFileSync(dispatchFile, suffix);
+    prompt += suffix;
+  };
   let originalHead, preapplied = null, preapplyLine = null, preapplyLedgerAdded = false, launchMerge = null, rollbackNote = null;
   const ledgerFile = path.join(args.root, "ledger.md");
   const beforeStart = () => {
     // MONO-543: fresh main joins an existing branch as a merge commit before pre-application; a refusal changes nothing.
     launchMerge = mergeBaseOnLaunch({ worktree, branch, base, issue, attempt });
-    if (launchMerge.commit) fs.appendFileSync(dispatchFile, `\n## Влитый main\n\nЗапуск влил базу ${base} коммитом слияния ${launchMerge.commit}.\n`);
+    if (launchMerge.commit) appendDispatch(`\n## Влитый main\n\nЗапуск влил базу ${base} коммитом слияния ${launchMerge.commit}.\n`);
     originalHead = git(worktree, "rev-parse", "HEAD");
     preapplied = manifest ? applyPreapply(worktree, issue, manifest, base) : null;
     preapplyLine = preapplied ? `PREAPPLY ${issue} ${preapplied.fromBase ? "base " : ""}${preapplied.commit} per mandate ${mandate}` : null;
@@ -259,9 +282,16 @@ async function prepareDispatch(args, cleanup = {}) {
       const fd = fs.openSync(path.join(args.root, "ledger.md"), "a");
       try { fs.writeSync(fd, `- ${stamp} ${preapplyLine}\n`); preapplyLedgerAdded = true; fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     }
-    if (preapplied) fs.appendFileSync(dispatchFile, `\n## Предприменённые изменения\n\n${preapplied.fromBase ? "База запуска" : "Коммит"}: ${preapplied.commit}\n\n| path | sha256 |\n| --- | --- |\n${preapplied.files.map(file => `| ${file.path} | ${file.sha256} |`).join("\n")}\n`);
+    if (preapplied) appendDispatch(`\n## Предприменённые изменения\n\n${preapplied.fromBase ? "База запуска" : "Коммит"}: ${preapplied.commit}\n\n| path | sha256 |\n| --- | --- |\n${preapplied.files.map(file => `| ${file.path} | ${file.sha256} |`).join("\n")}\n`);
     const gateOutput = run("../gate.mjs", ["start", "--request", gateFile, "--before-spawn", "true"]);
     if (!gateOutput.includes("gate start: pass")) throw new Error(gateOutput.trim());
+    if (workbench && (launchMerge.commit || preapplied)) {
+      request.workbenchDispatch = digest(prompt);
+      request.workbenchAppliedHead = git(worktree, "rev-parse", "HEAD");
+      if (preapplyLine) request.workbenchPreapply = preapplyLine;
+      atomicJson(spawnFile, request);
+      return request.workbenchDispatch;
+    }
   };
   // Reverse order: pre-application first (its saved bytes, already from the merged main), then the launch merge.
   const onRefusal = () => {

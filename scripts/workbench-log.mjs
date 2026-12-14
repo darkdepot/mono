@@ -1,5 +1,7 @@
 // Native Claude evidence. Only assistant tool_use and its matching user
 // tool_result can change state. Never search in prompts or returned prose.
+import { localHistory } from './workbench-products.mjs';
+import { wbName } from './workbench-host.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { commentPages, failedResponse, isWrite, linearScope, listedResources, sameAsset, uuid } from './workbench-linear.mjs';
 
@@ -37,28 +39,63 @@ export function successfulHandback(reply, requireDelivery = false) {
 
 export function timeline(rows, session, cwd, agentId) {
   const tools = new Set(), agents = new Set(), ids = new Set(), results = new Set();
-  const events = [];
+  const events = [], instructions = [];
+  const checkedDirs = new Set([cwd]);
+  let compact, lastDir = cwd;
   for (const row of rows) {
     const delta = row.type === 'attachment' ? row.attachment : row;
     const listing = delta?.type === 'agent_listing_delta', catalog = delta?.type === 'deferred_tools_delta';
-    if (!listing && !catalog && !['assistant', 'user'].includes(row.type)) continue;
-    need((row.sessionId ?? row.session_id) === session && row.cwd === cwd && (row.agentId ?? undefined) === agentId,
+    const boundary = row.type === 'system' && row.subtype === 'compact_boundary';
+    if (!boundary && !listing && !catalog && !['assistant', 'user'].includes(row.type)) continue;
+    need((row.sessionId ?? row.session_id) === session && (row.agentId ?? undefined) === agentId,
       'другая сессия, папка или помощник в журнале');
+    if (!checkedDirs.has(row.cwd)) {
+      need(agentId === undefined && localHistory(cwd, row.cwd), 'другая сессия, папка или помощник в журнале');
+      checkedDirs.add(row.cwd);
+    }
+    lastDir = row.cwd;
+    // Claude re-advertises the catalog after automatic compaction. Only
+    // the host's own boundary, summary and fresh tools allow one identical
+    // Workbench listing. Never reset calls, results or assignment history.
+    if (boundary) {
+      need(!compact && row.level === 'info' && row.compactMetadata?.trigger === 'auto',
+        'неподтверждённая граница сжатия');
+      compact = { names: new Set([...agents].filter(wbName)) };
+      tools.clear();
+      agents.clear();
+      continue;
+    }
+    if (compact && !compact.summary && row.type === 'user' && row.isCompactSummary === true &&
+        calls(row).every(part => part.type === 'text')) {
+      compact.summary = true;
+      continue;
+    }
+    if (compact && row.type === 'user' && hostNotice(row) && calls(row).every(part => part.type === 'text')) continue;
+    if (compact) need(compact.summary && (catalog || listing), 'нет полного каталога после сжатия');
     if (listing || catalog) {
       const added = listing ? delta.addedTypes : delta.addedNames;
       const removed = listing ? delta.removedTypes : delta.removedNames;
       const set = listing ? agents : tools;
       need(Array.isArray(added) && Array.isArray(removed) && [...added, ...removed].every(v => typeof v === 'string'),
         'не удалось сверить изменения каталога');
+      if (compact && listing) {
+        need(compact.tools && !removed.some(wbName) &&
+          isDeepStrictEqual(new Set(added.filter(wbName)), compact.names), 'изменились роли после сжатия');
+        compact = undefined;
+      }
+      if (compact && catalog) compact.tools = true;
       if (catalog && removed.some(name => name.startsWith(linear))) events.push({ type: 'disconnect' });
       for (const name of removed) set.delete(name);
       for (const name of added) {
-        need((!set.has(name) && !removed.includes(name)) || !name.startsWith('mono-mono-wb-'), 'неоднозначное определение роли');
+        need((!set.has(name) && !removed.includes(name)) || !wbName(name), 'неоднозначное определение роли');
         set.add(name);
       }
       continue;
     }
-    if (agentId && userText(row).trim()) events.push({ type: 'instruction' });
+    if (agentId && userText(row).trim()) {
+      instructions.push(row);
+      events.push({ type: 'instruction' });
+    }
     for (const part of calls(row)) {
       if (row.type === 'assistant' && part.type === 'tool_use') {
         need(part.id && !ids.has(part.id) && row.message.model !== '<synthetic>', 'неоднозначный вызов');
@@ -71,7 +108,9 @@ export function timeline(rows, session, cwd, agentId) {
       }
     }
   }
-  return { rows, events, tools, agents };
+  need(lastDir === cwd, 'вернитесь в папку запуска Workbench');
+  need(!compact, 'нет полного каталога после сжатия');
+  return { rows, events, tools, agents, instructions };
 }
 
 export function exactCall(log, id, input) {
@@ -162,6 +201,43 @@ function reconcileWrites(writes, uncertain, op, data, pages, launch) {
   }
 }
 
+// A transient parent read after the QA launch can be replaced only by
+// a new request for that task in the same turn, issued after the error.
+// Retain every successful response (including conflicting identities).
+// Publication read-back still uses the complete, unfiltered journal.
+export function qaHistory(events, launch, target) {
+  const reads = new Map(), failed = new Map(), recovered = new Set();
+  let active = false;
+  for (const event of events) {
+    if (event === launch) active = true;
+    if (!active) continue;
+    if (event.type === 'tool_use') {
+      if (['Agent', 'Task', 'SendMessage'].includes(event.name) || isWrite(event.name.slice(linear.length))) {
+        reads.clear();
+        failed.clear();
+      }
+      const issue = event.name === linear + 'get_issue' && [target.issue, target.issueId].includes(event.input.id);
+      const comments = event.name === linear + 'list_comments' && event.input.issueId === target.issueId;
+      if (issue || comments) reads.set(event.id, { event, retry: failed.get(event.name) });
+      continue;
+    }
+    const read = reads.get(event.tool_use_id);
+    if (!read) continue;
+    const { name, input } = read.event;
+    let data;
+    try { data = JSON.parse(resultText(event.content)); } catch { /* not proof of recovery */ }
+    if (event.is_error || failedResponse(data)) {
+      failed.set(name, [...(failed.get(name) ?? []), read.event, event]);
+    } else if (read.retry && failed.get(name) === read.retry &&
+        (name === linear + 'get_issue' ? data.uuid === target.issueId && data.id === target.issue
+          : !input.cursor && Array.isArray(data.comments))) {
+      for (const row of read.retry) recovered.add(row);
+      failed.delete(name);
+    }
+  }
+  return events.filter(row => !recovered.has(row));
+}
+
 // Only observations available when a particular instruction was sent
 // apply to that turn. These may revoke, never grant, a child's permission.
 export function parentReads(events, read, instructions) {
@@ -186,10 +262,10 @@ export function parentReads(events, read, instructions) {
 
 // Replaying through the *current* call prevents a later response authorizing
 // an earlier action. The parent starts at the exact read named in its order.
-export function replay(events, { target, id, role, read, turns = [], concurrent = [], bundle, complete = false, mayGreet = false, launch, publicationBody, checkPut, reconcile = false }) {
+export function replay(events, { target, id, role, read, turns = [], concurrent = [], bundle, requireIssue = false, complete = false, mayGreet = false, launch, publicationBody, checkPut, reconcile = false }) {
   const parent = id === 'orchestrator';
   const linked = parent || role.tools.some(name => name.startsWith(linear));
-  const scope = linked && linearScope(target, id, launch, publicationBody);
+  const scope = linked && linearScope(bundle.binding, target, id, launch, publicationBody);
   let put, prepared, transfer, uploaded = false;
   const ready = () => !linked || scope.ready();
   const searches = new Set(), transfers = new Set(), failedReads = new Set();
@@ -311,6 +387,7 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
     } else if (name.startsWith(linear)) {
       need(event.tools.has(name), 'инструмент отсутствует в текущем подключении');
       const op = name.slice(linear.length);
+      if (bundle?.mode === 'probe') need(op === 'get_project', 'в пробе можно читать только проект');
       if (parent && event.id && isWrite(op) && scope.unrelated(op, input)) continue;
       if (id === 'qa' && ['list_comments', 'get_issue'].includes(op)) {
         for (const [key, prior] of pending) if (recovery(prior)) {
@@ -364,6 +441,7 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
     need(!failedReads.size || reconcile, 'не удалось подтвердить чтение QA. Повторите сверку');
     need(started && ready() && !pending.size && (!uncertain.size || reconcile && id === 'qa'), 'нет успешного чтения или завершения записи Linear. Сверьте состояние без повтора');
   }
+  if (requireIssue) need(parent && scope.assignedIssue(), 'подтвердите задачу QA через get_issue до запуска');
   return linked ? scope.target() : target;
 }
 

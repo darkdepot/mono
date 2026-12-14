@@ -70,6 +70,9 @@ recorded decision; changed user-visible behavior goes to the owner before rerun.
 
 ### Current host inputs
 
+In Workbench first apply [the dispatch and QA bindings](workbench.md#worker-and-qa-assignments)
+to the snapshot, command flags and state refresh.
+
 Only the host writes `<root>/qa/state.json`, always through `qa.mjs state-write --root
 <root> --file <state.json> --expect <revision>` (under the state mutex `qa/state-mutex.db`, which Deploy
 holds with one snapshot from its last QA check through the merge). Read the file's
@@ -92,6 +95,8 @@ Include stage Issues too, with their actual labels. Build composition
 contains every non-canceled/non-duplicate implementation and its source PR head,
 including shipped work, excluding label `Этап`; it is independent of the QA result.
 
+In Workbench include the [registered product and task identities](workbench.md)
+in both task and project expectations before publishing.
 Before QA, save `<root>/qa/<KEY>/<head>/task-expected.json` using the inputs of
 `scripts/qa-certificate.mjs` (base, kind, evidenceRoot, expectedItems, taskCriteria).
 `expectedItems` is an array of `{id, source, expectation}`; freeze exact text/source,
@@ -221,8 +226,10 @@ long step that succeeded is not sleep; `qa.mjs sleep-check --from <ISO>` shows i
 (without a journal add `--root --issue --head [--scope]` to read that pass's steps;
 fewer than two steps answer `sleep: null`, cannot tell).
 `progress start` again with the same key resumes from the first item without a
-result; another key (build, recipe, expectations) closes the old file as superseded
-and starts a full pass with the next number. While the file is open the gate answers
+result. In [Workbench](workbench.md), pass `--launch-id <launch.id>` for
+all progress commands and `publish --part report` in the launching session. A new pass requires `launch-claude` there. Elsewhere a change of
+build, recipe or expectations closes the old file as superseded and starts
+a full pass with the next number. While the file is open the gate answers
 `waiting`, even over an older report on this build. After saving the local report
 run `progress settle`: a report with the same pass number and a result for every
 item first moves its visual remarks into `qa/<KEY>/remarks.json` (by id, no

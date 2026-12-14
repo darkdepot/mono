@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { run, codexRef, codexEntries } from './pack-catalog.mjs';
+import { run, codexRef, codexEntries, verifyClaudeMarketplace } from './pack-catalog.mjs';
 import { verifyTree } from './pack-tree.mjs';
 export { verifyTree };
 import { spawn } from 'node:child_process';
@@ -16,7 +16,8 @@ import { legacyPublicationsAtAdmission, recordLegacyQaPublications, recordTester
 import { qaBeforeMerge, qaRecipeSource } from './qa-recipe.mjs';
 import { requireQaPassed, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
-import { workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, verifyRestoredWorkbench, checkInstallPaths } from './workbench-install.mjs';
+import { checkWatcher } from './workbench-products.mjs';
+import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, verifyRestoredWorkbench, checkInstallPaths } from './workbench-install.mjs';
 import { shipCertificateCore } from './ship-certificate.mjs';
 
 const plugin = 'mono@mono-marketplace', marketplace = 'mono-marketplace';
@@ -172,14 +173,7 @@ function inspect(place, expected, env, pins = true) {
     if (pins && place.kind === 'codex' && codexRef(place) !== expected.tag) throw new Error('Codex config ref differs');
     if (pins && place.kind === 'claude') {
       const settings = readJson(path.join(place.place, 'settings.json')), known = readJson(path.join(place.place, 'plugins/known_marketplaces.json'));
-      const refs = [settings.extraKnownMarketplaces?.[marketplace]?.source?.ref, known[marketplace]?.source?.ref];
-      // Plugin Updates also supports removing both refs. The exact GitHub
-      // source, disabled auto-update, commit and complete tree still apply.
-      if (!refs.every(ref => ref === expected.tag) && !(place.workbench && refs.every(ref => ref === undefined)))
-        throw new Error('Claude profile refs differ');
-      for (const source of [settings.extraKnownMarketplaces[marketplace].source, known[marketplace].source])
-        if (source.source !== 'github' || source.repo !== 'darkdepot/mono') throw new Error('Claude marketplace source differs');
-      if (settings.extraKnownMarketplaces[marketplace].autoUpdate === true) throw new Error('Claude automatic updates are enabled');
+      verifyClaudeMarketplace(settings, known, expected.tag, place.workbench);
     }
     for (const row of entries) {
       if (row.version !== expected.version || row.gitCommitSha !== expected.sha) throw new Error('installed version/commit differs');
@@ -229,7 +223,7 @@ function restoreUpdateOptions(place, records, allowedTags) {
       if (Object.hasOwn(saved.source, 'ref')) source.ref = saved.source.ref;
       else delete source.ref;
     }
-    if (row.settings && row.entry.autoUpdate === false) {
+    if (row.entry.autoUpdate === false) {
       if (Object.hasOwn(saved, 'autoUpdate')) row.entry.autoUpdate = saved.autoUpdate;
       else delete row.entry.autoUpdate;
     }
@@ -247,8 +241,8 @@ function pinClaude(place, tag, env, original) {
   for (const entry of [settings.extraKnownMarketplaces[marketplace], known[marketplace]]) {
     if (entry.source?.source !== 'github' || entry.source.repo !== 'darkdepot/mono') throw new Error(`unexpected Claude marketplace source at ${place.place}`);
     entry.source.ref = tag;
+    entry.autoUpdate = false;
   }
-  settings.extraKnownMarketplaces[marketplace].autoUpdate = false;
   try {
     atomicJson(settingsFile, settings); atomicJson(knownFile, known);
     for (const [file, value] of [[settingsFile, settings], [knownFile, known]]) if (canonical(readJson(file)) !== canonical(value)) throw new Error('profile pin read-back differs');
@@ -593,6 +587,17 @@ export async function installPack(input, overrides = {}) {
       // An interrupted rollback resumes directly. Retrying a completed
       // rollback starts a new forward installation and checks admission again.
       const resumingRollback = progress.phase === 'rollback' && progress.outcome !== 'rolled-back';
+      // Reject an incomplete operator registry before any plugin replacement.
+      // Recovery uses the saved set even if the new input is unavailable.
+      const bindings = wb ? installBindings(wb, !resumingRollback && expected.tree.has('scripts/workbench-products.mjs'),
+        resumingRollback ? progress.workbench?.previous : undefined) : [];
+      const watcherOwners = new Map(bindings.map(binding => [path.join(products, binding.product), binding]));
+      const watcherPaths = new Map(bindings.map(({ product, productRoot }) =>
+        [path.join(products, product), path.join(productRoot, '.agents/mono-workflow.config.json')]));
+      for (const [dir, config] of Object.entries(options.watcherConfigs)) {
+        if (watcherPaths.has(dir) && config !== watcherPaths.get(dir))
+          throw new Error('Workbench: watcher config does not match product ' + dir);
+      }
       const admit = (action, inspections = result.places, current = before) =>
         resumingRollback && !options.checkAdmission ? action() : withPackAdmission(options, expected, current, inspections, installLock, action);
       if (options.checkAdmission) {
@@ -615,14 +620,19 @@ export async function installPack(input, overrides = {}) {
       const watcherConfigs = (rolesOnly ? [root] : roots).map(dir => {
         const configured = dir === root ? options.config : options.watcherConfigs[dir];
         const recorded = [...new Set(Object.values(readJson(path.join(dir, 'workers.json'))).map(row => row.config).filter(value => path.isAbsolute(value ?? '')))];
-        const config = configured ?? (recorded.length === 1 ? recorded[0] : null);
+        const registered = watcherPaths.get(dir);
+        const config = configured ?? registered ?? (recorded.length === 1 ? recorded[0] : null);
+        if (registered && (registered !== config || fs.realpathSync(config) !== config))
+          throw new Error('Workbench: watcher config does not match product ' + dir);
         if (!path.isAbsolute(config ?? '') || !fs.existsSync(config)) throw new Error(`watcher config unavailable: ${dir}; requires --watcher-config ROOT=FILE`);
+        checkWatcher(watcherOwners.get(dir), config);
         return { root: dir, config };
       });
       async function watchers(folder, desired, recovery = false) {
         const errors = []; result.watchers = [];
         for (const watcher of watcherConfigs) {
           try {
+            checkWatcher(watcherOwners.get(watcher.root), watcher.config);
             await host.restartWatcher(folder, { ...options, ...watcher }, desired);
             result.watchers.push({ ...watcher, version: desired.version, verified: true });
           } catch (error) {
@@ -804,7 +814,7 @@ export async function installPack(input, overrides = {}) {
           await installedWatchers(true);
           if (wb) try {
             if (recovery.some(place => !place.previous)) throw new Error('нет прежней версии для части профилей');
-            withInstallerSettings(options, installLock, () => verifyRestoredWorkbench(wb, progress.workbench, result.places, target));
+            withInstallerSettings(options, installLock, () => verifyRestoredWorkbench(wb, progress.workbench, result.places, target, progressFile));
           } catch (error) {
             // The pre-install state itself was incomplete (e.g. Plugin
             // Updates). Keep launches blocked and allow a full repair.

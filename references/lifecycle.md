@@ -282,7 +282,7 @@ Required:
   Route new topics to open questions or a follow-up. If disagreement remains, the
   orchestrator decides and records the reason and disagreement. Record verdict, model,
   version and any «противовес той же семьи» outside fences in the same comment.
-- In Mono Workbench never store chats or link conversation files. Elsewhere append messages immediately to product `.claude/session-views/`, locally excluded
+- In Workbench never store chats or link conversation files. Elsewhere append messages immediately to product `.claude/session-views/`, locally excluded
   via `.git/info/exclude` if needed; link conversation in owner result.
 - Deploy approval follows configured policy.
 

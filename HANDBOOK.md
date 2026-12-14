@@ -140,11 +140,11 @@ Linear, дизайн-Paper/Wonder/Figma и поисковых инструмен
 через `claude -p` явно передаёт усилие, сверяет модель по `init` и читает
 усилие из записи той же сессии.
 Это ограничение вызовов, не изоляция. Делегированные этапы в Codex не запускаются.
-В Mono Workbench не копируйте разговор и не давайте ссылку на локальный файл. В других средах разговор дописывается
+В Workbench не копируйте разговор и не давайте ссылку на локальный файл. В других средах разговор дописывается
 сразу в `.claude/session-views/<этап>-<ключ проекта>-<круг>.md` продукта,
 при необходимости исключённую через `.git/info/exclude`, со ссылкой в итоге.
 
-Для Workbench в Mono [установка ролей](references/orchestration-stages.md#workbench-role-bundles)
+Для каждого подключённого продукта в Workbench [установка ролей](references/orchestration-stages.md#workbench-role-bundles)
 готовит отдельные определения для Claude и Claude Depot. У каждого этапа свои
 разведчики, у Discovery ещё и строитель для чтения PRD. Варианты Design
 разделены по инструменту. В режиме `probe` рабочие записи и команды недоступны.
@@ -152,6 +152,15 @@ Linear, дизайн-Paper/Wonder/Figma и поисковых инструмен
 роль, модель, усилие и цель записи. При несовпадении она останавливает
 затронутый запуск и подсказывает, что проверить. После установки откройте
 новый чат. Desktop и терминал используют прежний способ запуска.
+
+Одну команду Linear можно подключить к нескольким репозиториям. В этом случае
+укажите в [реестре](references/install.md#register-products-outside-chats)
+`targets` каждого продукта с UUID проектов, самостоятельных задач и инициатив.
+У каждого продукта свои папки, поручения и состояние QA. Сверяйте продукт,
+задачу и сборку в ожиданиях QA до публикации и запуска тестировщика. Установка и приёмка выпуска
+сверяют содержимое файлов обоих профилей. Перед действием проверяются состав
+обеих установок и данные файлов. Если изменился файл, его идентификатор или
+время изменения метаданных, проверка заново вычисляет хеш.
 
 Перед утверждением оркестратора и стартом работ второе мнение проверяет
 текст/версию и причину без подключений владельца. По умолчанию модель другой
@@ -1805,7 +1814,7 @@ and checks that a fresh `claude -p` and `codex exec` load the new version; resta
 running sessions to load new rules. Exact commands and allowed service files:
 [Plugin Updates](references/install.md#plugin-updates).
 
-For Mono the [full installer](references/install.md#mono-in-linear-workbench)
+For Workbench the [full installer](references/install.md#mono-in-linear-workbench)
 `scripts/pack-install.mjs` handles holders, pauses and rollback. Run it even
 if the plugin caches already match. Admission alone cannot close the release. Its fake-CLI fixtures run with a
 temporary HOME: `node --test scripts/deploy.test.mjs
@@ -2577,24 +2586,42 @@ credential-read limitation and required live boundary tests.
 
 ## Workbench role validation
 
-For an isolated Mono probe, start in the trusted product checkout. Run once
-with `claude` and once with `claude-depot`, keeping the same scratch directory.
+[Register the trusted products](references/install.md#register-products-outside-chats)
+outside Workbench. The installer calls `buildWorkbenchRoles` for every
+registered product and both profiles. The fingerprint covers the binding,
+physical copies, profile, roots, pack version, templates, policy, guard,
+settings, choices and routes. A missing binding blocks publication.
+
+For the orchestrator's pre-release check, use a fixed, isolated copy of
+the candidate pack and a private registry with a verified `probe` for
+every product. Outside chats, in the normal operator account, run
 
 ```sh
-scratch=$(mktemp -d)
-for profile in claude claude-depot; do
-  node scripts/workbench-roles.mjs --product "$PWD" --profile "$profile" \
-    --hooks "$scratch/hooks" --mode probe > "$scratch/$profile.json"
-done
+node "$pack/scripts/workbench-products.mjs" "$registry"
+node "$pack/scripts/workbench-probe.mjs" prepare "$registry"
 ```
 
-`buildWorkbenchRoles({productRoot, profile, hookRoot, mode})` reads the product
-settings and choices once. A different product ID returns `null`. The builder
-only returns data. Keep the output and any copies of `hook.bytes` at `hook.path`
-and `roles[id].bytes` as `<name>.md` inside the isolated directory. The strings
-are UTF-8, including the final newline. Do not register them in working profiles.
-The fingerprint binds the profile, roots, pack version, templates, policy,
-hook, product settings (including the Linear team), choices and routes.
+Keep the real HOME, profile, process and session logs. The command adds
+uniquely named read-only definitions to both agents directories. It prints
+the separate pointer under `~/.mono-agent-workflow/workbench-probes/`
+keyed by the physical candidate path. No account, permission, plugin or
+working pointer changes. In new private chats run the
+[session commands](references/workbench.md) from this candidate, adding
+`--probe` to `product`, `before`, `check` and `after`. Never use a fallback.
+When done, or after interrupted preparation, outside chats run
+`node "$pack/scripts/workbench-probe.mjs" cleanup` from that same copy.
+Cleanup revokes readiness first and removes only recorded files with
+matching identity and bytes. Retain personal edits for explicit recovery.
+
+Repeat after installation without `--probe` with the verified installed pack in fresh
+private chats, reading only the same preassigned project per product.
+Pass the exact project key for the query and the expected UUID to both
+Handoff and its scout. Keep one chat open while checking another, then
+return to the first.
+Reject a neighboring project, an old role and a foreign helper. Verify the
+actual child and nested model and effort before acting and at completion.
+Never issue live writes during either pass.
+
 Only native Claude subscription routes are supported. Use a fresh build for `checkWorkbenchRole(bundle,
 name, bytes)`. A matching file proves its contents only.
 
@@ -2625,7 +2652,7 @@ only the assigned project and the roles themselves.
 Before release and after installation, use fresh private chats on both profiles
 to confirm the loaded name changed, the actual model and effort match, parent,
 Handoff and its scout read the same project and foreign helpers are refused.
-Record for each profile the old and new names from the session listing,
+Record for each product and profile the old and new names from the session listing,
 the Handoff and scout models and efforts from their actual calls, the project
 UUID and the rejection. Do not copy chats. Missing proof stops the release.
 Keep the previous complete bundle available for rollback. A rollback to a pack
@@ -2635,14 +2662,24 @@ without Workbench support must revoke readiness and preserve personal edits.
 Use [the parent and role commands](references/workbench.md). For isolated
 tests, the synthetic home mirrors the installer. The session only reads
 the installed files. Under the Mono orchestrator root, `workbench/ready.json`
-contains `productRoot`, the primary `packRoot`, `packRoots` for the two caches
-(physical absolute paths), `mode`, `version` and `profiles` mapping both profile
-names to full bundle fingerprints. The progress file saves the previous pointer
+contains the installer's `productRoot`, the primary `packRoot`, `packRoots`
+for both caches, `mode`, `version` and `products`. Each product has a pinned
+`binding` and `profiles` mapping both names to full fingerprints. QA lives
+under the selected product’s own state root even for identical issue keys.
+The parent checks the assigned issue before QA can open a pass. Follow the
+[Workbench assignment checks](references/workbench.md#worker-and-qa-assignments)
+for dispatch and state refresh. They bind the snapshot and QA membership
+to the parent's Linear reads. Worker retries and resumes recheck product
+state before taking locks. Preserve `workbench/owners.json` during recovery
+even when reverting to a version with a single-product pointer. Completed 0.73.0 QA confirmations remain readable only in
+the installer’s state. New launches always require the product binding.
+The progress file saves the previous pointer
 and plugin versions for each scope before any replacement, even on repeats
 of a tag. The restored pointer requires matching caches and roles. Otherwise
 the journal remains open for a full retry.
-The installer and the read-only `scripts/workbench-install.mjs` check both
-complete sets before use. On entry or resume, run the latter from the current
+Installation and release verify all products. At runtime
+`scripts/workbench-install.mjs` verifies both caches and the selected
+product’s two sets. A local failure leaves other products available. On entry or resume, run the latter from the current
 profile's cache. Repeat this pair check before delegation, continuation,
 a parent write and completion. An isolated read-only probe uses its own
 probe pointer and pack. Both profiles use the returned primary pack path for the same
@@ -2657,8 +2694,16 @@ In work mode the generated PreToolUse hook checks both complete sets locally
 before each action, including inside an already running assistant. Probe hooks
 stay independent of the working installation. The session guard follows the
 caller's tool-use id through spawnDepth and parentAgentId,
-applies catalog deltas in order and waits up to three seconds for the exact
-child call. It checks actual arguments and completed responses locally.
+applies catalog deltas in order and waits up to eight seconds for a delayed
+journal entry. Only the proof is retried. The action must match the original
+session, child, call id, tool and arguments. Automatic compaction permits
+one fresh listing of the same Workbench roles after the native boundary,
+summary and tools. After the parent returns to the root, verify each
+historical subdirectory against the same physical Git checkout. Launch,
+continuation and child logs still require the exact root.
+Recheck the assignment against the full history,
+including refusals and pending operations. To [launch a scout](references/workbench.md#before-every-write-and-delegation),
+use the stage id from its first completed reply and continue that stage.
 A missing effort or a failed write stops acceptance. It never saves chat
 content or upload credentials. Keep testing writes on synthetic data only.
 Run the final check with the original target and parent read even on an
@@ -2669,7 +2714,11 @@ for that order, even when an earlier request completes out of order.
 Each continuation inherits those revocations. Check the parent's latest
 team, project, issue and document evidence before acting and at completion,
 including the independent QA read-back. A parent read cannot supply the
-helper's own proof of access.
+helper's own proof of access. For project QA, match each build member and
+head to the product state and recheck its assignment before publishing
+expectations or starting the pass. A new publication check revokes the old
+confirmation before verifying the assistant again. A transient parent read
+can be retried with a fresh request in the same turn.
 An explicit read refusal invalidates the affected evidence. Linear scouts
 also check their stage and the coordinator. A creation receipt binds both
 identifiers. Reread the new issue before writing again or finishing.

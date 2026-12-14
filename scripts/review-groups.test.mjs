@@ -375,7 +375,10 @@ test('MONO-489: an unchanged read-only history directory keeps its mode and pass
   const saved = JSON.stringify({ receipt: { collectionId: id, pins: { file: pins } } });
   fs.writeFileSync(pins, JSON.stringify({ evidenceRoot: evidence }));
   fs.writeFileSync(receipt, saved);
-  fs.writeFileSync(cache, JSON.stringify({ pinsFile: pins }), { mode: 0o444 });
+  fs.writeFileSync(cache, JSON.stringify({ pinsFile: pins }));
+  // A private host umask can strip read bits at creation. Pin the fixture's
+  // initial mode before settlement, just as for the history directory.
+  fs.chmodSync(cache, 0o444);
   fs.chmodSync(history, 0o555);
   const marker = openHostRun(evidence, id, pins);
 
