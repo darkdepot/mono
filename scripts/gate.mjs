@@ -22,7 +22,7 @@ import { packDefaults, readBaseConfig } from './settings.mjs';
 import { readPrIssueComments, readPrPublications, SHIP_MARKER, urgentRemark } from './pr-publications.mjs';
 import { greenShipHistory, lateRemarks, verifiesGreptileFix, commentId, isShipReply, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { GREPTILE_CHECK, GREPTILE_WINDOW_MS, greptileAuthor, urgentGreptileReply, threadEvidence, greptileAppCheck, greptileModeAtBase, checkName, greptilePublications,
-  waitingForGreptile, readGreptileDecision, greptileCallReason, publishGreptileCall, greptileCallWait, combinedBotOutcome } from './greptile-ship.mjs';
+  waitingForGreptile, readAcceptedCalls, readGreptileDecision, greptileCallReason, requestGreptileCall, publishGreptileCall, greptileCallWait, combinedBotOutcome } from './greptile-ship.mjs';
 // MONO-548: the built-in review bots come from the pack's defaults file: required for Ship and recognized.
 const BOTS = packDefaults().reviewBots;
 
@@ -868,7 +868,7 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
   return { reason, receipt: { path: verifiedReceiptFile, runId: receipt.runId, digest: digest(receipt) } };
 }
 
-export function readShipSnapshot(repo, number, deadline = Infinity, botSince = null, { greptileCalls = false, managed = false } = {}) {
+export function readShipSnapshot(repo, number, deadline = Infinity, botSince = null, { greptileCalls = false, managed = false, accepted = [] } = {}) {
   const gh = (...args) => {
     const remaining = deadline - Date.now();
     if (!(remaining > 0)) throw new ShipPending("GitHub evidence read timed out; gate.mjs ship can poll again");
@@ -936,7 +936,7 @@ export function readShipSnapshot(repo, number, deadline = Infinity, botSince = n
   const { checks, headStartedAt } = checksFor(head);
   const viewer = gh("api", "user").login;
   const comments = readPrIssueComments(repo, number, gh);
-  const greptile = greptilePublications(comments, viewer, pr.author?.login, managed);
+  const greptile = greptilePublications(comments, viewer, pr.author?.login, managed, accepted);
   // Include heads still in the PR and called heads that disappeared after a rebase.
   const historyHeads = new Set(botSince === null ? [] : gh('api', '--paginate', '--slurp', `repos/${repo}/pulls/${number}/commits`).flat().map(commit => commit.sha));
   if (greptileCalls) for (const call of greptile.calls) historyHeads.add(call.head);
@@ -1218,7 +1218,16 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
       requireThat(liveRun?.outcome !== 'failed', `${LIVE_RUN_WAIT}: failed on head ${head}: ${liveRun?.reason} (${liveRun?.report}); fix and request gate.mjs preflight`);
       const since = request.preflight.pins?.file
         ? fs.statSync(path.join(path.dirname(request.preflight.pins.file), 'pins.json')).mtimeMs : 0;
-      const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode, managed: decisionMode && !!request.preflight.pins });
+      const managed = decisionMode && !!request.preflight.pins;
+      let accepted = [];
+      if (managed) {
+        try { accepted = await readAcceptedCalls(request.preflight, request.repo, request.number); }
+        catch (error) {
+          if (error.message.startsWith('operation locked:')) throw new ShipPending('Greptile publication in progress');
+          throw error;
+        }
+      }
+      const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode, managed, accepted });
       requireThat(request.preflight?.collect === false, "ship requires preflight collect:false request");
       const proof = await verifyPreflight(request.preflight, snapshot);
       const judgment = readJson(request.judgmentFile);
@@ -1246,8 +1255,8 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
         };
         const callArgs = { ...scope, head, reason, oncePerPr: !decisionMode,
           ...(decisionMode ? { preflight: request.preflight, beforePost, onRefused } : {}) };
-        const call = await publishGreptileCall(callArgs);
-        if (decisionMode) {
+        const call = managed ? requestGreptileCall(callArgs) : await publishGreptileCall(callArgs);
+        if (decisionMode && call) {
           previous = { ...previous, greptilePublishingHead: null, pendingReason: 'bot Greptile call awaiting read-back',
             greptileWait: { deadline: call.at + GREPTILE_WINDOW_MS, outcome: null } };
           atomicJson(request.stateFile, previous);
