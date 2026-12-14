@@ -28,7 +28,11 @@ run. The session accepts a pinned physical checkout or a fresh Git worktree
 with reciprocal links to its registered common directory and the trusted
 commit in its history. No folder-name or shared-parent matching. Never
 use config or choices from a separate clone or choose a different product by
-argument. Keep the existing approval, review and publication rules.
+argument. Run commands from the registered checkout root. If the parent
+visited a subdirectory, return to the root first. Its history remains
+usable only for physical directories in this same Git checkout. A link,
+nested repository or missing directory requires a new chat. Keep the
+existing approval, review and publication rules.
 
 ## Parent check
 
@@ -132,11 +136,29 @@ A continuation carrying an order must repeat that same assignment.
 Only the approved initiative addition for Idea above can change it. Include the
 returned `order` line verbatim once in the Agent prompt. No model, effort or
 permission overrides. Every Linear role does its **own** exact read before
-work, including before opening files or invoking a scout. Load schemas by
-exact ToolSearch select queries only. Before a scout in a working stage use
-the ordinary delegated scout check with `--session "$session" --caller "$stage_agent_id"`.
-Use the assigned helper from this stage's definition and the same target.
-In probes the local hook checks the launch without granting shell access.
+work. Wait for the exact ToolSearch select response, then call get_project.
+Wait again and compare `uuid`, the short `id`, the workspace in `url` and
+`teams[].id` with the assignment before any other action, even reading the
+task file. Keep these calls sequential. Before creation use get_team as above.
+
+When a working stage needs a scout, start it with just the assignment and
+a request to confirm the target and return `READY`. Take `stage_agent_id`
+from that Agent result. Wait for completion and verify `after` below.
+Repeat `before` and `check` with `--caller "$stage_agent_id"`. Send the
+verified id and assignment to that same stage via SendMessage. Never guess
+an id or look through other logs. Delivery alone does not mean the stage
+has finished. In the continuation the stage verifies the target again,
+then runs the delegated check for its assigned scout, for example for code
+
+```sh
+node "$pack/scripts/agent-launch.mjs" check --host claude-code --role scout --kind code \
+  --delegated --session "$session" --caller "$stage_agent_id" --config "$config" \
+  --name "$scout_name" --definition "$scout_definition" --session-started "$started"
+```
+
+Wait for the scout's final reply and check `after` before using it. Wait
+for the stage's own final reply before its next `after`. In probes the
+local hook checks the launch without granting shell access.
 The builder and scouts without Linear keep their existing tools.
 
 After **each** invocation, even an empty handback or refusal, run the
@@ -184,7 +206,10 @@ with `retire.mjs --mode retry` for the exact attempt, verify removal and
 then use `dispatch.mjs --approach-changed`. Preserve the pins and registry
 history. An open or merged deploy precludes retry retirement. Run retire
 from the original product directory with its exact root. A pending or
-reverted pre-application requires fresh dispatch with `--preapply`.
+reverted pre-application requires fresh dispatch with `--preapply`. Check
+the exact `PREAPPLY` mandate in the ledger even when the base already
+contained all files. Retirement checks the registry and any unfinished
+plan under lock, including legacy pins and both sources of reports.
 
 For `qa.mjs state-write` copy the `workbench` object from `product` to the
 top level of the refreshed state. Include `issueId` on each task, and on
@@ -197,7 +222,10 @@ Before publishing working QA expectations, read the task via `get_issue`.
 In the expected JSON include the `workbench` object from `product`,
 `issue` (key), `issueId` (UUID), `projectId` (UUID or explicit null),
 `head`, `scope` and the physical `evidenceRoot` at `<root>/qa/<issue>/<head>`.
-Project scope also requires `project` equal to `projectId`. Keep these
+Project scope also requires `project` equal to `projectId`. Refresh the
+project state first. In `build` list each implementation task and its exact
+head once, omitting stages, canceled tasks and duplicates. Verify every
+member with get_issue in this session, including the closing task. Keep these
 fields on the independently prepared expectations through any scenario
 selection. Republish older expectations with these identities after a
 fresh read. Launch checks them again before opening the pass.
@@ -230,9 +258,12 @@ Retry a failed read with fresh evidence. Require the same regular file in the pa
 turn start and before PUT. Once the first upload is prepared, the tester
 uses Bash only for one exact transfer per fresh preparation. Use Read for
 the body. The orchestrator handles the independent download.
-If independent comment verification fails, reread all pages from the
-beginning and the task resources, then retry confirmation for the same
-launch. A failed recheck of the target revokes the previous confirmation.
+If independent comment or resource verification fails, wait for the
+failed call to finish. Reread the issue by UUID and all pages from the
+beginning before sending a continuation. Retry confirmation for the same
+launch. A failed recheck of the target revokes the previous confirmation,
+including when beginning another publication turn. An overlapping call
+or a successful read of a different target cannot repair a failed read.
 After a lost response reread list_comments or get_issue without repeating
 the write. Read comments from the first page, following each returned
 cursor until the final page. Use the most recent complete list. A later

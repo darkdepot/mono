@@ -288,6 +288,7 @@ async function prepareDispatch(args, cleanup, checkSnapshot) {
     if (workbench && (launchMerge.commit || preapplied)) {
       request.workbenchDispatch = digest(prompt);
       request.workbenchAppliedHead = git(worktree, "rev-parse", "HEAD");
+      if (preapplyLine) request.workbenchPreapply = preapplyLine;
       atomicJson(spawnFile, request);
       return request.workbenchDispatch;
     }

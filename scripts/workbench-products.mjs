@@ -25,6 +25,28 @@ function regular(file, optional = false) {
   requireProduct(info?.isFile() && info.nlink === 1 && fs.realpathSync(file) === file, 'нужен обычный файл ' + file);
 }
 
+// A parent can return to the checkout after visiting a subdirectory.
+// Re-establish physical membership for this replay only. Never select a
+// product or configuration by the historical path.
+export function localHistory(root, dir) {
+  if (typeof dir !== 'string' || !path.isAbsolute(root) || !dir.startsWith(root + path.sep) ||
+      path.resolve(dir) !== dir || /[\0\r\n]/.test(dir)) return false;
+  try {
+    physical(root);
+    let parent = root;
+    for (const part of path.relative(root, dir).split(path.sep)) {
+      if (part.toLowerCase() === '.git') return false;
+      parent = path.join(parent, part);
+      if (!fs.lstatSync(parent).isDirectory() ||
+          fs.lstatSync(path.join(parent, '.git'), { throwIfNoEntry: false })) return false;
+    }
+    return fs.realpathSync(dir) === dir && execFileSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], {
+      env: { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ALLOW_PROTOCOL: '' },
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000,
+    }).trimEnd() === root;
+  } catch { return false; }
+}
+
 function checkout(dir, { repository, anchor }) {
   const location = physical(dir);
   const git = (...args) => execFileSync('git', ['--no-replace-objects', '-C', dir, ...args], {

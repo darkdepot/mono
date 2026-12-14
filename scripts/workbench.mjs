@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { verifyAgentModel, sessionTranscript } from './agent-launch.mjs';
 import { checkWorkbenchRole } from './workbench-roles.mjs';
 import { home, root, probeRoot, hostKind, currentSession, diagnostic } from './workbench-host.mjs';
-import { userText, successfulHandback, verifyReadback, available, exactCall, helper, need, replay, parentReads, requireTools, timeline } from './workbench-log.mjs';
+import { userText, successfulHandback, verifyReadback, available, exactCall, helper, need, replay, parentReads, qaHistory, requireTools, timeline } from './workbench-log.mjs';
 import { formatQaPublication, qaPassFolder, readQaLaunch, checkWorkbenchPublication } from './qa-publication.mjs';
 import { isWrite, linearScope } from './workbench-linear.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
@@ -168,6 +168,26 @@ function checkExpected(ctx, args, expected, target) {
   need(issueId && (projectId === null || projectId) && (!target || target.issueId === issueId && target.projectId === projectId),
     'другая цель ожиданий QA');
   issueRead(ctx, { issue, issueId, projectId });
+  if (scope !== 'project') return;
+  const state = json(path.join(current.root, 'qa/state.json'));
+  const task = state.tasks?.[issue], members = state.projects?.[projectId]?.issues;
+  need(isDeepStrictEqual(state.workbench, current.workbench) && task?.project === projectId &&
+    task.issueId === issueId && task.head === args.head && Array.isArray(members) && Array.isArray(expected.build),
+    'сверьте состояние проекта QA перед публикацией ожиданий');
+  const build = new Map();
+  for (const row of members) {
+    need(Array.isArray(row.labels) && typeof row.statusType === 'string', 'нет статуса участника сборки QA');
+    if (row.labels.includes('Этап') || ['canceled', 'duplicate'].includes(row.statusType)) continue;
+    const member = state.tasks[row.issue];
+    need(!build.has(row.issue) && /^[a-f0-9]{40}$/.test(row.head) &&
+      (!member || member.project === projectId && (!row.issueId || row.issueId === member.issueId)),
+      'другая задача в составе сборки QA');
+    issueRead(ctx, { issue: row.issue, issueId: member?.issueId ?? row.issueId, projectId });
+    build.set(row.issue, row.head);
+  }
+  need(build.get(issue) === args.head && expected.build.length === build.size &&
+    expected.build.every(row => build.has(row.issue) && build.get(row.issue) === row.head && build.delete(row.issue)),
+    'не совпадает состав сборки проекта QA');
 }
 
 function dispatchTarget(ctx, args) {
@@ -208,27 +228,38 @@ export function checkWorkbenchState(args, role = 'QA', command) {
         (!args.closeout || args.closeout.startsWith('https://linear.app/' + binding.workspace + '/issue/' + args.issue + '/') ||
           args.closeout.startsWith('https://linear.app/' + binding.workspace + '/issue/' + args.issue + '#')),
         'другая попытка retire');
+      return { ...current, productRoot: binding.productRoot };
     }
     if (role === 'QA') {
       need(!['open', 'check-owner', 'launch-gpt', 'publish-gpt'].includes(command),
         'в Workbench используйте launch-claude с проверенным поручением');
-      if (command === 'publish' && args.part === 'expected') {
-        const value = json(args.file);
-        checkExpected(ctx, args, value);
-        return value;
+      if (command === 'launch-claude' || command === 'publish' && args.part === 'expected') {
+        return expected => {
+          try {
+            const value = command === 'launch-claude' ? expected : json(args.file);
+            checkExpected(ctx, args, value, command === 'launch-claude' ? JSON.parse(args.target) : undefined);
+            return value;
+          } catch (error) {
+            throw diagnostic('QA', new Error(error.message +
+              '. Перечитайте задачу через get_issue и заново опубликуйте ожидания QA'), current.product);
+          }
+        };
       }
-      if (command === 'launch-claude') return expected => checkExpected(ctx, args, expected, JSON.parse(args.target));
       if (command?.startsWith('progress ') || (command === 'publish' && args.part === 'report') ||
           ['verify-claude', 'publication-body', 'publication-claude-begin', 'publication-claude-active',
             'publication-claude-end', 'confirm-publication'].includes(command)) {
         const launch = readQaLaunch({ ...args, scope: args.scope ?? 'task', launchId: args['launch-id'] });
         need(launch.workbench?.session === ctx.session && launch.agent === ctx.bundle.roles.qa.name,
           'нет текущего поручения QA. Используйте launch-claude');
-        // Confirmation invalidates its previous receipt under the task mutex,
-        // then after() replays the assignment, child and independent reads.
-        // Replaying all parent calls here would preserve a stale receipt on
-        // refusal and poison retries after a transient list_comments error.
-        if (command !== 'confirm-publication') parentScope(ctx, ctx.main.events, launch.workbench.order, undefined, true);
+        // Verification commands replay the exact launch through after().
+        // In particular begin and confirm must first revoke any old proof
+        // under the task mutex, even when the latest parent read conflicts.
+        if (!['confirm-publication', 'publication-claude-begin', 'publication-claude-active', 'verify-claude'].includes(command)) {
+          const call = ctx.main.events.find(e => ['Agent', 'Task'].includes(e.name) &&
+            e.input.prompt?.startsWith('mono-qa launch: ' + launch.id + '\n'));
+          const events = qaHistory(ctx.main.events, call, launch.workbench.order.target);
+          parentScope(ctx, events, launch.workbench.order, undefined, true);
+        }
         return launch.id;
       }
       if (command === 'state-write') {
@@ -396,7 +427,7 @@ function terminalAnswer(last, log) {
 function deliveries(parent, call, { agent, log }, complete) {
   const sends = continuations(parent, call, agent);
   const first = log.rows.findIndex(row => row.type === 'assistant');
-  const tasks = log.rows.flatMap((row, index) => userText(row).trim() ? [index] : []);
+  const tasks = log.instructions.map(row => log.rows.indexOf(row));
   // At most the initial Agent prompt can precede the first response.
   // Account for every other user message once, even consecutive ones.
   const initial = tasks.shift();
@@ -424,7 +455,7 @@ function deliveries(parent, call, { agent, log }, complete) {
 function finished(parent, call, { log, meta }) {
   const result = parent.events.find(e => e.type === 'tool_result' && e.tool_use_id === call.id);
   const last = log.rows.findLast(row => row.type === 'assistant');
-  need(log.rows.indexOf(last) > log.rows.findLastIndex(row => userText(row).trim()),
+  need(log.rows.indexOf(last) > log.rows.indexOf(log.instructions.at(-1)),
     'нет ответа на последнее поручение');
   need((meta.finished === undefined || meta.finished === true) && result && !result.is_error && parent.events.indexOf(result) > parent.events.indexOf(call) &&
     terminalAnswer(last, log), 'нет успешного завершения помощника');
@@ -438,13 +469,15 @@ function linked(ctx, entry, expected) {
     need(role.helpers.length || id === 'qa', 'помощнику нужен назначенный этап');
     const { call, prior } = exactCall(ctx.main, meta.toolUseId);
     helper(call, role);
+    need(call.row.cwd === ctx.cwd, 'другая папка запуска помощника');
     let order = orderFrom(call);
     for (const send of continuations(ctx.main, call, entry.agent)) {
+      need(send.row.cwd === ctx.cwd, 'другая папка продолжения помощника');
       const prompt = send.input.message ?? send.input.content;
       if (!prompt?.split(/\r?\n/u).some(line => line.startsWith(marker))) continue;
       const next = orderFrom({ input: { prompt } });
       if (id === 'idea' && order.target.create) {
-        const index = entry.log.rows.findIndex(row => exactMessage(row, prompt));
+        const index = entry.log.rows.indexOf(entry.log.instructions.find(row => exactMessage(row, prompt)));
         need(index >= 0 && sameOrder(order, next) &&
           !entry.log.events.some(e => e.name === 'mcp__linear__save_project' && entry.log.rows.indexOf(e.row) < index),
           'поручение Idea изменилось после начала создания');
@@ -456,7 +489,8 @@ function linked(ctx, entry, expected) {
       need(!ctx.main.events.slice(prior.length).some(e => e.type === 'disconnect'), 'подключение родителя изменилось');
     }
     const target = parentScope(ctx, prior, order, undefined, id === 'qa' && ctx.bundle.mode === 'work');
-    const observations = parentReads(ctx.main.events, order.read,
+    const history = id === 'qa' && ctx.bundle.mode === 'work' ? qaHistory(ctx.main.events, call, order.target) : ctx.main.events;
+    const observations = parentReads(history, order.read,
       [call, ...continuations(ctx.main, call, entry.agent)]);
     return { target, call, parent: ctx.main, observations };
   }
@@ -491,8 +525,8 @@ function checkQa(ctx, entry, call, current, expectedLaunch, publication) {
     isDeepStrictEqual(launch.workbench.order, order) && (!expectedLaunch || expectedLaunch.id === launch.id),
     'другое поручение QA');
   const rows = entry.log.rows;
-  const instructions = rows.slice(0, current ? rows.indexOf(current.call.row) : rows.length)
-    .filter(row => userText(row).trim());
+  const end = current ? rows.indexOf(current.call.row) : rows.length;
+  const instructions = entry.log.instructions.filter(row => rows.indexOf(row) < end);
   const messages = instructions.map(userText);
   const matches = prompt => exactMessage(instructions.at(-1), prompt);
   if (publication) need(matches(publication.prompt), 'нет поручения подтверждаемого хода публикации QA');
@@ -547,7 +581,7 @@ function inspect(ctx, agent, name, input, expected, launch, publication, reconci
 export async function guard(name, input, pointer) {
   let ctx;
   try {
-    const deadline = performance.now() + 3000;
+    const deadline = performance.now() + 8000;
     need(input.hook_event_name === 'PreToolUse' && validId(input.session_id) && validId(input.tool_use_id) && validId(input.agent_id),
       'нет идентификатора текущего вызова');
     for (;;) {

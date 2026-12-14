@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto';
 import { digest } from './runtime.mjs';
 import { fixtureProduct, registryPath, fixtureGitEnv } from './fixtures/workbench.mjs';
 import { registrations, selectProduct } from './workbench-products.mjs';
+import { qaHistory, timeline } from './workbench-log.mjs';
 import { linearScope } from './workbench-linear.mjs';
 import { buildWorkbenchRoles } from './workbench-roles.mjs';
 import { definitionParts } from './agent-launch.mjs';
@@ -144,6 +145,12 @@ import child from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 const original = child.execFileSync;
 child.execFileSync = (bin, ...args) => {
+  if (process.env.WB_FIXTURE_RETIRE && bin === 'ps') {
+    const start = 'Sun Dec 13 10:00:00 2026';
+    if (args[0].includes('lstart=')) return start;
+    if (args[0].includes('pid=,command=')) return process.pid + ' node';
+    return process.pid + ' 1 ' + process.pid + ' S 501 ' + start;
+  }
   if (bin === 'ps' && args[0].includes('lstart=') && args[1].env.TZ === 'UTC') return 'Sun Dec 13 10:00:00 2026';
   if (bin !== '/bin/ps') return original(bin, ...args);
   if (args[0][1] === '98765001') return '98765002 claude';
@@ -155,7 +162,7 @@ syncBuiltinESMExports();
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
   const env = { ...clean, HOME: home, CLAUDE_CONFIG_DIR: configDir, CLAUDE_SESSION_ID: session,
     NODE_OPTIONS: '--import=' + pathToFileURL(stub).href, MONO_LOGIN_PROBE_BIN: login, CLAUDE_CODE_EFFORT_LEVEL: '', CLAUDE_CODE_SUBAGENT_MODEL: '' };
-  const options = input => ({ cwd, env, encoding: 'utf8', input: input && JSON.stringify(input), timeout: 12000 });
+  const options = input => ({ cwd, env, encoding: 'utf8', input: input && JSON.stringify(input), timeout: 16000 });
   const run = (args, input) => spawnSync(process.execPath,
     mode === 'probe' && args[0] === wb ? [...args, '--probe'] : args, options(input));
   const projectDir = path.join(configDir, 'projects', cwd.replace(/[^a-zA-Z0-9]/gu, '-'));
@@ -510,7 +517,7 @@ for (const profile of ['claude', 'claude-depot']) {
       { projectId: other }, { evidenceRoot: neighbor.dir }])
       refused(publish(write(path.join(f.root, 'expected.json'), { ...expectation, ...change })), /ожидания|цель/, 1);
     assert.deepEqual(fs.readFileSync(expectedFile), originalExpected);
-    assert.notEqual(launch().status, 0);
+    refused(launch(), /QA.*get_issue.*ожидания/, 1);
     ok(publish(write(path.join(f.root, 'expected.json'), expectation)));
     const foreign = f.role.bytes.replace(/^hooks: .+$/m, 'hooks: {"PreToolUse":[]}');
     f.installed(f.definition('qa'), foreign);
@@ -911,7 +918,8 @@ for (const profile of ['claude', 'claude-depot']) {
     f.sync();
     ok(command('publication-claude-end', '--token', turn.token));
     assert.notEqual(confirm().status, 0, 'the previous parent read-back cannot confirm a new turn');
-    f.parent.push(later('temporary', linear + 'list_comments', { issueId: issue }), { ...answer('temporary', {}), is_error: true });
+    f.parent.push(later('temporary', linear + 'list_comments', { issueId: issue }), { ...answer('temporary', {}), is_error: true },
+      later('temporary-files', linear + 'get_issue', { id: issue }), { ...answer('temporary-files', {}), is_error: true });
     f.sync();
     assert.notEqual(confirm().status, 0);
     f.parent.push(later('new-comments', linear + 'list_comments', { issueId: issue }), answer('new-comments', comments),
@@ -944,6 +952,25 @@ for (const profile of ['claude', 'claude-depot']) {
       f.parent.splice(-2);
     }
     f.parent.push(later('parent-list', linear + 'list_comments', { issueId: issue }), answer('parent-list', comments));
+    f.sync();
+    ok(confirm());
+    // A recheck must consume stale proof before it can reject a conflicting
+    // read, even after transient failures and their successful retries.
+    f.parent.push(later('wrong-parent', linear + 'get_issue', { id: issue }), answer('wrong-parent', { ...task, projectId: other }));
+    f.sync();
+    assert.notEqual(check('publication-claude-begin').status, 0);
+    assert.equal(fs.existsSync(confirmed.file), false);
+    f.parent.splice(-2);
+    f.sync();
+    turn = ok(check('publication-claude-begin'));
+    send('retry-' + turn.turn, turn.prompt);
+    f.action(use('resource-retry', linear + 'get_issue', { id: issue }), { ...task, attachments: [attachment] });
+    f.action(use('comment-retry', linear + 'list_comments', { issueId: issue }), comments);
+    f.child.push(reply(JSON.stringify({ launchId: started.id, commentId: other, attachmentId })));
+    f.sync();
+    ok(command('publication-claude-end', '--token', turn.token));
+    f.parent.push(later('retry-comments', linear + 'list_comments', { issueId: issue }), answer('retry-comments', comments),
+      later('retry-issue', linear + 'get_issue', { id: issue }), answer('retry-issue', { ...task, attachments: [attachment] }));
     f.sync();
     ok(confirm());
     assert.equal(f.stats.writes, 3);
@@ -1057,7 +1084,7 @@ test('the current call must match even after a delayed append. A missing id time
   const append = f.logs([request], f.agent);
   const delayed = write(path.join(f.cwd, 'delay.mjs'), `
 import fs from 'node:fs';
-setTimeout(() => fs.appendFileSync(${JSON.stringify(log)}, ${JSON.stringify(append)}), 280);`);
+setTimeout(() => fs.appendFileSync(${JSON.stringify(log)}, ${JSON.stringify(append)}), 3800);`);
   const previous = f.env.NODE_OPTIONS;
   f.env.NODE_OPTIONS += ' --import=' + pathToFileURL(delayed).href;
   // Append from a timer in the guard process while the calling test waits.
@@ -2004,4 +2031,222 @@ test('registration refuses origin rewrites and grafts even when local origin and
   write(path.join(f.cwd, '.git/info/grafts'), git('rev-parse', 'HEAD') + ' ' + f.binding.anchor + '\n');
   git('merge-base', '--is-ancestor', f.binding.anchor, 'HEAD');
   assert.throws(() => selectProduct(f.ready, f.cwd), /копия/);
+});
+
+test('a QA parent read can recover only in the same turn after failure, keeping contrary replies', () => {
+  const launch = use('qa', 'Agent'), target = { issue: task.id, issueId: issue };
+  const first = use('first', linear + 'get_issue', { id: issue });
+  const failed = { ...answer('first', {}), is_error: true };
+  const retry = use('retry', linear + 'get_issue', { id: task.id }), success = answer('retry', task);
+  const refresh = (...rows) => qaHistory([launch, ...rows], launch, target);
+  assert.deepEqual(refresh(first, failed, retry, success), [launch, retry, success]);
+  assert.ok(refresh(first, retry, failed, success).includes(failed));
+  assert.ok(refresh(first, failed, use('resume', 'SendMessage'), retry, success).includes(failed));
+  assert.ok(refresh(first, failed, retry, answer('retry', { ...task, uuid: other })).includes(failed));
+  const contrary = answer('first', { ...task, teamId: other });
+  assert.ok(refresh(first, contrary, retry, success).includes(contrary));
+});
+
+const boundary = { type: 'system', subtype: 'compact_boundary', level: 'info', compactMetadata: { trigger: 'auto' } };
+const summary = { ...original('earlier assignment'), isCompactSummary: true };
+const compact = (names, tools) => [boundary, { type: 'progress' }, notice('service'), summary, delta(tools), listing(names)];
+
+test('only an authenticated compact boundary permits one fresh identical Workbench catalog', () => {
+  const names = Array.from({ length: 34 }, (_, i) => 'mono-test-wb-' + 'a'.repeat(20) + '-role-' +
+    String.fromCharCode(97 + i % 26) + (i < 26 ? 'a' : 'b'));
+  const tools = [linear + 'get_project'];
+  const run = (...parts) => timeline([listing(names), delta([...tools, linear + 'save_issue']), ...parts]
+    .map(row => ({ sessionId: session, cwd: '/project', ...row })), session, '/project');
+  const again = compact(names.toReversed(), tools);
+  const log = run(...again, ...again);
+  assert.deepEqual(log.agents, new Set(names));
+  assert.deepEqual(log.tools, new Set(tools));
+  for (const parts of [[listing(names)], [summary, listing(names)], [original(JSON.stringify(boundary)), summary, delta(tools), listing(names)],
+    [{ ...boundary, sessionId: 'wrong' }, ...again.slice(1)], [{ ...boundary, cwd: '/other' }, ...again.slice(1)],
+    [{ ...boundary, agentId: 'unknown' }, ...again.slice(1)], [boundary, delta(tools), listing(names)],
+    [boundary, summary, listing(names)], [boundary, original('summary'), delta(tools), listing(names)],
+    [boundary, summary, original('intervening request'), delta(tools), listing(names)], [...again, listing(names)], [...again.slice(0, -1)],
+    compact([...names, names[0]], tools), compact(names.slice(1), tools), compact([...names, names[0] + 'x'], tools)]) {
+    assert.throws(() => run(...parts), /сжатия|неоднозначное|сессия/);
+  }
+});
+
+test('compaction preserves earlier authorization, denied actions, conflicting observations and deliveries', t => {
+  const f = fixture(t, 'claude');
+  f.parent.push(f.call, ...compact([f.role.name], f.parent[1].attachment.addedNames));
+  f.action(use('confirm', linear + 'get_project', { query: project }), record);
+  f.child.push(...compact(f.role.helpers, f.child[1].attachment.addedNames));
+  f.action(use('work', 'Read', { file_path: f.file }), {});
+  f.finish();
+  ok(f.after());
+  f.child.splice(4, 0, use('forbidden', 'Read'));
+  f.sync();
+  refused(f.after(), /сначала/, 1);
+  f.child.splice(4, 1);
+  f.child[0] = original('other order');
+  f.sync();
+  refused(f.after(), /поручение/, 1);
+  f.child[0] = original(f.call.input.prompt);
+  f.parent.splice(f.parent.indexOf(f.call), 0, use('changed', linear + 'get_project', { query: project }),
+    answer('changed', { ...record, teams: [{ id: other }] }));
+  f.sync();
+  refused(f.after(), /проект|команд|цел/, 1);
+});
+
+for (const profile of ['claude', 'claude-depot']) {
+  test(profile + ' technical stage confirms the project, resumes with its own id and checks its code scout in work mode', t => {
+    const id = 'tech-evaluation';
+    const f = fixture(t, profile, id);
+    const start = ok(f.launch());
+    const check = (entry, file, ...args) => f.run([path.join(pack, 'scripts/agent-launch.mjs'), 'check',
+      '--host', 'claude-code', '--config', f.file, '--role', entry.role, '--definition', file,
+      '--name', entry.name, '--session-started', start.started, ...args]);
+    ok(check(f.role, start.definition, ...f.before));
+    f.parent.push(f.call);
+    f.action(use('load', 'ToolSearch', { query: 'select:' + linear + 'get_project' }), {});
+    f.action(use('confirm', linear + 'get_project', { query: record.id }));
+    f.action(use('early', 'Read', { file_path: f.file }), null, /сначала/);
+    f.child.push(answer('confirm', record));
+    f.finish();
+    ok(f.after());
+    const caller = ['--caller', f.agent];
+    ok(f.run([wb, 'before', ...f.before, '--role', id, ...caller]));
+    ok(check(f.role, start.definition, ...f.before, ...caller));
+    const message = 'confirmed caller ' + f.agent;
+    f.parent.push(use('send', 'SendMessage', { to: f.agent, message }), answer('send', { success: true, resumedAgentId: f.agent }));
+    f.child.push(original(message));
+    f.sync();
+    refused(f.after(), /последнее поручение/, 1);
+    f.action(use('again', linear + 'get_project', { query: project }), record);
+    const kind = id + '-code-scout', role = f.roles[kind];
+    const delegated = ['--kind', 'code', '--delegated', '--session', session];
+    assert.notEqual(check(role, f.definition(kind), ...delegated, '--caller', 'unrelated').status, 0);
+    ok(check(role, f.definition(kind), ...delegated, ...caller));
+    f.action(use('scout', 'Agent', { subagent_type: role.name, prompt: 'read own definition' }), { agentId: 'b1' });
+    const child = [original('read own definition'), use('self', 'Read', { file_path: f.definition(kind) })];
+    write(f.base('b1') + '.meta.json', { parentAgentId: f.agent, spawnDepth: 2, toolUseId: 'scout', agentType: role.name });
+    const sync = () => write(f.base('b1') + '.jsonl', f.logs(child, 'b1', role));
+    sync();
+    ok(f.hookRun(child.at(-1), {}, role, 'b1'));
+    child.push(answer('self', {}), use('return', 'SubagentHandback', { summary: 'read' }), answer('return', { delivered: true }));
+    sync();
+    ok(f.after(role, 'b1', 'scout'));
+    f.action(use('final', 'SubagentHandback', { summary: 'done' }), { delivered: true });
+    ok(f.after());
+  });
+}
+
+test('Workbench validates the complete QA project build before saving expectations and opening a pass', t => {
+  const f = fixture(t, 'claude', 'qa', 'work', false, 'demo',
+    { projectIds: [project], standaloneIssueIds: [], initiativeIds: [] });
+  const head = '1'.repeat(40), second = { ...task, id: 'Q-2', uuid: other };
+  const qa = writeQaFixtureInputs({ root: f.root, issue: task.id, head, base: '2'.repeat(40) });
+  const workbench = ok(f.run([wb, 'product'])).workbench;
+  const build = [{ issue: task.id, head }, { issue: second.id, head: '2'.repeat(40) }];
+  const state = { workbench, tasks: { [task.id]: { issueId: issue, head, project } },
+    projects: { [project]: { issues: build.map((item, i) => ({ ...item, labels: [], statusType: 'started',
+      issueId: i ? other : issue })) } } };
+  const expected = { ...qa.expected, workbench, project, issueId: issue, projectId: project, scope: 'project', build };
+  const cmd = (name, ...args) => f.run([path.join(pack, 'scripts/orchestrator/qa.mjs'), name, '--root', f.root, ...args]);
+  const args = ['--scope', 'project', '--issue', task.id, '--head', head];
+  const publish = build => cmd('publish', ...args, '--part', 'expected', '--file',
+    write(path.join(f.root, 'input.json'), { ...expected, build }));
+  const launch = () => cmd('launch-claude', ...args, '--config', f.file, '--definition', f.definition('qa'),
+    '--name', f.role.name, '--session-started', f.started, '--recording', 'cast', ...f.before);
+  f.parent.push(use('closing', linear + 'get_issue', { id: task.id }), answer('closing', task),
+    use('member', linear + 'get_issue', { id: second.id }), answer('member', second));
+  f.sync();
+  ok(cmd('state-write', '--file', write(path.join(f.root, 'state.json'), state), '--expect', '0'));
+  for (const bad of [[], [build[0]], [build[0], build[0]], [build[0], { ...build[1], issue: 'Q-9' }],
+    [build[0], { ...build[1], head }]]) refused(publish(bad), /состав/, 1);
+  const file = path.join(qa.dir, 'project-expected.json');
+  assert.equal(fs.existsSync(file), false);
+  ok(publish(build.toReversed()));
+  const pathLaunch = path.join(qa.dir, 'project-launch.json');
+  write(file, { ...expected, build: [build[0]] });
+  refused(launch(), /состав/, 1);
+  assert.equal(fs.existsSync(pathLaunch), false);
+  ok(publish(build));
+  f.parent.push(use('moved', linear + 'get_issue', { id: second.id }), answer('moved', { ...second, projectId: team }));
+  f.sync();
+  refused(publish(build), /цель/, 1);
+  refused(launch(), /цель/, 1);
+  assert.equal(fs.existsSync(pathLaunch), false);
+  f.parent.splice(-2);
+  f.sync();
+  ok(launch());
+});
+
+test('Workbench retirement checks the actual legacy worker, saved plan and fallback paths under lock', t => {
+  const f = fixture(t, 'claude');
+  const dir = path.join(f.root, 'dispatch/Q-1-a1');
+  const worktree = path.join(f.cwd, '.worktrees', task.id);
+  const file = write(path.join(dir, 'pins.json'), { worktree, product: 'demo', root: f.root, shipRepo: 'sample-0/app' });
+  const entry = { stage: 'mono-deliver', issue: task.id, attempt: 1, product_name: 'demo', config: f.file,
+    worktree, dispatchFile: path.join(dir, 'dispatch.md'), pins: { file, digest: createHash('sha256').update(fs.readFileSync(file)).digest('hex') } };
+  const registry = path.join(f.root, 'workers.json');
+  f.env.WB_FIXTURE_RETIRE = '1';
+  const retire = () => f.run([path.join(pack, 'scripts/orchestrator/retire.mjs'), '--root', f.root, '--issue', task.id,
+    '--attempt', '1', '--mode', 'retry', '--inner']);
+  const source = write(path.join(f.root, 'reports/Q-1-a1.json'), {});
+  const wrong = { ...entry, config: path.join(f.root, 'other'), worktree: path.join(f.root, 'other') };
+  const reject = () => {
+    const result = retire();
+    assert.equal(result.status, 2, result.stderr + result.stdout);
+    assert.match(result.stdout, /другая попытка/);
+    assert.ok(fs.existsSync(source));
+  };
+  write(registry, { [task.id]: wrong });
+  reject();
+  write(registry, { [task.id]: entry });
+  const plan = { issue: task.id, attempt: 1, mode: 'retry', entry, verdict: { head: null, run: null, rolledBack: [] },
+    stopped: [], left: [], moves: [] };
+  const planFile = write(path.join(f.root, 'consumed/Q-1-a1/retire-plan.json'), { ...plan, entry: wrong });
+  reject();
+  write(planFile, { ...plan, moves: [{ from: source, to: path.join(f.root, 'other/Q-1-a1.json') }] });
+  reject();
+  write(planFile, { ...plan, moves: [{ from: source, to: path.join(f.root, 'consumed/Q-1-a1/retired/reports/Q-1-a1.json') }] });
+  const result = retire();
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(fs.existsSync(source), false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(registry)), {});
+});
+
+test('only the parent can return from a physical subdirectory between two automatic compactions', t => {
+  const f = fixture(t, 'claude');
+  const names = Object.values(f.roles).map(r => r.name);
+  const tools = f.parent[1].attachment.addedNames;
+  f.parent[0] = listing(names);
+  const inside = path.join(f.cwd, 'scripts');
+  fs.mkdirSync(inside);
+  const rows = parts => f.logs(parts).trim().split('\n').map(line => JSON.parse(line));
+  const first = rows([...f.parent, ...compact(names, tools)]);
+  const visit = rows([use('local', 'Read', { file_path: 'module.mjs' }), answer('local', {})])
+    .map(row => ({ ...row, cwd: inside }));
+  const returned = rows([original('back'), ...compact(names, tools)]);
+  const parse = list => timeline(list, session, f.cwd);
+  const history = [...first, ...visit, ...returned];
+  const log = parse(history);
+  assert.equal(log.agents.size, 34);
+  assert.deepEqual(log.events.map(e => e.id ?? e.tool_use_id), ['read', 'read', 'local', 'local']);
+  assert.throws(() => parse([...first, ...visit]), /папку запуска/);
+  assert.throws(() => timeline(history.map(row => ({ ...row, agentId: f.agent })), session, f.cwd, f.agent), /папка/);
+  assert.throws(() => parse([...history, ...rows([use('local', 'Read')])]), /неоднозначный/);
+  const link = path.join(f.cwd, 'alias'), nested = path.join(inside, 'nested');
+  fs.symlinkSync(inside, link);
+  fixtureProduct(nested, 'sample');
+  fs.mkdirSync(path.join(nested, 'src'));
+  for (const cwd of [f.cwd + '-other', inside + '/../scripts', f.cwd + '/.git', link, nested, path.join(nested, 'src')]) {
+    assert.throws(() => parse([...first, { ...visit[0], cwd }, ...returned]), /папка/);
+  }
+  f.parent.push(...compact(names, tools), ...visit, ...returned);
+  f.sync();
+  ok(f.launch());
+  const wrong = { ...rows([f.call])[0], cwd: inside };
+  f.parent.push(wrong, original('back'));
+  f.action(use('own', linear + 'get_project', { query: project }), null, /папка запуска/);
+  f.parent.splice(-2, 2, f.call);
+  f.action(use('own', linear + 'get_project', { query: project }), record);
+  f.finish();
+  ok(f.after());
 });

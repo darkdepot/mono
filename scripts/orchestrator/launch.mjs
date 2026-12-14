@@ -468,6 +468,14 @@ export async function spawnWorker(request, preparation = {}) {
       // in its prompt. A retry must materialize the assignment again.
       if (!preparation.beforeStart && request.workbenchAppliedHead && request.workbenchAppliedHead !== worktreeGit(request.worktree, ["HEAD"]))
         throw new Error('Workbench: отменена подготовка рабочей копии. Повторите dispatch');
+      // fromBase leaves HEAD unchanged even when dispatch removes the
+      // mandate entry on refusal. A direct spawn cannot recreate it.
+      if (!preparation.beforeStart && request.workbenchPreapply) {
+        const ledger = path.join(request.root, "ledger.md");
+        if (!fs.existsSync(ledger) || !fs.readFileSync(ledger, "utf8").split("\n").some(line =>
+          line.endsWith(" " + request.workbenchPreapply)))
+          throw new Error("Workbench: нет записи PREAPPLY. Повторите dispatch с --preapply");
+      }
       const preparedPrompt = await preparation.beforeStart?.();
       startGate(request, { beforeSpawn: true });
       if (!path.isAbsolute(request.dispatchFile ?? "")) throw new Error("absolute dispatch file required");

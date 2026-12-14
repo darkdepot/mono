@@ -17,7 +17,7 @@ import { execFileSync } from 'node:child_process';
 import { detectSleep, readPmsetLog } from '../qa-sleep.mjs';
 import { compareScreenComposition } from '../qa-screen.mjs';
 import { launchGptQa, publishGptQa } from '../qa-gpt-launch.mjs';
-import { withTaskMutex } from '../qa-mutex.mjs';
+import { withTaskMutex, withStateMutex } from '../qa-mutex.mjs';
 
 // Read-only deploy preparation; the caller supplies the freshly read PR head.
 // MONO-532 (R9): the attempt (issue and head) decides the earlier order, against the host's own records.
@@ -124,9 +124,10 @@ async function launchClaudeQa(identity, args, checkExpected) {
       (recordingExtension !== undefined && !['cast', 'webm', 'mp4'].includes(recordingExtension))) {
     throw new Error(`qa (${route.model}): укажите --recording cast|webm|mp4 или --video-omission-reason`);
   }
-  return openQaPass({ ...identity, checkExpected, config: readGateConfig(args.config), family: 'claude', agent: args.name,
+  const open = () => openQaPass({ ...identity, checkExpected, config: readGateConfig(args.config), family: 'claude', agent: args.name,
     ...(wbName(args.name) ? { workbench: { root: identity.root, session: args.session, order: { read: args.read, target: JSON.parse(args.target) } } } : {}),
     model: route.model, effort: route.effort, recordingExtension, videoOmissionReason });
+  return checkExpected && identity.scope === 'project' ? withStateMutex(identity.root, open) : open();
 }
 
 function claudeQaPublication(identity, { agentId, log }, { active }) {
@@ -266,9 +267,11 @@ if (isMain(import.meta.url)) {
       // MONO-529 (review 3): expectations and reports of a build, published under the task mutex.
       allowedFlags(args, ['root', 'issue', 'head', 'scope', 'part', 'file', ...(checkedState ? ['launch-id'] : [])]);
       for (const key of ['root', 'issue', 'head', 'part', 'file']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
-      console.log(JSON.stringify(publishPassFile({ root: path.resolve(args.root), issue: args.issue, head: args.head, scope: args.scope ?? 'task',
-        part: args.part, ...(checkedState && args.part === 'expected' ? { value: checkedState }
-          : { bytes: fs.readFileSync(args.file), resumeLaunch: checkedState }) })));
+      const publish = () => publishPassFile({ root: path.resolve(args.root), issue: args.issue, head: args.head, scope: args.scope ?? 'task',
+        part: args.part, ...(checkedState && args.part === 'expected' ? { value: checkedState() }
+          : { bytes: fs.readFileSync(args.file), resumeLaunch: checkedState }) });
+      console.log(JSON.stringify(checkedState && args.part === 'expected' && args.scope === 'project'
+        ? withStateMutex(args.root, publish) : publish()));
     } else if (command === 'polish-remarks') {
       // MONO-522 (U13): open remarks and gate rows of the source tasks, the `remarks` input of the polish pass.
       allowedFlags(args, ['root', 'sources', 'noise-only']);

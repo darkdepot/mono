@@ -2694,8 +2694,16 @@ In work mode the generated PreToolUse hook checks both complete sets locally
 before each action, including inside an already running assistant. Probe hooks
 stay independent of the working installation. The session guard follows the
 caller's tool-use id through spawnDepth and parentAgentId,
-applies catalog deltas in order and waits up to three seconds for the exact
-child call. It checks actual arguments and completed responses locally.
+applies catalog deltas in order and waits up to eight seconds for a delayed
+journal entry. Only the proof is retried. The action must match the original
+session, child, call id, tool and arguments. Automatic compaction permits
+one fresh listing of the same Workbench roles after the native boundary,
+summary and tools. After the parent returns to the root, verify each
+historical subdirectory against the same physical Git checkout. Launch,
+continuation and child logs still require the exact root.
+Recheck the assignment against the full history,
+including refusals and pending operations. To [launch a scout](references/workbench.md#before-every-write-and-delegation),
+use the stage id from its first completed reply and continue that stage.
 A missing effort or a failed write stops acceptance. It never saves chat
 content or upload credentials. Keep testing writes on synthetic data only.
 Run the final check with the original target and parent read even on an
@@ -2706,7 +2714,11 @@ for that order, even when an earlier request completes out of order.
 Each continuation inherits those revocations. Check the parent's latest
 team, project, issue and document evidence before acting and at completion,
 including the independent QA read-back. A parent read cannot supply the
-helper's own proof of access.
+helper's own proof of access. For project QA, match each build member and
+head to the product state and recheck its assignment before publishing
+expectations or starting the pass. A new publication check revokes the old
+confirmation before verifying the assistant again. A transient parent read
+can be retried with a fresh request in the same turn.
 An explicit read refusal invalidates the affected evidence. Linear scouts
 also check their stage and the coordinator. A creation receipt binds both
 identifiers. Reread the new issue before writing again or finishing.

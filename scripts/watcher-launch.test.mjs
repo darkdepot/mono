@@ -6,6 +6,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { test } from './test-fixtures/shard.mjs';
 import { copyPluginFixture } from './plugin-fixture.mjs';
+import { fixtureGitEnv } from './fixtures/workbench.mjs';
 import { ideaDispatchFixture } from './fixtures/idea-dispatch.mjs';
 import { atomicJson } from './runtime.mjs';
 import { createHash } from 'node:crypto';
@@ -33,7 +34,8 @@ function fixture({ mcpServers, mcpChoices } = {}) {
   const root = path.join(scratch, 'root'), pack = path.join(scratch, 'pack'), repo = path.join(scratch, 'repo');
   const bin = path.join(scratch, 'bin'), snapshot = path.join(scratch, 'snapshot'), issue = 'MONO-999';
   const evidence = path.join(scratch, 'evidence'), config = path.join(repo, '.agents/mono-workflow.config.json');
-  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+  const env = { ...clean, ...fixtureGitEnv, PATH: `${bin}:${process.env.PATH}`, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
   const run = (command, args, cwd = repo) => spawnSync(command, args, { cwd, env, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
   const call = (script, ...args) => run(process.execPath, [path.join(pack, 'scripts', script), ...args]);
   for (const dir of [repo, bin, path.join(root, 'reports')]) fs.mkdirSync(dir, { recursive: true });
@@ -164,6 +166,15 @@ test('a saved Workbench prompt cannot repeat a pending or reverted pre-applicati
     const file = path.join(f.root, 'dispatch', f.issue + '-a1', 'spawn.json');
     const saved = read(file);
     pulse(f.root);
+    const workbenchPreapply = 'PREAPPLY ' + f.issue + ' base ' + pass(f.run('git', ['rev-parse', 'HEAD'])) + ' per mandate example';
+    atomicJson(file, { ...saved, workbenchAppliedHead: pass(f.run('git', ['rev-parse', 'HEAD'])), workbenchPreapply });
+    for (const text of ['', '- previous ' + workbenchPreapply + '-other']) {
+      put(path.join(f.root, 'ledger.md'), text);
+      const refused = f.call('orchestrator/spawn.mjs', '--request', file);
+      assert.notEqual(refused.status, 0);
+      assert.match(refused.stderr, /PREAPPLY/);
+      assert.deepEqual(read(path.join(f.root, 'workers.json')), {});
+    }
     for (const workbenchAppliedHead of ['pending', '1'.repeat(40)]) {
       atomicJson(file, { ...saved, workbenchAppliedHead });
       const result = f.call('orchestrator/spawn.mjs', '--request', file);
