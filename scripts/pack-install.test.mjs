@@ -1460,6 +1460,8 @@ function workbenchFixture(t) {
 test('Workbench clean install discovers Claude and Depot, admission alone leaves roles absent and a repeat preserves them', async t => {
   const f = workbenchFixture(t);
   for (const dir of [...f.profiles, f.env.CODEX_HOME]) fs.rmSync(dir, { recursive: true });
+  // On a clean HOME only ~/.claude is implied; a second profile is named explicitly.
+  f.options.profiles = [f.profiles[1]];
   const check = await f.run({ checkAdmission: true });
   assert.equal(check.outcome, 'admitted', check.reason ?? JSON.stringify(check));
   assert.ok(!fs.existsSync(f.ready) && !fs.existsSync(f.progress('1.2.0')));
@@ -1488,6 +1490,30 @@ test('Workbench clean install discovers Claude and Depot, admission alone leaves
   assert.equal((await f.run()).outcome, 'installed');
   assert.deepEqual(read(f.ready), ready);
   assert.deepEqual(files.map(file => fs.statSync(file).ino), ids);
+});
+
+test('Workbench installs any profile name: ~/.claude-work with agents linked to ~/.claude and its own connectors', async t => {
+  const f = workbenchFixture(t);
+  fs.rmSync(f.profiles[1], { recursive: true });
+  const work = path.join(f.home, '.claude-work');
+  addClaudeProfile(f, work);
+  fs.mkdirSync(path.join(f.profiles[0], 'agents'), { recursive: true });
+  fs.symlinkSync(path.join(f.profiles[0], 'agents'), path.join(work, 'agents'));
+  atomicJson(path.join(work, '.claude.json'), { mcpServers: { exa: {}, wonder: {} } });
+  const result = await f.run();
+  assert.equal(result.outcome, 'installed', result.reason ?? JSON.stringify(result));
+  const ready = read(f.ready);
+  assert.deepEqual(Object.keys(ready.packRoots).sort(), ['claude', 'claude-work']);
+  assert.equal(ready.connectors['claude-work'].exa, 'exa');
+  assert.equal(ready.connectors['claude-work'].wonder, 'wonder');
+  assert.equal(ready.connectors.claude.wonder, 'claude_ai_Wonder');
+  // Both profiles write into the one physical folder under their own names.
+  assert.equal(fs.readdirSync(path.join(f.profiles[0], 'agents')).length, 68);
+  const selected = execFileSync(process.execPath, [path.join(ready.packRoots['claude-work'], 'scripts/workbench-install.mjs')],
+    { cwd: f.product, env: { ...f.env, HOME: f.home, CLAUDE_CONFIG_DIR: work }, encoding: 'utf8' }).trim();
+  assert.equal(selected, ready.packRoot);
+  assert.equal((await f.run()).outcome, 'installed');
+  assert.deepEqual(read(f.ready), ready);
 });
 
 function releaseBundle(f, profile, version) {
@@ -1606,7 +1632,8 @@ test('Workbench refuses a conflicting definition or symlink in Depot, rolls back
     assert.equal(fs.readFileSync(personal, 'utf8'), 'personal');
     assert.ok(!fs.existsSync(cls.hook.path));
     if (file !== depot.hook.path) assert.ok(!fs.existsSync(depot.hook.path));
-    assert.ok(!fs.existsSync(path.join(other, 'agents')));
+    // Every profile of the machine gets roles now; rollback leaves none behind.
+    assert.ok(!fs.existsSync(path.join(other, 'agents')) || !fs.readdirSync(path.join(other, 'agents')).length);
     assert.ok(!fs.existsSync(path.join(foreign, 'workbench')));
     assert.ok(!fs.existsSync(path.join(foreign, 'hooks')));
     assert.ok(fs.lstatSync(file));
@@ -1699,6 +1726,7 @@ console.log(JSON.stringify(result));process.exitCode=result.code;`);
 test('Workbench first failure with no rollback tag keeps readiness absent and a full retry can finish', async t => {
   const f = workbenchFixture(t);
   for (const dir of [...f.profiles, f.env.CODEX_HOME]) fs.rmSync(dir, { recursive: true });
+  f.options.profiles = [f.profiles[1]];
   f.host.restartWatcher = async () => { throw Error('watcher offline'); };
   const failed = await f.run();
   assert.equal(failed.outcome, 'stopped');
@@ -2287,6 +2315,7 @@ test('Workbench restores the single-product 0.73.0 pointer, both caches and lega
   // The old tagged CLI had no binding argument and returned a single bundle.
   // Keep this fixture independent of git tags and private release constants.
   fs.unlinkSync(path.join(f.repo, 'scripts/workbench-products.mjs'));
+  fs.unlinkSync(path.join(f.repo, 'scripts/workbench-profiles.mjs'));
   fs.writeFileSync(path.join(f.repo, 'scripts/workbench-roles.mjs'), `
 import path from 'node:path';
 import { parseArgs } from 'node:util';
