@@ -331,6 +331,15 @@ test('profiles: any ~/.claude* folder, connector names from its own settings, sh
   assert.deepEqual(detectConnectors(home, main), { paper: 'paper', figma: 'claude_ai_Figma', wonder: 'wonder', exa: 'claude_ai_Exa' });
   assert.deepEqual(detectConnectors(home, depot), { paper: 'paper', figma: 'claude_ai_Figma', wonder: 'claude_ai_Wonder', exa: 'claude_ai_Exa' });
   assert.deepEqual(detectConnectors(home, work), { paper: 'paper', figma: 'claude_ai_Figma', wonder: 'wonder', exa: 'exa' });
+  // An enabled user plugin can bring the server: mcp__plugin_<plugin>_<server>__.
+  const plugin = path.join(work, 'plugins/cache/paper/paper-desktop/0.2.1');
+  fs.mkdirSync(path.join(plugin, '.claude-plugin'), { recursive: true });
+  fs.writeFileSync(path.join(plugin, '.claude-plugin/plugin.json'), JSON.stringify({ name: 'paper-desktop', mcpServers: './mcp.claude.json' }));
+  fs.writeFileSync(path.join(plugin, 'mcp.claude.json'), JSON.stringify({ mcpServers: { paper: { type: 'http' } } }));
+  fs.writeFileSync(path.join(work, 'plugins/installed_plugins.json'), JSON.stringify({ version: 2, plugins: {
+    'paper-desktop@paper': [{ scope: 'user', installPath: plugin, version: '0.2.1' }] } }));
+  fs.writeFileSync(path.join(work, 'settings.json'), JSON.stringify({ enabledPlugins: { 'paper-desktop@paper': true } }));
+  assert.equal(detectConnectors(home, work).paper, 'plugin_paper-desktop_paper');
   assert.deepEqual(discoverProfiles(home).map(p => p.name), ['claude', 'claude-depot', 'claude-work']);
   assert.deepEqual(discoverProfiles(home, [], [depot]).map(p => p.name), ['claude', 'claude-work']);
   assert.throws(() => discoverProfiles(home, [path.join(home, 'elsewhere')]), /~\/\.claude/);
@@ -342,4 +351,11 @@ test('profiles: any ~/.claude* folder, connector names from its own settings, sh
   fs.symlinkSync(path.join(main, 'agents'), path.join(work, 'agents'));
   assert.equal(agentsDir(work), path.join(main, 'agents'));
   assert.equal(agentsDir(main), path.join(main, 'agents'));
+  // A link anywhere else, or a linked profile itself, is refused.
+  fs.mkdirSync(path.join(home, 'elsewhere'));
+  fs.rmSync(path.join(depot, 'agents'), { force: true });
+  fs.symlinkSync(path.join(home, 'elsewhere'), path.join(depot, 'agents'));
+  assert.throws(() => agentsDir(depot), /другого профиля/);
+  fs.symlinkSync(main, path.join(home, '.claude-alias'));
+  assert.throws(() => discoverProfiles(home), /не ссылкой/);
 });

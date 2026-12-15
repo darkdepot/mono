@@ -2646,7 +2646,8 @@ then checks the returned UUID. `launch.id` identifies the run.
 Connector prefixes come from each profile's own settings (`~/.claude.json`
 for `~/.claude`, otherwise `<profile>/.claude.json`) and are saved in
 `ready.json` `connectors`. For Paper, Figma, Wonder and Exa the installer takes
-a user MCP server of that name, then a connected claude.ai connector
+a user MCP server of that name, then a server of an enabled user plugin
+(`mcp__plugin_<plugin>_<server>__`), then a connected claude.ai connector
 (`mcp__claude_ai_<Name>__`), otherwise `paper`, `claude_ai_Figma`,
 `claude_ai_Wonder` or `claude_ai_Exa`. A changed connection needs a full
 reinstall. Web search can fall back to built-in tools when Exa is absent.

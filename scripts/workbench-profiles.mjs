@@ -74,21 +74,45 @@ function settingsFile(home, configDir) {
   return configDir === profileDir(home, 'claude') ? path.join(home, '.claude.json') : path.join(configDir, '.claude.json');
 }
 
-// Prefer a server the profile defines itself, then a connected claude.ai
-// connector, then the usual claude.ai name. Unknown settings keep defaults.
-export function detectConnectors(home, configDir) {
-  let settings = {};
-  const file = settingsFile(home, configDir);
-  if (stat(file)?.isFile()) {
-    try { settings = JSON.parse(fs.readFileSync(file, 'utf8')) ?? {}; }
-    catch { throw new Error('Workbench: не читается ' + file + '. Закройте Claude в этом профиле на время установки и повторите'); }
+function readJson(file, fallbackValue) {
+  if (!stat(file)?.isFile()) return fallbackValue;
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')) ?? fallbackValue; }
+  catch { throw new Error('Workbench: не читается ' + file + '. Закройте Claude в этом профиле на время установки и повторите'); }
+}
+
+// MCP servers of enabled user plugins appear as mcp__plugin_<plugin>_<server>__.
+function pluginServers(configDir) {
+  const enabled = readJson(path.join(configDir, 'settings.json'), {}).enabledPlugins ?? {};
+  const registry = readJson(path.join(configDir, 'plugins/installed_plugins.json'), {}).plugins ?? {};
+  const servers = [];
+  for (const [id, on] of Object.entries(enabled)) {
+    if (on !== true) continue;
+    const row = (registry[id] ?? []).find(entry => entry.scope === 'user' && entry.installPath);
+    if (!row || !stat(row.installPath)?.isDirectory()) continue;
+    const manifest = readJson(path.join(row.installPath, '.claude-plugin/plugin.json'), {});
+    let config = manifest.mcpServers;
+    if (typeof config === 'string') config = readJson(path.join(row.installPath, config), {});
+    if (!config) config = readJson(path.join(row.installPath, '.mcp.json'), {});
+    const names = Object.keys(config?.mcpServers ?? config ?? {});
+    const plugin = id.split('@')[0];
+    for (const name of names) servers.push({ name, tool: toolName('plugin_' + plugin + '_' + name) });
   }
+  return servers;
+}
+
+// Prefer a server the profile defines itself, then one from an enabled
+// plugin, then a connected claude.ai connector, then the usual claude.ai name.
+export function detectConnectors(home, configDir) {
+  const settings = readJson(settingsFile(home, configDir), {});
   const local = Object.keys(settings.mcpServers ?? {});
+  const plugins = pluginServers(configDir);
   const cloud = new Set(Array.isArray(settings.claudeAiMcpEverConnected) ? settings.claudeAiMcpEverConnected : []);
   const result = {};
   for (const [key, title] of Object.entries(connectorTitles)) {
     const own = local.find(name => name.toLowerCase() === key);
+    const bundled = plugins.find(server => server.name.toLowerCase() === key);
     if (own) result[key] = toolName(own);
+    else if (bundled) result[key] = bundled.tool;
     else if (cloud.has('claude.ai ' + title)) result[key] = toolName('claude.ai ' + title);
     else result[key] = fallback[key];
   }
