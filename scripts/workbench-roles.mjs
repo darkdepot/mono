@@ -150,7 +150,7 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
     routes[role] = route;
   }
   const identity = { product, productRoot, binding, profile, connectors: { ...connectors }, mode, version: read('VERSION').trim(), rulesVersion: 4 };
-  const checks = ['workbench-products', 'workbench-log', 'workbench-host', 'workbench-linear', 'agent-launch', 'qa-publication', 'qa-claude-verification']
+  const checks = ['workbench-products', 'workbench-profiles', 'workbench-log', 'workbench-host', 'workbench-linear', 'agent-launch', 'qa-publication', 'qa-claude-verification']
     .map(name => sha256(read('scripts/' + name + '.mjs')));
   const fingerprint = digest({ ...identity, hookRoot, guard, checks, templates, policy, routes,
     settings: { raw, choices }, renderer: sha256(fs.readFileSync(import.meta.filename)) });

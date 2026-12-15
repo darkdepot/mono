@@ -14,7 +14,7 @@ import { probeRoot } from './workbench-host.mjs';
 import { registrations, selectProduct, checkProduct, checkTeamTargets } from './workbench-products.mjs';
 import { agentsDir, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, readyProfiles } from './workbench-profiles.mjs';
 
-const firstPack = ready => ready?.packRoots?.[Object.keys(ready.packRoots).sort()[0]];
+const firstPack = ready => ready?.packRoots?.[readyProfiles(ready, '/')[0]?.name];
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
 const sha = data => createHash('sha256').update(data).digest('hex');
 const text = value => value == null ? null : JSON.stringify(value, null, 2) + '\n';

@@ -10,33 +10,39 @@ export const NOT_INSTALLED = 'Mono для Workbench на этой машине �
 
 export const profileDir = (home, name) => path.join(home, '.' + name);
 
-// Accept only a real directory directly in HOME named .claude or .claude-*.
+const PROFILE = /^\.claude(?:-[\w.-]+)?$/u;
+const byName = (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+
+// A profile is ~/.claude or ~/.claude-<name> directly in HOME. It may not
+// exist yet (the installer creates it), but an existing one must be a real
+// directory, never a link to another place.
 export function profileName(home, dir) {
   const base = path.basename(dir);
-  if (path.dirname(dir) !== home || !/^\.claude(?:-[\w.-]+)?$/u.test(base)) return null;
+  if (path.dirname(dir) !== home || !PROFILE.test(base)) return null;
   const info = stat(dir);
-  if (!info?.isDirectory() || fs.realpathSync(dir) !== dir) return null;
+  if (info && (!info.isDirectory() || fs.realpathSync(dir) !== dir)) return null;
   return base.slice(1);
 }
 
-// Profiles that carry a plugin registry, plus explicitly requested ones.
-// Sorted so the default profile (claude) always comes first.
+// ~/.claude, every ~/.claude-* with a plugin registry, plus explicitly
+// requested ones. Sorted by name so the default profile comes first.
 export function discoverProfiles(home, extra = [], exclude = []) {
-  const found = fs.readdirSync(home).map(name => path.join(home, name))
-    .filter(dir => profileName(home, dir) && stat(path.join(dir, 'plugins/installed_plugins.json')));
+  const found = fs.readdirSync(home).filter(name => PROFILE.test(name)).map(name => path.join(home, name))
+    .filter(dir => fs.existsSync(path.join(dir, 'plugins/installed_plugins.json')));
   const skip = new Set(exclude.map(dir => path.resolve(dir)));
-  const dirs = [...new Set([...found, ...extra.map(dir => path.resolve(dir))])].filter(dir => !skip.has(dir));
+  const dirs = [...new Set([path.join(home, '.claude'), ...found, ...extra.map(dir => path.resolve(dir))])]
+    .filter(dir => !skip.has(dir));
   const profiles = [];
   for (const dir of dirs) {
     const name = profileName(home, dir);
-    if (!name) throw new Error('Workbench: профиль ' + dir + ' должен быть папкой ~/.claude или ~/.claude-<имя> без ссылки');
+    if (!name) throw new Error('Workbench: профиль ' + dir + ' должен быть папкой ~/.claude или ~/.claude-<имя>, не ссылкой');
     profiles.push({ name, dir });
   }
-  return profiles.sort((a, b) => a.name.localeCompare(b.name));
+  return profiles.sort(byName);
 }
 
-export const readyProfiles = (ready, home) => Object.keys(ready?.packRoots ?? {}).sort()
-  .map(name => ({ name, dir: profileDir(home, name) }));
+export const readyProfiles = (ready, home) => Object.keys(ready?.packRoots ?? {})
+  .map(name => ({ name, dir: profileDir(home, name) })).sort(byName);
 
 // A session belongs to the profile whose directory is its CLAUDE_CONFIG_DIR.
 export function sessionProfile(ready, home, configDir) {
@@ -45,14 +51,17 @@ export function sessionProfile(ready, home, configDir) {
   return match.name;
 }
 
-// Shared agents folders (a profile linking agents to another profile) are
-// allowed. Return the physical folder where definitions live.
+// A profile may link its agents folder to the real agents folder of another
+// profile in the same HOME. Return the physical folder of the definitions.
 export function agentsDir(configDir) {
   const dir = path.join(configDir, 'agents');
   const info = stat(dir);
   if (!info?.isSymbolicLink()) return dir;
   const real = fs.realpathSync(dir);
-  if (!stat(real)?.isDirectory()) throw new Error('Workbench: папка агентов ' + dir + ' ссылается не на папку');
+  const owner = path.dirname(real), home = path.dirname(configDir);
+  if (path.basename(real) !== 'agents' || owner === configDir || !profileName(home, owner) ||
+      !stat(owner) || stat(real)?.isSymbolicLink() || !stat(real)?.isDirectory())
+    throw new Error('Workbench: папка агентов ' + dir + ' может ссылаться только на папку agents другого профиля Claude');
   return real;
 }
 
