@@ -1492,7 +1492,7 @@ test('Workbench clean install discovers Claude and Depot, admission alone leaves
   assert.deepEqual(files.map(file => fs.statSync(file).ino), ids);
 });
 
-test('Workbench installs any profile name: ~/.claude-work with agents linked to ~/.claude and its own connectors', async t => {
+test('Workbench installs ten profiles: any names, ~/.claude-work with agents linked to ~/.claude, own connectors each, repeat changes nothing', async t => {
   const f = workbenchFixture(t);
   fs.rmSync(f.profiles[1], { recursive: true });
   const work = path.join(f.home, '.claude-work');
@@ -1500,14 +1500,33 @@ test('Workbench installs any profile name: ~/.claude-work with agents linked to 
   fs.mkdirSync(path.join(f.profiles[0], 'agents'), { recursive: true });
   fs.symlinkSync(path.join(f.profiles[0], 'agents'), path.join(work, 'agents'));
   atomicJson(path.join(work, '.claude.json'), { mcpServers: { exa: {}, wonder: {} } });
+  // Eight more profiles, each with its own mix of servers and connectors.
+  const kinds = ['paper', 'figma', 'wonder', 'exa'];
+  const extra = Array.from({ length: 8 }, (_, i) => {
+    const name = 'claude-team' + i;
+    const dir = path.join(f.home, '.' + name);
+    addClaudeProfile(f, dir);
+    const own = kinds.filter((_, k) => (i >> k) & 1);
+    atomicJson(path.join(dir, '.claude.json'), { mcpServers: Object.fromEntries(own.map(kind => [kind, {}])),
+      claudeAiMcpEverConnected: i % 2 ? ['claude.ai Wonder'] : [] });
+    return { name, own };
+  });
   const result = await f.run();
   assert.equal(result.outcome, 'installed', result.reason ?? JSON.stringify(result));
   const ready = read(f.ready);
-  assert.deepEqual(Object.keys(ready.packRoots).sort(), ['claude', 'claude-work']);
+  assert.deepEqual(Object.keys(ready.packRoots).sort(), ['claude', 'claude-team0', 'claude-team1', 'claude-team2', 'claude-team3',
+    'claude-team4', 'claude-team5', 'claude-team6', 'claude-team7', 'claude-work']);
   assert.equal(ready.connectors['claude-work'].exa, 'exa');
   assert.equal(ready.connectors['claude-work'].wonder, 'wonder');
   assert.equal(ready.connectors.claude.wonder, 'claude_ai_Wonder');
-  // Both profiles write into the one physical folder under their own names.
+  const fallback = { paper: 'paper', figma: 'claude_ai_Figma', wonder: 'claude_ai_Wonder', exa: 'claude_ai_Exa' };
+  for (const { name, own } of extra) {
+    assert.deepEqual(ready.connectors[name], Object.fromEntries(kinds.map(kind => [kind, own.includes(kind) ? kind : fallback[kind]])));
+    // Each profile has its own role set under its own fingerprint.
+    assert.equal(fs.readdirSync(path.join(f.home, '.' + name, 'agents')).length, 34);
+  }
+  assert.equal(new Set(Object.values(ready.products[0].profiles)).size, 10);
+  // Both linked profiles write into the one physical folder under their own names.
   assert.equal(fs.readdirSync(path.join(f.profiles[0], 'agents')).length, 68);
   const selected = execFileSync(process.execPath, [path.join(ready.packRoots['claude-work'], 'scripts/workbench-install.mjs')],
     { cwd: f.product, env: { ...f.env, HOME: f.home, CLAUDE_CONFIG_DIR: work }, encoding: 'utf8' }).trim();

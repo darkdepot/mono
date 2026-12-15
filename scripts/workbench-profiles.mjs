@@ -108,11 +108,17 @@ export function detectConnectors(home, configDir) {
   const plugins = pluginServers(configDir);
   const cloud = new Set(Array.isArray(settings.claudeAiMcpEverConnected) ? settings.claudeAiMcpEverConnected : []);
   const result = {};
+  // Two servers of one kind leave the choice to the owner, not to us.
+  const single = (rows, key) => {
+    if (rows.length > 1) throw new Error('Workbench: в профиле ' + configDir + ' несколько серверов для ' + key + ': ' +
+      rows.join(', ') + '. Оставьте один и повторите установку');
+    return rows[0];
+  };
   for (const [key, title] of Object.entries(connectorTitles)) {
-    const own = local.find(name => name.toLowerCase() === key);
-    const bundled = plugins.find(server => server.name.toLowerCase() === key);
+    const own = single(local.filter(name => name.toLowerCase() === key), key);
+    const bundled = single(plugins.filter(server => server.name.toLowerCase() === key).map(server => server.tool), key);
     if (own) result[key] = toolName(own);
-    else if (bundled) result[key] = bundled.tool;
+    else if (bundled) result[key] = bundled;
     else if (cloud.has('claude.ai ' + title)) result[key] = toolName('claude.ai ' + title);
     else result[key] = fallback[key];
   }

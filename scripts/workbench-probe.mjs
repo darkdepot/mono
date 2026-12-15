@@ -7,7 +7,7 @@ import { home, hostKind, probeRoot as root } from './workbench-host.mjs';
 import { registrations } from './workbench-products.mjs';
 import { buildWorkbenchRoles } from './workbench-roles.mjs';
 import { publishProbe } from './workbench-install.mjs';
-import { detectConnectors, discoverProfiles } from './workbench-profiles.mjs';
+import { agentsDir, detectConnectors, discoverProfiles } from './workbench-profiles.mjs';
 
 function manage(action, registry) {
   if (hostKind() === 'workbench') throw new Error('Подготовьте пробу вне чата Workbench.');
@@ -36,7 +36,7 @@ function manage(action, registry) {
       for (const { name: profile, dir } of profiles) {
         const bundle = buildWorkbenchRoles({ productRoot: binding.productRoot, binding, profile, mode: 'probe',
           hookRoot: path.join(root, 'hooks'), connectors: connectors[profile] });
-        bundles.push({ bundle, configDir: dir, cwd: binding.productRoot });
+        bundles.push({ bundle, configDir: dir, cwd: binding.productRoot, agents: agentsDir(dir) });
         entry.profiles[profile] = bundle.fingerprint;
       }
     }

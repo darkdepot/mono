@@ -70,8 +70,16 @@ function checkWorkbenchProfiles(ready, home, sha, places, selected, active) {
   }
 }
 
-function verifyWorkbenchBundle({ bundle, configDir, cwd }) {
-  const agents = agentsDir(configDir);
+// The agents folder is resolved once per installation. A link retargeted
+// meanwhile stops it before any byte check and before publication.
+function sameAgents({ configDir, agents }) {
+  requireState(agentsDir(configDir) === agents, 'изменилась папка агентов ' + configDir);
+  return agents;
+}
+
+function verifyWorkbenchBundle(ctx) {
+  const { bundle, configDir, cwd } = ctx;
+  const agents = sameAgents(ctx);
   requireState(contents(bundle.hook.path) === bundle.hook.bytes, 'не совпадает защита ' + bundle.profile);
   const names = Object.values(bundle.roles).map(role => role.name);
   for (const name of names) {
@@ -241,6 +249,7 @@ function build(location, places, version, expected, restoring, previous) {
     : registrations(path.join(root, 'workbench/products.json'))) : [null];
   const products = entries.map(binding => ({ binding, profiles: {} }));
   for (const { name: profile, dir } of profiles) {
+    const agents = agentsDir(dir);
     const place = places.find(p => p.kind === 'claude' && p.place === dir);
     requireState(place?.verified && place.actual === version && place.folders.length === 1, 'не подтверждён ' + dir);
     const pack = fs.realpathSync(place.folders[0]);
@@ -259,7 +268,7 @@ function build(location, places, version, expected, restoring, previous) {
         bundle.mode === 'work' && bundle.hook.path === path.join(hookRoot, bundle.fingerprint, 'stage-helper-hook.mjs') &&
         (!binding || canonical(bundle.binding) === canonical(binding)), 'не совпадает сборка ' + profile);
       row.profiles[profile] = bundle.fingerprint;
-      bundles.push({ bundle, configDir: dir, cwd });
+      bundles.push({ bundle, configDir: dir, cwd, agents });
     }
   }
   const identity = multi ? { products, owners: stateOwners(location, entries, restoring ?? previous) } : { profiles: products[0].profiles };
@@ -322,10 +331,11 @@ function creations(location, journal) {
 }
 
 function writeBundles(bundles, journal, persist) {
-  for (const { bundle, configDir } of bundles) {
+  for (const ctx of bundles) {
+    const { bundle } = ctx;
     materialize(bundle.hook.path, bundle.hook.bytes, journal, persist);
     for (const role of Object.values(bundle.roles)) {
-      materialize(path.join(agentsDir(configDir), role.name + '.md'), role.bytes, journal, persist);
+      materialize(path.join(sameAgents(ctx), role.name + '.md'), role.bytes, journal, persist);
     }
   }
 }
@@ -554,7 +564,7 @@ function checkBundles({ home, root }, ready, { binding, profiles: ids }, cwd = b
       hookRoot: path.join(root, 'hooks'), ...(connectors ? { connectors } : {}) });
     requireState(bundle.version === ready.version && bundle.fingerprint === ids[profile],
       'устаревшая сборка ' + binding.product + ' ' + profile);
-    verifyWorkbenchBundle({ bundle, configDir: dir, cwd });
+    verifyWorkbenchBundle({ bundle, configDir: dir, cwd, agents: agentsDir(dir) });
     bundles[profile] = bundle;
   }
   return bundles;

@@ -340,6 +340,10 @@ test('profiles: any ~/.claude* folder, connector names from its own settings, sh
     'paper-desktop@paper': [{ scope: 'user', installPath: plugin, version: '0.2.1' }] } }));
   fs.writeFileSync(path.join(work, 'settings.json'), JSON.stringify({ enabledPlugins: { 'paper-desktop@paper': true } }));
   assert.equal(detectConnectors(home, work).paper, 'plugin_paper-desktop_paper');
+  // Two own servers for one connector: no silent choice of the first.
+  const twice = mk('.claude-twice', { mcpServers: { exa: {}, Exa: {} } });
+  assert.throws(() => detectConnectors(home, twice), /несколько серверов для exa: exa, Exa/);
+  fs.rmSync(twice, { recursive: true });
   assert.deepEqual(discoverProfiles(home).map(p => p.name), ['claude', 'claude-depot', 'claude-work']);
   assert.deepEqual(discoverProfiles(home, [], [depot]).map(p => p.name), ['claude', 'claude-work']);
   assert.throws(() => discoverProfiles(home, [path.join(home, 'elsewhere')]), /~\/\.claude/);
