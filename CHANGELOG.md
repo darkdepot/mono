@@ -6,6 +6,14 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 
 ## [Unreleased]
 
+## [0.75.0] - 2026-12-16
+
+<!-- fragment: MONO-870 sha256:feb66941f77e5a6de83a993321015e605db2c31d4a82dd102a752c258e0cb35c -->
+При задержке macOS в Linear Workbench Mono один раз заново проверяет процесс. Если время истекло, сообщение укажет причину. Запуск помощника и запись в Linear не повторяются.
+
+<!-- fragment: MONO-900 sha256:e7160db8f042ecb336435f0741c819b10fb83f013069debdc9f32262877511da -->
+Mono в Linear Workbench работает на любом компьютере с копией Mono и с любым числом профилей Claude в `~/.claude` и `~/.claude-<имя>`. Профиль чата определяется по папке его настроек, имена подключений дизайна и поиска берутся из настроек профиля. Без установки чат сообщает, что Mono для Workbench на этой машине не установлен. Для перехода с 0.74.0 нужна [полная установка](UPGRADING.md#обновление-до-0750) и новые чаты.
+
 ## [0.74.0] - 2026-12-15
 
 <!-- fragment: MONO-791 sha256:240b10b07c5be9bb6626bdc50f51c381ff02c861cc773391909bf33b1f613605 -->
