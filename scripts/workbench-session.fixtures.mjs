@@ -77,7 +77,7 @@ const listing = addedTypes => ({ type: 'attachment', attachment: { type: 'agent_
 const original = content => ({ type: 'user', rowSource: 'recorded', message: { content } });
 const notice = content => ({ type: 'user', rowSource: 'harness', isMeta: true, message: { content } });
 
-function fixture(t, profile, id = 'handoff', mode = 'work', create = false, product = 'demo', targets) {
+function fixture(t, profile, id = 'handoff', mode = 'work', create = false, product = 'demo', targets, { linkAgents = false } = {}) {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono809-')));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const cwd = path.join(home, '.linear/local-coding-worker/worktrees/mono');
@@ -87,13 +87,20 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   const root = path.join(path.dirname(shared), product);
   fs.mkdirSync(root, { recursive: true });
   const configDir = path.join(home, '.' + profile);
+  // Any profile name works; the machine here has ~/.claude plus this one.
+  const names = ['claude', 'claude-depot'].includes(profile) ? ['claude', 'claude-depot'] : ['claude', profile];
+  if (linkAgents) {
+    fs.mkdirSync(path.join(home, '.claude/agents'), { recursive: true });
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.symlinkSync(path.join(home, '.claude/agents'), path.join(configDir, 'agents'));
+  }
   const file = write(path.join(cwd, CONFIG_FILE), { projectName: product, linearTeam: 'Cloud House',
     qa: { mode: 'terminal', install: [], start: 'node --version', ready: { command: 'pwd', identity: 'QA copy' },
       data: { source: 'synthetic', description: 'QA fixture' }, forbiddenActions: ['external writes'] } });
   const [binding] = registrations(write(registryPath(shared), [{ ...fixtureProduct(cwd, product), targets }]), mode);
   const profiles = {};
   let bundle;
-  for (const p of ['claude', 'claude-depot']) {
+  for (const p of names) {
     const build = buildWorkbenchRoles({ productRoot: cwd, binding, profile: p, hookRoot: path.join(shared, 'hooks'), mode });
     profiles[p] = build.fingerprint;
     if (p === profile) bundle = build;
@@ -105,9 +112,11 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   }
   const { roles, hook, version } = bundle;
   const ready = { productRoot: cwd, mode, products: [{ binding, profiles }], packRoot: pack, version };
+  // A probe lists the machine's profiles too; they all run the candidate copy.
+  if (mode === 'probe') ready.packRoots = Object.fromEntries(names.map(name => [name, pack]));
   if (mode === 'work') {
     const sha = '1'.repeat(40), codex = path.join(home, '.codex');
-    ready.packRoots = { claude: pack, 'claude-depot': depot };
+    ready.packRoots = Object.fromEntries(names.map(name => [name, name === 'claude' ? pack : depot]));
     const places = Object.entries(ready.packRoots).map(([name, folder]) => {
       const place = path.join(home, '.' + name);
       const source = { source: 'github', repo: 'darkdepot/mono', ref: 'v' + version };
@@ -232,6 +241,17 @@ syncBuiltinESMExports();
   return { cwd, root, shared, binding, file, sessionFile, registration, definition, roles, role, started, run, parent, child, main, meta, sync, call, logs,
     agent, base, before, launch, after, finish, hookRun, action, stats, installed, ready, pointer, env };
 }
+
+test('any profile name: claude-work with agents linked to ~/.claude launches, a missing install is named plainly', t => {
+  const f = fixture(t, 'claude-work', 'handoff', 'work', false, 'demo', undefined, { linkAgents: true });
+  ok(f.launch());
+  fs.rmSync(f.pointer);
+  refused(f.launch(), /на этой машине не установлен/, 1);
+  const g = fixture(t, 'claude-work');
+  g.env.CLAUDE_CONFIG_DIR = path.join(g.env.HOME, '.claude-other');
+  fs.cpSync(path.join(g.env.HOME, '.claude-work'), g.env.CLAUDE_CONFIG_DIR, { recursive: true });
+  refused(g.launch(), /не подготовлен для Workbench/, 1);
+});
 
 for (const profile of ['claude', 'claude-depot']) {
   test(profile + ' shared team refuses a real sibling assignment in work mode before launch, hook and parent write', t => {

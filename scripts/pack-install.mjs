@@ -520,7 +520,7 @@ export async function installPack(input, overrides = {}) {
       places = places.filter(place => !removed.includes(place.place));
       if (wb) checkInstallPaths(wb, expected, places);
       if (wb && wb.dirs.some(dir => !places.some(place => place.kind === 'claude' && place.place === dir)))
-        throw new Error('Workbench: both Claude profiles are required');
+        throw new Error('Workbench: every Claude profile of this machine is required');
       if (wb) for (const place of places.filter(p => wb.dirs.includes(p.place))) {
         place.workbench = true;
         const project = claudeEntries(place).filter(row => row.projectPath === wb.productRoot);

@@ -9,7 +9,8 @@ import './workbench-linear.fixtures.mjs';
 import './workbench-session.fixtures.mjs';
 import { definitionParts } from './agent-launch.mjs';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
-import { buildWorkbenchRoles, checkWorkbenchRole } from './workbench-roles.mjs';
+import { buildWorkbenchRoles, checkWorkbenchRole, DEFAULT_CONNECTORS } from './workbench-roles.mjs';
+import { agentsDir, detectConnectors, discoverProfiles, sessionProfile } from './workbench-profiles.mjs';
 
 const stages = ['idea', 'research', 'discovery', 'design-paper', 'design-wonder', 'design-figma', 'tech-evaluation', 'handoff'];
 const kinds = ['linear', 'code', 'web'];
@@ -67,8 +68,16 @@ const scouts = {
 };
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
-for (const profile of ['claude', 'claude-depot']) test(profile + ' pins model, effort, Linear rights and exact connector names for every role', t => {
-  const bundle = buildWorkbenchRoles({ ...fixture(t), profile });
+// Connector names come from each profile's settings; any profile name works.
+const profileCases = [
+  ['claude', { ...DEFAULT_CONNECTORS, wonder: 'wonder' }],
+  ['claude-depot', DEFAULT_CONNECTORS],
+  ['claude-work', { ...DEFAULT_CONNECTORS, wonder: 'wonder', exa: 'exa' }],
+];
+for (const [profile, connectors] of profileCases) test(profile + ' pins model, effort, Linear rights and exact connector names for every role', t => {
+  const bundle = buildWorkbenchRoles({ ...fixture(t), profile, connectors });
+  const rename = name => name.replace('mcp__wonder__', 'mcp__' + connectors.wonder + '__')
+    .replace('mcp__claude_ai_Exa__', 'mcp__' + connectors.exa + '__');
   const check = (id, role, allowed) => {
     const item = bundle.roles[id];
     const { fields, body } = definitionParts(item.bytes);
@@ -105,13 +114,12 @@ for (const profile of ['claude', 'claude-depot']) test(profile + ' pins model, e
     const allowed = id === 'idea' ? linear('get_team get_initiative list_initiatives list_issues get_issue') : issues;
     const project = ['idea', 'research', 'discovery', 'handoff'].includes(id) ? linear('save_project') : [];
     if (id === 'research') project.push(...linear('get_status_updates'));
-    const web = ['idea', 'research'].includes(id) ? scouts.web.filter(name => name !== 'ToolSearch') : [];
-    const connector = id === 'design-wonder' && profile === 'claude-depot'
-      ? design[id].map(name => name.replace('mcp__wonder__', 'mcp__claude_ai_Wonder__')) : design[id] ?? [];
+    const web = ['idea', 'research'].includes(id) ? scouts.web.filter(name => name !== 'ToolSearch').map(rename) : [];
+    const connector = (design[id] ?? []).map(rename);
     check(id, design[id] ? 'stage-design' : 'stage-' + id, [...stage, ...allowed, ...project, ...web, ...connector]);
     for (const kind of kinds) {
       const team = kind === 'linear' && id === 'idea' ? linear('get_team') : [];
-      check(id + '-' + kind + '-scout', 'scout', [...scouts[kind], ...team]);
+      check(id + '-' + kind + '-scout', 'scout', [...scouts[kind].map(rename), ...team]);
     }
   }
   check('discovery-builder', 'stage-discovery', ['Read']);
@@ -302,4 +310,36 @@ test('unknown profiles, unsafe paths, unsupported modes and non-native routes ne
     models: { roles: { 'stage-handoff': { engine: 'codex', ...defaults['stage-handoff'].gpt } } },
   }));
   assert.throws(() => buildWorkbenchRoles(options), /stage-handoff/);
+});
+
+test('profiles: any ~/.claude* folder, connector names from its own settings, shared agents folder', t => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wb-profiles-')));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const mk = (name, settings) => {
+    const dir = path.join(home, name);
+    fs.mkdirSync(path.join(dir, 'plugins'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'plugins/installed_plugins.json'), '{"version":2,"plugins":{}}');
+    if (settings) fs.writeFileSync(path.join(name === '.claude' ? home : dir, '.claude.json'), JSON.stringify(settings));
+    return dir;
+  };
+  // The default profile reads ~/.claude.json, others their own file.
+  const main = mk('.claude', { mcpServers: { paper: {}, wonder: {} }, claudeAiMcpEverConnected: ['claude.ai Figma', 'claude.ai Wonder', 'claude.ai Exa'] });
+  const depot = mk('.claude-depot', { mcpServers: { paper: {} }, claudeAiMcpEverConnected: ['claude.ai Wonder', 'claude.ai Exa'] });
+  const work = mk('.claude-work', { mcpServers: { exa: {}, wonder: {} }, claudeAiMcpEverConnected: ['claude.ai Figma'] });
+  fs.mkdirSync(path.join(home, '.claude-empty'));
+  fs.writeFileSync(path.join(home, '.claude.json.backup'), '{}');
+  assert.deepEqual(detectConnectors(home, main), { paper: 'paper', figma: 'claude_ai_Figma', wonder: 'wonder', exa: 'claude_ai_Exa' });
+  assert.deepEqual(detectConnectors(home, depot), { paper: 'paper', figma: 'claude_ai_Figma', wonder: 'claude_ai_Wonder', exa: 'claude_ai_Exa' });
+  assert.deepEqual(detectConnectors(home, work), { paper: 'paper', figma: 'claude_ai_Figma', wonder: 'wonder', exa: 'exa' });
+  assert.deepEqual(discoverProfiles(home).map(p => p.name), ['claude', 'claude-depot', 'claude-work']);
+  assert.deepEqual(discoverProfiles(home, [], [depot]).map(p => p.name), ['claude', 'claude-work']);
+  assert.throws(() => discoverProfiles(home, [path.join(home, 'elsewhere')]), /~\/\.claude/);
+  const ready = { packRoots: { claude: '/p', 'claude-work': '/p2' } };
+  assert.equal(sessionProfile(ready, home, work), 'claude-work');
+  assert.throws(() => sessionProfile(ready, home, depot), /не подготовлен/);
+  // A profile may link its agents folder to another profile.
+  fs.mkdirSync(path.join(main, 'agents'));
+  fs.symlinkSync(path.join(main, 'agents'), path.join(work, 'agents'));
+  assert.equal(agentsDir(work), path.join(main, 'agents'));
+  assert.equal(agentsDir(main), path.join(main, 'agents'));
 });

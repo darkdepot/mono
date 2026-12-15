@@ -279,9 +279,13 @@ node "$TAG_COPY/scripts/pack-install.mjs" --repo "$TAG_COPY" \
 
 Only a full `installed` result with `workbench.mode=work` can confirm this
 update. Check the version and both fingerprints for each entry in `products` against
-`$PRODUCT_STATE/workbench/ready.json`. The two profiles are `~/.claude` and
-`~/.claude-depot`. The installer discovers both, checks their exact roles and
-hooks and switches that file once. An open install or active pause still blocks
+`$PRODUCT_STATE/workbench/ready.json`. The installer prepares every Claude
+profile of the machine: `~/.claude` and each `~/.claude-<name>` with a plugin
+registry, plus any `--profile` and its own `CLAUDE_CONFIG_DIR`. Exclude one with
+`--remove-place`. It reads each profile's connector names from its settings,
+checks the exact roles and hooks and switches that file once. Its `packRoots`
+keys are the machine's profile list. A chat whose `CLAUDE_CONFIG_DIR` is not in
+it, or a machine without that file, gets a clear refusal; repeat the install. An open install or active pause still blocks
 use. Give Deploy the complete result as `packResult` and run its outcome check
 from the verified release with the same persistent config. Keep the release
 open until the [private checks](../HANDBOOK.md#workbench-role-validation)

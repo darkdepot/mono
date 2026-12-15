@@ -78,14 +78,11 @@ const probeGuide = `Приватная проверка Workbench. Выполн�
 
 export const rolePrefix = (product, fingerprint) => 'mono-' + product + '-wb-' + fingerprint.slice(0, 20) + '-';
 
-function rules(profile, mode) {
+function rules(connectors, mode) {
   // Workbench catalog names are case-sensitive. Do not merge duplicate servers.
-  const webReads = ['WebSearch', 'WebFetch', ...mcp('claude_ai_Exa', exaReads)];
-  const optional = new Set([...webReads, 'mcp__claude_ai_Figma__get_figma_skill']);
-  const connectors = {
-    paper: 'paper', figma: 'claude_ai_Figma',
-    wonder: profile === 'claude-depot' ? 'claude_ai_Wonder' : 'wonder',
-  };
+  // The installer reads the connector names from the profile's own settings.
+  const webReads = ['WebSearch', 'WebFetch', ...mcp(connectors.exa, exaReads)];
+  const optional = new Set([...webReads, ...mcp(connectors.figma, ['get_figma_skill'])]);
   const probe = mode === 'probe';
   const local = probe ? files : [...files, ...work];
   const stageTools = ['Agent', 'Task', 'ToolSearch'];
@@ -114,7 +111,9 @@ function rules(profile, mode) {
 
 // productRoot is the caller's trusted checkout. Never take paths or permissions
 // from a previous definition. Only the caller can persist the returned UTF-8.
-export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, mode = 'work' }) {
+export const DEFAULT_CONNECTORS = { paper: 'paper', figma: 'claude_ai_Figma', wonder: 'claude_ai_Wonder', exa: 'claude_ai_Exa' };
+
+export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, mode = 'work', connectors = DEFAULT_CONNECTORS }) {
   if (!path.isAbsolute(productRoot) || !path.isAbsolute(hookRoot) || /[\0\r\n]/u.test(hookRoot)) {
     throw new Error('Workbench requires absolute product and hook roots');
   }
@@ -126,7 +125,10 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
   const project = binding.probe?.project ?? 'P-' + binding.teamKey + '-1';
   const linearGuide = projectGuide(project);
   const beforeCreation = creationGuide(binding);
-  if (!['claude', 'claude-depot'].includes(profile) || !['work', 'probe'].includes(mode)) {
+  const known = Object.keys(DEFAULT_CONNECTORS);
+  if (typeof profile !== 'string' || !/^claude(?:-[\w.-]+)?$/u.test(profile) || !['work', 'probe'].includes(mode) ||
+      Object.keys(connectors ?? {}).sort().join() !== [...known].sort().join() ||
+      !known.every(key => /^[\w-]+$/u.test(connectors[key]))) {
     throw new Error('Unknown Workbench profile or mode');
   }
   const templates = {
@@ -138,7 +140,7 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
   const guard = pair + read('scripts/workbench-hook.mjs')
     .replace('WORKBENCH_MODULE_SHA256', sha256(read('scripts/workbench.mjs'))) +
     read('templates/stage-helper-hook.mjs').replace(/^#!.*\n/u, '');
-  const policy = rules(profile, mode);
+  const policy = rules(connectors, mode);
   const routes = {};
   for (const role of [...Object.keys(stageOperations).map(stage => 'stage-' + stage), 'scout', 'qa']) {
     const route = agentRoute({ role, host: 'claude-code' }, merged);
@@ -147,7 +149,7 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
     }
     routes[role] = route;
   }
-  const identity = { product, productRoot, binding, profile, mode, version: read('VERSION').trim(), rulesVersion: 3 };
+  const identity = { product, productRoot, binding, profile, connectors: { ...connectors }, mode, version: read('VERSION').trim(), rulesVersion: 4 };
   const checks = ['workbench-products', 'workbench-log', 'workbench-host', 'workbench-linear', 'agent-launch', 'qa-publication', 'qa-claude-verification']
     .map(name => sha256(read('scripts/' + name + '.mjs')));
   const fingerprint = digest({ ...identity, hookRoot, guard, checks, templates, policy, routes,
@@ -242,7 +244,9 @@ description: Проверяет переданный текст PRD для Disco
 if (isMain(import.meta.url)) {
   const { values } = parseArgs({ options: {
     binding: { type: 'string' }, product: { type: 'string' }, profile: { type: 'string' }, hooks: { type: 'string' }, mode: { type: 'string' },
+    connectors: { type: 'string' },
   } });
-  const bundle = buildWorkbenchRoles({ binding: JSON.parse(values.binding), productRoot: values.product, profile: values.profile, hookRoot: values.hooks, mode: values.mode });
+  const bundle = buildWorkbenchRoles({ binding: JSON.parse(values.binding), productRoot: values.product, profile: values.profile, hookRoot: values.hooks, mode: values.mode,
+    ...(values.connectors ? { connectors: JSON.parse(values.connectors) } : {}) });
   console.log(JSON.stringify(bundle));
 }

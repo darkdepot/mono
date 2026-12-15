@@ -12,6 +12,7 @@ import { userText, successfulHandback, verifyReadback, available, exactCall, hel
 import { formatQaPublication, qaPassFolder, readQaLaunch, checkWorkbenchPublication } from './qa-publication.mjs';
 import { isWrite, linearScope } from './workbench-linear.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
+import { agentsDir, NOT_INSTALLED, sessionProfile } from './workbench-profiles.mjs';
 import { CONFIG_FILE } from './settings.mjs';
 import { digest, isMain } from './runtime.mjs';
 
@@ -39,7 +40,7 @@ function closedInstall() {
 }
 
 function uniqueDefinition(ctx, name) {
-  const file = path.join(ctx.configDir, 'agents', name + '.md');
+  const file = path.join(agentsDir(ctx.configDir), name + '.md');
   const role = checkWorkbenchRole(ctx.bundle, name, bytes(file, ctx.started));
   // Project definitions take precedence. Also catch an alias in a nested
   // agents folder with a different filename but the same frontmatter name.
@@ -75,8 +76,6 @@ function uniqueDefinition(ctx, name) {
 function sessionContext(requested, probe = false, budget) {
   const cwd = fs.realpathSync('.');
   const configDir = fs.realpathSync(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'));
-  const profile = ['claude', 'claude-depot'].find(p => configDir === path.join(home, '.' + p));
-  need(profile, 'неизвестный профиль');
   const session = currentSession(configDir, cwd, budget, id => {
     need(validId(id) && (requested === undefined || requested === id) &&
       (!process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID === id), 'другая сессия Workbench');
@@ -89,8 +88,13 @@ function sessionContext(requested, probe = false, budget) {
   const main = timeline(rows, session, cwd);
   need([...main.tools].some(name => name.startsWith('mcp__linear__')), 'пропали инструменты Workbench');
   if (!probe) closedInstall();
-  const ready = json(path.join(probe ? probeRoot : root, 'workbench/ready.json'), started);
+  const readyFile = path.join(probe ? probeRoot : root, 'workbench/ready.json');
+  need(stat(readyFile), probe ? 'нет подготовленной пробы' : NOT_INSTALLED);
+  const ready = json(readyFile, started);
   need(ready.packRoot === pack && ready.mode === (probe ? 'probe' : 'work'), 'не совпадает пакет');
+  let profile;
+  try { profile = sessionProfile(ready, fs.realpathSync(home), configDir); }
+  catch (error) { need(false, error.message); }
   need(ready.version === bytes(path.join(pack, 'VERSION')).trim(), 'устаревший комплект');
   const bundle = verifyWorkPair(cwd, ready, profile);
   const { binding } = bundle;

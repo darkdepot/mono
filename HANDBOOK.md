@@ -145,7 +145,7 @@ Linear, дизайн-Paper/Wonder/Figma и поисковых инструмен
 при необходимости исключённую через `.git/info/exclude`, со ссылкой в итоге.
 
 Для каждого подключённого продукта в Workbench [установка ролей](references/orchestration-stages.md#workbench-role-bundles)
-готовит отдельные определения для Claude и Claude Depot. У каждого этапа свои
+готовит отдельные определения для каждого профиля Claude на компьютере. У каждого этапа свои
 разведчики, у Discovery ещё и строитель для чтения PRD. Варианты Design
 разделены по инструменту. В режиме `probe` рабочие записи и команды недоступны.
 [Проверка сессии](references/workbench.md) сверяет рабочую папку, загруженную
@@ -158,8 +158,8 @@ Linear, дизайн-Paper/Wonder/Figma и поисковых инструмен
 `targets` каждого продукта с UUID проектов, самостоятельных задач и инициатив.
 У каждого продукта свои папки, поручения и состояние QA. Сверяйте продукт,
 задачу и сборку в ожиданиях QA до публикации и запуска тестировщика. Установка и приёмка выпуска
-сверяют содержимое файлов обоих профилей. Перед действием проверяются состав
-обеих установок и данные файлов. Если изменился файл, его идентификатор или
+сверяют содержимое файлов всех профилей. Перед действием проверяются состав
+установок и данные файлов. Если изменился файл, его идентификатор или
 время изменения метаданных, проверка заново вычисляет хеш.
 
 Перед утверждением оркестратора и стартом работ второе мнение проверяет
@@ -2588,8 +2588,15 @@ credential-read limitation and required live boundary tests.
 
 [Register the trusted products](references/install.md#register-products-outside-chats)
 outside Workbench. The installer calls `buildWorkbenchRoles` for every
-registered product and both profiles. The fingerprint covers the binding,
-physical copies, profile, roots, pack version, templates, policy, guard,
+registered product and every Claude profile of the machine: `~/.claude` and
+each `~/.claude-<name>` with a plugin registry, plus `--profile` and the
+installer's `CLAUDE_CONFIG_DIR`. Their names are the `ready.json` `packRoots`
+keys. A session's profile is the realpath of its `CLAUDE_CONFIG_DIR`
+(default `~/.claude`); a profile missing from that list is refused with a
+request to reinstall. A profile may link its `agents` folder to another one.
+Without `ready.json` the checks report that Mono for Workbench is not
+installed on this machine. The fingerprint covers the binding,
+physical copies, profile, connector names, roots, pack version, templates, policy, guard,
 settings, choices and routes. A missing binding blocks publication.
 
 For the orchestrator's pre-release check, use a fixed, isolated copy of
@@ -2636,20 +2643,20 @@ code scout. For Handoff the parent runs the independent draft reviewer.
 Handoff still owns both reviews and cannot publish without the required results.
 QA reads the issue by `launch.issue` after receiving the full assignment,
 then checks the returned UUID. `launch.id` identifies the run.
-The observed Workbench catalogs use these exact prefixes. Web search can
-fall back to built-in tools when Exa is absent.
-
-| Profile | Wonder | Paper | Figma | Exa |
-| --- | --- | --- | --- | --- |
-| Claude | `mcp__wonder__` | `mcp__paper__` | `mcp__claude_ai_Figma__` | `mcp__claude_ai_Exa__` |
-| Claude Depot | `mcp__claude_ai_Wonder__` | `mcp__paper__` | `mcp__claude_ai_Figma__` | `mcp__claude_ai_Exa__` |
+Connector prefixes come from each profile's own settings (`~/.claude.json`
+for `~/.claude`, otherwise `<profile>/.claude.json`) and are saved in
+`ready.json` `connectors`. For Paper, Figma, Wonder and Exa the installer takes
+a user MCP server of that name, then a connected claude.ai connector
+(`mcp__claude_ai_<Name>__`), otherwise `paper`, `claude_ai_Figma`,
+`claude_ai_Wonder` or `claude_ai_Exa`. A changed connection needs a full
+reinstall. Web search can fall back to built-in tools when Exa is absent.
 
 The `probe` build keeps the routes and helper boundaries, removes commands,
 web search, design and write access and limits Linear to project reads.
 QA only gets `Read` to inspect its own definition. In private chats check
 only the assigned project and the roles themselves.
 
-Before release and after installation, use fresh private chats on both profiles
+Before release and after installation, use fresh private chats on every profile
 to confirm the loaded name changed, the actual model and effort match, parent,
 Handoff and its scout read the same project and foreign helpers are refused.
 Record for each product and profile the old and new names from the session listing,
