@@ -12,7 +12,7 @@ import { CONFIG_FILE, CHOICES_FILE, choicesBeside, productId } from './settings.
 import { buildWorkbenchRoles, checkWorkbenchRole, rolePrefix } from './workbench-roles.mjs';
 import { probeRoot } from './workbench-host.mjs';
 import { registrations, selectProduct, checkProduct, checkTeamTargets } from './workbench-products.mjs';
-import { agentsDir, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, readyProfiles } from './workbench-profiles.mjs';
+import { agentsDir, detectConnectors, discoverProfiles, NOT_INSTALLED, profileDir, readyProfiles, sessionProfile } from './workbench-profiles.mjs';
 
 const firstPack = ready => ready?.packRoots?.[readyProfiles(ready, '/')[0]?.name];
 const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
@@ -93,7 +93,7 @@ function verifyWorkbenchBundle(ctx) {
   const dirs = new Set([agents, '/Library/Application Support/ClaudeCode/agents']);
   for (const copy of [cwd, ...(bundle.binding?.checkouts ?? []).map(item => item.dir)]) {
     for (let dir = copy; ; dir = path.dirname(dir)) {
-      dirs.add(path.join(dir, '.claude/agents'));
+      dirs.add(dir === path.dirname(configDir) ? agentsDir(path.join(dir, '.claude')) : path.join(dir, '.claude/agents'));
       if (dir === path.dirname(configDir) || dir === path.dirname(dir)) break;
     }
   }
@@ -134,9 +134,10 @@ export function workbenchLocation({ home, root, config, profiles: extra = [], re
   directory(path.join(root, 'landing/install'));
   directory(path.join(root, 'workbench'));
   directory(path.join(root, 'hooks'));
-  for (const { dir } of profiles) {
-    directory(agentsDir(dir));
-    checkClaudePaths(dir);
+  for (const profile of profiles) {
+    profile.agents = agentsDir(profile.dir);
+    directory(profile.agents);
+    checkClaudePaths(profile.dir);
   }
   return { home, root, productRoot, profiles, dirs: profiles.map(p => p.dir), file: path.join(root, 'workbench/ready.json') };
 }
@@ -148,6 +149,15 @@ function checkClaudePaths(dir) {
 }
 
 export function checkInstallPaths(location, expected, places = []) {
+  // Legacy releases can only verify their original pair. Refuse before
+  // any marketplace or settings write, including remembered places.
+  if (expected.tree.has('scripts/workbench-install.mjs') && !expected.tree.has('scripts/workbench-profiles.mjs')) {
+    const legacy = ['claude', 'claude-depot'].map(name => profileDir(location.home, name));
+    const unknown = [...location.dirs, ...places.filter(p => p.kind === 'claude').map(p => p.place)]
+      .find(dir => !legacy.includes(dir));
+    requireState(!unknown, 'неизвестный профиль ' + unknown);
+    requireState(legacy.every(dir => location.dirs.includes(dir)), 'для прежнего выпуска нужны оба прежних профиля');
+  }
   for (const { kind, place: dir } of places) {
     if (kind === 'codex') contents(path.join(dir, 'config.toml'));
     else checkClaudePaths(dir);
@@ -249,7 +259,7 @@ function build(location, places, version, expected, restoring, previous) {
     : registrations(path.join(root, 'workbench/products.json'))) : [null];
   const products = entries.map(binding => ({ binding, profiles: {} }));
   for (const { name: profile, dir } of profiles) {
-    const agents = agentsDir(dir);
+    const agents = location.profiles.find(p => p.dir === dir)?.agents ?? agentsDir(dir);
     const place = places.find(p => p.kind === 'claude' && p.place === dir);
     requireState(place?.verified && place.actual === version && place.folders.length === 1, 'не подтверждён ' + dir);
     const pack = fs.realpathSync(place.folders[0]);
@@ -321,7 +331,7 @@ function creations(location, journal) {
       if (!/^[a-f\d]{64}$/.test(id)) return false;
       const prefix = rolePrefix(row.binding?.product ?? 'mono', id);
       return file === path.join(location.root, 'hooks', id, 'stage-helper-hook.mjs') ||
-        path.dirname(file) === agentsDir(profileDir(location.home, profile)) && path.basename(file).startsWith(prefix) &&
+        path.dirname(file) === (location.profiles?.find(p => p.name === profile)?.agents ?? agentsDir(profileDir(location.home, profile))) && path.basename(file).startsWith(prefix) &&
         /^[a-z-]+\.md$/.test(path.basename(file).slice(prefix.length));
     }));
     requireState(owned && temp.startsWith(file + '.') && /^[a-f\d-]{36}\.tmp$/.test(temp.slice(file.length + 1)),
@@ -364,6 +374,7 @@ export function publishProbe(location, bundles, target) {
   persist();
   writeBundles(bundles, journal, persist);
   for (const ctx of bundles) verifyWorkbenchBundle(ctx);
+  for (const ctx of bundles) sameAgents(ctx);
   switchReady(location, null, text(target));
 }
 
@@ -399,6 +410,9 @@ export function publishWorkbench(location, journal, persist, places, expected) {
   const verify = (capture = false) => {
     requireState(settings() === initial, 'во время установки изменились настройки');
     if (ready) {
+      if (ready.connectors) for (const { name, dir } of location.profiles)
+        requireState(canonical(detectConnectors(location.home, dir)) === canonical(ready.connectors[name]),
+          'во время установки изменились подключения ' + name);
       checkWorkbenchProfiles(ready, location.home, expected.sha, places);
       const release = checkCaches(ready, expected, capture);
       if (capture) journal.release = release;
@@ -412,6 +426,7 @@ export function publishWorkbench(location, journal, persist, places, expected) {
     (ready?.products ?? []).map(row => row.binding));
   if (owners.length && contents(file) !== text(owners)) atomicJson(file, owners);
   if (owners.length) requireState(contents(file) === text(owners), 'не сохранены владельцы состояния');
+  for (const ctx of bundles) sameAgents(ctx);
   switchReady(location, journal.previous, text(ready));
   return () => {
     verify(true);
@@ -471,9 +486,9 @@ export function verifyWorkbenchRelease(options, installed, version, sha) {
 
 function checkReady(location, release, cwd) {
   const { file, home, root, productRoot } = location;
-  closedInstall(root);
   const before = contents(file);
   if (before === null) throw new Error(NOT_INSTALLED);
+  closedInstall(root);
   const ready = JSON.parse(before);
   requireState(ready?.mode === 'work' && /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(ready.version) &&
     ready.productRoot === productRoot && ready.packRoot === firstPack(ready), 'не подтверждена полная установка');
@@ -548,20 +563,23 @@ export function verifyWorkPair(cwd, expected, profile) {
     requireState(canonical(JSON.parse(contents(file))) === canonical(expected), 'сменилась проба');
     return bundles[profile];
   }
-  const saved = stat(root) ? contents(file) : null;
-  if (!expected && saved === null) throw new Error(NOT_INSTALLED);
+  const saved = expected ? undefined : contents(file);
+  if (saved === null) throw new Error(NOT_INSTALLED);
   const { productRoot } = expected ?? JSON.parse(saved);
   const { ready, bundles } = checkReady({ home, root, file, productRoot }, null, cwd);
   requireState(!expected || canonical(ready) === canonical(expected), 'сменился комплект');
-  return profile ? bundles[profile] : ready.packRoot;
+  if (profile) return bundles[profile];
+  const dir = path.resolve(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'));
+  return ready.packRoots[sessionProfile(ready, home, dir)];
 }
 
 function checkBundles({ home, root }, ready, { binding, profiles: ids }, cwd = binding.productRoot) {
   const bundles = {};
   for (const { name: profile, dir } of readyProfiles(ready, home)) {
     const connectors = ready.connectors?.[profile];
+    requireState(connectors, 'нет подключений профиля ' + profile);
     const bundle = buildWorkbenchRoles({ productRoot: binding.productRoot, binding, profile, mode: ready.mode,
-      hookRoot: path.join(root, 'hooks'), ...(connectors ? { connectors } : {}) });
+      hookRoot: path.join(root, 'hooks'), connectors });
     requireState(bundle.version === ready.version && bundle.fingerprint === ids[profile],
       'устаревшая сборка ' + binding.product + ' ' + profile);
     verifyWorkbenchBundle({ bundle, configDir: dir, cwd, agents: agentsDir(dir) });

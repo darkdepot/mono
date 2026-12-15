@@ -7,6 +7,7 @@ import { isNativeRoute } from './login-preflight.mjs';
 import { section } from './orchestrator/snapshot.mjs';
 import { QA_LINEAR_TOOLS } from './qa-publication.mjs';
 import { digest, isMain } from './runtime.mjs';
+import { DEFAULT_CONNECTORS, validProfile } from './workbench-profiles.mjs';
 import { checkSettings } from './workbench-products.mjs';
 import { CONFIG_FILE, productId, readSettings } from './settings.mjs';
 
@@ -111,8 +112,6 @@ function rules(connectors, mode) {
 
 // productRoot is the caller's trusted checkout. Never take paths or permissions
 // from a previous definition. Only the caller can persist the returned UTF-8.
-export const DEFAULT_CONNECTORS = { paper: 'paper', figma: 'claude_ai_Figma', wonder: 'claude_ai_Wonder', exa: 'claude_ai_Exa' };
-
 export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, mode = 'work', connectors = DEFAULT_CONNECTORS }) {
   if (!path.isAbsolute(productRoot) || !path.isAbsolute(hookRoot) || /[\0\r\n]/u.test(hookRoot)) {
     throw new Error('Workbench requires absolute product and hook roots');
@@ -126,9 +125,9 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
   const linearGuide = projectGuide(project);
   const beforeCreation = creationGuide(binding);
   const known = Object.keys(DEFAULT_CONNECTORS);
-  if (typeof profile !== 'string' || !/^claude(?:-[\w.-]+)?$/u.test(profile) || !['work', 'probe'].includes(mode) ||
+  if (!validProfile(profile) || !['work', 'probe'].includes(mode) ||
       Object.keys(connectors ?? {}).sort().join() !== [...known].sort().join() ||
-      !known.every(key => /^[\w-]+$/u.test(connectors[key]))) {
+      !known.every(key => typeof connectors[key] === 'string' && /^[\w-]+$/u.test(connectors[key]))) {
     throw new Error('Unknown Workbench profile or mode');
   }
   const templates = {
@@ -136,7 +135,7 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
     linear: read('agents/linear-scout.md'), code: read('agents/code-scout.md'), web: read('agents/web-scout.md'),
   };
   const pair = mode === 'work' ? read('scripts/workbench-pair.mjs')
-    .replace('PAIR_READER_SHA256', sha256(read('scripts/workbench-install.mjs'))) : '';
+    .replace('PAIR_READER_SHA256', sha256(read('scripts/workbench-install.mjs'))) : 'function verifyPair() {}\n';
   const guard = pair + read('scripts/workbench-hook.mjs')
     .replace('WORKBENCH_MODULE_SHA256', sha256(read('scripts/workbench.mjs'))) +
     read('templates/stage-helper-hook.mjs').replace(/^#!.*\n/u, '');

@@ -27,16 +27,18 @@ function manage(action, registry) {
     const products = registrations(registry, 'probe').map(binding => ({ binding, profiles: {} }));
     const bundles = [], connectors = {}, packRoots = {};
     const packRoot = path.resolve(import.meta.dirname, '..');
-    for (const { name, dir } of profiles) {
+    for (const profile of profiles) {
+      const { name, dir } = profile;
+      profile.agents = agentsDir(dir);
       connectors[name] = detectConnectors(home, dir);
       packRoots[name] = packRoot;
     }
     for (const entry of products) {
       const { binding } = entry;
-      for (const { name: profile, dir } of profiles) {
+      for (const { name: profile, dir, agents } of profiles) {
         const bundle = buildWorkbenchRoles({ productRoot: binding.productRoot, binding, profile, mode: 'probe',
           hookRoot: path.join(root, 'hooks'), connectors: connectors[profile] });
-        bundles.push({ bundle, configDir: dir, cwd: binding.productRoot, agents: agentsDir(dir) });
+        bundles.push({ bundle, configDir: dir, cwd: binding.productRoot, agents });
         entry.profiles[profile] = bundle.fingerprint;
       }
     }

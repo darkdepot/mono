@@ -2609,7 +2609,7 @@ node "$pack/scripts/workbench-probe.mjs" prepare "$registry"
 ```
 
 Keep the real HOME, profile, process and session logs. The command adds
-uniquely named read-only definitions to both agents directories. It prints
+uniquely named read-only definitions to each profile's agents directory. It prints
 the separate pointer under `~/.mono-agent-workflow/workbench-probes/`
 keyed by the physical candidate path. No account, permission, plugin or
 working pointer changes. In new private chats run the
@@ -2648,7 +2648,7 @@ for `~/.claude`, otherwise `<profile>/.claude.json`) and are saved in
 `ready.json` `connectors`. For Paper, Figma, Wonder and Exa the installer takes
 a user MCP server of that name, then a server of an enabled user plugin
 (`mcp__plugin_<plugin>_<server>__`), then a connected claude.ai connector
-(`mcp__claude_ai_<Name>__`), otherwise `paper`, `claude_ai_Figma`,
+(`mcp__claude_ai_<Name>__`), otherwise `claude_ai_Paper`, `claude_ai_Figma`,
 `claude_ai_Wonder` or `claude_ai_Exa`. A changed connection needs a full
 reinstall. Web search can fall back to built-in tools when Exa is absent.
 
@@ -2680,8 +2680,9 @@ Use [the parent and role commands](references/workbench.md). For isolated
 tests, the synthetic home mirrors the installer. The session only reads
 the installed files. Under the Mono orchestrator root, `workbench/ready.json`
 contains the installer's `productRoot`, the primary `packRoot`, `packRoots`
-for both caches, `mode`, `version` and `products`. Each product has a pinned
-`binding` and `profiles` mapping both names to full fingerprints. QA lives
+and `connectors` keyed by profile, `mode`, `version`, `owners` and `products`.
+The first profile in name order supplies `packRoot`. Each product has a pinned
+`binding` and `profiles` mapping every profile name to its full fingerprint. QA lives
 under the selected product’s own state root even for identical issue keys.
 The parent checks the assigned issue before QA can open a pass. Follow the
 [Workbench assignment checks](references/workbench.md#worker-and-qa-assignments)
@@ -2695,19 +2696,19 @@ and plugin versions for each scope before any replacement, even on repeats
 of a tag. The restored pointer requires matching caches and roles. Otherwise
 the journal remains open for a full retry.
 Installation and release verify all products. At runtime
-`scripts/workbench-install.mjs` verifies both caches and the selected
-product’s two sets. A local failure leaves other products available. On entry or resume, run the latter from the current
+`scripts/workbench-install.mjs` verifies all caches and the selected
+product’s roles in each profile. A local failure leaves other products available. On entry or resume, run the latter from the current
 profile's cache. Repeat this pair check before delegation, continuation,
 a parent write and completion. An isolated read-only probe uses its own
-probe pointer and pack. Both profiles use the returned primary pack path for the same
-launch checks, keeping their distinct settings, definitions and session logs. Use
+probe pointer and pack. Each session and hook uses its own
+`packRoots` entry, settings, definitions and session logs. Use
 `<root>/hooks` as hookRoot. The hook and `<profile>/agents/<name>.md` must
 match the fresh build and predate the session, as must the pointer. Any
 unfinished `landing/install/*.progress.json` blocks work even after a pointer
 switch. Only installed or rolled-back records with no active pause are final.
-Publishing the pointer and restoring both profiles belong to installation.
+Publishing the pointer and restoring all profiles belong to installation.
 
-In work mode the generated PreToolUse hook checks both complete sets locally
+In work mode the generated PreToolUse hook checks all profiles locally
 before each action, including inside an already running assistant. Probe hooks
 stay independent of the working installation. The session guard follows the
 caller's tool-use id through spawnDepth and parentAgentId,

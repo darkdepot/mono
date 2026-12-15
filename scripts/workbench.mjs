@@ -46,7 +46,7 @@ function uniqueDefinition(ctx, name) {
   // agents folder with a different filename but the same frontmatter name.
   const dirs = [path.dirname(file), '/Library/Application Support/ClaudeCode/agents'];
   for (let dir = ctx.cwd; ; dir = path.dirname(dir)) {
-    dirs.push(path.join(dir, '.claude/agents'));
+    dirs.push(dir === home ? agentsDir(path.join(home, '.claude')) : path.join(dir, '.claude/agents'));
     if (dir === home || dir === path.dirname(dir)) break;
   }
   for (const dir of new Set(dirs)) {
@@ -75,7 +75,7 @@ function uniqueDefinition(ctx, name) {
 
 function sessionContext(requested, probe = false, budget) {
   const cwd = fs.realpathSync('.');
-  const configDir = fs.realpathSync(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'));
+  const configDir = path.resolve(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'));
   const session = currentSession(configDir, cwd, budget, id => {
     need(validId(id) && (requested === undefined || requested === id) &&
       (!process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID === id), 'другая сессия Workbench');
@@ -89,12 +89,10 @@ function sessionContext(requested, probe = false, budget) {
   need([...main.tools].some(name => name.startsWith('mcp__linear__')), 'пропали инструменты Workbench');
   if (!probe) closedInstall();
   const readyFile = path.join(probe ? probeRoot : root, 'workbench/ready.json');
-  need(stat(readyFile), probe ? 'нет подготовленной пробы' : NOT_INSTALLED);
+  if (!probe) need(stat(readyFile), NOT_INSTALLED);
   const ready = json(readyFile, started);
-  need(ready.packRoot === pack && ready.mode === (probe ? 'probe' : 'work'), 'не совпадает пакет');
-  let profile;
-  try { profile = sessionProfile(ready, fs.realpathSync(home), configDir); }
-  catch (error) { need(false, error.message); }
+  const profile = sessionProfile(ready, fs.realpathSync(home), configDir);
+  need(ready.packRoots[profile] === pack && ready.mode === (probe ? 'probe' : 'work'), 'не совпадает пакет');
   need(ready.version === bytes(path.join(pack, 'VERSION')).trim(), 'устаревший комплект');
   const bundle = verifyWorkPair(cwd, ready, profile);
   const { binding } = bundle;

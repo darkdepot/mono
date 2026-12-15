@@ -10,7 +10,7 @@ import { atomicJson, processTable } from './runtime.mjs';
 import { createHash } from 'node:crypto';
 import { verifyTree } from './pack-tree.mjs';
 import { installPack } from './pack-install.mjs';
-import { fixtureProduct, registryPath, fixtureGitEnv } from './fixtures/workbench.mjs';
+import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub } from './fixtures/workbench.mjs';
 import { registrations } from './workbench-products.mjs';
 import { restoreWorkbench, workbenchLocation } from './workbench-install.mjs';
 import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS } from './qa-publication.mjs';
@@ -1503,7 +1503,7 @@ test('Workbench installs ten profiles: any names, ~/.claude-work with agents lin
   // Eight more profiles, each with its own mix of servers and connectors.
   const kinds = ['paper', 'figma', 'wonder', 'exa'];
   const extra = Array.from({ length: 8 }, (_, i) => {
-    const name = 'claude-team' + i;
+    const name = 'claude-team' + 'abcdefgh'[i];
     const dir = path.join(f.home, '.' + name);
     addClaudeProfile(f, dir);
     const own = kinds.filter((_, k) => (i >> k) & 1);
@@ -1514,12 +1514,12 @@ test('Workbench installs ten profiles: any names, ~/.claude-work with agents lin
   const result = await f.run();
   assert.equal(result.outcome, 'installed', result.reason ?? JSON.stringify(result));
   const ready = read(f.ready);
-  assert.deepEqual(Object.keys(ready.packRoots).sort(), ['claude', 'claude-team0', 'claude-team1', 'claude-team2', 'claude-team3',
-    'claude-team4', 'claude-team5', 'claude-team6', 'claude-team7', 'claude-work']);
+  assert.deepEqual(Object.keys(ready.packRoots).sort(), ['claude', 'claude-teama', 'claude-teamb', 'claude-teamc', 'claude-teamd',
+    'claude-teame', 'claude-teamf', 'claude-teamg', 'claude-teamh', 'claude-work']);
   assert.equal(ready.connectors['claude-work'].exa, 'exa');
   assert.equal(ready.connectors['claude-work'].wonder, 'wonder');
   assert.equal(ready.connectors.claude.wonder, 'claude_ai_Wonder');
-  const fallback = { paper: 'paper', figma: 'claude_ai_Figma', wonder: 'claude_ai_Wonder', exa: 'claude_ai_Exa' };
+  const fallback = { paper: 'claude_ai_Paper', figma: 'claude_ai_Figma', wonder: 'claude_ai_Wonder', exa: 'claude_ai_Exa' };
   for (const { name, own } of extra) {
     assert.deepEqual(ready.connectors[name], Object.fromEntries(kinds.map(kind => [kind, own.includes(kind) ? kind : fallback[kind]])));
     // Each profile has its own role set under its own fingerprint.
@@ -1530,9 +1530,129 @@ test('Workbench installs ten profiles: any names, ~/.claude-work with agents lin
   assert.equal(fs.readdirSync(path.join(f.profiles[0], 'agents')).length, 68);
   const selected = execFileSync(process.execPath, [path.join(ready.packRoots['claude-work'], 'scripts/workbench-install.mjs')],
     { cwd: f.product, env: { ...f.env, HOME: f.home, CLAUDE_CONFIG_DIR: work }, encoding: 'utf8' }).trim();
-  assert.equal(selected, ready.packRoot);
+  assert.equal(selected, ready.packRoots['claude-work']);
   assert.equal((await f.run()).outcome, 'installed');
   assert.deepEqual(read(f.ready), ready);
+});
+
+test('Workbench installs only the installer profile when the default is excluded', async t => {
+  const f = workbenchFixture(t);
+  for (const dir of f.profiles) fs.rmSync(dir, { recursive: true });
+  const work = path.join(f.home, '.claude-work');
+  f.env.CLAUDE_CONFIG_DIR = work;
+  f.options.removePlaces = [f.profiles[0]];
+  const result = await f.run();
+  assert.equal(result.outcome, 'installed', result.reason);
+  const ready = read(f.ready);
+  assert.deepEqual(Object.keys(ready.packRoots), ['claude-work']);
+  assert.equal(ready.packRoot, ready.packRoots['claude-work']);
+  assert.equal(fs.existsSync(f.profiles[0]), false);
+  const reader = path.join(ready.packRoot, 'scripts/workbench-install.mjs');
+  assert.equal(execFileSync(process.execPath, [reader], { cwd: f.product, env: f.env, encoding: 'utf8' }).trim(), ready.packRoot);
+  const sessionId = 'only-work';
+  const cwd = f.product;
+  const { binding } = ready.products[0];
+  const target = { project: 'P-Q-23', projectId: '00000000-0000-4000-b000-000000000001' };
+  const project = { id: target.project, uuid: target.projectId, teams: [{ id: binding.teamId }],
+    url: 'https://linear.app/test-space/project/demo' };
+  const role = releaseBundle(f, 'claude-work', ready.version).roles.handoff;
+  atomicJson(path.join(work, 'sessions/98765001.json'), {
+    pid: 98765001, procStart: 'Sun Dec 13 10:00:00 2026', cwd, sessionId });
+  const dir = path.join(work, 'projects', cwd.replace(/[^a-zA-Z0-9]/gu, '-'));
+  fs.mkdirSync(dir, { recursive: true });
+  const timestamp = new Date().toISOString();
+  const events = [
+    { type: 'agent_listing_delta', addedTypes: [role.name], removedTypes: [] },
+    { type: 'deferred_tools_delta', addedNames: role.tools.filter(name => name.startsWith('mcp__')), removedNames: [] },
+    { type: 'assistant', message: { model: 'parent', content: [{ type: 'tool_use', id: 'read',
+      name: 'mcp__linear__get_project', input: { query: target.project } }] } },
+    { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'read', content: JSON.stringify(project) }] } },
+  ];
+  fs.writeFileSync(path.join(dir, sessionId + '.jsonl'), events.map(row => JSON.stringify({ ...row, sessionId, cwd, timestamp })).join('\n'));
+  const env = { ...f.env, CLAUDE_SESSION_ID: sessionId, CLAUDE_CODE_EFFORT_LEVEL: '', CLAUDE_CODE_SUBAGENT_MODEL: '',
+    NODE_OPTIONS: '--import=' + pathToFileURL(workerProcessStub(f.home)).href };
+  const run = (...args) => execFileSync(process.execPath, [path.join(ready.packRoot, 'scripts/workbench.mjs'), ...args],
+    { cwd, env, encoding: 'utf8' }).trim();
+  assert.equal(run('host'), 'workbench');
+  assert.equal(JSON.parse(run('product')).product, binding.product);
+  assert.equal(JSON.parse(run('before', '--role', 'handoff', '--target', JSON.stringify(target))).name, role.name);
+});
+
+test('Workbench stops before publication when a shared agents link moves after bundle verification', async t => {
+  const f = workbenchFixture(t);
+  const link = path.join(f.profiles[1], 'agents');
+  const other = path.join(f.home, '.claude-other/agents');
+  const original = path.join(f.profiles[0], 'agents');
+  for (const dir of [original, other]) fs.mkdirSync(dir, { recursive: true });
+  fs.symlinkSync(f.tmp, link);
+  assert.match((await f.run()).reason, /другого профиля/);
+  assert.equal(fs.existsSync(f.ready), false);
+  fs.unlinkSync(link);
+  fs.symlinkSync(original, link);
+  const rename = fs.renameSync;
+  let moved = false, published = false;
+  try {
+    fs.renameSync = (src, dst) => {
+      rename(src, dst);
+      if (dst === f.ready) published = true;
+      if (dst === path.join(f.root, 'workbench/owners.json') && !moved) {
+        fs.unlinkSync(link);
+        fs.symlinkSync(other, link);
+        moved = true;
+      }
+    };
+    const result = await f.run();
+    assert.equal(moved, true);
+    assert.equal(published, false);
+    assert.equal(result.outcome, 'rolled-back', result.reason);
+    assert.match(result.reason, /изменилась папка агентов/);
+    assert.equal(fs.existsSync(f.ready), false);
+    assert.deepEqual(fs.readdirSync(other), []);
+  } finally { fs.renameSync = rename; }
+});
+
+test('Workbench 0.74.0 restores both profiles without connectors and refuses an unknown profile before changes', async t => {
+  const f = workbenchFixture(t);
+  fs.unlinkSync(path.join(f.repo, 'scripts/workbench-profiles.mjs'));
+  // Simulate the tagged renderer: supports binding, rejects --connectors.
+  fs.writeFileSync(path.join(f.repo, 'scripts/workbench-roles.mjs'), `
+import path from 'node:path';
+import { parseArgs } from 'node:util';
+const { values } = parseArgs({ options: { product: {type:'string'}, profile: {type:'string'}, hooks: {type:'string'}, binding: {type:'string'} } });
+const fingerprint = (values.profile === 'claude' ? 'a' : 'b').repeat(64);
+const name = 'mono-mono-agent-workflow-wb-' + fingerprint.slice(0, 20) + '-handoff';
+const hook = { path: path.join(values.hooks, fingerprint, 'stage-helper-hook.mjs'), bytes: 'legacy ' + values.profile };
+console.log(JSON.stringify({ productRoot: values.product, version: '0.74.0', mode: 'work', profile: values.profile,
+  binding: JSON.parse(values.binding), fingerprint, hook, roles: { handoff: { name, bytes: 'legacy ' + name } } }));
+`);
+  addRelease(f, '0.74.0');
+  const old = { tag: 'v0.74.0' };
+  const initial = await f.run(old);
+  assert.equal(initial.outcome, 'installed', initial.reason);
+  const prior = fs.readFileSync(f.ready);
+  assert.equal(read(f.ready).connectors, undefined);
+  assert.deepEqual(read(f.ready).products[0].profiles, { claude: 'a'.repeat(64), 'claude-depot': 'b'.repeat(64) });
+  const restart = f.host.restartWatcher;
+  f.host.restartWatcher = async (...args) => {
+    if (args[2].version === '1.2.0') throw new Error('stop after switch');
+    return restart(...args);
+  };
+  const restored = await f.run();
+  assert.equal(restored.outcome, 'rolled-back', restored.reason);
+  assert.deepEqual(fs.readFileSync(f.ready), prior);
+  f.host.restartWatcher = restart;
+  assert.equal((await f.run()).outcome, 'installed');
+  assert.equal((await f.run(old)).outcome, 'installed');
+  assert.deepEqual(fs.readFileSync(f.ready), prior);
+  const work = path.join(f.home, '.claude-work');
+  addClaudeProfile(f, work);
+  const before = fs.readFileSync(path.join(work, 'settings.json'));
+  const offset = f.calls().length;
+  const refused = await f.run(old);
+  assert.match(refused.reason, /неизвестный профиль.*claude-work/);
+  assert.deepEqual(f.calls().slice(offset).filter(call => call.profile === work), []);
+  assert.deepEqual(fs.readFileSync(path.join(work, 'settings.json')), before);
+  assert.deepEqual(fs.readFileSync(f.ready), prior);
 });
 
 function releaseBundle(f, profile, version) {
@@ -1550,7 +1670,7 @@ function checkInstalled(f, version) {
     assert.equal(ready.packRoots[profile], folder);
     const selected = execFileSync(process.execPath, [path.join(folder, 'scripts/workbench-install.mjs')],
       { cwd: f.product, env: { ...f.env, HOME: f.home, CLAUDE_CONFIG_DIR: f.profiles[index] }, encoding: 'utf8' }).trim();
-    assert.equal(selected, ready.packRoots.claude);
+    assert.equal(selected, ready.packRoots[profile]);
     assert.equal(ready.products[0].profiles[profile], bundle.fingerprint);
     assert.equal(fs.readFileSync(bundle.hook.path, 'utf8'), bundle.hook.bytes);
     for (const role of Object.values(bundle.roles)) {

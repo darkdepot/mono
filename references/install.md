@@ -149,7 +149,7 @@ Run the following from the verified tag copy:
 
 Use one installation for all connected products. Before upgrading from
 0.73.0, register the existing product and the others together. Keep the
-original pack checkout, both caches, journals and user definitions for recovery.
+original pack checkout, all caches, journals and user definitions for recovery.
 The installer still runs from the Mono release and its permanent state root.
 
 #### Register products outside chats
@@ -223,7 +223,7 @@ node "$TAG_COPY/scripts/workbench-products.mjs" "$registry"
 ```
 
 The check is offline. The installer pins physical directory identities,
-Git metadata, repository, commit, settings and both profiles. A new clone,
+Git metadata, repository, commit, settings and all profiles. A new clone,
 a replacement at the same path, a changed binding or new choices need
 the full install again. Changes to the desired list take effect at publication.
 For another product append its entry, check and repeat the same command
@@ -261,8 +261,8 @@ In a profile with a project installation for the persistent Mono checkout,
 verify both user and project scope, even if they share a cache. A mixed
 upgrade needs admission. The journal keeps both original versions and
 the previous marketplace settings. Leave unrelated project paths alone.
-Restore previously excluded profiles before repeating the full command.
-Both Claude profiles and the active Codex home are required. A project-only
+Keep the same profile exclusions when repeating the full command.
+At least one Claude profile and the active Codex home are required. A project-only
 installation of Mono gains its user copy during the full step. Keep the same
 `CODEX_HOME` through Deploy. Its active catalog and release ref must still
 point to the verified cache. After a rollback verify each profile's original
@@ -278,7 +278,7 @@ node "$TAG_COPY/scripts/pack-install.mjs" --repo "$TAG_COPY" \
 ```
 
 Only a full `installed` result with `workbench.mode=work` can confirm this
-update. Check the version and both fingerprints for each entry in `products` against
+update. Check the version and all profile fingerprints for each entry in `products` against
 `$PRODUCT_STATE/workbench/ready.json`. The installer prepares every Claude
 profile of the machine: `~/.claude` and each `~/.claude-<name>` with a plugin
 registry, plus any `--profile` and its own `CLAUDE_CONFIG_DIR`. Exclude one with
@@ -293,7 +293,7 @@ pass before release and again after installation. Open new chats to use
 the new roles. Leave existing work chats alone.
 
 From each new Workbench chat run the [session checks](workbench.md) with the
-shared verified pack path returned by `scripts/workbench-install.mjs`. Keep
+profile-specific verified pack path returned by `scripts/workbench-install.mjs`. Keep
 the chat's own profile. For Research, Discovery and Handoff, after reading
 the project and before creating the first Issue, load both schemas together
 with `ToolSearch({"query":"select:mcp__linear__get_issue,mcp__linear__save_issue"})`.
@@ -310,7 +310,9 @@ file or link, preserve the user's version outside the agents or hooks directory
 and resolve the conflict explicitly before retrying. Never clear the journal
 or force a pointer change. A failed attempt removes only unchanged files it
 created. For a deliberate downgrade use the Workbench-aware installer with
-the previous tag in the same verified Git repository. It restores that tag's
+the previous tag in the same verified Git repository. Versions 0.73.0 and
+0.74.0 require their original pair of profiles. An unknown profile stops
+the downgrade before any settings change. The installer restores that tag's
 roles or removes readiness for a tag without support. Check the restored
 version in fresh sessions. On return to 0.73.0 verify its original single
 `profiles` map and `productRoot` with that version's reader. A failed upgrade

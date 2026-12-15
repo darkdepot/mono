@@ -9,7 +9,7 @@ import './workbench-linear.fixtures.mjs';
 import './workbench-session.fixtures.mjs';
 import { definitionParts } from './agent-launch.mjs';
 import { CHOICES_FILE, CONFIG_FILE, packDefaults } from './settings.mjs';
-import { buildWorkbenchRoles, checkWorkbenchRole, DEFAULT_CONNECTORS } from './workbench-roles.mjs';
+import { buildWorkbenchRoles, checkWorkbenchRole } from './workbench-roles.mjs';
 import { agentsDir, detectConnectors, discoverProfiles, sessionProfile } from './workbench-profiles.mjs';
 
 const stages = ['idea', 'research', 'discovery', 'design-paper', 'design-wonder', 'design-figma', 'tech-evaluation', 'handoff'];
@@ -69,14 +69,16 @@ const scouts = {
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
 // Connector names come from each profile's settings; any profile name works.
+const previous = { paper: 'paper', figma: 'claude_ai_Figma', wonder: 'claude_ai_Wonder', exa: 'claude_ai_Exa' };
 const profileCases = [
-  ['claude', { ...DEFAULT_CONNECTORS, wonder: 'wonder' }],
-  ['claude-depot', DEFAULT_CONNECTORS],
-  ['claude-work', { ...DEFAULT_CONNECTORS, wonder: 'wonder', exa: 'exa' }],
+  ['claude', { ...previous, wonder: 'wonder' }],
+  ['claude-depot', previous],
+  ['claude-work', { ...previous, paper: 'plugin_paper-desktop_paper', wonder: 'wonder', exa: 'exa' }],
 ];
 for (const [profile, connectors] of profileCases) test(profile + ' pins model, effort, Linear rights and exact connector names for every role', t => {
   const bundle = buildWorkbenchRoles({ ...fixture(t), profile, connectors });
-  const rename = name => name.replace('mcp__wonder__', 'mcp__' + connectors.wonder + '__')
+  const rename = name => name.replace('mcp__paper__', 'mcp__' + connectors.paper + '__')
+    .replace('mcp__wonder__', 'mcp__' + connectors.wonder + '__')
     .replace('mcp__claude_ai_Exa__', 'mcp__' + connectors.exa + '__');
   const check = (id, role, allowed) => {
     const item = bundle.roles[id];
@@ -267,6 +269,7 @@ test('the CLI emits repeatable bytes, binds every name to the inputs, and leaves
     for (const [id, role] of Object.entries(first.roles)) assert.notEqual(other.roles[id].name, role.name, id);
   };
   changed(buildWorkbenchRoles({ ...options, profile: 'claude-depot' }));
+  changed(buildWorkbenchRoles({ ...options, connectors: previous }));
   changed(buildWorkbenchRoles({ ...options, hookRoot: path.join(productRoot, 'other') }));
   const moved = fixture(t).productRoot;
   changed(buildWorkbenchRoles({ ...options, productRoot: moved, binding: { ...options.binding, productRoot: moved } }));
@@ -330,7 +333,7 @@ test('profiles: any ~/.claude* folder, connector names from its own settings, sh
   fs.writeFileSync(path.join(home, '.claude.json.backup'), '{}');
   assert.deepEqual(detectConnectors(home, main), { paper: 'paper', figma: 'claude_ai_Figma', wonder: 'wonder', exa: 'claude_ai_Exa' });
   assert.deepEqual(detectConnectors(home, depot), { paper: 'paper', figma: 'claude_ai_Figma', wonder: 'claude_ai_Wonder', exa: 'claude_ai_Exa' });
-  assert.deepEqual(detectConnectors(home, work), { paper: 'paper', figma: 'claude_ai_Figma', wonder: 'wonder', exa: 'exa' });
+  assert.deepEqual(detectConnectors(home, work), { paper: 'claude_ai_Paper', figma: 'claude_ai_Figma', wonder: 'wonder', exa: 'exa' });
   // An enabled user plugin can bring the server: mcp__plugin_<plugin>_<server>__.
   const plugin = path.join(work, 'plugins/cache/paper/paper-desktop/0.2.1');
   fs.mkdirSync(path.join(plugin, '.claude-plugin'), { recursive: true });
@@ -340,6 +343,15 @@ test('profiles: any ~/.claude* folder, connector names from its own settings, sh
     'paper-desktop@paper': [{ scope: 'user', installPath: plugin, version: '0.2.1' }] } }));
   fs.writeFileSync(path.join(work, 'settings.json'), JSON.stringify({ enabledPlugins: { 'paper-desktop@paper': true } }));
   assert.equal(detectConnectors(home, work).paper, 'plugin_paper-desktop_paper');
+  const settings = path.join(work, '.claude.json');
+  fs.writeFileSync(settings, JSON.stringify({ mcpServers: { Paper: {} } }));
+  assert.equal(detectConnectors(home, work).paper, 'Paper');
+  fs.writeFileSync(path.join(work, 'plugins/installed_plugins.json'), JSON.stringify({ plugins: {
+    'paper-desktop@paper': [{ scope: 'user', installPath: plugin }],
+    'another.plugin@paper': [{ scope: 'user', installPath: plugin }] } }));
+  fs.writeFileSync(path.join(work, 'settings.json'), JSON.stringify({ enabledPlugins: {
+    'paper-desktop@paper': true, 'another.plugin@paper': true } }));
+  assert.throws(() => detectConnectors(home, work), /plugin_paper-desktop_paper, plugin_another_plugin_paper/);
   // Two own servers for one connector: no silent choice of the first.
   const twice = mk('.claude-twice', { mcpServers: { exa: {}, Exa: {} } });
   assert.throws(() => detectConnectors(home, twice), /несколько серверов для exa: exa, Exa/);
@@ -362,4 +374,6 @@ test('profiles: any ~/.claude* folder, connector names from its own settings, sh
   assert.throws(() => agentsDir(depot), /другого профиля/);
   fs.symlinkSync(main, path.join(home, '.claude-alias'));
   assert.throws(() => discoverProfiles(home), /не ссылкой/);
+  assert.throws(() => sessionProfile(ready, home, path.join(home, '.claude-alias')), /не ссылкой/);
+  assert.throws(() => sessionProfile(ready, home, path.join(home, 'elsewhere')), /~\/\.claude/);
 });
