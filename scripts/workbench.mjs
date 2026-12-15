@@ -12,6 +12,7 @@ import { userText, successfulHandback, verifyReadback, available, exactCall, hel
 import { formatQaPublication, qaPassFolder, readQaLaunch, checkWorkbenchPublication } from './qa-publication.mjs';
 import { isWrite, linearScope } from './workbench-linear.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
+import { agentsDir, NOT_INSTALLED, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 import { CONFIG_FILE } from './settings.mjs';
 import { digest, isMain } from './runtime.mjs';
 
@@ -39,13 +40,13 @@ function closedInstall() {
 }
 
 function uniqueDefinition(ctx, name) {
-  const file = path.join(ctx.configDir, 'agents', name + '.md');
+  const file = path.join(agentsDir(ctx.configDir), name + '.md');
   const role = checkWorkbenchRole(ctx.bundle, name, bytes(file, ctx.started));
   // Project definitions take precedence. Also catch an alias in a nested
   // agents folder with a different filename but the same frontmatter name.
   const dirs = [path.dirname(file), '/Library/Application Support/ClaudeCode/agents'];
   for (let dir = ctx.cwd; ; dir = path.dirname(dir)) {
-    dirs.push(path.join(dir, '.claude/agents'));
+    dirs.push(dir === home ? agentsDir(path.join(home, '.claude')) : path.join(dir, '.claude/agents'));
     if (dir === home || dir === path.dirname(dir)) break;
   }
   for (const dir of new Set(dirs)) {
@@ -74,9 +75,9 @@ function uniqueDefinition(ctx, name) {
 
 function sessionContext(requested, probe = false, budget) {
   const cwd = fs.realpathSync('.');
-  const configDir = fs.realpathSync(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'));
-  const profile = ['claude', 'claude-depot'].find(p => configDir === path.join(home, '.' + p));
-  need(profile, 'неизвестный профиль');
+  const readyFile = path.join(probe ? probeRoot : root, 'workbench/ready.json');
+  if (!probe) need(stat(readyFile), NOT_INSTALLED);
+  const configDir = sessionDirectory(home);
   const session = currentSession(configDir, cwd, budget, id => {
     need(validId(id) && (requested === undefined || requested === id) &&
       (!process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID === id), 'другая сессия Workbench');
@@ -89,8 +90,9 @@ function sessionContext(requested, probe = false, budget) {
   const main = timeline(rows, session, cwd);
   need([...main.tools].some(name => name.startsWith('mcp__linear__')), 'пропали инструменты Workbench');
   if (!probe) closedInstall();
-  const ready = json(path.join(probe ? probeRoot : root, 'workbench/ready.json'), started);
-  need(ready.packRoot === pack && ready.mode === (probe ? 'probe' : 'work'), 'не совпадает пакет');
+  const ready = json(readyFile, started);
+  const profile = sessionProfile(ready, fs.realpathSync(home), configDir);
+  need(ready.packRoots[profile] === pack && ready.mode === (probe ? 'probe' : 'work'), 'не совпадает пакет');
   need(ready.version === bytes(path.join(pack, 'VERSION')).trim(), 'устаревший комплект');
   const bundle = verifyWorkPair(cwd, ready, profile);
   const { binding } = bundle;
@@ -591,7 +593,11 @@ export async function guard(name, input, pointer) {
         const probe = pointer === path.join(probeRoot, 'workbench/ready.json');
         need(probe || pointer === path.join(root, 'workbench/ready.json'), 'неверное расположение защиты');
         ctx = sessionContext(input.session_id, probe, budget);
-        need(input.cwd === ctx.cwd && input.transcript_path === ctx.file &&
+        // Claude may report the configured spelling of HOME. Accept only
+        // that exact second spelling of the already verified session log.
+        const configured = path.resolve(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'));
+        const transcript = path.join(configured, path.relative(ctx.configDir, ctx.file));
+        need(input.cwd === ctx.cwd && (input.transcript_path === ctx.file || input.transcript_path === transcript) &&
           (!input.agent_type || input.agent_type === name), 'событие относится к другому журналу');
         inspect(ctx, input.agent_id, name, input);
         need(performance.now() < deadline, 'истекло время проверки журнала Workbench');

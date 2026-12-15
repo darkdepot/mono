@@ -10,7 +10,7 @@ import { atomicJson, processTable } from './runtime.mjs';
 import { createHash } from 'node:crypto';
 import { verifyTree } from './pack-tree.mjs';
 import { installPack } from './pack-install.mjs';
-import { fixtureProduct, registryPath, fixtureGitEnv } from './fixtures/workbench.mjs';
+import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub } from './fixtures/workbench.mjs';
 import { registrations } from './workbench-products.mjs';
 import { restoreWorkbench, workbenchLocation } from './workbench-install.mjs';
 import { confirmQaPublication, formatQaPublication, LEGACY_PUBLICATIONS } from './qa-publication.mjs';
@@ -1460,6 +1460,8 @@ function workbenchFixture(t) {
 test('Workbench clean install discovers Claude and Depot, admission alone leaves roles absent and a repeat preserves them', async t => {
   const f = workbenchFixture(t);
   for (const dir of [...f.profiles, f.env.CODEX_HOME]) fs.rmSync(dir, { recursive: true });
+  // On a clean HOME only ~/.claude is implied; a second profile is named explicitly.
+  f.options.profiles = [f.profiles[1]];
   const check = await f.run({ checkAdmission: true });
   assert.equal(check.outcome, 'admitted', check.reason ?? JSON.stringify(check));
   assert.ok(!fs.existsSync(f.ready) && !fs.existsSync(f.progress('1.2.0')));
@@ -1490,6 +1492,246 @@ test('Workbench clean install discovers Claude and Depot, admission alone leaves
   assert.deepEqual(files.map(file => fs.statSync(file).ino), ids);
 });
 
+test('Workbench installs ten profiles: any names, ~/.claude-work with agents linked to ~/.claude, own connectors each, repeat changes nothing', async t => {
+  const f = workbenchFixture(t);
+  fs.rmSync(f.profiles[1], { recursive: true });
+  const work = path.join(f.home, '.claude-work');
+  addClaudeProfile(f, work);
+  fs.mkdirSync(path.join(f.profiles[0], 'agents'), { recursive: true });
+  fs.symlinkSync(path.join(f.profiles[0], 'agents'), path.join(work, 'agents'));
+  atomicJson(path.join(work, '.claude.json'), { mcpServers: { exa: {}, wonder: {} } });
+  // Eight more profiles, each with its own mix of servers and connectors.
+  const kinds = ['paper', 'figma', 'wonder', 'exa'];
+  const extra = Array.from({ length: 8 }, (_, i) => {
+    const name = 'claude-team' + 'abcdefgh'[i];
+    const dir = path.join(f.home, '.' + name);
+    addClaudeProfile(f, dir);
+    const own = kinds.filter((_, k) => (i >> k) & 1);
+    atomicJson(path.join(dir, '.claude.json'), { mcpServers: Object.fromEntries(own.map(kind => [kind, {}])),
+      claudeAiMcpEverConnected: i % 2 ? ['claude.ai Wonder'] : [] });
+    return { name, own };
+  });
+  const result = await f.run();
+  assert.equal(result.outcome, 'installed', result.reason ?? JSON.stringify(result));
+  const ready = read(f.ready);
+  assert.deepEqual(Object.keys(ready.packRoots).sort(), ['claude', 'claude-teama', 'claude-teamb', 'claude-teamc', 'claude-teamd',
+    'claude-teame', 'claude-teamf', 'claude-teamg', 'claude-teamh', 'claude-work']);
+  assert.equal(ready.connectors['claude-work'].exa, 'exa');
+  assert.equal(ready.connectors['claude-work'].wonder, 'wonder');
+  assert.equal(ready.connectors.claude.wonder, 'claude_ai_Wonder');
+  const fallback = { paper: 'claude_ai_Paper', figma: 'claude_ai_Figma', wonder: 'claude_ai_Wonder', exa: 'claude_ai_Exa' };
+  for (const { name, own } of extra) {
+    assert.deepEqual(ready.connectors[name], Object.fromEntries(kinds.map(kind => [kind, own.includes(kind) ? kind : fallback[kind]])));
+    // Each profile has its own role set under its own fingerprint.
+    assert.equal(fs.readdirSync(path.join(f.home, '.' + name, 'agents')).length, 34);
+  }
+  assert.equal(new Set(Object.values(ready.products[0].profiles)).size, 10);
+  // Both linked profiles write into the one physical folder under their own names.
+  assert.equal(fs.readdirSync(path.join(f.profiles[0], 'agents')).length, 68);
+  const selected = execFileSync(process.execPath, [path.join(ready.packRoots['claude-work'], 'scripts/workbench-install.mjs')],
+    { cwd: f.product, env: { ...f.env, HOME: f.home, CLAUDE_CONFIG_DIR: work }, encoding: 'utf8' }).trim();
+  assert.equal(selected, ready.packRoots['claude-work']);
+  assert.equal((await f.run()).outcome, 'installed');
+  assert.deepEqual(read(f.ready), ready);
+});
+
+test('Workbench installs only the installer profile when the default is excluded', async t => {
+  const f = workbenchFixture(t);
+  for (const dir of f.profiles) fs.rmSync(dir, { recursive: true });
+  const work = path.join(f.home, '.claude-work');
+  f.env.CLAUDE_CONFIG_DIR = work;
+  f.options.removePlaces = [f.profiles[0]];
+  const result = await f.run();
+  assert.equal(result.outcome, 'installed', result.reason);
+  const ready = read(f.ready);
+  assert.deepEqual(Object.keys(ready.packRoots), ['claude-work']);
+  assert.equal(ready.packRoot, ready.packRoots['claude-work']);
+  assert.equal(fs.existsSync(f.profiles[0]), false);
+  const reader = path.join(ready.packRoot, 'scripts/workbench-install.mjs');
+  assert.equal(execFileSync(process.execPath, [reader], { cwd: f.product, env: f.env, encoding: 'utf8' }).trim(), ready.packRoot);
+  const sessionId = 'only-work';
+  const cwd = f.product;
+  const { binding } = ready.products[0];
+  const target = { project: 'P-Q-23', projectId: '00000000-0000-4000-b000-000000000001' };
+  const project = { id: target.project, uuid: target.projectId, teams: [{ id: binding.teamId }],
+    url: 'https://linear.app/test-space/project/demo' };
+  const role = releaseBundle(f, 'claude-work', ready.version).roles.handoff;
+  atomicJson(path.join(work, 'sessions/98765001.json'), {
+    pid: 98765001, procStart: 'Sun Dec 13 10:00:00 2026', cwd, sessionId });
+  const dir = path.join(work, 'projects', cwd.replace(/[^a-zA-Z0-9]/gu, '-'));
+  fs.mkdirSync(dir, { recursive: true });
+  const timestamp = new Date().toISOString();
+  const events = [
+    { type: 'agent_listing_delta', addedTypes: [role.name], removedTypes: [] },
+    { type: 'deferred_tools_delta', addedNames: role.tools.filter(name => name.startsWith('mcp__')), removedNames: [] },
+    { type: 'assistant', message: { model: 'parent', content: [{ type: 'tool_use', id: 'read',
+      name: 'mcp__linear__get_project', input: { query: target.project } }] } },
+    { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'read', content: JSON.stringify(project) }] } },
+  ];
+  fs.writeFileSync(path.join(dir, sessionId + '.jsonl'), events.map(row => JSON.stringify({ ...row, sessionId, cwd, timestamp })).join('\n'));
+  const env = { ...f.env, CLAUDE_SESSION_ID: sessionId, CLAUDE_CODE_EFFORT_LEVEL: '', CLAUDE_CODE_SUBAGENT_MODEL: '',
+    NODE_OPTIONS: '--import=' + pathToFileURL(workerProcessStub(f.home)).href };
+  const run = (...args) => execFileSync(process.execPath, [path.join(ready.packRoot, 'scripts/workbench.mjs'), ...args],
+    { cwd, env, encoding: 'utf8' }).trim();
+  assert.equal(run('host'), 'workbench');
+  assert.equal(JSON.parse(run('product')).product, binding.product);
+  assert.equal(JSON.parse(run('before', '--role', 'handoff', '--target', JSON.stringify(target))).name, role.name);
+});
+
+for (const move of ['link', 'directory']) test('Workbench stops before publication when a shared agents ' + move + ' moves after bundle verification', async t => {
+  const f = workbenchFixture(t);
+  const link = path.join(f.profiles[1], 'agents');
+  const other = path.join(f.home, '.claude-other/agents');
+  const original = path.join(f.profiles[0], 'agents');
+  for (const dir of [original, other]) fs.mkdirSync(dir, { recursive: true });
+  fs.symlinkSync(f.tmp, link);
+  assert.match((await f.run()).reason, /другого профиля/);
+  assert.equal(fs.existsSync(f.ready), false);
+  fs.unlinkSync(link);
+  fs.symlinkSync(original, link);
+  const rename = fs.renameSync;
+  let moved = false, published = false;
+  try {
+    fs.renameSync = (src, dst) => {
+      rename(src, dst);
+      if (dst === f.ready) published = true;
+      if (dst === path.join(f.root, 'workbench/owners.json') && !moved) {
+        if (move === 'link') {
+          fs.unlinkSync(link);
+          fs.symlinkSync(other, link);
+        } else {
+          rename(original, original + '-saved');
+          fs.mkdirSync(original);
+        }
+        moved = true;
+      }
+    };
+    const result = await f.run();
+    assert.equal(moved, true);
+    assert.equal(published, false);
+    assert.equal(result.outcome, 'rolled-back', result.reason);
+    assert.match(result.reason, /изменилась папка агентов/);
+    assert.equal(fs.existsSync(f.ready), false);
+    assert.deepEqual(fs.readdirSync(other), []);
+  } finally { fs.renameSync = rename; }
+});
+
+test('Workbench excluded profile stays untouched and release uses the published list', async t => {
+  const f = workbenchFixture(t);
+  const registry = path.join(f.profiles[1], 'plugins/installed_plugins.json');
+  fs.writeFileSync(registry, 'broken');
+  fs.symlinkSync(f.tmp, path.join(f.profiles[1], 'agents'));
+  const installed = await f.run({ removePlaces: [f.profiles[1]] });
+  assert.equal(installed.outcome, 'installed', installed.reason);
+  const proof = releaseCheck(f, installed);
+  assert.equal(proof.status, 0, proof.stderr);
+  assert.equal(fs.readFileSync(registry, 'utf8'), 'broken');
+});
+
+test('Workbench excluded profile participates in rollback', async t => {
+  const f = workbenchFixture(t);
+  assert.equal((await f.run()).outcome, 'installed');
+  const prior = fs.readFileSync(f.ready);
+  addRelease(f, '1.3.0');
+  const restart = f.host.restartWatcher;
+  f.host.restartWatcher = async (...args) => {
+    if (args[2].version === '1.3.0') throw new Error('stop after switch');
+    return restart(...args);
+  };
+  const alias = path.join(f.tmp, 'other-home');
+  fs.symlinkSync(f.home, alias);
+  const offset = f.calls().length;
+  const restored = await f.run({ tag: 'v1.3.0', removePlaces: [path.join(alias, '.claude-depot')] });
+  assert.deepEqual(f.calls().slice(offset).filter(call => call.profile === f.profiles[1]), []);
+  assert.equal(restored.outcome, 'rolled-back', restored.reason);
+  assert.deepEqual(fs.readFileSync(f.ready), prior);
+  checkInstalled(f, '1.2.0');
+});
+
+test('Workbench remembered profiles survive a missing registry', async t => {
+  const f = workbenchFixture(t);
+  assert.equal((await f.run()).outcome, 'installed');
+  fs.unlinkSync(path.join(f.profiles[1], 'plugins/installed_plugins.json'));
+  const agents = path.join(f.profiles[0], 'agents');
+  const other = path.join(f.home, '.claude-other/agents');
+  fs.mkdirSync(other, { recursive: true });
+  const originalRead = fs.readFileSync;
+  let moved = false;
+  try {
+    fs.readFileSync = (file, ...args) => {
+      if (!moved && file === f.progress('1.2.0')) {
+        fs.renameSync(agents, agents + '-saved');
+        fs.symlinkSync(other, agents);
+        moved = true;
+      }
+      return originalRead(file, ...args);
+    };
+    assert.match((await f.run()).reason, /изменилась папка агентов/);
+    assert.deepEqual(fs.readdirSync(other), []);
+  } finally {
+    fs.readFileSync = originalRead;
+    if (moved) {
+      fs.unlinkSync(agents);
+      fs.renameSync(agents + '-saved', agents);
+    }
+  }
+  const updated = await f.run();
+  assert.equal(updated.outcome, 'installed', updated.reason);
+  checkInstalled(f, '1.2.0');
+});
+
+test('Workbench 0.74.0 restores both profiles without connectors and refuses an unknown profile before changes', async t => {
+  const f = workbenchFixture(t);
+  fs.unlinkSync(path.join(f.repo, 'scripts/workbench-profiles.mjs'));
+  // Simulate the tagged renderer: supports binding, rejects --connectors.
+  fs.writeFileSync(path.join(f.repo, 'scripts/workbench-roles.mjs'), `
+import path from 'node:path';
+import { parseArgs } from 'node:util';
+const { values } = parseArgs({ options: { product: {type:'string'}, profile: {type:'string'}, hooks: {type:'string'}, binding: {type:'string'} } });
+const fingerprint = (values.profile === 'claude' ? 'a' : 'b').repeat(64);
+const name = 'mono-mono-agent-workflow-wb-' + fingerprint.slice(0, 20) + '-handoff';
+const hook = { path: path.join(values.hooks, fingerprint, 'stage-helper-hook.mjs'), bytes: 'legacy ' + values.profile };
+console.log(JSON.stringify({ productRoot: values.product, version: '0.74.0', mode: 'work', profile: values.profile,
+  binding: JSON.parse(values.binding), fingerprint, hook, roles: { handoff: { name, bytes: 'legacy ' + name } } }));
+`);
+  addRelease(f, '0.74.0');
+  const old = { tag: 'v0.74.0' };
+  const initial = await f.run(old);
+  assert.equal(initial.outcome, 'installed', initial.reason);
+  const prior = fs.readFileSync(f.ready);
+  interruptLegacyUpgrade(f, prior);
+  assert.equal(read(f.ready).connectors, undefined);
+  assert.deepEqual(read(f.ready).products[0].profiles, { claude: 'a'.repeat(64), 'claude-depot': 'b'.repeat(64) });
+  const restart = f.host.restartWatcher;
+  f.host.restartWatcher = async (...args) => {
+    if (args[2].version === '1.2.0') throw new Error('stop after switch');
+    return restart(...args);
+  };
+  const restored = await f.run();
+  assert.equal(restored.outcome, 'rolled-back', restored.reason);
+  assert.deepEqual(fs.readFileSync(f.ready), prior);
+  f.host.restartWatcher = restart;
+  assert.equal((await f.run()).outcome, 'installed');
+  assert.equal((await f.run(old)).outcome, 'installed');
+  assert.deepEqual(fs.readFileSync(f.ready), prior);
+  const agents = path.join(f.profiles[1], 'agents');
+  fs.renameSync(agents, agents + '-saved');
+  fs.symlinkSync(path.join(f.profiles[0], 'agents'), agents);
+  assert.match((await f.run(old)).reason, /неверная папка/);
+  assert.deepEqual(fs.readFileSync(f.ready), prior);
+  fs.unlinkSync(agents);
+  fs.renameSync(agents + '-saved', agents);
+  const work = path.join(f.home, '.claude-work');
+  addClaudeProfile(f, work);
+  const before = fs.readFileSync(path.join(work, 'settings.json'));
+  const offset = f.calls().length;
+  const refused = await f.run(old);
+  assert.match(refused.reason, /неизвестный профиль.*claude-work/);
+  assert.deepEqual(f.calls().slice(offset).filter(call => call.profile === work), []);
+  assert.deepEqual(fs.readFileSync(path.join(work, 'settings.json')), before);
+  assert.deepEqual(fs.readFileSync(f.ready), prior);
+});
+
 function releaseBundle(f, profile, version) {
   return JSON.parse(execFileSync(process.execPath, [path.join(f.releases['v' + version].folder, 'scripts/workbench-roles.mjs'),
     '--binding', JSON.stringify(registrations(registryPath(f.root))[0]), '--product', f.product, '--profile', profile, '--hooks', path.join(f.root, 'hooks')], { env: f.env, encoding: 'utf8' }));
@@ -1505,7 +1747,7 @@ function checkInstalled(f, version) {
     assert.equal(ready.packRoots[profile], folder);
     const selected = execFileSync(process.execPath, [path.join(folder, 'scripts/workbench-install.mjs')],
       { cwd: f.product, env: { ...f.env, HOME: f.home, CLAUDE_CONFIG_DIR: f.profiles[index] }, encoding: 'utf8' }).trim();
-    assert.equal(selected, ready.packRoots.claude);
+    assert.equal(selected, ready.packRoots[profile]);
     assert.equal(ready.products[0].profiles[profile], bundle.fingerprint);
     assert.equal(fs.readFileSync(bundle.hook.path, 'utf8'), bundle.hook.bytes);
     for (const role of Object.values(bundle.roles)) {
@@ -1606,7 +1848,8 @@ test('Workbench refuses a conflicting definition or symlink in Depot, rolls back
     assert.equal(fs.readFileSync(personal, 'utf8'), 'personal');
     assert.ok(!fs.existsSync(cls.hook.path));
     if (file !== depot.hook.path) assert.ok(!fs.existsSync(depot.hook.path));
-    assert.ok(!fs.existsSync(path.join(other, 'agents')));
+    // Every profile of the machine gets roles now; rollback leaves none behind.
+    assert.ok(!fs.existsSync(path.join(other, 'agents')) || !fs.readdirSync(path.join(other, 'agents')).length);
     assert.ok(!fs.existsSync(path.join(foreign, 'workbench')));
     assert.ok(!fs.existsSync(path.join(foreign, 'hooks')));
     assert.ok(fs.lstatSync(file));
@@ -1624,19 +1867,11 @@ test('Workbench refuses a conflicting definition or symlink in Depot, rolls back
   await use(depot.hook.path, () => fs.symlinkSync(path.join(f.tmp, 'absent'), depot.hook.path));
 });
 
-test('Workbench resumes across link and pointer crashes and an interrupted rollback removes only unedited creations', async t => {
-  const f = workbenchFixture(t);
-  assert.equal((await f.run()).outcome, 'installed');
-  const prior = fs.readFileSync(f.ready, 'utf8');
-  addRelease(f, '1.3.0');
-  const next = releaseBundle(f, 'claude', '1.3.0');
-  const files = Object.values(next.roles).map(role => path.join(f.profiles[0], 'agents', role.name + '.md'));
-  const shared = files[0], removed = files[1];
-  fs.writeFileSync(shared, Object.values(next.roles)[0].bytes);
+function interruptUpgrade(f, files, prior, version) {
   const runner = path.join(f.tmp, 'interrupt.mjs');
   fs.writeFileSync(runner, `import fs from 'node:fs';
 import {installPack} from ${JSON.stringify(pathToFileURL(path.resolve('scripts/pack-install.mjs')).href)};
-const options = ${JSON.stringify({ ...f.options, tag: 'v1.3.0', env: undefined })};
+const options = ${JSON.stringify({ ...f.options, tag: 'v' + version, env: undefined })};
 const point = process.argv[2], stop = () => process.kill(process.pid, 'SIGKILL');
 const {linkSync, renameSync, unlinkSync} = fs;
 fs.linkSync = (src, dst) => {
@@ -1652,17 +1887,21 @@ fs.unlinkSync = file => {
   if (point === 'undo' && file === ${JSON.stringify(files[4])}) stop();
 };
 const result = await installPack(options, {processes:()=>[], restartWatcher:async (_dir, _opts, release)=>{
-  if(point === 'undo' && release.version === '1.3.0') throw Error('watcher failed');
+  if(point === 'undo' && release.version === ${JSON.stringify(version)}) throw Error('stop after switch');
 }});
 console.log(JSON.stringify(result));process.exitCode=result.code;`);
   const interrupt = point => {
     const stopped = spawnSync(process.execPath, [runner, point], { env: f.env, encoding: 'utf8' });
+    if (point === 'resume') {
+      assert.equal(stopped.signal, null, stopped.stderr);
+      return JSON.parse(stopped.stdout);
+    }
     assert.equal(stopped.signal, 'SIGKILL', stopped.stdout + stopped.stderr);
-    const progress = read(f.progress('1.3.0'));
+    const progress = read(f.progress(version));
     assert.equal(progress.workbench.previous, prior);
     assert.equal(progress.pauseActive, true);
     assert.equal(progress.outcome, undefined);
-    const pack = read(f.ready).packRoot;
+    const pack = f.releases['v' + version].folder;
     const blocked = spawnSync(process.execPath, [path.join(pack, 'scripts/workbench-install.mjs')], {
       env: { ...f.env, HOME: f.home }, encoding: 'utf8',
     });
@@ -1670,9 +1909,44 @@ console.log(JSON.stringify(result));process.exitCode=result.code;`);
     assert.match(blocked.stderr, /установка ещё не завершена/);
     assert.equal(read(path.join(f.root, 'control.json')).halt, true);
   };
+  return interrupt;
+}
+
+function interruptLegacyUpgrade(f, prior) {
+  const next = releaseBundle(f, 'claude', '1.2.0');
+  const files = Object.values(next.roles).map(role => path.join(f.profiles[0], 'agents', role.name + '.md'));
+  const interrupt = interruptUpgrade(f, files, prior.toString(), '1.2.0');
+  interrupt('between');
+  assert.deepEqual(fs.readFileSync(f.ready), prior);
+  interrupt('switch');
+  assert.equal(read(f.ready).version, '1.2.0');
+  interrupt('undo');
+  assert.deepEqual(fs.readFileSync(f.ready), prior);
+  const restored = interrupt('resume');
+  assert.equal(restored.outcome, 'rolled-back', restored.reason);
+  assert.deepEqual(fs.readFileSync(f.ready), prior);
+}
+
+test('Workbench resumes across link and pointer crashes and an interrupted rollback removes only unedited creations', async t => {
+  const f = workbenchFixture(t);
+  assert.equal((await f.run()).outcome, 'installed');
+  const prior = fs.readFileSync(f.ready, 'utf8');
+  addRelease(f, '1.3.0');
+  const next = releaseBundle(f, 'claude', '1.3.0');
+  const files = Object.values(next.roles).map(role => path.join(f.profiles[0], 'agents', role.name + '.md'));
+  const shared = files[0], removed = files[1];
+  fs.writeFileSync(shared, Object.values(next.roles)[0].bytes);
+  const interrupt = interruptUpgrade(f, files, prior, '1.3.0');
   interrupt('between');
   assert.equal(fs.readFileSync(f.ready, 'utf8'), prior);
   assert.ok(!fs.existsSync(releaseBundle(f, 'claude-depot', '1.3.0').hook.path));
+  const second = path.join(f.profiles[1], 'agents');
+  fs.renameSync(second, second + '-saved');
+  fs.symlinkSync(path.join(f.profiles[0], 'agents'), second);
+  assert.match(interrupt('resume').reason, /изменилась папка агентов/);
+  assert.equal(fs.readFileSync(f.ready, 'utf8'), prior);
+  fs.unlinkSync(second);
+  fs.renameSync(second + '-saved', second);
   interrupt('switch');
   assert.equal(read(f.ready).version, '1.3.0');
   interrupt('undo');
@@ -1683,8 +1957,8 @@ console.log(JSON.stringify(result));process.exitCode=result.code;`);
   const replaced = path.join(f.tmp, 'user-copy');
   fs.renameSync(pending[1], replaced);
   fs.copyFileSync(replaced, pending[1]);
-  const result = spawnSync(process.execPath, [runner, 'resume'], { env: f.env, encoding: 'utf8' });
-  assert.equal(JSON.parse(result.stdout).outcome, 'rolled-back', result.stdout + result.stderr);
+  const result = interrupt('resume');
+  assert.equal(result.outcome, 'rolled-back', result.reason);
   assert.ok(read(f.progress('1.3.0')).pauseActive === false);
   assert.ok(fs.existsSync(shared));
   assert.ok(!fs.existsSync(removed));
@@ -1699,11 +1973,16 @@ console.log(JSON.stringify(result));process.exitCode=result.code;`);
 test('Workbench first failure with no rollback tag keeps readiness absent and a full retry can finish', async t => {
   const f = workbenchFixture(t);
   for (const dir of [...f.profiles, f.env.CODEX_HOME]) fs.rmSync(dir, { recursive: true });
+  f.options.profiles = [f.profiles[1]];
   f.host.restartWatcher = async () => { throw Error('watcher offline'); };
   const failed = await f.run();
   assert.equal(failed.outcome, 'stopped');
   assert.equal(fs.existsSync(f.ready), false);
-  for (const profile of f.profiles) assert.deepEqual(fs.readdirSync(path.join(profile, 'agents')), []);
+  for (const profile of f.profiles) {
+    const agents = path.join(profile, 'agents');
+    assert.deepEqual(fs.readdirSync(agents), []);
+    fs.rmdirSync(agents);
+  }
   f.host.restartWatcher = async () => {};
   const fixed = await f.run();
   assert.equal(fixed.outcome, 'installed', fixed.reason ?? JSON.stringify(fixed));
@@ -1817,6 +2096,12 @@ test('Workbench does not overwrite a personal file created during publication or
   } finally { fs.renameSync = rename; }
   assert.equal(injected, true);
   assert.equal(fs.readFileSync(target, 'utf8'), 'concurrent creation');
+  // Regression in verify 10/12 (and therefore validate) on 0a66c1d7:
+  // precreating every agents directory touched the next profile even
+  // before the test replaced that profile with a link. Failures in
+  // darkdepot/mono/actions/runs/49527370296 were fixed by lazy creation
+  // in 3913fe73 (both checks passed in run 49532678737).
+  assert.equal(fs.existsSync(path.join(f.profiles[1], 'agents')), false);
   const linked = path.join(f.home, 'foreign-profile');
   fs.renameSync(f.profiles[1], linked);
   fs.symlinkSync(linked, f.profiles[1]);
@@ -2287,6 +2572,7 @@ test('Workbench restores the single-product 0.73.0 pointer, both caches and lega
   // The old tagged CLI had no binding argument and returned a single bundle.
   // Keep this fixture independent of git tags and private release constants.
   fs.unlinkSync(path.join(f.repo, 'scripts/workbench-products.mjs'));
+  fs.unlinkSync(path.join(f.repo, 'scripts/workbench-profiles.mjs'));
   fs.writeFileSync(path.join(f.repo, 'scripts/workbench-roles.mjs'), `
 import path from 'node:path';
 import { parseArgs } from 'node:util';
@@ -2301,6 +2587,7 @@ console.log(JSON.stringify({ productRoot: values.product, version: '0.73.0', mod
   const legacy = await f.run({ tag: 'v0.73.0' });
   assert.equal(legacy.outcome, 'installed', legacy.reason);
   const prior = fs.readFileSync(f.ready);
+  interruptLegacyUpgrade(f, prior);
   const { profiles, products } = read(f.ready);
   assert.equal(products, undefined);
   assert.deepEqual(profiles, { claude: 'a'.repeat(64), 'claude-depot': 'b'.repeat(64) });

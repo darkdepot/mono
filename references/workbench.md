@@ -12,7 +12,7 @@ session registration. Skip the installed pack resolver. Add `--probe` to
 `workbench.mjs product`, `before`, `after` and `agent-launch.mjs check`.
 Never switch to probe on a work error or to work on a probe error.
 
-In normal use, from the installed cache of this profile resolve the shared verified pack
+In normal use, resolve the verified pack for this profile from its installed cache
 for all commands below, including agent launch and completion. Preserve
 `CLAUDE_CONFIG_DIR` and the current session. On failure stop and follow
 [installation and recovery](install.md#mono-in-linear-workbench) outside this

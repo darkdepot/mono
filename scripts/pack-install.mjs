@@ -16,6 +16,7 @@ import { legacyPublicationsAtAdmission, recordLegacyQaPublications, recordTester
 import { qaBeforeMerge, qaRecipeSource } from './qa-recipe.mjs';
 import { requireQaPassed, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
+import { profilePath } from './workbench-profiles.mjs';
 import { checkWatcher } from './workbench-products.mjs';
 import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, verifyRestoredWorkbench, checkInstallPaths } from './workbench-install.mjs';
 import { shipCertificateCore } from './ship-certificate.mjs';
@@ -433,7 +434,7 @@ export async function installPack(input, overrides = {}) {
     const products = path.resolve(options.productsRoot ?? path.dirname(root));
     expected = target(options.tag);
     if (path.dirname(root) !== products) throw new Error('--root must be a product under --products-root');
-    const wb = workbenchLocation(options);
+    let wb = workbenchLocation(options);
     if (wb) checkInstallPaths(wb, expected);
     const control = path.join(root, 'control.json');
     const roots = [...new Set([root, ...(fs.existsSync(products) ? fs.readdirSync(products, { withFileTypes: true }) : [])
@@ -499,7 +500,7 @@ export async function installPack(input, overrides = {}) {
       }
       const history = fs.existsSync(installDir) ? fs.readdirSync(installDir).filter(file => /^v.*\.json$/.test(file) && !file.endsWith('.progress.json')).map(file => installRecord(path.join(installDir, file))).sort((a, b) => a.createdAt.localeCompare(b.createdAt)) : [];
       const profiles = claudeProfiles(options.home);
-      const discovered = [path.join(options.home, '.claude'), ...profiles.filter(dir => claudeEntries({ place: dir }).length), ...options.profiles, ...(wb?.dirs ?? [])];
+      const discovered = wb?.dirs ?? [path.join(options.home, '.claude'), ...profiles.filter(dir => claudeEntries({ place: dir }).length), ...options.profiles];
       places = [...new Map(discovered.map(place => [resolvedLocation(path.resolve(place)), { kind: 'claude', place: path.resolve(place) }])).values()];
       places.push({ kind: 'codex', place: path.resolve(options.env.CODEX_HOME || path.join(options.home, '.codex')) });
       if (places.some(place => resolvedLocation(place.place) === resolvedLocation(places.at(-1).place) && place.kind !== places.at(-1).kind)) throw new Error('Claude and Codex places must be separate directories');
@@ -513,14 +514,34 @@ export async function installPack(input, overrides = {}) {
       }
       const retired = history.flatMap(record => optional(path.join(installDir, `${record.tag}.progress.json`), {}).removedPlaces ?? []);
       const required = wb ? [...wb.dirs, activeCodex] : [];
-      const exclude = options.removePlaces.map(value => path.resolve(value));
+      const exclude = options.removePlaces.map(wb ? profilePath : value => path.resolve(value));
       if (exclude.some(dir => required.includes(dir))) throw new Error('Workbench: нельзя исключить обязательный профиль или Codex');
       const removed = [...new Set([...retired, ...(progress.removedPlaces ?? [])].filter(dir => !required.includes(dir)).concat(exclude))];
       result.removedPlaces = removed;
       places = places.filter(place => !removed.includes(place.place));
-      if (wb) checkInstallPaths(wb, expected, places);
+      if (wb) {
+        const rememberedProfiles = places.filter(p => p.kind === 'claude' && !wb.dirs.includes(p.place));
+        if (rememberedProfiles.length) {
+          options.profiles = [...options.profiles, ...rememberedProfiles.map(p => p.place)];
+          const expanded = workbenchLocation(options);
+          for (const pinned of wb.profiles) {
+            const current = expanded.profiles.find(profile => profile.dir === pinned.dir);
+            if (!current || canonical(current) !== canonical(pinned))
+              throw new Error('Workbench: изменилась папка агентов ' + pinned.dir);
+          }
+          wb = expanded;
+        }
+        checkInstallPaths(wb, expected, places);
+        if (!progress.outcome && progress.workbench?.agents) {
+          const pinned = progress.workbench.agents;
+          if (pinned.length !== wb.profiles.length || pinned.some(({ dir, agents, identity }, i) =>
+              dir !== wb.profiles[i].dir || agents !== wb.profiles[i].agents ||
+              identity && canonical(identity) !== canonical(wb.profiles[i].identity)))
+            throw new Error('Workbench: изменилась папка агентов. Верните исходные папки и ссылки и повторите установку.');
+        }
+      }
       if (wb && wb.dirs.some(dir => !places.some(place => place.kind === 'claude' && place.place === dir)))
-        throw new Error('Workbench: both Claude profiles are required');
+        throw new Error('Workbench: every Claude profile of this machine is required');
       if (wb) for (const place of places.filter(p => wb.dirs.includes(p.place))) {
         place.workbench = true;
         const project = claudeEntries(place).filter(row => row.projectPath === wb.productRoot);
@@ -540,7 +561,7 @@ export async function installPack(input, overrides = {}) {
           !progress.intents.some(intent => intent.place === place.place && intent.result) && !history.some(record => record.tag !== expected.tag && record.places.some(prior => prior.place === place.place));
         if (!pendingCreate) throw new Error(`remembered place disappeared: ${place.place}; requires --remove-place`);
       }
-      const localCopies = () => pluginCopies([...profiles, ...places.filter(place => place.kind === 'claude').map(place => place.place)],
+      const localCopies = () => pluginCopies([...profiles.filter(dir => !removed.includes(dir)), ...places.filter(place => place.kind === 'claude').map(place => place.place)],
         places.filter(place => place.kind === 'codex'), options.env);
       result.localCopies = localCopies();
       const before = places.map(place => ({ ...place, entries: installed(place, options.env) }));
@@ -814,7 +835,12 @@ export async function installPack(input, overrides = {}) {
           await installedWatchers(true);
           if (wb) try {
             if (recovery.some(place => !place.previous)) throw new Error('нет прежней версии для части профилей');
-            withInstallerSettings(options, installLock, () => verifyRestoredWorkbench(wb, progress.workbench, result.places, target, progressFile));
+            withInstallerSettings(options, installLock, () => {
+              const { retained = [], active } = progress.workbench;
+              if (active) for (const place of retained)
+                result.places.push(inspect(place, target('v' + active.version), options.env));
+              verifyRestoredWorkbench(wb, progress.workbench, result.places, target, progressFile);
+            });
           } catch (error) {
             // The pre-install state itself was incomplete (e.g. Plugin
             // Updates). Keep launches blocked and allow a full repair.
@@ -822,6 +848,9 @@ export async function installPack(input, overrides = {}) {
             progress.phase = 'install';
             delete progress.reason;
             delete progress.workbench.target;
+            // All owned files were handled. A full repair may have to
+            // recreate a now empty directory, unlike an interrupted write.
+            delete progress.workbench.agents;
             progress.workbench.created = [];
             persist();
             throw new Error(reason + '. Workbench: ' + error.message + '. Повторите полную установку.');

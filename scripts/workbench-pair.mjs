@@ -1,15 +1,6 @@
-// First part of each work hook. Probe bundles have no dependency on
-// an installed pair. The session guard that follows still owns access.
-if (process.argv[2] === '--workbench') {
-  try {
-    const file = resolve(import.meta.dirname, '../../workbench/ready.json');
-    const { packRoot } = JSON.parse(readFileSync(file, 'utf8'));
-    const reader = resolve(packRoot, 'scripts/workbench-install.mjs');
-    if (createHash('sha256').update(readFileSync(reader)).digest('hex') !== 'PAIR_READER_SHA256')
-      throw new Error('изменилась проверка установки');
-    // sessionContext calls the verified reader for launch, hook and acceptance.
-  } catch (error) {
-    console.error(`Workbench, ${process.argv[3]}: неполный комплект. ${error.message} Восстановите установку и откройте новый чат.`);
-    process.exit(2);
-  }
+// Rendered only for work hooks. Both hashes must cover the same pack.
+function verifyPair(packRoot, name) {
+  const reader = resolve(packRoot, 'scripts/workbench-install.mjs');
+  if (createHash('sha256').update(readFileSync(reader)).digest('hex') !== 'PAIR_READER_SHA256')
+    throw new Error('Workbench, ' + name + ': изменилась проверка установки. Восстановите установку и откройте новый чат.');
 }

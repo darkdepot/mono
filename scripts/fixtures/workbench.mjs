@@ -21,3 +21,28 @@ export function fixtureProduct(productRoot, product, index = 0, teamName = 'Clou
 }
 
 export const registryPath = root => path.join(root, 'workbench/products.json');
+
+// Only the process table is simulated. Session registration and role files are real.
+export function workerProcessStub(home) {
+  const stub = path.join(home, 'process.mjs');
+  fs.writeFileSync(stub, `
+import child from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const original = child.execFileSync;
+child.execFileSync = (bin, ...args) => {
+  if (process.env.WB_FIXTURE_RETIRE && bin === 'ps') {
+    const start = 'Sun Dec 13 10:00:00 2026';
+    if (args[0].includes('lstart=')) return start;
+    if (args[0].includes('pid=,command=')) return process.pid + ' node';
+    return process.pid + ' 1 ' + process.pid + ' S 501 ' + start;
+  }
+  if (bin === 'ps' && args[0].includes('lstart=') && args[1].env.TZ === 'UTC') return 'Sun Dec 13 10:00:00 2026';
+  if (bin !== '/bin/ps') return original(bin, ...args);
+  if (args[0][1] === '98765001') return '98765002 claude';
+  if (args[0][1] === '98765002') return '1 ' + process.env.HOME + '/Applications/Linear Coding Worker.app/Contents/MacOS/linear-local-coding-worker';
+  return '98765001 /bin/sh';
+};
+syncBuiltinESMExports();
+`);
+  return stub;
+}

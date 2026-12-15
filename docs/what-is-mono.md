@@ -44,7 +44,7 @@ codex plugin add mono@mono-marketplace
 
 Вместо `<VERSION>` подставьте номер из файла [`VERSION`](../VERSION).
 
-Для Linear Workbench зарегистрируйте свои продукты вне чата и выполните [полную установку для обоих профилей](../references/install.md#mono-in-linear-workbench). Затем откройте новый чат Claude или Claude Depot. Рабочие чаты можно оставить открытыми.
+Для Linear Workbench зарегистрируйте свои продукты вне чата и выполните [полную установку для профилей Claude этого компьютера](../references/install.md#mono-in-linear-workbench). Затем откройте новый чат в любом из них. Рабочие чаты можно оставить открытыми.
 
 ## Первый запуск
 

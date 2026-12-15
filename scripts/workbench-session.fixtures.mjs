@@ -10,7 +10,7 @@ import { execFile, spawnSync } from 'node:child_process';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { digest } from './runtime.mjs';
-import { fixtureProduct, registryPath, fixtureGitEnv } from './fixtures/workbench.mjs';
+import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub } from './fixtures/workbench.mjs';
 import { registrations, selectProduct } from './workbench-products.mjs';
 import { qaHistory, timeline } from './workbench-log.mjs';
 import { linearScope } from './workbench-linear.mjs';
@@ -77,7 +77,7 @@ const listing = addedTypes => ({ type: 'attachment', attachment: { type: 'agent_
 const original = content => ({ type: 'user', rowSource: 'recorded', message: { content } });
 const notice = content => ({ type: 'user', rowSource: 'harness', isMeta: true, message: { content } });
 
-function fixture(t, profile, id = 'handoff', mode = 'work', create = false, product = 'demo', targets) {
+function fixture(t, profile, id = 'handoff', mode = 'work', create = false, product = 'demo', targets, { linkAgents = false } = {}) {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono809-')));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const cwd = path.join(home, '.linear/local-coding-worker/worktrees/mono');
@@ -87,15 +87,23 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   const root = path.join(path.dirname(shared), product);
   fs.mkdirSync(root, { recursive: true });
   const configDir = path.join(home, '.' + profile);
+  // Any profile name works; the machine here has ~/.claude plus this one.
+  const names = ['claude', 'claude-depot'].includes(profile) ? ['claude', 'claude-depot'] : ['claude', profile];
+  if (linkAgents) {
+    fs.mkdirSync(path.join(home, '.claude/agents'), { recursive: true });
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.symlinkSync(path.join(home, '.claude/agents'), path.join(configDir, 'agents'));
+  }
   const file = write(path.join(cwd, CONFIG_FILE), { projectName: product, linearTeam: 'Cloud House',
     qa: { mode: 'terminal', install: [], start: 'node --version', ready: { command: 'pwd', identity: 'QA copy' },
       data: { source: 'synthetic', description: 'QA fixture' }, forbiddenActions: ['external writes'] } });
   const [binding] = registrations(write(registryPath(shared), [{ ...fixtureProduct(cwd, product), targets }]), mode);
-  const profiles = {};
+  const profiles = {}, connectors = {};
   let bundle;
-  for (const p of ['claude', 'claude-depot']) {
+  for (const p of names) {
     const build = buildWorkbenchRoles({ productRoot: cwd, binding, profile: p, hookRoot: path.join(shared, 'hooks'), mode });
     profiles[p] = build.fingerprint;
+    connectors[p] = build.connectors;
     if (p === profile) bundle = build;
     else {
       installed(build.hook.path, build.hook.bytes);
@@ -104,10 +112,13 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
     }
   }
   const { roles, hook, version } = bundle;
-  const ready = { productRoot: cwd, mode, products: [{ binding, profiles }], packRoot: pack, version };
+  const ready = { productRoot: cwd, mode, connectors, products: [{ binding, profiles }], packRoot: pack, version };
+  // A probe lists the machine's profiles too; they all run the candidate copy.
+  if (mode === 'probe') ready.packRoots = Object.fromEntries(names.map(name => [name, pack]));
   if (mode === 'work') {
     const sha = '1'.repeat(40), codex = path.join(home, '.codex');
-    ready.packRoots = { claude: pack, 'claude-depot': depot };
+    ready.packRoots = Object.fromEntries(names.map(name => [name, name === profile ? pack : depot]));
+    ready.packRoot = ready.packRoots[names[0]];
     const places = Object.entries(ready.packRoots).map(([name, folder]) => {
       const place = path.join(home, '.' + name);
       const source = { source: 'github', repo: 'darkdepot/mono', ref: 'v' + version };
@@ -140,25 +151,7 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   // real parent cannot be mistaken for the Workbench process itself.
   const registration = { pid: 98765001, procStart: 'Sun Dec 13 10:00:00 2026', cwd, sessionId: session };
   const sessionFile = write(path.join(configDir, 'sessions/98765001.json'), registration);
-  const stub = write(path.join(home, 'process.mjs'), `
-import child from 'node:child_process';
-import { syncBuiltinESMExports } from 'node:module';
-const original = child.execFileSync;
-child.execFileSync = (bin, ...args) => {
-  if (process.env.WB_FIXTURE_RETIRE && bin === 'ps') {
-    const start = 'Sun Dec 13 10:00:00 2026';
-    if (args[0].includes('lstart=')) return start;
-    if (args[0].includes('pid=,command=')) return process.pid + ' node';
-    return process.pid + ' 1 ' + process.pid + ' S 501 ' + start;
-  }
-  if (bin === 'ps' && args[0].includes('lstart=') && args[1].env.TZ === 'UTC') return 'Sun Dec 13 10:00:00 2026';
-  if (bin !== '/bin/ps') return original(bin, ...args);
-  if (args[0][1] === '98765001') return '98765002 claude';
-  if (args[0][1] === '98765002') return '1 ' + process.env.HOME + '/Applications/Linear Coding Worker.app/Contents/MacOS/linear-local-coding-worker';
-  return '98765001 /bin/sh';
-};
-syncBuiltinESMExports();
-`);
+  const stub = workerProcessStub(home);
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
   const env = { ...clean, HOME: home, CLAUDE_CONFIG_DIR: configDir, CLAUDE_SESSION_ID: session,
     NODE_OPTIONS: '--import=' + pathToFileURL(stub).href, MONO_LOGIN_PROBE_BIN: login, CLAUDE_CODE_EFFORT_LEVEL: '', CLAUDE_CODE_SUBAGENT_MODEL: '' };
@@ -232,6 +225,65 @@ syncBuiltinESMExports();
   return { cwd, root, shared, binding, file, sessionFile, registration, definition, roles, role, started, run, parent, child, main, meta, sync, call, logs,
     agent, base, before, launch, after, finish, hookRun, action, stats, installed, ready, pointer, env };
 }
+
+test('any profile name: claude-work with agents linked to ~/.claude launches, a missing install is named plainly', t => {
+  const f = fixture(t, 'claude-work', 'handoff', 'work', false, 'demo', undefined, { linkAgents: true });
+  const alias = path.join(f.env.HOME, 'home-alias');
+  fs.symlinkSync(f.env.HOME, alias);
+  f.env.CLAUDE_CONFIG_DIR = path.join(alias, '.claude-work');
+  const started = ok(f.launch());
+  assert.equal(started.name, f.role.name);
+  assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
+  assert.equal(ok(f.run([wb, 'product'])).product, 'demo');
+  const resolver = path.join(pack, 'scripts/workbench-install.mjs');
+  assert.equal(f.run([resolver]).stdout.trim(), pack);
+  refused(f.run([path.join(depot, 'scripts/workbench.mjs'), 'product']), /не совпадает пакет/, 1);
+  f.parent.push(f.call);
+  const own = use('own', linear + 'get_project', { query: project });
+  f.child.push(own);
+  f.sync();
+  ok(f.hookRun(own));
+  ok(f.hookRun(own, { transcript_path: path.join(alias, path.relative(f.env.HOME, f.main)) }));
+  const probe = fixture(t, 'claude', 'handoff', 'probe');
+  fs.unlinkSync(probe.pointer);
+  refused(probe.hookRun(probe.call), /защита недоступна. Восстановите установку и откройте новый чат/);
+  const neighbor = fs.readdirSync(path.dirname(f.definition('handoff')))
+    .find(file => file.endsWith('-handoff.md') && file !== f.role.name + '.md').slice(0, -3);
+  f.parent[0] = listing([f.role.name, neighbor]);
+  f.sync();
+  refused(f.run([path.join(pack, 'scripts/agent-launch.mjs'), 'check', '--host', 'claude-code', '--role', 'stage-handoff',
+    '--config', f.file, '--name', neighbor, '--definition', path.join(path.dirname(started.definition), neighbor + '.md'),
+    '--session-started', started.started, ...f.before]), /роль|помощник|определение/, 1);
+  f.parent[0] = listing([neighbor]);
+  f.sync();
+  refused(f.launch(), /точного имени/, 1);
+  fs.rmSync(f.pointer);
+  write(path.join(f.shared, 'landing/install/v1.progress.json'), { outcome: 'installing' });
+  refused(f.hookRun(own), /на этой машине не установлен/);
+  refused(f.run([resolver]), /на этой машине не установлен/, 1);
+  refused(f.launch(), /на этой машине не установлен/, 1);
+  const g = fixture(t, 'claude-work');
+  g.env.CLAUDE_CONFIG_DIR = path.join(g.env.HOME, '.claude-other');
+  fs.cpSync(path.join(g.env.HOME, '.claude-work'), g.env.CLAUDE_CONFIG_DIR, { recursive: true });
+  refused(g.launch(), /не подготовлен для Workbench/, 1);
+  const extra = path.join(g.env.HOME, 'extra-cache');
+  fs.cpSync(pack, extra, { recursive: true });
+  refused(g.run([path.join(extra, 'scripts/workbench-install.mjs')]), /не подготовлен для Workbench/, 1);
+});
+
+test('unconfirmed cloud Figma blocks only its own role without exact operations', t => {
+  const f = fixture(t, 'claude-work', 'design-figma');
+  const missing = 'mcp__claude_ai_Figma__whoami';
+  const handoff = f.roles.handoff;
+  f.parent.push(listing([handoff.name]), delta([...handoff.tools.filter(name => name.startsWith('mcp__')),
+    'mcp__figma__whoami'].filter(name => !f.parent[1].attachment.addedNames.includes(name)), [missing]));
+  f.sync();
+  refused(f.launch(), /нет обязательного инструмента mcp__claude_ai_Figma__whoami/, 1);
+  assert.equal(ok(f.run([wb, 'before', ...f.before, '--role', 'handoff'])).name, handoff.name);
+  f.parent.push(delta([missing]));
+  f.sync();
+  assert.equal(ok(f.launch()).name, f.role.name);
+});
 
 for (const profile of ['claude', 'claude-depot']) {
   test(profile + ' shared team refuses a real sibling assignment in work mode before launch, hook and parent write', t => {
@@ -1992,8 +2044,11 @@ test('new private chats select the pinned clone, reject a neighboring project, a
   ok(original.launch());
   const agents = path.join(isolated, '.claude/agents');
   const modified = write(path.join(agents, fs.readdirSync(agents).find(n => n.startsWith('mono-demo-1-'))), 'my change');
+  const alias = path.join(isolated, '.claude-alias');
+  fs.symlinkSync(path.join(isolated, '.claude'), alias);
   ok(manage('cleanup'));
   ok(manage('cleanup'));
+  fs.unlinkSync(alias);
   assert.equal(fs.existsSync(pointer), false);
   assert.equal(fs.readdirSync(agents).length, 35);
   assert.equal(fs.readdirSync(path.join(isolated, '.claude-depot/agents')).length, 34);
