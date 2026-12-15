@@ -37,17 +37,20 @@ export function profileName(home, dir) {
   return base.slice(1);
 }
 
+// Canonicalize the parent only. A symlink at the leaf is still checked
+// as a profile in its own right, never followed to another profile.
+export function profilePath(value) {
+  const dir = path.resolve(value), parent = path.dirname(dir);
+  return fs.existsSync(parent) ? path.join(fs.realpathSync(parent), path.basename(dir)) : dir;
+}
+
 // ~/.claude, every ~/.claude-* with a plugin registry, plus explicitly
 // requested ones. Sorted by name so the default profile comes first.
 export function discoverProfiles(home, extra = [], exclude = []) {
   const found = fs.readdirSync(home).filter(name => profileFolder(name)).map(name => path.join(home, name))
     .filter(dir => fs.existsSync(path.join(dir, 'plugins/installed_plugins.json')));
-  const physicalParent = value => {
-    const dir = path.resolve(value), parent = path.dirname(dir);
-    return fs.existsSync(parent) ? path.join(fs.realpathSync(parent), path.basename(dir)) : dir;
-  };
-  const skip = new Set(exclude.map(physicalParent));
-  const dirs = [...new Set([path.join(home, '.claude'), ...found, ...extra.map(physicalParent)])]
+  const skip = new Set(exclude.map(profilePath));
+  const dirs = [...new Set([path.join(home, '.claude'), ...found, ...extra.map(profilePath)])]
     .filter(dir => !skip.has(dir));
   const profiles = [];
   for (const dir of dirs) {

@@ -593,7 +593,11 @@ export async function guard(name, input, pointer) {
         const probe = pointer === path.join(probeRoot, 'workbench/ready.json');
         need(probe || pointer === path.join(root, 'workbench/ready.json'), 'неверное расположение защиты');
         ctx = sessionContext(input.session_id, probe, budget);
-        need(input.cwd === ctx.cwd && input.transcript_path === ctx.file &&
+        // Claude may report the configured spelling of HOME. Accept only
+        // that exact second spelling of the already verified session log.
+        const configured = path.resolve(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'));
+        const transcript = path.join(configured, path.relative(ctx.configDir, ctx.file));
+        need(input.cwd === ctx.cwd && (input.transcript_path === ctx.file || input.transcript_path === transcript) &&
           (!input.agent_type || input.agent_type === name), 'событие относится к другому журналу');
         inspect(ctx, input.agent_id, name, input);
         need(performance.now() < deadline, 'истекло время проверки журнала Workbench');

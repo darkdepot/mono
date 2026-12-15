@@ -239,7 +239,14 @@ test('any profile name: claude-work with agents linked to ~/.claude launches, a 
   assert.equal(f.run([resolver]).stdout.trim(), pack);
   refused(f.run([path.join(depot, 'scripts/workbench.mjs'), 'product']), /не совпадает пакет/, 1);
   f.parent.push(f.call);
-  f.action(use('own', linear + 'get_project', { query: project }), record);
+  const own = use('own', linear + 'get_project', { query: project });
+  f.child.push(own);
+  f.sync();
+  ok(f.hookRun(own));
+  ok(f.hookRun(own, { transcript_path: path.join(alias, path.relative(f.env.HOME, f.main)) }));
+  const probe = fixture(t, 'claude', 'handoff', 'probe');
+  fs.unlinkSync(probe.pointer);
+  refused(probe.hookRun(probe.call), /защита недоступна. Восстановите установку и откройте новый чат/);
   const neighbor = fs.readdirSync(path.dirname(f.definition('handoff')))
     .find(file => file.endsWith('-handoff.md') && file !== f.role.name + '.md').slice(0, -3);
   f.parent[0] = listing([f.role.name, neighbor]);
@@ -252,7 +259,7 @@ test('any profile name: claude-work with agents linked to ~/.claude launches, a 
   refused(f.launch(), /точного имени/, 1);
   fs.rmSync(f.pointer);
   write(path.join(f.shared, 'landing/install/v1.progress.json'), { outcome: 'installing' });
-  refused(f.hookRun(f.child.at(-1)), /на этой машине не установлен/);
+  refused(f.hookRun(own), /на этой машине не установлен/);
   refused(f.run([resolver]), /на этой машине не установлен/, 1);
   refused(f.launch(), /на этой машине не установлен/, 1);
   const g = fixture(t, 'claude-work');

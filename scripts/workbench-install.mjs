@@ -77,6 +77,12 @@ function agentIdentity(dir) {
   return info ? [info.dev, info.ino] : null;
 }
 
+export function pinAgents(profile) {
+  profile.agents = agentsDir(profile.dir);
+  directory(profile.agents);
+  profile.identity = agentIdentity(profile.agents);
+}
+
 function sameAgents({ configDir, agents, pinned }) {
   const identity = pinned?.identity;
   if (identity) requireState(canonical(agentIdentity(agents)) === canonical(identity), 'изменилась папка агентов ' + configDir);
@@ -159,9 +165,7 @@ export function workbenchLocation({ home, root, config, profiles: extra = [], re
   directory(path.join(root, 'workbench'));
   directory(path.join(root, 'hooks'));
   for (const profile of profiles) {
-    profile.agents = agentsDir(profile.dir);
-    directory(profile.agents);
-    profile.identity = agentIdentity(profile.agents);
+    pinAgents(profile);
     checkClaudePaths(profile.dir);
   }
   return { home, root, productRoot, profiles, dirs: profiles.map(p => p.dir), file: path.join(root, 'workbench/ready.json') };

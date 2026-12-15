@@ -10,7 +10,8 @@ if (process.argv[2] === '--workbench') {
   const name = process.argv[3];
   try {
     const pointer = resolve(import.meta.dirname, '../../workbench/ready.json');
-    if (!lstatSync(pointer, { throwIfNoEntry: false })) throw new Error('Workbench, ' + name + ': MISSING_READY');
+    const missing = 'MISSING_READY';
+    if (missing && !lstatSync(pointer, { throwIfNoEntry: false })) throw new Error('Workbench, ' + name + ': ' + missing);
     const home = realpathSync(homedir());
     const dir = resolve(process.env.CLAUDE_CONFIG_DIR || resolve(home, '.claude'));
     const config = realpathSync(dir);

@@ -137,7 +137,7 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
   const pair = mode === 'work' ? read('scripts/workbench-pair.mjs')
     .replace('PAIR_READER_SHA256', sha256(read('scripts/workbench-install.mjs'))) : 'function verifyPair() {}\n';
   const guard = pair + read('scripts/workbench-hook.mjs')
-    .replace('MISSING_READY', mode === 'work' ? NOT_INSTALLED + '. Сверьте установку.' : 'Восстановите пробу.')
+    .replace('MISSING_READY', mode === 'work' ? NOT_INSTALLED + '. Сверьте установку.' : '')
     .replace('WORKBENCH_MODULE_SHA256', sha256(read('scripts/workbench.mjs'))) +
     read('templates/stage-helper-hook.mjs').replace(/^#!.*\n/u, '');
   const policy = rules(connectors, mode);

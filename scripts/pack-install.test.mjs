@@ -1638,7 +1638,11 @@ test('Workbench excluded profile participates in rollback', async t => {
     if (args[2].version === '1.3.0') throw new Error('stop after switch');
     return restart(...args);
   };
-  const restored = await f.run({ tag: 'v1.3.0', removePlaces: [f.profiles[1]] });
+  const alias = path.join(f.tmp, 'other-home');
+  fs.symlinkSync(f.home, alias);
+  const offset = f.calls().length;
+  const restored = await f.run({ tag: 'v1.3.0', removePlaces: [path.join(alias, '.claude-depot')] });
+  assert.deepEqual(f.calls().slice(offset).filter(call => call.profile === f.profiles[1]), []);
   assert.equal(restored.outcome, 'rolled-back', restored.reason);
   assert.deepEqual(fs.readFileSync(f.ready), prior);
   checkInstalled(f, '1.2.0');
@@ -1648,6 +1652,29 @@ test('Workbench remembered profiles survive a missing registry', async t => {
   const f = workbenchFixture(t);
   assert.equal((await f.run()).outcome, 'installed');
   fs.unlinkSync(path.join(f.profiles[1], 'plugins/installed_plugins.json'));
+  const agents = path.join(f.profiles[0], 'agents');
+  const other = path.join(f.home, '.claude-other/agents');
+  fs.mkdirSync(other, { recursive: true });
+  const originalRead = fs.readFileSync;
+  let moved = false;
+  try {
+    fs.readFileSync = (file, ...args) => {
+      if (!moved && file === f.progress('1.2.0')) {
+        fs.renameSync(agents, agents + '-saved');
+        fs.symlinkSync(other, agents);
+        moved = true;
+      }
+      return originalRead(file, ...args);
+    };
+    assert.match((await f.run()).reason, /изменилась папка агентов/);
+    assert.deepEqual(fs.readdirSync(other), []);
+  } finally {
+    fs.readFileSync = originalRead;
+    if (moved) {
+      fs.unlinkSync(agents);
+      fs.renameSync(agents + '-saved', agents);
+    }
+  }
   const updated = await f.run();
   assert.equal(updated.outcome, 'installed', updated.reason);
   checkInstalled(f, '1.2.0');
@@ -1951,7 +1978,11 @@ test('Workbench first failure with no rollback tag keeps readiness absent and a 
   const failed = await f.run();
   assert.equal(failed.outcome, 'stopped');
   assert.equal(fs.existsSync(f.ready), false);
-  for (const profile of f.profiles) assert.deepEqual(fs.readdirSync(path.join(profile, 'agents')), []);
+  for (const profile of f.profiles) {
+    const agents = path.join(profile, 'agents');
+    assert.deepEqual(fs.readdirSync(agents), []);
+    fs.rmdirSync(agents);
+  }
   f.host.restartWatcher = async () => {};
   const fixed = await f.run();
   assert.equal(fixed.outcome, 'installed', fixed.reason ?? JSON.stringify(fixed));
@@ -2065,6 +2096,12 @@ test('Workbench does not overwrite a personal file created during publication or
   } finally { fs.renameSync = rename; }
   assert.equal(injected, true);
   assert.equal(fs.readFileSync(target, 'utf8'), 'concurrent creation');
+  // Regression in verify 10/12 (and therefore validate) on 0a66c1d7:
+  // precreating every agents directory touched the next profile even
+  // before the test replaced that profile with a link. Failures in
+  // darkdepot/mono/actions/runs/49527370296 were fixed by lazy creation
+  // in 3913fe73 (both checks passed in run 49532678737).
+  assert.equal(fs.existsSync(path.join(f.profiles[1], 'agents')), false);
   const linked = path.join(f.home, 'foreign-profile');
   fs.renameSync(f.profiles[1], linked);
   fs.symlinkSync(linked, f.profiles[1]);

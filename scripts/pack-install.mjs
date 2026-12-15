@@ -16,6 +16,7 @@ import { legacyPublicationsAtAdmission, recordLegacyQaPublications, recordTester
 import { qaBeforeMerge, qaRecipeSource } from './qa-recipe.mjs';
 import { requireQaPassed, testerMode, withQaGateBasis } from './qa-gate.mjs';
 import { QA_HEAD, QA_KEY } from './qa-publication.mjs';
+import { profilePath } from './workbench-profiles.mjs';
 import { checkWatcher } from './workbench-products.mjs';
 import { installBindings, workbenchLocation, beginWorkbench, publishWorkbench, restoreWorkbench, verifyRestoredWorkbench, checkInstallPaths } from './workbench-install.mjs';
 import { shipCertificateCore } from './ship-certificate.mjs';
@@ -513,7 +514,7 @@ export async function installPack(input, overrides = {}) {
       }
       const retired = history.flatMap(record => optional(path.join(installDir, `${record.tag}.progress.json`), {}).removedPlaces ?? []);
       const required = wb ? [...wb.dirs, activeCodex] : [];
-      const exclude = options.removePlaces.map(value => path.resolve(value));
+      const exclude = options.removePlaces.map(wb ? profilePath : value => path.resolve(value));
       if (exclude.some(dir => required.includes(dir))) throw new Error('Workbench: нельзя исключить обязательный профиль или Codex');
       const removed = [...new Set([...retired, ...(progress.removedPlaces ?? [])].filter(dir => !required.includes(dir)).concat(exclude))];
       result.removedPlaces = removed;
@@ -522,7 +523,13 @@ export async function installPack(input, overrides = {}) {
         const rememberedProfiles = places.filter(p => p.kind === 'claude' && !wb.dirs.includes(p.place));
         if (rememberedProfiles.length) {
           options.profiles = [...options.profiles, ...rememberedProfiles.map(p => p.place)];
-          wb = workbenchLocation(options);
+          const expanded = workbenchLocation(options);
+          for (const pinned of wb.profiles) {
+            const current = expanded.profiles.find(profile => profile.dir === pinned.dir);
+            if (!current || canonical(current) !== canonical(pinned))
+              throw new Error('Workbench: изменилась папка агентов ' + pinned.dir);
+          }
+          wb = expanded;
         }
         checkInstallPaths(wb, expected, places);
         if (!progress.outcome && progress.workbench?.agents) {
@@ -841,6 +848,9 @@ export async function installPack(input, overrides = {}) {
             progress.phase = 'install';
             delete progress.reason;
             delete progress.workbench.target;
+            // All owned files were handled. A full repair may have to
+            // recreate a now empty directory, unlike an interrupted write.
+            delete progress.workbench.agents;
             progress.workbench.created = [];
             persist();
             throw new Error(reason + '. Workbench: ' + error.message + '. Повторите полную установку.');

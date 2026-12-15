@@ -6,8 +6,8 @@ import { durableDirectory, isMain, tryDescriptorLock } from './runtime.mjs';
 import { home, hostKind, probeRoot as root } from './workbench-host.mjs';
 import { registrations } from './workbench-products.mjs';
 import { buildWorkbenchRoles } from './workbench-roles.mjs';
-import { publishProbe } from './workbench-install.mjs';
-import { agentsDir, detectConnectors, discoverProfiles } from './workbench-profiles.mjs';
+import { pinAgents, publishProbe } from './workbench-install.mjs';
+import { detectConnectors, discoverProfiles } from './workbench-profiles.mjs';
 
 function manage(action, registry) {
   if (hostKind() === 'workbench') throw new Error('Подготовьте пробу вне чата Workbench.');
@@ -29,16 +29,17 @@ function manage(action, registry) {
     const packRoot = path.resolve(import.meta.dirname, '..');
     for (const profile of profiles) {
       const { name, dir } = profile;
-      profile.agents = agentsDir(dir);
+      pinAgents(profile);
       connectors[name] = detectConnectors(home, dir);
       packRoots[name] = packRoot;
     }
     for (const entry of products) {
       const { binding } = entry;
-      for (const { name: profile, dir, agents } of profiles) {
+      for (const pinned of profiles) {
+        const { name: profile, dir, agents } = pinned;
         const bundle = buildWorkbenchRoles({ productRoot: binding.productRoot, binding, profile, mode: 'probe',
           hookRoot: path.join(root, 'hooks'), connectors: connectors[profile] });
-        bundles.push({ bundle, configDir: dir, cwd: binding.productRoot, agents });
+        bundles.push({ bundle, configDir: dir, cwd: binding.productRoot, agents, pinned });
         entry.profiles[profile] = bundle.fingerprint;
       }
     }
