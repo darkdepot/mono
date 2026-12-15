@@ -3094,3 +3094,29 @@ test('MONO-780: release #514 skips, manifest skill, reference and #513 code coun
     }
   }
 });
+
+test('MONO-792: a commit made before a PR comment and pushed later is a later Ship observation', async t => {
+  const { collectOnce } = await import('./orchestrator/collector.mjs');
+  const { collectRemarks } = await import('./ship-pr.mjs');
+  const { bindGreptileComments } = await import('./greptile-ship.mjs');
+  const { request, io, root, issue, attempt, repo, number, head, pr, comments } = decisionFixture(t);
+  const options = { root, issue, attempt }, next = 'e'.repeat(40);
+  const user = { login: 'greptile-apps[bot]' }, createdAt = '2026-12-12T10:00:00Z';
+  const comment = { id: 'IC', user, body: 'P1 lost records', createdAt, updatedAt: createdAt };
+  comments.push({ node_id: comment.id, user, body: comment.body, created_at: createdAt, updated_at: createdAt });
+  const read = async sha => {
+    const snapshot = { head: sha, headStartedAt: '2026-12-11T00:00:00Z', botComments: [{ ...comment }] };
+    pr.head.sha = sha;
+    const json = (...args) => args[0] === 'pr' ? [{ number, headRefOid: sha }] : io.json(...args);
+    const bind = () => bindGreptileComments({ ...request, head: sha }, repo, number, snapshot);
+    assert.equal(bind(), false);
+    await collectOnce(options, { json });
+    assert.equal(bind(), true);
+    const [remark] = collectRemarks({ snapshot });
+    return { remark, heads: snapshot.botComments[0].observedHeads };
+  };
+  assert.equal((await read(head)).remark.head, head);
+  const later = await read(next);
+  assert.equal(later.remark.head, head);
+  assert.deepEqual(later.heads, [head, next]);
+});

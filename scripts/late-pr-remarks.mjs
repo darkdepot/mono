@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { atomicJson, canonical, digest, readJson, validateEvidenceGrants, withLockSync } from './runtime.mjs';
-import { SHIP_MARKER, ghJson, namesRemark } from './pr-publications.mjs';
+import { urgentRemark, SHIP_MARKER, ghJson, namesRemark } from './pr-publications.mjs';
 import { shipCertificateCore, validateShipCertificate } from './ship-certificate.mjs';
 import { blocksReviewLanding, prRemarkFindings } from './code-review.mjs';
 import { hostRunsInProgress } from './review-rounds.mjs';
@@ -149,7 +149,9 @@ export function lateRemarks({ snapshot, issueComments = [], reviewComments = [],
     const classified = danger.get(id);
     // A review records its commit. An edit is a new event and may have been
     // made on another head. For comments without a head, use PR publication history.
-    const onCommit = at === created(comment) ? comment.commit_id : null;
+    const urgentBot = isBot(comment) && urgentRemark(comment.body);
+    const origin = urgentBot ? comment.original_commit_id ?? comment.commit_id : null;
+    const onCommit = at === created(comment) ? origin ?? comment.commit_id : null;
     const commitPublication = onCommit && publications.find(item => item.head === onCommit);
     const boundary = commitPublication ? commitPublication.at : onCommit === head ? Infinity : first;
     if (!comment.body?.trim() || !(at > boundary || classified) || replyIds.has(id)) return [];
@@ -158,7 +160,8 @@ export function lateRemarks({ snapshot, issueComments = [], reviewComments = [],
     const kind = owner ? 'owner' : 'bot';
     const textDigest = digest(comment.body);
     const last = replies.findLast(reply => reply.id === id && reply.textDigest === textDigest && reply.at >= at);
-    const sourceHead = classified?.onHead ?? (commitPublication ? onCommit : publications.findLast(item => item.at <= at)?.head);
+    const observed = urgentBot && snapshot.botComments?.find(item => item.id === id && item.body === comment.body && item.observedHeads);
+    const sourceHead = origin ?? observed?.head ?? classified?.onHead ?? (commitPublication ? onCommit : publications.findLast(item => item.at <= at)?.head);
     const remark = { id, textDigest, source: kind, comment, at, head: sourceHead };
     const verifiedFix = () => head !== sourceHead && fixed(remark);
     let closed = last?.kind === 'fixed' && last.head === head && verifiedFix() ||
@@ -188,35 +191,43 @@ export function verifiesLateFix(receipt, remark, head) {
 
 // The local round number restarts after a rebase. An unrelated later CI
 // fix may carry a checked closure, but cannot certify a different text.
-export function verifiesGreptileFix(receipt, remark, head, previous) {
-  if (receipt.head !== head) return false;
+export function verifiesGreptileFix(receipt, remark, head, previous, follows = () => true) {
+  if (receipt.head !== head || head === remark.head || !SHA.test(remark.head ?? '')) return false;
   const finding = receipt.review?.record?.findings?.find(item => item.class === 'pr-remark' &&
-    item.anchor === `bot ${remark.id}` && item.evidence === clipRemark(remark.comment.body, 4000) &&
+    item.anchor === `bot ${remark.id}` && item.evidence === remark.comment.body &&
     item.status === 'closed' && item.unchecked === false);
   if (!finding) return false;
   // A strict round may recheck the closure and move lastCheckedHead.
   // Find the round given the original remark, including a verified same-head reuse.
   const rounds = receipt.review.record.rounds.filter(round => round.findingKeys?.includes(finding.key));
   return rounds.some(round => {
+    if (round.head === remark.head || !SHA.test(round.head)) return false;
+    if (remark.observedHeads ? remark.observedHeads.indexOf(round.head) <= 0 : !follows(remark.head, round.head)) return false;
     const proof = round.head === head ? receipt : previous(round.head);
     return (proof?.review?.spent || !!proof?.review?.reusedFrom) && proof.review.contractDigest === receipt.review.contractDigest &&
-      proof.prRemarks?.some(item => item.id === remark.id && item.urgent) && verifiesRemarkFix(proof, remark, round.head, round.number);
+      verifiesRemarkFix(proof, remark, round.head, round.number, true);
   });
 }
 
-function verifiesRemarkFix(receipt, remark, head, number = receipt?.review?.round) {
+function verifiesRemarkFix(receipt, remark, head, number = receipt?.review?.round, greptile = false) {
   const review = receipt?.review, record = review?.record;
   if (receipt?.head !== head || !(Date.parse(receipt.recordedAt) >= remark.at) || !['clean', 'clean-with-successors'].includes(review?.outcome) ||
       !record?.rounds?.some(round => round.head === head && round.number === number)) return false;
   if (record.findings?.some(finding => !['closed', 'rejected'].includes(finding.status) && blocksReviewLanding(finding))) return false;
   const input = receipt.prRemarks?.find(item => item.id === remark.id && (!remark.source || item.source === remark.source));
   if (!input || input.head === head) return false;
-  const body = remark.comment ? clipRemark(remark.comment.body, 4000) : remark.body;
+  if (greptile && (!input.urgent || input.source !== 'bot' || input.head !== remark.head)) return false;
+  if (remark.source === 'bot' && remark.head && input.head !== remark.head) return false;
+  const body = remark.comment ? remarkBody(remark.comment.body, remark.source, remark.classified) : remark.body;
   if (body === undefined ? digest(input.body) !== remark.textDigest : input.body !== body) return false;
   const [{ key }] = prRemarkFindings([input]);
   const round = record.rounds.find(item => item.head === head && item.number === number);
   return round.findingKeys?.includes(key) && record.findings?.some(finding => finding.key === key &&
     finding.status === 'closed' && finding.unchecked !== true && finding.lastCheckedHead === head && finding.firstSeenHead !== head);
+}
+
+export function remarkBody(body, source, classified = false) {
+  return source === 'bot' && (classified || urgentRemark(body)) ? body : clipRemark(body, 4000);
 }
 
 export function clipRemark(value, limit) {

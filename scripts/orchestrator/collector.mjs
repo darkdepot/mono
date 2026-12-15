@@ -8,7 +8,7 @@ import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionA
 import { cleanRounds, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting } from "../review-rounds.mjs";
 
 import { readBaseConfig } from '../settings.mjs';
-import { decisionFile, greptileDecisionBinding, greptileDecisionInput, greptileRequestFile, publishGreptileCall, publishGreptileDecision } from '../greptile-ship.mjs';
+import { observationRequest, observeGreptileComments, decisionFile, greptileDecisionBinding, greptileDecisionInput, greptileRequestFile, publishGreptileCall, publishGreptileDecision } from '../greptile-ship.mjs';
 import { ghJson, pushesTo } from '../pr-publications.mjs';
 
 export function releaseTextOnly(worktree, base, head) {
@@ -355,10 +355,12 @@ export async function collectOnce(options, io = {}) {
   await collectRound(options);
   const { root, issue, attempt } = options;
   const clean = cleanRounds(readLedger(root, issue, attempt));
-  if (!clean.length) return;
-  const latest = clean.at(-1).admission.collectionId;
+  const observe = observationRequest(root, issue + '-a' + attempt);
+  const requested = fs.lstatSync(observe, { throwIfNoEntry: false })?.isFile();
+  if (!clean.length && !requested) return;
+  const latest = clean.at(-1)?.admission.collectionId;
   const known = decided.get(options);
-  if (known?.latest === latest && Date.now() < known.until &&
+  if (!requested && known?.latest === latest && Date.now() < known.until &&
       (!known.file || fs.existsSync(known.file)) && !(known.signal && fs.existsSync(known.signal))) return;
   const entry = registryEntry(root, issue, attempt);
   if (!entry.pins) return;
@@ -373,6 +375,11 @@ export async function collectOnce(options, io = {}) {
     if (!prs.length) return idle();
     if (prs.length !== 1) throw new Error('ambiguous open PR for attempt branch');
     const [{ number, headRefOid: head }] = prs;
+    if (requested) {
+      validateEvidenceGrants(pins.evidenceRoot, [pins.worktree, pins.root, ...pins.workerWritableRoots]);
+      await observeGreptileComments(pins, entry.pins, number, head, io.json ?? ghJson);
+      fs.unlinkSync(observe);
+    }
     const request = clean.findLast(({ admission }) => admission.request.head === head)?.admission.request;
     if (!request) return idle();
     const binding = greptileDecisionBinding(request, repo, number);

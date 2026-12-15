@@ -2166,3 +2166,79 @@ test('MONO-791: an expired deleted call keeps its idle time and permits a manual
   assert.match(comments.at(-1).body, /@greptileai review b{40}.*\n\nПричина: Риск двойного списания/);
   assert.match(await shipGate({ ...req, watch: true }), /Бот: молчал.*Вызовов Greptile: 2.*Простой Greptile: 70 мин/);
 });
+
+test('MONO-792: a moved inline answer ends certificate idle time on the original call', async () => {
+  const { greptileCallWait, GREPTILE_WINDOW_MS } = await import('./greptile-ship.mjs');
+  const { greptileCertificateLines } = await import('./ship-certificate.mjs');
+  const at = Date.parse('2026-12-12T12:00:00Z'), calls = [{ head, at }];
+  const user = { login: 'greptile-apps[bot]' }, time = minutes => new Date(at + minutes * 60000).toISOString();
+  const moved = { body: 'Found a problem', user, original_commit_id: head, commit_id: 'd'.repeat(40) };
+  const snapshot = { checks: [], reviews: [{ user, state: 'DISMISSED', commit_id: head, submitted_at: time(1) }],
+    inlineComments: [4, 2, 31].map(min => ({ ...moved, created_at: time(min) })) };
+  const wait = greptileCallWait({ calls }, snapshot, at + GREPTILE_WINDOW_MS);
+  assert.equal(wait.outcome, 'ответил');
+  assert.equal(wait.answeredAt, Date.parse(time(2)));
+  assert.equal(greptileCertificateLines({ calls }, wait, { firstCleanAt: time(-5) }).at(-1), 'Простой Greptile: 7 мин');
+});
+
+test('MONO-792: only a prior Ship fix can use a clean receipt behind a failed host run', async t => {
+  const { lateFixReceipt } = await import('./gate.mjs');
+  const { atomicJson } = await import('./runtime.mjs');
+  const { verifiesGreptileFix } = await import('./late-pr-remarks.mjs');
+  const { prRemarkFindings } = await import('./code-review.mjs');
+  const evidenceRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-fix-')));
+  t.after(() => fs.rmSync(evidenceRoot, { recursive: true, force: true }));
+  const pins = { evidenceRoot, hostVerification: true }, entries = { file: '/dispatch/test-a1/pins.json', digest: digest('pins') };
+  const old = 'b'.repeat(40), fixed = 'c'.repeat(40);
+  const remark = { id: 'B1', head: old, source: 'bot', file: '(pr)', line: 1, title: 'Bug', body: 'P1 bug', urgent: true };
+  const [finding] = prRemarkFindings([remark]);
+  const record = { findings: [{ ...finding, status: 'closed', unchecked: false, lastCheckedHead: fixed }],
+    rounds: [{ number: 2, head: fixed, findingKeys: [finding.key] }] };
+  const store = (n, exitCode) => atomicJson(path.join(evidenceRoot, 'history', n + '.json'), { receipt: {
+    producer: REVIEW_PRODUCER, pins: entries, collectionId: 'collection-' + n, recordedAt: new Date(n * 1000).toISOString(),
+    head: fixed, base: old, consistency: { passed: true, error: null }, risk: 'risky', prRemarks: [remark],
+    verification: { host: true, exitCode, head: fixed }, review: { outcome: 'clean', spent: true, round: 2, record }
+  } });
+  store(1, 0);
+  store(2, 0);
+  assert.equal(lateFixReceipt(pins, entries, fixed).collectionId, 'collection-2');
+  store(3, 1);
+  assert.equal(lateFixReceipt(pins, entries, fixed), null, 'Deploy, fixed publication and current remarks use only the latest collection');
+  const previous = sha => lateFixReceipt(pins, entries, sha, { historical: true });
+  const current = { head, prRemarks: [{ source: 'ci' }], review: { record } };
+  assert.equal(verifiesGreptileFix(current, { ...remark, at: 0, comment: remark }, head, previous), true);
+  assert.equal(previous(fixed).collectionId, 'collection-2');
+  atomicJson(hostRunMarker(evidenceRoot, 'collection-2'), {});
+  assert.equal(previous(fixed).collectionId, 'collection-1');
+});
+
+for (const kind of ['inline', 'review', 'issue comment']) test('MONO-792: Ship rejects a forged origin for ' + kind, async () => {
+  const { verifiesGreptileFix } = await import('./late-pr-remarks.mjs');
+  const { prRemarkFindings } = await import('./code-review.mjs');
+  const origin = 'c'.repeat(40), earlier = 'd'.repeat(40), id = 'urgent', body = 'P1\nData loss';
+  const user = { login: 'greptile-apps[bot]' }, at = '2026-12-12T10:00:00Z';
+  function run(actual, claimed) {
+    const snapshot = sample(), j = judgment();
+    const input = { id, head: claimed, body, source: 'bot', file: '(pr)', line: 1, title: 'P1', urgent: true };
+    const [finding] = prRemarkFindings([input]);
+    const receipt = { head, recordedAt: '2026-12-12T11:00:00Z', prRemarks: [input], review: {
+      outcome: 'clean', spent: true, record: { rounds: [{ number: 1, head, findingKeys: [finding.key] }],
+        findings: [{ ...finding, lastCheckedHead: head, status: 'closed', unchecked: false }] } } };
+    if (kind === 'inline') {
+      snapshot.threads = [{ id, isResolved: true, comments: [{ id: 'C', author: user, body, publishedAt: at },
+        { id: 'reply', body: '<!-- mono:ship --> fixed', publishedAt: at }] }];
+      snapshot.inlineComments = [{ node_id: 'C', original_commit_id: actual, commit_id: head }];
+      j.closures.push({ threadId: id, replyId: 'reply' });
+    } else {
+      const comment = { id, body, user, createdAt: at, head: actual,
+        ...(kind === 'issue comment' ? { observedHeads: [actual, head] } : {}) };
+      snapshot.botComments.push(comment);
+      j.botRemarks.push({ id, outcome: 'fixed', commentDigest: botRemarkDigest(comment), evidence: 'checked' });
+    }
+    return evaluateShip(snapshot, j, { shipBotMode: 'on-demand' }, (key, text, time, sourceHead, observedHeads) =>
+      verifiesGreptileFix(receipt, { id: key, source: 'bot', comment: { body: text }, at: Date.parse(time), head: sourceHead, observedHeads }, head));
+  }
+  assert.throws(() => run(head, earlier), /needs a reviewed fix/);
+  assert.throws(() => run(origin, earlier), /needs a reviewed fix/);
+  assert.doesNotThrow(() => run(origin, origin));
+});

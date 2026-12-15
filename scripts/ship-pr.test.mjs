@@ -372,3 +372,24 @@ test('draft exits past a red check from the Greptile app, while a matching CI na
   const ci = { ...greptile, checkSuite: { app: { slug: 'github-actions' } } };
   assert.match(readyBlockers({ head, remarks: collectRemarks({ snapshot: snapshot({ checks: [ci] }) }) })[0], /failed CI/);
 });
+
+test('MONO-792: a long P2 cannot hide either urgent reply or mix up their commits', () => {
+  const author = { login: 'greptile-apps' };
+  const comments = ['P2 ' + 'x'.repeat(5000), 'P1\nData loss', 'P0\n' + 'y'.repeat(5000) + 'end']
+    .map((body, i) => ({ id: 'C' + i, author, body }));
+  const remarks = collectRemarks({ snapshot: snapshot({ threads: [{ id: 'T', comments }] }),
+    reviewComments: [{ node_id: 'C1', original_commit_id: older, commit_id: head }, { node_id: 'C2', commit_id: head }] });
+  assert.equal(remarks.length, 2);
+  assert.deepEqual(remarks.map(r => [r.id, r.head, r.urgent]), [['C1', older, true], ['C2', head, true]]);
+  assert.deepEqual(remarks.map(r => r.body), comments.slice(1).map(c => c.body));
+});
+
+test('MONO-792: late bot remarks keep the original inline and observed issue heads', () => {
+  const user = { login: 'greptile-apps[bot]', type: 'Bot' }, body = 'P1 lost records', created_at = new Date(1000).toISOString();
+  const issue = { node_id: 'IC', user, body, created_at };
+  const reviewComments = [{ ...issue, node_id: 'RC', original_commit_id: older, commit_id: head }];
+  const botComments = [{ id: 'IC', body, user, head: older, observedHeads: [older, head] }];
+  const remarks = collectRemarks({ snapshot: snapshot({ botComments }), reviewComments, issueComments: [issue],
+    late: { publications: [{ head: 'c'.repeat(40), at: 0 }], journal: [] } });
+  assert.deepEqual(remarks.map(r => [r.id, r.head]), [['IC', older], ['RC', older]]);
+});

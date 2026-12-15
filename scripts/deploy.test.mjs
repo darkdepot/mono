@@ -2388,3 +2388,26 @@ test('Mono release stays open when Plugin Updates only reports verified plugin v
   assert.equal(result.open, true);
   assert.equal(f.savedRun().closedAt, undefined);
 });
+
+test('MONO-792: a deleted dangerous bot reply survives in full and stays open after a failed collection', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-long-late-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const body = 'P1\n' + 'x'.repeat(5010) + ' data loss';
+  const f = lateFixture({ ...pr437, body }), id = pr437.node_id;
+  const binding = { root, issue: 'MONO-792', attempt: 1, pr: 437, repo: 'darkdepot/mono' };
+  const load = () => ({ ...f, grants: [path.join(root, 'reports')], receipt: null });
+  const json = (...args) => args[1] === 'user' ? lateOwner.user : [f.data.issueComments];
+  const post = (...args) => f.data.issueComments.push({ node_id: 'posted', user: lateOwner.user,
+    body: args.at(-1).slice('body='.length), created_at: isoLate(2000) });
+  await publishLateReply(binding, { id, kind: 'dangerous', reason: 'Риск потери данных.' }, { load, json, post });
+  const [saved] = readJson(replyJournalFile(binding)).replies;
+  assert.equal(saved.remark.body.length, body.length);
+  f.journal.push(saved);
+  f.data.reviewComments = [];
+  f.data.snapshot.head = F;
+  f.publications.push(latePublication(F, 3000));
+  const [remark] = collectRemarks({ ...f.data, late: f }).map(requestRemark);
+  assert.equal(remark.body, body);
+  assert.deepEqual(f.open(null), [id]);
+  await assert.rejects(publishLateReply(binding, { id, kind: 'fixed', head: F, reason: 'Правка.' }, { load, json, post }), /fix requires green Ship/);
+});
