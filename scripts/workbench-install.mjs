@@ -77,7 +77,8 @@ function agentIdentity(dir) {
   return info ? [info.dev, info.ino] : null;
 }
 
-function sameAgents({ configDir, agents, identity }) {
+function sameAgents({ configDir, agents, pinned }) {
+  const identity = pinned?.identity;
   if (identity) requireState(canonical(agentIdentity(agents)) === canonical(identity), 'изменилась папка агентов ' + configDir);
   requireState(agentsDir(configDir) === agents, 'изменилась папка агентов ' + configDir);
   return agents;
@@ -312,7 +313,7 @@ function build(location, places, version, expected, restoring, previous) {
         bundle.mode === 'work' && bundle.hook.path === path.join(hookRoot, bundle.fingerprint, 'stage-helper-hook.mjs') &&
         (!binding || canonical(bundle.binding) === canonical(binding)), 'не совпадает сборка ' + profile);
       row.profiles[profile] = bundle.fingerprint;
-      bundles.push({ bundle, configDir: dir, cwd, agents, identity: pinned?.identity });
+      bundles.push({ bundle, configDir: dir, cwd, agents, pinned });
     }
   }
   const identity = multi ? { products, owners: stateOwners(location, entries, restoring ?? previous) } : { profiles: products[0].profiles };
@@ -376,7 +377,16 @@ function creations(location, journal) {
 
 function writeBundles(bundles, journal, persist) {
   for (const ctx of bundles) {
-    const { bundle } = ctx;
+    const { bundle, pinned } = ctx;
+    // Pin a missing directory just before this profile's first write. A
+    // conflict in an earlier profile must leave later directories untouched.
+    if (pinned && !pinned.identity) {
+      const agents = sameAgents(ctx);
+      durableDirectory(agents);
+      directory(agents);
+      pinned.identity = agentIdentity(agents);
+      persist();
+    }
     materialize(bundle.hook.path, bundle.hook.bytes, journal, persist);
     for (const role of Object.values(bundle.roles)) {
       materialize(path.join(sameAgents(ctx), role.name + '.md'), role.bytes, journal, persist);
@@ -431,19 +441,8 @@ export function publishWorkbench(location, journal, persist, places, expected) {
     })]);
   };
   const initial = settings();
-  // Pin newly created directories too, before writing the first role.
   const supported = expected.tree.has('scripts/workbench-install.mjs');
-  if (supported) {
-    for (const profile of location.profiles) {
-      const { dir, agents, identity } = profile;
-      sameAgents({ configDir: dir, agents, identity });
-      durableDirectory(agents);
-      directory(agents);
-      profile.identity = agentIdentity(agents);
-    }
-    journal.agents = location.profiles;
-    persist();
-  }
+  journal.agents = location.profiles;
   const { bundles, ready } = supported ? build(location, places, expected.version, expected, null, JSON.parse(journal.previous)) : { bundles: [], ready: null };
   if (Object.hasOwn(journal, 'target')) {
     requireState(canonical(journal.target) === canonical(ready), 'при продолжении изменилась сборка');
