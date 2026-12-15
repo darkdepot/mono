@@ -13,6 +13,15 @@ export function profileDir(home, name) {
   return path.join(home, '.' + name);
 }
 
+// Resolve aliases of HOME without accepting a symlink as the profile itself.
+export function sessionDirectory(home, config = process.env.CLAUDE_CONFIG_DIR) {
+  const dir = path.resolve(config || path.join(home, '.claude'));
+  if (!stat(dir)?.isDirectory()) throw new Error('Профиль Claude должен быть настоящей папкой ~/.claude или ~/.claude-<имя>');
+  const real = fs.realpathSync(dir);
+  if (!profileName(fs.realpathSync(home), real)) throw new Error('Профиль Claude должен быть в ~/.claude или ~/.claude-<имя>');
+  return real;
+}
+
 export const validProfile = name => typeof name === 'string' && /^claude(?:-[^/\0\r\n]+)?$/u.test(name);
 const profileFolder = name => name.startsWith('.') && validProfile(name.slice(1));
 const byName = (a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
@@ -33,8 +42,12 @@ export function profileName(home, dir) {
 export function discoverProfiles(home, extra = [], exclude = []) {
   const found = fs.readdirSync(home).filter(name => profileFolder(name)).map(name => path.join(home, name))
     .filter(dir => fs.existsSync(path.join(dir, 'plugins/installed_plugins.json')));
-  const skip = new Set(exclude.map(dir => path.resolve(dir)));
-  const dirs = [...new Set([path.join(home, '.claude'), ...found, ...extra.map(dir => path.resolve(dir))])]
+  const physicalParent = value => {
+    const dir = path.resolve(value), parent = path.dirname(dir);
+    return fs.existsSync(parent) ? path.join(fs.realpathSync(parent), path.basename(dir)) : dir;
+  };
+  const skip = new Set(exclude.map(physicalParent));
+  const dirs = [...new Set([path.join(home, '.claude'), ...found, ...extra.map(physicalParent)])]
     .filter(dir => !skip.has(dir));
   const profiles = [];
   for (const dir of dirs) {
@@ -81,7 +94,9 @@ function settingsFile(home, configDir) {
 }
 
 function readJson(file, fallbackValue) {
-  if (!stat(file)?.isFile()) return fallbackValue;
+  const info = stat(file);
+  if (!info) return fallbackValue;
+  if (!info.isFile()) throw new Error('Workbench: нужен обычный файл настроек, не ссылка: ' + file);
   try { return JSON.parse(fs.readFileSync(file, 'utf8')) ?? fallbackValue; }
   catch { throw new Error('Workbench: не читается ' + file + '. Закройте Claude в этом профиле на время установки и повторите'); }
 }
@@ -96,12 +111,13 @@ function pluginServers(configDir) {
     const row = (registry[id] ?? []).find(entry => entry.scope === 'user' && entry.installPath);
     if (!row || !stat(row.installPath)?.isDirectory()) continue;
     const manifest = readJson(path.join(row.installPath, '.claude-plugin/plugin.json'), {});
-    let config = manifest.mcpServers;
-    if (typeof config === 'string') config = readJson(path.join(row.installPath, config), {});
-    if (!config) config = readJson(path.join(row.installPath, '.mcp.json'), {});
-    const names = Object.keys(config?.mcpServers ?? config ?? {});
+    const config = manifest.mcpServers ?? '.mcp.json';
     const plugin = id.split('@')[0];
-    for (const name of names) servers.push({ name, tool: toolName('plugin_' + plugin + '_' + name) });
+    for (const source of Array.isArray(config) ? config : [config]) {
+      const settings = typeof source === 'string' ? readJson(path.join(row.installPath, source), {}) : source;
+      for (const name of Object.keys(settings?.mcpServers ?? settings ?? {}))
+        servers.push({ name, tool: toolName('plugin_' + plugin + '_' + name) });
+    }
   }
   return servers;
 }

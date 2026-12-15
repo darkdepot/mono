@@ -99,6 +99,8 @@ for (const [profile, connectors] of profileCases) test(profile + ' pins model, e
     if (role === 'scout' || id === 'discovery-builder') {
       assert.ok(fields.get('disallowedTools').split(', ').includes('Bash'));
     }
+    if (id.endsWith('-web-scout'))
+      assert.ok(body.includes('select:mcp__' + connectors.exa + '__web_search_exa,mcp__' + connectors.exa + '__web_fetch_exa'));
     if (id.endsWith('-code-scout')) assert.doesNotMatch(body, /mcp__mono_code_scout__|git log|gh pr/);
     if (id === 'handoff') assert.match(body, /mono:review handoff/);
     if (id === 'qa') {
@@ -343,7 +345,15 @@ test('profiles: any ~/.claude* folder, connector names from its own settings, sh
     'paper-desktop@paper': [{ scope: 'user', installPath: plugin, version: '0.2.1' }] } }));
   fs.writeFileSync(path.join(work, 'settings.json'), JSON.stringify({ enabledPlugins: { 'paper-desktop@paper': true } }));
   assert.equal(detectConnectors(home, work).paper, 'plugin_paper-desktop_paper');
+  fs.writeFileSync(path.join(plugin, '.claude-plugin/plugin.json'), JSON.stringify({
+    mcpServers: ['./empty.json', './mcp.claude.json'] }));
+  fs.writeFileSync(path.join(plugin, 'empty.json'), '{}');
+  assert.equal(detectConnectors(home, work).paper, 'plugin_paper-desktop_paper');
   const settings = path.join(work, '.claude.json');
+  fs.unlinkSync(settings);
+  fs.symlinkSync(path.join(home, '.claude.json'), settings);
+  assert.throws(() => detectConnectors(home, work), /нужен обычный файл/);
+  fs.unlinkSync(settings);
   fs.writeFileSync(settings, JSON.stringify({ mcpServers: { Paper: {} } }));
   assert.equal(detectConnectors(home, work).paper, 'Paper');
   fs.writeFileSync(path.join(work, 'plugins/installed_plugins.json'), JSON.stringify({ plugins: {

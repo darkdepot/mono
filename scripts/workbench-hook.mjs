@@ -1,7 +1,7 @@
 // Preamble for the immutable copy in hooks/<fingerprint>/. The original
 // Agent|Task allowlist follows it and runs separately for those two tools.
 import { createHash } from 'node:crypto';
-import { readFileSync, realpathSync } from 'node:fs';
+import { readFileSync, realpathSync, lstatSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -10,12 +10,14 @@ if (process.argv[2] === '--workbench') {
   const name = process.argv[3];
   try {
     const pointer = resolve(import.meta.dirname, '../../workbench/ready.json');
+    if (!lstatSync(pointer, { throwIfNoEntry: false })) throw new Error('Workbench, ' + name + ': MISSING_READY');
     const home = realpathSync(homedir());
-    const config = resolve(process.env.CLAUDE_CONFIG_DIR || resolve(home, '.claude'));
+    const dir = resolve(process.env.CLAUDE_CONFIG_DIR || resolve(home, '.claude'));
+    const config = realpathSync(dir);
     const profile = basename(config).slice(1);
     const { packRoots } = JSON.parse(readFileSync(pointer, 'utf8'));
     const packRoot = packRoots[profile];
-    if (!packRoot || config !== resolve(home, '.' + profile) || realpathSync(config) !== config)
+    if (!packRoot || config !== resolve(home, '.' + profile) || !lstatSync(dir).isDirectory())
       throw new Error('Workbench, ' + name + ': профиль не подготовлен. Повторите установку Mono и откройте новый чат.');
     verifyPair(packRoot, name);
     const module = resolve(packRoot, 'scripts/workbench.mjs');

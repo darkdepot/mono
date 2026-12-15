@@ -433,7 +433,7 @@ export async function installPack(input, overrides = {}) {
     const products = path.resolve(options.productsRoot ?? path.dirname(root));
     expected = target(options.tag);
     if (path.dirname(root) !== products) throw new Error('--root must be a product under --products-root');
-    const wb = workbenchLocation(options);
+    let wb = workbenchLocation(options);
     if (wb) checkInstallPaths(wb, expected);
     const control = path.join(root, 'control.json');
     const roots = [...new Set([root, ...(fs.existsSync(products) ? fs.readdirSync(products, { withFileTypes: true }) : [])
@@ -518,7 +518,21 @@ export async function installPack(input, overrides = {}) {
       const removed = [...new Set([...retired, ...(progress.removedPlaces ?? [])].filter(dir => !required.includes(dir)).concat(exclude))];
       result.removedPlaces = removed;
       places = places.filter(place => !removed.includes(place.place));
-      if (wb) checkInstallPaths(wb, expected, places);
+      if (wb) {
+        const rememberedProfiles = places.filter(p => p.kind === 'claude' && !wb.dirs.includes(p.place));
+        if (rememberedProfiles.length) {
+          options.profiles = [...options.profiles, ...rememberedProfiles.map(p => p.place)];
+          wb = workbenchLocation(options);
+        }
+        checkInstallPaths(wb, expected, places);
+        if (!progress.outcome && progress.workbench?.agents) {
+          const pinned = progress.workbench.agents;
+          if (pinned.length !== wb.profiles.length || pinned.some(({ dir, agents, identity }, i) =>
+              dir !== wb.profiles[i].dir || agents !== wb.profiles[i].agents ||
+              identity && canonical(identity) !== canonical(wb.profiles[i].identity)))
+            throw new Error('Workbench: изменилась папка агентов. Верните исходные папки и ссылки и повторите установку.');
+        }
+      }
       if (wb && wb.dirs.some(dir => !places.some(place => place.kind === 'claude' && place.place === dir)))
         throw new Error('Workbench: every Claude profile of this machine is required');
       if (wb) for (const place of places.filter(p => wb.dirs.includes(p.place))) {
@@ -540,7 +554,7 @@ export async function installPack(input, overrides = {}) {
           !progress.intents.some(intent => intent.place === place.place && intent.result) && !history.some(record => record.tag !== expected.tag && record.places.some(prior => prior.place === place.place));
         if (!pendingCreate) throw new Error(`remembered place disappeared: ${place.place}; requires --remove-place`);
       }
-      const localCopies = () => pluginCopies([...profiles, ...places.filter(place => place.kind === 'claude').map(place => place.place)],
+      const localCopies = () => pluginCopies([...profiles.filter(dir => !removed.includes(dir)), ...places.filter(place => place.kind === 'claude').map(place => place.place)],
         places.filter(place => place.kind === 'codex'), options.env);
       result.localCopies = localCopies();
       const before = places.map(place => ({ ...place, entries: installed(place, options.env) }));
@@ -814,7 +828,12 @@ export async function installPack(input, overrides = {}) {
           await installedWatchers(true);
           if (wb) try {
             if (recovery.some(place => !place.previous)) throw new Error('нет прежней версии для части профилей');
-            withInstallerSettings(options, installLock, () => verifyRestoredWorkbench(wb, progress.workbench, result.places, target, progressFile));
+            withInstallerSettings(options, installLock, () => {
+              const { retained = [], active } = progress.workbench;
+              if (active) for (const place of retained)
+                result.places.push(inspect(place, target('v' + active.version), options.env));
+              verifyRestoredWorkbench(wb, progress.workbench, result.places, target, progressFile);
+            });
           } catch (error) {
             // The pre-install state itself was incomplete (e.g. Plugin
             // Updates). Keep launches blocked and allow a full repair.

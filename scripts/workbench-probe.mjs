@@ -13,8 +13,7 @@ function manage(action, registry) {
   if (hostKind() === 'workbench') throw new Error('Подготовьте пробу вне чата Workbench.');
   if (!['prepare', 'cleanup'].includes(action) || (action === 'prepare') !== !!registry)
     throw new Error('workbench-probe.mjs prepare <registry> | cleanup');
-  const profiles = discoverProfiles(home, process.env.CLAUDE_CONFIG_DIR ? [process.env.CLAUDE_CONFIG_DIR] : []);
-  const location = { home, dirs: profiles.map(p => p.dir), root, file: path.join(root, 'workbench/ready.json') };
+  const location = { home, root, file: path.join(root, 'workbench/ready.json') };
   for (let dir = root; dir !== path.dirname(dir); dir = path.dirname(dir)) {
     const info = fs.lstatSync(dir, { throwIfNoEntry: false });
     if (info && (!info.isDirectory() || fs.realpathSync(dir) !== dir)) throw new Error('Неверная папка пробы ' + dir);
@@ -24,6 +23,7 @@ function manage(action, registry) {
   try {
     if (!tryDescriptorLock(fd, { exclusive: true })) throw new Error('Проба уже обновляется');
     if (action === 'cleanup') return publishProbe(location);
+    const profiles = discoverProfiles(home, process.env.CLAUDE_CONFIG_DIR ? [process.env.CLAUDE_CONFIG_DIR] : []);
     const products = registrations(registry, 'probe').map(binding => ({ binding, profiles: {} }));
     const bundles = [], connectors = {}, packRoots = {};
     const packRoot = path.resolve(import.meta.dirname, '..');

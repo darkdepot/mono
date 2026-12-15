@@ -1578,7 +1578,7 @@ test('Workbench installs only the installer profile when the default is excluded
   assert.equal(JSON.parse(run('before', '--role', 'handoff', '--target', JSON.stringify(target))).name, role.name);
 });
 
-test('Workbench stops before publication when a shared agents link moves after bundle verification', async t => {
+for (const move of ['link', 'directory']) test('Workbench stops before publication when a shared agents ' + move + ' moves after bundle verification', async t => {
   const f = workbenchFixture(t);
   const link = path.join(f.profiles[1], 'agents');
   const other = path.join(f.home, '.claude-other/agents');
@@ -1596,8 +1596,13 @@ test('Workbench stops before publication when a shared agents link moves after b
       rename(src, dst);
       if (dst === f.ready) published = true;
       if (dst === path.join(f.root, 'workbench/owners.json') && !moved) {
-        fs.unlinkSync(link);
-        fs.symlinkSync(other, link);
+        if (move === 'link') {
+          fs.unlinkSync(link);
+          fs.symlinkSync(other, link);
+        } else {
+          rename(original, original + '-saved');
+          fs.mkdirSync(original);
+        }
         moved = true;
       }
     };
@@ -1609,6 +1614,43 @@ test('Workbench stops before publication when a shared agents link moves after b
     assert.equal(fs.existsSync(f.ready), false);
     assert.deepEqual(fs.readdirSync(other), []);
   } finally { fs.renameSync = rename; }
+});
+
+test('Workbench excluded profile stays untouched and release uses the published list', async t => {
+  const f = workbenchFixture(t);
+  const registry = path.join(f.profiles[1], 'plugins/installed_plugins.json');
+  fs.writeFileSync(registry, 'broken');
+  fs.symlinkSync(f.tmp, path.join(f.profiles[1], 'agents'));
+  const installed = await f.run({ removePlaces: [f.profiles[1]] });
+  assert.equal(installed.outcome, 'installed', installed.reason);
+  const proof = releaseCheck(f, installed);
+  assert.equal(proof.status, 0, proof.stderr);
+  assert.equal(fs.readFileSync(registry, 'utf8'), 'broken');
+});
+
+test('Workbench excluded profile participates in rollback', async t => {
+  const f = workbenchFixture(t);
+  assert.equal((await f.run()).outcome, 'installed');
+  const prior = fs.readFileSync(f.ready);
+  addRelease(f, '1.3.0');
+  const restart = f.host.restartWatcher;
+  f.host.restartWatcher = async (...args) => {
+    if (args[2].version === '1.3.0') throw new Error('stop after switch');
+    return restart(...args);
+  };
+  const restored = await f.run({ tag: 'v1.3.0', removePlaces: [f.profiles[1]] });
+  assert.equal(restored.outcome, 'rolled-back', restored.reason);
+  assert.deepEqual(fs.readFileSync(f.ready), prior);
+  checkInstalled(f, '1.2.0');
+});
+
+test('Workbench remembered profiles survive a missing registry', async t => {
+  const f = workbenchFixture(t);
+  assert.equal((await f.run()).outcome, 'installed');
+  fs.unlinkSync(path.join(f.profiles[1], 'plugins/installed_plugins.json'));
+  const updated = await f.run();
+  assert.equal(updated.outcome, 'installed', updated.reason);
+  checkInstalled(f, '1.2.0');
 });
 
 test('Workbench 0.74.0 restores both profiles without connectors and refuses an unknown profile before changes', async t => {
@@ -1630,6 +1672,7 @@ console.log(JSON.stringify({ productRoot: values.product, version: '0.74.0', mod
   const initial = await f.run(old);
   assert.equal(initial.outcome, 'installed', initial.reason);
   const prior = fs.readFileSync(f.ready);
+  interruptLegacyUpgrade(f, prior);
   assert.equal(read(f.ready).connectors, undefined);
   assert.deepEqual(read(f.ready).products[0].profiles, { claude: 'a'.repeat(64), 'claude-depot': 'b'.repeat(64) });
   const restart = f.host.restartWatcher;
@@ -1644,6 +1687,13 @@ console.log(JSON.stringify({ productRoot: values.product, version: '0.74.0', mod
   assert.equal((await f.run()).outcome, 'installed');
   assert.equal((await f.run(old)).outcome, 'installed');
   assert.deepEqual(fs.readFileSync(f.ready), prior);
+  const agents = path.join(f.profiles[1], 'agents');
+  fs.renameSync(agents, agents + '-saved');
+  fs.symlinkSync(path.join(f.profiles[0], 'agents'), agents);
+  assert.match((await f.run(old)).reason, /неверная папка/);
+  assert.deepEqual(fs.readFileSync(f.ready), prior);
+  fs.unlinkSync(agents);
+  fs.renameSync(agents + '-saved', agents);
   const work = path.join(f.home, '.claude-work');
   addClaudeProfile(f, work);
   const before = fs.readFileSync(path.join(work, 'settings.json'));
@@ -1790,19 +1840,11 @@ test('Workbench refuses a conflicting definition or symlink in Depot, rolls back
   await use(depot.hook.path, () => fs.symlinkSync(path.join(f.tmp, 'absent'), depot.hook.path));
 });
 
-test('Workbench resumes across link and pointer crashes and an interrupted rollback removes only unedited creations', async t => {
-  const f = workbenchFixture(t);
-  assert.equal((await f.run()).outcome, 'installed');
-  const prior = fs.readFileSync(f.ready, 'utf8');
-  addRelease(f, '1.3.0');
-  const next = releaseBundle(f, 'claude', '1.3.0');
-  const files = Object.values(next.roles).map(role => path.join(f.profiles[0], 'agents', role.name + '.md'));
-  const shared = files[0], removed = files[1];
-  fs.writeFileSync(shared, Object.values(next.roles)[0].bytes);
+function interruptUpgrade(f, files, prior, version) {
   const runner = path.join(f.tmp, 'interrupt.mjs');
   fs.writeFileSync(runner, `import fs from 'node:fs';
 import {installPack} from ${JSON.stringify(pathToFileURL(path.resolve('scripts/pack-install.mjs')).href)};
-const options = ${JSON.stringify({ ...f.options, tag: 'v1.3.0', env: undefined })};
+const options = ${JSON.stringify({ ...f.options, tag: 'v' + version, env: undefined })};
 const point = process.argv[2], stop = () => process.kill(process.pid, 'SIGKILL');
 const {linkSync, renameSync, unlinkSync} = fs;
 fs.linkSync = (src, dst) => {
@@ -1818,17 +1860,21 @@ fs.unlinkSync = file => {
   if (point === 'undo' && file === ${JSON.stringify(files[4])}) stop();
 };
 const result = await installPack(options, {processes:()=>[], restartWatcher:async (_dir, _opts, release)=>{
-  if(point === 'undo' && release.version === '1.3.0') throw Error('watcher failed');
+  if(point === 'undo' && release.version === ${JSON.stringify(version)}) throw Error('stop after switch');
 }});
 console.log(JSON.stringify(result));process.exitCode=result.code;`);
   const interrupt = point => {
     const stopped = spawnSync(process.execPath, [runner, point], { env: f.env, encoding: 'utf8' });
+    if (point === 'resume') {
+      assert.equal(stopped.signal, null, stopped.stderr);
+      return JSON.parse(stopped.stdout);
+    }
     assert.equal(stopped.signal, 'SIGKILL', stopped.stdout + stopped.stderr);
-    const progress = read(f.progress('1.3.0'));
+    const progress = read(f.progress(version));
     assert.equal(progress.workbench.previous, prior);
     assert.equal(progress.pauseActive, true);
     assert.equal(progress.outcome, undefined);
-    const pack = read(f.ready).packRoot;
+    const pack = f.releases['v' + version].folder;
     const blocked = spawnSync(process.execPath, [path.join(pack, 'scripts/workbench-install.mjs')], {
       env: { ...f.env, HOME: f.home }, encoding: 'utf8',
     });
@@ -1836,9 +1882,44 @@ console.log(JSON.stringify(result));process.exitCode=result.code;`);
     assert.match(blocked.stderr, /установка ещё не завершена/);
     assert.equal(read(path.join(f.root, 'control.json')).halt, true);
   };
+  return interrupt;
+}
+
+function interruptLegacyUpgrade(f, prior) {
+  const next = releaseBundle(f, 'claude', '1.2.0');
+  const files = Object.values(next.roles).map(role => path.join(f.profiles[0], 'agents', role.name + '.md'));
+  const interrupt = interruptUpgrade(f, files, prior.toString(), '1.2.0');
+  interrupt('between');
+  assert.deepEqual(fs.readFileSync(f.ready), prior);
+  interrupt('switch');
+  assert.equal(read(f.ready).version, '1.2.0');
+  interrupt('undo');
+  assert.deepEqual(fs.readFileSync(f.ready), prior);
+  const restored = interrupt('resume');
+  assert.equal(restored.outcome, 'rolled-back', restored.reason);
+  assert.deepEqual(fs.readFileSync(f.ready), prior);
+}
+
+test('Workbench resumes across link and pointer crashes and an interrupted rollback removes only unedited creations', async t => {
+  const f = workbenchFixture(t);
+  assert.equal((await f.run()).outcome, 'installed');
+  const prior = fs.readFileSync(f.ready, 'utf8');
+  addRelease(f, '1.3.0');
+  const next = releaseBundle(f, 'claude', '1.3.0');
+  const files = Object.values(next.roles).map(role => path.join(f.profiles[0], 'agents', role.name + '.md'));
+  const shared = files[0], removed = files[1];
+  fs.writeFileSync(shared, Object.values(next.roles)[0].bytes);
+  const interrupt = interruptUpgrade(f, files, prior, '1.3.0');
   interrupt('between');
   assert.equal(fs.readFileSync(f.ready, 'utf8'), prior);
   assert.ok(!fs.existsSync(releaseBundle(f, 'claude-depot', '1.3.0').hook.path));
+  const second = path.join(f.profiles[1], 'agents');
+  fs.renameSync(second, second + '-saved');
+  fs.symlinkSync(path.join(f.profiles[0], 'agents'), second);
+  assert.match(interrupt('resume').reason, /изменилась папка агентов/);
+  assert.equal(fs.readFileSync(f.ready, 'utf8'), prior);
+  fs.unlinkSync(second);
+  fs.renameSync(second + '-saved', second);
   interrupt('switch');
   assert.equal(read(f.ready).version, '1.3.0');
   interrupt('undo');
@@ -1849,8 +1930,8 @@ console.log(JSON.stringify(result));process.exitCode=result.code;`);
   const replaced = path.join(f.tmp, 'user-copy');
   fs.renameSync(pending[1], replaced);
   fs.copyFileSync(replaced, pending[1]);
-  const result = spawnSync(process.execPath, [runner, 'resume'], { env: f.env, encoding: 'utf8' });
-  assert.equal(JSON.parse(result.stdout).outcome, 'rolled-back', result.stdout + result.stderr);
+  const result = interrupt('resume');
+  assert.equal(result.outcome, 'rolled-back', result.reason);
   assert.ok(read(f.progress('1.3.0')).pauseActive === false);
   assert.ok(fs.existsSync(shared));
   assert.ok(!fs.existsSync(removed));
@@ -2469,6 +2550,7 @@ console.log(JSON.stringify({ productRoot: values.product, version: '0.73.0', mod
   const legacy = await f.run({ tag: 'v0.73.0' });
   assert.equal(legacy.outcome, 'installed', legacy.reason);
   const prior = fs.readFileSync(f.ready);
+  interruptLegacyUpgrade(f, prior);
   const { profiles, products } = read(f.ready);
   assert.equal(products, undefined);
   assert.deepEqual(profiles, { claude: 'a'.repeat(64), 'claude-depot': 'b'.repeat(64) });

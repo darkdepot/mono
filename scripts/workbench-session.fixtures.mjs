@@ -228,7 +228,11 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
 
 test('any profile name: claude-work with agents linked to ~/.claude launches, a missing install is named plainly', t => {
   const f = fixture(t, 'claude-work', 'handoff', 'work', false, 'demo', undefined, { linkAgents: true });
-  assert.equal(ok(f.launch()).name, f.role.name);
+  const alias = path.join(f.env.HOME, 'home-alias');
+  fs.symlinkSync(f.env.HOME, alias);
+  f.env.CLAUDE_CONFIG_DIR = path.join(alias, '.claude-work');
+  const started = ok(f.launch());
+  assert.equal(started.name, f.role.name);
   assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
   assert.equal(ok(f.run([wb, 'product'])).product, 'demo');
   const resolver = path.join(pack, 'scripts/workbench-install.mjs');
@@ -238,16 +242,26 @@ test('any profile name: claude-work with agents linked to ~/.claude launches, a 
   f.action(use('own', linear + 'get_project', { query: project }), record);
   const neighbor = fs.readdirSync(path.dirname(f.definition('handoff')))
     .find(file => file.endsWith('-handoff.md') && file !== f.role.name + '.md').slice(0, -3);
+  f.parent[0] = listing([f.role.name, neighbor]);
+  f.sync();
+  refused(f.run([path.join(pack, 'scripts/agent-launch.mjs'), 'check', '--host', 'claude-code', '--role', 'stage-handoff',
+    '--config', f.file, '--name', neighbor, '--definition', path.join(path.dirname(started.definition), neighbor + '.md'),
+    '--session-started', started.started, ...f.before]), /роль|помощник|определение/, 1);
   f.parent[0] = listing([neighbor]);
   f.sync();
   refused(f.launch(), /точного имени/, 1);
   fs.rmSync(f.pointer);
+  write(path.join(f.shared, 'landing/install/v1.progress.json'), { outcome: 'installing' });
+  refused(f.hookRun(f.child.at(-1)), /на этой машине не установлен/);
   refused(f.run([resolver]), /на этой машине не установлен/, 1);
   refused(f.launch(), /на этой машине не установлен/, 1);
   const g = fixture(t, 'claude-work');
   g.env.CLAUDE_CONFIG_DIR = path.join(g.env.HOME, '.claude-other');
   fs.cpSync(path.join(g.env.HOME, '.claude-work'), g.env.CLAUDE_CONFIG_DIR, { recursive: true });
   refused(g.launch(), /не подготовлен для Workbench/, 1);
+  const extra = path.join(g.env.HOME, 'extra-cache');
+  fs.cpSync(pack, extra, { recursive: true });
+  refused(g.run([path.join(extra, 'scripts/workbench-install.mjs')]), /не подготовлен для Workbench/, 1);
 });
 
 test('unconfirmed cloud Figma blocks only its own role without exact operations', t => {
@@ -2023,8 +2037,11 @@ test('new private chats select the pinned clone, reject a neighboring project, a
   ok(original.launch());
   const agents = path.join(isolated, '.claude/agents');
   const modified = write(path.join(agents, fs.readdirSync(agents).find(n => n.startsWith('mono-demo-1-'))), 'my change');
+  const alias = path.join(isolated, '.claude-alias');
+  fs.symlinkSync(path.join(isolated, '.claude'), alias);
   ok(manage('cleanup'));
   ok(manage('cleanup'));
+  fs.unlinkSync(alias);
   assert.equal(fs.existsSync(pointer), false);
   assert.equal(fs.readdirSync(agents).length, 35);
   assert.equal(fs.readdirSync(path.join(isolated, '.claude-depot/agents')).length, 34);

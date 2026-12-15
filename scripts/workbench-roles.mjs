@@ -7,7 +7,7 @@ import { isNativeRoute } from './login-preflight.mjs';
 import { section } from './orchestrator/snapshot.mjs';
 import { QA_LINEAR_TOOLS } from './qa-publication.mjs';
 import { digest, isMain } from './runtime.mjs';
-import { DEFAULT_CONNECTORS, validProfile } from './workbench-profiles.mjs';
+import { DEFAULT_CONNECTORS, validProfile, NOT_INSTALLED } from './workbench-profiles.mjs';
 import { checkSettings } from './workbench-products.mjs';
 import { CONFIG_FILE, productId, readSettings } from './settings.mjs';
 
@@ -137,6 +137,7 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
   const pair = mode === 'work' ? read('scripts/workbench-pair.mjs')
     .replace('PAIR_READER_SHA256', sha256(read('scripts/workbench-install.mjs'))) : 'function verifyPair() {}\n';
   const guard = pair + read('scripts/workbench-hook.mjs')
+    .replace('MISSING_READY', mode === 'work' ? NOT_INSTALLED + '. Сверьте установку.' : 'Восстановите пробу.')
     .replace('WORKBENCH_MODULE_SHA256', sha256(read('scripts/workbench.mjs'))) +
     read('templates/stage-helper-hook.mjs').replace(/^#!.*\n/u, '');
   const policy = rules(connectors, mode);
@@ -166,6 +167,12 @@ export function buildWorkbenchRoles({ productRoot, profile, hookRoot, binding, m
       description = 'Приватная проверка Workbench только на чтение — ' + id;
       instructions = probeGuide + (helpers.length ? '\nДоступные помощники: ' + helpers.join(', ') : '');
       if (tools.includes('mcp__linear__get_project')) instructions += '\nРазрешено читать только ' + project + '. При другой цели остановись.';
+    } else if (id.endsWith('-web-scout')) {
+      const search = section(instructions, 'Как искать', true);
+      const query = 'select:' + mcp(connectors.exa, exaReads).join(',');
+      instructions = instructions.replace(search, search.replace(/^- [\s\S]*?(?=^- )/mu,
+        '- Если в каталоге есть обе операции Exa, загрузи их через ToolSearch запросом `' + query +
+        '`. Иначе используй WebSearch и WebFetch. Если нет поиска, скажи об этом.\n'));
     } else if (id.endsWith('-code-scout')) {
       description = 'Ищет в коде и возвращает этапу факты и пути для проверки истории.';
       instructions = instructions.replace(section(instructions, 'Как искать в коде', true), codeSearch);

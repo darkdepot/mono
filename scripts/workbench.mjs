@@ -12,7 +12,7 @@ import { userText, successfulHandback, verifyReadback, available, exactCall, hel
 import { formatQaPublication, qaPassFolder, readQaLaunch, checkWorkbenchPublication } from './qa-publication.mjs';
 import { isWrite, linearScope } from './workbench-linear.mjs';
 import { verifyWorkPair } from './workbench-install.mjs';
-import { agentsDir, NOT_INSTALLED, sessionProfile } from './workbench-profiles.mjs';
+import { agentsDir, NOT_INSTALLED, sessionDirectory, sessionProfile } from './workbench-profiles.mjs';
 import { CONFIG_FILE } from './settings.mjs';
 import { digest, isMain } from './runtime.mjs';
 
@@ -75,7 +75,9 @@ function uniqueDefinition(ctx, name) {
 
 function sessionContext(requested, probe = false, budget) {
   const cwd = fs.realpathSync('.');
-  const configDir = path.resolve(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'));
+  const readyFile = path.join(probe ? probeRoot : root, 'workbench/ready.json');
+  if (!probe) need(stat(readyFile), NOT_INSTALLED);
+  const configDir = sessionDirectory(home);
   const session = currentSession(configDir, cwd, budget, id => {
     need(validId(id) && (requested === undefined || requested === id) &&
       (!process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID === id), 'другая сессия Workbench');
@@ -88,8 +90,6 @@ function sessionContext(requested, probe = false, budget) {
   const main = timeline(rows, session, cwd);
   need([...main.tools].some(name => name.startsWith('mcp__linear__')), 'пропали инструменты Workbench');
   if (!probe) closedInstall();
-  const readyFile = path.join(probe ? probeRoot : root, 'workbench/ready.json');
-  if (!probe) need(stat(readyFile), NOT_INSTALLED);
   const ready = json(readyFile, started);
   const profile = sessionProfile(ready, fs.realpathSync(home), configDir);
   need(ready.packRoots[profile] === pack && ready.mode === (probe ? 'probe' : 'work'), 'не совпадает пакет');
