@@ -257,7 +257,7 @@ if (isMain(import.meta.url)) {
         console.log(JSON.stringify(await launchClaudeQa(identity, args, checkedState, budget)));
       } else if (command === 'launch-gpt') {
         for (const key of ['config', 'repo', 'expected', 'issue-file']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
-        console.log(JSON.stringify(await launchGptQa(identity, args)));
+        console.log(JSON.stringify(await launchGptQa(identity, args, budget)));
       } else if (command === 'verify-claude') {
         const launch = readQaLaunch({ ...identity, launchId: args['launch-id'] });
         if (!launch.agent) throw new Error(`qa (${launch.model}): запись запуска не относится к помощнику Claude`);

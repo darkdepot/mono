@@ -41,7 +41,7 @@ child.execFileSync = (bin, ...args) => {
     if (args[0].includes('pid=,command=')) return process.pid + ' node';
     return process.pid + ' 1 ' + process.pid + ' S 501 ' + start;
   }
-  if ((bin === 'ps' || bin === '/bin/ps') && args[0].includes('lstart=') && args[1].env.TZ === 'UTC') return 'Sun Dec 13 10:00:00 2026';
+  if ((bin === 'ps' || bin === '/bin/ps') && args[0].includes('lstart=') && args[1].env?.TZ === 'UTC') return 'Sun Dec 13 10:00:00 2026';
   if (bin !== '/bin/ps') return original(bin, ...args);
   if (args[0][1] === '98765001') return '98765002 claude';
   if (args[0][1] === '98765002') return '1 ' + process.env.HOME + '/Applications/Linear Coding Worker.app.df98a262-6d25-4d06-a84f-a4dac5fd1216.old/Contents/MacOS/linear-local-coding-worker';

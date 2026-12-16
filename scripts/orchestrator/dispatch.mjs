@@ -20,7 +20,8 @@ import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot } from '../idea-gate.mjs
 import { SCREEN_HOST_CONFLICT, screenHostConflict } from '../qa-recipe.mjs';
 import { qaRecipeSource } from '../qa-gate.mjs';
 import { orchestrationTools, overlayChoices, productId, readBaseConfig, withQaChoices, CHOICES_FILE } from '../settings.mjs';
-import { hostKind, processBudget } from '../workbench-host.mjs';
+import { home, hostKind, processBudget, beforeStateChange } from '../workbench-host.mjs';
+import { sessionDirectory } from '../workbench-profiles.mjs';
 import { sharedToolUrls } from '../transports/codex-cli.mjs';
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
@@ -137,6 +138,7 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   const attemptsFile = path.join(args.root, "attempts.json"), attempt = (fs.existsSync(attemptsFile) ? readJson(attemptsFile)[issue] ?? 0 : 0) + 1;
   if (unresolvedStartup(args.root, issue, attempt)) throw new Error("a refused Claude startup group is unverified; reconcile its process group and retained log before retry");
   const worktree = path.join(repo, ".worktrees", issue), branch = `mono/${issue.toLowerCase()}`;
+  const origin = beforeStateChange('dispatch', checkSnapshot && sessionDirectory(home), budget);
   fetchMain(repo);
   const base = git(repo, "rev-parse", "origin/main");
   const baseConfig = baseModelConfig(repo, base);
@@ -313,7 +315,7 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   };
   let launched;
   // The fresh owner read goes to the launch, never into spawn.json: a retry of the saved request reads comments again.
-  try { launched = await spawnWorker({ ...request, ...(issueOnly ? { ownerComments: args["owner-comments"], sourceComments: args["source-comments"] } : {}) }, { beforeStart, onRefusal, budget }); }
+  try { launched = await spawnWorker({ ...request, ...(issueOnly ? { ownerComments: args["owner-comments"], sourceComments: args["source-comments"] } : {}) }, { beforeStart, onRefusal, budget: origin }); }
   catch (error) { if (rollbackNote) error.message += `; ${rollbackNote}`; throw error; }
   const stamp = execFileSync("date", ["-u", "+%Y-%m-%dT%H:%M:%SZ"], { encoding: "utf8" }).trim();
   const fd = fs.openSync(path.join(args.root, "ledger.md"), "a");

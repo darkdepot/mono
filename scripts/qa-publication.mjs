@@ -4,7 +4,8 @@ import path from 'node:path';
 import { atomicJson, syncDir, tryDescriptorLock } from './runtime.mjs';
 import { QA_MARKER, reportCertificate, validateQaCertificate } from './qa-certificate.mjs';
 import { after } from './workbench.mjs';
-import { root as installerState, wbName } from './workbench-host.mjs';
+import { sessionDirectory } from './workbench-profiles.mjs';
+import { root as installerState, wbName, beforeStateChange, home } from './workbench-host.mjs';
 import { verifyClaudeQaPassLog } from './qa-claude-verification.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
 import { openPassReason } from './qa-progress.mjs';
@@ -192,6 +193,7 @@ function recordClaudeVerification(identity, launch, prior, agentId, log, budget)
   checkReportLaunch(report, launch);
   const open = openPassReason(root, issue, head, scope, bytes);
   need(!open, open);
+  if (wbName(launch.agent)) budget = beforeStateChange('QA', sessionDirectory(home), budget);
   clearConfirmation(paths.confirmation);
 
   const result = prior?.agentId && prior.agentId !== agentId
@@ -445,6 +447,7 @@ export function confirmQaPublication(input, budget) {
     try {
       const launch = readOptional(paths.launch);
       need(launch && launchId === launch.id, 'confirmation request names a different launch');
+      if (wbName(launch.agent)) budget = beforeStateChange('QA', sessionDirectory(home), budget);
       // Invalidate before reading new evidence. A failed or interrupted retry cannot leave stale proof.
       clearConfirmation(paths.confirmation);
       checkLaunch(launch, input, paths.dir);

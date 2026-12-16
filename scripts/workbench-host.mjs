@@ -110,19 +110,7 @@ function workerRead(read) {
   }
 }
 
-function checkInstance(worker, budget) {
-  if (worker.started !== startTime(worker.pid, budget) ||
-      worker.child && processLine(worker.child.pid, budget) !== worker.child.line) throw new WorkerFailure();
-}
-
-function signedWorker(pid, name, child, budget) {
-  const id = identifiers.get(name);
-  if (!id) throw new WorkerFailure();
-  const started = startTime(pid, budget);
-  if (!started) throw new WorkerFailure();
-  observe(budget, 'worker', JSON.stringify([pid, started, child?.pid, id]));
-  const target = String(pid);
-  command(budget, '/usr/bin/codesign', ['--verify', '-R=' + developer + ' and identifier "' + id + '"', target], readOptions);
+function signature(target, id, budget) {
   const display = command(budget, '/usr/bin/codesign', ['-dv', '--verbose=4', target], readOptions);
   const lines = display.split('\n');
   const field = key => {
@@ -132,11 +120,36 @@ function signedWorker(pid, name, child, budget) {
   const hash = field('CDHash');
   if (field('Identifier') !== id || field('TeamIdentifier') !== '7VZ2S3V9RV' || !/^[0-9a-f]{40}$/.test(hash))
     throw new WorkerFailure();
-  observe(budget, 'signature', hash);
-  return { pid, started, child, id, hash };
+  return hash;
 }
 
-function ancestors(chain, budget, session) {
+function checkInstance(worker, budget) {
+  if (worker.started !== startTime(worker.pid, budget) ||
+      signature(String(worker.pid), worker.id, budget) !== worker.hash) throw new WorkerFailure();
+  let pid = process.ppid;
+  for (const row of worker.chain) {
+    if (pid !== row.pid || processLine(pid, budget) !== row.line) throw new WorkerFailure();
+    pid = row.parent;
+  }
+  if (pid !== worker.pid || process.ppid !== (worker.chain[0]?.pid ?? worker.pid)) throw new WorkerFailure();
+}
+
+function signedWorker(pid, name, chain, budget) {
+  const id = identifiers.get(name);
+  if (!id) throw new WorkerFailure();
+  const started = startTime(pid, budget);
+  if (!started) throw new WorkerFailure();
+  observe(budget, 'worker', JSON.stringify([pid, started, chain.at(-1)?.pid, id]));
+  const target = String(pid);
+  const hash = signature(target, id, budget);
+  observe(budget, 'signature', hash);
+  // Bind the dynamic requirement to the exact image described above, even across exec.
+  const requirement = developer + ' and identifier "' + id + '" and cdhash H"' + hash + '"';
+  command(budget, '/usr/bin/codesign', ['--verify', '-R=' + requirement, target], readOptions);
+  return { pid, started, chain, id, hash };
+}
+
+function ancestors(chain, budget, session, cwd) {
   const run = command.bind(null, budget);
   let pid = process.ppid, unresolved;
   for (let i = 0; pid > 1 && i < 32; i++) {
@@ -145,6 +158,7 @@ function ancestors(chain, budget, session) {
     try { line = processLine(pid, budget); }
     catch (error) {
       if (error instanceof ProcessTimeout) throw error;
+      if (budget.candidate) throw new WorkerFailure();
       break;
     }
     const match = /^(\d+)\s+(.+)$/.exec(line);
@@ -153,10 +167,10 @@ function ancestors(chain, budget, session) {
     if (identifiers.has(name) || /\/Linear Coding Worker\.app(?:\.[^/]+\.old)?\/Contents\/MacOS\//.test(comm)) {
       budget.candidate = true;
       if (unresolved) throw unresolved;
-      return workerRead(() => signedWorker(pid, name, chain.at(-1), budget));
+      return workerRead(() => signedWorker(pid, name, chain, budget));
     }
     observe(budget, 'ps' + i, line);
-    let file = comm;
+    let file;
     if (process.platform === 'darwin') {
       try { file = executable(pid, comm, run); }
       catch (error) {
@@ -166,11 +180,13 @@ function ancestors(chain, budget, session) {
         unresolved ??= error;
       }
     }
-    observe(budget, 'file' + i, file);
-    chain.push({ pid, file, line });
+    if (file) observe(budget, 'file' + i, file);
+    chain.push({ pid, file: file ?? comm, line, parent: Number(match[1]) });
     pid = Number(match[1]);
   }
   if (budget.candidate) throw new WorkerFailure();
+  if (pid !== 1 && (session || inside(workerDir, cwd)))
+    throw new Error('не подтверждена цепочка процессов в рабочей папке Linear');
 }
 
 function identify(cwd, budget, configDir, checkSession) {
@@ -182,7 +198,7 @@ function identify(cwd, budget, configDir, checkSession) {
       // A retry, journal poll or subsequent launch check must revalidate it.
       const selected = budget.selected;
       budget.selected = undefined;
-      const worker = selected ?? ancestors(chain, budget, configDir !== undefined);
+      const worker = selected ?? ancestors(chain, budget, configDir !== undefined, cwd);
       if (configDir === undefined) {
         if (worker) workerRead(() => checkInstance(worker, budget));
         budget.selected = worker;
@@ -201,8 +217,31 @@ function identify(cwd, budget, configDir, checkSession) {
   }
 }
 
+// Dispatch and QA complete process reads before their first state change.
+// Only the nested checks of that operation can reuse this in-memory result.
+class CheckedOrigin {
+  constructor(cwd, kind, configDir, session) {
+    Object.assign(this, { cwd, kind, configDir, session });
+    Object.freeze(this);
+  }
+}
+
+export function beforeStateChange(role, configDir, budget = processBudget()) {
+  const cwd = fs.realpathSync('.');
+  const kind = hostKind(role, budget);
+  if ((kind === 'workbench') !== !!configDir) throw new WorkerFailure(role);
+  try {
+    const session = configDir && currentSession(configDir, cwd, budget);
+    return new CheckedOrigin(cwd, kind, configDir, session);
+  } catch (error) { throw diagnostic(role, error); }
+}
+
 export function hostKind(role, budget = processBudget()) {
   const cwd = fs.realpathSync('.');
+  if (budget instanceof CheckedOrigin) {
+    if (budget.cwd !== cwd) throw new WorkerFailure(role);
+    return budget.kind;
+  }
   let origin;
   try { origin = identify(cwd, budget); }
   catch (error) { throw diagnostic(role, error); }
@@ -219,13 +258,19 @@ export function hostKind(role, budget = processBudget()) {
 // in the current profile and rule out PID reuse, including after a restart.
 export function currentSession(configDir, cwd, budget = processBudget(), checkSession) {
   if (!configDir) throw new Error('нет профиля Claude');
+  if (budget instanceof CheckedOrigin) {
+    if (budget.cwd !== cwd || budget.configDir !== configDir || !budget.session) throw new WorkerFailure();
+    checkSession?.(budget.session);
+    return budget.session;
+  }
   return identify(cwd, budget, configDir, checkSession);
 }
 
 function registration(worker, configDir, cwd, budget, checkSession) {
   if (!worker) throw new Error('не подтверждён процесс Linear Coding Worker');
-  if (!worker.child) throw new WorkerFailure();
-  const { pid } = worker.child;
+  const child = worker.chain.at(-1);
+  if (!child) throw new WorkerFailure();
+  const { pid } = child;
   const file = path.join(configDir, 'sessions', pid + '.json');
   if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() || fs.realpathSync(file) !== file)
     throw new Error('нет регистрации сессии процесса Claude');
