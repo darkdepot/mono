@@ -2,6 +2,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { registeredCheckout } from './workbench-products.mjs';
 import { digest, readStartEpoch } from './runtime.mjs';
 
 export const home = os.homedir();
@@ -149,6 +150,19 @@ function signedWorker(pid, name, chain, budget) {
   return { pid, started, chain, id, hash };
 }
 
+function requiresOrigin(cwd) {
+  if (inside(workerDir, cwd)) return true;
+  for (const dir of [root, probeRoot]) {
+    const file = path.join(dir, 'workbench/ready.json');
+    try {
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!stat) continue;
+      if (!stat.isFile() || registeredCheckout(JSON.parse(fs.readFileSync(file, 'utf8')), cwd)) return true;
+    } catch { return true; } // Unknown registration cannot justify a fallback.
+  }
+  return false;
+}
+
 function ancestors(chain, budget, session, cwd) {
   const run = command.bind(null, budget);
   let pid = process.ppid, unresolved;
@@ -177,7 +191,7 @@ function ancestors(chain, budget, session, cwd) {
         // A terminal higher up can still prove CLI origin. Never hand a
         // partial chain to registration when host selection finds a worker.
         if (session) throw error;
-        unresolved ??= error;
+        if (!unresolved || error instanceof ProcessTimeout) unresolved = error;
       }
     }
     if (file) observe(budget, 'file' + i, file);
@@ -185,7 +199,8 @@ function ancestors(chain, budget, session, cwd) {
     pid = Number(match[1]);
   }
   if (budget.candidate) throw new WorkerFailure();
-  if (pid !== 1 && (session || inside(workerDir, cwd)))
+  if (unresolved instanceof ProcessTimeout && !otherHost(chain)) throw unresolved;
+  if (pid !== 1 && (session || requiresOrigin(cwd)))
     throw new Error('не подтверждена цепочка процессов в рабочей папке Linear');
 }
 
@@ -211,7 +226,7 @@ function identify(cwd, budget, configDir, checkSession) {
         budget.retried = true;
         continue;
       }
-      if (!budget.candidate && configDir === undefined && !inside(workerDir, cwd)) return { chain };
+      if (!budget.candidate && configDir === undefined && !requiresOrigin(cwd)) return { chain };
       throw error;
     }
   }
@@ -236,6 +251,13 @@ export function beforeStateChange(role, configDir, budget = processBudget()) {
   } catch (error) { throw diagnostic(role, error); }
 }
 
+function otherHost(rows) {
+  const chain = rows.map(row => row.file);
+  if (chain.some(file => /\/(?:Claude|Claude Desktop)\.app\/Contents\/MacOS\/Claude$/.test(file))) return 'desktop';
+  if (chain.some(file => /\/(?:Terminal|iTerm2|WezTerm|Ghostty)\.app\/Contents\/MacOS\/(?:Terminal|iTerm2|wezterm-gui|ghostty)$/.test(file) ||
+    file === '/usr/bin/login' || /^\/(?:opt\/homebrew|usr\/local|usr)\/(?:Cellar\/tmux\/[\w.]+\/)?bin\/tmux$/.test(file))) return 'cli';
+}
+
 export function hostKind(role, budget = processBudget()) {
   const cwd = fs.realpathSync('.');
   if (budget instanceof CheckedOrigin) {
@@ -246,10 +268,8 @@ export function hostKind(role, budget = processBudget()) {
   try { origin = identify(cwd, budget); }
   catch (error) { throw diagnostic(role, error); }
   if (origin.worker) return 'workbench';
-  const chain = origin.chain.map(row => row.file);
-  if (chain.some(file => /\/(?:Claude|Claude Desktop)\.app\/Contents\/MacOS\/Claude$/.test(file))) return 'desktop';
-  if (chain.some(file => /\/(?:Terminal|iTerm2|WezTerm|Ghostty)\.app\/Contents\/MacOS\/(?:Terminal|iTerm2|wezterm-gui|ghostty)$/.test(file) ||
-    file === '/usr/bin/login' || /^\/(?:opt\/homebrew|usr\/local|usr)\/(?:Cellar\/tmux\/[\w.]+\/)?bin\/tmux$/.test(file))) return 'cli';
+  const other = otherHost(origin.chain);
+  if (other) return other;
   if (inside(workerDir, cwd)) throw new Error('неизвестен источник запуска в рабочей папке Linear');
   return 'legacy';
 }

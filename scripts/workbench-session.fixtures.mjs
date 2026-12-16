@@ -10,6 +10,7 @@ import { execFile, spawnSync } from 'node:child_process';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs';
+import { collectorLock } from './review-rounds.mjs';
 import { writeWatcherFixture } from './plugin-fixture.mjs';
 import { digest } from './runtime.mjs';
 import { fixtureProduct, registryPath, fixtureGitEnv, workerProcessStub } from './fixtures/workbench.mjs';
@@ -79,10 +80,10 @@ const listing = addedTypes => ({ type: 'attachment', attachment: { type: 'agent_
 const original = content => ({ type: 'user', rowSource: 'recorded', message: { content } });
 const notice = content => ({ type: 'user', rowSource: 'harness', isMeta: true, message: { content } });
 
-function fixture(t, profile, id = 'handoff', mode = 'work', create = false, product = 'demo', targets, { linkAgents = false, dispatch = false } = {}) {
+function fixture(t, profile, id = 'handoff', mode = 'work', create = false, product = 'demo', targets, { linkAgents = false, dispatch = false, outside = false } = {}) {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono809-')));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-  const cwd = path.join(home, '.linear/local-coding-worker/worktrees/mono');
+  const cwd = path.join(home, outside ? 'registered' : '.linear/local-coding-worker/worktrees/mono');
   const shared = mode === 'probe' ? path.join(home, '.mono-agent-workflow/workbench-probes', digest(pack))
     : path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
   const pointer = path.join(shared, 'workbench/ready.json');
@@ -1427,6 +1428,38 @@ test('repeated timeout, ordinary errors and changed identity refuse the operatio
   }
 });
 
+test('registered checkout and linked tree outside the Linear folder refuse partial ancestry before QA state-write', t => {
+  const f = fixture(t, 'claude', 'qa', 'work', false, 'demo', undefined, { outside: true });
+  const linked = path.join(f.env.HOME, 'linked');
+  const git = spawnSync('git', ['-C', f.cwd, 'worktree', 'add', '--detach', linked], { env: fixtureGitEnv, encoding: 'utf8' });
+  assert.equal(git.status, 0, git.stderr);
+  const file = write(path.join(f.env.HOME, 'state.json'), { tasks: {}, projects: {} });
+  for (const cwd of [f.cwd, linked]) {
+    for (const error of ['EIO', 'ETIMEDOUT']) {
+      const step = { comm: '/Applications/Claude.app/Contents/MacOS/Claude', timeout: 'worker', error };
+      processTable(f, [step, step]);
+      const run = spawnSync(process.execPath, [path.join(pack, 'scripts/orchestrator/qa.mjs'), 'state-write',
+        '--root', f.root, '--file', file, '--expect', '0'], { cwd, env: f.env, encoding: 'utf8' });
+      refused(run, error === 'EIO' ? /цепочка процессов/ : /тайм-аут.*ps.*Не повторяйте действие вслепую/, 1);
+      assert.equal(fs.existsSync(path.join(f.root, 'qa/state.json')), false);
+    }
+  }
+});
+
+test('short Desktop and terminal names retry lsof and preserve its timeout without a worker', t => {
+  const f = fixture(t, 'claude');
+  for (const [comm, file, kind] of [['Claude', '/Applications/Claude.app/Contents/MacOS/Claude', 'desktop'],
+    ['Terminal', '/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal', 'cli']]) {
+    const step = { comm, file, workerPid: '1' };
+    const slow = { ...step, timeout: 'lsof' };
+    const trace = processTable(f, [slow, step]);
+    assert.equal(f.run([wb, 'host']).stdout.trim(), kind);
+    assert.equal(trace().at(-1).pass, 2);
+    processTable(f, [slow, slow]);
+    refused(f.run([wb, 'host']), /тайм-аут.*lsof.*Не повторяйте действие вслепую/, 1);
+  }
+});
+
 test('origin distinguishes Desktop and terminal in the worker directory, and fails closed when unclear', t => {
   const f = fixture(t, 'claude');
   const host = () => f.run([wb, 'host']);
@@ -2345,9 +2378,7 @@ test('Workbench preserves second voice and rejects scout host overrides, foreign
   refused(f.launch(), /demo.*handoff.*цель/, 1);
 });
 
-test('full dispatch, spawn and resume use the signed .old worker before changing state', t => {
-  // Stop the fixture collector before the fixture removes its registry.
-  t.after(() => command('collector', 'stop', '--issue', task.id, '--attempt', '1', '--root', f.root));
+test('full dispatch, spawn and resume use the signed .old worker before changing state', async t => {
   const f = fixture(t, 'claude', 'qa', 'work', false, 'demo', undefined, { dispatch: true });
   const home = f.env.HOME;
   const snapshot = path.join(home, 'snapshot');
@@ -2374,7 +2405,21 @@ test('full dispatch, spawn and resume use the signed .old worker before changing
   git('branch', '-M', 'main');
   // Keep the registered remote intact, but fetch only from the local fixture.
   executable('git', 'for arg do case "$arg" in fetch) exec /usr/bin/git fetch . +refs/heads/main:refs/remotes/origin/main;; ls-remote) exit 0;; esac; done\nexec /usr/bin/git "$@"');
-  executable('ps', 'for arg do if [[ "$arg" == -axo ]]; then echo "$PPID 1 $PPID S $UID fixture-start"; exit; fi; done\necho fixture-start');
+  const lock = collectorLock(f.root, task.id, 1);
+  // The detached collector remains visible to the next command's lock check.
+  fs.chmodSync(write(path.join(bin, 'ps'), '#!' + process.execPath + '\n' + `
+const fs = require('node:fs');
+const lock = ${JSON.stringify(lock)};
+if (!process.argv.includes('-axo')) console.log('fixture-start');
+else {
+  const pids = new Set([process.ppid]);
+  if (fs.existsSync(lock)) {
+    const { pid } = JSON.parse(fs.readFileSync(lock));
+    try { process.kill(pid, 0); pids.add(pid); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+  }
+  for (const pid of pids) console.log(pid + ' 1 ' + pid + ' S ' + process.getuid() + ' fixture-start');
+}
+`), 0o700);
   executable('codex', 'echo \'{"type":"thread.started","thread_id":"fixture-thread"}\'');
   Object.assign(f.env, { PATH: bin + path.delimiter + f.env.PATH, GIT_ALLOW_PROTOCOL: 'file',
     MONO_CODEX_PROBE_BIN: path.join(import.meta.dirname, 'test-fixtures/fake-codex-linear.mjs'),
@@ -2395,23 +2440,41 @@ test('full dispatch, spawn and resume use the signed .old worker before changing
   assert.equal(fs.existsSync(path.join(f.cwd, '.worktrees')), false);
   assert.deepEqual(JSON.parse(fs.readFileSync(registry)), {});
   f.env.NODE_OPTIONS = stub;
-  const launched = ok(dispatch());
-  assert.equal(launched.attempt, 1);
-  const before = fs.readFileSync(registry);
-  const entry = JSON.parse(before)[task.id];
-  assert.equal(entry.thread_id, 'fixture-thread');
-  const request = write(path.join(home, 'resume.json'), { root: f.root, issue: task.id,
-    resumeFile: write(path.join(home, 'resume.md'), 'Fixture resume') });
-  const resume = () => command('resume', '--request', request);
-  processTable(f, [{ host: oldWorker }, { host: oldWorker }, { host: oldWorker, invalid: true }]);
-  refused(resume(), /Workbench, resume\. Не удалось подтвердить подпись/, 1);
-  assert.deepEqual(fs.readFileSync(registry), before);
-  f.env.NODE_OPTIONS = stub;
-  ok(resume());
-  const resumed = JSON.parse(fs.readFileSync(registry))[task.id];
-  assert.equal(resumed.thread_id, entry.thread_id);
-  assert.equal(resumed.attempt, 1);
-  assert.notEqual(resumed.pid, entry.pid);
+  try {
+    const launched = ok(dispatch());
+    assert.equal(launched.attempt, 1);
+    assert.equal(launched.collector.status, 'running', launched.collector.reason);
+    const before = fs.readFileSync(registry);
+    const entry = JSON.parse(before)[task.id];
+    assert.equal(entry.thread_id, 'fixture-thread');
+    const request = write(path.join(home, 'resume.json'), { root: f.root, issue: task.id,
+      resumeFile: write(path.join(home, 'resume.md'), 'Fixture resume') });
+    const resume = () => command('resume', '--request', request);
+    processTable(f, [{ host: oldWorker }, { host: oldWorker }, { host: oldWorker, invalid: true }]);
+    refused(resume(), /Workbench, resume\. Не удалось подтвердить подпись/, 1);
+    assert.deepEqual(fs.readFileSync(registry), before);
+    f.env.NODE_OPTIONS = stub;
+    const continued = ok(resume());
+    assert.equal(continued.collector.pid, launched.collector.pid);
+    const resumed = JSON.parse(fs.readFileSync(registry))[task.id];
+    assert.equal(resumed.thread_id, entry.thread_id);
+    assert.equal(resumed.attempt, 1);
+    assert.notEqual(resumed.pid, entry.pid);
+  } finally {
+    f.env.NODE_OPTIONS = stub;
+    if (fs.existsSync(lock)) {
+      const stopped = ok(command('collector', 'stop', '--issue', task.id, '--attempt', '1', '--root', f.root));
+      assert.equal(stopped.status, 'stopping');
+      const until = Date.now() + 5000;
+      while (Date.now() < until) {
+        try { process.kill(stopped.pid, 0); }
+        catch (error) { if (error.code === 'ESRCH') break; throw error; }
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      assert.throws(() => process.kill(stopped.pid, 0), { code: 'ESRCH' });
+      assert.equal(fs.existsSync(lock), false);
+    }
+  }
 });
 
 test('Workbench binds dispatch and QA refresh to the current issue even with a shared team key', t => {

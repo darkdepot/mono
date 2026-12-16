@@ -175,14 +175,27 @@ export function registrations(file, mode = 'work') {
   return entries;
 }
 
-export function selectProduct(ready, cwd) {
+function checkoutMatches(ready, cwd, allowMissing = false) {
   let common;
   let matches = ready.products.filter(row => row.binding.checkouts.some(copy => copy.dir === cwd));
   if (!matches.length) {
+    if (allowMissing && !fs.lstatSync(path.join(cwd, '.git'), { throwIfNoEntry: false })?.isFile()) return { matches };
     try { common = worktreeOwner(cwd); }
     catch { throw new Error('Workbench: нет регистрации или обратной ссылки Git для ' + cwd); }
     matches = ready.products.filter(row => row.binding.checkouts.some(copy => isDeepStrictEqual(copy.common, common)));
   }
+  return { matches, common };
+}
+
+// A partial process table can never establish Desktop/CLI in a Workbench
+// checkout. This check can only refuse fallback, never authorize a product.
+export function registeredCheckout(ready, cwd) {
+  if (!ready.products) return ready.productRoot === cwd;
+  return checkoutMatches(ready, cwd, true).matches.length > 0;
+}
+
+export function selectProduct(ready, cwd) {
+  const { matches, common } = checkoutMatches(ready, cwd);
   requireProduct(matches.length === 1, 'нет единственной регистрации рабочей папки ' + cwd);
   const selected = matches[0];
   checkProduct(selected.binding, cwd, ready.mode, common);
