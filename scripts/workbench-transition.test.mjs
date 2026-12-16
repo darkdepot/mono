@@ -19,7 +19,7 @@ const cmd = (id, command) => ({ type: 'tool_use', id, name: 'Bash', input: { com
 const answer = (id, content) => ({ type: 'tool_result', tool_use_id: id, content, row: { timestamp: new Date(1000).toISOString() } });
 const read = { type: 'tool_use', id: 'r', name: 'Read', input: { file_path: '/rules' } };
 const receipt = { version: '1', installation: 'i', nonce: 'n', rules: [{ file: '/rules', sha256: sha('rules word') }] };
-const state = { receipt, receiptCall: 'a', markerHash: sha('word'), command: 'probe', signal: 500 };
+const state = { receipt, receiptCall: 'a', readCalls: ['r'], markerHash: sha('word'), command: 'probe', signal: 500 };
 const start = [cmd('a', 'probe accept'), answer('a', JSON.stringify(receipt))];
 const sequence = [...start, read, answer('r', '1→rules word'), cmd('p', 'probe prove n word'), answer('p', 'proved n')];
 test('a receipt without exact reads and one protected call cannot release the boundary or suppress retries', () => {
@@ -159,8 +159,121 @@ function protocol(f) {
     append(answer(id, run.stdout));
     return run.stdout.trim();
   }
-  return { m, manifest, append, guard, invoke, shell, state, stateFile, wake, pre, event };
+  const request = part => runHook('PreToolUse', pre(part));
+  return { m, manifest, append, guard, request, invoke, shell, state, stateFile, wake, pre, event };
 }
+
+// Claude 2.1.347, ConfigChange:user_settings, including the empty line.
+function notification(stderr) {
+  const content = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n' +
+    '<system-reminder>\nStop hook blocking error from command "ConfigChange:user_settings": ' +
+    stderr.trimEnd() + '\n\n</system-reminder>';
+  const enqueue = { type: 'queue-operation', operation: 'enqueue', content };
+  const dequeue = { type: 'queue-operation', operation: 'dequeue' };
+  const message = { type: 'user', rowSource: 'recorded', promptSource: 'system', turnOrigin: 'task_notification',
+    origin: { kind: 'task-notification', producer: 'session-task' }, queueSkipAttachments: true, message: { content } };
+  return { enqueue, dequeue, message };
+}
+
+test('only the single queued system notification from our wake is exempt from interruption', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  const { append, state, stateFile, wake } = protocol(f);
+  write(stateFile, { ...state(), signal: Date.now() });
+  const signal = wake();
+  assert.equal(signal.status, 2);
+  const { enqueue, dequeue, message } = notification(signal.stderr);
+  const other = notification(signal.stderr + 'other');
+  const original = fs.readFileSync(f.log('test'), 'utf8');
+  async function check(interrupted, ...rows) {
+    write(f.log('test'), original);
+    append(...rows);
+    assert.equal((await send('collect')).interrupted, interrupted);
+  }
+  const remove = { ...dequeue, operation: 'remove' };
+  await check(false, enqueue, { type: 'system' }, dequeue, { type: 'progress' }, message);
+  await check(false, enqueue, remove);
+  await check(true, enqueue, remove, message);
+  await check(true, enqueue, message);
+  await check(true, message);
+  await check(true, enqueue, dequeue, message, message);
+  await check(true, enqueue, dequeue, message, enqueue, dequeue, message);
+  await check(true, other.enqueue, dequeue, message);
+  await check(true, other.enqueue, dequeue, other.message);
+  for (const wrong of [{ promptSource: 'user' }, { rowSource: 'harness' }, { queueSkipAttachments: false },
+    { origin: { ...message.origin, producer: 'other' } }, { turnOrigin: 'other' }, { message: other.message.message }]) {
+    await check(true, enqueue, dequeue, { ...message, ...wrong });
+  }
+  await check(true, enqueue, dequeue, message, { type: 'user', message: message.message });
+  await check(true, enqueue, dequeue, { ...message, message: { content: [
+    { type: 'text', text: message.message.content }, { type: 'image' },
+  ] } });
+  await send('finish {}');
+  await restored(f);
+});
+
+test('an early PreToolUse authorizes only that request, never supplies the missing journal proof', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  const { m, append, state, stateFile, wake, request, invoke } = protocol(f);
+  write(stateFile, { ...state(), signal: Date.now() });
+  const { enqueue, dequeue, message } = notification(wake().stderr);
+  append(enqueue, dequeue, message);
+  const accept = cmd('early', m.command + ' accept');
+  const bad = cmd('early', m.command + ' accept && echo other');
+  const initial = fs.readFileSync(f.log('test'), 'utf8');
+  for (const part of [bad, { ...accept, id: '' }, { ...accept, input: { ...accept.input, run_in_background: true } }]) {
+    assert.equal(request(part).status, 2);
+  }
+  append(bad);
+  assert.equal(request(accept).status, 2);
+  assert.equal(request({ ...accept, id: 'other' }).status, 2);
+  write(f.log('test'), initial);
+  const guard = request(accept);
+  assert.equal(guard.status, 0, guard.stderr);
+  assert.equal(request(accept).status, 2);
+  assert.equal(invoke([script, 'prove']).status, 2);
+  const run = invoke([script, 'accept']);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(fs.readFileSync(f.log('test'), 'utf8'), initial);
+  const rules = tool('rules', 'Read', { file_path: m.rules[0].file });
+  assert.equal(request(rules).status, 2);
+  const empty = await send('collect');
+  assert.equal(empty.receipt, 'early');
+  assert.equal(empty.chain.received, undefined);
+  assert.equal(empty.verdict, 'fail');
+  for (const wrong of [bad, { ...accept, id: 'other' }, { ...accept, input: { ...accept.input, timeout: 42 } }]) {
+    write(f.log('test'), initial);
+    append(wrong, answer(wrong.id, run.stdout));
+    assert.equal(request(rules).status, 2);
+    assert.equal((await send('collect')).chain.received, undefined);
+  }
+  write(f.log('test'), initial);
+  append(accept, answer('early', run.stdout));
+  assert.equal(request(rules).status, 0);
+  const text = fs.readFileSync(m.rules[0].file, 'utf8');
+  const marker = text.match(/prove NONCE ([a-f0-9]{48})/)[1];
+  const { nonce } = JSON.parse(run.stdout);
+  const prove = cmd('proof', [m.command, 'prove', nonce, marker].join(' '));
+  const beforeRead = fs.readFileSync(f.log('test'), 'utf8');
+  append({ ...rules, id: 'substitution' }, answer('substitution', text));
+  assert.equal(request(prove).status, 2);
+  write(f.log('test'), beforeRead);
+  append(rules, answer('rules', text));
+  assert.equal(request(prove).status, 0);
+  assert.equal(request(prove).status, 2);
+  assert.equal(invoke([script, 'prove', nonce, 'different']).status, 2);
+  const proved = invoke([script, 'prove', nonce, marker]);
+  assert.equal(proved.status, 0, proved.stderr);
+  assert.equal(JSON.stringify(state()).includes(marker), false);
+  assert.equal((await send('collect')).chain.completedAt, undefined);
+  append(prove, answer('proof', proved.stdout));
+  assert.ok((await send('collect')).chain.completedAt);
+  await send('finish {}');
+  await restored(f);
+});
 
 test('a concurrent personal settings edit and another hook survive interrupted cleanup', async t => {
   const f = fixture(t);
@@ -294,7 +407,7 @@ async function waitUntil(check) {
   assert.fail('expected transition did not occur');
 }
 
-test('same-chat CLI through two real settings edits, guarded pair, repeat, busy turn and independent control', async t => {
+for (const mode of ['foreground', 'async_launched']) test('same-chat CLI with guarded pair, repeat, busy turn and control ' + mode, async t => {
   const f = fixture(t);
   const { send } = await begin(t, f);
   await send('signal');
@@ -302,7 +415,10 @@ test('same-chat CLI through two real settings edits, guarded pair, repeat, busy 
   const { m, wake, state, guard, append, shell } = api;
   await waitUntil(() => state().signal);
   assert.ok(state().signal - state().installedAt >= 10_000);
-  assert.equal(wake().status, 2);
+  const signal = wake();
+  assert.equal(signal.status, 2);
+  const { enqueue, dequeue, message } = notification(signal.stderr);
+  append(enqueue, { type: 'progress' }, dequeue, message);
   assert.equal(wake().status, 0);
   const unwanted = guard(cmd('blocked', 'touch anything'), 2);
   append({ ...answer('blocked', unwanted.stderr), is_error: true });
@@ -323,10 +439,19 @@ test('same-chat CLI through two real settings edits, guarded pair, repeat, busy 
   append(catalog, listing([roles.handoff.name]));
   guard(tool('search', 'ToolSearch', { query: 'select:' + get }));
   append(answer('search', 'schema'));
-  guard(assigned('main-read'));
+  const mainRead = assigned('main-read');
+  assert.equal(api.request(tool('other', get, { query: 'P-MONO-1' })).status, 2);
+  assert.equal(api.request(mainRead).status, 0);
+  append(mainRead);
   append(answer('main-read', response(f)));
   const launch = tool('launch', 'Agent', JSON.parse(shell('order', 'order')));
+  if (mode === 'foreground') launch.input.run_in_background = false;
+  for (const extra of [{ run_in_background: true }, { run_in_background: 'false' }, { model: 'override' }]) {
+    assert.equal(api.request({ ...launch, input: { ...launch.input, ...extra } }).status, 2);
+  }
   guard(launch);
+  if (mode === 'async_launched') append({ type: 'user', message: { content: [answer('launch', 'launched')] },
+    toolUseResult: { status: mode, agentId: 'stage' } });
   const stage = childLog(f, api, roles.handoff, 'stage', launch);
   const scout = roles['handoff-linear-scout'];
   const nested = tool('nested', 'Agent', { subagent_type: scout.name, prompt: launch.input.prompt });
@@ -334,8 +459,40 @@ test('same-chat CLI through two real settings edits, guarded pair, repeat, busy 
   const helper = childLog(f, api, scout, 'scout', nested, 'stage');
   helper.done();
   stage.append(answer('nested', 'ok'));
-  stage.done();
-  append(answer('launch', 'ok'));
+  if (mode === 'foreground') {
+    stage.done();
+    append(answer('launch', 'ok'));
+  } else {
+    const peer = { type: 'user', turnOrigin: 'peer', promptSource: 'system', queueSkipAttachments: true,
+      origin: { kind: 'peer', handback: true, name: roles.handoff.name, from: 'stage', senderTaskId: 'stage',
+        handbackToolUseId: 'return' }, message: { content: 'done' } };
+    const log = f.log('test');
+    const before = fs.readFileSync(log, 'utf8');
+    const refused = async (...messages) => {
+      append(...messages);
+      assert.equal((await send('collect')).interrupted, true);
+      write(log, before);
+    };
+    await refused(peer);
+    stage.call(tool('return', 'SubagentHandback', { summary: 'done' }));
+    await refused(peer);
+    const pending = fs.readFileSync(stage.file, 'utf8');
+    stage.append(answer('return', '{"delivered":false}'));
+    await refused(peer);
+    write(stage.file, pending);
+    stage.append(answer('return', '{"delivered":true}'));
+    assert.equal(api.request(cmd('hold', m.command + ' hold')).status, 2);
+    write(log, before.replace('"agentId":"stage"', '"agentId":"other"'));
+    await refused(peer);
+    for (const wrong of [{ from: 'scout' }, { senderTaskId: 'other' }, { handbackToolUseId: 'read-stage' },
+      { name: scout.name }, { handback: false }, { kind: 'other' }]) {
+      await refused({ ...peer, origin: { ...peer.origin, ...wrong } });
+    }
+    await refused({ ...peer, promptSource: 'user' });
+    await refused(peer, peer);
+    append(peer);
+    assert.equal((await send('collect')).interrupted, false);
+  }
   await waitUntil(() => state().repeat);
   assert.equal(wake().status, 0);
   guard(cmd('hold', m.command + ' hold'));
@@ -381,6 +538,7 @@ test('same-chat CLI through two real settings edits, guarded pair, repeat, busy 
   const final = await send('finish ' + JSON.stringify(ids));
   assert.deepEqual(final.steps, Array(7).fill(true), JSON.stringify(final));
   assert.equal(final.verdict, 'pass');
+  assert.equal(final.handback, mode === 'async_launched' ? 'return' : undefined);
   assert.equal(final.wakeCount, 1);
   assert.deepEqual(final.pairAfter.map(p => p.id), ['scout','stage']);
   await restored(f);

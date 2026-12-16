@@ -15,11 +15,11 @@ export function bash(call, command) {
     Object.keys(call.input).every(k => ['command', 'description', 'timeout'].includes(k));
 }
 
-export function issue(m, state, call) {
-  if (!state.signal || !state.wakes.length || state.acceptCall !== call.id || state.receipt ||
-      !bash(call, m.command + ' accept') || Date.now() - state.signal >= 60_000)
+export function issue(m, state, id) {
+  if (!state.signal || !state.wakes.length || state.acceptCall !== id || state.receipt ||
+      Date.now() - state.signal >= 60_000)
     throw new Error('нет допуска к принятию');
-  state.receiptCall = call.id;
+  state.receiptCall = id;
   state.issuedAt = Date.now();
   state.receipt = { version: m.version, installation: m.installation, rules: m.rules, nonce: randomBytes(24).toString('hex') };
   return state.receipt;
@@ -49,7 +49,7 @@ export function adoption(s, events) {
   chain.received = result.tool_use_id;
   for (const rule of s.receipt.rules) {
     const call = events[i++];
-    if (!reading(call, rule)) return chain;
+    if (!reading(call, rule) || call.id !== s.readCalls?.[chain.reads.length]) return chain;
     const response = reply(call.id);
     if (!response) return chain;
     const text = response.row?.toolUseResult?.file?.content ??

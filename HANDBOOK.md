@@ -2628,7 +2628,9 @@ Mono registration for `darkdepot/mono`, team `MONO` in `darkdepot`, and the
 verified read-only target `P-MONO-414` (`b99a8e08-71b8-4e1a-b27a-6b7c3223cef0`).
 Check the team UUID and target privately in Linear. Start two dedicated Mono
 Workbench chats before any preparation. Exclude the six acceptance chats and
-the separate 0.75.0 case. Keep the control idle throughout.
+the separate 0.75.0 case. Keep both processes live and the control idle
+throughout. If the control unloads, repeat with a live pair. A host
+rejected by the installed checks cannot serve as evidence.
 
 1. Record both Workbench IDs, Claude session IDs and physical session directories.
    In the initial test assignment have the chat run exactly
@@ -2671,6 +2673,14 @@ the separate 0.75.0 case. Keep the control idle throughout.
    60 seconds of the second edit. The supervisor repeats the edit after
    adoption, then signals during the long step. The next call must receive
    a refusal and return its challenge in the same turn.
+   Workbench can deliver `PreToolUse` before logging the call. The hook checks
+   the exact request immediately. The next step requires the recorded call
+   with the same ID, tool and arguments and its result. Never supply missing
+   rows. An issued receipt alone leaves the boundary in place.
+   Only a matching queued and delivered system wake counts as the probe's
+   notification. A removed queue entry needs no reply. For an asynchronous
+   Handoff, check the launch receipt, role and successful `SubagentHandback`
+   against the peer event. A replay or unrelated message fails the probe.
 5. Type `collect` for private evidence. Without final IDs this cannot pass.
    Independently read both ID pairs again in Workbench and Claude. Type
    `collect {"test":{"claude":"test-session","workbench":"test-chat"},"control":{"claude":"control-session","workbench":"control-chat"}}`
