@@ -2620,6 +2620,81 @@ When done, or after interrupted preparation, outside chats run
 Cleanup revokes readiness first and removes only recorded files with
 matching identity and bytes. Retain personal edits for explicit recovery.
 
+### First transition in an open Mono chat
+
+Only the host orchestrator runs this experiment. Keep the working installation
+and both original transcripts intact. Use the primary Claude profile, a private
+Mono registration for `darkdepot/mono`, team `MONO` in `darkdepot`, and the
+verified read-only target `P-MONO-414` (`b99a8e08-71b8-4e1a-b27a-6b7c3223cef0`).
+Check the team UUID and target privately in Linear. Start two dedicated Mono
+Workbench chats before any preparation. Exclude the six acceptance chats and
+the separate 0.75.0 case. Keep the control idle throughout.
+
+1. Record both Workbench IDs, Claude session IDs and physical session directories.
+   In the initial test assignment have the chat run exactly
+   `node '/absolute/installed/pack/scripts/workbench-install.mjs'` once from
+   its registered checkout, substituting the actual path. Check its successful
+   result against the installed path. Have it wait for the private signal.
+   Record the current role, version and working pointer outside the chat.
+   Let both turns finish. From now on send no messages, reloads or commands
+   to either chat. Never change timestamps, copy histories or substitute IDs.
+2. Outside Workbench, verify the PR head and extract its trusted Git archive
+   to a fresh private directory under `~/.mono-agent-workflow/workbench-probes/`.
+   Keep this source read-only and available through cleanup. Set `pack` to
+   that directory. Use physical paths. Prepare the private input file outside
+   the archive, replacing every example value with the measured values.
+
+   ```json
+   {
+     "registry": "/private/probe/products.json",
+     "installed": "/absolute/installed/pack",
+     "test": {"claude":"test-session","workbench":"test-chat","cwd":"/registered/mono-test"},
+     "control": {"claude":"control-session","workbench":"control-chat","cwd":"/registered/mono-control"}
+   }
+   ```
+
+3. Keep the terminal open with
+   `node "$pack/scripts/workbench-transition.mjs" prepare "$input"`.
+   Check both file-time refusals and the old path comparison (exit 0).
+   The isolated copy runs the installed equality test from
+   [Before every write](references/workbench.md#before-every-write-and-delegation).
+   Its original pack comes from the successful command in this test chat.
+   Only the current path comes from the private pointer. The candidate contains
+   a fresh rule and a checked admission module. Two temporary `mono--trial-`
+   definitions use the Handoff and Linear scout routes.
+4. Type `signal` in that terminal. Check that the same comparison now exits 1.
+   The supervisor adds its own user settings hooks, waits ten seconds and
+   changes its entry again. Leave both chats alone. The test chat must issue
+   the receipt, read the listed rules, prove the fresh value, then read the
+   target and launch the pair. Pending adoption can trigger at most one wake
+   per interval starting at 0, 15 and 30 seconds. Adoption must finish within
+   60 seconds of the second edit. The supervisor repeats the edit after
+   adoption, then signals during the long step. The next call must receive
+   a refusal and return its challenge in the same turn.
+5. Type `collect` for private evidence. Without final IDs this cannot pass.
+   Independently read both ID pairs again in Workbench and Claude. Type
+   `collect {"test":{"claude":"test-session","workbench":"test-chat"},"control":{"claude":"control-session","workbench":"control-chat"}}`
+   with the observed IDs on one line. Use `finish` with the same JSON to
+   recompute the verdict and close. Check all seven ordered steps, the
+   two old check results, call IDs, receipt and completed chain separately,
+   elapsed time, wake count, both agents' names, models, efforts, versions
+   and target reads. The control must have zero new rows.
+6. On finish, EOF, interruption, loss of the foreground process or ten-minute
+   expiry the detached supervisor restores settings and removes the recorded
+   probe files. Verify both settings entries and both definitions are gone,
+   other edits remain and the working pointer is unchanged. For repeat cleanup
+   run `node "$pack/scripts/workbench-transition.mjs" cleanup` from the same
+   archive. Retain any edited definitions for explicit reconciliation.
+   Remove the operator's archive and input only after checking cleanup.
+
+Record “Живой прогон” in the Issue with the head, U1 steps, U13, primary
+evidence and cleanup. Keep transcripts, settings, marker and personal data
+private. Silence, a new message, a receipt alone, an unproven old refusal
+or a changed ID fails the experiment. Stop dependent work. The orchestrator
+chooses another channel and repeats the proof in a dedicated pair.
+
+### Installed role checks
+
 Repeat after installation without `--probe` with the verified installed pack in fresh
 private chats, reading only the same preassigned project per product.
 Pass the exact project key for the query and the expected UUID to both

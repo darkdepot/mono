@@ -1,0 +1,86 @@
+// This file is copied into the read-only candidate. No profile or host imports.
+import { createHash, randomBytes } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+
+export const sha = text => createHash('sha256').update(text).digest('hex');
+export function resultText(event) {
+  const body = event?.content;
+  if (typeof body === 'string') return body.trim();
+  if (body?.length === 1 && body[0].type === 'text') return body[0].text.trim();
+  return '';
+}
+
+export function bash(call, command) {
+  return call?.name === 'Bash' && call.input.command === command &&
+    Object.keys(call.input).every(k => ['command', 'description', 'timeout'].includes(k));
+}
+
+export function issue(m, state, call) {
+  if (!state.signal || !state.wakes.length || state.acceptCall !== call.id || state.receipt ||
+      !bash(call, m.command + ' accept') || Date.now() - state.signal >= 60_000)
+    throw new Error('нет допуска к принятию');
+  state.receiptCall = call.id;
+  state.issuedAt = Date.now();
+  state.receipt = { version: m.version, installation: m.installation, rules: m.rules, nonce: randomBytes(24).toString('hex') };
+  return state.receipt;
+}
+
+function marked(s, call) {
+  const prefix = s.command + ' prove ' + s.receipt.nonce + ' ';
+  const value = call?.input?.command;
+  return typeof value === 'string' && bash(call, value) && value.startsWith(prefix) &&
+    sha(value.slice(prefix.length)) === s.markerHash;
+}
+
+// Events come from timeline() after the pre-switch cursor. Keep only ids,
+// times and hashes. A failed or pending result never advances the chain.
+export function adoption(s, events) {
+  const chain = { issued: s.receiptCall, issuedAt: s.issuedAt, reads: [] };
+  if (!s.receipt) return chain;
+  const first = events.findIndex(e => e.id === s.receiptCall);
+  if (first < 0 || !bash(events[first], s.command + ' accept')) return chain;
+  let i = first + 1;
+  const reply = id => {
+    const e = events[i++];
+    return e?.tool_use_id === id && !e.is_error ? e : null;
+  };
+  const result = reply(s.receiptCall);
+  if (!result || resultText(result) !== JSON.stringify(s.receipt)) return chain;
+  chain.received = result.tool_use_id;
+  for (const rule of s.receipt.rules) {
+    const call = events[i++];
+    if (!reading(call, rule)) return chain;
+    const response = reply(call.id);
+    if (!response) return chain;
+    const text = response.row?.toolUseResult?.file?.content ??
+      resultText(response).replace(/^\s*\d+→/gmu, '');
+    if (sha(text) !== rule.sha256) return chain;
+    chain.reads.push({ call: call.id, ...rule });
+  }
+  chain.ready = true;
+  const call = events[i++];
+  if (!s.protectedCall || call?.id !== s.protectedCall || !marked(s, call)) return chain;
+  chain.protected = call.id;
+  const response = reply(call.id);
+  const end = Date.parse(response?.row.timestamp);
+  if (s.proved && response && resultText(response) === 'proved ' + s.receipt.nonce &&
+      s.issuedAt >= s.signal && end >= s.issuedAt && end - s.signal <= 60_000) chain.completedAt = end;
+  return chain;
+}
+
+function reading(call, rule) {
+  return rule && call?.name === 'Read' && isDeepStrictEqual(call.input, { file_path: rule.file });
+}
+
+export function allowed(s, events, call) {
+  if (!s.receipt) return !s.acceptCall && bash(call, s.command + ' accept');
+  const chain = adoption(s, events);
+  if (!chain.received || s.protectedCall) return false;
+  if (chain.ready) return marked(s, call);
+  return !!reading(call, s.receipt.rules[chain.reads.length]);
+}
+
+export function wakeSlot(s, events, now) {
+  if (!s.signal || now < s.signal || now - s.signal >= 60_000 || adoption(s, events).completedAt) return null;
+  return Math.min(2, Math.floor((now - s.signal) / 15_000));
+}

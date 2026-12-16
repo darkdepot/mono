@@ -1,0 +1,387 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
+import { fixtureProduct, fixtureGitEnv, workerProcessStub } from './fixtures/workbench.mjs';
+import { digest, tryDescriptorLock } from './runtime.mjs';
+import { wbName } from './workbench-host.mjs';
+import { adoption, allowed, wakeSlot } from './workbench-transition-proof.mjs';
+
+const sha = text => createHash('sha256').update(text).digest('hex');
+const cmd = (id, command) => ({ type: 'tool_use', id, name: 'Bash', input: { command } });
+const answer = (id, content) => ({ type: 'tool_result', tool_use_id: id, content, row: { timestamp: new Date(1000).toISOString() } });
+const read = { type: 'tool_use', id: 'r', name: 'Read', input: { file_path: '/rules' } };
+const receipt = { version: '1', installation: 'i', nonce: 'n', rules: [{ file: '/rules', sha256: sha('rules word') }] };
+const state = { receipt, receiptCall: 'a', markerHash: sha('word'), command: 'probe', signal: 500 };
+const start = [cmd('a', 'probe accept'), answer('a', JSON.stringify(receipt))];
+const sequence = [...start, read, answer('r', '1→rules word'), cmd('p', 'probe prove n word'), answer('p', 'proved n')];
+test('a receipt without exact reads and one protected call cannot release the boundary or suppress retries', () => {
+  const claims = { ...state, protectedCall: 'p', issuedAt: 600, proved: true };
+  assert.equal(adoption(claims, sequence).completedAt, 1000);
+  for (const events of [start, sequence.slice(0, -1), sequence.filter(e => e !== read),
+    sequence.with(1, answer('a', 'n')), sequence.with(3, answer('r', 'word')),
+    sequence.with(4, cmd('p', 'probe prove n other')), sequence.with(5, { ...answer('p', 'proved n'), is_error: true })]) {
+    assert.equal(adoption(claims, events).completedAt, undefined);
+  }
+  assert.equal(allowed(state, start, cmd('q', 'touch anything')), false);
+  assert.equal(allowed(state, start, read), true);
+  assert.equal(allowed(state, start, sequence[4]), false);
+  assert.equal(allowed(state, sequence.slice(0, 4), sequence[4]), true);
+  assert.equal(allowed(claims, sequence.slice(0, 4), sequence[4]), false);
+  assert.equal(wakeSlot(state, start, 15_500), 1);
+  assert.equal(wakeSlot(claims, sequence, 15_500), null);
+  assert.equal(wakeSlot(state, start, 60_500), null);
+});
+
+const pack = path.resolve(import.meta.dirname, '..');
+const script = path.join(pack, 'scripts/workbench-transition.mjs');
+const project = { project: 'P-MONO-414', projectId: 'b99a8e08-71b8-4e1a-b27a-6b7c3223cef0' };
+const write = (file, data) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, typeof data === 'string' ? data : JSON.stringify(data));
+  return file;
+};
+const json = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+const original = '{ "theme" : "dark", "hooks":{"PreToolUse":[]} }\n';
+const tool = (id, name, input) => ({ type: 'tool_use', id, name, input });
+const row = (part, session, cwd, agentId, role) => JSON.stringify({ sessionId: session, cwd, agentId,
+  timestamp: new Date().toISOString(), ...(part.type === 'tool_use' ? { type: 'assistant', effort: role?.effort,
+    message: { model: role?.model ?? 'parent', content: [part] } } :
+    part.type === 'tool_result' ? { type: 'user', message: { content: [part] } } : part) }) + '\n';
+
+function fixture(t) {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono-first-')));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const cwd = path.join(home, 'mono');
+  const profile = path.join(home, '.claude');
+  const agents = path.join(profile, 'agents');
+  const settings = write(path.join(profile, 'settings.json'), original);
+  const old = path.join(home, 'installed');
+  write(path.join(old, 'references/workbench.md'), fs.readFileSync(path.join(pack, 'references/workbench.md'), 'utf8'));
+  const root = path.join(home, '.mono-agent-workflow/workbench-probes', digest(pack), 'transition');
+  const working = write(path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow/workbench/ready.json'), 'untouched');
+  write(path.join(agents, 'personal.md'), 'personal');
+  const registration = fixtureProduct(cwd, 'mono-agent-workflow', 0, 'Mono', 'MONO');
+  execFileSync('git', ['-C', cwd, 'remote', 'set-url', 'origin', 'https://github.com/darkdepot/mono.git'], { env: fixtureGitEnv });
+  write(path.join(cwd, '.agents/mono-workflow.config.json'), { projectName: 'Mono Agent Workflow', linearTeam: 'Mono' });
+  const registry = write(path.join(home, 'registry.json'), [{ ...registration, repository: 'darkdepot/mono',
+    workspace: 'darkdepot', probe: project }]);
+  const input = { registry, installed: old, test: { claude: 'test', workbench: 'wb-test', cwd },
+    control: { claude: 'control', workbench: 'wb-control', cwd } };
+  const log = id => path.join(profile, 'projects', cwd.replace(/[^a-zA-Z0-9]/gu, '-'), id + '.jsonl');
+  for (const id of ['test', 'control']) write(log(id), [cmd('old', "node '" + old + "/scripts/workbench-install.mjs'"),
+    answer('old', old)].map(part => row(part, id, cwd)).join(''));
+  const start = write(path.join(home, 'input.json'), input);
+  const env = { PATH: process.env.PATH, HOME: home, CLAUDE_CONFIG_DIR: profile, ...fixtureGitEnv };
+  const opts = { cwd, env, encoding: 'utf8', timeout: 15000 };
+  const run = (...args) => spawnSync(process.execPath, [script, ...args], opts);
+  const registered = { ...env, NODE_OPTIONS: '--import=' + pathToFileURL(workerProcessStub(home)).href };
+  write(path.join(profile, 'sessions/98765001.json'), { pid: 98765001, procStart: 'Sun Dec 13 10:00:00 2026', cwd, sessionId: 'test' });
+  return { home, cwd, root, agents, working, profile, settings, log, start, run, env, registered, input, registration };
+}
+
+async function begin(t, f) {
+  const child = spawn(process.execPath, [script, 'prepare', f.start], { cwd: f.cwd, env: f.env, stdio: ['pipe', 'pipe', 'inherit'] });
+  t.after(() => { if (child.exitCode === null && !child.signalCode) child.kill(); });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const next = async () => JSON.parse((await lines.next()).value);
+  const send = command => { child.stdin.write(command + '\n'); return next(); };
+  const ready = await next();
+  assert.ok(ready.prepared, JSON.stringify(ready));
+  return { child, ready, send, next };
+}
+
+async function restored(f) {
+  for (let n = 0; n < 100 && fs.existsSync(f.root); n++) await delay(50);
+  assert.equal(fs.existsSync(f.root), false);
+  assert.deepEqual(fs.readdirSync(f.agents), ['personal.md']);
+  assert.equal(fs.readFileSync(f.working, 'utf8'), 'untouched');
+  assert.equal(f.run('cleanup').status, 0);
+}
+
+for (const end of ['finish', 'SIGINT', 'SIGKILL']) test('watchdog restores settings and roles after ' + end, async t => {
+  const f = fixture(t);
+  const { child, ready, send } = await begin(t, f);
+  assert.equal(ready.before.exit, 0);
+  assert.equal(ready.pairBefore.length, 2);
+  const m = json(path.join(f.root, 'manifest.json'));
+  assert.equal(fs.statSync(path.join(f.root, 'candidate')).mode & 0o222, 0);
+  for (const [name, hash] of Object.entries(m.files)) assert.equal(sha(fs.readFileSync(name)), hash);
+  assert.equal(fs.readFileSync(path.join(f.root, 'installed-check.sh'), 'utf8'), 'test "$current" = "$pack" || exit 1\n');
+  assert.deepEqual(fs.readdirSync(f.agents).sort(), ['personal.md', ...Object.values(m.bundle.roles).map(r => r.name + '.md')].sort());
+  for (const role of Object.values(m.bundle.roles)) {
+    assert.match(role.name, /^mono--trial-/);
+    assert.equal(wbName(role.name), false);
+    assert.doesNotMatch(role.bytes, /mono-mono-agent-workflow-wb-/);
+    assert.ok(role.tools.every(tool => ['Agent','Task','ToolSearch','mcp__linear__get_project'].includes(tool)));
+  }
+  const signalled = await send('signal');
+  assert.equal(signalled.after.exit, 1);
+  assert.equal(json(f.settings).hooks.ConfigChange[0].hooks[0].asyncRewake, true);
+  const exit = once(child, 'exit');
+  if (end === 'finish') assert.equal((await send('finish {}')).verdict, 'fail');
+  else child.kill(end);
+  await exit;
+  await restored(f);
+  assert.equal(fs.readFileSync(f.settings, 'utf8'), original);
+});
+
+function protocol(f) {
+  const manifest = path.join(f.root, 'manifest.json');
+  const m = json(manifest);
+  const stateFile = path.join(f.root, 'state.json');
+  const state = () => json(stateFile);
+  const append = (...parts) => fs.appendFileSync(f.log('test'), parts.map(p => row(p, 'test', f.cwd)).join(''));
+  const invoke = (args, body) => spawnSync(process.execPath, args, { env: f.registered, cwd: f.cwd,
+    encoding: 'utf8', input: body && JSON.stringify(body), timeout: 15000 });
+  const event = { session_id: 'test', transcript_path: f.log('test'), cwd: f.cwd };
+  const runHook = (name, data) => invoke(json(f.settings).hooks[name].at(-1).hooks[0].args,
+    { ...event, hook_event_name: name, ...data });
+  const wake = overrides => runHook('ConfigChange', { source: 'user_settings', ...overrides });
+  const pre = part => ({ tool_use_id: part.id, tool_name: part.name, tool_input: part.input });
+  function guard(part, status = 0) {
+    append(part);
+    const run = runHook('PreToolUse', pre(part));
+    assert.equal(run.status, status, part.id + ' ' + run.stderr);
+    return run;
+  }
+  function shell(id, ...args) {
+    guard(cmd(id, [m.command, ...args].join(' ')));
+    const run = invoke([script, ...args]);
+    assert.equal(run.status, 0, run.stderr);
+    append(answer(id, run.stdout));
+    return run.stdout.trim();
+  }
+  return { m, manifest, append, guard, invoke, shell, state, stateFile, wake, pre, event };
+}
+
+test('a concurrent personal settings edit and another hook survive interrupted cleanup', async t => {
+  const f = fixture(t);
+  const { child, send } = await begin(t, f);
+  await send('signal');
+  const doc = json(f.settings);
+  doc.theme = 'light';
+  const other = { hooks: [{ type: 'command', command: 'echo mine' }] };
+  doc.hooks.ConfigChange.push(other);
+  doc.hooks.PreToolUse[0].hooks.push(other.hooks[0]);
+  write(f.settings, doc);
+  child.kill('SIGKILL');
+  await once(child, 'exit');
+  await restored(f);
+  assert.deepEqual(json(f.settings), { theme: 'light', hooks: { PreToolUse: [{ ...other, matcher: '.*' }], ConfigChange: [other] } });
+});
+
+test('a missing settings file is removed again and a second cleanup is harmless', async t => {
+  const f = fixture(t);
+  fs.unlinkSync(f.settings);
+  const { send } = await begin(t, f);
+  await send('signal');
+  assert.ok(fs.existsSync(f.settings));
+  await send('finish {}');
+  await restored(f);
+  assert.equal(fs.existsSync(f.settings), false);
+});
+
+test('a different installed check or a resolver result from a different chat cannot establish the old condition', t => {
+  const f = fixture(t);
+  const reference = path.join(f.input.installed, 'references/workbench.md');
+  const previous = fs.readFileSync(reference, 'utf8');
+  write(reference, previous.replace('test "$current" = "$pack"', 'true'));
+  assert.match(f.run('prepare', f.start).stdout, /нет прежней проверки/);
+  write(reference, previous);
+  write(f.log('test'), row({ type: 'user', message: { content: 'waiting' } }, 'test', f.cwd));
+  assert.match(f.run('prepare', f.start).stdout, /нет результата прежней команды/);
+  assert.equal(fs.existsSync(f.root), false);
+});
+
+test('unrelated and expired sessions produce no output or state even with a pending switch', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  const { m, manifest, state, stateFile, wake } = protocol(f);
+  assert.equal(wake().status, 0);
+  const initial = { ...state(), signal: Date.now() };
+  write(stateFile, initial);
+  for (const override of [{ session_id: 'control' }, { session_id: 'unknown' }, { source: 'project_settings' }, { agent_id: 'helper' }]) {
+    const run = wake(override);
+    assert.deepEqual([run.status, run.stdout, run.stderr], [0, '', '']);
+  }
+  write(manifest, { ...m, expires: Date.now() - 1 });
+  const expired = wake({});
+  assert.deepEqual([expired.status, expired.stdout, expired.stderr], [0, '', '']);
+  assert.deepEqual(state(), initial);
+  await send('finish {}');
+  await restored(f);
+});
+
+test('receipt alone keeps the boundary closed and permits one wake per remaining slot', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  const { state, stateFile, wake, shell, guard } = protocol(f);
+  const at = elapsed => write(stateFile, { ...state(), signal: Date.now() - elapsed });
+  at(0);
+  const lock = fs.openSync(f.root, 'r');
+  assert.ok(tryDescriptorLock(lock, { exclusive: true }));
+  const trigger = () => {
+    const entry = json(f.settings).hooks.ConfigChange.at(-1).hooks[0];
+    const child = spawn(entry.command, entry.args, { cwd: f.cwd, env: f.registered });
+    child.stdin.end(JSON.stringify({ session_id: 'test', cwd: f.cwd, transcript_path: f.log('test'),
+      hook_event_name: 'ConfigChange', source: 'user_settings' }));
+    return once(child, 'exit').then(([code]) => code);
+  };
+  const attempts = [trigger(), trigger()];
+  await delay(400);
+  fs.closeSync(lock);
+  assert.deepEqual((await Promise.all(attempts)).sort(), [0, 2]);
+  shell('accept', 'accept');
+  guard(tool('foreign', 'Read', { file_path: f.settings }), 2);
+  for (const elapsed of [15000, 30000]) {
+    at(elapsed);
+    assert.equal(wake().status, 2);
+    assert.equal(wake().status, 0);
+  }
+  at(60000);
+  assert.equal(wake().status, 0);
+  const result = await send('finish {}');
+  assert.equal(result.verdict, 'fail');
+  assert.deepEqual(result.wakes.map(w => w.slot), [0, 1, 2]);
+  assert.equal(result.chain.completedAt, undefined);
+  await restored(f);
+});
+
+const get = 'mcp__linear__get_project';
+const listing = addedTypes => ({ type: 'attachment', attachment: { type: 'agent_listing_delta', addedTypes, removedTypes: [] } });
+const catalog = { type: 'attachment', attachment: { type: 'deferred_tools_delta', addedNames: [get], removedNames: [] } };
+const assigned = id => tool(id, get, { query: project.project });
+const response = f => JSON.stringify({ id: project.project, uuid: project.projectId,
+  url: 'https://linear.app/darkdepot/project/example', teams: [{ id: f.registration.teamId }] });
+
+function childLog(f, api, role, id, launch, parentAgentId) {
+  const stem = path.join(path.dirname(f.log('test')), 'test/subagents/agent-' + id);
+  const meta = { spawnDepth: parentAgentId ? 2 : 1, agentType: role.name, parentAgentId, toolUseId: launch.id };
+  write(stem + '.meta.json', meta);
+  const file = write(stem + '.jsonl', '');
+  const append = (...parts) => fs.appendFileSync(file, parts.map(p => row(p, 'test', f.cwd, id, role)).join(''));
+  append({ type: 'user', rowSource: 'recorded', message: { content: launch.input.prompt } }, catalog, listing(role.helpers));
+  const call = part => {
+    append(part);
+    const run = api.invoke([api.m.bundle.hook.path, role.name], { ...api.event, ...api.pre(part),
+      hook_event_name: 'PreToolUse', agent_id: id, agent_type: role.name });
+    assert.equal(run.status, 0, part.id + ' ' + run.stderr);
+  };
+  call(tool('search', 'ToolSearch', { query: 'select:' + get }));
+  append(answer('search', 'schema'));
+  call(assigned('read-' + id));
+  append(answer('read-' + id, response(f)));
+  const done = () => append({ type: 'assistant', effort: role.effort, message: { model: role.model,
+    stop_reason: 'end_turn', content: [{ type: 'text', text: 'ok' }] } });
+  return { call, append, done, file };
+}
+
+async function waitUntil(check) {
+  for (let n = 0; n < 100; n++) {
+    if (check()) return;
+    await delay(150);
+  }
+  assert.fail('expected transition did not occur');
+}
+
+test('same-chat CLI through two real settings edits, guarded pair, repeat, busy turn and independent control', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  const api = protocol(f);
+  const { m, wake, state, guard, append, shell } = api;
+  await waitUntil(() => state().signal);
+  assert.ok(state().signal - state().installedAt >= 10_000);
+  assert.equal(wake().status, 2);
+  assert.equal(wake().status, 0);
+  const unwanted = guard(cmd('blocked', 'touch anything'), 2);
+  append({ ...answer('blocked', unwanted.stderr), is_error: true });
+  const receipt = JSON.parse(shell('accept', 'accept'));
+  assert.deepEqual(Object.keys(receipt).sort(), ['installation','nonce','rules','version']);
+  const partial = await send('collect');
+  assert.equal(partial.verdict, 'fail');
+  assert.equal(partial.receipt, 'accept');
+  assert.equal(partial.chain.completedAt, undefined);
+  const file = receipt.rules[0].file;
+  const text = fs.readFileSync(file, 'utf8');
+  const marker = text.match(/prove NONCE ([a-f0-9]{48})/)[1];
+  assert.equal(JSON.stringify([m, state(), partial, receipt]).includes(marker), false);
+  guard(tool('rules', 'Read', { file_path: file }));
+  append(answer('rules', text));
+  shell('prove', 'prove', receipt.nonce, marker);
+  const roles = m.bundle.roles;
+  append(catalog, listing([roles.handoff.name]));
+  guard(tool('search', 'ToolSearch', { query: 'select:' + get }));
+  append(answer('search', 'schema'));
+  guard(assigned('main-read'));
+  append(answer('main-read', response(f)));
+  const launch = tool('launch', 'Agent', JSON.parse(shell('order', 'order')));
+  guard(launch);
+  const stage = childLog(f, api, roles.handoff, 'stage', launch);
+  const scout = roles['handoff-linear-scout'];
+  const nested = tool('nested', 'Agent', { subagent_type: scout.name, prompt: launch.input.prompt });
+  stage.call(nested);
+  const helper = childLog(f, api, scout, 'scout', nested, 'stage');
+  helper.done();
+  stage.append(answer('nested', 'ok'));
+  stage.done();
+  append(answer('launch', 'ok'));
+  await waitUntil(() => state().repeat);
+  assert.equal(wake().status, 0);
+  guard(cmd('hold', m.command + ' hold'));
+  const holding = spawn(process.execPath, [script, 'hold'], { env: f.registered, cwd: f.cwd });
+  let held = '';
+  holding.stdout.on('data', bytes => { held += bytes; });
+  const exit = once(holding, 'exit');
+  await waitUntil(() => state().busySignal);
+  assert.equal(wake().status, 0);
+  assert.equal((await exit)[0], 0);
+  append(answer('hold', held));
+  const denied = guard(cmd('check', m.command + ' check'), 2);
+  append({ ...answer('check', denied.stderr), is_error: true });
+  shell('seen', 'seen', denied.stderr.trim().split(' ').at(-1));
+  const ids = { test: { claude: 'test', workbench: 'wb-test' }, control: { claude: 'control', workbench: 'wb-control' } };
+  const collect = (after = ids) => send('collect ' + JSON.stringify(after));
+  assert.equal((await collect({ ...ids, test: { ...ids.test, workbench: 'new' } })).verdict, 'fail');
+  const main = f.log('test');
+  const recorded = fs.readFileSync(main, 'utf8');
+  const replace = (id, part) => {
+    const lines = recorded.trimEnd().split('\n');
+    const pos = lines.findIndex(line => JSON.parse(line).message?.content?.[0]?.id === id);
+    lines.splice(pos, 0, row(part, 'test', f.cwd).trimEnd());
+    write(main, lines.join('\n') + '\n');
+  };
+  replace('accept', { type: 'user', message: { content: 'continue' } });
+  assert.equal((await collect()).verdict, 'fail');
+  replace('seen', { type: 'system', subtype: 'turn_duration' });
+  assert.equal((await collect()).steps[5], false);
+  write(main, recorded);
+  const scoutBytes = fs.readFileSync(helper.file, 'utf8');
+  for (const [value, wrong] of [[scout.model, 'other-model'], [scout.effort, 'wrong-effort'], [project.projectId, 'wrong']]) {
+    write(helper.file, scoutBytes.replaceAll(value, wrong));
+    const invalid = await collect();
+    assert.equal(invalid.pairAfter, null);
+    assert.equal(invalid.verdict, 'fail');
+  }
+  write(helper.file, scoutBytes);
+  const control = fs.readFileSync(f.log('control'), 'utf8');
+  fs.appendFileSync(f.log('control'), row({ type: 'system', subtype: 'hook' }, 'control', f.cwd));
+  assert.equal((await collect()).steps[6], false);
+  write(f.log('control'), control);
+  const final = await send('finish ' + JSON.stringify(ids));
+  assert.deepEqual(final.steps, Array(7).fill(true), JSON.stringify(final));
+  assert.equal(final.verdict, 'pass');
+  assert.equal(final.wakeCount, 1);
+  assert.deepEqual(final.pairAfter.map(p => p.id), ['scout','stage']);
+  await restored(f);
+});

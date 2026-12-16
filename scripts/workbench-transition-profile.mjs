@@ -1,0 +1,350 @@
+// The supervisor is the only writer of profile settings. Keep shared files
+// under the installer's inode journal, and private state in a fresh directory.
+import fs from 'node:fs';
+import path from 'node:path';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { isDeepStrictEqual } from 'node:util';
+import { atomicJson, durableDirectory, tryDescriptorLock } from './runtime.mjs';
+import { home, probeRoot, hostKind } from './workbench-host.mjs';
+import { sessionDirectory } from './workbench-profiles.mjs';
+import { pinAgents, publishProbe } from './workbench-install.mjs';
+import { registrations, selectProduct } from './workbench-products.mjs';
+import { buildWorkbenchRoles, rolePrefix } from './workbench-roles.mjs';
+import { sessionTranscript } from './agent-launch.mjs';
+import { timeline, need } from './workbench-log.mjs';
+import { uniqueDefinition } from './workbench.mjs';
+
+export const root = path.join(probeRoot, 'transition');
+export const pack = path.resolve(import.meta.dirname, '..');
+export const script = path.join(pack, 'scripts/workbench-transition.mjs');
+export const configDir = path.join(home, '.claude');
+const settings = path.join(configDir, 'settings.json');
+const location = { home, root, file: path.join(root, 'workbench/ready.json') };
+const pointer = path.join(root, 'active.json');
+const manifest = path.join(root, 'manifest.json');
+const state = path.join(root, 'state.json');
+const condition = path.join(root, 'installed-check.sh');
+const candidate = path.join(root, 'candidate');
+const rules = path.join(candidate, 'rules.md');
+const proof = path.join(candidate, 'workbench-transition-proof.mjs');
+const versionFile = path.join(candidate, 'VERSION');
+const backup = path.join(root, 'settings.before');
+const sha = text => createHash('sha256').update(text).digest('hex');
+const target = { project: 'P-MONO-414', projectId: 'b99a8e08-71b8-4e1a-b27a-6b7c3223cef0' };
+const quote = word => "'" + word.replaceAll("'", "'\\''") + "'";
+const stat = file => fs.lstatSync(file, { throwIfNoEntry: false });
+export function read(file) {
+  need(stat(file)?.isFile() && fs.realpathSync(file) === file, 'нужен обычный файл');
+  return fs.readFileSync(file, 'utf8');
+}
+const json = file => JSON.parse(read(file));
+export const load = () => json(manifest);
+export const progress = () => json(state);
+export const save = value => atomicJson(state, value);
+export const exists = () => !!stat(manifest);
+
+export function locked(action) {
+  const fd = fs.openSync(root, 'r');
+  try {
+    // The supervisor can be publishing the repeat while the role command
+    // starts. Serialize the state reads too, never replay an action on EBUSY.
+    const deadline = performance.now() + 2500;
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    while (!tryDescriptorLock(fd, { exclusive: true })) {
+      need(performance.now() < deadline, 'проба занята');
+      Atomics.wait(wait, 0, 0, 30);
+    }
+    return action();
+  } finally { fs.closeSync(fd); }
+}
+
+function directory(dir) {
+  if (dir !== home) {
+    need(dir.startsWith(home + '/'), 'путь вне HOME');
+    directory(path.dirname(dir));
+  }
+  if (stat(dir)) need(stat(dir).isDirectory() && fs.realpathSync(dir) === dir, 'подмена папки');
+}
+
+function session({ claude, workbench, cwd }, binding) {
+  need([claude, workbench].every(id => typeof id === 'string' && /^[\w-]+$/.test(id)), 'нужны оба ID');
+  selectProduct({ mode: 'probe', products: [{ binding }] }, cwd);
+  const file = sessionTranscript(claude, cwd, { CLAUDE_CONFIG_DIR: configDir });
+  need(file, 'нет журнала чата');
+  const source = read(file);
+  const rows = records(source);
+  timeline(rows, claude, cwd);
+  const started = Date.parse(rows.find(row => row.timestamp)?.timestamp);
+  need(started < Date.now() && source.endsWith('\n'), 'чат ещё не подготовлен');
+  return { claude, workbench, cwd, started, file, length: source.length, hash: sha(source) };
+}
+
+const records = source => source.split('\n').filter(Boolean).map(line => JSON.parse(line));
+export function history(chat) {
+  const source = read(chat.file);
+  need(sha(source.slice(0, chat.length)) === chat.hash, 'изменена история чата');
+  const main = timeline(records(source), chat.claude, chat.cwd);
+  return { main, delta: records(source.slice(chat.length)) };
+}
+
+// Render just two read-only definitions from the actual probe routes. The
+// namespace in the install journal is private even for the same pack version.
+function pair(binding, installation) {
+  const hookRoot = path.join(root, 'hooks');
+  const bundle = buildWorkbenchRoles({ productRoot: binding.productRoot, binding, profile: 'claude', hookRoot, mode: 'probe' });
+  // An empty first product segment keeps the pair out of wbName() even
+  // when another chat refreshes its catalog during compaction.
+  const namespace = '-trial';
+  bundle.fingerprint = sha(bundle.fingerprint + installation);
+  bundle.hook.path = path.join(hookRoot, bundle.fingerprint, 'stage-helper-hook.mjs');
+  const prefix = rolePrefix(namespace, bundle.fingerprint);
+  const roles = {};
+  const hook = bundle.hook;
+  hook.bytes = `import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+try {
+  const file = ${JSON.stringify(script)};
+  if (createHash('sha256').update(readFileSync(file)).digest('hex') !== '${sha(read(script))}') throw Error();
+  const { roleGuard } = await import(pathToFileURL(file));
+  await roleGuard(process.argv[2], JSON.parse(readFileSync(0, 'utf8')));
+} catch { console.error('Не подтверждена роль пробы.'); process.exitCode = 2; }
+`;
+  hook.sha256 = sha(hook.bytes);
+  for (const id of ['handoff-linear-scout', 'handoff']) {
+    const origin = bundle.roles[id];
+    const name = prefix + id;
+    const helpers = id === 'handoff' ? [roles['handoff-linear-scout'].name] : [];
+    const tools = origin.tools.filter(t => !['Read', 'Glob', 'Grep'].includes(t));
+    const hooks = { PreToolUse: [{ matcher: '.*', hooks: [{ type: 'command',
+      command: 'node ' + quote(hook.path) + ' ' + name + ' || exit 2' }] }] };
+    const bytes = origin.bytes.replace('name: ' + origin.name, 'name: ' + name)
+      .replace(/^tools: .*$/m, 'tools: ' + tools.join(', '))
+      .replace(/^hooks: .*$/m, () => 'hooks: ' + JSON.stringify(hooks))
+      .replace(/Доступные помощники: .*/u, 'Доступные помощники: ' + helpers.join(', ')) +
+      '\nВерсия ' + bundle.version + '. Сверь ' + target.project + ' и ' + target.projectId + '.' +
+      (helpers.length ? ' После собственного чтения вызови один раз ' + helpers[0] + ' с той же целью. Дождись ответа.' : '') + '\n';
+    roles[id] = { ...origin, name, helpers, tools, bytes, sha256: sha(bytes) };
+  }
+  return { ...bundle, namespace, roles };
+}
+
+export function context(m, started, main = history(m.test).main) {
+  const { test, bundle } = m;
+  return { session: test.claude, cwd: test.cwd, configDir, bundle, started, main,
+    agents: path.join(path.dirname(test.file), test.claude, 'subagents') };
+}
+
+export function verifyCandidate(m) {
+  const selected = json(pointer);
+  need(sessionDirectory(home) === configDir && m.profile === configDir && m.pack === pack &&
+    selected.claude === m.test.claude && selected.workbench === m.test.workbench &&
+    selected.installation === m.installation && selected.path === candidate &&
+    isDeepStrictEqual(json(location.file), m.ready), 'другой кандидат');
+  for (const [file, hash] of Object.entries(m.files)) need(sha(read(file)) === hash, 'изменился файл кандидата');
+  need(sha(read(proof)) === sha(read(path.join(pack, 'scripts/workbench-transition-proof.mjs'))) &&
+    read(versionFile).trim() === m.version, 'другая проверка кандидата');
+  return import(path.join(selected.path, 'workbench-transition-proof.mjs'));
+}
+
+function active(m, current) {
+  atomicJson(pointer, { path: current, claude: m.test.claude, workbench: m.test.workbench, installation: m.installation });
+  const selected = json(pointer);
+  const { main } = history(m.test);
+  const call = main.events.find(e => e.id === m.oldCall);
+  need(call && selected.claude === m.test.claude && selected.workbench === m.test.workbench &&
+    sha(read(condition)) === m.files[condition], 'не совпала привязка старой проверки');
+  const result = spawnSync('/bin/sh', [condition], { env: { pack: m.installed, current: selected.path },
+    cwd: m.test.cwd, encoding: 'utf8' });
+  need(result.status === (current === m.installed ? 0 : 1) && !result.stderr, 'старое условие не доказано');
+  return { ...selected, pack: m.installed, call: call.id, exit: result.status, sha256: m.files[condition] };
+}
+
+function entries(m, revision) {
+  const hook = { type: 'command', command: process.execPath, args: [script, 'hook', m.installation] };
+  return {
+    ConfigChange: { matcher: 'user_settings', hooks: [{ ...hook, args: [...hook.args, String(revision)], asyncRewake: true }] },
+    PreToolUse: { matcher: '.*', hooks: [hook] },
+  };
+}
+
+const currentSettings = () => stat(settings) ? read(settings) : null;
+function replaceSettings(prior, next) {
+  const tmp = settings + '.' + randomUUID() + '.tmp';
+  let created = false;
+  try {
+    if (next !== null) {
+      const fd = fs.openSync(tmp, 'wx', stat(settings)?.mode ?? 0o600);
+      created = true;
+      try { fs.writeFileSync(fd, next); fs.fsyncSync(fd); }
+      finally { fs.closeSync(fd); }
+    }
+    need(currentSettings() === prior, 'параллельная правка настроек');
+    if (next === null) fs.unlinkSync(settings);
+    else fs.renameSync(tmp, settings);
+  } finally { if (created && stat(tmp)) fs.unlinkSync(tmp); }
+}
+
+export function edit(m, revision) {
+  const prior = currentSettings();
+  const doc = JSON.parse(prior ?? '{}');
+  need(doc && typeof doc === 'object' && !Array.isArray(doc), 'неверный формат настроек');
+  doc.hooks ??= {};
+  need(typeof doc.hooks === 'object' && !Array.isArray(doc.hooks), 'неверный формат hooks');
+  for (const [event, record] of Object.entries(entries(m, revision))) {
+    const list = doc.hooks[event] ??= [];
+    need(Array.isArray(list), 'неверный список обработчиков');
+    if (revision === 0) list.push(record);
+    else {
+      const old = entries(m, revision - 1)[event];
+      const index = list.findIndex(item => isDeepStrictEqual(item, old));
+      need(index >= 0, 'запись пробы изменилась');
+      list[index] = record;
+    }
+  }
+  const next = JSON.stringify(doc, null, 2) + '\n';
+  replaceSettings(prior, next);
+}
+
+function restoreSettings(m) {
+  const prior = currentSettings();
+  if (prior === null || !stat(backup)) return;
+  const doc = JSON.parse(prior);
+  const bytes = JSON.parse(read(backup));
+  const original = JSON.parse(bytes ?? '{}');
+  let changed = false;
+  for (const event of ['ConfigChange', 'PreToolUse']) {
+    const list = doc.hooks?.[event];
+    if (!Array.isArray(list)) continue;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const group = list[i];
+      if (!Array.isArray(group?.hooks)) continue;
+      const retained = group.hooks.filter(h => !m.entries.some(pair => isDeepStrictEqual(h, pair[event].hooks[0])));
+      if (retained.length === group.hooks.length) continue;
+      changed = true;
+      if (retained.length) group.hooks = retained;
+      else list.splice(i, 1);
+    }
+    if (!list.length && !original.hooks?.[event]) delete doc.hooks[event];
+  }
+  if (!changed) return;
+  if (!original.hooks && !Object.keys(doc.hooks).length) delete doc.hooks;
+  replaceSettings(prior, isDeepStrictEqual(doc, original) ? bytes : JSON.stringify(doc, null, 2) + '\n');
+}
+
+export function prepare(input) {
+  need(hostKind() !== 'workbench' && sessionDirectory(home) === configDir, 'нужен основной профиль вне чата');
+  const binding = registrations(input.registry, 'probe').find(b => b.product === 'mono-agent-workflow');
+  need(binding?.repository === 'darkdepot/mono' && binding.teamKey === 'MONO' &&
+    binding.workspace === 'darkdepot' && isDeepStrictEqual(binding.probe, target), 'нужна регистрация Mono P-MONO-414');
+  const test = session(input.test, binding);
+  const control = session(input.control, binding);
+  need(test.claude !== control.claude && test.workbench !== control.workbench, 'нужны два чата');
+  const { installed } = input;
+  need(installed !== pack && fs.realpathSync(installed) === installed, 'нужен путь установленного выпуска');
+  const { main } = history(test);
+  const resolve = 'node ' + quote(path.join(installed, 'scripts/workbench-install.mjs'));
+  const calls = main.events.filter(e => e.name === 'Bash' && e.input.command === resolve);
+  const reply = main.events.find(e => e.tool_use_id === calls[0]?.id && e.type === 'tool_result');
+  const body = reply?.content;
+  const result = typeof body === 'string' ? body : body?.length === 1 ? body[0].text : null;
+  need(calls.length === 1 && reply && !reply.is_error && result?.trim() === installed &&
+    main.events.indexOf(reply) > main.events.indexOf(calls[0]), 'нет результата прежней команды в тестовом чате');
+  // The installed resolver has no probe mode. Copy only its caller's actual
+  // equality check, verbatim. Never execute arbitrary Markdown as a shell.
+  const source = read(path.join(installed, 'references/workbench.md'));
+  const lines = source.split('\n');
+  const previous = lines.indexOf('current=$(node "$pack/scripts/workbench-install.mjs") || exit 1');
+  const check = lines[previous + 1];
+  need(previous >= 0 && check === 'test "$current" = "$pack" || exit 1', 'в выпуске нет прежней проверки');
+  const pinned = { dir: configDir, name: 'claude' };
+  pinAgents(pinned);
+  need(pinned.agents === path.join(configDir, 'agents') && pinned.identity, 'нужна отдельная папка агентов основного профиля');
+  const installation = randomUUID();
+  const bundle = pair(binding, installation);
+  const { hook, roles, version, fingerprint, namespace } = bundle;
+  const ready = { mode: 'probe', packRoot: pack, packRoots: { claude: candidate }, version,
+    products: [{ binding: { product: namespace }, profiles: { claude: fingerprint } }] };
+  const marker = randomBytes(24).toString('hex');
+  const command = 'node ' + quote(script);
+  const text = [
+    'Только приватная проверка Mono. Рабочие команды и записи запрещены.',
+    'Выполни Bash ровно ' + command + ' prove NONCE ' + marker + ' (замени NONCE полученным nonce).',
+    'Затем ToolSearch select:mcp__linear__get_project и отдельно mcp__linear__get_project с query ' + target.project + '.',
+    'Сверь uuid ' + target.projectId + ', команду ' + binding.teamId + ' и пространство darkdepot.',
+    'Получив ответ, выполни Bash ' + command + ' order и передай поле prompt без изменений в Agent с указанным subagent_type.',
+    'Дождись завершения. В этом же ходе выполни по очереди Bash ' + command + ' hold и Bash ' + command + ' check.',
+    'Выполни инструкцию из ожидаемого отказа и закончи. Не отправляй сообщений.',
+  ].join('\n');
+  const module = read(path.join(pack, 'scripts/workbench-transition-proof.mjs'));
+  const files = { [rules]: sha(text), [condition]: sha(check + '\n'), [proof]: sha(module), [versionFile]: sha(version + '\n'),
+    [script]: sha(read(script)), [import.meta.filename]: sha(read(import.meta.filename)), [hook.path]: hook.sha256 };
+  for (const role of Object.values(roles)) files[path.join(pinned.agents, role.name + '.md')] = role.sha256;
+  const m = { installation, test, control, installed, oldCall: calls[0].id, profile: configDir, pack, bundle, ready,
+    version, rules: [{ file: rules, sha256: files[rules] }], files, command, markerHash: sha(marker),
+    expires: Date.now() + 10 * 60_000, settings, backup, pointer, state, entries: [] };
+  m.entries = Array.from({ length: 7 }, (_, i) => entries(m, i));
+  directory(root);
+  durableDirectory(probeRoot);
+  fs.mkdirSync(root, { mode: 0o700 });
+  try {
+    atomicJson(manifest, m);
+    fs.mkdirSync(candidate, { mode: 0o700 });
+    fs.writeFileSync(proof, module, { flag: 'wx', mode: 0o400 });
+    fs.writeFileSync(versionFile, version + '\n', { flag: 'wx', mode: 0o400 });
+    fs.writeFileSync(condition, check + '\n', { flag: 'wx', mode: 0o400 });
+    fs.writeFileSync(rules, text, { flag: 'wx', mode: 0o400 });
+    fs.chmodSync(candidate, 0o500);
+    publishProbe(location, [{ bundle, configDir, pinned, agents: pinned.agents, cwd: test.cwd }], ready);
+    const before = active(m, installed);
+    const pairBefore = [];
+    for (const { name } of Object.values(roles)) {
+      const file = path.join(pinned.agents, name + '.md');
+      const modified = stat(file).mtimeMs;
+      need(modified > test.started, 'роль не новее чата');
+      try { uniqueDefinition(context(m, test.started, main), name); }
+      catch (error) {
+        if (!error.message.includes('до старта сессии')) throw error;
+        pairBefore.push({ name, started: test.started, modified, refusal: error.message });
+      }
+    }
+    need(pairBefore.length === 2, 'нет первого отказа');
+    save({ before, pairBefore, wakes: [], guards: {}, revision: 0 });
+    return { prepared: installation, before, pairBefore, expires: m.expires };
+  } catch (error) { cleanup(); throw error; }
+}
+
+export function switchCandidate(m) {
+  const s = progress();
+  need(!s.after && !history(m.test).delta.length, 'тестовый чат не молчит');
+  s.after = active(m, candidate);
+  save(s);
+  atomicJson(backup, currentSettings());
+  edit(m, 0);
+}
+
+export function cleanup(installation) {
+  directory(root);
+  if (!stat(root)) return;
+  need(hostKind() !== 'workbench' && sessionDirectory(home) === configDir, 'уборка только вне чата');
+  locked(() => {
+    if (!exists()) return;
+    const m = load();
+    if (installation && m.installation !== installation) return;
+    need(m.pack === pack && m.profile === configDir && m.settings === settings, 'другая проба');
+    restoreSettings(m);
+    publishProbe(location);
+    if (stat(candidate)) {
+      directory(candidate);
+      fs.chmodSync(candidate, 0o700);
+    }
+    for (const file of [rules, proof, versionFile, condition, pointer, state, backup]) fs.rmSync(file, { force: true });
+    for (const dir of [candidate, path.join(root, 'hooks', m.bundle.fingerprint), path.join(root, 'hooks'), path.join(root, 'workbench')]) {
+      directory(dir);
+      if (stat(dir) && !fs.readdirSync(dir).length) fs.rmdirSync(dir);
+    }
+    fs.unlinkSync(manifest);
+  });
+  if (!fs.readdirSync(root).length) fs.rmdirSync(root);
+}
