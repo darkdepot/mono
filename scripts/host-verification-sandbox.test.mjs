@@ -235,6 +235,7 @@ const denied = action => assert.throws(action, { code: /^(EPERM|EACCES)$/ });
 const userFile = path.join(writable, "system");
 fs.writeFileSync(userFile, "swift");
 denied(() => fs.linkSync(userFile, "user-temp-link"));
+denied(() => fs.linkSync(userFile, path.join(writable, "linked-in-system-temp")));
 for (const file of [parent, neighbor]) denied(() => fs.writeFileSync(file, "escape", { flag: "wx" }));
 for (const file of protectedFiles) {
   denied(() => fs.writeFileSync(file, "approve"));
@@ -258,6 +259,7 @@ denied(() => fs.linkSync(path.join(siblingTemp, "sentinel"), path.join(process.e
   assert.equal(fs.readFileSync(path.join(tempRoot, "allowed"), "utf8"), "temp");
   assert.equal(fs.readFileSync(path.join(writable, "system"), "utf8"), "swift");
   assert.equal(fs.statSync(path.join(writable, "system")).nlink, 1);
+  assert.equal(fs.existsSync(path.join(writable, "linked-in-system-temp")), false);
   for (const file of [parent, neighbor]) assert.equal(fs.existsSync(file), false);
   for (const file of protectedFiles) {
     assert.equal(fs.readFileSync(file, "utf8"), "block");
@@ -287,10 +289,28 @@ let package = Package(name: "Example", targets: [
 ])
 `);
   fs.writeFileSync(path.join(repo, "Sources/Example/Value.swift"), "public let value = 42\n");
-  fs.writeFileSync(path.join(repo, "Tests/ExampleTests/ValueTests.swift"), `import XCTest
+  fs.writeFileSync(path.join(repo, "Tests/ExampleTests/ValueTests.swift"), `import Foundation
+import XCTest
 import Example
 final class ValueTests: XCTestCase {
   func testValue() { XCTAssertEqual(Example.value, 42) }
+
+  func testPrivateTempLink() throws {
+    let manager = FileManager.default
+    let tmp = try XCTUnwrap(ProcessInfo.processInfo.environment["TMPDIR"])
+    print("Swift TMPDIR", tmp, "Foundation", manager.temporaryDirectory.path)
+    let root = URL(fileURLWithPath: tmp).appendingPathComponent(UUID().uuidString)
+    try manager.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? manager.removeItem(at: root) }
+    let source = root.appendingPathComponent("clip")
+    let link = root.appendingPathComponent("weight.bin.part")
+    let bytes = Data([2, 7, 9])
+    try bytes.write(to: source)
+    try manager.linkItem(at: source, to: link)
+    XCTAssertEqual(try Data(contentsOf: link), bytes)
+    let attributes = try manager.attributesOfItem(atPath: source.path)
+    XCTAssertEqual(attributes[.referenceCount] as? Int, 2)
+  }
 }
 `);
   const git = (...args) => execFileSync("git", args, { cwd: repo });
@@ -298,6 +318,11 @@ final class ValueTests: XCTestCase {
   git("add", ".");
   git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Swift package");
   const log = await verifyFixture(root, repo, { command: "/bin/sh", args: ["-ec",
-    'export HOME="$TMPDIR" CLANG_MODULE_CACHE_PATH="$TMPDIR/modules"; /usr/bin/swift test --disable-sandbox'] });
+    'export HOME="$TMPDIR" CLANG_MODULE_CACHE_PATH="$TMPDIR/modules"; ' +
+    '/usr/bin/swift package --disable-sandbox dump-package >/dev/null; /usr/bin/swift test --disable-sandbox'] });
   assert.match(log, /testValue.*passed/);
+  assert.match(log, /testPrivateTempLink.*passed/);
+  const paths = log.match(/Swift TMPDIR \/private\/tmp\/v[A-Za-z0-9]{6}(?:\/v[A-Za-z0-9]{6})*\/? Foundation .+/);
+  assert.ok(paths, log);
+  t.diagnostic(paths[0]);
 });

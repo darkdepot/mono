@@ -1616,8 +1616,18 @@ as do signal controls and filesystem read restrictions. Host verification is off
 by default because the command still has access to other host state.
 
 Install a release with this sandbox in a product only after its full
-verification passes inside the sandbox. For SwiftPM use `swift --disable-sandbox`
-inside the gate sandbox and give `mktemp` a template under `TMPDIR`.
+verification passes inside the sandbox. On macOS, a nested SwiftPM sandbox
+can fail at `sandbox_apply` even during manifest loading. Inside the gate's
+sandbox, pass `--disable-sandbox` to each SwiftPM invocation, including
+`swift package --disable-sandbox dump-package`, `swift run --disable-sandbox`,
+`swift build --disable-sandbox` and `swift test --disable-sandbox`. The gate
+runs the configured command unchanged. Keep SwiftPM's defaults outside the gate.
+
+Give `mktemp` a template under `TMPDIR`. Swift tests that create hard links
+should read `ProcessInfo.processInfo.environment["TMPDIR"]` and put both files
+in a fresh directory there. On macOS, `NSTemporaryDirectory()` and
+`FileManager.default.temporaryDirectory` can return the shared user directory
+even when the test process receives the gate's private `TMPDIR`.
 
 Receipts keep the raw usage of every review call: Claude input excludes both cache counters, whereas Codex input includes cached input and has no cache-write counter. A call without usage stays null and counts as unmeasured, never as zero. Old receipts remain valid without usage metadata; those inputs remain unavailable for reproduction.
 
