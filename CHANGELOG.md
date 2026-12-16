@@ -6,6 +6,11 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 
 ## [Unreleased]
 
+## [0.75.1] - 2026-12-17
+
+<!-- fragment: MONO-907 sha256:cf92700797057a78edec71354b2f46656ceebe5c1181b893386be95036860555 -->
+После самообновления Linear Coding Worker запуск, продолжение и снятие попыток в Workbench работают без перезапуска службы, пока macOS подтверждает подпись живого процесса. Если подпись подтвердить не удалось, Mono останавливает команду до изменений и подсказывает, какую службу перезапустить.
+
 ## [0.75.0] - 2026-12-16
 
 <!-- fragment: MONO-870 sha256:feb66941f77e5a6de83a993321015e605db2c31d4a82dd102a752c258e0cb35c -->
