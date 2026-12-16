@@ -2,6 +2,7 @@
 import { helperTiming } from './timing.mjs';
 import { deliveryTiming } from './orchestrator/command-state.mjs';
 import fs from 'node:fs';
+import { decisionRoots, decisionScratch } from './decision-storage.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -648,6 +649,9 @@ function launchTiming(options, timeout) {
 
 function runCodexVoice(route, options) {
   const { cwd, log } = options;
+  // The persisted copy of the rollout and the stream are evidence too.
+  if (path.dirname(log) !== decisionRoots().service)
+    throw new Error('second-voice --log: use a new file in ~/.mono-agent-workflow/decisions');
   const env = isolatedCodexEnvironment(cwd);
   const schema = path.join(cwd, 'conclusion.json');
   fs.writeFileSync(schema, JSON.stringify(conclusionSchema));
@@ -784,7 +788,7 @@ async function runSecondVoice(options) {
   const authorFamily = options['author-family'];
   if (!['gpt', 'claude'].includes(authorFamily)) reject(route.role, route, 'укажите семью автора содержания: gpt или claude');
   if (!options.log || !options.prompt) reject(route.role, route, 'укажите новый файл журнала и файл задания');
-  const invocation = { ...options, cwd: fs.mkdtempSync(path.join(os.tmpdir(), 'mono-second-voice-')),
+  const invocation = { ...options, cwd: decisionScratch('mono-second-voice-'),
     log: path.resolve(options.log), prompt: path.resolve(options.prompt) };
   try {
     const { result, ...proof } = mode === 'codex-cli' ? runCodexVoice(route, invocation)

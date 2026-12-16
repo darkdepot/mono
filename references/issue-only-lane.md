@@ -82,7 +82,10 @@ Verify against the current product config and the declared source:
   `dangerMaximum` strictly `false`. Match its
   title and file to the visible `Находка:` line. Both paths derive from `--root`.
 
-A later owner stop or revocation still wins.
+For `--owner-comments` and `--source-comments` save new regular JSON files directly
+in `~/.mono-agent-workflow/decisions`, outside worker and verification grants.
+Pass their absolute physical paths without links. Delete them after use and
+read Linear again on retry. A later owner stop or revocation still wins.
 
 ## The Context Contract (the seam)
 

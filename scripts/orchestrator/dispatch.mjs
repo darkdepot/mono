@@ -5,6 +5,7 @@ import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { atomicJson, readJson, digest, isMain, deliveryConfig, shipBotChecks, shipBotMode, RISK_KEYS, withLock, withLockSync, baseModelConfig, validateLanding, ownFragment, validateEvidenceGrants, packLayout, runtimePackRoot } from "../runtime.mjs";
+import { commentsPath, decisionRoots } from "../decision-storage.mjs";
 import { commandFlags, allowedFlags, sha256File, dispatchIdea, ideaBinding, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { extractSnapshot, section } from "./snapshot.mjs";
 import { copyDesignSnapshot } from "./design-snapshot.mjs";
@@ -91,9 +92,11 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   let body = read(args.snapshot, `issue-${issue}.md`), approval = read(args.snapshot, "approval.md");
   const issueOnly = fs.existsSync(path.join(args.snapshot, "issue-only.json"));
   const lane = issueOnly ? readJson(path.join(args.snapshot, "issue-only.json")) : null;
+  const extras = args["worker-writable-roots"] ? readJson(args["worker-writable-roots"]) : [fs.realpathSync(os.tmpdir())];
+  if (!Array.isArray(extras) || extras.some(root => !path.isAbsolute(root))) throw new Error("absolute worker writable roots required");
   let workbench;
   if (checkSnapshot) {
-    const context = readJson(issueOnly ? args["owner-comments"] : path.join(args.snapshot, "issue-context.json"));
+    const context = readJson(issueOnly ? commentsPath(args["owner-comments"], "--owner-comments", extras) : path.join(args.snapshot, "issue-context.json"));
     workbench = checkSnapshot(body, context.issueId, issueOnly ? null : context.projectId);
   }
   const brief = issueOnly ? "n/a (issue-only)" : read(args.snapshot, "project-brief.md");
@@ -132,7 +135,7 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   const researchResult = checkResearchSnapshot(args.snapshot, config, ideaResult);
   if (!researchResult.ok) throw new Error(`research-gate: fail: ${researchResult.code} project=${researchResult.projectId}`);
   // MONO-548: the owner's approval is verified again on a fresh comment read, not taken from the saved snapshot.
-  if (issueOnly) verifyIssueOnlyOwner(lane, args["owner-comments"], args.config, { root: args.root, sourceComments: args["source-comments"], risk });
+  if (issueOnly) verifyIssueOnlyOwner(lane, args["owner-comments"], args.config, { root: args.root, sourceComments: args["source-comments"], risk, workerWritableRoots: extras });
   else if (args["owner-comments"] !== undefined || args["source-comments"] !== undefined)
     throw new Error("--owner-comments and --source-comments are for an issue-only start");
   const attemptsFile = path.join(args.root, "attempts.json"), attempt = (fs.existsSync(attemptsFile) ? readJson(attemptsFile)[issue] ?? 0 : 0) + 1;
@@ -167,11 +170,10 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   const product = productId(config); // MONO-528: the same id as `sim-seats.mjs hold --config`
   if (!product) throw new Error("product slug required");
   const evidenceRoot = settings.evidenceRoot ?? path.join(os.homedir(), ".mono-agent-workflow/evidence", product);
-  const extras = args["worker-writable-roots"] ? readJson(args["worker-writable-roots"]) : [fs.realpathSync(os.tmpdir())];
-  if (!Array.isArray(extras) || extras.some(root => !path.isAbsolute(root))) throw new Error("absolute worker writable roots required");
   fs.mkdirSync(path.join(args.root, "reports"), { recursive: true });
   const roots = [...new Set([path.join(args.root, "reports"), worktree, git(worktree, "rev-parse", "--absolute-git-dir"), git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir"), ...extras].map(value => fs.realpathSync(value)))].sort();
   validateEvidenceGrants(evidenceRoot, [args.root, ...roots]);
+  decisionRoots(roots);
   fs.mkdirSync(evidenceRoot, { recursive: true });
   const output = path.join(args.root, "dispatch", `${issue}-a${attempt}`);
   fs.mkdirSync(output, { recursive: true });

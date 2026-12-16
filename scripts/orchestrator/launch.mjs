@@ -8,6 +8,7 @@ import { startGate, issuePasses, progressStop } from "../gate.mjs";
 import crypto from "node:crypto";
 import os from "node:os";
 import { selectWorkerAttempt, workerTransport } from "../worker-transport.mjs";
+import { decisionRoots } from "../decision-storage.mjs";
 import { effectivePins, attemptState, recordTaskChange, dropTaskChange, recordReviewRetry, dropReviewRetry, voidReviewRetry, attemptCapState, attemptLimitWarning, uncountedReason, uncountedAttempts, uncountedFile, retireState, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { ensureCollector } from "./collector.mjs";
 import { hostRunsInProgress, settleRetiredHostRunsSync, inFlight, readLedger, stopHostGroup } from "../review-rounds.mjs";
@@ -118,6 +119,7 @@ function effectiveGrants(entry, root, extraWritable = [], pins = entry.workerWri
   const normalize = values => [...new Set(values.map(resolvedLocation))].sort();
   const roots = normalize([entry.worktree, path.join(root, "reports"), ...gitDirs, ...entry.writable_roots, ...extraWritable]);
   validateEvidenceGrants(entry.evidenceRoot, roots);
+  decisionRoots(roots);
   const controlRoot = resolvedLocation(root), mailbox = resolvedLocation(path.join(root, "reports"));
   for (const grant of roots) {
     const overlaps = grant === controlRoot || controlRoot.startsWith(grant + path.sep) || grant.startsWith(controlRoot + path.sep);
@@ -441,7 +443,7 @@ export async function spawnWorker(request, preparation = {}) {
   if (pinned) {
     if (pinned.packageKind === "issue-only")
       verifyIssueOnlyOwner(readJson(path.join(pinned.idea?.path ?? "", "issue-only.json")), request.ownerComments, request.config,
-        { root: request.root, sourceComments: request.sourceComments, risk: pinned.risk });
+        { root: request.root, sourceComments: request.sourceComments, risk: pinned.risk, workerWritableRoots: pinned.workerWritableRoots });
   } else {
     // A request without pins cannot step around an issue-only dispatch prepared for this issue's next attempt.
     const attemptsFile = path.join(request.root, "attempts.json");

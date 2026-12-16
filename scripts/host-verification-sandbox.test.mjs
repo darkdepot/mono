@@ -7,9 +7,9 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "./test-fixtures/shard.mjs";
 import { runHostVerification } from "./gate.mjs";
-import { createHostVerificationTemp, hostVerificationSandbox } from "./host-verification-sandbox.mjs";
+import { createHostVerificationTemp, darwinUserTemp, hostVerificationSandbox } from "./host-verification-sandbox.mjs";
 import { hostRunCheckout, settleHostRun } from "./review-rounds.mjs";
-import { usableHostVerificationSandbox } from "./test-fixtures/host-verification-sandbox.mjs";
+import { usableHostVerificationSandbox, verifyFixture } from "./test-fixtures/host-verification-sandbox.mjs";
 
 function layout(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-host-sandbox-"));
@@ -22,10 +22,45 @@ function layout(t) {
   return { root, verification, checkout, tempRoot };
 }
 
-test("macOS writes are limited to the five U10 locations, with real paths and escaped profile strings", t => {
+function mockTemp(t, real, uid = process.getuid()) {
+  const stat = fs.statSync, resolve = fs.realpathSync, exec = childProcess.execFileSync;
+  t.mock.method(childProcess, "execFileSync", (bin, args, options) => {
+    if (bin !== "/usr/bin/getconf") return exec(bin, args, options);
+    assert.deepEqual(args, ["DARWIN_USER_TEMP_DIR"]);
+    if (real instanceof Error) throw real;
+    return "/var/alias/T/\n";
+  });
+  syncBuiltinESMExports();
+  t.mock.method(fs, "realpathSync", file => file === "/var/alias/T/" ? real : resolve(file));
+  t.mock.method(fs, "statSync", (file, ...args) => file === real ? { isDirectory: () => true, uid } : stat(file, ...args));
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+}
+
+const userTemp = "/private/var/folders/aa/b123/T";
+for (const [label, value, uid, roots, error] of [
+  ["getconf error", new Error("getconf failed"), undefined, [], /getconf failed/],
+  ["unexpected shape", "/private/var/folders/aa/b123/C", undefined, [], /DARWIN_USER_TEMP_DIR/],
+  ["wrong uid", userTemp, process.getuid() + 1, [], /owner/],
+  ["nested registry", userTemp, undefined, [userTemp + "/registry"], /overlapping grants/],
+  ["protected ancestor", userTemp, undefined, ["/private/var/folders"], /overlapping grants/],
+]) test("macOS refuses before probing or launching: " + label, t => {
+  mockTemp(t, value, uid);
+  assert.throws(() => hostVerificationSandbox(process.cwd(), os.tmpdir(), "darwin", roots), error);
+});
+
+test("macOS rejects a protected alias to the system temp before creating a profile", { skip: process.platform !== "darwin" }, t => {
+  const { root, checkout, tempRoot } = layout(t);
+  const shared = darwinUserTemp([root]);
+  const alias = path.join(root, "registry");
+  fs.symlinkSync(shared, alias);
+  assert.throws(() => hostVerificationSandbox(checkout, tempRoot, "darwin", [alias]), /overlapping grants/);
+});
+
+test("macOS adds only the validated user temporary directory, with real paths and escaped profile strings", t => {
   const { root, checkout, tempRoot } = layout(t);
   const alias = path.join(root, "temp-alias");
   fs.symlinkSync(tempRoot, alias);
+  mockTemp(t, userTemp);
   const { command, args } = hostVerificationSandbox(checkout, alias, "darwin");
   assert.equal(command, "/usr/bin/sandbox-exec");
   const realCheckout = JSON.stringify(fs.realpathSync(checkout));
@@ -34,8 +69,9 @@ test("macOS writes are limited to the five U10 locations, with real paths and es
     "(version 1)",
     "(allow default)",
     "(deny file-write* file-link)",
-    `(allow file-write* (subpath ${realCheckout}) (subpath ${realTemp}) (literal "/dev/null") (literal "/dev/tty") (regex #"^/private/var/folders/[^/]+/[^/]+/T/xcrun_db(-[^/]+)?$"))`,
+    `(allow file-write* (subpath ${realCheckout}) (subpath ${realTemp}) (literal "/dev/null") (literal "/dev/tty") (subpath "${userTemp}"))`,
     `(allow file-link (subpath ${realCheckout}) (subpath ${realTemp}))`,
+    '(deny file-write* file-link (regex #"^/private/var/folders/[^/]+/[^/]+/T/(.*/)?(mono-review-|mono-owner-|mono-second-voice-|mono-qa-|mono-record-gates-|mono-shown-idea-|mono-claude-mcp-|mono-codex-mcp-|mono-deploy-|mono-pr-|ship-pr-body-)"))',
     '(allow process-exec (literal "/bin/ps") (with no-sandbox))',
   ].join("\n")]);
 });
@@ -158,16 +194,33 @@ test("macOS sandbox permits checkout, temp and system ps but denies other writes
   t.after(() => fs.rmSync(siblingTemp, { recursive: true, force: true }));
   const sandbox = usableHostVerificationSandbox(t, checkout, tempRoot);
   if (!sandbox) return;
+  const shared = darwinUserTemp([root, siblingTemp]);
+  const temporary = prefix => {
+    const dir = fs.mkdtempSync(path.join(shared, prefix));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  };
+  const writable = temporary("swift-probe-");
+  const legacy = ["mono-review-tree-", "mono-review-role-", "mono-review-diff-", "mono-review-undone-",
+    "mono-owner-", "mono-second-voice-"].map(prefix => path.join(temporary(prefix), "verdict"));
+  const cache = fs.realpathSync(execFileSync("/usr/bin/getconf", ["DARWIN_USER_CACHE_DIR"], { encoding: "utf8" }).trimEnd());
+  assert.equal(path.dirname(cache), path.dirname(shared));
+  assert.notEqual(cache, shared);
+  const neighbor = path.join(cache, path.basename(writable));
+  const parent = path.join(shared, "..", path.basename(writable));
+  for (const file of [parent, neighbor]) assert.equal(fs.existsSync(file), false);
   const sibling = path.join(verification, "another.log");
   const workers = path.join(root, "workers.json"), pkg = path.join(root, "pinned-package.json");
   const otherEvidence = path.join(root, "attempt-b-evidence");
   fs.writeFileSync(workers, "registry bytes");
   fs.writeFileSync(pkg, "package bytes");
   fs.symlinkSync(path.dirname(verification), otherEvidence);
+  const protectedFiles = [...legacy, path.join(otherEvidence, "other.json")];
+  for (const file of protectedFiles) fs.writeFileSync(file, "block");
   const code = `
 const assert = require("node:assert/strict"), fs = require("node:fs"), path = require("node:path");
 const { execFileSync, spawnSync } = require("node:child_process");
-const [sibling, workers, pkg, otherEvidence, siblingTemp] = process.argv.slice(1);
+const [sibling, workers, pkg, otherEvidence, siblingTemp, writable, parent, neighbor, ...protectedFiles] = process.argv.slice(1);
 fs.writeFileSync("allowed", "checkout");
 fs.writeFileSync(path.join(process.env.TMPDIR, "allowed"), "temp");
 fs.linkSync("allowed", "allowed-link");
@@ -179,6 +232,15 @@ assert.ok(child.stderr.includes(sibling), child.stderr);
 assert.match(child.stderr, /Operation not permitted|Permission denied/);
 fs.symlinkSync(process.cwd(), "replacement");
 const denied = action => assert.throws(action, { code: /^(EPERM|EACCES)$/ });
+const userFile = path.join(writable, "system");
+fs.writeFileSync(userFile, "swift");
+denied(() => fs.linkSync(userFile, "user-temp-link"));
+for (const file of [parent, neighbor]) denied(() => fs.writeFileSync(file, "escape", { flag: "wx" }));
+for (const file of protectedFiles) {
+  denied(() => fs.writeFileSync(file, "approve"));
+  denied(() => fs.linkSync(file, "legacy-link"));
+  denied(() => fs.linkSync("allowed", file + ".link"));
+}
 denied(() => fs.renameSync("replacement", otherEvidence));
 denied(() => fs.writeFileSync(workers, "replacement registry"));
 denied(() => fs.writeFileSync(pkg, "replacement package"));
@@ -188,11 +250,21 @@ denied(() => fs.linkSync(path.join(siblingTemp, "sentinel"), path.join(process.e
 `;
   const sentinel = path.join(siblingTemp, "sentinel");
   fs.writeFileSync(sentinel, "original sentinel");
-  const result = spawnSync(sandbox.command, [...sandbox.args, process.execPath, "-e", code, sibling, workers, pkg, otherEvidence, siblingTemp],
+  const result = spawnSync(sandbox.command, [...sandbox.args, process.execPath, "-e", code, sibling, workers, pkg, otherEvidence, siblingTemp,
+    writable, parent, neighbor, ...protectedFiles],
     { cwd: checkout, env: { ...process.env, TMPDIR: tempRoot }, encoding: "utf8" });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(fs.readFileSync(path.join(checkout, "allowed"), "utf8"), "checkout");
   assert.equal(fs.readFileSync(path.join(tempRoot, "allowed"), "utf8"), "temp");
+  assert.equal(fs.readFileSync(path.join(writable, "system"), "utf8"), "swift");
+  assert.equal(fs.statSync(path.join(writable, "system")).nlink, 1);
+  for (const file of [parent, neighbor]) assert.equal(fs.existsSync(file), false);
+  for (const file of protectedFiles) {
+    assert.equal(fs.readFileSync(file, "utf8"), "block");
+    assert.equal(fs.statSync(file).nlink, 1);
+    assert.equal(fs.existsSync(file + ".link"), false);
+  }
+  assert.equal(fs.statSync(pkg).nlink, 1);
   assert.equal(fs.existsSync(sibling), false);
   assert.deepEqual(fs.readdirSync(siblingTemp), ["sentinel"]);
   assert.equal(fs.readFileSync(sentinel, "utf8"), "original sentinel");
@@ -201,4 +273,31 @@ denied(() => fs.linkSync(path.join(siblingTemp, "sentinel"), path.join(process.e
   assert.equal(fs.readlinkSync(otherEvidence), path.dirname(verification));
   assert.equal(fs.readFileSync(workers, "utf8"), "registry bytes");
   assert.equal(fs.readFileSync(pkg, "utf8"), "package bytes");
+});
+
+test("SwiftPM builds and runs XCTest through the macOS host gate", { skip: process.platform !== "darwin" }, async t => {
+  const { root, checkout, tempRoot } = layout(t);
+  if (!usableHostVerificationSandbox(t, checkout, tempRoot)) return;
+  const repo = path.join(root, "swift");
+  for (const folder of ["Sources/Example", "Tests/ExampleTests"]) fs.mkdirSync(path.join(repo, folder), { recursive: true });
+  fs.writeFileSync(path.join(repo, "Package.swift"), `// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(name: "Example", targets: [
+  .target(name: "Example"), .testTarget(name: "ExampleTests", dependencies: ["Example"])
+])
+`);
+  fs.writeFileSync(path.join(repo, "Sources/Example/Value.swift"), "public let value = 42\n");
+  fs.writeFileSync(path.join(repo, "Tests/ExampleTests/ValueTests.swift"), `import XCTest
+import Example
+final class ValueTests: XCTestCase {
+  func testValue() { XCTAssertEqual(value, 42) }
+}
+`);
+  const git = (...args) => execFileSync("git", args, { cwd: repo });
+  git("init", "-q");
+  git("add", ".");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Swift package");
+  const log = await verifyFixture(root, repo, { command: "/bin/sh", args: ["-ec",
+    'export HOME="$TMPDIR" CLANG_MODULE_CACHE_PATH="$TMPDIR/modules"; /usr/bin/swift test --disable-sandbox'] });
+  assert.match(log, /testValue.*passed/);
 });

@@ -1,3 +1,4 @@
+import './test-fixtures/decision-home.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import './fixtures/terminal-ancestry.mjs';
@@ -913,7 +914,7 @@ if (args.includes('auth')) {
         const prompt = f.write('prompt.md', promptText);
         const result = spawnSync(process.execPath, ['--import', terminal, launcher, 'second-voice', '--host', host,
           '--author-family', engine === 'claude' ? 'gpt' : 'claude', '--config', file, '--prompt', prompt,
-          '--log', path.join(f.dir, promptText + '.jsonl')], {
+          '--log', path.join(os.homedir(), '.mono-agent-workflow/decisions', engine + promptText + '.jsonl')], {
           cwd: f.dir, encoding: 'utf8', timeout: 10_000,
           env: { ...process.env, PATH: path.dirname(binary) + path.delimiter + process.env.PATH,
             CODEX_HOME: path.dirname(auth), CLAUDE_CONFIG_DIR: f.dir, MONO_LOGIN_PROBE_BIN: '', MONO_MODEL_CATALOG_BIN: '' },
@@ -975,7 +976,7 @@ const requested = args[args.indexOf('--model') + 1];
 const session = engine === 'claude' ? args[args.indexOf('--session-id') + 1] : require('node:crypto').randomUUID();
 const catalogArg = args.find(arg => arg.startsWith('model_catalog_json='));
 const catalog = catalogArg && JSON.parse(fs.readFileSync(JSON.parse(catalogArg.slice('model_catalog_json='.length)), 'utf8'));
-fs.appendFileSync(${JSON.stringify(launches)}, JSON.stringify({engine,args,session,catalog}) + '\\n');
+fs.appendFileSync(${JSON.stringify(launches)}, JSON.stringify({engine,args,session,catalog,home:process.env.CODEX_HOME}) + '\\n');
 if (mode === 'model-unavailable') {
   emit({type:'turn.failed',error:{message:'The selected model does not exist or you do not have access'}});
   process.exit(0);
@@ -1034,10 +1035,10 @@ if (engine === 'claude') {
   const file = f.write(CONFIG_FILE, config({}));
   const choose = route => f.write(CHOICES_FILE, config({ 'second-voice': route }));
   let runs = 0;
-  const run = (host, family, state) => {
+  const run = (host, family, state, dir = path.join(os.homedir(), '.mono-agent-workflow/decisions')) => {
     f.write('mode', state);
     return spawnSync(process.execPath, ['--import', observeTimeout, launcher, 'second-voice', '--host', host,
-      '--author-family', family, '--config', file, '--prompt', prompt, '--log', path.join(f.dir, `run-${++runs}.jsonl`),
+      '--author-family', family, '--config', file, '--prompt', prompt, '--log', path.join(dir, `run-${++runs}.jsonl`),
       ...(runs === 1 ? ['--work-started', '2026-01-01T00:00:00Z', '--round', '2', '--round-limit', '3'] : [])], {
       cwd: f.dir, encoding: 'utf8', env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH,
         CODEX_HOME: path.dirname(auth), CLAUDE_CONFIG_DIR: f.dir, MONO_LOGIN_PROBE_BIN: '', MONO_MODEL_CATALOG_BIN: '' },
@@ -1075,6 +1076,9 @@ if (engine === 'claude') {
   }
 
   choose({ engine: 'codex', model, effort: 'low' });
+  const unsafe = run('codex', 'gpt', 'approve', os.tmpdir());
+  assert.equal(unsafe.status, 1);
+  assert.match(unsafe.stderr, /--log.*decisions/);
   const gptBlock = run('codex', 'gpt', 'block');
   assert.equal(gptBlock.status, 1, gptBlock.stderr);
   assert.match(gptBlock.stderr, /second-voice.*блокер/u);
@@ -1118,6 +1122,10 @@ if (engine === 'claude') {
   assert.ok(unavailable.stderr.includes(model));
   assert.match(unavailable.stderr, /second-voice.*модель недоступна/u);
   const calls = fs.readFileSync(launches, 'utf8').trim().split('\n').map(JSON.parse);
+  for (const call of calls.filter(call => call.engine === 'codex')) {
+    assert.equal(path.dirname(path.dirname(call.home)), path.join(os.homedir(), '.mono-agent-workflow/decisions'));
+    assert.equal(fs.existsSync(call.home), false, 'protected session removed after model verification');
+  }
   assert.deepEqual(calls.map(call => call.engine), [
     'claude', 'claude', 'claude', 'claude', 'claude', 'claude', 'claude',
     'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex', 'codex',

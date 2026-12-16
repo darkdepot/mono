@@ -1490,3 +1490,123 @@ test('pinned export batches exact blobs and rejects damaged replies before calli
   }
  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
 });
+
+test('Claude checker can open the pinned export while service data stays under its Read deny rule', async t => {
+  const f = fixture(t), runner = responder({ findings: [sample] });
+  const service = path.join(os.homedir(), '.mono-agent-workflow', 'decisions');
+  const trees = path.join(os.homedir(), '.mono-review-trees');
+  for (const grant of [service, path.join(trees, 'nested')]) {
+    const refused = await runReviewRound({ ...f.request, workerWritableRoots: [grant] }, runner);
+    assert.equal(refused.outcome, 'not-reviewed');
+    assert.match(refused.failures.at(-1).reason, /overlapping grants/);
+    assert.equal(runner.calls.length, 0);
+  }
+  let checked = false;
+  const record = await runReviewRound(f.request, { runRole: async call => {
+    if (call.role === 'code-review-checker') {
+      const argsFor = worktree => roleInvocation(call.role, call.route, {
+        scratch: service, worktree, schemaFile: path.join(packRoot, 'skills/code-review/checker.schema.json'),
+      }).args;
+      const args = argsFor(call.worktree);
+      const allowed = args[args.indexOf('--add-dir') + 1];
+      assert.equal(path.dirname(allowed), trees);
+      assert.match(fs.readFileSync(path.join(allowed, 'input.mjs'), 'utf8'), /return n;/);
+      const { permissions } = JSON.parse(args[args.indexOf('--settings') + 1]);
+      assert.ok(permissions.allow.includes('Read'));
+      assert.ok(permissions.deny.includes(`Read(/${os.homedir()}/.mono-agent-workflow/**)`));
+      assert.throws(() => argsFor(service), /Claude denied directory/);
+      checked = true;
+    }
+    return runner.runRole(call);
+  } });
+  assert.equal(record.outcome, 'not-converged', JSON.stringify(record.failures));
+  assert.equal(checked, true);
+});
+
+test('upgrade and rollback keep concurrent negative reviews and the same Linear approval on their saved packs', async t => {
+  const historical = fs.mkdtempSync(path.join(os.tmpdir(), 'pack-0750-'));
+  t.after(() => fs.rmSync(historical, { recursive: true, force: true }));
+  const archive = execFileSync('git', ['archive', '726147097ddb085da391f49eaf7a17e169407e77',
+    'VERSION', 'scripts', 'skills/code-review'], { cwd: packRoot, maxBuffer: 64 * 1024 * 1024 });
+  execFileSync('tar', ['-xf', '-', '-C', historical], { input: archive });
+  const { packLayout, requireCompatiblePack } = await import('./runtime.mjs');
+  const previous = packLayout(historical), current = packLayout(packRoot);
+  const fingerprint = 'b'.repeat(64), lane = { fingerprint, ownerApproval: { id: 'approved' } };
+  const comment = { id: 'approved', author: { id: 'owner' }, createdAt: '2026-12-16T00:00:00Z',
+    body: `Одобрено, отпечаток ${fingerprint}.\nВладелец: ответил «да»\nСтарт: сейчас\nOwner principal: owner` };
+  const config = path.join(historical, 'fixture.json');
+  atomicJson(config, { schemaVersion: 1, issueOnlyLane: { ownerPrincipal: 'owner' } });
+  assert.equal(previous.identity().packVersion, '0.75.0');
+  const product = fixture(t), other = fixture(t);
+  for (const [saved, installed] of [[previous, current], [current, previous]]) {
+    const attempt = { ...saved.identity(), packRoot: saved.root };
+    requireCompatiblePack(installed.identity(), attempt);
+    const pinned = packLayout(attempt.packRoot);
+    const check = async (pack, request, alongside) => {
+      const { runReviewRound } = await import(pack.script('code-review.mjs'));
+      const { verifyIssueOnlyOwner } = await import(pack.script('orchestrator/command-state.mjs'));
+      const legacy = pack.root === previous.root;
+      const comments = path.join(legacy ? os.tmpdir() : path.join(os.homedir(), '.mono-agent-workflow/decisions'), 'fresh.json');
+      atomicJson(comments, { comments: [comment] });
+      assert.equal(verifyIssueOnlyOwner(lane, comments, config).approval, 'approved');
+      const runner = responder({ findings: [sample] });
+      let started = false;
+      const review = await runReviewRound({ ...request, packRoot: pack.root }, { runRole: async call => {
+        assert.equal(path.dirname(call.worktree), legacy ? os.tmpdir() : path.join(os.homedir(), '.mono-review-trees'));
+        if (!started && alongside) {
+          started = true;
+          await alongside();
+          assert.match(fs.readFileSync(path.join(call.worktree, 'input.mjs'), 'utf8'), /return n;/);
+        }
+        return runner.runRole(call);
+      } });
+      assert.equal(review.outcome, 'not-converged', JSON.stringify(review.failures));
+    };
+    await check(pinned, product.request, () => check(installed, other.request));
+  }
+});
+
+test('a detached verification child surviving the gate cannot turn a blocking review clean', {
+  skip: process.platform !== 'darwin' && 'requires Seatbelt',
+}, async t => {
+  const { usableHostVerificationSandbox, verifyFixture } = await import('./test-fixtures/host-verification-sandbox.mjs');
+  const { darwinUserTemp } = await import('./host-verification-sandbox.mjs');
+  const f = fixture(t);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'collector-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  if (!usableHostVerificationSandbox(t, f.worktree, root)) return;
+  const channel = fs.mkdtempSync(path.join(darwinUserTemp([root]), 'swift-child-'));
+  t.after(() => fs.rmSync(channel, { recursive: true, force: true }));
+  const signal = path.join(channel, 'ready'), reply = path.join(channel, 'result');
+  const child = `
+    const fs = require('node:fs');
+    const until = Date.now() + 15000;
+    const wait = setInterval(() => {
+      if (Date.now() >= until) process.exit(1);
+      if (!fs.existsSync(process.argv[1])) return;
+      clearInterval(wait);
+      const file = fs.readFileSync(process.argv[1], 'utf8');
+      let result = 'changed';
+      try { fs.chmodSync(file, 0o600); fs.writeFileSync(file, 'return 0;'); } catch (error) { result = error.code; }
+      fs.writeFileSync(process.argv[2], result);
+    }, 30);
+  `;
+  await verifyFixture(root, f.worktree, { command: process.execPath, args: ['-e', `
+    require('node:child_process').spawn(process.execPath, ['-e', ...process.argv.slice(1)],
+      { cwd: '/', detached: true, stdio: 'ignore' }).unref();
+  `, child, signal, reply] });
+  let attempted = false;
+  const review = await runReviewRound(f.request, { runRole: async call => {
+    const file = path.join(call.worktree, 'input.mjs');
+    if (!attempted) {
+      attempted = true;
+      fs.writeFileSync(signal, file);
+      const until = Date.now() + 10000;
+      while (!fs.existsSync(reply) && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 40));
+    }
+    const findings = fs.readFileSync(file, 'utf8').includes('return n;') ? [sample] : [];
+    return responder({ findings }).runRole(call);
+  } });
+  assert.match(fs.readFileSync(reply, 'utf8'), /^(EPERM|EACCES)$/);
+  assert.equal(review.outcome, 'not-converged', JSON.stringify(review.failures));
+});

@@ -1583,10 +1583,26 @@ temporary directory (`TMPDIR`, `TMP`, `TEMP`), `/dev/null` and `/dev/tty`.
 The gate creates a short private subtree of `/private/tmp` on macOS or `/tmp`
 on Linux so the Claude probe fits the transport's path limit. Nested gate tests
 create their temporary directories inside that subtree.
-On macOS, `sandbox-exec` also allows the Xcode Git wrapper's cache files matching
-`^/private/var/folders/[^/]+/[^/]+/T/xcrun_db(-[^/]+)?$` and limits hard-link
-sources to the writable directories. The system `/bin/ps`
-is trusted to run outside this sandbox. On Linux, `bwrap` uses a read-only root
+On macOS the collector runs `/usr/bin/getconf DARWIN_USER_TEMP_DIR` before
+launch. SwiftPM and the Xcode tools can write under that one resolved directory.
+It must be a directory owned by the current user at
+`/private/var/folders/<id>/<id>/T`. Lookup failure or overlap with the pack,
+registry, evidence, orchestrator, review storage or private run paths stops
+verification before launch. Hard-link sources remain confined to the checkout
+and private temporary directory. The system `/bin/ps` runs outside Seatbelt.
+
+Treat the user temporary directory as untrusted even after verification exits.
+Review scratch, owner checks and the Codex second voice use
+`~/.mono-agent-workflow/decisions`. Save fresh `--owner-comments` and
+`--source-comments` files there on each start or retry. The pinned source export
+uses `~/.mono-review-trees` so Claude can read it with its existing deny rules.
+Keep both directories outside worker grants. The gate checks resolved paths.
+Both versions keep using the pack saved with each attempt across upgrade and
+rollback. The new profile denies writes and links under legacy `mono-review-`,
+`mono-owner-` and `mono-second-voice-` directories in user temp, including
+concurrent attempts in another product. Linear retains the approval.
+
+On Linux, `bwrap` uses a read-only root
 and a read-only `/proc` in its PID namespace. The Linux path has yet to be verified
 in a live delivery. Both tools use resolved paths. The gate probes the tool and
 profile before releasing the command. An unavailable tool or rejected profile

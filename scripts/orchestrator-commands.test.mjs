@@ -32,6 +32,7 @@ const write = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: t
 // MONO-548: an issue-only start re-verifies the owner on a fresh comment read (list_comments shape).
 const ownerApprovalComment = (author = "owner-fixture", at = "2026-12-02T10:00:00.000Z", id = "approval-fixture", fingerprint = "", start = "сейчас") => ({ id, createdAt: at, author: { id: author },
   body: `Одобрено, отпечаток ${fingerprint}.\nВладелец: ответил «да»\nСтарт: ${start}\nOwner principal: ${author}` });
+const protectedComment = name => path.join(os.homedir(), ".mono-agent-workflow", "decisions", name);
 const ownerComments = (file, comments) => { write(file, { comments }); return file; };
 const pass = result => { assert.equal(result.status, 0, result.stderr + result.stdout); return result.stdout.trim(); };
 const issueFor = ids => `# Покрытие PRD/Spec\n${ids}\n`;
@@ -57,18 +58,33 @@ function smallFixFixture(root, fingerprint) {
     "Причина: восстановить утверждённый вывод",
   ];
   const approval = { ...approved, body: approved.body.replace("Владелец: ответил «да»", fields.join("\n")) + "\n\n```text\nmono-issue: approve by=orchestrator\n```" };
-  const sourceComments = path.join(root, "source.json");
+  const sourceComments = protectedComment("source.json");
   const refresh = (value = body, id = commentId) => ownerComments(sourceComments, [{ id, body: value }]);
   const confirm = () => confirmQaPublication({ ...qa, launchId: launch.id, commentId, bodyFile, attachmentId: "fixture-video", downloadedFile });
   return { permission, body, sourceComments, fields, approval, commentId, refresh, confirm };
 }
+
+test("owner and QA source reads reject worker grants, symlinks and shared inodes before parsing", t => {
+  const good = ownerComments(protectedComment("safe.json"), []);
+  const unsafe = ownerComments(path.join(os.tmpdir(), "unsafe.json"), []);
+  const alias = protectedComment("alias.json"), hard = protectedComment("shared.json");
+  fs.symlinkSync(unsafe, alias);
+  fs.linkSync(unsafe, hard);
+  for (const [file, workerWritableRoots] of [[good, [path.dirname(good)]], [unsafe, []], [alias, []], [hard, []]]) {
+    for (const source of [false, true]) {
+      assert.throws(() => verifyIssueOnlyOwner({}, source ? good : file, null,
+        { workerWritableRoots, sourceComments: source ? file : undefined }),
+        source ? /--source-comments.*decisions/ : /--owner-comments.*decisions/);
+    }
+  }
+});
 
 test("small fix start binds the latest approval to permission, risk and the confirmed QA comment", t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-small-fix-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const fingerprint = "b".repeat(64);
   const { permission, body, sourceComments, fields, approval, commentId, refresh, confirm } = smallFixFixture(root, fingerprint);
-  const config = path.join(root, "config.json"), comments = path.join(root, "comments.json");
+  const config = path.join(root, "config.json"), comments = protectedComment("comments.json");
   const writeConfig = value => write(config, { schemaVersion: 1, issueOnlyLane: { ownerPrincipal: "owner-fixture" },
     orchestration: { smallFixes: value === undefined ? {} : { permission: value } } });
   writeConfig(permission);
@@ -169,7 +185,7 @@ test("small fix start trusts only safe findings from the named host review recei
   const root = path.join(scratch, "delivery"), fingerprint = "b".repeat(64);
   fs.mkdirSync(root);
   const { permission, approval } = smallFixFixture(root, fingerprint);
-  const config = path.join(root, "config.json"), comments = path.join(root, "comments.json"), comment = path.join(root, "approval.json");
+  const config = path.join(root, "config.json"), comments = protectedComment("comments.json"), comment = path.join(root, "approval.json");
   write(config, { schemaVersion: 1, issueOnlyLane: { ownerPrincipal: "owner-fixture" }, orchestration: { smallFixes: { permission } } });
   const { receipt, historyFile, worktree } = await reviewSmallFixFixture(root, scratch);
   const { review } = receipt;
@@ -890,7 +906,7 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
       write(path.join(laneSource, "issue-only.json"), { marker: "fixture marker", label: "issue-only", fingerprint: createHash("sha256").update(body).digest("hex"),
         config: "enabled=true; ownerPrincipal=fixture", ownerApproval: { id: "approval-fixture", body: "approved fixture fingerprint" },
         seam: { package_kind: "issue-only", lifecycle_state_entity: "issue", behavioral_oracle: "fixture oracle", risk_class: "standard", approval_status: "approved-fresh" } });
-      retry(laneSource, "short", ["--owner-comments", ownerComments(path.join(scratch, "refused-lane-comments.json"),
+      retry(laneSource, "short", ["--owner-comments", ownerComments(protectedComment("refused-lane-comments.json"),
         [ownerApprovalComment("owner-fixture", undefined, undefined, createHash("sha256").update(body).digest("hex"))])]);
       assert.deepEqual(names(), ["approval.md", "idea", "issue-MONO-999.md", "issue-only.json"]);
       retry(snapshot, "short");
@@ -937,7 +953,7 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     write(path.join(laneSnapshot, "issue-only.json"), lane);
     // MONO-548: the owner is verified again on a fresh comment read before anything of the attempt exists. Without the
     // read, or with a later approval by another author planted after the snapshot was saved, the task does not start.
-    const laneComments = name => path.join(scratch, `lane-comments-${name}.json`), later = "2026-12-02T11:00:00.000Z";
+    const laneComments = name => protectedComment(`lane-comments-${name}.json`), later = "2026-12-02T11:00:00.000Z";
     const approved = ownerApprovalComment("owner-fixture", undefined, undefined, fingerprint);
     for (const [label, extra, reason] of [
       ["no fresh read", [], /--owner-comments/u],
@@ -1024,6 +1040,16 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     const retrySmall = (...extra) => run(process.execPath, [spawnScript, "--request", saved, ...smallOwner, ...extra]).stderr;
     assert.equal(Object.hasOwn(readJson(laneLaunch.spawnFile), "sourceComments"), false);
     write(saved, { ...readJson(laneLaunch.spawnFile), sourceComments: small.sourceComments });
+    for (const [flag, original] of [smallOwner, smallSource]) {
+      const unsafe = path.join(temp, flag + ".json");
+      fs.copyFileSync(original, unsafe);
+      const extra = flag === "--owner-comments" ? [flag, unsafe] : [...smallOwner, flag, unsafe];
+      for (const args of [[spawnScript, "--request", saved], [command, ...laneOptions.slice(0, -2)]]) {
+        const refused = run(process.execPath, [...args, ...extra]);
+        assert.notEqual(refused.status, 0);
+        assert.ok(refused.stderr.includes(flag) && refused.stderr.includes(".mono-agent-workflow/decisions"), refused.stderr);
+      }
+    }
     assert.match(retrySmall(), /Источник requires absolute --source-comments/u);
     atomicJson(laneConfigFile, laneConfig);
     assert.match(retrySmall(...smallSource), /orchestration\.smallFixes\.permission/u);
@@ -2056,7 +2082,7 @@ if(isMain(import.meta.url)){ const args=process.argv.slice(2), request=path.join
       const laneOptions = [...options]; laneOptions[laneOptions.indexOf("--issue") + 1] = "MONO-996";
       laneOptions[laneOptions.indexOf("--snapshot") + 1] = laneSnapshot;
       const principal = readJson(laneOptions[laneOptions.indexOf("--config") + 1]).issueOnlyLane?.ownerPrincipal ?? "owner-fixture";
-      laneOptions.push("--owner-comments", ownerComments(path.join(scratch, "issue-only-comments.json"), [ownerApprovalComment(principal, undefined, undefined, hash(laneBody))]));
+      laneOptions.push("--owner-comments", ownerComments(protectedComment("issue-only-comments.json"), [ownerApprovalComment(principal, undefined, undefined, hash(laneBody))]));
       const launched = JSON.parse(pass(await cli([...laneOptions, "--preapply"]))); pid = processes.track(launched.pid);
       assert.equal(fs.readFileSync(path.join(launched.snapshot, "issue-MONO-996.md"), "utf8"), laneBody);
       assert.equal(fs.readFileSync(path.join(repo, ".worktrees/MONO-996", target), "utf8"), bytes);
@@ -2740,7 +2766,7 @@ test("issue-only start reads the owner decision line beside the owner words line
     const approval = (decision, { tail = "Owner principal: owner-fixture", start = "сейчас" } = {}) =>
       `Задача без проекта утверждена.\nОтпечаток: ${fingerprint}\n${decision}\nСтарт: ${start}${tail ? `\n${tail}` : ""}`;
     let files = 0;
-    const check = comments => verifyIssueOnlyOwner(lane, ownerComments(path.join(scratch, `comments-${files++}.json`), comments), config);
+    const check = comments => verifyIssueOnlyOwner(lane, ownerComments(protectedComment(`comments-${files++}.json`), comments), config);
     const decided = approval("Решение владельца: согласен запустить сейчас.");
     const allowed = [
       ["decision line", [comment(decided)]],

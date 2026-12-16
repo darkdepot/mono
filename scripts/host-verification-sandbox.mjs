@@ -1,10 +1,26 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { validateEvidenceGrants } from "./runtime.mjs";
+import { decisionRoots } from "./decision-storage.mjs";
 
-// /usr/bin/git's Xcode wrapper uses this cache even when a test changes HOME and TMPDIR.
-const XCRUN_CACHE = '^/private/var/folders/[^/]+/[^/]+/T/xcrun_db(-[^/]+)?$';
+// Old attempts can still be using these directories when a newer collector runs.
+// Match nested TMPDIRs as well. This is a deny rule, never a wildcard grant.
+const LEGACY_TEMP = "^/private/var/folders/[^/]+/[^/]+/T/(.*/)?(" +
+  "mono-review-|mono-owner-|mono-second-voice-|mono-qa-|mono-record-gates-|mono-shown-idea-|" +
+  "mono-claude-mcp-|mono-codex-mcp-|mono-deploy-|mono-pr-|ship-pr-body-)";
+
+export function darwinUserTemp(protectedRoots = []) {
+  const name = 'DARWIN_USER_TEMP_DIR';
+  const raw = execFileSync('/usr/bin/getconf', [name], { encoding: 'utf8', timeout: 5000 }).trimEnd();
+  if (!path.isAbsolute(raw)) throw new Error(`getconf returned an invalid ${name}`);
+  const real = fs.realpathSync(raw);
+  const stat = fs.statSync(real);
+  if (!/^\/private\/var\/folders\/[^/]+\/[^/]+\/T$/.test(real) || !stat.isDirectory() || stat.uid !== process.getuid())
+    throw new Error(`unexpected ${name} path or owner: ${real}`);
+  return validateEvidenceGrants(real, protectedRoots, name);
+}
 
 export function createHostVerificationTemp() {
   const inherited = fs.realpathSync(os.tmpdir());
@@ -31,15 +47,17 @@ function bwrapCommand() {
   return "/usr/bin/bwrap"; // The probe reports ENOENT if Bubblewrap is absent.
 }
 
-export function hostVerificationSandbox(checkout, tempRoot, platform = process.platform) {
+export function hostVerificationSandbox(checkout, tempRoot, platform = process.platform, protectedRoots = []) {
   const directories = [checkout, tempRoot].map(directory => fs.realpathSync(directory));
   const devices = ["/dev/null", "/dev/tty"].map(device => fs.realpathSync(device));
   if (platform === "darwin") {
+    const storage = decisionRoots(directories);
+    const userTemp = darwinUserTemp([...directories, ...Object.values(storage), ...protectedRoots]);
     const subpaths = directories.map(directory => `(subpath ${JSON.stringify(directory)})`);
     const writes = [
       ...subpaths,
       ...devices.map(device => `(literal ${JSON.stringify(device)})`),
-      `(regex #"${XCRUN_CACHE}")`,
+      `(subpath ${JSON.stringify(userTemp)})`,
     ];
     const profile = [
       "(version 1)",
@@ -48,6 +66,7 @@ export function hostVerificationSandbox(checkout, tempRoot, platform = process.p
       `(allow file-write* ${writes.join(" ")})`,
       // Hard-link sources are restricted to the writable directories.
       `(allow file-link ${subpaths.join(" ")})`,
+      `(deny file-write* file-link (regex #"${LEGACY_TEMP}"))`,
       // macOS refuses setuid ps inside Seatbelt. Trust just the system ps binary.
       '(allow process-exec (literal "/bin/ps") (with no-sandbox))',
     ].join("\n");

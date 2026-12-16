@@ -14,6 +14,7 @@ import { powerEvents, awakeWindow } from './qa-sleep.mjs';
 import { greptileCertificateLines } from './ship-certificate.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { withHostSlot } from './host-slots.mjs';
+import { decisionRoots } from './decision-storage.mjs';
 import { createHostVerificationTemp, hostVerificationSandbox, probeHostVerificationSandbox } from './host-verification-sandbox.mjs';
 import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, readLiveRun, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
 
@@ -339,7 +340,12 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
       for (const key of GIT_ROUTING) delete env[key];
       Object.assign(env, { TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot });
       preparing = "host verification sandbox";
-      sandbox = hostVerificationSandbox(checkout, tempRoot);
+      const pins = process.platform === "darwin" ? readJson(pinsFile) : null;
+      if (pins) decisionRoots(pins.workerWritableRoots);
+      sandbox = hostVerificationSandbox(checkout, tempRoot, process.platform, pins ? [
+        evidenceRoot, pinsFile, pins.root, pins.root && path.join(pins.root, "workers.json"),
+        pins.packRoot, pins.skillsRoot, path.resolve(scriptDir, ".."),
+      ].filter(Boolean) : []);
       probeHostVerificationSandbox(sandbox, { cwd: checkout, env });
     } catch (cause) {
       const error = `${preparing} failed: ${cause.message}`;
@@ -825,7 +831,7 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
       const groupStore = contractDigest ? reviewGroupStore(evidenceRoot, { head, base, contractDigest, pinsFile: request.pins?.file ?? null }, { root: request.root, pins }) : null;
       const startedAt = new Date().toISOString();
       const delivery = pinnedIssue ? deliveryTiming(request.root, pinnedIssue, { round: prior.spent + 1 }) : undefined;
-      const record = await runReviewRound({ worktree: repo, head, base, contract, delivery, risk: request.critical ? 'riskyCritical' : request.risk,
+      const record = await runReviewRound({ worktree: repo, workerWritableRoots: request.workerWritableRoots, head, base, contract, delivery, risk: request.critical ? 'riskyCritical' : request.risk,
         config: attemptModelConfig(repo, request.modelRoutes?.base ?? base, { choices: request.modelRoutes?.choices === true }).config, packRoot: path.resolve(scriptDir, '..'), roundLimit: ROUND_LIMIT,
         // MONO-548: the round runs the roles this attempt pinned (verified above); legacy pins resolve them on the pinned base.
         ...(REVIEW_ROUND_ROLES.every(role => request.modelRoutes?.roles?.[role]) ? { roles: request.modelRoutes.roles } : {}), ...(prior.record ? { stageRecord: prior.record } : {}),

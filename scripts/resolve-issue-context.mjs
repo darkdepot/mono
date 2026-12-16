@@ -21,6 +21,7 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { commentsPath } from "./decision-storage.mjs";
 import path from "node:path";
 import process from "node:process";
 import { readConfigFile, smallFixPermission } from "./settings.mjs";
@@ -770,7 +771,7 @@ function verifySmallFix(args, lines) {
   if (!path.isAbsolute(args["source-comments"] ?? "") || !path.isAbsolute(args.root ?? ""))
     violation("small fix: Источник requires absolute --source-comments and --root paths");
   try {
-    const read = JSON.parse(fs.readFileSync(args["source-comments"], "utf8"));
+    const read = JSON.parse(fs.readFileSync(commentsPath(args["source-comments"], "--source-comments"), "utf8"));
     const comments = Array.isArray(read) ? read : read?.comments;
     const matching = Array.isArray(comments) ? comments.filter(comment => comment?.id === id) : [];
     if (matching.length !== 1) throw new Error(`comment ${id} is missing or ambiguous in the fresh ${issue} comments`);

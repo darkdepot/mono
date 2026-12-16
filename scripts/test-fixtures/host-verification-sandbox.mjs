@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import path from "node:path";
+import assert from "node:assert/strict";
 import { hostVerificationSandbox, probeHostVerificationSandbox } from "../host-verification-sandbox.mjs";
 
 export function usableHostVerificationSandbox(t, checkout, tempRoot, required = process.env.MONO_REQUIRE_HOST_SANDBOX === "1") {
@@ -13,4 +16,23 @@ export function usableHostVerificationSandbox(t, checkout, tempRoot, required = 
     t.skip(error.message);
     return null;
   }
+}
+
+// Use the production checkout, marker, child group and log for live probes.
+export async function verifyFixture(root, repo, verification) {
+  const { execFileSync } = await import("node:child_process");
+  const { runHostVerification } = await import("../gate.mjs");
+  const { settleHostRun } = await import("../review-rounds.mjs");
+  const evidence = path.join(root, "evidence");
+  const pins = path.join(root, "dispatch", "MONO-908-a1", "pins.json");
+  fs.mkdirSync(path.dirname(pins), { recursive: true });
+  fs.writeFileSync(pins, JSON.stringify({ root, evidenceRoot: evidence }));
+  const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+  const id = `preflight-collect:${head}:1`;
+  try {
+    const result = await runHostVerification(verification, repo, head, evidence, id, pins);
+    const log = fs.readFileSync(result.log, "utf8");
+    assert.equal(result.exitCode, 0, log);
+    return log;
+  } finally { settleHostRun(evidence, id, pins); }
 }

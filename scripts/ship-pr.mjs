@@ -376,7 +376,7 @@ async function main(argv) {
     // MONO-548: in a delivery the checker is the one the attempt pinned, run by the attempt's pack; by hand, the base's.
     const pinned = args.pins ? readJson(path.resolve(args.pins)) : null, routes = pinned?.modelRoutes;
     const issue = args.pins && path.basename(path.dirname(args.pins)).replace(/-a[1-9]\d*$/u, '');
-    const result = await runRemarkCheck({ worktree, base: args.base, head: args.head, remarks,
+    const result = await runRemarkCheck({ worktree, workerWritableRoots: pinned?.workerWritableRoots, base: args.base, head: args.head, remarks,
       delivery: issue && pinned?.root ? deliveryTiming(pinned.root, issue) : undefined,
       config: attemptModelConfig(worktree, routes?.base ?? args.base, { choices: !routes || routes.choices === true }).config,
       ...(routes?.roles?.['code-review'] && routes.roles['code-review-checker'] ? { roles: routes.roles } : {}),
