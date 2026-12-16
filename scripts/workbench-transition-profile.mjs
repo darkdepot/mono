@@ -52,17 +52,21 @@ export function progress() {
 // This one-way stop must survive contention on the main state lock. Publish
 // only in the existing probe root, without recreating it after cleanup.
 export function stopRegistration(m, reason) {
-  const tmp = failure + '.' + randomUUID();
-  fs.writeFileSync(tmp, JSON.stringify({ installation: m.installation, reason }), { flag: 'wx', mode: 0o600 });
-  try {
-    if (exists() && load().installation === m.installation) fs.renameSync(tmp, failure);
-  } finally { fs.rmSync(tmp, { force: true }); }
+  // Share cleanup's manifest lock, independent of the busy state lock.
+  // A writer waiting on the old inode must recheck the installation.
+  locked(() => {
+    if (!exists() || load().installation !== m.installation || stat(failure)) return;
+    const tmp = failure + '.' + randomUUID();
+    fs.writeFileSync(tmp, JSON.stringify({ installation: m.installation, reason }), { flag: 'wx', mode: 0o600 });
+    try { fs.renameSync(tmp, failure); }
+    finally { fs.rmSync(tmp, { force: true }); }
+  }, manifest);
 }
 export const save = value => atomicJson(state, value);
 export const exists = () => !!stat(manifest);
 
-export function locked(action) {
-  const fd = fs.openSync(root, 'r');
+export function locked(action, file = root) {
+  const fd = fs.openSync(file, 'r');
   try {
     // The supervisor can be publishing the repeat while the role command
     // starts. Serialize the state reads too, never replay an action on EBUSY.
@@ -98,12 +102,13 @@ function session({ claude, workbench, cwd }, binding) {
 }
 
 const records = source => source.split('\n').filter(Boolean).map(line => JSON.parse(line));
-export function history(chat) {
+export function history(chat, limit = rows => rows) {
   const source = read(chat.file);
   need(sha(source.slice(0, chat.length)) === chat.hash, 'изменена история чата');
   if (!source.endsWith('\n')) throw Object.assign(new Error('журнал ещё записывается'), { pending: true });
-  const main = timeline(records(source), chat.claude, chat.cwd);
-  return { main, delta: records(source.slice(chat.length)) };
+  const delta = limit(records(source.slice(chat.length)));
+  const main = timeline([...records(source.slice(0, chat.length)), ...delta], chat.claude, chat.cwd);
+  return { main, delta };
 }
 
 // Render just two read-only definitions from the actual probe routes. The
@@ -195,7 +200,24 @@ function entries(m, revision) {
 }
 
 const currentSettings = () => stat(settings) ? read(settings) : null;
-function replaceSettings(prior, next) {
+// A writer can retain an open descriptor across rename. Keep our own
+// descriptor until the displaced name is gone and compare the final bytes.
+function releaseClaim(claimed, prior, next, recover) {
+  const fd = fs.openSync(claimed, 'r');
+  let latest;
+  try {
+    fs.unlinkSync(claimed);
+    latest = fs.readFileSync(fd, 'utf8');
+  } finally { fs.closeSync(fd); }
+  if (latest === prior) return;
+  fs.writeFileSync(claimed, latest, { flag: 'wx', mode: 0o600 });
+  if (!recover || currentSettings() !== next) throw new Error('сохранена параллельная правка: ' + claimed);
+  replaceSettings(next, latest, false);
+  fs.unlinkSync(claimed);
+  throw new Error('параллельная правка настроек');
+}
+
+function replaceSettings(prior, next, recover = true) {
   const tmp = settings + '.' + randomUUID() + '.tmp';
   const claimed = tmp + '.prior';
   let created = false;
@@ -216,13 +238,17 @@ function replaceSettings(prior, next) {
       } catch (error) {
         // Restore the competing bytes only into a vacant name. If two
         // writers raced, preserve the displaced copy for reconciliation.
-        if (!stat(settings)) fs.linkSync(claimed, settings);
-        else if (read(claimed) !== prior) throw new Error('сохранена параллельная правка: ' + claimed);
-        fs.unlinkSync(claimed);
+        if (!stat(settings)) {
+          fs.linkSync(claimed, settings);
+          fs.unlinkSync(claimed);
+        } else releaseClaim(claimed, prior, next, false);
         throw error;
       }
-      fs.unlinkSync(claimed);
+      releaseClaim(claimed, prior, next, recover);
     } else if (created) fs.linkSync(tmp, settings);
+    // Also check deletion. A competing save may have restored a document
+    // containing both trial hooks while the original name was vacant.
+    need(currentSettings() === next, 'параллельная правка настроек');
   } finally { if (created && stat(tmp)) fs.unlinkSync(tmp); }
 }
 
@@ -384,12 +410,15 @@ export function cleanup(installation) {
       directory(candidate);
       fs.chmodSync(candidate, 0o700);
     }
-    for (const file of [rules, proof, versionFile, condition, pointer, state, failure, backup]) fs.rmSync(file, { force: true });
+    for (const file of [rules, proof, versionFile, condition, pointer, state, backup]) fs.rmSync(file, { force: true });
     for (const dir of [candidate, path.join(root, 'hooks', m.bundle.fingerprint), path.join(root, 'hooks'), path.join(root, 'workbench')]) {
       directory(dir);
       if (stat(dir) && !fs.readdirSync(dir).length) fs.rmdirSync(dir);
     }
-    fs.unlinkSync(manifest);
+    locked(() => {
+      fs.rmSync(failure, { force: true });
+      fs.unlinkSync(manifest);
+    }, manifest);
   });
   if (!fs.readdirSync(root).length) fs.rmdirSync(root);
 }

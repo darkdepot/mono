@@ -20,6 +20,20 @@ export function targetSearch(call) {
     Object.keys(call.input).every(key => key === 'query' || key === 'max_results' && call.input[key] === 5);
 }
 
+function deniedSearch(early, event) {
+  return early && event?.type === 'tool_result' && event.tool_use_id === early.id &&
+    event.is_error === true && resultText(event).includes(early.denial);
+}
+
+// The rejection can reach the transcript before the prove process starts.
+// No other trailing call or result authorizes execution.
+export function alongsideSearch(s, events, index) {
+  if (!targetSearch(events[index])) return false;
+  if (events.length === index + 1) return true;
+  return events.length === index + 2 && s.earlySearch?.index === index &&
+    events[index].id === s.earlySearch.id && deniedSearch(s.earlySearch, events[index + 1]);
+}
+
 export function issue(m, state, id) {
   if (!state.signal || !state.wakes.length || state.acceptCall !== id || state.receipt ||
       Date.now() - state.signal >= 60_000)
@@ -89,8 +103,7 @@ export function adoption(s, events) {
     const search = events[i];
     if (early.index !== i || !targetSearch(search) || search.id !== early.id) return chain;
     const results = events.slice(i + 1, i + 3);
-    const denied = results.find(e => e.type === 'tool_result' && e.tool_use_id === early.id);
-    if (denied?.is_error !== true || !resultText(denied).includes(early.denial)) return chain;
+    if (!results.some(event => deniedSearch(early, event))) return chain;
     response = results.find(e => e.type === 'tool_result' && e.tool_use_id === call.id && !e.is_error);
   } else response = reply(call.id);
   const end = Date.parse(response?.row.timestamp);

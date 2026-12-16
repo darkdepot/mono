@@ -45,7 +45,11 @@ const script = path.join(pack, 'scripts/workbench-transition.mjs');
 const project = { project: 'P-MONO-414', projectId: 'b99a8e08-71b8-4e1a-b27a-6b7c3223cef0' };
 const write = (file, data) => {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, typeof data === 'string' ? data : JSON.stringify(data));
+  // The supervisor polls concurrently. Publish whole fixture snapshots
+  // atomically and use appendFileSync for real in-flight transcript rows.
+  const next = file + '.next';
+  fs.writeFileSync(next, typeof data === 'string' ? data : JSON.stringify(data), { flag: 'wx' });
+  fs.renameSync(next, file);
   return file;
 };
 const json = file => JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -301,7 +305,9 @@ test('an early PreToolUse authorizes only that request, never supplies the missi
     write(f.log('test'), initial);
     append(wrong, answer(wrong.id, run.stdout));
     assert.equal(request(rules).status, 2);
-    assert.equal((await send('collect')).chain.received, undefined);
+    const rejected = await send('collect');
+    assert.equal(rejected.chain.received, undefined);
+    assert.equal(rejected.wakeCount, 1);
   }
   write(f.log('test'), initial);
   append(accept, answer('early', run.stdout));
@@ -369,6 +375,22 @@ test('the supervisor waits for the remaining bytes of a transcript record', asyn
   await restored(f);
 });
 
+test('a reader keeps the old snapshot and a changed transcript prefix still aborts the trial', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  const file = f.log('test');
+  const original = fs.readFileSync(file, 'utf8');
+  const reader = fs.openSync(file, 'r');
+  try {
+    write(file, ' ' + original);
+    assert.equal(fs.readFileSync(reader, 'utf8'), original);
+  } finally { fs.closeSync(reader); }
+  const result = await send('collect');
+  assert.match(result.error, /изменена история чата/);
+  await restored(f);
+});
+
 test('a racing save survives replacement and removal of settings', async t => {
   for (const missing of [false, true]) {
     const f = fixture(t);
@@ -392,6 +414,48 @@ fs.renameSync = (from, to) => {
     assert.equal(final.cleanup, 'done');
     assert.deepEqual(json(f.settings), { theme: 'light' });
     await restored(f);
+  }
+});
+
+test('cleanup keeps a save through an old descriptor or a recreated file and removes both hooks', async t => {
+  for (const missing of [false, true]) {
+    const f = fixture(t);
+    if (missing) fs.unlinkSync(f.settings);
+    const flag = path.join(f.home, 'save');
+    const race = write(path.join(f.home, 'save.mjs'), `
+import fs from 'node:fs';
+const rename = fs.renameSync, unlink = fs.unlinkSync;
+const settings = ${JSON.stringify(f.settings)}, flag = ${JSON.stringify(flag)};
+let pending;
+fs.renameSync = (from, to) => {
+  if (from === settings && fs.existsSync(flag)) {
+    unlink(flag);
+    const doc = JSON.parse(fs.readFileSync(from, 'utf8'));
+    pending = { to, fd: ${missing} ? null : fs.openSync(from, 'r+'), bytes: JSON.stringify({ ...doc, theme: 'light' }) };
+  }
+  return rename(from, to);
+};
+fs.unlinkSync = file => {
+  if (file === pending?.to) {
+    const { fd, bytes } = pending;
+    pending = undefined;
+    if (fd === null) fs.writeFileSync(settings, bytes, { flag: 'wx' });
+    else {
+      fs.ftruncateSync(fd);
+      fs.writeFileSync(fd, bytes);
+      fs.closeSync(fd);
+    }
+  }
+  return unlink(file);
+};`);
+    f.env.NODE_OPTIONS = '--import=' + pathToFileURL(race).href;
+    const { send } = await begin(t, f);
+    await send('signal');
+    write(flag, 'save');
+    assert.equal((await send('finish {}')).cleanup, 'done');
+    await restored(f);
+    assert.deepEqual(json(f.settings), { ...(missing ? {} : JSON.parse(original)), theme: 'light' });
+    assert.deepEqual(fs.readdirSync(f.profile).filter(n => n.endsWith('.prior')), []);
   }
 });
 
@@ -447,11 +511,43 @@ test('a profile under a HOME alias still addresses only its physical test transc
   f.registered.CLAUDE_CONFIG_DIR = path.join(alias, '.claude');
   const { state, stateFile, wake } = protocol(f);
   write(stateFile, { ...state(), signal: Date.now() });
-  assert.equal(wake({ transcript_path: f.log('test').replace(f.home, alias) }).status, 2);
+  const transcript_path = f.log('test').replace(f.home, alias);
+  assert.equal(wake({ transcript_path, file_path: path.join(alias, '.claude', 'other.json') }).status, 0);
+  assert.equal(wake({ transcript_path, file_path: f.settings.replace(f.home, alias) }).status, 2);
   const result = await send('finish {}');
   assert.equal(result.attemptCount, 1);
   assert.equal(result.registrationError, undefined);
   await restored(f);
+});
+
+test('ConfigChange retries partial records but cannot confirm a revision published while it waited', async t => {
+  for (const stale of [true, false]) {
+    const f = fixture(t);
+    const { send } = await begin(t, f);
+    await send('signal');
+    const { state, stateFile, wake } = protocol(f);
+    write(stateFile, { ...state(), signal: Date.now() });
+    const log = f.log('test');
+    fs.appendFileSync(log, '{"type":"sys');
+    const preload = write(path.join(f.home, 'partial.mjs'), `
+import fs from 'node:fs';
+const read = fs.readFileSync;
+fs.readFileSync = (file, ...args) => {
+  const bytes = read(file, ...args);
+  if (file === ${JSON.stringify(log)}) {
+    fs.readFileSync = read;
+    const state = ${JSON.stringify(stateFile)};
+    if (${stale}) fs.writeFileSync(state, JSON.stringify({ ...JSON.parse(read(state)), revision: 1 }));
+    fs.appendFileSync(file, 'tem"}\\n');
+  }
+  return bytes;
+};`);
+    f.registered.NODE_OPTIONS += ' --import=' + pathToFileURL(preload).href;
+    assert.equal(wake().status, stale ? 0 : 2);
+    assert.equal(state().wakes.length, stale ? 0 : 1);
+    await send('finish {}');
+    await restored(f);
+  }
 });
 
 test('host can recognize the Worker while the addressed Claude registration fails without waking', { timeout: 15000 }, async t => {
@@ -483,6 +579,35 @@ test('host can recognize the Worker while the addressed Claude registration fail
   assert.equal(result.u13, true);
   assert.equal(result.verdict, 'fail');
   assert.equal(result.cleanup, 'done');
+  await restored(f);
+});
+
+test('a second registration failure cannot recreate the error between cleanup and manifest removal', async t => {
+  const f = fixture(t);
+  const failure = path.join(f.root, 'registration-error.json');
+  const ran = path.join(f.home, 'attempted');
+  const profile = pathToFileURL(path.join(pack, 'scripts/workbench-transition-profile.mjs')).href;
+  const race = write(path.join(f.home, 'late.mjs'), `
+import fs from 'node:fs';
+import { spawnSync } from 'node:child_process';
+const remove = fs.rmSync;
+fs.rmSync = (file, ...args) => {
+  remove(file, ...args);
+  if (file !== ${JSON.stringify(failure)}) return;
+  const late = spawnSync(process.execPath, ['--input-type=module', '-e', ${JSON.stringify(`
+    import fs from 'node:fs';
+    import { load, stopRegistration } from '${profile}';
+    const m = load();
+    fs.writeFileSync(${JSON.stringify(ran)}, m.installation);
+    stopRegistration(m, 'late failure');
+  `)}], { env: { ...process.env, NODE_OPTIONS: '' }, timeout: 7000 });
+  if (late.error) throw late.error;
+};`);
+  f.env.NODE_OPTIONS = '--import=' + pathToFileURL(race).href;
+  const { send, ready } = await begin(t, f);
+  await send('signal');
+  assert.equal((await send('finish {}')).cleanup, 'done');
+  assert.equal(fs.readFileSync(ran, 'utf8'), ready.prepared);
   await restored(f);
 });
 
@@ -591,12 +716,20 @@ test('two retries between Read and prove cannot restart adoption or hide an unre
   append(search);
   const deny = request(search);
   assert.equal(deny.status, 2);
+  const rejected = { ...answer(search.id, deny.stderr), is_error: true };
+  const withSearch = fs.readFileSync(log, 'utf8');
+  append({ ...rejected, content: 'unrelated' });
+  assert.equal(invoke([script, 'prove', receipt.nonce, marker]).status, 2);
+  write(log, withSearch);
+  append(rejected);
   const proved = invoke([script, 'prove', receipt.nonce, marker]);
   assert.equal(proved.status, 0, proved.stderr);
   assert.equal(invoke([script, 'prove', receipt.nonce, marker]).status, 2);
   append(answer('proof', proved.stdout));
+  assert.ok((await send('collect')).chain.completedAt);
+  write(log, withSearch);
+  append(answer('proof', proved.stdout));
   const prefix = fs.readFileSync(log, 'utf8');
-  const rejected = { ...answer(search.id, deny.stderr), is_error: true };
   for (const invalid of [[], [answer(search.id, deny.stderr)], [{ ...rejected, content: 'unrelated' }]]) {
     append(...invalid);
     assert.equal((await send('collect')).chain.completedAt, undefined);
@@ -837,7 +970,7 @@ for (const mode of ['foreground', 'async_launched']) test('same-chat CLI with gu
   const phrase = 'Новая версия принята.';
   replace('accept', reply([{ type: 'text', text: phrase }], null));
   const noisy = await collect();
-  assert.equal(noisy.outcome, 'провал тишины');
+  assert.equal(noisy.outcome, 'провал тишины', JSON.stringify(noisy));
   assert.equal(noisy.verdict, 'fail');
   assert.deepEqual(noisy.steps, Array(7).fill(true));
   assert.deepEqual(noisy.visibleReplies.map(entry => entry.text), [phrase]);
@@ -869,6 +1002,20 @@ for (const mode of ['foreground', 'async_launched']) test('same-chat CLI with gu
   assert.equal(open.verdict, 'fail');
   const status = '<!-- linear:status:quiet -->';
   write(main, seen);
+  append(reply(status), duration, { type: 'user', message: { content: 'next turn' } },
+    reply('next answer'), tool('next-call', 'Task', {}));
+  const closed = await collect();
+  assert.equal(closed.turn.complete, true);
+  assert.deepEqual(closed.visibleReplies, []);
+  assert.equal(closed.interrupted, false);
+  for (const blocked of [{ hookErrors: ['Stop hook blocked'] }, { preventedContinuation: true }]) {
+    write(main, seen);
+    append(reply(status), { ...duration, ...blocked });
+    assert.equal((await send('collect')).turn.waiting, true);
+    append(reply(phrase), duration);
+    assert.equal((await collect()).outcome, 'провал тишины');
+  }
+  write(main, seen);
   append(duration, reply(status), duration);
   const laterTurn = await send('collect');
   assert.equal(laterTurn.turn.complete, false);
@@ -879,6 +1026,8 @@ for (const mode of ['foreground', 'async_launched']) test('same-chat CLI with gu
     assert.equal((await collect()).outcome, 'провал тишины');
   }
   write(main, seen);
+  append(tool('after-seen', 'Task', {}), { ...answer('after-seen', 'denied'), is_error: true });
+  assert.equal((await send('collect')).turn.waiting, true);
   // The host can mark several parts of one response end_turn.
   append(reply([{ type: 'thinking', thinking: 'private' }]));
   assert.equal((await send('collect')).turn.complete, false);

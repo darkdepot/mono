@@ -2701,8 +2701,10 @@ agents directory for leftover probe entries before preparing anything.
    Only a matching queued and delivered system wake counts as the probe's
    notification. Compare delivered wakes (`wakeCount`) with attempts
    (`attemptCount`). A removed queue entry needs no reply and proves no
-   delivery. Check that the previous revision of the settings hook observed
-   each edit and the first call after the long step was refused. For an asynchronous
+   delivery. A settings event that began before the edit cannot confirm it.
+   The hook retries an incomplete journal line for up to 2.5 seconds.
+   Check that the previous revision of the settings hook observed each edit
+   and the first call after the long step was refused. For an asynchronous
    Handoff, check the launch receipt, role and successful `SubagentHandback`
    against the peer event. A replay or unrelated message fails the probe.
 5. Type `collect` for a private preview. Without final IDs this cannot pass.
@@ -2711,9 +2713,11 @@ agents directory for leftover probe entries before preparing anything.
    with the observed IDs on one line. Use `finish` with the same JSON to
    recompute the verdict and close. After `seen`, both commands with matching
    IDs wait for the main chat's final `end_turn`, no outstanding tool calls
-   and the same turn's `system/stop_hook_summary` after the result. Workbench
-   can mark several parts of one answer with `end_turn`. A later turn cannot
-   close this one. A lone Workbench `quiet` status at the end is hidden.
+   and the same turn's `system/stop_hook_summary` after the result. A blocking
+   Stop hook or a tool result keeps the turn open. Workbench can mark several
+   parts of one answer with `end_turn`. Once the host confirms the end,
+   later turns cannot change the verdict. A lone Workbench `quiet` status
+   at the end is hidden.
    Any additional text counts as a reply. Check the UI against the result.
    Check `turn`, `visibleReplies`, all seven ordered steps, the
    two old check results, call IDs, receipt and completed chain separately,

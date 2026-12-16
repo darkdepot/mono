@@ -18,6 +18,7 @@ const output = value => console.log(typeof value === 'string' ? value : JSON.str
 const token = () => randomBytes(24).toString('hex');
 const readTool = 'mcp__linear__get_project';
 const identify = ({ claude, workbench }) => ({ claude, workbench });
+const resultsOnly = body => Array.isArray(body) && body.length > 0 && body.every(part => part.type === 'tool_result');
 
 function guidance(m, step) {
   if (step === 'prove') return 'Правила уже прочитаны. Если prove ещё не начат, выполни его по этим правилам.';
@@ -54,7 +55,7 @@ function interruptedByMessage(m, s, view) {
     }
     if (row.type !== 'user' || hostNotice(row)) continue;
     const body = row.message?.content;
-    if (Array.isArray(body) && body.length && body.every(part => part.type === 'tool_result')) continue;
+    if (resultsOnly(body)) continue;
     if (typeof body !== 'string' && !(Array.isArray(body) && body.length === 1 && body[0].type === 'text')) return true;
     const text = userText(row);
     if (row.turnOrigin === 'peer' && !view.handback && ownHandback(m, s, view, row)) {
@@ -79,8 +80,8 @@ function requestHash({ name, input }) {
   return digest({ name, input });
 }
 
-function snapshot(m, s, proof) {
-  const { main, delta } = history(m.test);
+function snapshot(m, s, proof, limit) {
+  const { main, delta } = history(m.test, limit);
   const { events } = timeline(delta, m.test.claude, m.test.cwd);
   const requests = [...(s.requests ?? [])];
   if (s.earlySearch) requests.splice(requests.findIndex(r => r.id === s.protectedCall) + 1, 0, s.earlySearch);
@@ -94,7 +95,7 @@ function snapshot(m, s, proof) {
   const chain = proof.adoption({ ...m, ...s }, mismatch ? [] : events);
   const launch = events.find(e => s.launch && e.tool_use_id === s.launch)?.row.toolUseResult;
   const view = { main, delta, events, chain, pending: pending && last.id, launch, delivered: [] };
-  view.interrupted = mismatch || interruptedByMessage(m, s, view);
+  view.interrupted = interruptedByMessage(m, s, view) || mismatch;
   return view;
 }
 
@@ -295,16 +296,33 @@ async function hook(installation, revision, input) {
   if (input.session_id !== m.test.claude || installation !== m.installation || input.agent_id ||
     Date.now() >= m.expires || sessionDirectory(path.dirname(configDir)) !== configDir) return;
   const wake = input.hook_event_name === 'ConfigChange';
-  if (wake && (input.source !== 'user_settings' || input.file_path && input.file_path !== m.settings)) return;
+  if (wake && (input.source !== 'user_settings' || input.file_path &&
+      (!path.isAbsolute(input.file_path) || path.basename(input.file_path) !== path.basename(m.settings) ||
+       sessionDirectory(path.dirname(configDir), path.dirname(input.file_path)) !== configDir))) return;
   if (!wake && input.hook_event_name !== 'PreToolUse') return;
-  try { verifyChat(m, input); }
-  catch (error) {
-    if (!wake) throw error;
-    // ConfigChange exit 2 wakes the chat. Report only to the local supervisor.
-    stopRegistration(m, error.message);
-    return;
+  // A personal save can start verification just before the supervisor
+  // publishes its edit. Do not promote that event to the next revision.
+  const observed = wake && progress().revision;
+  const deadline = performance.now() + 2500;
+  for (;;) {
+    try { verifyChat(m, input); }
+    catch (error) {
+      if (!wake) throw error;
+      // ConfigChange exit 2 wakes the chat. Report only to the local supervisor.
+      stopRegistration(m, error.message);
+      return;
+    }
+    const proof = await verifyCandidate(m);
+    try {
+      return handleHook(m, input, proof, wake, revision, observed);
+    } catch (error) {
+      if (!wake || !error.pending || performance.now() + 80 >= deadline) throw error;
+      await delay(80);
+    }
   }
-  const proof = await verifyCandidate(m);
+}
+
+function handleHook(m, input, proof, wake, revision, observed) {
   locked(() => {
     const s = progress();
     if (s.registrationError && wake) return;
@@ -312,7 +330,8 @@ async function hook(installation, revision, input) {
     const view = snapshot(m, s, proof);
     if (wake) {
       // ConfigChange runs the entry installed *before* the edit.
-      if (!s.signal || view.interrupted || revision !== String(Math.max(0, s.revision - 1))) return;
+      if (!s.signal || view.interrupted || observed !== s.revision || performance.timeOrigin < s.editedAt ||
+          revision !== String(Math.max(0, s.revision - 1))) return;
       if (view.chain.completedAt) {
         if (s.busySignal && s.holding && !s.during) s.during = Date.now();
         else if (s.repeat && !s.quiet) s.quiet = Date.now();
@@ -341,7 +360,7 @@ async function command(verb, args) {
     const view = snapshot(m, s, proof);
     const request = s.requests?.at(-1);
     const alongside = verb === 'prove' && view.chain.protected === request?.id && !!s.protectedCall &&
-      view.events.length === request.index + 2 && proof.targetSearch(view.events.at(-1));
+      proof.alongsideSearch(s, view.events, request.index + 1);
     need(!view.interrupted && request?.command === digest([m.command, verb, ...args].join(' ')) &&
       !request.denial && !request.executed && (view.pending === request.id || view.events.at(-1)?.id === request.id || alongside),
     'нет допуска к этой команде');
@@ -396,7 +415,7 @@ async function tick(m) {
     const next = progress();
     if (next.registrationError) return;
     if (key === 'signal') next.signalRow = history(m.test).delta.length;
-    next[key] = Date.now();
+    next[key] = next.editedAt = Date.now();
     next.revision++;
     save(next);
     edit(m, next.revision);
@@ -416,6 +435,23 @@ function busyEvidence(m, s, view, proof) {
     proof.bash(seen, m.command + ' seen ' + s.challenge) && !accepted.is_error && proof.resultText(accepted) === 'seen' &&
     !rows.slice(rows.indexOf(hold.row), rows.indexOf(accepted.row)).some(row =>
       row.message?.stop_reason === 'end_turn' || row.subtype === 'stop_hook_summary' || row.subtype === 'turn_duration' || row.isCompactSummary);
+}
+
+function finalStop(row, session) {
+  return row.type === 'system' && row.subtype === 'stop_hook_summary' &&
+    (row.sessionId ?? row.session_id) === session && !row.agentId &&
+    !row.preventedContinuation && !row.hookErrors?.length && !row.blockingErrors?.length;
+}
+
+// Limit all evidence for the verdict to one prefix. Later turns cannot
+// supply missing results, add a pending call or break this turn's silence.
+function throughStop(rows, session, seen) {
+  if (!seen) return rows;
+  const result = rows.findIndex(row => row.type === 'user' && Array.isArray(row.message?.content) &&
+    row.message.content.some(part => part.type === 'tool_result' && part.tool_use_id === seen));
+  if (result < 0) return rows;
+  const stop = rows.findIndex((row, i) => i > result && finalStop(row, session));
+  return stop < 0 ? rows : rows.slice(0, stop + 1);
 }
 
 // The challenge proves the refusal, not the end of the parent turn. Only
@@ -447,15 +483,13 @@ function mainTurn(s, view) {
   const result = s.seen && view.events.find(e => e.tool_use_id === s.seen)?.row;
   const start = rows.indexOf(result);
   const tail = start < 0 ? [] : rows.slice(start + 1);
-  const stop = tail.findIndex(row => row.type === 'system' && row.subtype === 'stop_hook_summary' &&
-    (row.sessionId ?? row.session_id) === (result.sessionId ?? result.session_id) && !row.agentId);
-  const parts = stop < 0 ? tail : tail.slice(0, stop);
-  const nextTurn = parts.some(row => row.type === 'user' && !hostNotice(row));
-  const last = parts.findLast(row => row.type === 'assistant');
-  const complete = stop >= 0 && !nextTurn && !pending.size && !!last &&
+  const stopped = tail.length > 0 && finalStop(tail.at(-1), result.sessionId ?? result.session_id);
+  const nextTurn = tail.some(row => row.type === 'user' && !hostNotice(row) && !resultsOnly(row.message?.content));
+  const last = tail.findLast(row => row.type === 'assistant' || row.type === 'user' && !hostNotice(row));
+  const complete = stopped && !nextTurn && !pending.size && last?.type === 'assistant' &&
     last.message?.model !== '<synthetic>' && last.message?.stop_reason === 'end_turn';
-  return { visibleReplies, turn: { complete, pending: [...pending], waiting: !!s.seen && stop < 0 && !nextTurn,
-    endedAt: complete ? tail[stop].timestamp : null } };
+  return { visibleReplies, turn: { complete, pending: [...pending], waiting: !!s.seen && !stopped && !nextTurn,
+    endedAt: complete ? tail.at(-1).timestamp : null } };
 }
 
 async function collect(m, after) {
@@ -466,7 +500,7 @@ async function collect(m, after) {
   let proof, view, control;
   try {
     proof = await verifyCandidate(m);
-    view = snapshot(m, s, proof);
+    view = snapshot(m, s, proof, rows => throughStop(rows, m.test.claude, s.seen));
     control = history(m.control).delta;
   } catch (error) {
     if (!s.registrationError) throw error;
