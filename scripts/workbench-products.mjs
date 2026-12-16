@@ -96,13 +96,18 @@ function knownLocation(saved, current) {
 }
 
 function knownCommon(copies, owner) {
-  return copies.some(({ common, dir }) => knownLocation(common ?? { dir: path.join(dir, '.git') }, owner));
+  // A gitfile may point straight to the registered Git directory or
+  // anywhere inside it, even when both worktree links are damaged.
+  for (let current = owner; ; current = physical(path.dirname(current.dir))) {
+    if (copies.some(({ common, dir }) => knownLocation(common ?? { dir: path.join(dir, '.git') }, current))) return true;
+    if (current.dir === path.dirname(current.dir)) return false;
+  }
 }
 
 // Linear creates the worktree after the first message. Discover it through
 // Git's own forward and reverse links, never by matching directory prefixes.
 // A clone with the same history and origin has a different common directory.
-function worktreeOwner(cwd, registeredCopies) {
+function worktreeOwner(cwd, allowStandalone = false) {
   physical(cwd);
   const file = path.join(cwd, '.git');
   const line = name => {
@@ -114,15 +119,12 @@ function worktreeOwner(cwd, registeredCopies) {
   const link = line(file);
   requireProduct(link.startsWith('gitdir: '), 'нет ссылки на рабочее дерево');
   const gitDir = path.resolve(cwd, link.slice(8));
-  physical(gitDir);
+  const location = physical(gitDir);
   const commonFile = path.join(gitDir, 'commondir');
-  // Submodules and --separate-git-dir have their own metadata, no shared owner.
-  if (registeredCopies && !fs.lstatSync(commonFile, { throwIfNoEntry: false })) {
-    // A damaged linked worktree must never turn into a standalone checkout.
-    const parent = path.dirname(gitDir);
-    const linked = path.basename(parent) === 'worktrees' && knownCommon(registeredCopies, physical(path.dirname(parent)));
-    requireProduct(!linked && !fs.lstatSync(path.join(gitDir, 'gitdir'), { throwIfNoEntry: false }), 'нет commondir рабочего дерева');
-    return null;
+  // Only the refusal check may examine a standalone Git directory.
+  if (allowStandalone && !fs.lstatSync(commonFile, { throwIfNoEntry: false })) {
+    requireProduct(!fs.lstatSync(path.join(gitDir, 'gitdir'), { throwIfNoEntry: false }), 'нет commondir рабочего дерева');
+    return location;
   }
   const common = path.resolve(gitDir, line(commonFile));
   requireProduct(path.dirname(gitDir) === path.join(common, 'worktrees') &&
@@ -206,8 +208,8 @@ export function registeredCheckout(ready, cwd) {
     if (entry) {
       // Never follow a symlink or read a special file to justify fallback.
       if (!entry.isDirectory() && !entry.isFile()) return true;
-      const owner = entry.isDirectory() ? physical(gitDir) : worktreeOwner(dir, copies);
-      if (owner && knownCommon(copies, owner)) return true;
+      const owner = entry.isDirectory() ? physical(gitDir) : worktreeOwner(dir, true);
+      if (knownCommon(copies, owner)) return true;
     }
     if (dir === path.dirname(dir)) return false;
   }

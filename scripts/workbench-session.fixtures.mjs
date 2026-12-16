@@ -1466,8 +1466,12 @@ test('registered checkout and linked tree outside the Linear folder refuse parti
   checkRefusal(linked);
   fs.unlinkSync(pointer);
   fs.renameSync(pointer + '.saved', pointer);
-  fs.renameSync(common, common + '.backup');
   const original = fs.readFileSync(pointer, 'utf8');
+  for (const target of [common, path.join(common, 'worktrees')]) {
+    fs.writeFileSync(pointer, 'gitdir: ' + target + '\n');
+    checkRefusal(linked);
+  }
+  fs.renameSync(common, common + '.backup');
   fs.writeFileSync(pointer, 'gitdir: ' + gitDir.replace(common, common + '.backup') + '\n');
   checkRefusal(linked);
   fs.writeFileSync(pointer, original);
