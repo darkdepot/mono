@@ -2667,8 +2667,24 @@ Keep the previous complete bundle available for rollback. A rollback to a pack
 without Workbench support must revoke readiness and preserve personal edits.
 ### Workbench session checks
 
-If macOS times out reading the process chain, executable or Claude start
-time, Mono can repeat the identity check once from the first parent. Each
+When Linear Coding Worker updates itself, the running process may remain
+in a renamed `.app.<uuid>.old` bundle. Mono checks the live PID with
+`codesign` even at the installed location. It requires a Developer ID
+Application signature from team `7VZ2S3V9RV`. The executable
+`linear-local-coding-worker` must have identifier `com.linear.local-coding-worker`,
+and `Linear Coding Worker` must have identifier `com.linear.coding-worker`.
+Host selection and Claude registration share the same worker PID, start
+time, signature and parent link. A missing file grants no exception.
+
+An unconfirmed candidate stops the command before work starts, even if
+Desktop or a terminal is also present. For example, resume reports
+“Workbench, resume. Не удалось подтвердить подпись Linear Coding Worker после
+обновления. Перезапустите службу `com.linear.local-coding-worker`.”
+Before the role is known the message starts with “Workbench.” A chain
+without a worker still uses the Desktop, terminal and unknown-origin checks.
+
+If macOS times out reading the process chain, executable, signature or
+start time, Mono can repeat the identity check once from the first parent. Each
 attempt must independently confirm the same process and registration.
 System commands share five seconds across both launch checks, excluding
 the model probe. A hook shares that budget across journal polls, within

@@ -29,17 +29,22 @@ export function workerProcessStub(home) {
 import child from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 const original = child.execFileSync;
+const spawn = child.spawnSync;
+child.spawnSync = (bin, args, options) => bin === '/usr/bin/codesign'
+  ? { status: 0, stderr: child.execFileSync(bin, args, options) } : spawn(bin, args, options);
 child.execFileSync = (bin, ...args) => {
+  if (bin === '/usr/bin/codesign' && args[0].at(-1) === '98765002')
+    return 'Identifier=com.linear.local-coding-worker\\nTeamIdentifier=7VZ2S3V9RV\\nCDHash=' + 'a'.repeat(40);
   if (process.env.WB_FIXTURE_RETIRE && bin === 'ps') {
     const start = 'Sun Dec 13 10:00:00 2026';
     if (args[0].includes('lstart=')) return start;
     if (args[0].includes('pid=,command=')) return process.pid + ' node';
     return process.pid + ' 1 ' + process.pid + ' S 501 ' + start;
   }
-  if (bin === 'ps' && args[0].includes('lstart=') && args[1].env.TZ === 'UTC') return 'Sun Dec 13 10:00:00 2026';
+  if ((bin === 'ps' || bin === '/bin/ps') && args[0].includes('lstart=') && args[1].env?.TZ === 'UTC') return 'Sun Dec 13 10:00:00 2026';
   if (bin !== '/bin/ps') return original(bin, ...args);
   if (args[0][1] === '98765001') return '98765002 claude';
-  if (args[0][1] === '98765002') return '1 ' + process.env.HOME + '/Applications/Linear Coding Worker.app/Contents/MacOS/linear-local-coding-worker';
+  if (args[0][1] === '98765002') return '1 ' + process.env.HOME + '/Applications/Linear Coding Worker.app.df98a262-6d25-4d06-a84f-a4dac5fd1216.old/Contents/MacOS/linear-local-coding-worker';
   return '98765001 /bin/sh';
 };
 syncBuiltinESMExports();

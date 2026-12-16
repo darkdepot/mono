@@ -46,13 +46,14 @@ export function requireWatcher(root) {
     throw new Error(`watcher-required: start node ${quote(path.join(runtimePackRoot(), "scripts/watch-workers.mjs"))} --root ${quote(root)}`);
   }
 }
-async function checkRequest(request, role) {
+export async function checkWorkerRequest(request, role, budget) {
   if (!path.isAbsolute(request.root ?? "") || !/^[A-Z][A-Z0-9]*-\d+$/.test(request.issue)) throw new Error("root/issue required");
-  const { hostKind } = await import('../workbench-host.mjs');
-  if (hostKind() === 'workbench') {
+  const { hostKind, processBudget } = await import('../workbench-host.mjs');
+  budget ??= processBudget();
+  if (hostKind(role, budget) === 'workbench') {
     const { checkWorkbenchState } = await import('../workbench.mjs');
-    checkWorkbenchState(request, role);
-    if (role === 'resume') return entry => checkWorkbenchState(request, role, entry);
+    checkWorkbenchState(request, role, undefined, budget);
+    if (role === 'resume') return entry => checkWorkbenchState(request, role, entry, budget);
   }
 }
 function deliveryLaunch(request, transport) {
@@ -428,7 +429,7 @@ export function recordLaunchRefusal(root, issue, attempt, error, startupGroup) {
 }
 
 export async function spawnWorker(request, preparation = {}) {
-  await checkRequest(request, 'spawn');
+  await checkWorkerRequest(request, 'spawn', preparation.budget);
   const attemptRoute = selectedTransport(request), { transport, role } = attemptRoute;
   request = { ...request, role };
   if (role === transport.complexRole && !request.modelReason?.trim()) throw new Error("complex worker selection requires a recorded reason");
@@ -594,7 +595,7 @@ async function readCodexThread(entry, transport) {
 // (reviewRetry: true, after restoring the environment or fixing the cause of a not-reviewed streak) or recovery input.
 // Risk, critical and grants come from the immutable launch pins; changing them is a new attempt on the same branch.
 export async function resumeWorker(request) {
-  const checkEntry = await checkRequest(request, 'resume');
+  const checkEntry = await checkWorkerRequest(request, 'resume');
   guard(request.root, true);
   // MONO-516: logins are checked before the shared launch lock against the registered pins; under it the pins must be unchanged.
   const pinned = readJson(path.join(request.root, "workers.json"))[request.issue];
