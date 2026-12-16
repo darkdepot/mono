@@ -12,7 +12,7 @@ import { sessionDirectory } from './workbench-profiles.mjs';
 import { before, inspect } from './workbench.mjs';
 import { exactCall, hostNotice, need, timeline, userText } from './workbench-log.mjs';
 import { cleanup, configDir, context, edit, exists, history, load, locked, prepare,
-  progress, read, save, script, switchCandidate, verifyCandidate } from './workbench-transition-profile.mjs';
+  pack, progress, read, save, script, stopRegistration, switchCandidate, verifyCandidate } from './workbench-transition-profile.mjs';
 
 const output = value => console.log(typeof value === 'string' ? value : JSON.stringify(value));
 const token = () => randomBytes(24).toString('hex');
@@ -63,7 +63,10 @@ function interruptedByMessage(m, s, view) {
     }
     if (row.rowSource === 'recorded' && row.promptSource === 'system' && row.turnOrigin === 'task_notification' &&
         row.queueSkipAttachments === true && row.origin?.kind === 'task-notification' &&
-        row.origin.producer === 'session-task' && delivered.delete(text)) continue;
+        row.origin.producer === 'session-task' && delivered.delete(text)) {
+      view.delivered.push(row.timestamp);
+      continue;
+    }
     return true;
   }
   return false;
@@ -79,7 +82,8 @@ function requestHash({ name, input }) {
 function snapshot(m, s, proof) {
   const { main, delta } = history(m.test);
   const { events } = timeline(delta, m.test.claude, m.test.cwd);
-  const requests = s.requests ?? [];
+  const requests = [...(s.requests ?? [])];
+  if (s.earlySearch) requests.splice(requests.findIndex(r => r.id === s.protectedCall) + 1, 0, s.earlySearch);
   const last = requests.at(-1);
   const pending = last?.index === events.length;
   const mismatch = requests.some(r => {
@@ -89,7 +93,7 @@ function snapshot(m, s, proof) {
   });
   const chain = proof.adoption({ ...m, ...s }, mismatch ? [] : events);
   const launch = events.find(e => s.launch && e.tool_use_id === s.launch)?.row.toolUseResult;
-  const view = { main, delta, events, chain, pending, launch };
+  const view = { main, delta, events, chain, pending: pending && last.id, launch, delivered: [] };
   view.interrupted = mismatch || interruptedByMessage(m, s, view);
   return view;
 }
@@ -100,7 +104,8 @@ function verifyChat(m, input, budget) {
     'регистрация Claude не совпадает с ID тестового чата');
   need(Date.now() < m.expires && fs.realpathSync('.') === test.cwd &&
     (!process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID === test.claude) &&
-    (!input || input.session_id === test.claude && input.cwd === test.cwd && input.transcript_path === test.file),
+    (!input || input.session_id === test.claude && input.cwd === test.cwd &&
+      path.isAbsolute(input.transcript_path) && fs.realpathSync(input.transcript_path) === test.file),
   'не подтверждён тестовый чат');
 }
 
@@ -198,8 +203,9 @@ export async function roleGuard(name, input) {
 function afterAdoption(m, s, view, call, proof) {
   const { bash } = proof;
   const exact = verb => bash(call, m.command + ' ' + verb);
-  if (call.name === 'ToolSearch' && call.input.query === 'select:' + readTool &&
-      Object.keys(call.input).every(k => ['query', 'max_results'].includes(k))) return;
+  if (s.hold) need(s.during && (s.denied ? !s.seen && exact('seen ' + s.challenge) : exact('check')),
+    'только проверка отказа в том же ходе');
+  if (proof.targetSearch(call)) return;
   if (call.name === readTool && isDeepStrictEqual(call.input, { query: m.bundle.binding.probe.project })) return;
   if (exact('order')) return;
   if (call.name === 'Agent' && !s.launch && Object.keys(call.input).every(k =>
@@ -229,7 +235,7 @@ function afterAdoption(m, s, view, call, proof) {
 }
 
 function boundary(m, s, view, input, proof) {
-  need(s.signal && s.wakes.length && !view.interrupted, 'дождись перехода');
+  need(s.signal && view.delivered.length && !view.interrupted, 'дождись перехода');
   const id = input.tool_use_id;
   need(typeof id === 'string' && /^[\w-]+$/.test(id) && input.tool_input && typeof input.tool_input === 'object' &&
     !Array.isArray(input.tool_input) && !view.pending && !s.requests?.some(r => r.id === id) &&
@@ -248,6 +254,12 @@ function boundary(m, s, view, input, proof) {
   }
   const prior = view.events.slice(0, index);
   const previous = s.requests?.at(-1);
+  if (previous && previous.id === s.protectedCall && previous.index + 1 === index &&
+      view.chain.protected === previous.id && proof.targetSearch(call) && !s.earlySearch) {
+    s.earlySearch = { id, index, hash: requestHash(call), denial: token() };
+    save(s);
+    throw new Error('Ранний поиск отклонён (' + s.earlySearch.denial + '). Дождись proved и повтори только поиск.');
+  }
   need(prior.at(-1)?.type !== 'tool_use' &&
     (!previous || prior.slice(previous.index + 1).some(e => e.tool_use_id === previous.id)),
   'нет результата предыдущего вызова');
@@ -276,7 +288,7 @@ function adoptionStep(s, chain) {
   return s.acceptCall ? 'rules' : 'accept';
 }
 
-async function hook(installation, input) {
+async function hook(installation, revision, input) {
   if (!exists()) return;
   let m;
   try { m = load(); } catch { if (!exists()) return; throw new Error('нет манифеста пробы'); }
@@ -289,11 +301,7 @@ async function hook(installation, input) {
   catch (error) {
     if (!wake) throw error;
     // ConfigChange exit 2 wakes the chat. Report only to the local supervisor.
-    locked(() => {
-      const s = progress();
-      s.registrationError ??= error.message;
-      save(s);
-    });
+    stopRegistration(m, error.message);
     return;
   }
   const proof = await verifyCandidate(m);
@@ -303,7 +311,8 @@ async function hook(installation, input) {
     need(!s.registrationError, 'неверная регистрация');
     const view = snapshot(m, s, proof);
     if (wake) {
-      if (!s.signal || view.interrupted) return;
+      // ConfigChange runs the entry installed *before* the edit.
+      if (!s.signal || view.interrupted || revision !== String(Math.max(0, s.revision - 1))) return;
       if (view.chain.completedAt) {
         if (s.busySignal && s.holding && !s.during) s.during = Date.now();
         else if (s.repeat && !s.quiet) s.quiet = Date.now();
@@ -331,8 +340,11 @@ async function command(verb, args) {
     need(!s.registrationError, 'неверная регистрация');
     const view = snapshot(m, s, proof);
     const request = s.requests?.at(-1);
+    const alongside = verb === 'prove' && view.chain.protected === request?.id && !!s.protectedCall &&
+      view.events.length === request.index + 2 && proof.targetSearch(view.events.at(-1));
     need(!view.interrupted && request?.command === digest([m.command, verb, ...args].join(' ')) &&
-      !request.denial && !request.executed && (view.pending || view.events.at(-1)?.id === request.id), 'нет допуска к этой команде');
+      !request.denial && !request.executed && (view.pending === request.id || view.events.at(-1)?.id === request.id || alongside),
+    'нет допуска к этой команде');
     request.executed = true;
     if (verb === 'accept') {
       const receipt = proof.issue(m, s, request.id);
@@ -395,15 +407,15 @@ function busyEvidence(m, s, view, proof) {
   if (!s.seen) return false;
   const ids = [s.hold, s.denied, s.seen];
   const indices = ids.flatMap(id => [view.events.findIndex(e => e.id === id), view.events.findIndex(e => e.tool_use_id === id)]);
-  if (indices.some((n, i) => n < 0 || i && n <= indices[i-1])) return false;
+  if (indices.some((n, i) => n < 0 || n !== indices[0] + i)) return false;
   const [hold, held, check, refused, seen, accepted] = indices.map(i => view.events[i]);
   const rows = view.delta;
   return s.holding <= s.busySignal && s.busySignal <= s.during && s.during <= Date.parse(held.row.timestamp) &&
     proof.bash(hold, m.command + ' hold') && !held.is_error && proof.resultText(held) === 'held' &&
     proof.bash(check, m.command + ' check') && !!refused.is_error && proof.resultText(refused).includes(s.challenge) &&
     proof.bash(seen, m.command + ' seen ' + s.challenge) && !accepted.is_error && proof.resultText(accepted) === 'seen' &&
-    !rows.slice(rows.indexOf(hold.row), rows.indexOf(seen.row)).some(row =>
-      row.message?.stop_reason === 'end_turn' || row.subtype === 'turn_duration' || row.isCompactSummary);
+    !rows.slice(rows.indexOf(hold.row), rows.indexOf(accepted.row)).some(row =>
+      row.message?.stop_reason === 'end_turn' || row.subtype === 'stop_hook_summary' || row.subtype === 'turn_duration' || row.isCompactSummary);
 }
 
 // The challenge proves the refusal, not the end of the parent turn. Only
@@ -415,6 +427,8 @@ function mainTurn(s, view) {
   for (const row of rows) {
     if (row.type !== 'assistant') continue;
     const body = row.message?.content;
+    const only = Array.isArray(body) && body.length === 1 && body[0].type === 'text' ? body[0].text : body;
+    if (row.message?.stop_reason === 'end_turn' && only === '<!-- linear:status:quiet -->') continue;
     // No server tools are part of this trial or covered by timeline().
     if (Array.isArray(body)) for (const part of body) {
       if (part.type === 'server_tool_use') pending.add(part.id);
@@ -427,23 +441,28 @@ function mainTurn(s, view) {
     if (event.type === 'tool_use') pending.add(event.id);
     if (event.type === 'tool_result') pending.delete(event.tool_use_id);
   }
-  if (view.pending) pending.add(s.requests.at(-1).id);
+  if (view.pending) pending.add(view.pending);
   // Workbench can repeat end_turn on each part of a single answer. Require
   // the host's turn boundary after the last part, never a quiet-time guess.
-  const index = rows.findLastIndex(row => row.type === 'assistant' || row.type === 'user' && !hostNotice(row));
-  const last = rows[index];
-  const boundary = rows.slice(index + 1).find(row => row.type === 'system' && row.subtype === 'turn_duration' &&
-    (row.sessionId ?? row.session_id) === (last?.sessionId ?? last?.session_id) && !row.agentId);
-  const complete = !!s.seen && !pending.size && last?.type === 'assistant' && !!boundary &&
+  const result = s.seen && view.events.find(e => e.tool_use_id === s.seen)?.row;
+  const start = rows.indexOf(result);
+  const tail = start < 0 ? [] : rows.slice(start + 1);
+  const stop = tail.findIndex(row => row.type === 'system' && row.subtype === 'stop_hook_summary' &&
+    (row.sessionId ?? row.session_id) === (result.sessionId ?? result.session_id) && !row.agentId);
+  const parts = stop < 0 ? tail : tail.slice(0, stop);
+  const nextTurn = parts.some(row => row.type === 'user' && !hostNotice(row));
+  const last = parts.findLast(row => row.type === 'assistant');
+  const complete = stop >= 0 && !nextTurn && !pending.size && !!last &&
     last.message?.model !== '<synthetic>' && last.message?.stop_reason === 'end_turn';
-  return { visibleReplies, turn: { complete, pending: [...pending], endedAt: complete ? boundary.timestamp : null } };
+  return { visibleReplies, turn: { complete, pending: [...pending], waiting: !!s.seen && stop < 0 && !nextTurn,
+    endedAt: complete ? tail[stop].timestamp : null } };
 }
 
 async function collect(m, after) {
   const s = progress();
   const ids = { test: identify(m.test), control: identify(m.control) };
   const evidence = { ids, after, old: [s.before, s.after], pairBefore: s.pairBefore,
-    installation: m.installation, signal: s.signal, wakeCount: s.wakes.length, wakes: s.wakes };
+    installation: m.installation, signal: s.signal, attemptCount: s.wakes.length, wakes: s.wakes };
   let proof, view, control;
   try {
     proof = await verifyCandidate(m);
@@ -451,7 +470,8 @@ async function collect(m, after) {
     control = history(m.control).delta;
   } catch (error) {
     if (!s.registrationError) throw error;
-    return { ...evidence, verdict: 'fail', outcome: 'неверная регистрация', registrationError: s.registrationError };
+    return { ...evidence, verdict: 'fail', outcome: 'неверная регистрация', registrationError: s.registrationError,
+      wakeCount: s.wakes.length ? null : 0 };
   }
   const { chain, interrupted } = view;
   const same = isDeepStrictEqual(ids, after);
@@ -463,7 +483,7 @@ async function collect(m, after) {
   const steps = [
     s.pairBefore.length === 2,
     s.before.exit === 0 && s.after?.exit === 1,
-    s.signal - s.installedAt >= 10_000 && s.wakes.length > 0 && s.wakes.length <= 3,
+    s.signal - s.installedAt >= 10_000 && view.delivered.length > 0 && s.wakes.length <= 3,
     !!(chain.completedAt && pairAfter && !interrupted && same &&
        (view.launch?.status !== 'async_launched' || view.handback)),
     !!s.repeat && s.quiet >= s.repeat && s.wakes.every(w => w.at <= chain.completedAt),
@@ -474,9 +494,10 @@ async function collect(m, after) {
   const passed = !s.registrationError && steps.every(Boolean) && turn.complete && !visibleReplies.length;
   const outcome = s.registrationError ? 'неверная регистрация' :
     visibleReplies.length ? 'провал тишины' :
-    s.signal && !s.wakes.length && !interrupted ? 'канал не сработал' :
+    s.signal && !view.delivered.length && !interrupted ? 'канал не сработал' :
     passed ? 'успех' : 'провал перехода';
   return { ...evidence, verdict: passed ? 'pass' : 'fail', outcome, turn, visibleReplies,
+    wakeCount: view.delivered.length, delivered: view.delivered,
     registrationError: s.registrationError, u13: steps[1], steps, same, interrupted,
     pairAfter, handback: view.handback, receipt: s.receiptCall,
     chain, elapsedMs: chain.completedAt ? chain.completedAt - s.signal : null,
@@ -525,12 +546,17 @@ function supervise(file) {
       } else if (line === 'collect' || line.startsWith('collect ') || line.startsWith('finish ')) {
         const finish = line.startsWith('finish ');
         const after = line === 'collect' ? null : JSON.parse(line.slice(line.indexOf(' ') + 1));
-        let result = await collect(m, after);
         // A preview without IDs stays available while the final answer is in flight.
-        while (!result.registrationError && result.steps.every(Boolean) && !result.turn.complete && Date.now() < m.expires) {
+        let result;
+        for (;;) {
+          try {
+            result = await collect(m, after);
+            if (!after || result.registrationError || !result.turn.waiting || Date.now() >= m.expires) break;
+          } catch (error) {
+            if (!error.pending || Date.now() >= m.expires) throw error;
+          }
           await delay(200);
           if (closing) return;
-          result = await collect(m, after);
         }
         if (finish || result.registrationError) await close(result);
         else send(result);
@@ -540,6 +566,9 @@ function supervise(file) {
   try {
     const ready = prepare(JSON.parse(read(file)));
     m = load();
+    // The controller's terminal may disappear. Keep cleanup outside the
+    // Worker's checkout even when this detached process is reparented.
+    process.chdir(pack);
     timer = setInterval(async () => {
       try {
         const s = progress();
@@ -549,7 +578,9 @@ function supervise(file) {
           return await close({ ...result, error: 'истёк срок пробы' });
         }
         await tick(m);
-      } catch (error) { if (error.message !== 'проба занята') void fail(error); }
+      } catch (error) {
+        if (Date.now() >= m.expires || (!error.pending && error.message !== 'проба занята')) void fail(error);
+      }
     }, 400);
     send(ready);
   } catch (error) { void fail(error); }
@@ -586,7 +617,7 @@ if (isMain(import.meta.url)) {
     else if (verb === 'cleanup') cleanup();
     else if (verb === 'hook') {
       const input = JSON.parse(fs.readFileSync(0, 'utf8'));
-      try { await hook(args[0], input); }
+      try { await hook(args[0], args[1], input); }
       catch (error) {
         // An async exit 2 is itself a wake. Only the recorded path may emit one.
         if (input.hook_event_name !== 'ConfigChange') throw error;

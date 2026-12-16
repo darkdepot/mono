@@ -2682,8 +2682,11 @@ agents directory for leftover probe entries before preparing anything.
    per interval starting at 0, 15 and 30 seconds. Each reminder names the
    remaining step. A late repeat of `accept` cannot issue another receipt.
    The chain skips that refusal only if the guard recorded the exact call
-   and its error result carries the matching one-time value. Adoption must
-   finish within 60 seconds of the second edit. The supervisor repeats the edit after
+   and its error result carries the matching one-time value. Run `prove`
+   alone. If Workbench also requests the target's ToolSearch before the
+   result, the guard refuses the search. Check both results and the refusal
+   marker before retrying the search. Adoption must finish within 60 seconds
+   of the second edit. The supervisor repeats the edit after
    adoption, then signals during the long step. The next call must receive
    a refusal and return its challenge in the same turn.
    Workbench can deliver `PreToolUse` before logging the call. The main chat
@@ -2696,7 +2699,10 @@ agents directory for leftover probe entries before preparing anything.
    refuses, record whether it timed out, lost adoption, could not parse the
    evidence or rejected the call or role. Keep arguments and log text private.
    Only a matching queued and delivered system wake counts as the probe's
-   notification. A removed queue entry needs no reply. For an asynchronous
+   notification. Compare delivered wakes (`wakeCount`) with attempts
+   (`attemptCount`). A removed queue entry needs no reply and proves no
+   delivery. Check that the previous revision of the settings hook observed
+   each edit and the first call after the long step was refused. For an asynchronous
    Handoff, check the launch receipt, role and successful `SubagentHandback`
    against the peer event. A replay or unrelated message fails the probe.
 5. Type `collect` for a private preview. Without final IDs this cannot pass.
@@ -2705,9 +2711,10 @@ agents directory for leftover probe entries before preparing anything.
    with the observed IDs on one line. Use `finish` with the same JSON to
    recompute the verdict and close. After `seen`, both commands with matching
    IDs wait for the main chat's final `end_turn`, no outstanding tool calls
-   and the same session's subsequent `turn_duration` record. Workbench can
-   mark several parts of one answer with `end_turn`. Without the final
-   boundary, keep the outcome unconfirmed even if the first part is empty.
+   and the same turn's `system/stop_hook_summary` after the result. Workbench
+   can mark several parts of one answer with `end_turn`. A later turn cannot
+   close this one. A lone Workbench `quiet` status at the end is hidden.
+   Any additional text counts as a reply. Check the UI against the result.
    Check `turn`, `visibleReplies`, all seven ordered steps, the
    two old check results, call IDs, receipt and completed chain separately,
    elapsed time, wake count, both agents' names, models, efforts, versions
@@ -2715,7 +2722,9 @@ agents directory for leftover probe entries before preparing anything.
 6. On finish, EOF, interruption, loss of the foreground process or ten-minute
    expiry the detached supervisor restores settings and removes the recorded
    probe files. Verify both settings entries and both definitions are gone,
-   other edits remain and the working pointer hash is unchanged. For repeat cleanup
+   other edits remain and the working pointer hash is unchanged. A competing
+   save wins. If two saves collided, reconcile the retained private
+   `.prior` copy before removing it. For repeat cleanup
    run `node "$pack/scripts/workbench-transition.mjs" cleanup` from the same
    archive. Retain any edited definitions for explicit reconciliation.
    Remove the operator's archive and input only after checking cleanup.

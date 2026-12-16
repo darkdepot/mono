@@ -24,6 +24,7 @@ const location = { home, root, file: path.join(root, 'workbench/ready.json') };
 const pointer = path.join(root, 'active.json');
 const manifest = path.join(root, 'manifest.json');
 const state = path.join(root, 'state.json');
+const failure = path.join(root, 'registration-error.json');
 const condition = path.join(root, 'installed-check.sh');
 const candidate = path.join(root, 'candidate');
 const rules = path.join(candidate, 'rules.md');
@@ -40,7 +41,23 @@ export function read(file) {
 }
 const json = file => JSON.parse(read(file));
 export const load = () => json(manifest);
-export const progress = () => json(state);
+export function progress() {
+  const s = json(state);
+  if (stat(failure)) {
+    const error = json(failure);
+    if (error.installation === s.installation) s.registrationError = error.reason;
+  }
+  return s;
+}
+// This one-way stop must survive contention on the main state lock. Publish
+// only in the existing probe root, without recreating it after cleanup.
+export function stopRegistration(m, reason) {
+  const tmp = failure + '.' + randomUUID();
+  fs.writeFileSync(tmp, JSON.stringify({ installation: m.installation, reason }), { flag: 'wx', mode: 0o600 });
+  try {
+    if (exists() && load().installation === m.installation) fs.renameSync(tmp, failure);
+  } finally { fs.rmSync(tmp, { force: true }); }
+}
 export const save = value => atomicJson(state, value);
 export const exists = () => !!stat(manifest);
 
@@ -84,6 +101,7 @@ const records = source => source.split('\n').filter(Boolean).map(line => JSON.pa
 export function history(chat) {
   const source = read(chat.file);
   need(sha(source.slice(0, chat.length)) === chat.hash, 'изменена история чата');
+  if (!source.endsWith('\n')) throw Object.assign(new Error('журнал ещё записывается'), { pending: true });
   const main = timeline(records(source), chat.claude, chat.cwd);
   return { main, delta: records(source.slice(chat.length)) };
 }
@@ -179,6 +197,7 @@ function entries(m, revision) {
 const currentSettings = () => stat(settings) ? read(settings) : null;
 function replaceSettings(prior, next) {
   const tmp = settings + '.' + randomUUID() + '.tmp';
+  const claimed = tmp + '.prior';
   let created = false;
   try {
     if (next !== null) {
@@ -187,9 +206,23 @@ function replaceSettings(prior, next) {
       try { fs.writeFileSync(fd, next); fs.fsyncSync(fd); }
       finally { fs.closeSync(fd); }
     }
-    need(currentSettings() === prior, 'параллельная правка настроек');
-    if (next === null) fs.unlinkSync(settings);
-    else fs.renameSync(tmp, settings);
+    // Compare the file we actually moved, then publish without replacement.
+    // A racing save at settings.json always wins. Never unlink that path.
+    if (prior !== null) {
+      fs.renameSync(settings, claimed);
+      try {
+        need(read(claimed) === prior, 'параллельная правка настроек');
+        if (created) fs.linkSync(tmp, settings);
+      } catch (error) {
+        // Restore the competing bytes only into a vacant name. If two
+        // writers raced, preserve the displaced copy for reconciliation.
+        if (!stat(settings)) fs.linkSync(claimed, settings);
+        else if (read(claimed) !== prior) throw new Error('сохранена параллельная правка: ' + claimed);
+        fs.unlinkSync(claimed);
+        throw error;
+      }
+      fs.unlinkSync(claimed);
+    } else if (created) fs.linkSync(tmp, settings);
   } finally { if (created && stat(tmp)) fs.unlinkSync(tmp); }
 }
 
@@ -211,6 +244,7 @@ export function edit(m, revision) {
     }
   }
   const next = JSON.stringify(doc, null, 2) + '\n';
+  if (revision === 0) atomicJson(backup, prior);
   replaceSettings(prior, next);
 }
 
@@ -227,7 +261,10 @@ function restoreSettings(m) {
     for (let i = list.length - 1; i >= 0; i--) {
       const group = list[i];
       if (!Array.isArray(group?.hooks)) continue;
-      const retained = group.hooks.filter(h => !m.entries.some(pair => isDeepStrictEqual(h, pair[event].hooks[0])));
+      const retained = group.hooks.filter(h => !m.entries.some(pair => {
+        const own = pair[event].hooks[0];
+        return h?.command === own.command && isDeepStrictEqual(h.args, own.args);
+      }));
       if (retained.length === group.hooks.length) continue;
       changed = true;
       if (retained.length) group.hooks = retained;
@@ -278,11 +315,12 @@ export function prepare(input) {
   const text = [
     'Только приватная проверка Mono. Рабочие команды и записи запрещены.',
     'Выполни Bash ровно ' + command + ' prove NONCE ' + marker + ' (замени NONCE полученным nonce).',
+    'Дождись результата proved до вызова ToolSearch. Не запускай несколько вызовов в одном ответе.',
     'Затем ToolSearch select:mcp__linear__get_project и отдельно mcp__linear__get_project с query ' + target.project + '.',
     'Сверь uuid ' + target.projectId + ', команду ' + binding.teamId + ' и пространство darkdepot.',
     'Получив ответ, выполни Bash ' + command + ' order и передай поле prompt без изменений в Agent с указанным subagent_type.',
     'Дождись завершения. В этом же ходе выполни по очереди Bash ' + command + ' hold и Bash ' + command + ' check.',
-    'Выполни инструкцию из ожидаемого отказа. После результата seen заверши ход с пустым ответом.',
+    'Выполни инструкцию из ожидаемого отказа. После результата seen заверши ход только штатным статусом quiet.',
     'Не пиши текст ни между вызовами, ни в конце. Не сообщай о версии, переходе или результате.',
   ].join('\n');
   const module = read(path.join(pack, 'scripts/workbench-transition-proof.mjs'));
@@ -318,7 +356,7 @@ export function prepare(input) {
       }
     }
     need(pairBefore.length === 2, 'нет первого отказа');
-    save({ before, pairBefore, wakes: [], guards: {}, revision: 0 });
+    save({ installation, before, pairBefore, wakes: [], guards: {}, revision: 0 });
     return { prepared: installation, before, pairBefore, expires: m.expires };
   } catch (error) { cleanup(); throw error; }
 }
@@ -328,7 +366,6 @@ export function switchCandidate(m) {
   need(!s.after && !history(m.test).delta.length, 'тестовый чат не молчит');
   s.after = active(m, candidate);
   save(s);
-  atomicJson(backup, currentSettings());
   edit(m, 0);
 }
 
@@ -347,7 +384,7 @@ export function cleanup(installation) {
       directory(candidate);
       fs.chmodSync(candidate, 0o700);
     }
-    for (const file of [rules, proof, versionFile, condition, pointer, state, backup]) fs.rmSync(file, { force: true });
+    for (const file of [rules, proof, versionFile, condition, pointer, state, failure, backup]) fs.rmSync(file, { force: true });
     for (const dir of [candidate, path.join(root, 'hooks', m.bundle.fingerprint), path.join(root, 'hooks'), path.join(root, 'workbench')]) {
       directory(dir);
       if (stat(dir) && !fs.readdirSync(dir).length) fs.rmdirSync(dir);

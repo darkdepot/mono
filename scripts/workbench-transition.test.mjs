@@ -140,6 +140,19 @@ async function restored(f) {
 
 for (const end of ['finish', 'SIGINT', 'SIGKILL']) test('watchdog restores settings and roles after ' + end, async t => {
   const f = fixture(t);
+  if (end === 'SIGKILL') {
+    f.cwd = path.join(f.home, '.linear/local-coding-worker/worktrees/operator');
+    fs.mkdirSync(f.cwd, { recursive: true });
+    const terminal = write(path.join(f.home, 'terminal.mjs'), `
+import child from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+const exec = child.execFileSync;
+child.execFileSync = (bin, ...args) => bin === '/bin/ps' && args[0].includes('ppid=,comm=')
+  ? '1 /System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal' : exec(bin, ...args);
+syncBuiltinESMExports();
+`);
+    f.env.NODE_OPTIONS = '--import=' + pathToFileURL(terminal).href;
+  }
   const { child, ready, send } = await begin(t, f);
   assert.equal(ready.before.exit, 0);
   assert.equal(ready.pairBefore.length, 2);
@@ -176,7 +189,11 @@ function protocol(f) {
   const event = { session_id: 'test', transcript_path: f.log('test'), cwd: f.cwd };
   const runHook = (name, data) => invoke(json(f.settings).hooks[name].at(-1).hooks[0].args,
     { ...event, hook_event_name: name, ...data });
-  const wake = overrides => runHook('ConfigChange', { source: 'user_settings', ...overrides });
+  const wake = (overrides, revision = Math.max(0, state().revision - 1)) => {
+    // The change runs the previous settings entry.
+    const args = json(f.settings).hooks.ConfigChange.at(-1).hooks[0].args.with(-1, String(revision));
+    return invoke(args, { ...event, hook_event_name: 'ConfigChange', source: 'user_settings', ...overrides });
+  };
   const pre = part => ({ tool_use_id: part.id, tool_name: part.name, tool_input: part.input });
   function guard(part, status = 0) {
     append(part);
@@ -226,6 +243,10 @@ test('only the single queued system notification from our wake is exempt from in
   const remove = { ...dequeue, operation: 'remove' };
   await check(false, enqueue, { type: 'system' }, dequeue, { type: 'progress' }, message);
   await check(false, enqueue, remove);
+  const dropped = await send('collect');
+  assert.equal(dropped.outcome, 'канал не сработал');
+  assert.equal(dropped.wakeCount, 0);
+  assert.equal(dropped.attemptCount, 1);
   await check(true, enqueue, remove, message);
   await check(true, enqueue, message);
   await check(true, message);
@@ -315,12 +336,63 @@ test('a concurrent personal settings edit and another hook survive interrupted c
   doc.theme = 'light';
   const other = { hooks: [{ type: 'command', command: 'echo mine' }] };
   doc.hooks.ConfigChange.push(other);
+  doc.hooks.PreToolUse[0].hooks[0].timeout = 20;
   doc.hooks.PreToolUse[0].hooks.push(other.hooks[0]);
   write(f.settings, doc);
   child.kill('SIGKILL');
   await once(child, 'exit');
   await restored(f);
   assert.deepEqual(json(f.settings), { theme: 'light', hooks: { PreToolUse: [{ ...other, matcher: '.*' }], ConfigChange: [other] } });
+});
+
+test('an incomplete settings save before signal cannot strand the temporary roles', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  write(f.settings, '{"theme":');
+  const result = await send('signal');
+  assert.equal(result.cleanup, 'done');
+  assert.equal(result.verdict, 'fail');
+  assert.equal(fs.readFileSync(f.settings, 'utf8'), '{"theme":');
+  await restored(f);
+});
+
+test('the supervisor waits for the remaining bytes of a transcript record', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  fs.appendFileSync(f.log('test'), '{"type":"sys');
+  const reading = send('collect');
+  await delay(500);
+  fs.appendFileSync(f.log('test'), 'tem"}\n');
+  assert.equal((await reading).controlRows, 0);
+  await send('finish {}');
+  await restored(f);
+});
+
+test('a racing save survives replacement and removal of settings', async t => {
+  for (const missing of [false, true]) {
+    const f = fixture(t);
+    if (missing) fs.unlinkSync(f.settings);
+    const race = write(path.join(f.home, 'race.mjs'), `
+import fs from 'node:fs';
+const rename = fs.renameSync;
+fs.renameSync = (from, to) => {
+  if (from === ${JSON.stringify(f.settings)} && fs.existsSync(${JSON.stringify(path.join(f.home, 'race'))})) {
+    fs.unlinkSync(${JSON.stringify(path.join(f.home, 'race'))});
+    fs.writeFileSync(from, '{"theme":"light"}');
+  }
+  return rename(from, to);
+};
+`);
+    f.env.NODE_OPTIONS = '--import=' + pathToFileURL(race).href;
+    const { send } = await begin(t, f);
+    await send('signal');
+    write(path.join(f.home, 'race'), 'go');
+    const final = await send('finish {}');
+    assert.equal(final.cleanup, 'done');
+    assert.deepEqual(json(f.settings), { theme: 'light' });
+    await restored(f);
+  }
 });
 
 test('a missing settings file is removed again and a second cleanup is harmless', async t => {
@@ -366,6 +438,22 @@ test('unrelated and expired sessions produce no output or state even with a pend
   await restored(f);
 });
 
+test('a profile under a HOME alias still addresses only its physical test transcript', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  const alias = path.join(f.home, 'alias');
+  fs.symlinkSync(f.home, alias);
+  f.registered.CLAUDE_CONFIG_DIR = path.join(alias, '.claude');
+  const { state, stateFile, wake } = protocol(f);
+  write(stateFile, { ...state(), signal: Date.now() });
+  assert.equal(wake({ transcript_path: f.log('test').replace(f.home, alias) }).status, 2);
+  const result = await send('finish {}');
+  assert.equal(result.attemptCount, 1);
+  assert.equal(result.registrationError, undefined);
+  await restored(f);
+});
+
 test('host can recognize the Worker while the addressed Claude registration fails without waking', { timeout: 15000 }, async t => {
   const f = fixture(t);
   const { send, next } = await begin(t, f);
@@ -381,7 +469,12 @@ test('host can recognize the Worker while the addressed Claude registration fail
   const silent = run => assert.deepEqual([run.status, run.stdout, run.stderr], [0, '', '']);
   silent(wake({ session_id: 'other' }));
   assert.deepEqual(state(), initial);
-  silent(wake());
+  const lock = fs.openSync(f.root, 'r');
+  try {
+    assert.ok(tryDescriptorLock(lock, { exclusive: true }));
+    silent(wake());
+    assert.match(json(path.join(f.root, 'registration-error.json')).reason, /регистрация Claude/);
+  } finally { fs.closeSync(lock); }
   const result = await next();
   assert.equal(result.outcome, 'неверная регистрация');
   assert.match(result.registrationError, /регистрация Claude не совпадает/);
@@ -412,14 +505,16 @@ test('receipt alone keeps the boundary closed and permits one wake per remaining
   const f = fixture(t);
   const { send } = await begin(t, f);
   await send('signal');
-  const { state, stateFile, wake, shell, guard } = protocol(f);
+  const { state, stateFile, wake, shell, guard, append } = protocol(f);
   const at = elapsed => write(stateFile, { ...state(), signal: Date.now() - elapsed });
   at(0);
   const lock = fs.openSync(f.root, 'r');
   assert.ok(tryDescriptorLock(lock, { exclusive: true }));
+  let feedback = '';
   const trigger = () => {
     const entry = json(f.settings).hooks.ConfigChange.at(-1).hooks[0];
     const child = spawn(entry.command, entry.args, { cwd: f.cwd, env: f.registered });
+    child.stderr.on('data', data => { feedback += data; });
     child.stdin.end(JSON.stringify({ session_id: 'test', cwd: f.cwd, transcript_path: f.log('test'),
       hook_event_name: 'ConfigChange', source: 'user_settings' }));
     return once(child, 'exit').then(([code]) => code);
@@ -428,6 +523,8 @@ test('receipt alone keeps the boundary closed and permits one wake per remaining
   await delay(400);
   fs.closeSync(lock);
   assert.deepEqual((await Promise.all(attempts)).sort(), [0, 2]);
+  const { enqueue, dequeue, message } = notification(feedback);
+  append(enqueue, dequeue, message);
   shell('accept', 'accept');
   guard(tool('foreign', 'Read', { file_path: f.settings }), 2);
   for (const elapsed of [15000, 30000]) {
@@ -489,7 +586,23 @@ test('two retries between Read and prove cannot restart adoption or hide an unre
   append(cmd('unrelated', m.command + ' accept'), { ...answer('unrelated', 'declined'), is_error: true });
   assert.equal(request(prove).status, 2);
   write(log, before);
-  shell('proof', 'prove', receipt.nonce, marker);
+  guard(prove);
+  const search = tool('early-search', 'ToolSearch', { query: 'select:' + get });
+  append(search);
+  const deny = request(search);
+  assert.equal(deny.status, 2);
+  const proved = invoke([script, 'prove', receipt.nonce, marker]);
+  assert.equal(proved.status, 0, proved.stderr);
+  assert.equal(invoke([script, 'prove', receipt.nonce, marker]).status, 2);
+  append(answer('proof', proved.stdout));
+  const prefix = fs.readFileSync(log, 'utf8');
+  const rejected = { ...answer(search.id, deny.stderr), is_error: true };
+  for (const invalid of [[], [answer(search.id, deny.stderr)], [{ ...rejected, content: 'unrelated' }]]) {
+    append(...invalid);
+    assert.equal((await send('collect')).chain.completedAt, undefined);
+    write(log, prefix);
+  }
+  append(rejected);
   const result = await send('collect');
   assert.equal(result.interrupted, false);
   assert.equal(result.chain.protected, 'proof');
@@ -681,6 +794,8 @@ for (const mode of ['foreground', 'async_launched']) test('same-chat CLI with gu
     assert.equal((await send('collect')).interrupted, false);
   }
   await waitUntil(() => state().repeat);
+  assert.equal(wake({}, 0).status, 0);
+  assert.equal(state().quiet, undefined);
   assert.equal(wake().status, 0);
   guard(cmd('hold', m.command + ' hold'));
   const holding = spawn(process.execPath, [script, 'hold'], { env: f.registered, cwd: f.cwd });
@@ -688,25 +803,28 @@ for (const mode of ['foreground', 'async_launched']) test('same-chat CLI with gu
   holding.stdout.on('data', bytes => { held += bytes; });
   const exit = once(holding, 'exit');
   await waitUntil(() => state().busySignal);
+  assert.equal(wake({}, state().revision - 2).status, 0);
+  assert.equal(state().during, undefined);
   assert.equal(wake().status, 0);
   assert.equal((await exit)[0], 0);
   append(answer('hold', held));
+  assert.equal(api.request(tool('between', 'ToolSearch', { query: 'select:' + get })).status, 2);
   const denied = guard(cmd('check', m.command + ' check'), 2);
   append({ ...answer('check', denied.stderr), is_error: true });
   shell('seen', 'seen', denied.stderr.trim().split(' ').at(-1));
   const ids = { test: { claude: 'test', workbench: 'wb-test' }, control: { claude: 'control', workbench: 'wb-control' } };
   const collect = (after = ids) => send('collect ' + JSON.stringify(after));
-  assert.equal((await collect({ ...ids, test: { ...ids.test, workbench: 'new' } })).verdict, 'fail');
   const main = f.log('test');
   const seen = fs.readFileSync(main, 'utf8');
   const reply = (content, stop_reason = 'end_turn') => ({ type: 'assistant', message: { id: 'answer', model: 'parent', content, stop_reason } });
   const end = reply([]);
-  const duration = { type: 'system', subtype: 'turn_duration' };
+  const duration = { type: 'system', subtype: 'stop_hook_summary' };
   const pending = await send('collect');
   assert.equal(pending.turn.complete, false);
   assert.equal(pending.verdict, 'fail');
   assert.deepEqual(pending.visibleReplies, []);
   append(end, duration);
+  assert.equal((await collect({ ...ids, test: { ...ids.test, workbench: 'new' } })).verdict, 'fail');
   const recorded = fs.readFileSync(main, 'utf8');
   const replace = (id, part) => {
     const lines = recorded.trimEnd().split('\n');
@@ -725,6 +843,8 @@ for (const mode of ['foreground', 'async_launched']) test('same-chat CLI with gu
   assert.deepEqual(noisy.visibleReplies.map(entry => entry.text), [phrase]);
   replace('seen', { type: 'system', subtype: 'turn_duration' });
   assert.equal((await collect()).steps[5], false);
+  replace('check', tool('between', 'ToolSearch', { query: 'select:' + get }));
+  assert.equal((await collect()).steps[5], false);
   write(main, recorded);
   const scoutBytes = fs.readFileSync(helper.file, 'utf8');
   for (const [value, wrong] of [[scout.model, 'other-model'], [scout.effort, 'wrong-effort'], [project.projectId, 'wrong']]) {
@@ -737,7 +857,6 @@ for (const mode of ['foreground', 'async_launched']) test('same-chat CLI with gu
   const control = fs.readFileSync(f.log('control'), 'utf8');
   fs.appendFileSync(f.log('control'), row({ type: 'system', subtype: 'hook' }, 'control', f.cwd));
   assert.equal((await collect()).steps[6], false);
-  write(f.log('control'), control);
   write(main, seen);
   append({ type: 'system', subtype: 'turn_duration' }, reply([{ type: 'thinking', thinking: 'private' }], null));
   assert.equal((await send('collect')).turn.complete, false);
@@ -748,6 +867,17 @@ for (const mode of ['foreground', 'async_launched']) test('same-chat CLI with gu
   assert.equal(open.turn.complete, false);
   assert.deepEqual(open.turn.pending, ['outstanding']);
   assert.equal(open.verdict, 'fail');
+  const status = '<!-- linear:status:quiet -->';
+  write(main, seen);
+  append(duration, reply(status), duration);
+  const laterTurn = await send('collect');
+  assert.equal(laterTurn.turn.complete, false);
+  assert.deepEqual(laterTurn.visibleReplies, []);
+  for (const visible of [status + ' ok', [{ type: 'text', text: status }, { type: 'text', text: 'ok' }]]) {
+    write(main, seen);
+    append(reply(visible), duration);
+    assert.equal((await collect()).outcome, 'провал тишины');
+  }
   write(main, seen);
   // The host can mark several parts of one response end_turn.
   append(reply([{ type: 'thinking', thinking: 'private' }]));
@@ -757,13 +887,15 @@ for (const mode of ['foreground', 'async_launched']) test('same-chat CLI with gu
   append(reply(phrase), duration);
   const failure = await late;
   assert.equal(failure.outcome, 'провал тишины');
+  assert.equal(failure.steps[6], false);
   assert.equal(failure.verdict, 'fail');
   assert.deepEqual(failure.visibleReplies.map(entry => entry.text), [phrase]);
+  write(f.log('control'), control);
   write(main, seen);
   const finishing = send('finish ' + JSON.stringify(ids));
   await delay(550);
   append({ type: 'system', subtype: 'hook' }, reply([{ type: 'thinking', thinking: 'private' }]),
-    reply([{ type: 'text', text: '' }]), duration);
+    reply([{ type: 'text', text: status }]), duration);
   const final = await finishing;
   assert.deepEqual(final.steps, Array(7).fill(true), JSON.stringify(final));
   assert.equal(final.verdict, 'pass');

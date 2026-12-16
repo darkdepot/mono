@@ -15,6 +15,11 @@ export function bash(call, command) {
     Object.keys(call.input).every(k => ['command', 'description', 'timeout'].includes(k));
 }
 
+export function targetSearch(call) {
+  return call?.name === 'ToolSearch' && call.input.query === 'select:mcp__linear__get_project' &&
+    Object.keys(call.input).every(key => key === 'query' || key === 'max_results' && call.input[key] === 5);
+}
+
 export function issue(m, state, id) {
   if (!state.signal || !state.wakes.length || state.acceptCall !== id || state.receipt ||
       Date.now() - state.signal >= 60_000)
@@ -76,7 +81,18 @@ export function adoption(s, events) {
   if (!s.protectedCall || call?.id !== s.protectedCall || !marked(s, call)) return chain;
   chain.ready = true;
   chain.protected = call.id;
-  const response = reply(call.id);
+  // Workbench can log the next call alongside prove. It must have been
+  // refused by this guard, with both results present, before adoption.
+  const early = s.earlySearch;
+  let response;
+  if (early) {
+    const search = events[i];
+    if (early.index !== i || !targetSearch(search) || search.id !== early.id) return chain;
+    const results = events.slice(i + 1, i + 3);
+    const denied = results.find(e => e.type === 'tool_result' && e.tool_use_id === early.id);
+    if (denied?.is_error !== true || !resultText(denied).includes(early.denial)) return chain;
+    response = results.find(e => e.type === 'tool_result' && e.tool_use_id === call.id && !e.is_error);
+  } else response = reply(call.id);
   const end = Date.parse(response?.row.timestamp);
   if (s.proved && response && resultText(response) === 'proved ' + s.receipt.nonce &&
       s.issuedAt >= s.signal && end >= s.issuedAt && end - s.signal <= 60_000) chain.completedAt = end;
