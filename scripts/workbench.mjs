@@ -211,10 +211,10 @@ const stateRoot = value => value?.replace(/\/+$/, '');
 const gitOverride = /^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|GRAFT_FILE|SHALLOW_FILE|NAMESPACE|REPLACE_REF_BASE|QUARANTINE_PATH|PREFIX|IMPLICIT_WORK_TREE)$/;
 
 // Check the root before opening a pass, taking its mutex or reading files.
-export function checkWorkbenchState(args, role = 'QA', command) {
+export function checkWorkbenchState(args, role = 'QA', command, budget) {
   let ctx;
   try {
-    ctx = sessionContext(args.session);
+    ctx = sessionContext(args.session, false, budget);
     const current = assignment(ctx);
     const { binding } = ctx.bundle;
     if (role === 'dispatch') need(args.root && args.config && args.issue, 'нет полного поручения dispatch');
@@ -656,10 +656,10 @@ export function checkLaunch(options, route, budget) {
   } catch (error) { throw diagnostic(options.role, error, ctx?.bundle.product); }
 }
 
-export function after({ session, probe, agent, name, call, log, launch, target, read, publication, reconcile }) {
+export function after({ session, probe, agent, name, call, log, launch, target, read, publication, reconcile }, budget) {
   let ctx;
   try {
-    ctx = sessionContext(session, probe);
+    ctx = sessionContext(session, probe, budget);
     const expected = launch?.workbench?.order ?? { target: target && JSON.parse(target), read };
     need(expected.target && validId(expected.read), 'нужны цель и чтение текущего поручения');
     const result = inspect(ctx, agent, name, null, expected, launch, publication, reconcile);
@@ -710,7 +710,7 @@ if (isMain(import.meta.url)) {
     ...Object.fromEntries(keys.map(key => [key, { type: 'string' }])), probe: { type: 'boolean' } } });
   let ctx;
   try {
-    if (action === 'host') console.log(hostKind());
+    if (action === 'host') console.log(hostKind(values.role));
     else if (action === 'product') console.log(JSON.stringify(assignment(sessionContext(values.session, values.probe))));
     else if (action === 'after') console.log(JSON.stringify(after(values)));
     else {
@@ -720,7 +720,7 @@ if (isMain(import.meta.url)) {
       console.log(JSON.stringify(before(ctx, values, input)));
     }
   } catch (error) {
-    console.error(action === 'after' ? error.message : diagnostic(values.role || 'orchestrator', error, ctx?.bundle.product).message);
+    console.error(['after', 'host'].includes(action) ? error.message : diagnostic(values.role, error, ctx?.bundle.product).message);
     process.exitCode = 1;
   }
 }

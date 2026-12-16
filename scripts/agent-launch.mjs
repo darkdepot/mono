@@ -18,7 +18,7 @@ import { codeScoutReads, codeScoutServer } from './scout-code-tools.mjs';
 import { GPT_DEFERRED_REASON, gptQaModeRefusal } from './qa-recipe.mjs';
 import { QA_LINEAR_TOOLS, qaPublicationPrompt } from './qa-publication.mjs';
 import { readCodexMcpServers, requireCodexAppsDisabled, resolveLinearPath, restrictCodexMcp } from './transports/codex-linear.mjs';
-import { hostKind, wbName, processBudget, diagnostic } from './workbench-host.mjs';
+import { hostKind, wbName, processBudget } from './workbench-host.mjs';
 import { checkLaunch, after } from './workbench.mjs';
 
 const packRoot = path.resolve(import.meta.dirname, '..');
@@ -150,13 +150,9 @@ function checkDefinition(options, route, workbench) {
   }
 }
 
-export async function prepareAgentLaunch(options, probes = {}) {
-  const budget = processBudget();
+export async function prepareAgentLaunch(options, probes = {}, budget = processBudget()) {
   let workbench = options.probe || wbName(options.name) || options.session !== undefined;
-  if (!workbench) {
-    try { workbench = hostKind(undefined, undefined, budget) === 'workbench'; }
-    catch (error) { throw diagnostic(options.role, error); }
-  }
+  if (!workbench) workbench = hostKind(options.role, budget) === 'workbench';
   // Never run a provider probe using a config from an untrusted branch.
   if (workbench) checkLaunch(options, undefined, budget);
   const route = agentRoute(options);
@@ -592,7 +588,7 @@ function qaCodexToolRefusal(records, stream) {
   }
 }
 
-export function verifyClaudeQaLog(log, agentId, launch, reconcile = false) {
+export function verifyClaudeQaLog(log, agentId, launch, reconcile = false, budget) {
   const route = { role: 'qa', engine: 'claude', model: launch.model, effort: launch.effort };
   if (!agentId) reject(route.role, route, 'нет id запущенного помощника Claude');
   let events;
@@ -601,7 +597,7 @@ export function verifyClaudeQaLog(log, agentId, launch, reconcile = false) {
     if (events.some(row => !row || typeof row !== 'object' || Array.isArray(row))) throw new Error('invalid session event');
   } catch { reject(route.role, route, 'журнал запущенного помощника Claude прочитать не удалось'); }
   const verified = verifyAgentModel(events, route, { native: true, agentId });
-  if (wbName(launch.agent)) after({ name: launch.agent, session: verified.session, agent: agentId, log, launch, reconcile });
+  if (wbName(launch.agent)) after({ name: launch.agent, session: verified.session, agent: agentId, log, launch, reconcile }, budget);
   const marker = `mono-qa launch: ${launch.id}`;
   const launched = events.some(row => {
     if (row.type !== 'user' || row.agentId !== agentId || sessionId(row) !== verified.session) return false;

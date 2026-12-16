@@ -10,7 +10,7 @@ import { writeScreenCheck, writeScreenItems, writeScreenFindings, writeLiveRun }
 import { startPass, openQaPass, recordStep, pausePass, settlePass, openPassReason, newRulesBuild, progressFile, publishPassFile } from '../qa-progress.mjs';
 import { activeClaudeQaPublication, beginQaPublication, confirmQaPublication, endQaPublication, formatQaPublication, qaPublicationPrompt, readQaLaunch } from '../qa-publication.mjs';
 import { checkWorkbenchState } from '../workbench.mjs';
-import { hostKind, wbName } from '../workbench-host.mjs';
+import { hostKind, wbName, processBudget } from '../workbench-host.mjs';
 import { checkOwnerQaSession, prepareAgentLaunch, verifyClaudeQaLog } from '../agent-launch.mjs';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
@@ -114,10 +114,10 @@ function progress(action, args, resumeLaunch) {
   throw new Error('progress: action must be start, step, pause or settle');
 }
 
-async function launchClaudeQa(identity, args, checkExpected) {
+async function launchClaudeQa(identity, args, checkExpected, budget) {
   const route = await prepareAgentLaunch({ role: 'qa', host: 'claude-code', delegated: true, file: args.config,
     expectedEngine: 'claude', issue: identity.issue, session: args.session, target: args.target, read: args.read,
-    definition: args.definition, name: args.name, 'session-started': args['session-started'] });
+    definition: args.definition, name: args.name, 'session-started': args['session-started'] }, {}, budget);
   const recordingExtension = args.recording;
   const videoOmissionReason = args['video-omission-reason'];
   if ((recordingExtension === undefined) === (videoOmissionReason === undefined) ||
@@ -130,15 +130,15 @@ async function launchClaudeQa(identity, args, checkExpected) {
   return checkExpected && identity.scope === 'project' ? withStateMutex(identity.root, open) : open();
 }
 
-function claudeQaPublication(identity, { agentId, log }, { active }) {
+function claudeQaPublication(identity, { agentId, log }, { active, budget }) {
   if (!active) {
-    const turn = beginQaPublication(identity, { family: 'claude', agentId, log });
+    const turn = beginQaPublication(identity, { family: 'claude', agentId, log }, budget);
     return { launchId: turn.launch.id, agentId, turn: turn.turn, token: turn.token, prompt: qaPublicationPrompt(turn) };
   }
   return withTaskMutex(identity.root, identity.issue, () => {
     const launch = readQaLaunch(identity);
     if (!launch.agent) throw new Error(`qa (${launch.model}): запись запуска не относится к помощнику Claude`);
-    verifyClaudeQaLog(log, agentId, launch, wbName(launch.agent));
+    verifyClaudeQaLog(log, agentId, launch, wbName(launch.agent), budget);
     const open = openPassReason(identity.root, identity.issue, identity.head, identity.scope);
     if (open) throw new Error(open);
     return activeClaudeQaPublication(identity, agentId);
@@ -149,8 +149,9 @@ if (isMain(import.meta.url)) {
   try {
     const [command, ...argv] = process.argv.slice(2);
     const args = commandFlags(command === 'progress' ? argv.slice(1) : argv, command === 'live-run' ? ['replace'] : []);
-    const workbench = wbName(args.name) || (args.root || args.config || args.pins) && hostKind() === 'workbench';
-    const checkedState = workbench ? checkWorkbenchState(args, 'QA', command === 'progress' ? 'progress ' + argv[0] : command) : undefined;
+    const budget = processBudget();
+    const workbench = wbName(args.name) || (args.root || args.config || args.pins) && hostKind('QA', budget) === 'workbench';
+    const checkedState = workbench ? checkWorkbenchState(args, 'QA', command === 'progress' ? 'progress ' + argv[0] : command, budget) : undefined;
     const usage = 'Usage: qa.mjs prepare --config <file> [--root <root> --issue <KEY> --head <SHA> --ship-report <file>] | digest --config <file>' +
       ' | screen-check --pins <dispatch/KEY-aN/pins.json> --head <SHA> (--outcome passed|mismatches | --findings <file>) --report <link>' +
       ' | live-run --pins <dispatch/KEY-aN/pins.json> --head <SHA> --outcome passed|failed --report <link> [--reason <text>] [--replace]' +
@@ -241,7 +242,7 @@ if (isMain(import.meta.url)) {
           const result = command === 'publication-claude-end'
             ? endQaPublication(publication, { family: 'claude', token: args.token })
             : claudeQaPublication(publication, { agentId: args['agent-id'], log: args.log },
-              { active: command === 'publication-claude-active' });
+              { active: command === 'publication-claude-active', budget });
           console.log(JSON.stringify(result));
         } catch (error) { throw new Error(`не опубликовано: ${error.message}`, { cause: error }); }
       } else if (command === 'open' || command === 'check-owner') {
@@ -253,16 +254,16 @@ if (isMain(import.meta.url)) {
           mainVideo: args['main-video'], videoOmissionReason: args['video-omission-reason'] })));
       } else if (command === 'launch-claude') {
         if (!args.config) throw new Error(`${usage}\nmissing --config`);
-        console.log(JSON.stringify(await launchClaudeQa(identity, args, checkedState)));
+        console.log(JSON.stringify(await launchClaudeQa(identity, args, checkedState, budget)));
       } else if (command === 'launch-gpt') {
         for (const key of ['config', 'repo', 'expected', 'issue-file']) if (!args[key]) throw new Error(`${usage}\nmissing --${key}`);
         console.log(JSON.stringify(await launchGptQa(identity, args)));
       } else if (command === 'verify-claude') {
         const launch = readQaLaunch({ ...identity, launchId: args['launch-id'] });
         if (!launch.agent) throw new Error(`qa (${launch.model}): запись запуска не относится к помощнику Claude`);
-        console.log(JSON.stringify({ launchId: launch.id, ...verifyClaudeQaLog(args.log, args['agent-id'], launch) }));
+        console.log(JSON.stringify({ launchId: launch.id, ...verifyClaudeQaLog(args.log, args['agent-id'], launch, false, budget) }));
       } else console.log(JSON.stringify(confirmQaPublication({ ...identity, launchId: args['launch-id'], commentId: args['comment-id'],
-        bodyFile: args['body-file'], attachmentId: args['attachment-id'], downloadedFile: args['downloaded-file'], shipReport: args['ship-report'] })));
+        bodyFile: args['body-file'], attachmentId: args['attachment-id'], downloadedFile: args['downloaded-file'], shipReport: args['ship-report'] }, budget)));
     } else if (command === 'publish') {
       // MONO-529 (review 3): expectations and reports of a build, published under the task mutex.
       allowedFlags(args, ['root', 'issue', 'head', 'scope', 'part', 'file', ...(checkedState ? ['launch-id'] : [])]);

@@ -16,7 +16,7 @@ import { qaHistory, timeline } from './workbench-log.mjs';
 import { linearScope } from './workbench-linear.mjs';
 import { buildWorkbenchRoles } from './workbench-roles.mjs';
 import { definitionParts } from './agent-launch.mjs';
-import { hostKind, workerDir, executable } from './workbench-host.mjs';
+import { executable } from './workbench-host.mjs';
 import { fixtureReport, writeQaFixtureInputs, writeFixtureVideo } from './fixtures/qa-publication.mjs';
 import { publishPassFile, settlePass } from './qa-progress.mjs';
 import { formatQaPublication } from './qa-publication.mjs';
@@ -65,7 +65,7 @@ const ok = run => {
 const refused = (run, reason = /Workbench/, status = 2) => {
   assert.equal(run.status, status, run.stderr);
   assert.match(run.stderr, reason);
-  assert.match(run.stderr, /[Сс]верьте|[Вв]осстановите/);
+  assert.match(run.stderr, /[Сс]верьте|[Вв]осстановите|Перезапустите службу/);
 };
 const use = (id, name, input = {}) => ({ type: 'tool_use', id, name, input });
 const answer = (id, result) => ({ type: 'tool_result', tool_use_id: id,
@@ -1121,13 +1121,16 @@ import fs from 'node:fs';
 import timers from 'node:timers/promises';
 import { syncBuiltinESMExports } from 'node:module';
 const original = child.execFileSync;
+const spawn = child.spawnSync;
+child.spawnSync = (bin, args, options) => bin === '/usr/bin/codesign'
+  ? { status: 0, stderr: child.execFileSync(bin, args, options) } : spawn(bin, args, options);
 const trace = ${JSON.stringify(trace)};
 const plan = ${JSON.stringify(steps)};
 const registration = ${JSON.stringify(f.sessionFile)};
 const worker = 'linear-local-coding-worker';
-const file = '/Applications/Linear Coding Worker.app/Contents/MacOS/' + worker;
+const file = '/Applications/Claude.app/Contents/MacOS/Claude';
 const start = 'Sun Dec 13 10:00:00 2026';
-let clock = 0, pass = 0;
+let clock = 0, pass = 0, births = 0, links = 0;
 const delay = timers.setTimeout;
 timers.setTimeout = (ms, ...args) => {
   if (ms !== 80) return delay(ms, ...args);
@@ -1148,11 +1151,12 @@ Object.defineProperty(performance, 'now', { value: () => clock });
 Object.defineProperty(process, 'platform', { value: 'darwin' });
 child.execFileSync = (bin, args, options) => {
   const pid = args[1];
-  const key = bin === '/usr/sbin/lsof' ? 'lsof'
-    : (bin === 'ps' || bin === '/bin/ps') && args.includes('lstart=') ? 'start'
+  const key = bin === '/usr/bin/codesign' ? args[0] === '--verify' ? 'verify' : 'display'
+    : bin === '/usr/sbin/lsof' ? 'lsof'
+    : (bin === 'ps' || bin === '/bin/ps') && args.includes('lstart=') ? pid === '98765002' ? 'birth' : 'start'
     : bin !== '/bin/ps' ? '' : pid === '98765002' ? 'worker' : pid === '98765001' ? 'claude' : 'shell';
   if (!key) return original(bin, args, options);
-  if (key === 'shell') pass++;
+  if (key === 'shell') { pass++; births = links = 0; }
   const step = plan[pass - 1] || {};
   const fail = step.timeout === key && (!step.onlyPid || args[2] === step.onlyPid);
   const duration = fail ? options.timeout : step[key] || 0;
@@ -1163,10 +1167,25 @@ child.execFileSync = (bin, args, options) => {
     if (step.remove) fs.unlinkSync(registration);
     throw Object.assign(new Error('process read'), { code: step.error || 'ETIMEDOUT' });
   }
+  if (key === 'verify' || key === 'display') {
+    const id = step.id || 'com.linear.local-coding-worker';
+    const team = step.team || '7VZ2S3V9RV';
+    if (args.at(-1) !== '98765002' || step.invalid) throw new Error('not signed');
+    if (key === 'verify') {
+      const expected = step.host?.endsWith('Linear Coding Worker') ? 'com.linear.coding-worker' : 'com.linear.local-coding-worker';
+      const requirement = '-R=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists ' +
+        'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "7VZ2S3V9RV" ' +
+        'and identifier "' + expected + '"';
+      if (args.length !== 3 || args[1] !== requirement) throw new Error('wrong requirement');
+      return '';
+    }
+    return 'Identifier=' + id + '\\nTeamIdentifier=' + team + '\\nCDHash=' + (step.hash || 'a'.repeat(40)) + '\\n';
+  }
+  if (key === 'birth') return (++births > 1 && step.reused) || step.born || start;
   if (key === 'shell') return (step.parent || '98765001') + ' /bin/sh';
-  if (key === 'claude') return '98765002 ' + (step.comm || 'claude');
+  if (key === 'claude') return ((++links > 1 && step.relinked) || step.workerPid || '98765002') + ' ' + (step.comm || 'Claude');
   if (key === 'worker') return '1 ' + (step.host || worker);
-  if (key === 'lsof') return 'p98765002\\nftxt\\nn' + (step.file || file);
+  if (key === 'lsof') return 'p98765001\\nftxt\\nn' + (step.file || file);
   if (key === 'start') {
     return step.stamp || start;
   }
@@ -1177,7 +1196,85 @@ syncBuiltinESMExports();
   return () => fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line));
 }
 
-for (const utility of ['claude', 'lsof', 'start']) test('process timeout at ' + utility + ' restarts only identity before one write', t => {
+const oldWorker = '/Applications/Linear Coding Worker.app.df98a262-6d25-4d06-a84f-a4dac5fd1216.old/Contents/MacOS/linear-local-coding-worker';
+const signatureError = 'Не удалось подтвердить подпись Linear Coding Worker после обновления. Перезапустите службу `com.linear.local-coding-worker`.';
+
+test('signed worker after update uses the live PID and exact Developer ID even at the installed location', t => {
+  const f = fixture(t, 'claude');
+  const installed = '/Applications/Linear Coding Worker.app/Contents/MacOS/linear-local-coding-worker';
+  for (const step of [{}, { host: oldWorker }, { host: installed }, { host: '/tmp/Linear Coding Worker', id: 'com.linear.coding-worker' }]) {
+    const trace = processTable(f, [step]);
+    assert.equal(f.run([wb, 'host']).stdout.trim(), 'workbench');
+    ok(f.launch());
+    assert.equal(trace().filter(row => row.key === 'verify').length, 1);
+  }
+  for (const step of [{ invalid: true }, { id: 'com.linear.coding-worker' }, { team: 'OTHER' },
+    { host: oldWorker, invalid: true }, { host: installed, invalid: true }, { host: oldWorker + '-other' }]) {
+    processTable(f, [step]);
+    assert.equal(f.run([wb, 'host']).stderr.trim(), 'Workbench. ' + signatureError);
+    assert.equal(f.launch().stderr.trim(), 'Workbench, handoff. ' + signatureError);
+  }
+});
+
+test('a worker change during signature verification or registration refuses the launch', t => {
+  const f = fixture(t, 'claude');
+  const later = 'Sun Dec 13 10:00:01 2026';
+  for (const plan of [
+    [{ reused: later }], [{ relinked: '98765003' }],
+    [{ timeout: 'verify' }, { born: later }],
+    [{ timeout: 'start' }, { workerPid: '98765003' }],
+    [{ timeout: 'start' }, { hash: 'b'.repeat(40) }],
+    [{ timeout: 'start' }, { invalid: true }],
+    [{ timeout: 'start' }, { host: '/usr/bin/login' }],
+  ]) {
+    processTable(f, plan);
+    assert.equal(f.launch().stderr.trim(), 'Workbench, handoff. ' + signatureError);
+  }
+  const trace = processTable(f, [{ timeout: 'display' }, { timeout: 'verify' }]);
+  const result = spawnSync(process.execPath, [wb, 'host'], { cwd: f.env.HOME, env: f.env, encoding: 'utf8' });
+  refused(result, /тайм-аут.*codesign.*Не повторяйте действие вслепую/, 1);
+  assert.equal(trace().reduce((sum, row) => sum + row.duration, 0), 5000);
+  assert.equal(trace().at(-1).pass, 2);
+});
+
+test('an unsigned worker stops every command before state writes, including calls without a role', t => {
+  const f = fixture(t, 'claude');
+  const script = name => path.join(pack, 'scripts/orchestrator', name + '.mjs');
+  const request = write(path.join(f.env.HOME, 'request.json'), { root: f.root, issue: task.id });
+  const args = ['--root', f.root, '--issue', task.id];
+  const state = () => fs.readdirSync(f.root, { recursive: true }).sort().map(name => {
+    const file = path.join(f.root, name);
+    return [name, fs.lstatSync(file).isFile() ? digest(fs.readFileSync(file, 'utf8')) : null];
+  });
+  const before = state();
+  for (const [role, command] of [
+    ['dispatch', [script('dispatch'), ...args, '--config', f.file]],
+    ['spawn', [script('spawn'), '--request', request]],
+    ['resume', [script('resume'), '--request', request]],
+    ['retire', [script('retire'), ...args, '--attempt', '1', '--mode', 'retry', '--inner']],
+    ['QA', [script('qa'), 'digest', '--config', f.file]],
+    ['stage-handoff', [path.join(pack, 'scripts/agent-launch.mjs'), 'check', '--role', 'stage-handoff', '--host', 'claude-code', '--config', f.file]],
+    ['probe', [path.join(pack, 'scripts/workbench-probe.mjs'), 'cleanup']],
+    ['', [wb, 'product']], ['', [wb, 'host']],
+  ]) {
+    processTable(f, [{ host: oldWorker, invalid: true }]);
+    const result = f.run(command);
+    const output = result.stderr + result.stdout;
+    assert.notEqual(result.status, 0, command.join(' '));
+    assert.ok(output.includes((role ? 'Workbench, ' + role : 'Workbench') + '. ' + signatureError), output);
+    assert.doesNotMatch(output, /Сверьте поручение/);
+    assert.deepEqual(state(), before);
+  }
+  processTable(f, [{ host: oldWorker, timeout: 'lsof', error: 'EACCES' }]);
+  refused(f.run([script('qa'), 'digest', '--config', f.file]), /путь процесса/, 1);
+  const trace = processTable(f, [{ host: oldWorker }]);
+  ok(f.run([wb, 'product']));
+  ok(f.run([script('qa'), 'digest', '--config', f.file]));
+  assert.equal(trace().filter(row => row.key === 'verify').length, 1);
+  assert.equal(trace().filter(row => row.key === 'shell').length, 1);
+});
+
+for (const utility of ['claude', 'lsof', 'start', 'verify', 'display']) test('process timeout at ' + utility + ' restarts only identity before one write', t => {
   const f = fixture(t, 'claude-depot');
   f.parent.push(f.call);
   f.action(use('own', linear + 'get_project', { query: project }), record);
@@ -1186,7 +1283,7 @@ for (const utility of ['claude', 'lsof', 'start']) test('process timeout at ' + 
   assert.equal(f.stats.writes, 1);
   const rows = trace();
   assert.equal(rows.filter(r => r.key === 'shell').length, 2);
-  assert.deepEqual(rows.filter(r => r.pass === 2).map(r => r.key), ['shell', 'claude', 'worker', 'lsof', 'start']);
+  assert.deepEqual(rows.filter(r => r.pass === 2).map(r => r.key), ['shell', 'claude', 'lsof', 'worker', 'birth', 'verify', 'display', 'start', 'birth', 'claude']);
   assert.ok(rows.every(r => r.limit > 0 && r.limit <= 5000));
 });
 
@@ -1197,7 +1294,7 @@ test('one process budget for both launch checks and all journal polls', t => {
   assert.equal(trace().at(-1).pass, 1);
   const check = () => f.run([path.join(pack, 'scripts/agent-launch.mjs'), 'check', '--host', 'claude-code', '--role', 'stage-handoff',
     '--config', f.file, '--name', started.name, '--definition', started.definition, '--session-started', started.started, ...f.before]);
-  const plan = [{ timeout: 'lsof' }, { shell: 800, claude: 800, worker: 800, lsof: 800, start: 200 }, { timeout: 'shell' }];
+  const plan = [{ timeout: 'lsof' }, { shell: 800, claude: 300, worker: 800, lsof: 800, verify: 200, start: 200 }, { timeout: 'shell' }];
   trace = processTable(f, plan);
   refused(check(), /тайм-аут.*ps/i, 1);
   assert.equal(trace().at(-1).limit, 100);
@@ -1221,7 +1318,7 @@ test('one process budget for both launch checks and all journal polls', t => {
 
 test('host selection retries a timeout but preserves legacy classification outside the Worker directory', t => {
   const f = fixture(t, 'claude');
-  let trace = processTable(f, [{ timeout: 'lsof' }]);
+  let trace = processTable(f, [{ timeout: 'verify' }]);
   const host = () => f.run([wb, 'host']);
   assert.equal(host().stdout.trim(), 'workbench');
   assert.equal(trace().at(-1).pass, 2);
@@ -1248,8 +1345,8 @@ try { hostKind(); } catch (error) { console.error(error.message); process.exitCo
 
 for (const [name, plan, reason, last, passes] of [
   ['unreadable Claude path', [{ comm: 'Claude', timeout: 'lsof', onlyPid: '98765001', error: 'EACCES' }], /процесс/, 'lsof', 1],
-  ['another session', [{ timeout: 'start' }], /другая сессия/, 'lsof', 1],
-  ['late journal entry', [{ pause: 8001 }], /журнал/, 'start', 1],
+  ['another session', [{ timeout: 'start' }], /другая сессия/, 'display', 1],
+  ['late journal entry', [{ pause: 8001 }], /журнал/, 'claude', 1],
   ['budget spent by lsof', [{ timeout: 'lsof' }, { lsof: 3499.5 }], /тайм-аут.*lsof/i, 'lsof', 2],
 ]) test(name + ' stops before a write and reports the first refusal', t => {
   const f = fixture(t, 'claude');
@@ -1273,8 +1370,8 @@ test('repeated timeout, ordinary errors and changed identity refuse the operatio
     [{ timeout: 'lsof', error: 'EACCES' }, {}, /процесс/, 1],
     [{ timeout: 'start', error: 'EIO' }, {}, /процесс/, 1],
     [{ timeout: 'lsof' }, { parent: '98765002' }, /процесс/, 2],
-    [{ timeout: 'lsof' }, { file: '/Applications/.old/Linear Coding Worker.app/Contents/MacOS/linear-local-coding-worker' }, /процесс/, 2],
-    [{ timeout: 'start' }, { file: f.env.HOME + '/Applications/Linear Coding Worker.app/Contents/MacOS/linear-local-coding-worker' }, /изменились данные процесса/, 2],
+    [{ timeout: 'lsof' }, { host: oldWorker, invalid: true }, /подпись/, 2],
+    [{ timeout: 'start' }, { file: f.env.HOME + '/Applications/Claude.app/Contents/MacOS/Claude' }, /подпись/, 2],
     [{ timeout: 'start' }, { stamp: 'Sun Dec 13 10:00:01 2026' }, /процесс/, 2],
     [{ timeout: 'start', change: { cwd: '/different' } }, {}, /процесс|регистрац/, 2],
     [{ timeout: 'start', change: { procStart: 'Sun Dec 13 10:00:01 2026' } }, { stamp: 'Sun Dec 13 10:00:01 2026' }, /процесс|регистрац/, 2],
@@ -1288,20 +1385,24 @@ test('repeated timeout, ordinary errors and changed identity refuse the operatio
   }
 });
 
-test('origin distinguishes Desktop and terminal in the worker directory, and fails closed when unclear', () => {
-  const dir = path.join(workerDir, 'worktrees/mono');
-  assert.equal(hostKind(dir, ['/Applications/Claude.app/Contents/MacOS/Claude']), 'desktop');
-  assert.equal(hostKind(dir, ['/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal']), 'cli');
-  assert.equal(hostKind(dir, ['/bin/zsh', '/opt/homebrew/Cellar/tmux/3.5a/bin/tmux']), 'cli');
-  assert.throws(() => hostKind(dir, ['/tmp/Linear Coding Worker', '/bin/zsh']), /источник/);
-  const bin = 'linear-local-coding-worker';
-  const real = path.join(os.homedir(), 'Applications/Linear Coding Worker.app/Contents/MacOS', bin);
-  const mapping = (pid, file) => () => 'p' + pid + '\nftxt\nn' + file + '\nftxt\nn' + real;
-  assert.equal(hostKind(dir, [executable(42, bin, mapping(42, real))]), 'workbench');
-  for (const source of [mapping(4, real), mapping(42, '/tmp/' + bin), () => { throw new Error(); }]) {
-    assert.throws(() => hostKind(dir, [executable(42, bin, source)]), /источник/);
+test('origin distinguishes Desktop and terminal in the worker directory, and fails closed when unclear', t => {
+  const f = fixture(t, 'claude');
+  const host = () => f.run([wb, 'host']);
+  for (const [file, expected] of [['/Applications/Claude.app/Contents/MacOS/Claude', 'desktop'],
+    ['/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal', 'cli'],
+    ['/opt/homebrew/Cellar/tmux/3.5a/bin/tmux', 'cli']]) {
+    processTable(f, [{ host: file, comm: '/bin/sh' }]);
+    assert.equal(host().stdout.trim(), expected);
+    processTable(f, [{ comm: file, invalid: true }]);
+    assert.equal(host().stderr.trim(), 'Workbench. ' + signatureError);
   }
-  assert.equal(hostKind('/other', []), 'legacy');
+  processTable(f, [{ comm: '/bin/sh', host: '/bin/zsh' }]);
+  assert.match(host().stderr, /неизвестен источник запуска/);
+  const real = '/Applications/Claude.app/Contents/MacOS/Claude';
+  const mapping = (pid, file) => () => 'p' + pid + '\nftxt\nn' + file + '\nftxt\nn' + real;
+  assert.equal(executable(42, 'Claude', mapping(42, real)), real);
+  for (const source of [mapping(4, real), mapping(42, '/tmp/other'), () => { throw new Error(); }])
+    assert.throws(() => executable(42, 'Claude', source), /путь процесса/);
 });
 
 test('the current call must match even after a delayed append. A missing id times out, and a final effort change fails', t => {
@@ -2132,10 +2233,12 @@ test('Workbench preserves second voice and rejects scout host overrides, foreign
     worktree: path.join(f.cwd, '.worktrees', task.id), pins: { file }, workbenchDispatch: digest('job prompt'),
     dispatchFile: write(path.join(path.dirname(file), 'dispatch.md'), 'job prompt') };
   write(path.join(path.dirname(file), 'spawn.json'), { ...saved, root: f.root + '/' });
+  const requestTrace = processTable(f, [{ host: oldWorker }, { host: oldWorker }]);
   const verifySpawn = (request, resume = false) => f.run(['--input-type=module', '-e',
-    'import { checkWorkbenchState } from ' + JSON.stringify(pathToFileURL(wb).href) + ';' +
+    'import { checkWorkerRequest } from ' + JSON.stringify(pathToFileURL(path.join(pack, 'scripts/orchestrator/launch.mjs')).href) + ';' +
     "import fs from 'node:fs'; const entry = { ...JSON.parse(fs.readFileSync(0)), sourceCommit: undefined };" +
-    (resume ? "checkWorkbenchState({ root: entry.root, issue: entry.issue }, 'resume', entry)" : "checkWorkbenchState(entry, 'spawn')")], request);
+    (resume ? "(await checkWorkerRequest({ root: entry.root, issue: entry.issue }, 'resume'))(entry)"
+      : "await checkWorkerRequest(entry, 'spawn')")], request);
   const target = { issue: task.id, issueId: issue, projectId: project, project: record.id };
   const order = { binding: ok(f.run([wb, 'product'])).workbench, target, description: digest('job'), body: digest('job') };
   const snapshot = path.join(path.dirname(file), 'snapshot');
@@ -2148,7 +2251,12 @@ test('Workbench preserves second voice and rejects scout host overrides, foreign
   refused(verifySpawn(saved, true), /retire/, 1);
   write(file, { ...JSON.parse(fs.readFileSync(file)), workbench: order, idea: { path: snapshot, projectId: project } });
   ok(verifySpawn({ ...saved, root: f.root + '/' }));
+  assert.equal(requestTrace().filter(row => row.key === 'verify').length, 1);
   ok(verifySpawn(saved, true));
+  assert.equal(requestTrace().filter(row => row.key === 'verify').length, 2);
+  processTable(f, [{ host: oldWorker }, { host: oldWorker, born: 'Sun Dec 13 10:00:01 2026' }]);
+  refused(verifySpawn(saved, true), /Workbench, resume\. Не удалось подтвердить подпись/, 1);
+  processTable(f, [{ host: oldWorker }, { host: oldWorker }]);
   refused(verifySpawn({ ...saved, product_name: 'other' }, true), /другой запуск/, 1);
   refused(verifySpawn({ ...saved, config: alias }, true), /другой запуск/, 1);
   write(saved.dispatchFile, 'old prompt');
@@ -2204,6 +2312,7 @@ test('Workbench binds dispatch and QA refresh to the current issue even with a s
   write(path.join(snapshot, 'approval.md'), 'approved');
   write(path.join(snapshot, 'issue-Q-1.md'), description);
   const context = (issueId, projectId) => write(path.join(snapshot, 'issue-context.json'), { issueId, issueKey: task.id, projectId });
+  processTable(f, [{ host: oldWorker }]);
   const dispatch = () => command('dispatch', '--root', f.root + '/', '--config', f.file,
     '--issue', task.id, '--snapshot', snapshot, ...f.before);
   context(other, project);

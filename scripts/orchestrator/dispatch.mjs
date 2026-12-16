@@ -20,7 +20,7 @@ import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot } from '../idea-gate.mjs
 import { SCREEN_HOST_CONFLICT, screenHostConflict } from '../qa-recipe.mjs';
 import { qaRecipeSource } from '../qa-gate.mjs';
 import { orchestrationTools, overlayChoices, productId, readBaseConfig, withQaChoices, CHOICES_FILE } from '../settings.mjs';
-import { hostKind } from '../workbench-host.mjs';
+import { hostKind, processBudget } from '../workbench-host.mjs';
 import { sharedToolUrls } from '../transports/codex-cli.mjs';
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
@@ -59,18 +59,19 @@ export function screenCheckPinned(baseConfig, designSnapshot) {
 export async function dispatch(args) {
   if (!path.isAbsolute(args.root ?? "")) throw new Error("absolute --root required");
   let checkSnapshot;
-  if (hostKind() === 'workbench') {
+  const budget = processBudget();
+  if (hostKind('dispatch', budget) === 'workbench') {
     const { checkWorkbenchState } = await import('../workbench.mjs');
-    checkSnapshot = checkWorkbenchState(args, 'dispatch');
+    checkSnapshot = checkWorkbenchState(args, 'dispatch', undefined, budget);
   }
   const cleanup = {};
   return withLock(path.join(args.root, "dispatch.lock"), async () => {
-    try { return await prepareDispatch(args, cleanup, checkSnapshot); }
+    try { return await prepareDispatch(args, cleanup, checkSnapshot, budget); }
     catch (error) { try { if (!error.startupUnstopped) cleanup.run?.(); } catch { /* the refusal stays the reported outcome */ } throw error; }
   });
 }
 
-async function prepareDispatch(args, cleanup, checkSnapshot) {
+async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   allowedFlags(args, [...(checkSnapshot ? ["session", "target", "read"] : []), "issue", "root", "config", "snapshot", "risk", "critical", "profile", "handshake", "role", "reason", "full-snapshot", "preapply",
     "skills-root", "moves", "gates", "open-decisions", "verification", "worker-writable-roots", "release", "approach-changed", "owner-comments", "source-comments", "live-run"]);
   // MONO-505: a new attempt after a stalled pass names what changes in the approach.
@@ -312,7 +313,7 @@ async function prepareDispatch(args, cleanup, checkSnapshot) {
   };
   let launched;
   // The fresh owner read goes to the launch, never into spawn.json: a retry of the saved request reads comments again.
-  try { launched = await spawnWorker({ ...request, ...(issueOnly ? { ownerComments: args["owner-comments"], sourceComments: args["source-comments"] } : {}) }, { beforeStart, onRefusal }); }
+  try { launched = await spawnWorker({ ...request, ...(issueOnly ? { ownerComments: args["owner-comments"], sourceComments: args["source-comments"] } : {}) }, { beforeStart, onRefusal, budget }); }
   catch (error) { if (rollbackNote) error.message += `; ${rollbackNote}`; throw error; }
   const stamp = execFileSync("date", ["-u", "+%Y-%m-%dT%H:%M:%SZ"], { encoding: "utf8" }).trim();
   const fd = fs.openSync(path.join(args.root, "ledger.md"), "a");
