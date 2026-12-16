@@ -290,7 +290,7 @@ let package = Package(name: "Example", targets: [
   fs.writeFileSync(path.join(repo, "Tests/ExampleTests/ValueTests.swift"), `import XCTest
 import Example
 final class ValueTests: XCTestCase {
-  func testValue() { XCTAssertEqual(value, 42) }
+  func testValue() { XCTAssertEqual(Example.value, 42) }
 }
 `);
   const git = (...args) => execFileSync("git", args, { cwd: repo });
