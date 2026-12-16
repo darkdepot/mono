@@ -10,7 +10,7 @@ import { pinAgents, publishProbe } from './workbench-install.mjs';
 import { detectConnectors, discoverProfiles } from './workbench-profiles.mjs';
 
 function manage(action, registry) {
-  if (hostKind() === 'workbench') throw new Error('Подготовьте пробу вне чата Workbench.');
+  if (hostKind('probe') === 'workbench') throw new Error('Подготовьте пробу вне чата Workbench.');
   if (!['prepare', 'cleanup'].includes(action) || (action === 'prepare') !== !!registry)
     throw new Error('workbench-probe.mjs prepare <registry> | cleanup');
   const location = { home, root, file: path.join(root, 'workbench/ready.json') };

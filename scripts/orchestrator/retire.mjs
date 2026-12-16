@@ -418,11 +418,12 @@ function checkRetirement(owner, options, files, entry, plan) {
 }
 
 export async function retire(options) {
-  const { hostKind } = await import('../workbench-host.mjs');
+  const { hostKind, processBudget } = await import('../workbench-host.mjs');
   let owner;
-  if (hostKind() === 'workbench') {
+  const budget = processBudget();
+  if (hostKind('retire', budget) === 'workbench') {
     const { checkWorkbenchState } = await import('../workbench.mjs');
-    owner = checkWorkbenchState(options, 'retire');
+    owner = checkWorkbenchState(options, 'retire', undefined, budget);
   }
   const { root, issue, attempt } = options, files = retireFiles(root, issue, attempt);
   return underLocks(root, async () => {

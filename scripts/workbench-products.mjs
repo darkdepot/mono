@@ -89,10 +89,25 @@ export function checkSettings(binding, raw, mode) {
     binding.teamName.trim() && binding.teamName === raw.linearTeam, 'изменён продукт или команда ' + binding.product);
 }
 
+// Restores keep the path, moves keep the physical identity. Either is enough
+// to forbid fallback on a partial process read. selectProduct requires both.
+function knownLocation(saved, current) {
+  return saved.dir === current.dir || (saved.dev === current.dev && saved.ino === current.ino);
+}
+
+function knownCommon(copies, owner) {
+  // A gitfile may point straight to the registered Git directory or
+  // anywhere inside it, even when both worktree links are damaged.
+  for (let current = owner; ; current = physical(path.dirname(current.dir))) {
+    if (copies.some(({ common, dir }) => knownLocation(common ?? { dir: path.join(dir, '.git') }, current))) return true;
+    if (current.dir === path.dirname(current.dir)) return false;
+  }
+}
+
 // Linear creates the worktree after the first message. Discover it through
 // Git's own forward and reverse links, never by matching directory prefixes.
 // A clone with the same history and origin has a different common directory.
-function worktreeOwner(cwd) {
+function worktreeOwner(cwd, allowStandalone = false) {
   physical(cwd);
   const file = path.join(cwd, '.git');
   const line = name => {
@@ -104,8 +119,14 @@ function worktreeOwner(cwd) {
   const link = line(file);
   requireProduct(link.startsWith('gitdir: '), 'нет ссылки на рабочее дерево');
   const gitDir = path.resolve(cwd, link.slice(8));
-  physical(gitDir);
-  const common = path.resolve(gitDir, line(path.join(gitDir, 'commondir')));
+  const location = physical(gitDir);
+  const commonFile = path.join(gitDir, 'commondir');
+  // Only the refusal check may examine a standalone Git directory.
+  if (allowStandalone && !fs.lstatSync(commonFile, { throwIfNoEntry: false })) {
+    requireProduct(!fs.lstatSync(path.join(gitDir, 'gitdir'), { throwIfNoEntry: false }), 'нет commondir рабочего дерева');
+    return location;
+  }
+  const common = path.resolve(gitDir, line(commonFile));
   requireProduct(path.dirname(gitDir) === path.join(common, 'worktrees') &&
     path.resolve(gitDir, line(path.join(gitDir, 'gitdir'))) === file, 'не совпала обратная ссылка Git');
   return physical(common);
@@ -173,6 +194,25 @@ export function registrations(file, mode = 'work') {
   });
   checkTeamTargets(entries);
   return entries;
+}
+
+// A partial process table must not enable fallback from a registered checkout
+// or any directory below it. Membership here can only refuse, never grant access.
+export function registeredCheckout(ready, cwd) {
+  const copies = ready.products ? ready.products.flatMap(row => row.binding.checkouts) : [{ dir: ready.productRoot }];
+  for (let dir = cwd; ; dir = path.dirname(dir)) {
+    const location = physical(dir);
+    if (copies.some(copy => knownLocation(copy, location))) return true;
+    const gitDir = path.join(dir, '.git');
+    const entry = fs.lstatSync(gitDir, { throwIfNoEntry: false });
+    if (entry) {
+      // Never follow a symlink or read a special file to justify fallback.
+      if (!entry.isDirectory() && !entry.isFile()) return true;
+      const owner = entry.isDirectory() ? physical(gitDir) : worktreeOwner(dir, true);
+      if (knownCommon(copies, owner)) return true;
+    }
+    if (dir === path.dirname(dir)) return false;
+  }
 }
 
 export function selectProduct(ready, cwd) {

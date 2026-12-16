@@ -4,7 +4,8 @@ import path from 'node:path';
 import { atomicJson, syncDir, tryDescriptorLock } from './runtime.mjs';
 import { QA_MARKER, reportCertificate, validateQaCertificate } from './qa-certificate.mjs';
 import { after } from './workbench.mjs';
-import { root as installerState, wbName } from './workbench-host.mjs';
+import { sessionDirectory } from './workbench-profiles.mjs';
+import { root as installerState, wbName, beforeStateChange, home } from './workbench-host.mjs';
 import { verifyClaudeQaPassLog } from './qa-claude-verification.mjs';
 import { withTaskMutex } from './qa-mutex.mjs';
 import { openPassReason } from './qa-progress.mjs';
@@ -183,7 +184,7 @@ function requireClaudeLaunchVersion(launch) {
     'запуск помощника Claude сделан до итоговой сверки: повторите проход с новым запуском');
 }
 
-function recordClaudeVerification(identity, launch, prior, agentId, log) {
+function recordClaudeVerification(identity, launch, prior, agentId, log, budget) {
   requireClaudeLaunchVersion(launch);
   const { root, issue, head, scope } = identity;
   const paths = files(root, issue, head, scope);
@@ -192,11 +193,12 @@ function recordClaudeVerification(identity, launch, prior, agentId, log) {
   checkReportLaunch(report, launch);
   const open = openPassReason(root, issue, head, scope, bytes);
   need(!open, open);
+  if (wbName(launch.agent)) budget = beforeStateChange('QA', sessionDirectory(home), budget);
   clearConfirmation(paths.confirmation);
 
   const result = prior?.agentId && prior.agentId !== agentId
     ? { model: null, reason: 'публикацию продолжает исходный помощник Claude' }
-    : verifyClaudeQaPassLog(log, agentId, launch, report, !!prior && wbName(launch.agent));
+    : verifyClaudeQaPassLog(log, agentId, launch, report, !!prior && wbName(launch.agent), budget);
   atomicJson(claudeVerificationFile(paths.dir, launch.id), {
     // Even a retry against an identical journal requires a fresh confirmation.
     id: crypto.randomUUID(), launchId: launch.id, agentId, report: publicationDigest(bytes),
@@ -252,7 +254,7 @@ function workbenchVideo(launch, dir) {
   return mainVideoDigest(launch, dir).digest;
 }
 
-export function beginQaPublication(identity, { family, agentId, log } = {}) {
+export function beginQaPublication(identity, { family, agentId, log } = {}, budget) {
   return withTaskMutex(identity.root, identity.issue, () => {
     const launch = readQaLaunch(identity);
     need(launch.family === family && (family !== 'claude' || (launch.agent && text(agentId))),
@@ -262,7 +264,7 @@ export function beginQaPublication(identity, { family, agentId, log } = {}) {
     need(!prior || (Number.isSafeInteger(prior.turn) && prior.turn > 0 && prior.family === family),
       'неверная отметка публикации');
     need(!prior?.active, 'тестировщик уже публикует этот запуск');
-    if (family === 'claude') recordClaudeVerification(identity, launch, prior, agentId, log);
+    if (family === 'claude') recordClaudeVerification(identity, launch, prior, agentId, log, budget);
     const body = formatQaPublication(identity);
     const turn = (prior?.turn ?? 0) + 1;
     const dir = path.join(path.dirname(file), `publish-${launch.id}-${turn}`);
@@ -438,13 +440,14 @@ function mainVideoDigest(launch, dir) {
   return videoDigest(launch.mainVideo, 'main video');
 }
 
-export function confirmQaPublication(input) {
+export function confirmQaPublication(input, budget) {
   const { root, issue, head, scope, launchId, commentId, bodyFile, attachmentId, downloadedFile, shipReport } = input;
   const paths = files(root, issue, head, scope);
   return withTaskMutex(root, issue, () => {
     try {
       const launch = readOptional(paths.launch);
       need(launch && launchId === launch.id, 'confirmation request names a different launch');
+      if (wbName(launch.agent)) budget = beforeStateChange('QA', sessionDirectory(home), budget);
       // Invalidate before reading new evidence. A failed or interrupted retry cannot leave stale proof.
       clearConfirmation(paths.confirmation);
       checkLaunch(launch, input, paths.dir);
@@ -459,8 +462,8 @@ export function confirmQaPublication(input) {
         const turn = readOptional(publicationTurnFile(input));
         need(turn && !turn.active && launch.workbench, 'завершите ход публикации Workbench');
         const verified = after({ session: launch.workbench.session, agent: turn.agentId, name: launch.agent, launch,
-          publication: { prompt: turnPrompt(launch, paths.dir, turn), commentId, attachmentId, body: readUtf8(bodyFile) } });
-        const result = verifyClaudeQaPassLog(verified.path, turn.agentId, launch, report);
+          publication: { prompt: turnPrompt(launch, paths.dir, turn), commentId, attachmentId, body: readUtf8(bodyFile) } }, budget);
+        const result = verifyClaudeQaPassLog(verified.path, turn.agentId, launch, report, false, budget);
         need(!result.reason, result.reason);
       }
       const blocks = readFences(readUtf8(bodyFile));
