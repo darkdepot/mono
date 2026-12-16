@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { digest, isMain } from './runtime.mjs';
-import { currentSession } from './workbench-host.mjs';
+import { currentSession, processBudget } from './workbench-host.mjs';
 import { sessionDirectory } from './workbench-profiles.mjs';
 import { before, inspect } from './workbench.mjs';
 import { exactCall, hostNotice, need, timeline, userText } from './workbench-log.mjs';
@@ -87,10 +87,10 @@ function snapshot(m, s, proof) {
   return view;
 }
 
-function verifyChat(m, input) {
+function verifyChat(m, input, budget) {
   const { test } = m;
   need(Date.now() < m.expires && fs.realpathSync('.') === test.cwd &&
-    currentSession(configDir, test.cwd) === test.claude &&
+    currentSession(configDir, test.cwd, budget) === test.claude &&
     (!process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_SESSION_ID === test.claude) &&
     (!input || input.session_id === test.claude && input.cwd === test.cwd && input.transcript_path === test.file),
   'не подтверждён тестовый чат');
@@ -153,22 +153,37 @@ function agentProof(m, s, view) {
 
 // Each generated definition calls this before its own first operation too.
 export async function roleGuard(name, input) {
+  const deadline = performance.now() + 8000;
+  const pollMs = 80;
+  const budget = processBudget(deadline);
   const m = load();
-  verifyChat(m, input);
-  const proof = await verifyCandidate(m);
-  need(input.hook_event_name === 'PreToolUse' && input.agent_id && (!input.agent_type || input.agent_type === name),
+  need(input.hook_event_name === 'PreToolUse' && input.agent_id && (!input.agent_type || input.agent_type === name) &&
+    typeof input.tool_use_id === 'string' && /^[\w-]+$/.test(input.tool_use_id),
     'не подтверждён помощник');
-  const s = progress();
-  const view = snapshot(m, s, proof);
-  need(view.chain.completedAt && !view.interrupted, 'принятие не завершено');
-  const ctx = context(m, view.chain.completedAt, view.main);
-  inspect(ctx, input.agent_id, name, input);
-  locked(() => {
-    const state = progress();
-    need(!state.guards[name] || state.guards[name] === input.agent_id, 'повтор запуска роли');
-    state.guards[name] = input.agent_id;
-    save(state);
-  });
+  // As in the Workbench guard, spend one budget across all observations.
+  // Never hold the state lock while waiting or authorize from hook input alone.
+  for (;;) {
+    verifyChat(m, input, budget);
+    const proof = await verifyCandidate(m);
+    try {
+      return locked(() => {
+        const state = progress();
+        need(!state.guards[name] || state.guards[name] === input.agent_id, 'повтор запуска роли');
+        const view = snapshot(m, state, proof);
+        if (!view.chain.completedAt || view.interrupted)
+          throw Object.assign(new Error('принятие не подтверждено'), { code: 'PROBE_ADOPTION' });
+        const ctx = context(m, view.chain.completedAt, view.main);
+        inspect(ctx, input.agent_id, name, input);
+        need(performance.now() < deadline && Date.now() < m.expires, 'истекло время проверки роли');
+        state.guards[name] = input.agent_id;
+        save(state);
+      });
+    } catch (error) {
+      if (error.pending !== true || deadline - performance.now() < pollMs + 1) throw error;
+      await delay(pollMs);
+      if (deadline - performance.now() < 1) throw error;
+    }
+  }
 }
 
 function afterAdoption(m, s, view, call, proof) {

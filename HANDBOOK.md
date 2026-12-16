@@ -2673,10 +2673,15 @@ rejected by the installed checks cannot serve as evidence.
    60 seconds of the second edit. The supervisor repeats the edit after
    adoption, then signals during the long step. The next call must receive
    a refusal and return its challenge in the same turn.
-   Workbench can deliver `PreToolUse` before logging the call. The hook checks
-   the exact request immediately. The next step requires the recorded call
+   Workbench can deliver `PreToolUse` before logging the call. The main chat
+   checks the exact request immediately. The next step requires the recorded call
    with the same ID, tool and arguments and its result. Never supply missing
    rows. An issued receipt alone leaves the boundary in place.
+   Handoff and its scout wait up to eight seconds for missing journal evidence
+   before allowing the call. Each retry rechecks the session, candidate,
+   adoption and role. A mismatch stops the call immediately. If the hook
+   refuses, record whether it timed out, lost adoption, could not parse the
+   evidence or rejected the call or role. Keep arguments and log text private.
    Only a matching queued and delivered system wake counts as the probe's
    notification. A removed queue entry needs no reply. For an asynchronous
    Handoff, check the launch receipt, role and successful `SubagentHandback`

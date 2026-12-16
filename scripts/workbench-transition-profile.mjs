@@ -109,7 +109,14 @@ try {
   if (createHash('sha256').update(readFileSync(file)).digest('hex') !== '${sha(read(script))}') throw Error();
   const { roleGuard } = await import(pathToFileURL(file));
   await roleGuard(process.argv[2], JSON.parse(readFileSync(0, 'utf8')));
-} catch { console.error('Не подтверждена роль пробы.'); process.exitCode = 2; }
+} catch (error) {
+  const reason = error.pending === true ? 'Не дождались записи в журнале.'
+    : error.code === 'PROBE_ADOPTION' ? 'Принятие не подтверждено или чат прерван.'
+    : error instanceof SyntaxError ? 'Не удалось прочитать данные проверки.'
+    : 'Проверка вызова или роли отклонена.';
+  console.error('Не подтверждена роль пробы.', reason);
+  process.exitCode = 2;
+}
 `;
   hook.sha256 = sha(hook.bytes);
   for (const id of ['handoff-linear-scout', 'handoff']) {

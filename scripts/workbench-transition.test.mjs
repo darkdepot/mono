@@ -382,21 +382,44 @@ function childLog(f, api, role, id, launch, parentAgentId) {
   const meta = { spawnDepth: parentAgentId ? 2 : 1, agentType: role.name, parentAgentId, toolUseId: launch.id };
   write(stem + '.meta.json', meta);
   const file = write(stem + '.jsonl', '');
-  const append = (...parts) => fs.appendFileSync(file, parts.map(p => row(p, 'test', f.cwd, id, role)).join(''));
+  const line = part => row(part, 'test', f.cwd, id, role);
+  const append = (...parts) => fs.appendFileSync(file, parts.map(line).join(''));
   append({ type: 'user', rowSource: 'recorded', message: { content: launch.input.prompt } }, catalog, listing(role.helpers));
-  const call = part => {
-    append(part);
-    const run = api.invoke([api.m.bundle.hook.path, role.name], { ...api.event, ...api.pre(part),
-      hook_event_name: 'PreToolUse', agent_id: id, agent_type: role.name });
+  const hook = (part, args = []) => api.invoke([...args, api.m.bundle.hook.path, role.name],
+    { ...api.event, ...api.pre(part), hook_event_name: 'PreToolUse', agent_id: id, agent_type: role.name });
+  // Publish only after the real hook has observed a journal without this call.
+  function delayed(part, recorded = part, interrupt = false) {
+    const message = row({ type: 'user', message: { content: 'private reply' } }, 'test', f.cwd);
+    const preload = write(path.join(f.home, 'publish.mjs'), `
+import fs from 'node:fs';
+const read = fs.readFileSync;
+fs.readFileSync = (file, ...args) => {
+  const bytes = read(file, ...args);
+  if (file === ${JSON.stringify(file)}) {
+    fs.readFileSync = read;
+    setTimeout(() => {
+      if (${interrupt}) fs.appendFileSync(${JSON.stringify(f.log('test'))}, ${JSON.stringify(message)});
+      fs.appendFileSync(file, ${JSON.stringify(line(recorded))});
+    }, 120);
+  }
+  return bytes;
+};`);
+    return hook(part, ['--import', pathToFileURL(preload).href]);
+  }
+  const call = (part, early = false) => {
+    if (!early) append(part);
+    const run = early ? delayed(part) : hook(part);
     assert.equal(run.status, 0, part.id + ' ' + run.stderr);
   };
-  call(tool('search', 'ToolSearch', { query: 'select:' + get }));
-  append(answer('search', 'schema'));
-  call(assigned('read-' + id));
-  append(answer('read-' + id, response(f)));
+  function readProject(early) {
+    call(tool('search', 'ToolSearch', { query: 'select:' + get }));
+    append(answer('search', 'schema'));
+    call(assigned('read-' + id), early);
+    append(answer('read-' + id, response(f)));
+  }
   const done = () => append({ type: 'assistant', effort: role.effort, message: { model: role.model,
     stop_reason: 'end_turn', content: [{ type: 'text', text: 'ok' }] } });
-  return { call, append, done, file };
+  return { call, append, done, file, hook, delayed, readProject };
 }
 
 async function waitUntil(check) {
@@ -453,10 +476,43 @@ for (const mode of ['foreground', 'async_launched']) test('same-chat CLI with gu
   if (mode === 'async_launched') append({ type: 'user', message: { content: [answer('launch', 'launched')] },
     toolUseResult: { status: mode, agentId: 'stage' } });
   const stage = childLog(f, api, roles.handoff, 'stage', launch);
+  stage.readProject(mode === 'foreground');
   const scout = roles['handoff-linear-scout'];
   const nested = tool('nested', 'Agent', { subagent_type: scout.name, prompt: launch.input.prompt });
   stage.call(nested);
   const helper = childLog(f, api, scout, 'scout', nested, 'stage');
+  if (mode === 'foreground') await t.test('missing, substituted or interrupted scout calls never bind the role', () => {
+    const main = f.log('test');
+    const parent = fs.readFileSync(main, 'utf8');
+    const initial = fs.readFileSync(helper.file, 'utf8');
+    const part = tool('private-id', 'ToolSearch', { query: 'select:' + get });
+    const wrong = { ...part, input: { query: 'private argument' } };
+    const refused = (run, reason) => {
+      assert.equal(run.status, 2);
+      assert.equal(run.stdout, '');
+      assert.match(run.stderr, reason);
+      assert.doesNotMatch(run.stderr, /private|\.jsonl|mono--trial/);
+      assert.equal(state().guards[scout.name], undefined);
+    };
+    const started = performance.now();
+    refused(helper.hook(part), /не дождались записи/i);
+    assert.ok(performance.now() - started >= 7500, 'the guard gave up before the journal deadline');
+    assert.equal(fs.readFileSync(helper.file, 'utf8'), initial);
+    refused(helper.delayed(part, wrong), /проверка вызова/i);
+    refused(helper.hook(part), /проверка вызова/i);
+    write(helper.file, initial);
+    helper.append(part, answer(part.id, 'schema'));
+    refused(helper.hook(part), /проверка вызова/i);
+    write(helper.file, initial + row(part, 'test', f.cwd, 'scout', { ...scout, model: 'private-model' }));
+    refused(helper.hook(part), /проверка вызова/i);
+    write(helper.file, initial + 'private data is not JSON');
+    refused(helper.hook(part), /прочитать данные/i);
+    write(helper.file, initial);
+    refused(helper.delayed(part, part, true), /принятие/i);
+    write(main, parent);
+    write(helper.file, initial);
+  });
+  helper.readProject(mode === 'async_launched');
   helper.done();
   stage.append(answer('nested', 'ok'));
   if (mode === 'foreground') {
@@ -474,7 +530,7 @@ for (const mode of ['foreground', 'async_launched']) test('same-chat CLI with gu
       write(log, before);
     };
     await refused(peer);
-    stage.call(tool('return', 'SubagentHandback', { summary: 'done' }));
+    stage.call(tool('return', 'SubagentHandback', { summary: 'done' }), true);
     await refused(peer);
     const pending = fs.readFileSync(stage.file, 'utf8');
     stage.append(answer('return', '{"delivered":false}'));
