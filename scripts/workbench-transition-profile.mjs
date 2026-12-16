@@ -41,26 +41,36 @@ export function read(file) {
 }
 const json = file => JSON.parse(read(file));
 export const load = () => json(manifest);
+export function registrationFailure(installation) {
+  if (!stat(failure)) return;
+  const error = json(failure);
+  if (error.installation === installation) return error.reason;
+}
 export function progress() {
   const s = json(state);
-  if (stat(failure)) {
-    const error = json(failure);
-    if (error.installation === s.installation) s.registrationError = error.reason;
-  }
+  const reason = registrationFailure(s.installation);
+  if (reason) s.registrationError = reason;
   return s;
+}
+// Serialize the decision to emit a wake with publication of a terminal
+// failure and retirement of the manifest. The state lock alone cannot
+// do this because a registration failure must bypass a busy state lock.
+export function whileRegistered(m, action) {
+  return locked(() => {
+    if (exists() && load().installation === m.installation && !stat(failure)) return action();
+  }, manifest);
 }
 // This one-way stop must survive contention on the main state lock. Publish
 // only in the existing probe root, without recreating it after cleanup.
 export function stopRegistration(m, reason) {
   // Share cleanup's manifest lock, independent of the busy state lock.
   // A writer waiting on the old inode must recheck the installation.
-  locked(() => {
-    if (!exists() || load().installation !== m.installation || stat(failure)) return;
+  whileRegistered(m, () => {
     const tmp = failure + '.' + randomUUID();
     fs.writeFileSync(tmp, JSON.stringify({ installation: m.installation, reason }), { flag: 'wx', mode: 0o600 });
     try { fs.renameSync(tmp, failure); }
     finally { fs.rmSync(tmp, { force: true }); }
-  }, manifest);
+  });
 }
 export const save = value => atomicJson(state, value);
 export const exists = () => !!stat(manifest);
@@ -102,11 +112,21 @@ function session({ claude, workbench, cwd }, binding) {
 }
 
 const records = source => source.split('\n').filter(Boolean).map(line => JSON.parse(line));
-export function history(chat, limit = rows => rows) {
+export function history(chat, stop) {
   const source = read(chat.file);
   need(sha(source.slice(0, chat.length)) === chat.hash, 'изменена история чата');
-  if (!source.endsWith('\n')) throw Object.assign(new Error('журнал ещё записывается'), { pending: true });
-  const delta = limit(records(source.slice(chat.length)));
+  const delta = [];
+  let cursor = chat.length;
+  while (cursor < source.length) {
+    const end = source.indexOf('\n', cursor);
+    if (end < 0) throw Object.assign(new Error('журнал ещё записывается'), { pending: true });
+    const line = source.slice(cursor, end);
+    cursor = end + 1;
+    if (!line) continue;
+    const row = JSON.parse(line);
+    delta.push(row);
+    if (stop?.(row)) break;
+  }
   const main = timeline([...records(source.slice(0, chat.length)), ...delta], chat.claude, chat.cwd);
   return { main, delta };
 }
@@ -200,8 +220,24 @@ function entries(m, revision) {
 }
 
 const currentSettings = () => stat(settings) ? read(settings) : null;
-const conflicts = new Set();
-export const retainedSettings = () => [...conflicts].filter(file => stat(file));
+// Recoverable even if the controller died and the supervisor had no IPC.
+const claimPrefix = 'settings.json.mono-transition-' + sha(pack) + '.';
+export function retainedSettings() {
+  if (!stat(configDir)?.isDirectory()) return [];
+  return fs.readdirSync(configDir).filter(name => name.startsWith(claimPrefix) &&
+    /^[0-9a-f-]{36}\.tmp\.prior$/.test(name.slice(claimPrefix.length))).map(name => path.join(configDir, name));
+}
+
+// A ConfigChange does not identify the edit that queued it. Require an
+// uninterrupted sequence of our own files, including same-byte saves.
+function stamp(file, bytes) {
+  const info = fs.lstatSync(file, { bigint: true });
+  return sha([info.dev, info.ino, info.birthtimeNs, info.mtimeNs, sha(bytes)].join(':'));
+}
+export function unchangedSettings(s) {
+  const bytes = currentSettings();
+  return bytes !== null && stamp(settings, bytes) === s.settingsStamp;
+}
 // An editor may have opened the previous inode before rename, even if
 // it has not truncated or written yet. Retain its private name until the
 // writer closes. Our read descriptor is the positive control for lsof.
@@ -235,8 +271,8 @@ function releaseClaim(claimed, prior, next, recover) {
   need(latest === prior, 'параллельная правка настроек');
 }
 
-function replaceSettings(prior, next, recover = true) {
-  const tmp = settings + '.' + randomUUID() + '.tmp';
+function replaceSettings(prior, next, recover = true, expected) {
+  const tmp = path.join(configDir, claimPrefix + randomUUID() + '.tmp');
   const claimed = tmp + '.prior';
   let created = false;
   try {
@@ -246,12 +282,14 @@ function replaceSettings(prior, next, recover = true) {
       try { fs.writeFileSync(fd, next); fs.fsyncSync(fd); }
       finally { fs.closeSync(fd); }
     }
+    const settingsStamp = created && stamp(tmp, next);
     // Compare the file we actually moved, then publish without replacement.
     // A racing save at settings.json always wins. Never unlink that path.
     if (prior !== null) {
       fs.renameSync(settings, claimed);
       try {
-        need(read(claimed) === prior, 'параллельная правка настроек');
+        need(read(claimed) === prior && (!expected || stamp(claimed, prior) === expected),
+          'параллельная правка настроек');
         if (created) fs.linkSync(tmp, settings);
       } catch (error) {
         // Restore the competing bytes only into a vacant name. If two
@@ -267,16 +305,18 @@ function replaceSettings(prior, next, recover = true) {
     if (prior !== null) releaseClaim(claimed, prior, next, recover);
     // Also check deletion. A competing save may have restored a document
     // containing both trial hooks while the original name was vacant.
-    need(currentSettings() === next, 'параллельная правка настроек');
-    return publishedAt;
+    need(currentSettings() === next && (!created || stamp(settings, next) === settingsStamp),
+      'параллельная правка настроек');
+    return { publishedAt, settingsStamp };
   } finally {
-    if (stat(claimed)) conflicts.add(claimed);
     if (created && stat(tmp)) fs.unlinkSync(tmp);
   }
 }
 
-export function edit(m, revision) {
+export function edit(m, s) {
+  const { revision, settingsStamp } = s;
   const prior = currentSettings();
+  if (revision) need(prior !== null && stamp(settings, prior) === settingsStamp, 'параллельная правка настроек');
   const doc = JSON.parse(prior ?? '{}');
   need(doc && typeof doc === 'object' && !Array.isArray(doc), 'неверный формат настроек');
   doc.hooks ??= {};
@@ -294,7 +334,9 @@ export function edit(m, revision) {
   }
   const next = JSON.stringify(doc, null, 2) + '\n';
   if (revision === 0) atomicJson(backup, prior);
-  return replaceSettings(prior, next);
+  const published = replaceSettings(prior, next, true, settingsStamp);
+  s.settingsStamp = published.settingsStamp;
+  return published.publishedAt;
 }
 
 function restoreSettings(m) {
@@ -416,8 +458,8 @@ export function switchCandidate(m) {
   const s = progress();
   need(!s.after && !history(m.test).delta.length, 'тестовый чат не молчит');
   s.after = active(m, candidate);
+  edit(m, s);
   save(s);
-  edit(m, 0);
 }
 
 export function cleanup(installation) {
@@ -430,7 +472,7 @@ export function cleanup(installation) {
     const m = load();
     if (installation && m.installation !== installation) return;
     need(m.pack === pack && m.profile === configDir && m.settings === settings, 'другая проба');
-    restoreSettings(m);
+    try { restoreSettings(m); } catch { /* retry under the manifest lock after removing the roles */ }
     publishProbe(location);
     if (stat(candidate)) {
       directory(candidate);
@@ -443,12 +485,9 @@ export function cleanup(installation) {
     }
     // An editor can save its old snapshot while the installer removes
     // definitions. Reconcile it before retiring the cleanup manifest.
-    restoreSettings(m);
     locked(() => {
-      if (stat(failure)) {
-        const error = json(failure);
-        if (error.installation === m.installation) registrationError = error.reason;
-      }
+      registrationError = registrationFailure(m.installation);
+      restoreSettings(m);
       fs.rmSync(failure, { force: true });
       for (const file of [state, backup]) fs.rmSync(file, { force: true });
       fs.unlinkSync(manifest);

@@ -2702,6 +2702,9 @@ agents directory for leftover probe entries before preparing anything.
    notification. Compare delivered wakes (`wakeCount`) with attempts
    (`attemptCount`). A removed queue entry needs no reply and proves no
    delivery. A settings event that began before the edit cannot confirm it.
+   Each signal requires the settings file last published by this trial.
+   A concurrent save, even with identical bytes, invalidates that sequence.
+   Preserve the personal edit and repeat with a new test chat.
    The hook retries an incomplete journal line for up to 2.5 seconds.
    Check that the previous revision of the settings hook observed each edit
    and the first call after the long step was refused. For an asynchronous
@@ -2730,7 +2733,10 @@ agents directory for leftover probe entries before preparing anything.
    save wins. The supervisor uses `lsof` to check for open writers before
    discarding a displaced settings file. If a writer stays open or two
    saves collide, check `retained` and reconcile each private `.prior`
-   copy before removing it. This run fails. For repeat cleanup
+   copy before removing it. This run fails. After a killed controller,
+   repeat cleanup also lists these copies for the same archive. A recorded
+   registration error takes priority even if settings are incomplete and
+   cleanup must be retried. For repeat cleanup
    run `node "$pack/scripts/workbench-transition.mjs" cleanup` from the same
    archive. Retain any edited definitions for explicit reconciliation.
    Remove the operator's archive and input only after checking cleanup.

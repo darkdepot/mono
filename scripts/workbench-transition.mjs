@@ -12,7 +12,8 @@ import { sessionDirectory } from './workbench-profiles.mjs';
 import { before, inspect } from './workbench.mjs';
 import { exactCall, hostNotice, need, timeline, userText } from './workbench-log.mjs';
 import { cleanup, configDir, context, edit, exists, history, load, locked, prepare,
-  pack, progress, read, retainedSettings, save, script, stopRegistration, switchCandidate, verifyCandidate } from './workbench-transition-profile.mjs';
+  pack, progress, read, registrationFailure, retainedSettings, save, script, stopRegistration,
+  switchCandidate, unchangedSettings, verifyCandidate, whileRegistered } from './workbench-transition-profile.mjs';
 
 const output = value => console.log(typeof value === 'string' ? value : JSON.stringify(value));
 const token = () => randomBytes(24).toString('hex');
@@ -302,6 +303,7 @@ async function withSnapshot(m, verify, action) {
     const proof = await verifyCandidate(m);
     const result = locked(() => {
       const state = progress();
+      need(state.installation === m.installation, 'другая проба');
       need(!state.registrationError, 'неверная регистрация');
       let view;
       try { view = snapshot(m, state, proof); }
@@ -339,9 +341,9 @@ async function hook(installation, revision, input) {
     }
   };
   return withSnapshot(m, verify, (s, view, proof) => {
-    if (wake) {
+    if (wake) return whileRegistered(m, () => {
       // ConfigChange runs the entry installed *before* the edit.
-      if (!s.signal || view.interrupted || performance.timeOrigin < s.editedAt ||
+      if (!s.signal || view.interrupted || !unchangedSettings(s) || performance.timeOrigin < s.editedAt ||
           revision !== String(Math.max(0, s.revision - 1))) return;
       if (view.chain.completedAt) {
         if (s.busySignal && s.holding && !s.during) s.during = Date.now();
@@ -356,7 +358,9 @@ async function hook(installation, revision, input) {
         process.exitCode = 2;
         return;
       }
-    } else boundary(m, s, view, input, proof);
+      save(s);
+    });
+    boundary(m, s, view, input, proof);
     save(s);
   });
 }
@@ -424,7 +428,7 @@ async function tick(m) {
     next.revision++;
     // The hook can already be waiting on this lock. Bind its process
     // start to the actual publication, not the start of the settings edit.
-    next.editedAt = edit(m, next.revision);
+    next.editedAt = edit(m, next);
     next[key] = Math.floor(next.editedAt);
     save(next);
   });
@@ -453,13 +457,15 @@ function finalStop(row, session) {
 
 // Limit all evidence for the verdict to one prefix. Later turns cannot
 // supply missing results, add a pending call or break this turn's silence.
-function throughStop(rows, session, seen) {
-  if (!seen) return rows;
-  const result = rows.findIndex(row => row.type === 'user' && Array.isArray(row.message?.content) &&
-    row.message.content.some(part => part.type === 'tool_result' && part.tool_use_id === seen));
-  if (result < 0) return rows;
-  const stop = rows.findIndex((row, i) => i > result && finalStop(row, session));
-  return stop < 0 ? rows : rows.slice(0, stop + 1);
+function throughStop(session, seen) {
+  if (!seen) return;
+  let received = false;
+  return row => {
+    if (received) return finalStop(row, session);
+    received = row.type === 'user' && Array.isArray(row.message?.content) &&
+      row.message.content.some(part => part.type === 'tool_result' && part.tool_use_id === seen);
+    return false;
+  };
 }
 
 // The challenge proves the refusal, not the end of the parent turn. Only
@@ -508,7 +514,7 @@ async function collect(m, after) {
   let proof, view, control;
   try {
     proof = await verifyCandidate(m);
-    view = snapshot(m, s, proof, rows => throughStop(rows, m.test.claude, s.seen));
+    view = snapshot(m, s, proof, throughStop(m.test.claude, s.seen));
     control = history(m.control).delta;
   } catch (error) {
     if (!s.registrationError) throw error;
@@ -558,24 +564,29 @@ function supervise(file) {
     closing = true;
     clearInterval(timer);
     if (m) {
+      let registrationError;
       for (let n = 0; n < 10; n++) {
         try {
-          const registrationError = cleanup(m.installation);
-          if (registrationError) result = { ...result, registrationError, verdict: 'fail', outcome: 'неверная регистрация' };
+          registrationError = cleanup(m.installation);
           break;
-        }
-        catch {
-          if (n === 9) result = { ...result, verdict: 'fail', cleanup: 'retry cleanup' };
+        } catch {
+          if (n === 9) {
+            result = { ...result, verdict: 'fail', cleanup: 'retry cleanup' };
+            registrationError = registrationFailure(m.installation);
+          }
           else await delay(150);
         }
       }
+      if (registrationError) result = { ...result, registrationError, verdict: 'fail', outcome: 'неверная регистрация' };
     }
     const retained = retainedSettings();
     if (retained.length) result = { ...result, verdict: 'fail', retained, cleanup: 'reconcile settings' };
+    if (result.verdict === 'fail' && result.outcome === 'успех') result.outcome = 'провал перехода';
     send({ ...result, cleanup: result.cleanup ?? 'done' });
     if (process.connected) process.disconnect();
   };
-  const fail = error => close({ verdict: 'fail', error: error instanceof SyntaxError ? 'некорректный JSON' : error.message });
+  const fail = error => close({ verdict: 'fail', outcome: 'провал перехода',
+    error: error instanceof SyntaxError ? 'некорректный JSON' : error.message });
   process.on('disconnect', () => close({ verdict: 'fail' }));
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => close({ verdict: 'fail' }));
   process.on('message', async line => {
@@ -662,7 +673,12 @@ if (isMain(import.meta.url)) {
   try {
     if (verb === 'prepare') controller(args[0]);
     else if (verb === 'supervise' && process.send) supervise(args[0]);
-    else if (verb === 'cleanup') cleanup();
+    else if (verb === 'cleanup') {
+      const registrationError = cleanup();
+      const retained = retainedSettings();
+      if (registrationError || retained.length) output({ registrationError, retained,
+        outcome: registrationError ? 'неверная регистрация' : undefined });
+    }
     else if (verb === 'hook') {
       const input = JSON.parse(fs.readFileSync(0, 'utf8'));
       try { await hook(args[0], args[1], input); }

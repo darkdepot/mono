@@ -481,15 +481,25 @@ test('a missing settings file is removed again and a second cleanup is harmless'
   assert.equal(fs.existsSync(f.settings), false);
 });
 
-test('an editor still writing at shutdown keeps its inode for explicit reconciliation', async t => {
+for (const killed of [false, true]) test('an open editor keeps its inode after ' + (killed ? 'SIGKILL' : 'finish'), async t => {
   const f = fixture(t);
-  const { send } = await begin(t, f);
+  const { send, child } = await begin(t, f);
   await send('signal');
   const writer = fs.openSync(f.settings, 'r+');
   try {
-    const result = await send('finish {}');
-    assert.equal(result.verdict, 'fail');
-    assert.equal(result.cleanup, 'reconcile settings');
+    let result;
+    if (killed) {
+      child.kill('SIGKILL');
+      await once(child, 'exit');
+      await restored(f);
+    } else {
+      result = await send('finish {}');
+      assert.equal(result.verdict, 'fail');
+      assert.equal(result.cleanup, 'reconcile settings');
+    }
+    const manual = JSON.parse(f.run('cleanup').stdout);
+    if (killed) result = manual;
+    assert.deepEqual(manual.retained, result.retained);
     assert.equal(result.retained.length, 1);
     const [file] = result.retained;
     assert.equal(fs.statSync(file).ino, fs.fstatSync(writer).ino);
@@ -581,6 +591,50 @@ fs.readFileSync = (file, ...args) => {
   }
 });
 
+test('a personal save before publication invalidates even an identical hook and its delayed event', async t => {
+  const f = fixture(t);
+  const { send, next } = await begin(t, f);
+  await send('signal');
+  const { state, stateFile, wake } = protocol(f);
+  const installed = state();
+  write(f.settings, fs.readFileSync(f.settings, 'utf8'));
+  write(stateFile, { ...installed, signal: Date.now() });
+  assert.equal(wake().status, 0);
+  assert.deepEqual(state().wakes, []);
+  write(stateFile, { ...installed, installedAt: Date.now() - 11000 });
+  const failed = await next();
+  assert.equal(failed.outcome, 'провал перехода');
+  assert.match(failed.error, /параллельная правка/);
+  await restored(f);
+});
+
+test('a registration stop during the snapshot wins over the pending wake', async t => {
+  const f = fixture(t);
+  const { send, next } = await begin(t, f);
+  await send('signal');
+  const { m, state, stateFile, wake } = protocol(f);
+  write(stateFile, { ...state(), signal: Date.now() });
+  const block = write(path.join(f.home, 'stop.mjs'), `
+import fs from 'node:fs';
+const read = fs.readFileSync;
+fs.readFileSync = (file, ...args) => {
+  const bytes = read(file, ...args);
+  if (file === ${JSON.stringify(f.log('test'))}) {
+    fs.readFileSync = read;
+    fs.writeFileSync(${JSON.stringify(path.join(f.root, 'registration-error.json'))},
+      JSON.stringify({ installation: '${m.installation}', reason: 'while reading' }));
+  }
+  return bytes;
+};`);
+  f.registered.NODE_OPTIONS += ' --import=' + pathToFileURL(block).href;
+  const event = wake();
+  assert.deepEqual([event.status, event.stdout, event.stderr], [0, '', '']);
+  const final = await next();
+  assert.equal(final.outcome, 'неверная регистрация');
+  assert.equal(final.attemptCount, 0);
+  await restored(f);
+});
+
 test('host can recognize the Worker while the addressed Claude registration fails without waking', { timeout: 15000 }, async t => {
   const f = fixture(t);
   const { send, next } = await begin(t, f);
@@ -646,6 +700,26 @@ fs.rmSync = (file, ...args) => {
   assert.equal(result.outcome, 'неверная регистрация');
   assert.equal(result.registrationError, 'before close');
   assert.equal(fs.readFileSync(ran, 'utf8'), ready.prepared);
+  await restored(f);
+});
+
+test('unfinished settings cannot hide a registration failure during finish or manual cleanup', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  const { m } = protocol(f);
+  const settings = json(f.settings);
+  write(f.settings, '{"unfinished":');
+  const closing = send('finish {}');
+  await waitUntil(() => !fs.existsSync(path.join(f.root, 'candidate')));
+  write(path.join(f.root, 'registration-error.json'), { installation: m.installation, reason: 'during cleanup' });
+  const result = await closing;
+  assert.equal(result.cleanup, 'retry cleanup');
+  assert.equal(result.outcome, 'неверная регистрация');
+  assert.equal(result.registrationError, 'during cleanup');
+  assert.deepEqual(fs.readdirSync(f.agents), ['personal.md']);
+  write(f.settings, settings);
+  assert.equal(JSON.parse(f.run('cleanup').stdout).registrationError, 'during cleanup');
   await restored(f);
 });
 
@@ -1059,6 +1133,7 @@ for (const mode of ['foreground', 'async_launched']) test('same-chat CLI with gu
   assert.deepEqual(closed.visibleReplies, []);
   assert.equal(closed.interrupted, false);
   append({ type: 'system', subtype: 'compact_boundary', level: 'info', compactMetadata: { trigger: 'auto' } });
+  fs.appendFileSync(main, '{"type":"user"');
   await delay(650);
   assert.equal((await collect()).turn.complete, true);
   for (const blocked of [{ hookErrors: ['Stop hook blocked'] }, { preventedContinuation: true }]) {
