@@ -200,21 +200,39 @@ function entries(m, revision) {
 }
 
 const currentSettings = () => stat(settings) ? read(settings) : null;
-// A writer can retain an open descriptor across rename. Keep our own
-// descriptor until the displaced name is gone and compare the final bytes.
-function releaseClaim(claimed, prior, next, recover) {
+const conflicts = new Set();
+export const retainedSettings = () => [...conflicts].filter(file => stat(file));
+// An editor may have opened the previous inode before rename, even if
+// it has not truncated or written yet. Retain its private name until the
+// writer closes. Our read descriptor is the positive control for lsof.
+function settledBytes(claimed) {
   const fd = fs.openSync(claimed, 'r');
-  let latest;
+  const deadline = performance.now() + 1500;
   try {
-    fs.unlinkSync(claimed);
-    latest = fs.readFileSync(fd, 'utf8');
+    for (;;) {
+      const scan = spawnSync(process.platform === 'darwin' ? '/usr/sbin/lsof' : 'lsof',
+        ['-nP', '-Fapf', '--', claimed], { encoding: 'utf8', timeout: 1500 });
+      const lines = scan.stdout?.split('\n') ?? [];
+      need(scan.status === 0 && lines.includes('p' + process.pid) && lines.includes('f' + fd) &&
+        lines.includes('ar'), 'не удалось проверить запись настроек: ' + claimed);
+      if (lines.filter(line => line.startsWith('f')).length === lines.filter(line => line === 'ar').length)
+        return read(claimed);
+      need(performance.now() < deadline, 'файл ещё открыт для записи: ' + claimed);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
   } finally { fs.closeSync(fd); }
-  if (latest === prior) return;
-  fs.writeFileSync(claimed, latest, { flag: 'wx', mode: 0o600 });
-  if (!recover || currentSettings() !== next) throw new Error('сохранена параллельная правка: ' + claimed);
-  replaceSettings(next, latest, false);
+}
+
+function releaseClaim(claimed, prior, next, recover) {
+  const latest = settledBytes(claimed);
+  if (latest !== prior) {
+    if (!recover || currentSettings() !== next) throw new Error('сохранена параллельная правка: ' + claimed);
+    const doc = JSON.parse(latest);
+    need(doc && typeof doc === 'object' && !Array.isArray(doc), 'неполная правка настроек: ' + claimed);
+    replaceSettings(next, latest, false);
+  }
   fs.unlinkSync(claimed);
-  throw new Error('параллельная правка настроек');
+  need(latest === prior, 'параллельная правка настроек');
 }
 
 function replaceSettings(prior, next, recover = true) {
@@ -244,12 +262,17 @@ function replaceSettings(prior, next, recover = true) {
         } else releaseClaim(claimed, prior, next, false);
         throw error;
       }
-      releaseClaim(claimed, prior, next, recover);
     } else if (created) fs.linkSync(tmp, settings);
+    const publishedAt = performance.timeOrigin + performance.now();
+    if (prior !== null) releaseClaim(claimed, prior, next, recover);
     // Also check deletion. A competing save may have restored a document
     // containing both trial hooks while the original name was vacant.
     need(currentSettings() === next, 'параллельная правка настроек');
-  } finally { if (created && stat(tmp)) fs.unlinkSync(tmp); }
+    return publishedAt;
+  } finally {
+    if (stat(claimed)) conflicts.add(claimed);
+    if (created && stat(tmp)) fs.unlinkSync(tmp);
+  }
 }
 
 export function edit(m, revision) {
@@ -271,7 +294,7 @@ export function edit(m, revision) {
   }
   const next = JSON.stringify(doc, null, 2) + '\n';
   if (revision === 0) atomicJson(backup, prior);
-  replaceSettings(prior, next);
+  return replaceSettings(prior, next);
 }
 
 function restoreSettings(m) {
@@ -366,6 +389,8 @@ export function prepare(input) {
     fs.writeFileSync(proof, module, { flag: 'wx', mode: 0o400 });
     fs.writeFileSync(versionFile, version + '\n', { flag: 'wx', mode: 0o400 });
     fs.writeFileSync(condition, check + '\n', { flag: 'wx', mode: 0o400 });
+    // Refuse before installing anything if open writers cannot be checked.
+    settledBytes(condition);
     fs.writeFileSync(rules, text, { flag: 'wx', mode: 0o400 });
     fs.chmodSync(candidate, 0o500);
     publishProbe(location, [{ bundle, configDir, pinned, agents: pinned.agents, cwd: test.cwd }], ready);
@@ -399,6 +424,7 @@ export function cleanup(installation) {
   directory(root);
   if (!stat(root)) return;
   need(hostKind() !== 'workbench' && sessionDirectory(home) === configDir, 'уборка только вне чата');
+  let registrationError;
   locked(() => {
     if (!exists()) return;
     const m = load();
@@ -410,15 +436,24 @@ export function cleanup(installation) {
       directory(candidate);
       fs.chmodSync(candidate, 0o700);
     }
-    for (const file of [rules, proof, versionFile, condition, pointer, state, backup]) fs.rmSync(file, { force: true });
+    for (const file of [rules, proof, versionFile, condition, pointer]) fs.rmSync(file, { force: true });
     for (const dir of [candidate, path.join(root, 'hooks', m.bundle.fingerprint), path.join(root, 'hooks'), path.join(root, 'workbench')]) {
       directory(dir);
       if (stat(dir) && !fs.readdirSync(dir).length) fs.rmdirSync(dir);
     }
+    // An editor can save its old snapshot while the installer removes
+    // definitions. Reconcile it before retiring the cleanup manifest.
+    restoreSettings(m);
     locked(() => {
+      if (stat(failure)) {
+        const error = json(failure);
+        if (error.installation === m.installation) registrationError = error.reason;
+      }
       fs.rmSync(failure, { force: true });
+      for (const file of [state, backup]) fs.rmSync(file, { force: true });
       fs.unlinkSync(manifest);
     }, manifest);
   });
   if (!fs.readdirSync(root).length) fs.rmdirSync(root);
+  return registrationError;
 }

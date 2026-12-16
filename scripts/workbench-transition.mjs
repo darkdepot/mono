@@ -12,7 +12,7 @@ import { sessionDirectory } from './workbench-profiles.mjs';
 import { before, inspect } from './workbench.mjs';
 import { exactCall, hostNotice, need, timeline, userText } from './workbench-log.mjs';
 import { cleanup, configDir, context, edit, exists, history, load, locked, prepare,
-  pack, progress, read, save, script, stopRegistration, switchCandidate, verifyCandidate } from './workbench-transition-profile.mjs';
+  pack, progress, read, retainedSettings, save, script, stopRegistration, switchCandidate, verifyCandidate } from './workbench-transition-profile.mjs';
 
 const output = value => console.log(typeof value === 'string' ? value : JSON.stringify(value));
 const token = () => randomBytes(24).toString('hex');
@@ -41,6 +41,7 @@ function interruptedByMessage(m, s, view) {
     feedback(m, w) + '\n\n</system-reminder>', w.at,
   ]));
   const queued = [], delivered = new Set();
+  let interrupted = false;
   for (const row of view.delta) {
     if (row.type === 'queue-operation' && row.sessionId === m.test.claude) {
       if (row.operation === 'enqueue') {
@@ -56,7 +57,10 @@ function interruptedByMessage(m, s, view) {
     if (row.type !== 'user' || hostNotice(row)) continue;
     const body = row.message?.content;
     if (resultsOnly(body)) continue;
-    if (typeof body !== 'string' && !(Array.isArray(body) && body.length === 1 && body[0].type === 'text')) return true;
+    if (typeof body !== 'string' && !(Array.isArray(body) && body.length === 1 && body[0].type === 'text')) {
+      interrupted = true;
+      continue;
+    }
     const text = userText(row);
     if (row.turnOrigin === 'peer' && !view.handback && ownHandback(m, s, view, row)) {
       view.handback = row.origin.handbackToolUseId;
@@ -68,9 +72,9 @@ function interruptedByMessage(m, s, view) {
       view.delivered.push(row.timestamp);
       continue;
     }
-    return true;
+    interrupted = true;
   }
-  return false;
+  return interrupted;
 }
 
 // ToolSearch may acquire this default between transcript and PreToolUse,
@@ -289,6 +293,29 @@ function adoptionStep(s, chain) {
   return s.acceptCall ? 'rules' : 'accept';
 }
 
+// Only the read before authorization can request a retry. Release the
+// state lock, then verify the caller and candidate again on each attempt.
+async function withSnapshot(m, verify, action) {
+  const deadline = performance.now() + 2500;
+  for (;;) {
+    if (!verify()) return;
+    const proof = await verifyCandidate(m);
+    const result = locked(() => {
+      const state = progress();
+      need(!state.registrationError, 'неверная регистрация');
+      let view;
+      try { view = snapshot(m, state, proof); }
+      catch (error) {
+        if (!error.pending || performance.now() + 80 >= deadline) throw error;
+        return { retry: true };
+      }
+      return { value: action(state, view, proof) };
+    });
+    if (!result.retry) return result.value;
+    await delay(80);
+  }
+}
+
 async function hook(installation, revision, input) {
   if (!exists()) return;
   let m;
@@ -302,35 +329,19 @@ async function hook(installation, revision, input) {
   if (!wake && input.hook_event_name !== 'PreToolUse') return;
   // A personal save can start verification just before the supervisor
   // publishes its edit. Do not promote that event to the next revision.
-  const observed = wake && progress().revision;
-  const deadline = performance.now() + 2500;
-  for (;;) {
-    try { verifyChat(m, input); }
+  const verify = () => {
+    try { verifyChat(m, input); return true; }
     catch (error) {
       if (!wake) throw error;
       // ConfigChange exit 2 wakes the chat. Report only to the local supervisor.
       stopRegistration(m, error.message);
-      return;
+      return false;
     }
-    const proof = await verifyCandidate(m);
-    try {
-      return handleHook(m, input, proof, wake, revision, observed);
-    } catch (error) {
-      if (!wake || !error.pending || performance.now() + 80 >= deadline) throw error;
-      await delay(80);
-    }
-  }
-}
-
-function handleHook(m, input, proof, wake, revision, observed) {
-  locked(() => {
-    const s = progress();
-    if (s.registrationError && wake) return;
-    need(!s.registrationError, 'неверная регистрация');
-    const view = snapshot(m, s, proof);
+  };
+  return withSnapshot(m, verify, (s, view, proof) => {
     if (wake) {
       // ConfigChange runs the entry installed *before* the edit.
-      if (!s.signal || view.interrupted || observed !== s.revision || performance.timeOrigin < s.editedAt ||
+      if (!s.signal || view.interrupted || performance.timeOrigin < s.editedAt ||
           revision !== String(Math.max(0, s.revision - 1))) return;
       if (view.chain.completedAt) {
         if (s.busySignal && s.holding && !s.during) s.during = Date.now();
@@ -352,12 +363,7 @@ function handleHook(m, input, proof, wake, revision, observed) {
 
 async function command(verb, args) {
   const m = load();
-  verifyChat(m);
-  const proof = await verifyCandidate(m);
-  const value = locked(() => {
-    const s = progress();
-    need(!s.registrationError, 'неверная регистрация');
-    const view = snapshot(m, s, proof);
+  const value = await withSnapshot(m, () => { verifyChat(m); return true; }, (s, view, proof) => {
     const request = s.requests?.at(-1);
     const alongside = verb === 'prove' && view.chain.protected === request?.id && !!s.protectedCall &&
       proof.alongsideSearch(s, view.events, request.index + 1);
@@ -398,7 +404,7 @@ async function command(verb, args) {
 // A second edit after ten seconds is the time origin for the transition.
 async function tick(m) {
   const s = progress();
-  if (!s.after || Date.now() - s.installedAt < 10_000) return;
+  if (!s.after || s.busySignal || Date.now() - s.installedAt < 10_000) return;
   const proof = await verifyCandidate(m);
   const { chain } = snapshot(m, s, proof);
   let key;
@@ -415,10 +421,12 @@ async function tick(m) {
     const next = progress();
     if (next.registrationError) return;
     if (key === 'signal') next.signalRow = history(m.test).delta.length;
-    next[key] = next.editedAt = Date.now();
     next.revision++;
+    // The hook can already be waiting on this lock. Bind its process
+    // start to the actual publication, not the start of the settings edit.
+    next.editedAt = edit(m, next.revision);
+    next[key] = Math.floor(next.editedAt);
     save(next);
-    edit(m, next.revision);
   });
 }
 
@@ -551,13 +559,19 @@ function supervise(file) {
     clearInterval(timer);
     if (m) {
       for (let n = 0; n < 10; n++) {
-        try { cleanup(m.installation); break; }
+        try {
+          const registrationError = cleanup(m.installation);
+          if (registrationError) result = { ...result, registrationError, verdict: 'fail', outcome: 'неверная регистрация' };
+          break;
+        }
         catch {
           if (n === 9) result = { ...result, verdict: 'fail', cleanup: 'retry cleanup' };
           else await delay(150);
         }
       }
     }
+    const retained = retainedSettings();
+    if (retained.length) result = { ...result, verdict: 'fail', retained, cleanup: 'reconcile settings' };
     send({ ...result, cleanup: result.cleanup ?? 'done' });
     if (process.connected) process.disconnect();
   };

@@ -258,6 +258,10 @@ test('only the single queued system notification from our wake is exempt from in
   await check(true, enqueue, dequeue, message, enqueue, dequeue, message);
   await check(true, other.enqueue, dequeue, message);
   await check(true, other.enqueue, dequeue, other.message);
+  await check(true, { type: 'user', message: { content: 'continue' } }, enqueue, dequeue, message);
+  const interrupted = await send('collect');
+  assert.equal(interrupted.wakeCount, 1);
+  assert.equal(interrupted.outcome, 'провал перехода');
   for (const wrong of [{ promptSource: 'user' }, { rowSource: 'harness' }, { queueSkipAttachments: false },
     { origin: { ...message.origin, producer: 'other' } }, { turnOrigin: 'other' }, { message: other.message.message }]) {
     await check(true, enqueue, dequeue, { ...message, ...wrong });
@@ -424,29 +428,36 @@ test('cleanup keeps a save through an old descriptor or a recreated file and rem
     const flag = path.join(f.home, 'save');
     const race = write(path.join(f.home, 'save.mjs'), `
 import fs from 'node:fs';
-const rename = fs.renameSync, unlink = fs.unlinkSync;
+import { spawn } from 'node:child_process';
+const rename = fs.renameSync, remove = fs.rmSync;
 const settings = ${JSON.stringify(f.settings)}, flag = ${JSON.stringify(flag)};
 let pending;
 fs.renameSync = (from, to) => {
   if (from === settings && fs.existsSync(flag)) {
-    unlink(flag);
+    fs.unlinkSync(flag);
     const doc = JSON.parse(fs.readFileSync(from, 'utf8'));
-    pending = { to, fd: ${missing} ? null : fs.openSync(from, 'r+'), bytes: JSON.stringify({ ...doc, theme: 'light' }) };
-  }
-  return rename(from, to);
-};
-fs.unlinkSync = file => {
-  if (file === pending?.to) {
-    const { fd, bytes } = pending;
-    pending = undefined;
-    if (fd === null) fs.writeFileSync(settings, bytes, { flag: 'wx' });
+    const bytes = JSON.stringify({ ...doc, theme: 'light' });
+    if (${missing}) pending = bytes;
     else {
-      fs.ftruncateSync(fd);
-      fs.writeFileSync(fd, bytes);
+      // The editor keeps its fd open even while the file is temporarily
+      // empty. It only starts writing after the old name has moved.
+      const fd = fs.openSync(from, 'r+');
+      spawn(process.execPath, ['-e', \`
+        const fs = require('node:fs');
+        setTimeout(() => fs.ftruncateSync(3), 80);
+        setTimeout(() => fs.writeFileSync(3, process.argv[1]), 500);
+      \`, bytes], { stdio: ['ignore', 'ignore', 'inherit', fd], env: { ...process.env, NODE_OPTIONS: '' } });
       fs.closeSync(fd);
     }
   }
-  return unlink(file);
+  return rename(from, to);
+};
+fs.rmSync = (file, ...args) => {
+  if (pending && file === ${JSON.stringify(path.join(f.root, 'candidate/rules.md'))}) {
+    fs.writeFileSync(settings, pending, { flag: 'wx' });
+    pending = undefined;
+  }
+  return remove(file, ...args);
 };`);
     f.env.NODE_OPTIONS = '--import=' + pathToFileURL(race).href;
     const { send } = await begin(t, f);
@@ -468,6 +479,26 @@ test('a missing settings file is removed again and a second cleanup is harmless'
   await send('finish {}');
   await restored(f);
   assert.equal(fs.existsSync(f.settings), false);
+});
+
+test('an editor still writing at shutdown keeps its inode for explicit reconciliation', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  const writer = fs.openSync(f.settings, 'r+');
+  try {
+    const result = await send('finish {}');
+    assert.equal(result.verdict, 'fail');
+    assert.equal(result.cleanup, 'reconcile settings');
+    assert.equal(result.retained.length, 1);
+    const [file] = result.retained;
+    assert.equal(fs.statSync(file).ino, fs.fstatSync(writer).ino);
+    fs.ftruncateSync(writer);
+    fs.writeFileSync(writer, '{"personal":true}');
+    assert.deepEqual(json(file), { personal: true });
+    assert.equal(fs.readFileSync(f.settings, 'utf8'), original);
+  } finally { fs.closeSync(writer); }
+  await restored(f);
 });
 
 test('a different installed check or a resolver result from a different chat cannot establish the old condition', t => {
@@ -537,7 +568,7 @@ fs.readFileSync = (file, ...args) => {
   if (file === ${JSON.stringify(log)}) {
     fs.readFileSync = read;
     const state = ${JSON.stringify(stateFile)};
-    if (${stale}) fs.writeFileSync(state, JSON.stringify({ ...JSON.parse(read(state)), revision: 1 }));
+    if (${stale}) fs.writeFileSync(state, JSON.stringify({ ...JSON.parse(read(state)), revision: 1, editedAt: Date.now() }));
     fs.appendFileSync(file, 'tem"}\\n');
   }
   return bytes;
@@ -593,6 +624,10 @@ import { spawnSync } from 'node:child_process';
 const remove = fs.rmSync;
 fs.rmSync = (file, ...args) => {
   remove(file, ...args);
+  if (file === ${JSON.stringify(path.join(f.root, 'candidate/rules.md'))}) {
+    const { installation } = JSON.parse(fs.readFileSync(${JSON.stringify(path.join(f.root, 'manifest.json'))}));
+    fs.writeFileSync(${JSON.stringify(failure)}, JSON.stringify({ installation, reason: 'before close' }));
+  }
   if (file !== ${JSON.stringify(failure)}) return;
   const late = spawnSync(process.execPath, ['--input-type=module', '-e', ${JSON.stringify(`
     import fs from 'node:fs';
@@ -606,7 +641,10 @@ fs.rmSync = (file, ...args) => {
   f.env.NODE_OPTIONS = '--import=' + pathToFileURL(race).href;
   const { send, ready } = await begin(t, f);
   await send('signal');
-  assert.equal((await send('finish {}')).cleanup, 'done');
+  const result = await send('finish {}');
+  assert.equal(result.cleanup, 'done');
+  assert.equal(result.outcome, 'неверная регистрация');
+  assert.equal(result.registrationError, 'before close');
   assert.equal(fs.readFileSync(ran, 'utf8'), ready.prepared);
   await restored(f);
 });
@@ -721,8 +759,20 @@ test('two retries between Read and prove cannot restart adoption or hide an unre
   append({ ...rejected, content: 'unrelated' });
   assert.equal(invoke([script, 'prove', receipt.nonce, marker]).status, 2);
   write(log, withSearch);
-  append(rejected);
-  const proved = invoke([script, 'prove', receipt.nonce, marker]);
+  const line = row(rejected, 'test', f.cwd);
+  fs.appendFileSync(log, line.slice(0, -3));
+  const finish = write(path.join(f.home, 'finish-search.mjs'), `
+import fs from 'node:fs';
+const read = fs.readFileSync;
+fs.readFileSync = (file, ...args) => {
+  const value = read(file, ...args);
+  if (file === ${JSON.stringify(log)}) {
+    fs.readFileSync = read;
+    fs.appendFileSync(file, ${JSON.stringify(line.slice(-3))});
+  }
+  return value;
+};`);
+  const proved = invoke(['--import', pathToFileURL(finish).href, script, 'prove', receipt.nonce, marker]);
   assert.equal(proved.status, 0, proved.stderr);
   assert.equal(invoke([script, 'prove', receipt.nonce, marker]).status, 2);
   append(answer('proof', proved.stdout));
@@ -1008,6 +1058,9 @@ for (const mode of ['foreground', 'async_launched']) test('same-chat CLI with gu
   assert.equal(closed.turn.complete, true);
   assert.deepEqual(closed.visibleReplies, []);
   assert.equal(closed.interrupted, false);
+  append({ type: 'system', subtype: 'compact_boundary', level: 'info', compactMetadata: { trigger: 'auto' } });
+  await delay(650);
+  assert.equal((await collect()).turn.complete, true);
   for (const blocked of [{ hookErrors: ['Stop hook blocked'] }, { preventedContinuation: true }]) {
     write(main, seen);
     append(reply(status), { ...duration, ...blocked });

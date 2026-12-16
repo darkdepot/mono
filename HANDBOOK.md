@@ -2727,8 +2727,10 @@ agents directory for leftover probe entries before preparing anything.
    expiry the detached supervisor restores settings and removes the recorded
    probe files. Verify both settings entries and both definitions are gone,
    other edits remain and the working pointer hash is unchanged. A competing
-   save wins. If two saves collided, reconcile the retained private
-   `.prior` copy before removing it. For repeat cleanup
+   save wins. The supervisor uses `lsof` to check for open writers before
+   discarding a displaced settings file. If a writer stays open or two
+   saves collide, check `retained` and reconcile each private `.prior`
+   copy before removing it. This run fails. For repeat cleanup
    run `node "$pack/scripts/workbench-transition.mjs" cleanup` from the same
    archive. Retain any edited definitions for explicit reconciliation.
    Remove the operator's archive and input only after checking cleanup.
