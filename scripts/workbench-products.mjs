@@ -91,10 +91,12 @@ export function checkSettings(binding, raw, mode) {
 
 // Restores keep the path, moves keep the physical identity. Either is enough
 // to forbid fallback on a partial process read. selectProduct requires both.
+function knownLocation(saved, current) {
+  return saved.dir === current.dir || (saved.dev === current.dev && saved.ino === current.ino);
+}
+
 function knownCommon(copies, owner) {
-  return copies.some(({ common, dir }) =>
-    (common?.dir ?? path.join(dir, '.git')) === owner.dir ||
-    (common?.dev === owner.dev && common.ino === owner.ino));
+  return copies.some(({ common, dir }) => knownLocation(common ?? { dir: path.join(dir, '.git') }, owner));
 }
 
 // Linear creates the worktree after the first message. Discover it through
@@ -197,9 +199,14 @@ export function registrations(file, mode = 'work') {
 export function registeredCheckout(ready, cwd) {
   const copies = ready.products ? ready.products.flatMap(row => row.binding.checkouts) : [{ dir: ready.productRoot }];
   for (let dir = cwd; ; dir = path.dirname(dir)) {
-    if (copies.some(copy => copy.dir === dir)) return true;
-    if (fs.lstatSync(path.join(dir, '.git'), { throwIfNoEntry: false })?.isFile()) {
-      const owner = worktreeOwner(dir, copies);
+    const location = physical(dir);
+    if (copies.some(copy => knownLocation(copy, location))) return true;
+    const gitDir = path.join(dir, '.git');
+    const entry = fs.lstatSync(gitDir, { throwIfNoEntry: false });
+    if (entry) {
+      // Never follow a symlink or read a special file to justify fallback.
+      if (!entry.isDirectory() && !entry.isFile()) return true;
+      const owner = entry.isDirectory() ? physical(gitDir) : worktreeOwner(dir, copies);
       if (owner && knownCommon(copies, owner)) return true;
     }
     if (dir === path.dirname(dir)) return false;

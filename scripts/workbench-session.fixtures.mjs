@@ -1460,19 +1460,27 @@ test('registered checkout and linked tree outside the Linear folder refuse parti
   const gitDir = path.resolve(linked, fs.readFileSync(path.join(linked, '.git'), 'utf8').trim().slice('gitdir: '.length));
   const common = path.join(f.cwd, '.git');
   assert.equal(path.dirname(gitDir), path.join(common, 'worktrees'));
-  // Restoring Git metadata at the registered path changes its inode.
-  fs.renameSync(common, common + '.backup');
   const pointer = path.join(linked, '.git');
+  fs.renameSync(pointer, pointer + '.saved');
+  fs.symlinkSync(pointer + '.saved', pointer);
+  checkRefusal(linked);
+  fs.unlinkSync(pointer);
+  fs.renameSync(pointer + '.saved', pointer);
+  fs.renameSync(common, common + '.backup');
   const original = fs.readFileSync(pointer, 'utf8');
   fs.writeFileSync(pointer, 'gitdir: ' + gitDir.replace(common, common + '.backup') + '\n');
   checkRefusal(linked);
   fs.writeFileSync(pointer, original);
+  // Restoring Git metadata at the registered path changes its inode.
   fs.cpSync(common + '.backup', common, { recursive: true });
   checkRefusal(linked);
   for (const name of ['commondir', 'gitdir']) {
     fs.unlinkSync(path.join(gitDir, name));
     checkRefusal(linked);
   }
+  const moved = f.cwd + '-moved';
+  fs.renameSync(f.cwd, moved);
+  checkRefusal(moved);
 });
 
 test('a separate unregistered git directory keeps its confirmed terminal on a partial process read', t => {
