@@ -47,7 +47,20 @@ export function adoption(s, events) {
   const result = reply(s.receiptCall);
   if (!result || resultText(result) !== JSON.stringify(s.receipt)) return chain;
   chain.received = result.tool_use_id;
+  // A refusal never advances adoption. Only skip a matched pair recorded
+  // by our own guard, at the original position in the main transcript.
+  function skipRetries() {
+    while (bash(events[i], s.command + ' accept')) {
+      const request = s.requests?.find(r => r.index === i && r.id === events[i].id);
+      const error = events[i + 1];
+      if (!request?.denial || error?.type !== 'tool_result' || error.tool_use_id !== request.id ||
+          error.is_error !== true || !resultText(error).includes(request.denial)) break;
+      i += 2;
+    }
+  }
   for (const rule of s.receipt.rules) {
+    skipRetries();
+    if (i === events.length) return { ...chain, next: 'read' };
     const call = events[i++];
     if (!reading(call, rule) || call.id !== s.readCalls?.[chain.reads.length]) return chain;
     const response = reply(call.id);
@@ -57,9 +70,11 @@ export function adoption(s, events) {
     if (sha(text) !== rule.sha256) return chain;
     chain.reads.push({ call: call.id, ...rule });
   }
-  chain.ready = true;
+  skipRetries();
+  if (i === events.length) return { ...chain, ready: true, next: 'prove' };
   const call = events[i++];
   if (!s.protectedCall || call?.id !== s.protectedCall || !marked(s, call)) return chain;
+  chain.ready = true;
   chain.protected = call.id;
   const response = reply(call.id);
   const end = Date.parse(response?.row.timestamp);
@@ -76,8 +91,8 @@ export function allowed(s, events, call) {
   if (!s.receipt) return !s.acceptCall && bash(call, s.command + ' accept');
   const chain = adoption(s, events);
   if (!chain.received || s.protectedCall) return false;
-  if (chain.ready) return marked(s, call);
-  return !!reading(call, s.receipt.rules[chain.reads.length]);
+  if (chain.next === 'prove') return marked(s, call);
+  return chain.next === 'read' && !!reading(call, s.receipt.rules[chain.reads.length]);
 }
 
 export function wakeSlot(s, events, now) {

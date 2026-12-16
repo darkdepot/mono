@@ -2679,8 +2679,11 @@ agents directory for leftover probe entries before preparing anything.
    changes its entry again. Leave both chats alone. The test chat must issue
    the receipt, read the listed rules, prove the fresh value, then read the
    target and launch the pair. Pending adoption can trigger at most one wake
-   per interval starting at 0, 15 and 30 seconds. Adoption must finish within
-   60 seconds of the second edit. The supervisor repeats the edit after
+   per interval starting at 0, 15 and 30 seconds. Each reminder names the
+   remaining step. A late repeat of `accept` cannot issue another receipt.
+   The chain skips that refusal only if the guard recorded the exact call
+   and its error result carries the matching one-time value. Adoption must
+   finish within 60 seconds of the second edit. The supervisor repeats the edit after
    adoption, then signals during the long step. The next call must receive
    a refusal and return its challenge in the same turn.
    Workbench can deliver `PreToolUse` before logging the call. The main chat
@@ -2701,8 +2704,10 @@ agents directory for leftover probe entries before preparing anything.
    `collect {"test":{"claude":"test-session","workbench":"test-chat"},"control":{"claude":"control-session","workbench":"control-chat"}}`
    with the observed IDs on one line. Use `finish` with the same JSON to
    recompute the verdict and close. After `seen`, both commands with matching
-   IDs wait for the main chat's final `end_turn` with no outstanding tool
-   calls before reporting success. A tool result alone cannot close the turn.
+   IDs wait for the main chat's final `end_turn`, no outstanding tool calls
+   and the same session's subsequent `turn_duration` record. Workbench can
+   mark several parts of one answer with `end_turn`. Without the final
+   boundary, keep the outcome unconfirmed even if the first part is empty.
    Check `turn`, `visibleReplies`, all seven ordered steps, the
    two old check results, call IDs, receipt and completed chain separately,
    elapsed time, wake count, both agents' names, models, efforts, versions

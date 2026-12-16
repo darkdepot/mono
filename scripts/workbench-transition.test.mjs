@@ -62,7 +62,7 @@ test('the verification plan discovers new Workbench tests, runs roles once and f
   for (const name of names) write(file(name), `import fs from 'node:fs'; fs.appendFileSync('ran', '${name}\\n');`);
   // More machines than units isolates each real step in the scratch copy.
   const run = (...args) => spawnSync(process.execPath, ['scripts/verify.mjs', ...args],
-    { cwd, env: { PATH: process.env.PATH, HOME: cwd }, encoding: 'utf8' });
+    { cwd, env: { PATH: process.env.PATH, HOME: cwd, TMPDIR: cwd }, encoding: 'utf8' });
   const plan = run('--list', '--machines', '256');
   assert.equal(plan.status, 0, plan.stderr);
   const { units } = JSON.parse(plan.stdout);
@@ -445,6 +445,61 @@ test('receipt alone keeps the boundary closed and permits one wake per remaining
   await restored(f);
 });
 
+test('two retries between Read and prove cannot restart adoption or hide an unrelated refusal', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  const { m, state, stateFile, wake, shell, append, guard, invoke, request } = protocol(f);
+  const signal = elapsed => {
+    write(stateFile, { ...state(), signal: Date.now() - elapsed });
+    const result = wake();
+    assert.equal(result.status, 2, result.stderr);
+    const { enqueue, dequeue, message } = notification(result.stderr);
+    append(enqueue, dequeue, message);
+    return result.stderr;
+  };
+  signal(0);
+  const receipt = JSON.parse(shell('accept', 'accept'));
+  const file = receipt.rules[0].file;
+  const text = fs.readFileSync(file, 'utf8');
+  guard(tool('rules', 'Read', { file_path: file }));
+  append(answer('rules', text));
+  const marker = text.match(/prove NONCE ([a-f0-9]{48})/)[1];
+  const prove = cmd('proof', [m.command, 'prove', receipt.nonce, marker].join(' '));
+  for (const elapsed of [15000, 30000]) {
+    const reminder = signal(elapsed);
+    assert.doesNotMatch(reminder, / accept/);
+    assert.match(reminder, /prove/);
+    const id = 'repeat-' + elapsed;
+    const refused = guard(cmd(id, m.command + ' accept'), 2);
+    assert.match(refused.stderr, /prove/);
+    assert.equal(invoke([script, 'accept']).status, 2);
+    assert.deepEqual(state().receipt, receipt);
+    const log = f.log('test');
+    const before = fs.readFileSync(log, 'utf8');
+    for (const invalid of [answer(id, refused.stderr), { ...answer(id, 'other refusal'), is_error: true }]) {
+      append(invalid);
+      assert.equal(request(prove).status, 2);
+      write(log, before);
+    }
+    append({ ...answer(id, 'PreToolUse: ' + refused.stderr), is_error: true });
+  }
+  const log = f.log('test');
+  const before = fs.readFileSync(log, 'utf8');
+  append(cmd('unrelated', m.command + ' accept'), { ...answer('unrelated', 'declined'), is_error: true });
+  assert.equal(request(prove).status, 2);
+  write(log, before);
+  shell('proof', 'prove', receipt.nonce, marker);
+  const result = await send('collect');
+  assert.equal(result.interrupted, false);
+  assert.equal(result.chain.protected, 'proof');
+  assert.ok(result.chain.completedAt);
+  assert.equal(result.wakeCount, 3);
+  assert.equal(wake().status, 0);
+  await send('finish {}');
+  await restored(f);
+});
+
 const get = 'mcp__linear__get_project';
 const listing = addedTypes => ({ type: 'attachment', attachment: { type: 'agent_listing_delta', addedTypes, removedTypes: [] } });
 const catalog = { type: 'attachment', attachment: { type: 'deferred_tools_delta', addedNames: [get], removedNames: [] } };
@@ -644,13 +699,14 @@ for (const mode of ['foreground', 'async_launched']) test('same-chat CLI with gu
   assert.equal((await collect({ ...ids, test: { ...ids.test, workbench: 'new' } })).verdict, 'fail');
   const main = f.log('test');
   const seen = fs.readFileSync(main, 'utf8');
-  const reply = (content, stop_reason = 'end_turn') => ({ type: 'assistant', message: { model: 'parent', content, stop_reason } });
+  const reply = (content, stop_reason = 'end_turn') => ({ type: 'assistant', message: { id: 'answer', model: 'parent', content, stop_reason } });
   const end = reply([]);
+  const duration = { type: 'system', subtype: 'turn_duration' };
   const pending = await send('collect');
   assert.equal(pending.turn.complete, false);
   assert.equal(pending.verdict, 'fail');
   assert.deepEqual(pending.visibleReplies, []);
-  append(end);
+  append(end, duration);
   const recorded = fs.readFileSync(main, 'utf8');
   const replace = (id, part) => {
     const lines = recorded.trimEnd().split('\n');
@@ -687,15 +743,18 @@ for (const mode of ['foreground', 'async_launched']) test('same-chat CLI with gu
   assert.equal((await send('collect')).turn.complete, false);
   append({ ...end, message: { ...end.message, model: '<synthetic>' } });
   assert.equal((await send('collect')).turn.complete, false);
-  append(tool('outstanding', 'Task', {}), end);
+  append(tool('outstanding', 'Task', {}), end, duration);
   const open = await send('collect');
   assert.equal(open.turn.complete, false);
   assert.deepEqual(open.turn.pending, ['outstanding']);
   assert.equal(open.verdict, 'fail');
   write(main, seen);
+  // The host can mark several parts of one response end_turn.
+  append(reply([{ type: 'thinking', thinking: 'private' }]));
+  assert.equal((await send('collect')).turn.complete, false);
   const late = collect();
   await delay(550);
-  append(reply(phrase));
+  append(reply(phrase), duration);
   const failure = await late;
   assert.equal(failure.outcome, 'провал тишины');
   assert.equal(failure.verdict, 'fail');
@@ -703,7 +762,8 @@ for (const mode of ['foreground', 'async_launched']) test('same-chat CLI with gu
   write(main, seen);
   const finishing = send('finish ' + JSON.stringify(ids));
   await delay(550);
-  append({ type: 'system', subtype: 'hook' }, reply([{ type: 'thinking', thinking: 'private' }]));
+  append({ type: 'system', subtype: 'hook' }, reply([{ type: 'thinking', thinking: 'private' }]),
+    reply([{ type: 'text', text: '' }]), duration);
   const final = await finishing;
   assert.deepEqual(final.steps, Array(7).fill(true), JSON.stringify(final));
   assert.equal(final.verdict, 'pass');
