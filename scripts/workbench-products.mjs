@@ -89,6 +89,14 @@ export function checkSettings(binding, raw, mode) {
     binding.teamName.trim() && binding.teamName === raw.linearTeam, 'изменён продукт или команда ' + binding.product);
 }
 
+// Restores keep the path, moves keep the physical identity. Either is enough
+// to forbid fallback on a partial process read. selectProduct requires both.
+function knownCommon(copies, owner) {
+  return copies.some(({ common, dir }) =>
+    (common?.dir ?? path.join(dir, '.git')) === owner.dir ||
+    (common?.dev === owner.dev && common.ino === owner.ino));
+}
+
 // Linear creates the worktree after the first message. Discover it through
 // Git's own forward and reverse links, never by matching directory prefixes.
 // A clone with the same history and origin has a different common directory.
@@ -109,7 +117,8 @@ function worktreeOwner(cwd, registeredCopies) {
   // Submodules and --separate-git-dir have their own metadata, no shared owner.
   if (registeredCopies && !fs.lstatSync(commonFile, { throwIfNoEntry: false })) {
     // A damaged linked worktree must never turn into a standalone checkout.
-    const linked = registeredCopies.some(copy => copy.common && path.dirname(gitDir) === path.join(copy.common.dir, 'worktrees'));
+    const parent = path.dirname(gitDir);
+    const linked = path.basename(parent) === 'worktrees' && knownCommon(registeredCopies, physical(path.dirname(parent)));
     requireProduct(!linked && !fs.lstatSync(path.join(gitDir, 'gitdir'), { throwIfNoEntry: false }), 'нет commondir рабочего дерева');
     return null;
   }
@@ -191,7 +200,7 @@ export function registeredCheckout(ready, cwd) {
     if (copies.some(copy => copy.dir === dir)) return true;
     if (fs.lstatSync(path.join(dir, '.git'), { throwIfNoEntry: false })?.isFile()) {
       const owner = worktreeOwner(dir, copies);
-      if (owner && copies.some(copy => isDeepStrictEqual(copy.common, owner))) return true;
+      if (owner && knownCommon(copies, owner)) return true;
     }
     if (dir === path.dirname(dir)) return false;
   }

@@ -1458,7 +1458,17 @@ test('registered checkout and linked tree outside the Linear folder refuse parti
   }
   locations.forEach(checkRefusal);
   const gitDir = path.resolve(linked, fs.readFileSync(path.join(linked, '.git'), 'utf8').trim().slice('gitdir: '.length));
-  assert.equal(path.dirname(gitDir), path.join(f.cwd, '.git', 'worktrees'));
+  const common = path.join(f.cwd, '.git');
+  assert.equal(path.dirname(gitDir), path.join(common, 'worktrees'));
+  // Restoring Git metadata at the registered path changes its inode.
+  fs.renameSync(common, common + '.backup');
+  const pointer = path.join(linked, '.git');
+  const original = fs.readFileSync(pointer, 'utf8');
+  fs.writeFileSync(pointer, 'gitdir: ' + gitDir.replace(common, common + '.backup') + '\n');
+  checkRefusal(linked);
+  fs.writeFileSync(pointer, original);
+  fs.cpSync(common + '.backup', common, { recursive: true });
+  checkRefusal(linked);
   for (const name of ['commondir', 'gitdir']) {
     fs.unlinkSync(path.join(gitDir, name));
     checkRefusal(linked);
@@ -1468,7 +1478,9 @@ test('registered checkout and linked tree outside the Linear folder refuse parti
 test('a separate unregistered git directory keeps its confirmed terminal on a partial process read', t => {
   const f = fixture(t, 'claude', 'qa', 'work', false, 'demo', undefined, { outside: true });
   const cwd = f.cwd + '-other';
-  const git = spawnSync('git', ['init', '--separate-git-dir', path.join(f.env.HOME, 'separate.git'), cwd],
+  const parent = path.join(f.env.HOME, 'worktrees');
+  fs.mkdirSync(parent);
+  const git = spawnSync('git', ['init', '--separate-git-dir', path.join(parent, 'separate.git'), cwd],
     { env: fixtureGitEnv, encoding: 'utf8' });
   assert.equal(git.status, 0, git.stderr);
   processTable(f, [{ comm: '/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal', timeout: 'worker', error: 'EIO' }]);
