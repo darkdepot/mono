@@ -92,7 +92,7 @@ export function checkSettings(binding, raw, mode) {
 // Linear creates the worktree after the first message. Discover it through
 // Git's own forward and reverse links, never by matching directory prefixes.
 // A clone with the same history and origin has a different common directory.
-function worktreeOwner(cwd) {
+function worktreeOwner(cwd, allowStandalone = false) {
   physical(cwd);
   const file = path.join(cwd, '.git');
   const line = name => {
@@ -105,7 +105,10 @@ function worktreeOwner(cwd) {
   requireProduct(link.startsWith('gitdir: '), 'нет ссылки на рабочее дерево');
   const gitDir = path.resolve(cwd, link.slice(8));
   physical(gitDir);
-  const common = path.resolve(gitDir, line(path.join(gitDir, 'commondir')));
+  const commonFile = path.join(gitDir, 'commondir');
+  // Submodules and --separate-git-dir have their own metadata, no shared owner.
+  if (allowStandalone && !fs.lstatSync(commonFile, { throwIfNoEntry: false })) return null;
+  const common = path.resolve(gitDir, line(commonFile));
   requireProduct(path.dirname(gitDir) === path.join(common, 'worktrees') &&
     path.resolve(gitDir, line(path.join(gitDir, 'gitdir'))) === file, 'не совпала обратная ссылка Git');
   return physical(common);
@@ -175,27 +178,28 @@ export function registrations(file, mode = 'work') {
   return entries;
 }
 
-function checkoutMatches(ready, cwd, allowMissing = false) {
+// A partial process table must not enable fallback from a registered checkout
+// or any directory below it. Membership here can only refuse, never grant access.
+export function registeredCheckout(ready, cwd) {
+  const copies = ready.products ? ready.products.flatMap(row => row.binding.checkouts) : [{ dir: ready.productRoot }];
+  for (let dir = cwd; ; dir = path.dirname(dir)) {
+    if (copies.some(copy => copy.dir === dir)) return true;
+    if (fs.lstatSync(path.join(dir, '.git'), { throwIfNoEntry: false })?.isFile()) {
+      const owner = worktreeOwner(dir, true);
+      if (owner && copies.some(copy => isDeepStrictEqual(copy.common, owner))) return true;
+    }
+    if (dir === path.dirname(dir)) return false;
+  }
+}
+
+export function selectProduct(ready, cwd) {
   let common;
   let matches = ready.products.filter(row => row.binding.checkouts.some(copy => copy.dir === cwd));
   if (!matches.length) {
-    if (allowMissing && !fs.lstatSync(path.join(cwd, '.git'), { throwIfNoEntry: false })?.isFile()) return { matches };
     try { common = worktreeOwner(cwd); }
     catch { throw new Error('Workbench: нет регистрации или обратной ссылки Git для ' + cwd); }
     matches = ready.products.filter(row => row.binding.checkouts.some(copy => isDeepStrictEqual(copy.common, common)));
   }
-  return { matches, common };
-}
-
-// A partial process table can never establish Desktop/CLI in a Workbench
-// checkout. This check can only refuse fallback, never authorize a product.
-export function registeredCheckout(ready, cwd) {
-  if (!ready.products) return ready.productRoot === cwd;
-  return checkoutMatches(ready, cwd, true).matches.length > 0;
-}
-
-export function selectProduct(ready, cwd) {
-  const { matches, common } = checkoutMatches(ready, cwd);
   requireProduct(matches.length === 1, 'нет единственной регистрации рабочей папки ' + cwd);
   const selected = matches[0];
   checkProduct(selected.binding, cwd, ready.mode, common);

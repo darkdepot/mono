@@ -10,6 +10,7 @@ import { execFile, spawnSync } from 'node:child_process';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { ideaDispatchFixture, ideaProjectId } from './fixtures/idea-dispatch.mjs';
+import { guardScratch, ownerWatchdog, reapScratch } from './test-fixtures/fixture-processes.mjs';
 import { collectorLock } from './review-rounds.mjs';
 import { writeWatcherFixture } from './plugin-fixture.mjs';
 import { digest } from './runtime.mjs';
@@ -82,7 +83,11 @@ const notice = content => ({ type: 'user', rowSource: 'harness', isMeta: true, m
 
 function fixture(t, profile, id = 'handoff', mode = 'work', create = false, product = 'demo', targets, { linkAgents = false, dispatch = false, outside = false } = {}) {
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'mono809-')));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  if (dispatch) guardScratch(home);
+  t.after(async () => {
+    try { if (dispatch) assert.deepEqual(await reapScratch(home), []); }
+    finally { fs.rmSync(home, { recursive: true, force: true }); }
+  });
   const cwd = path.join(home, outside ? 'registered' : '.linear/local-coding-worker/worktrees/mono');
   const shared = mode === 'probe' ? path.join(home, '.mono-agent-workflow/workbench-probes', digest(pack))
     : path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow');
@@ -158,9 +163,14 @@ function fixture(t, profile, id = 'handoff', mode = 'work', create = false, prod
   const registration = { pid: 98765001, procStart: 'Sun Dec 13 10:00:00 2026', cwd, sessionId: session };
   const sessionFile = write(path.join(configDir, 'sessions/98765001.json'), registration);
   const stub = workerProcessStub(home);
+  // The collector inherits NODE_OPTIONS. Cover hosts where guardScratch cannot
+  // read ps, including an interrupted test that never reaches its finally.
+  const watchdog = dispatch && write(path.join(home, 'collector-watch.cjs'),
+    "if (process.argv.includes('--foreground')) " + ownerWatchdog());
   const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
   const env = { ...clean, HOME: home, CLAUDE_CONFIG_DIR: configDir, CLAUDE_SESSION_ID: session,
     NODE_OPTIONS: '--import=' + pathToFileURL(stub).href, MONO_LOGIN_PROBE_BIN: login, CLAUDE_CODE_EFFORT_LEVEL: '', CLAUDE_CODE_SUBAGENT_MODEL: '' };
+  if (watchdog) env.NODE_OPTIONS += ' --require=' + JSON.stringify(watchdog);
   const options = input => ({ cwd, env, encoding: 'utf8', input: input && JSON.stringify(input), timeout: 16000 });
   const run = (args, input) => spawnSync(process.execPath,
     mode === 'probe' && args[0] === wb ? [...args, '--probe'] : args, options(input));
@@ -1434,7 +1444,9 @@ test('registered checkout and linked tree outside the Linear folder refuse parti
   const git = spawnSync('git', ['-C', f.cwd, 'worktree', 'add', '--detach', linked], { env: fixtureGitEnv, encoding: 'utf8' });
   assert.equal(git.status, 0, git.stderr);
   const file = write(path.join(f.env.HOME, 'state.json'), { tasks: {}, projects: {} });
-  for (const cwd of [f.cwd, linked]) {
+  const locations = [f.cwd, linked].flatMap(dir => [dir, path.join(dir, 'scripts', 'nested')]);
+  for (const cwd of locations) {
+    fs.mkdirSync(cwd, { recursive: true });
     for (const error of ['EIO', 'ETIMEDOUT']) {
       const step = { comm: '/Applications/Claude.app/Contents/MacOS/Claude', timeout: 'worker', error };
       processTable(f, [step, step]);
@@ -1444,6 +1456,18 @@ test('registered checkout and linked tree outside the Linear folder refuse parti
       assert.equal(fs.existsSync(path.join(f.root, 'qa/state.json')), false);
     }
   }
+});
+
+test('a separate unregistered git directory keeps its confirmed terminal on a partial process read', t => {
+  const f = fixture(t, 'claude', 'qa', 'work', false, 'demo', undefined, { outside: true });
+  const cwd = f.cwd + '-other';
+  const git = spawnSync('git', ['init', '--separate-git-dir', path.join(f.env.HOME, 'separate.git'), cwd],
+    { env: fixtureGitEnv, encoding: 'utf8' });
+  assert.equal(git.status, 0, git.stderr);
+  processTable(f, [{ comm: '/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal', timeout: 'worker', error: 'EIO' }]);
+  const run = spawnSync(process.execPath, [wb, 'host'], { cwd, env: f.env, encoding: 'utf8' });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.trim(), 'cli');
 });
 
 test('short Desktop and terminal names retry lsof and preserve its timeout without a worker', t => {
