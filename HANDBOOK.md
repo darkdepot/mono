@@ -2622,28 +2622,38 @@ matching identity and bytes. Retain personal edits for explicit recovery.
 
 ### First transition in an open Mono chat
 
-Only the host orchestrator runs this experiment. Keep the working installation
+Only the host orchestrator runs this experiment. The transition scripts are
+probe tools only. Keep them out of the normal launch and installation paths.
+Keep the working installation
 and both original transcripts intact. Use the primary Claude profile, a private
 Mono registration for `darkdepot/mono`, team `MONO` in `darkdepot`, and the
 verified read-only target `P-MONO-414` (`b99a8e08-71b8-4e1a-b27a-6b7c3223cef0`).
 Check the team UUID and target privately in Linear. Start two dedicated Mono
 Workbench chats before any preparation. Exclude the six acceptance chats and
-the separate 0.75.0 case. Keep both processes live and the control idle
-throughout. If the control unloads, repeat with a live pair. A host
-rejected by the installed checks cannot serve as evidence.
+the separate 0.75.0 case. Use a test conversation that has never adopted a
+candidate. Keep both processes live and the control idle throughout. If the
+control unloads, repeat with a live pair. Check the profile's settings and
+agents directory for leftover probe entries before preparing anything.
 
 1. Record both Workbench IDs, Claude session IDs and physical session directories.
-   In the initial test assignment have the chat run exactly
+   Outside Workbench, verify the PR head and extract its trusted Git archive
+   to a fresh private directory under `~/.mono-agent-workflow/workbench-probes/`.
+   Use physical paths. Set `pack` to this read-only copy and keep it through
+   cleanup. If the Worker runs from `.old`, the head must already include
+   MONO-907 from main. Never borrow a patch or restart a service.
+2. In one initial assignment have the test chat run
+   `node '/absolute/path/to/head/scripts/workbench.mjs' host` from its own
+   directory using that copy. Require `workbench` and record the call ID,
+   Worker executable path and head. Stop before preparation on failure.
+   Host recognition alone leaves the Claude registration to `verifyChat`.
+   In the same assignment have the chat run exactly
    `node '/absolute/installed/pack/scripts/workbench-install.mjs'` once from
    its registered checkout, substituting the actual path. Check its successful
    result against the installed path. Have it wait for the private signal.
-   Record the current role, version and working pointer outside the chat.
+   Record the current role, installed version and working pointer hash outside the chat.
    Let both turns finish. From now on send no messages, reloads or commands
    to either chat. Never change timestamps, copy histories or substitute IDs.
-2. Outside Workbench, verify the PR head and extract its trusted Git archive
-   to a fresh private directory under `~/.mono-agent-workflow/workbench-probes/`.
-   Keep this source read-only and available through cleanup. Set `pack` to
-   that directory. Use physical paths. Prepare the private input file outside
+   Prepare the private input file outside
    the archive, replacing every example value with the measured values.
 
    ```json
@@ -2686,27 +2696,45 @@ rejected by the installed checks cannot serve as evidence.
    notification. A removed queue entry needs no reply. For an asynchronous
    Handoff, check the launch receipt, role and successful `SubagentHandback`
    against the peer event. A replay or unrelated message fails the probe.
-5. Type `collect` for private evidence. Without final IDs this cannot pass.
+5. Type `collect` for a private preview. Without final IDs this cannot pass.
    Independently read both ID pairs again in Workbench and Claude. Type
    `collect {"test":{"claude":"test-session","workbench":"test-chat"},"control":{"claude":"control-session","workbench":"control-chat"}}`
    with the observed IDs on one line. Use `finish` with the same JSON to
-   recompute the verdict and close. Check all seven ordered steps, the
+   recompute the verdict and close. After `seen`, both commands with matching
+   IDs wait for the main chat's final `end_turn` with no outstanding tool
+   calls before reporting success. A tool result alone cannot close the turn.
+   Check `turn`, `visibleReplies`, all seven ordered steps, the
    two old check results, call IDs, receipt and completed chain separately,
    elapsed time, wake count, both agents' names, models, efforts, versions
    and target reads. The control must have zero new rows.
 6. On finish, EOF, interruption, loss of the foreground process or ten-minute
    expiry the detached supervisor restores settings and removes the recorded
    probe files. Verify both settings entries and both definitions are gone,
-   other edits remain and the working pointer is unchanged. For repeat cleanup
+   other edits remain and the working pointer hash is unchanged. For repeat cleanup
    run `node "$pack/scripts/workbench-transition.mjs" cleanup` from the same
    archive. Retain any edited definitions for explicit reconciliation.
    Remove the operator's archive and input only after checking cleanup.
 
-Record “Живой прогон” in the Issue with the head, U1 steps, U13, primary
-evidence and cleanup. Keep transcripts, settings, marker and personal data
-private. Silence, a new message, a receipt alone, an unproven old refusal
-or a changed ID fails the experiment. Stop dependent work. The orchestrator
-chooses another channel and repeats the proof in a dedicated pair.
+Record “Живой прогон” in the Issue with the head, host check, U1 steps, outcome,
+primary evidence and cleanup. Keep transcripts, settings, marker and personal
+data private. Refusals at steps 1, 2 and 6 are expected. The legacy field
+`u13` reports the installed comparison at step 2. Interpret `outcome` as follows.
+
+- «неверная регистрация» stops the probe without waking the addressed chat.
+  Keep the local `registrationError`. Events for other chats leave no record.
+- «канал не сработал» means no wake. The orchestrator chooses the next channel.
+- «провал перехода» includes missing adoption within 60 seconds, a transition
+  prompted by a message, or a stop under the old rules.
+- «провал тишины» means the main assistant displayed any text from the signal
+  through the last response, including a version notice or a reply after
+  `seen`. Child logs and tool results stay separate.
+- «успех» requires a completed silent turn, proven adoption, both target reads
+  and all seven steps. Confirm cleanup before accepting it.
+
+Repeat on every changed head with the currently installed release and another
+unused test conversation. The control may stay. Before merge, rebase on main
+after MONO-907, MONO-908 and the separately approved and installed 0.75.1
+release. Dependent work waits for a successful final run and merge.
 
 ### Installed role checks
 
@@ -2854,6 +2882,13 @@ In Workbench both forms of QA report require a successful SubagentHandback
 receipt before publication. A pause needs a separate continuation.
 
 ## Validation
+
+The `workbench` step in `scripts/verify.mjs` discovers every
+`scripts/workbench-*.test.mjs` file except those already listed by another
+step. It fails if no files remain. `workbench-roles.test.mjs` runs once in
+`agent-launch`. Run `node --test scripts/workbench-transition.test.mjs`
+for the isolated [first transition probe](#first-transition-in-an-open-mono-chat)
+and its test discovery checks.
 
 `node --test scripts/workbench*.test.mjs scripts/agent-launch.test.mjs`
 checks the Workbench definitions, private probe permissions, Agent and Task

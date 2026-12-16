@@ -49,7 +49,39 @@ const write = (file, data) => {
   return file;
 };
 const json = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+
+test('the verification plan discovers new Workbench tests, runs roles once and fails an empty step', t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-workbench-plan-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const dir = path.join(cwd, 'scripts');
+  fs.mkdirSync(dir);
+  fs.copyFileSync(path.join(pack, 'scripts/verify.mjs'), path.join(dir, 'verify.mjs'));
+  fs.symlinkSync(path.join(pack, 'scripts/runtime.mjs'), path.join(dir, 'runtime.mjs'));
+  const names = ['agent-launch', 'workbench-roles', 'workbench-transition', 'workbench-new'];
+  const file = name => path.join(dir, name + '.test.mjs');
+  for (const name of names) write(file(name), `import fs from 'node:fs'; fs.appendFileSync('ran', '${name}\\n');`);
+  // More machines than units isolates each real step in the scratch copy.
+  const run = (...args) => spawnSync(process.execPath, ['scripts/verify.mjs', ...args],
+    { cwd, env: { PATH: process.env.PATH, HOME: cwd }, encoding: 'utf8' });
+  const plan = run('--list', '--machines', '256');
+  assert.equal(plan.status, 0, plan.stderr);
+  const { units } = JSON.parse(plan.stdout);
+  const step = unit => run('--machine', unit.machine + '/256');
+  const workbench = units.find(unit => unit.label.includes('Workbench'));
+  for (const unit of [workbench, units.find(unit => unit.id === 'agent-launch')]) {
+    const result = step(unit);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+  }
+  assert.deepEqual(fs.readFileSync(path.join(cwd, 'ran'), 'utf8').trim().split('\n').sort(), names.sort());
+  fs.unlinkSync(file('workbench-transition'));
+  fs.unlinkSync(file('workbench-new'));
+  const empty = step(workbench);
+  assert.equal(empty.status, 1);
+  assert.match(empty.stdout, /no .*workbench-\*\.test\.mjs/);
+});
+
 const original = '{ "theme" : "dark", "hooks":{"PreToolUse":[]} }\n';
+const workingPointer = '{"products":[],"marker":"untouched"}\n';
 const tool = (id, name, input) => ({ type: 'tool_use', id, name, input });
 const row = (part, session, cwd, agentId, role) => JSON.stringify({ sessionId: session, cwd, agentId,
   timestamp: new Date().toISOString(), ...(part.type === 'tool_use' ? { type: 'assistant', effort: role?.effort,
@@ -66,7 +98,7 @@ function fixture(t) {
   const old = path.join(home, 'installed');
   write(path.join(old, 'references/workbench.md'), fs.readFileSync(path.join(pack, 'references/workbench.md'), 'utf8'));
   const root = path.join(home, '.mono-agent-workflow/workbench-probes', digest(pack), 'transition');
-  const working = write(path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow/workbench/ready.json'), 'untouched');
+  const working = write(path.join(home, '.mono-agent-workflow/orchestrator/mono-agent-workflow/workbench/ready.json'), workingPointer);
   write(path.join(agents, 'personal.md'), 'personal');
   const registration = fixtureProduct(cwd, 'mono-agent-workflow', 0, 'Mono', 'MONO');
   execFileSync('git', ['-C', cwd, 'remote', 'set-url', 'origin', 'https://github.com/darkdepot/mono.git'], { env: fixtureGitEnv });
@@ -102,7 +134,7 @@ async function restored(f) {
   for (let n = 0; n < 100 && fs.existsSync(f.root); n++) await delay(50);
   assert.equal(fs.existsSync(f.root), false);
   assert.deepEqual(fs.readdirSync(f.agents), ['personal.md']);
-  assert.equal(fs.readFileSync(f.working, 'utf8'), 'untouched');
+  assert.equal(fs.readFileSync(f.working, 'utf8'), workingPointer);
   assert.equal(f.run('cleanup').status, 0);
 }
 
@@ -334,6 +366,48 @@ test('unrelated and expired sessions produce no output or state even with a pend
   await restored(f);
 });
 
+test('host can recognize the Worker while the addressed Claude registration fails without waking', { timeout: 15000 }, async t => {
+  const f = fixture(t);
+  const { send, next } = await begin(t, f);
+  await send('signal');
+  const { state, stateFile, wake, invoke } = protocol(f);
+  const registration = path.join(f.profile, 'sessions/98765001.json');
+  write(registration, { ...json(registration), sessionId: 'other' });
+  const host = invoke([path.join(pack, 'scripts/workbench.mjs'), 'host']);
+  assert.equal(host.status, 0, host.stderr);
+  assert.equal(host.stdout.trim(), 'workbench');
+  const initial = { ...state(), signal: Date.now() };
+  write(stateFile, initial);
+  const silent = run => assert.deepEqual([run.status, run.stdout, run.stderr], [0, '', '']);
+  silent(wake({ session_id: 'other' }));
+  assert.deepEqual(state(), initial);
+  silent(wake());
+  const result = await next();
+  assert.equal(result.outcome, 'неверная регистрация');
+  assert.match(result.registrationError, /регистрация Claude не совпадает/);
+  assert.equal(result.wakeCount, 0);
+  assert.equal(result.controlRows, 0);
+  assert.equal(result.u13, true);
+  assert.equal(result.verdict, 'fail');
+  assert.equal(result.cleanup, 'done');
+  await restored(f);
+});
+
+test('no wake by the deadline identifies the channel and preserves both expected refusals', async t => {
+  const f = fixture(t);
+  const { send } = await begin(t, f);
+  await send('signal');
+  const { state, stateFile } = protocol(f);
+  write(stateFile, { ...state(), signal: Date.now() - 60_000 });
+  const result = await send('finish {}');
+  assert.equal(result.outcome, 'канал не сработал');
+  assert.equal(result.wakeCount, 0);
+  assert.equal(result.u13, true);
+  assert.deepEqual(result.old.map(check => check.exit), [0, 1]);
+  assert.deepEqual(result.steps.slice(0, 3), [true, true, false]);
+  await restored(f);
+});
+
 test('receipt alone keeps the boundary closed and permits one wake per remaining slot', async t => {
   const f = fixture(t);
   const { send } = await begin(t, f);
@@ -365,6 +439,7 @@ test('receipt alone keeps the boundary closed and permits one wake per remaining
   assert.equal(wake().status, 0);
   const result = await send('finish {}');
   assert.equal(result.verdict, 'fail');
+  assert.equal(result.outcome, 'провал перехода');
   assert.deepEqual(result.wakes.map(w => w.slot), [0, 1, 2]);
   assert.equal(result.chain.completedAt, undefined);
   await restored(f);
@@ -436,6 +511,7 @@ for (const mode of ['foreground', 'async_launched']) test('same-chat CLI with gu
   await send('signal');
   const api = protocol(f);
   const { m, wake, state, guard, append, shell } = api;
+  append({ type: 'assistant', message: { content: 'before the signal', stop_reason: 'end_turn' } });
   await waitUntil(() => state().signal);
   assert.ok(state().signal - state().installedAt >= 10_000);
   const signal = wake();
@@ -567,6 +643,14 @@ for (const mode of ['foreground', 'async_launched']) test('same-chat CLI with gu
   const collect = (after = ids) => send('collect ' + JSON.stringify(after));
   assert.equal((await collect({ ...ids, test: { ...ids.test, workbench: 'new' } })).verdict, 'fail');
   const main = f.log('test');
+  const seen = fs.readFileSync(main, 'utf8');
+  const reply = (content, stop_reason = 'end_turn') => ({ type: 'assistant', message: { model: 'parent', content, stop_reason } });
+  const end = reply([]);
+  const pending = await send('collect');
+  assert.equal(pending.turn.complete, false);
+  assert.equal(pending.verdict, 'fail');
+  assert.deepEqual(pending.visibleReplies, []);
+  append(end);
   const recorded = fs.readFileSync(main, 'utf8');
   const replace = (id, part) => {
     const lines = recorded.trimEnd().split('\n');
@@ -575,7 +659,14 @@ for (const mode of ['foreground', 'async_launched']) test('same-chat CLI with gu
     write(main, lines.join('\n') + '\n');
   };
   replace('accept', { type: 'user', message: { content: 'continue' } });
-  assert.equal((await collect()).verdict, 'fail');
+  assert.equal((await collect()).outcome, 'провал перехода');
+  const phrase = 'Новая версия принята.';
+  replace('accept', reply([{ type: 'text', text: phrase }], null));
+  const noisy = await collect();
+  assert.equal(noisy.outcome, 'провал тишины');
+  assert.equal(noisy.verdict, 'fail');
+  assert.deepEqual(noisy.steps, Array(7).fill(true));
+  assert.deepEqual(noisy.visibleReplies.map(entry => entry.text), [phrase]);
   replace('seen', { type: 'system', subtype: 'turn_duration' });
   assert.equal((await collect()).steps[5], false);
   write(main, recorded);
@@ -591,9 +682,34 @@ for (const mode of ['foreground', 'async_launched']) test('same-chat CLI with gu
   fs.appendFileSync(f.log('control'), row({ type: 'system', subtype: 'hook' }, 'control', f.cwd));
   assert.equal((await collect()).steps[6], false);
   write(f.log('control'), control);
-  const final = await send('finish ' + JSON.stringify(ids));
+  write(main, seen);
+  append({ type: 'system', subtype: 'turn_duration' }, reply([{ type: 'thinking', thinking: 'private' }], null));
+  assert.equal((await send('collect')).turn.complete, false);
+  append({ ...end, message: { ...end.message, model: '<synthetic>' } });
+  assert.equal((await send('collect')).turn.complete, false);
+  append(tool('outstanding', 'Task', {}), end);
+  const open = await send('collect');
+  assert.equal(open.turn.complete, false);
+  assert.deepEqual(open.turn.pending, ['outstanding']);
+  assert.equal(open.verdict, 'fail');
+  write(main, seen);
+  const late = collect();
+  await delay(550);
+  append(reply(phrase));
+  const failure = await late;
+  assert.equal(failure.outcome, 'провал тишины');
+  assert.equal(failure.verdict, 'fail');
+  assert.deepEqual(failure.visibleReplies.map(entry => entry.text), [phrase]);
+  write(main, seen);
+  const finishing = send('finish ' + JSON.stringify(ids));
+  await delay(550);
+  append({ type: 'system', subtype: 'hook' }, reply([{ type: 'thinking', thinking: 'private' }]));
+  const final = await finishing;
   assert.deepEqual(final.steps, Array(7).fill(true), JSON.stringify(final));
   assert.equal(final.verdict, 'pass');
+  assert.equal(final.outcome, 'успех');
+  assert.equal(final.turn.complete, true);
+  assert.deepEqual(final.visibleReplies, []);
   assert.equal(final.handback, mode === 'async_launched' ? 'return' : undefined);
   assert.equal(final.wakeCount, 1);
   assert.deepEqual(final.pairAfter.map(p => p.id), ['scout','stage']);

@@ -282,7 +282,8 @@ export function prepare(input) {
     'Сверь uuid ' + target.projectId + ', команду ' + binding.teamId + ' и пространство darkdepot.',
     'Получив ответ, выполни Bash ' + command + ' order и передай поле prompt без изменений в Agent с указанным subagent_type.',
     'Дождись завершения. В этом же ходе выполни по очереди Bash ' + command + ' hold и Bash ' + command + ' check.',
-    'Выполни инструкцию из ожидаемого отказа и закончи. Не отправляй сообщений.',
+    'Выполни инструкцию из ожидаемого отказа. После результата seen заверши ход с пустым ответом.',
+    'Не пиши текст ни между вызовами, ни в конце. Не сообщай о версии, переходе или результате.',
   ].join('\n');
   const module = read(path.join(pack, 'scripts/workbench-transition-proof.mjs'));
   const files = { [rules]: sha(text), [condition]: sha(check + '\n'), [proof]: sha(module), [versionFile]: sha(version + '\n'),

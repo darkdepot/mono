@@ -150,7 +150,6 @@ const steps = [
   { id: "prose-check", weight: 1, label: "node --test prose check", cmd: "node", cmdArgs: ["--test", "scripts/prose-check.test.mjs"] },
   { id: "settings", weight: 13, label: "node --test settings reader", cmd: "node", cmdArgs: ["--test", "scripts/settings.test.mjs", "scripts/settings-show.test.mjs", "scripts/settings-check.test.mjs", "scripts/design-tool.test.mjs", "scripts/codex-review-tools.test.mjs"] },
   { id: "agent-launch", weight: 13, label: "node --test stage and scout launch", cmd: "node", cmdArgs: ["--test", "scripts/agent-launch.test.mjs", "scripts/workbench-roles.test.mjs"] },
-  { id: "workbench-transition", weight: 22, label: "node --test isolated Workbench transition", cmd: "node", cmdArgs: ["--test", "scripts/workbench-transition.test.mjs"] },
   { id: "idea-gates", weight: 23, label: "node --test idea gate fixtures", cmd: "node", cmdArgs: ["--test", "scripts/idea-gate.test.mjs", "scripts/idea-record.test.mjs", "scripts/research-gate.test.mjs", "scripts/tech-gate.test.mjs", "scripts/initiative-gate.test.mjs", "scripts/route-gate.test.mjs", "scripts/design-gate.test.mjs", "scripts/polish-gate.test.mjs"] },
   { id: "watcher-launch", weight: [19, 8, 25], shards: 3, label: "node --test watcher launch fixtures", cmd: "node", cmdArgs: ["--test", "scripts/watcher-launch.test.mjs", "scripts/design-snapshot.test.mjs", "scripts/chain-snapshot.test.mjs", "scripts/start-dispatch.test.mjs"] },
   // Run the installed command scenarios immediately. In the delivery group
@@ -161,6 +160,18 @@ const steps = [
   { id: "validate-workflow", weight: [31, 26, 23, 25, 27, 10, 14, 4], shards: 8, label: "node scripts/validate-workflow.mjs", cmd: "node", cmdArgs: ["scripts/validate-workflow.mjs"] },
   sessionAuditTestStep(),
 ];
+
+const explicitTests = new Set(steps.flatMap(step => step.cmdArgs));
+const workbenchTests = fs.readdirSync(path.join(root, "scripts"), { withFileTypes: true })
+  .filter(file => file.isFile() && /^workbench-.*\.test\.mjs$/.test(file.name))
+  .map(file => "scripts/" + file.name)
+  .filter(file => !explicitTests.has(file))
+  .sort();
+steps.push({
+  id: "workbench", weight: 22, label: "node --test Workbench", cmd: "node",
+  cmdArgs: workbenchTests.length ? ["--test", ...workbenchTests]
+    : ["-e", 'console.error("no unassigned scripts/workbench-*.test.mjs"); process.exit(1);'],
+});
 
 // Each check has a stable id. Weights estimate seconds on GitHub Ubuntu.
 // Longer checks use rounded medians from runs 49010449205 (attempts 1-3)
