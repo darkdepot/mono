@@ -1445,7 +1445,7 @@ test('registered checkout and linked tree outside the Linear folder refuse parti
   assert.equal(git.status, 0, git.stderr);
   const file = write(path.join(f.env.HOME, 'state.json'), { tasks: {}, projects: {} });
   const locations = [f.cwd, linked].flatMap(dir => [dir, path.join(dir, 'scripts', 'nested')]);
-  for (const cwd of locations) {
+  function checkRefusal(cwd) {
     fs.mkdirSync(cwd, { recursive: true });
     for (const error of ['EIO', 'ETIMEDOUT']) {
       const step = { comm: '/Applications/Claude.app/Contents/MacOS/Claude', timeout: 'worker', error };
@@ -1455,6 +1455,13 @@ test('registered checkout and linked tree outside the Linear folder refuse parti
       refused(run, error === 'EIO' ? /цепочка процессов/ : /тайм-аут.*ps.*Не повторяйте действие вслепую/, 1);
       assert.equal(fs.existsSync(path.join(f.root, 'qa/state.json')), false);
     }
+  }
+  locations.forEach(checkRefusal);
+  const gitDir = path.resolve(linked, fs.readFileSync(path.join(linked, '.git'), 'utf8').trim().slice('gitdir: '.length));
+  assert.equal(path.dirname(gitDir), path.join(f.cwd, '.git', 'worktrees'));
+  for (const name of ['commondir', 'gitdir']) {
+    fs.unlinkSync(path.join(gitDir, name));
+    checkRefusal(linked);
   }
 });
 
