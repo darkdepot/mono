@@ -550,6 +550,8 @@ function layoutLine(raw) {
 
 const quotePrefix = /^ {0,3}> ?/;
 const listPrefix = /^( {0,3}(?:[*+-]|\d{1,9}[.)]))( +|\r?$)/;
+// Tabs are already expanded for layout. Other whitespace (e.g. NBSP) is content.
+const blankLine = /^ *\r?$/;
 const thematicRule = /^ {0,3}([*_-])(?: *\1){2,} *\r?$/;
 const atxHeading = /^ {0,3}#{1,6}(?: |\r?$)/;
 
@@ -558,8 +560,10 @@ function listStart(line, paragraph) {
   if (!list || thematicRule.test(line)) return null;
   // Only a nonempty item, numbered 1 for an ordered list, interrupts prose.
   const marker = list[1].trim();
-  if (paragraph && (!line.slice(list[0].length).trim() || (marker.length > 1 && Number(marker.slice(0, -1)) !== 1))) return null;
-  return list;
+  const empty = blankLine.test(line.slice(list[0].length));
+  if (paragraph && (empty || (marker.length > 1 && Number(marker.slice(0, -1)) !== 1))) return null;
+  const padding = !empty && list[2].length <= 4 ? list[2].length : 1;
+  return { marker, indent: ' '.repeat(list[1].length + padding), empty };
 }
 
 // Container prefixes are relative to the enclosing list or quote. Inside a fence
@@ -575,8 +579,10 @@ function briefBlocks(lines) {
         if (!quotePrefix.test(line)) break;
         line = line.replace(quotePrefix, '');
       } else {
-        if (!line.startsWith(prefix) && line.trim()) break;
-        line = line.slice(prefix.length);
+        // An empty item can start its content on the very next line only.
+        if (blankLine.test(line) ? prefix.empty : !line.startsWith(prefix.indent)) break;
+        prefix.empty = false;
+        line = line.slice(prefix.indent.length);
       }
       depth++;
     }
@@ -591,7 +597,7 @@ function briefBlocks(lines) {
 
     let changed = depth !== containers.length;
     // A lazy continuation omits the item indentation without ending its paragraph.
-    if (changed && paragraph && line.trim() && !quotePrefix.test(line) && !listStart(line, false) &&
+    if (changed && paragraph && !blankLine.test(line) && !quotePrefix.test(line) && !listStart(line, false) &&
         !thematicRule.test(line) && !atxHeading.test(line) && !openingFence(line)) {
       parts.push({ text: raw });
       continue;
@@ -601,13 +607,9 @@ function briefBlocks(lines) {
     while (true) {
       const list = listStart(line, paragraph && !changed);
       if (list) {
-        const marker = list[1].trim();
-        if (marker.length === 1) lastBullet = raw.indexOf(marker, lastBullet + 1);
-        // Trailing whitespace on an empty item never increases the continuation indent.
-        const padding = line.slice(list[0].length).trim() && list[2].length <= 4 ? list[2].length : 1;
-        const width = list[1].length + padding;
-        containers.push(' '.repeat(width));
-        line = line.slice(width);
+        if (list.marker.length === 1) lastBullet = raw.indexOf(list.marker, lastBullet + 1);
+        containers.push(list);
+        line = line.slice(list.indent.length);
       } else if (quotePrefix.test(line)) {
         containers.push(quotePrefix);
         line = line.replace(quotePrefix, '');
@@ -615,7 +617,7 @@ function briefBlocks(lines) {
       changed = true;
     }
     if (changed) { paragraph = false; indented = null; }
-    if (!line.trim()) {
+    if (blankLine.test(line)) {
       paragraph = false;
       parts.push({ text: raw });
       continue;

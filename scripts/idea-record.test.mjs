@@ -608,6 +608,12 @@ const emphasized = 'Ссылка _P-TEST-17_, подпись _P TEST 17_';
 const zeroPadded = 'Данные\n01. Пример\n    ~~~js\n    total = a + b\n    ~~~';
 const indentedItem = '-     total = a + b';
 const emptyItem = 'Пример\n\n-   \n      total = a + b';
+const listBoundaries = [
+  ['blank after empty item', 'Пример\r\n\r\n-\r\n\r\n    total = a + b'],
+  ['blank after nested empty item', '> - пункт\n>\n>   *\n>   \n>       total = a + b'],
+  ['nonbreaking space in item', '-   \u00a0\n    Пример\n      ~~~js\n      total = a + b\n      ~~~'],
+  ['content before blank in initially empty item', '-\n  Пример\n\n      total = a + b'],
+];
 const afterEquals = '===\n    [описание](README.md)';
 const afterEqualsWrapped = '===\n    [описание](<README.md>)';
 
@@ -637,6 +643,7 @@ for (const [name, draft, read, references = []] of [
   ['zero-padded item', zeroPadded, zeroPadded],
   ['indented item bullet', indentedItem, '*     total = a + b'],
   ['empty item before code', emptyItem, 'Пример\n\n*\n      total = a + b'],
+  ...listBoundaries.map(([name, draft]) => [name, draft, draft]),
   ['list marker outside code', listCode, listCode.replace('- Пример', '* Пример')],
   ['tabIntact', tabCode, tabCode],
   ['exactQuote', nestedExample, nestedExample],
@@ -718,6 +725,8 @@ for (const [name, code, change] of [
     content: 'Ссылка _P TEST 17_, подпись _' + relatedCard + '_\n\n' + briefMarker }],
   ['zero-padded item operator', 'brief-mismatch', { draft: zeroPadded, content: zeroPadded.replace('+', '-') + '\n\n' + briefMarker }],
   ['indented item operator', 'brief-mismatch', { draft: indentedItem, content: '*     total = a - b\n\n' + briefMarker }],
+  ...listBoundaries.map(([name, draft]) => ['operator with ' + name, 'brief-mismatch',
+    { draft, content: draft.replace('+', '-') + '\n\n' + briefMarker }]),
   ...['', ' ', '  ', '   ', '    ', '\t'].map(padding => {
     const draft = 'Пример\n\n-' + padding + '\n      total = a + b';
     return ['operator after empty item ' + JSON.stringify(padding), 'brief-mismatch',
