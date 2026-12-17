@@ -547,11 +547,13 @@ for (const host of ['claude-code', 'codex']) {
 }
 
 const briefUrl = 'https://linear.app/monotest/document/brief-test';
+const target = { uuid: projectId, id: 'P-MONO-270', status: { name: 'Idea' } };
+const linkedTarget = { ...target, url: 'https://linear.app/monotest/project/target-123456abcdef' };
 const briefMarker = '```mono-brief\n' + JSON.stringify({project: projectId}) + '\n```';
-function briefInputs(root, draft = 'Текст брифа', content = draft + '\n\n' + briefMarker) {
+function briefInputs(root, draft = 'Текст брифа', content = draft + '\n\n' + briefMarker, project = target) {
   return ['--brief-draft', write(root, 'brief.md', draft),
     '--brief-read', write(root, 'brief-read.json', { project: { id: projectId }, url: briefUrl, content }),
-    '--project-read', write(root, 'project-read.json', { uuid: projectId, id: 'P-MONO-270', status: { name: 'Idea' } })];
+    '--project-read', write(root, 'project-read.json', project)];
 }
 
 test('MONO-931: record compares Linear list markers, link wrappers, escapes and chips against the draft', () => sandbox(root => {
@@ -583,6 +585,11 @@ for (const kind of ['text', 'structuredContent']) {
 const related = { id: 'P-TEST-17', uuid: otherId, url: 'https://linear.app/monotest/project/source-abcdef123456' };
 const relatedDraft = 'См. также P-TEST-17 для сравнения.';
 const relatedCard = '<project id="' + otherId + '" label="Соседний проект" href="' + related.url + '" />';
+const selfNoHref = '<project id="' + projectId + '" />';
+const selfCard = '<project id="' + projectId + '" label="Пример" href="' + linkedTarget.url + '" />';
+const selfPaired = '<project id="' + projectId + '" href="' + linkedTarget.url + '">Пример</project>';
+const wrongSelf = selfCard.replace(linkedTarget.url, related.url);
+const noAddress = selfCard.replace(linkedTarget.url, '');
 const pairedCard = '<project id="' + otherId + '" href="' + related.url + '">Соседний проект</project>';
 const relatedRead = relatedDraft.replace(related.id, relatedCard) + '\n\n' + briefMarker;
 const second = { id: 'P-TEST-23', uuid: '22222222-2222-2222-2222-222222222222', url: related.url + '-second' };
@@ -630,7 +637,12 @@ test('MONO-931 AC2: a separate project read proves a neighboring card in prose',
   assert.equal(JSON.parse(result.stdout).fingerprint, ideaFingerprint(ideaDraft));
 }));
 
-for (const [name, draft, read, references = []] of [
+for (const [name, draft, read, references = [], project] of [
+  ['SelfExact', target.id, selfCard, [], linkedTarget],
+  ['PairedExact', target.id, selfPaired, [], linkedTarget],
+  ['WithNeighbor', target.id + ' и ' + related.id, selfCard + ' и ' + relatedCard, [related], linkedTarget],
+  ['NoHref', target.id, selfNoHref, [], linkedTarget],
+  ['NoHrefNoProjectUrl', target.id, selfNoHref],
   ['validPair', pairDraft, relatedCard + ' и ' + secondCard, [related, longerKey]],
   ['validLink', linkDraft, linkRead, [related]],
   ['validContinuation', 'Пример\n\n' + afterEquals, 'Пример\n\n' + afterEqualsWrapped],
@@ -663,7 +675,7 @@ for (const [name, draft, read, references = []] of [
 ]) test('MONO-931 AC2: record accepts ' + name, () => sandbox(root => {
   const run = cli(['record', '--draft', write(root, 'draft.md', ideaDraft), '--out', root,
     '--config', write(root, 'config.json', {}), '--project', projectId, '--brief', briefUrl,
-    ...briefInputs(root, draft, read + '\n\n' + briefMarker),
+    ...briefInputs(root, draft, read + '\n\n' + briefMarker, project),
     ...references.flatMap((ref, i) => ['--reference-read', write(root, 'ref-' + i + '.json', ref)])]);
   assert.equal(run.status, 0, run.stdout + run.stderr);
   assert.ok(fs.existsSync(path.join(root, 'comment.md')));
@@ -674,6 +686,20 @@ const projectPayload = { uuid: projectId, status: { name: 'Idea' } };
 const projectBlock = { type: 'text', text: JSON.stringify(projectPayload) };
 const archive = '## Отброшено\n\n````text\nСтарый текст.\n' + briefMarker.replace(projectId, otherId) + '\n````';
 const storedBrief = archive + '\n\n' + briefMarker;
+const crlfBinding = '\r\n\r\n' + briefMarker.replaceAll('\n', '\r\n');
+const terminalCode = [
+  ['Indented', '    const a = 1\r\n    total = a + b'],
+  ['Fenced', '~~~js\r\ntotal = a + b\r\n~~~'],
+];
+
+for (const [kind, code] of terminalCode) {
+  for (const ending of ['', '\r\n']) test('MONO-931 AC2: CRLF' + kind + (ending ? 'Terminated' : 'NoNewline'), () => sandbox(root => {
+    const result = cli(['record', '--draft', write(root, 'draft.md', ideaDraft), '--out', root,
+      '--config', write(root, 'config.json', {}), '--project', projectId, '--brief', briefUrl,
+      ...briefInputs(root, code + ending, code + crlfBinding)]);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+  }));
+}
 
 test('MONO-931: whitespace after the binding is outside code on either side', () => sandbox(root => {
   const bound = lastCodeLine + '\n\n' + briefMarker;
@@ -753,6 +779,8 @@ for (const [name, code, change] of [
     content: 'Источник данных\n\n    [описание](<README.md>)\n\n' + briefMarker }],
   ['changed link in a continuation', 'brief-mismatch', { draft: continuation, content: wrapped.replace('README', 'LICENSE') + '\n\n' + briefMarker }],
   ['archive line endings', 'brief-mismatch', { content: storedBrief.replace('текст.\n', 'текст.\r\n') }],
+  ...terminalCode.map(([kind, draft]) => ['internal CR removed from ' + kind, 'brief-mismatch',
+    { draft, content: draft.replace('\r\n', '\n') + crlfBinding }]),
   ['truncated document', 'brief-truncated', { content: '… (truncated, use `get_document` for full description)' }],
   ['empty document', 'brief-empty', { content: '' }],
   ['missing binding block', 'brief-block-invalid', { content: archive }],
@@ -772,6 +800,18 @@ for (const [name, code, change] of [
   ['suffix on paired card', 'brief-mismatch', { draft: longerKey.id, reference: related, content: pairedCard + '0\n\n' + briefMarker }],
   ['suffix on target card', 'brief-mismatch', { draft: 'P-MONO-2700', content: '<project id="' + projectId + '" />0\n\n' + briefMarker }],
   ['wrongPair', 'brief-mismatch', { draft: pairDraft, references: [related, longerKey], content: repeatedCard + '\n\n' + briefMarker }],
+  ['SelfWrongAddress', 'brief-mismatch', { project: linkedTarget, draft: target.id, content: wrongSelf + '\n\n' + briefMarker }],
+  ['PairedWrongAddress', 'brief-mismatch', { project: linkedTarget, draft: target.id,
+    content: selfPaired.replace(linkedTarget.url, related.url) + '\n\n' + briefMarker }],
+  ['WithNeighborWrongAddress', 'brief-mismatch', { project: linkedTarget, draft: target.id + ' и ' + related.id,
+    reference: related, content: wrongSelf + ' и ' + relatedCard + '\n\n' + briefMarker }],
+  ['HrefNoProjectUrl', 'brief-mismatch', { draft: target.id, content: selfCard + '\n\n' + briefMarker }],
+  ['HrefMissingValue', 'brief-mismatch', { project: linkedTarget, draft: target.id, content: noAddress + '\n\n' + briefMarker }],
+  ['empty href without project URL', 'brief-mismatch', { draft: target.id, content: noAddress + '\n\n' + briefMarker }],
+  ['blank href and URL', 'brief-mismatch', { project: { ...target, url: ' ' }, draft: target.id,
+    content: selfCard.replace(linkedTarget.url, ' ') + '\n\n' + briefMarker }],
+  ['HrefInDraft', 'brief-mismatch', { project: linkedTarget, draft: wrongSelf, content: target.id + '\n\n' + briefMarker }],
+  ['HrefOnBoth', 'brief-mismatch', { project: linkedTarget, draft: wrongSelf, content: wrongSelf + '\n\n' + briefMarker }],
   ['wrongLink', 'brief-mismatch', { draft: linkDraft, reference: related, content: linkRead.replaceAll('23.md', '24.md') + '\n\n' + briefMarker }],
   ['changed self-link destination', 'brief-mismatch', { draft: linkDraft, reference: related,
     content: linkRead.replace('http://P-TEST-23', 'http://P-TEST-24') + '\n\n' + briefMarker }],

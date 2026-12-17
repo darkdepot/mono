@@ -519,7 +519,10 @@ function briefWords(prose, project, refs) {
     if ((id === project.uuid || refs.has(id)) &&
         (/[\p{L}\p{N}]$/u.test(source.slice(0, offset)) || /^[\p{L}\p{N}]/u.test(source.slice(offset + card.length))))
       fail('brief-mismatch');
-    if (id === project.uuid) return card;
+    if (id === project.uuid) {
+      if (fields.has('href') && (!text(project.url) || fields.get('href') !== project.url)) fail('brief-mismatch');
+      return card;
+    }
     const ref = refs.get(id);
     if (!ref) {
       // Without an independent read only an identical literal card can match, never a key.
@@ -673,7 +676,12 @@ function briefParts(value, project, required, refs) {
     result.push(briefWords(prose.join('\n'), project, refs));
     prose.length = 0;
   };
-  for (const part of briefBlocks(parts.flatMap(part => part.text.split('\n')))) {
+  const lines = parts.flatMap(part => part.text.split('\n'));
+  // Splitting on LF leaves the CR of a final CRLF separator on the last code
+  // line. Only detach it where an LF followed, never between lines of code.
+  const last = lines.findLastIndex(line => !blankLine.test(line));
+  if (last >= 0 && (markers.length || last < lines.length - 1)) lines[last] = lines[last].replace(/\r$/, '');
+  for (const part of briefBlocks(lines)) {
     if (!part.fenced) { prose.push(part.text); continue; }
     flush();
     result.push(part.text);
