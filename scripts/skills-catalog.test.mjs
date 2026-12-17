@@ -78,6 +78,7 @@ test('Mono catalog has exactly six stage contracts, all host text replies and no
       assert(scenario.hosts[host].expectedReplies.every(r=>['approval','transition','clarification'].includes(r.role)),'roles are predetermined');
     }
   }
+  assert(catalog.index.sharedFiles.includes('scripts/linear-readback.mjs'),'shared Linear comparison changes must select every stage');
   let ideaSeeds=0;
   for(const [file,bytes] of catalog.files){
     if(!file.endsWith('.json'))continue;

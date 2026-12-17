@@ -565,6 +565,21 @@ test('MONO-931: record compares Linear list markers, link wrappers, escapes and 
   assert.deepEqual(lines.filter(line => line.startsWith('Бриф:')), [`Бриф: ${briefUrl}`]);
 }));
 
+for (const kind of ['text', 'structuredContent']) {
+  test(`MONO-931: full MCP ${kind} replies retain the document and project fields`, () => sandbox(root => {
+    const inputs = briefInputs(root);
+    const wrap = value => kind === 'text'
+      ? { content: [{ type: 'text', text: JSON.stringify(value) }], isError: false }
+      : { structuredContent: value, content: [{ type: 'text', text: 'Linear' }] };
+    for (const file of ['brief-read.json', 'project-read.json']) write(root, file, wrap(json(path.join(root, file))));
+    const args = ['record', '--draft', write(root, 'draft.md', ideaDraft), '--out', root,
+      '--config', write(root, 'config.json', {}), '--project', projectId, '--brief', briefUrl, ...inputs];
+    const run = cli(args);
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    assert.equal(JSON.parse(run.stdout).fingerprint, ideaFingerprint(ideaDraft));
+  }));
+}
+
 const archive = '## Отброшено\n\n````text\nСтарый текст.\n' + briefMarker.replace(projectId, otherId) + '\n````';
 const storedBrief = archive + '\n\n' + briefMarker;
 
@@ -584,6 +599,9 @@ for (const [name, code, change] of [
   ['missing project read', 'project-read-failed', { omit: '--project-read' }],
   ['unreadable document', 'brief-read-failed', { remove: 'brief-read.json' }],
   ['malformed project', 'project-read-failed', { project: '{' }],
+  ['MCP error with a project payload', 'project-read-failed', { project: { isError: true, structuredContent: { uuid: projectId, status: { name: 'Idea' } } } }],
+  ['ambiguous MCP response', 'project-read-failed', { project: { content: [{ type: 'text', text: '{}' }, { type: 'text', text: '{}' }] } }],
+  ['wrong project inside MCP response', 'project-read-mismatch', { project: { structuredContent: { uuid: otherId, status: { name: 'Idea' } } } }],
   ['missing draft', 'brief-draft-missing', { omit: '--brief-draft' }],
   ['unreadable draft', 'brief-draft-unreadable', { remove: 'brief.md' }],
   ['blank draft', 'brief-draft-empty', { draft: ' \n' }],

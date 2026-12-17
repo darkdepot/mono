@@ -463,8 +463,18 @@ const BRIEF_ERRORS = {
 
 function readResponse(file, code) {
   let value;
-  try { value = readJson(file); } catch { fail(code); }
-  if (!object(value)) fail(code);
+  try {
+    value = readJson(file);
+    // Linear may return its object directly or as the payload of a native MCP result.
+    if (value?.isError || value?.is_error) fail(code);
+    if (value?.structuredContent != null) value = value.structuredContent;
+    else if (Array.isArray(value?.content)) {
+      const [block] = value.content;
+      if (value.content.length !== 1 || block?.type !== 'text' || typeof block.text !== 'string') fail(code);
+      value = JSON.parse(block.text);
+    }
+  } catch { fail(code); }
+  if (!object(value) || value.isError || value.is_error) fail(code);
   return value;
 }
 
