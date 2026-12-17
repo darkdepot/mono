@@ -5,7 +5,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
-import { text, elided, words } from './linear-readback.mjs';
+import { text, elided, projectChips, words } from './linear-readback.mjs';
 import { digest, isMain } from './runtime.mjs';
 import { packDefaults, readSettings, roleRoute } from './settings.mjs';
 import { designArtifactNames, designArtifactFingerprint } from './design-artifacts.mjs';
@@ -449,6 +449,7 @@ const BRIEF_ERRORS = {
   'brief-draft-empty': 'в brief.md нет текста брифа',
   'brief-read-failed': 'нет полного ответа get_document в --brief-read или файл не читается',
   'project-read-failed': 'нет полного ответа get_project в --project-read или файл не читается',
+  'reference-read-failed': 'проверьте отдельные ответы get_project по номерам упомянутых проектов в --reference-read',
   'brief-empty': 'в ответе get_document нет текста брифа',
   'brief-truncated': 'Linear вернул сокращённый текст брифа',
   'brief-block-invalid': 'нужен единственный блок mono-brief в конце брифа',
@@ -479,9 +480,62 @@ function readResponse(file, code) {
   return value;
 }
 
+// Only record consumes these additional reads. A reference never becomes the target.
+function projectReferences(files, project) {
+  const refs = new Map(), keys = new Set([project.id]), urls = new Set([project.url]);
+  for (const file of files ?? []) {
+    const { id, uuid: ref, url } = readResponse(file, 'reference-read-failed');
+    if (!uuid(ref) || ref === project.uuid || !text(id) || !/^P-[A-Z0-9]+-\d+$/.test(id) ||
+        !text(url) || !/^https:\/\/linear\.app\/[^/\s]+\/project\/\S+$/.test(url) ||
+        refs.has(ref) || keys.has(id) || urls.has(url)) fail('reference-read-failed');
+    refs.set(ref, { id, url });
+    keys.add(id);
+    urls.add(url);
+  }
+  return refs;
+}
+
+function briefWords(prose, project, refs, read) {
+  // Verify only rendered cards in the read, never rewrite the source or receipt.
+  if (read) prose = prose.replace(/<project((?:\s+[\w-]+="[^"<>]*")+)\s*\/\s*>/g, (card, attrs) => {
+    const fields = new Map();
+    for (const [, key, value] of attrs.matchAll(/([\w-]+)="([^"]*)"/g)) {
+      if (fields.has(key)) fail('brief-mismatch');
+      fields.set(key, value);
+    }
+    const id = fields.get('id');
+    if (id === project.uuid) return card;
+    const ref = refs.get(id);
+    if (!ref || fields.get('href') !== ref.url ||
+        [...fields.keys()].some(key => !['id', 'href', 'label'].includes(key))) fail('brief-mismatch');
+    return ref.id;
+  });
+  // Word comparison alone would equate a project key with three separate words.
+  const keys = refs.size ? projectChips(prose, project).match(/\bP-[A-Z0-9]+-\d+\b/g) ?? [] : [];
+  return [words(prose, project), keys];
+}
+
+// Strip quote prefixes only for scanning. Compare the original bytes including the prefixes.
+function quotedBlocks(parts) {
+  const result = [];
+  const prefix = /^(?: {0,3}>[ \t]?)+/;
+  for (let i = 0; i < parts.length;) {
+    if (parts[i].fenced || !prefix.test(parts[i].text)) { result.push(parts[i++]); continue; }
+    const lines = [];
+    while (i < parts.length && !parts[i].fenced && prefix.test(parts[i].text)) lines.push(parts[i++].text);
+    let start = 0;
+    for (const block of blocks(lines.map(line => line.replace(prefix, '')).join('\n'))) {
+      const end = start + block.text.split('\n').length;
+      result.push({ text: lines.slice(start, end).join('\n'), fenced: block.fenced, quoted: block.text });
+      start = end;
+    }
+  }
+  return result;
+}
+
 // Use the approval scanner so a longer archive fence hides any examples inside it.
 // Keep each code block in its original position between runs of Linear-formatted prose.
-function briefParts(value, project, required) {
+function briefParts(value, project, required, refs) {
   let parts;
   try { parts = blocks(value); } catch { fail('brief-block-invalid'); }
   while (parts.length && !parts.at(-1).text.trim()) parts.pop();
@@ -496,24 +550,33 @@ function briefParts(value, project, required) {
     if (binding.project !== project.uuid) fail('brief-block-project');
   }
   if (!parts.some(part => part.text.trim())) fail(required ? 'brief-empty' : 'brief-draft-empty');
+  try { parts = quotedBlocks(parts); } catch { fail('brief-block-invalid'); }
   const result = [], prose = [];
+  const flush = () => {
+    result.push(briefWords(prose.join('\n'), project, refs, required));
+    prose.length = 0;
+  };
   const indented = line => /^(?: {4}| {0,3}\t)/.test(line);
+  const line = part => part.quoted ?? part.text;
+  const sameContext = (a, b) => (a.quoted === undefined) === (b.quoted === undefined);
   for (let i = 0; i < parts.length; i++) {
-    const part = parts[i];
-    if (!part.fenced && (!part.text.trim() || !indented(part.text))) { prose.push(part.text); continue; }
+    const part = parts[i], prev = parts[i - 1];
+    const boundary = !prev || prev.fenced || !sameContext(prev, part) || !line(prev).trim() || /^ {0,3}#{1,6}\s/.test(line(prev));
+    if (!part.fenced && !(boundary && line(part).trim() && indented(line(part)))) { prose.push(part.text); continue; }
     const start = i;
     if (!part.fenced) {
       // Blank lines inside indented code belong to the block, trailing separators do not.
       for (let j = i + 1; j < parts.length && !parts[j].fenced; j++) {
-        if (!parts[j].text.trim()) continue;
-        if (!indented(parts[j].text)) break;
+        if (!sameContext(part, parts[j])) break;
+        if (!line(parts[j]).trim()) continue;
+        if (!indented(line(parts[j]))) break;
         i = j;
       }
     }
-    result.push(words(prose.join('\n'), project), parts.slice(start, i + 1).map(p => p.text).join('\n'));
-    prose.length = 0;
+    flush();
+    result.push(parts.slice(start, i + 1).map(p => p.text).join('\n'));
   }
-  result.push(words(prose.join('\n'), project));
+  flush();
   return result;
 }
 
@@ -531,7 +594,8 @@ function checkedBrief(options) {
   if (!binding) fail('brief-unbound');
   if (binding !== project.uuid || (doc.projectId != null && doc.projectId !== project.uuid)) fail('brief-other-project');
   if (doc.url !== options['--brief']) fail('brief-url-mismatch');
-  if (!isDeepStrictEqual(briefParts(draft, project, false), briefParts(doc.content, project, true))) fail('brief-mismatch');
+  const refs = projectReferences(options['--reference-read'], project);
+  if (!isDeepStrictEqual(briefParts(draft, project, false, refs), briefParts(doc.content, project, true, refs))) fail('brief-mismatch');
   return draft;
 }
 
@@ -893,9 +957,15 @@ function authoringMain(argv) {
       verify: ['--project', '--dump', '--expect', '--config'], helper: ['--host', '--config'] }[command];
     while (argv.length) {
       const key = argv.shift();
+      if (command === 'record' && key === '--reference-read') {
+        if (!argv.length || argv[0].startsWith('--')) fail('reference-read-failed');
+        (options[key] ??= []).push(argv.shift());
+        continue;
+      }
       if (!allowed.includes(key) || key in options || !argv.length || argv[0].startsWith('--')) fail('read-failed');
       options[key] = argv.shift();
     }
+    if (options['--reference-read'] && !options['--project']) fail('read-failed');
     const config = options['--config'] ? readSettings({ file: options['--config'], overlay: command === 'helper' }).merged : {};
     validateIdeaGate(config.ideaGate);
     if (command === 'record') return recordIdea(options, config);
@@ -1074,7 +1144,7 @@ function researchDraftMain(argv) {
 function main(argv) {
   if (argv.length === 1 && argv[0] === '--help') {
     console.log(`Usage: idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR [--brief-draft FILE]
-       idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR --project UUID --brief URL --brief-draft FILE --brief-read FILE --project-read FILE [--decision FILE]
+       idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR --project UUID --brief URL --brief-draft FILE --brief-read FILE --project-read FILE [--reference-read FILE ...] [--decision FILE]
        idea-gate.mjs verify --project UUID --dump DIR --expect COMMENT --config CONFIG
        idea-gate.mjs helper --host claude-code|codex [--config CONFIG]
        idea-gate.mjs check --mode fresh --dump DIR --config CONFIG

@@ -580,6 +580,42 @@ for (const kind of ['text', 'structuredContent']) {
   }));
 }
 
+const related = { id: 'P-TEST-17', uuid: otherId, url: 'https://linear.app/monotest/project/source-abcdef123456' };
+const relatedDraft = 'См. также P-TEST-17 для сравнения.';
+const relatedCard = '<project id="' + otherId + '" label="Соседний проект" href="' + related.url + '" />';
+const relatedRead = relatedDraft.replace(related.id, relatedCard) + '\n\n' + briefMarker;
+const second = { id: 'P-TEST-23', uuid: '22222222-2222-2222-2222-222222222222', url: related.url + '-second' };
+const secondCard = relatedCard.replace(otherId, second.uuid).replace(related.url, second.url);
+const quotedCode = 'Пример\n\n> ```js\n> total = a + b\n> ```';
+const continuation = 'Источник данных\n    [описание](README.md)';
+const wrapped = continuation.replace('README.md', '<README.md>');
+
+test('MONO-931 AC2: a separate project read proves a neighboring card in prose', () => sandbox(root => {
+  const args = ['record', '--draft', write(root, 'draft.md', ideaDraft), '--out', root,
+    '--config', write(root, 'config.json', {}), '--project', projectId, '--brief', briefUrl,
+    ...briefInputs(root, relatedDraft, relatedRead)];
+  const missing = cli(args);
+  assert.equal(JSON.parse(missing.stdout.trim().split('\n').at(-1)).code, 'brief-mismatch');
+  assert.equal(fs.existsSync(path.join(root, 'comment.md')), false);
+  const result = cli([...args, '--reference-read', write(root, 'related.json', related)]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(JSON.parse(result.stdout).fingerprint, ideaFingerprint(ideaDraft));
+}));
+
+for (const [name, draft, read, references = []] of [
+  ['quoted code', quotedCode, quotedCode],
+  ['quoted example of a binding', '> ' + briefMarker.replaceAll('\n', '\n> '), '> ' + briefMarker.replaceAll('\n', '\n> ')],
+  ['paragraph continuation', continuation, wrapped],
+  ['two verified references with the same name', 'P-TEST-17 и P-TEST-23', relatedCard + ' и ' + secondCard,
+    [{ content: [{ type: 'text', text: JSON.stringify(second) }] }, related]],
+]) test('MONO-931 AC2: record accepts ' + name, () => sandbox(root => {
+  const run = cli(['record', '--draft', write(root, 'draft.md', ideaDraft), '--out', root,
+    '--config', write(root, 'config.json', {}), '--project', projectId, '--brief', briefUrl,
+    ...briefInputs(root, draft, read + '\n\n' + briefMarker),
+    ...references.flatMap((ref, i) => ['--reference-read', write(root, 'ref-' + i + '.json', ref)])]);
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+}));
+
 const indentedCode = 'Пример\n\n    total = a + b\n\n\tprint(total)';
 const projectPayload = { uuid: projectId, status: { name: 'Idea' } };
 const projectBlock = { type: 'text', text: JSON.stringify(projectPayload) };
@@ -624,6 +660,9 @@ for (const [name, code, change] of [
   ['indented operator', 'brief-mismatch', { draft: indentedCode, content: indentedCode.replace('+', '-') + '\n\n' + briefMarker }],
   ['tab-indented code', 'brief-mismatch', { draft: indentedCode, content: indentedCode.replace('(total)', '[total]') + '\n\n' + briefMarker }],
   ['indented blank line', 'brief-mismatch', { draft: indentedCode, content: indentedCode.replace('b\n\n', 'b\n') + '\n\n' + briefMarker }],
+  ['quoted operator', 'brief-mismatch', { draft: quotedCode, content: quotedCode.replace('+', '-') + '\n\n' + briefMarker }],
+  ['indented code link', 'brief-mismatch', { draft: continuation.replace('\n', '\n\n'), content: wrapped.replace('\n', '\n\n') + '\n\n' + briefMarker }],
+  ['changed link in a continuation', 'brief-mismatch', { draft: continuation, content: wrapped.replace('README', 'LICENSE') + '\n\n' + briefMarker }],
   ['archive line endings', 'brief-mismatch', { content: storedBrief.replace('текст.\n', 'текст.\r\n') }],
   ['truncated document', 'brief-truncated', { content: '… (truncated, use `get_document` for full description)' }],
   ['empty document', 'brief-empty', { content: '' }],
@@ -635,6 +674,20 @@ for (const [name, code, change] of [
   ['duplicate JSON key', 'brief-block-invalid', { content: storedBrief.replaceAll('{"project"', '{"project":"x","project"') }],
   ['unbound document', 'brief-unbound', { doc: { project: null } }],
   ['foreign document', 'brief-other-project', { doc: { project: { id: otherId } } }],
+  ['MONO-931 AC2: swapped neighboring UUID', 'brief-mismatch', { draft: relatedDraft, reference: related,
+    content: relatedRead.replace(otherId, second.uuid) }],
+  ['wrong neighbor URL', 'brief-mismatch', { draft: relatedDraft, reference: related, content: relatedRead.replace(related.url, second.url) }],
+  ['wrong neighbor key', 'brief-mismatch', { draft: relatedDraft, reference: { ...related, id: second.id }, content: relatedRead }],
+  ['neighbor key split into words', 'brief-mismatch', { draft: relatedDraft.replaceAll('-', ' '), reference: related, content: relatedRead }],
+  ['conflicting reference reads', 'reference-read-failed', { draft: relatedDraft, references: [related, { ...second, id: related.id }], content: relatedRead }],
+  ['reference MCP error', 'reference-read-failed', { draft: relatedDraft, reference: { isError: true, structuredContent: related }, content: relatedRead }],
+  ['duplicate card identity', 'brief-mismatch', { draft: relatedDraft, reference: related, content: relatedRead.replace('label=', 'id="' + second.uuid + '" label=') }],
+  ['unverified neighbor named like the key', 'brief-mismatch', { draft: relatedDraft, content: relatedRead.replace('Соседний проект', related.id) }],
+  ['neighbor claiming the current UUID', 'reference-read-failed', { draft: relatedDraft, reference: { ...related, uuid: projectId }, content: relatedRead }],
+  ['swapped proven cards', 'brief-mismatch', { draft: 'P-TEST-17 и P-TEST-23', references: [related, second],
+    content: secondCard + ' и ' + relatedCard + '\n\n' + briefMarker }],
+  ['card substituted inside quoted code', 'brief-mismatch', { draft: quotedCode.replace('total', related.id), reference: related,
+    content: quotedCode.replace('total', relatedCard) + '\n\n' + briefMarker }],
   ['conflicting document bindings', 'brief-other-project', { doc: { projectId: otherId } }],
   ['different URL', 'brief-url-mismatch', { doc: { url: briefUrl + '-other' } }],
   ['changed word', 'brief-mismatch', { content: storedBrief.replace('Отброшено', 'Решено') }],
@@ -651,6 +704,8 @@ for (const [name, code, change] of [
   if (change.remove) fs.unlinkSync(path.join(root, change.remove));
   if (change.doc) write(root, 'brief-read.json', { ...json(path.join(root, 'brief-read.json')), ...change.doc });
   if (change.project) write(root, 'project-read.json', change.project);
+  if (change.reference) inputs.push('--reference-read', write(root, 'related.json', change.reference));
+  change.references?.forEach((ref, i) => inputs.push('--reference-read', write(root, 'ref-' + i + '.json', ref)));
   const result = cli([...args, '--project', projectId, '--brief', briefUrl, ...inputs]);
   assert.equal(result.status, 1, result.stdout + result.stderr);
   const lines = result.stdout.trim().split('\n');
