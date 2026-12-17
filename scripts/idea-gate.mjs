@@ -5,7 +5,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
-import { text, elided, normalizedProse, words } from './linear-readback.mjs';
+import { text, elided, normalizedProse, wordTokens, words } from './linear-readback.mjs';
 import { digest, isMain } from './runtime.mjs';
 import { packDefaults, readSettings, roleRoute } from './settings.mjs';
 import { designArtifactNames, designArtifactFingerprint } from './design-artifacts.mjs';
@@ -530,9 +530,12 @@ function briefWords(prose, project, refs) {
         [...fields.keys()].some(key => !['id', 'href', 'label'].includes(key))) fail('brief-mismatch');
     return ref.id;
   });
-  // Word comparison alone would equate a project key with three separate words.
-  const keys = refs.size ? normalizedProse(prose, project).match(/\bP-[A-Z0-9]+-\d+\b/g) ?? [] : [];
-  return [words(prose, project), keys, literalCards];
+  if (!refs.size) return [words(prose, project), literalCards];
+  // Preserve each key between its neighboring runs of words after link normalization.
+  const normalized = normalizedProse(prose, project);
+  const runs = normalized.split(/\b(P-[A-Z0-9]+-\d+)\b/g);
+  const positions = runs.map((run, i) => i % 2 ? run : wordTokens(run).length);
+  return [wordTokens(normalized), positions, literalCards];
 }
 
 // Expand tabs for column measurements only. Fences and indented runs retain the raw lines.
@@ -548,6 +551,16 @@ function layoutLine(raw) {
 const quotePrefix = /^ {0,3}> ?/;
 const listPrefix = /^( {0,3}(?:[*+-]|\d{1,9}[.)]))( +|$)/;
 const thematicRule = /^ {0,3}([*_-])(?: *\1){2,} *\r?$/;
+const atxHeading = /^ {0,3}#{1,6}(?: |\r?$)/;
+
+function listStart(line, paragraph) {
+  const list = line.match(listPrefix);
+  if (!list || thematicRule.test(line)) return null;
+  // Only a nonempty item, numbered 1 for an ordered list, interrupts prose.
+  const marker = list[1].trim();
+  if (paragraph && (!line.slice(list[0].length).trim() || (marker.length > 1 && !/^1[.)]$/.test(marker)))) return null;
+  return list;
+}
 
 // Container prefixes are relative to the enclosing list or quote. Inside a fence
 // consume only its opening containers: deeper quote and list markers are code.
@@ -577,17 +590,23 @@ function briefBlocks(lines) {
     }
 
     let changed = depth !== containers.length;
+    // A lazy continuation omits the item indentation without ending its paragraph.
+    if (changed && paragraph && line.trim() && !quotePrefix.test(line) && !listStart(line, false) &&
+        !thematicRule.test(line) && !atxHeading.test(line) && !openingFence(line)) {
+      parts.push({ text: raw });
+      continue;
+    }
     containers.length = depth;
-    while (quotePrefix.test(line) || (listPrefix.test(line) && !thematicRule.test(line))) {
-      const list = line.match(listPrefix);
+    while (true) {
+      const list = listStart(line, paragraph && !changed);
       if (list) {
         const width = list[1].length + (list[2].length > 4 ? 1 : list[2].length || 1);
         containers.push(' '.repeat(width));
         line = line.slice(width);
-      } else {
+      } else if (quotePrefix.test(line)) {
         containers.push(quotePrefix);
         line = line.replace(quotePrefix, '');
-      }
+      } else break;
       changed = true;
     }
     if (changed) { paragraph = false; indented = null; }
@@ -599,7 +618,10 @@ function briefBlocks(lines) {
 
     const open = openingFence(line);
     if (open) {
-      fence = { mark: open[1], lines: [raw] };
+      // Linear can reformat a bullet on the opening line. The fence starts after it.
+      const start = raw.indexOf(open[1]);
+      const prefix = raw.slice(0, start).replace(/[-+*]/g, '*');
+      fence = { mark: open[1], lines: [prefix + raw.slice(start)] };
       paragraph = false;
       indented = null;
     } else if (!paragraph && line.startsWith('    ')) {
@@ -607,15 +629,14 @@ function briefBlocks(lines) {
       if (indented) {
         for (const blank of parts.splice(indented.end)) indented.text += '\n' + blank.text;
         indented.text += '\n' + raw;
-      }
-      else {
+      } else {
         indented = { text: raw, fenced: true, end: parts.length + 1 };
         parts.push(indented);
       }
     } else {
       indented = null;
       const underline = paragraph && /^ {0,3}(?:=+|-+) *\r?$/.test(line);
-      paragraph = !underline && !thematicRule.test(line) && !/^ {0,3}#{1,6}(?: |\r?$)/.test(line);
+      paragraph = !underline && !thematicRule.test(line) && !atxHeading.test(line);
       parts.push({ text: raw });
     }
   }

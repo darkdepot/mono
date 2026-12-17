@@ -18,6 +18,7 @@ const normalizedProse=(value,project)=>projectChips(value,project).normalize('NF
  .replace(/<issue\b[^<>]*\blabel="([^"]*)"[^<>]*\/\s*>|<issue\b[^<>]*>([^<>]*)<\/issue>/g,(all,label,inner)=>` ${label??inner} `)
  .replace(/\[((?:[^\[\]\\\n]|\\.|\[[^\[\]\n]*\])*)\]\((<[^<>\n]*>|(?:[^\s<>()]|\([^\s<>()]*\))*)((?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?)\)/g,
   (all,label,dest,title)=>{const target=linkTarget(dest);return ` ${label} ${[label,`http://${label}`].includes(target)?'':Buffer.from(target).toString('hex')} ${title} `;});
-const words=(value,project)=>normalizedProse(value,project).match(/[\p{L}\p{N}]+/gu)??[];
+const wordTokens=value=>value.match(/[\p{L}\p{N}]+/gu)??[];
+const words=(value,project)=>wordTokens(normalizedProse(value,project));
 
-export { text, elided, projectChips, normalizedProse, words };
+export { text, elided, projectChips, normalizedProse, wordTokens, words };

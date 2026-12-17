@@ -600,6 +600,10 @@ const linkRead = relatedCard + ' и [P-TEST-23.md:7](<http://P-TEST-23.md:7>)';
 const listCode = '- Пример\n    ```js\n    total = a + b\n    ```';
 const tabCode = '>\t  total = a + b';
 const quotedList = '> 1. Пример\n>     ~~~js\n>     total = a + b\n>     ~~~';
+const lazyList = '- Пример\nпродолжение\n    ~~~js\n    total = a + b\n    ~~~';
+const numberedProse = 'Данные для варианта\n2. Пример расчёта\n\n    total = a + b';
+const openingItem = '-   ~~~js\n    total = a + b\n    ~~~';
+const positionDraft = 'Ссылка P-TEST-17, подпись P TEST 17';
 const afterEquals = '===\n    [описание](README.md)';
 const afterEqualsWrapped = '===\n    [описание](<README.md>)';
 
@@ -621,6 +625,10 @@ for (const [name, draft, read, references = []] of [
   ['validContinuation', 'Пример\n\n' + afterEquals, 'Пример\n\n' + afterEqualsWrapped],
   ['listIntact', listCode, listCode],
   ['quoted ordered list', quotedList, quotedList],
+  ['continued list paragraph', lazyList, lazyList],
+  ['number inside a paragraph', numberedProse, numberedProse],
+  ['marker on opening line', openingItem, openingItem.replace('-   ~~~', '*   ~~~')],
+  ['card at the original position', positionDraft, 'Ссылка ' + relatedCard + ', подпись P TEST 17', [related]],
   ['list marker outside code', listCode, listCode.replace('- Пример', '* Пример')],
   ['tabIntact', tabCode, tabCode],
   ['exactQuote', nestedExample, nestedExample],
@@ -692,6 +700,12 @@ for (const [name, code, change] of [
   ['tabSwap', 'brief-mismatch', { draft: tabCode, content: tabCode.replace('+', '-') + '\n\n' + briefMarker }],
   ['equivalent columns with changed bytes', 'brief-mismatch', { draft: tabCode, content: '>     total = a + b\n\n' + briefMarker }],
   ['quoted ordered list operator', 'brief-mismatch', { draft: quotedList, content: quotedList.replace('+', '-') + '\n\n' + briefMarker }],
+  ['continued list operator', 'brief-mismatch', { draft: lazyList, content: lazyList.replace('+', '-') + '\n\n' + briefMarker }],
+  ['code after numbered prose', 'brief-mismatch', { draft: numberedProse, content: numberedProse.replace('+', '-') + '\n\n' + briefMarker }],
+  ['operator below opening marker', 'brief-mismatch', { draft: openingItem,
+    content: openingItem.replace('-   ~~~', '*   ~~~').replace('+', '-') + '\n\n' + briefMarker }],
+  ['moved card in prose', 'brief-mismatch', { draft: positionDraft, reference: related,
+    content: 'Ссылка P TEST 17, подпись ' + relatedCard + '\n\n' + briefMarker }],
   ['invalidHeadingCode', 'brief-mismatch', { draft: 'Заголовок\n' + afterEquals, content: 'Заголовок\n' + afterEqualsWrapped + '\n\n' + briefMarker }],
   ['operatorInNestedExample', 'brief-mismatch', { draft: nestedExample, content: nestedExample.replace('+', '-') + '\n\n' + briefMarker }],
   ['operatorAfterRule', 'brief-mismatch', { draft: afterRule, content: afterRule.replace('+', '-') + '\n\n' + briefMarker }],
