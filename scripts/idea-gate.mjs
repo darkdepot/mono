@@ -550,8 +550,8 @@ function layoutLine(raw) {
 
 const quotePrefix = /^ {0,3}> ?/;
 const listPrefix = /^( {0,3}(?:[*+-]|\d{1,9}[.)]))( +|\r?$)/;
-// Tabs are already expanded for layout. Other whitespace (e.g. NBSP) is content.
-const blankLine = /^ *\r?$/;
+// Markdown blanks allow only spaces and tabs. NBSP can be part of a code line.
+const blankLine = /^[ \t]*\r?$/;
 const thematicRule = /^ {0,3}([*_-])(?: *\1){2,} *\r?$/;
 const atxHeading = /^ {0,3}#{1,6}(?: |\r?$)/;
 
@@ -655,7 +655,7 @@ function briefParts(value, project, required, refs) {
   // Record and trace must agree on the top-level binding before comparing Markdown.
   let parts;
   try { parts = blocks(value); } catch { fail('brief-block-invalid'); }
-  while (parts.length && !parts.at(-1).text.trim()) parts.pop();
+  while (parts.length && blankLine.test(parts.at(-1).text)) parts.pop();
   const markers = parts.filter(part => part.info === 'mono-brief');
   if (required || markers.length) {
     if (markers.length !== 1 || parts.pop() !== markers[0]) fail('brief-block-invalid');
