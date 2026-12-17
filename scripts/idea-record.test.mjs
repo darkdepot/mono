@@ -580,8 +580,18 @@ for (const kind of ['text', 'structuredContent']) {
   }));
 }
 
+const indentedCode = 'Пример\n\n    total = a + b\n\n\tprint(total)';
+const projectPayload = { uuid: projectId, status: { name: 'Idea' } };
+const projectBlock = { type: 'text', text: JSON.stringify(projectPayload) };
 const archive = '## Отброшено\n\n````text\nСтарый текст.\n' + briefMarker.replace(projectId, otherId) + '\n````';
 const storedBrief = archive + '\n\n' + briefMarker;
+
+test('MONO-931: exact indented code with an internal blank line survives prose formatting', () => sandbox(root => {
+  const result = cli(['record', '--draft', write(root, 'draft.md', ideaDraft), '--out', root,
+    '--config', write(root, 'config.json', {}), '--project', projectId, '--brief', briefUrl,
+    ...briefInputs(root, '- ' + indentedCode, '* ' + indentedCode + '\n\n' + briefMarker)]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+}));
 
 test('MONO-931: a returning project accepts exact archives, nested examples and a multiline final binding', () => sandbox(root => {
   const stored = archive + '\n\n```mono-brief\n{\n\t"project" : "' + projectId + '"\n}\n```\n \n';
@@ -599,6 +609,10 @@ for (const [name, code, change] of [
   ['missing project read', 'project-read-failed', { omit: '--project-read' }],
   ['unreadable document', 'brief-read-failed', { remove: 'brief-read.json' }],
   ['malformed project', 'project-read-failed', { project: '{' }],
+  ['MCP text block error', 'project-read-failed', { project: { content: [{ ...projectBlock, isError: true }] } }],
+  ['MCP text block is_error', 'project-read-failed', { project: { content: [{ ...projectBlock, is_error: true }] } }],
+  ['MCP block error alongside structured data', 'project-read-failed', { project: {
+    structuredContent: projectPayload, content: [{ ...projectBlock, isError: true }] } }],
   ['MCP error with a project payload', 'project-read-failed', { project: { isError: true, structuredContent: { uuid: projectId, status: { name: 'Idea' } } } }],
   ['ambiguous MCP response', 'project-read-failed', { project: { content: [{ type: 'text', text: '{}' }, { type: 'text', text: '{}' }] } }],
   ['wrong project inside MCP response', 'project-read-mismatch', { project: { structuredContent: { uuid: otherId, status: { name: 'Idea' } } } }],
@@ -607,6 +621,9 @@ for (const [name, code, change] of [
   ['blank draft', 'brief-draft-empty', { draft: ' \n' }],
   ['marker-only draft', 'brief-draft-empty', { draft: briefMarker }],
   ['archive punctuation', 'brief-mismatch', { content: storedBrief.replace('текст.', 'текст!') }],
+  ['indented operator', 'brief-mismatch', { draft: indentedCode, content: indentedCode.replace('+', '-') + '\n\n' + briefMarker }],
+  ['tab-indented code', 'brief-mismatch', { draft: indentedCode, content: indentedCode.replace('(total)', '[total]') + '\n\n' + briefMarker }],
+  ['indented blank line', 'brief-mismatch', { draft: indentedCode, content: indentedCode.replace('b\n\n', 'b\n') + '\n\n' + briefMarker }],
   ['archive line endings', 'brief-mismatch', { content: storedBrief.replace('текст.\n', 'текст.\r\n') }],
   ['truncated document', 'brief-truncated', { content: '… (truncated, use `get_document` for full description)' }],
   ['empty document', 'brief-empty', { content: '' }],

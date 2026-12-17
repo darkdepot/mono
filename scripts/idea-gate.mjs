@@ -466,7 +466,8 @@ function readResponse(file, code) {
   try {
     value = readJson(file);
     // Linear may return its object directly or as the payload of a native MCP result.
-    if (value?.isError || value?.is_error) fail(code);
+    if (value?.isError || value?.is_error ||
+        (Array.isArray(value?.content) && value.content.some(block => block?.isError || block?.is_error))) fail(code);
     if (value?.structuredContent != null) value = value.structuredContent;
     else if (Array.isArray(value?.content)) {
       const [block] = value.content;
@@ -479,7 +480,7 @@ function readResponse(file, code) {
 }
 
 // Use the approval scanner so a longer archive fence hides any examples inside it.
-// Keep each fence in its original position between runs of Linear-formatted prose.
+// Keep each code block in its original position between runs of Linear-formatted prose.
 function briefParts(value, project, required) {
   let parts;
   try { parts = blocks(value); } catch { fail('brief-block-invalid'); }
@@ -496,9 +497,20 @@ function briefParts(value, project, required) {
   }
   if (!parts.some(part => part.text.trim())) fail(required ? 'brief-empty' : 'brief-draft-empty');
   const result = [], prose = [];
-  for (const part of parts) {
-    if (!part.fenced) { prose.push(part.text); continue; }
-    result.push(words(prose.join('\n'), project), part.text);
+  const indented = line => /^(?: {4}| {0,3}\t)/.test(line);
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (!part.fenced && (!part.text.trim() || !indented(part.text))) { prose.push(part.text); continue; }
+    const start = i;
+    if (!part.fenced) {
+      // Blank lines inside indented code belong to the block, trailing separators do not.
+      for (let j = i + 1; j < parts.length && !parts[j].fenced; j++) {
+        if (!parts[j].text.trim()) continue;
+        if (!indented(parts[j].text)) break;
+        i = j;
+      }
+    }
+    result.push(words(prose.join('\n'), project), parts.slice(start, i + 1).map(p => p.text).join('\n'));
     prose.length = 0;
   }
   result.push(words(prose.join('\n'), project));
