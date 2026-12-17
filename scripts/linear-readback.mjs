@@ -14,10 +14,10 @@ function projectChips(value,project){
 // wrapper and percent-encoding; a link to its own label (README.md:7 stored as [README.md:7](<http://README.md:7>))
 // counts once, and an issue chip counts as its label.
 const linkTarget=dest=>{dest=dest.replace(/^<|>$/g,'');try{return decodeURI(dest);}catch{return dest;}};
-const words=(value,project)=>projectChips(value,project).normalize('NFC')
+const normalizedProse=(value,project)=>projectChips(value,project).normalize('NFC')
  .replace(/<issue\b[^<>]*\blabel="([^"]*)"[^<>]*\/\s*>|<issue\b[^<>]*>([^<>]*)<\/issue>/g,(all,label,inner)=>` ${label??inner} `)
  .replace(/\[((?:[^\[\]\\\n]|\\.|\[[^\[\]\n]*\])*)\]\((<[^<>\n]*>|(?:[^\s<>()]|\([^\s<>()]*\))*)((?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?)\)/g,
-  (all,label,dest,title)=>{const target=linkTarget(dest);return ` ${label} ${[label,`http://${label}`].includes(target)?'':Buffer.from(target).toString('hex')} ${title} `;})
- .match(/[\p{L}\p{N}]+/gu)??[];
+  (all,label,dest,title)=>{const target=linkTarget(dest);return ` ${label} ${[label,`http://${label}`].includes(target)?'':Buffer.from(target).toString('hex')} ${title} `;});
+const words=(value,project)=>normalizedProse(value,project).match(/[\p{L}\p{N}]+/gu)??[];
 
-export { text, elided, projectChips, words };
+export { text, elided, projectChips, normalizedProse, words };

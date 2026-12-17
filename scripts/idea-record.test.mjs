@@ -592,6 +592,16 @@ const nestedExample = '> ```md\n> > ```\n> total = a + b\n> > ```\n> ```';
 const afterRule = 'Пример\n\n***\n    total = a + b';
 const continuation = 'Источник данных\n    [описание](README.md)';
 const wrapped = continuation.replace('README.md', '<README.md>');
+const longerKey = { ...second, id: 'P-TEST-170' };
+const pairDraft = 'P-TEST-17 и P-TEST-170';
+const repeatedCard = relatedCard + ' и ' + relatedCard;
+const linkDraft = 'P-TEST-17 и P-TEST-23.md:7';
+const linkRead = relatedCard + ' и [P-TEST-23.md:7](<http://P-TEST-23.md:7>)';
+const listCode = '- Пример\n    ```js\n    total = a + b\n    ```';
+const tabCode = '>\t  total = a + b';
+const quotedList = '> 1. Пример\n>     ~~~js\n>     total = a + b\n>     ~~~';
+const afterEquals = '===\n    [описание](README.md)';
+const afterEqualsWrapped = '===\n    [описание](<README.md>)';
 
 test('MONO-931 AC2: a separate project read proves a neighboring card in prose', () => sandbox(root => {
   const args = ['record', '--draft', write(root, 'draft.md', ideaDraft), '--out', root,
@@ -606,6 +616,13 @@ test('MONO-931 AC2: a separate project read proves a neighboring card in prose',
 }));
 
 for (const [name, draft, read, references = []] of [
+  ['validPair', pairDraft, relatedCard + ' и ' + secondCard, [related, longerKey]],
+  ['validLink', linkDraft, linkRead, [related]],
+  ['validContinuation', 'Пример\n\n' + afterEquals, 'Пример\n\n' + afterEqualsWrapped],
+  ['listIntact', listCode, listCode],
+  ['quoted ordered list', quotedList, quotedList],
+  ['list marker outside code', listCode, listCode.replace('- Пример', '* Пример')],
+  ['tabIntact', tabCode, tabCode],
   ['exactQuote', nestedExample, nestedExample],
   ['exactCode', afterRule, afterRule],
   ['historicalCard', relatedCard, relatedCard, [related]],
@@ -671,6 +688,11 @@ for (const [name, code, change] of [
   ['tab-indented code', 'brief-mismatch', { draft: indentedCode, content: indentedCode.replace('(total)', '[total]') + '\n\n' + briefMarker }],
   ['indented blank line', 'brief-mismatch', { draft: indentedCode, content: indentedCode.replace('b\n\n', 'b\n') + '\n\n' + briefMarker }],
   ['quoted operator', 'brief-mismatch', { draft: quotedCode, content: quotedCode.replace('+', '-') + '\n\n' + briefMarker }],
+  ['listSwap', 'brief-mismatch', { draft: listCode, content: listCode.replace('+', '-') + '\n\n' + briefMarker }],
+  ['tabSwap', 'brief-mismatch', { draft: tabCode, content: tabCode.replace('+', '-') + '\n\n' + briefMarker }],
+  ['equivalent columns with changed bytes', 'brief-mismatch', { draft: tabCode, content: '>     total = a + b\n\n' + briefMarker }],
+  ['quoted ordered list operator', 'brief-mismatch', { draft: quotedList, content: quotedList.replace('+', '-') + '\n\n' + briefMarker }],
+  ['invalidHeadingCode', 'brief-mismatch', { draft: 'Заголовок\n' + afterEquals, content: 'Заголовок\n' + afterEqualsWrapped + '\n\n' + briefMarker }],
   ['operatorInNestedExample', 'brief-mismatch', { draft: nestedExample, content: nestedExample.replace('+', '-') + '\n\n' + briefMarker }],
   ['operatorAfterRule', 'brief-mismatch', { draft: afterRule, content: afterRule.replace('+', '-') + '\n\n' + briefMarker }],
   ['operator after a setext heading', 'brief-mismatch', { draft: 'Пример\n===\n    a + b', content: 'Пример\n===\n    a - b\n\n' + briefMarker }],
@@ -691,6 +713,14 @@ for (const [name, code, change] of [
   ['MONO-931 AC2: swapped neighboring UUID', 'brief-mismatch', { draft: relatedDraft, reference: related,
     content: relatedRead.replace(otherId, second.uuid) }],
   ['wrong neighbor URL', 'brief-mismatch', { draft: relatedDraft, reference: related, content: relatedRead.replace(related.url, second.url) }],
+  ['suffixSwap', 'brief-mismatch', { draft: pairDraft, references: [related, longerKey], content: repeatedCard + '0\n\n' + briefMarker }],
+  ['suffixSwapOneRead', 'brief-mismatch', { draft: pairDraft, reference: related, content: repeatedCard + '0\n\n' + briefMarker }],
+  ['suffix on paired card', 'brief-mismatch', { draft: longerKey.id, reference: related, content: pairedCard + '0\n\n' + briefMarker }],
+  ['suffix on target card', 'brief-mismatch', { draft: 'P-MONO-2700', content: '<project id="' + projectId + '" />0\n\n' + briefMarker }],
+  ['wrongPair', 'brief-mismatch', { draft: pairDraft, references: [related, longerKey], content: repeatedCard + '\n\n' + briefMarker }],
+  ['wrongLink', 'brief-mismatch', { draft: linkDraft, reference: related, content: linkRead.replaceAll('23.md', '24.md') + '\n\n' + briefMarker }],
+  ['changed self-link destination', 'brief-mismatch', { draft: linkDraft, reference: related,
+    content: linkRead.replace('http://P-TEST-23', 'http://P-TEST-24') + '\n\n' + briefMarker }],
   ['badCard', 'brief-mismatch', { draft: related.id, reference: related, content: relatedCard.replace(otherId, second.uuid) + '\n\n' + briefMarker }],
   ['historicalCard with foreign UUID', 'brief-mismatch', { draft: relatedCard, reference: related,
     content: relatedCard.replace(otherId, second.uuid) + '\n\n' + briefMarker }],

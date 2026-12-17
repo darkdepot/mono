@@ -5,7 +5,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
-import { text, elided, projectChips, words } from './linear-readback.mjs';
+import { text, elided, normalizedProse, words } from './linear-readback.mjs';
 import { digest, isMain } from './runtime.mjs';
 import { packDefaults, readSettings, roleRoute } from './settings.mjs';
 import { designArtifactNames, designArtifactFingerprint } from './design-artifacts.mjs';
@@ -507,13 +507,18 @@ function projectReferences(files, project) {
 function briefWords(prose, project, refs) {
   // A previous brief may already contain cards. Apply the same proof on both sides.
   const literalCards = [];
-  prose = prose.replace(/<project((?:\s+[\w-]+="[^"<>]*")+)\s*(?:\/\s*>|>[^<>]*<\/project>)/g, (card, attrs) => {
+  const cards = /<project((?:\s+[\w-]+="[^"<>]*")+)\s*(?:\/\s*>|>[^<>]*<\/project>)/g;
+  prose = prose.replace(cards, (card, attrs, offset, source) => {
     const fields = new Map();
     for (const [, key, value] of attrs.matchAll(/([\w-]+)="([^"]*)"/g)) {
       if (fields.has(key)) fail('brief-mismatch');
       fields.set(key, value);
     }
     const id = fields.get('id');
+    // Test the original boundary, before a suffix can turn a proved 17 into 170.
+    if ((id === project.uuid || refs.has(id)) &&
+        (/[\p{L}\p{N}]$/u.test(source.slice(0, offset)) || /^[\p{L}\p{N}]/u.test(source.slice(offset + card.length))))
+      fail('brief-mismatch');
     if (id === project.uuid) return card;
     const ref = refs.get(id);
     if (!ref) {
@@ -526,40 +531,100 @@ function briefWords(prose, project, refs) {
     return ref.id;
   });
   // Word comparison alone would equate a project key with three separate words.
-  const keys = refs.size ? projectChips(prose, project).match(/\bP-[A-Z0-9]+-\d+\b/g) ?? [] : [];
+  const keys = refs.size ? normalizedProse(prose, project).match(/\bP-[A-Z0-9]+-\d+\b/g) ?? [] : [];
   return [words(prose, project), keys, literalCards];
 }
 
-// A deeper quote inside a fence is literal code. Only the opening depth can close it.
-function quotedBlocks(parts) {
-  const result = [];
-  const prefix = /^(?: {0,3}>[ \t]?)+/;
-  let active;
-  for (const part of parts) {
-    const marker = part.fenced ? '' : part.text.match(prefix)?.[0] ?? '';
-    const level = marker.split('>').length - 1;
-    const quoted = part.text.slice(marker.length);
-    if (active) {
-      if (level < active.level) fail('brief-block-invalid');
-      active.lines.push(part.text);
-      if (level === active.level && closesFence(quoted, active.fence)) {
-        result.push({ text: active.lines.join('\n'), fenced: true, level });
-        active = null;
-      }
-      continue;
-    }
-    if (!level) { result.push(part); continue; }
-    const fence = openingFence(quoted)?.[1];
-    if (fence) active = { fence, level, lines: [part.text] };
-    else result.push({ ...part, quoted, level });
-  }
-  if (active) fail('brief-block-invalid');
-  return result;
+// Expand tabs for column measurements only. Fences and indented runs retain the raw lines.
+function layoutLine(raw) {
+  let extra = 0;
+  return raw.replace(/\t/g, (_, offset) => {
+    const width = 4 - (offset + extra) % 4;
+    extra += width - 1;
+    return ' '.repeat(width);
+  });
 }
 
-// Use the approval scanner so a longer archive fence hides any examples inside it.
-// Keep each code block in its original position between runs of Linear-formatted prose.
+const quotePrefix = /^ {0,3}> ?/;
+const listPrefix = /^( {0,3}(?:[*+-]|\d{1,9}[.)]))( +|$)/;
+const thematicRule = /^ {0,3}([*_-])(?: *\1){2,} *\r?$/;
+
+// Container prefixes are relative to the enclosing list or quote. Inside a fence
+// consume only its opening containers: deeper quote and list markers are code.
+function briefBlocks(lines) {
+  const parts = [], containers = [];
+  let fence, paragraph = false, indented;
+  for (const raw of lines) {
+    let line = layoutLine(raw);
+    let depth = 0;
+    for (const prefix of containers) {
+      if (prefix === quotePrefix) {
+        if (!quotePrefix.test(line)) break;
+        line = line.replace(quotePrefix, '');
+      } else {
+        if (!line.startsWith(prefix) && line.trim()) break;
+        line = line.slice(prefix.length);
+      }
+      depth++;
+    }
+    if (fence) {
+      if (depth !== containers.length) fail('brief-block-invalid');
+      if (closesFence(line, fence.mark)) {
+        parts.push({ text: [...fence.lines, raw].join('\n'), fenced: true });
+        fence = null;
+      } else fence.lines.push(raw);
+      continue;
+    }
+
+    let changed = depth !== containers.length;
+    containers.length = depth;
+    while (quotePrefix.test(line) || (listPrefix.test(line) && !thematicRule.test(line))) {
+      const list = line.match(listPrefix);
+      if (list) {
+        const width = list[1].length + (list[2].length > 4 ? 1 : list[2].length || 1);
+        containers.push(' '.repeat(width));
+        line = line.slice(width);
+      } else {
+        containers.push(quotePrefix);
+        line = line.replace(quotePrefix, '');
+      }
+      changed = true;
+    }
+    if (changed) { paragraph = false; indented = null; }
+    if (!line.trim()) {
+      paragraph = false;
+      parts.push({ text: raw });
+      continue;
+    }
+
+    const open = openingFence(line);
+    if (open) {
+      fence = { mark: open[1], lines: [raw] };
+      paragraph = false;
+      indented = null;
+    } else if (!paragraph && line.startsWith('    ')) {
+      // Preserve internal blank lines, but leave trailing separators outside code.
+      if (indented) {
+        for (const blank of parts.splice(indented.end)) indented.text += '\n' + blank.text;
+        indented.text += '\n' + raw;
+      }
+      else {
+        indented = { text: raw, fenced: true, end: parts.length + 1 };
+        parts.push(indented);
+      }
+    } else {
+      indented = null;
+      const underline = paragraph && /^ {0,3}(?:=+|-+) *\r?$/.test(line);
+      paragraph = !underline && !thematicRule.test(line) && !/^ {0,3}#{1,6}(?: |\r?$)/.test(line);
+      parts.push({ text: raw });
+    }
+  }
+  if (fence) fail('brief-block-invalid');
+  return parts;
+}
+
 function briefParts(value, project, required, refs) {
+  // Record and trace must agree on the top-level binding before comparing Markdown.
   let parts;
   try { parts = blocks(value); } catch { fail('brief-block-invalid'); }
   while (parts.length && !parts.at(-1).text.trim()) parts.pop();
@@ -574,33 +639,15 @@ function briefParts(value, project, required, refs) {
     if (binding.project !== project.uuid) fail('brief-block-project');
   }
   if (!parts.some(part => part.text.trim())) fail(required ? 'brief-empty' : 'brief-draft-empty');
-  parts = quotedBlocks(parts);
   const result = [], prose = [];
   const flush = () => {
     result.push(briefWords(prose.join('\n'), project, refs));
     prose.length = 0;
   };
-  const indented = line => /^(?: {4}| {0,3}\t)/.test(line);
-  const line = part => part.quoted ?? part.text;
-  const heading = /^ {0,3}(?:#{1,6}(?:[ \t]|\r?$)|(?:=+|-+)[ \t]*\r?$)/;
-  const rule = /^ {0,3}([*_-])(?:[ \t]*\1){2,}[ \t]*\r?$/;
-  for (let i = 0; i < parts.length; i++) {
-    const part = parts[i], prev = parts[i - 1];
-    const boundary = !prev || prev.fenced || prev.level !== part.level || !line(prev).trim() ||
-      heading.test(line(prev)) || rule.test(line(prev));
-    if (!part.fenced && !(boundary && line(part).trim() && indented(line(part)))) { prose.push(part.text); continue; }
-    const start = i;
-    if (!part.fenced) {
-      // Blank lines inside indented code belong to the block, trailing separators do not.
-      for (let j = i + 1; j < parts.length && !parts[j].fenced; j++) {
-        if (part.level !== parts[j].level) break;
-        if (!line(parts[j]).trim()) continue;
-        if (!indented(line(parts[j]))) break;
-        i = j;
-      }
-    }
+  for (const part of briefBlocks(parts.flatMap(part => part.text.split('\n')))) {
+    if (!part.fenced) { prose.push(part.text); continue; }
     flush();
-    result.push(parts.slice(start, i + 1).map(p => p.text).join('\n'));
+    result.push(part.text);
   }
   flush();
   return result;
