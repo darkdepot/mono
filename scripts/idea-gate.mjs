@@ -533,7 +533,7 @@ function briefWords(prose, project, refs) {
   if (!refs.size) return [words(prose, project), literalCards];
   // Preserve each key between its neighboring runs of words after link normalization.
   const normalized = normalizedProse(prose, project);
-  const runs = normalized.split(/\b(P-[A-Z0-9]+-\d+)\b/g);
+  const runs = normalized.split(/(?<![\p{L}\p{N}])(P-[A-Z0-9]+-\d+)(?![\p{L}\p{N}])/gu);
   const positions = runs.map((run, i) => i % 2 ? run : wordTokens(run).length);
   return [wordTokens(normalized), positions, literalCards];
 }
@@ -558,7 +558,7 @@ function listStart(line, paragraph) {
   if (!list || thematicRule.test(line)) return null;
   // Only a nonempty item, numbered 1 for an ordered list, interrupts prose.
   const marker = list[1].trim();
-  if (paragraph && (!line.slice(list[0].length).trim() || (marker.length > 1 && !/^1[.)]$/.test(marker)))) return null;
+  if (paragraph && (!line.slice(list[0].length).trim() || (marker.length > 1 && Number(marker.slice(0, -1)) !== 1))) return null;
   return list;
 }
 
@@ -597,9 +597,12 @@ function briefBlocks(lines) {
       continue;
     }
     containers.length = depth;
+    let lastBullet = -1;
     while (true) {
       const list = listStart(line, paragraph && !changed);
       if (list) {
+        const marker = list[1].trim();
+        if (marker.length === 1) lastBullet = raw.indexOf(marker, lastBullet + 1);
         const width = list[1].length + (list[2].length > 4 ? 1 : list[2].length || 1);
         containers.push(' '.repeat(width));
         line = line.slice(width);
@@ -616,12 +619,12 @@ function briefBlocks(lines) {
       continue;
     }
 
+    // Normalize only list bullets consumed above, never operators in the code itself.
+    const codeLine = lastBullet < 0 ? raw :
+      raw.slice(0, lastBullet + 1).replace(/[-+*]/g, '*') + raw.slice(lastBullet + 1);
     const open = openingFence(line);
     if (open) {
-      // Linear can reformat a bullet on the opening line. The fence starts after it.
-      const start = raw.indexOf(open[1]);
-      const prefix = raw.slice(0, start).replace(/[-+*]/g, '*');
-      fence = { mark: open[1], lines: [prefix + raw.slice(start)] };
+      fence = { mark: open[1], lines: [codeLine] };
       paragraph = false;
       indented = null;
     } else if (!paragraph && line.startsWith('    ')) {
@@ -630,7 +633,7 @@ function briefBlocks(lines) {
         for (const blank of parts.splice(indented.end)) indented.text += '\n' + blank.text;
         indented.text += '\n' + raw;
       } else {
-        indented = { text: raw, fenced: true, end: parts.length + 1 };
+        indented = { text: codeLine, fenced: true, end: parts.length + 1 };
         parts.push(indented);
       }
     } else {

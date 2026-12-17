@@ -604,6 +604,9 @@ const lazyList = '- Пример\nпродолжение\n    ~~~js\n    total =
 const numberedProse = 'Данные для варианта\n2. Пример расчёта\n\n    total = a + b';
 const openingItem = '-   ~~~js\n    total = a + b\n    ~~~';
 const positionDraft = 'Ссылка P-TEST-17, подпись P TEST 17';
+const emphasized = 'Ссылка _P-TEST-17_, подпись _P TEST 17_';
+const zeroPadded = 'Данные\n01. Пример\n    ~~~js\n    total = a + b\n    ~~~';
+const indentedItem = '-     total = a + b';
 const afterEquals = '===\n    [описание](README.md)';
 const afterEqualsWrapped = '===\n    [описание](<README.md>)';
 
@@ -629,6 +632,9 @@ for (const [name, draft, read, references = []] of [
   ['number inside a paragraph', numberedProse, numberedProse],
   ['marker on opening line', openingItem, openingItem.replace('-   ~~~', '*   ~~~')],
   ['card at the original position', positionDraft, 'Ссылка ' + relatedCard + ', подпись P TEST 17', [related]],
+  ['emphasized card', emphasized, 'Ссылка _' + relatedCard + '_, подпись _P TEST 17_', [related]],
+  ['zero-padded item', zeroPadded, zeroPadded],
+  ['indented item bullet', indentedItem, '*     total = a + b'],
   ['list marker outside code', listCode, listCode.replace('- Пример', '* Пример')],
   ['tabIntact', tabCode, tabCode],
   ['exactQuote', nestedExample, nestedExample],
@@ -706,6 +712,10 @@ for (const [name, code, change] of [
     content: openingItem.replace('-   ~~~', '*   ~~~').replace('+', '-') + '\n\n' + briefMarker }],
   ['moved card in prose', 'brief-mismatch', { draft: positionDraft, reference: related,
     content: 'Ссылка P TEST 17, подпись ' + relatedCard + '\n\n' + briefMarker }],
+  ['moved emphasized card', 'brief-mismatch', { draft: emphasized, reference: related,
+    content: 'Ссылка _P TEST 17_, подпись _' + relatedCard + '_\n\n' + briefMarker }],
+  ['zero-padded item operator', 'brief-mismatch', { draft: zeroPadded, content: zeroPadded.replace('+', '-') + '\n\n' + briefMarker }],
+  ['indented item operator', 'brief-mismatch', { draft: indentedItem, content: '*     total = a - b\n\n' + briefMarker }],
   ['invalidHeadingCode', 'brief-mismatch', { draft: 'Заголовок\n' + afterEquals, content: 'Заголовок\n' + afterEqualsWrapped + '\n\n' + briefMarker }],
   ['operatorInNestedExample', 'brief-mismatch', { draft: nestedExample, content: nestedExample.replace('+', '-') + '\n\n' + briefMarker }],
   ['operatorAfterRule', 'brief-mismatch', { draft: afterRule, content: afterRule.replace('+', '-') + '\n\n' + briefMarker }],
