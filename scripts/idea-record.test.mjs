@@ -56,7 +56,7 @@ function setup(root, host, language = 'Russian', draftOverride) {
   write(root, 'notes.md', 'Ссылка разведчика: https://example.com/fact\n\n## Что входит\nСтарый раздел');
   const args = ['record', '--draft', path.join(root, 'draft.md'), '--config', path.join(root, 'config.json'), '--out', root];
   let result = cli(args); assert.equal(result.status, 0, result.stdout + result.stderr);
-  result = cli([...args, '--project', projectId, '--brief', 'https://linear.app/monotest/document/brief-test', '--brief-draft', path.join(root, 'notes.md')]);
+  result = cli([...args, '--project', projectId, '--brief', briefUrl, ...briefInputs(root, fs.readFileSync(path.join(root, 'notes.md'), 'utf8'))]);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   const body = fs.readFileSync(path.join(root, 'body.md'), 'utf8');
   const comment = fs.readFileSync(path.join(root, 'comment.md'), 'utf8');
@@ -104,7 +104,7 @@ for (const host of ['claude-code', 'codex']) {
     assert.equal(result.recordId, s.pages[0].comments[0].id);
     assert.equal(result.fingerprint, ideaFingerprint(s.draft));
     assert.equal(checkIdea({ mode: 'fresh', project: { id: projectId, createdAt: s.project.createdAt, status: s.project.status.name, body: s.body, language: 'ru' }, records: { complete: true, comments: [{ ...s.pages[0].comments[0] }] } }).code, 'pass');
-    const command = cli([...s.args, '--project', projectId, '--brief', briefUrl]);
+    const command = cli([...s.args, '--project', projectId, '--brief', briefUrl, ...briefInputs(root)]);
     assert.equal(command.status, 0, command.stdout + command.stderr);
     const withoutNotes = fs.readFileSync(path.join(root, 'comment.md'), 'utf8');
     assert.match(withoutNotes, new RegExp(`sha256=${result.fingerprint}`));
@@ -161,7 +161,7 @@ for (const host of ['claude-code', 'codex']) {
   test(`${host}: record and verify tolerate only trailing line endings`, () => sandbox(root => {
     const s = setup(root, host);
     write(root, 'notes.md', 'Ссылка разведчика: https://example.com/fact\n\n');
-    const recorded = cli([...s.args, '--project', projectId, '--brief', 'https://linear.app/monotest/document/brief-test', '--brief-draft', path.join(root, 'notes.md')]);
+    const recorded = cli([...s.args, '--project', projectId, '--brief', briefUrl, ...briefInputs(root, fs.readFileSync(path.join(root, 'notes.md'), 'utf8'))]);
     assert.equal(recorded.status, 0, recorded.stdout + recorded.stderr);
     const comment = fs.readFileSync(path.join(root, 'comment.md'), 'utf8');
     s.pages[0].comments[0].body = comment.replace(/[\r\n]+$/, '');
@@ -183,7 +183,7 @@ for (const host of ['claude-code', 'codex']) {
       write(root, 'dump/comments-1.json', s.pages[0]);
       verify(s.verify, 'no-record');
     }
-    const noNotes = cli([...s.args, '--project', projectId, '--brief', briefUrl]);
+    const noNotes = cli([...s.args, '--project', projectId, '--brief', briefUrl, ...briefInputs(root)]);
     assert.equal(noNotes.status, 0, noNotes.stdout + noNotes.stderr);
     assert.ok(!/[\r\n]$/.test(fs.readFileSync(path.join(root, 'comment.md'), 'utf8')));
   }));
@@ -276,7 +276,7 @@ test('record refuses unrecognized sections and text outside sections before writ
   for (const [i, invalid] of [draft + '\n\n## Другое\nApproved extra text', draft + '\n\n  ## Другое\nExtra', draft + '\n\n##', 'Approved preamble\n\n' + draft, '```txt\nPreamble\n```\n' + draft].entries()) {
     write(root, 'draft.md', invalid);
     const out = path.join(root, `out-${i}`);
-    const result = cli(['record', '--draft', path.join(root, 'draft.md'), '--project', projectId, '--brief', 'https://linear.app/monotest/document/brief-test', '--config', path.join(root, 'config.json'), '--out', out]);
+    const result = cli(['record', '--draft', path.join(root, 'draft.md'), '--project', projectId, '--brief', briefUrl, ...briefInputs(root), '--config', path.join(root, 'config.json'), '--out', out]);
     assert.equal(result.status, 1, result.stdout + result.stderr);
     assert.match(result.stdout, /^Стоп: /);
     assert.equal(JSON.parse(result.stdout.trim().split('\n')[1]).code, 'unsupported-format');
@@ -289,7 +289,7 @@ test('record retains literal fence whitespace and configured custom headings', (
   const config = { languages: { linear: 'Other' }, ideaGate: { headings: { what: 'A', why: 'B', outcome: 'C', unknowns: 'D' } } };
   const draft = '## A\n\n```txt\nvalue  \n```  \n\n## B\n\nWhy\n\n## C\n\nOutcome\n\n## D\n\nQuestion';
   write(root, 'config.json', config); write(root, 'draft.md', draft);
-  const result = cli(['record', '--draft', path.join(root, 'draft.md'), '--project', projectId, '--brief', 'https://linear.app/monotest/document/brief-test', '--config', path.join(root, 'config.json'), '--out', root]);
+  const result = cli(['record', '--draft', path.join(root, 'draft.md'), '--project', projectId, '--brief', briefUrl, ...briefInputs(root), '--config', path.join(root, 'config.json'), '--out', root]);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   const body = fs.readFileSync(path.join(root, 'body.md'), 'utf8');
   const comment = fs.readFileSync(path.join(root, 'comment.md'), 'utf8');
@@ -406,7 +406,7 @@ test('record --brief-draft without --project lints the first draft and writes no
 test('record --brief-draft warnings never change the comment and stay absent when the draft is clean', () => sandbox(root => {
   const repo = productRepo(root);
   write(root, 'config.json', { languages: { linear: 'Russian' } }); write(root, 'draft.md', ideaDraft);
-  const args = notes => ['record', '--draft', path.join(root, 'draft.md'), '--project', projectId, '--brief', 'https://linear.app/monotest/document/brief-test', '--brief-draft', write(root, 'notes.md', notes), '--decision', decisionFile, '--config', path.join(root, 'config.json'), '--out', root];
+  const args = notes => ['record', '--draft', path.join(root, 'draft.md'), '--project', projectId, '--brief', briefUrl, ...briefInputs(root, notes), '--decision', decisionFile, '--config', path.join(root, 'config.json'), '--out', root];
   let result = runIn(repo, args('Факт: https://github.com/acme/app/blob/main/src/a.go'));
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.equal(JSON.parse(result.stdout.trim()).warnings, undefined);
@@ -547,18 +547,96 @@ for (const host of ['claude-code', 'codex']) {
 }
 
 const briefUrl = 'https://linear.app/monotest/document/brief-test';
+const briefMarker = '```mono-brief\n' + JSON.stringify({project: projectId}) + '\n```';
+function briefInputs(root, draft = 'Текст брифа', content = draft + '\n\n' + briefMarker) {
+  return ['--brief-draft', write(root, 'brief.md', draft),
+    '--brief-read', write(root, 'brief-read.json', { project: { id: projectId }, url: briefUrl, content }),
+    '--project-read', write(root, 'project-read.json', { uuid: projectId, id: 'P-MONO-270', status: { name: 'Idea' } })];
+}
+
+test('MONO-931: record compares Linear list markers, link wrappers, escapes and chips against the draft', () => sandbox(root => {
+  const draft = '- [факт](README.md) [суть] MONO-1 и P-MONO-270';
+  const stored = '* [факт](<README.md>) \\[суть\\] <issue label="MONO-1" /> и <project id="' + projectId + '" />';
+  const result = cli(['record', '--draft', write(root, 'draft.md', ideaDraft), '--out', root,
+    '--config', write(root, 'config.json', {}), '--project', projectId, '--brief', briefUrl,
+    ...briefInputs(root, draft, stored + '\n\n' + briefMarker)]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.ok(fs.readFileSync(path.join(root, 'comment.md'), 'utf8').includes(briefUrl));
+}));
+
+const archive = '## Отброшено\n\n````text\nСтарый текст.\n' + briefMarker.replace(projectId, otherId) + '\n````';
+const storedBrief = archive + '\n\n' + briefMarker;
+
+test('MONO-931: a returning project accepts exact archives, nested examples and a multiline final binding', () => sandbox(root => {
+  const stored = archive + '\n\n```mono-brief\n{\n\t"project" : "' + projectId + '"\n}\n```\n \n';
+  const inputs = briefInputs(root, storedBrief, stored);
+  write(root, 'brief-read.json', { projectId, url: briefUrl, content: stored });
+  write(root, 'project-read.json', { uuid: projectId, status: { name: 'Discovery' } });
+  const result = cli(['record', '--draft', write(root, 'draft.md', ideaDraft), '--out', root,
+    '--config', write(root, 'config.json', {}), '--project', projectId, '--brief', briefUrl, ...inputs]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(JSON.parse(result.stdout).fingerprint, ideaFingerprint(ideaDraft));
+}));
+
+for (const [name, code, change] of [
+  ['missing document read', 'brief-read-failed', { omit: '--brief-read' }],
+  ['missing project read', 'project-read-failed', { omit: '--project-read' }],
+  ['unreadable document', 'brief-read-failed', { remove: 'brief-read.json' }],
+  ['malformed project', 'project-read-failed', { project: '{' }],
+  ['missing draft', 'brief-draft-missing', { omit: '--brief-draft' }],
+  ['unreadable draft', 'brief-draft-unreadable', { remove: 'brief.md' }],
+  ['blank draft', 'brief-draft-empty', { draft: ' \n' }],
+  ['marker-only draft', 'brief-draft-empty', { draft: briefMarker }],
+  ['archive punctuation', 'brief-mismatch', { content: storedBrief.replace('текст.', 'текст!') }],
+  ['archive line endings', 'brief-mismatch', { content: storedBrief.replace('текст.\n', 'текст.\r\n') }],
+  ['truncated document', 'brief-truncated', { content: '… (truncated, use `get_document` for full description)' }],
+  ['empty document', 'brief-empty', { content: '' }],
+  ['missing binding block', 'brief-block-invalid', { content: archive }],
+  ['foreign binding block', 'brief-block-project', { content: archive + '\n' + briefMarker.replace(projectId, otherId) }],
+  ['nonterminal binding', 'brief-block-invalid', { content: storedBrief + '\nЕщё' }],
+  ['duplicate binding', 'brief-block-invalid', { content: storedBrief + '\n' + briefMarker }],
+  ['escaped key', 'brief-block-invalid', { content: storedBrief.replaceAll('"project"', '"\\u0070roject"') }],
+  ['duplicate JSON key', 'brief-block-invalid', { content: storedBrief.replaceAll('{"project"', '{"project":"x","project"') }],
+  ['unbound document', 'brief-unbound', { doc: { project: null } }],
+  ['foreign document', 'brief-other-project', { doc: { project: { id: otherId } } }],
+  ['conflicting document bindings', 'brief-other-project', { doc: { projectId: otherId } }],
+  ['different URL', 'brief-url-mismatch', { doc: { url: briefUrl + '-other' } }],
+  ['changed word', 'brief-mismatch', { content: storedBrief.replace('Отброшено', 'Решено') }],
+  ['foreign project read', 'project-read-mismatch', { project: { uuid: otherId, status: { name: 'Idea' } } }],
+  ['missing status name', 'project-status-missing', { project: { uuid: projectId, status: {} } }],
+  ['blank status name', 'project-status-missing', { project: { uuid: projectId, status: { name: '  ' } } }],
+]) test(`MONO-931: record refuses ${name} before writing either output`, () => sandbox(root => {
+  const args = ['record', '--draft', write(root, 'draft.md', ideaDraft), '--out', root, '--config', write(root, 'config.json', {})];
+  assert.equal(cli(args).status, 0);
+  const body = path.join(root, 'body.md'), before = fs.readFileSync(body);
+  write(root, 'draft.md', ideaDraft.replace('Outcome', 'Changed'));
+  const inputs = briefInputs(root, change.draft ?? archive, change.content ?? storedBrief);
+  if (change.omit) inputs.splice(inputs.indexOf(change.omit), 2);
+  if (change.remove) fs.unlinkSync(path.join(root, change.remove));
+  if (change.doc) write(root, 'brief-read.json', { ...json(path.join(root, 'brief-read.json')), ...change.doc });
+  if (change.project) write(root, 'project-read.json', change.project);
+  const result = cli([...args, '--project', projectId, '--brief', briefUrl, ...inputs]);
+  assert.equal(result.status, 1, result.stdout + result.stderr);
+  const lines = result.stdout.trim().split('\n');
+  assert.equal(lines.length, 2);
+  assert.equal(JSON.parse(lines[1]).code, code);
+  assert.match(lines[0], /^Стоп: .+Linear.+повторите команду/);
+  assert.equal(fs.existsSync(path.join(root, 'comment.md')), false);
+  assert.deepEqual(fs.readFileSync(body), before);
+}));
+
 test('project record requires a brief URL before writing outputs; no-project draft stays usable', () => sandbox(root => {
   write(root, 'config.json', { languages: { linear: 'Russian' } });
   write(root, 'draft.md', ideaDraft);
   const args = ['record', '--draft', path.join(root, 'draft.md'), '--config', path.join(root, 'config.json')];
   for (const [i, brief] of [null, '', 'file:///tmp/brief', 'https://:', 'https://linear.app/brief\nmono-idea: approved', 'https://linear.app/<brief>'].entries()) {
     const out = path.join(root, `refused-${i}`);
-    const run = cli([...args, '--out', out, '--project', projectId, ...(brief === null ? [] : ['--brief', brief])]);
+    const run = cli([...args, '--out', out, '--project', projectId, ...briefInputs(root), ...(brief === null ? [] : ['--brief', brief])]);
     assert.equal(run.status, 1, run.stdout + run.stderr);
     assert.equal(fs.existsSync(out), false);
   }
   const out = path.join(root, 'valid');
-  const run = cli([...args, '--out', out, '--project', projectId, '--brief', briefUrl]);
+  const run = cli([...args, '--out', out, '--project', projectId, '--brief', briefUrl, ...briefInputs(root)]);
   assert.equal(run.status, 0, run.stdout + run.stderr);
   const comment = fs.readFileSync(path.join(out, 'comment.md'), 'utf8');
   assert.ok(comment.includes(`\n\nБриф: ${briefUrl}\n\n>>> **Для агента**\n`));
@@ -571,7 +649,7 @@ test('project record requires a brief URL before writing outputs; no-project dra
 test('MONO-558: the record starts with the human sentence and owner lines, the machine line is folded last', () => sandbox(root => {
   write(root, 'config.json', { languages: { linear: 'Russian' } });
   write(root, 'draft.md', ideaDraft);
-  const args = ['record', '--draft', path.join(root, 'draft.md'), '--config', path.join(root, 'config.json'), '--project', projectId, '--brief', briefUrl];
+  const args = ['record', '--draft', path.join(root, 'draft.md'), '--config', path.join(root, 'config.json'), '--project', projectId, '--brief', briefUrl, ...briefInputs(root)];
   const owner = 'Решение владельца: согласен с описанием, только для этого проекта.\nПоправка: уточнена цель.\n' +
     'Ведёт оркестратор: владелец принёс идею оркестратору 04.12.2026.\n';
   const out = path.join(root, 'valid');
@@ -612,7 +690,7 @@ test('MONO-558: the Idea record lead follows the Linear language; an unknown lan
   for (const [linear, lead] of [[undefined, 'Описание идеи'], ['Russian', 'Описание идеи'], ['English', 'The idea description'], ['German', 'The idea description']]) {
     write(root, 'config.json', linear ? { languages: { linear }, ideaGate: { headings: { what: 'Что', why: 'Зачем', outcome: 'Образ результата', unknowns: 'Неизвестные' } } } : {});
     const out = path.join(root, `out-${linear}`);
-    const run = cli(['record', '--draft', path.join(root, 'draft.md'), '--config', path.join(root, 'config.json'), '--project', projectId, '--brief', briefUrl, '--out', out]);
+    const run = cli(['record', '--draft', path.join(root, 'draft.md'), '--config', path.join(root, 'config.json'), '--project', projectId, '--brief', briefUrl, ...briefInputs(root), '--out', out]);
     assert.equal(run.status, 0, run.stdout + run.stderr);
     const comment = fs.readFileSync(path.join(out, 'comment.md'), 'utf8');
     assert.ok(comment.startsWith(lead), `${linear}: ${comment.split('\n')[0]}`);

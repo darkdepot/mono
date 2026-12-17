@@ -4,6 +4,8 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { isDeepStrictEqual } from 'node:util';
+import { text, elided, words } from './linear-readback.mjs';
 import { digest, isMain } from './runtime.mjs';
 import { packDefaults, readSettings, roleRoute } from './settings.mjs';
 import { designArtifactNames, designArtifactFingerprint } from './design-artifacts.mjs';
@@ -441,10 +443,81 @@ function ownerLines(text) {
   return lines.join('\n');
 }
 
+const BRIEF_ERRORS = {
+  'brief-draft-missing': 'нужен исходный черновик --brief-draft',
+  'brief-draft-unreadable': 'не удалось прочитать --brief-draft',
+  'brief-draft-empty': 'в brief.md нет текста брифа',
+  'brief-read-failed': 'нет полного ответа get_document в --brief-read или файл не читается',
+  'project-read-failed': 'нет полного ответа get_project в --project-read или файл не читается',
+  'brief-empty': 'в ответе get_document нет текста брифа',
+  'brief-truncated': 'Linear вернул сокращённый текст брифа',
+  'brief-block-invalid': 'нужен единственный блок mono-brief в конце брифа',
+  'brief-block-project': 'UUID в блоке mono-brief не совпадает с --project',
+  'brief-unbound': 'документ не привязан к проекту',
+  'brief-other-project': 'документ привязан к другому проекту',
+  'brief-url-mismatch': 'ссылка на документ не совпадает с --brief',
+  'brief-mismatch': 'текст или блок кода отличается от brief.md',
+  'project-read-mismatch': 'UUID из get_project не совпадает с --project',
+  'project-status-missing': 'в ответе get_project нет названия статуса',
+};
+
+function readResponse(file, code) {
+  let value;
+  try { value = readJson(file); } catch { fail(code); }
+  if (!object(value)) fail(code);
+  return value;
+}
+
+// Use the approval scanner so a longer archive fence hides any examples inside it.
+// Keep each fence in its original position between runs of Linear-formatted prose.
+function briefParts(value, project, required) {
+  let parts;
+  try { parts = blocks(value); } catch { fail('brief-block-invalid'); }
+  while (parts.length && !parts.at(-1).text.trim()) parts.pop();
+  const markers = parts.filter(part => part.info === 'mono-brief');
+  if (required || markers.length) {
+    if (markers.length !== 1 || parts.pop() !== markers[0]) fail('brief-block-invalid');
+    const content = markers[0].content;
+    let binding;
+    try { binding = JSON.parse(content); } catch { fail('brief-block-invalid'); }
+    if (!uuid(binding?.project) || content.replace(/[ \t\r\n]/g, '') !== JSON.stringify({ project: binding.project }))
+      fail('brief-block-invalid');
+    if (binding.project !== project.uuid) fail('brief-block-project');
+  }
+  if (!parts.some(part => part.text.trim())) fail(required ? 'brief-empty' : 'brief-draft-empty');
+  const result = [], prose = [];
+  for (const part of parts) {
+    if (!part.fenced) { prose.push(part.text); continue; }
+    result.push(words(prose.join('\n'), project), part.text);
+    prose.length = 0;
+  }
+  result.push(words(prose.join('\n'), project));
+  return result;
+}
+
+function checkedBrief(options) {
+  if (!options['--brief-draft']) fail('brief-draft-missing');
+  let draft;
+  try { draft = fs.readFileSync(options['--brief-draft'], 'utf8'); } catch { fail('brief-draft-unreadable'); }
+  const doc = readResponse(options['--brief-read'], 'brief-read-failed');
+  const project = readResponse(options['--project-read'], 'project-read-failed');
+  if (project.uuid !== options['--project']) fail('project-read-mismatch');
+  if (!text(project.status?.name)) fail('project-status-missing');
+  if (!text(doc.content)) fail('brief-empty');
+  if (elided(doc.content.trimEnd())) fail('brief-truncated');
+  const binding = doc.project?.id ?? doc.projectId;
+  if (!binding) fail('brief-unbound');
+  if (binding !== project.uuid || (doc.projectId != null && doc.projectId !== project.uuid)) fail('brief-other-project');
+  if (doc.url !== options['--brief']) fail('brief-url-mismatch');
+  if (!isDeepStrictEqual(briefParts(draft, project, false), briefParts(doc.content, project, true))) fail('brief-mismatch');
+  return draft;
+}
+
 function recordIdea(options, config) {
   if (!options['--draft'] || !options['--out'] || !options['--config']) fail('read-failed');
   const draft = fs.readFileSync(options['--draft'], 'utf8'), headings = configuredHeadings(config);
-  const briefDraft = options['--brief-draft'] ? fs.readFileSync(options['--brief-draft'], 'utf8') : '';
+  let briefDraft;
+  if (!('--project' in options) && options['--brief-draft']) briefDraft = fs.readFileSync(options['--brief-draft'], 'utf8');
   const found = sections(draft, headings, true, true), fingerprint = ideaFingerprint(draft, headings);
   const body = KEYS.slice(0, 3).map(key => {
     const content = [...found[key]];
@@ -452,9 +525,10 @@ function recordIdea(options, config) {
     return `## ${headings[key]}\n${content.map(block => block.text).join('\n')}`;
   }).join('\n\n') + '\n';
   let comment;
-  if (options['--project']) {
+  if ('--project' in options) {
     const brief = options['--brief'];
     if (!uuid(options['--project']) || !/^https:\/\/[^\s<>()`]+$/u.test(brief ?? '') || !new URL(brief).hostname) fail('read-failed');
+    briefDraft = checkedBrief(options);
     // Without --decision (a session still on the older record steps) the owner's lines are not in the file.
     const decision = options['--decision'] ? `${ownerLines(fs.readFileSync(options['--decision'], 'utf8'))}\n\n` : '';
     const runs = [...draft.matchAll(/`+/g)].map(match => match[0].length);
@@ -793,7 +867,7 @@ function authoringMain(argv) {
   const command = argv.shift(), options = {};
   let result;
   try {
-    const allowed = { record: ['--project', '--draft', '--brief', '--brief-draft', '--decision', '--config', '--out'],
+    const allowed = { record: ['--project', '--draft', '--brief', '--brief-draft', '--brief-read', '--project-read', '--decision', '--config', '--out'],
       verify: ['--project', '--dump', '--expect', '--config'], helper: ['--host', '--config'] }[command];
     while (argv.length) {
       const key = argv.shift();
@@ -812,12 +886,14 @@ function authoringMain(argv) {
     }
     result = verifyDump(options, config);
   } catch (error) {
-    result = verdict(['bad-since', 'other-project', 'bad-record', 'missing-heading', 'duplicate-heading', 'unsupported-format'].includes(error.code)
+    const briefError = command === 'record' && Object.hasOwn(BRIEF_ERRORS, error.code);
+    result = verdict(briefError || ['bad-since', 'other-project', 'bad-record', 'missing-heading', 'duplicate-heading', 'unsupported-format'].includes(error.code)
       ? error.code : 'read-failed', options['--project'] ?? null);
   }
   const pass = result.code === 'pass';
   if (['record', 'verify'].includes(command)) {
     console.log(pass ? 'Готово' : result.code === 'stale' ? 'Нужно новое утверждение: тело проекта изменилось; покажите владельцу текущую версию'
+      : BRIEF_ERRORS[result.code] ? `Стоп: ${BRIEF_ERRORS[result.code]}. Прочитайте бриф и проект из Linear заново после записи и повторите команду.`
       : `Стоп: ${VERIFY_REASONS[result.code] ?? VERIFY_REASONS['read-failed']}`);
     console.log(JSON.stringify(result));
   } else console.log(`idea-gate: fail: ${result.code} project=${result.projectId}`);
@@ -975,7 +1051,8 @@ function researchDraftMain(argv) {
 
 function main(argv) {
   if (argv.length === 1 && argv[0] === '--help') {
-    console.log(`Usage: idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR [--project UUID --brief URL] [--brief-draft FILE]
+    console.log(`Usage: idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR [--brief-draft FILE]
+       idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR --project UUID --brief URL --brief-draft FILE --brief-read FILE --project-read FILE [--decision FILE]
        idea-gate.mjs verify --project UUID --dump DIR --expect COMMENT --config CONFIG
        idea-gate.mjs helper --host claude-code|codex [--config CONFIG]
        idea-gate.mjs check --mode fresh --dump DIR --config CONFIG
@@ -1001,7 +1078,8 @@ Only the fields the script reads are needed: project uuid, createdAt, status.nam
 per page comments, hasNextPage, cursor; per comment id, createdAt, updatedAt and body.
 verify accepts comments without body (they cannot match --expect); check --dump needs every body.
 record refuses unrecognized sections or text outside the four sections before writing files.
-With --project, --brief requires an HTTPS document URL; the comment links the Brief instead of notes.
+With --project, supply the HTTPS Brief URL, original draft and full get_document and get_project JSON responses.
+The comment links the Brief instead of notes.
 record --brief-draft (with or without --project) adds advisory "warnings" for long dashes and
 repository paths that do not exist: blob/tree links on the branch they name (local or origin/),
 backticked paths in the checkout holding the current directory. Outside a checkout, drafts with

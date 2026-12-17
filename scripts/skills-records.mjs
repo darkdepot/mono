@@ -18,11 +18,11 @@ import { nativeRecords, resultFor, callInput, unsavedResult } from './skills-rec
 import { windowRole, windowPolicy, correctedVersion, isOwnerWindow, anchored, checkAnchors, checkDecision, checkParaphrase, quotes, DECISION_PREFIX } from './skills-owner.mjs';
 import { checkRubric, rubricDigest } from './skills-rubric.mjs';
 import { stageDriverTool, permittedStages, dialogueMode, testedVersion } from './skills-stage-driver.mjs';
+import { text, elided, projectChips, words } from './linear-readback.mjs';
 import { latestApproval, latestDesignApproval, approvalBlocks } from './idea-gate.mjs';
 
 const read=file=>JSON.parse(fs.readFileSync(file,'utf8'));
 const rawRead=file=>{try{return unwrap(read(file));}catch(error){missing(error.code==='ENOENT'?`incomplete dump: missing ${path.basename(file)}`:`error MCP dump: ${file}`);}};
-const text=value=>typeof value==='string'&&value.trim().length>0;
 const ownUrl=url=>typeof url==='string'&&url.startsWith('https://linear.app/monotest/');
 const idOf=row=>row?.uuid??row?.id;
 const bodyOf=row=>row?.body??row?.content??row?.description;
@@ -79,15 +79,9 @@ const identityValues=value=>typeof value==='string'?[value]:[value?.id,value?.na
 const sameIdentity=(wanted,actual)=>wanted?.id&&actual?.id
  ?wanted.id===actual.id
  :identityValues(actual).some(value=>identityValues(wanted).includes(value));
-// Only the project identity from the bound dump can turn a rendered chip into a key.
-function projectChips(value,project){
- if(!text(project?.uuid)||!text(project.id)||project.id===project.uuid)return value;
- return value.replace(/<project((?:\s+[\w-]+="[^"<>]*")+)\s*(?:\/\s*>|>[^<>]*<\/project>)/g,
-  (all,attrs)=>attrs.match(/(?:^|\s)id="([^"]+)"/)?.[1]===project.uuid?project.id:all);
-}
 // The created project against the version shown to the owner: Linear's observed block spacing, link wrappers, list
 // markers, self-links on bare file-like tokens and backslashes before prose square brackets. Preserve paragraph
-// boundaries, code and all substantive bytes. A write's read-back uses `words` below instead.
+// boundaries, code and all substantive bytes. A write's read-back uses `words` instead.
 const escapedBracket=(all,slashes,mark)=>slashes.length%2?all:`${slashes}\\${mark}`;
 function prose(value,project) {
  return projectChips(value,project).replace(/<issue\b[^<>]*\/\s*>/g,all=>{
@@ -154,7 +148,6 @@ function markdown(value,project){
  while(!fence&&inline===null&&result.at(-1)==='')result.pop();
  return result.join('\n');
 }
-const elided=value=>typeof value==='string'&&/… \(truncated, use `get_(?:document|issue|project)` for full description\)$/.test(value);
 // Linear's patch ops on a stored text. Every anchor must match as the connector requires; the result is then compared
 // with the native read-back and the dump like a full write.
 function applyPatch(kind,id,content,patch){
@@ -187,17 +180,6 @@ function applyPatch(kind,id,content,patch){
  }
  return content;
 }
-// A write and its read-back are compared by their words and numbers in order. Linear reformats a text on save
-// (spacing, list markers, escapes, link wrappers, issue chips), so formatting is not evidence; a changed, lost or
-// stale word is. A link counts as the words of its label and title and its exact destination, without the angle
-// wrapper and percent-encoding; a link to its own label (README.md:7 stored as [README.md:7](<http://README.md:7>))
-// counts once, and an issue chip counts as its label.
-const linkTarget=dest=>{dest=dest.replace(/^<|>$/g,'');try{return decodeURI(dest);}catch{return dest;}};
-const words=(value,project)=>projectChips(value,project).normalize('NFC')
- .replace(/<issue\b[^<>]*\blabel="([^"]*)"[^<>]*\/\s*>|<issue\b[^<>]*>([^<>]*)<\/issue>/g,(all,label,inner)=>` ${label??inner} `)
- .replace(/\[((?:[^\[\]\\\n]|\\.|\[[^\[\]\n]*\])*)\]\((<[^<>\n]*>|(?:[^\s<>()]|\([^\s<>()]*\))*)((?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?)\)/g,
-  (all,label,dest,title)=>{const target=linkTarget(dest);return ` ${label} ${[label,`http://${label}`].includes(target)?'':Buffer.from(target).toString('hex')} ${title} `;})
- .match(/[\p{L}\p{N}]+/gu)??[];
 function compareField(field,wanted,actual,id,project){
  let same;
  if(field==='status'||field==='labels'){
