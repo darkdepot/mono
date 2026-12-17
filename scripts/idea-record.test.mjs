@@ -583,10 +583,13 @@ for (const kind of ['text', 'structuredContent']) {
 const related = { id: 'P-TEST-17', uuid: otherId, url: 'https://linear.app/monotest/project/source-abcdef123456' };
 const relatedDraft = 'См. также P-TEST-17 для сравнения.';
 const relatedCard = '<project id="' + otherId + '" label="Соседний проект" href="' + related.url + '" />';
+const pairedCard = '<project id="' + otherId + '" href="' + related.url + '">Соседний проект</project>';
 const relatedRead = relatedDraft.replace(related.id, relatedCard) + '\n\n' + briefMarker;
 const second = { id: 'P-TEST-23', uuid: '22222222-2222-2222-2222-222222222222', url: related.url + '-second' };
 const secondCard = relatedCard.replace(otherId, second.uuid).replace(related.url, second.url);
 const quotedCode = 'Пример\n\n> ```js\n> total = a + b\n> ```';
+const nestedExample = '> ```md\n> > ```\n> total = a + b\n> > ```\n> ```';
+const afterRule = 'Пример\n\n***\n    total = a + b';
 const continuation = 'Источник данных\n    [описание](README.md)';
 const wrapped = continuation.replace('README.md', '<README.md>');
 
@@ -603,6 +606,12 @@ test('MONO-931 AC2: a separate project read proves a neighboring card in prose',
 }));
 
 for (const [name, draft, read, references = []] of [
+  ['exactQuote', nestedExample, nestedExample],
+  ['exactCode', afterRule, afterRule],
+  ['historicalCard', relatedCard, relatedCard, [related]],
+  ['historicalCard unchanged without translation', relatedCard, relatedCard],
+  ['pairedCard', related.id, pairedCard, [related]],
+  ['canonicalCard', related.id, relatedCard, [related]],
   ['quoted code', quotedCode, quotedCode],
   ['quoted example of a binding', '> ' + briefMarker.replaceAll('\n', '\n> '), '> ' + briefMarker.replaceAll('\n', '\n> ')],
   ['paragraph continuation', continuation, wrapped],
@@ -614,6 +623,7 @@ for (const [name, draft, read, references = []] of [
     ...briefInputs(root, draft, read + '\n\n' + briefMarker),
     ...references.flatMap((ref, i) => ['--reference-read', write(root, 'ref-' + i + '.json', ref)])]);
   assert.equal(run.status, 0, run.stdout + run.stderr);
+  assert.ok(fs.existsSync(path.join(root, 'comment.md')));
 }));
 
 const indentedCode = 'Пример\n\n    total = a + b\n\n\tprint(total)';
@@ -661,6 +671,9 @@ for (const [name, code, change] of [
   ['tab-indented code', 'brief-mismatch', { draft: indentedCode, content: indentedCode.replace('(total)', '[total]') + '\n\n' + briefMarker }],
   ['indented blank line', 'brief-mismatch', { draft: indentedCode, content: indentedCode.replace('b\n\n', 'b\n') + '\n\n' + briefMarker }],
   ['quoted operator', 'brief-mismatch', { draft: quotedCode, content: quotedCode.replace('+', '-') + '\n\n' + briefMarker }],
+  ['operatorInNestedExample', 'brief-mismatch', { draft: nestedExample, content: nestedExample.replace('+', '-') + '\n\n' + briefMarker }],
+  ['operatorAfterRule', 'brief-mismatch', { draft: afterRule, content: afterRule.replace('+', '-') + '\n\n' + briefMarker }],
+  ['operator after a setext heading', 'brief-mismatch', { draft: 'Пример\n===\n    a + b', content: 'Пример\n===\n    a - b\n\n' + briefMarker }],
   ['indented code link', 'brief-mismatch', { draft: 'Источник данных\n\n    [описание](README.md)',
     content: 'Источник данных\n\n    [описание](<README.md>)\n\n' + briefMarker }],
   ['changed link in a continuation', 'brief-mismatch', { draft: continuation, content: wrapped.replace('README', 'LICENSE') + '\n\n' + briefMarker }],
@@ -678,6 +691,17 @@ for (const [name, code, change] of [
   ['MONO-931 AC2: swapped neighboring UUID', 'brief-mismatch', { draft: relatedDraft, reference: related,
     content: relatedRead.replace(otherId, second.uuid) }],
   ['wrong neighbor URL', 'brief-mismatch', { draft: relatedDraft, reference: related, content: relatedRead.replace(related.url, second.url) }],
+  ['badCard', 'brief-mismatch', { draft: related.id, reference: related, content: relatedCard.replace(otherId, second.uuid) + '\n\n' + briefMarker }],
+  ['historicalCard with foreign UUID', 'brief-mismatch', { draft: relatedCard, reference: related,
+    content: relatedCard.replace(otherId, second.uuid) + '\n\n' + briefMarker }],
+  ['historicalCard with changed URL punctuation', 'brief-mismatch', { draft: relatedCard,
+    content: relatedCard.replace('source-', 'source_') + '\n\n' + briefMarker }],
+  ['pairedCard with foreign UUID', 'brief-mismatch', { draft: related.id, reference: related,
+    content: pairedCard.replace(otherId, second.uuid) + '\n\n' + briefMarker }],
+  ['pairedCard with wrong URL', 'brief-mismatch', { draft: related.id, reference: related,
+    content: pairedCard.replace(related.url, second.url) + '\n\n' + briefMarker }],
+  ['pairedCard with only a matching label', 'brief-mismatch', { draft: related.id,
+    content: pairedCard.replace('Соседний проект', related.id) + '\n\n' + briefMarker }],
   ['wrong neighbor key', 'brief-mismatch', { draft: relatedDraft, reference: { ...related, id: second.id }, content: relatedRead }],
   ['neighbor key split into words', 'brief-mismatch', { draft: relatedDraft.replaceAll('-', ' '), reference: related, content: relatedRead }],
   ['conflicting reference reads', 'reference-read-failed', { draft: relatedDraft, references: [related, { ...second, id: related.id }], content: relatedRead }],

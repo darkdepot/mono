@@ -135,20 +135,29 @@ export function checkResearchSnapshot(snapshot, config = {}, ideaVerdict) {
   }
 }
 
+function openingFence(line) {
+  const open = line.match(/^ {0,3}(`{3,}|~{3,})([^\r]*)\r?$/);
+  return open && !(open[1][0] === '`' && open[2].includes('`')) ? open : null;
+}
+
+function closesFence(line, fence) {
+  const close = line.match(/^ {0,3}(`+|~+)[ \t]*\r?$/);
+  return close && close[1][0] === fence[0] && close[1].length >= fence.length;
+}
+
 // Fences are opaque, including their whitespace. Only top-level ordinary lines
 // can declare sections; the same scanner extracts the comment's snapshot fence.
 function blocks(markdown, allowUnclosed = false) {
   if (typeof markdown !== 'string') fail('read-failed');
   const lines = markdown.split('\n'), result = [];
   for (let i = 0; i < lines.length; i++) {
-    const open = lines[i].match(/^ {0,3}(`{3,}|~{3,})([^\r]*)\r?$/);
-    if (!open || (open[1][0] === '`' && open[2].includes('`'))) {
+    const open = openingFence(lines[i]);
+    if (!open) {
       result.push({ text: lines[i], fenced: false }); continue;
     }
     const fence = open[1], start = i, content = [];
     for (i++; i < lines.length; i++) {
-      const close = lines[i].match(/^ {0,3}(`+|~+)[ \t]*\r?$/);
-      if (close && close[1][0] === fence[0] && close[1].length >= fence.length) break;
+      if (closesFence(lines[i], fence)) break;
       content.push(lines[i]);
     }
     if (i === lines.length && !allowUnclosed) fail('unsupported-format');
@@ -495,9 +504,10 @@ function projectReferences(files, project) {
   return refs;
 }
 
-function briefWords(prose, project, refs, read) {
-  // Verify only rendered cards in the read, never rewrite the source or receipt.
-  if (read) prose = prose.replace(/<project((?:\s+[\w-]+="[^"<>]*")+)\s*\/\s*>/g, (card, attrs) => {
+function briefWords(prose, project, refs) {
+  // A previous brief may already contain cards. Apply the same proof on both sides.
+  const literalCards = [];
+  prose = prose.replace(/<project((?:\s+[\w-]+="[^"<>]*")+)\s*(?:\/\s*>|>[^<>]*<\/project>)/g, (card, attrs) => {
     const fields = new Map();
     for (const [, key, value] of attrs.matchAll(/([\w-]+)="([^"]*)"/g)) {
       if (fields.has(key)) fail('brief-mismatch');
@@ -506,30 +516,44 @@ function briefWords(prose, project, refs, read) {
     const id = fields.get('id');
     if (id === project.uuid) return card;
     const ref = refs.get(id);
-    if (!ref || fields.get('href') !== ref.url ||
+    if (!ref) {
+      // Without an independent read only an identical literal card can match, never a key.
+      literalCards.push(card);
+      return card;
+    }
+    if (fields.get('href') !== ref.url ||
         [...fields.keys()].some(key => !['id', 'href', 'label'].includes(key))) fail('brief-mismatch');
     return ref.id;
   });
   // Word comparison alone would equate a project key with three separate words.
   const keys = refs.size ? projectChips(prose, project).match(/\bP-[A-Z0-9]+-\d+\b/g) ?? [] : [];
-  return [words(prose, project), keys];
+  return [words(prose, project), keys, literalCards];
 }
 
-// Strip quote prefixes only for scanning. Compare the original bytes including the prefixes.
+// A deeper quote inside a fence is literal code. Only the opening depth can close it.
 function quotedBlocks(parts) {
   const result = [];
   const prefix = /^(?: {0,3}>[ \t]?)+/;
-  for (let i = 0; i < parts.length;) {
-    if (parts[i].fenced || !prefix.test(parts[i].text)) { result.push(parts[i++]); continue; }
-    const lines = [];
-    while (i < parts.length && !parts[i].fenced && prefix.test(parts[i].text)) lines.push(parts[i++].text);
-    let start = 0;
-    for (const block of blocks(lines.map(line => line.replace(prefix, '')).join('\n'))) {
-      const end = start + block.text.split('\n').length;
-      result.push({ text: lines.slice(start, end).join('\n'), fenced: block.fenced, quoted: block.text });
-      start = end;
+  let active;
+  for (const part of parts) {
+    const marker = part.fenced ? '' : part.text.match(prefix)?.[0] ?? '';
+    const level = marker.split('>').length - 1;
+    const quoted = part.text.slice(marker.length);
+    if (active) {
+      if (level < active.level) fail('brief-block-invalid');
+      active.lines.push(part.text);
+      if (level === active.level && closesFence(quoted, active.fence)) {
+        result.push({ text: active.lines.join('\n'), fenced: true, level });
+        active = null;
+      }
+      continue;
     }
+    if (!level) { result.push(part); continue; }
+    const fence = openingFence(quoted)?.[1];
+    if (fence) active = { fence, level, lines: [part.text] };
+    else result.push({ ...part, quoted, level });
   }
+  if (active) fail('brief-block-invalid');
   return result;
 }
 
@@ -550,24 +574,26 @@ function briefParts(value, project, required, refs) {
     if (binding.project !== project.uuid) fail('brief-block-project');
   }
   if (!parts.some(part => part.text.trim())) fail(required ? 'brief-empty' : 'brief-draft-empty');
-  try { parts = quotedBlocks(parts); } catch { fail('brief-block-invalid'); }
+  parts = quotedBlocks(parts);
   const result = [], prose = [];
   const flush = () => {
-    result.push(briefWords(prose.join('\n'), project, refs, required));
+    result.push(briefWords(prose.join('\n'), project, refs));
     prose.length = 0;
   };
   const indented = line => /^(?: {4}| {0,3}\t)/.test(line);
   const line = part => part.quoted ?? part.text;
-  const sameContext = (a, b) => (a.quoted === undefined) === (b.quoted === undefined);
+  const heading = /^ {0,3}(?:#{1,6}(?:[ \t]|\r?$)|(?:=+|-+)[ \t]*\r?$)/;
+  const rule = /^ {0,3}([*_-])(?:[ \t]*\1){2,}[ \t]*\r?$/;
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i], prev = parts[i - 1];
-    const boundary = !prev || prev.fenced || !sameContext(prev, part) || !line(prev).trim() || /^ {0,3}#{1,6}\s/.test(line(prev));
+    const boundary = !prev || prev.fenced || prev.level !== part.level || !line(prev).trim() ||
+      heading.test(line(prev)) || rule.test(line(prev));
     if (!part.fenced && !(boundary && line(part).trim() && indented(line(part)))) { prose.push(part.text); continue; }
     const start = i;
     if (!part.fenced) {
       // Blank lines inside indented code belong to the block, trailing separators do not.
       for (let j = i + 1; j < parts.length && !parts[j].fenced; j++) {
-        if (!sameContext(part, parts[j])) break;
+        if (part.level !== parts[j].level) break;
         if (!line(parts[j]).trim()) continue;
         if (!indented(line(parts[j]))) break;
         i = j;
