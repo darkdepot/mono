@@ -561,7 +561,8 @@ test('MONO-931: record compares Linear list markers, link wrappers, escapes and 
     '--config', write(root, 'config.json', {}), '--project', projectId, '--brief', briefUrl,
     ...briefInputs(root, draft, stored + '\n\n' + briefMarker)]);
   assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.ok(fs.readFileSync(path.join(root, 'comment.md'), 'utf8').includes(briefUrl));
+  const lines = fs.readFileSync(path.join(root, 'comment.md'), 'utf8').split('\n');
+  assert.deepEqual(lines.filter(line => line.startsWith('Бриф:')), [`Бриф: ${briefUrl}`]);
 }));
 
 const archive = '## Отброшено\n\n````text\nСтарый текст.\n' + briefMarker.replace(projectId, otherId) + '\n````';
