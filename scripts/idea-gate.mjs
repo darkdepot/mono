@@ -655,9 +655,10 @@ function briefParts(value, project, required, refs) {
   // Record and trace must agree on the top-level binding before comparing Markdown.
   let parts;
   try { parts = blocks(value); } catch { fail('brief-block-invalid'); }
-  while (parts.length && blankLine.test(parts.at(-1).text)) parts.pop();
   const markers = parts.filter(part => part.info === 'mono-brief');
   if (required || markers.length) {
+    // Match the trace's last nonempty block without trimming unbound draft code.
+    while (parts.length && !parts.at(-1).text.trim()) parts.pop();
     if (markers.length !== 1 || parts.pop() !== markers[0]) fail('brief-block-invalid');
     const content = markers[0].content;
     let binding;

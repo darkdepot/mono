@@ -675,6 +675,14 @@ const projectBlock = { type: 'text', text: JSON.stringify(projectPayload) };
 const archive = '## Отброшено\n\n````text\nСтарый текст.\n' + briefMarker.replace(projectId, otherId) + '\n````';
 const storedBrief = archive + '\n\n' + briefMarker;
 
+test('MONO-931: whitespace after the binding is outside code on either side', () => sandbox(root => {
+  const bound = lastCodeLine + '\n\n' + briefMarker;
+  const result = cli(['record', '--draft', write(root, 'draft.md', ideaDraft), '--out', root,
+    '--config', write(root, 'config.json', {}), '--project', projectId, '--brief', briefUrl,
+    ...briefInputs(root, bound + '\n\u00a0', bound + '\r\n\t\u00a0\r\n')]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+}));
+
 test('MONO-931: exact indented code with an internal blank line survives prose formatting', () => sandbox(root => {
   const result = cli(['record', '--draft', write(root, 'draft.md', ideaDraft), '--out', root,
     '--config', write(root, 'config.json', {}), '--project', projectId, '--brief', briefUrl,
@@ -750,6 +758,7 @@ for (const [name, code, change] of [
   ['missing binding block', 'brief-block-invalid', { content: archive }],
   ['foreign binding block', 'brief-block-project', { content: archive + '\n' + briefMarker.replace(projectId, otherId) }],
   ['nonterminal binding', 'brief-block-invalid', { content: storedBrief + '\nЕщё' }],
+  ['text after binding whitespace', 'brief-block-invalid', { content: storedBrief + '\n\u00a0\nЕщё\n\u00a0' }],
   ['duplicate binding', 'brief-block-invalid', { content: storedBrief + '\n' + briefMarker }],
   ['escaped key', 'brief-block-invalid', { content: storedBrief.replaceAll('"project"', '"\\u0070roject"') }],
   ['duplicate JSON key', 'brief-block-invalid', { content: storedBrief.replaceAll('{"project"', '{"project":"x","project"') }],
