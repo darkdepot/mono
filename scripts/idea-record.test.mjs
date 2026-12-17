@@ -607,6 +607,7 @@ const positionDraft = 'Ссылка P-TEST-17, подпись P TEST 17';
 const emphasized = 'Ссылка _P-TEST-17_, подпись _P TEST 17_';
 const zeroPadded = 'Данные\n01. Пример\n    ~~~js\n    total = a + b\n    ~~~';
 const indentedItem = '-     total = a + b';
+const emptyItem = 'Пример\n\n-   \n      total = a + b';
 const afterEquals = '===\n    [описание](README.md)';
 const afterEqualsWrapped = '===\n    [описание](<README.md>)';
 
@@ -635,6 +636,7 @@ for (const [name, draft, read, references = []] of [
   ['emphasized card', emphasized, 'Ссылка _' + relatedCard + '_, подпись _P TEST 17_', [related]],
   ['zero-padded item', zeroPadded, zeroPadded],
   ['indented item bullet', indentedItem, '*     total = a + b'],
+  ['empty item before code', emptyItem, 'Пример\n\n*\n      total = a + b'],
   ['list marker outside code', listCode, listCode.replace('- Пример', '* Пример')],
   ['tabIntact', tabCode, tabCode],
   ['exactQuote', nestedExample, nestedExample],
@@ -716,6 +718,11 @@ for (const [name, code, change] of [
     content: 'Ссылка _P TEST 17_, подпись _' + relatedCard + '_\n\n' + briefMarker }],
   ['zero-padded item operator', 'brief-mismatch', { draft: zeroPadded, content: zeroPadded.replace('+', '-') + '\n\n' + briefMarker }],
   ['indented item operator', 'brief-mismatch', { draft: indentedItem, content: '*     total = a - b\n\n' + briefMarker }],
+  ...['', ' ', '  ', '   ', '    ', '\t'].map(padding => {
+    const draft = 'Пример\n\n-' + padding + '\n      total = a + b';
+    return ['operator after empty item ' + JSON.stringify(padding), 'brief-mismatch',
+      { draft, content: draft.replace('+', '-') + '\n\n' + briefMarker }];
+  }),
   ['invalidHeadingCode', 'brief-mismatch', { draft: 'Заголовок\n' + afterEquals, content: 'Заголовок\n' + afterEqualsWrapped + '\n\n' + briefMarker }],
   ['operatorInNestedExample', 'brief-mismatch', { draft: nestedExample, content: nestedExample.replace('+', '-') + '\n\n' + briefMarker }],
   ['operatorAfterRule', 'brief-mismatch', { draft: afterRule, content: afterRule.replace('+', '-') + '\n\n' + briefMarker }],

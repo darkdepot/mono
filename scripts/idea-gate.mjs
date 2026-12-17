@@ -549,7 +549,7 @@ function layoutLine(raw) {
 }
 
 const quotePrefix = /^ {0,3}> ?/;
-const listPrefix = /^( {0,3}(?:[*+-]|\d{1,9}[.)]))( +|$)/;
+const listPrefix = /^( {0,3}(?:[*+-]|\d{1,9}[.)]))( +|\r?$)/;
 const thematicRule = /^ {0,3}([*_-])(?: *\1){2,} *\r?$/;
 const atxHeading = /^ {0,3}#{1,6}(?: |\r?$)/;
 
@@ -603,7 +603,9 @@ function briefBlocks(lines) {
       if (list) {
         const marker = list[1].trim();
         if (marker.length === 1) lastBullet = raw.indexOf(marker, lastBullet + 1);
-        const width = list[1].length + (list[2].length > 4 ? 1 : list[2].length || 1);
+        // Trailing whitespace on an empty item never increases the continuation indent.
+        const padding = line.slice(list[0].length).trim() && list[2].length <= 4 ? list[2].length : 1;
+        const width = list[1].length + padding;
         containers.push(' '.repeat(width));
         line = line.slice(width);
       } else if (quotePrefix.test(line)) {
