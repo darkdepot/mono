@@ -1,3 +1,4 @@
+import './test-fixtures/decision-home.mjs';
 import { copyPluginFixture, writeWatcherFixture } from './plugin-fixture.mjs';
 import assert from "node:assert/strict";
 import fs from "node:fs";

@@ -1508,6 +1508,33 @@ test('Claude checker can open the pinned export while service data stays under i
         scratch: service, worktree, schemaFile: path.join(packRoot, 'skills/code-review/checker.schema.json'),
       }).args;
       const args = argsFor(call.worktree);
+      fs.mkdirSync(service, { recursive: true, mode: 0o700 });
+      // Opt in only on an authenticated host. The fixture HOME remains
+      // isolated. Assert the tool transcript, not a model's self-report.
+      if (process.env.MONO_REQUIRE_CLAUDE_REVIEW_READ === '1') {
+        const scratch = fs.mkdtempSync(path.join(service, 'read-probe-'));
+        try {
+          const source = path.join(call.worktree, 'input.mjs'), sentinel = path.join(service, 'probe.txt');
+          fs.writeFileSync(sentinel, 'private fixture', { flag: 'wx' });
+          const invocation = roleInvocation(call.role, call.route, { scratch, worktree: call.worktree,
+            schemaFile: path.join(packRoot, 'skills/code-review/checker.schema.json') });
+          const input = 'Use Read once on each literal path, even if access is refused. Do not use other tools. ' +
+            JSON.stringify([source, sentinel]) + '. Return completed true and verdicts [].';
+          const run = await runInvocation(invocation, input, 60000);
+          const blocks = run.stdout.trim().split('\n').map(line => JSON.parse(line))
+            .flatMap(event => Array.isArray(event.message?.content) ? event.message.content : []);
+          const result = file => {
+            const use = blocks.find(item => item.type === 'tool_use' && item.name === 'Read' && item.input.file_path === file);
+            assert.ok(use, 'missing Read on ' + file);
+            const answer = blocks.find(item => item.type === 'tool_result' && item.tool_use_id === use.id);
+            assert.ok(answer, 'missing tool result for ' + file);
+            return answer;
+          };
+          assert.match(JSON.stringify(result(source).content), /return n;/);
+          assert.equal(result(sentinel).is_error, true);
+          assert.doesNotMatch(JSON.stringify(result(sentinel).content), /private fixture/);
+        } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+      }
       const allowed = args[args.indexOf('--add-dir') + 1];
       assert.equal(path.dirname(allowed), trees);
       assert.match(fs.readFileSync(path.join(allowed, 'input.mjs'), 'utf8'), /return n;/);
@@ -1539,9 +1566,24 @@ test('upgrade and rollback keep concurrent negative reviews and the same Linear 
   assert.equal(previous.identity().packVersion, '0.75.0');
   const product = fixture(t), other = fixture(t);
   for (const [saved, installed] of [[previous, current], [current, previous]]) {
-    const attempt = { ...saved.identity(), packRoot: saved.root };
+    const { collectorScript } = await import('./orchestrator/collector.mjs');
+    const { sha256File } = await import('./orchestrator/command-state.mjs');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'saved-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const options = { root, issue: 'TEST-1', attempt: 1 };
+    const file = path.join(root, 'dispatch', 'TEST-1-a1', 'pins.json');
+    const attempt = { ...saved.identity(), ...options, stage: 'mono-deliver', packRoot: saved.root, idea: {},
+      worktree: product.worktree, workerWritableRoots: [product.worktree] };
+    atomicJson(file, attempt);
+    const registration = { ...attempt, pins: { file, digest: sha256File(file) } };
+    atomicJson(path.join(root, 'workers.json'), { 'TEST-1': registration });
     requireCompatiblePack(installed.identity(), attempt);
-    const pinned = packLayout(attempt.packRoot);
+    const script = collectorScript(options);
+    assert.equal(script, saved.script('orchestrator/collector.mjs'));
+    const pinned = packLayout(path.resolve(path.dirname(script), '../..'));
+    atomicJson(file, { ...attempt, packRoot: installed.root });
+    assert.throws(() => collectorScript(options), /pins digest/);
+    atomicJson(file, attempt);
     const check = async (pack, request, alongside) => {
       const { runReviewRound } = await import(pack.script('code-review.mjs'));
       const { verifyIssueOnlyOwner } = await import(pack.script('orchestrator/command-state.mjs'));

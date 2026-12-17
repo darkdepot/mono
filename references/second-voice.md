@@ -13,7 +13,7 @@ and any remaining disagreement with the approval.
 
 Write the task and exact draft to a prompt file. Include needed source text or
 absolute paths into the product repo. Pass Linear material as text because the
-review process has no connectors. Use a new log file per call directly in
+review process has no connectors. Save the prompt, a new log and the result of each call directly in
 `~/.mono-agent-workflow/decisions` (create the directory with mode 0700).
 Codex requires this location for the stream and the matching rollout.
 

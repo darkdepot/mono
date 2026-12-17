@@ -7,6 +7,7 @@ import { atomicJson, changedPaths, canonical, digest, readJson, isMain, withLock
 import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, pinnedShipPolicy, retireFiles } from "./command-state.mjs";
 import { cleanRounds, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting } from "../review-rounds.mjs";
 
+import { collectRemarksOnce, proposalFile } from '../remark-check.mjs';
 import { readBaseConfig } from '../settings.mjs';
 import { decisionFile, greptileDecisionBinding, greptileDecisionInput, greptileRequestFile, publishGreptileCall, publishGreptileDecision } from '../greptile-ship.mjs';
 import { ghJson, pushesTo } from '../pr-publications.mjs';
@@ -355,6 +356,24 @@ export async function collectOnce(options, io = {}) {
   await collectRound(options);
   const { root, issue, attempt } = options;
   const clean = cleanRounds(readLedger(root, issue, attempt));
+  // Independent of bot mode and the Greptile polling cache.
+  if (fs.existsSync(proposalFile(root, issue, attempt)) && !hostRunsInProgress(root).length) {
+    const entry = registryEntry(root, issue, attempt);
+    const pins = effectivePins(entry);
+    try {
+      await collectRemarksOnce(entry.pins, async () => {
+        if (!clean.length) throw new Error('PR remark check needs a clean round');
+        const repo = pins.shipRepo;
+        if (!repo || !pushesTo(originUrl(entry.worktree), repo)) throw new Error('PR origin differs from dispatch');
+        const prs = (io.json ?? ghJson)('pr', 'list', '--repo', repo, '--head', pins.branch, '--state', 'open',
+          '--json', 'number,headRefOid,isCrossRepository').filter(pr => !pr.isCrossRepository);
+        const { request } = clean.at(-1).admission;
+        if (prs.length !== 1 || prs[0].headRefOid !== request.head) throw new Error('no unique open PR for the reviewed head');
+        const { remarkContext } = await import('../ship-pr.mjs');
+        return remarkContext({ ...request, collect: false }, repo, prs[0].number);
+      });
+    } catch (error) { attention(options, 'remark-check', error.message); }
+  }
   if (!clean.length) return;
   const latest = clean.at(-1).admission.collectionId;
   const known = decided.get(options);
@@ -435,15 +454,25 @@ async function collectRound(options) {
   log(options, `admitted round ${admitted.admission.ordinal} ${admitted.admission.collectionId}`);
   return runRound(options, entry, admitted.admission);
 }
+// Resume a stopped collector from the saved pack too. A running collector
+// keeps its process and protocol. Pre-pack attempts keep the original path.
+export function collectorScript({ root, issue, attempt }) {
+  const entry = registryEntry(root, issue, attempt);
+  const pins = entry.pins && effectivePins(entry);
+  if (!pins?.packRoot) return fileURLToPath(import.meta.url);
+  if (entry.packRoot && entry.packRoot !== pins.packRoot) throw new Error('saved collector pack differs from registry');
+  validateEvidenceGrants(pins.packRoot, [pins.worktree, ...(pins.workerWritableRoots ?? [])], 'collector pack');
+  return packLayout(pins.packRoot).script('orchestrator/collector.mjs');
+}
 export async function collectorStart(options) {
-  registryEntry(options.root, options.issue, options.attempt);
+  const script = collectorScript(options);
   const lock = lockPath(options);
   fs.mkdirSync(path.dirname(lock), { recursive: true });
   if (fs.existsSync(lock)) {
     if (!lockTreeDead(readJson(lock))) throw new Error("collector locked: holder or gate descendants live/unverified");
     reclaimLock(lock);
   }
-  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), "start", "--root", options.root, "--issue", options.issue, "--attempt", String(options.attempt), "--foreground"],
+  const child = spawn(process.execPath, [script, "start", "--root", options.root, "--issue", options.issue, "--attempt", String(options.attempt), "--foreground"],
     { detached: true, stdio: "ignore" });
   const holder = await awaitCollectorReady(child, lock);
   child.unref();

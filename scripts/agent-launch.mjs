@@ -2,7 +2,7 @@
 import { helperTiming } from './timing.mjs';
 import { deliveryTiming } from './orchestrator/command-state.mjs';
 import fs from 'node:fs';
-import { decisionRoots, decisionScratch } from './decision-storage.mjs';
+import { decisionRoots, decisionScratch, workerGrants, protectedInput } from './decision-storage.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -788,8 +788,14 @@ async function runSecondVoice(options) {
   const authorFamily = options['author-family'];
   if (!['gpt', 'claude'].includes(authorFamily)) reject(route.role, route, 'укажите семью автора содержания: gpt или claude');
   if (!options.log || !options.prompt) reject(route.role, route, 'укажите новый файл журнала и файл задания');
-  const invocation = { ...options, cwd: decisionScratch('mono-second-voice-'),
-    log: path.resolve(options.log), prompt: path.resolve(options.prompt) };
+  const grants = workerGrants(options['delivery-root']);
+  const log = path.resolve(options.log), prompt = path.resolve(options.prompt);
+  const { service } = decisionRoots(grants);
+  if (path.dirname(log) !== service) throw new Error('second-voice --log: use a new file in ~/.mono-agent-workflow/decisions');
+  if (path.dirname(prompt) !== service || fs.realpathSync(prompt) !== prompt)
+    throw new Error('second-voice --prompt: save the draft in ~/.mono-agent-workflow/decisions');
+  protectedInput(prompt, 'second-voice --prompt', grants);
+  const invocation = { ...options, cwd: decisionScratch('mono-second-voice-', grants), log, prompt };
   try {
     const { result, ...proof } = mode === 'codex-cli' ? runCodexVoice(route, invocation)
       : runClaudePrint(route, invocation, ['--model', route.model, '--safe-mode', '--setting-sources', '',

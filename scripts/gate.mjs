@@ -14,8 +14,8 @@ import { powerEvents, awakeWindow } from './qa-sleep.mjs';
 import { greptileCertificateLines } from './ship-certificate.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { withHostSlot } from './host-slots.mjs';
-import { decisionRoots } from './decision-storage.mjs';
-import { createHostVerificationTemp, hostVerificationSandbox, probeHostVerificationSandbox } from './host-verification-sandbox.mjs';
+import { decisionRoots, outsideUserTemp, protectedInput } from './decision-storage.mjs';
+import { mountVerificationVolume, releaseVerificationVolume, createHostVerificationTemp, hostVerificationSandbox, probeHostVerificationSandbox } from './host-verification-sandbox.mjs';
 import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, readLiveRun, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
 
 export { reviewEnvironment } from "./model-environment.mjs";
@@ -307,7 +307,8 @@ export async function runHostVerification(verification, repo, head, evidenceRoot
   return withHostSlot({ label: `host verification ${collectionId}` }, slot => runHostVerificationInSlot(verification, repo, head, evidenceRoot, collectionId, pinsFile, slot, onMarker));
 }
 async function runHostVerificationInSlot({ command, args }, repo, head, evidenceRoot, collectionId, pinsFile, slot, onMarker) {
-  const marker = hostRunMarker(evidenceRoot, collectionId), log = marker.replace(/\.running$/, ".log"), checkout = hostRunCheckout(evidenceRoot, collectionId);
+  const marker = hostRunMarker(evidenceRoot, collectionId), log = marker.replace(/\.running$/, ".log"), staging = hostRunCheckout(evidenceRoot, collectionId);
+  let checkout = staging;
   // MONO-482 review: one host run per orchestrator root; another open run refuses this one before anything runs.
   let opened;
   try { openHostRun(evidenceRoot, collectionId, pinsFile, { onOpen: state => { opened = state; onMarker?.(state); } }); }
@@ -329,11 +330,14 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
     try {
       removeHostCheckout(evidenceRoot, collectionId);
       const objects = path.resolve(repo, git(repo, "rev-parse", "--git-common-dir"), "objects");
-      fs.mkdirSync(checkout, { recursive: true });
-      execFileSync("git", [...safeGitArgs, "init", "--quiet", "--template="], { cwd: checkout, env: safeGitEnv(), stdio: "ignore" });
-      fs.writeFileSync(path.join(checkout, ".git/objects/info/alternates"), objects + "\n");
-      git(checkout, "-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", head);
-      requireThat(git(checkout, "rev-parse", "HEAD") === head && git(checkout, "status", "--porcelain", "--untracked-files=all") === "", "the checkout is not the clean head");
+      const prepare = () => {
+        fs.mkdirSync(checkout, { recursive: true });
+        execFileSync("git", [...safeGitArgs, "init", "--quiet", "--template="], { cwd: checkout, env: safeGitEnv(), stdio: "ignore" });
+        fs.writeFileSync(path.join(checkout, ".git/objects/info/alternates"), objects + "\n");
+        git(checkout, "-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", head);
+        requireThat(git(checkout, "rev-parse", "HEAD") === head && git(checkout, "status", "--porcelain", "--untracked-files=all") === "", "the checkout is not the clean head");
+      };
+      fs.mkdirSync(staging, { recursive: true });
       preparing = "private host verification temporary directory";
       tempRoot = createHostVerificationTemp();
       env = verificationEnvironment();
@@ -342,11 +346,22 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
       preparing = "host verification sandbox";
       const pins = process.platform === "darwin" ? readJson(pinsFile) : null;
       if (pins) decisionRoots(pins.workerWritableRoots);
-      sandbox = hostVerificationSandbox(checkout, tempRoot, process.platform, pins ? [
-        evidenceRoot, pinsFile, pins.root, pins.root && path.join(pins.root, "workers.json"),
+      const profile = () => hostVerificationSandbox(checkout, tempRoot, process.platform, pins ? [
+        repo, git(repo, "rev-parse", "--absolute-git-dir"), path.dirname(objects),
+        ...opened.headDirectories, ...opened.historyDirectories, evidenceRoot, pinsFile, pins.root, pins.root && path.join(pins.root, "workers.json"),
         pins.packRoot, pins.skillsRoot, path.resolve(scriptDir, ".."),
       ].filter(Boolean) : []);
+      sandbox = profile();
       probeHostVerificationSandbox(sandbox, { cwd: checkout, env });
+      if (process.platform === 'darwin') {
+        preparing = "isolated macOS checkout and private temporary directory";
+        ({ checkout, tempRoot } = mountVerificationVolume(staging, tempRoot));
+        Object.assign(env, { TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot });
+        sandbox = profile();
+        probeHostVerificationSandbox(sandbox, { cwd: checkout, env });
+      }
+      preparing = "clean checkout of the head";
+      prepare();
     } catch (cause) {
       const error = `${preparing} failed: ${cause.message}`;
       fs.writeSync(fd, error + "\n");
@@ -388,7 +403,8 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
       durationMs: Date.now() - startedAt, log, tail: (failureLines(text) || text).slice(-4000) };
   } finally {
     try { fs.closeSync(fd); } catch {}
-    if (tempRoot) fs.rmSync(tempRoot, { recursive: true, force: true });
+    if (checkout !== staging) releaseVerificationVolume(staging);
+    else if (tempRoot) fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 }
 export function validatePreflight(receipt, head, base) {
@@ -568,6 +584,8 @@ export function lateFixReceipt(pins, entries, head) {
 }
 
 function preflightEvidenceRoot(request) {
+  outsideUserTemp(request.root, "orchestrator root");
+  outsideUserTemp(request.evidenceRoot, "evidenceRoot");
   const evidenceRoot = validateEvidenceGrants(request.evidenceRoot, [request.worktree, request.root, ...(request.workerWritableRoots ?? [])]);
   if (request.collect === true) fs.mkdirSync(evidenceRoot, { recursive: true, mode: 0o700 });
   requireThat(fs.realpathSync(evidenceRoot) === evidenceRoot, "evidence root changed during resolution");
@@ -1177,6 +1195,7 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
   requireThat(path.isAbsolute(request.stateFile ?? ""), "absolute evidence state file required");
   const scope = { repo: request.repo, number: request.number, attempt: request.attempt };
   requireThat(Number.isInteger(scope.attempt) && scope.attempt > 0, "attempt required");
+  let pipedJudgment;
   let previous = fs.existsSync(request.stateFile) ? readJson(request.stateFile) : null;
   requireThat(!previous || canonical(previous.scope) === canonical(scope), "evidence state belongs to another PR/attempt");
   if (!previous) {
@@ -1236,7 +1255,14 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
       const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode, managed, accepted });
       requireThat(request.preflight?.collect === false, "ship requires preflight collect:false request");
       const proof = await verifyPreflight(request.preflight, snapshot);
-      const judgment = readJson(request.judgmentFile);
+      // Captured only after proving the head. A worker can pipe its own
+      // judgment directly without ever creating a mutable decision file.
+      if (request.judgmentFile === '/dev/stdin' && !pipedJudgment) {
+        requireThat(fs.fstatSync(0).isFIFO(), 'pipe the Ship judgment directly on stdin');
+        pipedJudgment = JSON.parse(fs.readFileSync(0, 'utf8'));
+      }
+      const judgment = pipedJudgment ?? readJson(protectedInput(request.judgmentFile, 'judgmentFile',
+        request.preflight.workerWritableRoots ?? []));
       const now = Date.now();
       const publications = snapshot.greptile ?? { decisions: [], calls: [], unmarked: 0 };
       const decision = decisionMode ? readGreptileDecision(request.preflight, request.repo, request.number, publications) : null;
@@ -1350,7 +1376,7 @@ preflight request: {product,collectionId,root,worktree,head,issue?,skillsRoot,ri
   environment -> restore it and resume the worker with reviewRetry (no task change, no round, same contract); review -> fix the cause (a code fix is a new head) or resume with reviewRetry; never a task change.
   Refusals are receipts too: fix and request the next round, or park on a needs-decision:/blocked: line.
   The sandbox write boundary is the trust anchor: evidenceRoot is outside every worker grant, so receipts are not worker-writable.
-ship request: {preflight:<complete preflight collect:false request>, repo:"owner/repo", number:123, attempt:1, stateFile:"/absolute/file", judgmentFile:"/absolute/file", config:"/project/.agents/mono-workflow.config.json", watch:true, policy:{requiredChecks:[],nonBlockingChecks:[{name,reason}],botChecks:["Greptile Review"],botUnavailable:null}}
+ship request: {preflight:<complete preflight collect:false request>, repo:"owner/repo", number:123, attempt:1, stateFile:"/absolute/file", judgmentFile:"/absolute/protected/file or /dev/stdin (pipe)", config:"/project/.agents/mono-workflow.config.json", watch:true, policy:{requiredChecks:[],nonBlockingChecks:[{name,reason}],botChecks:["Greptile Review"],botUnavailable:null}}
   Refresh remote-tracking baseRef; bind receipts to head/merge-base, not the moving base tip.
   Ship uses the live PR base tip for merge-base; require that sealed proof before judgment and record its path.
   Required bots come from immutable attempt pins (orchestration.ship.botChecks, default Greptile Review).

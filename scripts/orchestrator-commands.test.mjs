@@ -67,6 +67,12 @@ function smallFixFixture(root, fingerprint) {
 test("owner and QA source reads reject worker grants, symlinks and shared inodes before parsing", t => {
   const good = ownerComments(protectedComment("safe.json"), []);
   const unsafe = ownerComments(path.join(os.tmpdir(), "unsafe.json"), []);
+  const config = path.join(os.tmpdir(), "owner-check-config.json");
+  write(config, { schemaVersion: 1 });
+  const direct = spawnSync(process.execPath, [path.join(checkout, "scripts/resolve-issue-context.mjs"),
+    "--verify-owner", unsafe, "--config", config], { encoding: "utf8" });
+  assert.notEqual(direct.status, 0);
+  assert.match(direct.stderr, /--verify-owner.*decisions/);
   const alias = protectedComment("alias.json"), hard = protectedComment("shared.json");
   fs.symlinkSync(unsafe, alias);
   fs.linkSync(unsafe, hard);
@@ -185,7 +191,7 @@ test("small fix start trusts only safe findings from the named host review recei
   const root = path.join(scratch, "delivery"), fingerprint = "b".repeat(64);
   fs.mkdirSync(root);
   const { permission, approval } = smallFixFixture(root, fingerprint);
-  const config = path.join(root, "config.json"), comments = protectedComment("comments.json"), comment = path.join(root, "approval.json");
+  const config = path.join(root, "config.json"), comments = protectedComment("comments.json"), comment = protectedComment("approval.json");
   write(config, { schemaVersion: 1, issueOnlyLane: { ownerPrincipal: "owner-fixture" }, orchestration: { smallFixes: { permission } } });
   const { receipt, historyFile, worktree } = await reviewSmallFixFixture(root, scratch);
   const { review } = receipt;

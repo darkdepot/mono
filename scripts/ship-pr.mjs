@@ -7,8 +7,10 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, canonical, digest, readJson, flags, isMain, attemptModelConfig, shipBotMode, shipBotChecks, stateRoot, resolvedLocation } from './runtime.mjs';
-import { ignoresGreptileCheck, lateFixReceipt, readShipSnapshot, shipPolicyAtBase } from './gate.mjs';
-import { effectivePins, pinnedShipPolicy, deliveryTiming } from './orchestrator/command-state.mjs';
+import { collectorAlive, COLLECTOR_START_GRACE_MS } from './review-rounds.mjs';
+import { submitRemarks, checkedRemarks, decisions } from './remark-check.mjs';
+import { verifyPreflight, ignoresGreptileCheck, lateFixReceipt, readShipSnapshot, shipPolicyAtBase } from './gate.mjs';
+import { effectivePins, pinnedShipPolicy } from './orchestrator/command-state.mjs';
 import { CONFIG_FILE } from './settings.mjs';
 import { runRemarkCheck, remarkDigest } from './code-review.mjs';
 
@@ -329,24 +331,40 @@ const usage = `Usage: ship-pr.mjs <command> [flags]
   decide  --worktree W --repo R --pr N --head SHA --decision call|skip --reason TEXT                       manual leader decision
   mention --worktree W --repo R --pr N [--preflight REQUEST]                                               manual legacy fallback
 Every published body carries ${SHIP_MARKER}. Exit 1 prints the reason; nothing is merged.`;
+function readRemarks(repo, pr, request) {
+  const snapshot = readShipSnapshot(repo, pr);
+  const attemptName = request?.pins?.file && /^(.+)-a([1-9]\d*)$/.exec(path.basename(path.dirname(request.pins.file)));
+  const publications = attemptName ? greenShipHistory({ root: request.root, issue: attemptName[1], attempt: Number(attemptName[2]),
+    worktree: request.worktree, repo, pr, grants: request.workerWritableRoots }) : [];
+  if (!publications.length) return { snapshot, ...readPrPublications(repo, pr) };
+  const pinned = effectivePins({ pins: request.pins });
+  const receipt = lateFixReceipt(pinned, request.pins, snapshot.head);
+  const journal = replyJournal({ root: request.root, issue: attemptName[1], attempt: Number(attemptName[2]), repo, pr },
+    pinned.workerWritableRoots ?? [request.worktree, path.join(request.root, 'reports')]);
+  return { snapshot, ...readPrPublications(repo, pr, { includeReviews: true }), late: {
+    publications, journal, hasWrite: writeAccess(repo), fixed: remark => verifiesLateFix(receipt, remark, snapshot.head)
+  } };
+}
+
+// Both ends independently reconstruct the set from GitHub and the admitted
+// collection. No PR number, path or URL from the worker signal is used here.
+export async function remarkContext(request, repo, number) {
+  const found = readRemarks(repo, number, request);
+  const { snapshot } = found;
+  const proof = await verifyPreflight(request, snapshot);
+  const { receipt } = readJson(proof.receipt.path);
+  requireThat(digest(receipt) === proof.receipt.digest, 'review receipt changed');
+  const policy = policyForRemarks(request, snapshot.head);
+  const remarks = collectRemarks({ ...found, policy });
+  const fixed = new Set((request.prRemarks ?? []).map(item => canonical(settled(item))));
+  const live = remarks.filter(item => ['bot', 'ci'].includes(item.source) && !fixed.has(canonical(settled(item))));
+  return { request, proof, repo, number, base: receipt.base, live, snapshot, policy, remarks };
+}
+
 async function main(argv) {
   const [command, ...rest] = argv, args = flags(rest);
   if (!command || command === '--help') { console.log(usage); return; }
-  const snapshotFor = (request = null) => {
-    const pr = Number(args.pr), repo = args.repo;
-    const snapshot = readShipSnapshot(repo, pr);
-    const attemptName = request?.pins?.file && /^(.+)-a([1-9]\d*)$/.exec(path.basename(path.dirname(request.pins.file)));
-    const publications = attemptName ? greenShipHistory({ root: request.root, issue: attemptName[1], attempt: Number(attemptName[2]),
-      worktree: request.worktree, repo, pr, grants: request.workerWritableRoots }) : [];
-    if (!publications.length) return { snapshot, ...readPrPublications(repo, pr) };
-    const pinned = effectivePins({ pins: request.pins });
-    const receipt = lateFixReceipt(pinned, request.pins, snapshot.head);
-    const journal = replyJournal({ root: request.root, issue: attemptName[1], attempt: Number(attemptName[2]), repo, pr },
-      pinned.workerWritableRoots ?? [request.worktree, path.join(request.root, 'reports')]);
-    return { snapshot, ...readPrPublications(repo, pr, { includeReviews: true }), late: {
-      publications, journal, hasWrite: writeAccess(repo), fixed: remark => verifiesLateFix(receipt, remark, snapshot.head)
-    } };
-  };
+  const snapshotFor = request => readRemarks(args.repo, Number(args.pr), request);
   if (command === 'open') return console.log(JSON.stringify(openDraft({ worktree: args.worktree, repo: args.repo, remote: args.remote ?? 'origin', branch: args.branch,
     base: args.base ?? 'main', title: args.title, issue: args.issue, issueUrl: args['issue-url'] })));
   if (command === 'push') return console.log(JSON.stringify(push({ worktree: args.worktree, repo: args.repo, remote: args.remote ?? 'origin', branch: args.branch, protection: null })));
@@ -370,18 +388,21 @@ async function main(argv) {
     return console.log(JSON.stringify({ updated: true, head: args.head, checks: line }));
   }
   if (command === 'check') {
-    const remarks = (args.remarks ? readJson(args.remarks) : []).map(({ id, source, title, body, urgent, head, decision, evidence }) => ({ id, source, title, body, urgent, head, decision, evidence }));
+    const remarks = args.remarks ? decisions(readJson(args.remarks)) : [];
     if (!remarks.length) return console.log(JSON.stringify({ needsFix: [] }));
     const worktree = path.resolve(args.worktree), file = u6File(path.resolve(args['state-file']), args.head);
-    // MONO-548: in a delivery the checker is the one the attempt pinned, run by the attempt's pack; by hand, the base's.
-    const pinned = args.pins ? readJson(path.resolve(args.pins)) : null, routes = pinned?.modelRoutes;
-    const issue = args.pins && path.basename(path.dirname(args.pins)).replace(/-a[1-9]\d*$/u, '');
-    const result = await runRemarkCheck({ worktree, workerWritableRoots: pinned?.workerWritableRoots, base: args.base, head: args.head, remarks,
-      delivery: issue && pinned?.root ? deliveryTiming(pinned.root, issue) : undefined,
-      config: attemptModelConfig(worktree, routes?.base ?? args.base, { choices: !routes || routes.choices === true }).config,
-      ...(routes?.roles?.['code-review'] && routes.roles['code-review-checker'] ? { roles: routes.roles } : {}),
-      ...(pinned?.packRoot ? { packRoot: pinned.packRoot } : {}) });
-    atomicJson(file, { ...result, checker: routes?.roles?.['code-review-checker']?.fingerprint ?? null, recordedAt: new Date().toISOString() });
+    let result;
+    if (args.pins) {
+      result = await submitRemarks({ pinsFile: path.resolve(args.pins), worktree, base: args.base, head: args.head,
+        input: path.resolve(args.remarks), state: file, remarks }, async box => {
+        requireThat(Date.now() - fs.statSync(box.signal).mtimeMs <= COLLECTOR_START_GRACE_MS || collectorAlive(box.pins.root, box.issue, box.attempt), 'remark check waits for the pinned collector to resume');
+        await new Promise(resolve => setTimeout(resolve, 1000));
+      });
+    } else {
+      result = await runRemarkCheck({ worktree, base: args.base, head: args.head, remarks,
+        config: attemptModelConfig(worktree, args.base, { choices: true }).config });
+      atomicJson(file, { ...result, recordedAt: new Date().toISOString() });
+    }
     const needs = result.verdicts.filter(verdict => verdict.verdict !== 'confirmed');
     console.log(JSON.stringify({ file, needsFix: needs }));
     if (needs.length) process.exitCode = 1;
@@ -393,17 +414,13 @@ async function main(argv) {
     requireThat(request.collect === false && request.head === args.head, 'preflight request must be collect:false for this head');
     const gate = spawnSync(process.execPath, [path.join(path.dirname(fileURLToPath(import.meta.url)), 'gate.mjs'), 'preflight', '--request', path.resolve(args.preflight)], { encoding: 'utf8' });
     requireThat(gate.status === 0, `stays draft: no clean review receipt on this head: ${String(gate.stdout || gate.stderr).trim().slice(0, 2000)}`);
-    const found = snapshotFor(request), { snapshot } = found;
-    requireThat(snapshot.head === args.head, `PR head moved: ${snapshot.head}`);
+    const context = await remarkContext(request, args.repo, Number(args.pr));
+    const { snapshot, policy, remarks, live } = context;
     const file = u6File(path.resolve(args['state-file']), args.head);
-    const check = fs.existsSync(file) ? readJson(file) : null;
-    // MONO-548: a remark verdict counts only from the checker this attempt pinned (check --pins with this attempt's pins).
-    const pinnedChecker = request.modelRoutes?.roles?.['code-review-checker']?.fingerprint;
-    if (check && pinnedChecker) requireThat(check.checker === pinnedChecker,
-      'stays draft: the remark check ran another checker than this attempt pinned; rerun ship-pr.mjs check with --pins <this attempt pins>');
-    const policy = policyForRemarks(request, snapshot.head);
+    const check = request.pins ? (live.length || fs.existsSync(file) ? checkedRemarks(context, file) : null)
+      : fs.existsSync(file) ? readJson(file) : null;
     requireGreptileDecision(request, args.repo, Number(args.pr), snapshot, policy);
-    const blockers = readyBlockers({ head: args.head, remarks: collectRemarks({ ...found, policy }), sent: request.prRemarks ?? [], check });
+    const blockers = readyBlockers({ head: args.head, remarks, sent: request.prRemarks ?? [], check });
     requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
     requireGreptileDecision(request, args.repo, Number(args.pr), snapshot, policy,
       () => leaveDraft({ repo: args.repo, pr: args.pr, head: args.head }));

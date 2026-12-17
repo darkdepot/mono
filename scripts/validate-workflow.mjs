@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { createHostVerificationTemp } from './host-verification-sandbox.mjs';
 import { resolveRole, roleDefaults, requiredPairings } from "./runtime.mjs";
 import { GREPTILE_MODES, packDefaults } from "./settings.mjs";
 import { checkPlugin, resolveSkillPath } from "./validate-plugin.mjs";
@@ -1394,11 +1395,13 @@ function validateIssueOwnerFixtures() {
   const fixtureDir = path.join(root, "scripts/fixtures/issue-owner");
   const owner = "00000000-0000-4000-8000-000000000001";
   const other = "00000000-0000-4000-8000-000000000002";
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mono-issue-owner-"));
+  const dir = createHostVerificationTemp();
+  const decisions = path.join(dir, ".mono-agent-workflow", "decisions");
+  fs.mkdirSync(decisions, { recursive: true });
   const resolver = path.join(root, "scripts/resolve-issue-context.mjs");
-  const run = (...args) => spawnSync(process.execPath, [resolver, ...args], { encoding: "utf8" });
+  const run = (...args) => spawnSync(process.execPath, [resolver, ...args], { encoding: "utf8", env: { ...process.env, HOME: dir } });
   const writeJson = (name, value) => {
-    const file = path.join(dir, `${name}.json`);
+    const file = path.join(decisions, `${name}.json`);
     fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
     return file;
   };

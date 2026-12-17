@@ -911,7 +911,9 @@ if (args.includes('auth')) {
       f.write(CHOICES_FILE, config({ 'second-voice': { engine, model, effort: 'low' } }));
       const auth = f.write('codex-home/auth.json', {});
       for (const [promptText, reason] of [['stop with SIGTERM', 'остановлен сигналом SIGTERM'], ['exit with code 1', 'вернул код 1']]) {
-        const prompt = f.write('prompt.md', promptText);
+        const prompt = path.join(os.homedir(), '.mono-agent-workflow/decisions/prompt.md');
+        fs.mkdirSync(path.dirname(prompt), { recursive: true });
+        fs.writeFileSync(prompt, promptText);
         const result = spawnSync(process.execPath, ['--import', terminal, launcher, 'second-voice', '--host', host,
           '--author-family', engine === 'claude' ? 'gpt' : 'claude', '--config', file, '--prompt', prompt,
           '--log', path.join(os.homedir(), '.mono-agent-workflow/decisions', engine + promptText + '.jsonl')], {
@@ -1031,14 +1033,16 @@ if (engine === 'claude') {
 }
 `;
   for (const engine of ['claude', 'codex']) fs.chmodSync(f.write('bin/' + engine, fake(engine)), 0o700);
-  const prompt = f.write('prompt.md', 'Сверь договор и черновик.');
+  const prompt = path.join(os.homedir(), '.mono-agent-workflow/decisions/prompt.md');
+  fs.mkdirSync(path.dirname(prompt), { recursive: true });
+  fs.writeFileSync(prompt, 'Сверь договор и черновик.');
   const file = f.write(CONFIG_FILE, config({}));
   const choose = route => f.write(CHOICES_FILE, config({ 'second-voice': route }));
   let runs = 0;
-  const run = (host, family, state, dir = path.join(os.homedir(), '.mono-agent-workflow/decisions')) => {
+  const run = (host, family, state, dir = path.join(os.homedir(), '.mono-agent-workflow/decisions'), draft = prompt) => {
     f.write('mode', state);
     return spawnSync(process.execPath, ['--import', observeTimeout, launcher, 'second-voice', '--host', host,
-      '--author-family', family, '--config', file, '--prompt', prompt, '--log', path.join(dir, `run-${++runs}.jsonl`),
+      '--author-family', family, '--config', file, '--prompt', draft, '--log', path.join(dir, `run-${++runs}.jsonl`),
       ...(runs === 1 ? ['--work-started', '2026-01-01T00:00:00Z', '--round', '2', '--round-limit', '3'] : [])], {
       cwd: f.dir, encoding: 'utf8', env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH,
         CODEX_HOME: path.dirname(auth), CLAUDE_CONFIG_DIR: f.dir, MONO_LOGIN_PROBE_BIN: '', MONO_MODEL_CATALOG_BIN: '' },
@@ -1076,6 +1080,9 @@ if (engine === 'claude') {
   }
 
   choose({ engine: 'codex', model, effort: 'low' });
+  const tempDraft = run('codex', 'gpt', 'approve', undefined, f.write('untrusted.md', 'draft'));
+  assert.equal(tempDraft.status, 1);
+  assert.match(tempDraft.stderr, /--prompt.*decisions/);
   const unsafe = run('codex', 'gpt', 'approve', os.tmpdir());
   assert.equal(unsafe.status, 1);
   assert.match(unsafe.stderr, /--log.*decisions/);

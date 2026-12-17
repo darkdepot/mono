@@ -12,6 +12,17 @@ Other configured bots keep their rule. Keep bot checks outside branch-required
 CI. Run `ship-pr.mjs remarks` with the current `--preflight` request so remarks
 and draft exit use the same policy.
 
+## Remarks settled without a code change
+
+Submit all outstanding bot remarks with each decision and its evidence in
+one `ship-pr.mjs check --pins` call. Keep the proposals and the same state
+path through `ready`. The host collector checks the current PR against its
+clean round and runs the pinned checker. A missing or superseded result,
+a changed proposal or PR, or an unconfirmed verdict keeps the PR in draft.
+Use `prRemarks` only for fixes in code. For a managed Ship judgment set
+`judgmentFile` to `/dev/stdin` and pipe the JSON directly into `gate.mjs ship`
+once. A regular judgment file must be outside worker grants and user temp.
+
 ## Loop
 
 1. Match PR/Issue/preflight. Refresh head before docs/waits. Each new head needs

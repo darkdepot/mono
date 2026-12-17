@@ -52,6 +52,8 @@ outside the marker (`--owner-principal`: ownerPrincipal, else the session's
 Linear user ID), read back, verify, write marker and issue-only label. Intake
 never activates delivery; mono:implement owns its check and move.
 
+Save individual `--verify-owner` and `--verify-owner-identity` comments directly
+in `~/.mono-agent-workflow/decisions` as fresh, single-link JSON files.
 The resolver checks structure, freshness, eligibility, provenance. Any session
 passes `--verify-owner <comment.json>` first: author.id equals the line, and
 ownerPrincipal when set; without the line the author must be ownerPrincipal; an

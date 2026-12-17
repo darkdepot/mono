@@ -1,3 +1,4 @@
+import './test-fixtures/decision-home.mjs';
 import assert from "node:assert/strict";
 import { ideaDispatchFixture, ideaAttemptFixture } from './fixtures/idea-dispatch.mjs';
 import fs from "node:fs";

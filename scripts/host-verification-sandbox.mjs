@@ -8,7 +8,7 @@ import { decisionRoots } from "./decision-storage.mjs";
 // Old attempts can still be using these directories when a newer collector runs.
 // Match nested TMPDIRs as well. This is a deny rule, never a wildcard grant.
 const LEGACY_TEMP = "^/private/var/folders/[^/]+/[^/]+/T/(.*/)?(" +
-  "mono-review-|mono-owner-|mono-second-voice-|mono-qa-|mono-record-gates-|mono-shown-idea-|" +
+  "mono-review-|mono-owner-|mono-second-voice-|owner-comments|source-comments|approval-comment|mono-qa-|mono-record-gates-|mono-shown-idea-|" +
   "mono-claude-mcp-|mono-codex-mcp-|mono-deploy-|mono-pr-|ship-pr-body-)";
 
 export function darwinUserTemp(protectedRoots = []) {
@@ -33,6 +33,57 @@ export function createHostVerificationTemp() {
   return fs.realpathSync(fs.mkdtempSync(path.join(parent, "v")));
 }
 
+// Seatbelt checks the source of file-link. A destination can also arrive
+// via rename(2). Keep both private directories on one throwaway filesystem:
+// link and rename across the user-temp boundary then fail with EXDEV.
+// The image and recovery record live beside the checkout, never in shared T.
+function disk(...args) {
+  return execFileSync('/usr/bin/hdiutil', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+export function mountVerificationVolume(checkout, mount) {
+  const image = checkout + '.sparseimage';
+  const record = checkout + '.mount';
+  if (!/^\/private\/tmp(?:\/v[A-Za-z0-9]{6})+$/.test(mount) || fs.realpathSync(mount) !== mount)
+    throw new Error('expected a fresh short private mount directory');
+  if (fs.lstatSync(image, { throwIfNoEntry: false }))
+    throw new Error('verification image already exists');
+  fs.writeFileSync(record, mount, { flag: 'wx', mode: 0o600 });
+  try {
+    disk('create', '-quiet', '-type', 'SPARSE', '-fs', 'APFS', '-size', '128g', '-volname', path.basename(mount), image);
+    disk('attach', '-quiet', '-nobrowse', '-noautoopen', '-mountpoint', mount, image);
+    if (fs.statSync(mount).dev === fs.statSync(path.dirname(mount)).dev ||
+        fs.statSync(mount).dev === fs.statSync(darwinUserTemp()).dev)
+      throw new Error('verification volume is not isolated');
+    if (fs.statSync(mount).uid === process.getuid()) fs.chmodSync(mount, 0o700);
+    const work = path.join(mount, 'checkout');
+    fs.mkdirSync(work, { mode: 0o700 });
+    return { checkout: work, tempRoot: fs.mkdtempSync(path.join(mount, 'v')) };
+  } catch (error) {
+    releaseVerificationVolume(checkout);
+    throw error;
+  }
+}
+
+export function releaseVerificationVolume(checkout) {
+  const record = checkout + '.mount', image = checkout + '.sparseimage';
+  if (process.platform !== 'darwin' || !fs.existsSync(record)) return;
+  const mount = fs.readFileSync(record, 'utf8');
+  if (!/^\/private\/tmp(?:\/v[A-Za-z0-9]{6})+$/.test(mount) || (fs.existsSync(mount) && fs.realpathSync(mount) !== mount))
+    throw new Error('invalid verification mount');
+  if (fs.existsSync(mount) && fs.statSync(mount).dev !== fs.statSync(path.dirname(mount)).dev) {
+    // Never detach a different volume at a reused name, even on recovery.
+    const info = execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', '-'], { input: disk('info', '-plist') });
+    if (!JSON.parse(info).images.some(item => item['image-path'] === image &&
+        item['system-entities'].some(entity => entity['mount-point'] === mount)))
+      throw new Error('verification volume identity changed');
+    disk('detach', '-quiet', '-force', mount);
+  }
+  fs.rmSync(image, { force: true });
+  fs.unlinkSync(record);
+  if (fs.existsSync(mount)) fs.rmdirSync(mount);
+}
+
 function bwrapCommand() {
   // Resolve the tool in the collector, before switching to the verification checkout.
   for (const directory of (process.env.PATH ?? "").split(path.delimiter).filter(path.isAbsolute)) {
@@ -53,6 +104,7 @@ export function hostVerificationSandbox(checkout, tempRoot, platform = process.p
   if (platform === "darwin") {
     const storage = decisionRoots(directories);
     const userTemp = darwinUserTemp([...directories, ...Object.values(storage), ...protectedRoots]);
+    const sharedDevice = fs.statSync(userTemp).dev;
     const subpaths = directories.map(directory => `(subpath ${JSON.stringify(directory)})`);
     const writes = [
       ...subpaths,
@@ -64,8 +116,11 @@ export function hostVerificationSandbox(checkout, tempRoot, platform = process.p
       "(allow default)",
       "(deny file-write* file-link)",
       `(allow file-write* ${writes.join(" ")})`,
+      // Deny moving or replacing an ancestor of a legacy nested TMPDIR.
+      `(deny file-write-unlink (require-all (subpath ${JSON.stringify(userTemp)}) (vnode-type DIRECTORY)))`,
       // Hard-link sources are restricted to the writable directories.
-      `(allow file-link ${subpaths.join(" ")})`,
+      ...(!directories.some(dir => fs.statSync(dir).dev === sharedDevice)
+        ? [`(allow file-link ${subpaths.join(" ")})`] : []),
       `(deny file-write* file-link (regex #"${LEGACY_TEMP}"))`,
       // macOS refuses setuid ps inside Seatbelt. Trust just the system ps binary.
       '(allow process-exec (literal "/bin/ps") (with no-sandbox))',

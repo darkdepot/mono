@@ -1,7 +1,44 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { resolvedLocation, validateEvidenceGrants } from './runtime.mjs';
+import { readJson, stateRoot, resolvedLocation, validateEvidenceGrants } from './runtime.mjs';
+
+// Called on the host. A product can use a non-default root. Include the other
+// registered products too, since the second voice shares the user's storage.
+export function workerGrants(root) {
+  const parent = path.join(stateRoot(), 'orchestrator');
+  const roots = new Set(root ? [root] : []);
+  if (fs.existsSync(parent)) for (const name of fs.readdirSync(parent)) roots.add(path.join(parent, name));
+  const grants = [];
+  for (const dir of roots) {
+    const registry = path.join(dir, 'workers.json');
+    if (!fs.existsSync(registry)) continue;
+    grants.push(path.join(dir, 'reports'));
+    for (const entry of Object.values(readJson(registry))) {
+      grants.push(...(entry.workerWritableRoots ?? []), ...(entry.writable_roots ?? []));
+      if (entry.worktree) grants.push(entry.worktree);
+    }
+  }
+  return grants;
+}
+
+export function outsideUserTemp(file, label) {
+  const real = resolvedLocation(file);
+  if (process.platform === 'darwin' && /^\/private\/var\/folders\/[^/]+\/[^/]+\/T(?:\/|$)/i.test(real))
+    throw new Error(label + ' must be outside DARWIN_USER_TEMP_DIR: ' + file);
+  return real;
+}
+
+export function protectedInput(file, label, grants, directory = false) {
+  const real = outsideUserTemp(file, label);
+  validateEvidenceGrants(real, grants, label);
+  const stat = fs.lstatSync(file);
+  if (directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1)
+    throw new Error(label + ' requires a real directory or single-link regular file');
+  if (directory) for (const item of fs.readdirSync(file, { withFileTypes: true }))
+    protectedInput(path.join(file, item.name), label, grants, item.isDirectory());
+  return real;
+}
 
 // Separate from reports (worker writable) and from evidence (host snapshots).
 // Claude must read the export, but its deny list covers the service directory.
@@ -27,11 +64,13 @@ export function decisionScratch(prefix, grants = []) {
 
 // Require a fresh, direct, single-link file. The same boundary applies to the
 // standalone resolver, initial Workbench identity read and saved spawn retry.
-export function commentsPath(file, flag, grants = []) {
+export function commentsPath(file, flag, grants = [], { ownerCopy = false } = {}) {
   const hint = `${flag}: save a fresh list_comments JSON directly in ~/.mono-agent-workflow/decisions outside worker and verification writes`;
   try {
     const { service } = decisionRoots(grants);
-    if (!path.isAbsolute(file) || path.dirname(file) !== service || fs.realpathSync(file) !== file)
+    const parent = path.dirname(file);
+    const internal = ownerCopy && path.dirname(parent) === service && /^mono-owner-[\w-]+$/.test(path.basename(parent));
+    if (!path.isAbsolute(file) || (!internal && parent !== service) || fs.realpathSync(file) !== file)
       throw new Error('unexpected path');
     const stat = fs.lstatSync(file);
     if (!stat.isFile() || stat.nlink !== 1) throw new Error('expected a regular file without links');

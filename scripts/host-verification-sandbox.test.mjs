@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "./test-fixtures/shard.mjs";
 import { runHostVerification } from "./gate.mjs";
-import { createHostVerificationTemp, darwinUserTemp, hostVerificationSandbox } from "./host-verification-sandbox.mjs";
+import { mountVerificationVolume, releaseVerificationVolume, createHostVerificationTemp, darwinUserTemp, hostVerificationSandbox } from "./host-verification-sandbox.mjs";
 import { hostRunCheckout, settleHostRun } from "./review-rounds.mjs";
 import { usableHostVerificationSandbox, verifyFixture } from "./test-fixtures/host-verification-sandbox.mjs";
 
@@ -70,8 +70,9 @@ test("macOS adds only the validated user temporary directory, with real paths an
     "(allow default)",
     "(deny file-write* file-link)",
     `(allow file-write* (subpath ${realCheckout}) (subpath ${realTemp}) (literal "/dev/null") (literal "/dev/tty") (subpath "${userTemp}"))`,
+    `(deny file-write-unlink (require-all (subpath "${userTemp}") (vnode-type DIRECTORY)))`,
     `(allow file-link (subpath ${realCheckout}) (subpath ${realTemp}))`,
-    '(deny file-write* file-link (regex #"^/private/var/folders/[^/]+/[^/]+/T/(.*/)?(mono-review-|mono-owner-|mono-second-voice-|mono-qa-|mono-record-gates-|mono-shown-idea-|mono-claude-mcp-|mono-codex-mcp-|mono-deploy-|mono-pr-|ship-pr-body-)"))',
+    '(deny file-write* file-link (regex #"^/private/var/folders/[^/]+/[^/]+/T/(.*/)?(mono-review-|mono-owner-|mono-second-voice-|owner-comments|source-comments|approval-comment|mono-qa-|mono-record-gates-|mono-shown-idea-|mono-claude-mcp-|mono-codex-mcp-|mono-deploy-|mono-pr-|ship-pr-body-)"))',
     '(allow process-exec (literal "/bin/ps") (with no-sandbox))',
   ].join("\n")]);
 });
@@ -187,10 +188,12 @@ test("host verification creates a fresh private temp subtree and grants only tha
 });
 
 test("macOS sandbox permits checkout, temp and system ps but denies other writes by the command and its child", { skip: process.platform !== "darwin" && "macOS required for real sandbox-exec" }, t => {
-  const { root, verification, checkout } = layout(t);
-  const tempRoot = createHostVerificationTemp();
-  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
-  const siblingTemp = fs.mkdtempSync(tempRoot + "-sibling-");
+  const { root, verification, checkout: staging, tempRoot: probe } = layout(t);
+  const local = usableHostVerificationSandbox(t, staging, probe);
+  if (!local) return;
+  const { checkout, tempRoot } = mountVerificationVolume(staging, createHostVerificationTemp());
+  t.after(() => releaseVerificationVolume(staging));
+  const siblingTemp = fs.mkdtempSync(path.join(root, "sibling-"));
   t.after(() => fs.rmSync(siblingTemp, { recursive: true, force: true }));
   const sandbox = usableHostVerificationSandbox(t, checkout, tempRoot);
   if (!sandbox) return;
@@ -202,7 +205,10 @@ test("macOS sandbox permits checkout, temp and system ps but denies other writes
   };
   const writable = temporary("swift-probe-");
   const legacy = ["mono-review-tree-", "mono-review-role-", "mono-review-diff-", "mono-review-undone-",
-    "mono-owner-", "mono-second-voice-"].map(prefix => path.join(temporary(prefix), "verdict"));
+    "mono-owner-", "mono-second-voice-", "owner-comments", "source-comments", "approval-comment"].map(prefix => path.join(temporary(prefix), "verdict"));
+  const nested = path.join(writable, 'mono-owner-legacy');
+  fs.mkdirSync(nested);
+  legacy.push(path.join(nested, 'verdict'));
   const cache = fs.realpathSync(execFileSync("/usr/bin/getconf", ["DARWIN_USER_CACHE_DIR"], { encoding: "utf8" }).trimEnd());
   assert.equal(path.dirname(cache), path.dirname(shared));
   assert.notEqual(cache, shared);
@@ -223,8 +229,11 @@ const { execFileSync, spawnSync } = require("node:child_process");
 const [sibling, workers, pkg, otherEvidence, siblingTemp, writable, parent, neighbor, ...protectedFiles] = process.argv.slice(1);
 fs.writeFileSync("allowed", "checkout");
 fs.writeFileSync(path.join(process.env.TMPDIR, "allowed"), "temp");
-fs.linkSync("allowed", "allowed-link");
-assert.equal(fs.readFileSync("allowed-link", "utf8"), "checkout");
+const isolated = fs.statSync(".").dev !== fs.statSync(writable).dev;
+if (isolated) {
+  fs.linkSync("allowed", "allowed-link");
+  assert.equal(fs.readFileSync("allowed-link", "utf8"), "checkout");
+}
 assert.ok(execFileSync("/bin/ps", ["-p", String(process.pid), "-o", "lstart="], { encoding: "utf8" }).trim());
 const child = spawnSync("/bin/sh", ["-c", 'printf refused > "$1"', "sh", sibling], { encoding: "utf8" });
 assert.notEqual(child.status, 0);
@@ -232,34 +241,51 @@ assert.ok(child.stderr.includes(sibling), child.stderr);
 assert.match(child.stderr, /Operation not permitted|Permission denied/);
 fs.symlinkSync(process.cwd(), "replacement");
 const denied = action => assert.throws(action, { code: /^(EPERM|EACCES)$/ });
+const crossDevice = isolated ? action => assert.throws(action, { code: /^(EPERM|EACCES|EXDEV)$/ }) : denied;
+denied(() => fs.renameSync(writable, writable + "-moved"));
+if (isolated) for (const dir of [process.cwd(), process.env.TMPDIR]) {
+  const source = path.join(dir, "allowed"), alias = path.join(dir, "second-name");
+  fs.linkSync(source, alias);
+  const count = fs.statSync(source).nlink;
+  crossDevice(() => fs.linkSync(source, path.join(writable, "new-link")));
+  crossDevice(() => fs.renameSync(alias, path.join(writable, "moved-link")));
+  assert.equal(fs.statSync(source).nlink, count);
+  fs.unlinkSync(alias);
+}
 const userFile = path.join(writable, "system");
 fs.writeFileSync(userFile, "swift");
-denied(() => fs.linkSync(userFile, "user-temp-link"));
+crossDevice(() => fs.linkSync(userFile, "user-temp-link"));
 denied(() => fs.linkSync(userFile, path.join(writable, "linked-in-system-temp")));
 for (const file of [parent, neighbor]) denied(() => fs.writeFileSync(file, "escape", { flag: "wx" }));
 for (const file of protectedFiles) {
   denied(() => fs.writeFileSync(file, "approve"));
-  denied(() => fs.linkSync(file, "legacy-link"));
-  denied(() => fs.linkSync("allowed", file + ".link"));
+  crossDevice(() => fs.linkSync(file, "legacy-link"));
+  crossDevice(() => fs.linkSync("allowed", file + ".link"));
 }
-denied(() => fs.renameSync("replacement", otherEvidence));
+crossDevice(() => fs.renameSync("replacement", otherEvidence));
 denied(() => fs.writeFileSync(workers, "replacement registry"));
 denied(() => fs.writeFileSync(pkg, "replacement package"));
 denied(() => fs.writeFileSync(path.join(siblingTemp, "denied"), "sibling write"));
-denied(() => fs.linkSync(workers, "protected-link"));
-denied(() => fs.linkSync(path.join(siblingTemp, "sentinel"), path.join(process.env.TMPDIR, "protected-link")));
+crossDevice(() => fs.linkSync(workers, "protected-link"));
+crossDevice(() => fs.linkSync(path.join(siblingTemp, "sentinel"), path.join(process.env.TMPDIR, "protected-link")));
 `;
   const sentinel = path.join(siblingTemp, "sentinel");
   fs.writeFileSync(sentinel, "original sentinel");
-  const result = spawnSync(sandbox.command, [...sandbox.args, process.execPath, "-e", code, sibling, workers, pkg, otherEvidence, siblingTemp,
-    writable, parent, neighbor, ...protectedFiles],
-    { cwd: checkout, env: { ...process.env, TMPDIR: tempRoot }, encoding: "utf8" });
-  assert.equal(result.status, 0, result.stderr);
+  // Still require EPERM/EACCES on the same device for every old denial.
+  // Repeat on the isolated volume, where the kernel may return EXDEV first.
+  for (const [profile, cwd, tmp] of [[local, staging, probe], [sandbox, checkout, tempRoot]]) {
+    const result = spawnSync(profile.command, [...profile.args, process.execPath, "-e", code, sibling, workers, pkg, otherEvidence, siblingTemp,
+      writable, parent, neighbor, ...protectedFiles], { cwd, env: { ...process.env, TMPDIR: tmp }, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+  }
   assert.equal(fs.readFileSync(path.join(checkout, "allowed"), "utf8"), "checkout");
   assert.equal(fs.readFileSync(path.join(tempRoot, "allowed"), "utf8"), "temp");
   assert.equal(fs.readFileSync(path.join(writable, "system"), "utf8"), "swift");
   assert.equal(fs.statSync(path.join(writable, "system")).nlink, 1);
   assert.equal(fs.existsSync(path.join(writable, "linked-in-system-temp")), false);
+  for (const name of ['new-link', 'moved-link']) assert.equal(fs.existsSync(path.join(writable, name)), false);
+  assert.equal(fs.statSync(path.join(checkout, "allowed")).nlink, 2);
+  assert.equal(fs.statSync(path.join(tempRoot, "allowed")).nlink, 1);
   for (const file of [parent, neighbor]) assert.equal(fs.existsSync(file), false);
   for (const file of protectedFiles) {
     assert.equal(fs.readFileSync(file, "utf8"), "block");
@@ -325,4 +351,51 @@ final class ValueTests: XCTestCase {
   const paths = log.match(/Swift TMPDIR \/private\/tmp\/v[A-Za-z0-9]{6}(?:\/v[A-Za-z0-9]{6})*\/? Foundation .+/);
   assert.ok(paths, log);
   t.diagnostic(paths[0]);
+});
+
+test("protected files reject snapshot links, peer grants and macOS case aliases", async t => {
+  const { protectedInput, decisionRoots, workerGrants } = await import('./decision-storage.mjs');
+  const { root, checkout, tempRoot } = layout(t);
+  const grant = path.join(root, 'Grant');
+  fs.mkdirSync(grant);
+  const approval = path.join(checkout, 'approval.md');
+  fs.writeFileSync(approval, 'fixture');
+  assert.equal(protectedInput(checkout, 'snapshot', [grant], true), checkout);
+  fs.linkSync(approval, path.join(grant, 'other'));
+  assert.throws(() => protectedInput(checkout, 'snapshot', [grant], true), /single-link/);
+  fs.unlinkSync(approval);
+  fs.symlinkSync(path.join(grant, 'other'), approval);
+  assert.throws(() => protectedInput(checkout, 'snapshot', [grant], true), /overlapping grants|single-link/);
+  const { service } = decisionRoots();
+  fs.writeFileSync(path.join(tempRoot, 'workers.json'), JSON.stringify({ fixture: { workerWritableRoots: [service] } }));
+  assert.throws(() => decisionRoots(workerGrants(tempRoot)), /overlapping grants/);
+  if (process.platform !== 'darwin') return;
+  const file = path.join(grant, 'judgment.json');
+  fs.writeFileSync(file, '{}');
+  assert.throws(() => protectedInput(file, 'judgmentFile', [path.join(root, 'gRANT')]), /overlapping grants/);
+  const shared = fs.mkdtempSync(path.join(darwinUserTemp(), 'mono-storage-test-'));
+  t.after(() => fs.rmSync(shared, { recursive: true, force: true }));
+  for (const label of ['--snapshot', 'judgmentFile', 'evidenceRoot', 'orchestrator root'])
+    assert.throws(() => protectedInput(shared, label, [], true), /DARWIN_USER_TEMP_DIR/);
+});
+
+test("macOS shared filesystem never allows file-link before the private volume has been isolated", {
+  skip: process.platform !== 'darwin' && 'macOS only',
+}, t => {
+  const { checkout, tempRoot } = layout(t);
+  const shared = darwinUserTemp();
+  if (fs.statSync(shared).dev === fs.statSync(checkout).dev)
+    assert.doesNotMatch(hostVerificationSandbox(checkout, tempRoot).args[1], /\(allow file-link /);
+  const mount = createHostVerificationTemp();
+  const original = childProcess.execFileSync;
+  t.mock.method(childProcess, "execFileSync", (bin, args, options) => {
+    if (bin !== '/usr/bin/hdiutil') return original(bin, args, options);
+    if (args[0] === 'create') fs.writeFileSync(args.at(-1), 'empty fixture');
+    else assert.equal(args[0], 'attach');
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => mountVerificationVolume(checkout, mount), /not isolated/);
+    for (const file of [mount, checkout + '.sparseimage', checkout + '.mount']) assert.equal(fs.existsSync(file), false);
+  } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
 });

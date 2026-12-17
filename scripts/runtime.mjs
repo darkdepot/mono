@@ -86,7 +86,11 @@ export function resolvedLocation(file) {
 export function validateEvidenceGrants(evidencePath, roots, label = "evidenceRoot") {
   const evidenceRoot = resolvedLocation(evidencePath);
   const prefix = value => value.endsWith(path.sep) ? value : value + path.sep;
-  if (roots.map(resolvedLocation).some(root => evidenceRoot === root || evidenceRoot.startsWith(prefix(root)) || root.startsWith(prefix(evidenceRoot))))
+  // realpath can preserve caller spelling on a case-insensitive volume. Include
+  // not-yet-created descendants and canonically equivalent Unicode spellings.
+  const key = value => process.platform === "darwin" ? value.normalize("NFD").toLowerCase() : value;
+  const target = key(evidenceRoot);
+  if (roots.map(root => key(resolvedLocation(root))).some(root => target === root || target.startsWith(prefix(root)) || root.startsWith(prefix(target))))
     throw new Error(`${label} must be outside worktree, orchestrator root and worker-writable roots (no overlapping grants)`);
   return evidenceRoot;
 }

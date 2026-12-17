@@ -1588,8 +1588,14 @@ launch. SwiftPM and the Xcode tools can write under that one resolved directory.
 It must be a directory owned by the current user at
 `/private/var/folders/<id>/<id>/T`. Lookup failure or overlap with the pack,
 registry, evidence, orchestrator, review storage or private run paths stops
-verification before launch. Hard-link sources remain confined to the checkout
-and private temporary directory. The system `/bin/ps` runs outside Seatbelt.
+verification before launch. This includes the source repository, both Git
+directories and all evidence roots recorded by the orchestrator. The gate
+mounts a fresh sparse APFS image with the system `hdiutil` as the current user.
+Only the clean checkout and short private temporary directory on that volume
+allow hard links. A link or rename into user temp cannot cross filesystems.
+If the volume cannot be isolated the command does not start. Normal cleanup
+and interrupted-run recovery detach the matching image before deleting it.
+The system `/bin/ps` runs outside Seatbelt.
 
 Treat the user temporary directory as untrusted even after verification exits.
 Review scratch, owner checks and the Codex second voice use
@@ -1600,7 +1606,19 @@ Keep both directories outside worker grants. The gate checks resolved paths.
 Both versions keep using the pack saved with each attempt across upgrade and
 rollback. The new profile denies writes and links under legacy `mono-review-`,
 `mono-owner-` and `mono-second-voice-` directories in user temp, including
-concurrent attempts in another product. Linear retains the approval.
+concurrent attempts in another product. The profile also protects parent
+directories from rename. Linear retains the approval. Save the second voice
+prompt and log and the fresh `--verify-owner` comment in the decisions directory.
+
+For a PR remark resolved without a change, `ship-pr.mjs check --pins` sends
+the proposed decisions to the attempt's running collector. The collector reads
+the PR and clean review receipt, runs the pinned checker and publishes the
+current result in `evidenceRoot/remark-checks`. The reports directory carries
+untrusted proposals. Only a matching protected result counts at `ready`.
+Keep the original remarks file until draft exit. A new check supersedes the
+previous result. This check does not consume a review round. A stopped
+collector restarts from the attempt's pack. On rollback, restart a stopped
+collector using that pack's `scripts/orchestrator/collector.mjs start`.
 
 On Linux, `bwrap` uses a read-only root
 and a read-only `/proc` in its PID namespace. The Linux path has yet to be verified
