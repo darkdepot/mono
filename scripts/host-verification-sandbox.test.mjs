@@ -380,18 +380,37 @@ test("protected files reject snapshot links, peer grants and macOS case aliases"
   fs.symlinkSync(path.join(grant, 'other'), approval);
   assert.throws(() => protectedInput(checkout, 'snapshot', [grant], true), /overlapping grants|single-link|without symlinks/);
   const { service, trees } = decisionRoots();
-  const product = path.join(os.homedir(), '.mono-agent-workflow/orchestrator/peer');
-  fs.mkdirSync(product, { recursive: true });
-  try {
-    const otherEvidence = path.join(root, 'other-evidence');
-    fs.writeFileSync(path.join(product, 'workers.json'), JSON.stringify({
-      peer: { workerWritableRoots: [trees, tempRoot, path.join(otherEvidence, 'remark-checks')] },
-    }), { flag: 'wx' });
-    const grants = workerGrants(root);
-    assert.throws(() => decisionRoots(grants), /overlapping grants/);
-    assert.throws(() => protectedLocation(tempRoot, 'private host verification volume', grants), /overlapping grants/);
-    assert.throws(() => evidenceStorage(otherEvidence, grants), /overlapping grants/);
-  } finally { fs.rmSync(product, { recursive: true }); }
+  const products = path.join(root, 'products'), own = path.join(products, 'own');
+  for (const product of [path.join(os.homedir(), '.mono-agent-workflow/orchestrator/peer'), path.join(products, 'legacy')]) {
+    fs.mkdirSync(product, { recursive: true });
+    try {
+      const otherEvidence = path.join(root, 'other-evidence');
+      fs.writeFileSync(path.join(product, 'workers.json'), JSON.stringify({
+        peer: { workerWritableRoots: [trees, tempRoot, path.join(otherEvidence, 'remark-checks')] },
+      }), { flag: 'wx' });
+      const grants = workerGrants(own);
+      assert.throws(() => decisionRoots(grants), /overlapping grants/);
+      assert.throws(() => protectedLocation(tempRoot, 'private host verification volume', grants), /overlapping grants/);
+      assert.throws(() => evidenceStorage(otherEvidence, grants), /overlapping grants/);
+    } finally { fs.rmSync(product, { recursive: true }); }
+  }
+  const registry = path.join(own, 'workers.json');
+  fs.mkdirSync(own);
+  const otherFile = path.join(root, 'other-file');
+  fs.writeFileSync(otherFile, 'unrelated');
+  fs.symlinkSync(otherFile, path.join(products, 'non-product'));
+  assert.doesNotThrow(() => workerGrants(own));
+  fs.symlinkSync(approval, registry);
+  assert.throws(() => workerGrants(own), /symlink/);
+  fs.unlinkSync(registry);
+  fs.writeFileSync(registry, '[]');
+  assert.throws(() => workerGrants(own), /invalid registry/);
+  fs.writeFileSync(registry, '{}');
+  fs.symlinkSync(own, path.join(products, 'alias'));
+  assert.throws(() => workerGrants(own), /worker registry.*without symlinks/);
+  fs.unlinkSync(path.join(products, 'alias'));
+  fs.unlinkSync(registry);
+  assert.throws(() => workerGrants(own, { productsRoot: root }), /under absolute --products-root/);
   fs.writeFileSync(path.join(tempRoot, 'workers.json'), JSON.stringify({ fixture: { workerWritableRoots: [service] } }));
   assert.throws(() => decisionRoots(workerGrants(tempRoot)), /overlapping grants/);
   if (process.platform !== 'darwin') return;

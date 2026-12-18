@@ -40,6 +40,8 @@ the approval for its countercheck. Keep it across rounds. Pass
 --round-limit 2` for counterchecks. The task shows the helper's UTC start and
 600-second limit, time since the case started and «попытки нет». For a delivery
 helper pass its context using `--delivery-root` and `--delivery-issue` as well.
+For a custom catalog pass the installer's absolute `--products-root DIR` or
+`--root PRODUCT` even without a delivery. All sibling grants apply.
 Without a case start the prompt reports elapsed time from helper launch.
 
 Keep the exit status and read the result file, including exit 1 with a blocker.

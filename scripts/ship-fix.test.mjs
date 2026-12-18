@@ -69,7 +69,7 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
     fs.mkdirSync(path.join(path.dirname(pinsFile), 'snapshot'), { recursive: true });
     fs.writeFileSync(path.join(path.dirname(pinsFile), `snapshot/issue-${issue}.md`), `# ${issue}\n\nFixture task contract.\n`);
     const pins = { product: 'fixture', root, worktree: repo, skillsRoot: skills, baseRef: 'review-base', evidenceRoot: evidence,
-      risk, critical: null, verification: { command: process.execPath, args: ['-e', 'process.exit(0)'] }, workerWritableRoots: [repo] };
+      risk, critical: null, verification: { command: process.execPath, args: ['-e', 'process.exit(0)'] }, workerWritableRoots: [repo, path.join(root, 'reports')] };
     // MONO-457: with host verification the collection runs the verification; the worker sends none.
     if (host) pins.hostVerification = true;
     git('remote', 'add', 'origin', 'https://github.com/fixture/repo.git');
@@ -80,7 +80,7 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
     atomicJson(path.join(root, 'workers.json'), { [issue]: { issue, attempt: 1, stage: 'mono-deliver', worktree: repo,
       packVersion: 'fixture', sourceCommit: 'b'.repeat(40), surfaceRevision: 4, pins: binding, pinsVersion: 0 } });
 
-    const requestFile = path.join(scratch, 'request.json');
+    const reports = path.join(root, 'reports'), requestFile = path.join(reports, 'request.json');
     const gate = (name, value) => { atomicJson(requestFile, value); return spawnSync(process.execPath, ['scripts/gate.mjs', name, '--request', requestFile], { env, encoding: 'utf8' }); };
     const at = (tip, extra = {}) => ({ ...pins, head: tip, collect: false, collectionId: `preflight-collect:${tip}:1`, pins: binding, ...(host ? {} : { workerVerification: { head: tip, exitCode: 0 } }), ...extra });
     // The collector: admit the worker's round request, run the collection, record the result.
@@ -119,13 +119,16 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
     const { botRemarkDigest } = await import('./gate.mjs');
     disposition.commentDigest = botRemarkDigest({ body: summary.body, updatedAt: summary.submitted_at });
     const ship = (attempt, preflight, watch) => gate('ship', { preflight, repo: 'fixture/repo', number: 1, attempt, config, watch,
-      stateFile: path.join(scratch, `ship-${attempt}.json`), judgmentFile });
+      stateFile: path.join(reports, `ship-${attempt}.json`), judgmentFile });
     atomicJson(judgmentFile, { head: first, preShipReview: 'выполнено', readinessCheck: 'пройдена', documentation: 'без изменений', closures: [], botRemarks: [disposition] });
+    const changed = gate('ship', { preflight: at(first), config: { orchestration: { delivery: { quietSec: 0.001 } } } });
+    assert.equal(changed.status, 1);
+    assert.match(changed.stdout, /inline Ship quietSec differs from base config/);
     const blocked = ship(1, at(first), false);
     assert.equal(blocked.status, 1); assert.match(blocked.stdout, /gate ship: fail: unresolved thread PRRT_p2/, blocked.stdout + blocked.stderr);
     const botFile = path.join(root, 'reports', `${issue}-a1-ship-bot.json`);
     assert.equal(JSON.parse(fs.readFileSync(botFile, 'utf8')).outcome, 'ответил', 'the bot answered within its window');
-    const attempt1 = fs.readFileSync(path.join(scratch, 'ship-1.json'));
+    const attempt1 = fs.readFileSync(path.join(reports, 'ship-1.json'));
 
     // Ship fix in the same session: fix, verify, push, one round per path with the remark in prRemarks.
     const fixed = commit('export const fixed = 1;\n');
@@ -163,7 +166,7 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
     // The fixed thread does not also settle the outside summary. Exercise
     // collector admission, the actual pinned check and ready, and final Ship.
     const cli = 'scripts/ship-pr.mjs', pr = ['--repo', 'fixture/repo', '--pr', '1'];
-    const stateFile = path.join(scratch, 'ship-2.json'), proposal = path.join(scratch, 'remarks.json');
+    const stateFile = path.join(reports, 'ship-2.json'), proposal = path.join(reports, 'remarks.json');
     const invoke = args => spawnSync(process.execPath, [cli, ...args], { env, encoding: 'utf8' });
     atomicJson(requestFile, fixRequest);
     const remaining = invoke(['remarks', ...pr, '--preflight', requestFile]);
@@ -218,7 +221,7 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
     // Same task attempt, no task change, the earlier gate state kept.
     assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'workers.json'), 'utf8'))[issue].attempt, 1);
     assert.equal(fs.existsSync(path.join(path.dirname(pinsFile), 'task-changes.json')), false);
-    assert.deepEqual(fs.readFileSync(path.join(scratch, 'ship-1.json')), attempt1);
-    assert.equal(JSON.parse(fs.readFileSync(path.join(scratch, 'ship-2.json'), 'utf8')).head, fixed);
+    assert.deepEqual(fs.readFileSync(path.join(reports, 'ship-1.json')), attempt1);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(reports, 'ship-2.json'), 'utf8')).head, fixed);
   } finally { cleanup(); }
 });

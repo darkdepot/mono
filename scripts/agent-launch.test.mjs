@@ -1039,10 +1039,10 @@ if (engine === 'claude') {
   const file = f.write(CONFIG_FILE, config({}));
   const choose = route => f.write(CHOICES_FILE, config({ 'second-voice': route }));
   let runs = 0;
-  const run = (host, family, state, dir = path.join(os.homedir(), '.mono-agent-workflow/decisions'), draft = prompt) => {
+  const run = (host, family, state, dir = path.join(os.homedir(), '.mono-agent-workflow/decisions'), draft = prompt, roots = []) => {
     f.write('mode', state);
     return spawnSync(process.execPath, ['--import', observeTimeout, launcher, 'second-voice', '--host', host,
-      '--author-family', family, '--config', file, '--prompt', draft, '--log', path.join(dir, `run-${++runs}.jsonl`),
+      '--author-family', family, '--config', file, '--prompt', draft, '--log', path.join(dir, `run-${++runs}.jsonl`), ...roots,
       ...(runs === 1 ? ['--work-started', '2026-01-01T00:00:00Z', '--round', '2', '--round-limit', '3'] : [])], {
       cwd: f.dir, encoding: 'utf8', env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH,
         CODEX_HOME: path.dirname(auth), CLAUDE_CONFIG_DIR: f.dir, MONO_LOGIN_PROBE_BIN: '', MONO_MODEL_CATALOG_BIN: '' },
@@ -1128,6 +1128,18 @@ if (engine === 'claude') {
   assert.equal(unavailable.stdout, '');
   assert.ok(unavailable.stderr.includes(model));
   assert.match(unavailable.stderr, /second-voice.*модель недоступна/u);
+  const products = path.join(f.dir, 'custom-products');
+  const peer = f.write('custom-products/other/workers.json', JSON.stringify({
+    legacy: { workerWritableRoots: [path.dirname(prompt)] },
+  }));
+  for (const flags of [['--products-root', products], ['--root', path.join(products, 'own')],
+    ['--delivery-root', path.join(products, 'own')]]) {
+    const refused = run('codex', 'gpt', 'approve', undefined, prompt, flags);
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /Mono decision storage.*overlapping grants/);
+    assert.equal(refused.stdout, '');
+  }
+  fs.unlinkSync(peer);
   const calls = fs.readFileSync(launches, 'utf8').trim().split('\n').map(JSON.parse);
   for (const call of calls.filter(call => call.engine === 'codex')) {
     assert.equal(path.dirname(path.dirname(call.home)), path.join(os.homedir(), '.mono-agent-workflow/decisions'));

@@ -1603,11 +1603,14 @@ Review scratch, owner checks and the Codex second voice use
 `--source-comments` files there on each start or retry. The pinned source export
 uses `~/.mono-review-trees` so Claude can read it with its existing deny rules.
 Keep both directories outside worker grants. The gate checks resolved paths.
-As in the installer, the product registries under
-`~/.mono-agent-workflow/orchestrator/*` supply the worker grants. The current
-root (including an explicit `--delivery-root`) is checked too. Other custom
-roots of concurrent 0.75.0 attempts cannot be discovered. Keep their grants
-disjoint from the verification volume, review data and evidence.
+Use the installer's product catalog. Its absolute `--products-root` is the
+parent of `--root`. Checks read sibling registries there, in the default
+orchestrator directory and under the configured state home. An explicit
+`--delivery-root` adds its product and siblings. For a separate catalog,
+pass `--products-root DIR` or `--root PRODUCT` to the second voice and manual
+remark checks even outside delivery. Saved attempts use their pinned root.
+A launch has no inventory of other independent catalogs. Keep grants there
+disjoint from verification volumes, review data, decisions and evidence.
 Both versions keep using the pack saved with each attempt across upgrade and
 rollback. The new profile denies writes and links under legacy `mono-review-`,
 `mono-owner-` and `mono-second-voice-` directories in user temp, including
@@ -1622,10 +1625,14 @@ current result in `evidenceRoot/remark-checks`. The reports directory carries
 untrusted proposals. Keep the original remarks file and state path through
 Ship. Both `ready` and the final gate check bot decisions against protected
 results. A new check supersedes the previous one without consuming a round.
-An incompatible collector stops `check` immediately. After rollback, wait for
-that attempt's collector to exit and the lock to clear. A live holder blocks
-`start`. Then use `scripts/orchestrator/collector.mjs start --root ROOT --issue KEY --attempt N`
-from the attempt's saved pack. Leave other collectors running.
+An incompatible collector stops `check` immediately. After rollback an old
+collector can keep polling while the attempt is registered. The orchestrator
+checks the host identity in `consumed/KEY-aN/collector.json` against the live
+process and lock, and confirms no round is in flight. Only then stop that
+idle collector with `collectorStop` and the verified `expect` (pid and procStart).
+Wait for exit and lock release. Run `scripts/orchestrator/collector.mjs start
+--root ROOT --issue KEY --attempt N` from the attempt's saved pack and retry
+`check --pins`. Leave other collectors running.
 
 On Linux, `bwrap` uses a read-only root
 and a read-only `/proc` in its PID namespace. The Linux path has yet to be verified

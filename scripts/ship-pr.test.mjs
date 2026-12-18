@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
-import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, requireGreptileDecision, leaveDraft, u6File, verdictFor } from './ship-pr.mjs';
+import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, requireGreptileDecision, leaveDraft, u6File, verdictFor, matchesThreadReply } from './ship-pr.mjs';
 import { prRemarkFindings, remarkDigest } from './code-review.mjs';
 import { greptilePublications } from './greptile-ship.mjs';
 
@@ -384,6 +384,15 @@ test('draft exits past a red check from the Greptile app, while a matching CI na
   assert.match(readyBlockers({ head, remarks: collectRemarks({ snapshot: snapshot({ checks: [ci] }) }) })[0], /failed CI/);
 });
 
+test('a marked reply must publish the confirmed decision and rationale together', () => {
+  const row = { decision: 'rejected', evidence: 'Already guarded.' };
+  const reply = { body: [SHIP_MARKER, row.decision, row.evidence].join('\r\n') };
+  assert.ok(matchesThreadReply(reply, row));
+  assert.equal(matchesThreadReply(reply, { ...row, decision: 'deferred' }), false);
+  assert.equal(matchesThreadReply(reply, { ...row, evidence: 'Another reason.' }), false);
+  assert.equal(matchesThreadReply(undefined, row), false);
+});
+
 test('pinned check and ready bind the protected collector verdict to the current PR, reasoning and attempt', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-remark-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -468,6 +477,11 @@ test('pinned check and ready bind the protected collector verdict to the current
   await assert.rejects(run('confirmed', { head: older }), /stale attempt/);
   await assert.rejects(run('confirmed', { remarks: [{ ...remarks[0], body: 'changed' }] }), /PR remarks changed/);
   assert.equal(calls, 2);
+  const peer = path.join(dir, 'other-product', 'workers.json');
+  atomicJson(peer, { legacy: { workerWritableRoots: [path.dirname(box.file)] } });
+  assert.throws(() => channel(binding), /overlapping grants/);
+  assert.throws(() => ready(), /overlapping grants/);
+  fs.unlinkSync(peer);
   atomicJson(path.join(root, 'workers.json'), { peer: { workerWritableRoots: [pins.evidenceRoot] } });
   assert.throws(() => channel(binding), /overlapping grants/);
   const manualRequest = { ...request, pins: undefined, workerWritableRoots: [path.join(dir, 'manual-grant')] };

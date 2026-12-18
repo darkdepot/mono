@@ -16,9 +16,9 @@ import { CONFIG_FILE } from './settings.mjs';
 import { runRemarkCheck, remarkDigest } from './code-review.mjs';
 
 import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER, urgentRemark } from './pr-publications.mjs';
-import { clipRemark, commentId, greenShipHistory, lateRemarks, replyJournal, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
+import { clipRemark, commentId, greenShipHistory, lateRemarks, replyJournal, verifiesLateFix, verifiesGreptileFix, writeAccess } from './late-pr-remarks.mjs';
 import { GREPTILE_CHECK, greptileModeAtBase, checkName, greptileAppCheck, greptileActivity, greptileDecisionInput,
-  urgentGreptileReply, threadEvidence, waitingForGreptile, withGreptileDecision, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
+  greptileAuthor, urgentGreptileReply, threadEvidence, waitingForGreptile, withGreptileDecision, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
 
 export { pushesTo, readPrPublications, SHIP_MARKER };
 const requireThat = (condition, message) => { if (!condition) throw new Error(message); };
@@ -352,6 +352,20 @@ function readRemarks(repo, pr, request) {
   } };
 }
 
+// The final gate also accepts a verified urgent fix carried through a
+// later CI change. Require the original PR input on the ancestor as well.
+export function carriedFix(item, snapshot, receipt, previous) {
+  if (item.source !== 'bot' || !item.urgent) return false;
+  const thread = snapshot.threads.find(row => remarkId(row.id) === item.id);
+  const comment = snapshot.botComments.find(row => remarkId(row.id) === item.id && greptileAuthor(row.user));
+  const at = thread ? urgentGreptileReply(thread.comments)?.publishedAt : comment?.updatedAt ?? comment?.createdAt;
+  return !!at && !receipt.prRemarks?.some(row => row.id === item.id) && verifiesGreptileFix(receipt, { id: item.id, source: 'bot', comment: item, at: Date.parse(at) },
+    snapshot.head, sha => {
+      const proof = previous(sha);
+      return reviewedFix(item, proof?.prRemarks ?? []) ? proof : null;
+    });
+}
+
 // Both ends independently reconstruct the set from GitHub and the admitted
 // collection. No PR number, path or URL from the worker signal is used here.
 export async function remarkContext(request, repo, number) {
@@ -362,8 +376,15 @@ export async function remarkContext(request, repo, number) {
   requireThat(digest(receipt) === proof.receipt.digest, 'review receipt changed');
   const policy = policyForRemarks(request, snapshot.head);
   const remarks = collectRemarks({ ...found, policy });
-  const live = remarks.filter(item => ['bot', 'ci'].includes(item.source) && !reviewedFix(item, request.prRemarks ?? []));
-  return { request, proof, repo, number, base: receipt.base, live, snapshot, policy, remarks };
+  const carried = new Set();
+  if (request.pins && policy.shipBotMode === 'on-demand') {
+    const previous = sha => /^[a-f0-9]{40}$/.test(sha) && git(request.worktree, 'merge-base', sha, snapshot.head) === sha
+      ? lateFixReceipt(request, request.pins, sha) : null;
+    for (const item of remarks) if (!reviewedFix(item, request.prRemarks ?? []) && carriedFix(item, snapshot, receipt, previous))
+      carried.add(item);
+  }
+  const live = remarks.filter(item => ['bot', 'ci'].includes(item.source) && !carried.has(item) && !reviewedFix(item, request.prRemarks ?? []));
+  return { request, proof, repo, number, base: receipt.base, live, snapshot, policy, remarks, carried };
 }
 
 function manualVerdict(file, request, base, live) {
@@ -382,6 +403,11 @@ export function verdictFor(context, file) {
   if (!live.length && !fs.existsSync(file)) return null;
   return request.pins ? checkedRemarks(context, file) :
     manualVerdict(file, request, base, live);
+}
+
+export function matchesThreadReply(reply, row) {
+  return reply?.body?.replaceAll('\r\n', '\n').trim() ===
+    [SHIP_MARKER, row.decision, row.evidence.trim()].join('\n').replaceAll('\r\n', '\n');
 }
 
 // Draft exit is not the last decision. A bot can still post or edit a
@@ -416,8 +442,10 @@ export async function verifyBotDecisions(request, snapshot, judgment, verifiedFi
       result = verdictFor(context, file);
       requireThat(result, 'bot decision needs a second model');
     }
+    const replyId = thread && judgment.closures.find(row => row.threadId === thread.id)?.replyId;
+    const reply = thread?.comments.find(row => row.id === replyId);
     requireThat(result.decisions.some(row => remarkDigest(row) === item.digest &&
-      (thread || (row.decision === disposition?.outcome && row.evidence === disposition.evidence))) &&
+      (thread ? matchesThreadReply(reply, row) : row.decision === disposition?.outcome && row.evidence === disposition.evidence)) &&
       result.verdicts.some(row => row.id === item.id && row.verdict === 'confirmed'),
       'bot disposition needs a matching second-model confirmation');
   }
@@ -461,11 +489,11 @@ async function main(argv) {
         await new Promise(resolve => setTimeout(resolve, 1000));
       });
     } else {
-      const grants = [worktree, ...workerGrants()];
+      const grants = [worktree, ...workerGrants(args.root, { productsRoot: args['products-root'], deliveryRoot: args['delivery-root'] })];
       const input = protectedInput(path.resolve(args.remarks), 'manual remark input', grants);
       protectedLocation(file, 'manual remark verdict', grants);
       requireThat(digest(decisions(readJson(input))) === digest(remarks), 'manual input changed');
-      result = await runRemarkCheck({ worktree, base: args.base, head: args.head, remarks,
+      result = await runRemarkCheck({ worktree, base: args.base, head: args.head, remarks, workerWritableRoots: grants,
         config: attemptModelConfig(worktree, args.base, { choices: true }).config });
       atomicJson(file, { ...result, input, proposal: digest(remarks), recordedAt: new Date().toISOString() });
     }
@@ -485,7 +513,7 @@ async function main(argv) {
     const file = u6File(path.resolve(args['state-file']), args.head);
     const check = verdictFor(context, file);
     requireGreptileDecision(request, args.repo, Number(args.pr), snapshot, policy);
-    const blockers = readyBlockers({ head: args.head, remarks, sent: request.prRemarks ?? [], check });
+    const blockers = readyBlockers({ head: args.head, remarks: remarks.filter(item => !context.carried.has(item)), sent: request.prRemarks ?? [], check });
     requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
     requireGreptileDecision(request, args.repo, Number(args.pr), snapshot, policy,
       () => withRemarkLock(request.pins, () => leaveDraft({ repo: args.repo, pr: args.pr, head: args.head }, () => {

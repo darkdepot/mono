@@ -5,28 +5,53 @@ import { readJson, stateRoot, resolvedLocation, validateEvidenceGrants } from '.
 
 // Called on the host. A product can use a non-default root. Include the other
 // registered products too, since the second voice shares the user's storage.
-export function workerGrants(root) {
-  const roots = new Set(root ? [root] : []);
-  // Preserve the installer's product list even when the caller overrides its state root.
-  for (const home of new Set([stateRoot(), path.join(os.homedir(), '.mono-agent-workflow')])) {
-    const parent = path.join(home, 'orchestrator');
-    try {
-      for (const entry of fs.readdirSync(parent, { withFileTypes: true })) {
-        if (entry.isDirectory() || entry.isSymbolicLink()) roots.add(path.join(parent, entry.name));
-      }
-    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+export function workerGrants(root, { productsRoot, deliveryRoot } = {}) {
+  // pack-install requires --root to be a direct child of --products-root.
+  // The latter is therefore recoverable from saved 0.75.0 pins as well.
+  const roots = new Set([root, deliveryRoot].filter(dir => dir !== undefined));
+  const parents = new Set([path.join(stateRoot(), 'orchestrator'),
+    path.join(os.homedir(), '.mono-agent-workflow/orchestrator')]);
+  for (const dir of roots) {
+    if (!path.isAbsolute(dir)) throw new Error('absolute product root required');
+    parents.add(path.dirname(protectedLocation(dir, 'product root', [])));
   }
-  const grants = [];
+  if (productsRoot !== undefined) {
+    if (!path.isAbsolute(productsRoot) || (root && path.dirname(path.resolve(root)) !== path.resolve(productsRoot)))
+      throw new Error('--root must be a product under absolute --products-root');
+    parents.add(protectedLocation(productsRoot, '--products-root', []));
+    if (!fs.statSync(productsRoot).isDirectory()) throw new Error('--products-root requires a directory');
+  }
+  for (const parent of parents) {
+    let entries;
+    try { entries = fs.readdirSync(parent, { withFileTypes: true }); }
+    catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+    for (const entry of entries) {
+      const dir = path.join(parent, entry.name);
+      // A linked registry must fail the real-path check, but a link to
+      // an unrelated file is not a product directory.
+      if (entry.isDirectory() || (entry.isSymbolicLink() && fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()))
+        roots.add(dir);
+    }
+  }
+  const grants = [], registries = [];
+  const record = value => value && typeof value === 'object' && !Array.isArray(value);
   for (const dir of roots) {
     const registry = path.join(dir, 'workers.json');
     if (!fs.lstatSync(registry, { throwIfNoEntry: false })) continue;
+    const workers = readJson(protectedInput(registry, 'worker registry', []));
+    registries.push(registry);
+    if (!record(workers)) throw new Error('invalid registry: ' + registry);
     grants.push(path.join(dir, 'reports'));
-    for (const entry of Object.values(readJson(registry))) {
+    for (const entry of Object.values(workers)) {
+      if (!record(entry) || !Array.isArray(entry.workerWritableRoots ?? []) || !Array.isArray(entry.writable_roots ?? []))
+        throw new Error('invalid registry entry: ' + registry);
       grants.push(...(entry.workerWritableRoots ?? []), ...(entry.writable_roots ?? []));
       if (entry.worktree) grants.push(entry.worktree);
     }
   }
-  return grants;
+  const unique = [...new Set(grants)];
+  for (const registry of registries) validateEvidenceGrants(registry, unique, 'worker registry');
+  return unique;
 }
 
 export function outsideUserTemp(file, label) {

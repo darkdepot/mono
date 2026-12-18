@@ -14,18 +14,16 @@ and draft exit use the same policy.
 
 ## Remarks settled without a code change
 
-Send bot decisions and evidence in one `ship-pr.mjs check --pins`
-call. Keep proposals and state path through Ship. The host collector checks the current PR against its
-clean round and runs the pinned checker. A missing or superseded result,
-a changed proposal or PR, or an unconfirmed verdict keeps the PR in draft.
-Include resolved threads. Omit fixes verified in the clean round.
-Use `prRemarks` only for fixes in a changed tree. Repeat the check for new bot
-decisions after draft exit. Manual checks without pins need both remarks and
-state outside the worktree, worker grants and user temp. For managed Ship set
-`judgmentFile` to `/dev/stdin` and pipe the JSON directly into `gate.mjs ship`
-once. Keep judgment and configuration files outside user temp and worker grants.
-Checks cover `~/.mono-agent-workflow/orchestrator/*` and the supplied root.
-Other 0.75.0 roots are unknown.
+Send all bot decisions and evidence together via `ship-pr.mjs check --pins`.
+Include resolved threads. Omit verified fixes, including carried urgent fixes.
+Keep the proposal and state through Ship. The host checks the PR and clean
+round with the pinned checker. Missing, stale or changed proof blocks exit.
+Repeat for new decisions after draft exit. For a thread without a fix publish
+the Ship marker, exact `decision` and `evidence` on successive lines.
+For managed Ship pipe JSON once into `gate.mjs ship` with `judgmentFile`
+set to `/dev/stdin`. Keep judgment, config and manual check files outside
+worker grants, worktree and user temp. Pass `--products-root DIR` for manual
+checks in a custom catalog. Checks include siblings of the supplied root.
 
 ## Loop
 
@@ -64,7 +62,8 @@ head/stateFile/proof; preserve old state and task attempt. No gate-attempt cap.
 Automatic and other-bot state: reports/<Issue>-a<attempt>-ship-bot.json (standalone:
 ship-bot-<owner>-<repo>-<PR>.json beside stateFile, kept). Preserve it and old
 deadlines. On restart the gate ignores writable clocks, reads bot activity
-from GitHub and observes a fresh quiet period.
+from GitHub and observes a fresh quiet period. Use `watch:true` with a writable
+state file so the same process observes the entire interval.
 
 ## Published Replies
 

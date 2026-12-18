@@ -175,6 +175,12 @@ test('PR remarks enter the round as open findings; a fix closes only when the ch
  const ci={...proof,head:'b'.repeat(40),prRemarks:[],review:{...proof.review,spent:false}};
  assert.equal(verifiesGreptileFix(ci,issue,ci.head,sha=>sha===h?proof:null),true);
  assert.equal(verifiesGreptileFix(ci,issue,ci.head,()=>null),false);
+ const {carriedFix}=await import('./ship-pr.mjs');
+ const snapshot={head:ci.head,threads:[],botComments:[{id:issue.id,user:{login:'greptile-apps[bot]'},createdAt:new Date(0).toISOString()}]};
+ assert.ok(carriedFix(remark(),snapshot,ci,sha=>sha===h?proof:null));
+ assert.equal(carriedFix(remark({head:ci.head}),snapshot,ci,()=>proof),false);
+ assert.equal(carriedFix(remark({body:'edited'}),snapshot,ci,()=>proof),false);
+ assert.equal(carriedFix(remark({id:'summary',urgent:false}),snapshot,ci,()=>proof),false);
  const reused={...proof,review:{...proof.review,spent:false,reusedFrom:'prior'}};
  assert.equal(verifiesGreptileFix(reused,issue,h),true);
  const strict=structuredClone(ci);

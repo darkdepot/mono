@@ -1431,6 +1431,14 @@ ship request: {preflight:<complete preflight collect:false request>, repo:"owner
     else {
       requireThat(["start", "preflight", "ship"].includes(name), "unknown gate");
       const request = readJson(args.request);
+      // Inline timing in a mutable CLI request cannot shorten a Ship wait.
+      if (name === "ship" && request.config && typeof request.config === "object") {
+        const { worktree, modelRoutes, baseRef, head } = request.preflight;
+        const base = modelRoutes?.base ?? git(worktree, "merge-base", head, baseRef);
+        const configured = deliveryConfig(request.config), trusted = deliveryConfig(baseModelConfig(worktree, base));
+        for (const key of ["quietSec", "pollSec", "evidenceLimitSec"])
+          requireThat(configured[key] === trusted[key], "inline Ship " + key + " differs from base config");
+      }
       const reason = name === "start" ? startGate(request, { beforeSpawn: args['before-spawn'] === 'true' }) : name === "preflight" ? await preflightGate(request) : await shipGate(request);
       if (name === "preflight" && reason.publishRequest) {
         console.log(`gate preflight: pending: ${reason.publishRequest.collectionId}`);

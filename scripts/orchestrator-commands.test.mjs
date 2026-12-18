@@ -777,8 +777,8 @@ test('S5: 0.75.0 resume cannot replace a saved negative review or serve a new re
         assert.ok(result.stdout.includes(remedy), result.stdout);
         assert.equal(fs.existsSync(path.join(root, 'reports', issue + '-remarks-a1.json')), false);
       };
-      if (pack === old) { incompatible(); continue; }
-      installReviewClis(bin, { packRoot: current, findings: [reviewFinding('input.mjs')] });
+      if (pack === old) incompatible();
+      installReviewClis(bin, { packRoot: pack, findings: [reviewFinding('input.mjs')] });
       publishPhase({ issue, stage: 'mono-deliver', attempt: 1, packVersion: pins.packVersion, surfaceRevision: pins.surfaceRevision,
         phase: 'code', sequence: 1, kind: 'phase', head, capsule: { phase: 'code', head, decisions: [], writable_roots: pins.workerWritableRoots } },
         path.join(root, 'reports', issue + '-phase-code.json'));
@@ -799,31 +799,36 @@ test('S5: 0.75.0 resume cannot replace a saved negative review or serve a new re
       };
       const receipt = await round(1), bytes = fs.readFileSync(receipt);
       const identity = () => readJson(path.join(root, 'consumed', issue + '-a1/collector.json'));
-      assert.equal(identity().packRoot, current);
+      assert.equal(identity().packRoot, pack === old ? undefined : current);
       await stopFixtureCollection(root, issue, 1);
       const resumeFile = path.join(dir, 'resume.md'), requestFile = path.join(dir, 'resume.json');
       write(resumeFile, 'Continue the same attempt.');
       write(requestFile, { root, issue, resumeFile });
       codex();
       const resume = installed => launch(script(installed, 'orchestrator/resume'), '--request', requestFile);
-      const legacy = resume(old);
-      assert.equal(identity().pid, legacy.collector.pid);
-      assert.equal(identity().remarkProtocol, undefined);
-      incompatible();
-      assert.ok(fixtureProcessExists(legacy.collector.pid));
-      assert.deepEqual(fs.readFileSync(receipt), bytes);
-      await processes.stop(legacy.pid);
-      await stopFixtureCollection(root, issue, 1);
+      // Upgrading through the new launcher must start the old collector
+      // for old pins. On rollback the 0.75.0 launcher only knows itself.
+      if (pack === current) {
+        const legacy = resume(old);
+        assert.equal(identity().pid, legacy.collector.pid);
+        assert.equal(identity().remarkProtocol, undefined);
+        incompatible();
+        assert.ok(fixtureProcessExists(legacy.collector.pid));
+        assert.deepEqual(fs.readFileSync(receipt), bytes);
+        await processes.stop(legacy.pid);
+        await stopFixtureCollection(root, issue, 1);
+      }
       const restored = resume(current);
       assert.equal(identity().pid, restored.collector.pid);
-      assert.equal(identity().packRoot, current);
-      assert.equal(identity().remarkProtocol, 1);
+      assert.equal(identity().packRoot, pack === old ? undefined : current);
+      assert.equal(identity().remarkProtocol, pack === old ? undefined : 1);
       assert.deepEqual(readJson(path.join(root, 'workers.json'))[issue].pins, saved.pins);
-      installReviewClis(bin, { packRoot: current, findings: [] });
+      installReviewClis(bin, { packRoot: pack, findings: [] });
       const reused = readJson(await round(2)).receipt;
       assert.equal(reused.review.reusedFrom, readJson(receipt).receipt.runId);
       assert.deepEqual(reused.review.record, readJson(receipt).receipt.review.record);
       assert.deepEqual(fs.readFileSync(receipt), bytes);
+      if (pack === old) { incompatible(); continue; }
       const blocked = check();
       assert.equal(blocked.status, 1);
       assert.match(blocked.stdout, /needs a clean round/);
