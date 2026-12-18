@@ -1,4 +1,5 @@
 import './test-fixtures/host-slots-isolation.mjs';
+import { guardVerificationRoot } from './test-fixtures/decision-home.mjs';
 // A timely bot remark that needs code is fixed inside the same worker session (skills/ship step 8):
 // fix, round per path, reply/resolve, next ship-gate attempt. No undo, park, task change or orchestrator turn.
 // Drives the real preflight and ship gates through their CLI; GitHub is a fake `gh` reading gh-state.json.
@@ -42,6 +43,7 @@ console.log(JSON.stringify(out));
 
 for (const [risk, host] of [['standard', false], ['risky', false], ['standard', true]]) test(`bot P2 with a code fix reaches green in the same attempt without a park (${risk}${host ? ', host verification' : ''})`, async t => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-ship-fix-'));
+  const cleanup = guardVerificationRoot(scratch);
   try {
     const repo = path.join(scratch, 'repo'), root = path.join(scratch, 'orchestrator'), evidence = path.join(scratch, 'evidence'),
       skills = path.join(scratch, 'skills'), bin = path.join(scratch, 'bin');
@@ -218,5 +220,5 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
     assert.equal(fs.existsSync(path.join(path.dirname(pinsFile), 'task-changes.json')), false);
     assert.deepEqual(fs.readFileSync(path.join(scratch, 'ship-1.json')), attempt1);
     assert.equal(JSON.parse(fs.readFileSync(path.join(scratch, 'ship-2.json'), 'utf8')).head, fixed);
-  } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+  } finally { cleanup(); }
 });

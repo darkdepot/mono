@@ -1,4 +1,5 @@
 import './test-fixtures/host-slots-isolation.mjs';
+import { guardVerificationRoot } from './test-fixtures/decision-home.mjs';
 import assert from "node:assert/strict";
 import { test } from "./test-fixtures/shard.mjs";
 import fs from "node:fs";
@@ -554,6 +555,7 @@ test('review environment is built from the route', async () => {
     const { sha256File, recordTaskChange, recordReviewRetry } = await import("./orchestrator/command-state.mjs");
     const fixture = JSON.parse(fs.readFileSync(path.join("scripts/fixtures", name), "utf8"));
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-u13-cli-"));
+    const cleanup = guardVerificationRoot(scratch);
     try {
       const repo = path.join(scratch, "repo"), root = path.join(scratch, "orchestrator"), evidence = path.join(scratch, "evidence"), skills = path.join(scratch, "skills"), bin = path.join(scratch, "bin");
       for (const dir of [repo, root, evidence, skills, bin]) fs.mkdirSync(dir);
@@ -1286,14 +1288,14 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
       }
       if (fixture.mode === "history") assert.deepEqual(fs.readFileSync(receiptFile), receiptBefore, "history verification does not reconcile the mutable head");
     } finally {
-      fs.rmSync(scratch, { recursive: true, force: true });
+      cleanup();
     }
   });
 }
 
 test("host verification omits orchestrator environment in the real sandbox", async t => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-host-env-"));
-  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  t.after(guardVerificationRoot(scratch));
   const repo = path.join(scratch, "repo"), evidence = path.join(scratch, "evidence");
   fs.mkdirSync(repo);
   const probeTemp = fs.mkdtempSync(path.join(scratch, "probe-"));

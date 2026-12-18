@@ -212,7 +212,8 @@ export function collectRemarks({ snapshot, reviewComments = [], issueComments = 
       digest: digest(evidence.map(comment => [comment.id, comment.body])) });
   }
   for (const comment of (snapshot.botComments ?? []).filter(comment => !skipped.has(commentId(comment)))) remarks.push({ id: remarkId(comment.id), source: 'bot', file: '(pr)', line: 1, title: firstLine(comment.body),
-    body: clip(comment.body, 4000), urgent: urgentRemark(comment.body), head: /^[a-f0-9]{40}$/.test(comment.head ?? '') ? comment.head : head, digest: digest({ body: comment.body, updatedAt: comment.updatedAt ?? null }) });
+    body: clip(comment.body, 4000), urgent: urgentRemark(comment.body), head: /^[a-f0-9]{40}$/.test(comment.head ?? '') ? comment.head : head,
+    headless: !/^[a-f0-9]{40}$/.test(comment.head ?? ''), digest: digest({ body: comment.body, updatedAt: comment.updatedAt ?? null }) });
   for (const comment of issueComments.filter(owner)) remarks.push({ id: remarkId(comment.node_id), source: 'owner', file: '(pr)', line: 1, title: firstLine(comment.body),
     body: clip(comment.body, 4000), urgent: false, head, digest: digest({ body: comment.body, updatedAt: comment.updated_at ?? null }) });
   for (const check of snapshot.checks ?? []) {
@@ -226,20 +227,23 @@ export function collectRemarks({ snapshot, reviewComments = [], issueComments = 
   return remarks.map(remark => ({ ...remark, digest: remarkDigest(remark) }));
 }
 // The form a remark takes in the collection request (gate.mjs preflight prRemarks).
-export const requestRemark = ({ digest: _, ...remark }) => remark;
+export const requestRemark = ({ digest: _, headless, ...remark }) => remark;
 
 // U4: the draft leaves only with no failed CI on the head and every remark settled: carried in the
 // prRemarks of the clean collection on this head (fixed and verified in the round), or confirmed by the
 // read-only pass on this head for exactly this text. An owner instruction is never settled by the pass.
-// A comment outside a thread has no head of its own: it was collected on the head before the fix.
-const settled = remark => ({ ...requestRemark(remark), head: null });
+// Keep the commit supplied by GitHub. Only unbound PR comments and owner
+// instructions use the observed head from before the fix.
+const reviewedFix = (item, sent) => sent.some(prior => canonical(prior) === canonical({
+  ...requestRemark(item), head: item.source === 'bot' && !item.headless ? item.head : prior.head,
+}));
 export function readyBlockers({ head, remarks, sent = [], check = null }) {
-  const blockers = [], fixed = new Set(sent.map(item => canonical(settled(item))));
+  const blockers = [];
   const confirmed = check?.head === head ? new Set(check.remarks.filter(item => check.verdicts.some(verdict => verdict.id === item.id && verdict.verdict === 'confirmed'))
     .map(item => `${item.id}\0${item.digest}`)) : new Set();
   for (const remark of remarks) {
     if (remark.source === 'ci') { blockers.push(`failed CI on head: ${remark.title}`); continue; }
-    if (fixed.has(canonical(settled(remark)))) continue;
+    if (reviewedFix(remark, sent)) continue;
     if (remark.source === 'owner') { blockers.push(`owner instruction not done; ask the owner one question: ${remark.title}`); continue; }
     if (confirmed.has(`${remark.id}\0${remark.digest}`)) continue;
     blockers.push(`remark not settled on this head: ${remark.title} (${remark.id})`);
@@ -358,8 +362,7 @@ export async function remarkContext(request, repo, number) {
   requireThat(digest(receipt) === proof.receipt.digest, 'review receipt changed');
   const policy = policyForRemarks(request, snapshot.head);
   const remarks = collectRemarks({ ...found, policy });
-  const fixed = new Set((request.prRemarks ?? []).map(item => canonical(settled(item))));
-  const live = remarks.filter(item => ['bot', 'ci'].includes(item.source) && !fixed.has(canonical(settled(item))));
+  const live = remarks.filter(item => ['bot', 'ci'].includes(item.source) && !reviewedFix(item, request.prRemarks ?? []));
   return { request, proof, repo, number, base: receipt.base, live, snapshot, policy, remarks };
 }
 
@@ -389,9 +392,10 @@ export async function verifyBotDecisions(request, snapshot, judgment, verifiedFi
   const { preflight, repo, number } = request;
   const context = await remarkContext(preflight, repo, number);
   const file = u6File(request.stateFile, preflight.head);
-  const fixed = new Set((preflight.prRemarks ?? []).map(item => canonical(settled(item))));
   let result;
-  requireThat(fresh.length === context.remarks.filter(row => row.source === 'bot').length,
+  // The gate handles late remarks separately, before the reply is published.
+  const late = new Set(snapshot.lateEvidence?.map(row => remarkId(row.id)));
+  requireThat(fresh.length === context.remarks.filter(row => row.source === 'bot' && !late.has(row.id)).length,
     'bot remarks changed during Ship');
   for (const observed of fresh) {
     // Thread locations and original commits come from the REST read in
@@ -405,7 +409,7 @@ export async function verifyBotDecisions(request, snapshot, judgment, verifiedFi
     if (thread || disposition?.outcome === 'fixed') {
       // An urgent fix from an earlier head counts only when evaluateShip
       // checked its ancestor receipt for this exact comment or thread.
-      if (fixed.has(canonical(settled(item))) || verifiedFixes.has((thread ?? comment).id)) continue;
+      if (reviewedFix(item, preflight.prRemarks ?? []) || verifiedFixes.has((thread ?? comment).id)) continue;
       requireThat(thread, 'bot fix needs a reviewed change');
     }
     if (!result) {
@@ -430,7 +434,7 @@ async function main(argv) {
     const request = args.preflight ? readJson(args.preflight) : null;
     const found = snapshotFor(request);
     const policy = request ? policyForRemarks(request, found.snapshot.head) : {};
-    const remarks = collectRemarks({ ...found, policy });
+    const remarks = collectRemarks({ ...found, policy }).map(({ headless, ...row }) => row);
     if (args.out) atomicJson(args.out, remarks);
     return console.log(JSON.stringify(remarks, null, 2));
   }

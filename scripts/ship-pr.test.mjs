@@ -102,6 +102,12 @@ test('remarks: bot threads, bot comments, failed CI on the head and owner instru
   assert.deepEqual([urgent.source, urgent.weight, urgent.firstSeenHead], ['bot', 'P1', older]);
   assert.doesNotMatch(remarks[0].body, /Fixed in abc/, 'Ship\'s own reply is not part of the remark');
   assert.equal(remarks[0].title, '**Gate lets stale work through**');
+  const [current] = collectRemarks({ snapshot: snapshot({ threads: [threads[0]] }),
+    reviewComments: [{ ...reviewComments[0], original_commit_id: head }] });
+  assert.match(readyBlockers({ head, remarks: [current], sent: [requestRemark(remarks[0])] })[0], /not settled/);
+  assert.deepEqual(readyBlockers({ head, remarks: [remarks[0]], sent: [requestRemark(remarks[0])] }), []);
+  const summary = remarks.find(row => row.id === 'B1');
+  assert.deepEqual(readyBlockers({ head, remarks: [summary], sent: [{ ...requestRemark(summary), head: older }] }), []);
   assert.doesNotThrow(() => prRemarkFindings(remarks.map(requestRemark)), 'every remark is a valid collection request remark');
   const followup = { id: 'urgent', author: { login: 'greptile-apps' }, body: 'P1 urgent quote <!-- mono:ship -->' };
   const reopened = { ...threads[1], comments: [...threads[1].comments, followup] };

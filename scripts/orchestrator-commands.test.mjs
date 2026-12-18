@@ -69,6 +69,10 @@ test("owner and QA source reads reject worker grants, symlinks and shared inodes
   const unsafe = ownerComments(path.join(os.tmpdir(), "unsafe.json"), []);
   const config = path.join(os.tmpdir(), "owner-check-config.json");
   write(config, { schemaVersion: 1 });
+  assert.throws(() => verifyIssueOnlyOwner({}, good, config, { workerWritableRoots: [config] }), /--config must be outside/);
+  const configAlias = path.join(os.tmpdir(), 'owner-check-alias.json');
+  fs.symlinkSync(config, configAlias);
+  assert.throws(() => verifyIssueOnlyOwner({}, good, configAlias), /--config must have a real path/);
   const direct = spawnSync(process.execPath, [path.join(checkout, "scripts/resolve-issue-context.mjs"),
     "--verify-owner", unsafe, "--config", config], { encoding: "utf8" });
   assert.notEqual(direct.status, 0);

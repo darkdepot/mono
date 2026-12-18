@@ -14,11 +14,11 @@ and draft exit use the same policy.
 
 ## Remarks settled without a code change
 
-Send all bot remarks, decisions and evidence in one `ship-pr.mjs check --pins`
+Send bot decisions and evidence in one `ship-pr.mjs check --pins`
 call. Keep proposals and state path through Ship. The host collector checks the current PR against its
 clean round and runs the pinned checker. A missing or superseded result,
 a changed proposal or PR, or an unconfirmed verdict keeps the PR in draft.
-Include resolved bot threads.
+Include resolved threads. Omit fixes verified in the clean round.
 Use `prRemarks` only for fixes in a changed tree. Repeat the check for new bot
 decisions after draft exit. Manual checks without pins need both remarks and
 state outside the worktree, worker grants and user temp. For managed Ship set
