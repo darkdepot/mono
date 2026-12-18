@@ -676,12 +676,14 @@ function briefParts(value, project, required, refs) {
     result.push(briefWords(prose.join('\n'), project, refs));
     prose.length = 0;
   };
-  const lines = parts.flatMap(part => part.text.split('\n'));
-  // Splitting on LF leaves the CR of a final CRLF separator on the last code
-  // line. Only detach it where an LF followed, never between lines of code.
-  const last = lines.findLastIndex(line => !blankLine.test(line));
-  if (last >= 0 && (markers.length || last < lines.length - 1)) lines[last] = lines[last].replace(/\r$/, '');
-  for (const part of briefBlocks(lines)) {
+  const body = briefBlocks(parts.flatMap(part => part.text.split('\n')));
+  // Locate the separator after parsing: a whitespace-only line can belong to
+  // indented code. Strip only the CR paired with the LF after the final block.
+  const last = body.findLastIndex(part => part.fenced || part.text.trim());
+  if (body[last]?.fenced && (markers.length || last < body.length - 1)) {
+    body[last].text = body[last].text.replace(/\r$/, '');
+  }
+  for (const part of body) {
     if (!part.fenced) { prose.push(part.text); continue; }
     flush();
     result.push(part.text);

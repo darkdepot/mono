@@ -693,10 +693,14 @@ const terminalCode = [
 ];
 
 for (const [kind, code] of terminalCode) {
-  for (const ending of ['', '\r\n']) test('MONO-931 AC2: CRLF' + kind + (ending ? 'Terminated' : 'NoNewline'), () => sandbox(root => {
+  for (const [name, ending, separator] of [
+    ['NoNewline', '', ''],
+    ['Terminated', '\r\n', ''],
+    ['OutsideSpace', '\r\n', '\r\n\u00a0'],
+  ]) test('MONO-931 AC2: CRLF' + kind + name, () => sandbox(root => {
     const result = cli(['record', '--draft', write(root, 'draft.md', ideaDraft), '--out', root,
       '--config', write(root, 'config.json', {}), '--project', projectId, '--brief', briefUrl,
-      ...briefInputs(root, code + ending, code + crlfBinding)]);
+      ...briefInputs(root, code + ending, code + separator + crlfBinding)]);
     assert.equal(result.status, 0, result.stdout + result.stderr);
   }));
 }
@@ -781,6 +785,8 @@ for (const [name, code, change] of [
   ['archive line endings', 'brief-mismatch', { content: storedBrief.replace('текст.\n', 'текст.\r\n') }],
   ...terminalCode.map(([kind, draft]) => ['internal CR removed from ' + kind, 'brief-mismatch',
     { draft, content: draft.replace('\r\n', '\n') + crlfBinding }]),
+  ['indented nonbreaking space before CRLF binding', 'brief-mismatch', {
+    draft: lastCodeLine, content: lastCodeLine.replace('    \u00a0', '\u00a0') + crlfBinding }],
   ['truncated document', 'brief-truncated', { content: '… (truncated, use `get_document` for full description)' }],
   ['empty document', 'brief-empty', { content: '' }],
   ['missing binding block', 'brief-block-invalid', { content: archive }],
