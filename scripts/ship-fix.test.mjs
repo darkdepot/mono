@@ -187,7 +187,7 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
     // the worker. Keep the collector outside, with a separate fake home.
     const live = process.env.MONO_REQUIRE_WORKER_SANDBOX === '1' && !host && risk === 'standard';
     const command = live ? execFileSync('/usr/bin/which', ['codex'], { encoding: 'utf8' }).trim() : process.execPath;
-    const prefix = live ? ['sandbox', 'macos', '-c', 'sandbox_mode="workspace-write"',
+    const prefix = live ? ['sandbox', '-c', 'sandbox_mode="workspace-write"',
       '-c', 'sandbox_workspace_write.writable_roots=' + JSON.stringify(pins.workerWritableRoots),
       '-c', 'sandbox_workspace_write.network_access=true', '--', process.execPath] : [];
     const worker = { env, cwd: repo, encoding: 'utf8' };
