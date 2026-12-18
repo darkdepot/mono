@@ -1140,6 +1140,16 @@ if (engine === 'claude') {
     assert.equal(refused.stdout, '');
   }
   fs.unlinkSync(peer);
+  for (const source of [file, path.join(f.dir, CHOICES_FILE)]) {
+    const target = source + '.real';
+    fs.renameSync(source, target);
+    try {
+      fs.symlinkSync(target, source);
+      const denied = run('codex', 'gpt', 'approve');
+      assert.equal(denied.status, 1);
+      assert.match(denied.stderr, /second-voice .*without symlinks/);
+    } finally { fs.renameSync(target, source); }
+  }
   const calls = fs.readFileSync(launches, 'utf8').trim().split('\n').map(JSON.parse);
   for (const call of calls.filter(call => call.engine === 'codex')) {
     assert.equal(path.dirname(path.dirname(call.home)), path.join(os.homedir(), '.mono-agent-workflow/decisions'));

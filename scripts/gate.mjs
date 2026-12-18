@@ -15,7 +15,7 @@ import { greptileCertificateLines } from './ship-certificate.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { withHostSlot } from './host-slots.mjs';
 import { decisionRoots, outsideUserTemp, protectedInput, workerGrants, evidenceStorage, protectedLocation } from './decision-storage.mjs';
-import { mountVerificationVolume, releaseVerificationVolume, createHostVerificationTemp, hostVerificationSandbox, probeHostVerificationSandbox } from './host-verification-sandbox.mjs';
+import { createVerificationMount, mountVerificationVolume, releaseVerificationVolume, createHostVerificationTemp, hostVerificationSandbox, probeHostVerificationSandbox } from './host-verification-sandbox.mjs';
 import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, readLiveRun, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
 
 export { reviewEnvironment } from "./model-environment.mjs";
@@ -339,7 +339,7 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
       };
       fs.mkdirSync(staging, { recursive: true });
       preparing = "private host verification temporary directory";
-      tempRoot = createHostVerificationTemp();
+      tempRoot = process.platform === "darwin" ? fs.mkdtempSync(path.join(staging, "probe-")) : createHostVerificationTemp();
       env = verificationEnvironment();
       for (const key of GIT_ROUTING) delete env[key];
       Object.assign(env, { TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot });
@@ -359,6 +359,8 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
       probeHostVerificationSandbox(sandbox, { cwd: checkout, env });
       if (process.platform === 'darwin') {
         preparing = "isolated macOS checkout and private temporary directory";
+        fs.rmdirSync(tempRoot);
+        tempRoot = createVerificationMount([...(pins.workerWritableRoots ?? []), ...workerGrants(pins.root)]);
         ({ checkout, tempRoot } = mountVerificationVolume(staging, tempRoot));
         Object.assign(env, { TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot });
         sandbox = profile();
@@ -1344,7 +1346,6 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
         ...(liveRun ? { liveRun } : {}) }, now),
         scope, preflightReceipt: proof.receipt, rules: snapshot.rules, bot, greptileWait, evidenceWarnAt: warnedAt + interval };
       atomicJson(request.stateFile, state); previous = state;
-      const verifiedFixes = new Set();
       const verifiedBotFix = launch && decisionMode ? (id, body, at) => {
         const receipt = checked ?? readJson(proof.receipt.path).receipt;
         const verified = digest(receipt) === proof.receipt.digest && verifiesGreptileFix(receipt,
@@ -1352,7 +1353,6 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
             if (!/^[a-f0-9]{40}$/.test(fixed) || git(worktree, 'merge-base', fixed, head) !== fixed) return null;
             return lateFixReceipt(request.preflight, request.preflight.pins, fixed);
           });
-        if (verified) verifiedFixes.add(id);
         return verified;
       } : null;
       evaluateShip(shipSnapshot, judgment, { ...policy, botOutcome: outcome }, verifiedBotFix);
@@ -1365,7 +1365,7 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
         if (liveRun && canonical(readLiveRun(head, request.preflight.pins)) !== canonical(liveRun)) continue;
         if (shipSnapshot.botComments?.length || shipSnapshot.threads.length) {
           const { verifyBotDecisions } = await import('./ship-pr.mjs');
-          await verifyBotDecisions(request, shipSnapshot, judgment, verifiedFixes);
+          await verifyBotDecisions(request, shipSnapshot, judgment);
         }
         if (waitFile) fs.rmSync(waitFile, { force: true });
         return `current-head evidence complete and quiet period passed; Бот: ${outcome}; preflight receipt: ${proof.receipt.path}; ${greptileCertificateLines(publications, greptileWait, launch ? decision : null).join('; ')}; ${quiet.text}`;
@@ -1432,9 +1432,10 @@ ship request: {preflight:<complete preflight collect:false request>, repo:"owner
       requireThat(["start", "preflight", "ship"].includes(name), "unknown gate");
       const request = readJson(args.request);
       // Inline timing in a mutable CLI request cannot shorten a Ship wait.
-      if (name === "ship" && request.config && typeof request.config === "object") {
+      if (name === "ship" && typeof request.config !== "string") {
         const { worktree, modelRoutes, baseRef, head } = request.preflight;
         const base = modelRoutes?.base ?? git(worktree, "merge-base", head, baseRef);
+        request.config ??= baseModelConfig(worktree, base);
         const configured = deliveryConfig(request.config), trusted = deliveryConfig(baseModelConfig(worktree, base));
         for (const key of ["quietSec", "pollSec", "evidenceLimitSec"])
           requireThat(configured[key] === trusted[key], "inline Ship " + key + " differs from base config");

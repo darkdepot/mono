@@ -107,7 +107,9 @@ test('remarks: bot threads, bot comments, failed CI on the head and owner instru
   assert.match(readyBlockers({ head, remarks: [current], sent: [requestRemark(remarks[0])] })[0], /not settled/);
   assert.deepEqual(readyBlockers({ head, remarks: [remarks[0]], sent: [requestRemark(remarks[0])] }), []);
   const summary = remarks.find(row => row.id === 'B1');
-  assert.deepEqual(readyBlockers({ head, remarks: [summary], sent: [{ ...requestRemark(summary), head: older }] }), []);
+  assert.match(readyBlockers({ head, remarks: [summary], sent: [{ ...requestRemark(summary), head: older }] })[0], /not settled/);
+  const checked = { head, remarks: [summary], verdicts: [{ id: summary.id, verdict: 'confirmed' }] };
+  assert.deepEqual(readyBlockers({ head, remarks: [summary], check: checked }), []);
   assert.doesNotThrow(() => prRemarkFindings(remarks.map(requestRemark)), 'every remark is a valid collection request remark');
   const followup = { id: 'urgent', author: { login: 'greptile-apps' }, body: 'P1 urgent quote <!-- mono:ship -->' };
   const reopened = { ...threads[1], comments: [...threads[1].comments, followup] };

@@ -8,7 +8,7 @@ import { startGate, issuePasses, progressStop } from "../gate.mjs";
 import crypto from "node:crypto";
 import os from "node:os";
 import { selectWorkerAttempt, workerTransport } from "../worker-transport.mjs";
-import { decisionRoots } from "../decision-storage.mjs";
+import { decisionRoots, workerGrants } from "../decision-storage.mjs";
 import { effectivePins, attemptState, recordTaskChange, dropTaskChange, recordReviewRetry, dropReviewRetry, voidReviewRetry, attemptCapState, attemptLimitWarning, uncountedReason, uncountedAttempts, uncountedFile, retireState, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { ensureCollector } from "./collector.mjs";
 import { hostRunsInProgress, settleRetiredHostRunsSync, inFlight, readLedger, stopHostGroup } from "../review-rounds.mjs";
@@ -125,6 +125,7 @@ function effectiveGrants(entry, root, extraWritable = [], pins = entry.workerWri
     const overlaps = grant === controlRoot || controlRoot.startsWith(grant + path.sep) || grant.startsWith(controlRoot + path.sep);
     if (overlaps && grant !== mailbox && !grant.startsWith(mailbox + path.sep)) throw new Error("only reports may be worker-writable within orchestrator root");
   }
+  workerGrants(root, { proposed: roots });
   const packRoot = entry.packRoot;
   const skills = entry.skillsRoot;
   validateEvidenceGrants(packRoot, roots, packRoot !== skills ? "packRoot" : "installed skillsRoot");

@@ -1580,8 +1580,9 @@ directory and honors the configured parallelism.
 
 The command and its descendants can write to the checkout, the run's private
 temporary directory (`TMPDIR`, `TMP`, `TEMP`), `/dev/null` and `/dev/tty`.
-The gate creates a short private subtree of `/private/tmp` on macOS or `/tmp`
-on Linux so the Claude probe fits the transport's path limit. Nested gate tests
+On macOS the mount lives directly under the real account home with a short
+random name starting with `.mv`. Codex workers can write to the system temporary
+directory. Linux keeps its private subtree under `/tmp`. Nested gate tests
 create their temporary directories inside that subtree.
 On macOS the collector runs `/usr/bin/getconf DARWIN_USER_TEMP_DIR` before
 launch. SwiftPM and the Xcode tools can write under that one resolved directory.

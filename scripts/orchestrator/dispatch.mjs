@@ -191,6 +191,7 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   evidenceStorage(evidenceRoot, [args.root, ...inputGrants, ...roots]);
   for (const key of controls) protectedInput(args[key], "--" + key, roots);
   protectedInput(args.snapshot, "--snapshot", roots, true);
+  workerGrants(args.root, { proposed: roots });
   decisionRoots([...inputGrants, ...roots]);
   fs.mkdirSync(evidenceRoot, { recursive: true });
   const output = path.join(args.root, "dispatch", `${issue}-a${attempt}`);

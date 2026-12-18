@@ -232,10 +232,10 @@ export const requestRemark = ({ digest: _, headless, ...remark }) => remark;
 // U4: the draft leaves only with no failed CI on the head and every remark settled: carried in the
 // prRemarks of the clean collection on this head (fixed and verified in the round), or confirmed by the
 // read-only pass on this head for exactly this text. An owner instruction is never settled by the pass.
-// Keep the commit supplied by GitHub. Only unbound PR comments and owner
-// instructions use the observed head from before the fix.
+// A SHA-less bot comment needs a checked disposition. A worker-provided
+// older SHA cannot establish when the comment first appeared.
 const reviewedFix = (item, sent) => sent.some(prior => canonical(prior) === canonical({
-  ...requestRemark(item), head: item.source === 'bot' && !item.headless ? item.head : prior.head,
+  ...requestRemark(item), head: item.source === 'bot' ? item.head : prior.head,
 }));
 export function readyBlockers({ head, remarks, sent = [], check = null }) {
   const blockers = [];
@@ -377,7 +377,7 @@ export async function remarkContext(request, repo, number) {
   const policy = policyForRemarks(request, snapshot.head);
   const remarks = collectRemarks({ ...found, policy });
   const carried = new Set();
-  if (request.pins && policy.shipBotMode === 'on-demand') {
+  if (request.pins) {
     const previous = sha => /^[a-f0-9]{40}$/.test(sha) && git(request.worktree, 'merge-base', sha, snapshot.head) === sha
       ? lateFixReceipt(request, request.pins, sha) : null;
     for (const item of remarks) if (!reviewedFix(item, request.prRemarks ?? []) && carriedFix(item, snapshot, receipt, previous))
@@ -412,7 +412,7 @@ export function matchesThreadReply(reply, row) {
 
 // Draft exit is not the last decision. A bot can still post or edit a
 // comment on the open PR, and the Ship judgment can change its rationale.
-export async function verifyBotDecisions(request, snapshot, judgment, verifiedFixes = new Set()) {
+export async function verifyBotDecisions(request, snapshot, judgment) {
   const fresh = collectRemarks({ snapshot }).filter(item => item.source === 'bot');
   if (!fresh.length) return;
   const { preflight, repo, number } = request;
@@ -435,7 +435,7 @@ export async function verifyBotDecisions(request, snapshot, judgment, verifiedFi
     if (thread || disposition?.outcome === 'fixed') {
       // An urgent fix from an earlier head counts only when evaluateShip
       // checked its ancestor receipt for this exact comment or thread.
-      if (reviewedFix(item, preflight.prRemarks ?? []) || verifiedFixes.has((thread ?? comment).id)) continue;
+      if (reviewedFix(item, preflight.prRemarks ?? []) || context.carried.has(item)) continue;
       requireThat(thread, 'bot fix needs a reviewed change');
     }
     if (!result) {

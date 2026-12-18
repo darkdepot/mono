@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { validateEvidenceGrants } from "./runtime.mjs";
-import { decisionRoots } from "./decision-storage.mjs";
+import { decisionRoots, protectedLocation } from "./decision-storage.mjs";
 
 // Old attempts can still be using these directories when a newer collector runs.
 // Match nested TMPDIRs as well. This is a deny rule, never a wildcard grant.
@@ -22,12 +22,30 @@ export function darwinUserTemp(protectedRoots = []) {
   return validateEvidenceGrants(real, protectedRoots, name);
 }
 
+// The worker transport implicitly grants /tmp. Use the account's real
+// home, independent of HOME and TMPDIR, for the short APFS mount name.
+const mountHome = () => fs.realpathSync(os.userInfo().homedir);
+const privateMount = mount => path.dirname(mount) === mountHome() && /^\.mv[A-Za-z0-9]{6}$/.test(path.basename(mount));
+export function createVerificationMount(grants) {
+  const home = mountHome();
+  const blocked = ['/private/tmp', ...grants];
+  protectedLocation(path.join(home, '.mv'), 'private host verification volume', blocked);
+  const mount = fs.mkdtempSync(path.join(home, '.mv'));
+  try { return protectedLocation(mount, 'private host verification volume', blocked); }
+  catch (error) { fs.rmdirSync(mount); throw error; }
+}
+
 export function createHostVerificationTemp() {
   const inherited = fs.realpathSync(os.tmpdir());
   const systemTemp = fs.realpathSync(process.platform === "darwin" ? "/private/tmp" : "/tmp");
 
   // Claude's internal temp path has a 44-byte limit. Nested gate tests must
   // create their own subtrees inside the outer verification's writable temp.
+  if (process.platform === 'darwin') {
+    const home = mountHome();
+    const inside = path.relative(home, inherited).match(/^(\.mv[A-Za-z0-9]{6}(?:\/v[A-Za-z0-9]{6})+)(?:\/|$)/);
+    if (inside) return fs.realpathSync(fs.mkdtempSync(path.join(home, inside[1], 'v')));
+  }
   const privatePath = path.relative(systemTemp, inherited).match(/^(v[A-Za-z0-9]{6}(?:\/v[A-Za-z0-9]{6})*)(?:\/|$)/)?.[1];
   const parent = privatePath ? path.join(systemTemp, privatePath) : systemTemp;
   return fs.realpathSync(fs.mkdtempSync(path.join(parent, "v")));
@@ -44,7 +62,7 @@ function disk(...args) {
 export function mountVerificationVolume(checkout, mount) {
   const image = checkout + '.sparseimage';
   const record = checkout + '.mount';
-  if (!/^\/private\/tmp(?:\/v[A-Za-z0-9]{6})+$/.test(mount) || fs.realpathSync(mount) !== mount)
+  if (!privateMount(mount) || fs.realpathSync(mount) !== mount)
     throw new Error('expected a fresh short private mount directory');
   if (fs.lstatSync(image, { throwIfNoEntry: false }))
     throw new Error('verification image already exists');
@@ -69,7 +87,7 @@ export function releaseVerificationVolume(checkout) {
   const record = checkout + '.mount', image = checkout + '.sparseimage';
   if (process.platform !== 'darwin' || !fs.existsSync(record)) return;
   const mount = fs.readFileSync(record, 'utf8');
-  if (!/^\/private\/tmp(?:\/v[A-Za-z0-9]{6})+$/.test(mount) || (fs.existsSync(mount) && fs.realpathSync(mount) !== mount))
+  if ((!privateMount(mount) && !/^\/private\/tmp(?:\/v[A-Za-z0-9]{6})+$/.test(mount)) || (fs.existsSync(mount) && fs.realpathSync(mount) !== mount))
     throw new Error('invalid verification mount');
   if (fs.existsSync(mount) && fs.statSync(mount).dev !== fs.statSync(path.dirname(mount)).dev) {
     // Never detach a different volume at a reused name, even on recovery.

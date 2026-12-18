@@ -357,6 +357,10 @@ async function installedRuntime(t, ship) {
     write(gateRequest, { ...preflight, evidenceRoot: externalAlias });
     assert.match(preflightCall().stdout, /fail: evidenceRoot must have a real path without symlinks/);
     write(gateRequest, preflight); pass(preflightCall());
+    // The following launch tests create a real registry in state. Remove
+    // the test aliases before that makes one of them a linked registry.
+    fs.unlinkSync(alias);
+    fs.unlinkSync(externalAlias);
 
     write(path.join(state, "control.json"), { state: "active", halt: false }); writeWatcherFixture(state, env); write(path.join(state, "workers.json"), {});
     const capture = path.join(root, "codex-args.json"), threadReady = path.join(root, "thread-ready");
@@ -1017,10 +1021,14 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
       const grantPin = [guardedTree, mailbox, gitDir];
       await assert.rejects(spawnWorker({ ...request, issue: `MONO-${990-index}`, worktree: guardedTree, branch: "guarded", base: guardedHead, workerWritableRoots: grantPin }), reason);
       const registry = json(path.join(state, "workers.json"));
+      const saved = registry[request.issue];
       registry[request.issue] = { ...entry, pid: null, worktree: guardedTree, writable_roots: [], workerWritableRoots: grantPin };
       write(path.join(state, "workers.json"), registry);
       await assert.rejects(resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile }), reason);
       assert.equal(starts().length, count, "guarded derived directories must refuse before codex starts");
+      // The next spawn checks every registered grant, including this one.
+      registry[request.issue] = saved;
+      write(path.join(state, "workers.json"), registry);
     }
     const registry = json(path.join(state, "workers.json"));
     registry[request.issue] = { ...entry, pid: null, writable_roots: [] };

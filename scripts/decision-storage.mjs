@@ -5,7 +5,7 @@ import { readJson, stateRoot, resolvedLocation, validateEvidenceGrants } from '.
 
 // Called on the host. A product can use a non-default root. Include the other
 // registered products too, since the second voice shares the user's storage.
-export function workerGrants(root, { productsRoot, deliveryRoot } = {}) {
+export function workerGrants(root, { productsRoot, deliveryRoot, proposed = [] } = {}) {
   // pack-install requires --root to be a direct child of --products-root.
   // The latter is therefore recoverable from saved 0.75.0 pins as well.
   const roots = new Set([root, deliveryRoot].filter(dir => dir !== undefined));
@@ -33,7 +33,7 @@ export function workerGrants(root, { productsRoot, deliveryRoot } = {}) {
         roots.add(dir);
     }
   }
-  const grants = [], registries = [];
+  const grants = [], registries = [], evidence = new Set();
   const record = value => value && typeof value === 'object' && !Array.isArray(value);
   for (const dir of roots) {
     const registry = path.join(dir, 'workers.json');
@@ -47,10 +47,13 @@ export function workerGrants(root, { productsRoot, deliveryRoot } = {}) {
         throw new Error('invalid registry entry: ' + registry);
       grants.push(...(entry.workerWritableRoots ?? []), ...(entry.writable_roots ?? []));
       if (entry.worktree) grants.push(entry.worktree);
+      if (entry.evidenceRoot) evidence.add(entry.evidenceRoot);
     }
   }
   const unique = [...new Set(grants)];
-  for (const registry of registries) validateEvidenceGrants(registry, unique, 'worker registry');
+  const combined = [...unique, ...proposed];
+  for (const registry of registries) validateEvidenceGrants(registry, combined, 'worker registry');
+  for (const dir of evidence) validateEvidenceGrants(dir, combined, 'evidenceRoot');
   return unique;
 }
 

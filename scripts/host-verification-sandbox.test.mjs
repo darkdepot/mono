@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "./test-fixtures/shard.mjs";
 import { runHostVerification } from "./gate.mjs";
-import { mountVerificationVolume, releaseVerificationVolume, createHostVerificationTemp, darwinUserTemp, hostVerificationSandbox } from "./host-verification-sandbox.mjs";
+import { createVerificationMount, mountVerificationVolume, releaseVerificationVolume, createHostVerificationTemp, darwinUserTemp, hostVerificationSandbox } from "./host-verification-sandbox.mjs";
 import { guardVerificationRoot } from "./test-fixtures/decision-home.mjs";
 import { hostRunCheckout, removeHostCheckout, settleHostRun } from "./review-rounds.mjs";
 import { usableHostVerificationSandbox, verifyFixture } from "./test-fixtures/host-verification-sandbox.mjs";
@@ -29,7 +29,7 @@ function layout(t, ownVolume = false) {
   const tempRoot = path.join(root, "mono-host-verify-test");
   fs.mkdirSync(checkout, { recursive: true });
   fs.mkdirSync(tempRoot);
-  return { root, verification, checkout, tempRoot, mountPoint: () => (mount = createHostVerificationTemp()) };
+  return { root, verification, checkout, tempRoot, mountPoint: (live = false) => (mount = live ? createVerificationMount([]) : fs.mkdtempSync(path.join(os.userInfo().homedir, ".mv"))) };
 }
 
 function mockTemp(t, real, uid = process.getuid()) {
@@ -184,7 +184,9 @@ test("host verification creates a fresh private temp subtree and grants only tha
   const tempRoot = createHostVerificationTemp();
   t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
   const systemTemp = fs.realpathSync(process.platform === "darwin" ? "/private/tmp" : "/tmp");
-  assert.match(path.relative(systemTemp, tempRoot), /^v[A-Za-z0-9]{6}(?:\/v[A-Za-z0-9]{6})*$/);
+  if (process.platform === 'darwin' && !tempRoot.startsWith(systemTemp + '/'))
+    assert.match(path.relative(fs.realpathSync(os.userInfo().homedir), tempRoot), /^\.mv[A-Za-z0-9]{6}(?:\/v[A-Za-z0-9]{6})+$/);
+  else assert.match(path.relative(systemTemp, tempRoot), /^v[A-Za-z0-9]{6}(?:\/v[A-Za-z0-9]{6})*$/);
   assert.equal(tempRoot, fs.realpathSync(tempRoot));
   assert.equal(fs.statSync(tempRoot).mode & 0o777, 0o700);
   assert.deepEqual(fs.readdirSync(tempRoot), []);
@@ -201,7 +203,7 @@ test("macOS sandbox permits checkout, temp and system ps but denies other writes
   const { root, verification, checkout: staging, tempRoot: probe, mountPoint } = layout(t, true);
   const local = usableHostVerificationSandbox(t, staging, probe);
   if (!local) return;
-  const { checkout, tempRoot } = mountVerificationVolume(staging, mountPoint());
+  const { checkout, tempRoot } = mountVerificationVolume(staging, mountPoint(true));
   const siblingTemp = fs.mkdtempSync(path.join(root, "sibling-"));
 
   const sandbox = usableHostVerificationSandbox(t, checkout, tempRoot);
@@ -357,7 +359,8 @@ final class ValueTests: XCTestCase {
     '/usr/bin/swift package --disable-sandbox dump-package >/dev/null; /usr/bin/swift test --disable-sandbox'] });
   assert.match(log, /testValue.*passed/);
   assert.match(log, /testPrivateTempLink.*passed/);
-  const paths = log.match(/Swift TMPDIR \/private\/tmp\/v[A-Za-z0-9]{6}(?:\/v[A-Za-z0-9]{6})*\/? Foundation .+/);
+  const paths = log.match(/Swift TMPDIR (.+\/\.mv[A-Za-z0-9]{6}\/v[A-Za-z0-9]{6})\/? Foundation .+/);
+  assert.equal(path.dirname(path.dirname(paths?.[1] ?? '')), fs.realpathSync(os.userInfo().homedir), log);
   assert.ok(paths, log);
   t.diagnostic(paths[0]);
 });
@@ -403,6 +406,9 @@ test("protected files reject snapshot links, peer grants and macOS case aliases"
   fs.symlinkSync(approval, registry);
   assert.throws(() => workerGrants(own), /symlink/);
   fs.unlinkSync(registry);
+  const evidence = path.join(root, 'peer-evidence');
+  fs.writeFileSync(registry, JSON.stringify({ active: { evidenceRoot: evidence } }));
+  assert.throws(() => workerGrants(path.join(products, 'new'), { proposed: [path.join(evidence, 'remark-checks')] }), /evidenceRoot.*overlapping grants/);
   fs.writeFileSync(registry, '[]');
   assert.throws(() => workerGrants(own), /invalid registry/);
   fs.writeFileSync(registry, '{}');
@@ -432,7 +438,11 @@ test("macOS shared filesystem never allows file-link before the private volume h
   const shared = darwinUserTemp();
   if (fs.statSync(shared).dev === fs.statSync(checkout).dev)
     assert.doesNotMatch(hostVerificationSandbox(checkout, tempRoot).args[1], /\(allow file-link /);
-  const mount = createHostVerificationTemp();
+  const parent = path.dirname(checkout);
+  assert.throws(() => createVerificationMount([fs.realpathSync(os.userInfo().homedir)]), /overlapping grants/);
+  t.mock.method(os, 'userInfo', () => ({ homedir: parent }));
+  assert.throws(() => createVerificationMount(['/private/tmp', parent]), /overlapping grants/);
+  const mount = fs.mkdtempSync(path.join(parent, '.mv'));
   const original = childProcess.execFileSync;
   t.mock.method(childProcess, "execFileSync", (bin, args, options) => {
     if (bin !== '/usr/bin/hdiutil') return original(bin, args, options);
@@ -477,6 +487,7 @@ for (const ownVolume of [true, false]) for (const outcome of ['success', 'early 
     const evidence = path.join(root, 'evidence'), id = 'preflight-collect:' + 'f'.repeat(40) + ':1';
     const checkout = ownVolume ? staging : hostRunCheckout(evidence, id);
     fs.mkdirSync(checkout, { recursive: true });
+    t.mock.method(os, 'userInfo', () => ({ homedir: path.dirname(os.tmpdir()) }));
     const mount = mountPoint(), image = checkout + '.sparseimage', marker = checkout + '.mount';
     const sample = path.join(mount, 'sample');
     fs.writeFileSync(sample, 'untouched');

@@ -77,6 +77,12 @@ test("owner and QA source reads reject worker grants, symlinks and shared inodes
     "--verify-owner", unsafe, "--config", config], { encoding: "utf8" });
   assert.notEqual(direct.status, 0);
   assert.match(direct.stderr, /--verify-owner.*decisions/);
+  const owner = protectedComment('owner.json');
+  write(owner, ownerApprovalComment());
+  const indirect = spawnSync(process.execPath, [path.join(checkout, "scripts/resolve-issue-context.mjs"),
+    "--verify-owner", owner, "--config", configAlias], { encoding: "utf8" });
+  assert.notEqual(indirect.status, 0);
+  assert.match(indirect.stderr, /--config must have a real path/);
   const alias = protectedComment("alias.json"), hard = protectedComment("shared.json");
   fs.symlinkSync(unsafe, alias);
   fs.linkSync(unsafe, hard);
@@ -814,6 +820,11 @@ test('S5: 0.75.0 resume cannot replace a saved negative review or serve a new re
         assert.equal(identity().remarkProtocol, undefined);
         incompatible();
         assert.ok(fixtureProcessExists(legacy.collector.pid));
+        installReviewClis(bin, { packRoot: pack, findings: [] });
+        const duringRollback = readJson(await round(2)).receipt;
+        assert.equal(duringRollback.review.reusedFrom, readJson(receipt).receipt.runId);
+        assert.deepEqual(duringRollback.review.record, readJson(receipt).receipt.review.record);
+        assert.equal(identity().pid, legacy.collector.pid);
         assert.deepEqual(fs.readFileSync(receipt), bytes);
         await processes.stop(legacy.pid);
         await stopFixtureCollection(root, issue, 1);
@@ -824,7 +835,7 @@ test('S5: 0.75.0 resume cannot replace a saved negative review or serve a new re
       assert.equal(identity().remarkProtocol, pack === old ? undefined : 1);
       assert.deepEqual(readJson(path.join(root, 'workers.json'))[issue].pins, saved.pins);
       installReviewClis(bin, { packRoot: pack, findings: [] });
-      const reused = readJson(await round(2)).receipt;
+      const reused = readJson(await round(pack === old ? 2 : 3)).receipt;
       assert.equal(reused.review.reusedFrom, readJson(receipt).receipt.runId);
       assert.deepEqual(reused.review.record, readJson(receipt).receipt.review.record);
       assert.deepEqual(fs.readFileSync(receipt), bytes);

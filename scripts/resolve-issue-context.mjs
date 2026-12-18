@@ -820,6 +820,7 @@ function verifyOwner(args) {
   }
   if (markerLineIndices(body).length) violation("owner mismatch: the approval comment must not carry the marker");
   if (lines.length > 1) violation("owner mismatch: more than one Owner principal line");
+  if (args.config) protectedInput(path.resolve(args.config), "--config", workerGrants(args.root));
   const configured = configuredOwner(args.config);
   const recorded = lines[0];
   if (orchestrator) {
