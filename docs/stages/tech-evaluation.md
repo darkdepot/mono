@@ -1,8 +1,9 @@
 ---
-title: Подход
+title: Tech Evaluation
 section: Этапы
 order: 7
 summary: Техлид выбирает способ реализации, проверяет его на реальных случаях и объясняет, чем придётся поступиться.
+tagline: Проверяем способ реализации
 sources:
   - skills/tech-evaluation/SKILL.md
   - references/lifecycle.md

@@ -1,8 +1,9 @@
 ---
-title: Идея
+title: Idea
 section: Этапы
 order: 3
 summary: Вы описываете, что хотите изменить, и утверждаете короткое описание проекта в Linear.
+tagline: Уточняем цель
 sources:
   - skills/idea/SKILL.md
   - references/lifecycle.md
