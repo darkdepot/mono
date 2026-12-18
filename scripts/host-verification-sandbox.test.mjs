@@ -373,10 +373,12 @@ test("protected files reject snapshot links, peer grants and macOS case aliases"
   const file = path.join(grant, 'judgment.json');
   fs.writeFileSync(file, '{}');
   assert.throws(() => protectedInput(file, 'judgmentFile', [path.join(root, 'gRANT')]), /overlapping grants/);
-  const shared = fs.mkdtempSync(path.join(darwinUserTemp(), 'mono-storage-test-'));
-  t.after(() => fs.rmSync(shared, { recursive: true, force: true }));
+  // The pinned 0.75.0 outer sandbox cannot write here. The real directory
+  // and a prospective child must both be rejected before any creation.
+  const shared = darwinUserTemp();
   for (const label of ['--snapshot', 'judgmentFile', 'evidenceRoot', 'orchestrator root'])
-    assert.throws(() => protectedInput(shared, label, [], true), /DARWIN_USER_TEMP_DIR/);
+    for (const target of [shared, path.join(shared, 'mono-storage-test')])
+      assert.throws(() => protectedInput(target, label, [], true), /DARWIN_USER_TEMP_DIR/);
 });
 
 test("macOS shared filesystem never allows file-link before the private volume has been isolated", {

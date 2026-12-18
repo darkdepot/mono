@@ -2535,6 +2535,9 @@ else {
 
 test('Workbench binds dispatch and QA refresh to the current issue even with a shared team key', t => {
   const f = fixture(t, 'claude', 'qa');
+  // The fixture's HOME contains the protected snapshot. Only its dedicated
+  // temporary directory belongs to the synthetic worker.
+  f.env.TMPDIR = fs.mkdtempSync(path.join(f.env.HOME, 'tmp-'));
   const product = ok(f.run([wb, 'product']));
   const command = (script, ...args) => f.run([path.join(pack, 'scripts/orchestrator', script + '.mjs'), ...args]);
   const snapshot = path.join(f.env.HOME, 'snapshot');
