@@ -22,15 +22,18 @@ export function darwinUserTemp(protectedRoots = []) {
   return validateEvidenceGrants(real, protectedRoots, name);
 }
 
-// The worker transport implicitly grants /tmp. Use the account's real
-// home, independent of HOME and TMPDIR, for the short APFS mount name.
-const mountHome = () => fs.realpathSync(os.userInfo().homedir);
-const privateMount = mount => path.dirname(mount) === mountHome() && /^\.mv[A-Za-z0-9]{6}$/.test(path.basename(mount));
+// Keep the private mount short even for a long account name. The root-owned
+// sticky parent prevents other users from replacing the 0700 mount point.
+const mountParent = '/Users/Shared';
+const privateMount = mount => [mountParent, fs.realpathSync(os.userInfo().homedir)].includes(path.dirname(mount)) &&
+  /^\.mv[A-Za-z0-9]{6}$/.test(path.basename(mount));
 export function createVerificationMount(grants) {
-  const home = mountHome();
   const blocked = ['/private/tmp', ...grants];
-  protectedLocation(path.join(home, '.mv'), 'private host verification volume', blocked);
-  const mount = fs.mkdtempSync(path.join(home, '.mv'));
+  const prefix = protectedLocation(path.join(mountParent, '.mv'), 'private host verification volume', blocked);
+  const parent = fs.lstatSync(mountParent);
+  if (!parent.isDirectory() || parent.uid !== 0 || !(parent.mode & 0o1000))
+    throw new Error('unsafe verification mount parent');
+  const mount = fs.mkdtempSync(prefix);
   try { return protectedLocation(mount, 'private host verification volume', blocked); }
   catch (error) { fs.rmdirSync(mount); throw error; }
 }
@@ -42,9 +45,16 @@ export function createHostVerificationTemp() {
   // Claude's internal temp path has a 44-byte limit. Nested gate tests must
   // create their own subtrees inside the outer verification's writable temp.
   if (process.platform === 'darwin') {
-    const home = mountHome();
-    const inside = path.relative(home, inherited).match(/^(\.mv[A-Za-z0-9]{6}(?:\/v[A-Za-z0-9]{6})+)(?:\/|$)/);
-    if (inside) return fs.realpathSync(fs.mkdtempSync(path.join(home, inside[1], 'v')));
+    const inside = inherited.match(/^(\/Users\/Shared\/\.mv[A-Za-z0-9]{6}\/t)(?:\/|$)/);
+    if (inside) {
+      // Reserve a short child atomically, never reuse another probe's files.
+      for (let i = 0; i < 36 ** 2; i++) {
+        const dir = path.join(inside[1], i.toString(36));
+        try { fs.mkdirSync(dir, { mode: 0o700 }); return dir; }
+        catch (error) { if (error.code !== 'EEXIST') throw error; }
+      }
+      throw new Error('no short verification temporary directory available');
+    }
   }
   const privatePath = path.relative(systemTemp, inherited).match(/^(v[A-Za-z0-9]{6}(?:\/v[A-Za-z0-9]{6})*)(?:\/|$)/)?.[1];
   const parent = privatePath ? path.join(systemTemp, privatePath) : systemTemp;
@@ -76,7 +86,9 @@ export function mountVerificationVolume(checkout, mount) {
     if (fs.statSync(mount).uid === process.getuid()) fs.chmodSync(mount, 0o700);
     const work = path.join(mount, 'checkout');
     fs.mkdirSync(work, { mode: 0o700 });
-    return { checkout: work, tempRoot: fs.mkdtempSync(path.join(mount, 'v')) };
+    const tempRoot = path.join(mount, 't');
+    fs.mkdirSync(tempRoot, { mode: 0o700 });
+    return { checkout: work, tempRoot };
   } catch (error) {
     releaseVerificationVolume(checkout);
     throw error;

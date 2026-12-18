@@ -5,7 +5,7 @@ import { readJson, stateRoot, resolvedLocation, validateEvidenceGrants } from '.
 
 // Called on the host. A product can use a non-default root. Include the other
 // registered products too, since the second voice shares the user's storage.
-export function workerGrants(root, { productsRoot, deliveryRoot, proposed = [] } = {}) {
+export function workerGrants(root, { productsRoot, deliveryRoot, proposed = [], transport } = {}) {
   // pack-install requires --root to be a direct child of --products-root.
   // The latter is therefore recoverable from saved 0.75.0 pins as well.
   const roots = new Set([root, deliveryRoot].filter(dir => dir !== undefined));
@@ -34,6 +34,9 @@ export function workerGrants(root, { productsRoot, deliveryRoot, proposed = [] }
     }
   }
   const grants = [], registries = [], evidence = new Set();
+  // workspace-write includes /tmp even when it is absent from the explicit
+  // grants. Do not add it to pins or pass a new grant to the transport.
+  const implicit = process.platform === 'darwin' ? ['/private/tmp'] : [];
   const record = value => value && typeof value === 'object' && !Array.isArray(value);
   for (const dir of roots) {
     const registry = path.join(dir, 'workers.json');
@@ -46,13 +49,27 @@ export function workerGrants(root, { productsRoot, deliveryRoot, proposed = [] }
       if (!record(entry) || !Array.isArray(entry.workerWritableRoots ?? []) || !Array.isArray(entry.writable_roots ?? []))
         throw new Error('invalid registry entry: ' + registry);
       grants.push(...(entry.workerWritableRoots ?? []), ...(entry.writable_roots ?? []));
+      if (entry.transport !== 'claude-cli') grants.push(...implicit);
       if (entry.worktree) grants.push(entry.worktree);
       if (entry.evidenceRoot) evidence.add(entry.evidenceRoot);
     }
   }
   const unique = [...new Set(grants)];
-  const combined = [...unique, ...proposed];
+  const combined = [...unique, ...proposed, ...(proposed.length && transport !== "claude-cli" ? implicit : [])];
   for (const registry of registries) validateEvidenceGrants(registry, combined, 'worker registry');
+  // Only host-side dispatch and launch admit new grants. A retired worker
+  // may no longer appear in workers.json, while its receipt is still used.
+  if (proposed.length) for (const dir of roots) {
+    const dispatch = path.join(dir, 'dispatch');
+    if (!fs.lstatSync(dispatch, { throwIfNoEntry: false })) continue;
+    for (const name of fs.readdirSync(protectedLocation(dispatch, 'dispatch directory', combined))) {
+      if (!/^[A-Za-z0-9_-]+-a[1-9]\d*$/.test(name)) continue;
+      const file = path.join(dispatch, name, 'pins.json');
+      if (!fs.lstatSync(file, { throwIfNoEntry: false })) continue;
+      const pins = readJson(protectedInput(file, 'saved pins', combined));
+      if (pins.evidenceRoot) evidence.add(pins.evidenceRoot);
+    }
+  }
   for (const dir of evidence) validateEvidenceGrants(dir, combined, 'evidenceRoot');
   return unique;
 }
@@ -75,7 +92,8 @@ export function protectedLocation(file, label, grants) {
   return real;
 }
 
-export function evidenceStorage(root, grants) {
+export function evidenceStorage(root, grants, transport) {
+  if (process.platform === 'darwin' && transport !== 'claude-cli') grants = [...grants, '/private/tmp'];
   const real = protectedLocation(root, 'evidenceRoot', grants);
   for (const child of ['history', 'verification', 'review-groups', 'remark-checks'])
     protectedLocation(path.join(real, child), 'evidenceRoot/' + child, grants);

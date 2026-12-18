@@ -54,8 +54,9 @@ for (const [label, value, uid, roots, error] of [
   ["nested registry", userTemp, undefined, [userTemp + "/registry"], /overlapping grants/],
   ["protected ancestor", userTemp, undefined, ["/private/var/folders"], /overlapping grants/],
 ]) test("macOS refuses before probing or launching: " + label, t => {
+  const { checkout, tempRoot } = layout(t);
   mockTemp(t, value, uid);
-  assert.throws(() => hostVerificationSandbox(process.cwd(), os.tmpdir(), "darwin", roots), error);
+  assert.throws(() => hostVerificationSandbox(checkout, tempRoot, "darwin", roots), error);
 });
 
 test("macOS rejects a protected alias to the system temp before creating a profile", { skip: process.platform !== "darwin" }, t => {
@@ -185,7 +186,7 @@ test("host verification creates a fresh private temp subtree and grants only tha
   t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
   const systemTemp = fs.realpathSync(process.platform === "darwin" ? "/private/tmp" : "/tmp");
   if (process.platform === 'darwin' && !tempRoot.startsWith(systemTemp + '/'))
-    assert.match(path.relative(fs.realpathSync(os.userInfo().homedir), tempRoot), /^\.mv[A-Za-z0-9]{6}(?:\/v[A-Za-z0-9]{6})+$/);
+    assert.match(tempRoot, /^\/Users\/Shared\/\.mv[A-Za-z0-9]{6}\/t\/[a-z0-9]{1,2}$/);
   else assert.match(path.relative(systemTemp, tempRoot), /^v[A-Za-z0-9]{6}(?:\/v[A-Za-z0-9]{6})*$/);
   assert.equal(tempRoot, fs.realpathSync(tempRoot));
   assert.equal(fs.statSync(tempRoot).mode & 0o777, 0o700);
@@ -196,7 +197,10 @@ test("host verification creates a fresh private temp subtree and grants only tha
   const nested = execFileSync(process.execPath, ["--input-type=module", "-e",
     `import { createHostVerificationTemp } from ${JSON.stringify(module)}; console.log(createHostVerificationTemp());`],
   { env: { ...process.env, TMPDIR: longTmp }, encoding: "utf8" }).trim();
-  assert.equal(path.dirname(nested), tempRoot, "a long nested TMPDIR keeps the new directory in the private run");
+  t.after(() => fs.rmSync(nested, { recursive: true, force: true }));
+  assert.notEqual(nested, tempRoot);
+  assert.equal(path.dirname(nested), tempRoot.startsWith('/Users/Shared/.mv') ? path.dirname(tempRoot) : tempRoot,
+    "a long nested TMPDIR keeps the new directory in the private run");
 });
 
 test("macOS sandbox permits checkout, temp and system ps but denies other writes by the command and its child", { skip: process.platform !== "darwin" && "macOS required for real sandbox-exec" }, t => {
@@ -355,12 +359,15 @@ final class ValueTests: XCTestCase {
   git("add", ".");
   git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Swift package");
   const log = await verifyFixture(root, repo, { command: "/bin/sh", args: ["-ec",
+    'unset NODE_TEST_CONTEXT; "$0" --test --test-reporter=tap --test-name-pattern="Claude worker and judge cases fit" "$1"; ' +
     'export HOME="$TMPDIR" CLANG_MODULE_CACHE_PATH="$TMPDIR/modules"; ' +
-    '/usr/bin/swift package --disable-sandbox dump-package >/dev/null; /usr/bin/swift test --disable-sandbox'] });
+    '/usr/bin/swift package --disable-sandbox dump-package >/dev/null; /usr/bin/swift test --disable-sandbox',
+    process.execPath, path.resolve('scripts/wall-claude-probe.test.mjs')] });
+  assert.match(log, /^ok \d+ - Claude worker and judge cases fit even with a long TMPDIR$/m, log);
   assert.match(log, /testValue.*passed/);
   assert.match(log, /testPrivateTempLink.*passed/);
-  const paths = log.match(/Swift TMPDIR (.+\/\.mv[A-Za-z0-9]{6}\/v[A-Za-z0-9]{6})\/? Foundation .+/);
-  assert.equal(path.dirname(path.dirname(paths?.[1] ?? '')), fs.realpathSync(os.userInfo().homedir), log);
+  const paths = log.match(/Swift TMPDIR (.+\/\.mv[A-Za-z0-9]{6}\/t)\/? Foundation .+/);
+  assert.equal(path.dirname(path.dirname(paths?.[1] ?? '')), '/Users/Shared', log);
   assert.ok(paths, log);
   t.diagnostic(paths[0]);
 });
@@ -409,6 +416,13 @@ test("protected files reject snapshot links, peer grants and macOS case aliases"
   const evidence = path.join(root, 'peer-evidence');
   fs.writeFileSync(registry, JSON.stringify({ active: { evidenceRoot: evidence } }));
   assert.throws(() => workerGrants(path.join(products, 'new'), { proposed: [path.join(evidence, 'remark-checks')] }), /evidenceRoot.*overlapping grants/);
+  fs.writeFileSync(registry, '{}');
+  const archive = path.join(own, 'dispatch', 'MONO-99-a1');
+  fs.mkdirSync(archive, { recursive: true });
+  fs.writeFileSync(path.join(archive, 'pins.json'), JSON.stringify({ evidenceRoot: evidence }));
+  const admit = grant => workerGrants(path.join(products, 'new'), { proposed: [grant] });
+  assert.throws(() => admit(path.join(evidence, 'history')), /evidenceRoot.*overlapping grants/);
+  assert.doesNotThrow(() => admit(otherFile));
   fs.writeFileSync(registry, '[]');
   assert.throws(() => workerGrants(own), /invalid registry/);
   fs.writeFileSync(registry, '{}');
@@ -420,6 +434,10 @@ test("protected files reject snapshot links, peer grants and macOS case aliases"
   fs.writeFileSync(path.join(tempRoot, 'workers.json'), JSON.stringify({ fixture: { workerWritableRoots: [service] } }));
   assert.throws(() => decisionRoots(workerGrants(tempRoot)), /overlapping grants/);
   if (process.platform !== 'darwin') return;
+  for (const dir of ['/private/tmp', '/tmp']) assert.throws(() =>
+    evidenceStorage(path.join(dir, 'mono-evidence'), []), /overlapping grants/);
+  fs.writeFileSync(path.join(archive, 'pins.json'), JSON.stringify({ evidenceRoot: '/private/tmp/retired' }));
+  assert.throws(() => admit(otherFile), /evidenceRoot.*overlapping grants/);
   const file = path.join(grant, 'judgment.json');
   fs.writeFileSync(file, '{}');
   assert.throws(() => protectedInput(file, 'judgmentFile', [path.join(root, 'gRANT')]), /overlapping grants/);
@@ -431,6 +449,27 @@ test("protected files reject snapshot links, peer grants and macOS case aliases"
       assert.throws(() => protectedInput(target, label, [], true), /DARWIN_USER_TEMP_DIR/);
 });
 
+test('nested Claude probes fit the private mount regardless of account length', { skip: process.platform !== 'darwin' }, async t => {
+  const { claudeCli } = await import('./transports/claude-cli.mjs');
+  const { workerTempName } = await import('./wall-claude-probe/pack.mjs');
+  const home = '/Users/' + 'long-account-name'.repeat(5);
+  t.mock.method(os, 'userInfo', () => ({ homedir: home }));
+  const temp = '/Users/Shared/.mvABC123/t';
+  const resolve = fs.realpathSync;
+  t.mock.method(fs, 'realpathSync', file => file === os.tmpdir() ? temp + '/long/nested' : resolve(file));
+  let collisions = 36;
+  t.mock.method(fs, 'mkdirSync', (dir, options) => {
+    assert.equal(path.dirname(dir), temp);
+    assert.equal(options.mode, 0o700);
+    if (collisions-- > 0) throw Object.assign(new Error('busy'), { code: 'EEXIST' });
+  });
+  const root = createHostVerificationTemp();
+  for (const child of ['', 'j']) {
+    const candidate = path.join(root, child, workerTempName);
+    assert.equal(claudeCli.temporaryDirectory([candidate]), candidate);
+  }
+});
+
 test("macOS shared filesystem never allows file-link before the private volume has been isolated", {
   skip: process.platform !== 'darwin' && 'macOS only',
 }, t => {
@@ -439,15 +478,16 @@ test("macOS shared filesystem never allows file-link before the private volume h
   if (fs.statSync(shared).dev === fs.statSync(checkout).dev)
     assert.doesNotMatch(hostVerificationSandbox(checkout, tempRoot).args[1], /\(allow file-link /);
   const parent = path.dirname(checkout);
-  assert.throws(() => createVerificationMount([fs.realpathSync(os.userInfo().homedir)]), /overlapping grants/);
+  assert.throws(() => createVerificationMount(['/Users/Shared']), /overlapping grants/);
   // workspace-write includes /tmp even when no explicit grant names it.
-  const account = t.mock.method(os, 'userInfo', () => ({ homedir: '/tmp' }));
+  const resolve = fs.realpathSync;
+  const alias = t.mock.method(fs, 'realpathSync', file => file === '/Users/Shared' ? '/private/tmp' : resolve(file));
   const mkdir = t.mock.method(fs, 'mkdtempSync', () => assert.fail('attempted to create a mount under /tmp'));
   assert.throws(() => createVerificationMount([]), /private host verification volume.*overlapping grants/);
   mkdir.mock.restore();
-  account.mock.restore();
+  alias.mock.restore();
   t.mock.method(os, 'userInfo', () => ({ homedir: parent }));
-  assert.throws(() => createVerificationMount(['/private/tmp', parent]), /overlapping grants/);
+  assert.throws(() => createVerificationMount(['/private/tmp', '/Users']), /overlapping grants/);
   const mount = fs.mkdtempSync(path.join(parent, '.mv'));
   const original = childProcess.execFileSync;
   t.mock.method(childProcess, "execFileSync", (bin, args, options) => {
@@ -484,7 +524,11 @@ for (const ownVolume of [true, false]) for (const outcome of ['success', 'early 
       if (retained) {
         assert.equal(fs.readFileSync(paths.at(-1), 'utf8'), 'untouched');
         // No real mount was made. Clean only this child's private fixture.
-        assert.match(path.relative(path.dirname(os.tmpdir()), paths[0]), /^v[A-Za-z0-9]{6}$/);
+        const parent = path.dirname(os.tmpdir());
+        if (parent.startsWith('/Users/Shared/.mv'))
+          assert.match(path.relative(path.dirname(parent), paths[0]), /^[a-z0-9]{1,2}$/);
+        else assert.match(path.relative(path.dirname(parent), paths[0]), /^v[A-Za-z0-9]{6}$/);
+        assert.notEqual(paths[0], parent);
         fs.rmSync(paths[0], { recursive: true });
       }
       return;

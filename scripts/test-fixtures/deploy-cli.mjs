@@ -32,7 +32,7 @@ export function deployReply(file, cwd, name, a) {
     if(q.includes('reviews(')) return send({data:{repository:{pullRequest:{reviews:s.reviewPages?s.reviewPages[a.some(v=>v.startsWith('after='))?1:0]:conn(s.reviewBodies||s.reviews.map(r=>({...r,commit:{oid:r.commit_id},submittedAt:r.submitted_at,updatedAt:r.updated_at||r.submitted_at})))}}}});
     if(q.includes('node(id:')) {const id=a.find(x=>x.startsWith('id=')).slice(3); return send({data:{node:{comments:conn(s.threads.find(t=>t.id===id).comments)}}});}
     if(q.includes('statusCheckRollup')) { const head=a.find(x=>x.startsWith('head=')).slice(5); return send({data:{repository:{object:{committedDate:s.headStartedAt,statusCheckRollup:{contexts:conn(s.historicalChecks?.[head]||s.checks)}}}}}); }
-    return send({data:{repository:{pullRequest:{headRefOid:s.head,state:s.merged?'MERGED':'OPEN',mergeStateStatus:s.mergeState||'CLEAN',mergeable:'MERGEABLE',baseRefName:'main',baseRefOid:s.main,baseRef:null}}}});
+    return send({data:{repository:{pullRequest:{timelineItems:conn(s.rewrites||[]),headRefOid:s.head,state:s.merged?'MERGED':'OPEN',mergeStateStatus:s.mergeState||'CLEAN',mergeable:'MERGEABLE',baseRefName:'main',baseRefOid:s.main,baseRef:null}}}});
    }
    if(a[1]==='user') return send({login:'owner',id:1});
    if(endpoint?.includes('/collaborators/')) return send({permission:endpoint.includes('/owner/')?'write':'read'});

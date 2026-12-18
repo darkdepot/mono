@@ -1,4 +1,5 @@
 import './test-fixtures/host-slots-isolation.mjs';
+import { fixturePack } from './test-fixtures/decision-home.mjs';
 import { atomicJson, packLayout, canonical } from './runtime.mjs';
 import { copyPluginFixture, writeWatcherFixture } from './plugin-fixture.mjs';
 import { DELIVERY_SKILLS, READ_BUDGET_MAX_BYTES } from './read-budget.mjs';
@@ -120,7 +121,7 @@ async function installedRuntime(t, ship) {
     fs.mkdirSync(repo); pass(run("git", ["init", "-b", "delivery"], repo, env));
     write(path.join(repo, "tracked.txt"), "tracked\n");
     const fixtureSettings = ".agents/mono-workflow.config.json";
-    write(path.join(repo, fixtureSettings), { orchestration: { codex: { mcpServers: { mode: "replace", allow: ["product-docs"] } } } });
+    write(path.join(repo, fixtureSettings), { orchestration: { delivery: { quietSec: 0.01, pollSec: 0.01, evidenceLimitSec: 30 }, codex: { mcpServers: { mode: "replace", allow: ["product-docs"] } } } });
     pass(run("git", ["add", "tracked.txt", fixtureSettings], repo, env));
     pass(run("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "fixture"], repo, env));
     const head = pass(run("git", ["rev-parse", "HEAD"], repo, env)).stdout.trim();
@@ -344,6 +345,11 @@ async function installedRuntime(t, ship) {
         write(gateRequest, { ...preflight, evidenceRoot: planted, collect });
         assert.match(preflightCall().stdout, /fail: evidenceRoot must be outside/);
       }
+      // The mock admission wrote intentionally invalid pins. They never
+      // belonged to an accepted attempt and must not model retired evidence.
+      const rejected = json(gateRequest).issue;
+      assert.match(rejected, /^FIXTURE-\d+$/);
+      fs.rmSync(path.join(state, 'dispatch', rejected + '-a1'), { recursive: true });
       fs.rmSync(planted, { recursive: true });
     }
     const writable = path.join(root, "worker-extra"); fs.mkdirSync(writable);
@@ -683,7 +689,7 @@ async function checkInstalledShip(t, { root, runtime, repo, env, state, bin, hea
   const errorConfig = path.join(root, "rules-timeout-config.json");
   // Preserve the first HTTP failure until expiry, rather than race another
   // process startup in the final millisecond of this deliberately short window.
-  write(errorConfig, { orchestration: { delivery: { quietSec: 0.01, pollSec: 1, evidenceLimitSec: 1 } } });
+  write(errorConfig, { orchestration: { delivery: { quietSec: 0.01, pollSec: 0.01, evidenceLimitSec: 30 } } });
   const errorState = path.join(root, "rules-timeout.json");
   const { evidenceWarnAt: _, ...lastEvidence } = json(shipRequest.stateFile);
   write(errorState, { ...lastEvidence, startedAt: Date.now() - 7201_000 });
@@ -789,7 +795,7 @@ async function checkInstalledShip(t, { root, runtime, repo, env, state, bin, hea
     assert.equal(json(githubFile).pendingReads, 0);
   }
   // An expired evidence window warns and remains pending until the required evidence arrives.
-  write(config, { orchestration: { delivery: { quietSec: 0.01, pollSec: 0.01, evidenceLimitSec: 5 } } });
+  write(config, { orchestration: { delivery: { quietSec: 0.01, pollSec: 0.01, evidenceLimitSec: 30 } } });
   for (const state of ["BLOCKED", "UNKNOWN"]) {
     const pendingChecks = state === "UNKNOWN" ? [] : checks.map(c => c.name === "validate" ? { ...c, status: "IN_PROGRESS", conclusion: null } : c);
     write(githubFile, { github: { ...github, mergeStateStatus: state, mergeable: state === "UNKNOWN" ? "UNKNOWN" : "MERGEABLE" }, checks: pendingChecks });
@@ -1044,6 +1050,7 @@ const r=cp.spawnSync(${JSON.stringify(realGit)},a,{stdio:'inherit'});process.exi
     await assert.rejects(resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile }), /Git directory must be absolute/);
     fs.unlinkSync(path.join(bin, "git"));
     const empty = path.join(root, "not-a-repo"); fs.mkdirSync(empty);
+    write(path.join(empty, ".git"), "gitdir: missing\n");
     registry[request.issue].worktree = empty; write(path.join(state, "workers.json"), registry);
     await assert.rejects(resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile }), /Cannot read worktree Git/);
     assert.equal(starts().length, count);
@@ -1505,8 +1512,8 @@ setTimeout(() => process.exit(0), 10000);
   fs.chmodSync(path.join(bin, 'codex'), 0o700);
   process.env.PATH = bin + path.delimiter + oldPath;
   writeWatcherFixture(state);
-  const request = { root: state, issue, worktree: repo, branch: 'delivery', base, packRoot: checkout, skillsRoot: checkout,
-    ...packLayout(checkout).identity(), role: 'worker-default', risk: 'risky', dispatchFile, evidenceRoot: path.join(root, 'evidence'), writable_roots: [],
+  const request = { root: state, issue, worktree: repo, branch: 'delivery', base, packRoot: fixturePack(), skillsRoot: fixturePack(),
+    ...packLayout(fixturePack()).identity(), role: 'worker-default', risk: 'risky', dispatchFile, evidenceRoot: path.join(root, 'evidence'), writable_roots: [],
     workerWritableRoots: [repo, path.join(repo, '.git'), path.join(state, 'reports')], lifecycle_moves: [] };
   await assert.rejects(spawnWorker(request), /exited before thread.started/);
   const registryFile = path.join(state, 'workers.json');

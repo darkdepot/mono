@@ -714,7 +714,7 @@ const code=Number(read('verify-exit')??0);if(code)console.log('FAIL fixture step
           const gh = path.join(bin, 'gh');
           write(gh, `#!/usr/bin/env node
 const a=process.argv.slice(2),empty={nodes:[],pageInfo:{hasNextPage:false}};
-const pr={headRefOid:${JSON.stringify(head)},baseRefOid:${JSON.stringify(head)},baseRefName:'delivery',state:'OPEN',mergeStateStatus:'CLEAN',mergeable:'MERGEABLE',reviewThreads:empty};
+const pr={headRefOid:${JSON.stringify(head)},baseRefOid:${JSON.stringify(head)},baseRefName:'delivery',state:'OPEN',mergeStateStatus:'CLEAN',mergeable:'MERGEABLE',timelineItems:empty,reviewThreads:empty};
 console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:pr,object:{statusCheckRollup:{contexts:empty}}}}}:a.includes('user')?{login:'fixture'}:[]));
 `);
           fs.chmodSync(gh, 0o700);
@@ -775,7 +775,7 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         const gh = path.join(bin, 'gh');
         write(gh, `#!/usr/bin/env node
 const a=process.argv.slice(2),empty={nodes:[],pageInfo:{hasNextPage:false}};
-const pr={headRefOid:${JSON.stringify(second)},baseRefOid:${JSON.stringify(base)},baseRefName:'delivery',state:'OPEN',mergeStateStatus:'CLEAN',mergeable:'MERGEABLE',reviewThreads:empty};
+const pr={headRefOid:${JSON.stringify(second)},baseRefOid:${JSON.stringify(base)},baseRefName:'delivery',state:'OPEN',mergeStateStatus:'CLEAN',mergeable:'MERGEABLE',timelineItems:empty,reviewThreads:empty};
 console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:pr,object:{statusCheckRollup:{contexts:empty}}}}}:a.includes('user')?{login:'fixture'}:[]));
 `); fs.chmodSync(gh, 0o700);
         const judgmentFile = path.join(scratch, 'judgment.json'), stateFile = path.join(scratch, 'ship.json'); atomicJson(judgmentFile, { ...judgment(), head: second });

@@ -188,10 +188,10 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   const evidenceRoot = settings.evidenceRoot ?? path.join(os.homedir(), ".mono-agent-workflow/evidence", product);
   fs.mkdirSync(path.join(args.root, "reports"), { recursive: true });
   const roots = [...new Set([path.join(args.root, "reports"), worktree, git(worktree, "rev-parse", "--absolute-git-dir"), git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir"), ...extras].map(value => fs.realpathSync(value)))].sort();
-  evidenceStorage(evidenceRoot, [args.root, ...inputGrants, ...roots]);
+  evidenceStorage(evidenceRoot, [args.root, ...inputGrants, ...roots], transport.transport);
   for (const key of controls) protectedInput(args[key], "--" + key, roots);
   protectedInput(args.snapshot, "--snapshot", roots, true);
-  workerGrants(args.root, { proposed: roots });
+  workerGrants(args.root, { proposed: roots, transport: transport.transport });
   decisionRoots([...inputGrants, ...roots]);
   fs.mkdirSync(evidenceRoot, { recursive: true });
   const output = path.join(args.root, "dispatch", `${issue}-a${attempt}`);

@@ -1125,6 +1125,9 @@ Ship also requires recorded valid outcomes for pre-ship review, readiness, and d
 
 Ship clocks come from `orchestration.delivery`: `pollSec` 10, `quietSec` 120 and
 `evidenceLimitSec` 7200 by default, all positive seconds.
+Ship checks both inline and file-based timings against the base commit.
+Single polls recover quiet time from GitHub activity and protected evidence.
+After a force push, the PR timeline supplies earlier tips for the bot deadline.
 The evidence and acknowledgment limits warn while the wait continues. Those
 windows and the Ship quiet interval count awake time using the power log, with
 a wall-time fallback when the log is unavailable. The worker and helper
@@ -1580,9 +1583,9 @@ directory and honors the configured parallelism.
 
 The command and its descendants can write to the checkout, the run's private
 temporary directory (`TMPDIR`, `TMP`, `TEMP`), `/dev/null` and `/dev/tty`.
-On macOS the mount lives directly under the real account home with a short
-random name starting with `.mv`. Codex workers can write to the system temporary
-directory. Linux keeps its private subtree under `/tmp`. Nested gate tests
+On macOS the private mount uses a random `.mv` name in the root-owned sticky
+directory `/Users/Shared`. Only its checkout and private `t` subtree are writable
+by verification. Short probe paths there are independent of the account name. Linux keeps its private subtree under `/tmp`. Nested gate tests
 create their temporary directories inside that subtree.
 On macOS the collector runs `/usr/bin/getconf DARWIN_USER_TEMP_DIR` before
 launch. SwiftPM and the Xcode tools can write under that one resolved directory.
@@ -1603,7 +1606,9 @@ Review scratch, owner checks and the Codex second voice use
 `~/.mono-agent-workflow/decisions`. Save fresh `--owner-comments` and
 `--source-comments` files there on each start or retry. The pinned source export
 uses `~/.mono-review-trees` so Claude can read it with its existing deny rules.
-Keep both directories outside worker grants. The gate checks resolved paths.
+Keep both directories and permanent evidence outside worker grants, including
+the implicit Codex grant on `/private/tmp` on macOS. Dispatch and launch
+also check evidence roots in saved attempt pins after a worker retires.
 Use the installer's product catalog. Its absolute `--products-root` is the
 parent of `--root`. Checks read sibling registries there, in the default
 orchestrator directory and under the configured state home. An explicit
@@ -1634,6 +1639,10 @@ idle collector with `collectorStop` and the verified `expect` (pid and procStart
 Wait for exit and lock release. Run `scripts/orchestrator/collector.mjs start
 --root ROOT --issue KEY --attempt N` from the attempt's saved pack and retry
 `check --pins`. Leave other collectors running.
+
+On a macOS host outside the worker, run the pinned check and ready fixture
+with `MONO_REQUIRE_WORKER_SANDBOX=1 node --test --test-name-pattern='bot P2.*\(standard\)' scripts/ship-fix.test.mjs`.
+It requires Codex workspace-write and checks write denials on the actual receipt.
 
 On Linux, `bwrap` uses a read-only root
 and a read-only `/proc` in its PID namespace. The Linux path has yet to be verified

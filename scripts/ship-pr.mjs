@@ -13,7 +13,7 @@ import { submitRemarks, checkedRemarks, decisions, withRemarkLock } from './rema
 import { verifyPreflight, ignoresGreptileCheck, lateFixReceipt, readShipSnapshot, shipPolicyAtBase } from './gate.mjs';
 import { effectivePins, pinnedShipPolicy } from './orchestrator/command-state.mjs';
 import { CONFIG_FILE } from './settings.mjs';
-import { runRemarkCheck, remarkDigest } from './code-review.mjs';
+import { runRemarkCheck, remarkDigest, prRemarkFindings } from './code-review.mjs';
 
 import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER, urgentRemark } from './pr-publications.mjs';
 import { clipRemark, commentId, greenShipHistory, lateRemarks, replyJournal, verifiesLateFix, verifiesGreptileFix, writeAccess } from './late-pr-remarks.mjs';
@@ -234,8 +234,10 @@ export const requestRemark = ({ digest: _, headless, ...remark }) => remark;
 // read-only pass on this head for exactly this text. An owner instruction is never settled by the pass.
 // A SHA-less bot comment needs a checked disposition. A worker-provided
 // older SHA cannot establish when the comment first appeared.
-const reviewedFix = (item, sent) => sent.some(prior => canonical(prior) === canonical({
+const reviewedFix = (item, sent) => !item.headless && sent.some(prior => canonical(prior) === canonical({
   ...requestRemark(item), head: item.source === 'bot' ? item.head : prior.head,
+  // A thread's current line moves with subsequent commits.
+  line: item.source === 'bot' ? prior.line : item.line,
 }));
 export function readyBlockers({ head, remarks, sent = [], check = null }) {
   const blockers = [];
@@ -359,10 +361,24 @@ export function carriedFix(item, snapshot, receipt, previous) {
   const thread = snapshot.threads.find(row => remarkId(row.id) === item.id);
   const comment = snapshot.botComments.find(row => remarkId(row.id) === item.id && greptileAuthor(row.user));
   const at = thread ? urgentGreptileReply(thread.comments)?.publishedAt : comment?.updatedAt ?? comment?.createdAt;
-  return !!at && !receipt.prRemarks?.some(row => row.id === item.id) && verifiesGreptileFix(receipt, { id: item.id, source: 'bot', comment: item, at: Date.parse(at) },
+  if (!at) return false;
+  const matches = proof => {
+    if (!item.headless) return reviewedFix(item, proof?.prRemarks ?? []);
+    // A PR comment has no original_commit_id. Require the original accepted
+    // collection, followed by a checked fix for this precise comment.
+    const input = proof?.prRemarks?.find(row => row.id === item.id);
+    if (!input || input.head === proof.head || !reviewedFix({ ...item, headless: false, head: input.head }, [input])) return false;
+    const [remark] = prRemarkFindings([input]);
+    if (!proof.review.record.findings.some(row => row.key === remark.key && row.firstSeenHead === input.head)) return false;
+    const source = previous(input.head, Date.parse(at));
+    return source?.head === input.head && Date.parse(source.recordedAt) <= Date.parse(at) &&
+      source.review.contractDigest === proof.review.contractDigest;
+  };
+  if (receipt.prRemarks?.some(row => row.id === item.id) && !matches(receipt)) return false;
+  return verifiesGreptileFix(receipt, { id: item.id, source: 'bot', comment: item, at: Date.parse(at) },
     snapshot.head, sha => {
       const proof = previous(sha);
-      return reviewedFix(item, proof?.prRemarks ?? []) ? proof : null;
+      return matches(proof) ? proof : null;
     });
 }
 
@@ -378,8 +394,8 @@ export async function remarkContext(request, repo, number) {
   const remarks = collectRemarks({ ...found, policy });
   const carried = new Set();
   if (request.pins) {
-    const previous = sha => /^[a-f0-9]{40}$/.test(sha) && git(request.worktree, 'merge-base', sha, snapshot.head) === sha
-      ? lateFixReceipt(request, request.pins, sha) : null;
+    const previous = (sha, asOf) => /^[a-f0-9]{40}$/.test(sha) && git(request.worktree, 'merge-base', sha, snapshot.head) === sha
+      ? lateFixReceipt(request, request.pins, sha, asOf) : null;
     for (const item of remarks) if (!reviewedFix(item, request.prRemarks ?? []) && carriedFix(item, snapshot, receipt, previous))
       carried.add(item);
   }

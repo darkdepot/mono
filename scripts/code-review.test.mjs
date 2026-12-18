@@ -1,5 +1,5 @@
 import './test-fixtures/host-slots-isolation.mjs';
-import { guardVerificationRoot } from './test-fixtures/decision-home.mjs';
+import { guardVerificationRoot, fixturePack } from './test-fixtures/decision-home.mjs';
 import test, { before, after } from './test-fixtures/shard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -178,6 +178,17 @@ test('PR remarks enter the round as open findings; a fix closes only when the ch
  const {carriedFix}=await import('./ship-pr.mjs');
  const snapshot={head:ci.head,threads:[],botComments:[{id:issue.id,user:{login:'greptile-apps[bot]'},createdAt:new Date(0).toISOString()}]};
  assert.ok(carriedFix(remark(),snapshot,ci,sha=>sha===h?proof:null));
+ assert.ok(carriedFix(remark({line:27}),snapshot,ci,sha=>sha===h?proof:null));
+ assert.equal(carriedFix(remark({line:27,body:'changed'}),snapshot,ci,()=>proof),false);
+ const headless=remark({head:h,headless:true}), live={...snapshot,head:h};
+ const original={head:older,recordedAt:new Date(0).toISOString(),review:{contractDigest:proof.review.contractDigest}};
+ const previous=sha=>sha===older?original:sha===h?proof:null;
+ assert.ok(carriedFix(headless,live,proof,previous));
+ assert.ok(carriedFix({...headless,head:ci.head},snapshot,ci,previous));
+ assert.equal(carriedFix(headless,live,proof,()=>null),false);
+ assert.equal(carriedFix(headless,live,{...proof,prRemarks:[remark({head:'e'.repeat(40)})]},previous),false);
+ assert.equal(carriedFix(headless,live,{...proof,review:{...proof.review,spent:false}},previous),false);
+ assert.equal(carriedFix(headless,live,proof,()=>({...original,recordedAt:new Date(1000).toISOString()})),false);
  assert.equal(carriedFix(remark({head:ci.head}),snapshot,ci,()=>proof),false);
  assert.equal(carriedFix(remark({body:'edited'}),snapshot,ci,()=>proof),false);
  assert.equal(carriedFix(remark({id:'summary',urgent:false}),snapshot,ci,()=>proof),false);
@@ -1565,7 +1576,7 @@ test('upgrade and rollback keep concurrent negative reviews and the same Linear 
   execFileSync('tar', ['-xf', '-', '-C', historical], { input: archive });
   const { packLayout, requireCompatiblePack } = await import('./runtime.mjs');
   const past = await import(pathToFileURL(path.join(historical, 'scripts/runtime.mjs')));
-  const previous = past.packLayout(historical), current = packLayout(packRoot);
+  const previous = past.packLayout(historical), current = packLayout(fixturePack());
   assert.equal(previous.identity().surfaceRevision, 6);
   assert.equal(current.identity().surfaceRevision, previous.identity().surfaceRevision);
   const fingerprint = 'b'.repeat(64), lane = { fingerprint, ownerApproval: { id: 'approved' } };

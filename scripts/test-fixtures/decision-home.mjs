@@ -1,10 +1,27 @@
 import fs from 'node:fs';
+import { copyPluginFixture } from '../plugin-fixture.mjs';
 import path from 'node:path';
 import { createHostVerificationTemp } from '../host-verification-sandbox.mjs';
 
 // Fake collectors need writable service storage even under an outer verification.
 // Keep their evidence, home and registry outside Darwin's shared user temp.
-const root = createHostVerificationTemp();
+// The default macOS /tmp is also writable by Codex. In a real outer
+// verification prefer its private disk. Else use the ignored fixture area.
+function fixtureRoot() {
+  if (process.platform !== 'darwin' || fs.realpathSync(process.env.TMPDIR || '/tmp').startsWith('/Users/Shared/.mv'))
+    return createHostVerificationTemp();
+  const parent = path.resolve(import.meta.dirname, '../../.worktrees');
+  fs.mkdirSync(parent, { recursive: true });
+  return fs.mkdtempSync(path.join(parent, 'v'));
+}
+const root = fixtureRoot();
+// Keep the pack a sibling of test worktrees, including in a restricted shell
+// where the fixture area itself lives under the checkout.
+export function fixturePack() {
+  const copy = path.join(root, 'pack');
+  if (!fs.existsSync(copy)) copyPluginFixture(copy);
+  return copy;
+}
 // A gate-owned mount can be a sibling of its staging tree. Neither the
 // per-test cleanup nor process exit may recursively remove an unreleased disk.
 const pending = new Set();

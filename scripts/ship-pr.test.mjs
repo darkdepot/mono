@@ -321,7 +321,7 @@ const comments = () => fs.existsSync('published.json') ? JSON.parse(fs.readFileS
 if (args[1] === 'graphql') send({ data: { repository: {
   object: { committedDate: '2026-12-05T00:00:00Z', statusCheckRollup: { contexts: empty } },
   pullRequest: { headRefOid: head, baseRefOid, baseRefName: 'main', state: 'OPEN',
-    mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE', baseRef: { branchProtectionRule: null }, reviewThreads: empty },
+    mergeStateStatus: 'CLEAN', mergeable: 'MERGEABLE', baseRef: { branchProtectionRule: null }, timelineItems: empty, reviewThreads: empty },
 } } });
 else if (args.includes('user')) send({ login: 'tester' });
 else if (args.includes('repos/test/product/compare/' + baseRefOid + '...' + head + '?per_page=1')) send({ merge_base_commit: { sha: base } });

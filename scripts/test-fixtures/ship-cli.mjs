@@ -38,6 +38,7 @@ export function shipReply(file, args) {
     }
     return ok({ data: { repository: { object: { statusCheckRollup: { contexts: connection(checks) } } } } });
   }
+  if (query.includes('timelineItems')) return ok({ data: { repository: { pullRequest: { timelineItems: connection([]) } } } });
   if (query.includes('reviewThreads')) {
     return ok({ data: { repository: { pullRequest: { reviewThreads: connection([]) } } } });
   }

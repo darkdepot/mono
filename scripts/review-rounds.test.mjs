@@ -1,4 +1,4 @@
-import './test-fixtures/decision-home.mjs';
+import { fixturePack } from './test-fixtures/decision-home.mjs';
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import crypto from "node:crypto";
@@ -934,7 +934,7 @@ function editorialAttempt(t, { withEarlier = true, issueOnly = false } = {}) {
   const root = path.join(scratch, "orchestrator"), worktree = path.join(scratch, "repo");
   const evidenceRoot = path.join(scratch, "evidence"), history = path.join(evidenceRoot, "history");
   const issue = "MONO-615", attempt = 3, branch = "mono/mono-615", baseRef = "refs/heads/main";
-  const packRoot = path.dirname(scripts), attemptDir = path.join(root, "dispatch", `${issue}-a${attempt}`);
+  const packRoot = fixturePack(), attemptDir = path.join(root, "dispatch", `${issue}-a${attempt}`);
   const pinsFile = path.join(attemptDir, "pins.json"), activeFile = path.join(attemptDir, "task-changes.json");
   const editorialFile = path.join(attemptDir, "task-changes-editorial.json");
   const commentsFile = path.join(scratch, "comments.json");
@@ -951,7 +951,9 @@ function editorialAttempt(t, { withEarlier = true, issueOnly = false } = {}) {
   };
   fs.mkdirSync(worktree);
   git("init", "-q", "-b", "main");
-  git("commit", "-qm", "base", "--allow-empty");
+  put(path.join(worktree, ".agents/mono-workflow.config.json"), { orchestration: { delivery: { quietSec: 0.001, pollSec: 0.005 } } });
+  git("add", ".agents/mono-workflow.config.json");
+  git("commit", "-qm", "base");
   const base = git("rev-parse", "HEAD");
   git("checkout", "-qb", branch);
   fs.writeFileSync(path.join(worktree, "input"), "reviewed change\n");
@@ -1018,7 +1020,7 @@ cp.execFileSync = (command, bits, options) => {
   const query = bits.find(value => value.startsWith("query=")) ?? "";
   const pr = { baseRefName: "main", baseRefOid: fixture.base, headRefOid: fixture.head,
     state: "OPEN", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN",
-    reviewThreads: page(fixture.reply ? [{ id: "thread", isResolved: true }] : []) };
+    timelineItems: page([]), reviewThreads: page(fixture.reply ? [{ id: "thread", isResolved: true }] : []) };
   let data;
   if (query.includes("on PullRequestReviewThread")) {
     data = { node: { comments: page([{ id: "question" }, fixture.reply]) } };

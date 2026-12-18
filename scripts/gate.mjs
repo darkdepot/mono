@@ -576,13 +576,14 @@ function receiptHistory(evidenceRoot, pinsFile) {
     sameAttempt(receipt.pins?.file, pinsFile) ? [receipt] : []);
 }
 
-export function lateFixReceipt(pins, entries, head) {
+export function lateFixReceipt(pins, entries, head, asOf = null) {
   if (!path.isAbsolute(pins.evidenceRoot ?? "")) return null;
   const evidenceRoot = evidenceStorage(pins.evidenceRoot, [...(pins.workerWritableRoots ?? []), ...workerGrants(pins.root)]);
   const receipt = receiptHistory(evidenceRoot, entries.file).filter(candidate =>
-    candidate.producer === REVIEW_PRODUCER && candidate.head === head && canonical(candidate.pins) === canonical(entries))
+    candidate.producer === REVIEW_PRODUCER && canonical(candidate.pins) === canonical(entries) &&
+    (asOf === null ? candidate.head === head : Date.parse(candidate.recordedAt) <= asOf))
     .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt))).at(-1);
-  if (!receipt || fs.existsSync(hostRunMarker(evidenceRoot, receipt.collectionId))) return null;
+  if (!receipt || receipt.head !== head || fs.existsSync(hostRunMarker(evidenceRoot, receipt.collectionId))) return null;
   try {
     validatePreflight(receipt, head, receipt.base);
     return !pins.hostVerification || receipt.verification?.host === true ? receipt : null;
@@ -951,7 +952,7 @@ export function readShipSnapshot(repo, number, deadline = Infinity, botSince = n
   }
   requireThat(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) && Number.isInteger(number) && number > 0, "repo and PR required");
   const [owner, name] = repo.split("/"); const variables = { owner, name, number };
-  const pr = graphql('query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid createdAt state isDraft author{login} mergeStateStatus mergeable baseRefName baseRefOid baseRef{branchProtectionRule{requiredStatusCheckContexts}}}}}', variables).repository.pullRequest;
+  const pr = graphql('query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid createdAt updatedAt state isDraft author{login} mergeStateStatus mergeable baseRefName baseRefOid baseRef{branchProtectionRule{requiredStatusCheckContexts}}}}}', variables).repository.pullRequest;
   requireThat(pr?.headRefOid, "PR not found");
   const head = pr.headRefOid;
   if (botSince === 0 && Number.isFinite(Date.parse(pr.createdAt))) botSince = Date.parse(pr.createdAt);
@@ -986,20 +987,37 @@ export function readShipSnapshot(repo, number, deadline = Infinity, botSince = n
   const greptile = greptilePublications(comments, viewer, pr.author?.login, managed, accepted);
   // Include heads still in the PR and called heads that disappeared after a rebase.
   const historyHeads = new Set(botSince === null ? [] : gh('api', '--paginate', '--slurp', `repos/${repo}/pulls/${number}/commits`).flat().map(commit => commit.sha));
+  // The commits endpoint only describes the current branch. Recover the
+  // previous tips even when no Greptile call was made on those commits.
+  if (botSince !== null) {
+    const rewrites = pages('query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){timelineItems(first:100,after:$after,itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]){nodes{... on HeadRefForcePushedEvent{createdAt beforeCommit{oid} afterCommit{oid}}} pageInfo{hasNextPage endCursor}}}}}', variables, d => d.repository.pullRequest.timelineItems);
+    for (const event of rewrites) {
+      if (Date.parse(event?.createdAt) < botSince) continue;
+      for (const commit of [event?.beforeCommit, event?.afterCommit]) {
+        requireThat(/^[a-f0-9]{40}$/.test(commit?.oid), 'missing PR head in force push history');
+        historyHeads.add(commit.oid);
+      }
+    }
+  }
   if (greptileCalls) for (const call of greptile.calls) historyHeads.add(call.head);
   historyHeads.delete(head);
   const ciHistory = [...historyHeads].map(checksFor);
   const threads = pages('query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$after){nodes{id isResolved isOutdated} pageInfo{hasNextPage endCursor}}}}}', variables, d => d.repository.pullRequest.reviewThreads);
   for (const thread of threads) {
-    thread.comments = pages('query($id:ID!,$after:String){node(id:$id){... on PullRequestReviewThread{comments(first:100,after:$after){nodes{id body publishedAt author{login} pullRequestReview{state}} pageInfo{hasNextPage endCursor}}}}}', { id: thread.id }, d => d.node.comments);
+    thread.comments = pages('query($id:ID!,$after:String){node(id:$id){... on PullRequestReviewThread{comments(first:100,after:$after){nodes{id body publishedAt lastEditedAt author{login} pullRequestReview{state}} pageInfo{hasNextPage endCursor}}}}}', { id: thread.id }, d => d.node.comments);
   }
   const reviews = gh("api", "--paginate", "--slurp", `repos/${repo}/pulls/${number}/reviews`).flat();
   const inlineComments = greptileCalls ? gh("api", "--paginate", "--slurp", `repos/${repo}/pulls/${number}/comments`).flat() : [];
   const botComments = [...comments, ...reviews].filter(comment => (comment.user?.type === "Bot" || isReviewBot(comment.user)) && comment.body?.trim())
     .map(comment => ({ id: comment.node_id, body: comment.body, user: comment.user, reviewBot: isReviewBot(comment.user), head: comment.commit_id, createdAt: comment.created_at ?? comment.submitted_at, updatedAt: comment.updated_at ?? comment.submitted_at }));
-  const final = graphql('query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid createdAt state isDraft author{login} mergeStateStatus mergeable baseRefName baseRefOid baseRef{branchProtectionRule{requiredStatusCheckContexts}}}}}', variables).repository.pullRequest;
-  requireThat(final.headRefOid === head && final.baseRefName === pr.baseRefName && final.baseRefOid === pr.baseRefOid && canonical(final.baseRef) === canonical(pr.baseRef), "head/base policy changed during GitHub read");
-  return { ...final, head, headStartedAt, ciHistory, botSince, rules: rulesEvidence, requiredChecks, checks, threads, viewer, reviews, botComments, greptile,
+  const final = graphql('query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid createdAt updatedAt state isDraft author{login} mergeStateStatus mergeable baseRefName baseRefOid baseRef{branchProtectionRule{requiredStatusCheckContexts}}}}}', variables).repository.pullRequest;
+  requireThat(final.headRefOid === head && final.updatedAt === pr.updatedAt && final.baseRefName === pr.baseRefName && final.baseRefOid === pr.baseRefOid && canonical(final.baseRef) === canonical(pr.baseRef), "head/base policy changed during GitHub read");
+  const updated = [final.updatedAt, ...comments.map(row => row.updated_at ?? row.created_at),
+    ...reviews.map(row => row.updated_at ?? row.submitted_at),
+    ...threads.flatMap(thread => thread.comments.map(row => row.lastEditedAt ?? row.publishedAt)),
+    ...checks.map(row => row.completedAt ?? row.createdAt ?? row.startedAt)].map(Date.parse);
+  const githubEventAt = updated.every(Number.isFinite) ? Math.max(...updated) : null;
+  return { ...final, githubEventAt, head, headStartedAt, ciHistory, botSince, rules: rulesEvidence, requiredChecks, checks, threads, viewer, reviews, botComments, greptile,
     ...(greptileCalls ? { inlineComments } : {}) };
 }
 
@@ -1230,6 +1248,7 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
     return readJson(file);
   };
   let previous = resumeClock(request.stateFile);
+  const recoverQuiet = !previous && request.watch !== true;
   requireThat(!previous || canonical(previous.scope) === canonical(scope), "evidence state belongs to another PR/attempt");
   if (!previous) {
     previous = { scope, head: null, startedAt: Date.now(), lastEventAt: Date.now(), fingerprint: null };
@@ -1345,6 +1364,14 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
       const state = { ...advanceEvidence(previous, { ...shipSnapshot, preflightReceipt: proof.receipt, judgment, policy, decision, outcome,
         ...(liveRun ? { liveRun } : {}) }, now),
         scope, preflightReceipt: proof.receipt, rules: snapshot.rules, bot, greptileWait, evidenceWarnAt: warnedAt + interval };
+      if (recoverQuiet && Number.isFinite(snapshot.githubEventAt)) {
+        // GitHub PR and check timestamps have second precision. Never borrow
+        // a worker's fingerprint or backdated clock to complete a single poll.
+        const latest = Math.max(snapshot.githubEventAt + 999, fs.statSync(proof.receipt.path).ctimeMs,
+          pipedJudgment ? 0 : fs.statSync(request.judgmentFile).ctimeMs,
+          liveRun ? Date.parse(liveRun.recordedAt) : 0);
+        state.lastEventAt = Math.min(now, Math.ceil(latest));
+      }
       atomicJson(request.stateFile, state); previous = state;
       const verifiedBotFix = launch && decisionMode ? (id, body, at) => {
         const receipt = checked ?? readJson(proof.receipt.path).receipt;
@@ -1431,14 +1458,18 @@ ship request: {preflight:<complete preflight collect:false request>, repo:"owner
     else {
       requireThat(["start", "preflight", "ship"].includes(name), "unknown gate");
       const request = readJson(args.request);
-      // Inline timing in a mutable CLI request cannot shorten a Ship wait.
-      if (name === "ship" && typeof request.config !== "string") {
+      // Resolve both representations once, then run with the base values.
+      if (name === "ship") {
+        requireThat(request.preflight?.collect === false, "ship requires preflight collect:false request");
         const { worktree, modelRoutes, baseRef, head } = request.preflight;
         const base = modelRoutes?.base ?? git(worktree, "merge-base", head, baseRef);
-        request.config ??= baseModelConfig(worktree, base);
-        const configured = deliveryConfig(request.config), trusted = deliveryConfig(baseModelConfig(worktree, base));
+        const settings = baseModelConfig(worktree, base), trusted = deliveryConfig(settings);
+        const fromFile = typeof request.config === "string";
+        const configured = deliveryConfig(fromFile ? protectedInput(request.config, "Ship config",
+          [...(request.preflight.workerWritableRoots ?? []), ...workerGrants(request.preflight.root)]) : request.config ?? settings);
         for (const key of ["quietSec", "pollSec", "evidenceLimitSec"])
-          requireThat(configured[key] === trusted[key], "inline Ship " + key + " differs from base config");
+          requireThat(configured[key] === trusted[key], (fromFile ? "file" : "inline") + " Ship " + key + " differs from base config");
+        request.config = settings;
       }
       const reason = name === "start" ? startGate(request, { beforeSpawn: args['before-spawn'] === 'true' }) : name === "preflight" ? await preflightGate(request) : await shipGate(request);
       if (name === "preflight" && reason.publishRequest) {
