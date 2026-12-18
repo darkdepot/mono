@@ -13,9 +13,9 @@ import { CONFIG_FILE } from './settings.mjs';
 import { runRemarkCheck, remarkDigest } from './code-review.mjs';
 
 import { gh, ghJson, pushesTo, readPrPublications, SHIP_MARKER, urgentRemark } from './pr-publications.mjs';
-import { clipRemark, commentId, greenShipHistory, lateRemarks, replyJournal, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
+import { remarkBody, clipRemark, commentId, greenShipHistory, lateRemarks, replyJournal, verifiesLateFix, writeAccess } from './late-pr-remarks.mjs';
 import { GREPTILE_CHECK, greptileModeAtBase, checkName, greptileAppCheck, greptileActivity, greptileDecisionInput,
-  urgentGreptileReply, threadEvidence, waitingForGreptile, withGreptileDecision, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
+  urgentBotReplies, bindGreptileComments, threadEvidence, waitingForGreptile, withGreptileDecision, publishGreptileDecision, publishGreptileCall } from './greptile-ship.mjs';
 
 export { pushesTo, readPrPublications, SHIP_MARKER };
 const requireThat = (condition, message) => { if (!condition) throw new Error(message); };
@@ -178,7 +178,7 @@ export function collectRemarks({ snapshot, reviewComments = [], issueComments = 
   for (const remark of lateState.remarks.filter(remark => !remark.closed)) {
     const at = byNode.get(remark.id), body = remark.comment?.body ?? remark.body;
     remarks.push({ id: remarkId(remark.id), source: remark.source, file: at?.path ?? remark.file ?? '(pr)', line: at?.line ?? at?.original_line ?? remark.line ?? 1,
-      title: firstLine(body), body: clip(body, 4000), urgent: remark.classified || urgentRemark(body), head: remark.head ?? head });
+      title: firstLine(body), body: remarkBody(body, remark.source, remark.classified), urgent: remark.classified || urgentRemark(body), head: remark.head ?? head });
   }
   // Ship's own publications (the draft description included) are recognised by the marker; the owner's
   // instructions are the viewer's unmarked comments newer than Ship's first marked publication on this PR.
@@ -190,26 +190,32 @@ export function collectRemarks({ snapshot, reviewComments = [], issueComments = 
     const first = comments?.[0];
     // A resolved thread stays a remark: resolving it on GitHub is not evidence that it was settled.
     if (!first) continue;
-    const urgent = urgentGreptileReply(comments);
-    const rest = byNode.get(urgent?.id) ?? byNode.get(first.id);
+    const urgent = urgentBotReplies({ ...thread, comments }, byNode, comment => BOT(comment.author?.login));
+    const rest = byNode.get(first.id);
     // Every unmarked owner comment in any thread is an instruction of its own, never part of a bot remark.
     for (const comment of comments) if (owner({ user: { login: comment.author?.login }, body: comment.body, created_at: comment.publishedAt })) {
       const at = byNode.get(comment.id) ?? rest;
       remarks.push({ id: remarkId(comment.id), source: 'owner', file: at?.path ?? '(pr)', line: at?.line ?? at?.original_line ?? 1, title: firstLine(comment.body),
         body: clip(comment.body, 4000), urgent: false, head });
     }
-    if (!urgent && !BOT(first.author?.login)) continue;
+    for (const reply of urgent) {
+      const { body } = reply.comment;
+      remarks.push({ id: remarkId(reply.id), source: 'bot', file: reply.rest?.path ?? rest?.path ?? '(pr)',
+        line: reply.rest?.line ?? reply.rest?.original_line ?? rest?.line ?? rest?.original_line ?? 1,
+        title: firstLine(body), body, urgent: true, head: reply.head ?? head });
+    }
+    if (urgent.length || !BOT(first.author?.login)) continue;
     const source = 'bot';
     const original = [rest?.original_commit_id, rest?.commit_id].find(sha => /^[a-f0-9]{40}$/.test(sha ?? ''));
     const evidence = threadEvidence(comments);
     const body = evidence.map(comment => comment.body).join('\n\n');
-    remarks.push({ id: remarkId(thread.id), source, file: rest?.path ?? '(pr)', line: rest?.line ?? rest?.original_line ?? 1, title: firstLine(urgent?.body ?? first.body),
-      body: clip(body, 4000), urgent: !!urgent || urgentRemark(first.body), head: original ?? head,
+    remarks.push({ id: remarkId(thread.id), source, file: rest?.path ?? '(pr)', line: rest?.line ?? rest?.original_line ?? 1, title: firstLine(first.body),
+      body: clip(body, 4000), urgent: urgentRemark(first.body), head: original ?? head,
       // Ship's own replies in the thread do not change the remark it answers.
       digest: digest(evidence.map(comment => [comment.id, comment.body])) });
   }
   for (const comment of (snapshot.botComments ?? []).filter(comment => !skipped.has(commentId(comment)))) remarks.push({ id: remarkId(comment.id), source: 'bot', file: '(pr)', line: 1, title: firstLine(comment.body),
-    body: clip(comment.body, 4000), urgent: urgentRemark(comment.body), head: /^[a-f0-9]{40}$/.test(comment.head ?? '') ? comment.head : head, digest: digest({ body: comment.body, updatedAt: comment.updatedAt ?? null }) });
+    body: remarkBody(comment.body, 'bot'), urgent: urgentRemark(comment.body), head: /^[a-f0-9]{40}$/.test(comment.head ?? '') ? comment.head : head, digest: digest({ body: comment.body, updatedAt: comment.updatedAt ?? null }) });
   for (const comment of issueComments.filter(owner)) remarks.push({ id: remarkId(comment.node_id), source: 'owner', file: '(pr)', line: 1, title: firstLine(comment.body),
     body: clip(comment.body, 4000), urgent: false, head, digest: digest({ body: comment.body, updatedAt: comment.updated_at ?? null }) });
   for (const check of snapshot.checks ?? []) {
@@ -332,9 +338,16 @@ Every published body carries ${SHIP_MARKER}. Exit 1 prints the reason; nothing i
 async function main(argv) {
   const [command, ...rest] = argv, args = flags(rest);
   if (!command || command === '--help') { console.log(usage); return; }
-  const snapshotFor = (request = null) => {
+  const snapshotFor = async (request = null) => {
     const pr = Number(args.pr), repo = args.repo;
     const snapshot = readShipSnapshot(repo, pr);
+    if (request?.pins && policyForRemarks(request, snapshot.head).shipBotMode === 'on-demand') {
+      const until = Date.now() + 30_000;
+      while (!bindGreptileComments(request, repo, pr, snapshot)) {
+        requireThat(Date.now() < until, 'waiting for Greptile comment observations from the collector; retry on the current head');
+        await new Promise(resolve => setTimeout(resolve, 500));
+      }
+    }
     const attemptName = request?.pins?.file && /^(.+)-a([1-9]\d*)$/.exec(path.basename(path.dirname(request.pins.file)));
     const publications = attemptName ? greenShipHistory({ root: request.root, issue: attemptName[1], attempt: Number(attemptName[2]),
       worktree: request.worktree, repo, pr, grants: request.workerWritableRoots }) : [];
@@ -352,7 +365,7 @@ async function main(argv) {
   if (command === 'push') return console.log(JSON.stringify(push({ worktree: args.worktree, repo: args.repo, remote: args.remote ?? 'origin', branch: args.branch, protection: null })));
   if (command === 'remarks') {
     const request = args.preflight ? readJson(args.preflight) : null;
-    const found = snapshotFor(request);
+    const found = await snapshotFor(request);
     const policy = request ? policyForRemarks(request, found.snapshot.head) : {};
     const remarks = collectRemarks({ ...found, policy });
     if (args.out) atomicJson(args.out, remarks);
@@ -393,7 +406,7 @@ async function main(argv) {
     requireThat(request.collect === false && request.head === args.head, 'preflight request must be collect:false for this head');
     const gate = spawnSync(process.execPath, [path.join(path.dirname(fileURLToPath(import.meta.url)), 'gate.mjs'), 'preflight', '--request', path.resolve(args.preflight)], { encoding: 'utf8' });
     requireThat(gate.status === 0, `stays draft: no clean review receipt on this head: ${String(gate.stdout || gate.stderr).trim().slice(0, 2000)}`);
-    const found = snapshotFor(request), { snapshot } = found;
+    const found = await snapshotFor(request), { snapshot } = found;
     requireThat(snapshot.head === args.head, `PR head moved: ${snapshot.head}`);
     const file = u6File(path.resolve(args['state-file']), args.head);
     const check = fs.existsSync(file) ? readJson(file) : null;
@@ -415,7 +428,7 @@ async function main(argv) {
     const repo = args.repo, number = Number(args.pr), worktree = args.worktree;
     manualOnly({ worktree, request, repo, number });
     const decision = command === 'decide' ? greptileDecisionInput(args.decision, args.reason) : null;
-    const { snapshot, pr } = snapshotFor();
+    const { snapshot, pr } = await snapshotFor();
     const beforeWrite = current => manualOnly({ worktree, request, repo, number, pr: current });
     beforeWrite(pr);
     if (request) requireThat(request.collect === false && request.head === snapshot.head, 'preflight request must be collect:false for this head');

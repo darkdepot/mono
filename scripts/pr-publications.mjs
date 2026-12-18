@@ -53,7 +53,7 @@ export function readPrPublications(repo, number, { includeReviews = false } = {}
 // as review retries. The protected intent makes a lost POST response recoverable.
 export async function publishLateReply(binding, input, { json = ghJson, post = gh, load } = {}) {
   const { hostRunsInProgress } = await import('./review-rounds.mjs');
-  const { REPLY_LABELS, clipRemark, commentId, lateRemarks, replyBody, replyJournalFile, replyJournal, verifiesLateFix } = await import('./late-pr-remarks.mjs');
+  const { REPLY_LABELS, remarkBody, commentId, lateRemarks, replyBody, replyJournalFile, replyJournal, verifiesLateFix } = await import('./late-pr-remarks.mjs');
   requireThat(path.isAbsolute(binding.root) && /^[A-Z][A-Z0-9]*-[1-9]\d*$/.test(binding.issue) &&
     /^[\w.-]+\/[\w.-]+$/.test(binding.repo) && [binding.attempt, binding.pr].every(n => Number.isSafeInteger(n) && n > 0), 'root, issue, attempt, repo and PR required');
   requireThat(/^[A-Za-z0-9_.:/-]{1,200}$/.test(input.id ?? '') && Object.hasOwn(REPLY_LABELS, input.kind) &&
@@ -111,7 +111,7 @@ export async function publishLateReply(binding, input, { json = ghJson, post = g
       if (!pending) {
         const target = remark.comment;
         pending = { reply, onHead: remark.head, reason, token: randomUUID(), authorId: viewer.id, sendState: 'not-started',
-          ...(input.kind === 'dangerous' ? { remark: { source: remark.source, at: remark.at, body: clipRemark(target.body, 4000),
+          ...(input.kind === 'dangerous' ? { remark: { source: remark.source, at: remark.at, body: remarkBody(target.body, remark.source, true),
             file: target.path, line: target.line ?? target.original_line } } : {}) };
         atomicJson(file, { ...state, pending });
       }

@@ -267,7 +267,8 @@ export function prRemarkFindings(remarks = []) {
     exact(remark, ['id', 'source', 'file', 'line', 'title', 'body', 'urgent', 'head']);
     requireValue(PR_REMARK_SOURCES.includes(remark.source) && /^[A-Za-z0-9_.:/-]{1,200}$/.test(remark.id ?? ''), 'invalid PR remark id/source');
     requireValue(text(remark.file) && !path.isAbsolute(remark.file) && !remark.file.split('/').includes('..') && Number.isSafeInteger(remark.line) && remark.line > 0, 'invalid PR remark location');
-    requireValue(text(remark.title) && remark.title.length <= 300 && text(remark.body) && remark.body.length <= 4000 && typeof remark.urgent === 'boolean' && /^[a-f0-9]{40}$/.test(remark.head ?? ''), 'invalid PR remark text/head');
+    requireValue(text(remark.title) && remark.title.length <= 300 && text(remark.body) &&
+      (remark.body.length <= 4000 || remark.source === 'bot' && remark.urgent) && typeof remark.urgent === 'boolean' && /^[a-f0-9]{40}$/.test(remark.head ?? ''), 'invalid PR remark text/head');
     const finding = { class: 'pr-remark', file: remark.file, anchor: `${remark.source} ${remark.id}`, line: remark.line, title: remark.title,
       trigger: `reported on the pull request (${remark.source})`, evidence: remark.body };
     const key = findingKey(finding);
