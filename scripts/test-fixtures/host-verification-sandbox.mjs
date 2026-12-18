@@ -1,7 +1,24 @@
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { hostVerificationSandbox, probeHostVerificationSandbox } from "../host-verification-sandbox.mjs";
+import { createHostVerificationTemp, hostVerificationSandbox, probeHostVerificationSandbox } from "../host-verification-sandbox.mjs";
+import { verificationMount } from "../decision-storage.mjs";
+
+export async function checkVolumeProbe(root = createHostVerificationTemp()) {
+  const { claudeCli } = await import('../transports/claude-cli.mjs');
+  const { workerTempName } = await import('../wall-claude-probe/pack.mjs');
+  const { spawnWorker } = await import('../orchestrator/launch.mjs');
+  const mount = verificationMount(root);
+  assert.ok(mount);
+  assert.equal(path.dirname(root), path.join(mount, 't'));
+  for (const child of ['', 'j']) {
+    const candidate = path.join(root, child, workerTempName);
+    assert.equal(claudeCli.temporaryDirectory([candidate]), candidate);
+    await assert.rejects(spawnWorker({ root, issue: 'MONO-908', writable_roots: [candidate] }),
+      /overlaps private host verification volumes/);
+  }
+  return root;
+}
 
 export function usableHostVerificationSandbox(t, checkout, tempRoot, required = process.env.MONO_REQUIRE_HOST_SANDBOX === "1") {
   const sandbox = hostVerificationSandbox(checkout, tempRoot);

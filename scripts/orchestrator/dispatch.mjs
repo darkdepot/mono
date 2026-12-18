@@ -14,7 +14,7 @@ import { preapplyManifest, preapplyMandate, applyPreapply } from "./preapply.mjs
 import { githubRepo } from '../pr-publications.mjs';
 import { fetchMain, requireAuthor, prepareWorktree, mergeBaseOnLaunch, rollbackLaunchMerge, launchTreeChanges, removeCreatedWorktree, onBranch } from "./launch-merge.mjs";
 import { deliveryCapability, selectWorkerAttempt } from "../worker-transport.mjs";
-import { spawnWorker, approachChange, recordLaunchRefusal, unresolvedStartup } from "./launch.mjs";
+import { spawnWorker, approachChange, checkWorkerVolumes, recordLaunchRefusal, unresolvedStartup } from "./launch.mjs";
 import { hostRunsInProgress, settleRetiredHostRunsSync } from "../review-rounds.mjs";
 import { enableLoginProbe } from "../login-preflight.mjs";
 import { IDEA_GATE_DEFAULT_SINCE, checkResearchSnapshot } from '../idea-gate.mjs';
@@ -66,14 +66,6 @@ export async function dispatch(args) {
     const { checkWorkbenchState } = await import('../workbench.mjs');
     checkSnapshot = checkWorkbenchState(args, 'dispatch', undefined, budget);
   }
-  const cleanup = {};
-  return withLock(path.join(args.root, "dispatch.lock"), async () => {
-    try { return await prepareDispatch(args, cleanup, checkSnapshot, budget); }
-    catch (error) { try { if (!error.startupUnstopped) cleanup.run?.(); } catch { /* the refusal stays the reported outcome */ } throw error; }
-  });
-}
-
-async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   allowedFlags(args, [...(checkSnapshot ? ["session", "target", "read"] : []), "issue", "root", "config", "snapshot", "risk", "critical", "profile", "handshake", "role", "reason", "full-snapshot", "preapply",
     "skills-root", "moves", "gates", "open-decisions", "verification", "worker-writable-roots", "release", "approach-changed", "owner-comments", "source-comments", "live-run"]);
   // MONO-505: a new attempt after a stalled pass names what changes in the approach.
@@ -84,17 +76,36 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   const issue = args.issue;
   if (!/^[A-Z][A-Z0-9]*-\d+$/.test(issue)) throw new Error("valid --issue required");
   for (const key of ["root", "config", "snapshot"]) if (!path.isAbsolute(args[key] ?? "")) throw new Error(`absolute --${key} required`);
+  // An invalid grant must not even create dispatch.lock. Re-read the inputs
+  // under the lock as usual before materializing the attempt.
+  if (process.platform === 'darwin') dispatchGrants(args);
+  const cleanup = {};
+  return withLock(path.join(args.root, "dispatch.lock"), async () => {
+    try { return await prepareDispatch(args, cleanup, checkSnapshot, budget, { approach, release }); }
+    catch (error) { try { if (!error.startupUnstopped) cleanup.run?.(); } catch { /* the refusal stays the reported outcome */ } throw error; }
+  });
+}
+
+function dispatchGrants(args) {
   const repo = path.dirname(path.dirname(args.config));
-  const layout = packLayout(runtimePackRoot()), packRoot = layout.root;
-  const skillsRoot = args["skills-root"] ?? path.join(os.homedir(), '.codex/skills');
-  const installed = layout.identity();
   outsideUserTemp(args.root, "orchestrator root");
-  const inputGrants = [...workerGrants(args.root), path.join(args.root, "reports"),
-    path.join(repo, ".worktrees", issue), git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")];
+  const worktree = path.join(repo, ".worktrees", args.issue);
+  const common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir");
+  const inputGrants = [...workerGrants(args.root), path.join(args.root, "reports"), worktree, common];
   const control = key => readJson(protectedInput(args[key], "--" + key, inputGrants));
   const extras = args["worker-writable-roots"] ? control("worker-writable-roots") : [fs.realpathSync(os.tmpdir())];
   if (!Array.isArray(extras) || extras.some(root => !path.isAbsolute(root))) throw new Error("absolute worker writable roots required");
+  checkWorkerVolumes({ worktree, writable_roots: [common, ...extras] }, args.root);
   inputGrants.push(...extras);
+  return { repo, worktree, inputGrants, control, extras };
+}
+
+async function prepareDispatch(args, cleanup, checkSnapshot, budget, { approach, release }) {
+  const issue = args.issue;
+  const layout = packLayout(runtimePackRoot()), packRoot = layout.root;
+  const skillsRoot = args["skills-root"] ?? path.join(os.homedir(), '.codex/skills');
+  const installed = layout.identity();
+  const { repo, worktree, inputGrants, control, extras } = dispatchGrants(args);
   const controls = ["config", "worker-writable-roots", "moves", "gates", "verification"].filter(key => args[key]);
   for (const key of controls) protectedInput(args[key], "--" + key, inputGrants);
   const config = control("config"), settings = config.orchestration?.dispatch ?? {};
@@ -156,7 +167,7 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   const consumed = path.join(args.root, "consumed", `${issue}-a${attempt}`);
   for (const child of ["rounds", "collections"]) protectedLocation(path.join(consumed, child), "consumed/" + child, inputGrants);
   if (unresolvedStartup(args.root, issue, attempt)) throw new Error("a refused Claude startup group is unverified; reconcile its process group and retained log before retry");
-  const worktree = path.join(repo, ".worktrees", issue), branch = `mono/${issue.toLowerCase()}`;
+  const branch = `mono/${issue.toLowerCase()}`;
   const origin = beforeStateChange('dispatch', checkSnapshot && sessionDirectory(home), budget);
   fetchMain(repo);
   const base = git(repo, "rev-parse", "origin/main");

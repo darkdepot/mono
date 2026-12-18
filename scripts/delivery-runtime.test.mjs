@@ -934,6 +934,35 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
     assert.deepEqual(starts().at(-1).credentialDigests, credentialDigests);
     // The fixture child exits immediately after its observable launch event.
     await new Promise(resolve => setTimeout(resolve, 100));
+    if (process.platform === 'darwin') {
+      const { dispatch } = await import(pathToFileURL(path.join(skills, 'scripts/orchestrator/dispatch.mjs')));
+      const source = path.join(root, 'grants.json'), registry = path.join(state, 'workers.json');
+      const original = json(registry), shared = path.join(root, 'shared');
+      fs.symlinkSync('/Users/Shared', shared);
+      const snapshot = () => ({
+        files: fs.readdirSync(state, { recursive: true }).sort(),
+        modified: fs.statSync(state, { bigint: true }).mtimeNs, // even a transient lock changes this
+        workers: fs.readFileSync(registry, 'utf8'), starts: starts().length,
+      });
+      const volume = '/Users/Shared/.mvAbC123';
+      const dangling = path.join(root, 'pending-mount');
+      fs.symlinkSync(volume, dangling);
+      for (const grant of [volume, volume + '/t/child', '/Users/Shared', '/Users', '/',
+        shared + '/.mvX9y8Z7/checkout', dangling + '/t', '/uSERS/sHaRed/.MVabC456/t']) {
+        write(source, [grant]);
+        const grants = { writable_roots: [grant], workerWritableRoots: [...expected, grant] };
+        const before = snapshot(), refusal = /private host verification volumes/;
+        await assert.rejects(dispatch({ root: state, issue: request.issue, config: path.join(main, '.agents/config.json'),
+          snapshot: root, 'worker-writable-roots': source }), refusal);
+        await assert.rejects(spawnWorker({ ...request, ...grants }), refusal);
+        assert.deepEqual(snapshot(), before, grant);
+        write(registry, { ...original, [request.issue]: { ...entry, ...grants } });
+        const saved = snapshot();
+        await assert.rejects(resumeWorker({ root: state, issue: request.issue, resumeFile: dispatchFile }), refusal);
+        assert.deepEqual(snapshot(), saved, grant);
+        write(registry, original);
+      }
+    }
     for (const badPin of [canonicalExpected.filter(p => p !== path.join(commonReal, "worktrees/linked")), canonicalExpected.filter(p => p !== commonReal), [...canonicalExpected, extra]]) {
       // Resume compares the derived Git grants with the registered launch grants only.
       const registered = json(path.join(state, "workers.json")), saved = registered[request.issue].workerWritableRoots;
@@ -1006,11 +1035,18 @@ console.log(JSON.stringify({type:'thread.started',thread_id:'grants-fixture'}));
     assert.deepEqual(movedEndpoint.toolAdditions, [oneOffPin]);
     assert.ok(movedEndpoint.missingMcpServers.includes(oneOff.name));
     assert.ok(!movedEndpoint.mcpServers.includes(oneOff.name));
-    const regularExpected = [second, mailbox, path.join(second, ".git")].sort();
+    const siblings = process.platform === 'darwin' ? ['/Users/Shared/project'] : [];
+    const regularExpected = [second, mailbox, path.join(second, ".git"), ...siblings].sort();
     const regularHead = pass(run("git", ["rev-parse", "HEAD"], second, env)).stdout.trim();
-    await spawnWorker({ ...request, issue: "MONO-996", worktree: second, branch: "other", base: regularHead, workerWritableRoots: regularExpected });
+    await spawnWorker({ ...request, issue: "MONO-996", worktree: second, branch: "other", base: regularHead,
+      writable_roots: siblings, workerWritableRoots: regularExpected });
     const regular = json(path.join(state, "workers.json"))["MONO-996"];
     for (const actual of [regular.writable_roots, regular.workerWritableRoots, regular.capsule.writable_roots, argsRoots(starts().at(-1).args)]) assert.deepEqual(actual, regularExpected);
+    if (siblings.length) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+      await resumeWorker({ root: state, issue: "MONO-996", resumeFile: dispatchFile });
+      assert.deepEqual(argsRoots(starts().at(-1).args), regularExpected);
+    }
 
     const guarded = [
       [path.join(root, "evidence/git"), /evidenceRoot must be outside/],

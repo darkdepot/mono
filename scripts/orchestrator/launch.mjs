@@ -8,7 +8,7 @@ import { startGate, issuePasses, progressStop } from "../gate.mjs";
 import crypto from "node:crypto";
 import os from "node:os";
 import { selectWorkerAttempt, workerTransport } from "../worker-transport.mjs";
-import { decisionRoots, evidenceStorage, workerGrants } from "../decision-storage.mjs";
+import { decisionRoots, evidenceStorage, validateVerificationGrants, workerGrants } from "../decision-storage.mjs";
 import { effectivePins, attemptState, recordTaskChange, dropTaskChange, recordReviewRetry, dropReviewRetry, voidReviewRetry, attemptCapState, attemptLimitWarning, uncountedReason, uncountedAttempts, uncountedFile, retireState, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { ensureCollector } from "./collector.mjs";
 import { hostRunsInProgress, settleRetiredHostRunsSync, inFlight, readLedger, stopHostGroup } from "../review-rounds.mjs";
@@ -109,13 +109,25 @@ function appendLog(file, event) {
   try { fs.writeSync(fd, JSON.stringify(event) + "\n"); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
   syncDir(path.dirname(file));
 }
-function effectiveGrants(entry, root, extraWritable = [], pins = entry.workerWritableRoots) {
-  if (!Array.isArray(extraWritable) || !Array.isArray(pins)) throw new Error("complete dispatch workerWritableRoots required");
-  const gitDirs = [["--absolute-git-dir"], ["--path-format=absolute", "--git-common-dir"]].map(args => {
-    const directory = worktreeGit(entry.worktree, args);
+function gitGrants(worktree) {
+  return [["--absolute-git-dir"], ["--path-format=absolute", "--git-common-dir"]].map(args => {
+    const directory = worktreeGit(worktree, args);
     if (!path.isAbsolute(directory)) throw new Error("Git directory must be absolute");
     return fs.realpathSync(directory);
   });
+}
+// Before login probes, locks or preparation. workerGrants checks the complete
+// effective set again under the launch lock, including newly created Git dirs.
+export function checkWorkerVolumes(entry, root) {
+  if (process.platform !== 'darwin') return;
+  const grants = [entry.worktree, path.join(root, 'reports'), entry.writable_roots, entry.workerWritableRoots].flat();
+  validateVerificationGrants(grants.filter(value => typeof value === 'string' && path.isAbsolute(value)));
+  if (entry.worktree && fs.existsSync(path.join(entry.worktree, '.git')))
+    validateVerificationGrants(gitGrants(entry.worktree));
+}
+function effectiveGrants(entry, root, extraWritable = [], pins = entry.workerWritableRoots) {
+  if (!Array.isArray(extraWritable) || !Array.isArray(pins)) throw new Error("complete dispatch workerWritableRoots required");
+  const gitDirs = gitGrants(entry.worktree);
   const normalize = values => [...new Set(values.map(resolvedLocation))].sort();
   const roots = normalize([entry.worktree, path.join(root, "reports"), ...gitDirs, ...entry.writable_roots, ...extraWritable]);
   evidenceStorage(entry.evidenceRoot, roots, entry.transport);
@@ -433,6 +445,7 @@ export function recordLaunchRefusal(root, issue, attempt, error, startupGroup) {
 
 export async function spawnWorker(request, preparation = {}) {
   await checkWorkerRequest(request, 'spawn', preparation.budget);
+  checkWorkerVolumes(request, request.root);
   const attemptRoute = selectedTransport(request), { transport, role } = attemptRoute;
   request = { ...request, role };
   if (role === transport.complexRole && !request.modelReason?.trim()) throw new Error("complex worker selection requires a recorded reason");
@@ -603,6 +616,7 @@ export async function resumeWorker(request) {
   // MONO-516: logins are checked before the shared launch lock against the registered pins; under it the pins must be unchanged.
   const pinned = readJson(path.join(request.root, "workers.json"))[request.issue];
   if (pinned) checkEntry?.(pinned);
+  if (pinned) checkWorkerVolumes(pinned, request.root);
   const logins = await checkLogins(pinned?.modelRoutes, pinned?.model_policy?.role, { transport: pinned?.transport });
   const extra = Object.keys(request).filter(key => !["root", "issue", "resumeFile", "taskChange", "reviewRetry", "addTool"].includes(key));
   const addition = request.addTool;

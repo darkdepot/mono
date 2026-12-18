@@ -2,13 +2,14 @@ import fs from 'node:fs';
 import { copyPluginFixture } from '../plugin-fixture.mjs';
 import path from 'node:path';
 import { createHostVerificationTemp } from '../host-verification-sandbox.mjs';
+import { verificationMount } from '../decision-storage.mjs';
 
 // Fake collectors need writable service storage even under an outer verification.
 // Keep their evidence, home and registry outside Darwin's shared user temp.
 // The default macOS /tmp is also writable by Codex. In a real outer
 // verification prefer its private disk. Else use the ignored fixture area.
 function fixtureRoot() {
-  if (process.platform !== 'darwin' || fs.realpathSync(process.env.TMPDIR || '/tmp').startsWith('/Users/Shared/.mv'))
+  if (process.platform !== 'darwin' || verificationMount(fs.realpathSync(process.env.TMPDIR || '/tmp')))
     return createHostVerificationTemp();
   const parent = path.resolve(import.meta.dirname, '../../.worktrees');
   fs.mkdirSync(parent, { recursive: true });

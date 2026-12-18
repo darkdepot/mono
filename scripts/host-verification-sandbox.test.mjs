@@ -10,7 +10,7 @@ import { runHostVerification } from "./gate.mjs";
 import { createVerificationMount, mountVerificationVolume, releaseVerificationVolume, createHostVerificationTemp, darwinUserTemp, hostVerificationSandbox } from "./host-verification-sandbox.mjs";
 import { guardVerificationRoot } from "./test-fixtures/decision-home.mjs";
 import { hostRunCheckout, removeHostCheckout, settleHostRun } from "./review-rounds.mjs";
-import { usableHostVerificationSandbox, verifyFixture } from "./test-fixtures/host-verification-sandbox.mjs";
+import { checkVolumeProbe, usableHostVerificationSandbox, verifyFixture } from "./test-fixtures/host-verification-sandbox.mjs";
 
 function layout(t, ownVolume = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-host-sandbox-"));
@@ -358,12 +358,20 @@ final class ValueTests: XCTestCase {
   git("init", "-q");
   git("add", ".");
   git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Swift package");
+  // A successful worker dispatch needs its own roots outside the volume.
+  // Inside the gate check the real short paths and require launch refusal.
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const probe = execFileSync(process.execPath, ['--test', '--test-reporter=tap', '--test-name-pattern=Claude worker and judge cases fit',
+    path.resolve('scripts/wall-claude-probe.test.mjs')], { env, encoding: 'utf8' });
+  assert.match(probe, /^ok \d+ - Claude worker and judge cases fit even with a long TMPDIR$/m, probe);
   const log = await verifyFixture(root, repo, { command: "/bin/sh", args: ["-ec",
-    'unset NODE_TEST_CONTEXT; "$0" --test --test-reporter=tap --test-name-pattern="Claude worker and judge cases fit" "$1"; ' +
+    'unset NODE_TEST_CONTEXT; "$0" --input-type=module -e "$1"; ' +
     'export HOME="$TMPDIR" CLANG_MODULE_CACHE_PATH="$TMPDIR/modules"; ' +
     '/usr/bin/swift package --disable-sandbox dump-package >/dev/null; /usr/bin/swift test --disable-sandbox',
-    process.execPath, path.resolve('scripts/wall-claude-probe.test.mjs')] });
-  assert.match(log, /^ok \d+ - Claude worker and judge cases fit even with a long TMPDIR$/m, log);
+    process.execPath, `import { checkVolumeProbe } from ${JSON.stringify(new URL('./test-fixtures/host-verification-sandbox.mjs', import.meta.url))};
+      console.log('checked private Claude paths', await checkVolumeProbe());`] });
+  assert.match(log, /checked private Claude paths .*\/t\/[a-z0-9]{1,2}\b/, log);
   assert.match(log, /testValue.*passed/);
   assert.match(log, /testPrivateTempLink.*passed/);
   const paths = log.match(/Swift TMPDIR (.+\/\.mv[A-Za-z0-9]{6}\/t)\/? Foundation .+/);
@@ -450,8 +458,6 @@ test("protected files reject snapshot links, peer grants and macOS case aliases"
 });
 
 test('nested Claude probes fit the private mount regardless of account length', { skip: process.platform !== 'darwin' }, async t => {
-  const { claudeCli } = await import('./transports/claude-cli.mjs');
-  const { workerTempName } = await import('./wall-claude-probe/pack.mjs');
   const home = '/Users/' + 'long-account-name'.repeat(5);
   t.mock.method(os, 'userInfo', () => ({ homedir: home }));
   const temp = '/Users/Shared/.mvABC123/t';
@@ -464,10 +470,8 @@ test('nested Claude probes fit the private mount regardless of account length', 
     if (collisions-- > 0) throw Object.assign(new Error('busy'), { code: 'EEXIST' });
   });
   const root = createHostVerificationTemp();
-  for (const child of ['', 'j']) {
-    const candidate = path.join(root, child, workerTempName);
-    assert.equal(claudeCli.temporaryDirectory([candidate]), candidate);
-  }
+  t.mock.restoreAll();
+  await checkVolumeProbe(root);
 });
 
 test("macOS shared filesystem never allows file-link before the private volume has been isolated", {

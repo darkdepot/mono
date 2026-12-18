@@ -1584,7 +1584,7 @@ directory and honors the configured parallelism.
 The command and its descendants can write to the checkout, the run's private
 temporary directory (`TMPDIR`, `TMP`, `TEMP`), `/dev/null` and `/dev/tty`.
 On macOS the private mount uses a random `.mv` name in the root-owned sticky
-directory `/Users/Shared`. Only its checkout and private `t` subtree are writable
+directory `/Users/Shared`. Dispatch, launch and resume reject worker write access to any such `.mvXXXXXX` mount, its descendants or its ancestors, including through aliases. Other siblings remain eligible. Only its checkout and private `t` subtree are writable
 by verification. Short probe paths there are independent of the account name. Linux keeps its private subtree under `/tmp`. Nested gate tests
 create their temporary directories inside that subtree.
 On macOS the collector runs `/usr/bin/getconf DARWIN_USER_TEMP_DIR` before

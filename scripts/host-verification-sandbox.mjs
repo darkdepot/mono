@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { validateEvidenceGrants } from "./runtime.mjs";
-import { decisionRoots, protectedLocation } from "./decision-storage.mjs";
+import { decisionRoots, mountName, mountParent, protectedLocation, verificationMount } from "./decision-storage.mjs";
 
 // Old attempts can still be using these directories when a newer collector runs.
 // Match nested TMPDIRs as well. This is a deny rule, never a wildcard grant.
@@ -24,9 +24,8 @@ export function darwinUserTemp(protectedRoots = []) {
 
 // Keep the private mount short even for a long account name. The root-owned
 // sticky parent prevents other users from replacing the 0700 mount point.
-const mountParent = '/Users/Shared';
 const privateMount = mount => [mountParent, fs.realpathSync(os.userInfo().homedir)].includes(path.dirname(mount)) &&
-  /^\.mv[A-Za-z0-9]{6}$/.test(path.basename(mount));
+  mountName.test(path.basename(mount));
 export function createVerificationMount(grants) {
   const blocked = ['/private/tmp', ...grants];
   const prefix = protectedLocation(path.join(mountParent, '.mv'), 'private host verification volume', blocked);
@@ -45,11 +44,12 @@ export function createHostVerificationTemp() {
   // Claude's internal temp path has a 44-byte limit. Nested gate tests must
   // create their own subtrees inside the outer verification's writable temp.
   if (process.platform === 'darwin') {
-    const inside = inherited.match(/^(\/Users\/Shared\/\.mv[A-Za-z0-9]{6}\/t)(?:\/|$)/);
-    if (inside) {
+    const mount = verificationMount(inherited);
+    const temp = mount && path.join(mount, 't');
+    if (temp && (inherited === temp || inherited.startsWith(temp + '/'))) {
       // Reserve a short child atomically, never reuse another probe's files.
       for (let i = 0; i < 36 ** 2; i++) {
-        const dir = path.join(inside[1], i.toString(36));
+        const dir = path.join(temp, i.toString(36));
         try { fs.mkdirSync(dir, { mode: 0o700 }); return dir; }
         catch (error) { if (error.code !== 'EEXIST') throw error; }
       }

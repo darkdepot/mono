@@ -3,9 +3,38 @@ import os from 'node:os';
 import path from 'node:path';
 import { readJson, stateRoot, resolvedLocation, validateEvidenceGrants } from './runtime.mjs';
 
+export const mountParent = '/Users/Shared';
+export const mountName = /^\.mv[A-Za-z0-9]{6}$/;
+export function verificationMount(file) {
+  const prefix = mountParent + '/';
+  if (!file.toLowerCase().startsWith(prefix.toLowerCase())) return null;
+  const name = file.slice(prefix.length).split('/')[0];
+  return mountName.test(name.toLowerCase()) ? file.slice(0, prefix.length + name.length) : null;
+}
+
+// Reserve the whole family before a random mount exists. A sibling is safe,
+// but a grant on any ancestor would allow replacement of the mount point.
+export function validateVerificationGrants(grants) {
+  if (process.platform !== 'darwin') return;
+  for (const grant of new Set(grants)) {
+    for (const location of [path.resolve(grant), resolvedLocation(grant)]) {
+      const key = location.normalize('NFD').toLowerCase();
+      if ((mountParent.toLowerCase() + '/').startsWith(path.join(key, '/')) || verificationMount(key))
+        throw new Error('worker write grant overlaps private host verification volumes: ' + grant);
+    }
+    // resolvedLocation keeps missing components verbatim. A dangling alias
+    // among them could start resolving as soon as a volume is created.
+    for (let dir = grant; !fs.existsSync(dir); dir = path.dirname(dir)) {
+      if (fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink())
+        throw new Error('cannot exclude private host verification volumes through dangling link: ' + dir);
+    }
+  }
+}
+
 // Called on the host. A product can use a non-default root. Include the other
 // registered products too, since the second voice shares the user's storage.
 export function workerGrants(root, { productsRoot, deliveryRoot, proposed = [], transport } = {}) {
+  validateVerificationGrants(proposed);
   // pack-install requires --root to be a direct child of --products-root.
   // The latter is therefore recoverable from saved 0.75.0 pins as well.
   const roots = new Set([root, deliveryRoot].filter(dir => dir !== undefined));
