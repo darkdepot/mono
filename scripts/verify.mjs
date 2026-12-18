@@ -161,6 +161,18 @@ const steps = [
   sessionAuditTestStep(),
 ];
 
+const explicitTests = new Set(steps.flatMap(step => step.cmdArgs));
+const workbenchTests = fs.readdirSync(path.join(root, "scripts"), { withFileTypes: true })
+  .filter(file => file.isFile() && /^workbench-.*\.test\.mjs$/.test(file.name))
+  .map(file => "scripts/" + file.name)
+  .filter(file => !explicitTests.has(file))
+  .sort();
+steps.push({
+  id: "workbench", weight: 22, label: "node --test Workbench", cmd: "node",
+  cmdArgs: workbenchTests.length ? ["--test", ...workbenchTests]
+    : ["-e", 'console.error("no unassigned scripts/workbench-*.test.mjs"); process.exit(1);'],
+});
+
 // Each check has a stable id. Weights estimate seconds on GitHub Ubuntu.
 // Longer checks use rounded medians from runs 49010449205 (attempts 1-3)
 // and 49010681630 (attempt 1). Stale weights never drop checks.
