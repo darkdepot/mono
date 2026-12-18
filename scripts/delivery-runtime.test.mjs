@@ -190,8 +190,17 @@ async function installedRuntime(t, ship) {
     // outside both modeled worker grants; the worker only invokes collect:false.
     const { publishPhase: publishCollection } = await import(pathToFileURL(path.join(runtime, "delivery-state.mjs")));
     const { digest: receiptDigest, canonical, resolveModelRoutes } = await import(pathToFileURL(path.join(runtime, "runtime.mjs")));
-    write(gateRequest, { ...preflight, workerWritableRoots: [path.parse(root).root] });
-    assert.match(preflightCall().stdout, /evidenceRoot must be outside/);
+    for (const [overlap, expected] of [
+      [path.join(state, "dispatch"), /dispatch must be outside/],
+      [path.join(state, "consumed"), /consumed must be outside/],
+      [preflight.evidenceRoot, /evidenceRoot must be outside/],
+      [path.parse(root).root, /evidenceRoot must be outside/],
+    ]) {
+      write(gateRequest, { ...preflight, workerWritableRoots: [...preflight.workerWritableRoots, overlap] });
+      const rejected = preflightCall();
+      assert.equal(rejected.status, 1);
+      assert.match(rejected.stdout, expected);
+    }
     const collectionRequest = { ...preflight, collect: true };
     fs.mkdirSync(preflight.evidenceRoot, { recursive: true });
     const collectionLock = path.join(preflight.evidenceRoot, `${head}.collect.lock`);
@@ -262,13 +271,16 @@ async function installedRuntime(t, ship) {
     setReview(bin, { findings: [] });
     write(receiptFile, envelope); write(gateRequest, preflight); pass(preflightCall());
     // Request pins describe the worker boundary; they never become collector grants.
-    for (const child of ["dispatch", "consumed"]) {
-      write(gateRequest, { ...preflight, workerWritableRoots: [repo, path.join(state, child)] });
-      assert.match(preflightCall().stdout, new RegExp(child + " must be outside"));
+    const broadRequest = { ...preflight, workerWritableRoots: [repo, state, path.join(state, "consumed")] };
+    for (const collect of [false, true]) {
+      write(gateRequest, { ...broadRequest, collect });
+      const rejected = preflightCall();
+      assert.equal(rejected.status, 1);
+      assert.match(rejected.stdout, /dispatch must be outside/);
     }
-    const broadRequest = { ...preflight, collect: true, workerWritableRoots: [repo, mailbox, path.join(mailbox, "extra")] };
-    write(gateRequest, broadRequest); pass(preflightCall());
-    write(gateRequest, { ...broadRequest, collect: false }); pass(preflightCall());
+    const separate = { ...preflight, workerWritableRoots: [repo, mailbox, path.join(root, "worker-scratch")] };
+    write(gateRequest, { ...separate, collect: true }); pass(preflightCall());
+    write(gateRequest, separate); pass(preflightCall());
     setReview(bin, { findings: blocking });
     write(gateRequest, { ...preflight, collect: true });
     const findingResult = preflightCall();
@@ -340,6 +352,10 @@ async function installedRuntime(t, ship) {
     const alias = path.join(root, "evidence-alias"); fs.symlinkSync(state, alias);
     write(gateRequest, { ...preflight, evidenceRoot: alias });
     assert.match(preflightCall().stdout, /fail: evidenceRoot must be outside/);
+    const externalAlias = path.join(root, "external-alias");
+    fs.symlinkSync(preflight.evidenceRoot, externalAlias);
+    write(gateRequest, { ...preflight, evidenceRoot: externalAlias });
+    assert.match(preflightCall().stdout, /fail: evidenceRoot must have a real path without symlinks/);
     write(gateRequest, preflight); pass(preflightCall());
 
     write(path.join(state, "control.json"), { state: "active", halt: false }); writeWatcherFixture(state, env); write(path.join(state, "workers.json"), {});

@@ -703,6 +703,133 @@ done
 echo fixture-start
 `;
 
+test('S5: 0.75.0 resume cannot replace a saved negative review or serve a new remark check', async t => {
+  const { installReviewClis, reviewFinding } = await import('./test-fixtures/review-clis.mjs');
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-rollback-'));
+  const current = path.join(scratch, 'current'), old = path.join(scratch, '0.75.0'), issue = 'MONO-999';
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  copyPluginFixture(current);
+  fs.mkdirSync(old);
+  execFileSync('tar', ['-xf', '-', '-C', old], { input: execFileSync('git', ['archive',
+    '726147097ddb085da391f49eaf7a17e169407e77', 'VERSION', 'scripts', 'skills', 'references', 'templates', 'agents'],
+    { cwd: checkout, maxBuffer: 64 * 1024 * 1024 }) });
+  assert.equal(fs.readFileSync(path.join(old, 'VERSION'), 'utf8').trim(), '0.75.0');
+  const script = (pack, name) => path.join(pack, 'scripts', name + '.mjs');
+  for (const pack of [old, current]) {
+    const dir = path.join(scratch, path.basename(pack) + '-product'), root = path.join(dir, 'state');
+    const repo = path.join(dir, 'repo'), bin = path.join(dir, 'bin'), snapshot = path.join(dir, 'snapshot');
+    const env = { ...process.env, PATH: bin + path.delimiter + process.env.PATH, GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 't@example.invalid' };
+    const git = (cwd, ...args) => execFileSync('git', args, { cwd, env, encoding: 'utf8' }).trim();
+    const run = (file, ...args) => spawnSync(process.execPath, [file, ...args], { cwd: dir, env, encoding: 'utf8', timeout: 30000 });
+    const processes = fixtureProcesses();
+    const launch = (file, ...args) => {
+      const result = run(file, ...args);
+      processes.registry(path.join(root, 'workers.json'));
+      const started = JSON.parse(pass(result));
+      assert.equal(started.collector.status, 'running', JSON.stringify(started.collector));
+      return started;
+    };
+    const codex = () => fs.writeFileSync(path.join(bin, 'codex'), '#!/usr/bin/env node\nconsole.log(JSON.stringify({type:"thread.started",thread_id:"saved"}));setInterval(()=>{},1000);\n', { mode: 0o700 });
+    try {
+      for (const directory of [repo, bin, path.join(root, 'reports')]) fs.mkdirSync(directory, { recursive: true });
+      fs.writeFileSync(path.join(bin, 'ps'), callerPs, { mode: 0o700 });
+      codex();
+      writeWatcherFixture(root, env);
+      write(path.join(root, 'control.json'), { state: 'active', halt: false });
+      write(path.join(root, 'workers.json'), {});
+      const config = path.join(repo, '.agents/mono-workflow.config.json');
+      write(config, { orchestration: { transport: 'codex-cli', ship: { greptile: { mode: 'none' } },
+        dispatch: { product: 'fixture', evidenceRoot: path.join(dir, 'evidence'), openDecisions: 0,
+          risk: 'risky', verification: { command: 'node', args: ['--version'] }, lifecycle_moves: [] } } });
+      git(repo, 'init', '-b', 'main');
+      git(repo, 'add', '.'); git(repo, 'commit', '-m', 'base');
+      git(dir, 'init', '--bare', 'origin.git'); git(repo, 'remote', 'add', 'origin', path.join(dir, 'origin.git'));
+      git(repo, 'push', 'origin', 'main');
+      ideaDispatchFixture(snapshot);
+      for (const name of ['project-brief', 'prd', 'tech-spec']) write(path.join(snapshot, name + '.md'), '# Fixture\n');
+      write(path.join(snapshot, 'issue-' + issue + '.md'), '# Fixture\n# Что сделать\nValidate input.\n# Как проверить\nRun tests.\n# Готовность агента\nHITL\n# Ключевые контракты\nReject negatives.\n');
+      const grants = path.join(dir, 'grants.json');
+      fs.mkdirSync(path.join(scratch, 'shared'), { recursive: true });
+      write(grants, [path.join(scratch, 'shared')]);
+      const saved = launch(script(pack, 'orchestrator/dispatch'), '--issue', issue, '--root', root, '--config', config,
+        '--snapshot', snapshot, '--worker-writable-roots', grants, '--skills-root', pack);
+      const pins = readJson(saved.pins.file), work = pins.worktree;
+      assert.equal(pins.packRoot, pack);
+      await processes.stop(saved.pid);
+      write(path.join(work, 'input.mjs'), 'export const value = n => n;\n');
+      git(work, 'add', 'input.mjs'); git(work, 'commit', '-m', 'bad value');
+      const head = git(work, 'rev-parse', 'HEAD'), proposal = path.join(dir, 'remarks.json');
+      write(proposal, [{ id: 'bot', source: 'bot', title: 'negative', body: 'negative', urgent: false,
+        head, decision: 'rejected', evidence: 'fixture' }]);
+      const check = () => spawnSync(process.execPath, [script(current, 'ship-pr'), 'check', '--pins', saved.pins.file,
+        '--base', pins.base, '--head', head, '--worktree', work, '--state-file', path.join(dir, 'state.json'),
+        '--remarks', proposal], { cwd: work, env, encoding: 'utf8', timeout: 5000 });
+      const incompatible = () => {
+        const result = check();
+        assert.equal(result.status, 1, result.error?.message ?? result.stdout + result.stderr);
+        const remedy = pack === old ? 'incompatible package; run ' + script(old, 'ship-pr') + ' check --pins'
+          : 'incompatible or unavailable collector; resume with ' + script(current, 'orchestrator/collector') + ' start';
+        assert.ok(result.stdout.includes(remedy), result.stdout);
+        assert.equal(fs.existsSync(path.join(root, 'reports', issue + '-remarks-a1.json')), false);
+      };
+      if (pack === old) { incompatible(); continue; }
+      installReviewClis(bin, { packRoot: current, findings: [reviewFinding('input.mjs')] });
+      publishPhase({ issue, stage: 'mono-deliver', attempt: 1, packVersion: pins.packVersion, surfaceRevision: pins.surfaceRevision,
+        phase: 'code', sequence: 1, kind: 'phase', head, capsule: { phase: 'code', head, decisions: [], writable_roots: pins.workerWritableRoots } },
+        path.join(root, 'reports', issue + '-phase-code.json'));
+      const round = async n => {
+        const request = { ...pins, head, pins: saved.pins, collect: false, workerVerification: { head, exitCode: 0 },
+          collectionId: 'preflight-collect:' + head + ':' + n };
+        atomicJson(path.join(root, 'reports', roundRequestName(issue, 1)), { issue, attempt: 1, request });
+        const end = Date.now() + 60000;
+        while (Date.now() < end) {
+          const result = readLedger(root, issue, 1)[n - 1]?.result;
+          if (result) {
+            assert.match(result.gate ?? '', /review not-converged/, JSON.stringify(result));
+            return result.receipt;
+          }
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        assert.fail(fs.readFileSync(path.join(root, 'reports', issue + '-collector-a1.log'), 'utf8').slice(-1600));
+      };
+      const receipt = await round(1), bytes = fs.readFileSync(receipt);
+      const identity = () => readJson(path.join(root, 'consumed', issue + '-a1/collector.json'));
+      assert.equal(identity().packRoot, current);
+      await stopFixtureCollection(root, issue, 1);
+      const resumeFile = path.join(dir, 'resume.md'), requestFile = path.join(dir, 'resume.json');
+      write(resumeFile, 'Continue the same attempt.');
+      write(requestFile, { root, issue, resumeFile });
+      codex();
+      const resume = installed => launch(script(installed, 'orchestrator/resume'), '--request', requestFile);
+      const legacy = resume(old);
+      assert.equal(identity().pid, legacy.collector.pid);
+      assert.equal(identity().remarkProtocol, undefined);
+      incompatible();
+      assert.ok(fixtureProcessExists(legacy.collector.pid));
+      assert.deepEqual(fs.readFileSync(receipt), bytes);
+      await processes.stop(legacy.pid);
+      await stopFixtureCollection(root, issue, 1);
+      const restored = resume(current);
+      assert.equal(identity().pid, restored.collector.pid);
+      assert.equal(identity().packRoot, current);
+      assert.equal(identity().remarkProtocol, 1);
+      assert.deepEqual(readJson(path.join(root, 'workers.json'))[issue].pins, saved.pins);
+      installReviewClis(bin, { packRoot: current, findings: [] });
+      const reused = readJson(await round(2)).receipt;
+      assert.equal(reused.review.reusedFrom, readJson(receipt).receipt.runId);
+      assert.deepEqual(reused.review.record, readJson(receipt).receipt.review.record);
+      assert.deepEqual(fs.readFileSync(receipt), bytes);
+      const blocked = check();
+      assert.equal(blocked.status, 1);
+      assert.match(blocked.stdout, /needs a clean round/);
+    } finally {
+      await stopFixtureCollection(root, issue, 1);
+      await processes.cleanup();
+    }
+  }
+});
+
 test("installed command workflow on scratch: refusals, dispatch, ack, sessions, round admission and task change", async t => {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-command-fixture-"));
   const skills = path.join(scratch, "skills"), root = path.join(scratch, "orchestrator"), repo = path.join(scratch, "repo"), bin = path.join(scratch, "bin"), temp = path.join(scratch, "worker-temp");
