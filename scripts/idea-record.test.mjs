@@ -690,6 +690,7 @@ const crlfBinding = '\r\n\r\n' + briefMarker.replaceAll('\n', '\r\n');
 const terminalCode = [
   ['Indented', '    const a = 1\r\n    total = a + b'],
   ['Fenced', '~~~js\r\ntotal = a + b\r\n~~~'],
+  ['Quoted', '> ~~~js\r\n> total = a + b\r\n> ~~~'],
 ];
 
 for (const [kind, code] of terminalCode) {
@@ -697,6 +698,8 @@ for (const [kind, code] of terminalCode) {
     ['NoNewline', '', ''],
     ['Terminated', '\r\n', ''],
     ['OutsideSpace', '\r\n', '\r\n\u00a0'],
+    ['EmptyQuote', '\r\n>\r\n', '\r\n\u00a0'],
+    ['OutsideRule', '\r\n', '\r\n\r\n***'],
   ]) test('MONO-931 AC2: CRLF' + kind + name, () => sandbox(root => {
     const result = cli(['record', '--draft', write(root, 'draft.md', ideaDraft), '--out', root,
       '--config', write(root, 'config.json', {}), '--project', projectId, '--brief', briefUrl,

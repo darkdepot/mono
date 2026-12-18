@@ -672,23 +672,19 @@ function briefParts(value, project, required, refs) {
   }
   if (!parts.some(part => part.text.trim())) fail(required ? 'brief-empty' : 'brief-draft-empty');
   const result = [], prose = [];
-  const flush = () => {
-    result.push(briefWords(prose.join('\n'), project, refs));
-    prose.length = 0;
-  };
-  const body = briefBlocks(parts.flatMap(part => part.text.split('\n')));
-  // Locate the separator after parsing: a whitespace-only line can belong to
-  // indented code. Strip only the CR paired with the LF after the final block.
-  const last = body.findLastIndex(part => part.fenced || part.text.trim());
-  if (body[last]?.fenced && (markers.length || last < body.length - 1)) {
-    body[last].text = body[last].text.replace(/\r$/, '');
-  }
-  for (const part of body) {
+  const proseWords = () => briefWords(prose.join('\n'), project, refs);
+  for (const part of briefBlocks(parts.flatMap(part => part.text.split('\n')))) {
     if (!part.fenced) { prose.push(part.text); continue; }
-    flush();
-    result.push(part.text);
+    result.push(proseWords(), part.text);
+    prose.length = 0;
   }
-  flush();
+  // A wordless tail (including empty quotes) can separate code from the binding.
+  // Remove only the CR paired with the LF after that final block, never inside it.
+  const tail = proseWords();
+  if (result.length && !tail[0].length && (prose.length || markers.length)) {
+    result[result.length - 1] = result.at(-1).replace(/\r$/, '');
+  }
+  result.push(tail);
   return result;
 }
 
