@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
-import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, requireGreptileDecision, leaveDraft, u6File } from './ship-pr.mjs';
+import { SHIP_MARKER, scanBlob, unpushedSecrets, checkSecrets, pushesTo, checksLine, composeBody, authorPart, draftBody, bodyAuthor, prLanguage, prTitle, productRoot, collectRemarks, readyBlockers, mentionNeeded, requestRemark, requireGreptileDecision, leaveDraft, u6File, verdictFor } from './ship-pr.mjs';
 import { prRemarkFindings, remarkDigest } from './code-review.mjs';
 import { greptilePublications } from './greptile-ship.mjs';
 
@@ -464,6 +464,12 @@ test('pinned check and ready bind the protected collector verdict to the current
   assert.equal(calls, 2);
   atomicJson(path.join(root, 'workers.json'), { peer: { workerWritableRoots: [pins.evidenceRoot] } });
   assert.throws(() => channel(binding), /overlapping grants/);
+  const manualRequest = { ...request, pins: undefined, workerWritableRoots: [path.join(dir, 'manual-grant')] };
+  for (const folder of [worktree, pins.evidenceRoot, ...manualRequest.workerWritableRoots]) {
+    const file = path.join(folder, 'verdict.json');
+    atomicJson(file, {});
+    assert.throws(() => verdictFor({ ...context, request: manualRequest }, file), /manual remark verdict must be outside/);
+  }
   const manual = spawnSync(process.execPath, [path.join(runtimePackRoot(), 'scripts/ship-pr.mjs'),
     'check', '--worktree', worktree, '--head', head, '--base', older,
     '--state-file', path.join(dir, 'manual'), '--remarks', input], { encoding: 'utf8' });

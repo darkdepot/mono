@@ -91,7 +91,7 @@ export async function submitRemarks({ pinsFile, worktree, base, head, input, sta
     const holder = fs.existsSync(lock) && readJson(lock);
     requireMatch(record?.remarkProtocol === 1 && record.packRoot === box.pins.packRoot &&
       record.pid === holder?.pid && record.procStart === holder?.procStart && holder.ready === true,
-      'incompatible or unavailable collector; resume with ' + box.pins.packRoot + '/scripts/orchestrator/collector.mjs start for this attempt');
+      'incompatible or unavailable collector; resume with ' + box.pins.packRoot + '/scripts/orchestrator/collector.mjs start for this attempt only after the incompatible holder exits; do not replace a live collector');
   };
   compatible();
   const proposal = { id: randomUUID(), pins: box.binding.digest, base, head, remarks };

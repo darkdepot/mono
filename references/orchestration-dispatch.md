@@ -52,7 +52,7 @@ Select [execution Issues](lifecycle.md#задачи-этапов) before dispatc
 every dispatch path below, including retries and corrective work.
 
 For [execution Issues](lifecycle.md#задачи-этапов), installed command: `scripts/orchestrator/dispatch.mjs --issue KEY --root DIR
---config FILE --snapshot DIR`. Prepare the source snapshot outside worker grants
+--config FILE --snapshot DIR`. Keep the source snapshot and control JSON files outside worker grants
 and macOS user temp, for example under `~/.mono-agent-workflow/decisions`.
 Use real directories and single-link files. Optional risk/critical, profile, handshake and
 role/reason pin the attempt. --moves JSON, --open-decisions N, --verification JSON

@@ -14,16 +14,18 @@ and draft exit use the same policy.
 
 ## Remarks settled without a code change
 
-Submit all outstanding bot remarks with each decision and its evidence in
-one `ship-pr.mjs check --pins` call. Keep the proposals and the same state
-path through the final Ship gate. The host collector checks the current PR against its
+Send all bot remarks, decisions and evidence in one `ship-pr.mjs check --pins`
+call. Keep proposals and state path through Ship. The host collector checks the current PR against its
 clean round and runs the pinned checker. A missing or superseded result,
 a changed proposal or PR, or an unconfirmed verdict keeps the PR in draft.
-Use `prRemarks` only for fixes in a new commit. Repeat the check for new bot
+Include resolved bot threads.
+Use `prRemarks` only for fixes in a changed tree. Repeat the check for new bot
 decisions after draft exit. Manual checks without pins need both remarks and
 state outside the worktree, worker grants and user temp. For managed Ship set
 `judgmentFile` to `/dev/stdin` and pipe the JSON directly into `gate.mjs ship`
-once. A regular judgment file must be outside worker grants and user temp.
+once. Keep judgment and configuration files outside user temp and worker grants.
+Checks cover `~/.mono-agent-workflow/orchestrator/*` and the supplied root.
+Other 0.75.0 roots are unknown.
 
 ## Loop
 

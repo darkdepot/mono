@@ -84,16 +84,20 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   const issue = args.issue;
   if (!/^[A-Z][A-Z0-9]*-\d+$/.test(issue)) throw new Error("valid --issue required");
   for (const key of ["root", "config", "snapshot"]) if (!path.isAbsolute(args[key] ?? "")) throw new Error(`absolute --${key} required`);
-  const config = readJson(args.config), settings = config.orchestration?.dispatch ?? {};
   const repo = path.dirname(path.dirname(args.config));
   const layout = packLayout(runtimePackRoot()), packRoot = layout.root;
   const skillsRoot = args["skills-root"] ?? path.join(os.homedir(), '.codex/skills');
   const installed = layout.identity();
-  const extras = args["worker-writable-roots"] ? readJson(args["worker-writable-roots"]) : [fs.realpathSync(os.tmpdir())];
-  if (!Array.isArray(extras) || extras.some(root => !path.isAbsolute(root))) throw new Error("absolute worker writable roots required");
   outsideUserTemp(args.root, "orchestrator root");
-  const inputGrants = [...extras, ...workerGrants(args.root), path.join(args.root, "reports"),
+  const inputGrants = [...workerGrants(args.root), path.join(args.root, "reports"),
     path.join(repo, ".worktrees", issue), git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")];
+  const control = key => readJson(protectedInput(args[key], "--" + key, inputGrants));
+  const extras = args["worker-writable-roots"] ? control("worker-writable-roots") : [fs.realpathSync(os.tmpdir())];
+  if (!Array.isArray(extras) || extras.some(root => !path.isAbsolute(root))) throw new Error("absolute worker writable roots required");
+  inputGrants.push(...extras);
+  const controls = ["config", "worker-writable-roots", "moves", "gates", "verification"].filter(key => args[key]);
+  for (const key of controls) protectedInput(args[key], "--" + key, inputGrants);
+  const config = control("config"), settings = config.orchestration?.dispatch ?? {};
   protectedLocation(path.join(args.root, 'dispatch'), 'dispatch', inputGrants);
   protectedLocation(path.join(args.root, 'consumed'), 'consumed', inputGrants);
   protectedInput(args.snapshot, "--snapshot", inputGrants, true);
@@ -126,12 +130,12 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   if (profile === "short" && (!["tiny", "standard"].includes(risk) || critical !== null || !afk || openDecisions !== 0)) throw new Error("short requires tiny/standard, critical null, afk true, openDecisions 0");
   const extracts = !issueOnly && profile === "short" && !args["full-snapshot"] ? extractSnapshot(body, prd, spec) : { full: profile === "full", prd, spec, note: issueOnly ? "Issue-only snapshot: Issue, approval, marker and label." : "Full snapshot requested." };
   if (args["full-snapshot"] || extracts.full) profile = "full";
-  const moves = args.moves ? readJson(args.moves) : settings.lifecycle_moves;
+  const moves = args.moves ? control("moves") : settings.lifecycle_moves;
   if (!Array.isArray(moves)) throw new Error("--moves or orchestration.dispatch.lifecycle_moves required (empty array for no moves)");
   const defaultGates = ["pack identity gate", "snapshot package context", "approval plus mono:review handoff findings", "5-field context seam"];
-  const gates = args.gates ? readJson(args.gates) : moves.length ? [...defaultGates, ...(issueOnly ? ["delivery check"] : [])] : [];
+  const gates = args.gates ? control("gates") : moves.length ? [...defaultGates, ...(issueOnly ? ["delivery check"] : [])] : [];
   if (!Array.isArray(gates) || new Set(gates).size !== gates.length || gates.some(gate => typeof gate !== "string" || !gate.trim())) throw new Error("invalid gates");
-  const verification = args.verification ? readJson(protectedInput(args.verification, "--verification", inputGrants)) : settings.verification;
+  const verification = args.verification ? control("verification") : settings.verification;
   if (typeof verification?.command !== "string" || !verification.command.trim() || !Array.isArray(verification.args) || verification.args.some(arg => typeof arg !== "string")) throw new Error("explicit verification command/args required");
   if (!approval.trim()) throw new Error("nonempty approval record required");
   const seam = lane?.seam ?? { package_kind: "project-first", lifecycle_state_entity: "project", behavioral_oracle: null, risk_class: null,
@@ -149,6 +153,8 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   else if (args["owner-comments"] !== undefined || args["source-comments"] !== undefined)
     throw new Error("--owner-comments and --source-comments are for an issue-only start");
   const attemptsFile = path.join(args.root, "attempts.json"), attempt = (fs.existsSync(attemptsFile) ? readJson(attemptsFile)[issue] ?? 0 : 0) + 1;
+  const consumed = path.join(args.root, "consumed", `${issue}-a${attempt}`);
+  for (const child of ["rounds", "collections"]) protectedLocation(path.join(consumed, child), "consumed/" + child, inputGrants);
   if (unresolvedStartup(args.root, issue, attempt)) throw new Error("a refused Claude startup group is unverified; reconcile its process group and retained log before retry");
   const worktree = path.join(repo, ".worktrees", issue), branch = `mono/${issue.toLowerCase()}`;
   const origin = beforeStateChange('dispatch', checkSnapshot && sessionDirectory(home), budget);
@@ -183,7 +189,7 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   fs.mkdirSync(path.join(args.root, "reports"), { recursive: true });
   const roots = [...new Set([path.join(args.root, "reports"), worktree, git(worktree, "rev-parse", "--absolute-git-dir"), git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir"), ...extras].map(value => fs.realpathSync(value)))].sort();
   evidenceStorage(evidenceRoot, [args.root, ...inputGrants, ...roots]);
-  if (args.verification) protectedInput(args.verification, "--verification", roots);
+  for (const key of controls) protectedInput(args[key], "--" + key, roots);
   protectedInput(args.snapshot, "--snapshot", roots, true);
   decisionRoots([...inputGrants, ...roots]);
   fs.mkdirSync(evidenceRoot, { recursive: true });

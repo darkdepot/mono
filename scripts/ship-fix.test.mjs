@@ -192,9 +192,26 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
     atomicJson(judgmentFile, { ...judgment, botRemarks: [{ ...disposition, evidence: 'edited after ready' }] });
     assert.match(ship(2, fixRequest, true).stdout, /matching second-model confirmation/);
     atomicJson(judgmentFile, judgment);
+    // An inline bot remark still needs a verified fix or a protected
+    // decision even when there is no outside summary and the reply is public.
+    const extra = { id: 'PRRT_extra', isResolved: true, comments: [
+      { ...p2, id: 'PRRC_extra', body: 'another P2' }, { ...reply, id: 'reply-extra' }] };
+    atomicJson(path.join(bin, 'gh-state.json'), { ...state, reviews: [{ ...summary, body: '' }], threads: [extra] });
+    atomicJson(judgmentFile, { ...judgment, closures: [{ threadId: extra.id, replyId: 'reply-extra' }], botRemarks: [] });
+    const unchecked = ship(2, fixRequest, true);
+    assert.equal(unchecked.status, 1, unchecked.stdout);
+    assert.match(unchecked.stdout, /missing or stale receipt/);
+    atomicJson(path.join(bin, 'gh-state.json'), state);
+    atomicJson(judgmentFile, judgment);
     const shipped = ship(2, fixRequest, true);
     assert.equal(shipped.status, 0, shipped.stdout + shipped.stderr);
     assert.match(shipped.stdout, /gate ship: pass: current-head evidence complete and quiet period passed; Бот: ответил/);
+
+    git(...author, 'commit', '--allow-empty', '-qm', 'unchanged tree');
+    const empty = git('rev-parse', 'HEAD');
+    const unchanged = gate('preflight', at(empty, { prRemarks: [{ ...prRemarks[0], id: 'new', head: base }] }));
+    assert.equal(unchanged.status, 1);
+    assert.match(unchanged.stdout, /new PR remarks on an accepted head/);
 
     // Same task attempt, no task change, the earlier gate state kept.
     assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'workers.json'), 'utf8'))[issue].attempt, 1);

@@ -27,8 +27,10 @@ export function receiptHistoryEntries(evidenceRoot) {
   const history = path.join(evidenceRoot, "history");
   return directoryEntries(history).filter(name => name.endsWith(".json")).flatMap(name => {
     const file = path.join(history, name);
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat?.isFile()) return [];
+    if (stat.nlink !== 1) throw new Error("linked review history receipt: " + file);
     try {
-      if (!fs.lstatSync(file).isFile()) return [];
       const receipt = readJson(file)?.receipt;
       return receipt ? [{ file, receipt }] : [];
     } catch (error) {

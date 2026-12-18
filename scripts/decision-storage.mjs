@@ -6,13 +6,20 @@ import { readJson, stateRoot, resolvedLocation, validateEvidenceGrants } from '.
 // Called on the host. A product can use a non-default root. Include the other
 // registered products too, since the second voice shares the user's storage.
 export function workerGrants(root) {
-  const parent = path.join(stateRoot(), 'orchestrator');
   const roots = new Set(root ? [root] : []);
-  if (fs.existsSync(parent)) for (const name of fs.readdirSync(parent)) roots.add(path.join(parent, name));
+  // Preserve the installer's product list even when the caller overrides its state root.
+  for (const home of new Set([stateRoot(), path.join(os.homedir(), '.mono-agent-workflow')])) {
+    const parent = path.join(home, 'orchestrator');
+    try {
+      for (const entry of fs.readdirSync(parent, { withFileTypes: true })) {
+        if (entry.isDirectory() || entry.isSymbolicLink()) roots.add(path.join(parent, entry.name));
+      }
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
   const grants = [];
   for (const dir of roots) {
     const registry = path.join(dir, 'workers.json');
-    if (!fs.existsSync(registry)) continue;
+    if (!fs.lstatSync(registry, { throwIfNoEntry: false })) continue;
     grants.push(path.join(dir, 'reports'));
     for (const entry of Object.values(readJson(registry))) {
       grants.push(...(entry.workerWritableRoots ?? []), ...(entry.writable_roots ?? []));

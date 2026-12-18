@@ -713,8 +713,9 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
   // The worker supplies item.head. A substituted ancestor must not turn a
   // new remark on an already accepted tree into a verified code fix.
   if (request.prRemarks?.length && request.pins) {
+    const tree = git(repo, "rev-parse", head + "^{tree}");
     const clean = receiptHistory(evidenceRoot, request.pins.file).find(r => r.producer === REVIEW_PRODUCER &&
-      r.head === head && r.review?.contractDigest === contractDigest && ACCEPTED.includes(r.review?.outcome));
+      ACCEPTED.includes(r.review?.outcome) && (r.head === head || git(repo, "rev-parse", r.head + "^{tree}") === tree));
     if (clean) requireThat(request.prRemarks.every(item => clean.prRemarks?.some(old => canonical(old) === canonical(item))),
       "new PR remarks on an accepted head require a code change or a second-model check");
   }
@@ -1204,7 +1205,6 @@ export function shipPolicyAtBase(worktree, head, baseRef, base = null) {
     ...(mode === 'own' ? { effectiveGreptileMode: greptileModeAtBase(mode, () => readBaseConfig(worktree, base, '.greptile/config.json')) } : {}) };
 }
 export async function shipGate(request, { journal = powerEvents } = {}) {
-  const config = deliveryConfig(request.config);
   requireThat(request.preflight?.collect === false, "ship requires preflight collect:false request");
   const { worktree, head, baseRef, modelRoutes } = request.preflight;
   const trusted = pinnedShipPolicy(request.preflight) ?? shipPolicyAtBase(worktree, head, baseRef, modelRoutes?.base);
@@ -1219,6 +1219,8 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
   // A writable report is status output only. On resume, reconstruct bot
   // timing from GitHub history and observe a fresh uninterrupted quiet period.
   const shipGrants = [...(request.preflight.workerWritableRoots ?? []), ...workerGrants(request.preflight.root)];
+  const config = deliveryConfig(typeof request.config === 'string'
+    ? protectedInput(request.config, 'Ship config', shipGrants) : request.config);
   const resumeClock = file => {
     if (!fs.existsSync(file)) return null;
     try { protectedInput(file, "Ship clock", shipGrants); }
@@ -1342,13 +1344,16 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
         ...(liveRun ? { liveRun } : {}) }, now),
         scope, preflightReceipt: proof.receipt, rules: snapshot.rules, bot, greptileWait, evidenceWarnAt: warnedAt + interval };
       atomicJson(request.stateFile, state); previous = state;
+      const verifiedFixes = new Set();
       const verifiedBotFix = launch && decisionMode ? (id, body, at) => {
         const receipt = checked ?? readJson(proof.receipt.path).receipt;
-        return digest(receipt) === proof.receipt.digest && verifiesGreptileFix(receipt,
+        const verified = digest(receipt) === proof.receipt.digest && verifiesGreptileFix(receipt,
           { id, source: 'bot', comment: { body }, at: Date.parse(at) }, head, fixed => {
             if (!/^[a-f0-9]{40}$/.test(fixed) || git(worktree, 'merge-base', fixed, head) !== fixed) return null;
             return lateFixReceipt(request.preflight, request.preflight.pins, fixed);
           });
+        if (verified) verifiedFixes.add(id);
+        return verified;
       } : null;
       evaluateShip(shipSnapshot, judgment, { ...policy, botOutcome: outcome }, verifiedBotFix);
       // A green bot check from before this attempt is not a reply: keep waiting until the window settles it.
@@ -1358,9 +1363,9 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
         request.watch !== true || now - state.lastEventAt >= quietMs ? journal() : null);
       if (quiet.ms >= quietMs) {
         if (liveRun && canonical(readLiveRun(head, request.preflight.pins)) !== canonical(liveRun)) continue;
-        if (shipSnapshot.botComments?.length) {
+        if (shipSnapshot.botComments?.length || shipSnapshot.threads.length) {
           const { verifyBotDecisions } = await import('./ship-pr.mjs');
-          await verifyBotDecisions(request, shipSnapshot, judgment);
+          await verifyBotDecisions(request, shipSnapshot, judgment, verifiedFixes);
         }
         if (waitFile) fs.rmSync(waitFile, { force: true });
         return `current-head evidence complete and quiet period passed; Бот: ${outcome}; preflight receipt: ${proof.receipt.path}; ${greptileCertificateLines(publications, greptileWait, launch ? decision : null).join('; ')}; ${quiet.text}`;

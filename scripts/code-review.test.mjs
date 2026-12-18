@@ -1,4 +1,5 @@
 import './test-fixtures/host-slots-isolation.mjs';
+import { guardVerificationRoot } from './test-fixtures/decision-home.mjs';
 import test, { before, after } from './test-fixtures/shard.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -1627,7 +1628,7 @@ test('a detached verification child surviving the gate cannot turn a blocking re
   const { darwinUserTemp } = await import('./host-verification-sandbox.mjs');
   const f = fixture(t);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'collector-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(guardVerificationRoot(root));
   if (!usableHostVerificationSandbox(t, f.worktree, root)) return;
   const channel = fs.mkdtempSync(path.join(darwinUserTemp([root]), 'swift-child-'));
   t.after(() => fs.rmSync(channel, { recursive: true, force: true }));

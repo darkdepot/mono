@@ -201,7 +201,7 @@ export function collectRemarks({ snapshot, reviewComments = [], issueComments = 
       remarks.push({ id: remarkId(comment.id), source: 'owner', file: at?.path ?? '(pr)', line: at?.line ?? at?.original_line ?? 1, title: firstLine(comment.body),
         body: clip(comment.body, 4000), urgent: false, head });
     }
-    if (!urgent && !BOT(first.author?.login)) continue;
+    if (!urgent && !comments.some(comment => BOT(comment.author?.login))) continue;
     const source = 'bot';
     const original = [rest?.original_commit_id, rest?.commit_id].find(sha => /^[a-f0-9]{40}$/.test(sha ?? ''));
     const evidence = threadEvidence(comments);
@@ -363,8 +363,9 @@ export async function remarkContext(request, repo, number) {
   return { request, proof, repo, number, base: receipt.base, live, snapshot, policy, remarks };
 }
 
-function manualVerdict(file, worktree, head, base, live) {
-  const grants = [worktree, ...workerGrants()];
+function manualVerdict(file, request, base, live) {
+  const { worktree, head, root, workerWritableRoots } = request;
+  const grants = [worktree, ...workerWritableRoots, ...workerGrants(root)];
   const answer = readJson(protectedInput(file, 'manual remark verdict', grants));
   const proposal = decisions(readJson(protectedInput(answer.input, 'manual remark input', grants)));
   requireThat(answer.head === head && answer.base === base && digest(proposal) === answer.proposal &&
@@ -373,36 +374,47 @@ function manualVerdict(file, worktree, head, base, live) {
   return { ...answer, decisions: proposal };
 }
 
-function verdictFor(context, file) {
+export function verdictFor(context, file) {
   const { request, live, base } = context;
   if (!live.length && !fs.existsSync(file)) return null;
   return request.pins ? checkedRemarks(context, file) :
-    manualVerdict(file, request.worktree, request.head, base, live);
+    manualVerdict(file, request, base, live);
 }
 
 // Draft exit is not the last decision. A bot can still post or edit a
 // comment on the open PR, and the Ship judgment can change its rationale.
-export async function verifyBotDecisions(request, snapshot, judgment) {
+export async function verifyBotDecisions(request, snapshot, judgment, verifiedFixes = new Set()) {
+  const fresh = collectRemarks({ snapshot }).filter(item => item.source === 'bot');
+  if (!fresh.length) return;
   const { preflight, repo, number } = request;
   const context = await remarkContext(preflight, repo, number);
   const file = u6File(request.stateFile, preflight.head);
   const fixed = new Set((preflight.prRemarks ?? []).map(item => canonical(settled(item))));
-  const fresh = collectRemarks({ snapshot }).filter(item => item.source === 'bot');
   let result;
-  for (const comment of snapshot.botComments) {
-    const item = fresh.find(row => row.id === remarkId(comment.id));
-    const disposition = judgment.botRemarks.find(row => row.id === comment.id);
-    requireThat(item && context.remarks.some(row => row.digest === item.digest), 'bot remark changed during Ship');
-    if (disposition.outcome === 'fixed') {
-      requireThat(fixed.has(canonical(settled(item))), 'bot fix needs a reviewed change');
-      continue;
+  requireThat(fresh.length === context.remarks.filter(row => row.source === 'bot').length,
+    'bot remarks changed during Ship');
+  for (const observed of fresh) {
+    // Thread locations and original commits come from the REST read in
+    // remarkContext. Match the thread's text against the final gate snapshot.
+    const item = context.remarks.find(row => row.source === 'bot' && row.id === observed.id);
+    const thread = snapshot.threads.find(row => remarkId(row.id) === observed.id);
+    const comment = snapshot.botComments.find(row => remarkId(row.id) === observed.id);
+    requireThat(item && item.digest === remarkDigest(thread ? { ...observed, head: item.head } : observed),
+      'bot remark changed during Ship');
+    const disposition = comment && judgment.botRemarks.find(row => row.id === comment.id);
+    if (thread || disposition?.outcome === 'fixed') {
+      // An urgent fix from an earlier head counts only when evaluateShip
+      // checked its ancestor receipt for this exact comment or thread.
+      if (fixed.has(canonical(settled(item))) || verifiedFixes.has((thread ?? comment).id)) continue;
+      requireThat(thread, 'bot fix needs a reviewed change');
     }
     if (!result) {
       result = verdictFor(context, file);
       requireThat(result, 'bot decision needs a second model');
     }
-    requireThat(result.decisions.some(row => remarkDigest(row) === item.digest && row.decision === disposition.outcome &&
-      row.evidence === disposition.evidence) && result.verdicts.some(row => row.id === item.id && row.verdict === 'confirmed'),
+    requireThat(result.decisions.some(row => remarkDigest(row) === item.digest &&
+      (thread || (row.decision === disposition?.outcome && row.evidence === disposition.evidence))) &&
+      result.verdicts.some(row => row.id === item.id && row.verdict === 'confirmed'),
       'bot disposition needs a matching second-model confirmation');
   }
 }
@@ -472,8 +484,12 @@ async function main(argv) {
     const blockers = readyBlockers({ head: args.head, remarks, sent: request.prRemarks ?? [], check });
     requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
     requireGreptileDecision(request, args.repo, Number(args.pr), snapshot, policy,
-      () => withRemarkLock(request.pins, () => leaveDraft({ repo: args.repo, pr: args.pr, head: args.head }, () =>
-        requireThat(digest(verdictFor(context, file)) === digest(check), 'remark check changed before ready'))));
+      () => withRemarkLock(request.pins, () => leaveDraft({ repo: args.repo, pr: args.pr, head: args.head }, () => {
+        const latest = snapshotFor(request);
+        requireThat(latest.snapshot.head === snapshot.head && latest.snapshot.baseRefOid === snapshot.baseRefOid &&
+          digest(collectRemarks({ ...latest, policy })) === digest(remarks), 'PR remarks changed before ready');
+        requireThat(digest(verdictFor(context, file)) === digest(check), 'remark check changed before ready');
+      })));
     return console.log(JSON.stringify({ ready: true, head: args.head }));
   }
   if (command === 'undo') { gh('pr', 'ready', String(args.pr), '--repo', args.repo, '--undo'); return console.log(JSON.stringify({ draft: true })); }

@@ -863,6 +863,17 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     write(path.join(snapshot, "issue-MONO-999.md"), body); write(path.join(snapshot, "approval.md"), "Approved package and start; current project Delivery.");
     write(path.join(snapshot, "project-brief.md"), "# Fixture\nBrief\n"); write(path.join(snapshot, "prd.md"), fixture("cheap-waves-prd.md")); write(path.join(snapshot, "tech-spec.md"), fixture("cheap-waves-spec.md"));
     const command = path.join(runtime, "orchestrator/dispatch.mjs"), options = ["--issue", "MONO-999", "--root", root, "--config", config, "--snapshot", snapshot, "--handshake", "wait", "--worker-writable-roots", writable];
+    await t.test('dispatch rejects control inputs from worker grants before registering attempts', () => {
+      const denied = path.join(temp, 'control.json');
+      write(denied, [temp]);
+      for (const flag of ['--worker-writable-roots', '--moves', '--gates', '--verification']) {
+        const args = flag === '--worker-writable-roots' ? [...options.slice(0, -1), denied] : [...options, flag, denied];
+        const result = run(process.execPath, [command, ...args]);
+        assert.notEqual(result.status, 0);
+        assert.ok(result.stderr.includes(flag + ' must be outside'), result.stderr);
+      }
+      assert.equal(fs.existsSync(path.join(root, 'attempts.json')), false);
+    });
     await t.test('idea dispatch refuses missing records before registering attempts', () => {
       ideaDispatchFixture(snapshot, 'MONO-999', input => { input.records.comments = input.records.comments.filter(c => c.id !== 'idea-1'); });
       const result = run(process.execPath, [command, ...options]);

@@ -7,7 +7,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { test } from "./test-fixtures/shard.mjs";
-import { admitRound, recordResult, readLedger, inFlight, waitForRound, requestDigest, roundRequestName, collectorLock, hostRunMarker, hostRunCheckout, openHostRun, settleHostRun, evidenceSnapshot, evidenceTouched, recoverHostRun, writeScreenCheck, readScreenCheck, writeScreenItems, writeScreenFindings, readScreenItems, screenCheckHold } from "./review-rounds.mjs";
+import { receiptHistoryEntries, admitRound, recordResult, readLedger, inFlight, waitForRound, requestDigest, roundRequestName, collectorLock, hostRunMarker, hostRunCheckout, openHostRun, settleHostRun, evidenceSnapshot, evidenceTouched, recoverHostRun, writeScreenCheck, readScreenCheck, writeScreenItems, writeScreenFindings, readScreenItems, screenCheckHold } from "./review-rounds.mjs";
 import { acceptScreenRemark, readRemarks } from "./qa-remarks.mjs";
 import { screenDesignFixture } from "./test-fixtures/qa-screen.mjs";
 import { designArtifactFingerprint } from "./design-artifacts.mjs";
@@ -208,6 +208,17 @@ test("MONO-481 screen check result: same head, new attempt or changed design dig
 
 // MONO-483 review: a host verification run has host rights; a review retry or task change it plants, edits or
 // removes beside the launch pins is reported as touched evidence (the receipt is refused) and put back.
+test('review history rejects an otherwise readable receipt shared by a hard link', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mono-history-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, 'history', 'run.json');
+  fs.mkdirSync(path.dirname(file));
+  fs.writeFileSync(file, JSON.stringify({ receipt: { head: 'a'.repeat(40) } }));
+  assert.equal(receiptHistoryEntries(root).length, 1);
+  fs.linkSync(file, path.join(root, 'other'));
+  assert.throws(() => receiptHistoryEntries(root), /linked review history/);
+});
+
 test("MONO-483 host run: planted, edited or removed review retries and task changes are touched evidence and put back", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-control-files-")), evidence = path.join(root, "evidence");
   try {

@@ -8,11 +8,13 @@ import path from "node:path";
 import { test } from "./test-fixtures/shard.mjs";
 import { runHostVerification } from "./gate.mjs";
 import { mountVerificationVolume, releaseVerificationVolume, createHostVerificationTemp, darwinUserTemp, hostVerificationSandbox } from "./host-verification-sandbox.mjs";
-import { hostRunCheckout, settleHostRun } from "./review-rounds.mjs";
+import { guardVerificationRoot } from "./test-fixtures/decision-home.mjs";
+import { hostRunCheckout, removeHostCheckout, settleHostRun } from "./review-rounds.mjs";
 import { usableHostVerificationSandbox, verifyFixture } from "./test-fixtures/host-verification-sandbox.mjs";
 
 function layout(t, ownVolume = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-host-sandbox-"));
+  const cleanup = guardVerificationRoot(root);
   let mount;
   t.after(() => {
     if (ownVolume) {
@@ -20,7 +22,7 @@ function layout(t, ownVolume = false) {
       for (const file of [mount, checkout + '.sparseimage', checkout + '.mount'].filter(Boolean))
         assert.equal(fs.lstatSync(file, { throwIfNoEntry: false }), undefined, 'volume cleanup incomplete: ' + file);
     }
-    fs.rmSync(root, { recursive: true, force: true });
+    cleanup();
   });
   const verification = path.join(root, "evidence", "verification");
   const checkout = path.join(verification, 'test"\\.checkout');
@@ -377,7 +379,19 @@ test("protected files reject snapshot links, peer grants and macOS case aliases"
   fs.unlinkSync(approval);
   fs.symlinkSync(path.join(grant, 'other'), approval);
   assert.throws(() => protectedInput(checkout, 'snapshot', [grant], true), /overlapping grants|single-link|without symlinks/);
-  const { service } = decisionRoots();
+  const { service, trees } = decisionRoots();
+  const product = path.join(os.homedir(), '.mono-agent-workflow/orchestrator/peer');
+  fs.mkdirSync(product, { recursive: true });
+  try {
+    const otherEvidence = path.join(root, 'other-evidence');
+    fs.writeFileSync(path.join(product, 'workers.json'), JSON.stringify({
+      peer: { workerWritableRoots: [trees, tempRoot, path.join(otherEvidence, 'remark-checks')] },
+    }), { flag: 'wx' });
+    const grants = workerGrants(root);
+    assert.throws(() => decisionRoots(grants), /overlapping grants/);
+    assert.throws(() => protectedLocation(tempRoot, 'private host verification volume', grants), /overlapping grants/);
+    assert.throws(() => evidenceStorage(otherEvidence, grants), /overlapping grants/);
+  } finally { fs.rmSync(product, { recursive: true }); }
   fs.writeFileSync(path.join(tempRoot, 'workers.json'), JSON.stringify({ fixture: { workerWritableRoots: [service] } }));
   assert.throws(() => decisionRoots(workerGrants(tempRoot)), /overlapping grants/);
   if (process.platform !== 'darwin') return;
@@ -413,21 +427,45 @@ test("macOS shared filesystem never allows file-link before the private volume h
   } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
 });
 
-for (const outcome of ['success', 'early exit', 'foreign volume', 'detach error']) {
-  test('AE8 teardown preserves recovery data until verified release: ' + outcome, {
-    skip: process.platform !== 'darwin' && 'Darwin volume lifecycle',
-  }, t => {
-    const handlers = [];
-    const { root, checkout, mountPoint } = layout({ after: cb => handlers.push(cb) }, true);
+// Exercise node:test teardown and the independent decision-home exit hook
+// in a child. Only disk commands and the device number are simulated.
+for (const ownVolume of [true, false]) for (const outcome of ['success', 'early exit', 'foreign volume', 'detach error']) {
+  const name = 'AE8 teardown ' + (ownVolume ? 'owned' : 'gate') + ' volume ' + outcome;
+  test(name, { skip: process.platform !== 'darwin' && 'Darwin volume lifecycle' }, t => {
+    if (!process.env.MONO_VOLUME_WITNESS) {
+      const witness = path.join(os.tmpdir(), name + '.json');
+      const env = { ...process.env, MONO_VOLUME_WITNESS: witness };
+      delete env.NODE_TEST_CONTEXT;
+      const run = spawnSync(process.execPath, ['--test', '--test-reporter=tap', '--test-name-pattern=^' + name + '$',
+        import.meta.filename], { env, encoding: 'utf8' });
+      const output = run.stdout + run.stderr;
+      assert.equal(run.status, outcome === 'success' ? 0 : 1, output);
+      if (outcome !== 'success') assert.match(output,
+        outcome === 'early exit' ? /early failure/ : outcome === 'foreign volume' ? /identity changed/ : /mock busy/);
+      const { paths, calls } = JSON.parse(fs.readFileSync(witness, 'utf8'));
+      assert.equal(calls, outcome === 'foreign volume' ? 0 : 1);
+      const retained = outcome === 'foreign volume' || outcome === 'detach error';
+      for (const file of paths) assert.equal(fs.existsSync(file), retained, file);
+      if (retained) {
+        assert.equal(fs.readFileSync(paths.at(-1), 'utf8'), 'untouched');
+        // No real mount was made. Clean only this child's private fixture.
+        assert.match(path.relative(path.dirname(os.tmpdir()), paths[0]), /^v[A-Za-z0-9]{6}$/);
+        fs.rmSync(paths[0], { recursive: true });
+      }
+      return;
+    }
+    const { root, checkout: staging, mountPoint } = layout(t, ownVolume);
+    const evidence = path.join(root, 'evidence'), id = 'preflight-collect:' + 'f'.repeat(40) + ':1';
+    const checkout = ownVolume ? staging : hostRunCheckout(evidence, id);
+    fs.mkdirSync(checkout, { recursive: true });
     const mount = mountPoint(), image = checkout + '.sparseimage', marker = checkout + '.mount';
-    t.after(() => {
-      // This test never attaches a disk. Remove only its ordinary fixture directories.
-      fs.rmSync(root, { recursive: true, force: true });
-      fs.rmSync(mount, { recursive: true, force: true });
-    });
+    const sample = path.join(mount, 'sample');
+    fs.writeFileSync(sample, 'untouched');
     fs.writeFileSync(marker, mount);
     fs.writeFileSync(image, 'fixture');
     let attached = true, calls = 0;
+    const paths = [path.dirname(os.tmpdir()), root, checkout, image, marker, mount, sample];
+    process.once('exit', () => fs.writeFileSync(process.env.MONO_VOLUME_WITNESS, JSON.stringify({ paths, calls })));
     const stat = fs.statSync;
     t.mock.method(fs, 'statSync', (file, ...args) => {
       const result = stat(file, ...args);
@@ -443,20 +481,12 @@ for (const outcome of ['success', 'early exit', 'foreign volume', 'detach error'
       if (args[0] === 'info') return '';
       assert.deepEqual(args, ['detach', '-quiet', '-force', mount]);
       calls++;
-      if (outcome === 'detach error') throw new Error('busy');
+      if (outcome === 'detach error') throw new Error('mock busy');
+      fs.unlinkSync(sample);
       attached = false;
     });
     syncBuiltinESMExports();
-    try {
-      assert.equal(handlers.length, 1);
-      const run = () => {
-        try { if (outcome === 'early exit') throw new Error('early'); }
-        finally { handlers[0](); }
-      };
-      if (outcome === 'success') run();
-      else assert.throws(run, outcome === 'early exit' ? /early/ : outcome === 'foreign volume' ? /identity changed/ : /busy/);
-      assert.equal(calls, outcome === 'foreign volume' ? 0 : 1);
-      for (const item of [root, checkout, image, marker, mount]) assert.equal(fs.existsSync(item), attached, item);
-    } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+    try { if (outcome === 'early exit') throw new Error('early failure'); }
+    finally { if (!ownVolume) removeHostCheckout(evidence, id); }
   });
 }
