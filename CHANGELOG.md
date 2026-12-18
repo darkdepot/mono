@@ -6,7 +6,7 @@ This project follows Semantic Versioning. Breaking workflow or adapter contract 
 
 ## [Unreleased]
 
-## [0.75.1] - 2026-12-18
+## [0.75.1] - 2026-12-19
 
 Вызов `record --project` без сохранённых ответов Linear больше не работает.
 См. [порядок обновления и отката](UPGRADING.md#обновление-до-0751).
