@@ -440,6 +440,12 @@ test("macOS shared filesystem never allows file-link before the private volume h
     assert.doesNotMatch(hostVerificationSandbox(checkout, tempRoot).args[1], /\(allow file-link /);
   const parent = path.dirname(checkout);
   assert.throws(() => createVerificationMount([fs.realpathSync(os.userInfo().homedir)]), /overlapping grants/);
+  // workspace-write includes /tmp even when no explicit grant names it.
+  const account = t.mock.method(os, 'userInfo', () => ({ homedir: '/tmp' }));
+  const mkdir = t.mock.method(fs, 'mkdtempSync', () => assert.fail('attempted to create a mount under /tmp'));
+  assert.throws(() => createVerificationMount([]), /private host verification volume.*overlapping grants/);
+  mkdir.mock.restore();
+  account.mock.restore();
   t.mock.method(os, 'userInfo', () => ({ homedir: parent }));
   assert.throws(() => createVerificationMount(['/private/tmp', parent]), /overlapping grants/);
   const mount = fs.mkdtempSync(path.join(parent, '.mv'));

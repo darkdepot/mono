@@ -56,7 +56,9 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
     const git = (...args) => { const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
     const author = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
     fs.writeFileSync(path.join(repo, '.gitignore'), '.orchestrator/\n');
-    git('init', '-q', '-b', 'delivery'); git('add', '.gitignore'); git(...author, 'commit', '-q', '-m', 'fixture');
+    const settings = '.agents/mono-workflow.config.json';
+    atomicJson(path.join(repo, settings), { orchestration: { delivery: { quietSec: 300, evidenceLimitSec: 1234 } } });
+    git('init', '-q', '-b', 'delivery'); git('add', '.gitignore', settings); git(...author, 'commit', '-q', '-m', 'fixture');
     git('branch', 'review-base');
     const base = git('rev-parse', 'HEAD');
     const commit = text => { fs.appendFileSync(path.join(repo, 'input.mjs'), text); git('add', 'input.mjs'); git(...author, 'commit', '-q', '-m', text.trim()); return git('rev-parse', 'HEAD'); };
@@ -118,17 +120,20 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
     const disposition = { id: summary.node_id, commentDigest: null, outcome: 'informational', evidence: 'review summary; its one remark is the P2 thread' };
     const { botRemarkDigest } = await import('./gate.mjs');
     disposition.commentDigest = botRemarkDigest({ body: summary.body, updatedAt: summary.submitted_at });
-    const ship = (attempt, preflight, watch) => gate('ship', { preflight, repo: 'fixture/repo', number: 1, attempt, config, watch,
+    const ship = (attempt, preflight, watch, options = { config }) => gate('ship', { preflight, repo: 'fixture/repo', number: 1, attempt, ...options, watch,
       stateFile: path.join(reports, `ship-${attempt}.json`), judgmentFile });
     atomicJson(judgmentFile, { head: first, preShipReview: 'выполнено', readinessCheck: 'пройдена', documentation: 'без изменений', closures: [], botRemarks: [disposition] });
     const changed = gate('ship', { preflight: at(first), config: { orchestration: { delivery: { quietSec: 0.001 } } } });
     assert.equal(changed.status, 1);
     assert.match(changed.stdout, /inline Ship quietSec differs from base config/);
-    const blocked = ship(1, at(first), false);
+    // Neither omitting config nor sending null may reset the product's timing to pack defaults.
+    const blocked = ship(1, at(first), false, risk === 'risky' ? { config: null } : {});
     assert.equal(blocked.status, 1); assert.match(blocked.stdout, /gate ship: fail: unresolved thread PRRT_p2/, blocked.stdout + blocked.stderr);
     const botFile = path.join(root, 'reports', `${issue}-a1-ship-bot.json`);
     assert.equal(JSON.parse(fs.readFileSync(botFile, 'utf8')).outcome, 'ответил', 'the bot answered within its window');
     const attempt1 = fs.readFileSync(path.join(reports, 'ship-1.json'));
+    const { startedAt, evidenceWarnAt } = JSON.parse(attempt1);
+    assert.equal(evidenceWarnAt - startedAt, 1234_000);
 
     // Ship fix in the same session: fix, verify, push, one round per path with the remark in prRemarks.
     const fixed = commit('export const fixed = 1;\n');
