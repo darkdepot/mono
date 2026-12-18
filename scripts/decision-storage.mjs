@@ -34,10 +34,10 @@ export function outsideUserTemp(file, label) {
 export function protectedLocation(file, label, grants) {
   const absolute = path.resolve(file);
   const name = process.platform === 'darwin' ? absolute.replace(/^\/(tmp|var)(?=\/|$)/, '/private/$1') : absolute;
-  const real = outsideUserTemp(file, label);
+  const real = validateEvidenceGrants(outsideUserTemp(file, label), grants, label);
   if (name !== real || fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink())
     throw new Error(label + ' must have a real path without symlinks: ' + file);
-  return validateEvidenceGrants(real, grants, label);
+  return real;
 }
 
 export function evidenceStorage(root, grants) {

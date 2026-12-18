@@ -1000,6 +1000,7 @@ function editorialShip(f) {
   fs.writeFileSync(gh, `
 const cp = require("node:child_process"), run = cp.execFileSync;
 const fixture = require(${JSON.stringify(state)});
+const repliedAt = new Date().toISOString();
 cp.execFileSync = (command, bits, options) => {
   if (command !== "gh") return run(command, bits, options);
   const page = nodes => ({ nodes, pageInfo: { hasNextPage: false } });
@@ -1013,7 +1014,7 @@ cp.execFileSync = (command, bits, options) => {
   } else if (query.includes("object(oid:")) {
     data = { repository: { object: { statusCheckRollup: { contexts: page([
       { __typename: "StatusContext", context: "CI", state: "SUCCESS" },
-      { __typename: "StatusContext", context: "Greptile Review", state: "SUCCESS", createdAt: fixture.repliedAt }
+      { __typename: "StatusContext", context: "Greptile Review", state: "SUCCESS", createdAt: repliedAt }
     ]) } } } };
   } else if (query) data = { repository: { pullRequest: pr } };
   return JSON.stringify(data ? { data } : bits.includes("user") ? { login: "fixture" } : []);
@@ -1024,9 +1025,8 @@ require("node:module").syncBuiltinESMExports();
   const judgmentFile = path.join(f.scratch, "judgment.json"), stateFile = path.join(f.scratch, "ship-state.json");
   const repo = "fixture/repo", number = 1;
   f.put(config, { orchestration: { delivery: { quietSec: 0.001, pollSec: 0.005 } } });
-  const repliedAt = new Date().toISOString();
   const ship = ({ preflight = f.preflight, base = f.base, reply = null } = {}) => {
-    f.put(state, { head: preflight.head, base, reply, repliedAt });
+    f.put(state, { head: preflight.head, base, reply });
     f.put(judgmentFile, { head: preflight.head, preShipReview: "выполнено", readinessCheck: "пройдена",
       documentation: "без изменений", closures: reply ? [{ threadId: "thread", replyId: reply.id }] : [], botRemarks: [] });
     f.put(requestFile, { repo, number, attempt: 3, stateFile, judgmentFile, config, preflight, watch: true });

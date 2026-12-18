@@ -590,8 +590,8 @@ export function lateFixReceipt(pins, entries, head) {
 function preflightEvidenceRoot(request) {
   outsideUserTemp(request.root, "orchestrator root");
   const grants = [...(request.workerWritableRoots ?? []), ...workerGrants(request.root)];
-  protectedLocation(path.join(request.root, 'dispatch'), 'dispatch', grants);
   const evidenceRoot = evidenceStorage(request.evidenceRoot, [request.worktree, request.root, ...grants]);
+  for (const child of ['dispatch', 'consumed']) protectedLocation(path.join(request.root, child), child, grants);
   if (request.collect === true) fs.mkdirSync(evidenceRoot, { recursive: true, mode: 0o700 });
   requireThat(fs.realpathSync(evidenceRoot) === evidenceRoot, "evidence root changed during resolution");
   return evidenceRoot;

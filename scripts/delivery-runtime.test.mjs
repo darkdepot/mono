@@ -262,7 +262,11 @@ async function installedRuntime(t, ship) {
     setReview(bin, { findings: [] });
     write(receiptFile, envelope); write(gateRequest, preflight); pass(preflightCall());
     // Request pins describe the worker boundary; they never become collector grants.
-    const broadRequest = { ...preflight, collect: true, workerWritableRoots: [repo, state, path.join(state, "consumed")] };
+    for (const child of ["dispatch", "consumed"]) {
+      write(gateRequest, { ...preflight, workerWritableRoots: [repo, path.join(state, child)] });
+      assert.match(preflightCall().stdout, new RegExp(child + " must be outside"));
+    }
+    const broadRequest = { ...preflight, collect: true, workerWritableRoots: [repo, mailbox, path.join(mailbox, "extra")] };
     write(gateRequest, broadRequest); pass(preflightCall());
     write(gateRequest, { ...broadRequest, collect: false }); pass(preflightCall());
     setReview(bin, { findings: blocking });
@@ -1333,7 +1337,7 @@ test('installed collector accepts an all-Claude review from immutable BASE pins 
     config.models.pairingAccepted=requiredPairings(config,{packRoot:skills,reviewerRole:'code-review'}).map(pair=>({...pair,linearDecision:'https://linear.app/example/issue/TEST-1#decision',by:'owner',date:'2026-11-10'}));
     const base=commit('base with one family',config),head=commit('head config differs',{});
     const request=(baseRef,n)=>({product:'fixture',workerVerification:{ head:head, exitCode:0 }, collectionId:`preflight-collect:${head}:${n}`,root:state,worktree:repo,head,skillsRoot:skills,risk:'risky',critical:null,baseRef,evidenceRoot:path.join(root,'evidence'),
-      workerWritableRoots:[repo,state],collect:true,modelRoutes:resolveModelRoutes(repo,baseRef,'worker-default'),verification:{command:process.execPath,args:['-e','process.exit(0)']}});
+      workerWritableRoots:[repo,path.join(state,"reports")],collect:true,modelRoutes:resolveModelRoutes(repo,baseRef,'worker-default'),verification:{command:process.execPath,args:['-e','process.exit(0)']}});
     const file=path.join(root,'request.json'),call=installedAdmissionFixture(runtime,file,repo,env);
     const pinned = request(base,1);
     assert.equal(pinned.modelRoutes.roles['code-review'].model,'sonnet');
