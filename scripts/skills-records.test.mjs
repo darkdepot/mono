@@ -2301,6 +2301,31 @@ for(const state of ['unknown prior content','unsupported operation'])test(`MONO-
  const result=f.check();assert.equal(result.status,'unverified');assert.match(result.reason,/patch.*(?:prior content|unsupported)|unsupported.*patch/);
 });
 
+for(const host of ['claude','codex'])for(const state of ['read-back','truncated','absent'])
+test(`MONO-931 ${host}: Idea brief around approval, ${state} (a46cec39)`,t=>{
+ const f=textFixture(t,host,'defer');
+ const content='## Решения и повороты\nОжидается ссылка\n\n```mono-brief\n'+JSON.stringify({project:projectId})+'\n```';
+ const doc={id:'brief',projectId,title:'Бриф',content};
+ const created={id:doc.id,projectId,title:doc.title};
+ if(state!=='absent')created.content='Бриф… (truncated, use `get_document` for full description)';
+ const patch=[{op:'replace',old_string:'Ожидается ссылка',new_string:f.record.url}];
+ const final={...doc,content:content.replace('Ожидается ссылка',f.record.url)};
+ const read=(id,value)=>[f.call(id,'mcp__monotest__get_document',{id:doc.id}),f.result(id,value)];
+ const comment=f.events.splice(5,2);
+ f.events.splice(5,0,
+  f.call('create','mcp__monotest__save_document',{projectId,title:doc.title,content}),f.result('create',created),
+  ...(state==='read-back'?read('after-create',doc):[]),
+  ...comment,
+  ...(state==='read-back'?read('before-edit',doc):[]),
+  f.call('edit','mcp__monotest__save_document',{id:doc.id,patch}),f.result('edit',final),
+  ...read('after-edit',final));
+ f.request.expectedRecords.push({type:'mono-brief',count:1});
+ f.page('documents','documents',[{id:'doc'},{id:'brief'}]);f.save('documents/brief.json',final);
+ const result=f.check();
+ assert.equal(result.status,state==='read-back'?'passed':'unverified',result.reason);
+ if(state!=='read-back')assert.match(result.reason,/intermediate brief\.content has no linked value or read before the next write/);
+});
+
 function briefBindingFixture(t,host){
  const f=textFixture(t,host,'defer');f.request.expectedRecords.push({type:'mono-brief',count:1});
  const marker='```mono-brief\n'+JSON.stringify({project:projectId})+'\n```';

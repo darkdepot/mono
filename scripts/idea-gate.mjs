@@ -4,6 +4,8 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { isDeepStrictEqual } from 'node:util';
+import { text, elided, normalizedProse, wordTokens, words } from './linear-readback.mjs';
 import { digest, isMain } from './runtime.mjs';
 import { packDefaults, readSettings, roleRoute } from './settings.mjs';
 import { designArtifactNames, designArtifactFingerprint } from './design-artifacts.mjs';
@@ -133,20 +135,29 @@ export function checkResearchSnapshot(snapshot, config = {}, ideaVerdict) {
   }
 }
 
+function openingFence(line) {
+  const open = line.match(/^ {0,3}(`{3,}|~{3,})([^\r]*)\r?$/);
+  return open && !(open[1][0] === '`' && open[2].includes('`')) ? open : null;
+}
+
+function closesFence(line, fence) {
+  const close = line.match(/^ {0,3}(`+|~+)[ \t]*\r?$/);
+  return close && close[1][0] === fence[0] && close[1].length >= fence.length;
+}
+
 // Fences are opaque, including their whitespace. Only top-level ordinary lines
 // can declare sections; the same scanner extracts the comment's snapshot fence.
 function blocks(markdown, allowUnclosed = false) {
   if (typeof markdown !== 'string') fail('read-failed');
   const lines = markdown.split('\n'), result = [];
   for (let i = 0; i < lines.length; i++) {
-    const open = lines[i].match(/^ {0,3}(`{3,}|~{3,})([^\r]*)\r?$/);
-    if (!open || (open[1][0] === '`' && open[2].includes('`'))) {
+    const open = openingFence(lines[i]);
+    if (!open) {
       result.push({ text: lines[i], fenced: false }); continue;
     }
     const fence = open[1], start = i, content = [];
     for (i++; i < lines.length; i++) {
-      const close = lines[i].match(/^ {0,3}(`+|~+)[ \t]*\r?$/);
-      if (close && close[1][0] === fence[0] && close[1].length >= fence.length) break;
+      if (closesFence(lines[i], fence)) break;
       content.push(lines[i]);
     }
     if (i === lines.length && !allowUnclosed) fail('unsupported-format');
@@ -441,10 +452,266 @@ function ownerLines(text) {
   return lines.join('\n');
 }
 
+const BRIEF_ERRORS = {
+  'brief-draft-missing': 'нужен исходный черновик --brief-draft',
+  'brief-draft-unreadable': 'не удалось прочитать --brief-draft',
+  'brief-draft-empty': 'в brief.md нет текста брифа',
+  'brief-read-failed': 'нет полного ответа get_document в --brief-read или файл не читается',
+  'project-read-failed': 'нет полного ответа get_project в --project-read или файл не читается',
+  'reference-read-failed': 'проверьте отдельные ответы get_project по номерам упомянутых проектов в --reference-read',
+  'brief-empty': 'в ответе get_document нет текста брифа',
+  'brief-truncated': 'Linear вернул сокращённый текст брифа',
+  'brief-block-invalid': 'нужен единственный блок mono-brief в конце брифа',
+  'brief-block-project': 'UUID в блоке mono-brief не совпадает с --project',
+  'brief-unbound': 'документ не привязан к проекту',
+  'brief-other-project': 'документ привязан к другому проекту',
+  'brief-url-mismatch': 'ссылка на документ не совпадает с --brief',
+  'brief-mismatch': 'текст или блок кода отличается от brief.md',
+  'project-read-mismatch': 'UUID из get_project не совпадает с --project',
+  'project-status-missing': 'в ответе get_project нет названия статуса',
+};
+
+function readResponse(file, code) {
+  let value;
+  try {
+    value = readJson(file);
+    // Linear may return its object directly or as the payload of a native MCP result.
+    if (value?.isError || value?.is_error ||
+        (Array.isArray(value?.content) && value.content.some(block => block?.isError || block?.is_error))) fail(code);
+    if (value?.structuredContent != null) value = value.structuredContent;
+    else if (Array.isArray(value?.content)) {
+      const [block] = value.content;
+      if (value.content.length !== 1 || block?.type !== 'text' || typeof block.text !== 'string') fail(code);
+      value = JSON.parse(block.text);
+    }
+  } catch { fail(code); }
+  if (!object(value) || value.isError || value.is_error) fail(code);
+  return value;
+}
+
+// Only record consumes these additional reads. A reference never becomes the target.
+function projectReferences(files, project) {
+  const refs = new Map(), keys = new Set([project.id]), urls = new Set([project.url]);
+  for (const file of files ?? []) {
+    const { id, uuid: ref, url } = readResponse(file, 'reference-read-failed');
+    if (!uuid(ref) || ref === project.uuid || !text(id) || !/^P-[A-Z0-9]+-\d+$/.test(id) ||
+        !text(url) || !/^https:\/\/linear\.app\/[^/\s]+\/project\/\S+$/.test(url) ||
+        refs.has(ref) || keys.has(id) || urls.has(url)) fail('reference-read-failed');
+    refs.set(ref, { id, url });
+    keys.add(id);
+    urls.add(url);
+  }
+  return refs;
+}
+
+function briefWords(prose, project, refs) {
+  // A previous brief may already contain cards. Apply the same proof on both sides.
+  const literalCards = [];
+  const cards = /<project((?:\s+[\w-]+="[^"<>]*")+)\s*(?:\/\s*>|>[^<>]*<\/project>)/g;
+  prose = prose.replace(cards, (card, attrs, offset, source) => {
+    const fields = new Map();
+    for (const [, key, value] of attrs.matchAll(/([\w-]+)="([^"]*)"/g)) {
+      if (fields.has(key)) fail('brief-mismatch');
+      fields.set(key, value);
+    }
+    const id = fields.get('id');
+    // Test the original boundary, before a suffix can turn a proved 17 into 170.
+    if ((id === project.uuid || refs.has(id)) &&
+        (/[\p{L}\p{N}]$/u.test(source.slice(0, offset)) || /^[\p{L}\p{N}]/u.test(source.slice(offset + card.length))))
+      fail('brief-mismatch');
+    if (id === project.uuid) {
+      if (fields.has('href') && (!text(project.url) || fields.get('href') !== project.url)) fail('brief-mismatch');
+      return card;
+    }
+    const ref = refs.get(id);
+    if (!ref) {
+      // Without an independent read only an identical literal card can match, never a key.
+      literalCards.push(card);
+      return card;
+    }
+    if (fields.get('href') !== ref.url ||
+        [...fields.keys()].some(key => !['id', 'href', 'label'].includes(key))) fail('brief-mismatch');
+    return ref.id;
+  });
+  if (!refs.size) return [words(prose, project), literalCards];
+  // Preserve each key between its neighboring runs of words after link normalization.
+  const normalized = normalizedProse(prose, project);
+  const runs = normalized.split(/(?<![\p{L}\p{N}])(P-[A-Z0-9]+-\d+)(?![\p{L}\p{N}])/gu);
+  const positions = runs.map((run, i) => i % 2 ? run : wordTokens(run).length);
+  return [wordTokens(normalized), positions, literalCards];
+}
+
+// Expand tabs for column measurements only. Fences and indented runs retain the raw lines.
+function layoutLine(raw) {
+  let extra = 0;
+  return raw.replace(/\t/g, (_, offset) => {
+    const width = 4 - (offset + extra) % 4;
+    extra += width - 1;
+    return ' '.repeat(width);
+  });
+}
+
+const quotePrefix = /^ {0,3}> ?/;
+const listPrefix = /^( {0,3}(?:[*+-]|\d{1,9}[.)]))( +|\r?$)/;
+// Markdown blanks allow only spaces and tabs. NBSP can be part of a code line.
+const blankLine = /^[ \t]*\r?$/;
+const thematicRule = /^ {0,3}([*_-])(?: *\1){2,} *\r?$/;
+const atxHeading = /^ {0,3}#{1,6}(?: |\r?$)/;
+
+function listStart(line, paragraph) {
+  const list = line.match(listPrefix);
+  if (!list || thematicRule.test(line)) return null;
+  // Only a nonempty item, numbered 1 for an ordered list, interrupts prose.
+  const marker = list[1].trim();
+  const empty = blankLine.test(line.slice(list[0].length));
+  if (paragraph && (empty || (marker.length > 1 && Number(marker.slice(0, -1)) !== 1))) return null;
+  const padding = !empty && list[2].length <= 4 ? list[2].length : 1;
+  return { marker, indent: ' '.repeat(list[1].length + padding), empty };
+}
+
+// Container prefixes are relative to the enclosing list or quote. Inside a fence
+// consume only its opening containers: deeper quote and list markers are code.
+function briefBlocks(lines) {
+  const parts = [], containers = [];
+  let fence, paragraph = false, indented;
+  for (const raw of lines) {
+    let line = layoutLine(raw);
+    let depth = 0;
+    for (const prefix of containers) {
+      if (prefix === quotePrefix) {
+        if (!quotePrefix.test(line)) break;
+        line = line.replace(quotePrefix, '');
+      } else {
+        // An empty item can start its content on the very next line only.
+        if (blankLine.test(line) ? prefix.empty : !line.startsWith(prefix.indent)) break;
+        prefix.empty = false;
+        line = line.slice(prefix.indent.length);
+      }
+      depth++;
+    }
+    if (fence) {
+      if (depth !== containers.length) fail('brief-block-invalid');
+      if (closesFence(line, fence.mark)) {
+        parts.push({ text: [...fence.lines, raw].join('\n'), fenced: true });
+        fence = null;
+      } else fence.lines.push(raw);
+      continue;
+    }
+
+    let changed = depth !== containers.length;
+    // A lazy continuation omits the item indentation without ending its paragraph.
+    if (changed && paragraph && !blankLine.test(line) && !quotePrefix.test(line) && !listStart(line, false) &&
+        !thematicRule.test(line) && !atxHeading.test(line) && !openingFence(line)) {
+      parts.push({ text: raw });
+      continue;
+    }
+    containers.length = depth;
+    let lastBullet = -1;
+    while (true) {
+      const list = listStart(line, paragraph && !changed);
+      if (list) {
+        if (list.marker.length === 1) lastBullet = raw.indexOf(list.marker, lastBullet + 1);
+        containers.push(list);
+        line = line.slice(list.indent.length);
+      } else if (quotePrefix.test(line)) {
+        containers.push(quotePrefix);
+        line = line.replace(quotePrefix, '');
+      } else break;
+      changed = true;
+    }
+    if (changed) { paragraph = false; indented = null; }
+    if (blankLine.test(line)) {
+      paragraph = false;
+      parts.push({ text: raw });
+      continue;
+    }
+
+    // Normalize only list bullets consumed above, never operators in the code itself.
+    const codeLine = lastBullet < 0 ? raw :
+      raw.slice(0, lastBullet + 1).replace(/[-+*]/g, '*') + raw.slice(lastBullet + 1);
+    const open = openingFence(line);
+    if (open) {
+      fence = { mark: open[1], lines: [codeLine] };
+      paragraph = false;
+      indented = null;
+    } else if (!paragraph && line.startsWith('    ')) {
+      // Preserve internal blank lines, but leave trailing separators outside code.
+      if (indented) {
+        for (const blank of parts.splice(indented.end)) indented.text += '\n' + blank.text;
+        indented.text += '\n' + raw;
+      } else {
+        indented = { text: codeLine, fenced: true, end: parts.length + 1 };
+        parts.push(indented);
+      }
+    } else {
+      indented = null;
+      const underline = paragraph && /^ {0,3}(?:=+|-+) *\r?$/.test(line);
+      paragraph = !underline && !thematicRule.test(line) && !atxHeading.test(line);
+      parts.push({ text: raw });
+    }
+  }
+  if (fence) fail('brief-block-invalid');
+  return parts;
+}
+
+function briefParts(value, project, required, refs) {
+  // Record and trace must agree on the top-level binding before comparing Markdown.
+  let parts;
+  try { parts = blocks(value); } catch { fail('brief-block-invalid'); }
+  const markers = parts.filter(part => part.info === 'mono-brief');
+  if (required || markers.length) {
+    // Match the trace's last nonempty block without trimming unbound draft code.
+    while (parts.length && !parts.at(-1).text.trim()) parts.pop();
+    if (markers.length !== 1 || parts.pop() !== markers[0]) fail('brief-block-invalid');
+    const content = markers[0].content;
+    let binding;
+    try { binding = JSON.parse(content); } catch { fail('brief-block-invalid'); }
+    if (!uuid(binding?.project) || content.replace(/[ \t\r\n]/g, '') !== JSON.stringify({ project: binding.project }))
+      fail('brief-block-invalid');
+    if (binding.project !== project.uuid) fail('brief-block-project');
+  }
+  if (!parts.some(part => part.text.trim())) fail(required ? 'brief-empty' : 'brief-draft-empty');
+  const result = [], prose = [];
+  const proseWords = () => briefWords(prose.join('\n'), project, refs);
+  for (const part of briefBlocks(parts.flatMap(part => part.text.split('\n')))) {
+    if (!part.fenced) { prose.push(part.text); continue; }
+    result.push(proseWords(), part.text);
+    prose.length = 0;
+  }
+  // A wordless tail (including empty quotes) can separate code from the binding.
+  // Remove only the CR paired with the LF after that final block, never inside it.
+  const tail = proseWords();
+  if (result.length && !tail[0].length && (prose.length || markers.length)) {
+    result[result.length - 1] = result.at(-1).replace(/\r$/, '');
+  }
+  result.push(tail);
+  return result;
+}
+
+function checkedBrief(options) {
+  if (!options['--brief-draft']) fail('brief-draft-missing');
+  let draft;
+  try { draft = fs.readFileSync(options['--brief-draft'], 'utf8'); } catch { fail('brief-draft-unreadable'); }
+  const doc = readResponse(options['--brief-read'], 'brief-read-failed');
+  const project = readResponse(options['--project-read'], 'project-read-failed');
+  if (project.uuid !== options['--project']) fail('project-read-mismatch');
+  if (!text(project.status?.name)) fail('project-status-missing');
+  if (!text(doc.content)) fail('brief-empty');
+  if (elided(doc.content.trimEnd())) fail('brief-truncated');
+  const binding = doc.project?.id ?? doc.projectId;
+  if (!binding) fail('brief-unbound');
+  if (binding !== project.uuid || (doc.projectId != null && doc.projectId !== project.uuid)) fail('brief-other-project');
+  if (doc.url !== options['--brief']) fail('brief-url-mismatch');
+  const refs = projectReferences(options['--reference-read'], project);
+  if (!isDeepStrictEqual(briefParts(draft, project, false, refs), briefParts(doc.content, project, true, refs))) fail('brief-mismatch');
+  return draft;
+}
+
 function recordIdea(options, config) {
   if (!options['--draft'] || !options['--out'] || !options['--config']) fail('read-failed');
   const draft = fs.readFileSync(options['--draft'], 'utf8'), headings = configuredHeadings(config);
-  const briefDraft = options['--brief-draft'] ? fs.readFileSync(options['--brief-draft'], 'utf8') : '';
+  let briefDraft;
+  if (!('--project' in options) && options['--brief-draft']) briefDraft = fs.readFileSync(options['--brief-draft'], 'utf8');
   const found = sections(draft, headings, true, true), fingerprint = ideaFingerprint(draft, headings);
   const body = KEYS.slice(0, 3).map(key => {
     const content = [...found[key]];
@@ -452,9 +719,10 @@ function recordIdea(options, config) {
     return `## ${headings[key]}\n${content.map(block => block.text).join('\n')}`;
   }).join('\n\n') + '\n';
   let comment;
-  if (options['--project']) {
+  if ('--project' in options) {
     const brief = options['--brief'];
     if (!uuid(options['--project']) || !/^https:\/\/[^\s<>()`]+$/u.test(brief ?? '') || !new URL(brief).hostname) fail('read-failed');
+    briefDraft = checkedBrief(options);
     // Without --decision (a session still on the older record steps) the owner's lines are not in the file.
     const decision = options['--decision'] ? `${ownerLines(fs.readFileSync(options['--decision'], 'utf8'))}\n\n` : '';
     const runs = [...draft.matchAll(/`+/g)].map(match => match[0].length);
@@ -793,13 +1061,19 @@ function authoringMain(argv) {
   const command = argv.shift(), options = {};
   let result;
   try {
-    const allowed = { record: ['--project', '--draft', '--brief', '--brief-draft', '--decision', '--config', '--out'],
+    const allowed = { record: ['--project', '--draft', '--brief', '--brief-draft', '--brief-read', '--project-read', '--decision', '--config', '--out'],
       verify: ['--project', '--dump', '--expect', '--config'], helper: ['--host', '--config'] }[command];
     while (argv.length) {
       const key = argv.shift();
+      if (command === 'record' && key === '--reference-read') {
+        if (!argv.length || argv[0].startsWith('--')) fail('reference-read-failed');
+        (options[key] ??= []).push(argv.shift());
+        continue;
+      }
       if (!allowed.includes(key) || key in options || !argv.length || argv[0].startsWith('--')) fail('read-failed');
       options[key] = argv.shift();
     }
+    if (options['--reference-read'] && !options['--project']) fail('read-failed');
     const config = options['--config'] ? readSettings({ file: options['--config'], overlay: command === 'helper' }).merged : {};
     validateIdeaGate(config.ideaGate);
     if (command === 'record') return recordIdea(options, config);
@@ -812,12 +1086,14 @@ function authoringMain(argv) {
     }
     result = verifyDump(options, config);
   } catch (error) {
-    result = verdict(['bad-since', 'other-project', 'bad-record', 'missing-heading', 'duplicate-heading', 'unsupported-format'].includes(error.code)
+    const briefError = command === 'record' && Object.hasOwn(BRIEF_ERRORS, error.code);
+    result = verdict(briefError || ['bad-since', 'other-project', 'bad-record', 'missing-heading', 'duplicate-heading', 'unsupported-format'].includes(error.code)
       ? error.code : 'read-failed', options['--project'] ?? null);
   }
   const pass = result.code === 'pass';
   if (['record', 'verify'].includes(command)) {
     console.log(pass ? 'Готово' : result.code === 'stale' ? 'Нужно новое утверждение: тело проекта изменилось; покажите владельцу текущую версию'
+      : BRIEF_ERRORS[result.code] ? `Стоп: ${BRIEF_ERRORS[result.code]}. Прочитайте бриф и проект из Linear заново после записи и повторите команду.`
       : `Стоп: ${VERIFY_REASONS[result.code] ?? VERIFY_REASONS['read-failed']}`);
     console.log(JSON.stringify(result));
   } else console.log(`idea-gate: fail: ${result.code} project=${result.projectId}`);
@@ -975,7 +1251,8 @@ function researchDraftMain(argv) {
 
 function main(argv) {
   if (argv.length === 1 && argv[0] === '--help') {
-    console.log(`Usage: idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR [--project UUID --brief URL] [--brief-draft FILE]
+    console.log(`Usage: idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR [--brief-draft FILE]
+       idea-gate.mjs record --draft APPROVED --config CONFIG --out DIR --project UUID --brief URL --brief-draft FILE --brief-read FILE --project-read FILE [--reference-read FILE ...] [--decision FILE]
        idea-gate.mjs verify --project UUID --dump DIR --expect COMMENT --config CONFIG
        idea-gate.mjs helper --host claude-code|codex [--config CONFIG]
        idea-gate.mjs check --mode fresh --dump DIR --config CONFIG
@@ -1001,7 +1278,8 @@ Only the fields the script reads are needed: project uuid, createdAt, status.nam
 per page comments, hasNextPage, cursor; per comment id, createdAt, updatedAt and body.
 verify accepts comments without body (they cannot match --expect); check --dump needs every body.
 record refuses unrecognized sections or text outside the four sections before writing files.
-With --project, --brief requires an HTTPS document URL; the comment links the Brief instead of notes.
+With --project, supply the HTTPS Brief URL, original draft and full get_document and get_project JSON responses.
+The comment links the Brief instead of notes.
 record --brief-draft (with or without --project) adds advisory "warnings" for long dashes and
 repository paths that do not exist: blob/tree links on the branch they name (local or origin/),
 backticked paths in the checkout holding the current directory. Outside a checkout, drafts with

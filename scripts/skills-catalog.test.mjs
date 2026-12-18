@@ -78,13 +78,21 @@ test('Mono catalog has exactly six stage contracts, all host text replies and no
       assert(scenario.hosts[host].expectedReplies.every(r=>['approval','transition','clarification'].includes(r.role)),'roles are predetermined');
     }
   }
+  assert(catalog.index.sharedFiles.includes('scripts/linear-readback.mjs'),'shared Linear comparison changes must select every stage');
+  let ideaSeeds=0;
   for(const [file,bytes] of catalog.files){
     if(!file.endsWith('.json'))continue;
     const text=bytes.toString();assert(!/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/i.test(text),'no live UUIDs');
     assert(!/\/Users\/|https:\/\/linear\.app\/(?!monotest\/)/.test(text),'no private paths/workspace links');
     if(file.includes(`${path.sep}seeds${path.sep}`)){
       const seed=JSON.parse(text);assert.equal(seed.documents.filter(d=>d.type==='brief').length,1);
-      assert(seed.steps.some(step=>step.includes('--brief <read-back-brief-url>')),'seed Idea record binds its Brief');
+      ideaSeeds++;
+      const index=seed.steps.findIndex(step=>step.includes('idea-gate.mjs record '));
+      assert(index>0,file);
+      const before=seed.steps.slice(0,index).join(' '),command=seed.steps[index];
+      assert.match(before,/documents.*<brief-draft>.*save_document.*<brief-draft>.*get_document.*<brief-read>.*get_project.*<project-read>/,file);
+      for(const argument of ['--project <fresh-project-id>','--brief <read-back-brief-url>','--brief-draft <brief-draft>',
+        '--brief-read <brief-read>','--project-read <project-read>'])assert(command.includes(argument),file+' '+argument);
     }
     if(file.includes(`${path.sep}seeds${path.sep}`))for(const document of JSON.parse(text).documents ?? []){
       if(document.type==='research'){
@@ -94,6 +102,7 @@ test('Mono catalog has exactly six stage contracts, all host text replies and no
       }
     }
   }
+  assert.equal(ideaSeeds,8);
 });
 
 for(const mode of ['another-head','dirty-execution','unversioned'])test(`suite rejects ${mode} pack before a host`,async t=>{
