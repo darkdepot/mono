@@ -36,4 +36,5 @@ On the strict path after round two, open findings go to required successor
 Issues. Open `gate-bypass`, `security` and `data` findings block inside and
 outside the task. The owner’s PR instructions and red checks still hold Ship.
 Record successors by priority in the certificate and report. After merge, the
-task’s Linear writer files each `must-file` entry.
+task’s Linear writer files the `must-file` entries in Triage, grouped into at
+most two Issues per PR ([review rounds](orchestration-delivery.md#review-rounds)).
