@@ -759,6 +759,8 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         const second = commit('export const two = 2;\n');
         // A bot remark from the draft PR, fixed on this head: it enters the round and is signed with the receipt.
         const prRemarks = [{ id: 'PRRT_1', source: 'bot', file: 'input.mjs', line: 1, title: 'Remark from the PR bot', body: 'one is not validated', urgent: false, head: offline }];
+        const unchanged = call({ ...at(second), prRemarks: [{ ...prRemarks[0], head: second }] });
+        assert.match(unchanged.stdout, /requires a changed tree/);
         const withRemarks = (value, extra = {}) => ({ ...value, prRemarks, ...extra });
         receipt = await round(withRemarks(at(second)), 0, /pass: review clean \(round 2 of 2\) and verification verified on head/);
         assert.deepEqual(receipt.prRemarks, prRemarks, 'the remarks are bound in the signed receipt');
@@ -908,8 +910,9 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         assert.deepEqual([reviewCalls(bin).length, receipt.review.outcome, receipt.review.spent, receipt.verification.host, receipt.verification.exitCode], [0, 'refused', false, true, 1]);
         assert.match(fs.readFileSync(receipt.verification.log, 'utf8'), /host verify output/);
         const [ran] = runs();
-        // MONO-462: the run executes in a clean checkout of exactly the head beside the marker, removed afterwards.
-        assert.equal(ran.cwd, path.join(fs.realpathSync(evidence), 'verification', `preflight-collect-${first}-1.checkout`));
+        // The Darwin working copy and private temp share the disposable filesystem.
+        assert.equal(ran.cwd, process.platform === 'darwin' ? path.join(path.dirname(ran.tmp), 'checkout') :
+          path.join(fs.realpathSync(evidence), 'verification', 'preflight-collect-' + first + '-1.checkout'));
         assert.deepEqual([ran.head, receipt.verification.head, fs.existsSync(ran.cwd), ran.gitDir], [first, first, false, null]);
         assert.equal(git('worktree', 'list', '--porcelain').split('\n').filter(line => line.startsWith('worktree ')).length, 1, 'no checkout left registered');
         const systemTemp = fs.realpathSync(process.platform === 'darwin' ? '/private/tmp' : '/tmp');
@@ -960,7 +963,8 @@ console.log(JSON.stringify(a.includes('graphql')?{data:{repository:{pullRequest:
         // with the marker for recovery, which removes it once the group is confirmed stopped.
         const keptCheckout = path.join(evidence, 'verification', `preflight-collect-${fixed}-4.checkout`), keptMarker = keptCheckout.replace(/\.checkout$/, '.running');
         const psFail = path.join(keptCheckout, 'ps-fail');
-        write(path.join(bin, 'ps'), `#!/bin/sh\nif [ -f ${JSON.stringify(psFail)} ] && [ "$1" = "-axo" ]; then echo 'ps: denied' >&2; exit 1; fi\nexec /bin/ps "$@"\n`);
+        const markerPath = JSON.stringify(keptCheckout + '.mount');
+        write(path.join(bin, 'ps'), `#!/bin/sh\nprobe=${JSON.stringify(psFail)}\nif [ -f ${markerPath} ]; then probe="$(cat ${markerPath})/checkout/ps-fail"; fi\nif [ -f "$probe" ] && [ "$1" = "-axo" ]; then echo 'ps: denied' >&2; exit 1; fi\nexec /bin/ps "$@"\n`);
         fs.chmodSync(path.join(bin, 'ps'), 0o755); write(path.join(scratch, 'verify-psfail'), '1');
         const unconfirmed = at(fixed, 4); await admit(unconfirmed);
         const stuck = call({ ...unconfirmed, collect: true }); fs.rmSync(psFail, { force: true }); fs.unlinkSync(path.join(scratch, 'verify-psfail'));
@@ -1451,6 +1455,8 @@ test('ship-next-attempt-after-fix: new gate window retains task bot outcome acro
     let source = fs.readFileSync(gate, 'utf8');
     source = source.replace('const snapshot = readShipSnapshot(request.repo, request.number, readDeadline, decisionMode || !bot?.outcome ? since : null, { greptileCalls: decisionMode, managed, accepted });', 'const snapshot = readJson(request.fixtureSnapshot);');
     source = source.replace('const proof = await verifyPreflight(request.preflight, snapshot);', 'const proof = { receipt: { path: "fixture-sealed-proof" } };');
+    // Exercise protected clock recovery, then the real worker-writable reports path.
+    source = source.replace('const botFile = request.preflight.pins?.file', 'const botFile = request.preflight.workerWritableRoots.length > 1 && request.preflight.pins?.file');
     const call = 'await publishGreptileCall(callArgs)';
     assert.ok(source.includes(call), 'fixture must replace Greptile publication before loading the gate');
     source = source.replace(call, 'await request.fixtureCall({ head, reason, oncePerPr: !decisionMode })');
@@ -1515,7 +1521,7 @@ test('ship-next-attempt-after-fix: new gate window retains task bot outcome acro
     // The limit leaves room for at least one poll on a loaded host before it parks.
     const waiting = { ...next, attempt: 3, stateFile: path.join(scratch, 'ship-3.json') };
     assert.match(await shipGate(waiting), /Бот: ответил/);
-    const botFile = path.join(root, 'reports', `${issue}-a1-ship-bot.json`);
+    const botFile = path.join(scratch, 'ship-bot-owner-repo-162.json');
     assert.equal(JSON.parse(fs.readFileSync(botFile)).outcome, 'ответил');
     // A separate synthetic task clock: silent bot, first green already thirty minutes ago.
     atomicJson(botFile, { scope: { repo: request.repo, number: request.number }, startedAt: Date.now() - 1_800_001, outcome: null });
@@ -1589,7 +1595,15 @@ test('ship-next-attempt-after-fix: new gate window retains task bot outcome acro
     snapshot.botSince = 0;
     snapshot.checks.at(-1).completedAt = new Date().toISOString();
     atomicJson(request.fixtureSnapshot, snapshot);
-    atomicJson(botFile, { scope: { repo: request.repo, number: 162 }, startedAt: Date.now() - 1_000, outcome: 'ответил' });
+    // An older forged clock cannot skip either the bot or the quiet period.
+    const forged = path.join(root, 'reports', issue + '-a1-ship-bot.json');
+    atomicJson(forged, { scope: { repo: request.repo, number: 162 }, startedAt: 1, outcome: 'молчал' });
+    atomicJson(config, { orchestration: { delivery: { quietSec: 120 } } });
+    const writable = path.join(worktree, 'fake-clock.json');
+    atomicJson(writable, { ...answered, scope: { ...answered.scope, attempt: live.attempt }, lastEventAt: 1 });
+    await assert.rejects(shipGate({ ...live, stateFile: writable, watch: false }), /quiet period pending/);
+    assert.equal(JSON.parse(fs.readFileSync(forged)).outcome, 'ответил');
+    atomicJson(config, { orchestration: { delivery: { quietSec: 0.001, pollSec: 0.005 } } });
     assert.match(await shipGate(live), /evidence complete and quiet period passed/u);
     assert.equal(fs.existsSync(waitFile), false);
 

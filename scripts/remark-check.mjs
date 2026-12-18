@@ -4,13 +4,24 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { atomicJson, digest, readJson, runtimePackRoot, validateEvidenceGrants } from './runtime.mjs';
-import { outsideUserTemp, protectedInput } from './decision-storage.mjs';
+import { atomicJson, digest, readJson, runtimePackRoot, tryDescriptorLock, validateEvidenceGrants } from './runtime.mjs';
+import { evidenceStorage, protectedInput, workerGrants } from './decision-storage.mjs';
 import { parseRemarkCheck, remarkDigest, runRemarkCheck } from './code-review.mjs';
 import { effectivePins, sha256File, deliveryTiming } from './orchestrator/command-state.mjs';
 
 function requireMatch(value, message) {
   if (!value) throw new Error('PR remark check: ' + message);
+}
+
+// Keep the current protected verdict stable through the final ready call.
+// The worker needs only a read descriptor on its immutable pins.
+export function withRemarkLock(binding, action) {
+  if (!binding) return action();
+  const fd = fs.openSync(binding.file, 'r');
+  try {
+    requireMatch(tryDescriptorLock(fd, { exclusive: true, label: 'remark check' }), 'another remark check or ready is in progress');
+    return action();
+  } finally { fs.closeSync(fd); }
 }
 
 export const proposalFile = (root, issue, attempt) =>
@@ -20,8 +31,8 @@ export function channel(binding) {
   const pins = effectivePins({ pins: binding });
   const name = /^([A-Z][A-Z0-9]*-\d+)-a([1-9]\d*)$/.exec(path.basename(path.dirname(binding.file)));
   requireMatch(name && binding.file === path.join(pins.root, 'dispatch', name[0], 'pins.json'), 'invalid attempt');
-  const grants = [pins.root, pins.worktree, ...pins.workerWritableRoots];
-  const root = validateEvidenceGrants(outsideUserTemp(pins.evidenceRoot, 'evidenceRoot'), grants);
+  const grants = [pins.root, pins.worktree, ...pins.workerWritableRoots, ...workerGrants(pins.root)];
+  const root = evidenceStorage(pins.evidenceRoot, grants);
   const file = path.join(root, 'remark-checks', digest(binding) + '.json');
   requireMatch(validateEvidenceGrants(file, grants) === file, 'receipt path changed');
   requireMatch(pins.modelRoutes?.roles?.['code-review-checker']?.fingerprint, 'missing pinned checker');
@@ -71,10 +82,21 @@ export function decisions(remarks) {
 // original proposals on return and at ready so even a change of rationale fails.
 export async function submitRemarks({ pinsFile, worktree, base, head, input, state, remarks }, wait) {
   const box = channel({ file: pinsFile, digest: sha256File(pinsFile) });
-  requireMatch(box.pins.worktree === worktree && box.pins.packRoot === runtimePackRoot(), 'wrong worktree or pack');
+  requireMatch(box.pins.worktree === worktree, 'wrong worktree');
+  requireMatch(box.pins.packRoot === runtimePackRoot(), 'incompatible package; run ' + box.pins.packRoot + '/scripts/ship-pr.mjs check --pins');
+  const host = path.join(box.pins.root, 'consumed', box.issue + '-a' + box.attempt, 'collector.json');
+  const compatible = () => {
+    const record = fs.existsSync(host) && readJson(host);
+    const lock = path.join(box.pins.root, 'reports', box.issue + '-collector-a' + box.attempt + '.lock');
+    const holder = fs.existsSync(lock) && readJson(lock);
+    requireMatch(record?.remarkProtocol === 1 && record.packRoot === box.pins.packRoot &&
+      record.pid === holder?.pid && record.procStart === holder?.procStart && holder.ready === true,
+      'incompatible or unavailable collector; resume with ' + box.pins.packRoot + '/scripts/orchestrator/collector.mjs start for this attempt');
+  };
+  compatible();
   const proposal = { id: randomUUID(), pins: box.binding.digest, base, head, remarks };
   requireMatch(Buffer.byteLength(JSON.stringify(proposal, null, 2)) < 16 * 1024 * 1024, 'proposal too large');
-  atomicJson(box.signal, proposal);
+  withRemarkLock(box.binding, () => atomicJson(box.signal, proposal));
   for (;;) {
     requireMatch(digest(readProposal(box.signal)) === digest(proposal), 'proposal changed while waiting');
     const receipt = current(box);
@@ -84,13 +106,14 @@ export async function submitRemarks({ pinsFile, worktree, base, head, input, sta
       atomicJson(state, { input, token: digest(receipt) });
       return result;
     }
+    compatible();
     await wait(box);
   }
 }
 
 function proofKey({ request, proof, repo, number, base, live, snapshot }) {
   return digest({ pins: request.pins, collectionId: request.collectionId, proof: proof.receipt,
-    repo, number, base, tip: snapshot.baseRefOid, head: request.head, pack: request.packRoot, routes: request.modelRoutes, live });
+    repo: repo.toLowerCase(), number, base, tip: snapshot.baseRefOid, head: request.head, pack: request.packRoot, routes: request.modelRoutes, live });
 }
 
 export function checkedRemarks(context, state) {
@@ -101,7 +124,7 @@ export function checkedRemarks(context, state) {
   const proposal = readProposal(box.signal);
   requireMatch(proposal.head === context.request.head && proposal.base === context.base &&
     digest(proposal.remarks) === digest(decisions(readJson(marker.input))), 'changed decisions or evidence');
-  return verified(box, proposal, receipt);
+  return { ...verified(box, proposal, receipt), decisions: receipt.decisions };
 }
 
 // Read a fixed mailbox only. Never follow a worker-selected path, choose a
@@ -124,7 +147,10 @@ export async function collectRemarksOnce(binding, resolveContext, run = runRemar
     const receipt = JSON.parse(JSON.stringify(value));
     atomicJson(box.file, { receipt, checksum: digest(receipt) });
   };
-  publish({ ...receipt, error: 'incomplete', pending: true });
+  withRemarkLock(binding, () => {
+    requireMatch(digest(readProposal(box.signal)) === receipt.proposal, 'proposal changed before admission');
+    publish({ ...receipt, error: 'incomplete', pending: true });
+  });
   try {
     const { pins } = box;
     requireMatch(proposal.pins === binding.digest && pins.packRoot === runtimePackRoot(), 'attempt or package changed');
@@ -134,7 +160,7 @@ export async function collectRemarksOnce(binding, resolveContext, run = runRemar
       'stale attempt or commits');
     requireMatch(Array.isArray(proposal.remarks) && proposal.remarks.length && proposal.remarks.length === live.length &&
       proposal.remarks.every(item => live.some(actual => actual.digest === remarkDigest(item))), 'PR remarks changed');
-    const result = await run({ base, head: request.head, remarks: proposal.remarks, worktree: pins.worktree,
+    const result = await run({ root: pins.root, base, head: request.head, remarks: proposal.remarks, worktree: pins.worktree,
       workerWritableRoots: pins.workerWritableRoots, packRoot: pins.packRoot, roles: pins.modelRoutes.roles,
       delivery: deliveryTiming(pins.root, box.issue) });
     const answer = { ...receipt, result, context: proofKey(context), checker: pins.modelRoutes.roles['code-review-checker'].fingerprint };

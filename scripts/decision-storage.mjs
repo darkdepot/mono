@@ -29,9 +29,26 @@ export function outsideUserTemp(file, label) {
   return real;
 }
 
-export function protectedInput(file, label, grants, directory = false) {
+// A real target alone is insufficient: a writable ancestor could redirect
+// the next open. Allow only the two system aliases of the Darwin temp paths.
+export function protectedLocation(file, label, grants) {
+  const absolute = path.resolve(file);
+  const name = process.platform === 'darwin' ? absolute.replace(/^\/(tmp|var)(?=\/|$)/, '/private/$1') : absolute;
   const real = outsideUserTemp(file, label);
-  validateEvidenceGrants(real, grants, label);
+  if (name !== real || fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink())
+    throw new Error(label + ' must have a real path without symlinks: ' + file);
+  return validateEvidenceGrants(real, grants, label);
+}
+
+export function evidenceStorage(root, grants) {
+  const real = protectedLocation(root, 'evidenceRoot', grants);
+  for (const child of ['history', 'verification', 'review-groups', 'remark-checks'])
+    protectedLocation(path.join(real, child), 'evidenceRoot/' + child, grants);
+  return real;
+}
+
+export function protectedInput(file, label, grants, directory = false) {
+  const real = protectedLocation(file, label, grants);
   const stat = fs.lstatSync(file);
   if (directory ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1)
     throw new Error(label + ' requires a real directory or single-link regular file');

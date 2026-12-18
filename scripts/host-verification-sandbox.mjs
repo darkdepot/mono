@@ -79,9 +79,10 @@ export function releaseVerificationVolume(checkout) {
       throw new Error('verification volume identity changed');
     disk('detach', '-quiet', '-force', mount);
   }
+  // A failed detach or busy mount must leave all recovery data intact.
+  if (fs.existsSync(mount)) fs.rmdirSync(mount);
   fs.rmSync(image, { force: true });
   fs.unlinkSync(record);
-  if (fs.existsSync(mount)) fs.rmdirSync(mount);
 }
 
 function bwrapCommand() {

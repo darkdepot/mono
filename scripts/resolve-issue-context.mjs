@@ -21,12 +21,12 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
-import { commentsPath, workerGrants } from "./decision-storage.mjs";
+import { commentsPath, workerGrants, evidenceStorage, protectedInput } from "./decision-storage.mjs";
 import path from "node:path";
 import process from "node:process";
 import { readConfigFile, smallFixPermission } from "./settings.mjs";
 import { verifyQaCommentPublication } from "./qa-publication.mjs";
-import { readJson, REVIEW_PRODUCER, validateEvidenceGrants } from "./runtime.mjs";
+import { readJson, REVIEW_PRODUCER } from "./runtime.mjs";
 
 const MARKER_LINE = "mono-issue-only marker";
 // A real marker line stands alone with 0-3 spaces of indentation. A 4+-space (or
@@ -708,13 +708,13 @@ function reviewSmallFixFinding(root, [, issue, attempt, runId, key]) {
   catch (error) { throw new Error(`pins.json for ${issue} a${attempt}: ${error.code ?? error.message}`); }
   if (typeof pins?.evidenceRoot !== "string" || !path.isAbsolute(pins.evidenceRoot))
     throw new Error("pins.evidenceRoot must be an absolute path");
-  const evidenceRoot = validateEvidenceGrants(pins?.evidenceRoot,
-    [root, ...(pins?.worktree ? [pins.worktree] : []), ...(pins?.workerWritableRoots ?? [])], "pins.evidenceRoot");
+  const grants = [root, ...workerGrants(root), ...(pins.worktree ? [pins.worktree] : []), ...(pins.workerWritableRoots ?? [])];
+  const evidenceRoot = evidenceStorage(pins.evidenceRoot, grants);
   const historyFile = path.join(evidenceRoot, "history", `${runId}.json`);
   let receipt;
   try {
     if (fs.realpathSync(historyFile) !== historyFile) throw new Error("path resolves outside its named history entry");
-    ({ receipt } = readJson(historyFile));
+    ({ receipt } = readJson(protectedInput(historyFile, "review history", grants)));
   } catch (error) {
     throw new Error(`history/${runId}.json in pins.evidenceRoot: ${error.code ?? error.message}`);
   }

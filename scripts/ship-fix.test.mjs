@@ -7,8 +7,9 @@ import { test } from './test-fixtures/shard.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { atomicJson } from './runtime.mjs';
+import { spawnSync, execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { atomicJson, runtimePackRoot, resolveModelRoutes } from './runtime.mjs';
 import { sha256File } from './orchestrator/command-state.mjs';
 import { admitRound, recordResult, readLedger, inFlight } from './review-rounds.mjs';
 import { installReviewClis, setReview, reviewCalls, reviewVerdict } from './test-fixtures/review-clis.mjs';
@@ -20,7 +21,10 @@ const a=process.argv.slice(2),s=JSON.parse(fs.readFileSync(path.join(__dirname,'
 const page=nodes=>({nodes,pageInfo:{hasNextPage:false,endCursor:null}});
 const value=name=>{const item=a.find(arg=>arg.startsWith(name+'='));return item&&item.slice(name.length+1);};
 let out;
-if(a[1]==='graphql'){
+if(a[0]==='pr'&&a[1]==='list')out=[{number:1,headRefOid:s.head}];
+else if(a[0]==='pr'&&a[1]==='ready')out={ready:true};
+else if(a.some(arg=>arg.endsWith('/pulls/1')))out={head:{sha:s.head}};
+else if(a[1]==='graphql'){
   const q=value('query');
   if(q.includes('statusCheckRollup'))out={data:{repository:{object:{committedDate:s.committedDate,statusCheckRollup:{contexts:page(s.checks[value('head')]??[])}}}}};
   else if(q.includes('reviewThreads'))out={data:{repository:{pullRequest:{reviewThreads:page(s.threads.map(({id,isResolved})=>({id,isResolved,isOutdated:false})))}}}};
@@ -28,8 +32,9 @@ if(a[1]==='graphql'){
   else out={data:{repository:{pullRequest:{headRefOid:s.head,createdAt:s.createdAt,state:'OPEN',mergeStateStatus:'CLEAN',mergeable:'MERGEABLE',baseRefName:'review-base',baseRefOid:s.base,baseRef:null}}}};
 } else if(a[1]==='user')out={login:s.viewer};
 else if(a.some(arg=>arg.includes('/rules/branches/')))out=[];
-else if(a.some(arg=>arg.endsWith('/commits')))out=[[]];
+else if(a.some(arg=>arg.endsWith('/commits')))out=[Object.keys(s.checks).map(sha=>({sha}))];
 else if(a.some(arg=>arg.endsWith('/reviews')))out=[s.reviews];
+else if(a.some(arg=>arg.endsWith('/pulls/1/comments')))out=[[{node_id:'PRRC_p2',path:'input.mjs',line:1,original_commit_id:s.reviews[0].commit_id}]];
 else if(a.some(arg=>arg.endsWith('/comments')))out=[[]];
 else {console.error('unexpected gh call '+a.join(' '));process.exit(9);}
 console.log(JSON.stringify(out));
@@ -65,6 +70,9 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
       risk, critical: null, verification: { command: process.execPath, args: ['-e', 'process.exit(0)'] }, workerWritableRoots: [repo] };
     // MONO-457: with host verification the collection runs the verification; the worker sends none.
     if (host) pins.hostVerification = true;
+    git('remote', 'add', 'origin', 'https://github.com/fixture/repo.git');
+    Object.assign(pins, { packRoot: runtimePackRoot(), branch: 'delivery', shipRepo: 'fixture/repo',
+      modelRoutes: resolveModelRoutes(repo, base, 'worker-default', { packRoot: runtimePackRoot() }) });
     atomicJson(pinsFile, pins);
     const binding = { file: pinsFile, digest: sha256File(pinsFile) };
     atomicJson(path.join(root, 'workers.json'), { [issue]: { issue, attempt: 1, stage: 'mono-deliver', worktree: repo,
@@ -119,7 +127,7 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
 
     // Ship fix in the same session: fix, verify, push, one round per path with the remark in prRemarks.
     const fixed = commit('export const fixed = 1;\n');
-    const prRemarks = [{ id: 'PRRT_p2', source: 'bot', file: 'input.mjs', line: 1, title: 'P2 Leftover personal identifier in input.mjs',
+    const prRemarks = [{ id: 'PRRT_p2', source: 'bot', file: 'input.mjs', line: 1, title: p2.body,
       body: p2.body, urgent: false, head: first }];
     const fixRequest = at(fixed, { prRemarks });
     const receipt = round(fixRequest, risk === 'risky'
@@ -127,6 +135,9 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
       : host ? /pass: review clean \(round 1 of 1\), fixes after it confirmed by the full verification on the host/
       : /pass: review clean \(round 1 of 1\), fixes after it confirmed by the worker's full verification/);
     assert.deepEqual(receipt.prRemarks, prRemarks);
+    const disguised = gate('preflight', at(fixed, { collectionId: 'preflight-collect:' + fixed + ':2',
+      prRemarks: [{ ...prRemarks[0], id: 'new', head: base }] }));
+    assert.match(disguised.stdout, /new PR remarks on an accepted head/);
     if (risk === 'risky') assert.ok(reviewCalls(bin).length > reviewersAfterRound1, 'the strict path spends its next round on the fix');
     else {
       assert.equal(reviewCalls(bin).length, reviewersAfterRound1, 'the fast path confirms the fix without a second round');
@@ -138,13 +149,49 @@ for (const [risk, host] of [['standard', false], ['risky', false], ['standard', 
     Object.assign(state, { head: fixed, committedDate: now(), threads: [{ id: 'PRRT_p2', isResolved: true, comments: [p2, reply] }] });
     state.checks[fixed] = green(fixed, [{ __typename: 'CheckRun', name: 'Greptile Review', status: 'IN_PROGRESS', conclusion: null, startedAt: now(), completedAt: null,
       checkSuite: { commit: { oid: fixed }, app: { slug: 'greptile-apps' } } }]);
+    // No new check in the standard case. Recover the answer from the first head.
+    if (risk === 'standard') state.checks[fixed] = green(fixed);
     atomicJson(path.join(bin, 'gh-state.json'), state);
     atomicJson(judgmentFile, { head: fixed, preShipReview: 'выполнено', readinessCheck: 'пройдена', documentation: 'без изменений',
       closures: [{ threadId: 'PRRT_p2', replyId: reply.id }], botRemarks: [disposition] });
     // The collector closed every admitted round: landing finds no round in flight.
-    for (const { admission } of inFlight(readLedger(root, issue, 1))) recordResult(root, issue, 1, admission, { status: 'done' });
+    for (const { admission } of inFlight(readLedger(root, issue, 1))) recordResult(root, issue, 1, admission, { status: 'done', cleanReceipt: true });
     assert.deepEqual(inFlight(readLedger(root, issue, 1)), []);
     assert.equal(readLedger(root, issue, 1).length, 2, 'two admitted rounds: the first and the ship fix');
+    // The fixed thread does not also settle the outside summary. Exercise
+    // collector admission, the actual pinned check and ready, and final Ship.
+    const cli = 'scripts/ship-pr.mjs', pr = ['--repo', 'fixture/repo', '--pr', '1'];
+    const stateFile = path.join(scratch, 'ship-2.json'), proposal = path.join(scratch, 'remarks.json');
+    const invoke = args => spawnSync(process.execPath, [cli, ...args], { env, encoding: 'utf8' });
+    atomicJson(requestFile, fixRequest);
+    const remaining = invoke(['remarks', ...pr, '--preflight', requestFile]);
+    assert.equal(remaining.status, 0, remaining.stderr);
+    const item = JSON.parse(remaining.stdout).find(row => row.id === summary.node_id);
+    atomicJson(proposal, [{ ...item, decision: disposition.outcome, evidence: disposition.evidence }]);
+    const holder = { pid: process.pid, procStart: 'fixture', ready: true, remarkProtocol: 1, packRoot: pins.packRoot };
+    atomicJson(path.join(root, 'consumed', issue + '-a1', 'collector.json'), holder);
+    atomicJson(path.join(root, 'reports', issue + '-collector-a1.lock'), holder);
+    const common = ['--head', fixed, '--state-file', stateFile];
+    const check = promisify(execFile)(process.execPath, [cli, 'check', '--pins', pinsFile, '--worktree', repo,
+      '--base', base, '--remarks', proposal, ...common], { env, timeout: 60000 }).catch(error => error);
+    const collect = spawnSync(process.execPath, ['--input-type=module', '-e',
+      "import { collectOnce } from './scripts/orchestrator/collector.mjs'; import fs from 'node:fs';" +
+      "while (!fs.existsSync(" + JSON.stringify(path.join(root, 'reports', issue + '-remarks-a1.json')) + ")) await new Promise(r=>setTimeout(r,20));" +
+      "await collectOnce(" + JSON.stringify({ root, issue, attempt: 1 }) + ");"], { env, timeout: 55000, encoding: 'utf8' });
+    assert.equal(collect.status, 0, collect.stderr);
+    const answer = await check;
+    assert.ok(!(answer instanceof Error), answer.stdout || answer.stderr || answer.message);
+    const readyArgs = ['ready', ...pr, '--preflight', requestFile, ...common];
+    const original = fs.readFileSync(proposal);
+    atomicJson(proposal, [{ ...item, decision: disposition.outcome, evidence: 'changed' }]);
+    assert.match(invoke(readyArgs).stdout, /changed decisions/);
+    fs.writeFileSync(proposal, original);
+    const ready = invoke(readyArgs);
+    assert.equal(ready.status, 0, ready.stderr + ready.stdout);
+    const judgment = JSON.parse(fs.readFileSync(judgmentFile));
+    atomicJson(judgmentFile, { ...judgment, botRemarks: [{ ...disposition, evidence: 'edited after ready' }] });
+    assert.match(ship(2, fixRequest, true).stdout, /matching second-model confirmation/);
+    atomicJson(judgmentFile, judgment);
     const shipped = ship(2, fixRequest, true);
     assert.equal(shipped.status, 0, shipped.stdout + shipped.stderr);
     assert.match(shipped.stdout, /gate ship: pass: current-head evidence complete and quiet period passed; Бот: ответил/);

@@ -1,7 +1,7 @@
 import './test-fixtures/decision-home.mjs';
 import { atomicJson, readJson, runtimePackRoot } from './runtime.mjs';
 import { promisify } from 'node:util';
-import { channel, checkedRemarks, collectRemarksOnce, submitRemarks } from './remark-check.mjs';
+import { channel, checkedRemarks, collectRemarksOnce, submitRemarks, withRemarkLock } from './remark-check.mjs';
 import { sha256File } from './orchestrator/command-state.mjs';
 import test from './test-fixtures/shard.mjs';
 import assert from 'node:assert/strict';
@@ -407,11 +407,18 @@ test('pinned check and ready bind the protected collector verdict to the current
   const run = (verdict, extra = {}) => submitRemarks({ pinsFile, worktree, base: older, head, input, state, remarks, ...extra }, () => collect(verdict));
   const ready = (extra = {}) => checkedRemarks({ ...context, ...extra }, state);
   // Real worker command and mailbox. Only GitHub and model inference are
-  // fixtures. A model launch in the worker would also find no executables.
+  // fixtures. The worker needs the system descriptor lock helper.
+  const hostFile = path.join(root, 'consumed', 'TEST-1-a2', 'collector.json');
+  const holder = { pid: process.pid, procStart: 'fixture', ready: true };
+  atomicJson(path.join(root, 'reports', 'TEST-1-collector-a2.lock'), holder);
+  atomicJson(hostFile, holder); // 0.75.0 advertises no remark protocol
+  await assert.rejects(run('confirmed'), /incompatible.*collector.mjs start/);
+  assert.equal(fs.existsSync(box.signal), false);
+  atomicJson(hostFile, { ...holder, remarkProtocol: 1, packRoot: pins.packRoot });
   const command = promisify(execFile)(process.execPath, [path.join(runtimePackRoot(), 'scripts/ship-pr.mjs'),
     'check', '--pins', pinsFile, '--worktree', worktree, '--head', head, '--base', older,
     '--state-file', path.join(worktree, 'state'), '--remarks', input],
-    { cwd: worktree, env: { ...process.env, PATH: worktree }, timeout: 15000 });
+    { cwd: worktree, env: { ...process.env, PATH: worktree + ':/usr/bin:/bin' }, timeout: 15000 });
   const poll = setInterval(() => {
     if (!fs.existsSync(box.signal)) return;
     clearInterval(poll);
@@ -419,7 +426,9 @@ test('pinned check and ready bind the protected collector verdict to the current
   }, 20);
   try { assert.deepEqual(JSON.parse((await command).stdout), { file: state, needsFix: [] }); }
   finally { clearInterval(poll); }
+  withRemarkLock(binding, () => assert.throws(() => withRemarkLock(binding, () => {}), /in progress/));
   const good = ready();
+  assert.deepEqual(ready({ repo: 'O/R' }), good);
   assert.deepEqual(ready(), good);
   assert.deepEqual(readyBlockers({ head, remarks: live, check: ready() }), []);
   assert.ok(!JSON.stringify(readJson(state)).includes('confirmed'));
@@ -453,4 +462,11 @@ test('pinned check and ready bind the protected collector verdict to the current
   await assert.rejects(run('confirmed', { head: older }), /stale attempt/);
   await assert.rejects(run('confirmed', { remarks: [{ ...remarks[0], body: 'changed' }] }), /PR remarks changed/);
   assert.equal(calls, 2);
+  atomicJson(path.join(root, 'workers.json'), { peer: { workerWritableRoots: [pins.evidenceRoot] } });
+  assert.throws(() => channel(binding), /overlapping grants/);
+  const manual = spawnSync(process.execPath, [path.join(runtimePackRoot(), 'scripts/ship-pr.mjs'),
+    'check', '--worktree', worktree, '--head', head, '--base', older,
+    '--state-file', path.join(dir, 'manual'), '--remarks', input], { encoding: 'utf8' });
+  assert.equal(manual.status, 1);
+  assert.match(manual.stdout, /overlapping grants/);
 });

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
-import { decisionRoots, decisionScratch } from './decision-storage.mjs';
+import { decisionRoots, decisionScratch, workerGrants } from './decision-storage.mjs';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -1052,7 +1052,7 @@ export async function runReviewRound(input, { runRole = executeRole, ensureLogin
     // (the gate carries its record with the round count started afresh).
     const previous = record.rounds.at(-1)?.head ?? record.carried?.head;
     const baseFiles = changedFiles(base, head);
-    decisionRoots([worktree, ...(input.workerWritableRoots ?? [])]);
+    decisionRoots([worktree, ...workerGrants(input.root), ...(input.workerWritableRoots ?? [])]);
     const full = pinnedDiff(worktree, base, head, baseFiles);
     // Only a round without a reviewed head reads the whole change (round 1 of the first attempt, or a branch rewritten
     // under the record). Every other round, a task change's and a new attempt's first included, reads the fixes since
@@ -1449,7 +1449,7 @@ export async function runRemarkCheck(input, { runRole = executeRole, ensureLogin
   const route = resolveReviewRoles(config, packRoot, input.roles)['code-review-checker'];
   const timeout = roleTimeout(secondMs);
   const files = git(worktree, ['diff', '--name-only', '--no-renames', '-z', base, head, '--']).split('\0').filter(Boolean);
-  decisionRoots([worktree, ...(input.workerWritableRoots ?? [])]);
+  decisionRoots([worktree, ...workerGrants(input.root), ...(input.workerWritableRoots ?? [])]);
   const changed = pinnedDiff(worktree, base, head, files), binary = new Set(changed.binary);
   let exported;
   try {

@@ -1614,11 +1614,11 @@ For a PR remark resolved without a change, `ship-pr.mjs check --pins` sends
 the proposed decisions to the attempt's running collector. The collector reads
 the PR and clean review receipt, runs the pinned checker and publishes the
 current result in `evidenceRoot/remark-checks`. The reports directory carries
-untrusted proposals. Only a matching protected result counts at `ready`.
-Keep the original remarks file until draft exit. A new check supersedes the
-previous result. This check does not consume a review round. A stopped
-collector restarts from the attempt's pack. On rollback, restart a stopped
-collector using that pack's `scripts/orchestrator/collector.mjs start`.
+untrusted proposals. Keep the original remarks file and state path through
+Ship. Both `ready` and the final gate check bot decisions against protected
+results. A new check supersedes the previous one without consuming a round.
+An incompatible collector stops `check` immediately. After rollback, resume
+with `scripts/orchestrator/collector.mjs start` from the attempt's own pack.
 
 On Linux, `bwrap` uses a read-only root
 and a read-only `/proc` in its PID namespace. The Linux path has yet to be verified

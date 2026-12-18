@@ -8,7 +8,8 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { atomicJson, canonical, digest, readJson, flags, isMain, attemptModelConfig, shipBotMode, shipBotChecks, stateRoot, resolvedLocation } from './runtime.mjs';
 import { collectorAlive, COLLECTOR_START_GRACE_MS } from './review-rounds.mjs';
-import { submitRemarks, checkedRemarks, decisions } from './remark-check.mjs';
+import { protectedInput, protectedLocation, workerGrants } from './decision-storage.mjs';
+import { submitRemarks, checkedRemarks, decisions, withRemarkLock } from './remark-check.mjs';
 import { verifyPreflight, ignoresGreptileCheck, lateFixReceipt, readShipSnapshot, shipPolicyAtBase } from './gate.mjs';
 import { effectivePins, pinnedShipPolicy } from './orchestrator/command-state.mjs';
 import { CONFIG_FILE } from './settings.mjs';
@@ -314,9 +315,10 @@ export function requireGreptileDecision(request, repo, number, snapshot, policy,
   });
 }
 
-export function leaveDraft({ repo, pr, head }) {
+export function leaveDraft({ repo, pr, head }, beforeReady = () => {}) {
   const liveHead = ghJson('api', `repos/${repo}/pulls/${pr}`)?.head?.sha;
   requireThat(liveHead && liveHead === head, `stays draft: expected PR head ${head}, found ${liveHead ?? 'unavailable'}`);
+  beforeReady();
   gh('pr', 'ready', String(pr), '--repo', repo);
 }
 
@@ -361,6 +363,50 @@ export async function remarkContext(request, repo, number) {
   return { request, proof, repo, number, base: receipt.base, live, snapshot, policy, remarks };
 }
 
+function manualVerdict(file, worktree, head, base, live) {
+  const grants = [worktree, ...workerGrants()];
+  const answer = readJson(protectedInput(file, 'manual remark verdict', grants));
+  const proposal = decisions(readJson(protectedInput(answer.input, 'manual remark input', grants)));
+  requireThat(answer.head === head && answer.base === base && digest(proposal) === answer.proposal &&
+    proposal.length === live.length && proposal.every(item => live.some(row => row.digest === remarkDigest(item))),
+    'stale manual remark verdict');
+  return { ...answer, decisions: proposal };
+}
+
+function verdictFor(context, file) {
+  const { request, live, base } = context;
+  if (!live.length && !fs.existsSync(file)) return null;
+  return request.pins ? checkedRemarks(context, file) :
+    manualVerdict(file, request.worktree, request.head, base, live);
+}
+
+// Draft exit is not the last decision. A bot can still post or edit a
+// comment on the open PR, and the Ship judgment can change its rationale.
+export async function verifyBotDecisions(request, snapshot, judgment) {
+  const { preflight, repo, number } = request;
+  const context = await remarkContext(preflight, repo, number);
+  const file = u6File(request.stateFile, preflight.head);
+  const fixed = new Set((preflight.prRemarks ?? []).map(item => canonical(settled(item))));
+  const fresh = collectRemarks({ snapshot }).filter(item => item.source === 'bot');
+  let result;
+  for (const comment of snapshot.botComments) {
+    const item = fresh.find(row => row.id === remarkId(comment.id));
+    const disposition = judgment.botRemarks.find(row => row.id === comment.id);
+    requireThat(item && context.remarks.some(row => row.digest === item.digest), 'bot remark changed during Ship');
+    if (disposition.outcome === 'fixed') {
+      requireThat(fixed.has(canonical(settled(item))), 'bot fix needs a reviewed change');
+      continue;
+    }
+    if (!result) {
+      result = verdictFor(context, file);
+      requireThat(result, 'bot decision needs a second model');
+    }
+    requireThat(result.decisions.some(row => remarkDigest(row) === item.digest && row.decision === disposition.outcome &&
+      row.evidence === disposition.evidence) && result.verdicts.some(row => row.id === item.id && row.verdict === 'confirmed'),
+      'bot disposition needs a matching second-model confirmation');
+  }
+}
+
 async function main(argv) {
   const [command, ...rest] = argv, args = flags(rest);
   if (!command || command === '--help') { console.log(usage); return; }
@@ -399,9 +445,13 @@ async function main(argv) {
         await new Promise(resolve => setTimeout(resolve, 1000));
       });
     } else {
+      const grants = [worktree, ...workerGrants()];
+      const input = protectedInput(path.resolve(args.remarks), 'manual remark input', grants);
+      protectedLocation(file, 'manual remark verdict', grants);
+      requireThat(digest(decisions(readJson(input))) === digest(remarks), 'manual input changed');
       result = await runRemarkCheck({ worktree, base: args.base, head: args.head, remarks,
         config: attemptModelConfig(worktree, args.base, { choices: true }).config });
-      atomicJson(file, { ...result, recordedAt: new Date().toISOString() });
+      atomicJson(file, { ...result, input, proposal: digest(remarks), recordedAt: new Date().toISOString() });
     }
     const needs = result.verdicts.filter(verdict => verdict.verdict !== 'confirmed');
     console.log(JSON.stringify({ file, needsFix: needs }));
@@ -417,13 +467,13 @@ async function main(argv) {
     const context = await remarkContext(request, args.repo, Number(args.pr));
     const { snapshot, policy, remarks, live } = context;
     const file = u6File(path.resolve(args['state-file']), args.head);
-    const check = request.pins ? (live.length || fs.existsSync(file) ? checkedRemarks(context, file) : null)
-      : fs.existsSync(file) ? readJson(file) : null;
+    const check = verdictFor(context, file);
     requireGreptileDecision(request, args.repo, Number(args.pr), snapshot, policy);
     const blockers = readyBlockers({ head: args.head, remarks, sent: request.prRemarks ?? [], check });
     requireThat(!blockers.length, `stays draft: ${blockers.join('; ')}`);
     requireGreptileDecision(request, args.repo, Number(args.pr), snapshot, policy,
-      () => leaveDraft({ repo: args.repo, pr: args.pr, head: args.head }));
+      () => withRemarkLock(request.pins, () => leaveDraft({ repo: args.repo, pr: args.pr, head: args.head }, () =>
+        requireThat(digest(verdictFor(context, file)) === digest(check), 'remark check changed before ready'))));
     return console.log(JSON.stringify({ ready: true, head: args.head }));
   }
   if (command === 'undo') { gh('pr', 'ready', String(args.pr), '--repo', args.repo, '--undo'); return console.log(JSON.stringify({ draft: true })); }

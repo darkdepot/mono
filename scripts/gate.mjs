@@ -14,7 +14,7 @@ import { powerEvents, awakeWindow } from './qa-sleep.mjs';
 import { greptileCertificateLines } from './ship-certificate.mjs';
 import { reportCertificate } from './qa-certificate.mjs';
 import { withHostSlot } from './host-slots.mjs';
-import { decisionRoots, outsideUserTemp, protectedInput } from './decision-storage.mjs';
+import { decisionRoots, outsideUserTemp, protectedInput, workerGrants, evidenceStorage, protectedLocation } from './decision-storage.mjs';
 import { mountVerificationVolume, releaseVerificationVolume, createHostVerificationTemp, hostVerificationSandbox, probeHostVerificationSandbox } from './host-verification-sandbox.mjs';
 import { HostRunBusy, hostRunMarker, hostRunCheckout, removeHostCheckout, openHostRun, settleHostRun, stopHostGroup, screenCheckHold, readScreenCheck, readLiveRun, LIVE_RUN_WAIT, reviewGroupStore, needsGreptileDecision, withHostRunLock, beginCollection, collectionReceiptFiles, directoryEntries, receiptHistoryEntries, receiptHasOpenHostRun, ownsHostRun, RoundWaiting } from './review-rounds.mjs';
 
@@ -345,7 +345,11 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
       Object.assign(env, { TMPDIR: tempRoot, TMP: tempRoot, TEMP: tempRoot });
       preparing = "host verification sandbox";
       const pins = process.platform === "darwin" ? readJson(pinsFile) : null;
-      if (pins) decisionRoots(pins.workerWritableRoots);
+      if (pins) {
+        const grants = [...(pins.workerWritableRoots ?? []), ...workerGrants(pins.root)];
+        decisionRoots(grants);
+        protectedLocation(tempRoot, 'private host verification volume', grants);
+      }
       const profile = () => hostVerificationSandbox(checkout, tempRoot, process.platform, pins ? [
         repo, git(repo, "rev-parse", "--absolute-git-dir"), path.dirname(objects),
         ...opened.headDirectories, ...opened.historyDirectories, evidenceRoot, pinsFile, pins.root, pins.root && path.join(pins.root, "workers.json"),
@@ -404,7 +408,7 @@ if(r.error)console.error(r.error.message);process.exit(r.status??(r.signal?128:1
   } finally {
     try { fs.closeSync(fd); } catch {}
     if (checkout !== staging) releaseVerificationVolume(staging);
-    else if (tempRoot) fs.rmSync(tempRoot, { recursive: true, force: true });
+    else if (tempRoot && !fs.existsSync(staging + '.mount')) fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 }
 export function validatePreflight(receipt, head, base) {
@@ -572,7 +576,7 @@ function receiptHistory(evidenceRoot, pinsFile) {
 
 export function lateFixReceipt(pins, entries, head) {
   if (!path.isAbsolute(pins.evidenceRoot ?? "")) return null;
-  const evidenceRoot = validateEvidenceGrants(pins.evidenceRoot, pins.workerWritableRoots ?? []);
+  const evidenceRoot = evidenceStorage(pins.evidenceRoot, [...(pins.workerWritableRoots ?? []), ...workerGrants(pins.root)]);
   const receipt = receiptHistory(evidenceRoot, entries.file).filter(candidate =>
     candidate.producer === REVIEW_PRODUCER && candidate.head === head && canonical(candidate.pins) === canonical(entries))
     .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt))).at(-1);
@@ -585,14 +589,15 @@ export function lateFixReceipt(pins, entries, head) {
 
 function preflightEvidenceRoot(request) {
   outsideUserTemp(request.root, "orchestrator root");
-  outsideUserTemp(request.evidenceRoot, "evidenceRoot");
-  const evidenceRoot = validateEvidenceGrants(request.evidenceRoot, [request.worktree, request.root, ...(request.workerWritableRoots ?? [])]);
+  const grants = [...(request.workerWritableRoots ?? []), ...workerGrants(request.root)];
+  protectedLocation(path.join(request.root, 'dispatch'), 'dispatch', grants);
+  const evidenceRoot = evidenceStorage(request.evidenceRoot, [request.worktree, request.root, ...grants]);
   if (request.collect === true) fs.mkdirSync(evidenceRoot, { recursive: true, mode: 0o700 });
   requireThat(fs.realpathSync(evidenceRoot) === evidenceRoot, "evidence root changed during resolution");
   return evidenceRoot;
 }
 function regularEvidence(file) {
-  requireThat(fs.lstatSync(file).isFile() && !fs.lstatSync(file).isSymbolicLink(), "evidence file must be a regular file in evidenceRoot");
+  requireThat(fs.lstatSync(file).isFile() && fs.lstatSync(file).nlink === 1, "evidence file must be a regular file in evidenceRoot");
 }
 export async function preflightGate(request) {
   if (request.collect !== true) {
@@ -634,7 +639,9 @@ function attemptContext(request, pins, head, base) {
   const pinnedIssue = /^([A-Z][A-Z0-9]*-[1-9][0-9]*)-a[1-9][0-9]*$/.exec(path.basename(path.dirname(request.pins.file)))?.[1];
   const file = path.join(pins.fullSnapshot?.directory ?? path.join(path.dirname(request.pins.file), "snapshot"), `issue-${pinnedIssue}.md`);
   if (!pinnedIssue || !fs.lstatSync(file, { throwIfNoEntry: false })) return { contract, contractDigest, history: null };
-  contract = fs.readFileSync(file, "utf8");
+  contract = fs.readFileSync(protectedInput(file, "review snapshot", [
+    ...(request.workerWritableRoots ?? []), ...workerGrants(request.root),
+  ]), "utf8");
   // Delivered task changes («Изменение задачи» comment plus resume) narrow or correct the task:
   // the reviewer reads them with the Issue. Resume records them append-only beside the launch pins.
   const taskChangeRecords = taskChanges(path.dirname(request.pins.file));
@@ -703,6 +710,19 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
   if (pins && !new RegExp(`^preflight-collect:${head}:[1-9][0-9]*$`).test(request.collectionId ?? ""))
     throw new Error(`collection request mismatch: collectionId; expected ${canonical(`preflight-collect:${head}:<n>`)}`);
   requireThat(head === request.head, "head differs from collection/verification request");
+  // The worker supplies item.head. A substituted ancestor must not turn a
+  // new remark on an already accepted tree into a verified code fix.
+  if (request.prRemarks?.length && request.pins) {
+    const clean = receiptHistory(evidenceRoot, request.pins.file).find(r => r.producer === REVIEW_PRODUCER &&
+      r.head === head && r.review?.contractDigest === contractDigest && ACCEPTED.includes(r.review?.outcome));
+    if (clean) requireThat(request.prRemarks.every(item => clean.prRemarks?.some(old => canonical(old) === canonical(item))),
+      "new PR remarks on an accepted head require a code change or a second-model check");
+  }
+  for (const item of request.prRemarks ?? []) {
+    requireThat(item.head !== head && git(repo, "merge-base", item.head, head) === item.head &&
+      git(repo, "rev-parse", item.head + "^{tree}") !== git(repo, "rev-parse", head + "^{tree}"),
+      "a fixed PR remark requires a changed tree after its original commit");
+  }
   const policyBase = pins?.base ?? base;
   const landing = validateLanding(baseModelConfig(repo, policyBase));
   const pinnedIssue = request.pins ? /^([A-Z][A-Z0-9]*-[1-9][0-9]*)-a[1-9][0-9]*$/.exec(path.basename(path.dirname(request.pins.file)))?.[1] : null;
@@ -849,7 +869,7 @@ async function verifyPreflightBound(request, pins, live, allowPending) {
       const groupStore = contractDigest ? reviewGroupStore(evidenceRoot, { head, base, contractDigest, pinsFile: request.pins?.file ?? null }, { root: request.root, pins }) : null;
       const startedAt = new Date().toISOString();
       const delivery = pinnedIssue ? deliveryTiming(request.root, pinnedIssue, { round: prior.spent + 1 }) : undefined;
-      const record = await runReviewRound({ worktree: repo, workerWritableRoots: request.workerWritableRoots, head, base, contract, delivery, risk: request.critical ? 'riskyCritical' : request.risk,
+      const record = await runReviewRound({ root: request.root, worktree: repo, workerWritableRoots: request.workerWritableRoots, head, base, contract, delivery, risk: request.critical ? 'riskyCritical' : request.risk,
         config: attemptModelConfig(repo, request.modelRoutes?.base ?? base, { choices: request.modelRoutes?.choices === true }).config, packRoot: path.resolve(scriptDir, '..'), roundLimit: ROUND_LIMIT,
         // MONO-548: the round runs the roles this attempt pinned (verified above); legacy pins resolve them on the pinned base.
         ...(REVIEW_ROUND_ROLES.every(role => request.modelRoutes?.roles?.[role]) ? { roles: request.modelRoutes.roles } : {}), ...(prior.record ? { stageRecord: prior.record } : {}),
@@ -1196,7 +1216,16 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
   const scope = { repo: request.repo, number: request.number, attempt: request.attempt };
   requireThat(Number.isInteger(scope.attempt) && scope.attempt > 0, "attempt required");
   let pipedJudgment;
-  let previous = fs.existsSync(request.stateFile) ? readJson(request.stateFile) : null;
+  // A writable report is status output only. On resume, reconstruct bot
+  // timing from GitHub history and observe a fresh uninterrupted quiet period.
+  const shipGrants = [...(request.preflight.workerWritableRoots ?? []), ...workerGrants(request.preflight.root)];
+  const resumeClock = file => {
+    if (!fs.existsSync(file)) return null;
+    try { protectedInput(file, "Ship clock", shipGrants); }
+    catch { return null; }
+    return readJson(file);
+  };
+  let previous = resumeClock(request.stateFile);
   requireThat(!previous || canonical(previous.scope) === canonical(scope), "evidence state belongs to another PR/attempt");
   if (!previous) {
     previous = { scope, head: null, startedAt: Date.now(), lastEventAt: Date.now(), fingerprint: null };
@@ -1207,7 +1236,7 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
     ? path.join(path.dirname(path.dirname(path.dirname(request.preflight.pins.file))), 'reports', `${path.basename(path.dirname(request.preflight.pins.file))}-ship-bot.json`)
     : path.join(path.dirname(request.stateFile), `ship-bot-${request.repo.replace("/", "-")}-${request.number}.json`);
   const botScope = { repo: request.repo, number: request.number };
-  let bot = fs.existsSync(botFile) ? readJson(botFile) : null;
+  let bot = resumeClock(botFile);
   requireThat(!bot || canonical(bot.scope) === canonical(botScope), 'bot state belongs to another PR/attempt');
   const interval = config.evidenceLimitSec * 1000;
   let warnedAt = (previous.evidenceWarnAt ?? previous.startedAt + interval) - interval;
@@ -1261,8 +1290,7 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
         requireThat(fs.fstatSync(0).isFIFO(), 'pipe the Ship judgment directly on stdin');
         pipedJudgment = JSON.parse(fs.readFileSync(0, 'utf8'));
       }
-      const judgment = pipedJudgment ?? readJson(protectedInput(request.judgmentFile, 'judgmentFile',
-        request.preflight.workerWritableRoots ?? []));
+      const judgment = pipedJudgment ?? readJson(protectedInput(request.judgmentFile, 'judgmentFile', shipGrants));
       const now = Date.now();
       const publications = snapshot.greptile ?? { decisions: [], calls: [], unmarked: 0 };
       const decision = decisionMode ? readGreptileDecision(request.preflight, request.repo, request.number, publications) : null;
@@ -1273,7 +1301,9 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
         previous = { ...previous, greptilePublishingHead: null };
       }
       if (decisionMode && !decision) throw new ShipPending(waitingForGreptile(request.preflight));
-      const reason = greptileCallReason({ snapshot, policy, decision, publications, settled: bot?.outcome });
+      // Reconstruct an earlier answer before deciding whether to call the bot again.
+      const answered = !bot && snapshot.ciHistory?.length && advanceBotWait(null, snapshot, policy, now).outcome === 'ответил';
+      const reason = greptileCallReason({ snapshot, policy, decision, publications, settled: bot?.outcome || answered });
       if (reason) {
         requireThat(judgment?.head === head, "judgment missing or stale");
         // Only an attempted POST can have an ambiguous result. A failed lock or GET is retryable.
@@ -1328,6 +1358,10 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
         request.watch !== true || now - state.lastEventAt >= quietMs ? journal() : null);
       if (quiet.ms >= quietMs) {
         if (liveRun && canonical(readLiveRun(head, request.preflight.pins)) !== canonical(liveRun)) continue;
+        if (shipSnapshot.botComments?.length) {
+          const { verifyBotDecisions } = await import('./ship-pr.mjs');
+          await verifyBotDecisions(request, shipSnapshot, judgment);
+        }
         if (waitFile) fs.rmSync(waitFile, { force: true });
         return `current-head evidence complete and quiet period passed; Бот: ${outcome}; preflight receipt: ${proof.receipt.path}; ${greptileCertificateLines(publications, greptileWait, launch ? decision : null).join('; ')}; ${quiet.text}`;
       }
@@ -1347,7 +1381,7 @@ export async function shipGate(request, { journal = powerEvents } = {}) {
     await new Promise(resolve => setTimeout(resolve, Math.min(config.pollSec * 1000, 30_000)));
   }
 }
-if (isMain(import.meta.url)) {
+async function main() {
   const [name, ...rest] = process.argv.slice(2);
   try {
     const args = flags(rest);
@@ -1403,4 +1437,11 @@ ship request: {preflight:<complete preflight collect:false request>, repo:"owner
     console.log(`gate ${name}: ${pending ? "pending" : "fail"}: ${error.message.replace(/\s+/g, " ")}`);
     process.exitCode = pending ? 2 : 1;
   }
+}
+
+if (isMain(import.meta.url)) {
+  // Ship loads the PR reader which itself imports this gate. Finish module
+  // evaluation first. The collector still awaits the entire preflight.
+  if (process.argv[2] === 'ship') void main();
+  else await main();
 }

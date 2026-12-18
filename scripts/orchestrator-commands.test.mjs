@@ -909,11 +909,11 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
       assert.equal(fs.existsSync(path.join(preparedSnapshot, 'predecessors')), false);
       const laneSource = path.join(scratch, "refused-lane-snapshot");
       write(path.join(laneSource, "issue-MONO-999.md"), body); write(path.join(laneSource, "approval.md"), "Approved lane fixture.");
-      write(path.join(laneSource, "issue-only.json"), { marker: "fixture marker", label: "issue-only", fingerprint: createHash("sha256").update(body).digest("hex"),
+      write(path.join(laneSource, "issue-only.json"), { marker: "fixture marker", label: "issue-only", fingerprint: createHash("sha256").update(body.trimEnd()).digest("hex"),
         config: "enabled=true; ownerPrincipal=fixture", ownerApproval: { id: "approval-fixture", body: "approved fixture fingerprint" },
         seam: { package_kind: "issue-only", lifecycle_state_entity: "issue", behavioral_oracle: "fixture oracle", risk_class: "standard", approval_status: "approved-fresh" } });
       retry(laneSource, "short", ["--owner-comments", ownerComments(protectedComment("refused-lane-comments.json"),
-        [ownerApprovalComment("owner-fixture", undefined, undefined, createHash("sha256").update(body).digest("hex"))])]);
+        [ownerApprovalComment("owner-fixture", undefined, undefined, createHash("sha256").update(body.trimEnd()).digest("hex"))])]);
       assert.deepEqual(names(), ["approval.md", "idea", "issue-MONO-999.md", "issue-only.json"]);
       retry(snapshot, "short");
       assert.deepEqual(names(), ["approval.json", "approval.md", "idea", "issue-MONO-999.md", "issue-context.json", "prd-extract.md", "project-brief.md", "spec-extract.md"]);
@@ -941,7 +941,7 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     const laneRoot = path.join(scratch, "lane-orchestrator"), laneSnapshot = path.join(scratch, "lane-snapshot");
     fs.mkdirSync(path.join(laneRoot, "reports"), { recursive: true });
     writeWatcherFixture(laneRoot, env); atomicJson(path.join(laneRoot, "control.json"), { state: "active", halt: false }); atomicJson(path.join(laneRoot, "workers.json"), {});
-    const laneBody = body.replaceAll("MONO-999", "MONO-998"), fingerprint = createHash("sha256").update(laneBody).digest("hex");
+    const laneBody = body.replaceAll("MONO-999", "MONO-998"), fingerprint = createHash("sha256").update(laneBody.trimEnd()).digest("hex");
     write(path.join(laneSnapshot, "issue-MONO-998.md"), laneBody); write(path.join(laneSnapshot, "approval.md"), "Approved issue-only fixture.");
     const lane = { marker: "fixture marker", label: "issue-only", fingerprint, config: "enabled=true; ownerPrincipal=fixture", ownerApproval: { id: "approval-fixture", body: "approved fixture fingerprint" },
       seam: { package_kind: "issue-only", lifecycle_state_entity: "issue", behavioral_oracle: "fixture oracle", risk_class: "standard", approval_status: "approved-fresh" } };
@@ -957,6 +957,9 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
       assert.equal(fs.existsSync(path.join(repo, ".worktrees/MONO-998")), false, "incomplete lane refuses before worktree preparation");
     }
     write(path.join(laneSnapshot, "issue-only.json"), lane);
+    write(path.join(laneSnapshot, "issue-MONO-998.md"), laneBody + "edited");
+    assert.match(run(process.execPath, [command, ...laneOptions]).stderr, /differs from the approval fingerprint/);
+    write(path.join(laneSnapshot, "issue-MONO-998.md"), laneBody);
     // MONO-548: the owner is verified again on a fresh comment read before anything of the attempt exists. Without the
     // read, or with a later approval by another author planted after the snapshot was saved, the task does not start.
     const laneComments = name => protectedComment(`lane-comments-${name}.json`), later = "2026-12-02T11:00:00.000Z";
@@ -1076,7 +1079,7 @@ test("installed command workflow on scratch: refusals, dispatch, ack, sessions, 
     ]) {
       const [decision, sourceArgs] = source;
       const dir = path.join(scratch, `lane-snapshot-${key}`), body = laneBody.replaceAll("MONO-998", key);
-      const scope = createHash("sha256").update(body).digest("hex");
+      const scope = createHash("sha256").update(body.trimEnd()).digest("hex");
       write(path.join(dir, `issue-${key}.md`), body);
       write(path.join(dir, "approval.md"), "Approved issue-only fixture.");
       write(path.join(dir, "issue-only.json"), { ...lane, fingerprint: scope });
@@ -2082,13 +2085,15 @@ if(isMain(import.meta.url)){ const args=process.argv.slice(2), request=path.join
       const laneSnapshot = path.join(scratch, "issue-only-snapshot");
       write(path.join(laneSnapshot, "approval.md"), "Approved issue-only AE12.");
       write(path.join(laneSnapshot, "issue-MONO-996.md"), laneBody);
-      write(path.join(laneSnapshot, "issue-only.json"), { marker: "fixture", label: "issue-only", fingerprint: hash(laneBody), config: "fixture enabled", ownerApproval: { id: "approval-fixture", body: "approved" },
+      const approvedScope = execFileSync(process.execPath, [path.join(runtime, 'resolve-issue-context.mjs'),
+        '--issue', path.join(laneSnapshot, 'issue-MONO-996.md'), '--emit-fingerprint'], { encoding: 'utf8' }).trim();
+      write(path.join(laneSnapshot, "issue-only.json"), { marker: "fixture", label: "issue-only", fingerprint: approvedScope, config: "fixture enabled", ownerApproval: { id: "approval-fixture", body: "approved" },
         seam: { package_kind: "issue-only", lifecycle_state_entity: "issue", behavioral_oracle: "AE12", risk_class: "standard", approval_status: "approved-fresh" } });
       atomicJson(path.join(root, "control.json"), { state: "active", halt: false });
       const laneOptions = [...options]; laneOptions[laneOptions.indexOf("--issue") + 1] = "MONO-996";
       laneOptions[laneOptions.indexOf("--snapshot") + 1] = laneSnapshot;
       const principal = readJson(laneOptions[laneOptions.indexOf("--config") + 1]).issueOnlyLane?.ownerPrincipal ?? "owner-fixture";
-      laneOptions.push("--owner-comments", ownerComments(protectedComment("issue-only-comments.json"), [ownerApprovalComment(principal, undefined, undefined, hash(laneBody))]));
+      laneOptions.push("--owner-comments", ownerComments(protectedComment("issue-only-comments.json"), [ownerApprovalComment(principal, undefined, undefined, approvedScope)]));
       const launched = JSON.parse(pass(await cli([...laneOptions, "--preapply"]))); pid = processes.track(launched.pid);
       assert.equal(fs.readFileSync(path.join(launched.snapshot, "issue-MONO-996.md"), "utf8"), laneBody);
       assert.equal(fs.readFileSync(path.join(repo, ".worktrees/MONO-996", target), "utf8"), bytes);

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
-import { atomicJson, changedPaths, canonical, digest, readJson, isMain, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, REVIEW_PRODUCER } from "../runtime.mjs";
+import { atomicJson, changedPaths, canonical, digest, readJson, isMain, runtimePackRoot, withLock, withLockSync, reclaimLock, lockTreeDead, processStart, resolvedLocation, validateEvidenceGrants, packLayout, deliveryConfig, REVIEW_PRODUCER } from "../runtime.mjs";
 import { commandFlags, allowedFlags, registryEntry, admitCollection, CollectionAdmissionRefusal, effectivePins, pinnedShipPolicy, retireFiles } from "./command-state.mjs";
 import { cleanRounds, needsGreptileDecision, withHostRunLock, readLedger, inFlight, admissionFor, recordResult, roundRequestName, collectorLock, requestDigest, ownsHostRun, hostRunsInProgress, recoverHostRun, screenCheckHold, spentRounds, screenCheckRequestFile, writeScreenCheckRequest, writeLiveRunRequest, beginCollection, collectionReceiptFiles, RoundWaiting } from "../review-rounds.mjs";
 
@@ -361,7 +361,11 @@ export async function collectOnce(options, io = {}) {
     const entry = registryEntry(root, issue, attempt);
     const pins = effectivePins(entry);
     try {
-      await collectRemarksOnce(entry.pins, async () => {
+      const file = path.join(root, 'consumed', issue + '-a' + attempt, 'collections', 'remarks.json');
+      if (!fs.existsSync(file)) atomicJson(file, { reviewers: [] });
+      const previous = process.env.MONO_REVIEW_PROCESSES_FILE;
+      process.env.MONO_REVIEW_PROCESSES_FILE = file;
+      try { await collectRemarksOnce(entry.pins, async () => {
         if (!clean.length) throw new Error('PR remark check needs a clean round');
         const repo = pins.shipRepo;
         if (!repo || !pushesTo(originUrl(entry.worktree), repo)) throw new Error('PR origin differs from dispatch');
@@ -371,7 +375,10 @@ export async function collectOnce(options, io = {}) {
         if (prs.length !== 1 || prs[0].headRefOid !== request.head) throw new Error('no unique open PR for the reviewed head');
         const { remarkContext } = await import('../ship-pr.mjs');
         return remarkContext({ ...request, collect: false }, repo, prs[0].number);
-      });
+      }); } finally {
+        if (previous === undefined) delete process.env.MONO_REVIEW_PROCESSES_FILE;
+        else process.env.MONO_REVIEW_PROCESSES_FILE = previous;
+      }
     } catch (error) { attention(options, 'remark-check', error.message); }
   }
   if (!clean.length) return;
@@ -548,7 +555,7 @@ if (isMain(import.meta.url)) {
             if (fs.existsSync(retireFiles(options.root, options.issue, options.attempt).plan)) throw new Error("request not registry-correlated: attempt is being retired");
             // The host-owned copy of this identity is what retire trusts; the lock in reports/ is the worker mailbox.
             atomicJson(path.join(options.root, "consumed", `${options.issue}-a${options.attempt}`, "collector.json"),
-              { pid: holder.pid, procStart: holder.procStart, procStartEpoch: holder.procStartEpoch ?? null, processGroup: holder.processGroup });
+              { remarkProtocol: 1, packRoot: runtimePackRoot(), pid: holder.pid, procStart: holder.procStart, procStartEpoch: holder.procStartEpoch ?? null, processGroup: holder.processGroup });
             atomicJson(lockPath(options), { ...holder, ready: true });
           }, { tries: 10, delayMs: 50 });
           log(options, "started");

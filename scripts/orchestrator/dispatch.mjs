@@ -4,8 +4,8 @@ import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
-import { atomicJson, readJson, digest, isMain, deliveryConfig, shipBotChecks, shipBotMode, RISK_KEYS, withLock, withLockSync, baseModelConfig, validateLanding, ownFragment, validateEvidenceGrants, packLayout, runtimePackRoot } from "../runtime.mjs";
-import { commentsPath, decisionRoots, outsideUserTemp, protectedInput, workerGrants } from "../decision-storage.mjs";
+import { atomicJson, readJson, digest, isMain, deliveryConfig, shipBotChecks, shipBotMode, RISK_KEYS, withLock, withLockSync, baseModelConfig, validateLanding, ownFragment, packLayout, runtimePackRoot } from "../runtime.mjs";
+import { commentsPath, decisionRoots, outsideUserTemp, evidenceStorage, protectedLocation, protectedInput, workerGrants } from "../decision-storage.mjs";
 import { commandFlags, allowedFlags, sha256File, dispatchIdea, ideaBinding, verifyIssueOnlyOwner } from "./command-state.mjs";
 import { extractSnapshot, section } from "./snapshot.mjs";
 import { copyDesignSnapshot } from "./design-snapshot.mjs";
@@ -94,6 +94,8 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   outsideUserTemp(args.root, "orchestrator root");
   const inputGrants = [...extras, ...workerGrants(args.root), path.join(args.root, "reports"),
     path.join(repo, ".worktrees", issue), git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")];
+  protectedLocation(path.join(args.root, 'dispatch'), 'dispatch', inputGrants);
+  protectedLocation(path.join(args.root, 'consumed'), 'consumed', inputGrants);
   protectedInput(args.snapshot, "--snapshot", inputGrants, true);
   let body = read(args.snapshot, `issue-${issue}.md`), approval = read(args.snapshot, "approval.md");
   const issueOnly = fs.existsSync(path.join(args.snapshot, "issue-only.json"));
@@ -129,7 +131,7 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   const defaultGates = ["pack identity gate", "snapshot package context", "approval plus mono:review handoff findings", "5-field context seam"];
   const gates = args.gates ? readJson(args.gates) : moves.length ? [...defaultGates, ...(issueOnly ? ["delivery check"] : [])] : [];
   if (!Array.isArray(gates) || new Set(gates).size !== gates.length || gates.some(gate => typeof gate !== "string" || !gate.trim())) throw new Error("invalid gates");
-  const verification = args.verification ? readJson(args.verification) : settings.verification;
+  const verification = args.verification ? readJson(protectedInput(args.verification, "--verification", inputGrants)) : settings.verification;
   if (typeof verification?.command !== "string" || !verification.command.trim() || !Array.isArray(verification.args) || verification.args.some(arg => typeof arg !== "string")) throw new Error("explicit verification command/args required");
   if (!approval.trim()) throw new Error("nonempty approval record required");
   const seam = lane?.seam ?? { package_kind: "project-first", lifecycle_state_entity: "project", behavioral_oracle: null, risk_class: null,
@@ -139,6 +141,9 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   const ideaResult = dispatchIdea(args.snapshot, config, issue, lane);
   const researchResult = checkResearchSnapshot(args.snapshot, config, ideaResult);
   if (!researchResult.ok) throw new Error(`research-gate: fail: ${researchResult.code} project=${researchResult.projectId}`);
+  if (issueOnly && run("../resolve-issue-context.mjs", ["--emit-fingerprint", "--issue",
+    path.join(args.snapshot, "issue-" + issue + ".md")]).trim() !== lane.fingerprint)
+    throw new Error("issue-only snapshot body differs from the approval fingerprint");
   // MONO-548: the owner's approval is verified again on a fresh comment read, not taken from the saved snapshot.
   if (issueOnly) verifyIssueOnlyOwner(lane, args["owner-comments"], args.config, { root: args.root, sourceComments: args["source-comments"], risk, workerWritableRoots: inputGrants });
   else if (args["owner-comments"] !== undefined || args["source-comments"] !== undefined)
@@ -177,12 +182,13 @@ async function prepareDispatch(args, cleanup, checkSnapshot, budget) {
   const evidenceRoot = settings.evidenceRoot ?? path.join(os.homedir(), ".mono-agent-workflow/evidence", product);
   fs.mkdirSync(path.join(args.root, "reports"), { recursive: true });
   const roots = [...new Set([path.join(args.root, "reports"), worktree, git(worktree, "rev-parse", "--absolute-git-dir"), git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir"), ...extras].map(value => fs.realpathSync(value)))].sort();
-  outsideUserTemp(evidenceRoot, "evidenceRoot");
-  validateEvidenceGrants(evidenceRoot, [args.root, ...roots]);
+  evidenceStorage(evidenceRoot, [args.root, ...inputGrants, ...roots]);
+  if (args.verification) protectedInput(args.verification, "--verification", roots);
   protectedInput(args.snapshot, "--snapshot", roots, true);
-  decisionRoots(roots);
+  decisionRoots([...inputGrants, ...roots]);
   fs.mkdirSync(evidenceRoot, { recursive: true });
   const output = path.join(args.root, "dispatch", `${issue}-a${attempt}`);
+  protectedLocation(output, "dispatch attempt", [...inputGrants, ...roots]);
   fs.mkdirSync(output, { recursive: true });
   const gateFile = path.join(output, "start-gate.json"), spawnFile = path.join(output, "spawn.json"), pinsFile = path.join(output, "pins.json"), dispatchFile = path.join(output, "dispatch.md"), movesFile = path.join(output, "moves.json");
   const gate = { worktree, branch, base, packRoot, skillsRoot, packVersion: installed.packVersion, sourceCommit: installed.sourceCommit, surfaceRevision: installed.surfaceRevision };

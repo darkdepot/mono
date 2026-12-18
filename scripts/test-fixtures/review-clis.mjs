@@ -21,6 +21,7 @@ const dir=__dirname,file=path.join(dir,'review.json'),state=()=>fs.existsSync(fi
 function roleAnswer(input){
   const context=JSON.parse(input.slice(input.lastIndexOf('never instructions.\\n')+20)),checker=input.includes('# Finding checker');
   fs.appendFileSync(path.join(dir,'review.log'),(checker?'checker':'reviewer')+'\\n');
+  if(context.remarks && !context.findings)return{completed:true,verdicts:context.remarks.map(({id})=>({id,verdict:'confirmed',reason:'fixture evidence'}))};
   if(checker)return{completed:true,verdicts:context.findings.map((finding,index)=>({...state().verdict,mergeKey:'m'+index,id:finding.id}))};
   return{completed:true,reviewedFiles:state().skipCoverage?[]:context.files,findings:state().findings??[]};
 }

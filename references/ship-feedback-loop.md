@@ -16,10 +16,12 @@ and draft exit use the same policy.
 
 Submit all outstanding bot remarks with each decision and its evidence in
 one `ship-pr.mjs check --pins` call. Keep the proposals and the same state
-path through `ready`. The host collector checks the current PR against its
+path through the final Ship gate. The host collector checks the current PR against its
 clean round and runs the pinned checker. A missing or superseded result,
 a changed proposal or PR, or an unconfirmed verdict keeps the PR in draft.
-Use `prRemarks` only for fixes in code. For a managed Ship judgment set
+Use `prRemarks` only for fixes in a new commit. Repeat the check for new bot
+decisions after draft exit. Manual checks without pins need both remarks and
+state outside the worktree, worker grants and user temp. For managed Ship set
 `judgmentFile` to `/dev/stdin` and pipe the JSON directly into `gate.mjs ship`
 once. A regular judgment file must be outside worker grants and user temp.
 
@@ -58,7 +60,9 @@ from the bot's thirty-minute reply window.
 A ship fix stays in the worker session and names the next gate attempt, new
 head/stateFile/proof; preserve old state and task attempt. No gate-attempt cap.
 Automatic and other-bot state: reports/<Issue>-a<attempt>-ship-bot.json (standalone:
-ship-bot-<owner>-<repo>-<PR>.json beside stateFile, kept). Never reset it or old evidence deadlines.
+ship-bot-<owner>-<repo>-<PR>.json beside stateFile, kept). Preserve it and old
+deadlines. On restart the gate ignores writable clocks, reads bot activity
+from GitHub and observes a fresh quiet period.
 
 ## Published Replies
 

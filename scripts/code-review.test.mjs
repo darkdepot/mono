@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runReviewRound, manualReviewInput, runRemarkCheck, remarkDigest, prRemarkFindings, parseReviewer, parseChecker, findingKey, formatReviewReport, resolveReviewRoles, roleInvocation, runInvocation, subscriptionStatus, reviewGit, MAX_ANSWER_BYTES } from './code-review.mjs';
 import { atomicJson, processTable, readJson, requiredPairings, validateModels, digest, REVIEW_PRODUCER } from './runtime.mjs';
 import { reviewHistory, roundOutcome } from './gate.mjs';
@@ -1557,7 +1557,10 @@ test('upgrade and rollback keep concurrent negative reviews and the same Linear 
     'VERSION', 'scripts', 'skills/code-review'], { cwd: packRoot, maxBuffer: 64 * 1024 * 1024 });
   execFileSync('tar', ['-xf', '-', '-C', historical], { input: archive });
   const { packLayout, requireCompatiblePack } = await import('./runtime.mjs');
-  const previous = packLayout(historical), current = packLayout(packRoot);
+  const past = await import(pathToFileURL(path.join(historical, 'scripts/runtime.mjs')));
+  const previous = past.packLayout(historical), current = packLayout(packRoot);
+  assert.equal(previous.identity().surfaceRevision, 6);
+  assert.equal(current.identity().surfaceRevision, previous.identity().surfaceRevision);
   const fingerprint = 'b'.repeat(64), lane = { fingerprint, ownerApproval: { id: 'approved' } };
   const comment = { id: 'approved', author: { id: 'owner' }, createdAt: '2026-12-16T00:00:00Z',
     body: `Одобрено, отпечаток ${fingerprint}.\nВладелец: ответил «да»\nСтарт: сейчас\nOwner principal: owner` };
@@ -1603,6 +1606,15 @@ test('upgrade and rollback keep concurrent negative reviews and the same Linear 
         return runner.runRole(call);
       } });
       assert.equal(review.outcome, 'not-converged', JSON.stringify(review.failures));
+      if (!alongside) return;
+      const { REVIEW_PRODUCER } = await import(pack.script('runtime.mjs'));
+      const { reviewHistory, roundOutcome, validatePreflight } = await import(pack.script('gate.mjs'));
+      const saved = path.join(root, 'history', 'negative.json');
+      const { head, base } = request;
+      atomicJson(saved, { producer: REVIEW_PRODUCER, pins: registration.pins, head, base,
+        review: { ...roundOutcome(review, 1, true), spent: true, record: review } });
+      const { reuse } = reviewHistory([JSON.parse(fs.readFileSync(saved))], { head, base, pins: registration.pins });
+      assert.throws(() => validatePreflight(reuse, head, base), /not-converged/);
     };
     await check(pinned, product.request, () => check(installed, other.request));
   }

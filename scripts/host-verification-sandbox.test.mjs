@@ -11,15 +11,23 @@ import { mountVerificationVolume, releaseVerificationVolume, createHostVerificat
 import { hostRunCheckout, settleHostRun } from "./review-rounds.mjs";
 import { usableHostVerificationSandbox, verifyFixture } from "./test-fixtures/host-verification-sandbox.mjs";
 
-function layout(t) {
+function layout(t, ownVolume = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "mono-host-sandbox-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let mount;
+  t.after(() => {
+    if (ownVolume) {
+      releaseVerificationVolume(checkout);
+      for (const file of [mount, checkout + '.sparseimage', checkout + '.mount'].filter(Boolean))
+        assert.equal(fs.lstatSync(file, { throwIfNoEntry: false }), undefined, 'volume cleanup incomplete: ' + file);
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
   const verification = path.join(root, "evidence", "verification");
   const checkout = path.join(verification, 'test"\\.checkout');
   const tempRoot = path.join(root, "mono-host-verify-test");
   fs.mkdirSync(checkout, { recursive: true });
   fs.mkdirSync(tempRoot);
-  return { root, verification, checkout, tempRoot };
+  return { root, verification, checkout, tempRoot, mountPoint: () => (mount = createHostVerificationTemp()) };
 }
 
 function mockTemp(t, real, uid = process.getuid()) {
@@ -188,13 +196,12 @@ test("host verification creates a fresh private temp subtree and grants only tha
 });
 
 test("macOS sandbox permits checkout, temp and system ps but denies other writes by the command and its child", { skip: process.platform !== "darwin" && "macOS required for real sandbox-exec" }, t => {
-  const { root, verification, checkout: staging, tempRoot: probe } = layout(t);
+  const { root, verification, checkout: staging, tempRoot: probe, mountPoint } = layout(t, true);
   const local = usableHostVerificationSandbox(t, staging, probe);
   if (!local) return;
-  const { checkout, tempRoot } = mountVerificationVolume(staging, createHostVerificationTemp());
-  t.after(() => releaseVerificationVolume(staging));
+  const { checkout, tempRoot } = mountVerificationVolume(staging, mountPoint());
   const siblingTemp = fs.mkdtempSync(path.join(root, "sibling-"));
-  t.after(() => fs.rmSync(siblingTemp, { recursive: true, force: true }));
+
   const sandbox = usableHostVerificationSandbox(t, checkout, tempRoot);
   if (!sandbox) return;
   const shared = darwinUserTemp([root, siblingTemp]);
@@ -354,10 +361,14 @@ final class ValueTests: XCTestCase {
 });
 
 test("protected files reject snapshot links, peer grants and macOS case aliases", async t => {
-  const { protectedInput, decisionRoots, workerGrants } = await import('./decision-storage.mjs');
+  const { protectedInput, protectedLocation, evidenceStorage, decisionRoots, workerGrants } = await import('./decision-storage.mjs');
   const { root, checkout, tempRoot } = layout(t);
   const grant = path.join(root, 'Grant');
   fs.mkdirSync(grant);
+  assert.throws(() => protectedLocation(tempRoot, 'private host verification volume', [root]), /overlapping grants/);
+  for (const name of ['history', 'dispatch']) fs.symlinkSync(checkout, path.join(root, name));
+  assert.throws(() => evidenceStorage(root, []), /history.*without symlinks/);
+  assert.throws(() => protectedLocation(path.join(root, 'dispatch', 'next'), 'snapshot', []), /without symlinks/);
   const approval = path.join(checkout, 'approval.md');
   fs.writeFileSync(approval, 'fixture');
   assert.equal(protectedInput(checkout, 'snapshot', [grant], true), checkout);
@@ -365,7 +376,7 @@ test("protected files reject snapshot links, peer grants and macOS case aliases"
   assert.throws(() => protectedInput(checkout, 'snapshot', [grant], true), /single-link/);
   fs.unlinkSync(approval);
   fs.symlinkSync(path.join(grant, 'other'), approval);
-  assert.throws(() => protectedInput(checkout, 'snapshot', [grant], true), /overlapping grants|single-link/);
+  assert.throws(() => protectedInput(checkout, 'snapshot', [grant], true), /overlapping grants|single-link|without symlinks/);
   const { service } = decisionRoots();
   fs.writeFileSync(path.join(tempRoot, 'workers.json'), JSON.stringify({ fixture: { workerWritableRoots: [service] } }));
   assert.throws(() => decisionRoots(workerGrants(tempRoot)), /overlapping grants/);
@@ -401,3 +412,51 @@ test("macOS shared filesystem never allows file-link before the private volume h
     for (const file of [mount, checkout + '.sparseimage', checkout + '.mount']) assert.equal(fs.existsSync(file), false);
   } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
 });
+
+for (const outcome of ['success', 'early exit', 'foreign volume', 'detach error']) {
+  test('AE8 teardown preserves recovery data until verified release: ' + outcome, {
+    skip: process.platform !== 'darwin' && 'Darwin volume lifecycle',
+  }, t => {
+    const handlers = [];
+    const { root, checkout, mountPoint } = layout({ after: cb => handlers.push(cb) }, true);
+    const mount = mountPoint(), image = checkout + '.sparseimage', marker = checkout + '.mount';
+    t.after(() => {
+      // This test never attaches a disk. Remove only its ordinary fixture directories.
+      fs.rmSync(root, { recursive: true, force: true });
+      fs.rmSync(mount, { recursive: true, force: true });
+    });
+    fs.writeFileSync(marker, mount);
+    fs.writeFileSync(image, 'fixture');
+    let attached = true, calls = 0;
+    const stat = fs.statSync;
+    t.mock.method(fs, 'statSync', (file, ...args) => {
+      const result = stat(file, ...args);
+      if (file === mount && attached) result.dev += 1;
+      return result;
+    });
+    t.mock.method(childProcess, 'execFileSync', (bin, args) => {
+      if (bin === '/usr/bin/plutil') return JSON.stringify({ images: [{
+        'image-path': outcome === 'foreign volume' ? image + '-other' : image,
+        'system-entities': [{ 'mount-point': mount }],
+      }] });
+      assert.equal(bin, '/usr/bin/hdiutil');
+      if (args[0] === 'info') return '';
+      assert.deepEqual(args, ['detach', '-quiet', '-force', mount]);
+      calls++;
+      if (outcome === 'detach error') throw new Error('busy');
+      attached = false;
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.equal(handlers.length, 1);
+      const run = () => {
+        try { if (outcome === 'early exit') throw new Error('early'); }
+        finally { handlers[0](); }
+      };
+      if (outcome === 'success') run();
+      else assert.throws(run, outcome === 'early exit' ? /early/ : outcome === 'foreign volume' ? /identity changed/ : /busy/);
+      assert.equal(calls, outcome === 'foreign volume' ? 0 : 1);
+      for (const item of [root, checkout, image, marker, mount]) assert.equal(fs.existsSync(item), attached, item);
+    } finally { t.mock.restoreAll(); syncBuiltinESMExports(); }
+  });
+}
