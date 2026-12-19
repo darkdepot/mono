@@ -175,6 +175,7 @@ jobs:
 
   changed:
     name: changed paths ${{ matrix.repeat }}/3
+    if: ${{ false }}
     runs-on: macos-26
     timeout-minutes: 40
     strategy:
@@ -228,10 +229,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Serial isolates create and detach on its own machine; parallel stays as before.
+        # Same 3x25 as the parallel run 50502018472 on the same code; only the product's
+        # mount and release calls of the three workers wait for each other.
         include:
-          - { mode: parallel, workers: 3, cycles: 25 }
-          - { mode: serial, workers: 1, cycles: 40 }
+          - { mode: queued, workers: 3, cycles: 25 }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -253,7 +254,7 @@ jobs:
           git show "$GITHUB_SHA:.github/probe/machine.sh" | bash 2>&1 | tee "$out/environment.txt"
           git show "$GITHUB_SHA:.github/probe/release-cycles.mjs" > "$RUNNER_TEMP/release-cycles.mjs"
           rc=0
-          node "$RUNNER_TEMP/release-cycles.mjs" "$PWD" "$out" ${{ matrix.workers }} ${{ matrix.cycles }} 2>&1 | tee "$out/summary.txt" || rc=$?
+          MONO908_QUEUE=1 node "$RUNNER_TEMP/release-cycles.mjs" "$PWD" "$out" ${{ matrix.workers }} ${{ matrix.cycles }} 2>&1 | tee "$out/summary.txt" || rc=$?
           hdiutil info > "$out/hdiutil-info-end.txt" 2>&1 || true
           if ls "$out"/case-* >/dev/null 2>&1; then
             log show --style compact --info --start "$started" --predicate 'process CONTAINS[c] "diskimage" OR process == "hdiutil" OR process == "diskarbitrationd" OR process BEGINSWITH "fsck"' > "$out/system-log.txt" 2>&1 || true
