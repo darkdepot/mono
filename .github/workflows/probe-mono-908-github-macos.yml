@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  CODE_SHA: cdcde73ab73531c130c2d210ea15f77debb7a599
+  CODE_SHA: f812d5bdd7612cb9c4ad4440886ccb8c53bff01e
   MACHINES: 12
 
 jobs:
@@ -21,7 +21,7 @@ jobs:
       # The tested code never contains this workflow file.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: cdcde73ab73531c130c2d210ea15f77debb7a599
+          ref: f812d5bdd7612cb9c4ad4440886ccb8c53bff01e
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -112,7 +112,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: cdcde73ab73531c130c2d210ea15f77debb7a599
+          ref: f812d5bdd7612cb9c4ad4440886ccb8c53bff01e
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -171,6 +171,45 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  release:
+    name: release cycles through the product code
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: f812d5bdd7612cb9c4ad4440886ccb8c53bff01e
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.24.0
+      - name: Mount and release in parallel, then check that hdiutil lists no image
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/release"
+          mkdir -p "$out"
+          test "$(git rev-parse HEAD)" = "$CODE_SHA"
+          started=$(date '+%Y-%m-%d %H:%M:%S')
+          # The helpers stay outside the tested checkout.
+          git show "$GITHUB_SHA:.github/probe/machine.sh" | bash 2>&1 | tee "$out/environment.txt"
+          git show "$GITHUB_SHA:.github/probe/release-cycles.mjs" > "$RUNNER_TEMP/release-cycles.mjs"
+          rc=0
+          node "$RUNNER_TEMP/release-cycles.mjs" "$PWD" "$out" 3 25 2>&1 | tee "$out/summary.txt" || rc=$?
+          hdiutil info > "$out/hdiutil-info-end.txt" 2>&1 || true
+          if ls "$out"/case-* >/dev/null 2>&1; then
+            log show --style compact --info --start "$started" --predicate 'process CONTAINS[c] "diskimage" OR process == "hdiutil" OR process == "diskarbitrationd" OR process BEGINSWITH "fsck"' > "$out/system-log.txt" 2>&1 || true
+          fi
+          exit $rc
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: release-cycles
+          path: ${{ runner.temp }}/release
+          retention-days: 14
+          if-no-files-found: error
+
   part:
     name: verify ${{ matrix.machine }}/12
     runs-on: macos-26
@@ -182,7 +221,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: cdcde73ab73531c130c2d210ea15f77debb7a599
+          ref: f812d5bdd7612cb9c4ad4440886ccb8c53bff01e
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -244,7 +283,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: cdcde73ab73531c130c2d210ea15f77debb7a599
+          ref: f812d5bdd7612cb9c4ad4440886ccb8c53bff01e
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
