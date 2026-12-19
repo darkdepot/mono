@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  CODE_SHA: 251f8751a630797bff1c716aba4e434ef0b30c3d
+  CODE_SHA: 77ce98d1cad204e6e4fd70ac0995462cab70b227
   MACHINES: 12
 
 jobs:
@@ -21,7 +21,7 @@ jobs:
       # The tested code never contains this workflow file.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 251f8751a630797bff1c716aba4e434ef0b30c3d
+          ref: 77ce98d1cad204e6e4fd70ac0995462cab70b227
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -100,7 +100,7 @@ jobs:
           if-no-files-found: error
 
   swift:
-    name: swift comparison ${{ matrix.repeat }}/3
+    name: swift temporary items ${{ matrix.repeat }}/3
     runs-on: macos-26
     timeout-minutes: 30
     strategy:
@@ -110,13 +110,13 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 251f8751a630797bff1c716aba4e434ef0b30c3d
+          ref: 77ce98d1cad204e6e4fd70ac0995462cab70b227
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22.24.0
-      - name: Compare a volume and a folder, with and without the sandbox
+      - name: Compare ways to keep system temporary items in the writable directory
         shell: bash
         run: |
           set -euo pipefail
@@ -135,6 +135,38 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  disk:
+    name: disk image cycles
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.24.0
+      - name: Record every create, attach and detach
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/disk"
+          mkdir -p "$out"
+          started=$(date '+%Y-%m-%d %H:%M:%S')
+          bash .github/probe/machine.sh 2>&1 | tee "$out/environment.txt"
+          node .github/probe/disk-cycles.mjs "$out" 3 25 2>&1 | tee "$out/summary.txt"
+          if ls "$out"/failure-* >/dev/null 2>&1; then
+            log show --style compact --info --start "$started" --predicate 'process CONTAINS[c] "diskimage" OR process == "hdiutil" OR process == "diskarbitrationd" OR process BEGINSWITH "fsck"' > "$out/system-log.txt" 2>&1 || true
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: disk-cycles
+          path: ${{ runner.temp }}/disk
+          retention-days: 14
+          if-no-files-found: error
+
   part:
     name: verify ${{ matrix.machine }}/12
     runs-on: macos-26
@@ -146,7 +178,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 251f8751a630797bff1c716aba4e434ef0b30c3d
+          ref: 77ce98d1cad204e6e4fd70ac0995462cab70b227
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -187,7 +219,7 @@ jobs:
             echo "code_dirty_lines_after=$(git status --porcelain --untracked-files=all | wc -l | tr -d ' ')"
           } > "$out/after-$MACHINE.txt" 2>&1 || true
           if [ "$rc" != 0 ]; then
-            log show --style compact --info --start "$started" --predicate 'process CONTAINS[c] "diskimage" OR process == "hdiutil" OR (eventMessage CONTAINS " deny(" AND eventMessage CONTAINS[c] "swift")' 2>&1 | tail -n 4000 > "$out/system-log-$MACHINE.txt" || true
+            log show --style compact --info --start "$started" --predicate 'process CONTAINS[c] "diskimage" OR process == "hdiutil" OR process == "diskarbitrationd" OR process BEGINSWITH "fsck" OR (process == "kernel" AND eventMessage CONTAINS[c] "apfs" AND messageType == error) OR (eventMessage CONTAINS " deny(" AND eventMessage CONTAINS[c] "swift")' 2>&1 | tail -n 4000 > "$out/system-log-$MACHINE.txt" || true
           fi
           exit "$rc"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -208,7 +240,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 251f8751a630797bff1c716aba4e434ef0b30c3d
+          ref: 77ce98d1cad204e6e4fd70ac0995462cab70b227
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:

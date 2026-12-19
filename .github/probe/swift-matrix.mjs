@@ -1,5 +1,6 @@
 // One-off diagnostics for MONO-908, not an acceptance check.
-// Compares one small Swift package: volume or folder, sandbox or none.
+// Compares ways to keep the system's .TemporaryItems inside the writable t.
+// The sandbox profile is the real one and stays unchanged in every variant.
 // Usage: node swift-matrix.mjs <code checkout> <output dir> <repeat>
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -43,14 +44,27 @@ const show = (command, ...args) => { const r = run(command, args); return `$ ${[
 const stamp = date => { const p = n => String(n).padStart(2, "0"); return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())} ${p(date.getHours())}:${p(date.getMinutes())}:${p(date.getSeconds())}`; };
 const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
-const variants = [["volume", true], ["volume", false], ["folder", true], ["folder", false]];
+// The host prepares the volume before the sandbox starts. "none" is today's behavior.
+const folders = `folders.${process.getuid()}`;
+const prepare = {
+  none() {},
+  root(root) { fs.symlinkSync("t/.ti", path.join(root, ".TemporaryItems")); },
+  user(root) {
+    const top = path.join(root, ".TemporaryItems"); fs.mkdirSync(top); fs.symlinkSync("../t/.ti", path.join(top, folders)); fs.chmodSync(top, 0o1311);
+  },
+  leaf(root) {
+    const top = path.join(root, ".TemporaryItems"), user = path.join(top, folders);
+    fs.mkdirSync(user, { recursive: true, mode: 0o700 }); fs.symlinkSync("../../t/.ti", path.join(user, "TemporaryItems")); fs.chmodSync(top, 0o1311);
+  },
+};
+const variants = Object.keys(prepare).map(way => ["volume", true, way]);
 const order = variants.map((_, index) => variants[(index + repeat - 1) % variants.length]);
 const results = [];
-for (const [place, sandboxed] of order) {
-  const name = `${place}-${sandboxed ? "sandbox" : "nosandbox"}-${repeat}`;
+for (const [place, sandboxed, way] of order) {
+  const name = `${way}-${repeat}`;
   const staging = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP, "swift-matrix-"));
   const image = path.join(staging, "volume");
-  const result = { name, place, sandboxed, repeat };
+  const result = { name, place, sandboxed, way, repeat };
   let root, mounted = false;
   try {
     let checkout, tempRoot;
@@ -63,6 +77,8 @@ for (const [place, sandboxed] of order) {
       root = fs.mkdtempSync("/Users/Shared/.pf");
       [checkout, tempRoot] = ["checkout", "t"].map(child => { const dir = path.join(root, child); fs.mkdirSync(dir, { mode: 0o700 }); return dir; });
     }
+    if (way !== "none") fs.mkdirSync(path.join(tempRoot, ".ti"), { mode: 0o700 });
+    prepare[way](root);
     for (const [file, text] of Object.entries(files)) {
       fs.mkdirSync(path.dirname(path.join(checkout, file)), { recursive: true });
       fs.writeFileSync(path.join(checkout, file), text);
@@ -77,6 +93,9 @@ for (const [place, sandboxed] of order) {
     // A known forbidden write proves that the denial journal below works.
     const control = path.join("/Users/Shared", "denied-" + name);
     if (sandboxed) { result.controlDenied = inside("/usr/bin/touch", control).status !== 0; assert.equal(fs.existsSync(control), false); }
+    // Outside checkout and t the volume must stay read-only for the command.
+    result.rootDenied = inside("/usr/bin/touch", path.join(root, "outside")).status !== 0 && !fs.existsSync(path.join(root, "outside"));
+    if (way !== "none") result.linkKept = inside("/bin/mv", path.join(root, ".TemporaryItems"), path.join(tempRoot, "moved")).status !== 0;
     const before = show("/bin/ls", "-laOe@", root) + show("/sbin/mount") + show("/bin/df", "-k", checkout) + show("/bin/df", "-i", checkout);
     const child = inside("/bin/sh", "-ec", script);
     const ended = new Date();
