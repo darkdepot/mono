@@ -1667,6 +1667,8 @@ for (const create of [false, true]) test('first Linear read waits for exact succ
   const read = use('own', linear + op, { query: create ? 'Q' : project });
   const result = answer('own', create ? { key: 'Q', id: team } : record);
   f.action(read, null, /нет загрузки инструмента/);
+  f.action(use('wrong', 'ToolSearch', { query: 'select:' + linear + (create ? 'get_project' : 'get_team') }),
+    null, /нет загрузки инструмента/);
   f.child.push(search);
   f.action(read, null, /нет загрузки инструмента/);
   f.child.pop();
@@ -1699,13 +1701,14 @@ for (const create of [false, true]) test('work mode scouts check their own tools
   write(base + '.jsonl', f.logs([original('read project'), delta(names), read], 'b1', scout));
   refused(f.hookRun(read, {}, scout, 'b1'), /нет загрузки инструмента/);
   const [search, loaded] = loadLinear(op);
-  for (const rows of [[search, read, loaded], [read, search, loaded], [search, loaded, read]]) {
+  for (const rows of [[search, read, loaded], [read, search, loaded],
+    [search, { ...loaded, is_error: true }, read], [search, loaded, read]]) {
     const list = [original('read project'), delta(names), ...rows, answer('own', data),
       use('return', 'SubagentHandback'), answer('return', { delivered: true })];
     write(base + '.jsonl', f.logs(list, 'b1', scout));
     write(base + '.meta.json', { parentAgentId: f.agent, spawnDepth: 2, toolUseId: 'scout', agentType: scout.name, finished: true });
     const result = f.after(scout, 'b1', 'scout');
-    if (rows.at(-1) === read) ok(result);
+    if (rows[1] === loaded) ok(result);
     else refused(result, /нет загрузки инструмента/, 1);
   }
 });
@@ -2689,6 +2692,19 @@ test('QA compaction needs fresh complete tools and rejects even a late change of
   assert.throws(() => parse(delta(tools), delta([], [tools[0]])), /инструмент/);
   assert.throws(() => parse(delta(tools), listing([]), listing([f.roles.idea.name])), /роли/);
   assert.deepEqual(parse(delta(tools)).tools, new Set(tools));
+});
+
+test('compacted stage waits for its own listing and rejects later changes', t => {
+  const f = fixture(t, 'claude');
+  const tools = f.child[1].attachment.addedNames;
+  const parse = (...rows) => timeline([...f.child, boundary, summary, ...rows]
+    .map(row => ({ ...row, agentId: f.agent, sessionId: session, cwd: f.cwd })), session, f.cwd, f.agent, f.role);
+  const same = listing(f.role.helpers);
+  assert.throws(() => parse(delta(tools)), /сжатия/);
+  assert.throws(() => parse(delta(tools), listing([])), /роли/);
+  assert.throws(() => parse(delta(tools), same, listing([f.roles.idea.name])), /роли/);
+  assert.throws(() => parse(delta([]), same, delta(tools)), /инструмент|сжатия/);
+  assert.deepEqual(parse(delta(tools), same).agents, new Set(f.role.helpers));
 });
 
 test('compaction preserves earlier authorization, denied actions, conflicting observations and deliveries', t => {

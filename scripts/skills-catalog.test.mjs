@@ -47,9 +47,9 @@ function fixture(t) {
   for (const file of json(path.join(catalogDir,'index.json')).sharedFiles) write(path.join(dir,file),'baseline\n');
   write(path.join(dir,'templates/qa-output.md'),'baseline\n');
   const commit=()=>{git('add','.');git('commit','-qm','fixture');return git('rev-parse','HEAD');};
+  write(path.join(dir,'.agents/mono-workflow.config.json'),JSON.stringify({projectName:'Demo Product'}));
   const base=commit();
   const select=()=>selectScenarios({indexFile:path.join(catalogDir,'index.json'),worktree:dir,base,head:git('rev-parse','HEAD')});
-  write(path.join(dir,'.agents/mono-workflow.config.json'),JSON.stringify({projectName:'Demo Product'}));
   const home=path.join(dir,'test-home'),memory=path.join(home,'.mono-agent-workflow/design/demo-product/memory.md');
   return {dir,catalogDir,git,base,commit,select,home,memory};
 }
@@ -149,7 +149,7 @@ test('Design memory seed passes real design gate with repository prefix and arch
  const dump=path.join(checker,'dump'),script=path.join(root,'scripts/idea-gate.mjs');
  fs.cpSync(path.join(root,'scripts/fixtures/design-gate/valid'),dump,{recursive:true});
  // approvalMain resolves the repository from the config's parent .agents directory.
- const repoConfig=path.join(f.dir,'.agents/mono-workflow.config.json');write(repoConfig,JSON.stringify({projectName:'Demo Product'}));
+ const repoConfig=path.join(f.dir,'.agents/mono-workflow.config.json');
  const checkMemory=(firstLine,expected)=>{
   write(memory,firstLine+'\n');
   const checked=spawnSync(process.execPath,[script,'design','--mode','fresh','--dump',dump,'--config',repoConfig],{encoding:'utf8',env:{...process.env,HOME:home}});
@@ -174,25 +174,27 @@ test('Design memory seed passes real design gate with repository prefix and arch
  assert.equal(result.status,'passed',JSON.stringify(result));assert(design&&other);
 });
 for(const outside of [false,true])test('Codex Design uses only the test archive, outside='+outside,async t=>{
- const f=fixture(t);write(path.join(f.dir,'skills/design/SKILL.md'),'change');f.commit();
- const selection=f.select(),unit=selection.units.find(u=>u.target==='design/approve');
- selection.units=[unit];selection.hosts=['codex'];
- selection.expectedItems=selection.expectedItems.filter(i=>i.unit===unit.id&&i.host==='codex');
+ const f=fixture(t);fs.cpSync(source,f.catalogDir,{recursive:true});f.commit();
+ const selection=selectScenarios({indexFile:path.join(f.catalogDir,'index.json'),worktree:f.dir,base:f.base,purpose:'release'});
+ selection.hosts=['codex'];selection.expectedItems=selection.expectedItems.filter(i=>i.host==='codex');
  const memory=outside?path.join(f.dir,'elsewhere/memory.md'):f.memory;
- const config=path.join(f.dir,'.agents/mono-workflow.config.json');write(config,JSON.stringify({projectName:'Demo Product'}));
+ const config=path.join(f.dir,'.agents/mono-workflow.config.json');
  const dump=path.join(f.dir,'dump');fs.cpSync(path.join(root,'scripts/fixtures/design-gate/valid'),dump,{recursive:true});
- const request=suiteRequest(f,selection,{designMemoryFile:memory,paper:{fileIds:['fixture'],command:'paper',args:[]}});
- let stage;
+ const request=suiteRequest(f,selection,{releaseStartReason:'Isolated Design archive check',designMemoryFile:memory,paper:{fileIds:['fixture','main'],command:'paper',args:[]}});
+ const stages=[];
  const result=await runSuite(request,async r=>{
-  if(r.context.entryStage==='design')stage=r;
+  if(stages.length||r.context.entryStage==='design')stages.push(r);
   write(r.context.projectFile,JSON.stringify(runProject(r)));return passedStage(r);
  });
+ const [stage]=stages;
  if(outside){
   assert.equal(stage,undefined);assert.equal(result.status,'failed');
   assert.match(result.results.find(item=>item.scenario==='design/approve').result.reason,/designMemoryFile/);
   assert(!fs.existsSync(path.dirname(memory)));return;
  }
- assert.equal(result.status,'passed');assert.equal(stage.designHome,f.home);
+ assert.equal(result.status,'passed',JSON.stringify(result.items));
+ assert.deepEqual(stages.map(r=>r.context.entryStage),['design','tech-evaluation','handoff']);
+ assert.equal(stage.designHome,f.home);
  const authFile=path.join(f.dir,'fixture.json');write(authFile,'{}');
  fs.mkdirSync(stage.outputDir);
  const probe=path.join(f.dir,'probe.mjs');
@@ -209,11 +211,13 @@ for(const outside of [false,true])test('Codex Design uses only the test archive,
  const previous=process.env.HOME;
  try{
   process.env.HOME=path.join(f.dir,'other-profile');install(process.env.HOME);
-  const check=()=>runRecordGate(stage,[path.join(root,'scripts/idea-gate.mjs'),'design','--mode','fresh','--dump',dump,'--config',config],[]);
-  assert.throws(check,/stale-images.*архива нет/);
-  const archive=install(f.home);check();
+  const check=r=>runRecordGate(r,[path.join(root,'scripts/idea-gate.mjs'),'design','--mode','fresh','--dump',dump,'--config',config],[]);
+  for(const r of stages)assert.throws(()=>check(r),/stale-images.*архива нет/);
+  const archive=install(f.home);
+  for(const r of stages)check(r);
   fs.unlinkSync(path.join(archive,fs.readdirSync(archive)[0],'01-screen.png'));
-  assert.throws(check,/stale-images.*архив изменился/);
+  for(const r of stages)assert.throws(()=>check(r),/stale-images.*архив изменился/);
+  check({...stage,host:'claude'});
  }finally{if(previous===undefined)delete process.env.HOME;else process.env.HOME=previous;}
 });
 

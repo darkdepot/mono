@@ -41,7 +41,7 @@ export function timeline(rows, session, cwd, agentId, role) {
   const tools = new Set(), agents = new Set(), ids = new Set(), results = new Set();
   const events = [], instructions = [];
   const checkedDirs = new Set([cwd]);
-  let compact, restoredLeaf = false, lastDir = cwd;
+  let compact, restored = false, lastDir = cwd;
   for (const row of rows) {
     const delta = row.type === 'attachment' ? row.attachment : row;
     const listing = delta?.type === 'agent_listing_delta', catalog = delta?.type === 'deferred_tools_delta';
@@ -61,6 +61,7 @@ export function timeline(rows, session, cwd, agentId, role) {
       need(!compact && row.level === 'info' && row.compactMetadata?.trigger === 'auto',
         'неподтверждённая граница сжатия');
       compact = { names: new Set([...agents].filter(wbName)) };
+      restored = false;
       tools.clear();
       agents.clear();
       continue;
@@ -78,26 +79,28 @@ export function timeline(rows, session, cwd, agentId, role) {
       const set = listing ? agents : tools;
       need(Array.isArray(added) && Array.isArray(removed) && [...added, ...removed].every(v => typeof v === 'string'),
         'не удалось сверить изменения каталога');
-      if (restoredLeaf && listing) {
+      if (restored && listing) {
         need(![...added, ...removed].some(wbName), 'изменились роли после сжатия');
       }
-      if (restoredLeaf && catalog) {
+      if (role && (compact || restored) && catalog) {
         need(!removed.some(name => role.tools.includes(name) && !role.optionalTools.includes(name)),
           'удалён обязательный инструмент после сжатия');
       }
       if (compact && listing) {
         need(compact.tools && !removed.some(wbName) &&
           isDeepStrictEqual(new Set(added.filter(wbName)), compact.names), 'изменились роли после сжатия');
+        restored = Boolean(role);
         compact = undefined;
       }
       if (compact && catalog) {
-        compact.tools = true;
-        // Leaf roles receive no agent listing. Only their own fresh catalog
-        // can finish restoration, never an empty delta or the pre-summary set.
-        if (role && !role.helpers.length && !compact.names.size) {
-          need(added.length && !removed.length, 'нет полного каталога после сжатия');
+        if (role && !compact.tools) {
+          need(added.length, 'нет полного каталога после сжатия');
           requireTools({ tools: new Set(added) }, role);
-          restoredLeaf = true;
+        }
+        compact.tools = true;
+        // Claude may omit the listing only for a role with no helpers.
+        if (role && !role.helpers.length && !compact.names.size) {
+          restored = true;
           compact = undefined;
         }
       }
@@ -291,7 +294,7 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
     const op = call.name.slice(linear.length);
     return id === 'qa' && ['save_comment', 'create_attachment_from_upload'].includes(op);
   };
-  let firstRead = !parent && id !== 'qa', loaded;
+  let firstRead = linked && !parent && id !== 'qa', loaded;
   let started = !parent, used = false, turn = 0;
   for (const event of events) {
     // The hook also sees reads completed since the latest instruction.
@@ -401,6 +404,8 @@ export function replay(events, { target, id, role, read, turns = [], concurrent 
       requireTools(event, role);
     }
     if (name === 'ToolSearch') {
+      if (firstRead) need(input.query === 'select:' + linear + scope.initial(),
+        'нет загрузки инструмента: нужна точная схема ' + linear + scope.initial());
       search(event, role, ready(), linked && scope.initial());
       if (!ready()) searches.set(event.id, input.query);
     } else if (name.startsWith(linear)) {
