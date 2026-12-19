@@ -173,7 +173,9 @@ export async function dispatchWorker({ bin, directory, env, home, input, timeout
     otherChanges: git(worktree, workerEnv, "status", "--porcelain=v1", "--untracked-files=all").split("\n")
       .filter(line => line && line !== "A  marker.test" && line !== "?? marker.test"),
   };
-  return { run };
+  // The archive keeps its format. The caller reports an unexpected refusal.
+  const refused = result.status !== 0 && !(refuseJudge && run.state.judgeRefusal);
+  return { run, ...(refused && { refusal: { status: result.status, failure: result.failure, stderr: result.stderr } }) };
 }
 
 export function dispatchVerdict(name, run) {

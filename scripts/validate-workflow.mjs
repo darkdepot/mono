@@ -5836,7 +5836,11 @@ async function runFixtureShards(cwd, file, count, flags, companions) {
   };
   const parts = Array.from({ length: count }, (_, index) => start([...flags, file], `${index + 1}/${count}`));
   const results = await Promise.allSettled([...parts, ...companions.map(args => start(args))]);
-  for (const result of results) if (result.status === "rejected") throw result.reason;
+  const failed = results.flatMap((result, index) => result.status === "rejected" ? [{ error: result.reason, index }] : []);
+  // The first error stays the verdict. Show the output of every failed child.
+  for (const { error, index } of failed)
+    console.error(`FAIL ${index < count ? `${file} ${index + 1}/${count}` : companions[index - count].join(" ")}: ${error.message}\n${error.stdout ?? ""}\n${error.stderr ?? ""}`);
+  if (failed.length) throw failed[0].error;
   const reports = results.slice(0, count).map(result => result.value);
   const total = reports[0].total;
   if (reports.some((report, index) => report.total !== total || report.kept !== Math.ceil((total - index) / count)) ||

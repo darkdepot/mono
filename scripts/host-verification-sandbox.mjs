@@ -66,7 +66,12 @@ export function createHostVerificationTemp() {
 // link and rename across the user-temp boundary then fail with EXDEV.
 // The image and recovery record live beside the checkout, never in shared T.
 function disk(...args) {
-  return execFileSync('/usr/bin/hdiutil', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  try { return execFileSync('/usr/bin/hdiutil', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }); }
+  catch (error) {
+    // Node already appends stderr to the message. Keep the exit status too.
+    error.message += `\nhdiutil ${args[0]}: exit ${error.status ?? 'none'}, signal ${error.signal ?? 'none'}`;
+    throw error;
+  }
 }
 
 export function mountVerificationVolume(checkout, mount) {
@@ -78,8 +83,8 @@ export function mountVerificationVolume(checkout, mount) {
     throw new Error('verification image already exists');
   fs.writeFileSync(record, mount, { flag: 'wx', mode: 0o600 });
   try {
-    disk('create', '-quiet', '-type', 'SPARSE', '-fs', 'APFS', '-size', '128g', '-volname', path.basename(mount), image);
-    disk('attach', '-quiet', '-nobrowse', '-noautoopen', '-mountpoint', mount, image);
+    disk('create', '-type', 'SPARSE', '-fs', 'APFS', '-size', '128g', '-volname', path.basename(mount), image);
+    disk('attach', '-nobrowse', '-noautoopen', '-mountpoint', mount, image);
     if (fs.statSync(mount).dev === fs.statSync(path.dirname(mount)).dev ||
         fs.statSync(mount).dev === fs.statSync(darwinUserTemp()).dev)
       throw new Error('verification volume is not isolated');

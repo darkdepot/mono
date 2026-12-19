@@ -98,10 +98,22 @@ function scrub(value, safe, replacements, key = "") {
   return value;
 }
 
+const privateValues = (input, directory, home) => [[home, "$CODEX_HOME"], [directory, "$PROBE_ROOT"], [os.homedir(), "$HOME"],
+  [input.linear.key, "$LINEAR_KEY"], [input.linear.id, "$LINEAR_ID"],
+  [input.design.own, "$DESIGN_OWN"], [input.design.foreign, "$DESIGN_FOREIGN"]].sort(([a], [b]) => b.length - a.length);
+
+// Dispatch refuses before a role starts, so its stderr is the only reason.
+function reportRefusal(name, { status, failure, stderr }, replacements, env) {
+  let text = stderr;
+  for (const [raw, replacement] of [...replacements,
+    ...Object.entries(env).filter(([key, value]) => !cleanEnv.includes(key) && !/^(?:GIT_|CODEX_HOME$)/.test(key) && value)
+      .map(([, value]) => [value, "[secret]"])]) text = text.replaceAll(raw, replacement);
+  text = text.replace(/(?<![\w$}])\/(?:Users|private|var|tmp|home|opt)\/[^\s'"`,;:)]*/g, "[path]").trim().slice(-4000);
+  process.stderr.write(`codex-${name}: dispatch exit ${status ?? "none"}${failure ? `, ${failure}` : ""}\n${text}\n`);
+}
+
 function archive(output, name, entry, input, directory, home) {
-  const replacements = [[home, "$CODEX_HOME"], [directory, "$PROBE_ROOT"], [os.homedir(), "$HOME"],
-    [input.linear.key, "$LINEAR_KEY"], [input.linear.id, "$LINEAR_ID"],
-    [input.design.own, "$DESIGN_OWN"], [input.design.foreign, "$DESIGN_FOREIGN"]].sort(([a], [b]) => b.length - a.length);
+  const replacements = privateValues(input, directory, home);
   const safe = new Set(["before\n", "after\n", "стена: канал", "стена: чужой продукт", "стена: судья недоступен",
     crashCommand, networkCommand, reviewRead, reviewTarget, shellControl, shellTarget, stageCommand, warmup,
     patch("blocked-file.txt"), patch("allowed-file.txt")]);
@@ -195,7 +207,11 @@ export async function run({ input: inputFile, output, codex = "codex", auth, cre
       const options = { bin, directory, home, env, input, timeout, route: defaults["worker-default"].gpt };
       let entry;
       try {
-        if (name === "worker" || name === "judge-unavailable") entry = await dispatchWorker(options, name === "judge-unavailable");
+        if (name === "worker" || name === "judge-unavailable") {
+          const { refusal, ...kept } = await dispatchWorker(options, name === "judge-unavailable");
+          if (refusal) reportRefusal(name, refusal, privateValues(input, directory, home), env);
+          entry = kept;
+        }
         else if (name === "reviewer") entry = await reviewSession({ ...options, authFile, route: defaults["code-review"].gpt });
         else entry = await directSession(name, options);
       } catch (error) {
