@@ -14,6 +14,7 @@ import { checkPlugin, resolveSkillPath } from "./validate-plugin.mjs";
 import { measureReadBudget, readingPaths, READ_BUDGET_MAX_BYTES, DELIVERY_SKILLS } from "./read-budget.mjs";
 import { RUSSIAN_STAGES, isRussianStage } from "./russian-stages.mjs";
 import { renderAgentDefinition } from "./agent-launch.mjs";
+import { verificationMount } from "./decision-storage.mjs";
 import { loadCatalog } from './skills-catalog.mjs';
 import { shardSections } from './test-fixtures/shard.mjs';
 
@@ -5862,8 +5863,18 @@ async function validateModelConsumers(scratch, split) {
   console.log("PASS model role consumers: config, gate and immutable BASE launch pins");
 }
 
+// The copy runs gate.test.mjs, whose fixtures live in the copy's .worktrees.
+// Dispatch rightly refuses Darwin's shared user temp, so keep the copy in the
+// ignored fixture area. Inside an outer verification TMPDIR is already private.
+function modelPolicyScratchParent() {
+  if (process.platform !== "darwin" || verificationMount(fs.realpathSync(os.tmpdir()))) return os.tmpdir();
+  const parent = path.join(root, ".worktrees");
+  fs.mkdirSync(parent, { recursive: true });
+  return parent;
+}
+
 async function validateModelPolicyFixtures(mode = "all") {
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-model-policy-"));
+  const scratch = fs.mkdtempSync(path.join(modelPolicyScratchParent(), "mono-model-policy-"));
   try {
     for (const name of ["skills", "agents", "references", "templates", "scripts", "evals/code-review", "AGENTS.md", "README.md", "HANDBOOK.md", "UPGRADING.md", "VERSION"]) {
       fs.cpSync(path.join(root, name), path.join(scratch, name), { recursive: true });
