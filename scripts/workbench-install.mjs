@@ -6,7 +6,7 @@ import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { atomicJson, canonical, durableDirectory, isMain, readJson, syncDir } from './runtime.mjs';
-import { codexRef, codexEntries, verifyClaudeMarketplace } from './pack-catalog.mjs';
+import { codexProof, codexRef, codexEntries, verifyClaudeMarketplace } from './pack-catalog.mjs';
 import { verifyTree } from './pack-tree.mjs';
 import { CONFIG_FILE, CHOICES_FILE, choicesBeside, productId } from './settings.mjs';
 import { buildWorkbenchRoles, checkWorkbenchRole, rolePrefix } from './workbench-roles.mjs';
@@ -566,11 +566,13 @@ function checkReady(location, release, cwd) {
   const codex = progress.places.find(p => p.kind === 'codex' && p.place === progress.workbench.codex);
   requireState(codex?.verified && codex.actual === version && codex.folders.length === 1, 'нет подтверждения Codex');
   if (release) {
-    requireState(codex.place === path.resolve(process.env.CODEX_HOME || path.join(home, '.codex')) &&
-      codexRef(codex) === 'v' + version, 'другая активная установка Codex');
+    requireState(codex.place === path.resolve(process.env.CODEX_HOME || path.join(home, '.codex')),
+      'другая активная установка Codex, ожидалась ' + codex.place);
     const entries = codexEntries(codex, process.env).filter(row => row.pluginId === 'mono@mono-marketplace');
+    const found = entries.map(row => row.version).join(', ') || 'неизвестна';
     requireState(entries.length === 1 && entries[0].enabled !== false && entries[0].version === version &&
-      entries[0].source?.path === codex.folders[0], 'не подтверждена регистрация Codex');
+      entries[0].source?.path === codex.folders[0] && codexRef(codex) === 'v' + version,
+      `не подтверждена регистрация Codex в ${codex.place}, ожидалась версия ${version}, найдена ${found}`);
   }
   const selected = release ? undefined : [selectProduct(ready, cwd)];
   checkWorkbenchProfiles(ready, home, sha, progress.places, selected, cwd);
@@ -586,8 +588,8 @@ function checkReady(location, release, cwd) {
       verifyTree(folder, expected, place.kind, undefined,
         { verified: !release && released.stamps?.[folder] });
       if (place.kind === 'codex')
-        requireState(JSON.parse(contents(path.join(folder, '.codex-marketplace-install.json')))?.revision === sha,
-          'изменилась версия Codex');
+        requireState(codexProof(folder, process.env, progress.wave).gitCommitSha === sha,
+          `не подтверждён коммит Codex в ${place.place}, ожидалась версия ${version}, найдена ${place.actual}`);
     }
   }
   let bundles;

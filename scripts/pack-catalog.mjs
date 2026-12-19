@@ -5,18 +5,49 @@ import { execFileSync } from 'node:child_process';
 export const run = (command, args, options = {}) => execFileSync(command, args, { encoding: 'utf8', timeout: 120_000,
   maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], ...options });
 
+export function releaseGit(repo, env) {
+  const gitEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith('GIT_')));
+  Object.assign(gitEnv, { GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null', GIT_NO_LAZY_FETCH: '1' });
+  return (...args) => run('git', ['-C', repo, '-c', 'core.fsmonitor=false', '-c', 'advice.graftFileDeprecated=false', ...args], { env: gitEnv }).trim();
+}
+
+// Only an absent record outside a wave allows Git. Keep the recorded
+// revision separate: Workbench recovery concerns lost metadata, not HEAD.
+export function codexProof(folder, env, wave) {
+  const unknown = { gitCommitSha: null, revision: null, lastUpdated: null };
+  if (!path.isAbsolute(folder ?? '')) return unknown;
+  try {
+    const file = path.join(folder, '.codex-marketplace-install.json');
+    const info = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (info) {
+      if (!info.isFile()) return unknown;
+      const revision = JSON.parse(fs.readFileSync(file, 'utf8'))?.revision ?? null;
+      return { gitCommitSha: info.nlink === 1 ? revision : null, revision, lastUpdated: info.mtime.toISOString() };
+    }
+    // Do not borrow HEAD from a parent checkout containing the cache.
+    if (wave === false && fs.lstatSync(path.join(folder, '.git')).isDirectory())
+      return { ...unknown, gitCommitSha: releaseGit(folder, env)('rev-parse', 'HEAD') };
+  } catch { /* Unreadable or malformed proof cannot verify a copy. */ }
+  return unknown;
+}
+
 // Accept the literal table emitted by the CLI; refuse ambiguous/unsupported TOML
 // rather than interpreting another profile's setting or editing config ourselves.
-export function codexRef(place) {
+export function codexMarketplace(place) {
   const file = path.join(place.place, 'config.toml');
   if (!fs.existsSync(file)) return null;
   const sections = [...fs.readFileSync(file, 'utf8').matchAll(/(?:^|\n)\[marketplaces\.(?:mono-marketplace|"mono-marketplace")\]\s*\n([\s\S]*?)(?=\n\[|$)/g)];
   if (!sections.length) return null;
   if (sections.length !== 1) throw new Error('ambiguous Codex marketplace table');
-  const refs = [...sections[0][1].matchAll(/^ref\s*=\s*("[^"\n]+")\s*$/gm)];
+  return sections[0][1];
+}
+export function codexRef(place) {
+  const source = codexMarketplace(place);
+  if (source === null) return null;
+  const refs = [...source.matchAll(/^ref\s*=\s*("[^"\n]+")\s*$/gm)];
   if (refs.length !== 1) throw new Error('Codex marketplace requires a literal ref');
   for (const [key, wanted] of [['source_type', 'git'], ['source', 'https://github.com/darkdepot/mono.git']]) {
-    const values = [...sections[0][1].matchAll(new RegExp('^' + key + '\\s*=\\s*("[^"\\n]+")\\s*$', 'gm'))];
+    const values = [...source.matchAll(new RegExp('^' + key + '\\s*=\\s*("[^"\\n]+")\\s*$', 'gm'))];
     if (values.length !== 1 || JSON.parse(values[0][1]) !== wanted) throw new Error('Codex marketplace source differs');
   }
   return JSON.parse(refs[0][1]);

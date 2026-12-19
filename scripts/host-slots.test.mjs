@@ -7,6 +7,7 @@ import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { acquireHostSlot, hostSlotsDir, hostSlotCount, HOST_SLOTS_DEFAULT } from './host-slots.mjs';
+import { tryDescriptorLock } from './runtime.mjs';
 import { runReviewRound } from './code-review.mjs';
 import { installReviewClis } from './test-fixtures/review-clis.mjs';
 
@@ -137,4 +138,40 @@ test('a review role waits for a slot outside its time limit and is reviewed, not
   assert.notEqual(record.outcome, 'not-reviewed', JSON.stringify(record.failures));
   assert.deepEqual(record.failures.filter(failure => failure.role), [], 'no role failed on the wait');
   assert.deepEqual(fs.readdirSync(dir), [], 'the roles released their slots');
+});
+
+test('a paused reclaimer never moves a replacement even briefly or admits a second owner', async t => {
+  const dir = scratch(t), file = path.join(dir, 'slot-1'), options = { dir, count: 1, pollMs: 5 };
+  fs.writeFileSync(file, JSON.stringify({ pid: process.pid, token: 'released' }));
+  const renamed = t.mock.method(fs, 'renameSync');
+  let winner, replacement;
+  const waiting = acquireHostSlot({ ...options, beforeReclaim() {
+    // A second contender finishes reclamation and takes the slot during the pause.
+    winner = acquireHostSlot({ ...options, label: 'winner' });
+    replacement = fs.readFileSync(file, 'utf8');
+  } });
+  const first = await winner;
+  t.after(async () => { first.release(); (await waiting).release(); });
+  assert.equal(JSON.parse(replacement).label, 'winner');
+  assert.equal(await pending(waiting, 50), 'pending');
+  assert.equal(fs.readFileSync(file, 'utf8'), replacement);
+  assert.ok(!renamed.mock.calls.some(call => call.arguments[0] === file), 'no gap while a slot is held');
+  first.release();
+  assert.equal((await waiting).slot, 1);
+});
+
+test('a competing cleanup waits for the stale file lock and can proceed after its holder exits', async t => {
+  const dir = scratch(t), file = path.join(dir, 'slot-1');
+  fs.writeFileSync(file, '');
+  const fd = fs.openSync(file, 'r');
+  let waiting;
+  try {
+    assert.ok(tryDescriptorLock(fd, { exclusive: true }));
+    waiting = acquireHostSlot({ dir, count: 1, pollMs: 5, signal: AbortSignal.timeout(3000) });
+    assert.equal(await pending(waiting, 50), 'pending');
+  } finally { fs.closeSync(fd); }
+  const owner = await waiting;
+  assert.equal(owner.slot, 1);
+  owner.release();
+  assert.deepEqual(fs.readdirSync(dir), []);
 });
