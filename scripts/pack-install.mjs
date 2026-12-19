@@ -147,11 +147,17 @@ function withPackAdmission(options, expected, before, inspections, installLock, 
   }));
 }
 
-export function installed(place, env, wave = true) {
+function installedEntries(place, env, wave) {
   if (place.kind === 'claude') return claudeEntries(place).filter(row => !row.projectPath);
   return codexEntries(place, env).filter(row => row.pluginId === plugin).map(row => ({
     version: row.version, installPath: row.source?.path, ...codexProof(row.source?.path, env, wave),
   }));
+}
+
+// The settings reader consumes the public inventory, without recovery metadata.
+export function installed(place, env) {
+  const entries = installedEntries(place, env, true);
+  return place.kind === 'claude' ? entries : entries.map(({ revision, ...row }) => row);
 }
 function versionContext(place, expected, actual) {
   return `${place.place}: expected ${expected.version}, found ${actual || 'unknown'}`;
@@ -159,7 +165,7 @@ function versionContext(place, expected, actual) {
 function inspect(place, expected, { env, wave }, pins = true) {
   let entries = [];
   try {
-    entries = installed(place, env, wave);
+    entries = installedEntries(place, env, wave);
     if (!entries.length) throw new Error('plugin not installed');
     if (pins && place.kind === 'codex' && codexRef(place) !== expected.tag) throw new Error('Codex config ref differs');
     if (pins && place.kind === 'claude') {
@@ -561,7 +567,7 @@ export async function installPack(input, overrides = {}) {
       const localCopies = () => pluginCopies([...profiles.filter(dir => !removed.includes(dir)), ...places.filter(place => place.kind === 'claude').map(place => place.place)],
         places.filter(place => place.kind === 'codex'), options.env);
       result.localCopies = localCopies();
-      const before = places.map(place => ({ ...place, entries: installed(place, options.env, options.wave) }));
+      const before = places.map(place => ({ ...place, entries: installedEntries(place, options.env, options.wave) }));
       // Protect the rollback targets too, including after a partial installation
       // has already moved the current registry to the new version.
       const folders = [...new Set(before.flatMap(place => {
@@ -719,7 +725,7 @@ export async function installPack(input, overrides = {}) {
         const { previous: prior, project } = recovery.find(row => row.place === place.place);
         // A new user copy may share the project's cache. Keep it at the
         // original project version until a full retry, never uninstall it.
-        if (!prior && (!project || !installed(place, options.env, options.wave).length)) return null;
+        if (!prior && (!project || !installedEntries(place, options.env, options.wave).length)) return null;
         const original = prior ?? project;
         const desired = target(original.tag);
         if (desired.sha !== original.sha) throw new Error(`previous release commit changed: ${place.place}`);
@@ -804,7 +810,7 @@ export async function installPack(input, overrides = {}) {
         if (progress.phase !== 'rollback') {
           let admitted = false, verifyWorkbench;
           try {
-            const current = places.map(place => ({ ...place, entries: installed(place, options.env, options.wave) }));
+            const current = places.map(place => ({ ...place, entries: installedEntries(place, options.env, options.wave) }));
             const inspections = places.map(place => inspect(place, expected, options));
             admit(() => {
               if (canonical(workbenchLocation(options)) !== canonical(wb))
