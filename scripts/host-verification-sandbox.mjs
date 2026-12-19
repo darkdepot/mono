@@ -135,7 +135,10 @@ function detachImage(image, mount, failure = null) {
     const left = attachedImage(image);
     if (!left.length) break;
     const devices = left.map(item => item['system-entities'][0]?.['dev-entry']);
-    const report = `verification image still attached as ${devices.join(', ')}, mount point ${fs.existsSync(mount) ? 'present' : 'gone'}`;
+    // The empty mount directory stays after an unmount: report whether a volume is still mounted on it.
+    let mounted = false;
+    try { mounted = fs.statSync(mount).dev !== fs.statSync(path.dirname(mount)).dev; } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    const report = `verification image still attached as ${devices.join(', ')}, volume ${mounted ? 'still mounted' : 'unmounted'} at its mount point`;
     // A failed detach, a busy mount or more than one listing for this file
     // must leave all recovery data intact.
     if (attempt > 3 || devices.length !== 1 || !/^\/dev\/disk[0-9]+$/.test(devices[0] ?? ''))

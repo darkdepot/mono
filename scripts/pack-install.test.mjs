@@ -56,7 +56,7 @@ const pulse=()=>fs.writeFileSync(path.join(root,'watcher.json'),JSON.stringify({
     fs.writeFileSync(path.join(repo, 'VERSION'), `${version}\n`);
     git('add', '.'); git('commit', '-qm', version); git('tag', `v${version}`);
     const folder = path.join(tmp, version); fs.mkdirSync(folder);
-    execFileSync('tar', ['-xf', '-','-C', folder], { input: execFileSync('git', ['archive', `v${version}`], { cwd: repo, env, maxBuffer: 16 * 1024 * 1024 }) });
+    unpackArchive(tmp, ['archive', `v${version}`], { cwd: repo, env }, folder);
     releases[`v${version}`] = { folder, version, sha: git('rev-parse', 'HEAD') };
   }
   atomicJson(path.join(tmp, 'releases.json'), releases);
@@ -881,11 +881,22 @@ test('review regression: clean added place resumes before its directory exists b
   fs.rmSync(place, { recursive: true }); assert.match((await f.run()).reason, /remembered place disappeared/);
 });
 
+// tar reads a regular file, not a pipe: through a pipe it can stop at the end-of-archive
+// zeros, exit 0 and leave the writer with EPIPE. Errors from git and tar still fail the test.
+function unpackArchive(tmp, archiveArgs, options, folder) {
+  const own = fs.mkdtempSync(path.join(tmp, 'archive-'));
+  try {
+    const file = path.join(own, 'release.tar');
+    fs.writeFileSync(file, execFileSync('git', archiveArgs, { ...options, maxBuffer: 16 * 1024 * 1024 }), { flag: 'wx' });
+    execFileSync('tar', ['-xf', file, '-C', folder]);
+  } finally { fs.rmSync(own, { recursive: true, force: true }); }
+}
+
 function addRelease(f, version) {
   const git = (...args) => execFileSync('git', ['-C', f.repo, ...args], { env: f.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
   fs.writeFileSync(path.join(f.repo, 'VERSION'), version + '\n'); git('add', '.'); git('commit', '-qm', version); git('tag', '-f', 'v' + version);
   const folder = path.join(f.tmp, version + '-extra'); fs.mkdirSync(folder);
-  execFileSync('tar', ['-xf', '-', '-C', folder], { input: execFileSync('git', ['-C', f.repo, 'archive', 'v' + version], { env: f.env, maxBuffer: 16 * 1024 * 1024 }) });
+  unpackArchive(f.tmp, ['-C', f.repo, 'archive', 'v' + version], { env: f.env }, folder);
   f.releases['v' + version] = { version, folder, sha: git('rev-parse', 'HEAD') }; atomicJson(path.join(f.tmp, 'releases.json'), f.releases);
 }
 
