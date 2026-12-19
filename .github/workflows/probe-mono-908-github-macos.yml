@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  CODE_SHA: 56c2f86dabeedd854c05d7bc5697f943911f5091
+  CODE_SHA: dfe9a46f3a95a647ac2b85d79f9751588555f8b9
   MACHINES: 12
 
 jobs:
@@ -23,7 +23,7 @@ jobs:
       # The tested code never contains this workflow file.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 56c2f86dabeedd854c05d7bc5697f943911f5091
+          ref: dfe9a46f3a95a647ac2b85d79f9751588555f8b9
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -114,7 +114,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 56c2f86dabeedd854c05d7bc5697f943911f5091
+          ref: dfe9a46f3a95a647ac2b85d79f9751588555f8b9
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -175,7 +175,6 @@ jobs:
 
   changed:
     name: changed paths ${{ matrix.repeat }}/3
-    if: ${{ false }}
     runs-on: macos-26
     timeout-minutes: 40
     strategy:
@@ -185,7 +184,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 56c2f86dabeedd854c05d7bc5697f943911f5091
+          ref: dfe9a46f3a95a647ac2b85d79f9751588555f8b9
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -213,6 +212,17 @@ jobs:
           done
           grep -h -B2 -A30 '^not ok' "$out"/*.tap | head -n 400 || true
           { hdiutil info; echo "code_dirty_lines_after=$(git status --porcelain --untracked-files=all | wc -l | tr -d ' ')"; } > "$out/after.txt" 2>&1 || true
+          # The new tests must fail on the previous product code 56c2f86, otherwise they prove nothing.
+          git show 56c2f86dabeedd854c05d7bc5697f943911f5091:scripts/host-verification-sandbox.mjs > scripts/host-verification-sandbox.mjs
+          for pattern in 'a second busy create keeps both causes' 'AE8 teardown owned volume other spelling' 'AE8 teardown gate volume other spelling'; do
+            code=0
+            node --test --test-reporter=tap "--test-name-pattern=^$pattern" scripts/host-verification-sandbox.test.mjs > "$out/old-code.tap" 2>&1 || code=$?
+            failed=$(grep -c '^not ok' "$out/old-code.tap" || true)
+            echo "old code, $pattern: exit=$code not_ok=$failed" | tee -a "$out/summary.txt"
+            if [ "$code" = 0 ] || [ "$failed" = 0 ]; then rc=1; fi
+          done
+          git checkout -- scripts/host-verification-sandbox.mjs
+          test -z "$(git status --porcelain --untracked-files=all)" || rc=1
           exit "$rc"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -229,14 +239,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Same 3x25 as the parallel run 50502018472 on the same code; only the product's
-        # mount and release calls of the three workers wait for each other.
+        # Same 3x25 as 50502018472 (70/75) and 50504068863 (queued harness, 75/75), now on the
+        # fix with the queue in the product code; the harness queue stays off.
         include:
-          - { mode: queued, workers: 3, cycles: 25 }
+          - { mode: parallel, workers: 3, cycles: 25 }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 56c2f86dabeedd854c05d7bc5697f943911f5091
+          ref: dfe9a46f3a95a647ac2b85d79f9751588555f8b9
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -254,7 +264,7 @@ jobs:
           git show "$GITHUB_SHA:.github/probe/machine.sh" | bash 2>&1 | tee "$out/environment.txt"
           git show "$GITHUB_SHA:.github/probe/release-cycles.mjs" > "$RUNNER_TEMP/release-cycles.mjs"
           rc=0
-          MONO908_QUEUE=1 node "$RUNNER_TEMP/release-cycles.mjs" "$PWD" "$out" ${{ matrix.workers }} ${{ matrix.cycles }} 2>&1 | tee "$out/summary.txt" || rc=$?
+          node "$RUNNER_TEMP/release-cycles.mjs" "$PWD" "$out" ${{ matrix.workers }} ${{ matrix.cycles }} 2>&1 | tee "$out/summary.txt" || rc=$?
           hdiutil info > "$out/hdiutil-info-end.txt" 2>&1 || true
           if ls "$out"/case-* >/dev/null 2>&1; then
             log show --style compact --info --start "$started" --predicate 'process CONTAINS[c] "diskimage" OR process == "hdiutil" OR process == "diskarbitrationd" OR process BEGINSWITH "fsck"' > "$out/system-log.txt" 2>&1 || true
@@ -280,7 +290,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 56c2f86dabeedd854c05d7bc5697f943911f5091
+          ref: dfe9a46f3a95a647ac2b85d79f9751588555f8b9
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -342,7 +352,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 56c2f86dabeedd854c05d7bc5697f943911f5091
+          ref: dfe9a46f3a95a647ac2b85d79f9751588555f8b9
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
