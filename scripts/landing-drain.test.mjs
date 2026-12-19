@@ -1,3 +1,4 @@
+import './test-fixtures/decision-home.mjs';
 import { pinLegacyQaFixtureReports } from './test-fixtures/qa-publication.mjs';
 import { copyPluginFixture, writeWatcherFixture } from './plugin-fixture.mjs';
 import assert from "node:assert/strict";
@@ -9,6 +10,7 @@ import { after, test } from "./test-fixtures/shard.mjs";
 import { atomicJson, digest, processStart, withLock } from "./runtime.mjs";
 import * as state from "./orchestrator/command-state.mjs";
 import { checkSpawnAvailability, resumeWorker } from "./orchestrator/launch.mjs";
+import { createHostVerificationTemp } from './host-verification-sandbox.mjs';
 import { updateBlockers } from './verify-pack-state.mjs';
 process.env.MONO_CODEX_PROBE_BIN ??= new URL('./test-fixtures/fake-codex-linear.mjs', import.meta.url).pathname; // MONO-509 Linear path probe
 
@@ -697,7 +699,9 @@ test("landing U7 resuming a landed release cannot bypass another active release"
 });
 
 test("landing U7 plugin layout runs record, status, verify and close outside source checkout", t => {
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mono-drain-install-")); t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  // The shared fixture area is inside the checkout on macOS. This copy must stay outside it.
+  const scratch = createHostVerificationTemp(); t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  assert.match(path.relative(fs.realpathSync("."), scratch), /^\.\.(?:\/|$)/);
   const skills = path.join(scratch, "skills"), installed = path.join(skills, "scripts/orchestrator/landing-drain.mjs");
   copyPluginFixture(skills);
   assert.equal(fs.existsSync(installed), true, "plugin contains drain and its imports");
